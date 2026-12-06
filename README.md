@@ -16,15 +16,15 @@
 > **100% real in-game footage** recorded directly from an official Minecraft Java 1.21.4 client connected to a live Mojang `server-1.21.4.jar` — showing real redstone particles, piston animations, lectern comparator math, Copper Bulb toggling, and 2-game-tick sticky-piston block spitting verified live against the Rust engine (**12/12 circuits, 51/51 vectors & sequential steps, 100% match**).
 
 <p align="center">
-  <a href="https://github.com/jackulau/rsenginemc/releases/download/v0.1.0/real_minecraft_1_21_4_verification.mp4">
+  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4">
     <img src="media/demo_minecraft_1_21_4.gif" alt="RSEngineMC Live Headed Minecraft 1.21.4 Verification Demo" width="760" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jackulau/rsenginemc/releases/download/v0.1.0/real_minecraft_1_21_4_verification.mp4"><strong>Watch / Download Full 55s HD Video (1280x720 MP4)</strong></a>
+  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4"><strong>Watch Full 55s HD Video (1280x762 MP4)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="media/demo_minecraft_1_21_4.mp4">Compact Repo MP4</a>
+  <a href="https://raw.githubusercontent.com/jackulau/rsenginemc/main/media/demo_minecraft_1_21_4.mp4">Direct MP4 Download</a>
   &nbsp;&middot;&nbsp;
   <a href="media/demo_minecraft_1_21_4_preview.png">Full-Res Screenshot</a>
 </p>
