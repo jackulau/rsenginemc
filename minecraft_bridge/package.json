@@ -1,0 +1,11 @@
+{
+  "name": "redstoneforge-mineflayer-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless Mineflayer bot bridge for RedstoneForge ground-truth verification and agent building",
+  "main": "bot.js",
+  "dependencies": {
+    "mineflayer": "^4.39.0",
+    "vec3": "^0.1.10"
+  }
+}

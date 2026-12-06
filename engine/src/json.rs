@@ -1,0 +1,1032 @@
+use std::collections::BTreeMap;
+use crate::types::*;
+use crate::versions::MinecraftVersion;
+
+/// Minimal, strict, zero-dependency JSON AST for CLI / stdio JSON-RPC / serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(BTreeMap<String, Json>),
+}
+
+impl Json {
+    pub fn obj() -> Self {
+        Json::Obj(BTreeMap::new())
+    }
+
+    pub fn insert(&mut self, k: impl Into<String>, v: Json) {
+        if let Json::Obj(map) = self {
+            map.insert(k.into(), v);
+        }
+    }
+
+    pub fn get(&self, k: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(m) => m.get(k),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) => Some(*n as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_obj(&self) -> Option<&BTreeMap<String, Json>> {
+        match self {
+            Json::Obj(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Num(n) => {
+                if !n.is_finite() {
+                    out.push_str("null");
+                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&format!("{}", n));
+                }
+            }
+            Json::Str(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        c if (c as u32) < 0x20 => {
+                            out.push_str(&format!("\\u{:04x}", c as u32));
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+            Json::Arr(v) => {
+                out.push('[');
+                for (i, item) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(m) => {
+                out.push('{');
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    Json::Str(k.clone()).write_to(out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn parse(input: &str) -> Result<Json, String> {
+        let mut p = Parser::new(input);
+        let val = p.parse_value()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing characters at byte {}", p.pos));
+        }
+        Ok(val)
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => self.parse_lit(b"null", Json::Null),
+            Some(b't') => self.parse_lit(b"true", Json::Bool(true)),
+            Some(b'f') => self.parse_lit(b"false", Json::Bool(false)),
+            Some(b'"') => self.parse_str().map(Json::Str),
+            Some(b'[') => self.parse_arr(),
+            Some(b'{') => self.parse_obj(),
+            Some(b'-' | b'0'..=b'9') => self.parse_num(),
+            Some(c) => Err(format!("unexpected byte '{}' at {}", c as char, self.pos)),
+            None => Err("unexpected EOF".to_string()),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &[u8], val: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid literal at {}", self.pos))
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut s = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(s);
+            } else if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos).ok_or("unterminated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'b' => s.push('\u{0008}'),
+                    b'f' => s.push('\u{000C}'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("short \\u escape".into());
+                        }
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| "invalid utf8")?;
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| "invalid hex in \\u")?;
+                        self.pos += 4;
+                        if let Some(ch) = char::from_u32(code) {
+                            s.push(ch);
+                        }
+                    }
+                    other => return Err(format!("unknown escape \\{}", other as char)),
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && self.bytes[self.pos] != b'"'
+                    && self.bytes[self.pos] != b'\\'
+                {
+                    self.pos += 1;
+                }
+                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid utf8 in string")?;
+                s.push_str(chunk);
+            }
+        }
+        Err("unterminated string".into())
+    }
+
+    fn parse_num(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "utf8 num")?;
+        let n: f64 = s.parse().map_err(|e| format!("bad number '{}': {}", s, e))?;
+        Ok(Json::Num(n))
+    }
+
+    fn parse_arr(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Json::Arr(arr));
+        }
+        loop {
+            arr.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Arr(arr));
+                }
+                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Json::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected string key at {}", self.pos));
+            }
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at {}", self.pos));
+            }
+            self.pos += 1;
+            let v = self.parse_value()?;
+            map.insert(k, v);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Obj(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+            }
+        }
+    }
+}
+
+// --- Circuit <-> JSON Conversion ---
+
+pub fn pos_to_json(p: Pos) -> Json {
+    Json::Arr(vec![
+        Json::Num(p.x as f64),
+        Json::Num(p.y as f64),
+        Json::Num(p.z as f64),
+    ])
+}
+
+pub fn pos_from_json(j: &Json) -> Result<Pos, String> {
+    if let Some(arr) = j.as_arr() {
+        if arr.len() == 3 {
+            let x = arr[0].as_i64().ok_or("x not int")? as i32;
+            let y = arr[1].as_i64().ok_or("y not int")? as i32;
+            let z = arr[2].as_i64().ok_or("z not int")? as i32;
+            return Ok(Pos::new(x, y, z));
+        }
+    }
+    if let Some(m) = j.as_obj() {
+        let x = m.get("x").and_then(Json::as_i64).ok_or("missing x")? as i32;
+        let y = m.get("y").and_then(Json::as_i64).ok_or("missing y")? as i32;
+        let z = m.get("z").and_then(Json::as_i64).ok_or("missing z")? as i32;
+        return Ok(Pos::new(x, y, z));
+    }
+    Err("invalid pos json".into())
+}
+
+pub fn vec3_to_json(v: [f64; 3]) -> Json {
+    Json::Arr(vec![Json::Num(v[0]), Json::Num(v[1]), Json::Num(v[2])])
+}
+
+pub fn vec3_from_json(j: &Json) -> Result<[f64; 3], String> {
+    let arr = j.as_arr().ok_or("vec3 must be array")?;
+    if arr.len() != 3 {
+        return Err("vec3 must have 3 elements".into());
+    }
+    Ok([
+        arr[0].as_f64().unwrap_or(0.0),
+        arr[1].as_f64().unwrap_or(0.0),
+        arr[2].as_f64().unwrap_or(0.0),
+    ])
+}
+
+pub fn block_to_json(b: &Block) -> Json {
+    let mut o = Json::obj();
+    o.insert("type", Json::Str(b.kind_name()));
+    match b {
+        Block::Target { power } if *power != 0 => {
+            o.insert("power", Json::Num(*power as f64));
+        }
+        Block::Dust { power, dot } => {
+            if *power != 0 {
+                o.insert("power", Json::Num(*power as f64));
+            }
+            if *dot {
+                o.insert("dot", Json::Bool(true));
+            }
+        }
+        Block::Torch { attached, lit } => {
+            o.insert("attached", Json::Str(attached.as_str().into()));
+            o.insert("lit", Json::Bool(*lit));
+        }
+        Block::Repeater {
+            facing,
+            delay,
+            powered,
+            locked,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("delay", Json::Num(*delay as f64));
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+            if *locked {
+                o.insert("locked", Json::Bool(true));
+            }
+        }
+        Block::Comparator {
+            facing,
+            mode,
+            output,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("mode", Json::Str(mode.as_str().into()));
+            if *output != 0 {
+                o.insert("output", Json::Num(*output as f64));
+            }
+        }
+        Block::Observer { facing, powered } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+        }
+        Block::Piston {
+            facing, extended, ..
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            if *extended {
+                o.insert("extended", Json::Bool(true));
+            }
+        }
+        Block::PistonHead { facing, sticky } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("sticky", Json::Bool(*sticky));
+        }
+        Block::MovingPiston {
+            moved,
+            facing,
+            extending,
+            progress,
+        } => {
+            o.insert("moved", block_to_json(moved));
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("extending", Json::Bool(*extending));
+            o.insert("progress", Json::Num(*progress as f64));
+        }
+        Block::Lamp { lit } => {
+            o.insert("lit", Json::Bool(*lit));
+        }
+        Block::CopperBulb { lit, powered } => {
+            o.insert("lit", Json::Bool(*lit));
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+        }
+        Block::Lever { attached, powered } => {
+            o.insert("attached", Json::Str(attached.as_str().into()));
+            o.insert("powered", Json::Bool(*powered));
+        }
+        Block::Button {
+            attached,
+            wood,
+            powered,
+        } => {
+            o.insert("attached", Json::Str(attached.as_str().into()));
+            if *wood {
+                o.insert("wood", Json::Bool(true));
+            }
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+        }
+        Block::Container {
+            kind,
+            signal,
+            items,
+        } => {
+            o.insert("kind", Json::Str(kind.as_str().into()));
+            o.insert("signal", Json::Num(*signal as f64));
+            if *items != 0 {
+                o.insert("items", Json::Num(*items as f64));
+            }
+        }
+        Block::Hopper {
+            facing,
+            items,
+            cooldown,
+            locked,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("items", Json::Num(*items as f64));
+            if *cooldown != 0 {
+                o.insert("cooldown", Json::Num(*cooldown as f64));
+            }
+            if *locked {
+                o.insert("locked", Json::Bool(true));
+            }
+        }
+        Block::Dropper {
+            facing,
+            items,
+            triggered,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("items", Json::Num(*items as f64));
+            if *triggered {
+                o.insert("triggered", Json::Bool(true));
+            }
+        }
+        Block::Dispenser {
+            facing,
+            payload,
+            items,
+            triggered,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("payload", Json::Str(payload.as_str().into()));
+            o.insert("items", Json::Num(*items as f64));
+            if *triggered {
+                o.insert("triggered", Json::Bool(true));
+            }
+        }
+        Block::NoteBlock { powered, note } => {
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+            if *note != 0 {
+                o.insert("note", Json::Num(*note as f64));
+            }
+        }
+        Block::Rail {
+            kind,
+            axis,
+            powered,
+        } => {
+            o.insert("kind", Json::Str(kind.as_str().into()));
+            o.insert("axis", Json::Str(axis.as_str().into()));
+            if *powered {
+                o.insert("powered", Json::Bool(true));
+            }
+        }
+        Block::Trapdoor { open } => {
+            o.insert("open", Json::Bool(*open));
+        }
+        Block::Door { iron, open } => {
+            o.insert("iron", Json::Bool(*iron));
+            o.insert("open", Json::Bool(*open));
+        }
+        Block::FenceGate { open } => {
+            o.insert("open", Json::Bool(*open));
+        }
+        Block::Fluid { level, .. } => {
+            o.insert("level", Json::Num(*level as f64));
+        }
+        Block::BubbleColumn { upward } => {
+            o.insert("upward", Json::Bool(*upward));
+        }
+        Block::PressurePlate { power, .. } => {
+            if *power != 0 {
+                o.insert("power", Json::Num(*power as f64));
+            }
+        }
+        Block::Tripwire { triggered } => {
+            if *triggered {
+                o.insert("triggered", Json::Bool(true));
+            }
+        }
+        Block::SculkSensor {
+            calibrated,
+            facing,
+            power,
+            cooldown,
+        } => {
+            if *calibrated {
+                o.insert("calibrated", Json::Bool(true));
+                o.insert("facing", Json::Str(facing.as_str().into()));
+            }
+            if *power != 0 {
+                o.insert("power", Json::Num(*power as f64));
+            }
+            if *cooldown != 0 {
+                o.insert("cooldown", Json::Num(*cooldown as f64));
+            }
+        }
+        Block::DaylightDetector { inverted, power } => {
+            if *inverted {
+                o.insert("inverted", Json::Bool(true));
+            }
+            if *power != 0 {
+                o.insert("power", Json::Num(*power as f64));
+            }
+        }
+        _ => {}
+    }
+    o
+}
+
+pub fn block_from_json(j: &Json) -> Result<Block, String> {
+    if let Some(s) = j.as_str() {
+        let mut o = Json::obj();
+        o.insert("type", Json::Str(s.to_string()));
+        return block_from_json(&o);
+    }
+    let raw_kind = j
+        .get("type")
+        .and_then(Json::as_str)
+        .ok_or("block missing 'type'")?;
+    let low = raw_kind.to_ascii_lowercase();
+    let kind = low.strip_prefix("minecraft:").unwrap_or(&low);
+
+    let get_dir = |key: &str, default: Dir| -> Result<Dir, String> {
+        match j.get(key).and_then(Json::as_str) {
+            Some(s) => Dir::from_str(s).ok_or_else(|| format!("invalid dir '{}'", s)),
+            None => Ok(default),
+        }
+    };
+    let get_bool = |key: &str, default: bool| -> bool {
+        j.get(key).and_then(Json::as_bool).unwrap_or(default)
+    };
+    let get_u8 = |key: &str, default: u8| -> u8 {
+        j.get(key).and_then(Json::as_u64).map(|v| v as u8).unwrap_or(default)
+    };
+    let get_u16 = |key: &str, default: u16| -> u16 {
+        j.get(key).and_then(Json::as_u64).map(|v| v as u16).unwrap_or(default)
+    };
+
+    // Check explicit legacy "solid" with optional color
+    if kind == "solid" {
+        if let Some(m) = j.get("material").and_then(Json::as_str).and_then(Material::from_str) {
+            return Ok(Block::Solid { material: m });
+        }
+        let col = get_u8("color", 0);
+        return Ok(Block::Solid {
+            material: if col == 0 {
+                Material::SmoothStone
+            } else {
+                Material::Wool((col - 1) % 16)
+            },
+        });
+    }
+
+    // Real Minecraft gravity blocks
+    if let Some(gk) = GravityKind::from_str(kind) {
+        return Ok(Block::Falling { kind: gk });
+    }
+    // Real Minecraft fluids
+    if let Some(fk) = FluidKind::from_str(kind) {
+        return Ok(Block::Fluid {
+            kind: fk,
+            level: get_u8("level", 0).min(8),
+        });
+    }
+    // Pressure plates
+    if let Some(pk) = PlateKind::from_str(kind) {
+        return Ok(Block::PressurePlate {
+            kind: pk,
+            power: get_u8("power", 0).min(15),
+        });
+    }
+    // Real Minecraft structural/material blocks (stone, cobble, planks, wool, concrete, bedrock, blue_ice, soul_sand, magma_block, etc.)
+    if let Some(mat) = Material::from_str(kind) {
+        return Ok(Block::Solid { material: mat });
+    }
+
+    match kind {
+        "air" => Ok(Block::Air),
+        "glass" => Ok(Block::Glass),
+        "top_slab" | "slab" | "smooth_stone_slab" => Ok(Block::TopSlab),
+        "glowstone" => Ok(Block::Glowstone),
+        "target" => Ok(Block::Target {
+            power: get_u8("power", 0),
+        }),
+        "redstone_block" => Ok(Block::RedstoneBlock),
+        "obsidian" => Ok(Block::Obsidian),
+        "glazed_terracotta" | "terracotta" | "cyan_glazed_terracotta" => Ok(Block::GlazedTerracotta),
+        "slime" | "slime_block" => Ok(Block::Slime),
+        "honey" | "honey_block" => Ok(Block::Honey),
+        "dust" | "wire" | "redstone_wire" => Ok(Block::Dust {
+            power: get_u8("power", 0).min(15),
+            dot: get_bool("dot", false),
+        }),
+        "torch" | "redstone_torch" | "redstone_wall_torch" => Ok(Block::Torch {
+            attached: get_dir("attached", Dir::Down)?,
+            lit: get_bool("lit", true),
+        }),
+        "repeater" => Ok(Block::Repeater {
+            facing: get_dir("facing", Dir::East)?,
+            delay: get_u8("delay", 1).clamp(1, 4),
+            powered: get_bool("powered", false),
+            locked: get_bool("locked", false),
+        }),
+        "comparator" => {
+            let mode = match j.get("mode").and_then(Json::as_str) {
+                Some(m) => ComparatorMode::from_str(m).ok_or("invalid comparator mode")?,
+                None => ComparatorMode::Compare,
+            };
+            Ok(Block::Comparator {
+                facing: get_dir("facing", Dir::East)?,
+                mode,
+                output: get_u8("output", 0).min(15),
+            })
+        }
+        "observer" => Ok(Block::Observer {
+            facing: get_dir("facing", Dir::West)?,
+            powered: get_bool("powered", false),
+        }),
+        "piston" => Ok(Block::Piston {
+            facing: get_dir("facing", Dir::East)?,
+            sticky: get_bool("sticky", false),
+            extended: get_bool("extended", false),
+        }),
+        "sticky_piston" => Ok(Block::Piston {
+            facing: get_dir("facing", Dir::East)?,
+            sticky: true,
+            extended: get_bool("extended", false),
+        }),
+        "piston_head" => Ok(Block::PistonHead {
+            facing: get_dir("facing", Dir::East)?,
+            sticky: get_bool("sticky", false),
+        }),
+        "moving_piston" => {
+            let moved = j
+                .get("moved")
+                .map(block_from_json)
+                .transpose()?
+                .unwrap_or(Block::solid());
+            Ok(Block::MovingPiston {
+                moved: Box::new(moved),
+                facing: get_dir("facing", Dir::East)?,
+                extending: get_bool("extending", true),
+                progress: get_u8("progress", 0),
+            })
+        }
+        "lamp" | "redstone_lamp" => Ok(Block::Lamp {
+            lit: get_bool("lit", false),
+        }),
+        "copper_bulb" => Ok(Block::CopperBulb {
+            lit: get_bool("lit", false),
+            powered: get_bool("powered", false),
+        }),
+        "lever" => Ok(Block::Lever {
+            attached: get_dir("attached", Dir::Down)?,
+            powered: get_bool("powered", false),
+        }),
+        "button" | "stone_button" | "oak_button" => Ok(Block::Button {
+            attached: get_dir("attached", Dir::Down)?,
+            wood: get_bool("wood", kind == "oak_button"),
+            powered: get_bool("powered", false),
+        }),
+        "container" | "barrel" | "chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" => {
+            let ck = match j.get("kind").and_then(Json::as_str) {
+                Some(k) => ContainerKind::from_str(k).ok_or("invalid container kind")?,
+                None => ContainerKind::from_str(kind).unwrap_or(ContainerKind::Barrel),
+            };
+            Ok(Block::Container {
+                kind: ck,
+                signal: get_u8("signal", 0).min(ck.max_signal()),
+                items: get_u16("items", 0),
+            })
+        }
+        "hopper" => Ok(Block::Hopper {
+            facing: get_dir("facing", Dir::Down)?,
+            items: get_u16("items", 0),
+            cooldown: get_u8("cooldown", 0),
+            locked: get_bool("locked", false),
+        }),
+        "dropper" => Ok(Block::Dropper {
+            facing: get_dir("facing", Dir::East)?,
+            items: get_u16("items", 0),
+            triggered: get_bool("triggered", false),
+        }),
+        "dispenser" => {
+            let payload = j
+                .get("payload")
+                .and_then(Json::as_str)
+                .and_then(DispenserPayload::from_str)
+                .unwrap_or(DispenserPayload::Items);
+            Ok(Block::Dispenser {
+                facing: get_dir("facing", Dir::East)?,
+                payload,
+                items: get_u16("items", 16),
+                triggered: get_bool("triggered", false),
+            })
+        }
+        "note_block" => Ok(Block::NoteBlock {
+            powered: get_bool("powered", false),
+            note: get_u8("note", 0).min(24),
+        }),
+        "rail" | "normal_rail" | "powered_rail" | "activator_rail" | "detector_rail" => {
+            let rk = match j.get("kind").and_then(Json::as_str) {
+                Some(k) => RailKind::from_str(k).ok_or("invalid rail kind")?,
+                None => match kind {
+                    "normal_rail" => RailKind::Normal,
+                    "activator_rail" => RailKind::Activator,
+                    "detector_rail" => RailKind::Detector,
+                    _ => RailKind::Powered,
+                },
+            };
+            let axis = match j.get("axis").and_then(Json::as_str) {
+                Some(a) => RailAxis::from_str(a).ok_or("invalid rail axis")?,
+                None => RailAxis::EastWest,
+            };
+            Ok(Block::Rail {
+                kind: rk,
+                axis,
+                powered: get_bool("powered", false),
+            })
+        }
+        "trapdoor" | "iron_trapdoor" | "oak_trapdoor" => Ok(Block::Trapdoor {
+            open: get_bool("open", false),
+        }),
+        "door" | "iron_door" | "oak_door" => Ok(Block::Door {
+            iron: get_bool("iron", kind != "oak_door"),
+            open: get_bool("open", false),
+        }),
+        "fence_gate" | "oak_fence_gate" => Ok(Block::FenceGate {
+            open: get_bool("open", false),
+        }),
+        "bubble_column" => Ok(Block::BubbleColumn {
+            upward: get_bool("upward", true),
+        }),
+        "tnt" => Ok(Block::Tnt),
+        "pressure_plate" => {
+            let pk = j
+                .get("kind")
+                .and_then(Json::as_str)
+                .and_then(PlateKind::from_str)
+                .unwrap_or(PlateKind::Wood);
+            Ok(Block::PressurePlate {
+                kind: pk,
+                power: get_u8("power", 0).min(15),
+            })
+        }
+        "tripwire" | "string" => Ok(Block::Tripwire {
+            triggered: get_bool("triggered", false),
+        }),
+        "sculk_sensor" | "calibrated_sculk_sensor" => Ok(Block::SculkSensor {
+            calibrated: get_bool("calibrated", kind == "calibrated_sculk_sensor"),
+            facing: get_dir("facing", Dir::North)?,
+            power: get_u8("power", 0).min(15),
+            cooldown: get_u8("cooldown", 0),
+        }),
+        "daylight_detector" => Ok(Block::DaylightDetector {
+            inverted: get_bool("inverted", false),
+            power: get_u8("power", 0).min(15),
+        }),
+        other => Err(format!("unknown block type '{}'", other)),
+    }
+}
+
+pub fn entity_to_json(e: &Entity) -> Json {
+    let mut o = Json::obj();
+    o.insert("id", Json::Num(e.id as f64));
+    o.insert("type", Json::Str(e.kind_name().into()));
+    o.insert("pos", vec3_to_json(e.pos));
+    o.insert("vel", vec3_to_json(e.vel));
+    o.insert("age", Json::Num(e.age as f64));
+    o.insert("on_ground", Json::Bool(e.on_ground));
+    o.insert("alive", Json::Bool(e.alive));
+    match &e.kind {
+        EntityKind::FallingBlock { kind } => {
+            o.insert("block", Json::Str(kind.as_str()));
+        }
+        EntityKind::PrimedTnt { fuse } => {
+            o.insert("fuse", Json::Num(*fuse as f64));
+        }
+        EntityKind::Item { name, count } => {
+            o.insert("item", Json::Str(name.clone()));
+            o.insert("count", Json::Num(*count as f64));
+        }
+        EntityKind::Arrow { stuck } => {
+            o.insert("stuck", Json::Bool(*stuck));
+        }
+        EntityKind::Minecart { axis } => {
+            o.insert("axis", Json::Str(axis.as_str().into()));
+        }
+    }
+    o
+}
+
+pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
+    let kind_str = j.get("type").and_then(Json::as_str).ok_or("entity missing type")?;
+    let pos = vec3_from_json(j.get("pos").ok_or("entity missing pos")?)?;
+    let vel = j
+        .get("vel")
+        .map(vec3_from_json)
+        .transpose()?
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "falling_block" => {
+            let gk = j
+                .get("block")
+                .and_then(Json::as_str)
+                .and_then(GravityKind::from_str)
+                .unwrap_or(GravityKind::Sand);
+            EntityKind::FallingBlock { kind: gk }
+        }
+        "primed_tnt" | "tnt" => EntityKind::PrimedTnt {
+            fuse: j.get("fuse").and_then(Json::as_u64).unwrap_or(80) as u16,
+        },
+        "item" => EntityKind::Item {
+            name: j.get("item").and_then(Json::as_str).unwrap_or("stone").into(),
+            count: j.get("count").and_then(Json::as_u64).unwrap_or(1) as u16,
+        },
+        "arrow" => EntityKind::Arrow {
+            stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
+        },
+        "minecart" => EntityKind::Minecart {
+            axis: j
+                .get("axis")
+                .and_then(Json::as_str)
+                .and_then(RailAxis::from_str)
+                .unwrap_or(RailAxis::EastWest),
+        },
+        other => return Err(format!("unknown entity type '{}'", other)),
+    };
+    Ok(Entity {
+        id: j.get("id").and_then(Json::as_u64).unwrap_or(default_id as u64) as u32,
+        pos,
+        vel,
+        kind,
+        age: j.get("age").and_then(Json::as_u64).unwrap_or(0),
+        on_ground: j.get("on_ground").and_then(Json::as_bool).unwrap_or(false),
+        alive: j.get("alive").and_then(Json::as_bool).unwrap_or(true),
+    })
+}
+
+pub fn circuit_to_json(c: &Circuit) -> Json {
+    let mut o = Json::obj();
+    o.insert("name", Json::Str(c.name.clone()));
+    o.insert("version", Json::Str(c.version.as_str().into()));
+    o.insert("world_time", Json::Num(c.world_time as f64));
+    let mut blocks = Vec::with_capacity(c.blocks.len());
+    for (&pos, blk) in &c.blocks {
+        let mut entry = block_to_json(blk);
+        entry.insert("pos", pos_to_json(pos));
+        blocks.push(entry);
+    }
+    o.insert("blocks", Json::Arr(blocks));
+    if !c.entities.is_empty() {
+        o.insert(
+            "entities",
+            Json::Arr(c.entities.iter().map(entity_to_json).collect()),
+        );
+    }
+    let port_json = |p: &Port| {
+        let mut po = Json::obj();
+        po.insert("name", Json::Str(p.name.clone()));
+        po.insert("pos", pos_to_json(p.pos));
+        po.insert("kind", Json::Str(p.kind.as_str().into()));
+        po
+    };
+    o.insert("inputs", Json::Arr(c.inputs.iter().map(port_json).collect()));
+    o.insert(
+        "outputs",
+        Json::Arr(c.outputs.iter().map(port_json).collect()),
+    );
+    o
+}
+
+pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
+    let name = j
+        .get("name")
+        .and_then(Json::as_str)
+        .unwrap_or("unnamed")
+        .to_string();
+    let version = j
+        .get("version")
+        .and_then(Json::as_str)
+        .and_then(MinecraftVersion::from_str)
+        .unwrap_or(MinecraftVersion::Java1_21);
+    let mut c = Circuit::new(name).with_version(version);
+    if let Some(wt) = j.get("world_time").and_then(Json::as_u64) {
+        c.world_time = wt;
+    }
+    if let Some(arr) = j.get("blocks").and_then(Json::as_arr) {
+        for item in arr {
+            let pos_j = item.get("pos").ok_or("block entry missing 'pos'")?;
+            let pos = pos_from_json(pos_j)?;
+            let blk = block_from_json(item)?;
+            c.set(pos, blk);
+        }
+    }
+    if let Some(arr) = j.get("entities").and_then(Json::as_arr) {
+        for (i, item) in arr.iter().enumerate() {
+            c.entities.push(entity_from_json(item, (i + 1) as u32)?);
+        }
+    }
+    if let Some(arr) = j.get("inputs").and_then(Json::as_arr) {
+        for item in arr {
+            let pname = item
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("input missing name")?;
+            let pos = pos_from_json(item.get("pos").ok_or("input missing pos")?)?;
+            let kind = item
+                .get("kind")
+                .and_then(Json::as_str)
+                .and_then(PortKind::from_str)
+                .unwrap_or(PortKind::Digital);
+            c.add_input(pname, pos, kind);
+        }
+    }
+    if let Some(arr) = j.get("outputs").and_then(Json::as_arr) {
+        for item in arr {
+            let pname = item
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("output missing name")?;
+            let pos = pos_from_json(item.get("pos").ok_or("output missing pos")?)?;
+            let kind = item
+                .get("kind")
+                .and_then(Json::as_str)
+                .and_then(PortKind::from_str)
+                .unwrap_or(PortKind::Digital);
+            c.add_output(pname, pos, kind);
+        }
+    }
+    Ok(c)
+}

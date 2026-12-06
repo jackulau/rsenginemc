@@ -1,0 +1,26 @@
+# Rust build artifacts
+/engine/target/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Generated runtime outputs & temporary captures
+/outputs/
+
+# Minecraft dedicated servers, downloaded jars, JREs, worlds & node dependencies
+/minecraft_bridge/node_modules/
+/minecraft_bridge/server/
+/minecraft_bridge/versions/
+/minecraft_bridge/textures_1_21_4/
+*.jar
+*.exe
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,937 @@
+pub mod drc;
+pub mod json;
+pub mod library;
+pub mod mechanics;
+pub mod optimize;
+pub mod physics;
+pub mod sim;
+pub mod types;
+pub mod verify;
+pub mod versions;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::drc::run_drc;
+    use crate::library::*;
+    use crate::mechanics::*;
+    use crate::optimize::*;
+    use crate::sim::Simulator;
+    use crate::types::*;
+    use crate::verify::*;
+
+    #[test]
+    fn test_strong_vs_weak_power_and_redstone_block() {
+        // Test 1: Dust pointing into solid block weakly powers it -> lights Lamp, does NOT power dust on other side!
+        let mut c = Circuit::new("weak_vs_strong");
+        for x in 0..=4 {
+            c.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        c.set(Pos::new(1, 1, 0), Block::dust());
+        c.set(Pos::new(2, 1, 0), Block::solid()); // weakly powered by dust at (1,1,0)!
+        c.set(Pos::new(3, 1, 0), Block::dust());  // must remain power=0 because (2,1,0) is only WEAKLY powered!
+        c.set(Pos::new(2, 1, 1), Block::Lamp { lit: false }); // adjacent to weakly powered solid -> MUST light up!
+
+        let sim = Simulator::from_circuit(&c);
+        assert_eq!(strong_power_of_block(&sim.blocks, Pos::new(2, 1, 0)), 0);
+        assert_eq!(weak_power_of_block(&sim.blocks, Pos::new(2, 1, 0)), 15);
+        assert_eq!(sim.blocks.get(&Pos::new(3, 1, 0)), Some(&Block::Dust { power: 0, dot: false }));
+        assert_eq!(sim.blocks.get(&Pos::new(2, 1, 1)), Some(&Block::Lamp { lit: true }));
+
+        // Test 2: Repeater into solid block STRONGLY powers it -> DOES power dust on other side!
+        let mut c2 = c.clone();
+        c2.set(Pos::new(1, 1, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+        let mut sim2 = Simulator::from_circuit(&c2);
+        sim2.step_ticks(4);
+        assert_eq!(strong_power_of_block(&sim2.blocks, Pos::new(2, 1, 0)), 15);
+        assert_eq!(sim2.blocks.get(&Pos::new(3, 1, 0)), Some(&Block::Dust { power: 15, dot: false }));
+
+        // Test 3: RedstoneBlock adjacent to Solid does NOT power Solid!
+        let mut c3 = Circuit::new("rs_block_no_strong");
+        c3.set(Pos::new(0, 1, 0), Block::RedstoneBlock);
+        c3.set(Pos::new(1, 1, 0), Block::solid());
+        c3.set(Pos::new(2, 1, 0), Block::Lamp { lit: false });
+        let sim3 = Simulator::from_circuit(&c3);
+        assert_eq!(weak_power_of_block(&sim3.blocks, Pos::new(1, 1, 0)), 0);
+        assert_eq!(sim3.blocks.get(&Pos::new(2, 1, 0)), Some(&Block::Lamp { lit: false }));
+    }
+
+    #[test]
+    fn test_glass_upward_only_diode_and_wire_cutting() {
+        let c = build_glass_diode_tower();
+        // Bottom -> Top MUST work!
+        let mut sim = Simulator::from_circuit(&c);
+        sim.set_input("BOT_IN", 1).unwrap();
+        sim.step_ticks(2);
+        assert_eq!(sim.read_output("TOP_OUT"), Some(1));
+
+        // Top -> Bottom MUST BE BLOCKED by Glass!
+        let mut sim2 = Simulator::from_circuit(&c);
+        sim2.set_input("TOP_IN", 1).unwrap();
+        sim2.step_ticks(2);
+        assert_eq!(sim2.read_output("TOP_OUT"), Some(1));
+        assert_eq!(sim2.read_output("BOT_OUT"), Some(0));
+
+        // Solid block above lower dust MUST cut bidirectional diagonal wire, Glass above must NOT!
+        let mut c3 = Circuit::new("cut_test");
+        for x in 0..=3 {
+            c3.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c3.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        c3.set(Pos::new(1, 1, 0), Block::dust());
+        c3.set(Pos::new(2, 1, 0), Block::solid());
+        c3.set(Pos::new(2, 2, 0), Block::dust());
+        c3.set(Pos::new(1, 2, 0), Block::solid()); // cuts diagonal!
+        let sim3 = Simulator::from_circuit(&c3);
+        assert_eq!(sim3.blocks.get(&Pos::new(2, 2, 0)), Some(&Block::Dust { power: 0, dot: false }));
+
+        c3.set(Pos::new(1, 2, 0), Block::Glass); // Glass does NOT cut diagonal!
+        let sim4 = Simulator::from_circuit(&c3);
+        assert_eq!(sim4.blocks.get(&Pos::new(2, 2, 0)), Some(&Block::Dust { power: 14, dot: false }));
+    }
+
+    #[test]
+    fn test_target_block_redirection() {
+        let c = build_target_redirect();
+        let vecs = build_vectors_from_spec(&c, "Y = A", None).unwrap();
+        let rep = verify_truth_table(&c, &vecs, 12, 4, true);
+        assert!(rep.verified, "Target redirect failed: {:?}", rep.counterexamples);
+
+        // Replacing Target with normal Solid breaks redirection because wire runs parallel!
+        let mut c2 = c.clone();
+        c2.set(Pos::new(1, 1, 1), Block::solid());
+        let rep2 = verify_truth_table(&c2, &vecs, 12, 4, true);
+        assert!(!rep2.verified, "Parallel dust should NOT power plain Solid block!");
+    }
+
+    #[test]
+    fn test_basic_gates_and_symbolic_sat_proof() {
+        for (name, spec) in [
+            ("not_gate", "Y = !A"),
+            ("and_gate", "Y = A & B"),
+            ("or_gate", "Y = A | B"),
+            ("xor_gate", "Y = A ^ B"),
+            ("half_adder", "S = A ^ B; C = A & B"),
+        ] {
+            let c = get_template(name).unwrap();
+            let drc = run_drc(&c);
+            assert!(drc.valid, "{} failed DRC: {:?}", name, drc.issues);
+
+            let vecs = build_vectors_from_spec(&c, spec, None).unwrap();
+            let tt = verify_truth_table(&c, &vecs, 24, 4, true);
+            assert!(tt.verified, "{} failed truth table: {:?}", name, tt.counterexamples);
+
+            let sat = verify_symbolic_sat(&c, spec, 24);
+            assert!(sat.verified, "{} failed SAT proof: {:?}", name, sat);
+        }
+    }
+
+    #[test]
+    fn test_analog_comparator_math_and_through_solid_override() {
+        let sub = build_analog_subtractor();
+        let vecs = build_vectors_from_spec(&sub, "Y = sub(A, B)", None).unwrap();
+        assert_eq!(vecs.len(), 256); // ALL 16x16 = 256 analog pairs!
+        let rep = verify_truth_table(&sub, &vecs, 12, 4, true);
+        assert!(rep.verified, "Analog subtractor failed: {:?}", rep.counterexamples);
+
+        let cmp = build_analog_compare();
+        let vecs2 = build_vectors_from_spec(&cmp, "Y = cmp(A, B)", None).unwrap();
+        let rep2 = verify_truth_table(&cmp, &vecs2, 12, 4, true);
+        assert!(rep2.verified, "Analog compare failed: {:?}", rep2.counterexamples);
+
+        // Test Java through-solid-block signal-15 override!
+        let mut c = Circuit::new("through_solid");
+        for x in 0..=3 {
+            c.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c.set(Pos::new(0, 1, 0), Block::Container { kind: ContainerKind::Lectern, signal: 7, items: 0 });
+        c.set(Pos::new(1, 1, 0), Block::solid());
+        c.set(Pos::new(2, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        c.set(Pos::new(3, 1, 0), Block::dust());
+        c.add_output("Y", Pos::new(3, 1, 0), PortKind::Analog);
+
+        let mut sim = Simulator::from_circuit(&c);
+        sim.step_ticks(4);
+        assert_eq!(sim.read_output("Y"), Some(7)); // reads container through solid!
+
+        // Weakly powering solid at power 10 (<15) should STILL read container (7)!
+        c.set(Pos::new(1, 2, 0), Block::dust());
+        c.set(Pos::new(1, 0, 1), Block::solid());
+        // Strongly power solid at 15 via lever on top -> overrides to 15!
+        c.set(Pos::new(1, 2, 0), Block::Lever { attached: Dir::Down, powered: true });
+        let mut sim2 = Simulator::from_circuit(&c);
+        sim2.step_ticks(4);
+        assert_eq!(sim2.read_output("Y"), Some(15));
+    }
+
+    #[test]
+    fn test_copper_bulb_tff_fsm_verification() {
+        let c = build_copper_bulb_tff();
+        let fsm = FsmSpec {
+            initial_state: "OFF".into(),
+            initial_inputs: BTreeMap::from([("T".into(), 0)]),
+            initial_expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+            settle_ticks: 16,
+            transitions: vec![
+                FsmTransitionSpec {
+                    from_state: "OFF".into(),
+                    event_name: "pulse_T".into(),
+                    action: InputAction::Pulse { port: "T".into(), high_val: 1, low_val: 0, duration_gt: 4 },
+                    to_state: "ON".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1)]),
+                },
+                FsmTransitionSpec {
+                    from_state: "ON".into(),
+                    event_name: "pulse_T".into(),
+                    action: InputAction::Pulse { port: "T".into(), high_val: 1, low_val: 0, duration_gt: 4 },
+                    to_state: "OFF".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+                },
+            ],
+        };
+        let rep = verify_fsm(&c, &fsm, 64);
+        assert!(rep.verified, "Copper bulb TFF failed FSM: {:?}", rep);
+    }
+
+    #[test]
+    fn test_sticky_piston_1tick_block_spitting_tff() {
+        let c = build_sticky_piston_tff();
+        // 2-GT (1-RT) pulse MUST spit RedstoneBlock (OFF -> ON), and a second 2-GT pulse MUST pull it back (ON -> OFF)!
+        let fsm = FsmSpec {
+            initial_state: "OFF".into(),
+            initial_inputs: BTreeMap::from([("PULSE".into(), 0)]),
+            initial_expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+            settle_ticks: 16,
+            transitions: vec![
+                FsmTransitionSpec {
+                    from_state: "OFF".into(),
+                    event_name: "spit_2gt".into(),
+                    action: InputAction::Pulse { port: "PULSE".into(), high_val: 1, low_val: 0, duration_gt: 2 },
+                    to_state: "ON".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1)]),
+                },
+                FsmTransitionSpec {
+                    from_state: "ON".into(),
+                    event_name: "pull_2gt".into(),
+                    action: InputAction::Pulse { port: "PULSE".into(), high_val: 1, low_val: 0, duration_gt: 2 },
+                    to_state: "OFF".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+                },
+            ],
+        };
+        let rep = verify_fsm(&c, &fsm, 64);
+        assert!(rep.verified, "Sticky piston 1-RT block-spit TFF failed: {:?}", rep);
+
+        // Contrast: a 4-GT (2-RT) pulse MUST NOT spit the block — it pulls it right back so Q stays 0!
+        let mut sim = Simulator::from_circuit(&c);
+        sim.set_input("PULSE", 1).unwrap();
+        sim.step_ticks(4);
+        sim.set_input("PULSE", 0).unwrap();
+        sim.run_until_settled(16);
+        assert_eq!(sim.read_output("Q"), Some(0));
+        assert_eq!(sim.blocks.get(&Pos::new(2, 1, 0)), Some(&Block::RedstoneBlock));
+    }
+
+    #[test]
+    fn test_repeater_locking_dlatch_and_sr_latch_fsm() {
+        let dlatch = build_repeater_dlatch();
+        let fsm = FsmSpec {
+            initial_state: "S0".into(),
+            initial_inputs: BTreeMap::from([("D".into(), 0), ("LOCK".into(), 0)]),
+            initial_expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+            settle_ticks: 16,
+            transitions: vec![
+                FsmTransitionSpec {
+                    from_state: "S0".into(),
+                    event_name: "write_1".into(),
+                    action: InputAction::Set(BTreeMap::from([("D".into(), 1), ("LOCK".into(), 0)])),
+                    to_state: "S1".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1)]),
+                },
+                FsmTransitionSpec {
+                    from_state: "S1".into(),
+                    event_name: "lock_1".into(),
+                    action: InputAction::Set(BTreeMap::from([("D".into(), 1), ("LOCK".into(), 1)])),
+                    to_state: "LOCKED_1".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1)]),
+                },
+                FsmTransitionSpec {
+                    from_state: "LOCKED_1".into(),
+                    event_name: "change_D_while_locked".into(),
+                    action: InputAction::Set(BTreeMap::from([("D".into(), 0), ("LOCK".into(), 1)])),
+                    to_state: "LOCKED_1_D0".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1)]), // MUST HOLD 1!
+                },
+                FsmTransitionSpec {
+                    from_state: "LOCKED_1_D0".into(),
+                    event_name: "unlock".into(),
+                    action: InputAction::Set(BTreeMap::from([("D".into(), 0), ("LOCK".into(), 0)])),
+                    to_state: "S0".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 0)]),
+                },
+            ],
+        };
+        let rep = verify_fsm(&dlatch, &fsm, 64);
+        assert!(rep.verified, "Repeater D-latch failed: {:?}", rep);
+
+        // SR-Latch FSM
+        let sr = build_sr_latch();
+        let sr_fsm = FsmSpec {
+            initial_state: "RESET".into(),
+            initial_inputs: BTreeMap::from([("S".into(), 0), ("R".into(), 0)]),
+            initial_expected_outputs: BTreeMap::from([("Q".into(), 0), ("Qn".into(), 1)]),
+            settle_ticks: 16,
+            transitions: vec![
+                FsmTransitionSpec {
+                    from_state: "RESET".into(),
+                    event_name: "pulse_S".into(),
+                    action: InputAction::Pulse { port: "S".into(), high_val: 1, low_val: 0, duration_gt: 4 },
+                    to_state: "SET".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 1), ("Qn".into(), 0)]),
+                },
+                FsmTransitionSpec {
+                    from_state: "SET".into(),
+                    event_name: "pulse_R".into(),
+                    action: InputAction::Pulse { port: "R".into(), high_val: 1, low_val: 0, duration_gt: 4 },
+                    to_state: "RESET".into(),
+                    expected_outputs: BTreeMap::from([("Q".into(), 0), ("Qn".into(), 1)]),
+                },
+            ],
+        };
+        let sr_rep = verify_fsm(&sr, &sr_fsm, 64);
+        assert!(sr_rep.verified, "SR latch failed: {:?}", sr_rep);
+    }
+
+    #[test]
+    fn test_qc_bud_piston_and_slime_honey() {
+        // QC + BUD: placing RedstoneBlock 2 blocks above piston (through Air) BUDs it (does NOT extend yet!),
+        // then updating a direct neighbor causes it to fire!
+        let c = build_qc_bud_piston();
+        let mut sim = Simulator::from_circuit(&c);
+        sim.set_input("QC_SRC", 1).unwrap();
+        sim.step_ticks(4);
+        assert_eq!(sim.read_output("EXTENDED"), Some(0), "Piston should be BUDded, not extended yet!");
+        // Send neighbor update next to piston -> fires via QC!
+        sim.trigger_block_update(Pos::new(0, 1, 0));
+        sim.run_until_settled(8);
+        assert_eq!(sim.read_output("EXTENDED"), Some(1), "Piston should extend after BUD update!");
+        assert_eq!(sim.read_output("PUSHED"), Some(1));
+
+        // Slime + Honey separation test!
+        let sh = build_slime_honey_pusher();
+        let mut sim2 = Simulator::from_circuit(&sh);
+        sim2.set_input("PUSH", 1).unwrap();
+        sim2.run_until_settled(10);
+        assert_eq!(sim2.read_output("SLIME_CARGO_MOVED"), Some(1), "Slime MUST drag attached solid block!");
+        assert_eq!(sim2.read_output("HONEY_STAYED"), Some(1), "Slime MUST NOT drag adjacent Honey block!");
+    }
+
+    #[test]
+    fn test_torch_burnout_and_clocks() {
+        // Classic 1-torch self-short-circuit burnout!
+        let mut c = Circuit::new("burnout_test");
+        c.set(Pos::new(0, 0, 0), Block::solid());
+        c.set(Pos::new(1, 0, 0), Block::solid());
+        c.set(Pos::new(0, 1, 0), Block::solid());
+        c.set(Pos::new(1, 1, 0), Block::Torch { attached: Dir::West, lit: true }); // powers block above (1,2,0)
+        c.set(Pos::new(1, 2, 0), Block::solid()); // strongly powered by torch!
+        c.set(Pos::new(0, 2, 0), Block::dust());  // reads strong power from (1,2,0) -> weakly powers (0,1,0) -> turns torch OFF!
+        let mut sim = Simulator::from_circuit(&c).with_events(true);
+        sim.step_ticks(80);
+        assert!(sim.burnout_count >= 1, "Short-circuited torch MUST burn out after 8 toggles in 60 GT!");
+
+        // Observer 4-GT clock verification!
+        let obs = build_observer_clock();
+        let trep = verify_temporal(
+            &obs,
+            &[],
+            40,
+            &[
+                TemporalProp::NoBurnout { name: "no_burnout".into() },
+                TemporalProp::ClockPeriod {
+                    name: "obs_4gt_period".into(),
+                    port: "CLK".into(),
+                    min_period_gt: 4,
+                    max_period_gt: 4,
+                    min_cycles: 5,
+                },
+            ],
+        );
+        assert!(trep.verified, "Observer clock failed: {:?}", trep.results);
+
+        // Etho Hopper Clock verification!
+        let etho = build_etho_hopper_clock();
+        let erep = verify_temporal(
+            &etho,
+            &[],
+            240,
+            &[
+                TemporalProp::NoBurnout { name: "no_burnout".into() },
+                TemporalProp::ClockPeriod {
+                    name: "etho_period".into(),
+                    port: "CLK".into(),
+                    min_period_gt: 40,
+                    max_period_gt: 100,
+                    min_cycles: 2,
+                },
+            ],
+        );
+        assert!(erep.verified, "Etho hopper clock failed: {:?}", erep.results);
+    }
+
+    #[test]
+    fn test_tileability_formal_verifier() {
+        let good = build_tileable_1wide_not();
+        let tr1 = verify_tileable(&good, (0, 0, 1), 16);
+        assert!(tr1.tileable, "1-wide tileable NOT should pass: {:?}", tr1);
+
+        let bad = build_nontileable_dust_not();
+        let tr2 = verify_tileable(&bad, (0, 0, 1), 16);
+        assert!(!tr2.tileable && tr2.crosstalk_detected, "Dust NOT should fail 1-wide tiling!");
+    }
+
+    #[test]
+    fn test_hill_climb_compaction_and_synthesis() {
+        // 1. Compact & speed up `xor_bulky` under formal equivalence proof!
+        let bulky = build_xor_bulky();
+        let vecs = build_vectors_from_spec(&bulky, "Y = A ^ B", None).unwrap();
+        let cfg = OptimizeConfig {
+            strategy: SearchStrategy::Hybrid,
+            objective: Objective::Balanced,
+            steps: 250,
+            restarts: 1,
+            seed: 7,
+            settle_ticks: 24,
+            ..Default::default()
+        };
+        let opt = optimize_circuit(&bulky, &vecs, &cfg);
+        assert!(opt.best_metrics.verified);
+        assert!(
+            opt.best_metrics.volume < opt.initial_metrics.volume,
+            "Volume should shrink: {} -> {}",
+            opt.initial_metrics.volume,
+            opt.best_metrics.volume
+        );
+        assert!(
+            opt.best_metrics.worst_latency_gt < opt.initial_metrics.worst_latency_gt,
+            "Latency should drop: {} -> {}",
+            opt.initial_metrics.worst_latency_gt,
+            opt.best_metrics.worst_latency_gt
+        );
+
+        // 2. Synthesize a NOT gate from an empty floor + ports using hill-climbing!
+        let mut blank = Circuit::new("synth_not");
+        for x in 0..=4 {
+            blank.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        blank.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        blank.set(Pos::new(4, 1, 0), Block::Lamp { lit: false });
+        blank.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+        blank.add_output("Y", Pos::new(4, 1, 0), PortKind::Digital);
+
+        let not_vecs = build_vectors_from_spec(&blank, "Y = !A", None).unwrap();
+        let synth_cfg = OptimizeConfig {
+            strategy: SearchStrategy::Hybrid,
+            objective: Objective::Volume,
+            steps: 800,
+            restarts: 3,
+            seed: 123,
+            settle_ticks: 16,
+            editable_bounds: Some(Bounds::new(Pos::new(0, 0, 0), Pos::new(4, 2, 0))),
+            allow_analog: false,
+            ..Default::default()
+        };
+        let srep = optimize_circuit(&blank, &not_vecs, &synth_cfg);
+        assert!(
+            srep.best_metrics.verified,
+            "Synthesizer should discover a verified NOT gate! best acc={}",
+            srep.best_metrics.accuracy
+        );
+    }
+
+    #[test]
+    fn test_cross_version_java_vs_bedrock_and_history() {
+        use crate::versions::MinecraftVersion;
+
+        // 1. NOT gate works on EVERY single version from Beta 1.7.3 through Java 1.21 AND Bedrock!
+        let not_g = build_not_gate();
+        let not_vecs = build_vectors_from_spec(&not_g, "Y = !A", None).unwrap();
+        let cv = verify_cross_version(&not_g, &not_vecs, &MinecraftVersion::ALL, 20, true);
+        assert!(cv.all_verified, "NOT gate should pass on ALL 8 Minecraft versions: {:?}", cv.entries);
+
+        // 2. XOR gate uses Comparators -> fails Beta 1.7.3 DRC, PASSES Java 1.5..1.21 AND Bedrock!
+        let xor_g = build_xor_gate();
+        let xor_vecs = build_vectors_from_spec(&xor_g, "Y = A ^ B", None).unwrap();
+        let cv_xor = verify_cross_version(&xor_g, &xor_vecs, &MinecraftVersion::ALL, 24, true);
+        assert!(!cv_xor.entries[0].verified, "XOR with Comparators must fail Beta 1.7.3 DRC!");
+        assert!(cv_xor.entries.iter().skip(1).all(|e| e.verified), "XOR should pass Java 1.5..1.21 & Bedrock: {:?}", cv_xor.entries);
+
+        // 3. Bedrock has NO QC & NO sticky piston block spitting, AND CAN push Chests!
+        let qc = build_qc_bud_piston();
+        let mut b_sim = Simulator::from_circuit_version(&qc, MinecraftVersion::Bedrock1_21);
+        b_sim.set_input("QC_SRC", 1).unwrap();
+        b_sim.trigger_block_update(Pos::new(0, 1, 0));
+        b_sim.run_until_settled(10);
+        assert_eq!(b_sim.read_output("EXTENDED"), Some(0), "Bedrock MUST NOT have Quasi-Connectivity!");
+
+        let spit = build_sticky_piston_tff();
+        let mut b_spit = Simulator::from_circuit_version(&spit, MinecraftVersion::Bedrock1_21);
+        b_spit.set_input("PULSE", 1).unwrap();
+        b_spit.step_ticks(2);
+        b_spit.set_input("PULSE", 0).unwrap();
+        b_spit.run_until_settled(16);
+        assert_eq!(b_spit.read_output("Q"), Some(0), "Bedrock sticky piston MUST NOT spit blocks on 2-GT pulse!");
+
+        let chest = build_bedrock_movable_chest();
+        let mut bc_be = Simulator::from_circuit_version(&chest, MinecraftVersion::Bedrock1_21);
+        bc_be.set_input("PUSH", 1).unwrap();
+        bc_be.run_until_settled(12);
+        assert_eq!(bc_be.read_output("CHEST_MOVED"), Some(1), "Bedrock MUST push Chests!");
+
+        let mut bc_je = Simulator::from_circuit_version(&chest, MinecraftVersion::Java1_21);
+        bc_je.set_input("PUSH", 1).unwrap();
+        bc_je.run_until_settled(12);
+        assert_eq!(bc_je.read_output("CHEST_MOVED"), Some(0), "Java MUST NOT push Chests!");
+
+        // 4. Glass downward dust: blocked in Java, ALLOWED in Bedrock!
+        let glass = build_glass_diode_tower();
+        let mut g_be = Simulator::from_circuit_version(&glass, MinecraftVersion::Bedrock1_21);
+        g_be.set_input("TOP_IN", 1).unwrap();
+        g_be.step_ticks(2);
+        assert_eq!(g_be.read_output("BOT_OUT"), Some(1), "Bedrock Glass allows downward dust!");
+
+        // 5. Copper Bulb fails DRC in Java 1.16, passes in Java 1.21!
+        let bulb = build_copper_bulb_tff();
+        assert!(!crate::drc::run_drc_for_version(&bulb, MinecraftVersion::Java1_16).valid);
+        assert!(crate::drc::run_drc_for_version(&bulb, MinecraftVersion::Java1_21).valid);
+    }
+
+    #[test]
+    fn test_physics_gravity_fluids_sculk_minecart_and_tnt_cannon() {
+        // 1. Gravity Sand Door: retracting support drops sand to (3,1,0)
+        let sand = build_sand_gravity_door();
+        let srep = verify_physics(
+            &sand,
+            &[(1, "HOLD".into(), 0)],
+            30,
+            &[PhysicsAssertion::BlockKindAt {
+                name: "sand_landed".into(),
+                tick: 25,
+                pos: Pos::new(3, 1, 0),
+                expected_kind: "sand".into(),
+            }],
+        );
+        assert!(srep.verified, "Sand gravity door failed: {:?}", srep.results);
+
+        // 2. Cobblestone Generator & Concrete Hardener
+        let cob = build_cobble_generator();
+        let crep = verify_physics(
+            &cob,
+            &[],
+            5,
+            &[PhysicsAssertion::BlockKindAt {
+                name: "cobble_formed".into(),
+                tick: 3,
+                pos: Pos::new(2, 1, 1),
+                expected_kind: "cobblestone".into(),
+            }],
+        );
+        assert!(crep.verified, "Cobble gen failed: {:?}", crep.results);
+
+        let conc = build_concrete_hardener();
+        let hrep = verify_physics(
+            &conc,
+            &[],
+            5,
+            &[PhysicsAssertion::BlockKindAt {
+                name: "concrete_hardened".into(),
+                tick: 3,
+                pos: Pos::new(2, 1, 0),
+                expected_kind: "red_concrete".into(),
+            }],
+        );
+        assert!(hrep.verified, "Concrete hardener failed: {:?}", hrep.results);
+
+        // 3. Wireless Calibrated Sculk Sensor + Wool Occlusion!
+        let sculk = build_wireless_sculk_bridge();
+        let rx_ok = verify_physics(
+            &sculk,
+            &[(2, "TRIGGER".into(), 1)],
+            20,
+            &[PhysicsAssertion::OutputReaches {
+                name: "wireless_rx".into(),
+                port: "RX".into(),
+                min_value: 1,
+                within_gt: 12,
+            }],
+        );
+        assert!(rx_ok.verified, "Sculk wireless bridge failed: {:?}", rx_ok.results);
+
+        // Place White Wool wall at (4,1,0) between NoteBlock and SculkSensor -> MUST BLOCK!
+        let mut sculk_wool = sculk.clone();
+        sculk_wool.set(Pos::new(4, 1, 0), Block::solid_mat(Material::Wool(0)));
+        let rx_blocked = verify_physics(
+            &sculk_wool,
+            &[(2, "TRIGGER".into(), 1)],
+            20,
+            &[PhysicsAssertion::OutputNeverExceeds {
+                name: "wool_occluded".into(),
+                port: "RX".into(),
+                max_value: 0,
+            }],
+        );
+        assert!(rx_blocked.verified, "Wool MUST occlude Sculk vibration: {:?}", rx_blocked.results);
+
+        // 4. Minecart Station + Blue Ice Item Highway + Daylight Lamp
+        let cart = build_minecart_station();
+        let mrep = verify_physics(
+            &cart,
+            &[(1, "LAUNCH".into(), 1)],
+            40,
+            &[PhysicsAssertion::OutputReaches {
+                name: "cart_detected".into(),
+                port: "DETECTED".into(),
+                min_value: 1,
+                within_gt: 35,
+            }],
+        );
+        assert!(mrep.verified, "Minecart station failed: {:?}", mrep.results);
+
+        let ice = build_blue_ice_item_highway();
+        let irep = verify_physics(
+            &ice,
+            &[(1, "FIRE".into(), 1)],
+            80,
+            &[PhysicsAssertion::ContainerMinItems {
+                name: "hopper_caught_item".into(),
+                pos: Pos::new(5, 0, 0),
+                min_items: 1,
+            }],
+        );
+        assert!(irep.verified, "Blue ice item highway failed: {:?}", irep.results);
+
+        let mut dl = build_daylight_lamp();
+        dl.world_time = 6000; // Noon -> inverted lamp OFF
+        let sim_day = Simulator::from_circuit(&dl);
+        assert_eq!(sim_day.read_output("LAMP"), Some(0));
+        dl.world_time = 18000; // Midnight -> inverted lamp ON
+        let sim_night = Simulator::from_circuit(&dl);
+        assert_eq!(sim_night.read_output("LAMP"), Some(1));
+
+        // 5. Real Water-Shielded TNT Cannon + Physics Hill-Climbing!
+        let cannon = build_tnt_cannon();
+        let target = [24.0, 2.0, 1.5];
+        let opt_c = optimize_tnt_cannon(&cannon, "FIRE", target, 140, 25, 42);
+        assert_eq!(opt_c.self_damage, 0, "Water-shielded Obsidian TNT cannon MUST suffer 0 self-damage!");
+        assert!(
+            opt_c.best_impact_pos[0] > 10.0,
+            "TNT cannon payload MUST launch far downrange (+X), got {:?}",
+            opt_c.best_impact_pos
+        );
+        assert!(
+            opt_c.best_dist <= opt_c.initial_dist,
+            "Hill-climbing should improve or match target distance: {:.2} -> {:.2}",
+            opt_c.initial_dist,
+            opt_c.best_dist
+        );
+    }
+
+    #[test]
+    fn test_live_verified_mojang_1_21_4_quirks() {
+        // 1. Copper Bulb is NON-conductive, does NOT cut climbing dust, and acts as an upward-only diode!
+        let bulb = Block::CopperBulb { lit: false, powered: false };
+        assert!(!bulb.is_conductor(), "Mojang 1.21.4: Copper Bulb MUST be non-conductive!");
+
+        // Wire-cut test with Copper Bulb above lower dust
+        let mut c_cut = Circuit::new("bulb_no_wire_cut");
+        for x in 0..=2 {
+            c_cut.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_cut.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        c_cut.set(Pos::new(1, 1, 0), Block::dust());
+        c_cut.set(Pos::new(1, 2, 0), bulb.clone());
+        c_cut.set(Pos::new(2, 1, 0), Block::solid());
+        c_cut.set(Pos::new(2, 2, 0), Block::dust());
+        c_cut.add_output("Y", Pos::new(2, 2, 0), PortKind::Analog);
+        let s_cut = Simulator::from_circuit(&c_cut);
+        assert_eq!(s_cut.read_output("Y"), Some(14), "Copper Bulb MUST NOT cut climbing dust!");
+
+        // 2. Bottom dust climbing UP onto transparent Glass connects geometrically (redirects away from South lamp!)
+        let mut c_bend = Circuit::new("glass_climb_redirects_bottom_dust");
+        for x in 0..=3 {
+            for z in 0..=2 {
+                c_bend.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        c_bend.set(Pos::new(1, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        c_bend.set(Pos::new(1, 1, 1), Block::dust());
+        c_bend.set(Pos::new(2, 1, 1), Block::Glass);
+        c_bend.set(Pos::new(2, 2, 1), Block::dust());
+        c_bend.set(Pos::new(1, 1, 2), Block::Lamp { lit: false });
+        c_bend.add_output("LAMP", Pos::new(1, 1, 2), PortKind::Digital);
+        c_bend.add_output("TOP", Pos::new(2, 2, 1), PortKind::Analog);
+        let mut s_bend = Simulator::from_circuit(&c_bend);
+        s_bend.step_ticks(4);
+        assert_eq!(s_bend.read_output("TOP"), Some(14));
+        assert_eq!(s_bend.read_output("LAMP"), Some(0), "Dust climbing Glass MUST bend N-E and NOT power South lamp!");
+
+        // 3. Tick-0 BUD/QC order: direct-powered piston extends first and blocks diagonal BUD neighbor!
+        let mut c_bud = Circuit::new("piston_blocked_by_extended_piston");
+        for x in 0..=3 {
+            c_bud.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_bud.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        c_bud.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        c_bud.set(Pos::new(2, 1, 0), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+        c_bud.set(Pos::new(2, 2, 0), Block::RedstoneBlock);
+        c_bud.add_input("P", Pos::new(0, 1, 0), PortKind::Digital);
+        c_bud.add_output("EXT1", Pos::new(1, 1, 0), PortKind::Digital);
+        c_bud.add_output("EXT2", Pos::new(2, 1, 0), PortKind::Digital);
+        let mut s_bud = Simulator::from_circuit(&c_bud);
+        s_bud.step_ticks(6);
+        assert_eq!(s_bud.read_output("EXT2"), Some(1));
+        assert_eq!(s_bud.read_output("EXT1"), Some(0));
+        s_bud.set_input("P", 1).unwrap();
+        s_bud.step_ticks(6);
+        assert_eq!(s_bud.read_output("EXT1"), Some(0), "Extended piston at (2,1,0) MUST block piston (1,1,0)!");
+
+        // 4. Support-loss popping: pushing a solid block breaks dust/torch/repeater sitting on top!
+        let mut c_pop = Circuit::new("piston_breaks_dependent_on_support");
+        for x in 0..=5 {
+            c_pop.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_pop.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        c_pop.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        c_pop.set(Pos::new(2, 1, 0), Block::solid());
+        c_pop.set(Pos::new(3, 1, 0), Block::solid());
+        c_pop.set(Pos::new(2, 2, 0), Block::dust());
+        c_pop.set(Pos::new(3, 2, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+        c_pop.add_input("P", Pos::new(0, 1, 0), PortKind::Digital);
+        let mut s_pop = Simulator::from_circuit(&c_pop);
+        s_pop.set_input("P", 1).unwrap();
+        s_pop.step_ticks(8);
+        assert!(s_pop.blocks.get(&Pos::new(2, 2, 0)).is_none(), "Dust MUST pop when support block moves!");
+        assert!(s_pop.blocks.get(&Pos::new(3, 2, 0)).is_none(), "Repeater MUST pop when support block moves!");
+
+        // 5. Pistons PUSH rails onto sturdy floors (NOT destroy!) & SculkSensor/DaylightDetector are IMMOVABLE on Java!
+        let mut c_rail = Circuit::new("piston_pushes_rail");
+        for x in 0..=4 {
+            c_rail.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_rail.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        c_rail.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        c_rail.set(Pos::new(2, 1, 0), Block::Rail { kind: RailKind::Powered, axis: RailAxis::NorthSouth, powered: false });
+        let mut s_rail = Simulator::from_circuit(&c_rail);
+        s_rail.step_ticks(8);
+        assert!(matches!(s_rail.blocks.get(&Pos::new(3, 1, 0)), Some(Block::Rail { .. })), "Piston MUST push rail onto sturdy floor!");
+
+        assert!(!Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 }.is_piston_movable());
+        assert!(!Block::DaylightDetector { inverted: false, power: 0 }.is_piston_movable());
+
+        // 6. Observer ignores Comparator analog changes (5 -> 6) and redstone-powered Target blocks!
+        let mut c_obs = Circuit::new("obs_ignores_comp_analog_and_target");
+        for x in 0..=5 {
+            c_obs.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_obs.set(Pos::new(0, 1, 0), Block::Container { kind: ContainerKind::Lectern, signal: 0, items: 0 });
+        c_obs.set(Pos::new(1, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        c_obs.set(Pos::new(2, 1, 0), Block::Observer { facing: Dir::West, powered: false });
+        c_obs.set(Pos::new(3, 1, 0), bulb.clone());
+        c_obs.add_input("S", Pos::new(0, 1, 0), PortKind::Analog);
+        c_obs.add_output("BULB", Pos::new(3, 1, 0), PortKind::Digital);
+        let mut s_obs = Simulator::from_circuit(&c_obs);
+        s_obs.set_input("S", 5).unwrap();
+        s_obs.step_ticks(10);
+        assert_eq!(s_obs.read_output("BULB"), Some(1), "0 -> 5 changes powered=false->true -> Observer MUST fire!");
+        s_obs.set_input("S", 6).unwrap();
+        s_obs.step_ticks(10);
+        assert_eq!(s_obs.read_output("BULB"), Some(1), "5 -> 6 keeps powered=true -> Observer MUST NOT fire!");
+        s_obs.set_input("S", 12).unwrap();
+        s_obs.step_ticks(10);
+        assert_eq!(s_obs.read_output("BULB"), Some(1), "6 -> 12 keeps powered=true -> Observer MUST NOT fire!");
+
+        // Target[power] stays 0 under redstone dust (projectile-only) -> Observer watching Target never fires!
+        let mut c_tgt = Circuit::new("target_no_obs_trigger");
+        for x in 0..=4 {
+            c_tgt.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_tgt.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        c_tgt.set(Pos::new(1, 1, 0), Block::dust());
+        c_tgt.set(Pos::new(2, 1, 0), Block::Target { power: 0 });
+        c_tgt.set(Pos::new(3, 1, 0), Block::Observer { facing: Dir::West, powered: false });
+        c_tgt.set(Pos::new(4, 1, 0), bulb.clone());
+        c_tgt.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+        c_tgt.add_output("BULB", Pos::new(4, 1, 0), PortKind::Digital);
+        let mut s_tgt = Simulator::from_circuit(&c_tgt);
+        s_tgt.set_input("A", 1).unwrap();
+        s_tgt.step_ticks(10);
+        assert_eq!(s_tgt.blocks.get(&Pos::new(2, 1, 0)), Some(&Block::Target { power: 0 }));
+        assert_eq!(s_tgt.read_output("BULB"), Some(0), "Redstone dust powering Target MUST NOT fire Observer!");
+
+        // 7. Sticky piston pulling a powered=true Observer clears powered=false on arrival without re-pulsing!
+        let mut c_op = Circuit::new("obs_pulled_while_powered");
+        for x in 0..=4 {
+            for z in 0..=2 {
+                c_op.set(Pos::new(x, 0, z), Block::Obsidian);
+            }
+        }
+        c_op.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+        c_op.set(Pos::new(1, 1, 1), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+        c_op.set(Pos::new(2, 1, 1), Block::Observer { facing: Dir::North, powered: false });
+        c_op.set(Pos::new(2, 1, 2), bulb);
+        c_op.add_input("P", Pos::new(0, 1, 1), PortKind::Digital);
+        c_op.add_output("OBS", Pos::new(2, 1, 1), PortKind::Digital);
+        c_op.add_output("BULB", Pos::new(2, 1, 2), PortKind::Digital);
+        let mut s_op = Simulator::from_circuit(&c_op);
+        s_op.set_input("P", 1).unwrap();
+        s_op.step_ticks(4);
+        s_op.set_input("P", 0).unwrap();
+        s_op.step_ticks(12);
+        assert_eq!(s_op.read_output("OBS"), Some(0), "Pulled powered=true Observer MUST NOT get stuck powered=true!");
+        assert_eq!(s_op.read_output("BULB"), Some(0), "Pulled powered=true Observer MUST clear silently without re-pulsing!");
+    }
+
+    #[test]
+    fn test_live_verified_all_versions_and_bedrock_quirks() {
+        use crate::versions::MinecraftVersion as MV;
+
+        // 1. Comparator side RedstoneBlock: REJECTED on Java 1.5/1.8 & Bedrock, ACCEPTED on Java 1.11..1.21Exp!
+        let mut c_cs = Circuit::new("comp_side_rb");
+        for x in 0..=3 {
+            for z in 0..=1 {
+                c_cs.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        c_cs.set(Pos::new(0, 1, 0), Block::RedstoneBlock);
+        c_cs.set(Pos::new(1, 1, 0), Block::dust());
+        c_cs.set(Pos::new(2, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Subtract, output: 0 });
+        c_cs.set(Pos::new(3, 1, 0), Block::dust());
+        c_cs.set(Pos::new(2, 1, 1), Block::RedstoneBlock);
+        c_cs.add_output("OUT", Pos::new(3, 1, 0), PortKind::Analog);
+        for (ver, expected) in [
+            (MV::Java1_5, 15),
+            (MV::Java1_8, 15),
+            (MV::Java1_11, 0),
+            (MV::Java1_16, 0),
+            (MV::Java1_21, 0),
+            (MV::Java1_21Exp, 0),
+            (MV::Bedrock1_21, 15),
+        ] {
+            let mut s = Simulator::from_circuit_version(&c_cs, ver);
+            s.step_ticks(8);
+            assert_eq!(s.read_output("OUT"), Some(expected), "comp_side_rb failed on {}", ver);
+        }
+
+        // 2. Comparator through-solid powered at 15: Java overrides to 15; Bedrock ALWAYS reads container (even empty=0)!
+        let mut c_ts = Circuit::new("comp_through_solid_15");
+        for x in 0..=3 {
+            for z in 0..=2 {
+                c_ts.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        c_ts.set(Pos::new(0, 1, 0), Block::Container { kind: ContainerKind::Composter, signal: 3, items: 0 });
+        c_ts.set(Pos::new(1, 1, 0), Block::solid());
+        c_ts.set(Pos::new(2, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        c_ts.set(Pos::new(3, 1, 0), Block::dust());
+        c_ts.set(Pos::new(1, 1, 1), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+        c_ts.set(Pos::new(1, 1, 2), Block::RedstoneBlock);
+        c_ts.add_output("OUT", Pos::new(3, 1, 0), PortKind::Analog);
+        let mut s_je = Simulator::from_circuit_version(&c_ts, MV::Java1_21);
+        s_je.step_ticks(8);
+        assert_eq!(s_je.read_output("OUT"), Some(15));
+        let mut s_be = Simulator::from_circuit_version(&c_ts, MV::Bedrock1_21);
+        s_be.step_ticks(8);
+        assert_eq!(s_be.read_output("OUT"), Some(3), "Bedrock container MUST beat strong-15 solid!");
+
+        // 3. Trapdoor breaks when pushed in Beta 1.7 / 1.5 / 1.8, moves in 1.11+ & Bedrock!
+        //    NoteBlock blocked in Beta 1.7..1.11, moves in 1.16+ & Bedrock!
+        //    SculkSensor immovable on BOTH Java AND Bedrock!
+        let trap = Block::Trapdoor { open: false };
+        assert!(trap.breaks_when_pushed_in(MV::JavaBeta1_7.rules()));
+        assert!(trap.breaks_when_pushed_in(MV::Java1_5.rules()));
+        assert!(trap.breaks_when_pushed_in(MV::Java1_8.rules()));
+        assert!(!trap.breaks_when_pushed_in(MV::Java1_11.rules()));
+        assert!(!trap.breaks_when_pushed_in(MV::Bedrock1_21.rules()));
+
+        let nb = Block::NoteBlock { powered: false, note: 0 };
+        assert!(!nb.is_piston_movable_in(MV::Java1_5.rules()));
+        assert!(!nb.is_piston_movable_in(MV::Java1_8.rules()));
+        assert!(!nb.is_piston_movable_in(MV::Java1_11.rules()));
+        assert!(nb.is_piston_movable_in(MV::Java1_16.rules()));
+        assert!(nb.is_piston_movable_in(MV::Bedrock1_21.rules()));
+
+        let sculk = Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 };
+        assert!(!sculk.is_piston_movable_in(MV::Java1_21.rules()));
+        assert!(!sculk.is_piston_movable_in(MV::Bedrock1_21.rules()));
+
+        // 4. Pre-1.16 dust climbing Glowstone does NOT bend away from South lamp; 1.16+ & Bedrock DO bend!
+        let mut c_gl = Circuit::new("glowstone_climb_bend");
+        for x in 0..=3 {
+            for z in 0..=2 {
+                c_gl.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        c_gl.set(Pos::new(1, 1, 0), Block::RedstoneBlock);
+        c_gl.set(Pos::new(1, 1, 1), Block::dust());
+        c_gl.set(Pos::new(2, 1, 1), Block::Glowstone);
+        c_gl.set(Pos::new(2, 2, 1), Block::dust());
+        c_gl.set(Pos::new(1, 1, 2), Block::Lamp { lit: false });
+        c_gl.add_output("SOUTH_LIT", Pos::new(1, 1, 2), PortKind::Digital);
+        for (ver, expected_lit) in [
+            (MV::Java1_5, 1),
+            (MV::Java1_8, 1),
+            (MV::Java1_11, 1),
+            (MV::Java1_16, 0),
+            (MV::Java1_21, 0),
+            (MV::Bedrock1_21, 0),
+        ] {
+            let mut s = Simulator::from_circuit_version(&c_gl, ver);
+            s.step_ticks(6);
+            assert_eq!(s.read_output("SOUTH_LIT"), Some(expected_lit), "glowstone climb bend failed on {}", ver);
+        }
+
+        // 5. Bedrock Honey conductivity & CopperBulb wire-cutting + TopSlab/Glowstone still upward-only!
+        let be = MV::Bedrock1_21.rules();
+        let je = MV::Java1_21.rules();
+        assert!(Block::Honey.is_conductor_in(be) && !Block::Honey.is_conductor_in(je));
+        let cb = Block::CopperBulb { lit: false, powered: false };
+        assert!(!cb.is_conductor_in(be) && cb.cuts_dust_in(be) && cb.allows_downward_dust_in(be));
+        assert!(!cb.is_conductor_in(je) && !cb.cuts_dust_in(je) && !cb.allows_downward_dust_in(je));
+        assert!(!Block::TopSlab.allows_downward_dust_in(be), "Bedrock TopSlab STILL blocks downward dust!");
+        assert!(!Block::Glowstone.allows_downward_dust_in(be), "Bedrock Glowstone STILL blocks downward dust!");
+        assert!(Block::Glass.allows_downward_dust_in(be), "Bedrock Glass allows downward dust!");
+
+        // 6. Bedrock soft-inversion (Torch on powered horizontal Piston turns OFF on Bedrock, stays ON on Java!)
+        let mut c_si = Circuit::new("soft_inv_piston_torch");
+        for x in 0..=2 {
+            c_si.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_si.set(Pos::new(0, 1, 0), Block::RedstoneBlock);
+        c_si.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+        c_si.set(Pos::new(1, 2, 0), Block::Torch { attached: Dir::Down, lit: true });
+        c_si.add_output("LIT", Pos::new(1, 2, 0), PortKind::Digital);
+        let mut si_je = Simulator::from_circuit_version(&c_si, MV::Java1_21);
+        si_je.step_ticks(8);
+        assert_eq!(si_je.read_output("LIT"), Some(1), "Java Torch survives AND stays lit on extended horizontal piston!");
+        let mut si_be = Simulator::from_circuit_version(&c_si, MV::Bedrock1_21);
+        si_be.step_ticks(8);
+        assert_eq!(si_be.read_output("LIT"), Some(0), "Bedrock soft-inversion turns Torch OFF on powered piston!");
+
+        // 7. Java vs Bedrock Dust survival on horizontally-extended Piston!
+        let mut c_pd = Circuit::new("dust_on_extended_piston");
+        for x in 0..=2 {
+            c_pd.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        c_pd.set(Pos::new(0, 1, 0), Block::RedstoneBlock);
+        c_pd.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+        c_pd.set(Pos::new(1, 2, 0), Block::dust());
+        let mut pd_je = Simulator::from_circuit_version(&c_pd, MV::Java1_21);
+        pd_je.step_ticks(8);
+        assert!(pd_je.blocks.get(&Pos::new(1, 2, 0)).is_none(), "Java Dust pops off horizontally-extended piston!");
+        let mut pd_be = Simulator::from_circuit_version(&c_pd, MV::Bedrock1_21);
+        pd_be.step_ticks(8);
+        assert!(pd_be.blocks.get(&Pos::new(1, 2, 0)).is_some(), "Bedrock Dust survives on horizontally-extended piston!");
+    }
+}

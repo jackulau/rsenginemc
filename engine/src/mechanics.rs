@@ -1,0 +1,972 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use crate::types::*;
+use crate::versions::{MinecraftVersion, VersionRules};
+
+#[inline]
+pub const fn dir_bit(d: Dir) -> u8 {
+    match d {
+        Dir::North => 1,
+        Dir::East => 2,
+        Dir::South => 4,
+        Dir::West => 8,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn get_block(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> &Block {
+    blocks.get(&pos).unwrap_or(&Block::Air)
+}
+
+/// Does the block at `neighbor_pos` connect horizontally to dust under `rules`?
+pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionRules) -> bool {
+    match blk {
+        Block::Dust { .. }
+        | Block::RedstoneBlock
+        | Block::Target { .. }
+        | Block::Torch { .. }
+        | Block::Lever { .. }
+        | Block::Button { .. }
+        | Block::Comparator { .. }
+        | Block::PressurePlate { .. }
+        | Block::SculkSensor { .. }
+        | Block::DaylightDetector { .. } => true,
+        Block::Piston { .. } => rules.dust_redirects_into_pistons,
+        Block::Repeater { facing, .. } => {
+            *facing == dir_from_dust || *facing == dir_from_dust.opposite()
+        }
+        Block::Observer { facing, .. } => *facing == dir_from_dust,
+        Block::Rail {
+            kind: RailKind::Detector,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// Version-aware dust connection bitmask (bits 0..3 = N,E,S,W).
+pub fn dust_pointing_mask_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+) -> u8 {
+    let dot = match get_block(blocks, pos) {
+        Block::Dust { dot, .. } => *dot && rules.dust_dot_toggle,
+        _ => return 0,
+    };
+    let above_cuts = get_block(blocks, pos.offset(Dir::Up)).cuts_dust_in(rules);
+    let mut mask = 0u8;
+
+    for dir in Dir::HORIZONTAL {
+        let side_pos = pos.offset(dir);
+        let side_blk = get_block(blocks, side_pos);
+
+        // Version-aware `RedStoneWireBlock.getConnectingSide`:
+        // 1. Climb UP: in Java 1.16+ & Bedrock (`dust_climb_transparent_bends == true`), bends toward
+        //    ANY sturdy-top block (Glass, Glowstone, TopSlab, CopperBulb, Solid, Hopper).
+        //    In pre-1.16 Java (`1.7.10`, `1.8.9`, `1.12.2`), only opaque conductors bent bottom wire!
+        // 2. Connect horizontally to any redstone-connectable block.
+        // 3. Connect DOWN past any non-wire-cutting block.
+        let can_climb_up = if rules.dust_climb_transparent_bends {
+            side_blk.has_sturdy_top_in(rules)
+        } else {
+            side_blk.is_conductor_in(rules)
+        };
+        let connected = if !above_cuts
+            && can_climb_up
+            && matches!(
+                get_block(blocks, side_pos.offset(Dir::Up)),
+                Block::Dust { .. }
+            )
+        {
+            true
+        } else if block_connects_to_dust_v(side_blk, dir, rules) {
+            true
+        } else if !side_blk.cuts_dust_in(rules) {
+            matches!(
+                get_block(blocks, side_pos.offset(Dir::Down)),
+                Block::Dust { .. }
+            )
+        } else {
+            false
+        };
+
+        if connected {
+            mask |= dir_bit(dir);
+        }
+    }
+
+    if mask == 0 {
+        if dot {
+            0
+        } else {
+            0b1111
+        }
+    } else if mask.count_ones() == 1 {
+        let single_dir = match mask {
+            1 => Dir::North,
+            2 => Dir::East,
+            4 => Dir::South,
+            8 => Dir::West,
+            _ => unreachable!(),
+        };
+        mask | dir_bit(single_dir.opposite())
+    } else {
+        mask
+    }
+}
+
+pub fn dust_pointing_mask(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {
+    dust_pointing_mask_v(blocks, pos, MinecraftVersion::Java1_21.rules())
+}
+
+/// Strong power emitted directly by block at `src` INTO `src + toward`.
+pub fn emitted_strong_power(blocks: &BTreeMap<Pos, Block>, src: Pos, toward: Dir) -> u8 {
+    match get_block(blocks, src) {
+        Block::Repeater {
+            facing,
+            powered: true,
+            ..
+        } if *facing == toward => 15,
+        Block::Comparator { facing, output, .. } if *facing == toward => *output,
+        Block::Observer {
+            facing,
+            powered: true,
+        } if facing.opposite() == toward => 15,
+        Block::Torch { lit: true, .. } if toward == Dir::Up => 15,
+        Block::Lever {
+            attached,
+            powered: true,
+        } if *attached == toward => 15,
+        Block::Button {
+            attached,
+            powered: true,
+            ..
+        } if *attached == toward => 15,
+        Block::PressurePlate { power, .. } if toward == Dir::Down => *power,
+        Block::Rail {
+            kind: RailKind::Detector,
+            powered: true,
+            ..
+        } if toward == Dir::Down => 15,
+        _ => 0,
+    }
+}
+
+pub fn strong_power_of_block_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+) -> u8 {
+    if !get_block(blocks, pos).is_conductor_in(rules) {
+        return 0;
+    }
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        let p = emitted_strong_power(blocks, pos.offset(d), d.opposite());
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub fn strong_power_of_block(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {
+    strong_power_of_block_v(blocks, pos, MinecraftVersion::Java1_21.rules())
+}
+
+pub fn weak_power_of_block_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+) -> u8 {
+    if !get_block(blocks, pos).is_conductor_in(rules) {
+        return 0;
+    }
+    let mut best = strong_power_of_block_v(blocks, pos, rules);
+    if best == 15 {
+        return 15;
+    }
+
+    if let Block::Dust { power, .. } = get_block(blocks, pos.offset(Dir::Up)) {
+        best = best.max(*power);
+    }
+
+    for d in Dir::HORIZONTAL {
+        let npos = pos.offset(d);
+        if let Block::Dust { power, .. } = get_block(blocks, npos) {
+            if *power > best {
+                let mask = dust_pointing_mask_v(blocks, npos, rules);
+                if (mask & dir_bit(d.opposite())) != 0 {
+                    best = *power;
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn weak_power_of_block(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {
+    weak_power_of_block_v(blocks, pos, MinecraftVersion::Java1_21.rules())
+}
+
+/// External (non-dust) power feeding directly into Redstone Dust at `pos`.
+pub fn dust_external_power_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+) -> u8 {
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        let npos = pos.offset(d);
+        let nblk = get_block(blocks, npos);
+        let p = match nblk {
+            Block::RedstoneBlock => 15,
+            Block::Torch { lit: true, .. } => 15,
+            Block::Lever { powered: true, .. } => 15,
+            Block::Button { powered: true, .. } => 15,
+            Block::PressurePlate { power, .. } => *power,
+            Block::Tripwire { triggered: true } => 15,
+            Block::SculkSensor { power, .. } => *power,
+            Block::DaylightDetector { power, .. } => *power,
+            Block::Repeater {
+                facing,
+                powered: true,
+                ..
+            } if *facing == d.opposite() => 15,
+            Block::Comparator { facing, output, .. } if *facing == d.opposite() => *output,
+            Block::Observer {
+                facing,
+                powered: true,
+            } if facing.opposite() == d.opposite() => 15,
+            Block::Rail {
+                kind: RailKind::Detector,
+                powered: true,
+                ..
+            } => 15,
+            Block::Target { power } => (*power).max(strong_power_of_block_v(blocks, npos, rules)),
+            b if b.is_conductor_in(rules) => strong_power_of_block_v(blocks, npos, rules),
+            _ => 0,
+        };
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub fn dust_external_power(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {
+    dust_external_power_v(blocks, pos, MinecraftVersion::Java1_21.rules())
+}
+
+/// Version-aware dust neighbors from which dust at `pos` receives signal!
+/// Live-verified across Java 1.7.10..1.21.4 & Bedrock Dedicated Server:
+/// - Java: Glass/TopSlab/Glowstone/CopperBulb/Honey/Piston are upward-only diodes and do NOT cut climbing wire.
+/// - Bedrock: Glass/Piston/CopperBulb/Honey allow downward dust, TopSlab/Glowstone STILL block downward,
+///   and Honey + CopperBulb cut climbing wire!
+pub fn dust_signal_sources_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+) -> Vec<Pos> {
+    let mut srcs = Vec::with_capacity(6);
+    let above_cuts = get_block(blocks, pos.offset(Dir::Up)).cuts_dust_in(rules);
+
+    for d in Dir::HORIZONTAL {
+        let side = pos.offset(d);
+        let side_blk = get_block(blocks, side);
+
+        if matches!(side_blk, Block::Dust { .. }) {
+            srcs.push(side);
+        }
+
+        if side_blk.allows_downward_dust_in(rules) {
+            if !above_cuts {
+                let up = side.offset(Dir::Up);
+                if matches!(get_block(blocks, up), Block::Dust { .. }) {
+                    srcs.push(up);
+                }
+            }
+        }
+
+        if !side_blk.cuts_dust_in(rules) {
+            let down = side.offset(Dir::Down);
+            if matches!(get_block(blocks, down), Block::Dust { .. }) {
+                srcs.push(down);
+            }
+        }
+    }
+    srcs
+}
+
+pub fn dust_signal_sources(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Vec<Pos> {
+    dust_signal_sources_v(blocks, pos, MinecraftVersion::Java1_21.rules())
+}
+
+pub fn recompute_all_dust_v(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules) -> Vec<Pos> {
+    let dust_positions: Vec<Pos> = blocks
+        .iter()
+        .filter_map(|(&p, b)| matches!(b, Block::Dust { .. }).then_some(p))
+        .collect();
+    if dust_positions.is_empty() {
+        return Vec::new();
+    }
+
+    let mut forward_edges: BTreeMap<Pos, Vec<Pos>> = BTreeMap::new();
+    for &dst in &dust_positions {
+        for src in dust_signal_sources_v(blocks, dst, rules) {
+            forward_edges.entry(src).or_default().push(dst);
+        }
+    }
+
+    let mut new_power: BTreeMap<Pos, u8> = BTreeMap::new();
+    let mut buckets: [Vec<Pos>; 16] = Default::default();
+    for &p in &dust_positions {
+        let ext = dust_external_power_v(blocks, p, rules);
+        new_power.insert(p, ext);
+        if ext > 0 {
+            buckets[ext as usize].push(p);
+        }
+    }
+
+    for level in (2..=15).rev() {
+        let mut idx = 0;
+        while idx < buckets[level].len() {
+            let u = buckets[level][idx];
+            idx += 1;
+            if *new_power.get(&u).unwrap_or(&0) != level as u8 {
+                continue;
+            }
+            if let Some(neighbors) = forward_edges.get(&u) {
+                let next_lvl = (level - 1) as u8;
+                for &v in neighbors {
+                    let cur = new_power.get(&v).copied().unwrap_or(0);
+                    if next_lvl > cur {
+                        new_power.insert(v, next_lvl);
+                        buckets[next_lvl as usize].push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = Vec::new();
+    for &p in &dust_positions {
+        let target_p = new_power.get(&p).copied().unwrap_or(0);
+        if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
+            if *power != target_p {
+                *power = target_p;
+                changed.push(p);
+            }
+        }
+    }
+    changed
+}
+
+pub fn power_from_neighbor_to_component_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    d: Dir,
+    rules: VersionRules,
+) -> u8 {
+    let npos = pos.offset(d);
+    let nblk = get_block(blocks, npos);
+    match nblk {
+        Block::RedstoneBlock => 15,
+        Block::Torch { attached, lit: true } => {
+            if *attached == d.opposite() {
+                0
+            } else {
+                15
+            }
+        }
+        Block::Lever { powered: true, .. } => 15,
+        Block::Button { powered: true, .. } => 15,
+        Block::PressurePlate { power, .. } => *power,
+        Block::Tripwire { triggered: true } => 15,
+        Block::SculkSensor { power, .. } => *power,
+        Block::DaylightDetector { power, .. } => *power,
+        Block::Repeater {
+            facing,
+            powered: true,
+            ..
+        } if *facing == d.opposite() => 15,
+        Block::Comparator { facing, output, .. } if *facing == d.opposite() => *output,
+        Block::Observer {
+            facing,
+            powered: true,
+        } if facing.opposite() == d.opposite() => 15,
+        Block::Rail {
+            kind: RailKind::Detector,
+            powered: true,
+            ..
+        } => 15,
+        Block::Dust { power, .. } => {
+            if d == Dir::Up {
+                *power
+            } else if d.is_horizontal() {
+                let mask = dust_pointing_mask_v(blocks, npos, rules);
+                if (mask & dir_bit(d.opposite())) != 0 {
+                    *power
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, npos, rules)),
+        b if b.is_conductor_in(rules) => weak_power_of_block_v(blocks, npos, rules),
+        _ => 0,
+    }
+}
+
+pub fn component_power_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    rules: VersionRules,
+) -> u8 {
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        if Some(d) == skip_dir {
+            continue;
+        }
+        let p = power_from_neighbor_to_component_v(blocks, pos, d, rules);
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub fn component_power(blocks: &BTreeMap<Pos, Block>, pos: Pos, skip_dir: Option<Dir>) -> u8 {
+    component_power_v(blocks, pos, skip_dir, MinecraftVersion::Java1_21.rules())
+}
+
+/// Version-aware Piston / Dropper / Dispenser power check (respects Java QC vs Bedrock NO-QC!).
+pub fn is_powered_with_qc_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    rules: VersionRules,
+) -> bool {
+    if component_power_v(blocks, pos, skip_dir, rules) > 0 {
+        return true;
+    }
+    if !rules.quasi_connectivity {
+        return false; // Bedrock Edition has NO Quasi-Connectivity!
+    }
+    let above = pos.offset(Dir::Up);
+    let above_blk = get_block(blocks, above);
+    match above_blk {
+        Block::RedstoneBlock
+        | Block::Lever { powered: true, .. }
+        | Block::Button { powered: true, .. }
+        | Block::Torch { lit: true, .. } => return true,
+        b if b.is_conductor_in(rules) => {
+            if weak_power_of_block_v(blocks, above, rules) > 0 {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    component_power_v(blocks, above, Some(Dir::Down), rules) > 0
+}
+
+pub fn torch_support_powered_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    attached: Dir,
+    rules: VersionRules,
+) -> bool {
+    let support_pos = pos.offset(attached);
+    let support_blk = get_block(blocks, support_pos);
+    match support_blk {
+        Block::RedstoneBlock => true,
+        // Bedrock Edition soft-inversion: a Redstone Torch attached to a powered Piston turns OFF!
+        Block::Piston { facing, .. } if rules.soft_inversion_piston_torch => {
+            component_power_v(blocks, support_pos, Some(*facing), rules) > 0
+        }
+        b if b.is_conductor_in(rules) => weak_power_of_block_v(blocks, support_pos, rules) > 0,
+        _ => false,
+    }
+}
+
+pub fn diode_rear_signal_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> u8 {
+    let rear_dir = facing.opposite();
+    let rear_pos = pos.offset(rear_dir);
+    let rear_blk = get_block(blocks, rear_pos);
+    match rear_blk {
+        Block::Dust { power, .. } => *power,
+        Block::RedstoneBlock => 15,
+        Block::Torch { lit: true, .. } => 15,
+        Block::Lever { powered: true, .. } => 15,
+        Block::Button { powered: true, .. } => 15,
+        Block::PressurePlate { power, .. } => *power,
+        Block::SculkSensor { power, .. } => *power,
+        Block::DaylightDetector { power, .. } => *power,
+        Block::Repeater {
+            facing: f2,
+            powered: true,
+            ..
+        } if *f2 == facing => 15,
+        Block::Comparator {
+            facing: f2,
+            output,
+            ..
+        } if *f2 == facing => *output,
+        Block::Observer {
+            facing: f2,
+            powered: true,
+        } if f2.opposite() == facing => 15,
+        Block::Rail {
+            kind: RailKind::Detector,
+            powered: true,
+            ..
+        } => 15,
+        Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, rear_pos, rules)),
+        b if b.is_conductor_in(rules) => weak_power_of_block_v(blocks, rear_pos, rules),
+        _ => 0,
+    }
+}
+
+pub fn repeater_is_locked_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> bool {
+    if !rules.repeater_locking {
+        return false; // Beta 1.7.3 had no repeater locking!
+    }
+    for side_dir in [facing.rotate_ccw(), facing.rotate_cw()] {
+        let side_pos = pos.offset(side_dir);
+        match get_block(blocks, side_pos) {
+            Block::Repeater {
+                facing: f2,
+                powered: true,
+                ..
+            } if *f2 == side_dir.opposite() => return true,
+            Block::Comparator {
+                facing: f2,
+                output,
+                ..
+            } if *f2 == side_dir.opposite() && *output > 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn comparator_rear_signal_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> u8 {
+    let rear_dir = facing.opposite();
+    let rear_pos = pos.offset(rear_dir);
+    let rear_blk = get_block(blocks, rear_pos);
+
+    if let Some(analog) = rear_blk.analog_output() {
+        return analog;
+    }
+
+    let direct = diode_rear_signal_v(blocks, pos, facing, rules);
+    if rear_blk.is_conductor_in(rules) {
+        let can_read_through = if rules.comparator_through_solid_override_15 {
+            direct < 15
+        } else {
+            true
+        };
+        if can_read_through {
+            let behind_pos = rear_pos.offset(rear_dir);
+            if let Some(analog) = get_block(blocks, behind_pos).analog_output() {
+                // Live-verified:
+                // - Java: reads container if solid power < 15; overridden to 15 when solid power == 15.
+                // - Bedrock: container behind solid block ALWAYS wins (even if empty=0 & solid=15!).
+                return analog;
+            }
+        }
+    }
+    direct
+}
+
+pub fn comparator_side_signal_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> u8 {
+    let mut best = 0u8;
+    for side_dir in [facing.rotate_ccw(), facing.rotate_cw()] {
+        let side_pos = pos.offset(side_dir);
+        let p = match get_block(blocks, side_pos) {
+            Block::Dust { power, .. } => *power,
+            // Live-verified: Java 1.9+ accepts RedstoneBlock on Comparator side; Java 1.5-1.8 & Bedrock ignore it!
+            Block::RedstoneBlock if rules.comparator_side_redstone_block => 15,
+            Block::Repeater {
+                facing: f2,
+                powered: true,
+                ..
+            } if *f2 == side_dir.opposite() => 15,
+            Block::Comparator {
+                facing: f2,
+                output,
+                ..
+            } if *f2 == side_dir.opposite() => *output,
+            _ => 0,
+        };
+        best = best.max(p);
+    }
+    best
+}
+
+pub fn comparator_side_signal(blocks: &BTreeMap<Pos, Block>, pos: Pos, facing: Dir) -> u8 {
+    comparator_side_signal_v(blocks, pos, facing, MinecraftVersion::Java1_21.rules())
+}
+
+pub fn comparator_desired_output_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    mode: ComparatorMode,
+    rules: VersionRules,
+) -> u8 {
+    let rear = comparator_rear_signal_v(blocks, pos, facing, rules);
+    let side = comparator_side_signal_v(blocks, pos, facing, rules);
+    match mode {
+        ComparatorMode::Compare => {
+            if rear >= side {
+                rear
+            } else {
+                0
+            }
+        }
+        ComparatorMode::Subtract => rear.saturating_sub(side),
+    }
+}
+
+pub fn recompute_all_rails_v(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules) -> Vec<Pos> {
+    let rail_positions: Vec<(Pos, RailKind, RailAxis)> = blocks
+        .iter()
+        .filter_map(|(&p, b)| match b {
+            Block::Rail { kind, axis, .. }
+                if matches!(kind, RailKind::Powered | RailKind::Activator) =>
+            {
+                Some((p, *kind, *axis))
+            }
+            _ => None,
+        })
+        .collect();
+
+    if rail_positions.is_empty() {
+        return Vec::new();
+    }
+
+    let mut direct_powered: HashSet<Pos> = HashSet::new();
+    for &(p, _, _) in &rail_positions {
+        if component_power_v(blocks, p, None, rules) > 0 {
+            direct_powered.insert(p);
+        }
+    }
+
+    let mut final_powered: HashSet<Pos> = direct_powered.clone();
+    for &(start, kind, axis) in &rail_positions {
+        if !direct_powered.contains(&start) {
+            continue;
+        }
+        for dir in axis.dirs() {
+            for step in 1..=8 {
+                let cur = start.offset_n(dir, step);
+                match get_block(blocks, cur) {
+                    Block::Rail {
+                        kind: k2,
+                        axis: a2,
+                        ..
+                    } if *k2 == kind && *a2 == axis => {
+                        final_powered.insert(cur);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    let mut changed = Vec::new();
+    for &(p, _, _) in &rail_positions {
+        let want = final_powered.contains(&p);
+        if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
+            if *powered != want {
+                *powered = want;
+                changed.push(p);
+            }
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Clone)]
+pub struct PistonStructure {
+    pub to_move: Vec<Pos>,
+    pub to_destroy: Vec<Pos>,
+}
+
+/// Version-aware Piston Structure Resolver (12-block limit, Slime/Honey separation, Bedrock movable tile entities!).
+pub fn resolve_piston_structure_v(
+    blocks: &BTreeMap<Pos, Block>,
+    piston_pos: Pos,
+    move_dir: Dir,
+    start_pos: Pos,
+    rules: VersionRules,
+) -> Option<PistonStructure> {
+    let mut to_move: Vec<Pos> = Vec::new();
+    let mut to_destroy: Vec<Pos> = Vec::new();
+    let mut move_set: HashSet<Pos> = HashSet::new();
+
+    let first_blk = get_block(blocks, start_pos);
+    if first_blk.is_air() {
+        return Some(PistonStructure {
+            to_move,
+            to_destroy,
+        });
+    }
+    if first_blk.breaks_when_pushed_in(rules) {
+        to_destroy.push(start_pos);
+        return Some(PistonStructure {
+            to_move,
+            to_destroy,
+        });
+    }
+    if !first_blk.is_piston_movable_in(rules) {
+        return None;
+    }
+
+    let mut queue: VecDeque<Pos> = VecDeque::new();
+    if !add_branch_line_v(
+        blocks,
+        piston_pos,
+        start_pos,
+        move_dir,
+        rules,
+        &mut to_move,
+        &mut move_set,
+        &mut to_destroy,
+        &mut queue,
+    ) {
+        return None;
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let cur_blk = get_block(blocks, cur);
+        if !cur_blk.is_sticky_block() {
+            continue;
+        }
+        for d in Dir::ALL {
+            let adj = cur.offset(d);
+            if adj == piston_pos || move_set.contains(&adj) {
+                continue;
+            }
+            let adj_blk = get_block(blocks, adj);
+            if cur_blk.sticks_to_in(adj_blk, rules) {
+                if !add_branch_line_v(
+                    blocks,
+                    piston_pos,
+                    adj,
+                    move_dir,
+                    rules,
+                    &mut to_move,
+                    &mut move_set,
+                    &mut to_destroy,
+                    &mut queue,
+                ) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(PistonStructure {
+        to_move,
+        to_destroy,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_branch_line_v(
+    blocks: &BTreeMap<Pos, Block>,
+    piston_pos: Pos,
+    origin: Pos,
+    move_dir: Dir,
+    rules: VersionRules,
+    to_move: &mut Vec<Pos>,
+    move_set: &mut HashSet<Pos>,
+    to_destroy: &mut Vec<Pos>,
+    queue: &mut VecDeque<Pos>,
+) -> bool {
+    let origin_blk = get_block(blocks, origin);
+    if origin_blk.is_air() || move_set.contains(&origin) || origin == piston_pos {
+        return true;
+    }
+    if origin_blk.breaks_when_pushed_in(rules) {
+        if !to_destroy.contains(&origin) {
+            to_destroy.push(origin);
+        }
+        return true;
+    }
+    if !origin_blk.is_piston_movable_in(rules) {
+        return false;
+    }
+
+    let mut line = vec![origin];
+    let mut back = origin;
+    loop {
+        let prev = back.offset(move_dir.opposite());
+        if prev == piston_pos {
+            break;
+        }
+        let back_blk = get_block(blocks, back);
+        let prev_blk = get_block(blocks, prev);
+        if !back_blk.is_sticky_block() || !back_blk.sticks_to_in(prev_blk, rules) {
+            break;
+        }
+        if move_set.contains(&prev) {
+            break;
+        }
+        line.push(prev);
+        back = prev;
+        if to_move.len() + line.len() > 12 {
+            return false;
+        }
+    }
+
+    for p in line.into_iter().rev() {
+        if !move_set.contains(&p) {
+            if to_move.len() >= 12 {
+                return false;
+            }
+            move_set.insert(p);
+            to_move.push(p);
+            queue.push_back(p);
+        }
+    }
+
+    let mut fwd = origin.offset(move_dir);
+    loop {
+        if fwd == piston_pos {
+            return false;
+        }
+        if move_set.contains(&fwd) {
+            return true;
+        }
+        let blk = get_block(blocks, fwd);
+        if blk.is_air() {
+            return true;
+        }
+        if blk.breaks_when_pushed_in(rules) {
+            if !to_destroy.contains(&fwd) {
+                to_destroy.push(fwd);
+            }
+            return true;
+        }
+        if !blk.is_piston_movable_in(rules) {
+            return false;
+        }
+        if to_move.len() >= 12 {
+            return false;
+        }
+        move_set.insert(fwd);
+        to_move.push(fwd);
+        queue.push_back(fwd);
+        fwd = fwd.offset(move_dir);
+    }
+}
+
+/// Read effective value of a named port under `rules`.
+pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: VersionRules) -> u8 {
+    let blk = get_block(blocks, port.pos);
+    match port.kind {
+        PortKind::BlockState => {
+            if blk.is_air() {
+                0
+            } else {
+                1
+            }
+        }
+        PortKind::Analog => match blk {
+            Block::Dust { power, .. } => *power,
+            Block::Comparator { output, .. } => *output,
+            Block::Repeater { powered, .. } => if *powered { 15 } else { 0 },
+            Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, port.pos, rules)),
+            Block::Lamp { lit } => if *lit { 15 } else { 0 },
+            Block::CopperBulb { lit, .. } => if *lit { 15 } else { 0 },
+            Block::Torch { lit, .. } => if *lit { 15 } else { 0 },
+            Block::Observer { powered, .. } => if *powered { 15 } else { 0 },
+            Block::Lever { powered, .. } => if *powered { 15 } else { 0 },
+            Block::Button { powered, .. } => if *powered { 15 } else { 0 },
+            Block::PressurePlate { power, .. } => *power,
+            Block::Tripwire { triggered } => if *triggered { 15 } else { 0 },
+            Block::SculkSensor { power, .. } => *power,
+            Block::DaylightDetector { power, .. } => *power,
+            Block::RedstoneBlock => 15,
+            Block::Piston { extended, .. } => if *extended { 15 } else { 0 },
+            Block::NoteBlock { powered, .. } => if *powered { 15 } else { 0 },
+            Block::Trapdoor { open } | Block::Door { open, .. } | Block::FenceGate { open } => {
+                if *open { 15 } else { 0 }
+            }
+            Block::Rail { powered, .. } => if *powered { 15 } else { 0 },
+            Block::Container { .. } | Block::Hopper { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => {
+                blk.analog_output().unwrap_or(0)
+            }
+            b if b.is_conductor_in(rules) => weak_power_of_block_v(blocks, port.pos, rules),
+            _ => component_power_v(blocks, port.pos, None, rules),
+        },
+        PortKind::Digital => {
+            let v = match blk {
+                Block::Dust { power, .. } => *power,
+                Block::Comparator { output, .. } => *output,
+                Block::Repeater { powered, .. } => if *powered { 1 } else { 0 },
+                Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, port.pos, rules)),
+                Block::Lamp { lit } => if *lit { 1 } else { 0 },
+                Block::CopperBulb { lit, .. } => if *lit { 1 } else { 0 },
+                Block::Torch { lit, .. } => if *lit { 1 } else { 0 },
+                Block::Observer { powered, .. } => if *powered { 1 } else { 0 },
+                Block::Lever { powered, .. } => if *powered { 1 } else { 0 },
+                Block::Button { powered, .. } => if *powered { 1 } else { 0 },
+                Block::PressurePlate { power, .. } => *power,
+                Block::Tripwire { triggered } => if *triggered { 1 } else { 0 },
+                Block::SculkSensor { power, .. } => *power,
+                Block::DaylightDetector { power, .. } => *power,
+                Block::RedstoneBlock => 1,
+                Block::Piston { extended, .. } => if *extended { 1 } else { 0 },
+                Block::NoteBlock { powered, .. } => if *powered { 1 } else { 0 },
+                Block::Trapdoor { open } | Block::Door { open, .. } | Block::FenceGate { open } => {
+                    if *open { 1 } else { 0 }
+                }
+                Block::Rail { powered, .. } => if *powered { 1 } else { 0 },
+                b if b.is_conductor_in(rules) => weak_power_of_block_v(blocks, port.pos, rules),
+                _ => component_power_v(blocks, port.pos, None, rules),
+            };
+            if v > 0 { 1 } else { 0 }
+        }
+    }
+}
+
+pub fn read_port_value(blocks: &BTreeMap<Pos, Block>, port: &Port) -> u8 {
+    read_port_value_v(blocks, port, MinecraftVersion::Java1_21.rules())
+}

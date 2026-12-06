@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsforge"
+version = "0.1.0"
+description = "RedstoneForge: Minecraft Java 1.21+ Redstone Simulation, Formal Verification, and Hill-Climbing Engine for AI Agents"
+readme = "../README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+rsforge-mcp = "rsforge.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
