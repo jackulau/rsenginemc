@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-wasm:
+    name: Rust Core & WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Run Rust release tests (22 tests)
+        working-directory: engine
+        run: cargo test --release
+
+      - name: Build native binary & WebAssembly module
+        working-directory: engine
+        run: |
+          cargo build --release --bin rsforge
+          cargo build --release --target wasm32-unknown-unknown --lib
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check Studio JS & run WASM + NBT suite (8 suites)
+        run: |
+          node --check studio/app.js
+          node --check studio/renderer3d.js
+          node --check studio/textures.js
+          node --check studio/nbt.js
+          node --check studio/wasm_bridge.js
+          node studio/test_wasm.mjs
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python SDK, Studio, MCP & schematic tests (19 tests)
+        run: python -m unittest discover -s python/tests -v

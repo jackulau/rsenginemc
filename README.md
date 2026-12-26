@@ -1,21 +1,22 @@
 <h1 align="center">RSEngineMC</h1>
 
 <p align="center">
-  <strong>A multi-version Minecraft redstone &amp; 3D physics studio: WebAssembly 3D IDE,<br />
-  time-travel &amp; causal debugger, 10.8M TPS compiled JIT, formal verifier, and hill-climber.</strong>
+  <strong>A multi-version Minecraft redstone &amp; 3D physics studio: zero-dependency Rust + WebAssembly IDE,<br />
+  all 1,087 Minecraft 1.21.4 blocks, time-travel &amp; causal debugger, compiled JIT, live Build-to-Code decompiler, formal verifier, and hill-climber.</strong>
 </p>
 
 <p align="center">
+  <a href="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml"><img src="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <a href="#project-layout"><img src="https://img.shields.io/badge/Core-Rust%20%2B%20WASM%20(Zero%20Deps)-orange" alt="Rust and WebAssembly core, zero dependencies" /></a>
-  <a href="#verified-against-the-real-game"><img src="https://img.shields.io/badge/Minecraft-Java%20Beta%201.7.3%20%E2%86%92%201.21.4%20%2B%20Bedrock-brightgreen" alt="Minecraft Java Beta 1.7.3 to 1.21.4 plus Bedrock" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-10.8M%20TPS%20(4%2C421x)-blueviolet" alt="Compiled JIT 10.8 million TPS" /></a>
+  <a href="#rsenginemc-studio"><img src="https://img.shields.io/badge/Blocks-1%2C087%20Minecraft%201.21.4-brightgreen" alt="All 1,087 Minecraft 1.21.4 blocks" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-10.8M%2B%20Native%20%7C%2090M%2B%20WASM%20TPS-blueviolet" alt="Compiled JIT throughput" /></a>
   <a href="#mcp-server-for-ai-agents"><img src="https://img.shields.io/badge/MCP%20Server-27%20Agent%20Tools-blue" alt="MCP server with 27 agent tools" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <a href="#live-demo">Demo</a> ·
   <a href="#rsenginemc-studio">3D Studio</a> ·
+  <a href="#live-minecraft-1214-verification">Real MC Demo</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#verified-against-the-real-game">Verification</a> ·
   <a href="#capabilities">Capabilities</a> ·
@@ -25,67 +26,49 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4">
-    <img src="media/demo_minecraft_1_21_4.gif" alt="Redstone circuits being verified live inside a real Minecraft Java 1.21.4 window" width="640" />
+  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_studio_showcase.mp4">
+    <img src="media/demo_studio_showcase.gif" alt="RSEngineMC Studio 3D showcase: 2x2 Piston Gatehouse, 1,087-block browser, 3D causal backtrace, hill-climbing compactor, 8-version diff, and live Build-to-Code" width="720" />
   </a>
 </p>
 
 <p align="center">
-  <sub>Real footage from a Minecraft Java 1.21.4 client, checked live against the Rust engine.</sub>
+  <sub>RSEngineMC Studio running locally in the browser on <code>studio/rsforge.wasm</code> with official Minecraft 1.21.4 textures. <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_studio_showcase.mp4">Watch full 720p MP4</a>.</sub>
 </p>
-
----
-
-## Live demo
-
-**100% real in-game footage**, recorded from an official Minecraft Java 1.21.4 client connected to a live Mojang `server-1.21.4.jar`. It shows real redstone particles, piston animations, lectern comparator math, Copper Bulb toggling, and 2-game-tick sticky-piston block spitting, all verified live against the Rust engine: **12/12 circuits, 51/51 vectors and sequential steps, 100% match**.
-
-<p align="center">
-  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4"><strong>Watch the full 55 s recording (1280×762 MP4)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://raw.githubusercontent.com/jackulau/rsenginemc/main/media/demo_minecraft_1_21_4.mp4">Direct MP4 download</a>
-  &nbsp;·&nbsp;
-  <a href="media/demo_minecraft_1_21_4_preview.png">Full-resolution screenshot</a>
-</p>
-
-The recording runs through six acts:
-
-| Act | Circuit | What happens on screen |
-| :---: | :--- | :--- |
-| **1** | `xor_bulky` → compact XOR | **Rust hill-climbing compaction.** Shrinks bounding-box volume by 60% (`180 → 72`) and lowers worst-case latency (`10 → 6 GT`) while preserving formal DPLL SAT equivalence and zero glitches, then exhaustively verifies all 4 input vectors live in Minecraft 1.21.4. |
-| **2** | `not_gate` | **Physical in-world actor.** An optional Mineflayer `RedstoneAgent` right-clicks the lever (`bot.activateBlock`) while the headed player watches the torch and lamp invert. |
-| **3** | `analog_subtractor` | **0..15 analog comparator subtractor.** Real lectern writable-book pages drive exact `Y = max(0, A - B)` wire signal strengths. |
-| **4** | `slime_honey_pusher` | **Slime + honey + obsidian piston contraption.** A sticky piston drags slime and cargo along an obsidian track while the adjacent honey stays put. |
-| **5** | `copper_bulb_tff` | **Minecraft 1.21 Copper Bulb T-flip-flop.** A single-block stateful toggle, verified across consecutive rising-edge pulses. |
-| **6** | `sticky_piston_tff` | **Exact Java 2-GT sticky-piston block spitting.** A deterministic 1-redstone-tick (2-GT) pulse spits and retrieves a Redstone Block in real time. |
-
-> [!IMPORTANT]
-> **Headed verification policy.** Every Minecraft ground-truth path (`cli.py mc-verify`, `examples/demo_headed_minecraft.py`, `examples/live_ingame_director.py`, `rs_mc_verify_ground_truth`, and Studio `/api/mc/verify`) **requires** a real rendered Minecraft client player connected to the server, and refuses to run headless.
 
 ---
 
 ## RSEngineMC Studio
 
-Launch the interactive 3D browser debugging IDE locally with **`python cli.py studio`** (or host [`studio/`](studio) statically — works in **Chrome, Firefox, and Safari** powered 100% client-side by the `317 KB` gzipped zero-dependency `studio/rsforge.wasm` core).
+Launch the interactive 3D browser IDE locally with **`python cli.py studio`** (or host [`studio/`](studio) statically — runs in **Chrome, Firefox, and Safari** powered 100% client-side by the `384 KB` gzipped zero-dependency [`studio/rsforge.wasm`](studio/rsforge.wasm) core).
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="media/studio_minecraft_gatehouse.png"><img src="media/studio_minecraft_gatehouse.png" alt="RSEngineMC Studio rendering a working Minecraft 2x2 Sticky Piston Gatehouse with official Minecraft 1.21.4 textures, quick-drop bar, and live passing trials" width="100%" /></a><br />
-      <sub><strong>All 1,087 Minecraft 1.21.4 Blocks, Official Textures &amp; Quick-Drop Tests</strong> (Daylight Mode)</sub>
+      <a href="media/studio_minecraft_gatehouse.png"><img src="media/studio_minecraft_gatehouse.png" alt="RSEngineMC Studio rendering a working Minecraft 2x2 Sticky Piston Gatehouse with official Minecraft 1.21.4 textures and live actuation" width="100%" /></a><br />
+      <sub><strong>All 1,087 Minecraft 1.21.4 Blocks &amp; Official Textures</strong> (Daylight Mode)</sub>
     </td>
     <td width="50%" align="center">
       <a href="media/studio_block_browser.png"><img src="media/studio_block_browser.png" alt="RSEngineMC Studio searchable Creative Block Browser displaying all 1,087 Minecraft 1.21.4 blocks with official Mojang textures and resource pack loader" width="100%" /></a><br />
-      <sub><strong>Searchable 1,087-Block Creative Browser &amp; Resource Pack Loader</strong> (<code>B</code>)</sub>
+      <sub><strong>Searchable 1,087-Block Creative Browser &amp; Pack Loader</strong> (<code>B</code>)</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="media/studio_impulsesv_sorter.png"><img src="media/studio_impulsesv_sorter.png" alt="RSEngineMC Studio showing ImpulseSV item sorter with official Minecraft 1.21.4 textures, wall-climbing redstone wire, and hopper lock indicator" width="100%" /></a><br />
-      <sub><strong>Storage-Tech ImpulseSV Item Sorter &amp; Wall-Climbing Dust</strong> (Daylight Mode)</sub>
+      <a href="media/studio_causal_trace.png"><img src="media/studio_causal_trace.png" alt="RSEngineMC Studio rendering 3D causal backtrace arcs and sub-tick phase telemetry on Compact XOR Gate" width="100%" /></a><br />
+      <sub><strong>Time-Travel, Git Branching &amp; 3D Causal Backtrace</strong> (Dark CAD Mode)</sub>
     </td>
     <td width="50%" align="center">
-      <a href="media/studio_build_to_code.png"><img src="media/studio_build_to_code.png" alt="RSEngineMC Studio live Build-to-Code tab converting Compact XOR Gate into readable Python, Plain English, JS, Verilog, and Build DSL with clickable Signal Flow" width="100%" /></a><br />
+      <a href="media/studio_impulsesv_sorter.png"><img src="media/studio_impulsesv_sorter.png" alt="RSEngineMC Studio showing ImpulseSV item sorter with pixel-art dropped diamond entity, wall-climbing redstone wire, and hopper lock indicator" width="100%" /></a><br />
+      <sub><strong>Storage-Tech ImpulseSV Sorter &amp; Pixel-Art Dropped Items</strong> (Daylight Mode)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="media/studio_compactor_versions.png"><img src="media/studio_compactor_versions.png" alt="RSEngineMC Studio showing in-browser hill-climbing compaction (180 to 72 volume) alongside 8-version compatibility check with yellow 3D block highlights" width="100%" /></a><br />
+      <sub><strong>AI Hill-Climbing Compactor (<code>180 → 72</code>) &amp; 8-Version Diff</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="media/studio_build_to_code.png"><img src="media/studio_build_to_code.png" alt="RSEngineMC Studio live Build-to-Code tab converting Minecraft 2x2 Piston Gatehouse into Plain English, Python, JS, Verilog, and Build DSL with clickable Signal Flow" width="100%" /></a><br />
       <sub><strong>Live Build-to-Code Decompiler &amp; Signal Flow</strong> (Plain, Python, JS, Verilog, DSL)</sub>
     </td>
   </tr>
@@ -93,36 +76,70 @@ Launch the interactive 3D browser debugging IDE locally with **`python cli.py st
 
 | Studio Feature | What it gives you |
 | :--- | :--- |
-| **All 1,087 Minecraft 1.21.4 Blocks & Official Textures** | Universal lossless engine support for every Minecraft 1.21.4 block (`Block::Custom` with exact slab/stair/stained-glass/glazed-terracotta/immovable physics semantics) and authentic 3D shapes (stairs, slabs, fences, walls, glass panes, iron bars, lanterns, cross plants, logs, pistons, diodes, hoppers, lecterns, sculk). Auto-streams official Mojang 1.21.4 textures from your local client jar via `cli.py studio`, accepts drag-and-drop **`.zip` / `.jar` Resource Packs** in the browser, and includes a full 1,087-block procedural fallback when offline. Press **`B`** to open the searchable Creative Block Browser. |
-| **Quick-Drop Builds + Instant Simulation & Tests** | Drag-and-drop any **`.litematic`**, **`.schem` (v2/v3)**, legacy MCEdit **`.schematic`**, Vanilla Structure **`.nbt`**, **`.mcfunction`**, or **`.json`** build directly onto the viewport (hold **`Shift`** to merge/paste beside the current world). Auto-detects levers, buttons, lecterns, lamps, copper bulbs, and storage containers, auto-generates a tailored test suite, and puts 1-click **`Drop build`**, **`Simulate`**, and **`Run tests`** right on the HUD. |
-| **Build-to-Code Decompiler** | Converts any 3D Minecraft build or redstone circuit into human-readable **Plain English pseudocode**, **executable Python**, **JavaScript**, **synthesizable Verilog HDL**, and grouped 3D-box-merged **CircuitBuilder Python DSL** — live in the Studio **`Code`** tab as you build, via `python cli.py decompile`, or via MCP `rs_decompile_circuit`. Automatically identifies combinational logic (Quine-McCluskey minimized), 0..15 analog formulas, T-Flip-Flops, SR/D-Latches, clocks, piston mechanics, and storage pipelines, with clickable Signal Flow steps that focus each block in 3D. |
-| **Time-Travel, Git Branching & Causal Backtrace** | Sparse-keyframe scrubbing forward and backward (`0.24 ms` avg seek across 200 GT), automatic git-style timeline branching when editing the past, a **Phases 0–5 Sub-Tick Micro-Step Drawer**, and **"Why Did This Fire?"** — click any block to illuminate 3D causal arcs back to its root cause. |
-| **Compiled Static Signal-Graph JIT** | Compiles static dust & conductor networks into a flat-array 64-slot `u64` bitmask circular timing wheel (`tzcnt` event skipping), verified bit-exact against the 3D voxel simulator at **10.8M+ TPS** native and **51.8M+ TPS** in WebAssembly. |
-| **Storage-Tech Fidelity** | Slot-accurate 5/9/27-slot inventories, exact stack-size comparator math (`1`, `16`, `64`, Crafter locked slots), Shulker Box non-nesting & piston-break drop, filter-aware hopper pickup/push/pull, live pixel-art slot inspector, item dropper, and built-in **ImpulseSV Item Sorter**, **Unstackable Sorter**, and **Shulker Loader** templates. |
-| **Visual-Block & Code Parallel Trials** | Build test suites with Scratch-style visual action/assertion blocks or JSON, run trials in parallel across CPU cores (or browser Web Workers), and **click any failing trial to teleport Time-Travel straight to its exact `fail_gt`**. |
-| **In-Browser AI Verify, Compaction & Live MC** | Run Truth Table, DPLL SAT Proof, Hazard Scan, Tileability Proof, **8-Version Compatibility Diff** (3D block highlights), **In-Browser Hill-Climbing Compaction** with Before/After toggle, and 1-click **Paste / Verify in Real Headed Minecraft 1.21.4**. |
-| **X-Ray Cutaway & Camera Spline Video Editor** | Y-layer slicing, independent opacity sliders (Solid / Containers / Redstone), Signal Strength (`0–15`) HUD labels, Catmull-Rom camera keyframes, and deterministic `.webm` cutaway video recording straight from the viewport. |
+| **All 1,087 Minecraft 1.21.4 Blocks & Official Textures** | Universal lossless support for every Minecraft 1.21.4 block (`Block::Custom` with exact slab, stair, stained-glass, glazed-terracotta, and immovable physics semantics) and authentic 3D shapes. Auto-streams official Mojang 1.21.4 textures from your local client jar via `cli.py studio`, accepts drag-and-drop **`.zip` / `.jar` Resource Packs** in the browser, and falls back cleanly to a 1,087-block procedural renderer when offline. Press **`B`** to open the Creative Block Browser. |
+| **Quick-Drop Builds + Instant Simulation & Tests** | Drag-and-drop any **`.litematic`**, **`.schem` (v2/v3)**, legacy MCEdit **`.schematic`**, Vanilla Structure **`.nbt`**, **`.mcfunction`**, or **`.json`** build onto the viewport (hold **`Shift`** to merge/paste beside the current world). Auto-detects levers, buttons, lecterns, lamps, copper bulbs, and containers, builds a tailored test suite, and exposes 1-click **`Drop build`**, **`Simulate`**, **`Run tests`**, and **`Code`** right on the HUD. |
+| **Live Build-to-Code Decompiler** | Converts any 3D Minecraft build into **Plain English pseudocode**, **executable Python**, **JavaScript**, **synthesizable Verilog HDL**, and 3D-box-merged **CircuitBuilder Python DSL** — live in the **`Code`** tab as you build, via `python cli.py decompile`, or via MCP `rs_decompile_circuit`. Automatically classifies combinational logic (Quine-McCluskey minimized), 0..15 analog math, T-Flip-Flops, SR/D-Latches, clocks, piston doors, and storage pipelines, with clickable Signal Flow steps that focus each block in 3D. |
+| **Time-Travel, Git Branching & Causal Backtrace** | Sparse-keyframe scrubbing forward and backward (`0.24 ms` avg seek across 200 GT), automatic Git-style timeline branching when editing the past, a **Phases 0–5 Sub-Tick Micro-Step Drawer**, and **"Trace cause"** — click any block or event chip to illuminate 3D Bezier causal arcs back to its root cause. |
+| **Compiled Static Signal-Graph JIT** | Collapses static dust and conductors into a flat 64-slot `u64` bitmask circular timing wheel (`tzcnt` event skipping), verified bit-exact against the 3D voxel simulator at **10.8M+ TPS** native (active switching) and **90M–312M TPS** in WebAssembly bursts. |
+| **Storage-Tech Fidelity** | Slot-accurate 5/9/27-slot inventories, exact stack-size comparator math (`1`, `16`, `64`, Crafter locked slots), Shulker Box non-nesting and piston-break drop, filter-aware hopper pickup/push/pull, live pixel-art slot inspector, spinning 3D dropped item entities, and built-in **ImpulseSV Item Sorter**, **Unstackable Sorter**, and **Shulker Box Loader** templates. |
+| **Visual-Block & Code Parallel Trials** | Author test suites with visual action/assertion blocks or JSON, run trials in parallel across CPU cores (or browser Web Workers), and **click any trial result to teleport Time-Travel straight to its exact tick**. |
+| **In-Browser Formal Verify, Compaction & Live MC** | Run Truth Table, DPLL SAT Proof, Hazard Scan, Tileability Proof, **8-Version Compatibility Diff** (with 3D yellow block outlines), **In-Browser Hill-Climbing Compaction** with `Show before` / `Show after` toggle, and 1-click **Paste / Verify in Real Headed Minecraft 1.21.4**. |
+| **X-Ray Cutaway & Camera Spline Video Editor** | Y-layer slicing, independent opacity sliders (Solid / Containers / Redstone), Signal Strength (`0–15`) labels, Catmull-Rom camera keyframes, and deterministic `.webm` cutaway video recording straight from the viewport. |
+
+---
+
+## Live Minecraft 1.21.4 verification
+
+**100% real in-game footage**, recorded from an official Minecraft Java 1.21.4 client connected to a live Mojang `server-1.21.4.jar`. Real redstone particles, piston animations, lectern comparator math, Copper Bulb toggling, and 2-game-tick sticky-piston block spitting — verified live against the Rust engine: **12/12 circuits, 51/51 vectors and sequential steps, 100% match**.
+
+<p align="center">
+  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4">
+    <img src="media/demo_minecraft_1_21_4.gif" alt="Real Minecraft Java 1.21.4 live 6-act redstone verification footage" width="640" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/jackulau/rsenginemc/blob/main/media/demo_minecraft_1_21_4.mp4"><strong>Watch the full 30 s real-game cut (1280×720 MP4)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://raw.githubusercontent.com/jackulau/rsenginemc/main/media/demo_minecraft_1_21_4.mp4">Direct MP4 download</a>
+  &nbsp;·&nbsp;
+  <a href="media/demo_minecraft_1_21_4_preview.png">Full-resolution screenshot</a>
+</p>
+
+The verification reel runs through six live acts:
+
+| Act | Circuit | What happens on screen |
+| :---: | :--- | :--- |
+| **1** | `xor_bulky` → compact XOR | **Rust hill-climbing compaction.** Shrinks bounding-box volume by 60% (`180 → 72`), blocks (`87 → 35`), and latency (`10 → 6 GT`) while preserving formal DPLL SAT equivalence and zero glitches, then verifies all 4 input vectors live in Minecraft 1.21.4. |
+| **2** | `not_gate` | **Physical in-world actor.** An optional Mineflayer `RedstoneAgent` right-clicks the lever (`bot.activateBlock`) while the headed player watches the torch and lamp invert. |
+| **3** | `analog_subtractor` | **0..15 analog comparator subtractor.** Real lectern writable-book pages drive exact `Y = max(0, A - B)` wire signal strengths. |
+| **4** | `slime_honey_pusher` | **Slime + honey + obsidian piston contraption.** A sticky piston drags slime and cargo along an obsidian track while adjacent honey stays unmoved. |
+| **5** | `copper_bulb_tff` | **Minecraft 1.21 Copper Bulb T-flip-flop.** Single-block stateful toggle verified across consecutive rising-edge pulses. |
+| **6** | `sticky_piston_tff` | **Exact Java 2-GT sticky-piston block spitting.** Deterministic 1-redstone-tick (2-GT) pulses spit and retrieve a Redstone Block in real time, followed by celebration fireworks. |
+
+> [!IMPORTANT]
+> **Headed verification policy.** Every Minecraft ground-truth path (`cli.py mc-verify`, `examples/demo_headed_minecraft.py`, `examples/live_ingame_director.py`, `rs_mc_verify_ground_truth`, and Studio `/api/mc/verify`) **requires** a real rendered Minecraft client player connected to the server, and refuses to run headless.
 
 ---
 
 ## What's inside
 
-**RSEngineMC** (package `rsforge`) pairs a zero-dependency Rust simulation core (compiled to both native multi-core and WebAssembly) with everything builders and AI agents need to design, debug, prove, compact, and ship a redstone circuit.
+**RSEngineMC** (Python package `rsforge`) pairs a zero-dependency Rust simulation core (compiled to both native multi-core and WebAssembly) with everything redstone engineers and AI agents need to design, debug, decompile, formally prove, compact, and ship a build.
 
 | Component | What it does |
 | :--- | :--- |
-| **Rust + WASM core** | Zero-dependency 4-phase game-tick physics engine, Time-Travel/Causal debugger, Compiled JIT, multi-core parallel trials, Storage-Tech inventories, verifiers, and hill-climbers (`317 KB` gzipped `rsforge.wasm`) |
-| **3D Browser Studio** | Zero-build-step Three.js WebGL2 IDE (`studio/`) with drag-and-drop `.litematic`/`.schem`/`.nbt`, Time-Travel dock, Visual-Block Trials, X-Ray Video Editor, and Headed MC bridge |
-| **Python SDK** | Fluent `CircuitBuilder` DSL, persistent RPC client (`RedstoneEngine`), and pure-Python `.litematic` / `.schem` / `.nbt` I/O |
-| **MCP server** | 26-tool Model Context Protocol server for AI agents (including `.litematic` import/export, JIT benchmark, parallel trials, and causal backtrace) |
+| **Rust + WASM core** | Zero-dependency 4-phase game-tick physics engine, all 1,087 Minecraft 1.21.4 blocks, Time-Travel/Causal debugger, Compiled JIT, Build-to-Code decompiler, multi-core parallel trials, Storage-Tech inventories, verifiers, and hill-climbers (`384 KB` gzipped `rsforge.wasm`) |
+| **3D Browser Studio** | Zero-build-step Three.js WebGL2 IDE (`studio/`) with official local Minecraft 1.21.4 textures, 1,087-block browser, Quick-Drop `.litematic`/`.schem`/`.schematic`/`.nbt`/`.mcfunction`, live `Code` tab, Time-Travel dock, Visual/Code Trials, X-Ray Video Editor, and Headed MC bridge |
+| **Python SDK** | Fluent `CircuitBuilder` DSL (with `fill_box`), persistent RPC client (`RedstoneEngine`), and pure-Python `.litematic` / `.schem` / `.nbt` / `.mcfunction` I/O |
+| **MCP server** | 27-tool Model Context Protocol server for AI agents (including `.litematic` import/export, live `rs_decompile_circuit`, JIT benchmark, parallel trials, causal backtrace, formal verification, hill-climbing, and live MC deploy/verify) |
 | **Headed Minecraft verifier** | Live ground-truth checks in a real rendered Java 1.21.4 window, with a Spectator camera director and an optional Mineflayer in-world actor |
 | **MuJoCo bridge** | MJCF compiler and closed-loop 3D physics co-simulation |
 
 **Coverage**
 
-- **Versions:** all major Minecraft eras as eight profiles, from Java Beta 1.7.3 through Java 1.21 Experimental, plus Bedrock Edition 1.21 (`java_beta_1_7`, `java_1_5`, `java_1_8`, `java_1_11`, `java_1_16`, `java_1_21`, `java_1_21_exp`, `bedrock_1_21`).
-- **Blocks & Storage:** full catalog of real Minecraft blocks, 5/9/27-slot container inventories, Shulker Boxes, and 33 built-in verified templates.
-- **3D world physics:** gravity, fluids, TNT explosions, items, minecarts, and wireless Sculk sensors.
+- **Versions:** all major Minecraft eras as 8 profiles, from Java Beta 1.7.3 through Java 1.21 Experimental, plus Bedrock Edition 1.21 (`java_beta_1_7`, `java_1_5`, `java_1_8`, `java_1_11`, `java_1_16`, `java_1_21`, `java_1_21_exp`, `bedrock_1_21`).
+- **Blocks & Templates:** all **1,087** Minecraft 1.21.4 blocks, 5/9/27-slot container inventories, Shulker Boxes, and **34** built-in verified templates.
+- **3D world physics:** gravity, fluids, TNT explosions, dropped item entities, minecarts, and wireless Sculk sensors.
 
 ---
 
@@ -133,11 +150,11 @@ Measured on Windows 11 (32 CPU cores, `rustc 1.99.0 --release`, `node v24.20.0`,
 | Benchmark | Workload | Measured Result |
 | :--- | :--- | :--- |
 | **Native Compiled Redstone JIT** (`cli.py jit-bench`) | `cpu_pipeline_32` (39 nodes, 36 dust collapsed, active 8-GT input switching, 100K GT) | **10.81M TPS** (`4,421×` vs voxel sim, `540,300×` real-time MC, **Bit-Exact 5/5**) |
-| **WebAssembly Compiled JIT** (`node studio/test_wasm.mjs`) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (50K GT burst) | **15M–72M TPS** (`961 KB` raw / `317 KB` gzipped zero-dep WASM) |
+| **WebAssembly Compiled JIT** (`node studio/test_wasm.mjs` & Studio `JIT` tab) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (50K–250K GT bursts) | **75M–312M TPS** (`1,188 KB` raw / `384 KB` gzipped zero-dep WASM) |
 | **Multi-Core Parallel Logic Trials** (`run_trials`, 32 threads) | 128 parallel `xor_gate` trials × 40 GT | **128 / 128 PASS in 147.6 ms** (`34,680` effective voxel TPS) |
 | **Multi-Core Storage-Tech Trials** (`run_trials`, 32 threads) | 64 parallel `impulsesv_item_sorter` trials × 80 GT (falling items + 5-slot hopper filters) | **64 / 64 PASS in 238.5 ms** (`21,471` effective physics TPS) |
 | **Deterministic Time-Travel Seek** (`timeline_seek`) | Random backward/forward seeks across 200 GT (incl. full JSON-RPC snapshot) | **0.24 ms avg** (`4,000+` seeks/sec) |
-| **Formal Hill-Climb Compaction** (`rsforge bench`) | `xor_bulky` → SAT-verified compact XOR (`486` evals) | **1.21 s** (`180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks) |
+| **Formal Hill-Climb Compaction** (`rsforge bench` & Studio `Verify` tab) | `xor_bulky` → SAT-verified compact XOR (`486–572` evals) | **0.85–1.21 s** (`180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks) |
 | **Exhaustive Verification Throughput** (`rsforge bench`) | 2,000 full 4-vector XOR truth-table + DRC verifications | **877 full verifications / sec** (`2.28 s`) |
 
 ---
@@ -151,9 +168,9 @@ Every redstone and mechanical rule in the Rust core (`engine/src/`) has been dif
 | **Multi-version & Bedrock quirk matrix**<br />`examples/multi_version_quirk_suite.py` | Java `1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, and Windows Bedrock Dedicated Server (`bedrock_1_21`) | **367 / 367**<br />100% |
 | **Vanilla 1.21.4 quirk torture suite**<br />`examples/vanilla_quirk_suite.py` | Official Mojang `server-1.21.4.jar`: conductivity, strong/weak power, diodes, climb-bending, QC/BUD, comparators, pistons, observers, copper bulbs | **101 / 101**<br />100% |
 | **Randomized 3D differential fuzzer**<br />`examples/differential_fuzzer.py` | 210 randomized multi-layer 3D static, dynamic, and chaos circuits vs. live Mojang 1.21.4 | **210 / 210**<br />13,754 voxels, 0 mismatches |
-| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, Time-Travel/Branching/Causal, Compiled JIT, Parallel Trials, Storage-Tech, SAT, FSM, LTL-B, tileability, hill-climbing, TNT cannon, cross-version and Bedrock quirks | **20 / 20** pass (`0.74 s`) |
-| **WebAssembly + Browser `.litematic`/`.schem` suite**<br />`node studio/test_wasm.mjs` | WASM Time-Travel, Branching, Causal, JIT, Storage-Tech Trials, SAT, Hill-Climb, `.litematic` inventory round-trip + live simulation | **6 / 6** pass |
-| **Python SDK, `.litematic`, Studio, MCP, MuJoCo & headed-guard suite**<br />`python/tests/test_suite.py` | DSL, `.litematic`/`.schem` I/O, Studio HTTP/WASM bridge, 26-tool MCP JSON-RPC, MuJoCo CartPole redstone brain, headed verification enforcement | **17 / 17** pass (`5.54 s`) |
+| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, Time-Travel/Branching/Causal, Compiled JIT, Parallel Trials, Storage-Tech, Build-to-Code decompiler, SAT, FSM, LTL-B, tileability, hill-climbing, TNT cannon, 1,087 custom blocks, cross-version & Bedrock quirks | **22 / 22** pass (`0.40 s`) |
+| **WebAssembly + Browser `.litematic`/`.schem` suite**<br />`node studio/test_wasm.mjs` | WASM Time-Travel, Branching, Causal, JIT, Storage-Tech Trials, SAT, Hill-Climb, 1,087 blocks, live JS execution of Build-to-Code output, `.litematic`/`.schem`/`.nbt`/`.mcfunction`/merge round-trips | **8 / 8** pass |
+| **Python SDK, `.litematic`, Studio, MCP, MuJoCo & headed-guard suite**<br />`python -m unittest discover -s python/tests` | DSL, `.litematic`/`.schem` I/O, Studio HTTP/WASM bridge, Build-to-Code compilation across all 34 templates, 27-tool MCP JSON-RPC, MuJoCo CartPole redstone brain, headed verification enforcement | **19 / 19** pass (`2.4 s`) |
 
 ---
 
@@ -190,7 +207,7 @@ The complete technical specification is in [MECHANICS.md](MECHANICS.md).
 
 ### MuJoCo 3D physics co-simulation
 
-RSEngineMC compiles Minecraft redstone contraptions directly into **MuJoCo MJCF `.xml`** scenes, and supports closed-loop co-simulation where a **Minecraft redstone circuit** is the real-time controller balancing a MuJoCo CartPole.
+RSEngineMC compiles Minecraft redstone contraptions directly into **MuJoCo MJCF `.xml`** scenes, and supports closed-loop co-simulation where a **Minecraft redstone circuit** acts as the real-time controller balancing a MuJoCo CartPole.
 
 | Compiled Minecraft XOR gate in MuJoCo | Live redstone brain balancing a MuJoCo CartPole |
 | :---: | :---: |
@@ -217,7 +234,7 @@ RSEngineMC compiles Minecraft redstone contraptions directly into **MuJoCo MJCF 
 python cli.py studio
 ```
 
-Opens `http://127.0.0.1:8765/` with `studio/rsforge.wasm` + local 32-core native acceleration and Headed Minecraft 1.21.4 bridge. Drag and drop any `.litematic`, `.schem`, `.nbt`, or `.json` file straight onto the canvas.
+Opens `http://127.0.0.1:8765/` with `studio/rsforge.wasm`, automatic official Minecraft 1.21.4 textures from your local Minecraft install (if present), local multi-core native acceleration, and the Headed Minecraft 1.21.4 bridge. Drag and drop any `.litematic`, `.schem`, `.schematic`, `.nbt`, `.mcfunction`, `.json`, or texture pack `.zip`/`.jar` straight onto the canvas.
 
 ### 2. Build and test the Rust core, WebAssembly & Python SDK
 
@@ -231,18 +248,20 @@ cp target/wasm32-unknown-unknown/release/rsforge.wasm ../studio/rsforge.wasm
 ./target/release/rsforge bench
 cd ..
 
-# Verify WebAssembly + Browser .litematic/.schem round-trips in Node.js
+# Verify WebAssembly + Browser .litematic/.schem/Build-to-Code suite in Node.js (8 suites)
 node studio/test_wasm.mjs
 
-# Run all 17 Python SDK, .litematic, Studio, MCP, MuJoCo, and headed-guard tests
-python python/tests/test_suite.py
+# Run all 19 Python SDK, .litematic, Studio, Build-to-Code, MCP, MuJoCo, and headed-guard tests
+python -m unittest discover -s python/tests -v
 ```
 
-### 3. Offline verification, JIT benchmarks, hill-climbing & exports
+### 3. Offline verification, Build-to-Code decompiler, JIT benchmarks & hill-climbing
 
 ```bash
 python cli.py templates
 python cli.py versions
+python cli.py decompile xor_gate --lang python
+python cli.py decompile minecraft_piston_door --lang dsl
 python cli.py jit-bench cpu_pipeline_32 --ticks 100000
 python cli.py verify half_adder --spec "S = A ^ B; C = A & B" --sat --hazards
 python cli.py cross-verify xor_gate --spec "Y = A ^ B"
@@ -274,7 +293,7 @@ python cli.py climb xor_bulky --spec "Y = A ^ B" --out-litematic outputs/xor.lit
 
 ## MCP server for AI agents
 
-RSEngineMC includes a zero-dependency stdio JSON-RPC 2.0 MCP server with **26 tools**. Add it to your MCP client configuration:
+RSEngineMC includes a zero-dependency stdio JSON-RPC 2.0 MCP server with **27 tools**. Add it to your MCP client configuration:
 
 ```json
 {
@@ -291,7 +310,7 @@ RSEngineMC includes a zero-dependency stdio JSON-RPC 2.0 MCP server with **26 to
 ```
 
 <details>
-<summary><strong>All 27 tools</strong></summary>
+<summary><strong>All 27 MCP tools</strong></summary>
 
 <br />
 
@@ -313,12 +332,13 @@ RSEngineMC includes a zero-dependency stdio JSON-RPC 2.0 MCP server with **26 to
 
 | Path | Contents |
 | :--- | :--- |
-| [`studio/`](studio) | Interactive 3D Browser Studio (Three.js + `rsforge.wasm` + `.litematic` I/O + X-Ray Video Editor) |
+| [`studio/`](studio) | Zero-build-step 3D Browser Studio (Three.js + `rsforge.wasm` + 1,087-block catalog + official texture loader + `.litematic` I/O + X-Ray Video Editor) |
 | [`engine/`](engine) | Zero-dependency Rust core (`cargo build --release` + `wasm32-unknown-unknown`) |
-| [`python/`](python) | `rsforge` Python SDK, `.litematic`/`.schem` I/O, Studio server, 27-tool MCP server, and 19-test suite |
+| [`python/`](python) | `rsforge` Python SDK, `.litematic`/`.schem` I/O, Mojang texture auto-loader, Studio server, 27-tool MCP server, and 19-test suite |
 | [`minecraft_bridge/`](minecraft_bridge) | Local Mojang server setup and the optional Mineflayer in-world actor |
 | [`examples/`](examples) | Demos, headed verification suites, fuzzer, and benchmarks |
-| [`media/`](media) | Real headed Minecraft 1.21.4 demo GIF/MP4/PNG, Studio screenshots, and MuJoCo renders |
+| [`media/`](media) | Studio highlight GIF/MP4, real headed Minecraft 1.21.4 demo GIF/MP4/PNG, Studio gallery screenshots, and MuJoCo renders |
+| [`.github/`](.github) | GitHub Actions CI workflow verifying Rust, WASM, Node.js, and Python suites on every push and PR |
 | [`cli.py`](cli.py) | Unified CLI: `studio`, `decompile`, `jit-bench`, `templates`, `versions`, `show`, `verify`, `cross-verify`, `climb`, `cannon`, `mujoco-export`, `mc-verify`, `mc-server`, `mcp` |
 | [`MECHANICS.md`](MECHANICS.md) | Full multi-version redstone and 3D physics specification |
 
@@ -332,53 +352,61 @@ rsenginemc/
 ├── README.md
 ├── MECHANICS.md              # Full multi-version redstone & 3D physics specification
 ├── LICENSE                   # MIT License
-├── cli.py                    # Unified CLI (studio, jit-bench, verify, climb, mc-verify, mcp, ...)
-├── media/                    # Headed Minecraft 1.21.4 demo GIF/MP4/PNG & MuJoCo renders
+├── cli.py                    # Unified CLI (studio, decompile, jit-bench, verify, climb, mc-verify, mcp, ...)
+├── .github/
+│   └── workflows/
+│       └── ci.yml            # GitHub Actions CI (Rust 22 tests, WASM build, Node 8 tests, Python 19 tests)
+├── media/                    # Studio showcase GIF/MP4, headed MC 1.21.4 GIF/MP4/PNG, screenshots & MuJoCo renders
 ├── studio/                   # Zero-build-step 3D Browser IDE (Chrome, Firefox, Safari)
-│   ├── index.html            # IDE layout (3D viewport, Time-Travel/Sub-Tick dock, 5-tab sidebar)
-│   ├── style.css             # Dark engineering UI theme
-│   ├── app.js                # Studio controller (Time-Travel, JIT, Visual/Code Trials, AI, Live MC)
-│   ├── renderer3d.js         # Three.js redstone geometry, Causal Beams, X-Ray Cutaway & .webm Recorder
-│   ├── textures.js           # Procedural 16x16 nearest-neighbor Minecraft block textures
+│   ├── index.html            # IDE layout (3D viewport, Quick-Drop HUD, Time-Travel dock, 6-tab inspector)
+│   ├── style.css             # Flat CAD engineering UI theme
+│   ├── app.js                # Studio controller (Time-Travel, Build-to-Code, JIT, Trials, Verify, Camera, Live MC)
+│   ├── renderer3d.js         # Three.js Minecraft-accurate geometry, baked voxel AO, Causal Arcs, X-Ray & .webm Recorder
+│   ├── textures.js           # Official Minecraft 1.21.4 jar + browser .zip/.jar Resource Pack loader + procedural fallback
+│   ├── mc_catalog.json       # Complete MIT-clean 1,087-block Minecraft 1.21.4 catalog (shapes, categories, RGB fallbacks)
 │   ├── wasm_bridge.js        # Zero-dep WASM loader + Web Worker / native parallel trial dispatcher
 │   ├── trial_worker.js       # Browser Web Worker for multi-threaded WASM trials
-│   ├── nbt.js                # Zero-dep browser Gzip + Binary NBT + .litematic/.schem/.nbt I/O
-│   ├── rsforge.wasm          # Compiled zero-dependency Rust core (317 KB gzipped)
-│   └── test_wasm.mjs         # Node.js ESM verification suite for WASM + browser NBT round-trips
+│   ├── nbt.js                # Zero-dep browser Gzip + Binary NBT + .litematic/.schem/.schematic/.nbt/.mcfunction I/O
+│   ├── rsforge.wasm          # Compiled zero-dependency Rust core (384 KB gzipped)
+│   └── test_wasm.mjs         # Node.js ESM verification suite (8 suites covering WASM, 1,087 blocks, NBT & Build-to-Code)
 ├── engine/                   # Zero-dependency Rust core
 │   ├── Cargo.toml
 │   └── src/
+│       ├── lib.rs            # Shared library root for native binary + wasm32-unknown-unknown
+│       ├── json.rs           # Zero-dependency RFC 8259 JSON parser/serializer
 │       ├── versions.rs       # 8 Minecraft editions/eras (Java Beta 1.7.3 -> Java 1.21 Exp + Bedrock 1.21)
-│       ├── types.rs          # 3D voxel grid, real block catalog, ShulkerBox, 3D entities, ports
+│       ├── types.rs          # 3D voxel grid, all 1,087 Minecraft blocks, ShulkerBox, 3D entities, ports
 │       ├── storage.rs        # Slot-accurate 5/9/27-slot inventories, stack-size comparator math, ImpulseSV filter
 │       ├── mechanics.rs      # Version-aware power, dust geometry, glass diodes, target redirect, QC, pistons
 │       ├── physics.rs        # Gravity, fluids, TNT explosions, items/minecarts/arrows, Sculk + wool occlusion
 │       ├── sim.rs            # Exact 4-phase game-tick engine + Phase 0–5 sub-tick causal event logger
-│       ├── timeline.rs       # Sparse-keyframe Time-Travel, git-style timeline branching & Causal Backtrace
+│       ├── timeline.rs       # Sparse-keyframe Time-Travel, Git-style timeline branching & Causal Backtrace
 │       ├── compiler.rs       # Compiled static signal-graph JIT (64-slot u64 bitmask wheel, 10.8M+ TPS)
+│       ├── decompile.rs      # Live Build-to-Code decompiler (Plain English, Python, JS, Verilog HDL & Build DSL)
 │       ├── trials.rs         # Multi-core `std::thread::scope` parallel trial runner with exact failure ticks
 │       ├── drc.rs            # Version-aware design rule checker
 │       ├── verify.rs         # Truth-table/analog, SAT, FSM, LTL-B, hazards, tileability, cross-version, physics
 │       ├── optimize.rs       # Hill-climbing, annealing, pruning, delay equalization, Pareto front, TNT cannon
-│       ├── library.rs        # 33 verified redstone, Storage-Tech, cross-version, physics & JIT templates
+│       ├── library.rs        # 34 verified redstone, gatehouse, Storage-Tech, cross-version, physics & JIT templates
 │       ├── rpc.rs            # Shared JSON-RPC dispatcher for native stdio CLI & browser WebAssembly
 │       ├── wasm_api.rs       # Zero-dep `extern "C"` WebAssembly ABI (`alloc`, `dealloc`, `rpc_call`, `rpc_result_len`)
 │       └── main.rs           # Native CLI + persistent stdio JSON-RPC + `bench`
 ├── python/
 │   ├── pyproject.toml
 │   ├── rsforge/
-│   │   ├── dsl.py            # Fluent `CircuitBuilder` 3D redstone & real-block DSL
+│   │   ├── dsl.py            # Fluent `CircuitBuilder` 3D redstone & real-block DSL (`block`, `fill_box`, ports)
 │   │   ├── client.py         # Persistent Python RPC wrapper (`RedstoneEngine`)
 │   │   ├── schematics.py     # Pure-Python `.litematic`, `.schem` v2/v3, `.nbt` reader/writer + inventories
-│   │   ├── studio_server.py  # Local Studio HTTP server + `/api/rpc` native accelerator + Headed MC bridge
+│   │   ├── mc_assets.py      # Local Mojang 1.21.4 client jar texture auto-discovery & in-memory PNG cache
+│   │   ├── studio_server.py  # Local Studio HTTP server + `/api/mc/assets` + `/api/rpc` + Headed MC bridge
 │   │   ├── mc_server.py      # Headed server manager, RCON, camera/HUD director, recorder, verifier
 │   │   ├── mujoco_bridge.py  # MJCF 3D compiler, OpenGL renderer, closed-loop co-simulator
-│   │   ├── mcp_server.py     # 26-tool MCP stdio JSON-RPC 2.0 server
+│   │   ├── mcp_server.py     # 27-tool MCP stdio JSON-RPC 2.0 server
 │   │   ├── export.py         # `.mcfunction` & Sponge Schematic v2 `.schem` (gzipped NBT)
 │   │   ├── visualizer.py     # 2.5D isometric + layer slicer + waveform/hill-climb HTML viewer
 │   │   └── agent_loop.py     # Autonomous CEGIS verification + hill-climbing synthesis loop
 │   └── tests/
-│       └── test_suite.py     # 17 end-to-end Rust + Python + WASM/Studio + .litematic + MCP + MuJoCo tests
+│       └── test_suite.py     # 19 end-to-end Rust + Python + WASM/Studio + .litematic + Build-to-Code + MCP + MuJoCo tests
 ├── minecraft_bridge/
 │   ├── setup_server.py       # Downloads official Mojang server-1.21.4.jar (SHA-1 verified), writes lab config
 │   ├── bot.js                # Optional Mineflayer stdio JSON-RPC actor (`activate_block`, `block_at`, `entities`)
@@ -403,4 +431,4 @@ rsenginemc/
 
 MIT License. See [LICENSE](LICENSE).
 
-Mojang server jars are downloaded directly by the user via `minecraft_bridge/setup_server.py` under Mojang's EULA, and are never bundled in this repository.
+Mojang client/server jars and official textures are never bundled in this repository — local textures are loaded directly from the user's own Minecraft installation (or user-provided `.zip`/`.jar` resource packs), and Mojang server jars are downloaded by the user via `minecraft_bridge/setup_server.py` under Mojang's EULA.

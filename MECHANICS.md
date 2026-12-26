@@ -1,6 +1,6 @@
-# Minecraft Java Edition 1.21+ Redstone Mechanics Specification
+# RSEngineMC — Minecraft Redstone & 3D Physics Mechanics Specification
 
-RedstoneForge models **vanilla Minecraft Java Edition 1.21+** redstone mechanics at exact **Game-Tick (20 Hz)** granularity — not a simplified 2D boolean abstraction.
+RSEngineMC (package `rsforge`) models **vanilla Minecraft Java Edition 1.21+ (and 7 additional Java/Bedrock profiles)** redstone mechanics at exact **Game-Tick (20 Hz)** granularity — not a simplified 2D boolean abstraction.
 
 ## 1. 3-Phase Game-Tick Execution Order
 
@@ -57,7 +57,7 @@ Every game tick (`1 GT = 50 ms`, `1 Redstone Tick (RT) = 2 GT`) executes in vani
 
 ## 4. Multi-Version & Multi-Edition Rule Profiles (`versions.rs`)
 
-RedstoneForge models **8 distinct Minecraft editions and historical redstone eras**, with every rule flag live-verified against official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4-redstone_experiments`, and Windows **Bedrock Dedicated Server**):
+RSEngineMC models **8 distinct Minecraft editions and historical redstone eras**, with every rule flag live-verified against official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4-redstone_experiments`, and Windows **Bedrock Dedicated Server**):
 
 | Version Profile | QC / 1-RT Spit | Comp Side `RedstoneBlock` | Comp Through-Solid 15 Override | Trapdoor Push / NoteBlock Push | Glass Dust / Transp. Climb Bend | Honey / Bulb Wire Cut | Downward Dust Transparent | Soft Inversion / Dust→Piston |
 |---|---|---|---|---|---|---|---|---|
