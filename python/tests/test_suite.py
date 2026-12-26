@@ -328,25 +328,34 @@ class TestRedstoneForge(unittest.TestCase):
         self.assertGreater(opt["best_impact_pos"][0], 10.0)
 
     def test_11_mujoco_mjcf_compiler_and_coupled_redstone_brain(self) -> None:
-        import mujoco
         from rsforge.mujoco_bridge import (
             build_redstone_cartpole_brain,
             export_mujoco_mjcf,
             run_redstone_mujoco_cartpole,
         )
 
-        # 1. Export Minecraft XOR & piston contraption to MuJoCo MJCF and step physics!
+        # Always verify zero-dependency MJCF compilation and CartPole redstone brain DRC
+        xmls = {}
         for tpl in ("xor_gate", "sand_gravity_door"):
-            c = self.engine.get_template(tpl)
-            xml = export_mujoco_mjcf(c)
+            xml = export_mujoco_mjcf(self.engine.get_template(tpl))
+            self.assertIn("<mujoco", xml)
+            xmls[tpl] = xml
+        brain = build_redstone_cartpole_brain(stages=1, deadzone=0)
+        self.assertTrue(self.engine.drc(brain)["valid"])
+
+        try:
+            import mujoco
+        except ImportError:
+            self.skipTest("optional dependency 'mujoco' is not installed")
+
+        # 1. Step exported Minecraft XOR & piston contraption inside live MuJoCo physics
+        for xml in xmls.values():
             model = mujoco.MjModel.from_xml_string(xml)
             data = mujoco.MjData(model)
             for _ in range(10):
                 mujoco.mj_step(model, data)
 
         # 2. Verify coupled closed-loop Minecraft Redstone Brain balances MuJoCo CartPole!
-        brain = build_redstone_cartpole_brain(stages=1, deadzone=0)
-        self.assertTrue(self.engine.drc(brain)["valid"])
         res = run_redstone_mujoco_cartpole(
             self.engine,
             brain,
