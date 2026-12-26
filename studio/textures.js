@@ -891,6 +891,7 @@ const OFFICIAL_TEX_SPEC = {
   piston_side_x_flip: { path: 'block/piston_side', rot: -90 },
   piston_back: { path: 'block/piston_bottom' },
   piston_inner: { path: 'block/piston_inner' },
+  moving_piston: { path: 'block/piston_side' },
   observer_face: { path: 'block/observer_front' },
   observer_back_off: { path: 'block/observer_back' },
   observer_back_on: { path: 'block/observer_back_on' },

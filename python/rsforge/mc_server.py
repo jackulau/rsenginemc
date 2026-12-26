@@ -416,14 +416,25 @@ def orbit_headed_camera(
         time.sleep(dt)
 
 
+def _fit_mc_text(text: str, max_chars: int) -> str:
+    """Keep Minecraft HUD strings within safe viewport bounds so text never clips at GUI scale 3-4."""
+    s = " ".join(str(text).split())
+    if len(s) <= max_chars:
+        return s
+    return s[: max(1, max_chars - 3)].rstrip() + "..."
+
+
 def show_title(rcon: RconClient, player: str, title: str, subtitle: str, color: str = "aqua") -> None:
-    rcon.command(f"title {player} times 5 32 8")
-    rcon.command(f'title {player} subtitle {json.dumps({"text": subtitle, "color": "gray"})}')
-    rcon.command(f'title {player} title {json.dumps({"text": title, "color": color, "bold": True})}')
+    safe_title = _fit_mc_text(title, 18)
+    safe_sub = _fit_mc_text(subtitle, 32)
+    rcon.command(f"title {player} times 5 30 8")
+    rcon.command(f'title {player} subtitle {json.dumps({"text": safe_sub, "color": "gray"})}')
+    rcon.command(f'title {player} title {json.dumps({"text": safe_title, "color": color})}')
 
 
 def show_actionbar(rcon: RconClient, player: str, text: str, color: str = "green") -> None:
-    rcon.command(f'title {player} actionbar {json.dumps({"text": text, "color": color, "bold": True})}')
+    safe_text = _fit_mc_text(text, 54)
+    rcon.command(f'title {player} actionbar {json.dumps({"text": safe_text, "color": color})}')
 
 
 def start_window_recording(
@@ -994,7 +1005,7 @@ def differential_verify_truth_table(
     if auto_camera:
         frame_headed_camera(rcon, player, circuit, offset)
     if show_hud:
-        show_title(rcon, player, f"VERIFY: {cname}", f"Spec: {spec}", "aqua")
+        show_title(rcon, player, cname.replace("_", " ")[:18], f"Spec: {spec}", "aqua")
 
     if dwell_s > 0:
         # Unfreeze at 20 TPS so the headed Minecraft client smoothly animates levers, dust & pistons!
@@ -1034,14 +1045,14 @@ def differential_verify_truth_table(
             })
 
             if show_hud:
-                in_s = ", ".join(f"{k}={v}" for k, v in vec.items()) or "static"
-                rs_s = ", ".join(f"{k}={rs_outs.get(k, 0)}" for k in mc_outs)
-                mc_s = ", ".join(f"{k}={mc_outs[k]}" for k in mc_outs)
-                tag = "100% MATCH" if agreed else "MISMATCH"
+                in_s = " ".join(f"{k}={v}" for k, v in vec.items()) or "static"
+                rs_s = " ".join(f"{k}={rs_outs.get(k, 0)}" for k in mc_outs)
+                mc_s = " ".join(f"{k}={mc_outs[k]}" for k in mc_outs)
+                tag = "MATCH" if agreed else "DIFF"
                 show_actionbar(
                     rcon,
                     player,
-                    f"[{idx}/{len(combos)}] {cname} ({in_s}) | Rust: {rs_s} | MC: {mc_s} | {tag}",
+                    f"[{idx}/{len(combos)}] {in_s} | Rust {rs_s} | MC {mc_s} | {tag}",
                     "green" if agreed else "red",
                 )
                 if dwell_s > 0:
@@ -1094,7 +1105,7 @@ def differential_verify_pulse_tff(
     if auto_camera:
         frame_headed_camera(rcon, player, circuit, offset)
     if show_hud:
-        show_title(rcon, player, f"VERIFY: {cname}", f"Sequential {pulse_gt}-GT Pulse Test", "gold")
+        show_title(rcon, player, cname.replace("_", " ")[:18], f"{pulse_gt}-GT Pulse Test", "gold")
 
     sess = engine.sim_open(circuit, settle_ticks=settle_ticks)
     sid = int(sess["session_id"])
@@ -1152,7 +1163,7 @@ def differential_verify_pulse_tff(
                 show_actionbar(
                     rcon,
                     player,
-                    f"{cname} pulse #{p_idx} ({pulse_gt} GT) | Rust {output_port}={rs_q} | MC {output_port}={mc_q} | {'100% MATCH' if ok else 'DIFF'}",
+                    f"Pulse #{p_idx} ({pulse_gt}GT) | Rust {output_port}={rs_q} | MC {output_port}={mc_q} | {'MATCH' if ok else 'DIFF'}",
                     "green" if ok else "red",
                 )
     finally:

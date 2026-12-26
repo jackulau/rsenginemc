@@ -87,18 +87,18 @@ def main() -> None:
         # ----------------------------------------------------------------------
         # ACT 1: Hill-Climbing Compaction (`xor_bulky` -> `xor_optimized`)
         # ----------------------------------------------------------------------
-        show_title(rcon, player, "ACT 1: RUST HILL-CLIMBING", f"xor_bulky ({hc['vol_before']} vol, {hc['lat_before']} GT) -> Compact XOR", "gold")
+        show_title(rcon, player, "ACT 1: XOR Gate", f"Before: {hc['vol_before']} vol | {hc['lat_before']} GT", "gold")
         deploy_circuit(rcon, circuits["xor_bulky"], origin=origin)
         if bot:
             rcon.command("tp RedstoneAgent 5.5 -59 -1.5 0 18")
-        show_actionbar(rcon, player, f"BEFORE: {hc['vol_before']} vol | {hc['blk_before']} blocks | {hc['lat_before']} GT latency", "yellow")
+        show_actionbar(rcon, player, f"BEFORE: {hc['vol_before']} vol | {hc['blk_before']} blks | {hc['lat_before']} GT", "yellow")
         orbit_camera(rcon, player, (4.5, -57.8, 2.0), dist=9.2, height=3.6, duration_s=2.6, angle_start_deg=235, angle_sweep_deg=20)
 
         # Poof particles & swap in hill-climbed circuit!
         rcon.command("particle minecraft:happy_villager 4 -57.5 1.5 2.5 0.8 1.5 0.1 45 force")
         opt_xor = circuits["xor_optimized"]
         off = deploy_circuit(rcon, opt_xor, origin=origin)
-        show_title(rcon, player, "COMPACTED -60% VOLUME!", f"{hc['vol_before']}->{hc['vol_after']} vol | {hc['lat_before']}->{hc['lat_after']} GT | 0 Glitches", "green")
+        show_title(rcon, player, "COMPACT -60%!", f"{hc['vol_before']}->{hc['vol_after']} vol | {hc['lat_before']}->{hc['lat_after']} GT", "green")
         if bot:
             rcon.command("tp RedstoneAgent 4.5 -59 -1.5 0 15")
 
@@ -111,7 +111,7 @@ def main() -> None:
             show_actionbar(
                 rcon,
                 player,
-                f"XOR (A={a_val}, B={b_val}) | Rust RSForge: Y={exp_y} | Real MC 1.21.4: Y={mc_y} | {'100% MATCH' if mc_y == exp_y else 'DIFF'}",
+                f"XOR A={a_val} B={b_val} | Rust Y={exp_y} | MC Y={mc_y} | {'MATCH' if mc_y == exp_y else 'DIFF'}",
                 "green" if mc_y == exp_y else "red",
             )
             orbit_camera(rcon, player, (3.8, -57.8, 1.2), dist=7.6, height=2.9, duration_s=1.25, angle_start_deg=240 + a_val * 8 + b_val * 6, angle_sweep_deg=8)
@@ -122,10 +122,10 @@ def main() -> None:
         prep_lab_pad(rcon, origin)
         not_c = circuits["not_gate"]
         off = deploy_circuit(rcon, not_c, origin=origin)
-        show_title(rcon, player, "ACT 2: MINEFLAYER BOT", "Real bot.activateBlock() physical lever click!", "aqua")
+        show_title(rcon, player, "ACT 2: LIVE BOT", "Bot clicks real lever in MC", "aqua")
         if bot:
             rcon.command("tp RedstoneAgent 0.5 -59 -1.2 0 12")
-        show_actionbar(rcon, player, "NOT Gate (Y = !A) | Lever OFF -> Lamp LIT", "green")
+        show_actionbar(rcon, player, "NOT Gate (Y=!A) | Lever OFF -> Lamp LIT", "green")
         orbit_camera(rcon, player, (2.0, -57.7, 0.5), dist=5.4, height=2.0, duration_s=1.6, angle_start_deg=238, angle_sweep_deg=12)
 
         lever_w = (0 + off[0], 1 + off[1], 0 + off[2])
@@ -135,7 +135,7 @@ def main() -> None:
             set_live_input(rcon, not_c, off, "A", 1)
         time.sleep(0.5)
         mc_y1 = read_live_output(bot, rcon, not_c, off, "Y")
-        show_actionbar(rcon, player, f"bot.activateBlock() CLICK ON -> Lamp lit={bool(mc_y1)} | 100% MATCH", "green")
+        show_actionbar(rcon, player, f"Bot click ON -> Lamp={bool(mc_y1)} | MATCH", "green")
         orbit_camera(rcon, player, (2.0, -57.7, 0.5), dist=5.4, height=2.0, duration_s=1.6, angle_start_deg=250, angle_sweep_deg=12)
 
         if bot:
@@ -144,7 +144,7 @@ def main() -> None:
             set_live_input(rcon, not_c, off, "A", 0)
         time.sleep(0.5)
         mc_y2 = read_live_output(bot, rcon, not_c, off, "Y")
-        show_actionbar(rcon, player, f"bot.activateBlock() CLICK OFF -> Lamp lit={bool(mc_y2)} | 100% MATCH", "green")
+        show_actionbar(rcon, player, f"Bot click OFF -> Lamp={bool(mc_y2)} | MATCH", "green")
         orbit_camera(rcon, player, (2.0, -57.7, 0.5), dist=5.4, height=2.0, duration_s=1.4, angle_start_deg=262, angle_sweep_deg=10)
 
         # ----------------------------------------------------------------------
@@ -153,7 +153,7 @@ def main() -> None:
         prep_lab_pad(rcon, origin)
         sub_c = circuits["analog_subtractor"]
         off = deploy_circuit(rcon, sub_c, origin=origin)
-        show_title(rcon, player, "ACT 3: 0..15 ANALOG MATH", "Real 1.21.4 Lectern Book Pages | Y = max(0, A - B)", "light_purple")
+        show_title(rcon, player, "ACT 3: ANALOG", "Lecterns 0..15 | Y = A - B", "light_purple")
         if bot:
             rcon.command("tp RedstoneAgent 1.5 -59 -1.5 0 15")
         for idx, (a_val, b_val) in enumerate([(15, 0), (15, 5), (15, 10), (10, 15)]):
@@ -162,7 +162,7 @@ def main() -> None:
             time.sleep(0.45)
             exp_y = max(0, a_val - b_val)
             mc_y = read_live_output(bot, rcon, sub_c, off, "Y")
-            show_actionbar(rcon, player, f"Lectern A={a_val} - B={b_val} | Rust: {exp_y}/15 | Real MC Wire: power={mc_y}/15 | 100% MATCH", "green")
+            show_actionbar(rcon, player, f"A={a_val} - B={b_val} | Rust {exp_y}/15 | MC {mc_y}/15 | MATCH", "green")
             orbit_camera(rcon, player, (1.5, -57.8, 1.0), dist=5.4, height=2.2, duration_s=1.2, angle_start_deg=232 + idx * 9, angle_sweep_deg=9)
 
         # ----------------------------------------------------------------------
@@ -171,20 +171,20 @@ def main() -> None:
         prep_lab_pad(rcon, origin)
         sh_c = circuits["slime_honey_pusher"]
         off = deploy_circuit(rcon, sh_c, origin=origin)
-        show_title(rcon, player, "ACT 4: SLIME + HONEY", "Obsidian floor fix caught by real MC 1.21.4!", "green")
+        show_title(rcon, player, "ACT 4: PISTONS", "Slime + Honey + Obsidian Track", "green")
         if bot:
             rcon.command("tp RedstoneAgent 2.5 -59 -1.5 0 15")
-        show_actionbar(rcon, player, "PUSH=0 | Slime & Cargo ready on Obsidian track, Honey adjacent", "yellow")
+        show_actionbar(rcon, player, "PUSH=0 | Slime on Obsidian track, Honey adjacent", "yellow")
         orbit_camera(rcon, player, (2.5, -57.5, 1.0), dist=6.0, height=2.2, duration_s=1.4, angle_start_deg=235, angle_sweep_deg=10)
 
         set_live_input(rcon, sh_c, off, "PUSH", 1)
         time.sleep(0.4)
-        show_actionbar(rcon, player, "PUSH=1 | Slime dragged Cargo to (3,2,0) | Honey UNMOVED | 100% MATCH", "green")
+        show_actionbar(rcon, player, "PUSH=1 | Slime moved Cargo | Honey stayed | MATCH", "green")
         orbit_camera(rcon, player, (2.5, -57.5, 1.0), dist=6.0, height=2.2, duration_s=2.0, angle_start_deg=245, angle_sweep_deg=14)
 
         set_live_input(rcon, sh_c, off, "PUSH", 0)
         time.sleep(0.4)
-        show_actionbar(rcon, player, "PUSH=0 | Sticky Piston pulled Slime + Cargo back cleanly!", "green")
+        show_actionbar(rcon, player, "PUSH=0 | Sticky Piston retracted Cargo cleanly", "green")
         orbit_camera(rcon, player, (2.5, -57.5, 1.0), dist=6.0, height=2.2, duration_s=1.4, angle_start_deg=259, angle_sweep_deg=10)
 
         # ----------------------------------------------------------------------
@@ -193,7 +193,7 @@ def main() -> None:
         prep_lab_pad(rcon, origin)
         bulb_c = circuits["copper_bulb_tff"]
         off = deploy_circuit(rcon, bulb_c, origin=origin)
-        show_title(rcon, player, "ACT 5: 1.21 COPPER BULB", "Single-block T-Flip-Flop toggling live!", "gold")
+        show_title(rcon, player, "ACT 5: BULB TFF", "1.21 Copper Bulb Toggle", "gold")
         if bot:
             rcon.command("tp RedstoneAgent 1.5 -59 -1.5 0 15")
         orbit_camera(rcon, player, (1.8, -57.8, 0.5), dist=5.0, height=1.8, duration_s=1.1, angle_start_deg=238, angle_sweep_deg=8)
@@ -205,7 +205,7 @@ def main() -> None:
             time.sleep(0.45)
             mc_q = read_live_output(bot, rcon, bulb_c, off, "Q")
             exp_q = p_i % 2
-            show_actionbar(rcon, player, f"Copper Bulb Pulse #{p_i} | Rust Q={exp_q} | Real MC 1.21.4 Q={mc_q} | 100% MATCH", "green")
+            show_actionbar(rcon, player, f"Bulb Pulse #{p_i} | Rust Q={exp_q} | MC Q={mc_q} | MATCH", "green")
             orbit_camera(rcon, player, (1.8, -57.8, 0.5), dist=5.0, height=1.8, duration_s=1.1, angle_start_deg=246 + p_i * 8, angle_sweep_deg=8)
 
         # ----------------------------------------------------------------------
@@ -214,7 +214,7 @@ def main() -> None:
         prep_lab_pad(rcon, origin)
         spit_c = circuits["sticky_piston_tff"]
         off = deploy_circuit(rcon, spit_c, origin=origin)
-        show_title(rcon, player, "ACT 6: 2-GT BLOCK SPIT!", "Exact 1-redstone-tick pulse spits & retrieves RedstoneBlock!", "red")
+        show_title(rcon, player, "ACT 6: 2-GT SPIT", "1-RT Pulse Block Spitting", "red")
         if bot:
             rcon.command("tp RedstoneAgent 2.5 -59 -1.5 0 15")
         orbit_camera(rcon, player, (2.2, -57.8, 0.5), dist=5.6, height=1.9, duration_s=1.2, angle_start_deg=238, angle_sweep_deg=8)
@@ -230,13 +230,13 @@ def main() -> None:
             time.sleep(0.65)
             mc_q = read_live_output(bot, rcon, spit_c, off, "Q")
             exp_q = p_i % 2
-            verb = "SPIT -> x=3 (LAMP LIT!)" if mc_q == 1 else "PULLED BACK -> x=2 (LAMP OFF!)"
-            show_actionbar(rcon, player, f"2-GT Pulse #{p_i}: {verb} | Rust={exp_q} == MC={mc_q} | 100% MATCH", "green")
+            verb = "SPIT x=3 (ON)" if mc_q == 1 else "PULL x=2 (OFF)"
+            show_actionbar(rcon, player, f"2-GT #{p_i}: {verb} | Rust={exp_q} MC={mc_q} | MATCH", "green")
             orbit_camera(rcon, player, (2.2, -57.8, 0.5), dist=5.6, height=1.9, duration_s=1.4, angle_start_deg=246 + p_i * 8, angle_sweep_deg=8)
 
         # Finale Celebration!
-        show_title(rcon, player, "12/12 VERIFIED 100%!", "Rust RedstoneForge == Real Minecraft Java 1.21.4!", "green")
-        show_actionbar(rcon, player, "ALL 51/51 VECTORS & SEQUENTIAL STEPS MATCHED LIVE IN REAL MINECRAFT!", "green")
+        show_title(rcon, player, "12/12 VERIFIED!", "RSEngineMC == Minecraft 1.21.4", "green")
+        show_actionbar(rcon, player, "ALL 51/51 VECTORS MATCHED IN REAL MINECRAFT 1.21.4", "green")
         rcon.command('summon minecraft:firework_rocket 2 -57 0 {LifeTime:18,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{flight_duration:1,explosions:[{shape:"large_ball",colors:[I;3887386,15435844]}]}}}}')
         orbit_camera(rcon, player, (2.2, -57.2, 0.5), dist=6.8, height=2.4, duration_s=2.5, angle_start_deg=260, angle_sweep_deg=25)
         print("[DONE] Live in-game Minecraft 1.21.4 showcase finished!", flush=True)

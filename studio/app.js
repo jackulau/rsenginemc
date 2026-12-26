@@ -323,14 +323,15 @@ function openCircuit(circuit, { resetCamera = true, actions = null } = {}) {
   state.tlState = opened.state;
   ruler.reset();
 
-  // Update Y-slice range sliders
+  // Update Y-slice range sliders (keep "All" unbounded so newly built blocks above flat floors never clip)
   const ys = (state.tlState.blocks || []).map((b) => b.pos[1]);
   const minY = ys.length ? Math.min(...ys) : 0;
   const maxY = ys.length ? Math.max(...ys) : 10;
-  $('cutMinY').min = minY; $('cutMinY').max = maxY; $('cutMinY').value = minY; $('cutMinYVal').textContent = minY;
-  $('cutMaxY').min = minY; $('cutMaxY').max = maxY; $('cutMaxY').value = maxY; $('cutMaxYVal').textContent = 'All';
-  state.renderer.xray.minY = minY;
-  state.renderer.xray.maxY = maxY;
+  const sliderMaxY = maxY === minY ? minY + 10 : maxY;
+  $('cutMinY').min = minY; $('cutMinY').max = sliderMaxY; $('cutMinY').value = minY; $('cutMinYVal').textContent = minY;
+  $('cutMaxY').min = minY; $('cutMaxY').max = sliderMaxY; $('cutMaxY').value = sliderMaxY; $('cutMaxYVal').textContent = 'All';
+  state.renderer.xray.minY = -Infinity;
+  state.renderer.xray.maxY = Infinity;
 
   renderTimelineState(resetCamera);
   scheduleDecompile(true);
@@ -1930,6 +1931,7 @@ function wireTopbar() {
 
   $('templateSelect').onchange = guard(() => {
     const val = $('templateSelect').value;
+    if (!val) return;
     if (val === '__blank__') {
       const floor = [];
       for (let x = 0; x < 7; x++) for (let z = 0; z < 7; z++) floor.push({ pos: [x, 0, z], type: 'smooth_stone' });
@@ -2205,16 +2207,18 @@ function wireCamera() {
   const syncXray = () => {
     const minY = Number($('cutMinY').value);
     const maxY = Number($('cutMaxY').value);
+    const isAllMin = minY === Number($('cutMinY').min);
+    const isAllMax = maxY === Number($('cutMaxY').max);
     const opacity = (id) => {
       const pct = Number($(id).value);
       $(`${id}Val`).textContent = `${pct}%`;
       return pct / 100;
     };
     $('cutMinYVal').textContent = minY;
-    $('cutMaxYVal').textContent = maxY === Number($('cutMaxY').max) ? 'All' : maxY;
+    $('cutMaxYVal').textContent = isAllMax ? 'All' : maxY;
     state.renderer?.setXray({
-      minY,
-      maxY,
+      minY: isAllMin ? -Infinity : minY,
+      maxY: isAllMax ? Infinity : maxY,
       solidOpacity: opacity('opSolid'),
       containerOpacity: opacity('opContainer'),
       redstoneOpacity: opacity('opRedstone'),

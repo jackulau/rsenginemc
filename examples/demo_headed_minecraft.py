@@ -171,14 +171,14 @@ def main() -> None:
         show_title(
             rcon,
             player,
-            f"HEADED VERIFY: {passed}/{total} PASS",
-            "Rust RedstoneForge == Real Minecraft Java 1.21.4",
+            f"VERIFIED: {passed}/{total}",
+            "RSEngineMC == Minecraft 1.21.4",
             "green" if passed == total else "red",
         )
         show_actionbar(
             rcon,
             player,
-            f"Finished headed verification for {player}: {passed}/{total} circuits matched 100%!",
+            f"Headed verify ({player}): {passed}/{total} circuits matched 100%",
             "green" if passed == total else "red",
         )
         if passed == total:
