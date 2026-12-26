@@ -3,6 +3,14 @@
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem, to_minecraft_blockstate
+from .schematics import (
+    export_litematic,
+    from_minecraft_blockstate,
+    load_any_schematic,
+    load_litematic,
+    load_schem,
+    load_structure_nbt,
+)
 from .mc_server import (
     HeadedVerificationRequiredError,
     MinecraftServer,
@@ -31,6 +39,12 @@ __all__ = [
     "CircuitBuilder",
     "export_mcfunction",
     "export_sponge_schem",
+    "export_litematic",
+    "load_litematic",
+    "load_schem",
+    "load_structure_nbt",
+    "load_any_schematic",
+    "from_minecraft_blockstate",
     "to_minecraft_blockstate",
     "render_html_viewer",
     "HeadedVerificationRequiredError",

@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>RSEngineMC Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237cc4fa' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9zM2.6 4.9L8 8l5.4-3.1M8 8v6.2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+
+<!-- Icon sprite: 16x16 stroke icons, coloured by currentColor. Use via <svg class="i"><use href="#i-name"/></svg> -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z" /><path d="M2.6 4.9L8 8M8 8v6.2M8 8l2.8-1.6" /><circle cx="8" cy="8" r="1.1" fill="currentColor" />
+    </symbol>
+    <symbol id="i-cube" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9zM2.6 4.9L8 8l5.4-3.1M8 8v6.2" />
+    </symbol>
+    <symbol id="i-open" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.9 12V4a1 1 0 0 1 1-1h3l1.6 1.8h5.6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.9a1 1 0 0 1-1-1z" />
+    </symbol>
+    <symbol id="i-export" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.2v7.6M4.9 6.8L8 9.9l3.1-3.1M2.6 11.2v1.6a1 1 0 0 0 1 1h8.8a1 1 0 0 0 1-1v-1.6" />
+    </symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.6 6.4L8 9.8l3.4-3.4" />
+    </symbol>
+    <symbol id="i-interact" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 2.7l10 4.2-4.3 1.6L7 12.9z" />
+    </symbol>
+    <symbol id="i-trace" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="3.6" cy="12" r="1.6" /><circle cx="12.4" cy="4" r="1.6" /><path d="M5.2 12h1.2A1.6 1.6 0 0 0 8 10.4V5.6A1.6 1.6 0 0 1 9.6 4h1.2" />
+    </symbol>
+    <symbol id="i-erase" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8.6 2.9l4.5 4.5a1 1 0 0 1 0 1.4L8.8 13.1H5L2.4 10.5a1 1 0 0 1 0-1.4l4.8-6.2a1 1 0 0 1 1.4 0zM5.1 5.9l5.2 5.4M8.8 13.1h4.8" />
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13.3 9.4A5.6 5.6 0 1 1 6.6 2.7a4.5 4.5 0 0 0 6.7 6.7z" />
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="2.7" /><path d="M8 1.6v1M8 13.4v1M1.6 8h1M13.4 8h1M3.5 3.5l.7.7M11.8 11.8l.7.7M3.5 12.5l.7-.7M11.8 4.2l.7-.7" />
+    </symbol>
+    <symbol id="i-studio" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.6 2.4h4.8l2.2 6H3.4zM8 8.4v5.2M5.2 13.6h5.6" />
+    </symbol>
+    <symbol id="i-panel" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2.8" width="12" height="10.4" rx="1.4" /><path d="M10 2.8v10.4" />
+    </symbol>
+    <symbol id="i-start" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.8 3.6v8.8M12.2 3.8v8.4L6.4 8z" />
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.8 3.8L5.6 8l4.2 4.2" />
+    </symbol>
+    <symbol id="i-forward" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.2 3.8L10.4 8l-4.2 4.2" />
+    </symbol>
+    <symbol id="i-fast-forward" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.6 3.8L7.8 8l-4.2 4.2M8.4 3.8L12.6 8l-4.2 4.2" />
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.2 3.4v9.2L12.4 8z" />
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.2 3.8h.6v8.4h-.6zM10.2 3.8h.6v8.4h-.6z" />
+    </symbol>
+    <symbol id="i-branch" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="4.4" cy="3.6" r="1.6" /><circle cx="4.4" cy="12.4" r="1.6" /><circle cx="11.6" cy="5.4" r="1.6" /><path d="M4.4 5.2v5.6M11.6 7a3 3 0 0 1-3 3H4.4" />
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.2 8.4l3.2 3.2 6.4-6.8" />
+    </symbol>
+    <symbol id="i-grid" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.8 2.8h4v4h-4zM9.2 2.8h4v4h-4zM2.8 9.2h4v4h-4zM9.2 9.2h4v4h-4z" />
+    </symbol>
+    <symbol id="i-record" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="5.4" /><circle cx="8" cy="8" r="1.8" fill="currentColor" />
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="4.4" /><path d="M10.4 10.4L13.8 13.8" />
+    </symbol>
+    <symbol id="i-flask" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 2.2h4M6.8 2.2v3.6L3.2 12.2a1.1 1.1 0 0 0 1 1.6h7.6a1.1 1.1 0 0 0 1-1.6L9.2 5.8V2.2M5 9.6h6" />
+    </symbol>
+  </defs>
+</svg>
+
+<div class="app-shell" id="appShell">
+
+  <!-- TOP BAR -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="i"><use href="#i-logo" /></svg>
+      <span class="brand-name">rsenginemc</span>
+      <span class="brand-version">0.3.0</span>
+    </div>
+
+    <div class="sep"></div>
+
+    <select id="templateSelect" class="topbar-select" title="Circuit template" aria-label="Circuit template"></select>
+    <select id="versionSelect" class="topbar-select" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
+
+    <button id="btnOpenFile" class="ghost" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcfunction, .json) or load a texture pack">
+      <svg class="i"><use href="#i-open" /></svg><span>Import</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
+    </button>
+    <div id="importMenu" class="menu" popover aria-label="Import options">
+      <button data-import="open"><span>Open build</span><code>.litematic .schem .nbt</code></button>
+      <button data-import="merge"><span>Merge / paste build</span><code>+ current world</code></button>
+      <button data-import="pack"><span>Load texture pack</span><code>.zip / .jar</code></button>
+    </div>
+    <input type="file" id="fileInput" accept=".litematic,.schem,.schematic,.nbt,.mcfunction,.json" hidden />
+    <input type="file" id="mergeFileInput" accept=".litematic,.schem,.schematic,.nbt,.mcfunction,.json" hidden />
+    <input type="file" id="packFileInput" accept=".zip,.jar" hidden />
+
+    <button id="btnExport" class="ghost" popovertarget="exportMenu" title="Export the circuit at the current tick">
+      <svg class="i"><use href="#i-export" /></svg><span>Export</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
+    </button>
+    <div id="exportMenu" class="menu" popover aria-label="Export format">
+      <button data-export="litematic"><span>Litematica</span><code>.litematic</code></button>
+      <button data-export="schem"><span>WorldEdit</span><code>.schem</code></button>
+      <button data-export="nbt"><span>Vanilla Structure</span><code>.nbt</code></button>
+      <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
+      <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="segmented" id="toolGroup" role="group" aria-label="Tool">
+      <button class="tool-btn" data-tool="interact" aria-pressed="true" aria-label="Interact" title="Flip levers, cycle repeater delay, toggle comparator mode, inspect blocks (Esc)"><svg class="i"><use href="#i-interact" /></svg><span class="lbl">Interact</span></button>
+      <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
+      <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
+      <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
+    </div>
+
+    <div class="segmented" id="envGroup" role="group" aria-label="Lighting">
+      <button class="env-btn" data-env="dark" aria-pressed="true" aria-label="Dark lighting" title="Dark"><svg class="i"><use href="#i-moon" /></svg></button>
+      <button class="env-btn" data-env="daylight" aria-pressed="false" aria-label="Daylight lighting" title="Daylight"><svg class="i"><use href="#i-sun" /></svg></button>
+      <button class="env-btn" data-env="studio" aria-pressed="false" aria-label="Studio lighting" title="Studio"><svg class="i"><use href="#i-studio" /></svg></button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <span id="backendBadge" class="status mono" hidden></span>
+    <button id="btnTogglePanel" class="ghost icon-only" aria-pressed="true" aria-controls="sidebar" aria-label="Inspector panel" title="Show or hide the inspector panel">
+      <svg class="i"><use href="#i-panel" /></svg>
+    </button>
+  </header>
+
+  <!-- 3D VIEWPORT -->
+  <main class="viewport-wrap" id="viewportWrap" data-tool="interact">
+    <canvas id="viewport3d"></canvas>
+
+    <div class="hud">
+      <div class="hud-row">
+        <div class="hud-chip">
+          <span id="hudCircuitName" class="hud-name">Loading</span>
+          <span id="hudCircuitInfo" class="dim"></span>
+          <span class="hud-branch dim" id="hudBranchWrap" hidden><svg class="i i-sm"><use href="#i-branch" /></svg><span id="hudBranch">Main</span></span>
+        </div>
+        <div class="quick-bar" role="group" aria-label="Quick actions">
+          <button id="btnQuickDrop" class="hud-btn" title="Drop or pick any .litematic, .schem, .schematic, .nbt, .mcfunction or .json build">
+            <svg class="i i-sm"><use href="#i-open" /></svg><span>Drop build</span>
+          </button>
+          <button id="btnQuickSim" class="hud-btn" title="Run or pause simulation (Space)">
+            <svg class="i i-sm"><use href="#i-play" /></svg><span id="quickSimLabel">Simulate</span>
+          </button>
+          <button id="btnQuickTest" class="hud-btn" title="Run automated test suite for this build">
+            <svg class="i i-sm"><use href="#i-flask" /></svg><span id="quickTestLabel">Run tests</span>
+          </button>
+        </div>
+      </div>
+      <div class="hud-row" id="hudInputs" role="group" aria-label="Inputs"></div>
+      <div class="hud-row" id="hudOutputs" role="group" aria-label="Outputs"></div>
+    </div>
+
+    <div class="build-banner" id="buildBanner" hidden>
+      <span id="buildBannerText">Placing Smooth stone</span>
+      <button id="btnRotateBlock" class="sm" title="Rotate placement direction (R)">Rotate (R)</button>
+    </div>
+
+    <div class="hotbar" id="hotbar" role="group" aria-label="Block hotbar">
+      <div class="hotbar-slots" id="hotbarSlots"></div>
+      <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all 1,087 Minecraft 1.21.4 blocks (B)">
+        <svg class="i"><use href="#i-grid" /></svg>
+      </button>
+    </div>
+    <div id="blockMenu" class="block-browser" popover aria-label="Minecraft 1.21.4 block browser">
+      <div class="bb-head">
+        <div class="bb-search-wrap">
+          <svg class="i i-sm"><use href="#i-search" /></svg>
+          <input type="text" id="blockSearchInput" class="bb-search" placeholder="Search 1,087 Minecraft blocks..." spellcheck="false" autocomplete="off" aria-label="Search Minecraft blocks" />
+        </div>
+        <span id="blockBrowserCount" class="bb-count mono">1,087</span>
+      </div>
+      <div class="bb-cats" id="blockCatTabs" role="tablist" aria-label="Block categories">
+        <button data-cat="all" aria-selected="true">All</button>
+        <button data-cat="redstone" aria-selected="false">Redstone</button>
+        <button data-cat="building" aria-selected="false">Building</button>
+        <button data-cat="colored" aria-selected="false">Colored</button>
+        <button data-cat="functional" aria-selected="false">Functional</button>
+        <button data-cat="natural" aria-selected="false">Natural</button>
+      </div>
+      <div class="bb-grid" id="blockBrowserGrid"></div>
+      <div class="bb-foot">
+        <span id="texSourceLabel" class="dim mono">Textures: loading...</span>
+        <button id="btnLoadPackFromBrowser" class="sm">Load pack (.zip/.jar)</button>
+      </div>
+    </div>
+
+    <div class="compass" id="compass" role="group" aria-label="View orientation">
+      <svg class="compass-axes" viewBox="0 0 104 104" aria-hidden="true">
+        <circle class="compass-disc" cx="52" cy="52" r="51.5" />
+        <g id="compassLines"></g>
+      </svg>
+      <button class="compass-iso" id="btnViewIso" aria-label="Isometric view" title="Isometric view"><svg class="i"><use href="#i-cube" /></svg></button>
+    </div>
+
+    <div class="drop-overlay" id="dropOverlay">
+      <div class="drop-title" id="dropTitle">Drop build to open &amp; test</div>
+      <div class="drop-sub" id="dropSub">Hold Shift to merge into current world · Drop .zip / .jar for Minecraft textures</div>
+      <code>.litematic  .schem  .schematic  .nbt  .mcfunction  .json  .zip/.jar</code>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </main>
+
+  <!-- TIMELINE DOCK -->
+  <section class="dock" aria-label="Timeline">
+    <div class="dock-controls">
+      <div class="transport" role="group" aria-label="Playback">
+        <button id="btnReset" aria-label="Jump to start" title="Jump to GT 0"><svg class="i"><use href="#i-start" /></svg></button>
+        <button id="btnStepBack" aria-label="Back 1 game tick" title="Back 1 GT (Left arrow)"><svg class="i"><use href="#i-back" /></svg></button>
+        <button id="btnPlay" class="play" aria-label="Play" title="Play or pause (Space)">
+          <svg class="i i-play"><use href="#i-play" /></svg><svg class="i i-pause"><use href="#i-pause" /></svg>
+        </button>
+        <button id="btnStepFwd" aria-label="Forward 1 game tick" title="Forward 1 GT (Right arrow)"><svg class="i"><use href="#i-forward" /></svg></button>
+        <button id="btnStep10" aria-label="Forward 10 game ticks" title="Forward 10 GT"><svg class="i"><use href="#i-fast-forward" /></svg></button>
+      </div>
+
+      <select id="playSpeed" class="mono" title="Playback rate" aria-label="Playback rate">
+        <option value="2">2 tps</option>
+        <option value="5">5 tps</option>
+        <option value="10">10 tps</option>
+        <option value="20" selected>20 tps</option>
+      </select>
+
+      <input type="range" id="tlScrubber" class="scrubber" min="0" max="20" value="0" aria-label="Timeline position in game ticks" />
+
+      <output class="gt-display mono" id="gtDisplay" title="Game ticks (20 ticks = 1 second, 2 ticks = 1 redstone tick)">Tick 0 / 0</output>
+
+      <label class="branch-field" id="branchField" title="Timeline branch" hidden>
+        <svg class="i"><use href="#i-branch" /></svg>
+        <select id="branchSelect" class="mono" aria-label="Timeline branch"></select>
+      </label>
+
+      <button id="btnClearCausal" class="ghost" aria-label="Clear traces" title="Clear trace lines from the viewport"><svg class="i"><use href="#i-x" /></svg><span class="lbl">Clear traces</span></button>
+    </div>
+
+    <div class="dock-ruler" id="rulerWrap" title="Drag to seek. Bars show update activity per tick.">
+      <canvas id="tickRuler" aria-hidden="true"></canvas>
+    </div>
+
+    <div class="dock-events">
+      <div class="events-summary mono" id="subtickSummary">0 events</div>
+      <div class="events-strip" id="subtickStrip"></div>
+    </div>
+  </section>
+
+  <!-- INSPECTOR SIDEBAR -->
+  <aside class="sidebar" id="sidebar" aria-label="Inspector">
+    <nav class="tab-bar" role="tablist" aria-label="Inspector sections">
+      <button class="tab-btn" role="tab" id="tabbtn-inspector" data-tab="inspector" aria-controls="tab-inspector" aria-selected="true">Inspect</button>
+      <button class="tab-btn" role="tab" id="tabbtn-jit" data-tab="jit" aria-controls="tab-jit" aria-selected="false" tabindex="-1">JIT</button>
+      <button class="tab-btn" role="tab" id="tabbtn-trials" data-tab="trials" aria-controls="tab-trials" aria-selected="false" tabindex="-1">Trials</button>
+      <button class="tab-btn" role="tab" id="tabbtn-ai" data-tab="ai" aria-controls="tab-ai" aria-selected="false" tabindex="-1">Verify</button>
+      <button class="tab-btn" role="tab" id="tabbtn-video" data-tab="video" aria-controls="tab-video" aria-selected="false" tabindex="-1">Camera</button>
+    </nav>
+
+    <!-- INSPECT -->
+    <div class="tab-content" id="tab-inspector" role="tabpanel" aria-labelledby="tabbtn-inspector">
+      <section class="card">
+        <div class="card-title">
+          <h2>Block</h2>
+          <button id="btnTraceSelected" class="sm" title="Trace what caused this block to change"><svg class="i i-sm"><use href="#i-trace" /></svg><span>Trace cause</span></button>
+        </div>
+        <div id="selectedBlockInfo"><p class="hint">Click any block to inspect or adjust it. In Interact mode, click levers to flip, repeaters to set delay (1–4t), and comparators to toggle subtract mode.</p></div>
+        <div id="blockQuickActions" class="block-actions" hidden></div>
+      </section>
+
+      <section class="card" id="inventoryCard" hidden>
+        <div class="card-title">
+          <h2>Inventory</h2>
+          <span id="invMeta" class="meta mono"></span>
+        </div>
+        <div class="inv-grid" id="invGrid"></div>
+        <div class="row">
+          <select id="insertItemType" class="grow" aria-label="Item to insert">
+            <option value="diamond">diamond (64)</option>
+            <option value="cobblestone">cobblestone (64)</option>
+            <option value="diamond_sword">diamond_sword (1)</option>
+            <option value="ender_pearl">ender_pearl (16)</option>
+            <option value="shulker_box">shulker_box (1)</option>
+          </select>
+          <input type="number" id="insertItemCount" class="num" value="1" min="1" max="64" aria-label="Insert count" />
+          <button id="btnInsertItem">Insert</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h2>Drop item</h2></div>
+        <div class="row">
+          <select id="dropItemType" class="grow" aria-label="Item to drop">
+            <option value="diamond">diamond (64)</option>
+            <option value="cobblestone">cobblestone (64)</option>
+            <option value="diamond_sword">diamond_sword (1)</option>
+            <option value="ender_pearl">ender_pearl (16)</option>
+          </select>
+          <input type="number" id="dropItemCount" class="num" value="4" min="1" max="64" aria-label="Drop count" />
+          <button id="btnDropItem">Drop</button>
+        </div>
+        <p class="hint">Spawns an item entity above the selected block, or above the first hopper if nothing is selected.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Causal chain</h2>
+          <span id="causalCount" class="meta mono">0 edges</span>
+        </div>
+        <div class="list-box" id="causalList"></div>
+      </section>
+    </div>
+
+    <!-- JIT -->
+    <div class="tab-content" id="tab-jit" role="tabpanel" aria-labelledby="tabbtn-jit" hidden>
+      <section class="card">
+        <div class="card-title">
+          <h2>Compiled engine</h2>
+          <span id="jitBadge" class="status mono">Idle</span>
+        </div>
+        <p class="hint">Collapses static dust and conductors into a flat 64-slot timing wheel, then checks it against the voxel simulator.</p>
+        <button id="btnJitCompile" class="primary">Compile and benchmark</button>
+        <dl class="kv">
+          <div><dt>Voxel simulator</dt><dd id="jitVoxelTps">--</dd></div>
+          <div><dt>Compiled JIT</dt><dd id="jitFastTps">--</dd></div>
+          <div><dt>Speedup</dt><dd id="jitSpeedup">--</dd></div>
+          <div><dt>Dust collapsed</dt><dd id="jitCollapsed">--</dd></div>
+        </dl>
+        <div id="jitDetail" class="hint mono"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h2>Turbo step</h2></div>
+        <div class="row equal">
+          <button id="btnJitStep1k" class="mono" disabled>+1,000</button>
+          <button id="btnJitStep50k" class="mono" disabled>+50,000</button>
+          <button id="btnJitStep250k" class="mono" disabled>+250,000</button>
+        </div>
+        <pre class="log-box" id="jitLog">Compile a static logic circuit to enable turbo stepping, for example cpu_pipeline_32, xor_gate or ripple_adder_4bit.</pre>
+      </section>
+    </div>
+
+    <!-- TRIALS -->
+    <div class="tab-content" id="tab-trials" role="tabpanel" aria-labelledby="tabbtn-trials" hidden>
+      <section class="card">
+        <div class="card-title">
+          <h2>Trial suite</h2>
+          <div class="segmented sm" role="group" aria-label="Trial editor">
+            <button id="btnTrialModeBlocks" aria-pressed="true">Blocks</button>
+            <button id="btnTrialModeCode" aria-pressed="false">Code</button>
+          </div>
+        </div>
+
+        <div id="trialBlocksPane" class="stack">
+          <div class="row equal">
+            <button id="btnPresetTrials" title="Replace the suite with a preset for this circuit">Preset</button>
+            <button id="btnAddActionBlock">Add action</button>
+            <button id="btnAddAssertBlock">Add assert</button>
+          </div>
+          <div id="visualBlocksList" class="vblock-list"></div>
+        </div>
+
+        <div id="trialCodePane" class="stack" hidden>
+          <textarea id="trialJsonEditor" class="mono" rows="12" spellcheck="false" aria-label="Trial suite JSON"></textarea>
+        </div>
+
+        <div class="row">
+          <label class="field"><span>Replicas</span><input type="number" id="trialReplicas" class="num" value="1" min="1" max="64" title="Repeat the suite with different seeds" /></label>
+          <button id="btnRunTrials" class="primary grow">Run trials</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Results</h2>
+          <span id="trialStats" class="meta mono"></span>
+        </div>
+        <div class="list-box" id="trialResultsList"><p class="hint">Run the suite, then select a result to jump to the tick where it failed.</p></div>
+      </section>
+    </div>
+
+    <!-- VERIFY -->
+    <div class="tab-content" id="tab-ai" role="tabpanel" aria-labelledby="tabbtn-ai" hidden>
+      <section class="card">
+        <div class="card-title"><h2>Formal checks</h2></div>
+        <label class="field"><span>Spec</span><input type="text" id="specInput" class="mono grow" value="Y = A ^ B" spellcheck="false" /></label>
+        <div class="check-grid">
+          <button id="btnVerifyTT">Truth table</button>
+          <button id="btnVerifySat">SAT proof</button>
+          <button id="btnVerifyHazards">Hazards</button>
+          <button id="btnVerifyTile">Tileable</button>
+          <button id="btnCrossVersion" class="wide">Compare 8 versions</button>
+        </div>
+        <pre class="log-box" id="verifyOutput">Choose a check to run it against the spec.</pre>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Compactor</h2>
+          <button id="btnToggleBeforeAfter" class="sm" hidden>Show before</button>
+        </div>
+        <div class="row">
+          <select id="climbObjective" class="grow" aria-label="Objective">
+            <option value="balanced">Balanced</option>
+            <option value="volume">Smallest volume</option>
+            <option value="latency">Lowest latency</option>
+            <option value="glitch_free">Glitch-free</option>
+          </select>
+          <label class="field"><span>Steps</span><input type="number" id="climbSteps" class="num" value="600" min="100" max="3000" step="100" /></label>
+        </div>
+        <button id="btnHillClimb" class="primary">Compact circuit</button>
+        <div id="climbSummary"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Minecraft 1.21.4</h2>
+          <span id="mcStatusBadge" class="status mono">Unchecked</span>
+        </div>
+        <div class="row equal">
+          <button id="btnMcStatus">Check</button>
+          <button id="btnMcDeploy">Paste</button>
+          <button id="btnMcVerify">Verify live</button>
+        </div>
+        <p class="hint">Needs <code>python cli.py studio</code> and a player online in Java 1.21.4.</p>
+      </section>
+    </div>
+
+    <!-- CAMERA -->
+    <div class="tab-content" id="tab-video" role="tabpanel" aria-labelledby="tabbtn-video" hidden>
+      <section class="card">
+        <div class="card-title">
+          <h2>Cutaway</h2>
+          <button id="btnResetXray" class="sm">Reset</button>
+        </div>
+        <div class="slider-row"><label for="cutMaxY">Max Y</label><input type="range" id="cutMaxY" min="0" max="20" value="20" /><output id="cutMaxYVal">All</output></div>
+        <div class="slider-row"><label for="cutMinY">Min Y</label><input type="range" id="cutMinY" min="0" max="20" value="0" /><output id="cutMinYVal">0</output></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h2>Opacity</h2></div>
+        <div class="slider-row"><label for="opSolid">Solid</label><input type="range" id="opSolid" min="0" max="100" value="100" /><output id="opSolidVal">100%</output></div>
+        <div class="slider-row"><label for="opContainer">Containers</label><input type="range" id="opContainer" min="10" max="100" value="100" /><output id="opContainerVal">100%</output></div>
+        <div class="slider-row"><label for="opRedstone">Redstone</label><input type="range" id="opRedstone" min="20" max="100" value="100" /><output id="opRedstoneVal">100%</output></div>
+        <label class="check"><input type="checkbox" id="chkSignalLabels" /><span>Signal strength labels</span></label>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Camera path</h2>
+          <span id="kfCount" class="meta mono">0 keyframes</span>
+        </div>
+        <div class="row equal">
+          <button id="btnAddKeyframe">Add keyframe</button>
+          <button id="btnOrbitPreset">Orbit</button>
+          <button id="btnClearKf">Clear</button>
+        </div>
+        <div class="list-box short" id="kfList"></div>
+        <div class="row between">
+          <label class="field"><span>Seconds</span><input type="number" id="videoDuration" class="num" value="6" min="2" max="30" /></label>
+          <label class="check"><input type="checkbox" id="chkSimDuringRec" checked /><span>Step simulation</span></label>
+        </div>
+        <div class="row equal">
+          <button id="btnPreviewSpline">Preview</button>
+          <button id="btnRecordVideo" class="primary"><svg class="i"><use href="#i-record" /></svg><span>Record .webm</span></button>
+        </div>
+      </section>
+    </div>
+  </aside>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

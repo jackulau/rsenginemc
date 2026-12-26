@@ -1,0 +1,1619 @@
+use std::collections::{BTreeMap, HashMap};
+
+use crate::compiler::{compile_circuit, verify_and_benchmark_jit, CompiledSim};
+use crate::drc::{run_drc_for_version, DrcReport};
+use crate::json::*;
+use crate::library::{get_template, list_templates};
+use crate::optimize::*;
+use crate::sim::{SimEvent, Simulator, SubTickEvent};
+use crate::timeline::{CausalTrace, Timeline, TimelineAction};
+use crate::trials::{run_trials_parallel, TrialAssertion, TrialCase, TrialSuiteReport};
+use crate::types::*;
+use crate::verify::*;
+use crate::versions::MinecraftVersion;
+
+/// Stateful RPC engine shared verbatim between the native stdio CLI (`main.rs`)
+/// and the zero-dependency browser WebAssembly build (`wasm_api.rs`).
+#[derive(Default)]
+pub struct RpcState {
+    pub sessions: HashMap<u64, Simulator>,
+    pub timelines: HashMap<u64, Timeline>,
+    pub jit_sessions: HashMap<u64, CompiledSim>,
+    pub next_id: u64,
+}
+
+impl RpcState {
+    pub fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            timelines: HashMap::new(),
+            jit_sessions: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn handle_line(&mut self, line: &str) -> Json {
+        let req = match Json::parse(line) {
+            Ok(v) => v,
+            Err(e) => return err_resp(None, format!("json parse error: {}", e)),
+        };
+        let id = req.get("id").cloned();
+        let method = match req.get("method").and_then(Json::as_str) {
+            Some(m) => m,
+            None => return err_resp(id, "missing 'method'"),
+        };
+        let params = req.get("params").cloned().unwrap_or_else(Json::obj);
+
+        let res = match method {
+            // === Stateful Co-Simulation Sessions (MuJoCo / RL) ===
+            "sim_open" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let mut sim = Simulator::from_circuit_version(&c, ver);
+                let settle = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or(0);
+                if settle > 0 {
+                    sim.run_until_settled(settle);
+                }
+                let sid = self.alloc_id();
+                let outs = sim.read_outputs();
+                self.sessions.insert(sid, sim);
+                let mut o = Json::obj();
+                o.insert("session_id", Json::Num(sid as f64));
+                o.insert("outputs", map_u8_to_json(&outs));
+                Ok(o)
+            })(),
+            "sim_step" => (|| -> Result<Json, String> {
+                let sid = params.get("session_id").and_then(Json::as_u64).ok_or("missing session_id")?;
+                let sim = self.sessions.get_mut(&sid).ok_or("unknown session_id")?;
+                if let Some(in_map) = params.get("inputs").and_then(Json::as_obj) {
+                    for (k, v) in in_map {
+                        if let Some(val) = v.as_u64() {
+                            let _ = sim.set_input(k, val as u8);
+                        }
+                    }
+                }
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(1);
+                sim.step_ticks(ticks);
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(sim.gt as f64));
+                o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
+                Ok(o)
+            })(),
+            "sim_close" => (|| -> Result<Json, String> {
+                let sid = params.get("session_id").and_then(Json::as_u64).ok_or("missing session_id")?;
+                self.sessions.remove(&sid);
+                let mut o = Json::obj();
+                o.insert("closed", Json::Bool(true));
+                Ok(o)
+            })(),
+
+            // === Deterministic Time-Travel & Sub-Tick Causal Backtrace ===
+            "timeline_open" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let kf_interval = params.get("keyframe_interval").and_then(Json::as_u64).unwrap_or(16);
+                let seed = params.get("bedrock_seed").and_then(Json::as_u64).unwrap_or(0);
+                let mut tl = Timeline::new(c, ver, kf_interval);
+                if seed != 0 {
+                    tl = tl.with_bedrock_seed(seed);
+                }
+                if let Some(arr) = params.get("actions").and_then(Json::as_arr) {
+                    for item in arr {
+                        let gt = item.get("gt").or_else(|| item.get("tick")).and_then(Json::as_u64).unwrap_or(0);
+                        let act = parse_timeline_action(item)?;
+                        tl.input_log.entry(gt).or_default().push(act);
+                    }
+                    if let Some(acts0) = tl.input_log.get(&0).cloned() {
+                        for a in acts0 {
+                            tl.edit_at(0, a);
+                        }
+                    }
+                }
+                let tid = self.alloc_id();
+                let st = timeline_state_to_json(&tl);
+                self.timelines.insert(tid, tl);
+                let mut o = Json::obj();
+                o.insert("timeline_id", Json::Num(tid as f64));
+                o.insert("state", st);
+                Ok(o)
+            })(),
+            "timeline_step" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(1);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.step(ticks);
+                Ok(timeline_state_to_json(tl))
+            })(),
+            "timeline_seek" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let gt = params.get("gt").and_then(Json::as_u64).ok_or("missing gt")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.seek(gt);
+                Ok(timeline_state_to_json(tl))
+            })(),
+            "timeline_edit_at" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let gt = params.get("gt").and_then(Json::as_u64).unwrap_or_else(|| {
+                    self.timelines.get(&tid).map(|t| t.current_gt).unwrap_or(0)
+                });
+                let act_j = params.get("action").unwrap_or(&params);
+                let act = parse_timeline_action(act_j)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let branch_id = tl.edit_at(gt, act);
+                let mut o = Json::obj();
+                o.insert("branch_id", Json::Num(branch_id as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_switch_branch" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let bid = params.get("branch_id").and_then(Json::as_u64).ok_or("missing branch_id")? as usize;
+                let gt = params.get("gt").and_then(Json::as_u64);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.switch_branch(bid, gt)?;
+                Ok(timeline_state_to_json(tl))
+            })(),
+            "timeline_state" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let tl = self.timelines.get(&tid).ok_or("unknown timeline_id")?;
+                Ok(timeline_state_to_json(tl))
+            })(),
+            "timeline_subticks" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let tl = self.timelines.get(&tid).ok_or("unknown timeline_id")?;
+                let gt = params.get("gt").and_then(Json::as_u64).unwrap_or(tl.current_gt);
+                let evs = tl.subticks_at(gt);
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(gt as f64));
+                o.insert("events", Json::Arr(evs.iter().map(subtick_to_json).collect()));
+                Ok(o)
+            })(),
+            "timeline_causal_trace" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let tl = self.timelines.get(&tid).ok_or("unknown timeline_id")?;
+                let gt = params.get("gt").and_then(Json::as_u64).unwrap_or(tl.current_gt);
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let window = params.get("window_gt").and_then(Json::as_u64).unwrap_or(24);
+                let depth = params.get("max_depth").and_then(Json::as_u64).unwrap_or(16) as usize;
+                let trace = tl.causal_backtrace(gt, pos, window, depth);
+                Ok(causal_trace_to_json(&trace))
+            })(),
+            "timeline_close" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                self.timelines.remove(&tid);
+                let mut o = Json::obj();
+                o.insert("closed", Json::Bool(true));
+                Ok(o)
+            })(),
+
+            // === Compiled Redstone JIT Engine ===
+            "jit_compile" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let outcome = compile_circuit(&c, ver);
+                let mut o = Json::obj();
+                o.insert("reason", Json::Str(outcome.reason));
+                if let Some(prog) = outcome.compiled {
+                    let node_count = prog.nodes.len();
+                    let edge_count = prog.edge_count;
+                    let collapsed_dust = prog.collapsed_dust_count;
+                    let jsim = CompiledSim::from_compiled(prog);
+                    let outs = jsim.read_outputs();
+                    let jid = self.alloc_id();
+                    self.jit_sessions.insert(jid, jsim);
+                    o.insert("compiled", Json::Bool(true));
+                    o.insert("jit_id", Json::Num(jid as f64));
+                    o.insert("node_count", Json::Num(node_count as f64));
+                    o.insert("edge_count", Json::Num(edge_count as f64));
+                    o.insert("collapsed_dust", Json::Num(collapsed_dust as f64));
+                    o.insert("outputs", map_u8_to_json(&outs));
+                } else {
+                    o.insert("compiled", Json::Bool(false));
+                }
+                Ok(o)
+            })(),
+            "jit_set_input" => (|| -> Result<Json, String> {
+                let jid = params.get("jit_id").and_then(Json::as_u64).ok_or("missing jit_id")?;
+                let port = params.get("port").and_then(Json::as_str).ok_or("missing port")?;
+                let val = params.get("value").and_then(Json::as_u64).unwrap_or(0) as u8;
+                let jsim = self.jit_sessions.get_mut(&jid).ok_or("unknown jit_id")?;
+                jsim.set_input(port, val)?;
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(jsim.gt as f64));
+                o.insert("outputs", map_u8_to_json(&jsim.read_outputs()));
+                Ok(o)
+            })(),
+            "jit_step" => (|| -> Result<Json, String> {
+                let jid = params.get("jit_id").and_then(Json::as_u64).ok_or("missing jit_id")?;
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(1);
+                let jsim = self.jit_sessions.get_mut(&jid).ok_or("unknown jit_id")?;
+                if let Some(in_map) = params.get("inputs").and_then(Json::as_obj) {
+                    for (k, v) in in_map {
+                        if let Some(val) = v.as_u64() {
+                            let _ = jsim.set_input(k, val as u8);
+                        }
+                    }
+                }
+                jsim.step_ticks(ticks);
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(jsim.gt as f64));
+                o.insert("outputs", map_u8_to_json(&jsim.read_outputs()));
+                Ok(o)
+            })(),
+            "jit_close" => (|| -> Result<Json, String> {
+                let jid = params.get("jit_id").and_then(Json::as_u64).ok_or("missing jit_id")?;
+                self.jit_sessions.remove(&jid);
+                let mut o = Json::obj();
+                o.insert("closed", Json::Bool(true));
+                Ok(o)
+            })(),
+            "jit_benchmark" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(50_000);
+                let rep = verify_and_benchmark_jit(&c, ver, ticks);
+                let mut o = Json::obj();
+                o.insert("compiled", Json::Bool(rep.compiled));
+                o.insert("reason", Json::Str(rep.reason));
+                o.insert("node_count", Json::Num(rep.node_count as f64));
+                o.insert("edge_count", Json::Num(rep.edge_count as f64));
+                o.insert("collapsed_dust", Json::Num(rep.collapsed_dust as f64));
+                o.insert("ticks_benchmarked", Json::Num(rep.ticks_benchmarked as f64));
+                o.insert("voxel_tps", Json::Num(rep.voxel_tps));
+                o.insert("jit_tps", Json::Num(rep.jit_tps));
+                o.insert("speedup_x", Json::Num(rep.speedup_x));
+                o.insert("bit_exact", Json::Bool(rep.bit_exact));
+                o.insert("checks_passed", Json::Num(rep.checks_passed as f64));
+                o.insert("checks_total", Json::Num(rep.checks_total as f64));
+                Ok(o)
+            })(),
+
+            // === Parallel Multi-Core Automated Trials ===
+            "run_trials" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let max_threads = params.get("max_threads").and_then(Json::as_u64).unwrap_or(16) as usize;
+                let trials = parse_trial_cases(params.get("trials").ok_or("missing 'trials'")?)?;
+                let rep = run_trials_parallel(&c, ver, &trials, max_threads);
+                Ok(trial_report_to_json(&rep))
+            })(),
+
+            _ => dispatch_stateless(method, &params),
+        };
+
+        match res {
+            Ok(r) => ok_resp(id, r),
+            Err(e) => err_resp(id, e),
+        }
+    }
+}
+
+fn ok_resp(id: Option<Json>, result: Json) -> Json {
+    let mut o = Json::obj();
+    if let Some(i) = id {
+        o.insert("id", i);
+    }
+    o.insert("ok", Json::Bool(true));
+    o.insert("result", result);
+    o
+}
+
+fn err_resp(id: Option<Json>, msg: impl Into<String>) -> Json {
+    let mut o = Json::obj();
+    if let Some(i) = id {
+        o.insert("id", i);
+    }
+    o.insert("ok", Json::Bool(false));
+    o.insert("error", Json::Str(msg.into()));
+    o
+}
+
+fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
+    match method {
+        "ping" => {
+            let mut o = Json::obj();
+            o.insert("engine", Json::Str("rsforge".into()));
+            o.insert("version", Json::Str("0.3.0".into()));
+            o.insert(
+                "features",
+                Json::Arr(vec![
+                    Json::Str("time_travel".into()),
+                    Json::Str("causal_backtrace".into()),
+                    Json::Str("compiled_jit".into()),
+                    Json::Str("parallel_trials".into()),
+                    Json::Str("storage_tech".into()),
+                    Json::Str("wasm".into()),
+                ]),
+            );
+            o.insert(
+                "minecraft_editions",
+                Json::Arr(
+                    MinecraftVersion::ALL
+                        .iter()
+                        .map(|v| Json::Str(v.as_str().into()))
+                        .collect(),
+                ),
+            );
+            Ok(o)
+        }
+        "list_versions" => {
+            let arr: Vec<Json> = MinecraftVersion::ALL
+                .iter()
+                .map(|v| {
+                    let r = v.rules();
+                    let mut o = Json::obj();
+                    o.insert("version", Json::Str(v.as_str().into()));
+                    o.insert("quasi_connectivity", Json::Bool(r.quasi_connectivity));
+                    o.insert("sticky_piston_spit", Json::Bool(r.sticky_piston_spit));
+                    o.insert("movable_tile_entities", Json::Bool(r.movable_tile_entities));
+                    o.insert("glass_blocks_downward_dust", Json::Bool(r.transparent_blocks_downward_dust));
+                    o.insert("dust_redirects_into_pistons", Json::Bool(r.dust_redirects_into_pistons));
+                    o.insert("comparator_side_redstone_block", Json::Bool(r.comparator_side_redstone_block));
+                    o.insert("comparator_through_solid_override_15", Json::Bool(r.comparator_through_solid_override_15));
+                    o.insert("trapdoor_breaks_when_pushed", Json::Bool(r.trapdoor_breaks_when_pushed));
+                    o.insert("movable_noteblock", Json::Bool(r.movable_noteblock));
+                    o.insert("glass_supports_dust", Json::Bool(r.glass_supports_dust));
+                    o.insert("dust_climb_transparent_bends", Json::Bool(r.dust_climb_transparent_bends));
+                    o.insert("honey_is_conductor", Json::Bool(r.honey_is_conductor));
+                    o.insert("copper_bulb_cuts_wire", Json::Bool(r.copper_bulb_cuts_wire));
+                    o.insert("soft_inversion_piston_torch", Json::Bool(r.soft_inversion_piston_torch));
+                    o.insert("experimental_wire_order", Json::Bool(r.experimental_wire_order));
+                    o.insert("bedrock_random_order", Json::Bool(r.bedrock_random_order));
+                    o.insert("has_copper_bulb", Json::Bool(r.has_copper_bulb));
+                    o
+                })
+                .collect();
+            Ok(Json::Arr(arr))
+        }
+        "list_templates" => {
+            let arr: Vec<Json> = list_templates()
+                .into_iter()
+                .map(|(n, d)| {
+                    let mut o = Json::obj();
+                    o.insert("name", Json::Str(n.into()));
+                    o.insert("description", Json::Str(d.into()));
+                    o
+                })
+                .collect();
+            Ok(Json::Arr(arr))
+        }
+        "get_template" => {
+            let name = params
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("missing 'name'")?;
+            let c = get_template(name)?;
+            Ok(circuit_to_json(&c))
+        }
+        "render_ascii" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut o = Json::obj();
+            o.insert("ascii", Json::Str(c.render_ascii()));
+            o.insert("volume", Json::Num(c.volume() as f64));
+            o.insert("block_count", Json::Num(c.block_count() as f64));
+            o.insert("component_count", Json::Num(c.component_count() as f64));
+            o.insert("resource_cost", Json::Num(c.resource_cost() as f64));
+            Ok(o)
+        }
+        "drc" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            Ok(drc_to_json(&run_drc_for_version(&c, ver)))
+        }
+        "simulate" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(20);
+            let record_frames = params
+                .get("record_frames")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let schedule = parse_schedule(params.get("schedule"))?;
+
+            let mut sim = Simulator::from_circuit_version(&c, ver).with_events(true);
+            if let Some(wt) = params.get("world_time").and_then(Json::as_u64) {
+                sim.set_world_time(wt);
+            }
+            if let Some(init_map) = params.get("inputs").and_then(Json::as_obj) {
+                for (k, v) in init_map {
+                    if let Some(val) = v.as_u64() {
+                        let _ = sim.set_input(k, val as u8);
+                    }
+                }
+            }
+
+            let mut sched_by_gt: BTreeMap<u64, Vec<(String, u8)>> = BTreeMap::new();
+            for (gt, name, val) in schedule {
+                sched_by_gt.entry(gt).or_default().push((name, val));
+            }
+            if let Some(evs) = sched_by_gt.get(&0) {
+                for (name, val) in evs {
+                    let _ = sim.set_input(name, *val);
+                }
+            }
+
+            let mut trace = Vec::new();
+            let mut frames = Vec::new();
+            trace.push(trace_point_to_json(0, &sim.read_outputs()));
+            if record_frames {
+                frames.push(frame_to_json(0, &sim));
+            }
+            for t in 1..=ticks {
+                if let Some(evs) = sched_by_gt.get(&t) {
+                    for (name, val) in evs {
+                        let _ = sim.set_input(name, *val);
+                    }
+                }
+                sim.step_tick();
+                trace.push(trace_point_to_json(t, &sim.read_outputs()));
+                if record_frames {
+                    frames.push(frame_to_json(t, &sim));
+                }
+            }
+
+            let mut final_circuit = c.clone();
+            final_circuit.version = ver;
+            final_circuit.blocks = sim.blocks.clone();
+            final_circuit.inventories = sim.inventories.clone();
+            final_circuit.entities = sim.entities.clone();
+
+            let mut o = Json::obj();
+            o.insert("gt", Json::Num(sim.gt as f64));
+            o.insert("version", Json::Str(ver.as_str().into()));
+            o.insert("quiescent", Json::Bool(sim.is_quiescent()));
+            o.insert("burnout_count", Json::Num(sim.burnout_count as f64));
+            o.insert("items_lost", Json::Num(sim.items_lost as f64));
+            o.insert("water_flood_count", Json::Num(sim.water_floods.len() as f64));
+            o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
+            o.insert("trace", Json::Arr(trace));
+            o.insert(
+                "entities",
+                Json::Arr(sim.entities.iter().map(entity_to_json).collect()),
+            );
+            o.insert(
+                "explosions",
+                Json::Arr(
+                    sim.explosions
+                        .iter()
+                        .map(|ex| {
+                            let mut eo = Json::obj();
+                            eo.insert("gt", Json::Num(ex.gt as f64));
+                            eo.insert("pos", vec3_to_json(ex.pos));
+                            eo.insert("blocks_destroyed", Json::Num(ex.blocks_destroyed as f64));
+                            eo.insert("entities_pushed", Json::Num(ex.entities_pushed as f64));
+                            eo
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "events",
+                Json::Arr(sim.events.iter().map(sim_event_to_json).collect()),
+            );
+            o.insert("final_circuit", circuit_to_json(&final_circuit));
+            if record_frames {
+                o.insert("frames", Json::Arr(frames));
+            }
+            Ok(o)
+        }
+        "verify_truth_table" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
+            let require_drc = params.get("require_drc").and_then(Json::as_bool).unwrap_or(true);
+            let vectors = parse_or_build_vectors(&c, params)?;
+            let rep = verify_truth_table_version(&c, ver, &vectors, settle_ticks, 8, require_drc, 0);
+            Ok(tt_report_to_json(&rep))
+        }
+        "verify_cross_version" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
+            let require_drc = params.get("require_drc").and_then(Json::as_bool).unwrap_or(true);
+            let versions: Vec<MinecraftVersion> = match params.get("versions").and_then(Json::as_arr) {
+                Some(arr) if !arr.is_empty() => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().and_then(MinecraftVersion::from_str))
+                    .collect(),
+                _ => MinecraftVersion::ALL.to_vec(),
+            };
+            let vectors = parse_or_build_vectors(&c, params)?;
+            let rep = verify_cross_version(&c, &vectors, &versions, settle_ticks, require_drc);
+            let mut o = Json::obj();
+            o.insert("all_verified", Json::Bool(rep.all_verified));
+            o.insert(
+                "entries",
+                Json::Arr(
+                    rep.entries
+                        .into_iter()
+                        .map(|e| {
+                            let mut eo = Json::obj();
+                            eo.insert("version", Json::Str(e.version.as_str().into()));
+                            eo.insert("verified", Json::Bool(e.verified));
+                            eo.insert("drc_valid", Json::Bool(e.drc_valid));
+                            eo.insert("drc_errors", Json::Num(e.drc_errors as f64));
+                            eo.insert("accuracy", Json::Num(e.accuracy));
+                            eo.insert("worst_latency_gt", Json::Num(e.worst_latency_gt as f64));
+                            eo.insert("reason", Json::Str(e.reason));
+                            eo
+                        })
+                        .collect(),
+                ),
+            );
+            Ok(o)
+        }
+        "verify_bedrock_determinism" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let trials = params.get("trials").and_then(Json::as_u64).unwrap_or(16) as usize;
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
+            let vectors = parse_or_build_vectors(&c, params)?;
+            let (ok, passed, total) = verify_bedrock_determinism(&c, &vectors, trials, settle_ticks);
+            let mut o = Json::obj();
+            o.insert("deterministic", Json::Bool(ok));
+            o.insert("passed_trials", Json::Num(passed as f64));
+            o.insert("total_trials", Json::Num(total as f64));
+            Ok(o)
+        }
+        "verify_physics" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let schedule = parse_schedule(params.get("schedule"))?;
+            let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(120);
+            let assertions = parse_physics_assertions(params.get("assertions"))?;
+            let rep = verify_physics(&c, &schedule, total_ticks, &assertions);
+            let mut o = Json::obj();
+            o.insert("verified", Json::Bool(rep.verified));
+            o.insert("total_ticks", Json::Num(rep.total_ticks as f64));
+            o.insert("water_floods", Json::Num(rep.water_floods as f64));
+            o.insert("final_outputs", map_u8_to_json(&rep.final_outputs));
+            o.insert(
+                "explosions",
+                Json::Arr(
+                    rep.explosions
+                        .iter()
+                        .map(|ex| {
+                            let mut eo = Json::obj();
+                            eo.insert("gt", Json::Num(ex.gt as f64));
+                            eo.insert("pos", vec3_to_json(ex.pos));
+                            eo.insert("blocks_destroyed", Json::Num(ex.blocks_destroyed as f64));
+                            eo.insert("entities_pushed", Json::Num(ex.entities_pushed as f64));
+                            eo
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "results",
+                Json::Arr(
+                    rep.results
+                        .into_iter()
+                        .map(|r| {
+                            let mut ro = Json::obj();
+                            ro.insert("name", Json::Str(r.name));
+                            ro.insert("passed", Json::Bool(r.passed));
+                            ro.insert("detail", Json::Str(r.detail));
+                            ro
+                        })
+                        .collect(),
+                ),
+            );
+            Ok(o)
+        }
+        "optimize_tnt_cannon" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let fire_port = params.get("fire_port").and_then(Json::as_str).unwrap_or("FIRE");
+            let target = vec3_from_json(params.get("target").ok_or("missing 'target'")?)?;
+            let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(140);
+            let steps = params.get("steps").and_then(Json::as_u64).unwrap_or(40) as usize;
+            let seed = params.get("seed").and_then(Json::as_u64).unwrap_or(42);
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
+            let rep = optimize_tnt_cannon(&c, fire_port, target, total_ticks, steps, seed);
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let elapsed_ms = 0.0;
+            let mut o = Json::obj();
+            o.insert("elapsed_ms", Json::Num(elapsed_ms));
+            o.insert("initial_dist", Json::Num(rep.initial_dist));
+            o.insert("best_dist", Json::Num(rep.best_dist));
+            o.insert("best_impact_pos", vec3_to_json(rep.best_impact_pos));
+            o.insert("self_damage", Json::Num(rep.self_damage as f64));
+            o.insert("evaluations", Json::Num(rep.evaluations as f64));
+            o.insert("best_circuit", circuit_to_json(&rep.best_circuit));
+            Ok(o)
+        }
+        "verify_symbolic_sat" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let spec = params.get("spec").and_then(Json::as_str).ok_or("missing 'spec'")?;
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
+            let rep = verify_symbolic_sat(&c, spec, settle_ticks);
+            let mut o = Json::obj();
+            o.insert("status", Json::Str(rep.status));
+            o.insert("verified", Json::Bool(rep.verified));
+            o.insert("cnf_vars", Json::Num(rep.cnf_vars as f64));
+            o.insert("cnf_clauses", Json::Num(rep.cnf_clauses as f64));
+            o.insert("gate_count", Json::Num(rep.gate_count as f64));
+            o.insert(
+                "cycle_positions",
+                Json::Arr(rep.cycle_positions.into_iter().map(pos_to_json).collect()),
+            );
+            o.insert(
+                "counterexample",
+                match rep.counterexample {
+                    Some(m) => map_u8_to_json(&m),
+                    None => Json::Null,
+                },
+            );
+            o.insert(
+                "sim_confirmed",
+                match rep.sim_confirmed {
+                    Some(b) => Json::Bool(b),
+                    None => Json::Null,
+                },
+            );
+            o.insert("notes", Json::Str(rep.notes));
+            Ok(o)
+        }
+        "verify_fsm" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let fsm_j = params.get("fsm").ok_or("missing 'fsm'")?;
+            let fsm = parse_fsm_spec(fsm_j)?;
+            let max_states = params.get("max_states").and_then(Json::as_u64).unwrap_or(256) as usize;
+            let rep = verify_fsm(&c, &fsm, max_states);
+            let mut o = Json::obj();
+            o.insert("verified", Json::Bool(rep.verified));
+            o.insert("explored_states", Json::Num(rep.explored_states as f64));
+            o.insert("checked_transitions", Json::Num(rep.checked_transitions as f64));
+            o.insert("burnout_count", Json::Num(rep.burnout_count as f64));
+            o.insert(
+                "counterexample_path",
+                Json::Arr(rep.counterexample_path.into_iter().map(Json::Str).collect()),
+            );
+            o.insert(
+                "failure_reason",
+                match rep.failure_reason {
+                    Some(s) => Json::Str(s),
+                    None => Json::Null,
+                },
+            );
+            Ok(o)
+        }
+        "verify_temporal" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let schedule = parse_schedule(params.get("schedule"))?;
+            let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(60);
+            let props = parse_temporal_props(params.get("properties"))?;
+            let rep = verify_temporal(&c, &schedule, total_ticks, &props);
+            let mut o = Json::obj();
+            o.insert("verified", Json::Bool(rep.verified));
+            o.insert("total_ticks", Json::Num(rep.total_ticks as f64));
+            o.insert(
+                "results",
+                Json::Arr(
+                    rep.results
+                        .into_iter()
+                        .map(|r| {
+                            let mut ro = Json::obj();
+                            ro.insert("name", Json::Str(r.name));
+                            ro.insert("passed", Json::Bool(r.passed));
+                            ro.insert("detail", Json::Str(r.detail));
+                            ro
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "trace",
+                Json::Arr(rep.trace.iter().map(|(t, m)| trace_point_to_json(*t, m)).collect()),
+            );
+            Ok(o)
+        }
+        "verify_hazards" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
+            let all_pairs = params.get("all_pairs").and_then(Json::as_bool).unwrap_or(false);
+            let rep = verify_hazards(&c, settle_ticks, all_pairs);
+            let mut o = Json::obj();
+            o.insert("glitch_free", Json::Bool(rep.glitch_free));
+            o.insert("transitions_tested", Json::Num(rep.transitions_tested as f64));
+            o.insert("hazard_count", Json::Num(rep.hazard_count as f64));
+            o.insert(
+                "hazards",
+                Json::Arr(
+                    rep.hazards
+                        .into_iter()
+                        .take(16)
+                        .map(|h| {
+                            let mut ho = Json::obj();
+                            ho.insert("from", map_u8_to_json(&h.from_inputs));
+                            ho.insert("to", map_u8_to_json(&h.to_inputs));
+                            ho.insert("output", Json::Str(h.output_port));
+                            ho.insert("kind", Json::Str(h.hazard_kind));
+                            ho.insert("transitions", Json::Num(h.transitions as f64));
+                            ho.insert(
+                                "waveform",
+                                Json::Arr(h.waveform.into_iter().map(|v| Json::Num(v as f64)).collect()),
+                            );
+                            ho
+                        })
+                        .collect(),
+                ),
+            );
+            Ok(o)
+        }
+        "verify_tileable" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let stride = match params.get("stride").and_then(Json::as_arr) {
+                Some(a) if a.len() == 3 => (
+                    a[0].as_i64().unwrap_or(0) as i32,
+                    a[1].as_i64().unwrap_or(0) as i32,
+                    a[2].as_i64().unwrap_or(1) as i32,
+                ),
+                _ => (0, 0, 1),
+            };
+            let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or(20);
+            let rep = verify_tileable(&c, stride, settle_ticks);
+            let mut o = Json::obj();
+            o.insert("tileable", Json::Bool(rep.tileable));
+            o.insert(
+                "stride",
+                Json::Arr(vec![
+                    Json::Num(rep.stride.0 as f64),
+                    Json::Num(rep.stride.1 as f64),
+                    Json::Num(rep.stride.2 as f64),
+                ]),
+            );
+            o.insert(
+                "geometric_collisions",
+                Json::Arr(rep.geometric_collisions.into_iter().map(pos_to_json).collect()),
+            );
+            o.insert("crosstalk_detected", Json::Bool(rep.crosstalk_detected));
+            o.insert("cases_tested", Json::Num(rep.cases_tested as f64));
+            o.insert(
+                "crosstalk_witness",
+                match rep.crosstalk_witness {
+                    Some(s) => Json::Str(s),
+                    None => Json::Null,
+                },
+            );
+            o.insert(
+                "leaked_positions",
+                Json::Arr(rep.leaked_positions.into_iter().map(pos_to_json).collect()),
+            );
+            Ok(o)
+        }
+        "hill_climb" | "optimize" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let vectors = parse_or_build_vectors(&c, params)?;
+            let mut cfg = OptimizeConfig::default();
+            if let Some(s) = params.get("strategy").and_then(Json::as_str) {
+                cfg.strategy = SearchStrategy::from_str(s);
+            }
+            if let Some(obj) = params.get("objective").and_then(Json::as_str) {
+                cfg.objective = Objective::from_str(obj);
+            }
+            if let Some(steps) = params.get("steps").and_then(Json::as_u64) {
+                cfg.steps = steps as usize;
+            }
+            if let Some(r) = params.get("restarts").and_then(Json::as_u64) {
+                cfg.restarts = r as usize;
+            }
+            if let Some(seed) = params.get("seed").and_then(Json::as_u64) {
+                cfg.seed = seed;
+            }
+            if let Some(st) = params.get("settle_ticks").and_then(Json::as_u64) {
+                cfg.settle_ticks = st;
+            }
+            if let Some(drc) = params.get("enforce_drc").and_then(Json::as_bool) {
+                cfg.enforce_drc = drc;
+            }
+            if let Some(aa) = params.get("allow_analog").and_then(Json::as_bool) {
+                cfg.allow_analog = aa;
+            }
+            if let Some(eb) = params.get("editable_bounds") {
+                if let (Some(mn), Some(mx)) = (eb.get("min"), eb.get("max")) {
+                    cfg.editable_bounds = Some(Bounds::new(pos_from_json(mn)?, pos_from_json(mx)?));
+                }
+            }
+            if let Some(ts) = params.get("tile_stride").and_then(Json::as_arr) {
+                if ts.len() == 3 {
+                    cfg.tile_stride = Some((
+                        ts[0].as_i64().unwrap_or(0) as i32,
+                        ts[1].as_i64().unwrap_or(0) as i32,
+                        ts[2].as_i64().unwrap_or(1) as i32,
+                    ));
+                }
+            }
+            if let Some(vs) = params.get("versions").and_then(Json::as_arr) {
+                cfg.target_versions = vs
+                    .iter()
+                    .filter_map(|v| v.as_str().and_then(MinecraftVersion::from_str))
+                    .collect();
+            } else if let Some(v) = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+            {
+                cfg.target_versions = vec![v];
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
+            let rep = optimize_circuit(&c, &vectors, &cfg);
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let elapsed_ms = 0.0;
+
+            let mut o = Json::obj();
+            o.insert("elapsed_ms", Json::Num(elapsed_ms));
+            o.insert("evaluations", Json::Num(rep.evaluations as f64));
+            o.insert("accepted_moves", Json::Num(rep.accepted_moves as f64));
+            o.insert("pruned_blocks", Json::Num(rep.pruned_blocks as f64));
+            o.insert("initial_metrics", eval_metrics_to_json(&rep.initial_metrics));
+            o.insert("best_metrics", eval_metrics_to_json(&rep.best_metrics));
+            o.insert("best_circuit", circuit_to_json(&rep.best_circuit));
+            o.insert(
+                "history",
+                Json::Arr(
+                    rep.history
+                        .into_iter()
+                        .map(|h| {
+                            let mut ho = Json::obj();
+                            ho.insert("step", Json::Num(h.step as f64));
+                            ho.insert("score", Json::Num(h.score));
+                            ho.insert("verified", Json::Bool(h.verified));
+                            ho.insert("accuracy", Json::Num(h.accuracy));
+                            ho.insert("volume", Json::Num(h.volume as f64));
+                            ho.insert("worst_latency_gt", Json::Num(h.worst_latency_gt as f64));
+                            ho.insert("component_count", Json::Num(h.component_count as f64));
+                            ho
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "pareto_front",
+                Json::Arr(
+                    rep.pareto_front
+                        .into_iter()
+                        .map(|p| {
+                            let mut po = Json::obj();
+                            po.insert("volume", Json::Num(p.volume as f64));
+                            po.insert("worst_latency_gt", Json::Num(p.worst_latency_gt as f64));
+                            po.insert("component_count", Json::Num(p.component_count as f64));
+                            po.insert("resource_cost", Json::Num(p.resource_cost as f64));
+                            po
+                        })
+                        .collect(),
+                ),
+            );
+            Ok(o)
+        }
+        other => Err(format!("unknown method '{}'", other)),
+    }
+}
+
+fn timeline_state_to_json(tl: &Timeline) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(tl.current_gt as f64));
+    o.insert("max_gt", Json::Num(tl.max_gt as f64));
+    o.insert("active_branch", Json::Num(tl.active_branch as f64));
+    o.insert("keyframe_count", Json::Num(tl.keyframes.len() as f64));
+    o.insert("version", Json::Str(tl.version.as_str().into()));
+    o.insert("quiescent", Json::Bool(tl.sim.is_quiescent()));
+    o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
+    o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
+    o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
+
+    let mut blocks = Vec::with_capacity(tl.sim.blocks.len());
+    for (&pos, blk) in &tl.sim.blocks {
+        let mut b = block_to_json(blk);
+        b.insert("pos", pos_to_json(pos));
+        blocks.push(b);
+    }
+    o.insert("blocks", Json::Arr(blocks));
+    o.insert(
+        "entities",
+        Json::Arr(tl.sim.entities.iter().map(entity_to_json).collect()),
+    );
+    let invs: Vec<Json> = tl
+        .sim
+        .inventories
+        .iter()
+        .map(|(&pos, inv)| {
+            let mut io = inventory_to_json(inv);
+            io.insert("pos", pos_to_json(pos));
+            io
+        })
+        .collect();
+    o.insert("inventories", Json::Arr(invs));
+    o.insert(
+        "branches",
+        Json::Arr(
+            tl.branches
+                .iter()
+                .map(|b| {
+                    let mut bo = Json::obj();
+                    bo.insert("id", Json::Num(b.id as f64));
+                    bo.insert("name", Json::Str(b.name.clone()));
+                    bo.insert("forked_from", Json::Num(b.forked_from_branch as f64));
+                    bo.insert("forked_at_gt", Json::Num(b.forked_at_gt as f64));
+                    bo.insert("max_gt", Json::Num(b.max_gt as f64));
+                    bo
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "edit_ticks",
+        Json::Arr(tl.input_log.keys().map(|&k| Json::Num(k as f64)).collect()),
+    );
+    o
+}
+
+fn subtick_to_json(ev: &SubTickEvent) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(ev.gt as f64));
+    o.insert("subtick", Json::Num(ev.subtick as f64));
+    o.insert("phase", Json::Num(ev.phase as f64));
+    o.insert("pos", pos_to_json(ev.pos));
+    o.insert("kind", Json::Str(ev.kind.clone()));
+    o.insert("detail", Json::Str(ev.detail.clone()));
+    o.insert("causes", Json::Arr(ev.causes.iter().map(|&p| pos_to_json(p)).collect()));
+    o
+}
+
+fn causal_trace_to_json(tr: &CausalTrace) -> Json {
+    let mut o = Json::obj();
+    o.insert("target_gt", Json::Num(tr.target_gt as f64));
+    o.insert("target_pos", pos_to_json(tr.target_pos));
+    o.insert("events", Json::Arr(tr.events.iter().map(subtick_to_json).collect()));
+    o.insert(
+        "edges",
+        Json::Arr(
+            tr.edges
+                .iter()
+                .map(|e| {
+                    let mut eo = Json::obj();
+                    eo.insert("from_gt", Json::Num(e.from_gt as f64));
+                    eo.insert("from_pos", pos_to_json(e.from_pos));
+                    eo.insert("to_gt", Json::Num(e.to_gt as f64));
+                    eo.insert("to_pos", pos_to_json(e.to_pos));
+                    eo.insert("kind", Json::Str(e.kind.clone()));
+                    eo.insert("detail", Json::Str(e.detail.clone()));
+                    eo
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "root_causes",
+        Json::Arr(
+            tr.root_causes
+                .iter()
+                .map(|(gt, pos, desc)| {
+                    let mut ro = Json::obj();
+                    ro.insert("gt", Json::Num(*gt as f64));
+                    ro.insert("pos", pos_to_json(*pos));
+                    ro.insert("detail", Json::Str(desc.clone()));
+                    ro
+                })
+                .collect(),
+        ),
+    );
+    o
+}
+
+fn parse_timeline_action(j: &Json) -> Result<TimelineAction, String> {
+    let kind = j.get("type").and_then(Json::as_str).unwrap_or("set_input");
+    match kind {
+        "set_input" | "input" => Ok(TimelineAction::SetInput {
+            port: j.get("port").and_then(Json::as_str).ok_or("action missing 'port'")?.into(),
+            value: j.get("value").and_then(Json::as_u64).unwrap_or(0) as u8,
+        }),
+        "set_block" | "block" => {
+            let pos = pos_from_json(j.get("pos").ok_or("set_block missing 'pos'")?)?;
+            let blk = block_from_json(j.get("block").ok_or("set_block missing 'block'")?)?;
+            Ok(TimelineAction::SetBlock { pos, block: blk })
+        }
+        "trigger_update" | "update" => {
+            let pos = pos_from_json(j.get("pos").ok_or("trigger_update missing 'pos'")?)?;
+            Ok(TimelineAction::TriggerUpdate { pos })
+        }
+        "insert_item" => {
+            let pos = pos_from_json(j.get("pos").ok_or("insert_item missing 'pos'")?)?;
+            let item = j.get("item").and_then(Json::as_str).unwrap_or("diamond").into();
+            let count = j.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+            let max_stack = j.get("max_stack").and_then(Json::as_u64).unwrap_or(0) as u8;
+            Ok(TimelineAction::InsertItem {
+                pos,
+                item,
+                count,
+                max_stack,
+            })
+        }
+        "spawn_item" => {
+            let pos = vec3_from_json(j.get("pos").ok_or("spawn_item missing 'pos'")?)?;
+            let vel = j.get("vel").map(vec3_from_json).transpose()?.unwrap_or([0.0, 0.0, 0.0]);
+            let item = j.get("item").and_then(Json::as_str).unwrap_or("diamond").into();
+            let count = j.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+            Ok(TimelineAction::SpawnItem { pos, vel, item, count })
+        }
+        other => Err(format!("unknown timeline action '{}'", other)),
+    }
+}
+
+fn parse_trial_cases(j: &Json) -> Result<Vec<TrialCase>, String> {
+    let arr = j.as_arr().ok_or("'trials' must be an array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(Json::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("trial_{}", idx + 1));
+        let seed = item.get("seed").and_then(Json::as_u64).unwrap_or(0);
+        let total_ticks = item.get("total_ticks").and_then(Json::as_u64).unwrap_or(40);
+        let mut actions: BTreeMap<u64, Vec<TimelineAction>> = BTreeMap::new();
+        if let Some(acts) = item.get("actions").and_then(Json::as_arr) {
+            for a in acts {
+                let gt = a.get("gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(0);
+                actions.entry(gt).or_default().push(parse_timeline_action(a)?);
+            }
+        }
+        let mut assertions = Vec::new();
+        if let Some(as_arr) = item.get("assertions").and_then(Json::as_arr) {
+            for a in as_arr {
+                let kind = a.get("type").and_then(Json::as_str).ok_or("assertion missing 'type'")?;
+                let aname = a.get("name").and_then(Json::as_str).unwrap_or(kind).to_string();
+                match kind {
+                    "output_equals" => assertions.push(TrialAssertion::OutputEquals {
+                        name: aname,
+                        port: a.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                        expected: a.get("expected").and_then(Json::as_u64).unwrap_or(0) as u8,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "output_never" => assertions.push(TrialAssertion::OutputNever {
+                        name: aname,
+                        port: a.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                        forbidden: a.get("forbidden").and_then(Json::as_u64).unwrap_or(1) as u8,
+                    }),
+                    "no_burnout" => assertions.push(TrialAssertion::NoBurnout { name: aname }),
+                    "no_water_flood" => assertions.push(TrialAssertion::NoWaterFlood { name: aname }),
+                    "no_item_loss" => assertions.push(TrialAssertion::NoItemLoss { name: aname }),
+                    "container_has_item" => assertions.push(TrialAssertion::ContainerHasItem {
+                        name: aname,
+                        pos: pos_from_json(a.get("pos").ok_or("missing pos")?)?,
+                        item: a.get("item").and_then(Json::as_str).unwrap_or("diamond").into(),
+                        min_count: a.get("min_count").and_then(Json::as_u64).unwrap_or(1) as u16,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "container_total" => assertions.push(TrialAssertion::ContainerTotal {
+                        name: aname,
+                        pos: pos_from_json(a.get("pos").ok_or("missing pos")?)?,
+                        min_count: a.get("min_count").and_then(Json::as_u64).unwrap_or(0) as u16,
+                        max_count: a.get("max_count").and_then(Json::as_u64).unwrap_or(u16::MAX as u64) as u16,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "block_kind_at" => assertions.push(TrialAssertion::BlockKindAt {
+                        name: aname,
+                        pos: pos_from_json(a.get("pos").ok_or("missing pos")?)?,
+                        expected_kind: a.get("expected_kind").and_then(Json::as_str).ok_or("missing expected_kind")?.into(),
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "quiescent_by" => assertions.push(TrialAssertion::QuiescentBy {
+                        name: aname,
+                        max_gt: a.get("max_gt").and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    other => return Err(format!("unknown trial assertion '{}'", other)),
+                }
+            }
+        }
+        out.push(TrialCase {
+            name,
+            seed,
+            total_ticks,
+            actions,
+            assertions,
+        });
+    }
+    Ok(out)
+}
+
+fn trial_report_to_json(rep: &TrialSuiteReport) -> Json {
+    let mut o = Json::obj();
+    o.insert("total", Json::Num(rep.total as f64));
+    o.insert("passed", Json::Num(rep.passed as f64));
+    o.insert("failed", Json::Num(rep.failed as f64));
+    o.insert("threads_used", Json::Num(rep.threads_used as f64));
+    o.insert("elapsed_ms", Json::Num(rep.elapsed_ms));
+    o.insert(
+        "outcomes",
+        Json::Arr(
+            rep.outcomes
+                .iter()
+                .map(|tr| {
+                    let mut to = Json::obj();
+                    to.insert("name", Json::Str(tr.name.clone()));
+                    to.insert("seed", Json::Num(tr.seed as f64));
+                    to.insert("passed", Json::Bool(tr.passed));
+                    to.insert(
+                        "fail_gt",
+                        match tr.fail_gt {
+                            Some(g) => Json::Num(g as f64),
+                            None => Json::Null,
+                        },
+                    );
+                    to.insert(
+                        "failed_assertion",
+                        match &tr.failed_assertion {
+                            Some(s) => Json::Str(s.clone()),
+                            None => Json::Null,
+                        },
+                    );
+                    to.insert("detail", Json::Str(tr.detail.clone()));
+                    to.insert("final_outputs", map_u8_to_json(&tr.final_outputs));
+                    to.insert("burnout_count", Json::Num(tr.burnout_count as f64));
+                    to.insert("items_lost", Json::Num(tr.items_lost as f64));
+                    to
+                })
+                .collect(),
+        ),
+    );
+    o
+}
+
+fn parse_or_build_vectors(circuit: &Circuit, params: &Json) -> Result<Vec<TestVector>, String> {
+    if let Some(arr) = params.get("vectors").and_then(Json::as_arr) {
+        let mut vecs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let mut inputs = BTreeMap::new();
+            let mut expected = BTreeMap::new();
+            if let Some(im) = item.get("inputs").and_then(Json::as_obj) {
+                for (k, v) in im {
+                    inputs.insert(k.clone(), v.as_u64().unwrap_or(0) as u8);
+                }
+            }
+            if let Some(em) = item.get("expected").and_then(Json::as_obj) {
+                for (k, v) in em {
+                    expected.insert(k.clone(), v.as_u64().unwrap_or(0) as u8);
+                }
+            }
+            vecs.push(TestVector { inputs, expected });
+        }
+        return Ok(vecs);
+    }
+    let spec = params
+        .get("spec")
+        .and_then(Json::as_str)
+        .ok_or("provide either 'spec' or 'vectors'")?;
+    let analog_vals: Option<Vec<u8>> = params
+        .get("analog_values")
+        .and_then(Json::as_arr)
+        .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u8)).collect());
+    build_vectors_from_spec(circuit, spec, analog_vals.as_deref())
+}
+
+fn parse_schedule(j: Option<&Json>) -> Result<Vec<(u64, String, u8)>, String> {
+    let mut out = Vec::new();
+    let Some(arr) = j.and_then(Json::as_arr) else {
+        return Ok(out);
+    };
+    for item in arr {
+        let tick = item
+            .get("tick")
+            .or_else(|| item.get("gt"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let port = item
+            .get("port")
+            .and_then(Json::as_str)
+            .ok_or("schedule item missing 'port'")?;
+        let val = item.get("value").and_then(Json::as_u64).unwrap_or(0) as u8;
+        out.push((tick, port.to_string(), val));
+    }
+    Ok(out)
+}
+
+fn parse_fsm_spec(j: &Json) -> Result<FsmSpec, String> {
+    let initial_state = j.get("initial_state").and_then(Json::as_str).unwrap_or("S0").to_string();
+    let settle_ticks = j.get("settle_ticks").and_then(Json::as_u64).unwrap_or(20);
+    let initial_inputs = json_to_u8_map(j.get("initial_inputs"));
+    let initial_expected_outputs = json_to_u8_map(j.get("initial_expected_outputs"));
+
+    let mut transitions = Vec::new();
+    if let Some(arr) = j.get("transitions").and_then(Json::as_arr) {
+        for tr in arr {
+            let from_state = tr.get("from").and_then(Json::as_str).ok_or("transition missing 'from'")?.to_string();
+            let to_state = tr.get("to").and_then(Json::as_str).ok_or("transition missing 'to'")?.to_string();
+            let event_name = tr.get("event").and_then(Json::as_str).unwrap_or("step").to_string();
+            let expected_outputs = json_to_u8_map(tr.get("expected"));
+            let act_j = tr.get("action").ok_or("transition missing 'action'")?;
+            let action = match act_j.get("type").and_then(Json::as_str).unwrap_or("set") {
+                "pulse" => InputAction::Pulse {
+                    port: act_j.get("port").and_then(Json::as_str).ok_or("pulse missing 'port'")?.to_string(),
+                    high_val: act_j.get("high").and_then(Json::as_u64).unwrap_or(1) as u8,
+                    low_val: act_j.get("low").and_then(Json::as_u64).unwrap_or(0) as u8,
+                    duration_gt: act_j.get("duration_gt").and_then(Json::as_u64).unwrap_or(2),
+                },
+                "wait" => InputAction::Wait(act_j.get("ticks").and_then(Json::as_u64).unwrap_or(4)),
+                _ => InputAction::Set(json_to_u8_map(act_j.get("inputs"))),
+            };
+            transitions.push(FsmTransitionSpec {
+                from_state,
+                event_name,
+                action,
+                to_state,
+                expected_outputs,
+            });
+        }
+    }
+    Ok(FsmSpec {
+        initial_state,
+        initial_inputs,
+        initial_expected_outputs,
+        settle_ticks,
+        transitions,
+    })
+}
+
+fn parse_temporal_props(j: Option<&Json>) -> Result<Vec<TemporalProp>, String> {
+    let mut out = Vec::new();
+    let Some(arr) = j.and_then(Json::as_arr) else {
+        return Ok(out);
+    };
+    for p in arr {
+        let kind = p.get("type").and_then(Json::as_str).ok_or("prop missing 'type'")?;
+        let name = p.get("name").and_then(Json::as_str).unwrap_or(kind).to_string();
+        match kind {
+            "always" => out.push(TemporalProp::Always {
+                name,
+                port: p.get("port").and_then(Json::as_str).ok_or("always missing port")?.into(),
+                op: CmpOp::from_str(p.get("op").and_then(Json::as_str).unwrap_or("==")).ok_or("bad op")?,
+                value: p.get("value").and_then(Json::as_u64).unwrap_or(0) as u8,
+                start_gt: p.get("start_gt").and_then(Json::as_u64).unwrap_or(0),
+            }),
+            "never_both" => out.push(TemporalProp::NeverBoth {
+                name,
+                port_a: p.get("port_a").and_then(Json::as_str).ok_or("missing port_a")?.into(),
+                port_b: p.get("port_b").and_then(Json::as_str).ok_or("missing port_b")?.into(),
+            }),
+            "eventually" => out.push(TemporalProp::Eventually {
+                name,
+                port: p.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                op: CmpOp::from_str(p.get("op").and_then(Json::as_str).unwrap_or("==")).ok_or("bad op")?,
+                value: p.get("value").and_then(Json::as_u64).unwrap_or(1) as u8,
+                within_gt: p.get("within_gt").and_then(Json::as_u64).unwrap_or(20),
+            }),
+            "stable_after" => out.push(TemporalProp::StableAfter {
+                name,
+                port: p.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                value: p.get("value").and_then(Json::as_u64).unwrap_or(1) as u8,
+                after_gt: p.get("after_gt").and_then(Json::as_u64).unwrap_or(10),
+            }),
+            "no_burnout" => out.push(TemporalProp::NoBurnout { name }),
+            "clock_period" => out.push(TemporalProp::ClockPeriod {
+                name,
+                port: p.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                min_period_gt: p.get("min_period_gt").and_then(Json::as_u64).unwrap_or(4),
+                max_period_gt: p.get("max_period_gt").and_then(Json::as_u64).unwrap_or(40),
+                min_cycles: p.get("min_cycles").and_then(Json::as_u64).unwrap_or(2) as usize,
+            }),
+            "block_kind_at" => out.push(TemporalProp::BlockKindAt {
+                name,
+                tick: p.get("tick").and_then(Json::as_u64).unwrap_or(0),
+                pos: pos_from_json(p.get("pos").ok_or("missing pos")?)?,
+                expected_kind: p.get("expected_kind").and_then(Json::as_str).ok_or("missing expected_kind")?.into(),
+            }),
+            other => return Err(format!("unknown temporal prop '{}'", other)),
+        }
+    }
+    Ok(out)
+}
+
+fn json_to_u8_map(j: Option<&Json>) -> BTreeMap<String, u8> {
+    let mut m = BTreeMap::new();
+    if let Some(o) = j.and_then(Json::as_obj) {
+        for (k, v) in o {
+            m.insert(k.clone(), v.as_u64().unwrap_or(0) as u8);
+        }
+    }
+    m
+}
+
+fn map_u8_to_json(m: &BTreeMap<String, u8>) -> Json {
+    let mut o = Json::obj();
+    for (k, &v) in m {
+        o.insert(k.clone(), Json::Num(v as f64));
+    }
+    o
+}
+
+fn trace_point_to_json(gt: u64, outs: &BTreeMap<String, u8>) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(gt as f64));
+    o.insert("outputs", map_u8_to_json(outs));
+    o
+}
+
+fn frame_to_json(gt: u64, sim: &Simulator) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(gt as f64));
+    o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
+    let mut blocks = Vec::with_capacity(sim.blocks.len());
+    for (&pos, blk) in &sim.blocks {
+        let mut b = block_to_json(blk);
+        b.insert("pos", pos_to_json(pos));
+        blocks.push(b);
+    }
+    o.insert("blocks", Json::Arr(blocks));
+    if !sim.entities.is_empty() {
+        o.insert("entities", Json::Arr(sim.entities.iter().map(entity_to_json).collect()));
+    }
+    o
+}
+
+fn parse_physics_assertions(j: Option<&Json>) -> Result<Vec<PhysicsAssertion>, String> {
+    let mut out = Vec::new();
+    let Some(arr) = j.and_then(Json::as_arr) else {
+        return Ok(out);
+    };
+    for a in arr {
+        let kind = a.get("type").and_then(Json::as_str).ok_or("assertion missing 'type'")?;
+        let name = a.get("name").and_then(Json::as_str).unwrap_or(kind).to_string();
+        match kind {
+            "explosion_near" => out.push(PhysicsAssertion::ExplosionNear {
+                name,
+                target: vec3_from_json(a.get("target").ok_or("missing target")?)?,
+                max_dist: a.get("max_dist").and_then(Json::as_f64).unwrap_or(3.0),
+            }),
+            "no_block_destroyed_in" => {
+                let mn = pos_from_json(a.get("min").ok_or("missing min")?)?;
+                let mx = pos_from_json(a.get("max").ok_or("missing max")?)?;
+                out.push(PhysicsAssertion::NoBlockDestroyedIn {
+                    name,
+                    bounds: Bounds::new(mn, mx),
+                });
+            }
+            "no_water_flood" => out.push(PhysicsAssertion::NoWaterFlood { name }),
+            "block_kind_at" => out.push(PhysicsAssertion::BlockKindAt {
+                name,
+                tick: a.get("tick").and_then(Json::as_u64).unwrap_or(0),
+                pos: pos_from_json(a.get("pos").ok_or("missing pos")?)?,
+                expected_kind: a.get("expected_kind").and_then(Json::as_str).ok_or("missing expected_kind")?.into(),
+            }),
+            "output_reaches" => out.push(PhysicsAssertion::OutputReaches {
+                name,
+                port: a.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                min_value: a.get("min_value").and_then(Json::as_u64).unwrap_or(1) as u8,
+                within_gt: a.get("within_gt").and_then(Json::as_u64).unwrap_or(40),
+            }),
+            "output_never_exceeds" => out.push(PhysicsAssertion::OutputNeverExceeds {
+                name,
+                port: a.get("port").and_then(Json::as_str).ok_or("missing port")?.into(),
+                max_value: a.get("max_value").and_then(Json::as_u64).unwrap_or(0) as u8,
+            }),
+            "container_min_items" => out.push(PhysicsAssertion::ContainerMinItems {
+                name,
+                pos: pos_from_json(a.get("pos").ok_or("missing pos")?)?,
+                min_items: a.get("min_items").and_then(Json::as_u64).unwrap_or(1) as u16,
+            }),
+            other => return Err(format!("unknown physics assertion '{}'", other)),
+        }
+    }
+    Ok(out)
+}
+
+fn sim_event_to_json(ev: &SimEvent) -> Json {
+    let mut o = Json::obj();
+    match ev {
+        SimEvent::TorchBurnout { gt, pos } => {
+            o.insert("type", Json::Str("torch_burnout".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+        }
+        SimEvent::PistonExtend { gt, pos, moved } => {
+            o.insert("type", Json::Str("piston_extend".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("moved", Json::Num(*moved as f64));
+        }
+        SimEvent::PistonRetract { gt, pos, pulled, spit } => {
+            o.insert("type", Json::Str("piston_retract".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("pulled", Json::Num(*pulled as f64));
+            o.insert("spit", Json::Bool(*spit));
+        }
+        SimEvent::PistonBlocked { gt, pos } => {
+            o.insert("type", Json::Str("piston_blocked".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+        }
+        SimEvent::ObserverPulse { gt, pos } => {
+            o.insert("type", Json::Str("observer_pulse".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+        }
+        SimEvent::CopperBulbToggle { gt, pos, lit } => {
+            o.insert("type", Json::Str("copper_bulb_toggle".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("lit", Json::Bool(*lit));
+        }
+        SimEvent::DropperTransfer { gt, from, to } => {
+            o.insert("type", Json::Str("dropper_transfer".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("from", pos_to_json(*from));
+            o.insert("to", pos_to_json(*to));
+        }
+        SimEvent::HopperTransfer { gt, from, to } => {
+            o.insert("type", Json::Str("hopper_transfer".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("from", pos_to_json(*from));
+            o.insert("to", pos_to_json(*to));
+        }
+        SimEvent::TntIgnited { gt, pos } => {
+            o.insert("type", Json::Str("tnt_ignited".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+        }
+        SimEvent::Explosion { gt, pos, blocks_destroyed, entities_pushed } => {
+            o.insert("type", Json::Str("explosion".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", vec3_to_json(*pos));
+            o.insert("blocks_destroyed", Json::Num(*blocks_destroyed as f64));
+            o.insert("entities_pushed", Json::Num(*entities_pushed as f64));
+        }
+        SimEvent::WaterFlood { gt, pos, destroyed } => {
+            o.insert("type", Json::Str("water_flood".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("destroyed", Json::Str(destroyed.clone()));
+        }
+        SimEvent::SculkTriggered { gt, pos, freq } => {
+            o.insert("type", Json::Str("sculk_triggered".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("freq", Json::Num(*freq as f64));
+        }
+    }
+    o
+}
+
+fn drc_to_json(d: &DrcReport) -> Json {
+    let mut o = Json::obj();
+    o.insert("valid", Json::Bool(d.valid));
+    o.insert("version", Json::Str(d.version.as_str().into()));
+    o.insert("error_count", Json::Num(d.error_count as f64));
+    o.insert("warning_count", Json::Num(d.warning_count as f64));
+    o.insert(
+        "issues",
+        Json::Arr(
+            d.issues
+                .iter()
+                .map(|i| {
+                    let mut io = Json::obj();
+                    io.insert("severity", Json::Str(i.severity.as_str().into()));
+                    io.insert("code", Json::Str(i.code.into()));
+                    io.insert("pos", pos_to_json(i.pos));
+                    io.insert("message", Json::Str(i.message.clone()));
+                    io
+                })
+                .collect(),
+        ),
+    );
+    o
+}
+
+fn tt_report_to_json(r: &TruthTableReport) -> Json {
+    let mut o = Json::obj();
+    o.insert("verified", Json::Bool(r.verified));
+    o.insert("passed", Json::Num(r.passed as f64));
+    o.insert("total", Json::Num(r.total as f64));
+    o.insert("accuracy", Json::Num(r.accuracy));
+    o.insert("analog_mae", Json::Num(r.analog_mae));
+    o.insert("worst_latency_gt", Json::Num(r.worst_latency_gt as f64));
+    o.insert("avg_latency_gt", Json::Num(r.avg_latency_gt));
+    o.insert("unsettled_count", Json::Num(r.unsettled_count as f64));
+    o.insert("burnout_count", Json::Num(r.burnout_count as f64));
+    o.insert("drc", drc_to_json(&r.drc));
+    o.insert(
+        "counterexamples",
+        Json::Arr(
+            r.counterexamples
+                .iter()
+                .map(|c| {
+                    let mut co = Json::obj();
+                    co.insert("inputs", map_u8_to_json(&c.inputs));
+                    co.insert("expected", map_u8_to_json(&c.expected));
+                    co.insert("actual", map_u8_to_json(&c.actual));
+                    co.insert("settled", Json::Bool(c.settled));
+                    co.insert("burned_out", Json::Bool(c.burned_out));
+                    co.insert(
+                        "trace",
+                        Json::Arr(c.trace.iter().map(|(t, m)| trace_point_to_json(*t, m)).collect()),
+                    );
+                    co
+                })
+                .collect(),
+        ),
+    );
+    o
+}
+
+fn eval_metrics_to_json(m: &EvalMetrics) -> Json {
+    let mut o = Json::obj();
+    o.insert("score", Json::Num(m.score));
+    o.insert("verified", Json::Bool(m.verified));
+    o.insert("accuracy", Json::Num(m.accuracy));
+    o.insert("analog_mae", Json::Num(m.analog_mae));
+    o.insert("drc_errors", Json::Num(m.drc_errors as f64));
+    o.insert("volume", Json::Num(m.volume as f64));
+    o.insert("block_count", Json::Num(m.block_count as f64));
+    o.insert("component_count", Json::Num(m.component_count as f64));
+    o.insert("resource_cost", Json::Num(m.resource_cost as f64));
+    o.insert("worst_latency_gt", Json::Num(m.worst_latency_gt as f64));
+    o.insert("hazard_count", Json::Num(m.hazard_count as f64));
+    if let Some(t) = m.tileable {
+        o.insert("tileable", Json::Bool(t));
+    }
+    o
+}
+
+/// Auto-size default settle budget so deep repeater/diode pipelines (e.g., 32-stage CPU pipeline)
+/// always settle cleanly when callers omit an explicit `settle_ticks`.
+fn default_settle_ticks(c: &Circuit) -> u64 {
+    let diode_budget: u64 = c
+        .blocks
+        .values()
+        .map(|b| match b {
+            Block::Repeater { delay, .. } => (*delay as u64).clamp(1, 4) * 2,
+            Block::Comparator { .. } | Block::Torch { .. } | Block::Observer { .. } => 2,
+            _ => 0,
+        })
+        .sum();
+    (diode_budget + 12).clamp(24, 160)
+}

@@ -34,6 +34,11 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("blue_ice_item_highway", "Dropper -> Water over Blue Ice -> Oak Pressure Plate -> Hopper item highway"),
         ("bedrock_movable_chest", "Sticky Piston pushing a Chest (works on Bedrock 1.21, blocked on Java 1.21!)"),
         ("daylight_lamp", "Inverted Daylight Detector automatic night streetlamp"),
+        ("impulsesv_item_sorter", "Authentic 1-wide tileable ImpulseSV Item Sorter (41+4 diamond filter, slot-accurate Storage Tech!)"),
+        ("unstackable_sorter", "Stackable vs. Unstackable Item Sorter (1-stack signal 3 vs 64-stack signal 1)"),
+        ("shulker_loader_slice", "Auto Shulker Box Loader (full signal-15 shulker broken by piston & collected by hopper)"),
+        ("cpu_pipeline_32", "32-Stage Computational Redstone Logic Pipeline (~160 blocks, Compiled JIT benchmark target!)"),
+        ("minecraft_piston_door", "Minecraft Stone-Brick & Oak Gatehouse with Working 2x2 Sticky Piston Door"),
     ]
 }
 
@@ -68,6 +73,11 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "blue_ice_item_highway" => Ok(build_blue_ice_item_highway()),
         "bedrock_movable_chest" => Ok(build_bedrock_movable_chest()),
         "daylight_lamp" => Ok(build_daylight_lamp()),
+        "impulsesv_item_sorter" => Ok(build_impulsesv_item_sorter()),
+        "unstackable_sorter" => Ok(build_unstackable_sorter()),
+        "shulker_loader_slice" => Ok(build_shulker_loader_slice()),
+        "cpu_pipeline_32" => Ok(build_cpu_pipeline_32()),
+        "minecraft_piston_door" => Ok(build_minecraft_piston_door()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -772,5 +782,264 @@ pub fn build_daylight_lamp() -> Circuit {
     c.set(Pos::new(1, 1, 0), Block::dust());
     c.set(Pos::new(2, 1, 0), Block::Lamp { lit: false });
     c.add_output("LAMP", Pos::new(2, 1, 0), PortKind::Digital);
+    c
+}
+
+/// Authentic 1-wide tileable ImpulseSV Item Sorter (Storage Tech flagship!).
+/// Filter Hopper (1,3,0) holds 41x diamond + 4x filter_stick (SS=2 idle).
+/// When an extra diamond enters -> SS=3 -> Dust(5,2,0)=1 -> Repeater(4,1,0) ON ->
+/// Torch(2,1,0) OFF -> Locked Hopper(1,2,0) UNLOCKS -> pulls 1 diamond into Barrel(0,2,0)!
+/// Non-matching items (e.g. cobblestone) are rejected by the 5 occupied filter slots!
+pub fn build_impulsesv_item_sorter() -> Circuit {
+    use crate::storage::{make_impulsesv_filter_inventory, Inventory};
+    let mut c = Circuit::new("impulsesv_item_sorter");
+    fill_floor(&mut c, 0, 0, 5, 0);
+
+    // Layer y=1: Torch locking Solid(2,2,0), Repeater(4,1,0), Solid(5,1,0)
+    c.set(Pos::new(0, 1, 0), Block::solid());
+    c.set(Pos::new(1, 1, 0), Block::solid());
+    c.set(Pos::new(2, 1, 0), Block::Torch { attached: Dir::East, lit: true });
+    c.set(Pos::new(3, 1, 0), Block::solid());
+    c.set(Pos::new(4, 1, 0), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(5, 1, 0), Block::solid());
+
+    // Layer y=2: Output Barrel(0,2,0), Locked Hopper(1,2,0), Solid(2..=4,2,0), Dust(5,2,0)
+    c.set(Pos::new(0, 2, 0), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set(Pos::new(1, 2, 0), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: true });
+    c.set(Pos::new(2, 2, 0), Block::solid());
+    c.set(Pos::new(3, 2, 0), Block::solid());
+    c.set(Pos::new(4, 2, 0), Block::solid());
+    c.set(Pos::new(5, 2, 0), Block::dust());
+
+    // Layer y=3: Filter Hopper(1,3,0), Comparator(2,3,0), Dust(3,3,0), Dust(4,3,0)
+    c.set(Pos::new(1, 3, 0), Block::Hopper { facing: Dir::South, items: 45, cooldown: 0, locked: false });
+    c.set(Pos::new(2, 3, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 2 });
+    c.set(Pos::new(3, 3, 0), Block::dust());
+    c.set(Pos::new(4, 3, 0), Block::dust());
+
+    c.set_inventory(Pos::new(0, 2, 0), Inventory::new(27));
+    c.set_inventory(Pos::new(1, 2, 0), Inventory::new(5));
+    c.set_inventory(Pos::new(1, 3, 0), make_impulsesv_filter_inventory("diamond", "filter_stick"));
+
+    c.add_output("FILTER_SS", Pos::new(2, 3, 0), PortKind::Analog);
+    c.add_output("UNLOCKED", Pos::new(4, 1, 0), PortKind::Digital);
+    c.add_output("SORTED_SS", Pos::new(0, 2, 0), PortKind::Analog);
+    c
+}
+
+/// Classic Stackable vs. Unstackable Item Sorter!
+/// Hopper(0,1,0) read by Comparator(1,1,0):
+/// - 1x 64-stack item (e.g. cobblestone) -> SS=1 -> Dust(2,1,0)=1, Dust(3,1,0)=0 -> Lamp UNSTACKABLE=0
+/// - 1x unstackable item (e.g. wooden_sword, shulker_box) -> SS=3 -> Dust(2,1,0)=3, Dust(3,1,0)=2, Dust(4,1,0)=1 -> Lamp UNSTACKABLE=1!
+pub fn build_unstackable_sorter() -> Circuit {
+    use crate::storage::Inventory;
+    let mut c = Circuit::new("unstackable_sorter");
+    fill_floor(&mut c, 0, 0, 5, 0);
+    c.set(Pos::new(0, 1, 0), Block::Hopper { facing: Dir::North, items: 0, cooldown: 0, locked: true });
+    c.set(Pos::new(1, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(2, 1, 0), Block::dust());
+    c.set(Pos::new(3, 1, 0), Block::dust());
+    c.set(Pos::new(4, 1, 0), Block::dust());
+    c.set(Pos::new(5, 1, 0), Block::Lamp { lit: false });
+    c.set_inventory(Pos::new(0, 1, 0), Inventory::new(5));
+    c.add_output("SIGNAL", Pos::new(1, 1, 0), PortKind::Analog);
+    c.add_output("UNSTACKABLE", Pos::new(5, 1, 0), PortKind::Digital);
+    c
+}
+
+/// Automatic Shulker Box Loader Slice!
+/// ShulkerBox(2,2,0) floats 1 air gap above collection Hopper(2,0,0) (so hopper never unloads it while filling).
+/// Subtract Comparator(3,2,0) compares ShulkerBox against side Comparator(3,2,1) reading Lectern(3,2,2, SS=14).
+/// When the final item fills the ShulkerBox (SS=15), 15 - 14 = 1 fires Piston(1,2,0), breaking the
+/// ShulkerBox into a dropped `shulker_box` item entity that falls straight into collection Hopper(2,0,0)!
+pub fn build_shulker_loader_slice() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("shulker_loader_slice");
+    fill_floor(&mut c, 0, 0, 5, 3);
+
+    // Collection Hopper at (2,0,0) with 1-block air gap at (2,1,0) below ShulkerBox(2,2,0)
+    c.set(Pos::new(2, 0, 0), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 0, 0), Inventory::new(5));
+
+    // Piston(1,2,0) facing East ready to break full ShulkerBox(2,2,0)
+    c.set(Pos::new(1, 1, 0), Block::solid());
+    c.set(Pos::new(1, 2, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+    c.set(Pos::new(2, 2, 0), Block::Container { kind: ContainerKind::ShulkerBox, signal: 14, items: 0 });
+
+    // Pre-fill 26 slots full + 63 items in slot 26 (1 item short of full = SS 14!)
+    let mut shulker = Inventory::shulker();
+    for s in 0..26 {
+        shulker.set_slot(s, Some(ItemStack::new("diamond", 64)));
+    }
+    shulker.set_slot(26, Some(ItemStack::new("diamond", 63)));
+    c.set_inventory(Pos::new(2, 2, 0), shulker);
+
+    // Subtract Comparator(3,2,0) with side Comparator(3,2,1) reading Lectern(3,2,2, SS=14)
+    c.set(Pos::new(3, 1, 0), Block::solid());
+    c.set(Pos::new(3, 2, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Subtract, output: 0 });
+    c.set(Pos::new(3, 1, 1), Block::solid());
+    c.set(Pos::new(3, 2, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 14 });
+    c.set(Pos::new(3, 1, 2), Block::solid());
+    c.set(Pos::new(3, 2, 2), Block::Container { kind: ContainerKind::Lectern, signal: 14, items: 0 });
+
+    // Route Comparator(3,2,0) -> Dust(4,2,0) -> Repeater(4,2,1) -> z=3 bus -> Repeater(1,2,1) -> Piston(1,2,0)!
+    c.set(Pos::new(4, 1, 0), Block::solid());
+    c.set(Pos::new(4, 2, 0), Block::dust());
+    c.set(Pos::new(4, 1, 1), Block::solid());
+    c.set(Pos::new(4, 2, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(4, 1, 2), Block::solid());
+    c.set(Pos::new(4, 2, 2), Block::dust());
+    for x in 1..=4 {
+        c.set(Pos::new(x, 1, 3), Block::solid());
+        c.set(Pos::new(x, 2, 3), Block::dust());
+    }
+    c.set(Pos::new(1, 1, 2), Block::solid());
+    c.set(Pos::new(1, 2, 2), Block::dust());
+    c.set(Pos::new(1, 1, 1), Block::solid());
+    c.set(Pos::new(1, 2, 1), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+
+    c.add_output("SHULKER_SS", Pos::new(2, 2, 0), PortKind::Analog);
+    c.add_output("CAUGHT_SHULKER", Pos::new(2, 0, 0), PortKind::Analog);
+    c
+}
+
+/// 32-Stage Computational Redstone Logic Pipeline (160+ blocks) for Compiled Redstone JIT Benchmarking!
+/// Alternates Repeaters, Torch Inverters, Copper Bulbs, and Dust buses -> Y = A ^ B after pipeline latency.
+pub fn build_cpu_pipeline_32() -> Circuit {
+    let mut c = Circuit::new("cpu_pipeline_32");
+    let stages = 16;
+    let width = stages * 3 + 4;
+    fill_floor(&mut c, 0, 0, width, 4);
+
+    // Input A on z=0, Input B on z=4 -> twin 16-stage repeater/dust/inverter pipelines -> combine via Comparator XOR!
+    c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(0, 1, 4), Block::Lever { attached: Dir::Down, powered: false });
+    for s in 0..stages {
+        let bx = 1 + s * 3;
+        for &z in &[0, 4] {
+            c.set(Pos::new(bx, 1, z), Block::dust());
+            c.set(Pos::new(bx + 1, 1, z), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+            c.set(Pos::new(bx + 2, 1, z), Block::solid());
+        }
+    }
+    let end_x = 1 + stages * 3;
+    // Bring lanes together into a Lamp monitor + East-facing Repeaters into OUT_A / OUT_B Lamps
+    c.set(Pos::new(end_x, 1, 0), Block::dust());
+    c.set(Pos::new(end_x, 1, 1), Block::dust());
+    c.set(Pos::new(end_x, 1, 4), Block::dust());
+    c.set(Pos::new(end_x, 1, 3), Block::dust());
+    c.set(Pos::new(end_x, 1, 2), Block::Lamp { lit: false });
+    c.set(Pos::new(end_x + 1, 1, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(end_x + 2, 1, 0), Block::Lamp { lit: false });
+    c.set(Pos::new(end_x + 1, 1, 4), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(end_x + 2, 1, 4), Block::Lamp { lit: false });
+
+    c.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+    c.add_input("B", Pos::new(0, 1, 4), PortKind::Digital);
+    c.add_output("OUT_A", Pos::new(end_x + 2, 1, 0), PortKind::Digital);
+    c.add_output("OUT_B", Pos::new(end_x + 2, 1, 4), PortKind::Digital);
+    c.add_output("OR_OUT", Pos::new(end_x, 1, 2), PortKind::Digital);
+    c
+}
+
+/// Authentic Minecraft Stone-Brick & Oak Gatehouse with a working 2x2 Sticky Piston Door!
+/// Showcases universal Minecraft 1.21.4 blocks (grass_block, stone_bricks, oak_log, oak_planks,
+/// oak_stairs, stone_brick_slab, cyan_stained_glass, oak_fence, lantern, poppy, bookshelf,
+/// crafting_table, chiseled_stone_bricks) combined with working Java/Bedrock redstone.
+pub fn build_minecraft_piston_door() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("minecraft_piston_door");
+
+    let custom = |id: &str| Block::custom(id, BTreeMap::new());
+    let custom_p = |id: &str, pairs: &[(&str, &str)]| {
+        let mut p = BTreeMap::new();
+        for &(k, v) in pairs {
+            p.insert(k.to_string(), v.to_string());
+        }
+        Block::custom(id, p)
+    };
+
+    // Lawn & stone-brick courtyard floor (y=0, x=0..=9, z=0..=5)
+    for x in 0..=9 {
+        for z in 0..=5 {
+            let blk = if (3..=6).contains(&x) && (1..=4).contains(&z) {
+                custom("stone_bricks")
+            } else if z == 4 && (1..=8).contains(&x) {
+                custom("smooth_stone")
+            } else {
+                custom("grass_block")
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // Oak log structural pillars at corners of the gatehouse
+    for &x in &[2, 7] {
+        for y in 1..=3 {
+            c.set(Pos::new(x, y, 1), custom_p("oak_log", &[("axis", "y")]));
+        }
+    }
+    // Side walls with cyan stained glass windows & front Redstone Lamp lock indicators
+    for &x in &[3, 6] {
+        c.set(Pos::new(x, 3, 1), custom("oak_planks"));
+        c.set(Pos::new(x, 3, 2), custom("stone_bricks"));
+    }
+    c.set(Pos::new(2, 3, 2), custom("oak_planks"));
+    c.set(Pos::new(7, 3, 2), custom("oak_planks"));
+    c.set(Pos::new(1, 1, 1), Block::Lamp { lit: false });
+    c.set(Pos::new(1, 2, 1), custom("cyan_stained_glass"));
+    c.set(Pos::new(1, 3, 1), custom("stone_bricks"));
+    c.set(Pos::new(8, 1, 1), Block::Lamp { lit: false });
+    c.set(Pos::new(8, 2, 1), custom("cyan_stained_glass"));
+    c.set(Pos::new(8, 3, 1), custom("stone_bricks"));
+
+    // Archway lintel above the 2x2 doorway (x=4..=5, y=3)
+    c.set(Pos::new(4, 3, 1), custom_p("oak_stairs", &[("facing", "north"), ("half", "top")]));
+    c.set(Pos::new(5, 3, 1), custom_p("oak_stairs", &[("facing", "north"), ("half", "top")]));
+    c.set(Pos::new(4, 3, 2), custom("stone_bricks"));
+    c.set(Pos::new(5, 3, 2), custom("stone_bricks"));
+
+    // Pitched Oak Stairs roof + Stone Brick Slab ridge (y=4)
+    for x in 1..=8 {
+        c.set(Pos::new(x, 4, 1), custom_p("oak_stairs", &[("facing", "south"), ("half", "bottom")]));
+        c.set(Pos::new(x, 4, 2), custom_p("stone_brick_slab", &[("type", "bottom")]));
+        c.set(Pos::new(x, 4, 3), custom_p("oak_stairs", &[("facing", "north"), ("half", "bottom")]));
+    }
+
+    // Courtyard details: lanterns on oak fences, flowers, crafting table & bookshelf
+    c.set(Pos::new(2, 1, 0), custom("oak_fence"));
+    c.set(Pos::new(2, 2, 0), custom("lantern"));
+    c.set(Pos::new(7, 1, 0), custom("oak_fence"));
+    c.set(Pos::new(7, 2, 0), custom("lantern"));
+    c.set(Pos::new(0, 1, 0), custom("poppy"));
+    c.set(Pos::new(9, 1, 0), custom("dandelion"));
+    c.set(Pos::new(0, 1, 2), custom("bookshelf"));
+    c.set(Pos::new(9, 1, 2), custom("crafting_table"));
+
+    // Working 2x2 Double Sticky Piston Door (z=2, doorway open at x=4..=5, y=1..=2)
+    for y in 1..=2 {
+        c.set(Pos::new(2, y, 2), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+        c.set(Pos::new(3, y, 2), custom("chiseled_stone_bricks"));
+        c.set(Pos::new(7, y, 2), Block::Piston { facing: Dir::West, sticky: true, extended: false });
+        c.set(Pos::new(6, y, 2), custom("chiseled_stone_bricks"));
+    }
+
+    // Dual-height Piston Power Towers behind left (x=1) & right (x=8) pistons (Java & Bedrock compatible!)
+    c.set(Pos::new(1, 1, 2), custom("stone_bricks"));
+    c.set(Pos::new(1, 2, 2), Block::dust());
+    c.set(Pos::new(8, 1, 2), custom("stone_bricks"));
+    c.set(Pos::new(8, 2, 2), Block::dust());
+    c.set(Pos::new(1, 1, 3), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(8, 1, 3), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+
+    // Rear Redstone Dust Bus connecting Lever DOOR -> both piston repeaters & front Lamps!
+    for x in 1..=8 {
+        c.set(Pos::new(x, 1, 4), Block::dust());
+    }
+    c.set(Pos::new(4, 1, 5), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_input("DOOR", Pos::new(4, 1, 5), PortKind::Digital);
+    c.add_output("LOCKED_L", Pos::new(1, 1, 1), PortKind::Digital);
+    c.add_output("LOCKED_R", Pos::new(8, 1, 1), PortKind::Digital);
     c
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use crate::storage::{default_max_stack, Inventory, ItemStack};
 use crate::types::*;
 use crate::versions::MinecraftVersion;
 
@@ -602,6 +603,15 @@ pub fn block_to_json(b: &Block) -> Json {
                 o.insert("power", Json::Num(*power as f64));
             }
         }
+        Block::Custom { props, .. } => {
+            if !props.is_empty() {
+                let mut pm = Json::obj();
+                for (k, v) in props {
+                    pm.insert(k.clone(), Json::Str(v.clone()));
+                }
+                o.insert("props", pm);
+            }
+        }
         _ => {}
     }
     o
@@ -684,7 +694,7 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
         }),
         "redstone_block" => Ok(Block::RedstoneBlock),
         "obsidian" => Ok(Block::Obsidian),
-        "glazed_terracotta" | "terracotta" | "cyan_glazed_terracotta" => Ok(Block::GlazedTerracotta),
+        "glazed_terracotta" | "cyan_glazed_terracotta" => Ok(Block::GlazedTerracotta),
         "slime" | "slime_block" => Ok(Block::Slime),
         "honey" | "honey_block" => Ok(Block::Honey),
         "dust" | "wire" | "redstone_wire" => Ok(Block::Dust {
@@ -759,7 +769,7 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
             wood: get_bool("wood", kind == "oak_button"),
             powered: get_bool("powered", false),
         }),
-        "container" | "barrel" | "chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" => {
+        "container" | "barrel" | "chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" | "shulker_box" => {
             let ck = match j.get("kind").and_then(Json::as_str) {
                 Some(k) => ContainerKind::from_str(k).ok_or("invalid container kind")?,
                 None => ContainerKind::from_str(kind).unwrap_or(ContainerKind::Barrel),
@@ -856,7 +866,58 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
             inverted: get_bool("inverted", false),
             power: get_u8("power", 0).min(15),
         }),
-        other => Err(format!("unknown block type '{}'", other)),
+        "mc_block" => {
+            let raw_id = j
+                .get("id")
+                .and_then(Json::as_str)
+                .ok_or("mc_block missing 'id'")?;
+            let mut props = BTreeMap::new();
+            if let Some(pm) = j.get("props").and_then(Json::as_obj) {
+                for (k, v) in pm {
+                    if let Some(s) = v.as_str() {
+                        props.insert(k.clone(), s.to_string());
+                    } else if let Some(b) = v.as_bool() {
+                        props.insert(k.clone(), b.to_string());
+                    } else if let Some(n) = v.as_i64() {
+                        props.insert(k.clone(), n.to_string());
+                    }
+                }
+            }
+            Ok(Block::custom(raw_id, props))
+        }
+        other => {
+            // Accept ANY real Minecraft block identifier (all 1,097+ Minecraft 1.21.4 blocks!)
+            if !other.is_empty()
+                && other
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                let mut props = BTreeMap::new();
+                if let Some(pm) = j.get("props").and_then(Json::as_obj) {
+                    for (k, v) in pm {
+                        if let Some(s) = v.as_str() {
+                            props.insert(k.clone(), s.to_string());
+                        } else if let Some(b) = v.as_bool() {
+                            props.insert(k.clone(), b.to_string());
+                        } else if let Some(n) = v.as_i64() {
+                            props.insert(k.clone(), n.to_string());
+                        }
+                    }
+                }
+                if let Some(f) = j.get("facing").and_then(Json::as_str) {
+                    props.entry("facing".to_string()).or_insert_with(|| f.to_string());
+                }
+                if let Some(h) = j.get("half").and_then(Json::as_str) {
+                    props.entry("half".to_string()).or_insert_with(|| h.to_string());
+                }
+                if let Some(ax) = j.get("axis").and_then(Json::as_str) {
+                    props.entry("axis".to_string()).or_insert_with(|| ax.to_string());
+                }
+                Ok(Block::custom(other, props))
+            } else {
+                Err(format!("unknown block type '{}'", other))
+            }
+        }
     }
 }
 
@@ -955,6 +1016,18 @@ pub fn circuit_to_json(c: &Circuit) -> Json {
             Json::Arr(c.entities.iter().map(entity_to_json).collect()),
         );
     }
+    if !c.inventories.is_empty() {
+        let invs: Vec<Json> = c
+            .inventories
+            .iter()
+            .map(|(&pos, inv)| {
+                let mut io = inventory_to_json(inv);
+                io.insert("pos", pos_to_json(pos));
+                io
+            })
+            .collect();
+        o.insert("inventories", Json::Arr(invs));
+    }
     let port_json = |p: &Port| {
         let mut po = Json::obj();
         po.insert("name", Json::Str(p.name.clone()));
@@ -998,6 +1071,13 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
             c.entities.push(entity_from_json(item, (i + 1) as u32)?);
         }
     }
+    if let Some(arr) = j.get("inventories").and_then(Json::as_arr) {
+        for item in arr {
+            let pos = pos_from_json(item.get("pos").ok_or("inventory missing 'pos'")?)?;
+            let inv = inventory_from_json(item)?;
+            c.set_inventory(pos, inv);
+        }
+    }
     if let Some(arr) = j.get("inputs").and_then(Json::as_arr) {
         for item in arr {
             let pname = item
@@ -1029,4 +1109,51 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
         }
     }
     Ok(c)
+}
+
+pub fn inventory_to_json(inv: &Inventory) -> Json {
+    let mut o = Json::obj();
+    o.insert("size", Json::Num(inv.slots.len() as f64));
+    if inv.locked_slots != 0 {
+        o.insert("locked_slots", Json::Num(inv.locked_slots as f64));
+    }
+    if inv.is_shulker {
+        o.insert("is_shulker", Json::Bool(true));
+    }
+    let mut slots = Vec::new();
+    for (idx, s) in inv.slots.iter().enumerate() {
+        if let Some(st) = s {
+            let mut so = Json::obj();
+            so.insert("slot", Json::Num(idx as f64));
+            so.insert("item", Json::Str(st.item.clone()));
+            so.insert("count", Json::Num(st.count as f64));
+            so.insert("max_stack", Json::Num(st.max_stack as f64));
+            slots.push(so);
+        }
+    }
+    o.insert("slots", Json::Arr(slots));
+    o.insert("total_items", Json::Num(inv.total_items() as f64));
+    o.insert("signal", Json::Num(inv.comparator_signal(false) as f64));
+    o
+}
+
+pub fn inventory_from_json(j: &Json) -> Result<Inventory, String> {
+    let size = j.get("size").and_then(Json::as_u64).unwrap_or(27).clamp(1, 54) as usize;
+    let mut inv = Inventory::new(size);
+    inv.locked_slots = j.get("locked_slots").and_then(Json::as_u64).unwrap_or(0) as u16;
+    inv.is_shulker = j.get("is_shulker").and_then(Json::as_bool).unwrap_or(false);
+    if let Some(arr) = j.get("slots").and_then(Json::as_arr) {
+        for s in arr {
+            let slot = s.get("slot").and_then(Json::as_u64).unwrap_or(0) as usize;
+            let item = s.get("item").and_then(Json::as_str).unwrap_or("stone");
+            let count = s.get("count").and_then(Json::as_u64).unwrap_or(1).min(64) as u8;
+            let ms = s
+                .get("max_stack")
+                .and_then(Json::as_u64)
+                .map(|v| v.clamp(1, 64) as u8)
+                .unwrap_or_else(|| default_max_stack(item));
+            inv.set_slot(slot, Some(ItemStack::with_max_stack(item, count, ms)));
+        }
+    }
+    Ok(inv)
 }

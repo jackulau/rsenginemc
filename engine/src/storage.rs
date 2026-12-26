@@ -1,0 +1,360 @@
+use crate::types::{Block, ContainerKind};
+
+/// Exact Minecraft item stack with vanilla stack-size classes (64, 16, or 1 for unstackables).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ItemStack {
+    pub item: String,
+    pub count: u8,
+    pub max_stack: u8,
+}
+
+impl ItemStack {
+    pub fn new(item: impl Into<String>, count: u8) -> Self {
+        let name = normalize_item_name(&item.into());
+        let ms = default_max_stack(&name);
+        Self {
+            item: name,
+            count: count.min(ms),
+            max_stack: ms,
+        }
+    }
+
+    pub fn with_max_stack(item: impl Into<String>, count: u8, max_stack: u8) -> Self {
+        let name = normalize_item_name(&item.into());
+        let ms = max_stack.clamp(1, 64);
+        Self {
+            item: name,
+            count: count.min(ms),
+            max_stack: ms,
+        }
+    }
+
+    pub fn is_shulker_box(&self) -> bool {
+        self.item == "shulker_box" || self.item.ends_with("_shulker_box")
+    }
+}
+
+pub fn normalize_item_name(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    low.strip_prefix("minecraft:").unwrap_or(&low).to_string()
+}
+
+/// Vanilla Minecraft stack-size classes (1 = unstackable, 16 = pearls/snowballs/eggs/signs, 64 = normal).
+pub fn default_max_stack(item: &str) -> u8 {
+    let clean = normalize_item_name(item);
+    if matches!(
+        clean.as_str(),
+        "shulker_box"
+            | "minecart"
+            | "hopper_minecart"
+            | "chest_minecart"
+            | "tnt_minecart"
+            | "furnace_minecart"
+            | "potion"
+            | "splash_potion"
+            | "lingering_potion"
+            | "water_bucket"
+            | "lava_bucket"
+            | "powder_snow_bucket"
+            | "milk_bucket"
+            | "saddle"
+            | "elytra"
+            | "bow"
+            | "crossbow"
+            | "trident"
+            | "shield"
+            | "flint_and_steel"
+            | "shears"
+            | "fishing_rod"
+            | "totem_of_undying"
+            | "cake"
+            | "writable_book"
+            | "written_book"
+            | "enchanted_book"
+            | "unstackable"
+    ) || clean.ends_with("_shulker_box")
+        || clean.ends_with("_sword")
+        || clean.ends_with("_pickaxe")
+        || clean.ends_with("_axe")
+        || clean.ends_with("_shovel")
+        || clean.ends_with("_hoe")
+        || clean.ends_with("_helmet")
+        || clean.ends_with("_chestplate")
+        || clean.ends_with("_leggings")
+        || clean.ends_with("_boots")
+        || clean.ends_with("_bucket")
+        || clean.ends_with("_minecart")
+        || clean.ends_with("_boat")
+        || clean.ends_with("_bed")
+    {
+        return 1;
+    }
+    if matches!(
+        clean.as_str(),
+        "ender_pearl"
+            | "snowball"
+            | "egg"
+            | "bucket"
+            | "honey_bottle"
+            | "armor_stand"
+            | "sign"
+            | "hanging_sign"
+            | "banner"
+            | "stack16"
+    ) || clean.ends_with("_sign")
+        || clean.ends_with("_banner")
+    {
+        return 16;
+    }
+    64
+}
+
+/// Slot-accurate Minecraft container inventory (Hopper=5, Dropper/Dispenser/Crafter=9, Chest/Barrel/ShulkerBox=27, Furnace=3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Inventory {
+    pub slots: Vec<Option<ItemStack>>,
+    /// Bitmask of disabled slots for Minecraft 1.21 Crafter (bits 0..8).
+    pub locked_slots: u16,
+    /// Shulker boxes cannot accept other shulker box items (exact Mojang rule!).
+    pub is_shulker: bool,
+}
+
+impl Inventory {
+    pub fn new(size: usize) -> Self {
+        Self {
+            slots: vec![None; size],
+            locked_slots: 0,
+            is_shulker: false,
+        }
+    }
+
+    pub fn shulker() -> Self {
+        Self {
+            slots: vec![None; 27],
+            locked_slots: 0,
+            is_shulker: true,
+        }
+    }
+
+    pub fn for_block(blk: &Block) -> Option<Self> {
+        match blk {
+            Block::Hopper { .. } => Some(Self::new(5)),
+            Block::Dropper { .. } | Block::Dispenser { .. } => Some(Self::new(9)),
+            Block::Container { kind, .. } => match kind {
+                ContainerKind::Barrel | ContainerKind::Chest => Some(Self::new(27)),
+                ContainerKind::ShulkerBox => Some(Self::shulker()),
+                ContainerKind::Furnace => Some(Self::new(3)),
+                ContainerKind::Crafter => Some(Self::new(9)),
+                ContainerKind::Lectern | ContainerKind::Composter | ContainerKind::Cauldron => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_slot_locked(&self, idx: usize) -> bool {
+        idx < 16 && ((self.locked_slots >> idx) & 1) != 0
+    }
+
+    pub fn set_slot(&mut self, idx: usize, stack: Option<ItemStack>) {
+        if idx < self.slots.len() {
+            self.slots[idx] = stack.filter(|s| s.count > 0);
+        }
+    }
+
+    pub fn total_items(&self) -> u16 {
+        let mut sum = 0u32;
+        for s in &self.slots {
+            if let Some(st) = s {
+                sum += st.count as u32;
+            }
+        }
+        sum.min(u16::MAX as u32) as u16
+    }
+
+    pub fn count_item(&self, item: &str) -> u16 {
+        let clean = normalize_item_name(item);
+        let mut sum = 0u32;
+        for s in &self.slots {
+            if let Some(st) = s {
+                if st.item == clean {
+                    sum += st.count as u32;
+                }
+            }
+        }
+        sum.min(u16::MAX as u32) as u16
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|s| s.is_none())
+    }
+
+    /// Exact Mojang Java 1.21.4 `AbstractContainerMenu.getRedstoneSignalFromContainer` + Crafter signal!
+    pub fn comparator_signal(&self, is_crafter: bool) -> u8 {
+        if is_crafter {
+            let mut active = 0u8;
+            for (i, s) in self.slots.iter().enumerate().take(9) {
+                if s.is_some() || self.is_slot_locked(i) {
+                    active += 1;
+                }
+            }
+            return active.min(9);
+        }
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mut fill_sum = 0.0_f64;
+        let mut has_any = false;
+        for slot in &self.slots {
+            if let Some(st) = slot {
+                if st.count > 0 {
+                    has_any = true;
+                    let ms = (st.max_stack.max(1) as f64).min(64.0);
+                    fill_sum += (st.count as f64) / ms;
+                }
+            }
+        }
+        if !has_any {
+            return 0;
+        }
+        let scaled = ((fill_sum / (self.slots.len() as f64)) * 14.0).floor() as u8;
+        (scaled + 1).min(15)
+    }
+
+    /// True if at least 1 unit of `(item, max_stack)` can be inserted into this inventory.
+    pub fn can_insert_one(&self, item: &str, max_stack: u8) -> bool {
+        let clean = normalize_item_name(item);
+        if self.is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
+            return false;
+        }
+        let ms = max_stack.clamp(1, 64);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if self.is_slot_locked(i) {
+                continue;
+            }
+            match slot {
+                Some(st) if st.item == clean && st.count < st.max_stack.min(ms) => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Insert 1 item using vanilla Minecraft slot order (merge into first matching partial stack,
+    /// else place into first unlocked empty slot).
+    pub fn insert_one(&mut self, item: &str, max_stack: u8) -> bool {
+        let clean = normalize_item_name(item);
+        if self.is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
+            return false;
+        }
+        let ms = max_stack.clamp(1, 64);
+        let locked = self.locked_slots;
+        // Pass 1: merge into first matching partial stack
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if i < 16 && ((locked >> i) & 1) != 0 {
+                continue;
+            }
+            if let Some(st) = slot {
+                let lim = st.max_stack.min(ms);
+                if st.item == clean && st.count < lim {
+                    st.count += 1;
+                    return true;
+                }
+            }
+        }
+        // Pass 2: place into first unlocked empty slot
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if i < 16 && ((locked >> i) & 1) != 0 {
+                continue;
+            }
+            if slot.is_none() {
+                *slot = Some(ItemStack {
+                    item: clean,
+                    count: 1,
+                    max_stack: ms,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Insert `count` items of `(item, max_stack)`, returning how many were actually inserted.
+    pub fn insert_many(&mut self, item: &str, count: u16, max_stack: u8) -> u16 {
+        let mut inserted = 0u16;
+        for _ in 0..count {
+            if self.insert_one(item, max_stack) {
+                inserted += 1;
+            } else {
+                break;
+            }
+        }
+        inserted
+    }
+
+    /// Extract 1 item from the first non-empty slot accepted by `pred` (exact vanilla hopper scan order!).
+    pub fn extract_one_where<F>(&mut self, mut pred: F) -> Option<ItemStack>
+    where
+        F: FnMut(&ItemStack) -> bool,
+    {
+        for slot in &mut self.slots {
+            if let Some(st) = slot {
+                if st.count > 0 && pred(st) {
+                    let out = ItemStack {
+                        item: st.item.clone(),
+                        count: 1,
+                        max_stack: st.max_stack,
+                    };
+                    st.count -= 1;
+                    if st.count == 0 {
+                        *slot = None;
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract 1 item from the first non-empty slot.
+    pub fn extract_first(&mut self) -> Option<ItemStack> {
+        self.extract_one_where(|_| true)
+    }
+}
+
+/// Synchronize a `Block`'s cached `items` & `signal` fields from its slot-accurate `Inventory`.
+pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
+    let total = inv.total_items();
+    match blk {
+        Block::Hopper { items, .. } => {
+            *items = total;
+        }
+        Block::Dropper { items, .. } => {
+            *items = total;
+        }
+        Block::Dispenser { items, .. } => {
+            *items = total;
+        }
+        Block::Container { kind, signal, items } => {
+            *items = total;
+            let is_crafter = matches!(kind, ContainerKind::Crafter);
+            *signal = inv.comparator_signal(is_crafter);
+        }
+        _ => {}
+    }
+}
+
+/// Build an ImpulseSV 1-wide tileable filter hopper inventory:
+/// Slot 0 = `41x filter_item`, Slots 1..4 = `1x filler_item` each (comparator output = 2 -> 3 at 42!).
+pub fn make_impulsesv_filter_inventory(filter_item: &str, filler_item: &str) -> Inventory {
+    let mut inv = Inventory::new(5);
+    inv.set_slot(0, Some(ItemStack::new(filter_item, 41)));
+    for s in 1..5 {
+        inv.set_slot(s, Some(ItemStack::new(filler_item, 1)));
+    }
+    inv
+}

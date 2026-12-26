@@ -168,16 +168,17 @@ class RedstoneEngine:
         circuit: Dict[str, Any],
         spec: Optional[str] = None,
         vectors: Optional[List[Dict[str, Any]]] = None,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
         require_drc: bool = True,
         analog_values: Optional[Sequence[int]] = None,
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
-            "settle_ticks": int(settle_ticks),
             "require_drc": bool(require_drc),
         }
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
         if version is not None:
             params["version"] = version
         if spec is not None:
@@ -193,15 +194,16 @@ class RedstoneEngine:
         circuit: Dict[str, Any],
         spec: str,
         versions: Optional[Sequence[str]] = None,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
         require_drc: bool = True,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
             "spec": spec,
-            "settle_ticks": int(settle_ticks),
             "require_drc": bool(require_drc),
         }
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
         if versions is not None:
             params["versions"] = list(versions)
         return self.call("verify_cross_version", params)
@@ -370,3 +372,122 @@ class RedstoneEngine:
         if tile_stride is not None:
             params["tile_stride"] = list(tile_stride)
         return self.call("hill_climb", params)
+
+    # --- Deterministic Time-Travel & Sub-Tick Causal Backtrace ---
+
+    def timeline_open(
+        self,
+        circuit: Dict[str, Any],
+        version: Optional[str] = None,
+        keyframe_interval: int = 16,
+        bedrock_seed: int = 0,
+        actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "keyframe_interval": int(keyframe_interval),
+            "bedrock_seed": int(bedrock_seed),
+        }
+        if version is not None:
+            params["version"] = version
+        if actions is not None:
+            params["actions"] = actions
+        return self.call("timeline_open", params)
+
+    def timeline_step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
+        return self.call("timeline_step", {"timeline_id": int(timeline_id), "ticks": int(ticks)})
+
+    def timeline_seek(self, timeline_id: int, gt: int) -> Dict[str, Any]:
+        return self.call("timeline_seek", {"timeline_id": int(timeline_id), "gt": int(gt)})
+
+    def timeline_edit_at(self, timeline_id: int, gt: int, action: Dict[str, Any]) -> Dict[str, Any]:
+        return self.call(
+            "timeline_edit_at",
+            {"timeline_id": int(timeline_id), "gt": int(gt), "action": action},
+        )
+
+    def timeline_switch_branch(
+        self, timeline_id: int, branch_id: int, gt: Optional[int] = None
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"timeline_id": int(timeline_id), "branch_id": int(branch_id)}
+        if gt is not None:
+            params["gt"] = int(gt)
+        return self.call("timeline_switch_branch", params)
+
+    def timeline_state(self, timeline_id: int) -> Dict[str, Any]:
+        return self.call("timeline_state", {"timeline_id": int(timeline_id)})
+
+    def timeline_subticks(self, timeline_id: int, gt: Optional[int] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"timeline_id": int(timeline_id)}
+        if gt is not None:
+            params["gt"] = int(gt)
+        return self.call("timeline_subticks", params)
+
+    def timeline_causal_trace(
+        self,
+        timeline_id: int,
+        pos: Tuple[int, int, int],
+        gt: Optional[int] = None,
+        window_gt: int = 24,
+        max_depth: int = 16,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": list(pos),
+            "window_gt": int(window_gt),
+            "max_depth": int(max_depth),
+        }
+        if gt is not None:
+            params["gt"] = int(gt)
+        return self.call("timeline_causal_trace", params)
+
+    def timeline_close(self, timeline_id: int) -> Dict[str, Any]:
+        return self.call("timeline_close", {"timeline_id": int(timeline_id)})
+
+    # --- Compiled Redstone JIT Engine ---
+
+    def jit_compile(self, circuit: Dict[str, Any], version: Optional[str] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"circuit": circuit}
+        if version is not None:
+            params["version"] = version
+        return self.call("jit_compile", params)
+
+    def jit_set_input(self, jit_id: int, port: str, value: int) -> Dict[str, Any]:
+        return self.call("jit_set_input", {"jit_id": int(jit_id), "port": port, "value": int(value)})
+
+    def jit_step(
+        self, jit_id: int, ticks: int = 1, inputs: Optional[Dict[str, int]] = None
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"jit_id": int(jit_id), "ticks": int(ticks)}
+        if inputs is not None:
+            params["inputs"] = inputs
+        return self.call("jit_step", params)
+
+    def jit_close(self, jit_id: int) -> Dict[str, Any]:
+        return self.call("jit_close", {"jit_id": int(jit_id)})
+
+    def jit_benchmark(
+        self, circuit: Dict[str, Any], version: Optional[str] = None, ticks: int = 50000
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"circuit": circuit, "ticks": int(ticks)}
+        if version is not None:
+            params["version"] = version
+        return self.call("jit_benchmark", params)
+
+    # --- Multi-Core Parallel Trials ---
+
+    def run_trials(
+        self,
+        circuit: Dict[str, Any],
+        trials: List[Dict[str, Any]],
+        version: Optional[str] = None,
+        max_threads: int = 16,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "trials": trials,
+            "max_threads": int(max_threads),
+        }
+        if version is not None:
+            params["version"] = version
+        return self.call("run_trials", params)

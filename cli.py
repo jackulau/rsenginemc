@@ -1,4 +1,4 @@
-"""Top-level convenience CLI for RedstoneForge (templates, verify, hill-climb, export, mcp)."""
+"""Top-level convenience CLI for RSEngineMC (studio, jit-bench, templates, verify, hill-climb, export, mc-verify, mcp)."""
 
 from __future__ import annotations
 import argparse
@@ -11,8 +11,10 @@ sys.path.insert(0, str(ROOT / "python"))
 
 from rsforge import (
     RedstoneEngine,
+    export_litematic,
     export_mcfunction,
     export_sponge_schem,
+    load_any_schematic,
     render_html_viewer,
 )
 from rsforge.mcp_server import main as mcp_main
@@ -92,9 +94,19 @@ def main() -> None:
     p_opt.add_argument("--restarts", type=int, default=2)
     p_opt.add_argument("--seed", type=int, default=42)
     p_opt.add_argument("--out-json", help="Write optimized circuit JSON")
+    p_opt.add_argument("--out-litematic", help="Write Litematica .litematic")
     p_opt.add_argument("--out-schem", help="Write WorldEdit/Litematica .schem")
     p_opt.add_argument("--out-mcfunction", help="Write Minecraft .mcfunction")
     p_opt.add_argument("--out-html", help="Write interactive HTML viewer")
+
+    p_studio = sub.add_parser("studio", help="Launch RSEngineMC 3D Browser Studio (WASM + Time-Travel + JIT + Video Editor + Headed MC Bridge)")
+    p_studio.add_argument("--host", default="127.0.0.1")
+    p_studio.add_argument("--port", type=int, default=8765)
+    p_studio.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+
+    p_jit = sub.add_parser("jit-bench", help="Compile static redstone circuit to flat signal-graph JIT & benchmark TPS speedup")
+    p_jit.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_jit.add_argument("--ticks", type=int, default=100000)
 
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) stdio server for AI agents")
 
@@ -104,11 +116,16 @@ def main() -> None:
         mcp_main()
         return
 
+    if args.cmd == "studio":
+        from rsforge.studio_server import serve_studio
+        serve_studio(ROOT / "studio", host=args.host, port=args.port, open_browser=not args.no_browser)
+        return
+
     with RedstoneEngine() as eng:
         def load_target(t: str):
             p = Path(t)
             if p.exists() and p.is_file():
-                return json.loads(p.read_text(encoding="utf-8"))
+                return load_any_schematic(p)
             return eng.get_template(t)
 
         if args.cmd == "templates":
@@ -287,6 +304,8 @@ def main() -> None:
             print(eng.render_ascii(best)["ascii"])
             if args.out_json:
                 Path(args.out_json).write_text(json.dumps(best, indent=2), encoding="utf-8")
+            if args.out_litematic:
+                export_litematic(best, args.out_litematic)
             if args.out_schem:
                 export_sponge_schem(best, args.out_schem)
             if args.out_mcfunction:
@@ -297,6 +316,10 @@ def main() -> None:
                     render_html_viewer(best, frames=sim["frames"], optimization=res),
                     encoding="utf-8",
                 )
+        elif args.cmd == "jit-bench":
+            c = load_target(args.target)
+            rep = eng.jit_benchmark(c, ticks=args.ticks)
+            print(json.dumps(rep, indent=2))
 
 
 if __name__ == "__main__":

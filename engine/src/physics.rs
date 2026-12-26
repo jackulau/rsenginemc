@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::mechanics::get_block;
+use crate::storage::{default_max_stack, sync_block_from_inventory, Inventory};
 use crate::types::*;
 use crate::versions::VersionRules;
 
@@ -549,8 +550,10 @@ pub fn execute_explosion(
 pub fn tick_entities(
     gt: u64,
     blocks: &mut BTreeMap<Pos, Block>,
+    inventories: &mut BTreeMap<Pos, Inventory>,
     entities: &mut Vec<Entity>,
     next_entity_id: &mut u32,
+    items_lost: &mut u32,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let mut changed = Vec::new();
     let mut explosions = Vec::new();
@@ -665,21 +668,44 @@ pub fn tick_entities(
                     entities[i].kind = EntityKind::PrimedTnt { fuse: next_fuse };
                 }
             }
-            EntityKind::Item { count, .. } => {
+            EntityKind::Item { name, count } => {
                 let cur_bp = entities[i].block_pos();
                 // Lava destroys items!
                 if matches!(get_block(blocks, cur_bp), Block::Fluid { kind: FluidKind::Lava, .. }) {
+                    *items_lost = items_lost.saturating_add(count as u32);
                     entities[i].alive = false;
                     continue;
                 }
-                // Unlocked Hopper directly underneath sucks up the item!
+                // Unlocked Hopper directly underneath sucks up matching items!
                 let below_bp = cur_bp.offset(Dir::Down);
-                if let Some(Block::Hopper { items, locked: false, .. }) = blocks.get_mut(&below_bp) {
-                    if *items < 320 {
-                        *items = items.saturating_add(count);
-                        entities[i].alive = false;
-                        changed.push(below_bp);
-                        continue;
+                if matches!(blocks.get(&below_bp), Some(Block::Hopper { locked: false, .. })) {
+                    if let Some(inv) = inventories.get_mut(&below_bp) {
+                        let ms = default_max_stack(&name);
+                        let inserted = inv.insert_many(&name, count, ms);
+                        if inserted > 0 {
+                            if let Some(blk) = blocks.get_mut(&below_bp) {
+                                sync_block_from_inventory(blk, inv);
+                            }
+                            if inserted >= count {
+                                entities[i].alive = false;
+                            } else {
+                                entities[i].kind = EntityKind::Item {
+                                    name: name.clone(),
+                                    count: count - inserted,
+                                };
+                            }
+                            changed.push(below_bp);
+                            if !entities[i].alive {
+                                continue;
+                            }
+                        }
+                    } else if let Some(Block::Hopper { items, locked: false, .. }) = blocks.get_mut(&below_bp) {
+                        if *items < 320 {
+                            *items = items.saturating_add(count);
+                            entities[i].alive = false;
+                            changed.push(below_bp);
+                            continue;
+                        }
                     }
                 }
 

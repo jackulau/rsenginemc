@@ -1,0 +1,1466 @@
+/**
+ * Official Minecraft 1.21.4 Texture Loader + Browser Resource Pack (.zip/.jar) Unpacker +
+ * Full 1,087-Block Procedural Pixel-Art Fallback + Hotbar/Creative Browser Icon Renderer.
+ *
+ * Zero copyrighted assets are bundled in the repo:
+ *  - When served via `python cli.py studio`, auto-loads real Mojang 1.21.4 PNGs from the
+ *    user's local client jar via `/api/mc/assets/tex/{block,item,entity}/...`.
+ *  - In standalone static browser mode, users can drag-and-drop any Minecraft `.jar` or
+ *    Resource Pack `.zip` straight into the viewport (`loadResourcePackZip`).
+ *  - Offline without a jar, every one of Minecraft's 1,087 blocks still renders with
+ *    authentic material pixel art in its exact Mojang RGB color from `mc_catalog.json`.
+ */
+
+// Exact Minecraft Java RedstoneWireBlock power 0..15 RGB table (normalized 0..255)
+export const REDSTONE_POWER_RGB = [
+  [75, 0, 0],     // 0
+  [111, 0, 0],    // 1
+  [121, 0, 0],    // 2
+  [130, 0, 0],    // 3
+  [140, 0, 0],    // 4
+  [151, 0, 0],    // 5
+  [161, 0, 0],    // 6
+  [171, 0, 0],    // 7
+  [181, 0, 0],    // 8
+  [191, 0, 0],    // 9
+  [202, 0, 0],    // 10
+  [212, 0, 0],    // 11
+  [222, 0, 0],    // 12
+  [234, 4, 0],    // 13
+  [246, 8, 0],    // 14
+  [255, 14, 0],   // 15
+];
+
+function hash2d(x, y, seed = 1) {
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = ((h ^ (h >> 13)) * 1274126177) | 0;
+  return ((h ^ (h >> 16)) >>> 0) / 4294967295;
+}
+
+function clampByte(v) {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+function px(ctx, x, y, color, w = 1, h = 1) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+}
+
+function fillGrain(ctx, base, jitter, seed, horizBias = 0) {
+  for (let y = 0; y < 16; y++) {
+    const rowShift = horizBias ? (hash2d(0, y, seed + 99) - 0.5) * horizBias : 0;
+    for (let x = 0; x < 16; x++) {
+      const n = (hash2d(x, y, seed) - 0.5) * 2 * jitter + rowShift;
+      px(
+        ctx,
+        x,
+        y,
+        `rgb(${clampByte(base[0] + n)},${clampByte(base[1] + n)},${clampByte(base[2] + n)})`
+      );
+    }
+  }
+}
+
+const WOOL_PALETTE = {
+  white_wool: [233, 236, 236],
+  orange_wool: [240, 118, 19],
+  magenta_wool: [189, 68, 179],
+  light_blue_wool: [58, 175, 217],
+  yellow_wool: [248, 198, 39],
+  lime_wool: [112, 185, 25],
+  pink_wool: [237, 141, 172],
+  gray_wool: [62, 68, 71],
+  light_gray_wool: [142, 142, 134],
+  cyan_wool: [21, 137, 145],
+  purple_wool: [121, 42, 172],
+  blue_wool: [53, 57, 157],
+  brown_wool: [114, 71, 40],
+  green_wool: [84, 109, 27],
+  red_wool: [161, 39, 34],
+  black_wool: [21, 21, 26],
+};
+
+function drawPistonSideHorizontal(ctx, headOnRight) {
+  fillGrain(ctx, [120, 120, 120], 14, 13);
+  if (headOnRight) {
+    px(ctx, 4, 0, '#5a5a5a', 1, 16);
+    px(ctx, 8, 0, '#5a5a5a', 1, 16);
+    px(ctx, 0, 5, '#5a5a5a', 11, 1);
+    px(ctx, 0, 11, '#5a5a5a', 11, 1);
+    px(ctx, 11, 0, '#4c4c50', 2, 16);
+    px(ctx, 11, 2, '#888890', 1, 3);
+    px(ctx, 11, 11, '#888890', 1, 3);
+    px(ctx, 13, 0, '#b8945f', 3, 16);
+    px(ctx, 15, 0, '#caa873', 1, 16);
+    px(ctx, 13, 0, '#7d6038', 1, 16);
+  } else {
+    px(ctx, 7, 0, '#5a5a5a', 1, 16);
+    px(ctx, 11, 0, '#5a5a5a', 1, 16);
+    px(ctx, 5, 5, '#5a5a5a', 11, 1);
+    px(ctx, 5, 11, '#5a5a5a', 11, 1);
+    px(ctx, 3, 0, '#4c4c50', 2, 16);
+    px(ctx, 4, 2, '#888890', 1, 3);
+    px(ctx, 4, 11, '#888890', 1, 3);
+    px(ctx, 0, 0, '#b8945f', 3, 16);
+    px(ctx, 0, 0, '#caa873', 1, 16);
+    px(ctx, 2, 0, '#7d6038', 1, 16);
+  }
+}
+
+function drawItemSprite(itemKey, ctx) {
+  const k = String(itemKey || '').toLowerCase().replace(/^minecraft:/, '');
+  ctx.clearRect(0, 0, 16, 16);
+
+  if (k.includes('diamond_sword')) {
+    // Classic Minecraft diagonal pixel-art diamond sword
+    const blade = [
+      [13, 1], [14, 1], [14, 2],
+      [12, 2], [13, 2], [13, 3],
+      [11, 3], [12, 3], [12, 4],
+      [10, 4], [11, 4], [11, 5],
+      [9, 5], [10, 5], [10, 6],
+      [8, 6], [9, 6], [9, 7],
+      [7, 7], [8, 7], [8, 8],
+    ];
+    for (const [x, y] of blade) px(ctx, x, y, '#29b6d6');
+    for (let i = 0; i < 6; i++) px(ctx, 13 - i, 2 + i, '#6ff2ff');
+    for (let i = 0; i < 6; i++) px(ctx, 12 - i, 1 + i, '#167d96');
+    // Crossguard
+    px(ctx, 4, 8, '#1a6678', 2, 2);
+    px(ctx, 6, 9, '#238ca3', 2, 2);
+    px(ctx, 7, 10, '#1a6678', 2, 2);
+    // Wooden hilt & pommel
+    px(ctx, 4, 10, '#6e4923', 2, 2);
+    px(ctx, 3, 11, '#8c5e2e', 2, 2);
+    px(ctx, 2, 12, '#543518', 2, 2);
+    px(ctx, 1, 13, '#29b6d6', 2, 2);
+    return true;
+  }
+
+  if (k.includes('diamond')) {
+    // Iconic Minecraft faceted cyan diamond gem
+    px(ctx, 5, 2, '#1c6d82', 6, 1);
+    px(ctx, 4, 3, '#1c6d82', 8, 1);
+    px(ctx, 3, 4, '#1c6d82', 10, 1);
+    px(ctx, 2, 5, '#1c6d82', 12, 5);
+    px(ctx, 3, 10, '#1c6d82', 10, 1);
+    px(ctx, 4, 11, '#1c6d82', 8, 1);
+    px(ctx, 5, 12, '#1c6d82', 6, 1);
+    px(ctx, 6, 13, '#1c6d82', 4, 1);
+
+    px(ctx, 5, 3, '#33d6e8', 6, 1);
+    px(ctx, 4, 4, '#33d6e8', 8, 1);
+    px(ctx, 3, 5, '#29bfd6', 10, 5);
+    px(ctx, 4, 10, '#1ea2ba', 8, 1);
+    px(ctx, 5, 11, '#1ea2ba', 6, 1);
+    px(ctx, 6, 12, '#18889e', 4, 1);
+
+    // Bright crystalline highlights
+    px(ctx, 5, 4, '#aefbff', 3, 2);
+    px(ctx, 4, 6, '#7af0ff', 2, 3);
+    px(ctx, 7, 6, '#d9ffff', 2, 2);
+    px(ctx, 9, 8, '#66e4f5', 2, 2);
+    return true;
+  }
+
+  if (k.includes('ender_pearl') || k.includes('pearl')) {
+    px(ctx, 5, 2, '#092e29', 6, 12);
+    px(ctx, 3, 4, '#092e29', 10, 8);
+    px(ctx, 2, 5, '#092e29', 12, 6);
+    px(ctx, 4, 3, '#0e4d44', 8, 10);
+    px(ctx, 3, 5, '#156e61', 10, 6);
+    px(ctx, 5, 4, '#1f9987', 6, 8);
+    px(ctx, 6, 5, '#4ee3cc', 4, 5);
+    px(ctx, 6, 5, '#b8fff3', 2, 2);
+    return true;
+  }
+
+  if (k.includes('stick') || k.includes('filter')) {
+    // Classic diagonal Minecraft wooden stick
+    for (let i = 0; i < 10; i++) {
+      const x = 3 + i;
+      const y = 12 - i;
+      px(ctx, x, y, '#4e3317', 2, 2);
+      px(ctx, x, y, '#8f6231', 1, 1);
+      px(ctx, x + 1, y + 1, '#6b4720', 1, 1);
+    }
+    return true;
+  }
+
+  if (k.includes('redstone')) {
+    px(ctx, 6, 4, '#ff3526', 4, 2);
+    px(ctx, 4, 6, '#e01b10', 8, 3);
+    px(ctx, 3, 8, '#b80e08', 10, 3);
+    px(ctx, 5, 11, '#8a0804', 6, 2);
+    px(ctx, 6, 6, '#ff7366', 2, 2);
+    px(ctx, 9, 8, '#ff4d3d', 2, 2);
+    return true;
+  }
+
+  if (k.includes('shulker')) {
+    drawTextureToCanvas('shulker_box', ctx);
+    return false;
+  }
+
+  if (k.includes('cobble')) {
+    drawTextureToCanvas('cobblestone', ctx);
+    return false;
+  }
+
+  // Generic Minecraft item cube/ingot
+  px(ctx, 3, 5, '#595f6d', 10, 6);
+  px(ctx, 4, 6, '#9ca3af', 8, 4);
+  px(ctx, 5, 6, '#d1d5db', 4, 2);
+  return true;
+}
+
+function drawTextureToCanvas(kind, ctx) {
+  ctx.clearRect(0, 0, 16, 16);
+
+  if (kind.startsWith('item_')) {
+    return drawItemSprite(kind.slice(5), ctx);
+  }
+
+  if (kind in WOOL_PALETTE) {
+    const rgb = WOOL_PALETTE[kind];
+    fillGrain(ctx, rgb, 11, kind.length * 13, 4);
+    for (let y = 0; y < 16; y += 2) {
+      for (let x = (y % 4 === 0 ? 0 : 1); x < 16; x += 2) {
+        px(ctx, x, y, 'rgba(0,0,0,0.06)');
+      }
+    }
+    return false;
+  }
+  if (kind.endsWith('_concrete')) {
+    const w = kind.replace('_concrete', '_wool');
+    fillGrain(ctx, WOOL_PALETTE[w] || [130, 134, 140], 4, kind.length * 17);
+    return false;
+  }
+
+  switch (kind) {
+    case 'smooth_stone':
+    case 'solid': {
+      fillGrain(ctx, [160, 160, 160], 6, 1, 5);
+      px(ctx, 0, 0, '#7e7e7e', 16, 1);
+      px(ctx, 0, 15, '#767676', 16, 1);
+      px(ctx, 0, 0, '#858585', 1, 16);
+      px(ctx, 15, 0, '#727272', 1, 16);
+      px(ctx, 1, 1, '#bdbdbd', 14, 1);
+      px(ctx, 1, 1, '#b6b6b6', 1, 14);
+      px(ctx, 1, 14, '#8d8d8d', 14, 1);
+      px(ctx, 14, 1, '#8a8a8a', 1, 14);
+      return false;
+    }
+    case 'stone': {
+      fillGrain(ctx, [126, 126, 126], 9, 2, 12);
+      px(ctx, 2, 4, '#6e6e6e', 5, 1);
+      px(ctx, 9, 10, '#6a6a6a', 5, 1);
+      px(ctx, 4, 13, '#949494', 4, 1);
+      return false;
+    }
+    case 'cobblestone': {
+      fillGrain(ctx, [122, 122, 122], 14, 3);
+      const dark = '#555555';
+      const light = '#9c9c9c';
+      px(ctx, 0, 3, dark, 16, 1);
+      px(ctx, 0, 8, dark, 16, 1);
+      px(ctx, 0, 13, dark, 16, 1);
+      px(ctx, 5, 0, dark, 1, 4);
+      px(ctx, 11, 0, dark, 1, 4);
+      px(ctx, 3, 4, dark, 1, 5);
+      px(ctx, 9, 4, dark, 1, 5);
+      px(ctx, 14, 4, dark, 1, 5);
+      px(ctx, 6, 9, dark, 1, 5);
+      px(ctx, 12, 9, dark, 1, 5);
+      px(ctx, 1, 1, light, 3, 1);
+      px(ctx, 7, 5, light, 2, 1);
+      px(ctx, 1, 10, light, 4, 1);
+      px(ctx, 8, 10, light, 3, 1);
+      return false;
+    }
+    case 'deepslate': {
+      fillGrain(ctx, [80, 80, 84], 10, 4, 10);
+      px(ctx, 1, 5, '#3b3b40', 14, 1);
+      px(ctx, 2, 11, '#3b3b40', 12, 1);
+      return false;
+    }
+    case 'oak_planks': {
+      fillGrain(ctx, [162, 130, 78], 8, 5, 8);
+      for (const y of [0, 4, 8, 12]) px(ctx, 0, y, '#6b512e', 16, 1);
+      px(ctx, 7, 0, '#6b512e', 1, 4);
+      px(ctx, 12, 4, '#6b512e', 1, 4);
+      px(ctx, 4, 8, '#6b512e', 1, 4);
+      px(ctx, 10, 12, '#6b512e', 1, 4);
+      return false;
+    }
+    case 'obsidian': {
+      fillGrain(ctx, [20, 18, 30], 9, 6);
+      const accents = [
+        [2, 2, '#3b2754'], [3, 3, '#4c326e'], [9, 1, '#312046'], [12, 4, '#4c326e'],
+        [5, 8, '#3b2754'], [6, 9, '#573a7e'], [11, 11, '#3b2754'], [2, 13, '#4c326e'],
+        [13, 13, '#312046'], [8, 6, '#2b1b3e'], [10, 9, '#4c326e'],
+      ];
+      for (const [x, y, c] of accents) px(ctx, x, y, c, 2, 1);
+      return false;
+    }
+    case 'redstone_block': {
+      fillGrain(ctx, [172, 24, 14], 16, 7);
+      px(ctx, 0, 0, '#780e08', 16, 1);
+      px(ctx, 0, 15, '#780e08', 16, 1);
+      px(ctx, 0, 0, '#780e08', 1, 16);
+      px(ctx, 15, 0, '#780e08', 1, 16);
+      px(ctx, 2, 2, '#e62e1e', 5, 4);
+      px(ctx, 3, 3, '#ff5947', 2, 2);
+      px(ctx, 9, 8, '#e62e1e', 5, 5);
+      px(ctx, 10, 9, '#ff5947', 2, 2);
+      px(ctx, 2, 9, '#d62214', 4, 4);
+      return false;
+    }
+    case 'lamp_off': {
+      fillGrain(ctx, [98, 62, 34], 8, 8);
+      px(ctx, 2, 2, '#7d4f2a', 12, 12);
+      px(ctx, 4, 4, '#925e34', 8, 8);
+      px(ctx, 0, 0, '#3a2212', 16, 1);
+      px(ctx, 0, 15, '#3a2212', 16, 1);
+      px(ctx, 0, 0, '#3a2212', 1, 16);
+      px(ctx, 15, 0, '#3a2212', 1, 16);
+      for (let i = 0; i < 8; i++) {
+        px(ctx, 7 - i, i, '#4a2c17', 2, 1);
+        px(ctx, 7 + i, i, '#4a2c17', 2, 1);
+        px(ctx, i, 7 + i, '#4a2c17', 2, 1);
+        px(ctx, 14 - i, 7 + i, '#4a2c17', 2, 1);
+      }
+      px(ctx, 1, 1, '#5d391e', 2, 2);
+      px(ctx, 13, 1, '#5d391e', 2, 2);
+      px(ctx, 1, 13, '#5d391e', 2, 2);
+      px(ctx, 13, 13, '#5d391e', 2, 2);
+      return false;
+    }
+    case 'lamp_on': {
+      fillGrain(ctx, [238, 190, 102], 10, 9);
+      px(ctx, 2, 2, '#f9d878', 12, 12);
+      px(ctx, 4, 4, '#fff2b8', 8, 8);
+      px(ctx, 6, 6, '#fffbe0', 4, 4);
+      px(ctx, 0, 0, '#784820', 16, 1);
+      px(ctx, 0, 15, '#784820', 16, 1);
+      px(ctx, 0, 0, '#784820', 1, 16);
+      px(ctx, 15, 0, '#784820', 1, 16);
+      for (let i = 0; i < 8; i++) {
+        px(ctx, 7 - i, i, '#9a602a', 2, 1);
+        px(ctx, 7 + i, i, '#9a602a', 2, 1);
+        px(ctx, i, 7 + i, '#9a602a', 2, 1);
+        px(ctx, 14 - i, 7 + i, '#9a602a', 2, 1);
+      }
+      return false;
+    }
+    case 'copper_bulb_off': {
+      fillGrain(ctx, [178, 96, 68], 10, 10);
+      px(ctx, 0, 0, '#6e3826', 16, 1); px(ctx, 0, 15, '#6e3826', 16, 1);
+      px(ctx, 0, 0, '#6e3826', 1, 16); px(ctx, 15, 0, '#6e3826', 1, 16);
+      px(ctx, 3, 3, '#4a2b20', 10, 10);
+      px(ctx, 4, 4, '#2f1c16', 8, 8);
+      px(ctx, 6, 6, '#5c382c', 4, 4);
+      px(ctx, 7, 3, '#884733', 2, 10);
+      px(ctx, 3, 7, '#884733', 10, 2);
+      return false;
+    }
+    case 'copper_bulb_on': {
+      fillGrain(ctx, [196, 108, 74], 10, 11);
+      px(ctx, 0, 0, '#7d3e28', 16, 1); px(ctx, 0, 15, '#7d3e28', 16, 1);
+      px(ctx, 0, 0, '#7d3e28', 1, 16); px(ctx, 15, 0, '#7d3e28', 1, 16);
+      px(ctx, 3, 3, '#e89535', 10, 10);
+      px(ctx, 4, 4, '#ffd264', 8, 8);
+      px(ctx, 6, 6, '#fff6cc', 4, 4);
+      px(ctx, 7, 3, '#c86f34', 2, 10);
+      px(ctx, 3, 7, '#c86f34', 10, 2);
+      return false;
+    }
+    case 'repeater_top_off':
+    case 'repeater_top_on': {
+      const lit = kind === 'repeater_top_on';
+      fillGrain(ctx, [164, 164, 164], 5, 41);
+      px(ctx, 0, 0, '#787878', 16, 1); px(ctx, 0, 15, '#6e6e6e', 16, 1);
+      px(ctx, 0, 0, '#808080', 1, 16); px(ctx, 15, 0, '#6e6e6e', 1, 16);
+      px(ctx, 1, 1, '#c4c4c4', 14, 1); px(ctx, 1, 1, '#bcbcbc', 1, 14);
+      px(ctx, 1, 6, '#5c5c5c', 14, 4);
+      px(ctx, 2, 7, lit ? '#d81b14' : '#4a1212', 12, 2);
+      for (const nx of [4, 7, 10]) {
+        px(ctx, nx, 5, '#6e6e6e', 1, 6);
+      }
+      px(ctx, 9, 4, '#606060', 2, 1);
+      px(ctx, 11, 5, '#606060', 2, 1);
+      px(ctx, 9, 11, '#606060', 2, 1);
+      px(ctx, 11, 10, '#606060', 2, 1);
+      return false;
+    }
+    case 'comparator_top_off':
+    case 'comparator_top_on': {
+      const lit = kind === 'comparator_top_on';
+      fillGrain(ctx, [164, 164, 164], 5, 42);
+      px(ctx, 0, 0, '#787878', 16, 1); px(ctx, 0, 15, '#6e6e6e', 16, 1);
+      px(ctx, 0, 0, '#808080', 1, 16); px(ctx, 15, 0, '#6e6e6e', 1, 16);
+      px(ctx, 1, 1, '#c4c4c4', 14, 1); px(ctx, 1, 1, '#bcbcbc', 1, 14);
+      const groove = '#5c5c5c';
+      const wire = lit ? '#d81b14' : '#4a1212';
+      px(ctx, 3, 3, groove, 2, 10);
+      px(ctx, 5, 4, groove, 2, 8);
+      px(ctx, 7, 5, groove, 2, 6);
+      px(ctx, 9, 6, groove, 3, 4);
+      px(ctx, 12, 7, groove, 3, 2);
+      px(ctx, 4, 4, wire, 1, 8);
+      px(ctx, 5, 7, wire, 9, 2);
+      px(ctx, 7, 1, groove, 2, 3);
+      px(ctx, 7, 12, groove, 2, 3);
+      return false;
+    }
+    case 'diode_side': {
+      fillGrain(ctx, [138, 138, 138], 7, 43);
+      px(ctx, 0, 0, '#bababa', 16, 1);
+      px(ctx, 0, 15, '#5e5e5e', 16, 1);
+      return false;
+    }
+    case 'redstone_dust_dot': {
+      const mask = [
+        [6, 6, 4, 4], [5, 7, 6, 2], [7, 5, 2, 6],
+        [6, 5, 1, 1], [9, 10, 1, 1], [5, 9, 1, 1],
+      ];
+      for (const [x, y, w, h] of mask) px(ctx, x, y, '#ffffff', w, h);
+      px(ctx, 7, 7, '#dcdcdc', 2, 2);
+      return true;
+    }
+    case 'redstone_dust_arm': {
+      px(ctx, 8, 7, '#ffffff', 8, 2);
+      px(ctx, 9, 6, '#e6e6e6', 2, 1);
+      px(ctx, 12, 9, '#e6e6e6', 3, 1);
+      px(ctx, 14, 6, '#d0d0d0', 2, 1);
+      px(ctx, 10, 9, '#cfcfcf', 1, 1);
+      return true;
+    }
+    case 'torch_wood': {
+      fillGrain(ctx, [118, 85, 48], 10, 44);
+      px(ctx, 0, 0, '#593d1e', 1, 16);
+      px(ctx, 15, 0, '#593d1e', 1, 16);
+      return false;
+    }
+    case 'torch_head_on': {
+      // Authentic Minecraft pixel-art lit redstone torch head (rich crimson + bright core)
+      px(ctx, 0, 0, '#a30f0a', 16, 16);
+      px(ctx, 2, 2, '#d91a12', 12, 12);
+      px(ctx, 4, 4, '#ff2e22', 8, 8);
+      px(ctx, 6, 6, '#ff8f7d', 4, 4);
+      px(ctx, 7, 7, '#ffe0d6', 2, 2);
+      return false;
+    }
+    case 'torch_head_off': {
+      px(ctx, 0, 0, '#2e0d0c', 16, 16);
+      px(ctx, 2, 2, '#471512', 12, 12);
+      px(ctx, 5, 5, '#5e1d18', 6, 6);
+      return false;
+    }
+    case 'piston_side': {
+      fillGrain(ctx, [120, 120, 120], 14, 13);
+      px(ctx, 0, 8, '#5a5a5a', 16, 1);
+      px(ctx, 0, 12, '#5a5a5a', 16, 1);
+      px(ctx, 5, 5, '#5a5a5a', 1, 4);
+      px(ctx, 11, 5, '#5a5a5a', 1, 4);
+      px(ctx, 8, 9, '#5a5a5a', 1, 4);
+      px(ctx, 0, 3, '#4c4c50', 16, 2);
+      px(ctx, 2, 3, '#888890', 3, 1);
+      px(ctx, 11, 3, '#888890', 3, 1);
+      px(ctx, 0, 0, '#b8945f', 16, 3);
+      px(ctx, 0, 0, '#caa873', 16, 1);
+      px(ctx, 0, 2, '#7d6038', 16, 1);
+      return false;
+    }
+    case 'piston_side_x': {
+      drawPistonSideHorizontal(ctx, true);
+      return false;
+    }
+    case 'piston_side_x_flip': {
+      drawPistonSideHorizontal(ctx, false);
+      return false;
+    }
+    case 'piston_inner': {
+      // Exposed piston inner cavity when piston is extended!
+      fillGrain(ctx, [72, 72, 76], 10, 45);
+      px(ctx, 0, 0, '#444448', 16, 2); px(ctx, 0, 14, '#444448', 16, 2);
+      px(ctx, 0, 0, '#444448', 2, 16); px(ctx, 14, 0, '#444448', 2, 16);
+      px(ctx, 2, 2, '#3a3a40', 12, 12);
+      px(ctx, 6, 6, '#1f1f24', 4, 4);
+      return false;
+    }
+    case 'piston_face': {
+      fillGrain(ctx, [178, 144, 92], 10, 14, 6);
+      px(ctx, 0, 0, '#7c5d32', 16, 1); px(ctx, 0, 15, '#7c5d32', 16, 1);
+      px(ctx, 0, 0, '#7c5d32', 1, 16); px(ctx, 15, 0, '#7c5d32', 1, 16);
+      px(ctx, 4, 4, '#9e7a48', 8, 8);
+      px(ctx, 5, 5, '#bd965e', 6, 6);
+      return false;
+    }
+    case 'sticky_piston_face': {
+      drawTextureToCanvas('piston_face', ctx);
+      px(ctx, 3, 3, '#69b34c', 10, 10);
+      px(ctx, 2, 5, '#69b34c', 12, 6);
+      px(ctx, 5, 2, '#69b34c', 6, 12);
+      px(ctx, 4, 4, '#88d466', 7, 6);
+      px(ctx, 5, 5, '#a6ea84', 3, 3);
+      px(ctx, 10, 9, '#55963b', 2, 2);
+      return false;
+    }
+    case 'piston_back': {
+      fillGrain(ctx, [96, 96, 98], 12, 15);
+      px(ctx, 0, 0, '#444448', 16, 2); px(ctx, 0, 14, '#444448', 16, 2);
+      px(ctx, 0, 0, '#444448', 2, 16); px(ctx, 14, 0, '#444448', 2, 16);
+      px(ctx, 3, 3, '#646468', 10, 10);
+      return false;
+    }
+    case 'observer_face': {
+      fillGrain(ctx, [96, 96, 100], 11, 16);
+      px(ctx, 0, 0, '#48484c', 16, 1); px(ctx, 0, 15, '#48484c', 16, 1);
+      px(ctx, 0, 0, '#48484c', 1, 16); px(ctx, 15, 0, '#48484c', 1, 16);
+      px(ctx, 2, 3, '#38383c', 12, 1);
+      px(ctx, 3, 4, '#1b1b1e', 3, 3);
+      px(ctx, 10, 4, '#1b1b1e', 3, 3);
+      px(ctx, 4, 5, '#d4d8dc', 1, 1);
+      px(ctx, 11, 5, '#d4d8dc', 1, 1);
+      px(ctx, 4, 10, '#1b1b1e', 8, 3);
+      px(ctx, 5, 11, '#2b2b30', 6, 1);
+      return false;
+    }
+    case 'observer_back_off':
+    case 'observer_back_on': {
+      const lit = kind === 'observer_back_on';
+      fillGrain(ctx, [86, 86, 90], 10, 17);
+      px(ctx, 0, 0, '#444448', 16, 1); px(ctx, 0, 15, '#444448', 16, 1);
+      px(ctx, 0, 0, '#444448', 1, 16); px(ctx, 15, 0, '#444448', 1, 16);
+      px(ctx, 5, 5, '#3a3a3e', 6, 6);
+      px(ctx, 6, 6, lit ? '#ff2a1f' : '#6e1612', 4, 4);
+      if (lit) px(ctx, 7, 7, '#ff9888', 2, 2);
+      return false;
+    }
+    case 'observer_top': {
+      // Exact Minecraft Java: top arrow points toward -X (the redstone OUTPUT dot!)
+      fillGrain(ctx, [104, 104, 108], 9, 18);
+      px(ctx, 0, 0, '#4c4c50', 16, 1); px(ctx, 0, 15, '#4c4c50', 16, 1);
+      px(ctx, 0, 0, '#4c4c50', 1, 16); px(ctx, 15, 0, '#4c4c50', 1, 16);
+      px(ctx, 6, 7, '#d8dde2', 7, 2);
+      px(ctx, 6, 4, '#d8dde2', 2, 8);
+      px(ctx, 4, 5, '#d8dde2', 2, 6);
+      px(ctx, 2, 6, '#d8dde2', 2, 4);
+      return false;
+    }
+    case 'slime': {
+      px(ctx, 0, 0, 'rgba(116, 198, 94, 0.72)', 16, 16);
+      px(ctx, 2, 2, 'rgba(134, 214, 110, 0.88)', 12, 12);
+      px(ctx, 4, 4, 'rgba(162, 234, 138, 0.94)', 8, 8);
+      px(ctx, 5, 5, 'rgba(196, 248, 174, 0.95)', 3, 3);
+      px(ctx, 0, 0, 'rgba(84, 156, 66, 0.92)', 16, 1);
+      px(ctx, 0, 15, 'rgba(84, 156, 66, 0.92)', 16, 1);
+      px(ctx, 0, 0, 'rgba(84, 156, 66, 0.92)', 1, 16);
+      px(ctx, 15, 0, 'rgba(84, 156, 66, 0.92)', 1, 16);
+      return true;
+    }
+    case 'honey': {
+      px(ctx, 0, 0, 'rgba(235, 164, 34, 0.78)', 16, 16);
+      px(ctx, 2, 2, 'rgba(250, 196, 56, 0.9)', 12, 12);
+      px(ctx, 4, 4, 'rgba(255, 224, 112, 0.94)', 8, 7);
+      px(ctx, 0, 0, 'rgba(186, 116, 18, 0.94)', 16, 1);
+      px(ctx, 0, 15, 'rgba(186, 116, 18, 0.94)', 16, 1);
+      px(ctx, 0, 0, 'rgba(186, 116, 18, 0.94)', 1, 16);
+      px(ctx, 15, 0, 'rgba(186, 116, 18, 0.94)', 1, 16);
+      return true;
+    }
+    case 'glass': {
+      px(ctx, 0, 0, 'rgba(205, 232, 248, 0.16)', 16, 16);
+      px(ctx, 0, 0, 'rgba(225, 242, 255, 0.85)', 16, 1);
+      px(ctx, 0, 15, 'rgba(225, 242, 255, 0.85)', 16, 1);
+      px(ctx, 0, 0, 'rgba(225, 242, 255, 0.85)', 1, 16);
+      px(ctx, 15, 0, 'rgba(225, 242, 255, 0.85)', 1, 16);
+      px(ctx, 3, 2, 'rgba(255, 255, 255, 0.7)', 2, 1);
+      px(ctx, 2, 3, 'rgba(255, 255, 255, 0.7)', 1, 2);
+      px(ctx, 11, 12, 'rgba(255, 255, 255, 0.55)', 2, 1);
+      return true;
+    }
+    case 'glowstone': {
+      fillGrain(ctx, [218, 174, 88], 26, 12);
+      px(ctx, 2, 2, '#fff0b2', 4, 3);
+      px(ctx, 9, 4, '#fff5cc', 4, 4);
+      px(ctx, 4, 10, '#fff0b2', 5, 4);
+      px(ctx, 0, 7, '#8c6228', 16, 1);
+      px(ctx, 7, 0, '#8c6228', 1, 16);
+      return false;
+    }
+    case 'target': {
+      px(ctx, 0, 0, '#e6dcd0', 16, 16);
+      px(ctx, 2, 2, '#c8342a', 12, 12);
+      px(ctx, 4, 4, '#efe7dc', 8, 8);
+      px(ctx, 6, 6, '#c8342a', 4, 4);
+      px(ctx, 0, 0, '#b5a898', 16, 1); px(ctx, 0, 15, '#b5a898', 16, 1);
+      px(ctx, 0, 0, '#b5a898', 1, 16); px(ctx, 15, 0, '#b5a898', 1, 16);
+      return false;
+    }
+    case 'barrel': {
+      fillGrain(ctx, [138, 104, 64], 10, 19, 4);
+      for (const x of [3, 7, 11, 15]) px(ctx, x, 0, '#6e4e2d', 1, 16);
+      px(ctx, 0, 0, '#593e22', 16, 1);
+      px(ctx, 0, 15, '#593e22', 16, 1);
+      px(ctx, 0, 2, '#3d3e44', 16, 2);
+      px(ctx, 0, 12, '#3d3e44', 16, 2);
+      px(ctx, 0, 2, '#62646e', 16, 1);
+      px(ctx, 0, 12, '#62646e', 16, 1);
+      return false;
+    }
+    case 'barrel_top': {
+      fillGrain(ctx, [134, 100, 62], 9, 46, 4);
+      for (const y of [4, 8, 12]) px(ctx, 1, y, '#6e4e2d', 14, 1);
+      px(ctx, 0, 0, '#4f371e', 16, 1); px(ctx, 0, 15, '#4f371e', 16, 1);
+      px(ctx, 0, 0, '#4f371e', 1, 16); px(ctx, 15, 0, '#4f371e', 1, 16);
+      px(ctx, 1, 1, '#6c4d2d', 14, 1); px(ctx, 1, 14, '#6c4d2d', 14, 1);
+      // Recessed lid handle
+      px(ctx, 5, 6, '#3b2816', 6, 4);
+      px(ctx, 6, 7, '#26190d', 4, 2);
+      return false;
+    }
+    case 'chest': {
+      // Front face with latch
+      fillGrain(ctx, [166, 114, 42], 9, 20, 4);
+      px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
+      px(ctx, 0, 0, '#5e3c14', 1, 16); px(ctx, 15, 0, '#5e3c14', 1, 16);
+      px(ctx, 0, 5, '#2b1b0a', 16, 1);
+      px(ctx, 7, 4, '#d4d8de', 2, 4);
+      px(ctx, 7, 6, '#7a7e86', 2, 2);
+      return false;
+    }
+    case 'chest_side': {
+      fillGrain(ctx, [166, 114, 42], 9, 47, 4);
+      px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
+      px(ctx, 0, 0, '#5e3c14', 1, 16); px(ctx, 15, 0, '#5e3c14', 1, 16);
+      px(ctx, 0, 5, '#2b1b0a', 16, 1);
+      return false;
+    }
+    case 'chest_top': {
+      fillGrain(ctx, [172, 120, 46], 8, 48, 4);
+      px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
+      px(ctx, 0, 0, '#5e3c14', 1, 16); px(ctx, 15, 0, '#5e3c14', 1, 16);
+      px(ctx, 2, 2, '#9e6b22', 12, 1); px(ctx, 2, 13, '#9e6b22', 12, 1);
+      return false;
+    }
+    case 'shulker_box': {
+      fillGrain(ctx, [146, 100, 164], 7, 21);
+      px(ctx, 0, 0, '#68407a', 16, 1); px(ctx, 0, 15, '#68407a', 16, 1);
+      px(ctx, 0, 0, '#68407a', 1, 16); px(ctx, 15, 0, '#68407a', 1, 16);
+      px(ctx, 0, 7, '#583368', 16, 2);
+      px(ctx, 3, 2, '#b882ce', 10, 3);
+      px(ctx, 5, 11, '#7a4f8e', 6, 2);
+      return false;
+    }
+    case 'shulker_top': {
+      fillGrain(ctx, [152, 106, 170], 6, 49);
+      px(ctx, 0, 0, '#68407a', 16, 1); px(ctx, 0, 15, '#68407a', 16, 1);
+      px(ctx, 0, 0, '#68407a', 1, 16); px(ctx, 15, 0, '#68407a', 1, 16);
+      px(ctx, 3, 3, '#c490da', 10, 10);
+      px(ctx, 5, 5, '#9662ad', 6, 6);
+      return false;
+    }
+    case 'hopper': {
+      fillGrain(ctx, [72, 74, 78], 8, 22);
+      px(ctx, 0, 0, '#36383d', 16, 1); px(ctx, 0, 15, '#36383d', 16, 1);
+      px(ctx, 0, 0, '#36383d', 1, 16); px(ctx, 15, 0, '#36383d', 1, 16);
+      px(ctx, 2, 2, '#5c5e66', 12, 1);
+      return false;
+    }
+    case 'dropper':
+    case 'dispenser': {
+      fillGrain(ctx, [120, 122, 126], 11, 23);
+      px(ctx, 0, 0, '#5a5c60', 16, 1); px(ctx, 0, 15, '#5a5c60', 16, 1);
+      px(ctx, 0, 0, '#5a5c60', 1, 16); px(ctx, 15, 0, '#5a5c60', 1, 16);
+      if (kind === 'dropper') {
+        px(ctx, 5, 6, '#1c1d21', 6, 4);
+        px(ctx, 6, 10, '#1c1d21', 4, 2);
+      } else {
+        px(ctx, 5, 4, '#1c1d21', 6, 5);
+        px(ctx, 6, 5, '#0d0e11', 4, 3);
+        px(ctx, 6, 11, '#1c1d21', 4, 2);
+      }
+      return false;
+    }
+    case 'furnace_top': {
+      fillGrain(ctx, [112, 114, 118], 9, 50);
+      px(ctx, 0, 0, '#5a5c60', 16, 1); px(ctx, 0, 15, '#5a5c60', 16, 1);
+      px(ctx, 0, 0, '#5a5c60', 1, 16); px(ctx, 15, 0, '#5a5c60', 1, 16);
+      px(ctx, 2, 2, '#92949a', 12, 1); px(ctx, 2, 2, '#92949a', 1, 12);
+      return false;
+    }
+    case 'furnace': {
+      fillGrain(ctx, [118, 120, 124], 11, 51);
+      px(ctx, 0, 0, '#54565a', 16, 1); px(ctx, 0, 15, '#54565a', 16, 1);
+      px(ctx, 0, 0, '#54565a', 1, 16); px(ctx, 15, 0, '#54565a', 1, 16);
+      px(ctx, 3, 2, '#1f2024', 10, 5);
+      px(ctx, 3, 10, '#1f2024', 10, 4);
+      return false;
+    }
+    case 'crafter': {
+      fillGrain(ctx, [132, 134, 138], 8, 24);
+      px(ctx, 0, 0, '#505258', 16, 1); px(ctx, 0, 15, '#505258', 16, 1);
+      px(ctx, 0, 0, '#505258', 1, 16); px(ctx, 15, 0, '#505258', 1, 16);
+      px(ctx, 3, 4, '#a63428', 10, 8);
+      px(ctx, 5, 6, '#23252b', 6, 4);
+      return false;
+    }
+    case 'crafter_top': {
+      fillGrain(ctx, [138, 140, 144], 6, 52);
+      px(ctx, 0, 0, '#4f5158', 16, 1); px(ctx, 0, 15, '#4f5158', 16, 1);
+      px(ctx, 0, 0, '#4f5158', 1, 16); px(ctx, 15, 0, '#4f5158', 1, 16);
+      px(ctx, 2, 2, '#7d5734', 12, 12);
+      for (const p of [5, 9]) {
+        px(ctx, p, 2, '#3d2a18', 1, 12);
+        px(ctx, 2, p, '#3d2a18', 12, 1);
+      }
+      return false;
+    }
+    case 'lectern': {
+      fillGrain(ctx, [160, 122, 72], 8, 25);
+      px(ctx, 2, 1, '#8c2a1e', 12, 7);
+      px(ctx, 3, 2, '#efe7d6', 10, 5);
+      px(ctx, 7, 2, '#c8beaa', 2, 5);
+      return false;
+    }
+    case 'tnt': {
+      fillGrain(ctx, [202, 50, 38], 10, 26);
+      px(ctx, 0, 5, '#ececec', 16, 6);
+      px(ctx, 2, 6, '#1a1a1a', 3, 1); px(ctx, 3, 6, '#1a1a1a', 1, 4);
+      px(ctx, 6, 6, '#1a1a1a', 1, 4); px(ctx, 7, 7, '#1a1a1a', 1, 1);
+      px(ctx, 8, 8, '#1a1a1a', 1, 1); px(ctx, 9, 6, '#1a1a1a', 1, 4);
+      px(ctx, 11, 6, '#1a1a1a', 3, 1); px(ctx, 12, 6, '#1a1a1a', 1, 4);
+      return false;
+    }
+    case 'sand': {
+      fillGrain(ctx, [220, 206, 154], 12, 27);
+      return false;
+    }
+    case 'blue_ice': {
+      fillGrain(ctx, [118, 170, 242], 12, 28);
+      px(ctx, 2, 2, '#9ecaff', 5, 2);
+      px(ctx, 9, 10, '#9ecaff', 4, 2);
+      return false;
+    }
+    case 'water': {
+      px(ctx, 0, 0, 'rgba(46, 120, 232, 0.56)', 16, 16);
+      return true;
+    }
+    case 'lava': {
+      fillGrain(ctx, [236, 98, 22], 24, 29);
+      px(ctx, 3, 4, '#ffd44a', 4, 2);
+      px(ctx, 9, 10, '#ffd44a', 5, 2);
+      return false;
+    }
+    case 'glazed_terracotta': {
+      fillGrain(ctx, [44, 150, 162], 9, 30);
+      px(ctx, 0, 0, '#1e6e7a', 16, 1); px(ctx, 0, 15, '#1e6e7a', 16, 1);
+      px(ctx, 0, 0, '#1e6e7a', 1, 16); px(ctx, 15, 0, '#1e6e7a', 1, 16);
+      px(ctx, 4, 4, '#e6be48', 8, 8);
+      px(ctx, 6, 6, '#288692', 4, 4);
+      return false;
+    }
+    case 'note_block': {
+      fillGrain(ctx, [106, 68, 48], 10, 31);
+      px(ctx, 0, 0, '#4c2e1e', 16, 1); px(ctx, 0, 15, '#4c2e1e', 16, 1);
+      px(ctx, 0, 0, '#4c2e1e', 1, 16); px(ctx, 15, 0, '#4c2e1e', 1, 16);
+      return false;
+    }
+    case 'redstone_dust_line': {
+      px(ctx, 6, 0, '#ffffff', 4, 16);
+      px(ctx, 5, 2, 'rgba(255,255,255,0.75)', 1, 3);
+      px(ctx, 10, 6, 'rgba(255,255,255,0.75)', 1, 3);
+      px(ctx, 5, 11, 'rgba(255,255,255,0.75)', 1, 3);
+      return true;
+    }
+    case 'sculk_sensor': {
+      fillGrain(ctx, [14, 62, 76], 10, 32);
+      px(ctx, 3, 3, '#1cc8d0', 2, 10);
+      px(ctx, 11, 3, '#1cc8d0', 2, 10);
+      return false;
+    }
+    default: {
+      // Universal procedural pixel-art fallback for ALL 1,087 Minecraft blocks using exact mc_catalog.json RGB!
+      const rgb = getCatalogFallbackRgb(kind);
+      if (kind.includes('stained_glass') || kind.includes('glass')) {
+        px(ctx, 0, 0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.42)`, 16, 16);
+        const edge = `rgba(${clampByte(rgb[0] * 0.72)},${clampByte(rgb[1] * 0.72)},${clampByte(rgb[2] * 0.72)},0.85)`;
+        px(ctx, 0, 0, edge, 16, 1); px(ctx, 0, 15, edge, 16, 1);
+        px(ctx, 0, 0, edge, 1, 16); px(ctx, 15, 0, edge, 1, 16);
+        px(ctx, 3, 3, 'rgba(255,255,255,0.45)', 3, 1);
+        px(ctx, 2, 4, 'rgba(255,255,255,0.45)', 2, 1);
+        return true;
+      }
+      if (kind.includes('planks')) {
+        fillGrain(ctx, rgb, 10, hashStr(kind), 14);
+        const seam = `rgb(${clampByte(rgb[0] * 0.68)},${clampByte(rgb[1] * 0.68)},${clampByte(rgb[2] * 0.68)})`;
+        for (const y of [0, 4, 8, 12]) px(ctx, 0, y, seam, 16, 1);
+        px(ctx, 6, 0, seam, 1, 4); px(ctx, 11, 4, seam, 1, 4);
+        px(ctx, 4, 8, seam, 1, 4); px(ctx, 13, 12, seam, 1, 4);
+        return false;
+      }
+      if (kind.includes('bricks') || kind.includes('tiles')) {
+        fillGrain(ctx, rgb, 9, hashStr(kind), 4);
+        const mortar = `rgb(${clampByte(rgb[0] * 0.62)},${clampByte(rgb[1] * 0.62)},${clampByte(rgb[2] * 0.62)})`;
+        for (const y of [0, 4, 8, 12]) px(ctx, 0, y, mortar, 16, 1);
+        for (let row = 0; row < 4; row++) {
+          const off = (row % 2) * 4;
+          px(ctx, (off + 0) % 16, row * 4, mortar, 1, 4);
+          px(ctx, (off + 8) % 16, row * 4, mortar, 1, 4);
+        }
+        return false;
+      }
+      if (kind.includes('log_top') || kind.includes('stem_top')) {
+        fillGrain(ctx, rgb, 8, hashStr(kind));
+        const ring = `rgb(${clampByte(rgb[0] * 0.72)},${clampByte(rgb[1] * 0.72)},${clampByte(rgb[2] * 0.72)})`;
+        px(ctx, 0, 0, ring, 16, 2); px(ctx, 0, 14, ring, 16, 2);
+        px(ctx, 0, 0, ring, 2, 16); px(ctx, 14, 0, ring, 2, 16);
+        px(ctx, 4, 4, ring, 8, 1); px(ctx, 4, 11, ring, 8, 1);
+        px(ctx, 4, 4, ring, 1, 8); px(ctx, 11, 4, ring, 1, 8);
+        return false;
+      }
+      if (kind.includes('leaves')) {
+        fillGrain(ctx, rgb, 18, hashStr(kind));
+        for (let y = 0; y < 16; y += 3) {
+          for (let x = (y % 2); x < 16; x += 3) {
+            if (hash2d(x, y, hashStr(kind)) > 0.65) ctx.clearRect(x, y, 1, 1);
+          }
+        }
+        return true;
+      }
+      fillGrain(ctx, rgb, 10, hashStr(kind), kind.includes('log') ? 0 : 4);
+      const border = `rgb(${clampByte(rgb[0] * 0.78)},${clampByte(rgb[1] * 0.78)},${clampByte(rgb[2] * 0.78)})`;
+      px(ctx, 0, 0, border, 16, 1); px(ctx, 0, 15, border, 16, 1);
+      px(ctx, 0, 0, border, 1, 16); px(ctx, 15, 0, border, 1, 16);
+      return false;
+    }
+  }
+}
+
+// ============================================================================
+// Official Minecraft 1.21.4 Catalog & Real Mojang Texture Loader (Server + ZIP)
+// ============================================================================
+
+const mcAssetState = {
+  catalog: [],
+  catalogById: new Map(),
+  catalogByTex: new Map(),
+  serverAvailable: false,
+  serverVersion: null,
+  packName: null,
+  packBlobUrls: new Map(), // "block/smooth_stone" or "item/diamond" -> blob URL
+  imageCache: new Map(),   // url -> HTMLImageElement | 'loading' | 'failed'
+  listeners: new Set(),
+  _notifyTimer: null,
+};
+
+function hashStr(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 9973;
+}
+
+function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+  if (!m) return [144, 146, 152];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function getCatalogFallbackRgb(kind) {
+  const e = mcAssetState.catalogById.get(kind) || mcAssetState.catalogByTex.get(kind);
+  return e ? hexToRgb(e.c) : [144, 146, 152];
+}
+
+// Map internal RSEngineMC texture keys to exact Mojang 1.21.4 jar textures + canvas transforms
+const OFFICIAL_TEX_SPEC = {
+  solid: { path: 'block/smooth_stone' },
+  lamp_off: { path: 'block/redstone_lamp' },
+  lamp_on: { path: 'block/redstone_lamp_on' },
+  copper_bulb_off: { path: 'block/copper_bulb' },
+  copper_bulb_on: { path: 'block/copper_bulb_lit' },
+  piston_face: { path: 'block/piston_top' },
+  sticky_piston_face: { path: 'block/piston_top_sticky' },
+  piston_side: { path: 'block/piston_side' },
+  piston_side_x: { path: 'block/piston_side', rot: 90 },
+  piston_side_x_flip: { path: 'block/piston_side', rot: -90 },
+  piston_back: { path: 'block/piston_bottom' },
+  piston_inner: { path: 'block/piston_inner' },
+  observer_face: { path: 'block/observer_front' },
+  observer_back_off: { path: 'block/observer_back' },
+  observer_back_on: { path: 'block/observer_back_on' },
+  observer_top: { path: 'block/observer_top', rot: 90 },
+  observer_side: { path: 'block/observer_side' },
+  repeater_top_off: { path: 'block/repeater', rot: 90 },
+  repeater_top_on: { path: 'block/repeater_on', rot: 90 },
+  comparator_top_off: { path: 'block/comparator', rot: 90 },
+  comparator_top_on: { path: 'block/comparator_on', rot: 90 },
+  diode_side: { path: 'block/smooth_stone' },
+  dropper: { path: 'block/dropper_front' },
+  dispenser: { path: 'block/dispenser_front' },
+  barrel: { path: 'block/barrel_side' },
+  barrel_top: { path: 'block/barrel_top' },
+  crafter: { path: 'block/crafter_north' },
+  crafter_top: { path: 'block/crafter_top' },
+  furnace: { path: 'block/furnace_front' },
+  furnace_top: { path: 'block/furnace_top' },
+  hopper: { path: 'block/hopper_outside' },
+  hopper_top: { path: 'block/hopper_top' },
+  hopper_inside: { path: 'block/hopper_inside' },
+  slime: { path: 'block/slime_block', transparent: true },
+  honey: { path: 'block/honey_block_side', transparent: true },
+  target: { path: 'block/target_side' },
+  target_top: { path: 'block/target_top' },
+  glazed_terracotta: { path: 'block/cyan_glazed_terracotta' },
+  redstone_dust_dot: { path: 'block/redstone_dust_dot', transparent: true },
+  redstone_dust_arm: { path: 'block/redstone_dust_line0', rot: 90, clipRightHalf: true, transparent: true },
+  redstone_dust_line: { path: 'block/redstone_dust_line0', transparent: true },
+  barrier: { path: 'item/barrier', transparent: true },
+  lectern: { path: 'block/lectern_top' },
+  shulker_top: { path: 'block/shulker_box' },
+  grass_block_top: { path: 'block/grass_block_top', tint: [0x79, 0xc0, 0x5a] },
+  grass_block_side: { path: 'block/grass_block_side', overlay: 'block/grass_block_side_overlay', overlayTint: [0x79, 0xc0, 0x5a] },
+  water: { path: 'block/water_still', tint: [0x3f, 0x76, 0xe4], alpha: 0.72, transparent: true },
+  water_still: { path: 'block/water_still', tint: [0x3f, 0x76, 0xe4], alpha: 0.72, transparent: true },
+  lava: { path: 'block/lava_still' },
+  tnt: { path: 'block/tnt_side' },
+  sculk_sensor: { path: 'block/sculk_sensor_side' },
+};
+
+const FOLIAGE_TINT_TEX = new Set([
+  'oak_leaves', 'jungle_leaves', 'acacia_leaves', 'dark_oak_leaves', 'mangrove_leaves', 'vine', 'lily_pad',
+]);
+const GRASS_TINT_TEX = new Set([
+  'grass_block_top', 'short_grass', 'tall_grass_top', 'tall_grass_bottom', 'fern', 'large_fern_top', 'large_fern_bottom', 'sugar_cane',
+]);
+
+function resolveOfficialSpec(kind) {
+  if (!kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off' || kind === 'chest' || kind === 'chest_side' || kind === 'chest_top') {
+    return null; // Keep crisp dedicated textures for miniature torch pegs & chest UV parts
+  }
+  if (kind.startsWith('item_')) {
+    const raw = kind.slice(5).replace(/^minecraft:/, '');
+    const mapped = raw.includes('filter') ? 'stick' : raw;
+    return { path: `item/${mapped}`, transparent: true };
+  }
+  if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
+  if (/^[a-z0-9_]+$/.test(kind)) {
+    const spec = { path: `block/${kind}` };
+    if (GRASS_TINT_TEX.has(kind)) spec.tint = [0x79, 0xc0, 0x5a];
+    else if (FOLIAGE_TINT_TEX.has(kind)) spec.tint = [0x59, 0xae, 0x30];
+    else if (kind === 'spruce_leaves') spec.tint = [0x61, 0x99, 0x61];
+    else if (kind === 'birch_leaves') spec.tint = [0x80, 0xa7, 0x55];
+    if (kind.includes('glass') || kind.includes('leaves') || kind.includes('bars') || kind.includes('lantern') || kind.includes('chain') || kind.includes('torch') || kind.includes('rail') || kind.includes('door') || kind.includes('trapdoor') || kind.includes('grate') || kind.includes('cobweb') || kind.includes('spawner') || kind === 'ice') {
+      spec.transparent = true;
+    }
+    return spec;
+  }
+  return null;
+}
+
+function getOfficialUrl(relPath) {
+  if (mcAssetState.packBlobUrls.has(relPath)) return mcAssetState.packBlobUrls.get(relPath);
+  if (mcAssetState.serverAvailable) return `/api/mc/assets/tex/${relPath}.png`;
+  return null;
+}
+
+function scheduleAssetNotify() {
+  clearTimeout(mcAssetState._notifyTimer);
+  mcAssetState._notifyTimer = setTimeout(() => {
+    iconCache.clear();
+    itemIconCache.clear();
+    for (const fn of mcAssetState.listeners) {
+      try { fn(); } catch {}
+    }
+  }, 60);
+}
+
+function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
+  const sw = img.naturalWidth || img.width || 16;
+  const sh = img.naturalHeight || img.height || 16;
+  // Crop frame 0 of vertical animated texture strips (e.g. water_still, lava_still, magma, sea_lantern)
+  const frameH = sh > sw ? sw : sh;
+
+  ctx.save();
+  ctx.clearRect(0, 0, 16, 16);
+  ctx.imageSmoothingEnabled = false;
+  if (spec.rot) {
+    ctx.translate(8, 8);
+    ctx.rotate((spec.rot * Math.PI) / 180);
+    ctx.translate(-8, -8);
+  }
+  ctx.drawImage(img, 0, 0, sw, frameH, 0, 0, 16, 16);
+  ctx.restore();
+
+  if (spec.clipRightHalf) {
+    ctx.clearRect(0, 0, 8, 16);
+  }
+
+  if (spec.tint || spec.alpha !== undefined) {
+    const id = ctx.getImageData(0, 0, 16, 16);
+    const d = id.data;
+    const [tr, tg, tb] = spec.tint || [255, 255, 255];
+    const alphaMul = spec.alpha !== undefined ? spec.alpha : 1;
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = (d[i] * tr) >> 8;
+      d[i + 1] = (d[i + 1] * tg) >> 8;
+      d[i + 2] = (d[i + 2] * tb) >> 8;
+      d[i + 3] = Math.round(d[i + 3] * alphaMul);
+    }
+    ctx.putImageData(id, 0, 0);
+  }
+
+  if (overlayImg) {
+    const tmp = document.createElement('canvas');
+    tmp.width = 16; tmp.height = 16;
+    const tctx = tmp.getContext('2d');
+    tctx.imageSmoothingEnabled = false;
+    const ow = overlayImg.naturalWidth || overlayImg.width || 16;
+    const oh = overlayImg.naturalHeight || overlayImg.height || 16;
+    tctx.drawImage(overlayImg, 0, 0, ow, oh > ow ? ow : oh, 0, 0, 16, 16);
+    if (spec.overlayTint) {
+      const id = tctx.getImageData(0, 0, 16, 16);
+      const d = id.data;
+      const [tr, tg, tb] = spec.overlayTint;
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = (d[i] * tr) >> 8;
+        d[i + 1] = (d[i + 1] * tg) >> 8;
+        d[i + 2] = (d[i + 2] * tb) >> 8;
+      }
+      tctx.putImageData(id, 0, 0);
+    }
+    ctx.drawImage(tmp, 0, 0);
+  }
+}
+
+function fetchImageCached(url, onReady) {
+  if (typeof Image === 'undefined') return null;
+  const cached = mcAssetState.imageCache.get(url);
+  if (cached && cached !== 'loading' && cached !== 'failed') return cached;
+  if (cached === 'failed') return null;
+  if (cached === 'loading') {
+    const waitList = fetchImageCached._waiters.get(url);
+    if (waitList && onReady) waitList.push(onReady);
+    return null;
+  }
+  mcAssetState.imageCache.set(url, 'loading');
+  fetchImageCached._waiters.set(url, onReady ? [onReady] : []);
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    mcAssetState.imageCache.set(url, img);
+    const waiters = fetchImageCached._waiters.get(url) || [];
+    fetchImageCached._waiters.delete(url);
+    for (const cb of waiters) { try { cb(img); } catch {} }
+    scheduleAssetNotify();
+  };
+  img.onerror = () => {
+    mcAssetState.imageCache.set(url, 'failed');
+    fetchImageCached._waiters.delete(url);
+  };
+  img.src = url;
+  return null;
+}
+fetchImageCached._waiters = new Map();
+
+function applyOfficialTextureIfAvailable(kind, ctx, tex = null) {
+  const spec = resolveOfficialSpec(kind);
+  if (!spec) return false;
+  const url = getOfficialUrl(spec.path);
+  if (!url) return false;
+  const overlayUrl = spec.overlay ? getOfficialUrl(spec.overlay) : null;
+
+  const paintBoth = (mainImg, ovImg) => {
+    drawOfficialImageToCanvas(ctx, mainImg, spec, ovImg || null);
+    if (tex) tex.needsUpdate = true;
+  };
+
+  const mainImg = fetchImageCached(url, (loadedMain) => {
+    if (overlayUrl) {
+      const ov = fetchImageCached(overlayUrl, (loadedOv) => paintBoth(loadedMain, loadedOv));
+      paintBoth(loadedMain, ov);
+    } else {
+      paintBoth(loadedMain, null);
+    }
+  });
+  if (mainImg) {
+    const ovImg = overlayUrl ? fetchImageCached(overlayUrl, (loadedOv) => paintBoth(mainImg, loadedOv)) : null;
+    paintBoth(mainImg, ovImg);
+    return true;
+  }
+  return false;
+}
+
+function indexCatalog(cat) {
+  const list = Array.isArray(cat?.blocks) ? cat.blocks : [];
+  mcAssetState.catalog = list;
+  mcAssetState.catalogById.clear();
+  mcAssetState.catalogByTex.clear();
+  for (const b of list) {
+    mcAssetState.catalogById.set(b.id, b);
+    if (typeof b.f === 'string' && b.f) mcAssetState.catalogByTex.set(b.f, b);
+    else if (Array.isArray(b.f)) {
+      for (const tf of b.f) {
+        if (tf && !mcAssetState.catalogByTex.has(tf)) mcAssetState.catalogByTex.set(tf, b);
+      }
+    }
+  }
+}
+
+/**
+ * Initialize Minecraft 1.21.4 block catalog (1,087 blocks) + auto-detect official jar texture server.
+ */
+export async function initMinecraftAssets(onUpdate = null) {
+  if (onUpdate) mcAssetState.listeners.add(onUpdate);
+  if (typeof fetch === 'undefined') return getAssetStatus();
+
+  try {
+    const infoRes = await fetch('/api/mc/assets/info', { cache: 'no-store' });
+    if (infoRes.ok) {
+      const info = await infoRes.json();
+      if (info && info.available) {
+        mcAssetState.serverAvailable = true;
+        mcAssetState.serverVersion = info.version || '1.21.4';
+        mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
+      }
+    }
+  } catch {}
+
+  // Load 1,087-block catalog from static mc_catalog.json (or server fallback)
+  try {
+    const url = mcAssetState.serverAvailable ? '/api/mc/assets/catalog' : './mc_catalog.json';
+    let res = await fetch(url);
+    if (!res.ok) res = await fetch('./mc_catalog.json');
+    if (res.ok) {
+      const cat = await res.json();
+      indexCatalog(cat);
+    }
+  } catch {}
+
+  scheduleAssetNotify();
+  return getAssetStatus();
+}
+
+export function onAssetsUpdated(cb) {
+  if (cb) mcAssetState.listeners.add(cb);
+  return () => mcAssetState.listeners.delete(cb);
+}
+
+export function getBlockCatalog() {
+  return mcAssetState.catalog;
+}
+
+export function getCatalogEntry(blockId) {
+  return mcAssetState.catalogById.get(blockId) || null;
+}
+
+export function getAssetStatus() {
+  return {
+    official: mcAssetState.serverAvailable || mcAssetState.packBlobUrls.size > 0,
+    source: mcAssetState.packBlobUrls.size > 0
+      ? (mcAssetState.packName || 'Resource Pack')
+      : (mcAssetState.serverAvailable ? `Minecraft ${mcAssetState.serverVersion || '1.21.4'}` : 'Procedural'),
+    blockCount: mcAssetState.catalog.length,
+    packTextureCount: mcAssetState.packBlobUrls.size,
+  };
+}
+
+/**
+ * Zero-dependency browser ZIP/JAR Resource Pack loader!
+ * Extracts `assets/minecraft/textures/{block,item}/*.png` directly in browser memory via DecompressionStream('deflate-raw').
+ */
+export async function loadResourcePackZip(arrayBuffer, packName = 'Resource Pack') {
+  const u8 = new Uint8Array(arrayBuffer);
+  const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+
+  // Locate End of Central Directory record (PK\x05\x06)
+  let eocd = -1;
+  const minPos = Math.max(0, u8.length - 65557);
+  for (let i = u8.length - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('Not a valid .zip or .jar Minecraft resource pack.');
+
+  const cdEntries = view.getUint16(eocd + 10, true);
+  let ptr = view.getUint32(eocd + 16, true);
+  const dec = new TextDecoder('utf-8');
+
+  // Revoke any previous pack Blob URLs
+  for (const url of mcAssetState.packBlobUrls.values()) URL.revokeObjectURL(url);
+  mcAssetState.packBlobUrls.clear();
+  mcAssetState.imageCache.clear();
+
+  let loaded = 0;
+  for (let i = 0; i < cdEntries && ptr + 46 <= u8.length; i++) {
+    if (view.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOff = view.getUint32(ptr + 42, true);
+    const name = dec.decode(u8.subarray(ptr + 46, ptr + 46 + nameLen));
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    const m = /^assets\/minecraft\/textures\/(block|item)\/([a-z0-9_]+)\.png$/i.exec(name);
+    if (!m) continue;
+    if (method !== 0 && method !== 8) continue;
+
+    // Read local file header to find exact payload offset
+    if (localOff + 30 > u8.length || view.getUint32(localOff, true) !== 0x04034b50) continue;
+    const lNameLen = view.getUint16(localOff + 26, true);
+    const lExtraLen = view.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const compBytes = u8.subarray(dataStart, dataStart + compSize);
+
+    let pngBytes;
+    if (method === 0) {
+      pngBytes = compBytes;
+    } else if (typeof DecompressionStream !== 'undefined') {
+      try {
+        const ds = new DecompressionStream('deflate-raw');
+        const buf = await new Response(new Blob([compBytes]).stream().pipeThrough(ds)).arrayBuffer();
+        pngBytes = new Uint8Array(buf);
+      } catch {
+        continue;
+      }
+    } else {
+      continue;
+    }
+
+    const key = `${m[1].toLowerCase()}/${m[2].toLowerCase()}`;
+    const blobUrl = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
+    mcAssetState.packBlobUrls.set(key, blobUrl);
+    loaded++;
+  }
+
+  if (loaded === 0) {
+    throw new Error('No assets/minecraft/textures/block/*.png files found inside that archive.');
+  }
+  mcAssetState.packName = packName;
+  scheduleAssetNotify();
+  return { loaded, packName };
+}
+
+export function createBlockTextures(THREE) {
+  const cache = new Map();
+
+  function refreshAll() {
+    for (const [kind, entry] of cache.entries()) {
+      const ctx = entry.canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      drawTextureToCanvas(kind, ctx);
+      applyOfficialTextureIfAvailable(kind, ctx, entry.tex);
+      entry.tex.needsUpdate = true;
+    }
+  }
+
+  onAssetsUpdated(() => refreshAll());
+
+  function getTexture(kind) {
+    if (cache.has(kind)) return cache.get(kind);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    const transparent = drawTextureToCanvas(kind, ctx);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    applyOfficialTextureIfAvailable(kind, ctx, tex);
+    tex.needsUpdate = true;
+    const spec = resolveOfficialSpec(kind);
+    const entry = { tex, transparent: transparent || !!spec?.transparent, canvas };
+    cache.set(kind, entry);
+    return entry;
+  }
+
+  return { getTexture, refreshAll };
+}
+
+// --- Crisp 48x48 Minecraft-style Hotbar, Creative Browser & Inventory Icon Renderers ---
+const iconCache = new Map();
+const itemIconCache = new Map();
+
+function drawIsoCube(ctx, topTex, leftTex, rightTex) {
+  const drawFace = (srcCanvas, a, b, c, d, e, f, shade) => {
+    ctx.save();
+    ctx.transform(a, b, c, d, e, f);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(srcCanvas, 0, 0, 16, 16);
+    if (shade > 0) {
+      ctx.fillStyle = `rgba(0,0,0,${shade})`;
+      ctx.fillRect(0, 0, 16, 16);
+    }
+    ctx.restore();
+  };
+  const s = 1.08;
+  drawFace(topTex, s, 0.52 * s, -s, 0.52 * s, 24, 6.5, 0.0);
+  drawFace(leftTex, s, 0.52 * s, 0, 1.18 * s, 24 - 16 * s, 6.5 + 8.32 * s, 0.2);
+  drawFace(rightTex, s, -0.52 * s, 0, 1.18 * s, 24, 6.5 + 16.64 * s, 0.34);
+}
+
+function drawIsoSlab(ctx, topTex, sideTex) {
+  const drawFace = (srcCanvas, a, b, c, d, e, f, shade) => {
+    ctx.save();
+    ctx.transform(a, b, c, d, e, f);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(srcCanvas, 0, 0, 16, 16);
+    if (shade > 0) { ctx.fillStyle = `rgba(0,0,0,${shade})`; ctx.fillRect(0, 0, 16, 16); }
+    ctx.restore();
+  };
+  const s = 1.08;
+  drawFace(topTex, s, 0.52 * s, -s, 0.52 * s, 24, 15.5, 0.0);
+  drawFace(sideTex, s, 0.52 * s, 0, 0.58 * s, 24 - 16 * s, 15.5 + 8.32 * s, 0.2);
+  drawFace(sideTex, s, -0.52 * s, 0, 0.58 * s, 24, 15.5 + 16.64 * s, 0.34);
+}
+
+function makeMiniTex(kind) {
+  const c = document.createElement('canvas');
+  c.width = 16;
+  c.height = 16;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  drawTextureToCanvas(kind, ctx);
+  applyOfficialTextureIfAvailable(kind, ctx, null);
+  return c;
+}
+
+/** Resolve [top, left, right] texture keys for any of the 1,087 Minecraft blocks. */
+export function resolveCatalogFaceKeys(blockId) {
+  const entry = mcAssetState.catalogById.get(blockId);
+  if (!entry || !entry.f) return [blockId, blockId, blockId];
+  const f = entry.f;
+  if (typeof f === 'string') return [f, f, f];
+  if (Array.isArray(f) && f.length === 3) return [f[0], f[2], f[2]];
+  if (Array.isArray(f) && f.length === 6) return [f[2], f[5], f[0]];
+  return [blockId, blockId, blockId];
+}
+
+/**
+ * Render a crisp 32x32 Minecraft pixel-art item icon data URL for inventory slots.
+ */
+export function renderItemIcon(itemName) {
+  const key = String(itemName || 'generic').toLowerCase().replace(/^minecraft:/, '');
+  if (itemIconCache.has(key)) return itemIconCache.get(key);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  if (key.includes('shulker') || key.includes('cobble') || key.includes('stone')) {
+    const tmp = document.createElement('canvas');
+    tmp.width = 48; tmp.height = 48;
+    const tctx = tmp.getContext('2d');
+    tctx.imageSmoothingEnabled = false;
+    const texKey = key.includes('shulker') ? 'shulker_box' : (key.includes('cobble') ? 'cobblestone' : 'smooth_stone');
+    const topKey = key.includes('shulker') ? 'shulker_top' : texKey;
+    drawIsoCube(tctx, makeMiniTex(topKey), makeMiniTex(texKey), makeMiniTex(texKey));
+    ctx.drawImage(tmp, 0, 0, 32, 32);
+  } else {
+    const sprite = makeMiniTex(`item_${key}`);
+    ctx.drawImage(sprite, 0, 0, 32, 32);
+  }
+
+  const url = canvas.toDataURL('image/png');
+  itemIconCache.set(key, url);
+  return url;
+}
+
+/**
+ * Render a crisp 48x48 Minecraft-style hotbar / Creative Browser thumbnail for ANY of the 1,087 blocks.
+ */
+export function renderHotbarIcon(kind) {
+  if (iconCache.has(kind)) return iconCache.get(kind);
+  const canvas = document.createElement('canvas');
+  canvas.width = 48;
+  canvas.height = 48;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  const catEntry = mcAssetState.catalogById.get(kind);
+
+  if (kind === 'dust' || kind === 'redstone_wire') {
+    ctx.drawImage(makeMiniTex('item_redstone'), 0, 0, 48, 48);
+  } else if (kind === 'torch' || kind === 'redstone_torch') {
+    const t = makeMiniTex('redstone_torch');
+    if (mcAssetState.serverAvailable || mcAssetState.packBlobUrls.has('block/redstone_torch')) {
+      ctx.drawImage(t, 0, 0, 48, 48);
+    } else {
+      const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+      p(7, 6, 2, 8, '#7a5229'); p(8, 6, 1, 8, '#5c3c1c');
+      p(6, 3, 4, 4, '#c81610'); p(7, 4, 2, 2, '#ff7a6b');
+    }
+  } else if (kind === 'lever') {
+    const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+    p(5, 11, 6, 3, '#78787c'); p(6, 11, 4, 1, '#9c9ca0');
+    p(7, 4, 2, 8, '#8a5f32'); p(7, 4, 2, 2, '#b07b42');
+  } else if (kind === 'button' || kind.endsWith('_button')) {
+    const [top] = resolveCatalogFaceKeys(kind === 'button' ? 'stone' : kind);
+    const t = makeMiniTex(top);
+    ctx.drawImage(t, 0, 0, 16, 16, 10, 17, 28, 14);
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(10, 17, 28, 14);
+  } else if (kind === 'repeater' || kind === 'comparator') {
+    const top = makeMiniTex(kind === 'repeater' ? 'repeater_top_on' : 'comparator_top_on');
+    const side = makeMiniTex('diode_side');
+    ctx.save();
+    const s = 1.08;
+    ctx.save(); ctx.transform(s, 0.5 * s, -s, 0.5 * s, 24, 17); ctx.drawImage(top, 0, 0, 16, 16); ctx.restore();
+    ctx.save(); ctx.transform(s, 0.5 * s, 0, 0.25 * s, 24 - 16 * s, 17 + 8 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+    ctx.save(); ctx.transform(s, -0.5 * s, 0, 0.25 * s, 24, 17 + 16 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+    const drawPeg = (x, y, lit) => {
+      ctx.fillStyle = '#6c4924'; ctx.fillRect(x, y, 4, 9);
+      ctx.fillStyle = lit ? '#d91a12' : '#52120f'; ctx.fillRect(x - 1, y - 3, 6, 4);
+      if (lit) { ctx.fillStyle = '#ff9688'; ctx.fillRect(x + 1, y - 2, 2, 2); }
+    };
+    if (kind === 'repeater') { drawPeg(16, 20, true); drawPeg(28, 14, true); }
+    else { drawPeg(15, 22, true); drawPeg(22, 25, true); drawPeg(29, 16, true); }
+    ctx.restore();
+  } else if (kind === 'piston') {
+    drawIsoCube(ctx, makeMiniTex('piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
+  } else if (kind === 'sticky_piston') {
+    drawIsoCube(ctx, makeMiniTex('sticky_piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
+  } else if (kind === 'observer') {
+    drawIsoCube(ctx, makeMiniTex('observer_top'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
+  } else if (kind === 'lamp' || kind === 'redstone_lamp') {
+    drawIsoCube(ctx, makeMiniTex('lamp_on'), makeMiniTex('lamp_on'), makeMiniTex('lamp_on'));
+  } else if (kind === 'copper_bulb') {
+    drawIsoCube(ctx, makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'));
+  } else if (kind === 'barrel') {
+    drawIsoCube(ctx, makeMiniTex('barrel_top'), makeMiniTex('barrel'), makeMiniTex('barrel'));
+  } else if (kind === 'chest') {
+    drawIsoCube(ctx, makeMiniTex('chest_top'), makeMiniTex('chest'), makeMiniTex('chest_side'));
+  } else if (kind === 'shulker_box') {
+    drawIsoCube(ctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_box'), makeMiniTex('shulker_box'));
+  } else if (kind === 'hopper') {
+    const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+    p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');
+    p(4, 7, 8, 3, '#4c4e56'); p(6, 10, 4, 3, '#404248'); p(2, 3, 12, 1, '#787b84');
+  } else if (kind === 'top_slab' || catEntry?.shape === 'slab') {
+    const [top, side] = resolveCatalogFaceKeys(kind === 'top_slab' ? 'smooth_stone' : kind);
+    drawIsoSlab(ctx, makeMiniTex(top), makeMiniTex(side));
+  } else if (catEntry && ['cross', 'torch', 'lantern', 'chain', 'rod', 'rail', 'pane', 'door', 'candle', 'pot'].includes(catEntry.shape)) {
+    const [texKey] = resolveCatalogFaceKeys(kind);
+    ctx.drawImage(makeMiniTex(texKey), 4, 4, 40, 40);
+  } else if (catEntry) {
+    const [topK, leftK, rightK] = resolveCatalogFaceKeys(kind);
+    drawIsoCube(ctx, makeMiniTex(topK), makeMiniTex(leftK), makeMiniTex(rightK));
+  } else {
+    const tex = makeMiniTex(kind);
+    drawIsoCube(ctx, tex, tex, tex);
+  }
+
+  const url = canvas.toDataURL('image/png');
+  iconCache.set(kind, url);
+  return url;
+}

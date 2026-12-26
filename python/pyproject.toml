@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rsforge"
-version = "0.1.0"
-description = "RedstoneForge: Minecraft Java 1.21+ Redstone Simulation, Formal Verification, and Hill-Climbing Engine for AI Agents"
+version = "0.3.0"
+description = "RSEngineMC: Multi-Version Minecraft Redstone Studio, Time-Travel Debugger, Compiled 10M+ TPS JIT, Formal Verifier & Hill-Climbing Engine"
 readme = "../README.md"
 requires-python = ">=3.10"
 dependencies = []

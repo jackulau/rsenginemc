@@ -104,7 +104,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
     if t == "oak_fence_gate":
         op = "true" if blk.get("open", False) else "false"
         return f"minecraft:oak_fence_gate[facing=north,open={op},powered={op}]"
-    if t in ("barrel", "chest", "furnace", "lectern", "composter", "cauldron", "crafter"):
+    if t in ("barrel", "chest", "furnace", "lectern", "composter", "cauldron", "crafter", "shulker_box"):
         blk = dict(blk, kind=t)
         t = "container"
     if t == "glass":
@@ -205,6 +205,8 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
             return "minecraft:cauldron" if lvl == 0 else f"minecraft:water_cauldron[level={lvl}]"
         if ck == "crafter":
             return "minecraft:crafter[orientation=north_up,triggered=false]"
+        if ck == "shulker_box":
+            return "minecraft:shulker_box[facing=up]"
         return "minecraft:barrel[facing=up,open=false]"
     if t == "hopper":
         facing = blk.get("facing", "down")
@@ -231,6 +233,13 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
     if t == "trapdoor":
         op = "true" if blk.get("open", False) else "false"
         return f"minecraft:iron_trapdoor[facing=north,half=bottom,open={op},powered={op}]"
+    # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props)
+    if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
+        props = blk.get("props")
+        if isinstance(props, dict) and props:
+            pairs = ",".join(f"{k}={props[k]}" for k in sorted(props.keys()))
+            return f"minecraft:{t}[{pairs}]"
+        return f"minecraft:{t}"
     return "minecraft:stone"
 
 

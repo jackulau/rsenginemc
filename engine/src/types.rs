@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::storage::Inventory;
 use crate::versions::{MinecraftVersion, VersionRules};
 
 /// 3D integer coordinate in Minecraft coordinate system:
@@ -513,9 +514,10 @@ pub enum ContainerKind {
     Chest,     // 27 slots, non-conductor in Java, movable in Bedrock
     Furnace,   // 3 slots, solid opaque, movable in Bedrock
     Lectern,   // exact analog page signal 0..15, non-conductor
-    Composter, // fill level 0..8, non-conductor, movable in BOTH Java & Bedrock!
-    Cauldron,  // fill level 0..3, non-conductor, movable in BOTH Java & Bedrock!
-    Crafter,   // 0..9 occupied/disabled slots, solid opaque (1.21)
+    Composter,  // fill level 0..8, non-conductor, movable in BOTH Java & Bedrock!
+    Cauldron,   // fill level 0..3, non-conductor, movable in BOTH Java & Bedrock!
+    Crafter,    // 0..9 occupied/disabled slots, solid opaque (1.21)
+    ShulkerBox, // 27 slots, non-conductor, breaks/drops when pushed by piston (Storage Tech!)
 }
 
 impl ContainerKind {
@@ -528,6 +530,7 @@ impl ContainerKind {
             ContainerKind::Composter => "composter",
             ContainerKind::Cauldron => "cauldron",
             ContainerKind::Crafter => "crafter",
+            ContainerKind::ShulkerBox => "shulker_box",
         }
     }
 
@@ -542,6 +545,8 @@ impl ContainerKind {
             "composter" => Some(ContainerKind::Composter),
             "cauldron" => Some(ContainerKind::Cauldron),
             "crafter" => Some(ContainerKind::Crafter),
+            "shulker_box" => Some(ContainerKind::ShulkerBox),
+            _ if clean.ends_with("_shulker_box") => Some(ContainerKind::ShulkerBox),
             _ => None,
         }
     }
@@ -562,7 +567,8 @@ impl ContainerKind {
             ContainerKind::Barrel
             | ContainerKind::Chest
             | ContainerKind::Furnace
-            | ContainerKind::Lectern => 15,
+            | ContainerKind::Lectern
+            | ContainerKind::ShulkerBox => 15,
             ContainerKind::Composter => 8,
             ContainerKind::Cauldron => 3,
             ContainerKind::Crafter => 9,
@@ -629,7 +635,234 @@ impl RailAxis {
     }
 }
 
-/// Complete Minecraft Block Catalog (Redstone + Real Materials + Physics + Fluids + Wireless Sensors).
+/// Bitflags storing real Minecraft redstone & physics semantics for any of Minecraft's 1,097+ blocks.
+pub const MC_FLAG_CONDUCTIVE: u8 = 1 << 0;
+pub const MC_FLAG_TRANSPARENT: u8 = 1 << 1;
+pub const MC_FLAG_STURDY_TOP: u8 = 1 << 2;
+pub const MC_FLAG_IMMOVABLE: u8 = 1 << 3;
+pub const MC_FLAG_NON_STICKY: u8 = 1 << 4;
+pub const MC_FLAG_COLLIDABLE: u8 = 1 << 5;
+pub const MC_FLAG_WATER_BREAK: u8 = 1 << 6;
+pub const MC_FLAG_UPWARD_DIODE: u8 = 1 << 7;
+
+/// Classify any Minecraft block ID + blockstate properties into exact vanilla physics & redstone flags.
+pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8 {
+    let clean = id.strip_prefix("minecraft:").unwrap_or(id);
+
+    // 1. Slabs: double = full conductor; top = non-conductive upward diode + sturdy top; bottom = non-conductive
+    if clean.ends_with("_slab") {
+        return match props.get("type").map(|s| s.as_str()) {
+            Some("double") => MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE,
+            Some("top") => MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE,
+            _ => MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE,
+        };
+    }
+
+    // 2. Stairs: top-half = sturdy top + upward diode; bottom-half = non-conductive
+    if clean.ends_with("_stairs") {
+        return if props.get("half").map(|s| s.as_str()) == Some("top") {
+            MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE
+        } else {
+            MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE
+        };
+    }
+
+    // 3. Stained glass: transparent upward-only diode (Java), collidable, sturdy top
+    if clean.ends_with("_stained_glass") || clean == "glass" {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE;
+    }
+
+    // 4. Glazed terracotta (all 16 colors): full conductor, push-only non-sticky
+    if clean.ends_with("_glazed_terracotta") {
+        return MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_NON_STICKY;
+    }
+
+    // 5. Immovable special blocks & tile entities
+    if matches!(
+        clean,
+        "command_block"
+            | "repeating_command_block"
+            | "chain_command_block"
+            | "structure_block"
+            | "jigsaw"
+            | "barrier"
+            | "light"
+            | "spawner"
+            | "trial_spawner"
+            | "vault"
+            | "end_portal_frame"
+            | "end_portal"
+            | "end_gateway"
+            | "nether_portal"
+            | "reinforced_deepslate"
+            | "respawn_anchor"
+            | "enchanting_table"
+            | "beacon"
+            | "ender_chest"
+            | "budding_amethyst"
+            | "sculk_shrieker"
+            | "sculk_catalyst"
+            | "jukebox"
+            | "chiseled_bookshelf"
+            | "decorated_pot"
+            | "beehive"
+            | "bee_nest"
+            | "brewing_stand"
+            | "campfire"
+            | "soul_campfire"
+            | "suspicious_sand"
+            | "suspicious_gravel"
+    ) {
+        let non_solid = matches!(
+            clean,
+            "enchanting_table" | "beacon" | "ender_chest" | "end_portal_frame" | "brewing_stand" | "campfire" | "soul_campfire" | "decorated_pot" | "end_portal" | "end_gateway" | "nether_portal" | "light"
+        );
+        let coll = !matches!(clean, "end_portal" | "end_gateway" | "nether_portal" | "light");
+        let mut f = MC_FLAG_IMMOVABLE;
+        if coll {
+            f |= MC_FLAG_COLLIDABLE;
+        }
+        if non_solid {
+            f |= MC_FLAG_TRANSPARENT;
+        } else {
+            f |= MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP;
+        }
+        return f;
+    }
+
+    // 6. Non-collidable decorative, plants, torches, signs, carpets, banners, crops
+    if clean.ends_with("_carpet")
+        || clean.ends_with("_sign")
+        || clean.ends_with("_banner")
+        || clean.ends_with("_sapling")
+        || clean.ends_with("_tulip")
+        || clean.ends_with("_coral")
+        || clean.ends_with("_coral_fan")
+        || clean.ends_with("_torch")
+        || clean.ends_with("_bush")
+        || clean.ends_with("_vine")
+        || clean.ends_with("_vines")
+        || clean.ends_with("_vines_plant")
+        || clean.ends_with("_roots")
+        || clean.ends_with("_fungus")
+        || clean.ends_with("_sprouts")
+        || matches!(
+            clean,
+            "torch"
+                | "wall_torch"
+                | "snow"
+                | "poppy"
+                | "dandelion"
+                | "blue_orchid"
+                | "allium"
+                | "azure_bluet"
+                | "oxeye_daisy"
+                | "cornflower"
+                | "lily_of_the_valley"
+                | "wither_rose"
+                | "torchflower"
+                | "open_eyeblossom"
+                | "closed_eyeblossom"
+                | "sunflower"
+                | "lilac"
+                | "rose_bush"
+                | "peony"
+                | "pitcher_plant"
+                | "short_grass"
+                | "tall_grass"
+                | "fern"
+                | "large_fern"
+                | "dead_bush"
+                | "seagrass"
+                | "tall_seagrass"
+                | "kelp"
+                | "kelp_plant"
+                | "vine"
+                | "glow_lichen"
+                | "sculk_vein"
+                | "resin_clump"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "beetroots"
+                | "nether_wart"
+                | "sugar_cane"
+                | "brown_mushroom"
+                | "red_mushroom"
+                | "cobweb"
+                | "fire"
+                | "soul_fire"
+                | "ladder"
+                | "spore_blossom"
+                | "pink_petals"
+                | "lily_pad"
+                | "frogspawn"
+                | "big_dripleaf"
+                | "small_dripleaf"
+                | "bamboo_sapling"
+                | "rail"
+        )
+    {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_WATER_BREAK;
+    }
+
+    // 7. Transparent/non-full collidable blocks (leaves, fences, walls, panes, bars, lanterns, chains, beds, candles, pots, etc.)
+    if clean.ends_with("_leaves")
+        || clean.ends_with("_fence")
+        || clean.ends_with("_wall")
+        || clean.ends_with("_glass_pane")
+        || clean.ends_with("_bed")
+        || clean.ends_with("_candle")
+        || clean.ends_with("_candle_cake")
+        || clean.ends_with("_head")
+        || clean.ends_with("_skull")
+        || clean.ends_with("_amethyst_bud")
+        || clean.starts_with("potted_")
+        || clean.contains("_grate")
+        || matches!(
+            clean,
+            "iron_bars"
+                | "glass_pane"
+                | "chain"
+                | "lantern"
+                | "soul_lantern"
+                | "bell"
+                | "chipped_anvil"
+                | "damaged_anvil"
+                | "grindstone"
+                | "stonecutter"
+                | "conduit"
+                | "lightning_rod"
+                | "end_rod"
+                | "scaffolding"
+                | "bamboo"
+                | "cactus"
+                | "cake"
+                | "flower_pot"
+                | "dragon_egg"
+                | "turtle_egg"
+                | "sniffer_egg"
+                | "sea_pickle"
+                | "amethyst_cluster"
+                | "pointed_dripstone"
+                | "heavy_core"
+                | "farmland"
+                | "dirt_path"
+                | "chorus_plant"
+                | "chorus_flower"
+                | "azalea"
+                | "flowering_azalea"
+                | "mangrove_roots"
+        )
+    {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE;
+    }
+
+    // Default: standard full opaque solid Minecraft block (all stone, wood, brick, copper, ore, terracotta, prismarine, etc.)
+    MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE
+}
+
+/// Complete Minecraft Block Catalog (Redstone + Real Materials + Physics + Fluids + Wireless Sensors + All 1,097 Vanilla Blocks).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Block {
     Air,
@@ -810,9 +1043,25 @@ pub enum Block {
         inverted: bool,
         power: u8,
     },
+    /// Universal Minecraft block preserving exact vanilla ID, blockstate properties, and physics/redstone flags.
+    Custom {
+        id: String,
+        props: BTreeMap<String, String>,
+        flags: u8,
+    },
 }
 
 impl Block {
+    pub fn custom(id: impl Into<String>, props: BTreeMap<String, String>) -> Self {
+        let raw = id.into();
+        let clean = raw.strip_prefix("minecraft:").unwrap_or(&raw).to_ascii_lowercase();
+        let flags = classify_mc_block_flags(&clean, &props);
+        Block::Custom {
+            id: clean,
+            props,
+            flags,
+        }
+    }
     pub const fn solid() -> Self {
         Block::Solid {
             material: Material::SmoothStone,
@@ -848,12 +1097,19 @@ impl Block {
         )
     }
 
-    pub const fn is_wool(&self) -> bool {
-        matches!(self, Block::Solid { material } if material.is_wool())
+    pub fn is_wool(&self) -> bool {
+        match self {
+            Block::Solid { material } => material.is_wool(),
+            Block::Custom { id, .. } => id.ends_with("_wool") || id.ends_with("_carpet"),
+            _ => false,
+        }
     }
 
     /// True if an entity cannot pass through this block (solid collision volume).
     pub const fn is_collidable(&self) -> bool {
+        if let Block::Custom { flags, .. } = self {
+            return (*flags & MC_FLAG_COLLIDABLE) != 0;
+        }
         !matches!(
             self,
             Block::Air
@@ -883,6 +1139,7 @@ impl Block {
     pub const fn is_conductor_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Solid { material } => material.is_conductor(),
+            Block::Custom { flags, .. } => (*flags & MC_FLAG_CONDUCTIVE) != 0,
             Block::Honey => rules.honey_is_conductor,
             Block::Target { .. }
             | Block::Obsidian
@@ -910,12 +1167,13 @@ impl Block {
     /// Live-verified:
     /// - Java: ONLY conductors allow downward dust (Glass, TopSlab, Glowstone, CopperBulb, Piston, Honey are upward-only diodes).
     /// - Bedrock: Conductors (including Honey) + Glass + CopperBulb + Piston allow downward dust, while TopSlab & Glowstone STILL block downward!
-    pub const fn allows_downward_dust_in(&self, rules: VersionRules) -> bool {
+    pub fn allows_downward_dust_in(&self, rules: VersionRules) -> bool {
         if rules.transparent_blocks_downward_dust {
             self.is_conductor_in(rules)
         } else {
             self.is_conductor_in(rules)
                 || matches!(self, Block::Glass | Block::CopperBulb { .. } | Block::Piston { .. })
+                || matches!(self, Block::Custom { id, .. } if id == "glass" || id.ends_with("_stained_glass"))
         }
     }
 
@@ -929,6 +1187,15 @@ impl Block {
         match self {
             Block::Glass => rules.glass_supports_dust,
             Block::Honey => rules.honey_is_conductor,
+            Block::Custom { flags, .. } => {
+                if (*flags & MC_FLAG_STURDY_TOP) == 0 {
+                    false
+                } else if (*flags & MC_FLAG_TRANSPARENT) != 0 && (*flags & MC_FLAG_UPWARD_DIODE) != 0 {
+                    rules.glass_supports_dust
+                } else {
+                    true
+                }
+            }
             Block::Solid { .. }
             | Block::TopSlab
             | Block::Glowstone
@@ -968,6 +1235,7 @@ impl Block {
     pub const fn has_sturdy_face(&self) -> bool {
         match self {
             Block::Solid { material } => material.is_conductor(),
+            Block::Custom { flags, .. } => (*flags & MC_FLAG_CONDUCTIVE) != 0,
             Block::Target { .. }
             | Block::Obsidian
             | Block::GlazedTerracotta
@@ -999,6 +1267,7 @@ impl Block {
         match self {
             Block::Air => true,
             Block::Solid { material } => !material.is_immovable(),
+            Block::Custom { flags, .. } => (*flags & MC_FLAG_IMMOVABLE) == 0,
             Block::Obsidian
             | Block::PistonHead { .. }
             | Block::MovingPiston { .. }
@@ -1010,7 +1279,9 @@ impl Block {
             | Block::Dispenser { .. }
             | Block::DaylightDetector { .. } => rules.movable_tile_entities,
             Block::Container { kind, .. } => {
-                !kind.is_tile_entity() || rules.movable_tile_entities
+                matches!(kind, ContainerKind::ShulkerBox)
+                    || !kind.is_tile_entity()
+                    || rules.movable_tile_entities
             }
             Block::Fluid { .. } | Block::BubbleColumn { .. } => true, // fluids are replaced/destroyed by pistons
             _ => true,
@@ -1029,6 +1300,10 @@ impl Block {
     pub const fn breaks_when_pushed_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Trapdoor { .. } => rules.trapdoor_breaks_when_pushed,
+            Block::Container {
+                kind: ContainerKind::ShulkerBox,
+                ..
+            } => true,
             Block::Dust { .. }
             | Block::Torch { .. }
             | Block::Repeater { .. }
@@ -1040,6 +1315,7 @@ impl Block {
             | Block::PressurePlate { .. }
             | Block::Tripwire { .. }
             | Block::Door { .. } => true,
+            Block::Custom { flags, .. } => (*flags & MC_FLAG_WATER_BREAK) != 0,
             _ => false,
         }
     }
@@ -1061,6 +1337,9 @@ impl Block {
 
     /// True if flowing water destroys/washes away this block!
     pub const fn is_water_breakable(&self) -> bool {
+        if let Block::Custom { flags, .. } = self {
+            return (*flags & MC_FLAG_WATER_BREAK) != 0;
+        }
         matches!(
             self,
             Block::Dust { .. }
@@ -1075,6 +1354,11 @@ impl Block {
     }
 
     pub const fn is_pullable_in(&self, rules: VersionRules) -> bool {
+        if let Block::Custom { flags, .. } = self {
+            if (*flags & MC_FLAG_NON_STICKY) != 0 {
+                return false;
+            }
+        }
         self.is_piston_movable_in(rules)
             && !self.breaks_when_pushed_in(rules)
             && !matches!(self, Block::Air | Block::GlazedTerracotta)
@@ -1119,6 +1403,15 @@ impl Block {
             Block::Target { .. } | Block::PressurePlate { .. } => 0.5,
             Block::Glass | Block::Glowstone | Block::Lamp { .. } => 0.3,
             Block::Slime | Block::Honey | Block::Tnt => 0.0,
+            Block::Custom { flags, .. } => {
+                if (*flags & MC_FLAG_IMMOVABLE) != 0 {
+                    1200.0
+                } else if (*flags & MC_FLAG_CONDUCTIVE) != 0 {
+                    3.0
+                } else {
+                    0.5
+                }
+            }
             _ => 0.1,
         }
     }
@@ -1166,6 +1459,31 @@ impl Block {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Analog comparator output signal using slot-accurate `Inventory` when present (handles 1-stack / 16-stack / 64-stack & Crafter!).
+    pub fn analog_output_with_inv(&self, inv: Option<&Inventory>) -> Option<u8> {
+        if let Some(iv) = inv {
+            match self {
+                Block::Hopper { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => {
+                    return Some(iv.comparator_signal(false));
+                }
+                Block::Container { kind, .. }
+                    if matches!(
+                        kind,
+                        ContainerKind::Barrel
+                            | ContainerKind::Chest
+                            | ContainerKind::ShulkerBox
+                            | ContainerKind::Furnace
+                            | ContainerKind::Crafter
+                    ) =>
+                {
+                    return Some(iv.comparator_signal(matches!(kind, ContainerKind::Crafter)));
+                }
+                _ => {}
+            }
+        }
+        self.analog_output()
     }
 
     /// Analog comparator output signal if this block provides one.
@@ -1237,6 +1555,7 @@ impl Block {
                 }
             }
             Block::DaylightDetector { .. } => "daylight_detector".into(),
+            Block::Custom { id, .. } => id.clone(),
         }
     }
 
@@ -1244,6 +1563,7 @@ impl Block {
         match self {
             Block::Air | Block::Fluid { .. } | Block::BubbleColumn { .. } => 0,
             Block::Solid { .. }
+            | Block::Custom { .. }
             | Block::Glass
             | Block::TopSlab
             | Block::NoteBlock { .. }
@@ -1334,6 +1654,15 @@ impl Block {
             Block::Tripwire { .. } => '-',
             Block::SculkSensor { .. } => 'Q',
             Block::DaylightDetector { .. } => 'Y',
+            Block::Custom { flags, .. } => {
+                if (*flags & MC_FLAG_CONDUCTIVE) != 0 {
+                    '#'
+                } else if (*flags & MC_FLAG_COLLIDABLE) != 0 {
+                    'g'
+                } else {
+                    '.'
+                }
+            }
         }
     }
 }
@@ -1471,6 +1800,7 @@ pub struct Circuit {
     pub version: MinecraftVersion,
     pub world_time: u64, // 0..24000 for DaylightDetector
     pub blocks: BTreeMap<Pos, Block>,
+    pub inventories: BTreeMap<Pos, Inventory>,
     pub entities: Vec<Entity>,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
@@ -1483,10 +1813,18 @@ impl Circuit {
             version: MinecraftVersion::Java1_21,
             world_time: 6000, // Noon default
             blocks: BTreeMap::new(),
+            inventories: BTreeMap::new(),
             entities: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    pub fn set_inventory(&mut self, pos: Pos, inv: Inventory) {
+        if let Some(blk) = self.blocks.get_mut(&pos) {
+            crate::storage::sync_block_from_inventory(blk, &inv);
+        }
+        self.inventories.insert(pos, inv);
     }
 
     pub fn with_version(mut self, version: MinecraftVersion) -> Self {
@@ -1568,7 +1906,7 @@ impl Circuit {
     pub fn component_count(&self) -> usize {
         self.blocks
             .values()
-            .filter(|b| !matches!(b, Block::Air | Block::Solid { .. }))
+            .filter(|b| !matches!(b, Block::Air | Block::Solid { .. } | Block::Custom { .. }))
             .count()
     }
 
@@ -1596,6 +1934,9 @@ impl Circuit {
         out.world_time = self.world_time;
         for (&pos, blk) in &self.blocks {
             out.blocks.insert(pos.add(dx, dy, dz), blk.clone());
+        }
+        for (&pos, inv) in &self.inventories {
+            out.inventories.insert(pos.add(dx, dy, dz), inv.clone());
         }
         for e in &self.entities {
             let mut ne = e.clone();

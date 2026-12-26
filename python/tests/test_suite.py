@@ -14,8 +14,11 @@ sys.path.insert(0, str(ROOT / "python"))
 from rsforge import (
     CircuitBuilder,
     RedstoneEngine,
+    export_litematic,
     export_mcfunction,
     export_sponge_schem,
+    load_litematic,
+    load_schem,
     render_html_viewer,
 )
 from rsforge.agent_loop import verify_and_hill_climb
@@ -411,6 +414,236 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertIn("player", mc_tool["inputSchema"]["properties"])
         finally:
             srv.engine.close()
+
+    def test_13_time_travel_branching_and_causal_backtrace(self) -> None:
+        xor = self.engine.get_template("xor_gate")
+        opened = self.engine.timeline_open(xor, keyframe_interval=4)
+        tid = int(opened["timeline_id"])
+        try:
+            self.engine.timeline_edit_at(tid, 0, {"type": "set_input", "port": "A", "value": 1})
+            st20 = self.engine.timeline_step(tid, 20)
+            self.assertEqual(st20["outputs"]["Y"], 1)
+
+            # Scrub back to GT 0 and edit the past -> auto-forks Branch #1
+            self.engine.timeline_seek(tid, 0)
+            ed = self.engine.timeline_edit_at(tid, 0, {"type": "set_input", "port": "B", "value": 1})
+            self.assertEqual(ed["branch_id"], 1)
+            st20_b1 = self.engine.timeline_step(tid, 20)
+            self.assertEqual(st20_b1["outputs"]["Y"], 0)
+
+            # Switch back to Branch #0 and confirm deterministic replay
+            st_b0 = self.engine.timeline_switch_branch(tid, 0, gt=20)
+            self.assertEqual(st_b0["outputs"]["Y"], 1)
+
+            # Causal backtrace on output lamp Y
+            ypos = tuple(xor["outputs"][0]["pos"])
+            trace = self.engine.timeline_causal_trace(tid, pos=ypos, gt=20, window_gt=24)
+            self.assertGreater(len(trace["edges"]), 0, trace)
+        finally:
+            self.engine.timeline_close(tid)
+
+    def test_14_compiled_jit_bit_exact_and_speedup(self) -> None:
+        pipe = self.engine.get_template("cpu_pipeline_32")
+        rep = self.engine.jit_benchmark(pipe, ticks=50000)
+        self.assertTrue(rep["compiled"], rep)
+        self.assertTrue(rep["bit_exact"], rep)
+        self.assertGreater(rep["speedup_x"], 25.0, rep)
+        self.assertGreater(rep["jit_tps"], 500_000.0, rep)
+
+        comp = self.engine.jit_compile(pipe)
+        jid = int(comp["jit_id"])
+        try:
+            st = self.engine.jit_step(jid, ticks=100, inputs={"A": 1, "B": 0})
+            self.assertEqual(st["outputs"]["OUT_A"], 1)
+            self.assertEqual(st["outputs"]["OUT_B"], 0)
+            self.assertEqual(st["outputs"]["OR_OUT"], 1)
+        finally:
+            self.engine.jit_close(jid)
+
+    def test_15_storage_tech_impulsesv_and_shulker_loader(self) -> None:
+        sorter = self.engine.get_template("impulsesv_item_sorter")
+        res = self.engine.run_trials(
+            sorter,
+            trials=[
+                {
+                    "name": "diamonds_sorted",
+                    "total_ticks": 80,
+                    "actions": [{"gt": 2, "type": "spawn_item", "pos": [1.5, 4.2, 0.5], "item": "diamond", "count": 4}],
+                    "assertions": [
+                        {"at_gt": 80, "type": "container_has_item", "pos": [0, 2, 0], "item": "diamond", "min_count": 3},
+                        {"at_gt": 80, "type": "container_total", "pos": [1, 3, 0], "min_count": 45, "max_count": 45},
+                        {"type": "no_item_loss"},
+                    ],
+                },
+                {
+                    "name": "cobble_rejected",
+                    "total_ticks": 40,
+                    "actions": [{"gt": 2, "type": "spawn_item", "pos": [1.5, 4.2, 0.5], "item": "cobblestone", "count": 5}],
+                    "assertions": [{"at_gt": 40, "type": "container_total", "pos": [0, 2, 0], "min_count": 0, "max_count": 0}],
+                },
+            ],
+            max_threads=4,
+        )
+        self.assertEqual(res["failed"], 0, res)
+
+        loader = self.engine.get_template("shulker_loader_slice")
+        lres = self.engine.run_trials(
+            loader,
+            trials=[
+                {
+                    "name": "full_shulker_broken_and_caught",
+                    "total_ticks": 40,
+                    "actions": [{"gt": 2, "type": "insert_item", "pos": [2, 2, 0], "item": "diamond", "count": 1}],
+                    "assertions": [
+                        {"at_gt": 40, "type": "container_has_item", "pos": [2, 0, 0], "item": "shulker_box", "min_count": 1},
+                        {"type": "no_item_loss"},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(lres["failed"], 0, lres)
+
+    def test_16_parallel_trials_multi_core(self) -> None:
+        xor = self.engine.get_template("xor_gate")
+        trials = []
+        for rep_i in range(8):
+            for a in (0, 1):
+                for b in (0, 1):
+                    trials.append(
+                        {
+                            "name": f"r{rep_i}_{a}_{b}",
+                            "seed": rep_i,
+                            "total_ticks": 24,
+                            "actions": [
+                                {"gt": 0, "type": "set_input", "port": "A", "value": a},
+                                {"gt": 0, "type": "set_input", "port": "B", "value": b},
+                            ],
+                            "assertions": [
+                                {"at_gt": 24, "type": "output_equals", "port": "Y", "expected": a ^ b},
+                                {"type": "no_burnout"},
+                            ],
+                        }
+                    )
+        rep = self.engine.run_trials(xor, trials=trials, max_threads=8)
+        self.assertEqual(rep["total"], 32)
+        self.assertEqual(rep["failed"], 0, rep)
+        self.assertGreaterEqual(rep["threads_used"], 1)
+
+    def test_17_litematic_schem_io_mcp_and_studio_server(self) -> None:
+        import threading
+        import urllib.request
+        from rsforge.studio_server import start_studio_server
+
+        # 1. Full .litematic export -> reload -> LIVE STORAGE-TECH SIMULATION with inventories intact!
+        sorter = self.engine.get_template("impulsesv_item_sorter")
+        with tempfile.TemporaryDirectory() as td:
+            lite_path = export_litematic(sorter, Path(td) / "impulsesv.litematic")
+            reloaded = load_litematic(lite_path)
+            self.assertEqual(len(reloaded["blocks"]), len(sorter["blocks"]))
+            self.assertGreaterEqual(len(reloaded.get("inventories", [])), 1)
+            sim_check = self.engine.run_trials(
+                reloaded,
+                trials=[
+                    {
+                        "name": "reloaded_litematic_sorts_diamonds",
+                        "total_ticks": 80,
+                        "actions": [{"gt": 2, "type": "spawn_item", "pos": [1.5, 4.2, 0.5], "item": "diamond", "count": 4}],
+                        "assertions": [
+                            {"at_gt": 80, "type": "container_has_item", "pos": [0, 2, 0], "item": "diamond", "min_count": 3},
+                            {"at_gt": 80, "type": "container_total", "pos": [1, 3, 0], "min_count": 45, "max_count": 45},
+                        ],
+                    }
+                ],
+            )
+            self.assertEqual(sim_check["failed"], 0, sim_check)
+
+            # 2. .schem export -> reload -> formal truth-table verification
+            xor = self.engine.get_template("xor_gate")
+            schem_path = export_sponge_schem(xor, Path(td) / "xor.schem")
+            reloaded_xor = load_schem(schem_path)
+            self.assertTrue(self.engine.verify_truth_table(reloaded_xor, spec="Y = A ^ B")["verified"])
+
+            # 3. New MCP tools: rs_load_schematic, rs_jit_benchmark, rs_causal_backtrace, rs_export(.litematic)
+            srv = RedstoneMcpServer()
+            try:
+                r1 = srv.call_tool("rs_load_schematic", {"path": str(schem_path), "circuit_id": "imp_xor"})
+                self.assertEqual(r1["circuit_id"], "imp_xor")
+                r2 = srv.call_tool("rs_jit_benchmark", {"circuit_id": "imp_xor", "ticks": 2000})
+                self.assertTrue(r2["compiled"] and r2["bit_exact"])
+                r3 = srv.call_tool("rs_export", {"circuit_id": "imp_xor", "format": "litematic", "output_path": str(Path(td) / "out.litematic")})
+                self.assertGreater(r3["bytes"], 100)
+            finally:
+                srv.engine.close()
+
+        # 4. Studio HTTP Server smoke test (index.html, rsforge.wasm MIME type, /api/health, /api/rpc)
+        httpd, st = start_studio_server(ROOT / "studio", host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(health["ok"] and health["headed_mc_bridge"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/rsforge.wasm", timeout=3) as r:
+                self.assertEqual(r.headers.get("Content-Type"), "application/wasm")
+                self.assertGreater(len(r.read()), 50_000)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/rpc",
+                data=json.dumps({"method": "ping", "params": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                rpc_res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(rpc_res["ok"])
+                self.assertEqual(rpc_res["result"]["engine"], "rsforge")
+
+            # 5. Official Minecraft 1.21.4 Asset & 1,087-block Catalog API checks
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/info", timeout=3) as r:
+                ainfo = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(ainfo["ok"])
+                if ainfo["available"]:
+                    self.assertGreaterEqual(ainfo["block_count"], 1080)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/tex/block/smooth_stone.png", timeout=3) as tr:
+                        png = tr.read()
+                        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/tex/item/diamond.png", timeout=3) as ir:
+                        ipng = ir.read()
+                        self.assertTrue(ipng.startswith(b"\x89PNG\r\n\x1a\n"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            st.close()
+
+    def test_18_universal_minecraft_blocks_and_piston_gatehouse(self) -> None:
+        door = self.engine.get_template("minecraft_piston_door")
+        types = {b["type"] for b in door["blocks"]}
+        for expected in ("grass_block", "stone_bricks", "oak_log", "oak_stairs", "stone_brick_slab", "cyan_stained_glass", "lantern", "poppy", "bookshelf", "crafting_table"):
+            self.assertIn(expected, types)
+        with tempfile.TemporaryDirectory() as td:
+            p = export_litematic(door, Path(td) / "gatehouse.litematic")
+            reloaded = load_litematic(p)
+            self.assertEqual(len(reloaded["blocks"]), len(door["blocks"]))
+            rtypes = {b["type"] for b in reloaded["blocks"]}
+            self.assertIn("oak_stairs", rtypes)
+            self.assertIn("cyan_stained_glass", rtypes)
+            res = self.engine.run_trials(
+                reloaded,
+                trials=[
+                    {
+                        "name": "close_and_open",
+                        "total_ticks": 36,
+                        "actions": [
+                            {"gt": 0, "type": "set_input", "port": reloaded["inputs"][0]["name"], "value": 1},
+                            {"gt": 14, "type": "set_input", "port": reloaded["inputs"][0]["name"], "value": 0},
+                        ],
+                        "assertions": [
+                            {"at_gt": 12, "type": "output_equals", "port": reloaded["outputs"][0]["name"], "expected": 1},
+                            {"at_gt": 32, "type": "output_equals", "port": reloaded["outputs"][0]["name"], "expected": 0},
+                        ],
+                    }
+                ],
+            )
+            self.assertEqual(res["failed"], 0, res)
 
 
 if __name__ == "__main__":

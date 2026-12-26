@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use crate::storage::Inventory;
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 
@@ -573,8 +574,9 @@ pub fn repeater_is_locked_v(
     false
 }
 
-pub fn comparator_rear_signal_v(
+pub fn comparator_rear_signal_inv_v(
     blocks: &BTreeMap<Pos, Block>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
     pos: Pos,
     facing: Dir,
     rules: VersionRules,
@@ -583,7 +585,7 @@ pub fn comparator_rear_signal_v(
     let rear_pos = pos.offset(rear_dir);
     let rear_blk = get_block(blocks, rear_pos);
 
-    if let Some(analog) = rear_blk.analog_output() {
+    if let Some(analog) = rear_blk.analog_output_with_inv(inventories.and_then(|m| m.get(&rear_pos))) {
         return analog;
     }
 
@@ -596,15 +598,23 @@ pub fn comparator_rear_signal_v(
         };
         if can_read_through {
             let behind_pos = rear_pos.offset(rear_dir);
-            if let Some(analog) = get_block(blocks, behind_pos).analog_output() {
-                // Live-verified:
-                // - Java: reads container if solid power < 15; overridden to 15 when solid power == 15.
-                // - Bedrock: container behind solid block ALWAYS wins (even if empty=0 & solid=15!).
+            if let Some(analog) = get_block(blocks, behind_pos)
+                .analog_output_with_inv(inventories.and_then(|m| m.get(&behind_pos)))
+            {
                 return analog;
             }
         }
     }
     direct
+}
+
+pub fn comparator_rear_signal_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> u8 {
+    comparator_rear_signal_inv_v(blocks, None, pos, facing, rules)
 }
 
 pub fn comparator_side_signal_v(
@@ -641,14 +651,15 @@ pub fn comparator_side_signal(blocks: &BTreeMap<Pos, Block>, pos: Pos, facing: D
     comparator_side_signal_v(blocks, pos, facing, MinecraftVersion::Java1_21.rules())
 }
 
-pub fn comparator_desired_output_v(
+pub fn comparator_desired_output_inv_v(
     blocks: &BTreeMap<Pos, Block>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
     pos: Pos,
     facing: Dir,
     mode: ComparatorMode,
     rules: VersionRules,
 ) -> u8 {
-    let rear = comparator_rear_signal_v(blocks, pos, facing, rules);
+    let rear = comparator_rear_signal_inv_v(blocks, inventories, pos, facing, rules);
     let side = comparator_side_signal_v(blocks, pos, facing, rules);
     match mode {
         ComparatorMode::Compare => {
@@ -660,6 +671,16 @@ pub fn comparator_desired_output_v(
         }
         ComparatorMode::Subtract => rear.saturating_sub(side),
     }
+}
+
+pub fn comparator_desired_output_v(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    mode: ComparatorMode,
+    rules: VersionRules,
+) -> u8 {
+    comparator_desired_output_inv_v(blocks, None, pos, facing, mode, rules)
 }
 
 pub fn recompute_all_rails_v(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules) -> Vec<Pos> {

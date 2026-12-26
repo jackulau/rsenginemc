@@ -1,13 +1,20 @@
+pub mod compiler;
 pub mod drc;
 pub mod json;
 pub mod library;
 pub mod mechanics;
 pub mod optimize;
 pub mod physics;
+pub mod rpc;
 pub mod sim;
+pub mod storage;
+pub mod timeline;
+pub mod trials;
 pub mod types;
 pub mod verify;
 pub mod versions;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_api;
 
 #[cfg(test)]
 mod tests {
@@ -933,5 +940,302 @@ mod tests {
         let mut pd_be = Simulator::from_circuit_version(&c_pd, MV::Bedrock1_21);
         pd_be.step_ticks(8);
         assert!(pd_be.blocks.get(&Pos::new(1, 2, 0)).is_some(), "Bedrock Dust survives on horizontally-extended piston!");
+    }
+
+    #[test]
+    fn test_time_travel_branching_and_causal_backtrace() {
+        use crate::timeline::{Timeline, TimelineAction};
+        use crate::versions::MinecraftVersion;
+
+        let xor = build_xor_gate();
+        let lamp_pos = xor.outputs[0].pos;
+        let mut tl = Timeline::new(xor, MinecraftVersion::Java1_21, 8);
+
+        // Step to GT 4, flip A=1, step to GT 24 -> lamp Y MUST be 1
+        tl.step(4);
+        tl.edit_at(4, TimelineAction::SetInput { port: "A".into(), value: 1 });
+        tl.step(20);
+        assert_eq!(tl.current_gt, 24);
+        assert_eq!(tl.sim.read_output("Y"), Some(1));
+        let hash_at_24 = tl.sim.state_hash();
+
+        // Scrub backward to GT 2 -> Y must be 0!
+        tl.seek(2);
+        assert_eq!(tl.sim.read_output("Y"), Some(0));
+
+        // Scrub forward again to GT 24 -> bit-exact deterministic state hash!
+        tl.seek(24);
+        assert_eq!(tl.sim.state_hash(), hash_at_24);
+
+        // Causal backtrace from Lamp Y at GT 12 must find upstream causal events & root Lever input!
+        let trace = tl.causal_backtrace(14, lamp_pos, 14, 16);
+        assert!(!trace.events.is_empty(), "Causal backtrace should capture events leading to Lamp Y");
+        assert!(!trace.edges.is_empty(), "Causal backtrace should produce 3D causal edges");
+        assert!(
+            trace.events.iter().any(|e| e.kind == "input" || e.kind == "comparator" || e.kind == "dust"),
+            "Trace should explain upstream signal propagation: {:?}",
+            trace.events
+        );
+
+        // Edit the past at GT 8 (set B=1 -> A^B = 1^1 = 0!) -> auto-forks into branch 1!
+        let br1 = tl.edit_at(8, TimelineAction::SetInput { port: "B".into(), value: 1 });
+        assert_eq!(br1, 1);
+        assert_eq!(tl.branches.len(), 2);
+        tl.step(16);
+        assert_eq!(tl.sim.read_output("Y"), Some(0), "Branch 1 with A=1,B=1 must settle to Y=0!");
+
+        // Switch back to branch 0 ("main") -> Y=1 preserved intact!
+        tl.switch_branch(0, Some(24)).unwrap();
+        assert_eq!(tl.sim.read_output("Y"), Some(1), "Branch 0 must remain untouched with Y=1!");
+    }
+
+    #[test]
+    fn test_compiled_jit_bit_exact_and_speedup() {
+        use crate::compiler::verify_and_benchmark_jit;
+        use crate::versions::MinecraftVersion;
+
+        for name in ["not_gate", "and_gate", "xor_gate", "half_adder", "analog_subtractor", "copper_bulb_tff", "cpu_pipeline_32"] {
+            let c = get_template(name).unwrap();
+            let rep = verify_and_benchmark_jit(&c, MinecraftVersion::Java1_21, 10_000);
+            assert!(rep.compiled, "{} should compile to static JIT: {}", name, rep.reason);
+            assert!(
+                rep.bit_exact,
+                "{} JIT mismatch: {}/{} passed",
+                name, rep.checks_passed, rep.checks_total
+            );
+            if name == "cpu_pipeline_32" {
+                assert!(
+                    rep.speedup_x > 10.0,
+                    "Compiled JIT should achieve >10x speedup on cpu_pipeline_32 (got {:.1}x: voxel={:.0} TPS, jit={:.0} TPS)",
+                    rep.speedup_x, rep.voxel_tps, rep.jit_tps
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_parallel_trials_multi_core() {
+        use crate::timeline::TimelineAction;
+        use crate::trials::{run_trials_parallel, TrialAssertion, TrialCase};
+        use crate::versions::MinecraftVersion;
+
+        let xor = build_xor_gate();
+        let mut trials = Vec::new();
+        for i in 0..32u64 {
+            let a = (i & 1) as u8;
+            let b = ((i >> 1) & 1) as u8;
+            let mut actions = BTreeMap::new();
+            actions.insert(
+                2,
+                vec![
+                    TimelineAction::SetInput { port: "A".into(), value: a },
+                    TimelineAction::SetInput { port: "B".into(), value: b },
+                ],
+            );
+            // Make trial #17 intentionally assert wrong value so we verify failure-tick detection!
+            let expected = if i == 17 { (a ^ b) ^ 1 } else { a ^ b };
+            trials.push(TrialCase {
+                name: format!("xor_trial_{}", i),
+                seed: i + 1,
+                total_ticks: 24,
+                actions,
+                assertions: vec![
+                    TrialAssertion::NoBurnout { name: "no_burnout".into() },
+                    TrialAssertion::OutputEquals {
+                        name: "check_y".into(),
+                        port: "Y".into(),
+                        expected,
+                        at_gt: 22,
+                    },
+                ],
+            });
+        }
+        let rep = run_trials_parallel(&xor, MinecraftVersion::Java1_21, &trials, 8);
+        assert_eq!(rep.total, 32);
+        assert_eq!(rep.passed, 31);
+        assert_eq!(rep.failed, 1);
+        assert_eq!(rep.outcomes[17].passed, false);
+        assert_eq!(rep.outcomes[17].fail_gt, Some(22));
+    }
+
+    #[test]
+    fn test_storage_tech_impulsesv_unstackable_and_shulker_loader() {
+        use crate::storage::{Inventory, ItemStack};
+
+        // 1. Exact Mojang stack-size comparator math (1-stack vs 16-stack vs 64-stack + Crafter!)
+        let mut h_unstack = Inventory::new(5);
+        h_unstack.set_slot(0, Some(ItemStack::new("wooden_sword", 1)));
+        assert_eq!(h_unstack.comparator_signal(false), 3, "1 unstackable in 5-slot hopper MUST give SS=3!");
+        let mut h_stack64 = Inventory::new(5);
+        h_stack64.set_slot(0, Some(ItemStack::new("cobblestone", 1)));
+        assert_eq!(h_stack64.comparator_signal(false), 1, "1 64-stack in 5-slot hopper MUST give SS=1!");
+        let mut crafter = Inventory::new(9);
+        crafter.locked_slots = 0b0000_0111; // 3 disabled slots
+        crafter.set_slot(3, Some(ItemStack::new("iron_ingot", 1)));
+        assert_eq!(crafter.comparator_signal(true), 4, "Crafter comparator = occupied(1) + disabled(3) = 4!");
+        let mut shulker = Inventory::shulker();
+        assert!(!shulker.insert_one("shulker_box", 1), "Shulker box MUST reject nesting another shulker box!");
+
+        // 2. Authentic 1-wide ImpulseSV Item Sorter (accepts diamonds -> Barrel, rejects cobblestone!)
+        let sorter = build_impulsesv_item_sorter();
+        let mut sim = Simulator::from_circuit(&sorter);
+        sim.step_ticks(20);
+        assert_eq!(sim.read_output("FILTER_SS"), Some(2), "ImpulseSV filter must idle at SS=2");
+        assert_eq!(sim.inventories.get(&Pos::new(0, 2, 0)).unwrap().total_items(), 0);
+
+        // Drop cobblestone onto filter hopper -> MUST BE REJECTED!
+        sim.spawn_item_entity([1.5, 4.2, 0.5], [0.0, 0.0, 0.0], "cobblestone", 3);
+        sim.step_ticks(25);
+        assert_eq!(sim.read_output("FILTER_SS"), Some(2), "Cobblestone must NOT enter diamond filter!");
+        assert_eq!(sim.inventories.get(&Pos::new(0, 2, 0)).unwrap().count_item("cobblestone"), 0);
+
+        // Drop 4 diamonds onto filter hopper -> authentic vanilla ImpulseSV behavior:
+        // Comparator(2) + Repeater(2) + Torch(2) = 6 GT relock < 8 GT hopper cooldown, so
+        // 3 diamonds reach Barrel(0,2,0) and 1 stays buffered in locked Hopper(1,2,0) (total 4 sorted, 41 in filter)!
+        sim.spawn_item_entity([1.5, 4.2, 0.5], [0.0, 0.0, 0.0], "diamond", 4);
+        sim.step_ticks(100);
+        let in_barrel = sim.inventories.get(&Pos::new(0, 2, 0)).unwrap().count_item("diamond");
+        let in_bottom = sim.inventories.get(&Pos::new(1, 2, 0)).unwrap().count_item("diamond");
+        assert_eq!(in_barrel, 3, "3 diamonds must reach output Barrel(0,2,0)!");
+        assert_eq!(in_bottom, 1, "1 diamond stays buffered in bottom locked Hopper(1,2,0) (6 GT relock < 8 GT cooldown)!");
+        assert_eq!(
+            sim.inventories.get(&Pos::new(1, 3, 0)).unwrap().count_item("diamond"),
+            41,
+            "Filter hopper must lock back at exactly 41 diamonds!"
+        );
+
+        // 3. Stackable vs Unstackable Item Sorter!
+        let uns = build_unstackable_sorter();
+        let mut sim_u1 = Simulator::from_circuit(&uns);
+        sim_u1.insert_item_live(Pos::new(0, 1, 0), "cobblestone", 1, 64);
+        sim_u1.step_ticks(10);
+        assert_eq!(sim_u1.read_output("SIGNAL"), Some(1));
+        assert_eq!(sim_u1.read_output("UNSTACKABLE"), Some(0));
+
+        let mut sim_u2 = Simulator::from_circuit(&uns);
+        sim_u2.insert_item_live(Pos::new(0, 1, 0), "wooden_sword", 1, 1);
+        sim_u2.step_ticks(10);
+        assert_eq!(sim_u2.read_output("SIGNAL"), Some(3));
+        assert_eq!(sim_u2.read_output("UNSTACKABLE"), Some(1));
+
+        // 4. Auto Shulker Box Loader: inserting the final 1 diamond hits SS=15 -> piston breaks shulker -> bottom hopper collects it!
+        let sl = build_shulker_loader_slice();
+        let mut sim_sl = Simulator::from_circuit(&sl);
+        sim_sl.step_ticks(10);
+        assert_eq!(sim_sl.read_output("SHULKER_SS"), Some(14), "Shulker starts 1 item short of full (SS=14)");
+        sim_sl.insert_item_live(Pos::new(2, 2, 0), "diamond", 1, 64);
+        sim_sl.step_ticks(30);
+        assert!(
+            !matches!(
+                sim_sl.blocks.get(&Pos::new(2, 2, 0)),
+                Some(Block::Container { kind: ContainerKind::ShulkerBox, .. })
+            ),
+            "Full Shulker Box must be broken by Piston!"
+        );
+        assert_eq!(
+            sim_sl.inventories.get(&Pos::new(2, 0, 0)).unwrap().count_item("shulker_box"),
+            1,
+            "Hopper underneath must collect the broken full Shulker Box!"
+        );
+    }
+
+    #[test]
+    fn test_universal_minecraft_blocks_and_semantics() {
+        use crate::json::{circuit_from_json, circuit_to_json};
+        use crate::versions::MinecraftVersion as MV;
+
+        // Round-trip arbitrary Minecraft 1.21.4 blocks via JSON while preserving exact props & physics flags!
+        let mut p_top = BTreeMap::new();
+        p_top.insert("type".into(), "top".into());
+        let mut p_bot = BTreeMap::new();
+        p_bot.insert("type".into(), "bottom".into());
+        let mut p_dbl = BTreeMap::new();
+        p_dbl.insert("type".into(), "double".into());
+        let mut p_stair = BTreeMap::new();
+        p_stair.insert("facing".into(), "north".into());
+        p_stair.insert("half".into(), "top".into());
+
+        let slab_top = Block::custom("stone_brick_slab", p_top);
+        let slab_bot = Block::custom("stone_brick_slab", p_bot);
+        let slab_dbl = Block::custom("stone_brick_slab", p_dbl);
+        let stair_top = Block::custom("oak_stairs", p_stair);
+        let stained = Block::custom("cyan_stained_glass", BTreeMap::new());
+        let glazed = Block::custom("magenta_glazed_terracotta", BTreeMap::new());
+        let cherry = Block::custom("cherry_planks", BTreeMap::new());
+        let deepslate_reinf = Block::custom("reinforced_deepslate", BTreeMap::new());
+        let lantern = Block::custom("lantern", BTreeMap::new());
+
+        let je = MV::Java1_21.rules();
+        let be = MV::Bedrock1_21.rules();
+
+        assert!(!slab_top.is_conductor_in(je) && slab_top.has_sturdy_top_in(je) && !slab_top.allows_downward_dust_in(be));
+        assert!(!slab_bot.is_conductor_in(je) && !slab_bot.has_sturdy_top_in(je));
+        assert!(slab_dbl.is_conductor_in(je) && slab_dbl.has_sturdy_top_in(je));
+        assert!(!stair_top.is_conductor_in(je) && stair_top.has_sturdy_top_in(je));
+        assert!(!stained.is_conductor_in(je) && stained.has_sturdy_top_in(je) && !stained.allows_downward_dust_in(je) && stained.allows_downward_dust_in(be));
+        assert!(glazed.is_conductor_in(je) && glazed.is_piston_movable_in(je) && !glazed.is_pullable_in(je));
+        assert!(cherry.is_conductor_in(je) && cherry.is_pullable_in(je));
+        assert!(deepslate_reinf.is_conductor_in(je) && !deepslate_reinf.is_piston_movable_in(je));
+        assert!(!lantern.is_conductor_in(je));
+
+        // Circuit JSON round-trip preserves exact block IDs & properties
+        let mut c = Circuit::new("mc_blocks_rt");
+        c.set(Pos::new(0, 0, 0), cherry.clone());
+        c.set(Pos::new(1, 0, 0), stair_top.clone());
+        c.set(Pos::new(2, 0, 0), stained.clone());
+        c.set(Pos::new(3, 0, 0), glazed.clone());
+        c.set(Pos::new(4, 0, 0), slab_top.clone());
+        let j = circuit_to_json(&c);
+        let c2 = circuit_from_json(&j).expect("round-trip JSON with universal Minecraft blocks");
+        assert_eq!(c2.blocks.get(&Pos::new(0, 0, 0)).unwrap().kind_name(), "cherry_planks");
+        assert_eq!(c2.blocks.get(&Pos::new(1, 0, 0)).unwrap().kind_name(), "oak_stairs");
+        assert_eq!(c2.blocks.get(&Pos::new(2, 0, 0)).unwrap().kind_name(), "cyan_stained_glass");
+        assert_eq!(c2.blocks.get(&Pos::new(3, 0, 0)).unwrap().kind_name(), "magenta_glazed_terracotta");
+        assert_eq!(c2.blocks.get(&Pos::new(4, 0, 0)).unwrap().kind_name(), "stone_brick_slab");
+        assert!(!c2.blocks.get(&Pos::new(4, 0, 0)).unwrap().is_conductor_in(je));
+        assert!(c2.blocks.get(&Pos::new(4, 0, 0)).unwrap().has_sturdy_top_in(je));
+
+        // Verify redstone conducts right through custom solid Minecraft blocks (e.g. cherry_planks)!
+        let mut rc = Circuit::new("cherry_conductor_check");
+        rc.set(Pos::new(0, 0, 0), Block::custom("stone_bricks", BTreeMap::new()));
+        rc.set(Pos::new(1, 0, 0), cherry);
+        rc.set(Pos::new(2, 0, 0), Block::custom("stone_bricks", BTreeMap::new()));
+        rc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+        rc.set(Pos::new(1, 1, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+        rc.set(Pos::new(2, 1, 0), Block::custom("deepslate_bricks", BTreeMap::new()));
+        rc.set(Pos::new(3, 1, 0), Block::Lamp { lit: false });
+        rc.add_output("OUT", Pos::new(3, 1, 0), PortKind::Digital);
+        let mut sim = Simulator::from_circuit(&rc);
+        sim.step_ticks(10);
+        assert_eq!(sim.read_output("OUT"), Some(1), "Repeater must power lamp through deepslate_bricks!");
+
+        // Verify the showcase Minecraft Stone-Brick & Oak Gatehouse 2x2 Sticky Piston Door opens & closes cleanly!
+        let door = build_minecraft_piston_door();
+        let mut dsim = Simulator::from_circuit(&door);
+        dsim.step_ticks(6);
+        assert_eq!(dsim.read_output("LOCKED_L"), Some(0));
+        assert_eq!(dsim.read_output("LOCKED_R"), Some(0));
+        assert!(dsim.blocks.get(&Pos::new(4, 1, 2)).is_none(), "Doorway starts open");
+        dsim.set_input("DOOR", 1).unwrap();
+        dsim.step_ticks(12);
+        assert_eq!(dsim.read_output("LOCKED_L"), Some(1), "Left indicator lamp must light when door closes");
+        assert_eq!(dsim.read_output("LOCKED_R"), Some(1), "Right indicator lamp must light when door closes");
+        for &(x, y) in &[(4, 1), (4, 2), (5, 1), (5, 2)] {
+            assert_eq!(
+                dsim.blocks.get(&Pos::new(x, y, 2)).map(|b| b.kind_name()),
+                Some("chiseled_stone_bricks".to_string()),
+                "2x2 piston door panel at ({},{},2) must seal shut!",
+                x, y
+            );
+        }
+        dsim.set_input("DOOR", 0).unwrap();
+        dsim.step_ticks(12);
+        assert_eq!(dsim.read_output("LOCKED_L"), Some(0));
+        assert!(dsim.blocks.get(&Pos::new(4, 1, 2)).is_none(), "Doorway must retract open when DOOR=0!");
+        assert_eq!(
+            dsim.blocks.get(&Pos::new(3, 1, 2)).map(|b| b.kind_name()),
+            Some("chiseled_stone_bricks".to_string()),
+            "Sticky piston must pull chiseled_stone_bricks back to (3,1,2)!"
+        );
     }
 }

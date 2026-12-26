@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem
+from .schematics import export_litematic, load_any_schematic
 from .visualizer import render_html_viewer
 
 
@@ -261,14 +262,68 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_load_schematic",
+        "description": "Load a real Minecraft schematic (.litematic, .schem, .nbt, or .json) into the workspace under circuit_id with full blockstate and inventory fidelity.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["path", "circuit_id"],
+            "properties": {
+                "path": {"type": "string"},
+                "circuit_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "rs_jit_benchmark",
+        "description": "Compile a static redstone circuit into the flat signal-graph JIT engine, verify bit-exact equivalence against the voxel simulator, and benchmark native TPS speedup.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "ticks": {"type": "integer", "default": 50000},
+                "version": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "rs_run_trials",
+        "description": "Run hundreds of automated redstone & storage-tech test trials in parallel across CPU cores, returning exact pass/fail status and first failure game-tick.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id", "trials"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "trials": {"type": "array", "items": {"type": "object"}},
+                "max_threads": {"type": "integer", "default": 16},
+                "version": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "rs_causal_backtrace",
+        "description": "Run deterministic time-travel simulation on a circuit and trace the exact sub-tick causal dependency chain ('Why did block (x,y,z) fire at tick gt?').",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id", "pos"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "pos": {"type": "array", "items": {"type": "integer"}},
+                "gt": {"type": "integer", "default": 20},
+                "actions": {"type": "array", "items": {"type": "object"}, "default": []},
+                "window_gt": {"type": "integer", "default": 24},
+            },
+        },
+    },
+    {
         "name": "rs_export",
-        "description": "Export a workspace circuit to Minecraft .mcfunction, Sponge Schematic .schem, or interactive HTML viewer.",
+        "description": "Export a workspace circuit to Minecraft .mcfunction, Litematica .litematic, Sponge Schematic .schem, or interactive HTML viewer.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "schem", "html", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "html", "json"]},
                 "output_path": {"type": "string"},
             },
         },
@@ -492,6 +547,49 @@ class RedstoneMcpServer:
                 "evaluations": res["evaluations"],
             }
 
+        if name == "rs_load_schematic":
+            c = load_any_schematic(args["path"])
+            cid = args["circuit_id"]
+            c["name"] = cid
+            self.circuits[cid] = c
+            rendered = self.engine.render_ascii(c)
+            return {
+                "circuit_id": cid,
+                "inputs": c.get("inputs", []),
+                "outputs": c.get("outputs", []),
+                "inventories": len(c.get("inventories", [])),
+                **rendered,
+            }
+
+        if name == "rs_jit_benchmark":
+            return self.engine.jit_benchmark(
+                self._get(args["circuit_id"]),
+                version=args.get("version"),
+                ticks=int(args.get("ticks", 50000)),
+            )
+
+        if name == "rs_run_trials":
+            return self.engine.run_trials(
+                self._get(args["circuit_id"]),
+                trials=args["trials"],
+                version=args.get("version"),
+                max_threads=int(args.get("max_threads", 16)),
+            )
+
+        if name == "rs_causal_backtrace":
+            c = self._get(args["circuit_id"])
+            gt = int(args.get("gt", 20))
+            tl = self.engine.timeline_open(c, actions=args.get("actions", []))
+            tid = int(tl["timeline_id"])
+            try:
+                self.engine.timeline_seek(tid, gt)
+                pos = tuple(int(v) for v in args["pos"][:3])
+                return self.engine.timeline_causal_trace(
+                    tid, pos=pos, gt=gt, window_gt=int(args.get("window_gt", 24))
+                )
+            finally:
+                self.engine.timeline_close(tid)
+
         if name == "rs_export":
             c = self._get(args["circuit_id"])
             fmt = args["format"]
@@ -500,6 +598,8 @@ class RedstoneMcpServer:
             if fmt == "mcfunction":
                 text = export_mcfunction(c)
                 out.write_text(text, encoding="utf-8")
+            elif fmt == "litematic":
+                export_litematic(c, out)
             elif fmt == "schem":
                 export_sponge_schem(c, out)
             elif fmt == "html":
@@ -614,7 +714,7 @@ class RedstoneMcpServer:
                 "id": mid,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "redstoneforge", "version": "0.1.0"},
+                    "serverInfo": {"name": "redstoneforge", "version": "0.3.0"},
                     "capabilities": {"tools": {}},
                 },
             }
