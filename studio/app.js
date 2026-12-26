@@ -192,6 +192,9 @@ const state = {
   browserQuery: '',
   browserRenderedCount: 0,
   browserFiltered: [],
+  codeLang: 'pseudocode',
+  decompileReport: null,
+  decompileTimer: null,
 };
 
 // --- DOM helpers ---
@@ -330,6 +333,7 @@ function openCircuit(circuit, { resetCamera = true, actions = null } = {}) {
   state.renderer.xray.maxY = maxY;
 
   renderTimelineState(resetCamera);
+  scheduleDecompile(true);
 }
 
 /** Open an unrelated circuit: load its default spec and trials, and drop the last compaction. */
@@ -499,6 +503,7 @@ function applyTimelineAction(action, gt = null) {
   ruler.reset();
   if (res.branch_id !== prevBranch) toast(`Edited GT ${targetGt} in the past. Now on branch #${res.branch_id}.`);
   renderTimelineState(false);
+  if (action?.type === 'set_block') scheduleDecompile(false);
 }
 
 function stepTimeline(ticks) {
@@ -1234,6 +1239,136 @@ function updateCompass({ x, y, z, w }) {
   }
 }
 
+// --- Live Build-to-Code Decompiler ---
+const CODE_EXTENSIONS = {
+  pseudocode: 'txt',
+  python: 'py',
+  javascript: 'js',
+  verilog: 'v',
+  dsl: 'build.py',
+};
+
+const CODE_KEYWORDS = {
+  pseudocode: new Set(['PORTS', 'BEHAVIOR', 'MECHANICS', 'NOTES', 'SIGNAL', 'FLOW', 'INPUT', 'OUTPUT', 'SET', 'STATE', 'IF', 'ELSE', 'OTHERWISE', 'ON', 'RISING', 'PULSE', 'HOLD', 'LOOP', 'EVERY', 'AND', 'OR', 'XOR', 'NOT', 'TOGGLE', 'OFF', 'ON']),
+  python: new Set(['def', 'class', 'return', 'if', 'elif', 'else', 'for', 'in', 'from', 'import', 'and', 'or', 'not', 'int', 'bool', 'dict', 'list', 'str', 'None', 'True', 'False', 'self', 'max', 'min']),
+  javascript: new Set(['export', 'function', 'class', 'const', 'let', 'return', 'if', 'else', 'constructor', 'this', 'Boolean', 'Math', 'true', 'false']),
+  verilog: new Set(['module', 'endmodule', 'input', 'output', 'wire', 'reg', 'assign', 'initial', 'always', 'posedge', 'begin', 'end', 'if', 'else']),
+  dsl: new Set(['from', 'import', 'True', 'False']),
+};
+
+function highlightCodeLine(line, lang, inBlockComment = false) {
+  const frag = document.createDocumentFragment();
+  if (inBlockComment || /^\s*(\/\*\*|\*|\*\/|""")/.test(line)) {
+    frag.append(h('span', { class: 'tok-cm' }, line));
+    return frag;
+  }
+  const kws = CODE_KEYWORDS[lang] || CODE_KEYWORDS.python;
+  const cmIdx = lang === 'python' || lang === 'dsl' || lang === 'pseudocode'
+    ? line.indexOf('#')
+    : line.indexOf('//');
+  const altCmIdx = lang === 'pseudocode' ? line.indexOf('//') : -1;
+  let splitAt = cmIdx;
+  if (altCmIdx !== -1 && (splitAt === -1 || altCmIdx < splitAt)) splitAt = altCmIdx;
+
+  const codePart = splitAt >= 0 ? line.slice(0, splitAt) : line;
+  const cmPart = splitAt >= 0 ? line.slice(splitAt) : '';
+
+  const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:'[bdh][0-9a-fA-F]+|\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(codePart)) !== null) {
+    if (m.index > last) frag.append(codePart.slice(last, m.index));
+    const tok = m[0];
+    if (tok[0] === '"' || tok[0] === "'") frag.append(h('span', { class: 'tok-str' }, tok));
+    else if (/^\d/.test(tok)) frag.append(h('span', { class: 'tok-num' }, tok));
+    else if (kws.has(tok)) frag.append(h('span', { class: 'tok-kw' }, tok));
+    else if (/^[A-Z][A-Z0-9_]*$/.test(tok) && tok.length <= 16) frag.append(h('span', { class: 'tok-id' }, tok));
+    else frag.append(tok);
+    last = m.index + tok.length;
+  }
+  if (last < codePart.length) frag.append(codePart.slice(last));
+  if (cmPart) frag.append(h('span', { class: 'tok-cm' }, cmPart));
+  return frag;
+}
+
+function renderCodeView() {
+  const rep = state.decompileReport;
+  if (!rep) return;
+  $('codeKindLabel').textContent = rep.kind_label || rep.kind || 'Build';
+  $('codeHeadline').textContent = rep.headline || '';
+
+  const eqBox = $('codeEquations');
+  const eqs = rep.equations || [];
+  eqBox.hidden = eqs.length === 0;
+  eqBox.replaceChildren(...eqs.map((e) => h('div', { class: 'eq-pill' },
+    h('span', {}, `${e.output} = ${e.plain}`),
+    h('span', { class: 'eq-lat' }, `${e.latency_gt} GT`))));
+
+  const src = rep.code?.[state.codeLang] || '';
+  const codeEl = h('code', {});
+  const lines = src.split('\n');
+  let inDoc = false;
+  lines.forEach((ln, idx) => {
+    const trimmed = ln.trim();
+    const startsDoc = (state.codeLang === 'python' && trimmed.startsWith('"""')) || (state.codeLang === 'javascript' && trimmed.startsWith('/**'));
+    const singleLineDoc = state.codeLang === 'python' && trimmed.startsWith('"""') && trimmed.endsWith('"""') && trimmed.length >= 6;
+    const isCommentLine = inDoc || startsDoc;
+    codeEl.append(highlightCodeLine(ln, state.codeLang, isCommentLine));
+    if (startsDoc && !singleLineDoc) inDoc = true;
+    else if (inDoc && (trimmed.endsWith('"""') || trimmed.endsWith('*/'))) inDoc = false;
+    if (idx < lines.length - 1) codeEl.append('\n');
+  });
+  $('codeViewer').replaceChildren(codeEl);
+
+  const steps = rep.signal_steps || [];
+  $('codeFlowCount').textContent = plural(steps.length, 'step');
+  $('codeFlowList').replaceChildren(...(steps.length
+    ? steps.map((st, i) => h('button', {
+        class: 'list-item',
+        title: `Focus ${st.label} at (${st.pos.join(', ')})`,
+        onclick: () => {
+          state.renderer?.focusBlock(st.pos);
+          updateInspector(st.pos);
+        },
+      },
+      h('span', { class: 'gt' }, String(i + 1)),
+      h('span', { class: 'main' }, st.label,
+        h('span', { class: 'sub' }, [fmtPos(st.pos), st.detail].filter(Boolean).join(' · ')))))
+    : [hint('Place redstone components (levers, dust, repeaters, pistons, lamps) to trace live signal flow.')]));
+}
+
+function refreshDecompileNow() {
+  if (!state.engine || !state.circuit) return;
+  try {
+    const blocks = state.tlState?.blocks || state.circuit.blocks || [];
+    const occupied = new Set(blocks.map((b) => b.pos.join(',')));
+    const liveCircuit = {
+      ...state.circuit,
+      blocks,
+      inputs: (state.circuit.inputs || []).filter((p) => occupied.has(p.pos.join(','))),
+      outputs: (state.circuit.outputs || []).filter((p) => occupied.has(p.pos.join(','))),
+      inventories: state.tlState?.inventories || state.circuit.inventories,
+    };
+    state.decompileReport = state.engine.call('decompile_circuit', {
+      circuit: liveCircuit,
+      version: state.version,
+    });
+    renderCodeView();
+  } catch (err) {
+    console.error(err);
+    $('codeHeadline').textContent = `Decompile error: ${err.message}`;
+  }
+}
+
+function scheduleDecompile(immediate = false) {
+  clearTimeout(state.decompileTimer);
+  if (immediate) {
+    refreshDecompileNow();
+  } else {
+    state.decompileTimer = setTimeout(refreshDecompileNow, 120);
+  }
+}
+
 // --- Compiled Redstone JIT ---
 const JIT_STEP_BUTTONS = { btnJitStep1k: 1_000, btnJitStep50k: 50_000, btnJitStep250k: 250_000 };
 
@@ -1773,6 +1908,7 @@ function selectTab(btn) {
     b.tabIndex = active ? 0 : -1;
     $(`tab-${b.dataset.tab}`).hidden = !active;
   }
+  if (btn?.dataset?.tab === 'code') refreshDecompileNow();
 }
 
 function setPanelVisible(visible) {
@@ -1863,6 +1999,11 @@ function wireViewport() {
     setPanelVisible(true);
     selectTab($('tabbtn-trials'));
     await runParallelTrialsUI();
+  });
+  $('btnQuickCode').onclick = guard(() => {
+    setPanelVisible(true);
+    selectTab($('tabbtn-code'));
+    refreshDecompileNow();
   });
 
   // 1,087-Block Searchable Creative Browser
@@ -1996,6 +2137,34 @@ function wireInspector() {
     });
     toast(`Dropped ${count} ${item} above ${fmtPos(targetPos)}`);
   });
+
+  // Build-to-Code controls
+  const codeLangBtns = $('codeLangGroup').querySelectorAll('button');
+  for (const btn of codeLangBtns) {
+    btn.onclick = () => {
+      state.codeLang = btn.dataset.lang;
+      setPressed(codeLangBtns, (b) => b === btn);
+      renderCodeView();
+    };
+  }
+  $('btnCopyCode').onclick = async () => {
+    const src = state.decompileReport?.code?.[state.codeLang] || '';
+    if (!src) return;
+    try {
+      await navigator.clipboard.writeText(src);
+      toast(`Copied ${state.codeLang} code to clipboard`);
+    } catch {
+      toast('Clipboard unavailable — select and copy directly from the code box.');
+    }
+  };
+  $('btnDownloadCode').onclick = () => {
+    const src = state.decompileReport?.code?.[state.codeLang] || '';
+    if (!src) return;
+    const ext = CODE_EXTENSIONS[state.codeLang] || 'txt';
+    const filename = `${fileBase(state.circuit?.name)}.${ext}`;
+    downloadBlob(new Blob([src], { type: 'text/plain;charset=utf-8' }), filename);
+    toast(`Saved ${filename}`);
+  };
 
   // JIT
   $('btnJitCompile').onclick = guard(() => withBusy('btnJitCompile', 'Compiling', compileAndBenchJit));

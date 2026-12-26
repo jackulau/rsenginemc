@@ -329,6 +329,23 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_decompile_circuit",
+        "description": "Convert any 3D Minecraft build or redstone circuit into human-readable code (plain-English pseudocode, executable Python, JavaScript, synthesizable Verilog HDL, and grouped CircuitBuilder Python DSL) with timing and signal-flow analysis.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "version": {"type": "string", "description": "Optional Minecraft edition rules (default java_1_21)."},
+                "lang": {
+                    "type": "string",
+                    "enum": ["all", "pseudocode", "python", "javascript", "verilog", "dsl"],
+                    "default": "all",
+                },
+            },
+        },
+    },
+    {
         "name": "rs_mc_verify_ground_truth",
         "description": "Headed differential ground-truth verification LIVE inside a real rendered Minecraft Java 1.21.4 client window (requires a real Minecraft Java player connected; auto-frames Spectator camera + live HUD).",
         "inputSchema": {
@@ -611,6 +628,25 @@ class RedstoneMcpServer:
             else:
                 raise ValueError(f"Unsupported format: {fmt}")
             return {"exported": str(out.resolve()), "format": fmt, "bytes": out.stat().st_size}
+
+        if name == "rs_decompile_circuit":
+            rep = self.engine.decompile_circuit(
+                self._get(args["circuit_id"]),
+                version=args.get("version"),
+            )
+            lang = args.get("lang", "all")
+            if lang != "all" and lang in rep.get("code", {}):
+                return {
+                    "name": rep["name"],
+                    "kind": rep["kind"],
+                    "kind_label": rep["kind_label"],
+                    "headline": rep["headline"],
+                    "latency_gt": rep["latency_gt"],
+                    "equations": rep["equations"],
+                    "lang": lang,
+                    "code": rep["code"][lang],
+                }
+            return rep
 
         if name == "rs_mc_verify_ground_truth":
             import time as _time

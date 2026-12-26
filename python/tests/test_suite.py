@@ -645,6 +645,58 @@ class TestRedstoneForge(unittest.TestCase):
             )
             self.assertEqual(res["failed"], 0, res)
 
+    def test_19_build_to_code_decompiler_exec_and_mcp(self) -> None:
+        # 1. Decompile ALL 34 built-in templates cleanly with zero errors & valid Python/DSL syntax!
+        tpls = self.engine.list_templates()
+        for t in tpls:
+            c = self.engine.get_template(t["name"])
+            rep = self.engine.decompile_circuit(c)
+            for lang in ("pseudocode", "python", "javascript", "verilog", "dsl"):
+                self.assertTrue(rep["code"][lang].strip(), f"empty {lang} for {t['name']}")
+            # Every generated Python & Build DSL file MUST compile cleanly as valid Python 3!
+            compile(rep["code"]["python"], f"<{t['name']}.py>", "exec")
+            compile(rep["code"]["dsl"], f"<{t['name']}_dsl.py>", "exec")
+
+        # 2. Execute generated Python code for XOR, Half Adder, Analog Subtractor & Copper Bulb TFF and verify exact behavior!
+        xor_rep = self.engine.decompile_circuit(self.engine.get_template("xor_gate"))
+        ns: Dict[str, Any] = {}
+        exec(xor_rep["code"]["python"], ns)
+        for a in (0, 1):
+            for b in (0, 1):
+                self.assertEqual(ns["xor_gate"](a, b)["Y"], a ^ b)
+
+        sub_rep = self.engine.decompile_circuit(self.engine.get_template("analog_subtractor"))
+        ns_sub: Dict[str, Any] = {}
+        exec(sub_rep["code"]["python"], ns_sub)
+        for a, b in ((15, 0), (15, 5), (10, 15), (7, 7)):
+            self.assertEqual(ns_sub["analog_subtractor"](a, b)["Y"], max(0, a - b))
+
+        cb_rep = self.engine.decompile_circuit(self.engine.get_template("copper_bulb_tff"))
+        ns_cb: Dict[str, Any] = {}
+        exec(cb_rep["code"]["python"], ns_cb)
+        tff = ns_cb["CopperBulbTff"]()
+        self.assertEqual(tff.step(1)["Q"], 1)
+        self.assertEqual(tff.step(0)["Q"], 1)
+        self.assertEqual(tff.step(1)["Q"], 0)
+
+        # 3. Execute generated Build DSL on xor_gate and verify the reconstructed circuit STILL verifies 100% SAT!
+        ns_dsl: Dict[str, Any] = {}
+        exec(xor_rep["code"]["dsl"], ns_dsl)
+        rebuilt = ns_dsl["circuit"]
+        self.assertTrue(self.engine.verify_symbolic_sat(rebuilt, spec="Y = A ^ B")["verified"])
+
+        # 4. Verify MCP tool rs_decompile_circuit
+        srv = RedstoneMcpServer()
+        try:
+            srv.call_tool("rs_load_template", {"template": "half_adder", "circuit_id": "ha"})
+            mrep = srv.call_tool("rs_decompile_circuit", {"circuit_id": "ha", "lang": "verilog"})
+            self.assertEqual(mrep["kind"], "combinational")
+            self.assertIn("module ha", mrep["code"])
+            self.assertIn("assign S = A ^ B;", mrep["code"])
+            self.assertIn("assign C = A & B;", mrep["code"])
+        finally:
+            srv.engine.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::compiler::{compile_circuit, verify_and_benchmark_jit, CompiledSim};
+use crate::decompile::{decompile_circuit, DecompileReport};
 use crate::drc::{run_drc_for_version, DrcReport};
 use crate::json::*;
 use crate::library::{get_template, list_templates};
@@ -351,6 +352,7 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                     Json::Str("compiled_jit".into()),
                     Json::Str("parallel_trials".into()),
                     Json::Str("storage_tech".into()),
+                    Json::Str("build_to_code".into()),
                     Json::Str("wasm".into()),
                 ]),
             );
@@ -532,6 +534,16 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                 o.insert("frames", Json::Arr(frames));
             }
             Ok(o)
+        }
+        "decompile_circuit" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            let rep = decompile_circuit(&c, ver);
+            Ok(decompile_report_to_json(&rep))
         }
         "verify_truth_table" => {
             let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
@@ -1600,6 +1612,103 @@ fn eval_metrics_to_json(m: &EvalMetrics) -> Json {
     if let Some(t) = m.tileable {
         o.insert("tileable", Json::Bool(t));
     }
+    o
+}
+
+fn decompile_report_to_json(rep: &DecompileReport) -> Json {
+    let mut o = Json::obj();
+    o.insert("name", Json::Str(rep.name.clone()));
+    o.insert("kind", Json::Str(rep.kind.clone()));
+    o.insert("kind_label", Json::Str(rep.kind_label.clone()));
+    o.insert("headline", Json::Str(rep.headline.clone()));
+    o.insert("version", Json::Str(rep.version.clone()));
+    o.insert("block_count", Json::Num(rep.block_count as f64));
+    o.insert("redstone_count", Json::Num(rep.redstone_count as f64));
+    o.insert("latency_gt", Json::Num(rep.latency_gt as f64));
+    o.insert(
+        "period_gt",
+        match rep.period_gt {
+            Some(p) => Json::Num(p as f64),
+            None => Json::Null,
+        },
+    );
+    o.insert(
+        "inputs",
+        Json::Arr(
+            rep.inputs
+                .iter()
+                .map(|(nm, pos, kind)| {
+                    let mut po = Json::obj();
+                    po.insert("name", Json::Str(nm.clone()));
+                    po.insert("pos", pos_to_json(*pos));
+                    po.insert("kind", Json::Str(kind.clone()));
+                    po
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "outputs",
+        Json::Arr(
+            rep.outputs
+                .iter()
+                .map(|(nm, pos, kind)| {
+                    let mut po = Json::obj();
+                    po.insert("name", Json::Str(nm.clone()));
+                    po.insert("pos", pos_to_json(*pos));
+                    po.insert("kind", Json::Str(kind.clone()));
+                    po
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "equations",
+        Json::Arr(
+            rep.equations
+                .iter()
+                .map(|e| {
+                    let mut eo = Json::obj();
+                    eo.insert("output", Json::Str(e.output.clone()));
+                    eo.insert("plain", Json::Str(e.plain_expr.clone()));
+                    eo.insert("python", Json::Str(e.python_expr.clone()));
+                    eo.insert("javascript", Json::Str(e.js_expr.clone()));
+                    eo.insert("verilog", Json::Str(e.verilog_expr.clone()));
+                    eo.insert("latency_gt", Json::Num(e.latency_gt as f64));
+                    eo.insert("analog", Json::Bool(e.analog));
+                    eo
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "notes",
+        Json::Arr(rep.notes.iter().map(|n| Json::Str(n.clone())).collect()),
+    );
+    o.insert(
+        "signal_steps",
+        Json::Arr(
+            rep.signal_steps
+                .iter()
+                .map(|s| {
+                    let mut so = Json::obj();
+                    so.insert("label", Json::Str(s.label.clone()));
+                    so.insert("kind", Json::Str(s.kind.clone()));
+                    so.insert("pos", pos_to_json(s.pos));
+                    so.insert("delay_gt", Json::Num(s.delay_gt as f64));
+                    so.insert("detail", Json::Str(s.detail.clone()));
+                    so
+                })
+                .collect(),
+        ),
+    );
+    let mut code = Json::obj();
+    code.insert("pseudocode", Json::Str(rep.pseudocode.clone()));
+    code.insert("python", Json::Str(rep.python.clone()));
+    code.insert("javascript", Json::Str(rep.javascript.clone()));
+    code.insert("verilog", Json::Str(rep.verilog.clone()));
+    code.insert("dsl", Json::Str(rep.dsl.clone()));
+    o.insert("code", code);
     o
 }
 

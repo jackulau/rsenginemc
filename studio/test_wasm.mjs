@@ -205,6 +205,25 @@ async function main() {
   });
   assert.equal(doorTrial.failed, 0, `Reloaded gatehouse .litematic trial failed: ${JSON.stringify(doorTrial)}`);
   console.log(`[PASS] ${catalog.count} Minecraft 1.21.4 blocks + .litematic/.nbt/.mcfunction/merge + 2x2 Piston Gatehouse verified!`);
+
+  // 8. Build-to-Code Decompiler in WASM (verify generated JS actually executes and matches Minecraft!)
+  const decXor = eng.call('decompile_circuit', { circuit: xor, version: 'java_1_21' });
+  assert.equal(decXor.kind, 'combinational');
+  assert.ok(decXor.code.pseudocode.includes('XOR'), 'Pseudocode must identify XOR');
+  assert.ok(decXor.code.verilog.includes('assign Y = A ^ B;'), 'Verilog must emit exact assign Y = A ^ B');
+  assert.ok(decXor.code.dsl.includes('CircuitBuilder'), 'DSL must emit CircuitBuilder script');
+  const jsBody = decXor.code.javascript.replace(/export\s+/g, '') + '\nreturn xor_gate;';
+  const xorFn = new Function(jsBody)();
+  for (const [a, b] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    assert.equal(xorFn({ A: a, B: b }).Y, a ^ b, `Generated JS xor_gate({A:${a},B:${b}}) mismatch`);
+  }
+  const decDoor = eng.call('decompile_circuit', { circuit: door, version: 'java_1_21' });
+  assert.equal(decDoor.kind, 'mechanical');
+  assert.ok(decDoor.code.pseudocode.includes('chiseled stone bricks'));
+  const decSort = eng.call('decompile_circuit', { circuit: sorter, version: 'java_1_21' });
+  assert.equal(decSort.kind, 'storage');
+  assert.ok(decSort.code.pseudocode.includes('diamond'));
+  console.log(`[PASS] Build-to-Code WASM decompiler verified across logic (live JS exec 4/4), gatehouse & storage-tech!`);
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

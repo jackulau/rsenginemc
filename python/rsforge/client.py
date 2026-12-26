@@ -491,3 +491,14 @@ class RedstoneEngine:
         if version is not None:
             params["version"] = version
         return self.call("run_trials", params)
+
+    # --- Build-to-Code Decompiler ---
+
+    def decompile_circuit(
+        self, circuit: Dict[str, Any], version: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Convert any 3D Minecraft build into human-readable code (pseudocode, Python, JS, Verilog, Build DSL)."""
+        params: Dict[str, Any] = {"circuit": circuit}
+        if version is not None:
+            params["version"] = version
+        return self.call("decompile_circuit", params)

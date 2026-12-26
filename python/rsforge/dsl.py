@@ -40,6 +40,16 @@ class CircuitBuilder:
         blk.update(props)
         return self.set(x, y, z, blk)
 
+    def fill_box(self, p0: Pos, p1: Pos, mc_type: str, **props: Any) -> "CircuitBuilder":
+        """Fill an inclusive 3D cuboid from p0=(x0,y0,z0) to p1=(x1,y1,z1) with any Minecraft block."""
+        x0, y0, z0 = int(p0[0]), int(p0[1]), int(p0[2])
+        x1, y1, z1 = int(p1[0]), int(p1[1]), int(p1[2])
+        for x in range(min(x0, x1), max(x0, x1) + 1):
+            for y in range(min(y0, y1), max(y0, y1) + 1):
+                for z in range(min(z0, z1), max(z0, z1) + 1):
+                    self.block(x, y, z, mc_type, **props)
+        return self
+
     def add_entity(self, entity_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         ent: Dict[str, Any] = {"type": entity_type, "pos": list(pos), "vel": list(vel)}
         ent.update(props)

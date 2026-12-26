@@ -1,4 +1,5 @@
 pub mod compiler;
+pub mod decompile;
 pub mod drc;
 pub mod json;
 pub mod library;
@@ -1237,5 +1238,67 @@ mod tests {
             Some("chiseled_stone_bricks".to_string()),
             "Sticky piston must pull chiseled_stone_bricks back to (3,1,2)!"
         );
+    }
+
+    #[test]
+    fn test_build_to_code_decompiler() {
+        use crate::decompile::decompile_circuit;
+        use crate::versions::MinecraftVersion as MV;
+
+        // 1. Combinational XOR gate -> exact XOR formula across all 5 languages
+        let xor = build_xor_gate();
+        let rep_xor = decompile_circuit(&xor, MV::Java1_21);
+        assert_eq!(rep_xor.kind, "combinational");
+        assert!(rep_xor.equations.iter().any(|e| e.output == "Y" && e.plain_expr.contains("XOR")), "{:?}", rep_xor.equations);
+        assert!(rep_xor.python.contains("def xor_gate(") && rep_xor.python.contains("^"));
+        assert!(rep_xor.javascript.contains("export function xor_gate("));
+        assert!(rep_xor.verilog.contains("module xor_gate") && rep_xor.verilog.contains("assign Y = A ^ B;"));
+        assert!(rep_xor.dsl.contains("CircuitBuilder(\"xor_gate\")") && rep_xor.dsl.contains("fill_box("));
+
+        // 2. Analog Subtractor -> exact max(0, A - B) 0..15 formula
+        let sub = build_analog_subtractor();
+        let rep_sub = decompile_circuit(&sub, MV::Java1_21);
+        assert_eq!(rep_sub.kind, "analog");
+        assert!(rep_sub.python.contains("max(0, A - B)"), "{}", rep_sub.python);
+        assert!(rep_sub.verilog.contains("[3:0]"), "{}", rep_sub.verilog);
+
+        // 3. Sequential T-Flip-Flop (Copper Bulb & Sticky Piston 2-GT Spitter)
+        let cb = build_copper_bulb_tff();
+        let rep_cb = decompile_circuit(&cb, MV::Java1_21);
+        assert_eq!(rep_cb.kind, "sequential_tff", "{}", rep_cb.headline);
+        assert!(rep_cb.python.contains("self.q ^= 1"));
+        assert!(rep_cb.verilog.contains("always @(posedge"));
+
+        let spit = build_sticky_piston_tff();
+        let rep_sp = decompile_circuit(&spit, MV::Java1_21);
+        assert_eq!(rep_sp.kind, "sequential_tff", "{}", rep_sp.headline);
+
+        // 4. SR Latch & D-Latch
+        let sr = build_sr_latch();
+        let rep_sr = decompile_circuit(&sr, MV::Java1_21);
+        assert_eq!(rep_sr.kind, "sequential_sr", "{}", rep_sr.headline);
+
+        let dl = build_repeater_dlatch();
+        let rep_dl = decompile_circuit(&dl, MV::Java1_21);
+        assert_eq!(rep_dl.kind, "sequential_dlatch", "{}", rep_dl.headline);
+
+        // 5. Clock / Oscillator (Observer Clock = 4 GT)
+        let clk = build_observer_clock();
+        let rep_clk = decompile_circuit(&clk, MV::Java1_21);
+        assert_eq!(rep_clk.kind, "clock", "{}", rep_clk.headline);
+        assert_eq!(rep_clk.period_gt, Some(4));
+
+        // 6. Storage Tech (ImpulseSV Item Sorter)
+        let sorter = build_impulsesv_item_sorter();
+        let rep_sort = decompile_circuit(&sorter, MV::Java1_21);
+        assert_eq!(rep_sort.kind, "storage", "{}", rep_sort.headline);
+        assert!(rep_sort.pseudocode.contains("diamond"), "{}", rep_sort.pseudocode);
+
+        // 7. Mechanical 2x2 Minecraft Piston Gatehouse
+        let door = build_minecraft_piston_door();
+        let rep_door = decompile_circuit(&door, MV::Java1_21);
+        assert_eq!(rep_door.kind, "mechanical", "{}", rep_door.headline);
+        assert!(rep_door.pseudocode.contains("chiseled stone bricks"), "{}", rep_door.pseudocode);
+        assert!(rep_door.dsl.contains("stone_bricks") && rep_door.dsl.contains("oak_stairs"));
     }
 }

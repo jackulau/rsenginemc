@@ -108,6 +108,12 @@ def main() -> None:
     p_jit.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
     p_jit.add_argument("--ticks", type=int, default=100000)
 
+    p_dec = sub.add_parser("decompile", help="Convert any Minecraft build or redstone circuit into human-readable code")
+    p_dec.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_dec.add_argument("--lang", default="pseudocode", choices=["pseudocode", "python", "javascript", "verilog", "dsl", "json"])
+    p_dec.add_argument("--version", default=None, help="Minecraft version rules (default java_1_21)")
+    p_dec.add_argument("--out", help="Optional output file path")
+
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) stdio server for AI agents")
 
     args = parser.parse_args()
@@ -320,6 +326,15 @@ def main() -> None:
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)
             print(json.dumps(rep, indent=2))
+        elif args.cmd == "decompile":
+            c = load_target(args.target)
+            rep = eng.decompile_circuit(c, version=args.version)
+            text = json.dumps(rep, indent=2) if args.lang == "json" else rep["code"][args.lang]
+            if args.out:
+                Path(args.out).write_text(text, encoding="utf-8")
+                print(f"Wrote {args.lang} ({len(text)} chars) to {args.out}")
+            else:
+                print(text)
 
 
 if __name__ == "__main__":
