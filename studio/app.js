@@ -153,15 +153,35 @@ function getBlockLabel(kind) {
   return kind.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+const CONTAINER_DIRECT_TYPES = new Set(['barrel', 'chest', 'furnace', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box']);
+const STORAGE_INV_TYPES = new Set(['hopper', 'dropper', 'dispenser', 'container', 'barrel', 'chest', 'furnace', 'crafter', 'shulker_box']);
+
+function isLecternBlock(blk) {
+  return !!blk && (blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern'));
+}
+
+function isStorageContainer(blk) {
+  if (!blk) return false;
+  if (isLecternBlock(blk)) return false;
+  return STORAGE_INV_TYPES.has(blk.type) || blk.type?.endsWith('_shulker_box');
+}
+
 function isDirectionalBlock(kind) {
   if (DIRECTIONAL_KINDS.has(kind)) return true;
   const cat = getCatalogEntry(kind);
   if (!cat) return false;
-  if (cat.shape === 'stairs') return true;
+  if (cat.shape === 'stairs' || cat.shape === 'chest' || cat.shape === 'lectern' || cat.shape === 'door' || cat.shape === 'trapdoor' || cat.shape === 'gate' || cat.shape === 'anvil') return true;
   if (kind.endsWith('_log') || kind.endsWith('_wood') || kind.endsWith('_stem') || kind.endsWith('_pillar') || kind === 'hay_block' || kind === 'basalt' || kind === 'bone_block') {
     return true;
   }
-  if (kind.endsWith('_glazed_terracotta') || kind === 'furnace' || kind === 'blast_furnace' || kind === 'smoker' || kind === 'loom' || kind === 'beehive' || kind === 'bee_nest' || kind === 'carved_pumpkin' || kind === 'jack_o_lantern') {
+  if (
+    kind.endsWith('_glazed_terracotta') || kind === 'chiseled_bookshelf' || kind === 'barrel' ||
+    kind === 'furnace' || kind === 'blast_furnace' || kind === 'smoker' || kind === 'crafter' ||
+    kind === 'loom' || kind === 'beehive' || kind === 'bee_nest' || kind === 'carved_pumpkin' ||
+    kind === 'jack_o_lantern' || kind === 'vault' || kind === 'calibrated_sculk_sensor' ||
+    kind === 'stonecutter' || kind === 'grindstone' || kind === 'end_portal_frame' || kind === 'bell' ||
+    kind.endsWith('command_block')
+  ) {
     return true;
   }
   return false;
@@ -758,7 +778,7 @@ function renderBlockQuickActions(blk) {
       h('span', { class: 'action-label' }, 'Power'),
       h('button', { class: 'sm', onclick: guard(() => toggleInteractiveBlock(blk)) }, blk.powered ? 'Turn OFF' : 'Turn ON')));
   }
-  if (blk.type === 'container' && blk.kind === 'lectern') {
+  if (isLecternBlock(blk)) {
     const sig = blk.signal | 0;
     const out = h('output', { class: 'mono' }, `${sig}/15`);
     const rng = h('input', {
@@ -772,6 +792,27 @@ function renderBlockQuickActions(blk) {
       }),
     });
     rows.push(h('div', { class: 'slider-row' }, h('label', {}, 'Signal'), rng, out));
+  }
+  if (blk.type === 'chiseled_bookshelf') {
+    const curF = blk.props?.facing || 'north';
+    rows.push(h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'Facing'),
+      h('div', { class: 'segmented sm' }, ...CARDINAL_DIRS.map((d) => h('button', {
+        'aria-pressed': String(curF === d),
+        onclick: guard(() => setProp({ props: { ...(blk.props || {}), facing: d } }, `Bookshelf facing: ${d}`)),
+      }, d[0].toUpperCase())))));
+    rows.push(h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'Slots'),
+      h('div', { class: 'segmented sm' }, ...[0, 1, 2, 3, 4, 5].map((si) => {
+        const occ = blk.props?.[`slot_${si}_occupied`] === 'true';
+        return h('button', {
+          'aria-pressed': String(occ),
+          title: `Toggle book slot ${si + 1}`,
+          onclick: guard(() => setProp({
+            props: { ...(blk.props || {}), [`slot_${si}_occupied`]: occ ? 'false' : 'true' },
+          }, `Slot ${si + 1}: ${occ ? 'Empty' : 'Book'}`)),
+        }, String(si + 1));
+      }))));
   }
   if (DIRECTIONAL_KINDS.has(blk.type)) {
     const dirs = SIX_DIR_KINDS.has(blk.type) ? SIX_DIRS : CARDINAL_DIRS;
@@ -836,12 +877,12 @@ function updateInspector(pos) {
   renderBlockQuickActions(blk);
 
   // Containers, hoppers and droppers show authentic Minecraft pixel-art inventory slots
-  const isStorage = !!blk && ['hopper', 'dropper', 'dispenser', 'container'].includes(blk.type) && blk.kind !== 'lectern';
+  const isStorage = isStorageContainer(blk);
   $('inventoryCard').hidden = !isStorage;
   if (!isStorage) return;
 
   const inv = (state.tlState?.inventories || []).find((iv) => samePos(iv.pos, pos));
-  const invSize = inv?.size || (blk.type === 'hopper' ? 5 : (blk.type === 'dropper' || blk.type === 'dispenser' ? 9 : 27));
+  const invSize = inv?.size || (blk.type === 'hopper' ? 5 : ((blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter' || blk.kind === 'crafter') ? 9 : ((blk.type === 'furnace' || blk.kind === 'furnace') ? 3 : 27)));
   const dense = new Array(invSize).fill(null);
   for (const s of inv?.slots || []) {
     if (s && s.slot >= 0 && s.slot < invSize) dense[s.slot] = s;
@@ -994,7 +1035,7 @@ function onBlockClick3D(blk, adjPos, normal) {
     const nextMode = blk.mode === 'subtract' ? 'compare' : 'subtract';
     applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, mode: nextMode } });
     toast(`Comparator mode: ${nextMode === 'subtract' ? 'Subtract' : 'Compare'}`);
-  } else if (blk.type === 'container' && blk.kind === 'lectern') {
+  } else if (isLecternBlock(blk)) {
     const nextSig = ((blk.signal | 0) + 5) % 16;
     const port = (state.circuit.inputs || []).find((p) => samePos(p.pos, blk.pos));
     if (port) applyTimelineAction({ type: 'set_input', port: port.name, value: nextSig });
@@ -1038,10 +1079,13 @@ function makePaletteBlock(kind, normal = [0, 1, 0]) {
   if (['barrel', 'chest', 'furnace', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box'].includes(kind)) {
     return { type: 'container', kind, signal: kind === 'lectern' ? 1 : 0 };
   }
-  if (kind.endsWith('_shulker_box')) return { type: 'container', kind: 'shulker_box', signal: 0 };
-  if (kind === 'iron_door' || kind.endsWith('_door')) return { type: kind === 'iron_door' ? 'iron_door' : 'oak_door', open: false };
-  if (kind.endsWith('_trapdoor')) return { type: 'trapdoor', open: false, props: { _mc_id: kind } };
-  if (kind.endsWith('_fence_gate')) return { type: 'oak_fence_gate', open: false };
+  if (kind.endsWith('_shulker_box')) return { type: kind, props: { facing: 'up' } };
+  if (kind === 'iron_door' || kind === 'oak_door') return { type: kind, open: false };
+  if (kind.endsWith('_door')) return { type: kind, props: { facing, half: 'lower', open: 'false' } };
+  if (kind === 'iron_trapdoor') return { type: 'trapdoor', open: false, props: { _mc_id: kind, facing, half: 'bottom' } };
+  if (kind.endsWith('_trapdoor')) return { type: kind, props: { facing, half: 'bottom', open: 'false' } };
+  if (kind === 'oak_fence_gate') return { type: 'oak_fence_gate', open: false };
+  if (kind.endsWith('_fence_gate')) return { type: kind, props: { facing, open: 'false' } };
   if (kind.endsWith('_rail') || kind === 'rail') {
     const rk = { powered_rail: 'powered', activator_rail: 'activator', detector_rail: 'detector' }[kind] || 'normal';
     return { type: 'rail', kind: rk, axis: facing === 'north' || facing === 'south' ? 'north_south' : 'east_west', powered: false };
@@ -1455,7 +1499,7 @@ function generatePresetTrials() {
   const inputs = state.circuit?.inputs || [];
   const outputs = state.circuit?.outputs || [];
   const blocks = state.circuit?.blocks || [];
-  const hasStorage = blocks.some((b) => b.type === 'hopper' || b.type === 'dropper' || b.type === 'container');
+  const hasStorage = blocks.some((b) => b.type === 'hopper' || b.type === 'dropper' || b.type === 'dispenser' || b.type === 'container' || CONTAINER_DIRECT_TYPES.has(b.type));
   let trials = [];
   if (cname === 'minecraft_piston_door') {
     trials = [
@@ -2347,6 +2391,7 @@ async function boot() {
         if (state.tool === 'place' && !state.manualFacing) updateBuildBanner();
       },
     });
+    window.__rsStudio = { state, traceCausalAt };
     state.renderer.resize();
 
     // Load full 1,087-block Minecraft 1.21.4 catalog + auto-attach official Mojang textures when local jar is available!

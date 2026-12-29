@@ -525,7 +525,8 @@ function maxStackForItem(id) {
 
 function defaultSlotsForBlock(blk) {
   if (blk.type === 'hopper') return 5;
-  if (blk.type === 'dropper' || blk.type === 'dispenser') return 9;
+  if (blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter') return 9;
+  if (blk.type === 'furnace') return 3;
   if (blk.type === 'container') {
     if (blk.kind === 'crafter') return 9;
     if (blk.kind === 'furnace') return 3;
@@ -534,7 +535,7 @@ function defaultSlotsForBlock(blk) {
 }
 
 function extractInventory(te, blk) {
-  if (blk.type === 'container' && blk.kind === 'lectern') {
+  if (blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern')) {
     const page = Number(te.Page || 0);
     blk.signal = 'Book' in te ? Math.max(1, Math.min(15, page + 1)) : 0;
     return null;
@@ -560,7 +561,7 @@ function extractInventory(te, blk) {
   }
   if (total === 0) return null;
   if (blk.type === 'hopper' || blk.type === 'dropper') blk.items = total;
-  const isShulker = blk.type === 'container' && blk.kind === 'shulker_box';
+  const isShulker = blk.type === 'shulker_box' || blk.type?.endsWith('_shulker_box') || (blk.type === 'container' && blk.kind === 'shulker_box');
   return { size: nSlots, is_shulker: isShulker, slots };
 }
 
@@ -572,7 +573,7 @@ function autoDetectPorts(blocks) {
     if (b.type === 'lever' || b.type === 'button') {
       const idx = inputs.length;
       inputs.push({ name: idx < 26 ? String.fromCharCode(65 + idx) : `IN${idx}`, pos: [...b.pos], kind: 'digital' });
-    } else if (b.type === 'container' && b.kind === 'lectern') {
+    } else if (b.type === 'lectern' || (b.type === 'container' && b.kind === 'lectern')) {
       const idx = inputs.length;
       inputs.push({ name: idx < 26 ? String.fromCharCode(65 + idx) : `IN${idx}`, pos: [...b.pos], kind: 'analog' });
     } else if (b.type === 'lamp' || b.type === 'copper_bulb') {
@@ -586,9 +587,10 @@ function autoDetectPorts(blocks) {
       if (b.type === 'comparator') {
         const idx = outputs.length;
         outputs.push({ name: `CMP${idx}_SS`, pos: [...b.pos], kind: 'analog' });
-      } else if (b.type === 'container' && (b.kind === 'barrel' || b.kind === 'chest' || b.kind === 'shulker_box')) {
+      } else if (['barrel', 'chest', 'shulker_box'].includes(b.type) || (b.type === 'container' && (b.kind === 'barrel' || b.kind === 'chest' || b.kind === 'shulker_box'))) {
         const idx = outputs.length;
-        outputs.push({ name: `${b.kind.toUpperCase()}${idx}_SS`, pos: [...b.pos], kind: 'analog' });
+        const cKind = b.type === 'container' ? b.kind : b.type;
+        outputs.push({ name: `${cKind.toUpperCase()}${idx}_SS`, pos: [...b.pos], kind: 'analog' });
       } else if (b.type === 'note_block') {
         const idx = outputs.length;
         outputs.push({ name: `NOTE${idx}`, pos: [...b.pos], kind: 'digital' });
@@ -769,8 +771,11 @@ export async function exportLitematicBytes(circuit) {
     const rx = inv.pos[0] - minX, ry = inv.pos[1] - minY, rz = inv.pos[2] - minZ;
     const blk = posMap.get(`${rx},${ry},${rz}`) || {};
     let teId = 'minecraft:barrel';
-    if (blk.type === 'hopper' || blk.type === 'dropper' || blk.type === 'dispenser') teId = `minecraft:${blk.type}`;
-    else if (blk.type === 'container') teId = `minecraft:${blk.kind || 'barrel'}`;
+    if (['hopper', 'dropper', 'dispenser', 'barrel', 'chest', 'shulker_box', 'furnace', 'crafter', 'lectern'].includes(blk.type)) {
+      teId = `minecraft:${blk.type}`;
+    } else if (blk.type === 'container') {
+      teId = `minecraft:${blk.kind || 'barrel'}`;
+    }
     const items = [];
     (inv.slots || []).forEach((st, sIdx) => {
       if (!st) return;

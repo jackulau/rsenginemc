@@ -621,7 +621,88 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 6, 7, '#26190d', 4, 2);
       return false;
     }
-    case 'chest': {
+    case 'barrel_bottom': {
+      fillGrain(ctx, [126, 94, 58], 9, 53, 4);
+      for (const y of [4, 8, 12]) px(ctx, 1, y, '#6e4e2d', 14, 1);
+      px(ctx, 0, 0, '#4f371e', 16, 1); px(ctx, 0, 15, '#4f371e', 16, 1);
+      px(ctx, 0, 0, '#4f371e', 1, 16); px(ctx, 15, 0, '#4f371e', 1, 16);
+      return false;
+    }
+    case 'chiseled_bookshelf_top': {
+      fillGrain(ctx, [172, 138, 86], 7, 54, 4);
+      px(ctx, 0, 0, '#6e522c', 16, 1); px(ctx, 0, 15, '#6e522c', 16, 1);
+      px(ctx, 0, 0, '#6e522c', 1, 16); px(ctx, 15, 0, '#6e522c', 1, 16);
+      px(ctx, 5, 1, '#8c693a', 1, 14); px(ctx, 10, 1, '#8c693a', 1, 14);
+      px(ctx, 1, 5, '#8c693a', 14, 1); px(ctx, 1, 10, '#8c693a', 14, 1);
+      return false;
+    }
+    case 'chiseled_bookshelf_side': {
+      fillGrain(ctx, [166, 132, 82], 7, 55, 6);
+      px(ctx, 0, 0, '#6e522c', 16, 1); px(ctx, 0, 15, '#6e522c', 16, 1);
+      px(ctx, 0, 0, '#6e522c', 1, 16); px(ctx, 15, 0, '#6e522c', 1, 16);
+      px(ctx, 1, 7, '#6e522c', 14, 2);
+      px(ctx, 5, 1, '#8a6638', 1, 14); px(ctx, 10, 1, '#8a6638', 1, 14);
+      return false;
+    }
+    case 'chiseled_bookshelf_empty': {
+      fillGrain(ctx, [166, 132, 82], 6, 56);
+      px(ctx, 0, 0, '#6e522c', 16, 1); px(ctx, 0, 15, '#6e522c', 16, 1);
+      px(ctx, 0, 0, '#6e522c', 1, 16); px(ctx, 15, 0, '#6e522c', 1, 16);
+      px(ctx, 1, 1, '#261b0e', 14, 6);
+      px(ctx, 1, 7, '#a8844c', 14, 2);
+      px(ctx, 1, 9, '#261b0e', 14, 6);
+      px(ctx, 5, 1, '#3b2b18', 1, 6); px(ctx, 10, 1, '#3b2b18', 1, 6);
+      px(ctx, 5, 9, '#3b2b18', 1, 6); px(ctx, 10, 9, '#3b2b18', 1, 6);
+      return false;
+    }
+    case 'chiseled_bookshelf_occupied': {
+      drawTextureToCanvas('chiseled_bookshelf_empty', ctx);
+      const books = [
+        [1, 2, 4, 5, '#1e8a96', '#d8a62a'],
+        [6, 1, 4, 6, '#3f8a34', '#d8a62a'],
+        [11, 1, 4, 6, '#7b2ca8', '#a852d6'],
+        [1, 9, 4, 6, '#c4346a', '#e6c24a'],
+        [6, 10, 4, 5, '#9e5642', '#d8a62a'],
+        [11, 9, 4, 6, '#28529e', '#d8a62a'],
+      ];
+      for (const [bx, by, bw, bh, c1, c2] of books) {
+        px(ctx, bx, by, c1, bw, bh);
+        px(ctx, bx, by + 2, c2, bw, 1);
+      }
+      return false;
+    }
+    case 'ender_chest':
+    case 'ender_chest_front': {
+      fillGrain(ctx, [28, 44, 48], 8, 57);
+      px(ctx, 0, 0, '#10181c', 16, 1); px(ctx, 0, 15, '#10181c', 16, 1);
+      px(ctx, 0, 0, '#10181c', 1, 16); px(ctx, 15, 0, '#10181c', 1, 16);
+      px(ctx, 0, 5, '#0b1214', 16, 1);
+      px(ctx, 7, 4, '#24a890', 2, 4);
+      px(ctx, 7, 6, '#146858', 2, 2);
+      return false;
+    }
+    case 'ender_chest_side':
+    case 'ender_chest_top':
+    case 'ender_chest_bottom': {
+      fillGrain(ctx, [28, 44, 48], 8, 58);
+      px(ctx, 0, 0, '#10181c', 16, 1); px(ctx, 0, 15, '#10181c', 16, 1);
+      px(ctx, 0, 0, '#10181c', 1, 16); px(ctx, 15, 0, '#10181c', 1, 16);
+      if (kind === 'ender_chest_side') px(ctx, 0, 5, '#0b1214', 16, 1);
+      return false;
+    }
+    case 'chest_latch': {
+      px(ctx, 0, 0, '#c8ccd2', 16, 16);
+      px(ctx, 0, 8, '#7c8088', 16, 8);
+      return false;
+    }
+    case 'ender_chest_latch': {
+      px(ctx, 0, 0, '#30c4a8', 16, 16);
+      px(ctx, 0, 8, '#1a7a68', 16, 8);
+      return false;
+    }
+    case 'chest':
+    case 'chest_front':
+    case 'trapped_chest_front': {
       // Front face with latch
       fillGrain(ctx, [166, 114, 42], 9, 20, 4);
       px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
@@ -631,21 +712,26 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 7, 6, '#7a7e86', 2, 2);
       return false;
     }
-    case 'chest_side': {
+    case 'chest_side':
+    case 'trapped_chest_side': {
       fillGrain(ctx, [166, 114, 42], 9, 47, 4);
       px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
       px(ctx, 0, 0, '#5e3c14', 1, 16); px(ctx, 15, 0, '#5e3c14', 1, 16);
       px(ctx, 0, 5, '#2b1b0a', 16, 1);
       return false;
     }
-    case 'chest_top': {
+    case 'chest_top':
+    case 'chest_bottom':
+    case 'trapped_chest_top':
+    case 'trapped_chest_bottom': {
       fillGrain(ctx, [172, 120, 46], 8, 48, 4);
       px(ctx, 0, 0, '#5e3c14', 16, 1); px(ctx, 0, 15, '#5e3c14', 16, 1);
       px(ctx, 0, 0, '#5e3c14', 1, 16); px(ctx, 15, 0, '#5e3c14', 1, 16);
       px(ctx, 2, 2, '#9e6b22', 12, 1); px(ctx, 2, 13, '#9e6b22', 12, 1);
       return false;
     }
-    case 'shulker_box': {
+    case 'shulker_box':
+    case 'shulker_side': {
       fillGrain(ctx, [146, 100, 164], 7, 21);
       px(ctx, 0, 0, '#68407a', 16, 1); px(ctx, 0, 15, '#68407a', 16, 1);
       px(ctx, 0, 0, '#68407a', 1, 16); px(ctx, 15, 0, '#68407a', 1, 16);
@@ -654,7 +740,8 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 5, 11, '#7a4f8e', 6, 2);
       return false;
     }
-    case 'shulker_top': {
+    case 'shulker_top':
+    case 'shulker_bottom': {
       fillGrain(ctx, [152, 106, 170], 6, 49);
       px(ctx, 0, 0, '#68407a', 16, 1); px(ctx, 0, 15, '#68407a', 16, 1);
       px(ctx, 0, 0, '#68407a', 1, 16); px(ctx, 15, 0, '#68407a', 1, 16);
@@ -782,6 +869,46 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     default: {
+      // Dynamic 6-bit Chiseled Bookshelf procedural fallback (`chiseled_bookshelf_slots_XXXXXX`)
+      if (kind.startsWith('chiseled_bookshelf_slots_')) {
+        const bits = kind.slice('chiseled_bookshelf_slots_'.length);
+        drawTextureToCanvas('chiseled_bookshelf_empty', ctx);
+        const slotBooks = [
+          [1, 2, 4, 5, '#1e8a96', '#d8a62a'],
+          [6, 1, 4, 6, '#3f8a34', '#d8a62a'],
+          [11, 1, 4, 6, '#7b2ca8', '#a852d6'],
+          [1, 9, 4, 6, '#c4346a', '#e6c24a'],
+          [6, 10, 4, 5, '#9e5642', '#d8a62a'],
+          [11, 9, 4, 6, '#28529e', '#d8a62a'],
+        ];
+        for (let i = 0; i < 6; i++) {
+          if (bits[i] === '1') {
+            const [bx, by, bw, bh, c1, c2] = slotBooks[i];
+            px(ctx, bx, by, c1, bw, bh);
+            px(ctx, bx, by + 2, c2, bw, 1);
+          }
+        }
+        return false;
+      }
+      // Dyed Shulker Box procedural fallback (`shulker_<color>_{top,side,bottom}`)
+      if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
+        const colorName = kind.replace(/^shulker_/, '').replace(/_(top|side|bottom)$/, '');
+        const baseKey = `${colorName}_shulker_box`;
+        const rgb = getCatalogFallbackRgb(baseKey);
+        fillGrain(ctx, rgb, 7, hashStr(kind));
+        const rim = `rgb(${clampByte(rgb[0] * 0.62)},${clampByte(rgb[1] * 0.62)},${clampByte(rgb[2] * 0.62)})`;
+        const hi = `rgb(${clampByte(rgb[0] * 1.18)},${clampByte(rgb[1] * 1.18)},${clampByte(rgb[2] * 1.18)})`;
+        px(ctx, 0, 0, rim, 16, 1); px(ctx, 0, 15, rim, 16, 1);
+        px(ctx, 0, 0, rim, 1, 16); px(ctx, 15, 0, rim, 1, 16);
+        if (kind.endsWith('_side')) {
+          px(ctx, 0, 7, rim, 16, 2);
+          px(ctx, 3, 2, hi, 10, 3);
+        } else {
+          px(ctx, 3, 3, hi, 10, 10);
+          px(ctx, 5, 5, rim, 6, 6);
+        }
+        return false;
+      }
       // Universal procedural pixel-art fallback for ALL 1,087 Minecraft blocks using exact mc_catalog.json RGB!
       const rgb = getCatalogFallbackRgb(kind);
       if (kind.includes('stained_glass') || kind.includes('glass')) {
@@ -895,7 +1022,9 @@ const OFFICIAL_TEX_SPEC = {
   observer_face: { path: 'block/observer_front' },
   observer_back_off: { path: 'block/observer_back' },
   observer_back_on: { path: 'block/observer_back_on' },
-  observer_top: { path: 'block/observer_top', rot: 90 },
+  // Exact vanilla Minecraft Java observer.json: arrow on top & bottom points toward RED OUTPUT DOT (-X in local mesh)!
+  observer_top: { path: 'block/observer_top', rot: -90 },
+  observer_top_icon: { path: 'block/observer_top' },
   observer_side: { path: 'block/observer_side' },
   repeater_top_off: { path: 'block/repeater', rot: 90 },
   repeater_top_on: { path: 'block/repeater_on', rot: 90 },
@@ -903,12 +1032,21 @@ const OFFICIAL_TEX_SPEC = {
   comparator_top_on: { path: 'block/comparator_on', rot: 90 },
   diode_side: { path: 'block/smooth_stone' },
   dropper: { path: 'block/dropper_front' },
+  dropper_vertical: { path: 'block/dropper_front_vertical' },
   dispenser: { path: 'block/dispenser_front' },
+  dispenser_vertical: { path: 'block/dispenser_front_vertical' },
   barrel: { path: 'block/barrel_side' },
+  barrel_side_x: { path: 'block/barrel_side', rot: 90 },
+  barrel_side_x_flip: { path: 'block/barrel_side', rot: -90 },
   barrel_top: { path: 'block/barrel_top' },
+  barrel_top_open: { path: 'block/barrel_top_open' },
+  barrel_bottom: { path: 'block/barrel_bottom' },
   crafter: { path: 'block/crafter_north' },
   crafter_top: { path: 'block/crafter_top' },
+  crafter_top_triggered: { path: 'block/crafter_top_triggered' },
   furnace: { path: 'block/furnace_front' },
+  furnace_on: { path: 'block/furnace_front_on' },
+  furnace_side: { path: 'block/furnace_side' },
   furnace_top: { path: 'block/furnace_top' },
   hopper: { path: 'block/hopper_outside' },
   hopper_top: { path: 'block/hopper_top' },
@@ -923,7 +1061,89 @@ const OFFICIAL_TEX_SPEC = {
   redstone_dust_line: { path: 'block/redstone_dust_line0', transparent: true },
   barrier: { path: 'item/barrier', transparent: true },
   lectern: { path: 'block/lectern_top' },
-  shulker_top: { path: 'block/shulker_box' },
+  shulker_top: { path: 'entity/shulker/shulker', crop: [16, 0, 16, 16] },
+  shulker_bottom: { path: 'entity/shulker/shulker', crop: [32, 28, 16, 16] },
+  shulker_side: {
+    path: 'entity/shulker/shulker',
+    layers: [
+      { crop: [0, 44, 16, 8], dst: [0, 8, 16, 8] },
+      { crop: [0, 16, 16, 12], dst: [0, 0, 16, 12] },
+    ],
+  },
+  shulker_box: {
+    path: 'entity/shulker/shulker',
+    layers: [
+      { crop: [0, 44, 16, 8], dst: [0, 8, 16, 8] },
+      { crop: [0, 16, 16, 12], dst: [0, 0, 16, 12] },
+    ],
+  },
+  chest_top: { path: 'entity/chest/normal', crop: [28, 0, 14, 14] },
+  chest_bottom: { path: 'entity/chest/normal', crop: [14, 19, 14, 14] },
+  chest_side: {
+    path: 'entity/chest/normal',
+    layers: [
+      { crop: [0, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [0, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  chest_front: {
+    path: 'entity/chest/normal',
+    layers: [
+      { crop: [14, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [14, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  chest: {
+    path: 'entity/chest/normal',
+    layers: [
+      { crop: [14, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [14, 34, 14, 9], dst: [0, 6, 16, 10] },
+      { crop: [1, 1, 2, 4], dst: [7, 4, 2, 4] },
+    ],
+  },
+  chest_latch: { path: 'entity/chest/normal', crop: [1, 1, 2, 4] },
+  trapped_chest_top: { path: 'entity/chest/trapped', crop: [28, 0, 14, 14] },
+  trapped_chest_bottom: { path: 'entity/chest/trapped', crop: [14, 19, 14, 14] },
+  trapped_chest_side: {
+    path: 'entity/chest/trapped',
+    layers: [
+      { crop: [0, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [0, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  trapped_chest_front: {
+    path: 'entity/chest/trapped',
+    layers: [
+      { crop: [14, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [14, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  trapped_chest_latch: { path: 'entity/chest/trapped', crop: [1, 1, 2, 4] },
+  ender_chest_top: { path: 'entity/chest/ender', crop: [28, 0, 14, 14] },
+  ender_chest_bottom: { path: 'entity/chest/ender', crop: [14, 19, 14, 14] },
+  ender_chest_side: {
+    path: 'entity/chest/ender',
+    layers: [
+      { crop: [0, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [0, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  ender_chest_front: {
+    path: 'entity/chest/ender',
+    layers: [
+      { crop: [14, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [14, 34, 14, 9], dst: [0, 6, 16, 10] },
+    ],
+  },
+  ender_chest: {
+    path: 'entity/chest/ender',
+    layers: [
+      { crop: [14, 14, 14, 5], dst: [0, 0, 16, 6] },
+      { crop: [14, 34, 14, 9], dst: [0, 6, 16, 10] },
+      { crop: [1, 1, 2, 4], dst: [7, 4, 2, 4] },
+    ],
+  },
+  ender_chest_latch: { path: 'entity/chest/ender', crop: [1, 1, 2, 4] },
   grass_block_top: { path: 'block/grass_block_top', tint: [0x79, 0xc0, 0x5a] },
   grass_block_side: { path: 'block/grass_block_side', overlay: 'block/grass_block_side_overlay', overlayTint: [0x79, 0xc0, 0x5a] },
   water: { path: 'block/water_still', tint: [0x3f, 0x76, 0xe4], alpha: 0.72, transparent: true },
@@ -931,6 +1151,11 @@ const OFFICIAL_TEX_SPEC = {
   lava: { path: 'block/lava_still' },
   tnt: { path: 'block/tnt_side' },
   sculk_sensor: { path: 'block/sculk_sensor_side' },
+  calibrated_sculk_sensor_amethyst: { path: 'block/calibrated_sculk_sensor_amethyst', transparent: true },
+  sculk_sensor_tendril_active: { path: 'block/sculk_sensor_tendril_active', transparent: true },
+  sculk_sensor_tendril_inactive: { path: 'block/sculk_sensor_tendril_inactive', transparent: true },
+  stonecutter_saw: { path: 'block/stonecutter_saw', transparent: true },
+  sculk_shrieker_inner_top: { path: 'block/sculk_shrieker_inner_top', transparent: true },
 };
 
 const FOLIAGE_TINT_TEX = new Set([
@@ -940,9 +1165,44 @@ const GRASS_TINT_TEX = new Set([
   'grass_block_top', 'short_grass', 'tall_grass_top', 'tall_grass_bottom', 'fern', 'large_fern_top', 'large_fern_bottom', 'sugar_cane',
 ]);
 
+// Exact Minecraft 1.21.4 Chiseled Bookshelf 6-slot pixel rectangles on the 16x16 front face
+const CHISELED_BOOKSHELF_SLOTS = [
+  [0, 0, 6, 8],   // slot 0: top_left
+  [6, 0, 5, 8],   // slot 1: top_mid
+  [11, 0, 5, 8],  // slot 2: top_right
+  [0, 8, 6, 8],   // slot 3: bottom_left
+  [6, 8, 5, 8],   // slot 4: bottom_mid
+  [11, 8, 5, 8],  // slot 5: bottom_right
+];
+
 function resolveOfficialSpec(kind) {
-  if (!kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off' || kind === 'chest' || kind === 'chest_side' || kind === 'chest_top') {
-    return null; // Keep crisp dedicated textures for miniature torch pegs & chest UV parts
+  if (!kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off') {
+    return null; // Keep crisp dedicated textures for miniature torch pegs & heads
+  }
+  if (kind.startsWith('chiseled_bookshelf_slots_')) {
+    const bits = kind.slice('chiseled_bookshelf_slots_'.length);
+    return {
+      path: 'block/chiseled_bookshelf_empty',
+      overlay: 'block/chiseled_bookshelf_occupied',
+      chiseledSlots: bits,
+    };
+  }
+  if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
+    const m = /^shulker_([a-z_]+)_(top|side|bottom)$/.exec(kind);
+    if (m) {
+      const col = m[1];
+      const part = m[2];
+      const path = `entity/shulker/shulker_${col}`;
+      if (part === 'top') return { path, crop: [16, 0, 16, 16] };
+      if (part === 'bottom') return { path, crop: [32, 28, 16, 16] };
+      return {
+        path,
+        layers: [
+          { crop: [0, 44, 16, 8], dst: [0, 8, 16, 8] },
+          { crop: [0, 16, 16, 12], dst: [0, 0, 16, 12] },
+        ],
+      };
+    }
   }
   if (kind.startsWith('item_')) {
     const raw = kind.slice(5).replace(/^minecraft:/, '');
@@ -956,7 +1216,15 @@ function resolveOfficialSpec(kind) {
     else if (FOLIAGE_TINT_TEX.has(kind)) spec.tint = [0x59, 0xae, 0x30];
     else if (kind === 'spruce_leaves') spec.tint = [0x61, 0x99, 0x61];
     else if (kind === 'birch_leaves') spec.tint = [0x80, 0xa7, 0x55];
-    if (kind.includes('glass') || kind.includes('leaves') || kind.includes('bars') || kind.includes('lantern') || kind.includes('chain') || kind.includes('torch') || kind.includes('rail') || kind.includes('door') || kind.includes('trapdoor') || kind.includes('grate') || kind.includes('cobweb') || kind.includes('spawner') || kind === 'ice') {
+    if (
+      kind.includes('glass') || kind.includes('leaves') || kind.includes('bars') || kind.includes('lantern') ||
+      kind.includes('chain') || kind.includes('torch') || kind.includes('rail') || kind.includes('door') ||
+      kind.includes('trapdoor') || kind.includes('grate') || kind.includes('cobweb') || kind.includes('spawner') ||
+      kind.includes('scaffolding') || kind.includes('coral_fan') || kind.includes('dripleaf') ||
+      kind.includes('tendril') || kind.includes('amethyst') || kind.includes('vine') || kind.includes('lichen') ||
+      kind.includes('frogspawn') || kind.includes('resin_clump') || kind.includes('brewing_stand') ||
+      kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal'
+    ) {
       spec.transparent = true;
     }
     return spec;
@@ -984,8 +1252,6 @@ function scheduleAssetNotify() {
 function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
   const sw = img.naturalWidth || img.width || 16;
   const sh = img.naturalHeight || img.height || 16;
-  // Crop frame 0 of vertical animated texture strips (e.g. water_still, lava_still, magma, sea_lantern)
-  const frameH = sh > sw ? sw : sh;
 
   ctx.save();
   ctx.clearRect(0, 0, 16, 16);
@@ -995,7 +1261,29 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
     ctx.rotate((spec.rot * Math.PI) / 180);
     ctx.translate(-8, -8);
   }
-  ctx.drawImage(img, 0, 0, sw, frameH, 0, 0, 16, 16);
+  if (spec.layers && Array.isArray(spec.layers)) {
+    const scaleX = sw / 64;
+    const scaleY = sh / 64;
+    for (const lyr of spec.layers) {
+      const [cx, cy, cw, ch] = lyr.crop;
+      const [dx, dy, dw, dh] = lyr.dst || [0, 0, 16, 16];
+      ctx.drawImage(img, cx * scaleX, cy * scaleY, cw * scaleX, ch * scaleY, dx, dy, dw, dh);
+    }
+  } else if (spec.crop) {
+    const [cx, cy, cw, ch] = spec.crop;
+    // Scale proportionally for HD resource packs (64x64 entity sheets or 16x16 block sheets)
+    const isEntity = spec.path && spec.path.startsWith('entity/');
+    const base = isEntity ? 64 : 16;
+    const sx = (cx * sw) / base;
+    const sy = (cy * (isEntity ? sh : Math.min(sh, sw))) / base;
+    const sww = (cw * sw) / base;
+    const shh = (ch * (isEntity ? sh : Math.min(sh, sw))) / base;
+    ctx.drawImage(img, sx, sy, sww, shh, 0, 0, 16, 16);
+  } else {
+    // Crop frame 0 of vertical animated texture strips (e.g. water_still, lava_still, magma, sea_lantern)
+    const frameH = sh > sw ? sw : sh;
+    ctx.drawImage(img, 0, 0, sw, frameH, 0, 0, 16, 16);
+  }
   ctx.restore();
 
   if (spec.clipRightHalf) {
@@ -1016,7 +1304,28 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
     ctx.putImageData(id, 0, 0);
   }
 
-  if (overlayImg) {
+  if (spec.chiseledSlots && overlayImg) {
+    // Per-slot 6-bit composite for Chiseled Bookshelf (empty base + occupied books per slot)
+    const ow = overlayImg.naturalWidth || overlayImg.width || 16;
+    const oh = Math.min(overlayImg.naturalHeight || overlayImg.height || 16, ow);
+    ctx.imageSmoothingEnabled = false;
+    for (let i = 0; i < 6; i++) {
+      if (spec.chiseledSlots[i] === '1') {
+        const [rx, ry, rw, rh] = CHISELED_BOOKSHELF_SLOTS[i];
+        ctx.drawImage(
+          overlayImg,
+          (rx * ow) / 16,
+          (ry * oh) / 16,
+          (rw * ow) / 16,
+          (rh * oh) / 16,
+          rx,
+          ry,
+          rw,
+          rh
+        );
+      }
+    }
+  } else if (overlayImg) {
     const tmp = document.createElement('canvas');
     tmp.width = 16; tmp.height = 16;
     const tctx = tmp.getContext('2d');
@@ -1208,7 +1517,7 @@ export async function loadResourcePackZip(arrayBuffer, packName = 'Resource Pack
     const name = dec.decode(u8.subarray(ptr + 46, ptr + 46 + nameLen));
     ptr += 46 + nameLen + extraLen + commentLen;
 
-    const m = /^assets\/minecraft\/textures\/(block|item)\/([a-z0-9_]+)\.png$/i.exec(name);
+    const m = /^assets\/minecraft\/textures\/(block|item|entity\/(?:chest|shulker|bed|bell))\/([a-z0-9_]+)\.png$/i.exec(name);
     if (!m) continue;
     if (method !== 0 && method !== 8) continue;
 
@@ -1432,17 +1741,32 @@ export function renderHotbarIcon(kind) {
   } else if (kind === 'sticky_piston') {
     drawIsoCube(ctx, makeMiniTex('sticky_piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
   } else if (kind === 'observer') {
-    drawIsoCube(ctx, makeMiniTex('observer_top'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
+    drawIsoCube(ctx, makeMiniTex('observer_top_icon'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
   } else if (kind === 'lamp' || kind === 'redstone_lamp') {
     drawIsoCube(ctx, makeMiniTex('lamp_on'), makeMiniTex('lamp_on'), makeMiniTex('lamp_on'));
   } else if (kind === 'copper_bulb') {
     drawIsoCube(ctx, makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'));
   } else if (kind === 'barrel') {
     drawIsoCube(ctx, makeMiniTex('barrel_top'), makeMiniTex('barrel'), makeMiniTex('barrel'));
-  } else if (kind === 'chest') {
-    drawIsoCube(ctx, makeMiniTex('chest_top'), makeMiniTex('chest'), makeMiniTex('chest_side'));
+  } else if (kind === 'chest' || kind === 'trapped_chest') {
+    const pfx = kind === 'trapped_chest' ? 'trapped_chest' : 'chest';
+    drawIsoCube(ctx, makeMiniTex(`${pfx}_top`), makeMiniTex(kind === 'chest' ? 'chest' : `${pfx}_front`), makeMiniTex(`${pfx}_side`));
+  } else if (kind === 'ender_chest') {
+    drawIsoCube(ctx, makeMiniTex('ender_chest_top'), makeMiniTex('ender_chest'), makeMiniTex('ender_chest_side'));
   } else if (kind === 'shulker_box') {
-    drawIsoCube(ctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_box'), makeMiniTex('shulker_box'));
+    drawIsoCube(ctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_side'), makeMiniTex('shulker_side'));
+  } else if (kind.endsWith('_shulker_box')) {
+    const col = kind.slice(0, -'_shulker_box'.length);
+    drawIsoCube(ctx, makeMiniTex(`shulker_${col}_top`), makeMiniTex(`shulker_${col}_side`), makeMiniTex(`shulker_${col}_side`));
+  } else if (kind === 'chiseled_bookshelf') {
+    drawIsoCube(ctx, makeMiniTex('chiseled_bookshelf_top'), makeMiniTex('chiseled_bookshelf_occupied'), makeMiniTex('chiseled_bookshelf_side'));
+  } else if (kind === 'lectern') {
+    // Crisp miniature oak lectern silhouette with slanted desk & book
+    const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+    p(2, 12, 12, 2, '#9a7442'); p(2, 14, 12, 1, '#684b26');
+    p(5, 6, 6, 6, '#876335'); p(5, 6, 2, 6, '#6e4f28');
+    p(2, 3, 12, 3, '#b89056'); p(3, 2, 10, 2, '#cca468');
+    p(4, 2, 8, 2, '#96281c'); p(5, 2, 6, 1, '#f0e6d2');
   } else if (kind === 'hopper') {
     const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
     p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');

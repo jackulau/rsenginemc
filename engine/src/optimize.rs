@@ -975,6 +975,51 @@ pub fn prune_and_simplify(
     }
     let mut pruned_count = 0usize;
 
+    // Pass 0: Fast Delta-Debugging / Coarse-Batch Pruner for large builds (> 64 non-port blocks)!
+    // Drops thousands of redundant decorative/dead blocks in O(log N) verified evaluations instead of O(N^2),
+    // strictly preserving 100% formal verification & DRC on every accepted batch!
+    {
+        let mut granularity = 2usize;
+        loop {
+            let mut candidates: Vec<Pos> = best
+                .blocks
+                .keys()
+                .copied()
+                .filter(|&p| !is_protected_pos(&best, p))
+                .collect();
+            if candidates.len() <= 64 {
+                break;
+            }
+            candidates.sort();
+            let chunk_size = (candidates.len() + granularity - 1) / granularity;
+            if chunk_size <= 8 {
+                break;
+            }
+            let mut removed_batch = false;
+            for chunk in candidates.chunks(chunk_size) {
+                let mut trial = best.clone();
+                for &pos in chunk {
+                    trial.set(pos, Block::Air);
+                }
+                let ev = evaluate_candidate(&trial, vectors, cfg);
+                if ev.verified && ev.score >= best_eval.score {
+                    best = trial;
+                    best_eval = ev;
+                    pruned_count += chunk.len();
+                    removed_batch = true;
+                }
+            }
+            if !removed_batch {
+                if granularity >= 64 {
+                    break;
+                }
+                granularity = (granularity * 2).min(64);
+            } else {
+                granularity = (granularity / 2).max(2);
+            }
+        }
+    }
+
     // Pass 1: Iteratively remove redundant blocks (outer bounding-box blocks first!)
     loop {
         let mut removed_any = false;

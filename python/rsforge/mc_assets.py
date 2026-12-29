@@ -384,12 +384,32 @@ def classify_shape(bid: str, parent_chain: List[str]) -> str:
         return "rail"
     if bid.endswith("_torch") or bid == "torch":
         return "torch"
-    if bid.endswith("_lantern") or bid == "lantern":
+    if bid in ("lantern", "soul_lantern"):
         return "lantern"
     if bid == "chain":
         return "chain"
-    if bid in ("end_rod", "lightning_rod"):
+    if bid in ("end_rod", "lightning_rod", "bamboo"):
         return "rod"
+    if bid in ("enchanting_table",):
+        return "enchanting_table"
+    if bid == "stonecutter":
+        return "stonecutter"
+    if bid == "end_portal_frame":
+        return "end_portal_frame"
+    if bid == "sculk_shrieker":
+        return "sculk_shrieker"
+    if bid in ("farmland", "dirt_path"):
+        return "short_cube"
+    if bid == "cactus":
+        return "cactus"
+    if bid == "brewing_stand":
+        return "brewing_stand"
+    if bid == "grindstone":
+        return "grindstone"
+    if bid == "bell":
+        return "bell"
+    if bid in ("heavy_core", "conduit", "dragon_egg", "turtle_egg", "sea_pickle", "cocoa", "sniffer_egg"):
+        return "skull"
     if bid.endswith("_candle") or bid == "candle":
         return "candle"
     if bid.endswith("_bed"):
@@ -404,26 +424,26 @@ def classify_shape(bid: str, parent_chain: List[str]) -> str:
         return "cake"
     if bid in ("campfire", "soul_campfire"):
         return "camp"
-    if bid in ("tripwire", "tripwire_hook", "ladder", "vine", "glow_lichen", "sculk_vein", "lily_pad", "rail"):
+    if bid in ("tripwire", "tripwire_hook", "ladder", "vine", "glow_lichen", "sculk_vein", "lily_pad", "rail", "frogspawn", "resin_clump"):
         return "carpet"
     # Check parent chain for cross / tinted_cross / crop / coral / flower models!
     for p in parent_chain:
-        if any(k in p for k in ("cross", "crop", "flower", "coral_fan", "stem_growth", "bamboo", "azalea", "pointing_dripstone")):
+        if any(k in p for k in ("cross", "crop", "flower", "coral_fan", "coral_wall_fan", "stem_growth", "stem_fruit", "azalea", "pointing_dripstone", "pointed_dripstone")):
             return "cross"
-    if any(bid.endswith(s) for s in ("_sapling", "_tulip", "_bush", "_fern", "_grass", "_coral", "_coral_fan", "_fungus", "_roots", "_sprouts", "_vines", "_vines_plant")):
+    if any(bid.endswith(s) for s in ("_sapling", "_tulip", "_bush", "_fern", "_grass", "_coral", "_coral_fan", "_coral_wall_fan", "_fungus", "_roots", "_sprouts", "_vines", "_vines_plant")):
         return "cross"
-    if bid in ("poppy", "dandelion", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower", "open_eyeblossom", "closed_eyeblossom", "sunflower", "lilac", "peony", "pitcher_plant", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant", "cobweb", "sugar_cane", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "nether_sprouts", "sweet_berry_bush", "wheat", "carrots", "potatoes", "beetroots", "nether_wart", "crimson_roots", "warped_roots"):
+    if bid in ("poppy", "dandelion", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower", "open_eyeblossom", "closed_eyeblossom", "sunflower", "lilac", "peony", "pitcher_plant", "pitcher_crop", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant", "cobweb", "sugar_cane", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "nether_sprouts", "sweet_berry_bush", "wheat", "carrots", "potatoes", "beetroots", "nether_wart", "crimson_roots", "warped_roots", "attached_melon_stem", "attached_pumpkin_stem", "mangrove_propagule", "pointed_dripstone", "spore_blossom", "big_dripleaf", "big_dripleaf_stem", "small_dripleaf"):
         return "cross"
     return "cube"
 
 
 def is_translucent_block(bid: str, shape: str) -> bool:
-    if shape in ("cross", "pane", "torch", "lantern", "chain", "rod", "rail", "door", "trapdoor", "candle", "pot"):
+    if shape in ("cross", "pane", "torch", "lantern", "chain", "rod", "rail", "door", "trapdoor", "candle", "pot", "brewing_stand"):
         return True
     if (
         "glass" in bid
         or bid.endswith("_leaves")
-        or bid in ("ice", "frosted_ice", "slime_block", "honey_block", "water", "spawner", "trial_spawner", "vault", "cobweb", "barrier", "beacon", "scaffolding", "copper_grate")
+        or bid in ("ice", "frosted_ice", "slime_block", "honey_block", "water", "nether_portal", "spawner", "trial_spawner", "vault", "cobweb", "barrier", "beacon", "scaffolding", "copper_grate", "frogspawn", "resin_clump", "glow_lichen", "sculk_vein", "vine", "ladder", "lily_pad", "tripwire")
         or "copper_grate" in bid
     ):
         return True
@@ -439,7 +459,7 @@ def _strip_mc_block(tex: str) -> str:
     return s
 
 
-def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
+def _pick_default_model_info(bs_data: Dict[str, Any], bid: str = "") -> Tuple[Optional[str], int]:
     if "variants" in bs_data and isinstance(bs_data["variants"], dict):
         variants = bs_data["variants"]
         # Prefer unlit/default/bottom/north/y-axis variants for clean preview defaults
@@ -449,6 +469,12 @@ def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
             "lit=false",
             "lit=false,powered=false",
             "facing=north,lit=false",
+            "facing=north,honey_level=0",
+            "facing=north,ominous=false,vault_state=active",
+            "facing=north,triggered=false",
+            "orientation=north_up,triggered=false",
+            "facing=up,open=false",
+            "facing=north,open=false",
             "facing=north",
             "facing=north,half=bottom,shape=straight",
             "type=bottom",
@@ -456,7 +482,7 @@ def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
             "snowy=false",
             "hanging=false",
             "level=0",
-            "age=7",
+            "age=0" if bid == "frosted_ice" else "age=7",
             "age=3",
             "age=0",
             "layers=1",
@@ -468,17 +494,22 @@ def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
                 chosen = variants[k]
                 break
         if chosen is None and variants:
-            # Prefer a variant without powered=true or lit=true if possible
+            # Prefer a facing=north unlit/unpowered variant when available
             for k, v in variants.items():
-                if "powered=true" not in k and "lit=true" not in k and "open=true" not in k:
+                if "facing=north" in k and "powered=true" not in k and "lit=true" not in k and "open=true" not in k:
                     chosen = v
                     break
+            if chosen is None:
+                for k, v in variants.items():
+                    if "powered=true" not in k and "lit=true" not in k and "open=true" not in k:
+                        chosen = v
+                        break
             if chosen is None:
                 chosen = next(iter(variants.values()))
         if isinstance(chosen, list) and chosen:
             chosen = chosen[0]
         if isinstance(chosen, dict) and "model" in chosen:
-            return str(chosen["model"])
+            return str(chosen["model"]), int(chosen.get("y", 0) or 0) % 360
 
     if "multipart" in bs_data and isinstance(bs_data["multipart"], list):
         for part in bs_data["multipart"]:
@@ -486,8 +517,13 @@ def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
             if isinstance(app, list) and app:
                 app = app[0]
             if isinstance(app, dict) and "model" in app:
-                return str(app["model"])
-    return None
+                return str(app["model"]), int(app.get("y", 0) or 0) % 360
+    return None, 0
+
+
+def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
+    m, _ = _pick_default_model_info(bs_data)
+    return m
 
 
 class MinecraftAssetProvider:
@@ -596,7 +632,7 @@ def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
             model_cache[m] = data
             return data
 
-        def resolve_model(model_ref: str) -> Tuple[Dict[str, str], List[str]]:
+        def resolve_model(model_ref: str) -> Tuple[Dict[str, str], List[str], Dict[str, str]]:
             textures: Dict[str, str] = {}
             parents: List[str] = []
             chain: List[Dict[str, Any]] = []
@@ -615,23 +651,42 @@ def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
                 else:
                     break
             # Apply parent -> child so child overrides parent
+            elements = None
             for d in reversed(chain):
                 tmap = d.get("textures")
                 if isinstance(tmap, dict):
                     for k, v in tmap.items():
                         textures[k] = str(v)
-            # Dereference #var aliases (up to 6 hops)
-            resolved: Dict[str, str] = {}
-            for k, v in textures.items():
-                val = v
-                for _ in range(6):
+                if "elements" in d:
+                    elements = d["elements"]
+
+            def deref(val: str) -> str:
+                for _ in range(8):
                     if val.startswith("#") and val[1:] in textures:
                         val = textures[val[1:]]
                     else:
                         break
-                if not val.startswith("#"):
-                    resolved[k] = _strip_mc_block(val)
-            return resolved, parents
+                return "" if val.startswith("#") else _strip_mc_block(val)
+
+            resolved: Dict[str, str] = {}
+            for k, v in textures.items():
+                dv = deref(v)
+                if dv:
+                    resolved[k] = dv
+
+            elem_faces: Dict[str, str] = {}
+            if isinstance(elements, list):
+                for el in elements:
+                    if isinstance(el, dict) and el.get("from") == [0, 0, 0] and el.get("to") == [16, 16, 16]:
+                        fdict = el.get("faces")
+                        if isinstance(fdict, dict):
+                            for fn, fd in fdict.items():
+                                if isinstance(fd, dict) and "texture" in fd:
+                                    dv = deref(str(fd["texture"]))
+                                    if dv:
+                                        elem_faces[fn] = dv
+                        break
+            return resolved, parents, elem_faces
 
         # Average color cache per texture name
         color_cache: Dict[str, str] = {}
@@ -663,11 +718,12 @@ def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
             except Exception:
                 continue
 
-            model_ref = _pick_default_model(bs_data)
+            model_ref, _yrot = _pick_default_model_info(bs_data, bid)
             texs: Dict[str, str] = {}
             parents: List[str] = []
+            elem_faces: Dict[str, str] = {}
             if model_ref:
-                texs, parents = resolve_model(model_ref)
+                texs, parents, elem_faces = resolve_model(model_ref)
 
             shape = classify_shape(bid, parents)
             cat = classify_category(bid)
@@ -691,19 +747,36 @@ def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
                 or texs.get("particle")
                 or (bid if tex_exists(bid) else "")
             )
-            # Some blocks (e.g. grass_block, stairs, fences, lanterns, beds) use custom keys
-            up = texs.get("up") or texs.get("top") or texs.get("end") or texs.get("cap") or fallback
-            down = texs.get("down") or texs.get("bottom") or texs.get("end") or up or fallback
+            # Prefer exact full-cube element face assignments when available (fixes observer down, etc.)
+            up = elem_faces.get("up") or texs.get("up") or texs.get("top") or texs.get("end") or texs.get("cap") or fallback
+            down = elem_faces.get("down") or texs.get("down") or texs.get("bottom") or texs.get("end") or up or fallback
             side = texs.get("side") or texs.get("wall") or texs.get("north") or texs.get("front") or fallback
             front = texs.get("front") or texs.get("north") or side
-            north = texs.get("north") or front or side
-            south = texs.get("south") or side
-            east = texs.get("east") or side
-            west = texs.get("west") or side
+            north = elem_faces.get("north") or texs.get("north") or front or side
+            south = elem_faces.get("south") or texs.get("south") or side
+            east = elem_faces.get("east") or texs.get("east") or side
+            west = elem_faces.get("west") or texs.get("west") or side
 
             # Special visual overrides for crisp authentic textures
             if bid == "grass_block":
                 up, down, north, south, east, west = "grass_block_top", "dirt", "grass_block_side", "grass_block_side", "grass_block_side", "grass_block_side"
+            elif bid == "chiseled_bookshelf":
+                # Multipart front face sits on north (-Z); sides are plain chiseled wood, top/bottom are concentric top
+                up = down = "chiseled_bookshelf_top"
+                east = west = south = "chiseled_bookshelf_side"
+                north = "chiseled_bookshelf_empty"
+            elif bid == "farmland":
+                up = "farmland"
+                down = east = west = south = north = "dirt"
+            elif bid == "honey_block":
+                up, down = "honey_block_top", "honey_block_bottom"
+                east = west = south = north = "honey_block_side"
+            elif bid == "piston":
+                up, down = "piston_top", "piston_bottom"
+                east = west = south = north = "piston_side"
+            elif bid == "sticky_piston":
+                up, down = "piston_top_sticky", "piston_bottom"
+                east = west = south = north = "piston_side"
             elif bid == "water":
                 up = down = north = south = east = west = "water_still"
             elif bid == "lava":
