@@ -408,15 +408,89 @@ function drawTextureToCanvas(kind, ctx) {
   switch (kind) {
     case 'smooth_stone':
     case 'solid': {
-      fillGrain(ctx, [160, 160, 160], 6, 1, 5);
-      px(ctx, 0, 0, '#7e7e7e', 16, 1);
-      px(ctx, 0, 15, '#767676', 16, 1);
-      px(ctx, 0, 0, '#858585', 1, 16);
-      px(ctx, 15, 0, '#727272', 1, 16);
-      px(ctx, 1, 1, '#bdbdbd', 14, 1);
-      px(ctx, 1, 1, '#b6b6b6', 1, 14);
-      px(ctx, 1, 14, '#8d8d8d', 14, 1);
-      px(ctx, 14, 1, '#8a8a8a', 1, 14);
+      // Authentic Minecraft Smooth Stone: clean bright matte grey with subtle 1px recessed slab seam
+      fillGrain(ctx, [164, 164, 164], 5, 1, 5);
+      px(ctx, 0, 0, '#9a9a9a', 16, 1);
+      px(ctx, 0, 15, '#8c8c8c', 16, 1);
+      px(ctx, 0, 0, '#9e9e9e', 1, 16);
+      px(ctx, 15, 0, '#8a8a8a', 1, 16);
+      px(ctx, 1, 1, '#b8b8b8', 14, 1);
+      px(ctx, 1, 1, '#b4b4b4', 1, 14);
+      px(ctx, 1, 14, '#9a9a9a', 14, 1);
+      px(ctx, 14, 1, '#989898', 1, 14);
+      return false;
+    }
+    case 'stone_bricks':
+    case 'cracked_stone_bricks':
+    case 'mossy_stone_bricks': {
+      // Authentic Minecraft Stone Bricks: 2 LARGE 8px courses in neutral light stone grey with crisp top bevels!
+      fillGrain(ctx, [142, 142, 142], 8, 21, 5);
+      const mortar = '#5a5a5a';
+      const darkRim = '#6d6d6d';
+      const hi = '#acacac';
+      const hi2 = '#9c9c9c';
+      // Horizontal mortar separating the 2 big 8px courses (y=7 and y=15)
+      px(ctx, 0, 7, mortar, 16, 1);
+      px(ctx, 0, 15, mortar, 16, 1);
+      // Staggered vertical seams (only 1 per course, exactly like vanilla Minecraft!)
+      px(ctx, 7, 0, mortar, 1, 8);
+      px(ctx, 15, 8, mortar, 1, 8);
+      // Soft stone top-left bevel highlights along each big course
+      px(ctx, 0, 0, hi, 7, 1); px(ctx, 8, 0, hi, 8, 1);
+      px(ctx, 0, 1, hi2, 7, 1); px(ctx, 8, 1, hi2, 8, 1);
+      px(ctx, 8, 0, hi, 1, 7);
+      px(ctx, 0, 8, hi, 15, 1);
+      px(ctx, 0, 9, hi2, 15, 1);
+      px(ctx, 0, 8, hi, 1, 7);
+      // Subtle lower bevel shadow right above mortar
+      px(ctx, 0, 6, darkRim, 7, 1); px(ctx, 8, 6, darkRim, 8, 1);
+      px(ctx, 0, 14, darkRim, 15, 1);
+      if (kind === 'cracked_stone_bricks') {
+        px(ctx, 3, 2, '#484848', 1, 3); px(ctx, 4, 4, '#484848', 2, 1);
+        px(ctx, 11, 10, '#484848', 1, 3); px(ctx, 10, 12, '#484848', 2, 1);
+      } else if (kind === 'mossy_stone_bricks') {
+        px(ctx, 5, 6, '#5c7c3a', 4, 2); px(ctx, 6, 5, '#6e9445', 2, 2);
+        px(ctx, 1, 13, '#5c7c3a', 3, 2); px(ctx, 12, 7, '#6e9445', 3, 2);
+      }
+      return false;
+    }
+    case 'chiseled_stone_bricks': {
+      fillGrain(ctx, [138, 138, 138], 7, 22, 4);
+      px(ctx, 0, 0, '#a8a8a8', 16, 1); px(ctx, 0, 15, '#585858', 16, 1);
+      px(ctx, 0, 0, '#a8a8a8', 1, 16); px(ctx, 15, 0, '#585858', 1, 16);
+      px(ctx, 2, 2, '#5a5a5a', 12, 1); px(ctx, 2, 13, '#a4a4a4', 12, 1);
+      px(ctx, 2, 2, '#5a5a5a', 1, 12); px(ctx, 13, 2, '#a4a4a4', 1, 12);
+      px(ctx, 5, 5, '#5a5a5a', 6, 1); px(ctx, 5, 10, '#a4a4a4', 6, 1);
+      px(ctx, 5, 5, '#5a5a5a', 1, 6); px(ctx, 10, 5, '#a4a4a4', 1, 6);
+      return false;
+    }
+    case 'deepslate_bricks':
+    case 'cracked_deepslate_bricks': {
+      fillGrain(ctx, [86, 87, 92], 7, 23, 5);
+      const mortar = '#36373b';
+      const hi = '#6f7178';
+      px(ctx, 0, 7, mortar, 16, 1); px(ctx, 0, 15, mortar, 16, 1);
+      px(ctx, 7, 0, mortar, 1, 8); px(ctx, 15, 8, mortar, 1, 8);
+      px(ctx, 0, 0, hi, 7, 1); px(ctx, 8, 0, hi, 8, 1);
+      px(ctx, 0, 8, hi, 15, 1);
+      if (kind === 'cracked_deepslate_bricks') {
+        px(ctx, 4, 2, '#28292c', 1, 3); px(ctx, 11, 10, '#28292c', 1, 3);
+      }
+      return false;
+    }
+    case 'bricks': {
+      // Classic Minecraft terracotta red clay bricks with light beige lime mortar!
+      fillGrain(ctx, [156, 94, 78], 10, 24, 3);
+      const mortar = '#c5beb4';
+      const hi = '#b4725e';
+      for (const y of [0, 4, 8, 12]) px(ctx, 0, y, mortar, 16, 1);
+      for (let row = 0; row < 4; row++) {
+        const off = (row % 2) * 4;
+        px(ctx, (off + 0) % 16, row * 4, mortar, 1, 4);
+        px(ctx, (off + 8) % 16, row * 4, mortar, 1, 4);
+        px(ctx, (off + 1) % 16, row * 4 + 1, hi, 6, 1);
+        px(ctx, (off + 9) % 16, row * 4 + 1, hi, 6, 1);
+      }
       return false;
     }
     case 'stone': {
@@ -745,14 +819,30 @@ function drawTextureToCanvas(kind, ctx) {
       return true;
     }
     case 'glass': {
-      px(ctx, 0, 0, 'rgba(205, 232, 248, 0.16)', 16, 16);
-      px(ctx, 0, 0, 'rgba(225, 242, 255, 0.85)', 16, 1);
-      px(ctx, 0, 15, 'rgba(225, 242, 255, 0.85)', 16, 1);
-      px(ctx, 0, 0, 'rgba(225, 242, 255, 0.85)', 1, 16);
-      px(ctx, 15, 0, 'rgba(225, 242, 255, 0.85)', 1, 16);
-      px(ctx, 3, 2, 'rgba(255, 255, 255, 0.7)', 2, 1);
-      px(ctx, 2, 3, 'rgba(255, 255, 255, 0.7)', 1, 2);
-      px(ctx, 11, 12, 'rgba(255, 255, 255, 0.55)', 2, 1);
+      // Clean modern Minecraft 1.14+ Glass: crisp light-blue edge + delicate 1px diagonal corner glints
+      px(ctx, 0, 0, 'rgba(205, 232, 248, 0.14)', 16, 16);
+      px(ctx, 0, 0, 'rgba(218, 240, 252, 0.86)', 16, 1);
+      px(ctx, 0, 15, 'rgba(186, 218, 238, 0.86)', 16, 1);
+      px(ctx, 0, 0, 'rgba(218, 240, 252, 0.86)', 1, 16);
+      px(ctx, 15, 0, 'rgba(186, 218, 238, 0.86)', 1, 16);
+      px(ctx, 2, 2, 'rgba(255, 255, 255, 0.72)', 1, 1);
+      px(ctx, 3, 2, 'rgba(255, 255, 255, 0.55)', 1, 1);
+      px(ctx, 2, 3, 'rgba(255, 255, 255, 0.55)', 1, 1);
+      px(ctx, 13, 13, 'rgba(255, 255, 255, 0.52)', 1, 1);
+      px(ctx, 12, 13, 'rgba(255, 255, 255, 0.36)', 1, 1);
+      return true;
+    }
+    case 'tinted_glass': {
+      // Authentic Minecraft Tinted Glass: translucent smoky amethyst tint + subtle purple-slate border + fine 1px glint
+      px(ctx, 0, 0, 'rgba(46, 36, 58, 0.48)', 16, 16);
+      px(ctx, 0, 0, 'rgba(92, 76, 114, 0.88)', 16, 1);
+      px(ctx, 0, 15, 'rgba(64, 52, 82, 0.88)', 16, 1);
+      px(ctx, 0, 0, 'rgba(92, 76, 114, 0.88)', 1, 16);
+      px(ctx, 15, 0, 'rgba(64, 52, 82, 0.88)', 1, 16);
+      px(ctx, 2, 2, 'rgba(186, 164, 216, 0.46)', 1, 1);
+      px(ctx, 3, 2, 'rgba(164, 142, 196, 0.28)', 1, 1);
+      px(ctx, 2, 3, 'rgba(164, 142, 196, 0.28)', 1, 1);
+      px(ctx, 13, 13, 'rgba(164, 142, 196, 0.30)', 1, 1);
       return true;
     }
     case 'glowstone': {
@@ -1241,12 +1331,14 @@ function drawTextureToCanvas(kind, ctx) {
       // Universal procedural pixel-art fallback for ALL 1,087 Minecraft blocks using exact mc_catalog.json RGB!
       const rgb = getCatalogFallbackRgb(kind);
       if (kind.includes('stained_glass') || kind.includes('glass')) {
-        px(ctx, 0, 0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.42)`, 16, 16);
-        const edge = `rgba(${clampByte(rgb[0] * 0.72)},${clampByte(rgb[1] * 0.72)},${clampByte(rgb[2] * 0.72)},0.85)`;
+        px(ctx, 0, 0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.36)`, 16, 16);
+        const edge = `rgba(${clampByte(rgb[0] * 0.82)},${clampByte(rgb[1] * 0.82)},${clampByte(rgb[2] * 0.82)},0.82)`;
         px(ctx, 0, 0, edge, 16, 1); px(ctx, 0, 15, edge, 16, 1);
         px(ctx, 0, 0, edge, 1, 16); px(ctx, 15, 0, edge, 1, 16);
-        px(ctx, 3, 3, 'rgba(255,255,255,0.45)', 3, 1);
-        px(ctx, 2, 4, 'rgba(255,255,255,0.45)', 2, 1);
+        px(ctx, 2, 2, 'rgba(255,255,255,0.45)', 1, 1);
+        px(ctx, 3, 2, 'rgba(255,255,255,0.28)', 1, 1);
+        px(ctx, 2, 3, 'rgba(255,255,255,0.28)', 1, 1);
+        px(ctx, 13, 13, 'rgba(255,255,255,0.32)', 1, 1);
         return true;
       }
       if (kind.includes('planks')) {
@@ -1258,13 +1350,25 @@ function drawTextureToCanvas(kind, ctx) {
         return false;
       }
       if (kind.includes('bricks') || kind.includes('tiles')) {
-        fillGrain(ctx, rgb, 9, hashStr(kind), 4);
-        const mortar = `rgb(${clampByte(rgb[0] * 0.62)},${clampByte(rgb[1] * 0.62)},${clampByte(rgb[2] * 0.62)})`;
-        for (const y of [0, 4, 8, 12]) px(ctx, 0, y, mortar, 16, 1);
-        for (let row = 0; row < 4; row++) {
-          const off = (row % 2) * 4;
-          px(ctx, (off + 0) % 16, row * 4, mortar, 1, 4);
-          px(ctx, (off + 8) % 16, row * 4, mortar, 1, 4);
+        // Large 2-course stone masonry for stone/end/quartz/tuff/prismarine/blackstone/mud/resin bricks;
+        // 4-course masonry for nether bricks & tiles!
+        const isSmallTile = kind.includes('tile') || kind.includes('nether_brick');
+        fillGrain(ctx, rgb, 8, hashStr(kind), 4);
+        const mortar = `rgb(${clampByte(rgb[0] * 0.56)},${clampByte(rgb[1] * 0.56)},${clampByte(rgb[2] * 0.56)})`;
+        const hi = `rgb(${clampByte(rgb[0] * 1.18)},${clampByte(rgb[1] * 1.18)},${clampByte(rgb[2] * 1.18)})`;
+        if (isSmallTile) {
+          for (const y of [0, 4, 8, 12]) px(ctx, 0, y, mortar, 16, 1);
+          for (let row = 0; row < 4; row++) {
+            const off = (row % 2) * 4;
+            px(ctx, (off + 0) % 16, row * 4, mortar, 1, 4);
+            px(ctx, (off + 8) % 16, row * 4, mortar, 1, 4);
+            px(ctx, (off + 1) % 16, row * 4 + 1, hi, 6, 1);
+          }
+        } else {
+          px(ctx, 0, 7, mortar, 16, 1); px(ctx, 0, 15, mortar, 16, 1);
+          px(ctx, 7, 0, mortar, 1, 8); px(ctx, 15, 8, mortar, 1, 8);
+          px(ctx, 0, 0, hi, 7, 1); px(ctx, 8, 0, hi, 8, 1);
+          px(ctx, 0, 8, hi, 15, 1);
         }
         return false;
       }

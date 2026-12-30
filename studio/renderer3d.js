@@ -882,13 +882,13 @@ export class RedstoneRenderer3D {
     } else {
       this.scene.background = new THREE.Color(0x0c0d10);
       this.scene.fog = new THREE.Fog(0x0c0d10, 44, 130);
-      this.hemiLight.color.setHex(0xe8effc);
-      this.hemiLight.groundColor.setHex(0x262a34);
-      this.hemiLight.intensity = 0.82;
-      this.sunLight.color.setHex(0xfff7ea);
-      this.sunLight.intensity = 1.18;
-      this.fillLight.intensity = 0.30;
-      this.shadowFloor.material.opacity = 0.34;
+      this.hemiLight.color.setHex(0xeef4ff);
+      this.hemiLight.groundColor.setHex(0x4b5366);
+      this.hemiLight.intensity = 1.04;
+      this.sunLight.color.setHex(0xfff8ee);
+      this.sunLight.intensity = 1.24;
+      this.fillLight.intensity = 0.50;
+      this.shadowFloor.material.opacity = 0.30;
       this.grid.material.uniforms.uMinorColor.value.setHex(0x2a2f3b);
       this.grid.material.uniforms.uMajorColor.value.setHex(0x41485a);
       this.grid.material.uniforms.uOpacity.value = 0.95;
@@ -1283,7 +1283,7 @@ export class RedstoneRenderer3D {
       transparent: trans,
       alphaTest: isCutout ? 0.35 : 0,
       opacity,
-      depthWrite: isCutout || !trans || opacity > 0.88,
+      depthWrite: !isTranslucent && (isCutout || !trans || opacity > 0.88),
       emissive,
       emissiveIntensity,
       vertexColors,
@@ -3548,7 +3548,8 @@ export class RedstoneRenderer3D {
 
     // 16k. Full Minecraft Cube (ALL remaining blocks: Grass, Stone Bricks, Logs, Planks, Stained Glass,
     // Glazed Terracotta, Bookshelf, Crafting Table, Jack o'Lantern, Sea Lantern, Wool, Concrete, Copper, Ores, Leaves!)
-    const isTrans = !!cat?.tr || blockId === 'glass' || blockId === 'slime_block' || blockId === 'honey_block' || blockId === 'water' || blockId.includes('stained_glass') || blockId.endsWith('_leaves');
+    const isTrans = !!cat?.tr || blockId === 'glass' || blockId === 'tinted_glass' || blockId === 'slime_block' || blockId === 'honey_block' || blockId === 'water' || blockId.includes('stained_glass') || blockId.endsWith('_leaves');
+    const isSelfCullGlass = blockId === 'glass' || blockId === 'tinted_glass' || blockId.includes('stained_glass') || blockId === 'ice' || blockId === 'frosted_ice';
     let rotY = 0;
     let rotZ = 0;
     let rotX = 0;
@@ -3559,7 +3560,20 @@ export class RedstoneRenderer3D {
       rotY = FACING_NORTH_YAW[b.facing || props.facing] || 0;
     }
 
-    const geo = isTrans ? this.geoCube : buildAo(rotY, rotZ, rotX);
+    let geo;
+    if (isSelfCullGlass && posLookup) {
+      // Vanilla Minecraft HalfTransparentBlock.skipRendering: cull shared interior faces between identical adjacent glass!
+      this._usedNeighbor = true;
+      const isSameGlassAt = (x, y, z) => {
+        if (y < this.cutMinY || y > this.cutMaxY) return false;
+        const nb = posLookup.get(`${x},${y},${z}`);
+        return !!nb && nb.type === blockId;
+      };
+      geo = buildAoCubeGeometry(bx, by, bz, () => false, rotY, rotZ, rotX, isSameGlassAt);
+      geo.userData.disposeGeo = true;
+    } else {
+      geo = isTrans ? this.geoCube : buildAo(rotY, rotZ, rotX);
+    }
     const matOpts = { vertexColors: !isTrans };
     if (blockId === 'glowstone' || blockId === 'sea_lantern' || blockId === 'shroomlight' || blockId === 'jack_o_lantern' || blockId === 'lava' || blockId === 'magma_block' || blockId.includes('froglight')) {
       matOpts.emissive = 0xffddaa;
@@ -3570,6 +3584,7 @@ export class RedstoneRenderer3D {
     m.rotation.set(rotX, rotY, rotZ);
     m.castShadow = !isTrans && opacity > 0.4;
     m.receiveShadow = !isTrans;
+    if (isTrans) m.renderOrder = 2;
     return m;
   }
 
