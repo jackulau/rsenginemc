@@ -13,6 +13,7 @@ class CircuitBuilder:
         self.name = name
         self.version = version
         self.world_time = int(world_time)
+        self._environment: Optional[Dict[str, Any]] = None
         self._blocks: Dict[Pos, Dict[str, Any]] = {}
         self._entities: List[Dict[str, Any]] = []
         self._inventories: Dict[Pos, Dict[str, Any]] = {}
@@ -26,6 +27,8 @@ class CircuitBuilder:
             version=data.get("version", "java_1_21"),
             world_time=int(data.get("world_time", 6000)),
         )
+        if isinstance(data.get("environment"), dict):
+            b._environment = dict(data["environment"])
         for entry in data.get("blocks", []):
             pos = tuple(entry["pos"])
             blk = {k: v for k, v in entry.items() if k != "pos"}
@@ -37,6 +40,35 @@ class CircuitBuilder:
         b._inputs = [dict(p) for p in data.get("inputs", [])]
         b._outputs = [dict(p) for p in data.get("outputs", [])]
         return b
+
+    def set_environment(
+        self,
+        time_of_day: int = 6000,
+        weather: str = "clear",
+        dimension: str = "overworld",
+        player_pos: Optional[Tuple[float, float, float]] = None,
+        slime_chunk: bool = False,
+        nether_fortress: bool = False,
+        light_floor_y: Optional[int] = None,
+        random_tick_speed: int = 3,
+    ) -> "CircuitBuilder":
+        """Configure world environment (time, weather, dimension, player sphere, biome flags, randomTickSpeed)."""
+        tod = int(time_of_day) % 24000
+        self.world_time = tod
+        env: Dict[str, Any] = {
+            "time_of_day": tod,
+            "weather": str(weather),
+            "dimension": str(dimension),
+            "slime_chunk": bool(slime_chunk),
+            "nether_fortress": bool(nether_fortress),
+            "random_tick_speed": int(random_tick_speed),
+        }
+        if player_pos is not None:
+            env["player_pos"] = [float(player_pos[0]), float(player_pos[1]), float(player_pos[2])]
+        if light_floor_y is not None:
+            env["light_floor_y"] = int(light_floor_y)
+        self._environment = env
+        return self
 
     def block(self, x: int, y: int, z: int, mc_type: str, **props: Any) -> "CircuitBuilder":
         """Place any actual Minecraft block by name (e.g. 'stone', 'cobblestone', 'blue_ice', 'white_wool', 'tnt', 'water', 'sand')."""
@@ -113,8 +145,23 @@ class CircuitBuilder:
     def glazed_terracotta(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "glazed_terracotta"})
 
-    def slime(self, x: int, y: int, z: int) -> "CircuitBuilder":
+    def slime_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "slime"})
+
+    def slime(
+        self,
+        x_or_pos: Any,
+        y: Optional[int] = None,
+        z: Optional[int] = None,
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Place a Slime Block via `slime(x, y, z)` OR spawn a Slime mob via `slime((x, y, z))`."""
+        if y is None and z is None and isinstance(x_or_pos, (tuple, list)):
+            return self.mob("slime", (float(x_or_pos[0]), float(x_or_pos[1]), float(x_or_pos[2])), vel=vel, **props)
+        if y is None or z is None:
+            raise TypeError("slime() expects either a (x, y, z) pos tuple for a Slime mob or 3 int coords (x, y, z) for a Slime block")
+        return self.set(int(x_or_pos), int(y), int(z), {"type": "slime"})
 
     def honey(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "honey"})
@@ -272,19 +319,81 @@ class CircuitBuilder:
     def daylight_detector(self, x: int, y: int, z: int, inverted: bool = False) -> "CircuitBuilder":
         return self.block(x, y, z, "daylight_detector", inverted=inverted)
 
+    @staticmethod
+    def _normalize_slots(items: Optional[Any], size: int) -> Tuple[List[Dict[str, Any]], int]:
+        slots: List[Dict[str, Any]] = []
+        total = 0
+        if not items:
+            return slots, total
+        if isinstance(items, dict):
+            for idx, val in sorted(items.items()):
+                slot_idx = int(idx)
+                if slot_idx < 0 or slot_idx >= size or val is None:
+                    continue
+                if isinstance(val, str):
+                    it, cnt = val, 1
+                elif isinstance(val, dict):
+                    it = str(val.get("item", "stone"))
+                    cnt = int(val.get("count", 1))
+                else:
+                    it, cnt = str(val[0]), int(val[1])
+                slots.append({"slot": slot_idx, "item": it, "count": cnt})
+                total += cnt
+            return slots, total
+        for i, entry in enumerate(items):
+            if entry is None:
+                continue
+            if isinstance(entry, dict):
+                slot_idx = int(entry.get("slot", i))
+                if slot_idx < 0 or slot_idx >= size:
+                    continue
+                it = str(entry.get("item", "stone"))
+                cnt = int(entry.get("count", 1))
+                slot_obj: Dict[str, Any] = {"slot": slot_idx, "item": it, "count": cnt}
+                if "max_stack" in entry:
+                    slot_obj["max_stack"] = int(entry["max_stack"])
+                slots.append(slot_obj)
+                total += cnt
+            elif isinstance(entry, str):
+                if i < size:
+                    slots.append({"slot": i, "item": entry, "count": 1})
+                    total += 1
+            else:
+                if i < size:
+                    it, cnt = str(entry[0]), int(entry[1])
+                    slots.append({"slot": i, "item": it, "count": cnt})
+                    total += cnt
+        return slots, total
+
     def crafter(self, x: int, y: int, z: int, locked_slots: int = 0) -> "CircuitBuilder":
         self.container(x, y, z, kind="crafter", signal=0, items=0)
         self._inventories[(int(x), int(y), int(z))] = {"size": 9, "locked_slots": int(locked_slots), "slots": []}
         return self
 
+    def shelf(self, pos: Pos, items: Optional[Any] = None) -> "CircuitBuilder":
+        """Place a Java 1.21.9–26.1 3-slot Shelf (3-bit binary comparator 0..7) at pos=(x,y,z)."""
+        x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
+        slots, total = self._normalize_slots(items, size=3)
+        self.container(x, y, z, kind="shelf", signal=0, items=total)
+        self._inventories[(x, y, z)] = {"size": 3, "locked_slots": 0, "slots": slots}
+        return self
+
+    def copper_chest(self, pos: Pos, items: Optional[Any] = None) -> "CircuitBuilder":
+        """Place a Java 1.21.9–26.1 27-slot Copper Chest (sorted by Copper Golems) at pos=(x,y,z)."""
+        x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
+        slots, total = self._normalize_slots(items, size=27)
+        self.container(x, y, z, kind="copper_chest", signal=0, items=total)
+        self._inventories[(x, y, z)] = {"size": 27, "locked_slots": 0, "slots": slots}
+        return self
+
     def set_inventory(self, x: int, y: int, z: int, items: List[Tuple[str, int]], size: int = 27, locked_slots: int = 0) -> "CircuitBuilder":
-        """Assign a slot-accurate inventory to a container/hopper/dropper/dispenser/crafter at (x,y,z)."""
+        """Assign a slot-accurate inventory to a container/hopper/dropper/dispenser/crafter/shelf/copper_chest at (x,y,z)."""
         slots = [{"slot": i, "item": it, "count": int(cnt)} for i, (it, cnt) in enumerate(items)]
         self._inventories[(int(x), int(y), int(z))] = {"size": int(size), "locked_slots": int(locked_slots), "slots": slots}
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add a living Minecraft mob entity (sheep, iron_golem, chicken, zombie, skeleton, creeper, cow, pig, villager, witch, piglin, enderman)."""
+        """Add a living Minecraft mob entity (sheep, iron_golem, chicken, zombie, skeleton, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, enderman, allay, copper_golem, blaze, slime)."""
         return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
 
     def minecart(self, variant: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), axis: str = "east_west", items: Optional[List[Dict[str, Any]]] = None) -> "CircuitBuilder":
@@ -303,6 +412,34 @@ class CircuitBuilder:
     def trident(self, pos: Tuple[float, float, float], stuck: bool = True) -> "CircuitBuilder":
         return self.add_entity("trident", pos, stuck=stuck)
 
+    def ender_pearl(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), stuck: bool = False) -> "CircuitBuilder":
+        """Add a thrown Ender Pearl projectile (loads a 3x3 chunk ticket in Java 1.21.2+)."""
+        return self.add_entity("ender_pearl", pos, vel=vel, stuck=stuck)
+
+    def wind_charge(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), stuck: bool = False) -> "CircuitBuilder":
+        """Add a 1.21+ Wind Charge projectile (wirelessly toggles Copper Bulbs, Trapdoors, Doors, Fence Gates, Buttons, Levers)."""
+        return self.add_entity("wind_charge", pos, vel=vel, stuck=stuck)
+
+    def copper_golem(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        """Add a Java 1.21.9–26.1 Copper Golem (sorts items from Copper Chests into Shelves/Chests)."""
+        return self.mob("copper_golem", pos, vel=vel, **props)
+
+    def allay(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        """Add an Allay mob (collects dropped items & delivers to Note Blocks)."""
+        return self.mob("allay", pos, vel=vel, **props)
+
+    def spider(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("spider", pos, vel=vel, **props)
+
+    def blaze(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("blaze", pos, vel=vel, **props)
+
+    def wither_skeleton(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("wither_skeleton", pos, vel=vel, **props)
+
+    def slime_mob(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("slime", pos, vel=vel, **props)
+
     def build(self) -> Dict[str, Any]:
         blocks_list = []
         for pos in sorted(self._blocks.keys()):
@@ -317,6 +454,8 @@ class CircuitBuilder:
             "inputs": list(self._inputs),
             "outputs": list(self._outputs),
         }
+        if self._environment is not None:
+            out["environment"] = dict(self._environment)
         if self._entities:
             out["entities"] = list(self._entities)
         if self._inventories:
@@ -327,3 +466,7 @@ class CircuitBuilder:
                 invs.append(io)
             out["inventories"] = invs
         return out
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize the circuit (including optional `environment`, `entities`, and `inventories`) to a JSON-ready dict."""
+        return self.build()

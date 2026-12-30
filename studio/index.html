@@ -6,6 +6,13 @@
   <meta name="color-scheme" content="dark" />
   <title>RSEngineMC Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237cc4fa' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9zM2.6 4.9L8 8l5.4-3.1M8 8v6.2'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preload" href="./rsforge.wasm" as="fetch" crossorigin />
+  <link rel="preload" href="./mc_catalog.json" as="fetch" crossorigin />
+  <link rel="modulepreload" href="./app.js" />
+  <link rel="modulepreload" href="./wasm_bridge.js" />
+  <link rel="modulepreload" href="./renderer3d.js" />
+  <link rel="modulepreload" href="./textures.js" />
   <link rel="stylesheet" href="./style.css" />
   <script type="importmap">
   {
@@ -159,6 +166,10 @@
       <button class="env-btn" data-env="studio" aria-pressed="false" aria-label="Studio lighting" title="Studio"><svg class="i"><use href="#i-studio" /></svg></button>
     </div>
 
+    <button id="btnLightOverlay" class="ghost icon-only" aria-pressed="false" aria-label="Light and spawning overlay" title="Toggle 3D light &amp; mob-spawning overlay">
+      <svg class="i"><use href="#i-grid" /></svg>
+    </button>
+
     <div class="spacer"></div>
 
     <span id="backendBadge" class="status mono" hidden></span>
@@ -204,7 +215,7 @@
 
     <div class="hotbar" id="hotbar" role="group" aria-label="Block hotbar">
       <div class="hotbar-slots" id="hotbarSlots"></div>
-      <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all 1,087 Minecraft 1.21.4 blocks (B)">
+      <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all 1,090 Minecraft blocks (B)">
         <svg class="i"><use href="#i-grid" /></svg>
       </button>
     </div>
@@ -212,9 +223,9 @@
       <div class="bb-head">
         <div class="bb-search-wrap">
           <svg class="i i-sm"><use href="#i-search" /></svg>
-          <input type="text" id="blockSearchInput" class="bb-search" placeholder="Search 1,087 Minecraft blocks..." spellcheck="false" autocomplete="off" aria-label="Search Minecraft blocks" />
+          <input type="text" id="blockSearchInput" class="bb-search" placeholder="Search 1,090 Minecraft blocks..." spellcheck="false" autocomplete="off" aria-label="Search Minecraft blocks" />
         </div>
-        <span id="blockBrowserCount" class="bb-count mono">1,087</span>
+        <span id="blockBrowserCount" class="bb-count mono">1,090</span>
       </div>
       <div class="bb-cats" id="blockCatTabs" role="tablist" aria-label="Block categories">
         <button data-cat="all" aria-selected="true">All</button>
@@ -376,16 +387,31 @@
             <optgroup label="Living Mobs">
               <option value="entity:sheep">Sheep</option>
               <option value="entity:iron_golem">Iron Golem</option>
+              <option value="entity:copper_golem">Copper Golem</option>
+              <option value="entity:allay">Allay</option>
               <option value="entity:chicken">Chicken</option>
               <option value="entity:zombie">Zombie</option>
               <option value="entity:skeleton">Skeleton</option>
+              <option value="entity:wither_skeleton">Wither Skeleton</option>
               <option value="entity:creeper">Creeper</option>
+              <option value="entity:spider">Spider</option>
+              <option value="entity:blaze">Blaze</option>
+              <option value="entity:slime">Slime</option>
+              <option value="entity:shulker">Shulker</option>
+              <option value="entity:cat">Cat</option>
+              <option value="entity:snow_golem">Snow Golem</option>
+              <option value="entity:zombified_piglin">Zombified Piglin</option>
+              <option value="entity:stray">Stray</option>
               <option value="entity:cow">Cow</option>
               <option value="entity:pig">Pig</option>
               <option value="entity:villager">Villager</option>
               <option value="entity:enderman">Enderman</option>
             </optgroup>
             <optgroup label="Technical Entities">
+              <option value="entity:wind_charge">Wind Charge</option>
+              <option value="entity:ender_pearl">Ender Pearl</option>
+              <option value="entity:chest_boat">Chest Boat</option>
+              <option value="entity:item_frame">Item Frame</option>
               <option value="entity:armor_stand">Armor Stand</option>
               <option value="entity:boat">Oak Boat</option>
               <option value="entity:trident">Trident</option>
@@ -531,9 +557,38 @@
           <button id="btnVerifySat">SAT proof</button>
           <button id="btnVerifyHazards">Hazards</button>
           <button id="btnVerifyTile">Tileable</button>
-          <button id="btnCrossVersion" class="wide">Compare 8 versions</button>
+          <button id="btnCrossVersion" class="wide">Compare 12 versions</button>
         </div>
         <pre class="log-box" id="verifyOutput">Choose a check to run it against the spec.</pre>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Lighting &amp; Spawning</h2>
+          <button id="btnToggleLightOverlayCard" class="sm" aria-pressed="false" title="Toggle 3D light &amp; mob-spawning overlay">Toggle 3D overlay</button>
+        </div>
+        <div class="row">
+          <select id="envTimeOfDay" class="grow" aria-label="Time of day" title="Time of day">
+            <option value="6000" selected>Noon</option>
+            <option value="12800">Dusk</option>
+            <option value="18000">Midnight</option>
+          </select>
+          <select id="envWeather" class="grow" aria-label="Weather" title="Weather">
+            <option value="clear" selected>Clear</option>
+            <option value="rain">Rain</option>
+            <option value="thunder">Thunder</option>
+          </select>
+          <select id="envDimension" class="grow" aria-label="Dimension" title="Dimension">
+            <option value="overworld" selected>Overworld</option>
+            <option value="nether">Nether</option>
+            <option value="end">End</option>
+          </select>
+        </div>
+        <div class="row">
+          <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
+          <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
+        </div>
+        <div id="worldLogicSummary"><p class="hint">Analyze light levels, mob-spawning cells, daylight sensors, and fluid generators, or auto spawn-proof dark areas.</p></div>
       </section>
 
       <section class="card">

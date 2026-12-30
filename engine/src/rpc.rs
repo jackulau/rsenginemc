@@ -392,11 +392,77 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                     o.insert("soft_inversion_piston_torch", Json::Bool(r.soft_inversion_piston_torch));
                     o.insert("experimental_wire_order", Json::Bool(r.experimental_wire_order));
                     o.insert("bedrock_random_order", Json::Bool(r.bedrock_random_order));
+                    o.insert("display_name", Json::Str(v.display_name().into()));
                     o.insert("has_copper_bulb", Json::Bool(r.has_copper_bulb));
+                    o.insert("has_crafter", Json::Bool(r.has_crafter));
+                    o.insert("has_wind_charge", Json::Bool(r.has_wind_charge));
+                    o.insert("has_shelf_and_copper_golem", Json::Bool(r.has_shelf_and_copper_golem));
+                    o.insert("water_light_opacity", Json::Num(r.water_light_opacity as f64));
+                    o.insert("hostile_spawn_block_light_limit", Json::Num(r.hostile_spawn_block_light_limit as f64));
+                    o.insert("ender_pearl_loads_chunks", Json::Bool(r.ender_pearl_loads_chunks));
+                    o.insert("nether_portal_loads_chunks", Json::Bool(r.nether_portal_loads_chunks));
+                    o.insert("minecart_speed_experiment", Json::Bool(r.minecart_speed_experiment));
+                    o.insert("has_chest_boat", Json::Bool(r.has_chest_boat));
                     o
                 })
                 .collect();
             Ok(Json::Arr(arr))
+        }
+        "analyze_world_logic" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            let env = match params.get("environment") {
+                Some(ej) if matches!(ej, Json::Obj(_)) => crate::world_logic::env_from_json(ej),
+                _ => c.effective_environment(),
+            };
+            let rep = crate::world_logic::analyze_world_logic(&c, ver, &env);
+            Ok(crate::world_logic::report_to_json_value(&rep))
+        }
+        "optimize_world_logic" => {
+            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(c.version);
+            let env = match params.get("environment") {
+                Some(ej) if matches!(ej, Json::Obj(_)) => crate::world_logic::env_from_json(ej),
+                _ => c.effective_environment(),
+            };
+            let objective = params
+                .get("objective")
+                .and_then(Json::as_str)
+                .map(Objective::from_str)
+                .unwrap_or(Objective::SpawnProof);
+            let steps = params.get("steps").and_then(Json::as_u64).unwrap_or(200) as usize;
+            let seed = params.get("seed").and_then(Json::as_u64).unwrap_or(42);
+            let rep = optimize_world_logic(&c, ver, &env, objective, steps, seed);
+            let mut o = Json::obj();
+            o.insert("objective", Json::Str(rep.objective));
+            o.insert("evaluations", Json::Num(rep.evaluations as f64));
+            o.insert("blocks_changed", Json::Num(rep.blocks_changed as f64));
+            o.insert(
+                "initial_spawn_proof",
+                crate::world_logic::spawn_proof_score_to_json(&rep.initial_spawn_proof),
+            );
+            o.insert(
+                "best_spawn_proof",
+                crate::world_logic::spawn_proof_score_to_json(&rep.best_spawn_proof),
+            );
+            o.insert(
+                "initial_mob_farm",
+                crate::world_logic::mob_farm_score_to_json(&rep.initial_mob_farm),
+            );
+            o.insert(
+                "best_mob_farm",
+                crate::world_logic::mob_farm_score_to_json(&rep.best_mob_farm),
+            );
+            o.insert("best_circuit", circuit_to_json(&rep.best_circuit));
+            Ok(o)
         }
         "list_templates" => {
             let arr: Vec<Json> = list_templates()
@@ -455,6 +521,11 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             if let Some(wt) = params.get("world_time").and_then(Json::as_u64) {
                 sim.set_world_time(wt);
             }
+            if let Some(ej) = params.get("environment") {
+                if matches!(ej, Json::Obj(_)) {
+                    sim.set_environment(crate::world_logic::env_from_json(ej));
+                }
+            }
             if let Some(init_map) = params.get("inputs").and_then(Json::as_obj) {
                 for (k, v) in init_map {
                     if let Some(val) = v.as_u64() {
@@ -505,6 +576,11 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             o.insert("burnout_count", Json::Num(sim.burnout_count as f64));
             o.insert("items_lost", Json::Num(sim.items_lost as f64));
             o.insert("water_flood_count", Json::Num(sim.water_floods.len() as f64));
+            o.insert(
+                "pearl_teleports",
+                Json::Arr(sim.pearl_teleports.iter().copied().map(vec3_to_json).collect()),
+            );
+            o.insert("loaded_chunks_count", Json::Num(sim.loaded_chunks.len() as f64));
             o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
             o.insert("trace", Json::Arr(trace));
             o.insert(
@@ -1106,6 +1182,12 @@ fn parse_timeline_action(j: &Json) -> Result<TimelineAction, String> {
             let entity = entity_from_json(&normalized, 0)?;
             Ok(TimelineAction::SpawnEntity { entity })
         }
+        "set_environment" => {
+            let env_j = j.get("environment").unwrap_or(j);
+            Ok(TimelineAction::SetEnvironment {
+                env: crate::world_logic::env_from_json(env_j),
+            })
+        }
         other => Err(format!("unknown timeline action '{}'", other)),
     }
 }
@@ -1177,6 +1259,16 @@ fn parse_trial_cases(j: &Json) -> Result<Vec<TrialCase>, String> {
                         kind: a.get("kind").and_then(Json::as_str).unwrap_or("any").into(),
                         min_count: a.get("min_count").and_then(Json::as_u64).unwrap_or(0) as usize,
                         max_count: a.get("max_count").and_then(Json::as_u64).unwrap_or(usize::MAX as u64) as usize,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "pearl_teleported" => assertions.push(TrialAssertion::PearlTeleported {
+                        name: aname,
+                        min_count: a.get("min_count").and_then(Json::as_u64).unwrap_or(1) as usize,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "loaded_chunks_min" => assertions.push(TrialAssertion::LoadedChunksMin {
+                        name: aname,
+                        min_chunks: a.get("min_chunks").and_then(Json::as_u64).unwrap_or(1) as usize,
                         at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
                     }),
                     other => return Err(format!("unknown trial assertion '{}'", other)),

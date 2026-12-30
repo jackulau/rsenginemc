@@ -1,4 +1,4 @@
-"""Top-level convenience CLI for RSEngineMC (studio, jit-bench, templates, verify, hill-climb, export, mc-verify, mcp)."""
+"""Top-level convenience CLI for RSEngineMC (studio, jit-bench, templates, verify, world-logic, spawn-proof, hill-climb, export, mc-verify, mcp)."""
 
 from __future__ import annotations
 import argparse
@@ -88,7 +88,11 @@ def main() -> None:
     p_opt = sub.add_parser("climb", help="Hill-climb / compact / synthesize a circuit under formal proof")
     p_opt.add_argument("target", help="Template name or path to circuit .json")
     p_opt.add_argument("--spec", required=True)
-    p_opt.add_argument("--objective", default="balanced", choices=["balanced", "volume", "latency", "components", "glitch_free"])
+    p_opt.add_argument(
+        "--objective",
+        default="balanced",
+        choices=["balanced", "volume", "latency", "components", "glitch_free", "spawn_proof", "mob_farm"],
+    )
     p_opt.add_argument("--strategy", default="hybrid", choices=["hybrid", "hill_climb", "anneal"])
     p_opt.add_argument("--steps", type=int, default=1200)
     p_opt.add_argument("--restarts", type=int, default=2)
@@ -98,6 +102,38 @@ def main() -> None:
     p_opt.add_argument("--out-schem", help="Write WorldEdit/Litematica .schem")
     p_opt.add_argument("--out-mcfunction", help="Write Minecraft .mcfunction")
     p_opt.add_argument("--out-html", help="Write interactive HTML viewer")
+
+    p_wl = sub.add_parser(
+        "world-logic",
+        help="Run Mojang-exact light BFS, mob spawning (creeper/spider/hostile), heightmap LC rates, crops, fluids & copper oxidation analysis",
+    )
+    p_wl.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_wl.add_argument("--version", default=None, help="Minecraft version rules (e.g. java_1_16, java_1_21_4, java_26_1)")
+    p_wl.add_argument("--time", dest="time_of_day", type=int, default=None, help="Time of day 0..24000 (6000=noon, 18000=midnight)")
+    p_wl.add_argument("--weather", default=None, choices=["clear", "rain", "thunder"])
+    p_wl.add_argument("--dimension", default=None, choices=["overworld", "nether", "end"])
+    p_wl.add_argument("--slime-chunk", action="store_true", help="Enable Slime Chunk spawning at y < 40")
+    p_wl.add_argument("--nether-fortress", action="store_true", help="Enable Nether Fortress Blaze & Wither Skeleton spawning")
+    p_wl.add_argument("--player-pos", nargs=3, type=float, metavar=("X", "Y", "Z"), help="Player position for 24/32/128-block spawning sphere")
+    p_wl.add_argument("--json", dest="as_json", action="store_true", help="Print full structured JSON report")
+
+    p_sp = sub.add_parser(
+        "spawn-proof",
+        help="Hill-climb minimum-cost spawn-proofing (or mob/creeper farm efficiency) on any build",
+    )
+    p_sp.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_sp.add_argument("--objective", default="spawn_proof", choices=["spawn_proof", "mob_farm"])
+    p_sp.add_argument("--version", default=None, help="Minecraft version rules (default build version)")
+    p_sp.add_argument("--time", dest="time_of_day", type=int, default=None, help="Time of day 0..24000 (e.g. 18000 for night)")
+    p_sp.add_argument("--weather", default=None, choices=["clear", "rain", "thunder"])
+    p_sp.add_argument("--dimension", default=None, choices=["overworld", "nether", "end"])
+    p_sp.add_argument("--steps", type=int, default=200)
+    p_sp.add_argument("--seed", type=int, default=42)
+    p_sp.add_argument("--out-json", help="Write optimized circuit JSON")
+    p_sp.add_argument("--out-litematic", help="Write Litematica .litematic")
+    p_sp.add_argument("--out-schem", help="Write Sponge Schematic .schem")
+    p_sp.add_argument("--out-mcfunction", help="Write Minecraft .mcfunction")
+    p_sp.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON optimization report")
 
     p_studio = sub.add_parser("studio", help="Launch RSEngineMC 3D Browser Studio (WASM + Time-Travel + JIT + Video Editor + Headed MC Bridge)")
     p_studio.add_argument("--host", default="127.0.0.1")
@@ -114,12 +150,14 @@ def main() -> None:
     p_dec.add_argument("--version", default=None, help="Minecraft version rules (default java_1_21)")
     p_dec.add_argument("--out", help="Optional output file path")
 
-    sub.add_parser("mcp", help="Run Model Context Protocol (MCP) stdio server for AI agents")
+    p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server for AI agents (Code Mode or Full Legacy, stdio or HTTP)")
+    p_mcp.add_argument("--mode", default="code", choices=["code", "full"], help="MCP tool surface mode (default: code)")
+    p_mcp.add_argument("--http", default=None, metavar="HOST:PORT", help="Optional loopback HTTP MCP endpoint (e.g. 127.0.0.1:4312)")
 
     args = parser.parse_args()
 
     if args.cmd == "mcp":
-        mcp_main()
+        mcp_main(mode=args.mode, http=args.http)
         return
 
     if args.cmd == "studio":
@@ -143,8 +181,10 @@ def main() -> None:
                     f"{v['version']:<16} QC={str(v['quasi_connectivity']):<5} "
                     f"Spit={str(v['sticky_piston_spit']):<5} "
                     f"MoveTE={str(v['movable_tile_entities']):<5} "
-                    f"GlassDiode={str(v['glass_blocks_downward_dust']):<5} "
-                    f"Bulb={str(v['has_copper_bulb']):<5}"
+                    f"Bulb={str(v['has_copper_bulb']):<5} "
+                    f"HostileLight<={v.get('hostile_spawn_block_light_limit', 0)} "
+                    f"PearlChunk={str(v.get('ender_pearl_loads_chunks', False)):<5} "
+                    f"Shelf={str(v.get('has_shelf_and_copper_golem', False)):<5}"
                 )
         elif args.cmd == "cross-verify":
             c = load_target(args.target)
@@ -322,6 +362,109 @@ def main() -> None:
                     render_html_viewer(best, frames=sim["frames"], optimization=res),
                     encoding="utf-8",
                 )
+        elif args.cmd == "world-logic":
+            c = load_target(args.target)
+            env = None
+            if any(
+                x is not None and x is not False
+                for x in (
+                    args.time_of_day,
+                    args.weather,
+                    args.dimension,
+                    args.slime_chunk,
+                    args.nether_fortress,
+                    args.player_pos,
+                )
+            ):
+                env = dict(c.get("environment") or {})
+                if args.time_of_day is not None:
+                    env["time_of_day"] = int(args.time_of_day) % 24000
+                if args.weather is not None:
+                    env["weather"] = args.weather
+                if args.dimension is not None:
+                    env["dimension"] = args.dimension
+                if args.slime_chunk:
+                    env["slime_chunk"] = True
+                if args.nether_fortress:
+                    env["nether_fortress"] = True
+                if args.player_pos is not None:
+                    env["player_pos"] = list(args.player_pos)
+            rep = eng.analyze_world_logic(c, version=args.version, environment=env)
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                e = rep["env"]
+                print(
+                    f"World-Logic Report [{c.get('name', args.target)}] | version={rep['version']} "
+                    f"dim={e['dimension']} time={e['time_of_day']} weather={e['weather']} "
+                    f"hostile_light<={rep['hostile_max_block_light']}"
+                )
+                print(
+                    f"  Spawn cells: total={rep['total_spawnable_cells']} | "
+                    f"interior={rep['interior_spawn_cells']} | leaks={rep['leak_spawn_cells']} | "
+                    f"creeper_only={rep['creeper_only_cells']} | spider_allowed={rep['spider_allowed_cells']}"
+                )
+                print(
+                    f"  Rates: est={rep['estimated_spawns_per_hour']:.1f}/hr | "
+                    f"interior={rep['interior_spawns_per_hour']:.1f}/hr | "
+                    f"creeper={rep['creeper_spawns_per_hour']:.1f}/hr | "
+                    f"avg_LC_span={rep['avg_heightmap_span']:.2f}"
+                )
+                print(
+                    f"  World checks: daylight_detectors={len(rep['daylight_detectors'])} | "
+                    f"crops={len(rep['crops'])} | plants={len(rep['plants'])} | "
+                    f"fluid_gens={len(rep['fluid_generators'])} | ice_melt_risks={len(rep['ice_melt_risks'])} | "
+                    f"copper_blocks={len(rep['copper_oxidation'])}"
+                )
+                for w in rep.get("warnings", []):
+                    print(f"  WARN: {w}")
+        elif args.cmd == "spawn-proof":
+            c = load_target(args.target)
+            env = None
+            if any(x is not None for x in (args.time_of_day, args.weather, args.dimension)):
+                env = dict(c.get("environment") or {})
+                if args.time_of_day is not None:
+                    env["time_of_day"] = int(args.time_of_day) % 24000
+                if args.weather is not None:
+                    env["weather"] = args.weather
+                if args.dimension is not None:
+                    env["dimension"] = args.dimension
+            res = eng.optimize_world_logic(
+                c,
+                version=args.version,
+                environment=env,
+                objective=args.objective,
+                steps=args.steps,
+                seed=args.seed,
+            )
+            best = res["best_circuit"]
+            if args.as_json:
+                print(json.dumps({k: v for k, v in res.items() if k != "best_circuit"}, indent=2))
+            else:
+                isp, bsp = res["initial_spawn_proof"], res["best_spawn_proof"]
+                imf, bmf = res["initial_mob_farm"], res["best_mob_farm"]
+                print(
+                    f"World-Logic Optimize [{res['objective']}] | evals={res['evaluations']} | "
+                    f"blocks_changed={res['blocks_changed']}"
+                )
+                print(
+                    f"  Spawn-Proof: dark_cells {isp['spawnable_dark_cells']} -> {bsp['spawnable_dark_cells']} | "
+                    f"is_spawn_proof={bsp['is_spawn_proof']} | proof_blocks={bsp['proof_blocks_used']}"
+                )
+                print(
+                    f"  Mob Farm: interior={imf['interior_spawn_cells']}->{bmf['interior_spawn_cells']} | "
+                    f"creeper_only={imf['creeper_only_cells']}->{bmf['creeper_only_cells']} | "
+                    f"leaks={imf['exterior_leak_cells']}->{bmf['exterior_leak_cells']} | "
+                    f"spawns/hr={imf['estimated_spawns_per_hour']:.1f}->{bmf['estimated_spawns_per_hour']:.1f}"
+                )
+            if args.out_json:
+                Path(args.out_json).write_text(json.dumps(best, indent=2), encoding="utf-8")
+            if args.out_litematic:
+                export_litematic(best, args.out_litematic)
+            if args.out_schem:
+                export_sponge_schem(best, args.out_schem)
+            if args.out_mcfunction:
+                Path(args.out_mcfunction).write_text(export_mcfunction(best), encoding="utf-8")
         elif args.cmd == "jit-bench":
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)

@@ -147,6 +147,7 @@ class RedstoneEngine:
         record_frames: bool = False,
         version: Optional[str] = None,
         world_time: Optional[int] = None,
+        environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
@@ -157,6 +158,8 @@ class RedstoneEngine:
             params["version"] = version
         if world_time is not None:
             params["world_time"] = int(world_time)
+        if environment is not None:
+            params["environment"] = environment
         if inputs is not None:
             params["inputs"] = inputs
         if schedule is not None:
@@ -502,3 +505,41 @@ class RedstoneEngine:
         if version is not None:
             params["version"] = version
         return self.call("decompile_circuit", params)
+
+    # --- World-Logic Engine (Light, Mob Spawning, Crops, Fluids, Copper) ---
+
+    def analyze_world_logic(
+        self,
+        circuit: Dict[str, Any],
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run Mojang-exact light propagation, mob spawning, crop growth, fluid generator, ice-melt & copper oxidation analysis."""
+        params: Dict[str, Any] = {"circuit": circuit}
+        if version is not None:
+            params["version"] = version
+        if environment is not None:
+            params["environment"] = environment
+        return self.call("analyze_world_logic", params)
+
+    def optimize_world_logic(
+        self,
+        circuit: Dict[str, Any],
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+        objective: str = "spawn_proof",
+        steps: int = 200,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Hill-climb world-logic metrics (spawn_proof, mob_farm, creeper_farm) with minimal block changes."""
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "objective": str(objective),
+            "steps": int(steps),
+            "seed": int(seed),
+        }
+        if version is not None:
+            params["version"] = version
+        if environment is not None:
+            params["environment"] = environment
+        return self.call("optimize_world_logic", params)

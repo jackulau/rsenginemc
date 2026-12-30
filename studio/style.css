@@ -202,6 +202,7 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 14px; background: va
   position: absolute; top: 10px; left: 10px; max-width: min(520px, calc(100% - 20px));
   display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
   pointer-events: none;
+  contain: layout style paint;
 }
 .hud-row { display: flex; flex-wrap: wrap; gap: 4px; max-height: 132px; overflow-y: auto; }
 .hud-row:empty { display: none; }
@@ -273,7 +274,7 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 .block-menu img { width: 28px; height: 28px; }
 
 /* Orientation compass */
-.compass { position: absolute; right: 12px; bottom: 12px; width: 104px; height: 104px; pointer-events: none; isolation: isolate; }
+.compass { position: absolute; right: 12px; bottom: 12px; width: 104px; height: 104px; pointer-events: none; isolation: isolate; contain: layout style paint; }
 .compass-disc, .compass button { pointer-events: auto; }
 .compass-axes { position: absolute; inset: 0; width: 100%; height: 100%; }
 .compass-disc { fill: rgba(17, 19, 23, 0.62); stroke: var(--line); stroke-width: 1; }
@@ -367,6 +368,7 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 .dock-events {
   display: flex; min-width: 0; border-top: 1px solid var(--line);
   background: repeating-linear-gradient(135deg, var(--chrome) 0 5px, #15171c 5px 6px);
+  contain: layout style paint;
 }
 .events-summary {
   flex: none; width: 124px; padding: 0 10px;
@@ -374,7 +376,7 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
   background: var(--chrome); border-right: 1px solid var(--line);
   font-size: 11px; color: var(--text-2);
 }
-.events-strip { flex: 1; min-width: 0; display: flex; align-items: center; gap: 3px; padding: 0 6px; overflow-x: auto; overflow-y: hidden; }
+.events-strip { flex: 1; min-width: 0; display: flex; align-items: center; gap: 3px; padding: 0 6px; overflow-x: auto; overflow-y: hidden; contain: layout style paint; }
 .events-strip .hint { flex: none; padding: 0 6px; background: var(--chrome); white-space: nowrap; }
 .micro-chip {
   --phase: var(--phase-0);
@@ -398,6 +400,7 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
   grid-row: 2 / 4; grid-column: 2; min-height: 0;
   display: flex; flex-direction: column;
   background: var(--chrome); border-left: 1px solid var(--line);
+  contain: layout style paint;
 }
 .tab-bar { display: flex; flex: none; padding: 0 6px; border-bottom: 1px solid var(--line); }
 .tab-btn {
@@ -474,6 +477,8 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
   width: 100%; height: auto; min-height: 26px; padding: 4px 6px;
   background: transparent; border: 0; border-radius: 4px;
   font: 11px/1.45 var(--mono); font-variant-numeric: tabular-nums; text-align: left; justify-content: flex-start;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
 }
 button.list-item:hover { background: var(--raised); }
 .list-item .main { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
@@ -626,6 +631,8 @@ pre.log-box {
   border: 1px solid transparent;
   border-radius: 4px;
   color: var(--text-2);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 62px;
 }
 .bb-tile:hover {
   background: var(--raised);

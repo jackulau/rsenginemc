@@ -1,42 +1,54 @@
 use std::fmt;
 
-/// All major Minecraft Redstone Editions & Historical Eras.
+/// All major Minecraft Redstone, Spawning, Lighting & Entity Eras (2011 Beta 1.7.3 through 2026 Java 26.1 + Bedrock 1.21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MinecraftVersion {
     /// Beta 1.7.3 (2011): Pistons & QC introduced; NO repeater locking, NO comparators, NO hoppers/slime/observers.
     JavaBeta1_7,
-    /// Java 1.5–1.7 (Redstone Update): Comparators, Hoppers, Droppers, Redstone Blocks, Repeater Locking; NO slime/observers.
+    /// Java 1.5–1.7 (Redstone Update): Comparators, Hoppers, Droppers, Redstone Blocks, Repeater Locking; water opacity 3; hostile light <= 7.
     Java1_5,
-    /// Java 1.8–1.10 (Classic Technical Era): Slime blocks; NO observers, NO honey, NO target, pre-1.16 dust always cross.
+    /// Java 1.8–1.10 (Bountiful Update): Slime blocks, Armor Stands; NO observers, NO honey, NO target, pre-1.16 dust always cross.
     Java1_8,
-    /// Java 1.11–1.15: Observers added; NO honey, NO target, pre-1.16 dust always cross.
+    /// Java 1.11–1.12 (Exploration / World of Color): Observers, Shulker Boxes, Comparator side RS block (1.9+), Trapdoors pushable (1.9+); water opacity 3, hostile light <= 7.
     Java1_11,
-    /// Java 1.16–1.20: Target blocks, Honey blocks, Sculk (1.19+), cross/dot dust toggle; NO Copper Bulb or Crafter.
+    /// Java 1.13–1.15 (Update Aquatic / Village & Pillage / Buzzy Bees): Bubble columns, water opacity 3->1, movable NoteBlocks (1.13), Glass supports dust & Lecterns (1.14), Honey (1.15); pre-1.16 dust, hostile light <= 7.
+    Java1_13,
+    /// Java 1.16–1.17 (Nether / Caves Pt 1): Target blocks, dust cross/dot toggle, dust-climb bends transparent, Tinted Glass (1.17); hostile mobs STILL spawn at block_light <= 7!
     Java1_16,
-    /// Java 1.21+ (Default Modern Technical): Copper Bulbs (0-GT), Crafters, Calibrated Sculk, all modern Java mechanics.
+    /// Java 1.18–1.20 (Caves Pt 2 / Wild / Trails): Hostile mobs require block_light == 0! World Y -64..320, Sculk Sensor & Allay & Chest Boat (1.19), Calibrated Sculk & Chiseled Bookshelf (1.20); NO Copper Bulb/Crafter yet.
+    Java1_18,
+    /// Java 1.21.0–1.21.1 (Tricky Trials): Copper Bulbs (0-GT), 1.21 Auto-Crafters, Wind Charges (wireless redstone toggling); Ender Pearls do NOT load chunks yet.
     Java1_21,
-    /// Java 1.21.2+ Redstone Experiments: Mojang's deterministic direction-independent dust & update order!
+    /// Java 1.21.2–1.21.8 (Bundles / Garden Awakens / Spring to Life / Chase the Skies): Ender Pearl chunk loading (1.21.2+), Test Blocks (1.21.5), Copper Bulb, Crafter, Wind Charge.
+    Java1_21_4,
+    /// Java 1.21.2+ Redstone & Minecart Experiments: Orientation-relative wire update order + high-speed Minecart Improvements (`minecartMaxSpeed`).
     Java1_21Exp,
+    /// Java 1.21.9–26.1 ("The Copper Age" / "Tiny Takeover", Latest 2026): Shelf (3-bit binary comparator 0..7), Copper Golem sorting, Copper Chest, Note Block Trumpet on Copper, Ender Pearl chunk loading.
+    Java26_1,
     /// Minecraft Bedrock Edition 1.21+: NO QC, NO sticky piston 1-tick block spitting, movable tile entities,
-    /// Glass/Slab allows downward dust, dust redirects into pistons, non-deterministic piston update order!
+    /// Glass allows downward dust, dust redirects into pistons, honey conductive, copper bulb cuts wire, random piston order!
     Bedrock1_21,
 }
 
 impl Default for MinecraftVersion {
     fn default() -> Self {
-        MinecraftVersion::Java1_21
+        MinecraftVersion::Java1_21_4
     }
 }
 
 impl MinecraftVersion {
-    pub const ALL: [MinecraftVersion; 8] = [
+    pub const ALL: [MinecraftVersion; 12] = [
         MinecraftVersion::JavaBeta1_7,
         MinecraftVersion::Java1_5,
         MinecraftVersion::Java1_8,
         MinecraftVersion::Java1_11,
+        MinecraftVersion::Java1_13,
         MinecraftVersion::Java1_16,
+        MinecraftVersion::Java1_18,
         MinecraftVersion::Java1_21,
+        MinecraftVersion::Java1_21_4,
         MinecraftVersion::Java1_21Exp,
+        MinecraftVersion::Java26_1,
         MinecraftVersion::Bedrock1_21,
     ];
 
@@ -46,10 +58,31 @@ impl MinecraftVersion {
             MinecraftVersion::Java1_5 => "java_1_5",
             MinecraftVersion::Java1_8 => "java_1_8",
             MinecraftVersion::Java1_11 => "java_1_11",
+            MinecraftVersion::Java1_13 => "java_1_13",
             MinecraftVersion::Java1_16 => "java_1_16",
+            MinecraftVersion::Java1_18 => "java_1_18",
             MinecraftVersion::Java1_21 => "java_1_21",
+            MinecraftVersion::Java1_21_4 => "java_1_21_4",
             MinecraftVersion::Java1_21Exp => "java_1_21_exp",
+            MinecraftVersion::Java26_1 => "java_26_1",
             MinecraftVersion::Bedrock1_21 => "bedrock_1_21",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            MinecraftVersion::JavaBeta1_7 => "Java Beta 1.7.3",
+            MinecraftVersion::Java1_5 => "Java 1.5–1.7",
+            MinecraftVersion::Java1_8 => "Java 1.8–1.10",
+            MinecraftVersion::Java1_11 => "Java 1.11–1.12",
+            MinecraftVersion::Java1_13 => "Java 1.13–1.15",
+            MinecraftVersion::Java1_16 => "Java 1.16–1.17",
+            MinecraftVersion::Java1_18 => "Java 1.18–1.20",
+            MinecraftVersion::Java1_21 => "Java 1.21.0–1.21.1",
+            MinecraftVersion::Java1_21_4 => "Java 1.21.2–1.21.8",
+            MinecraftVersion::Java1_21Exp => "Java 1.21.2+ Experiments",
+            MinecraftVersion::Java26_1 => "Java 1.21.9–26.1 (Latest)",
+            MinecraftVersion::Bedrock1_21 => "Bedrock 1.21+",
         }
     }
 
@@ -58,18 +91,33 @@ impl MinecraftVersion {
             "java_beta_1_7" | "beta_1_7_3" | "beta_1_7" | "b1_7_3" | "beta" => {
                 Some(MinecraftVersion::JavaBeta1_7)
             }
-            "java_1_5" | "1_5" | "1_6" | "1_7" | "java_1_7" => Some(MinecraftVersion::Java1_5),
-            "java_1_8" | "1_8" | "1_9" | "1_10" => Some(MinecraftVersion::Java1_8),
-            "java_1_11" | "1_11" | "1_12" | "1_13" | "1_14" | "1_15" | "java_1_12" => {
+            "java_1_5" | "1_5" | "1_6" | "1_7" | "1_7_10" | "java_1_7" => {
+                Some(MinecraftVersion::Java1_5)
+            }
+            "java_1_8" | "1_8" | "1_8_9" | "1_9" | "1_10" => Some(MinecraftVersion::Java1_8),
+            "java_1_11" | "1_11" | "1_12" | "1_12_2" | "java_1_12" => {
                 Some(MinecraftVersion::Java1_11)
             }
-            "java_1_16" | "1_16" | "1_17" | "1_18" | "1_19" | "1_20" | "java_1_20" => {
+            "java_1_13" | "1_13" | "1_14" | "1_14_4" | "1_15" | "1_15_2" | "java_1_14"
+            | "java_1_15" => Some(MinecraftVersion::Java1_13),
+            "java_1_16" | "1_16" | "1_16_5" | "1_17" | "1_17_1" | "java_1_17" => {
                 Some(MinecraftVersion::Java1_16)
             }
-            "java_1_21" | "1_21" | "java" | "latest" => Some(MinecraftVersion::Java1_21),
+            "java_1_18" | "1_18" | "1_18_2" | "1_19" | "1_19_4" | "1_20" | "1_20_4"
+            | "java_1_19" | "java_1_20" => Some(MinecraftVersion::Java1_18),
+            "java_1_21" | "1_21" | "1_21_0" | "1_21_1" | "java_1_21_1" => {
+                Some(MinecraftVersion::Java1_21)
+            }
+            "java_1_21_4" | "1_21_2" | "1_21_3" | "1_21_4" | "1_21_5" | "1_21_6" | "1_21_7"
+            | "1_21_8" | "java_1_21_2" | "java_1_21_5" | "java_1_21_6" => {
+                Some(MinecraftVersion::Java1_21_4)
+            }
             "java_1_21_exp" | "java_1_21_experimental" | "experimental" | "redstone_experiments" => {
                 Some(MinecraftVersion::Java1_21Exp)
             }
+            "java_26_1" | "26_1" | "26_2" | "java_26" | "1_21_9" | "1_21_10" | "1_21_11"
+            | "java_1_21_9" | "java_1_21_11" | "copper_age" | "tiny_takeover" | "java"
+            | "latest" => Some(MinecraftVersion::Java26_1),
             "bedrock_1_21" | "bedrock" | "mcbe" | "pe" | "be" => {
                 Some(MinecraftVersion::Bedrock1_21)
             }
@@ -88,7 +136,7 @@ impl MinecraftVersion {
                 quasi_connectivity: true,
                 sticky_piston_spit: true,
                 movable_tile_entities: false,
-                transparent_blocks_downward_dust: true, // Glass/TopSlab upward-only diode
+                transparent_blocks_downward_dust: true,
                 dust_redirects_into_pistons: false,
                 dust_dot_toggle: false,
                 repeater_locking: false,
@@ -102,8 +150,13 @@ impl MinecraftVersion {
                 copper_bulb_cuts_wire: false,
                 soft_inversion_piston_torch: false,
                 experimental_wire_order: false,
-                piston_travel_gt: 3, // B36 materializes on tick +2 Ph3
+                piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 3,
+                hostile_spawn_block_light_limit: 7,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: false,
+                minecart_speed_experiment: false,
                 has_comparators: false,
                 has_hoppers_droppers: false,
                 has_redstone_block: false,
@@ -115,6 +168,9 @@ impl MinecraftVersion {
                 has_copper_bulb: false,
                 has_crafter: false,
                 has_bubble_columns: false,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -125,18 +181,23 @@ impl MinecraftVersion {
                 dust_redirects_into_pistons: false,
                 dust_dot_toggle: false,
                 repeater_locking: true,
-                comparator_through_solid_override_15: true, // live-verified on 1.7.10!
-                comparator_side_redstone_block: false,      // live-verified on 1.7.10: rejected!
-                trapdoor_breaks_when_pushed: true,          // live-verified on 1.7.10: breaks!
-                movable_noteblock: false,                   // live-verified on 1.7.10: TileEntity, blocked!
-                glass_supports_dust: false,                 // live-verified on 1.7.10: cannot place dust on glass!
-                dust_climb_transparent_bends: false,        // live-verified on 1.7.10: glowstone/slab climb doesn't bend bottom dust!
+                comparator_through_solid_override_15: true,
+                comparator_side_redstone_block: false,
+                trapdoor_breaks_when_pushed: true,
+                movable_noteblock: false,
+                glass_supports_dust: false,
+                dust_climb_transparent_bends: false,
                 honey_is_conductor: false,
                 copper_bulb_cuts_wire: false,
                 soft_inversion_piston_torch: false,
                 experimental_wire_order: false,
                 piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 3,
+                hostile_spawn_block_light_limit: 7,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: false,
+                minecart_speed_experiment: false,
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -148,6 +209,9 @@ impl MinecraftVersion {
                 has_copper_bulb: false,
                 has_crafter: false,
                 has_bubble_columns: false,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -158,18 +222,23 @@ impl MinecraftVersion {
                 dust_redirects_into_pistons: false,
                 dust_dot_toggle: false,
                 repeater_locking: true,
-                comparator_through_solid_override_15: true, // live-verified on 1.8.9!
-                comparator_side_redstone_block: false,      // live-verified on 1.8.9: rejected!
-                trapdoor_breaks_when_pushed: true,          // live-verified on 1.8.9: breaks!
-                movable_noteblock: false,                   // live-verified on 1.8.9: blocked!
-                glass_supports_dust: false,                 // live-verified on 1.8.9: cannot place dust on glass!
-                dust_climb_transparent_bends: false,        // live-verified on 1.8.9!
+                comparator_through_solid_override_15: true,
+                comparator_side_redstone_block: false,
+                trapdoor_breaks_when_pushed: true,
+                movable_noteblock: false,
+                glass_supports_dust: false,
+                dust_climb_transparent_bends: false,
                 honey_is_conductor: false,
                 copper_bulb_cuts_wire: false,
                 soft_inversion_piston_torch: false,
                 experimental_wire_order: false,
                 piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 3,
+                hostile_spawn_block_light_limit: 7,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: false,
+                minecart_speed_experiment: false,
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -181,6 +250,9 @@ impl MinecraftVersion {
                 has_copper_bulb: false,
                 has_crafter: false,
                 has_bubble_columns: false,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -191,18 +263,23 @@ impl MinecraftVersion {
                 dust_redirects_into_pistons: false,
                 dust_dot_toggle: false,
                 repeater_locking: true,
-                comparator_through_solid_override_15: true, // live-verified on 1.12.2!
-                comparator_side_redstone_block: true,       // live-verified on 1.12.2: accepted (1.9+)!
-                trapdoor_breaks_when_pushed: false,         // live-verified on 1.12.2: pushed (1.9+)!
-                movable_noteblock: false,                   // live-verified on 1.12.2: still blocked until 1.13!
-                glass_supports_dust: false,                 // live-verified on 1.12.2: blocked until 1.14!
-                dust_climb_transparent_bends: false,        // live-verified on 1.12.2: pre-1.16!
+                comparator_through_solid_override_15: true,
+                comparator_side_redstone_block: true,
+                trapdoor_breaks_when_pushed: false,
+                movable_noteblock: false,
+                glass_supports_dust: false,
+                dust_climb_transparent_bends: false,
                 honey_is_conductor: false,
                 copper_bulb_cuts_wire: false,
                 soft_inversion_piston_torch: false,
                 experimental_wire_order: false,
                 piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 3,
+                hostile_spawn_block_light_limit: 7,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: false,
+                minecart_speed_experiment: false,
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -213,7 +290,51 @@ impl MinecraftVersion {
                 has_sculk: false,
                 has_copper_bulb: false,
                 has_crafter: false,
+                has_bubble_columns: false,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
+            },
+            MinecraftVersion::Java1_13 => VersionRules {
+                version: self,
+                quasi_connectivity: true,
+                sticky_piston_spit: true,
+                movable_tile_entities: false,
+                transparent_blocks_downward_dust: true,
+                dust_redirects_into_pistons: false,
+                dust_dot_toggle: false,
+                repeater_locking: true,
+                comparator_through_solid_override_15: true,
+                comparator_side_redstone_block: true,
+                trapdoor_breaks_when_pushed: false,
+                movable_noteblock: true,   // 1.13+
+                glass_supports_dust: true, // 1.14+
+                dust_climb_transparent_bends: false, // pre-1.16!
+                honey_is_conductor: false,
+                copper_bulb_cuts_wire: false,
+                soft_inversion_piston_torch: false,
+                experimental_wire_order: false,
+                piston_travel_gt: 3,
+                bedrock_random_order: false,
+                water_light_opacity: 1, // 1.13 Update Aquatic: 3 -> 1!
+                hostile_spawn_block_light_limit: 7,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: true, // 1.14+ Nether Portal 300-GT chunk loader!
+                minecart_speed_experiment: false,
+                has_comparators: true,
+                has_hoppers_droppers: true,
+                has_redstone_block: true,
+                has_slime: true,
+                has_observers: true,
+                has_honey: true, // 1.15+
+                has_target: false,
+                has_sculk: false,
+                has_copper_bulb: false,
+                has_crafter: false,
                 has_bubble_columns: true, // 1.13+
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -224,18 +345,23 @@ impl MinecraftVersion {
                 dust_redirects_into_pistons: false,
                 dust_dot_toggle: true,
                 repeater_locking: true,
-                comparator_through_solid_override_15: true, // live-verified on 1.16.5 & 1.20.4!
+                comparator_through_solid_override_15: true,
                 comparator_side_redstone_block: true,
                 trapdoor_breaks_when_pushed: false,
-                movable_noteblock: true,                    // live-verified on 1.16.5 & 1.20.4!
-                glass_supports_dust: true,                  // live-verified on 1.16.5 & 1.20.4!
-                dust_climb_transparent_bends: true,         // live-verified on 1.16.5 & 1.20.4!
+                movable_noteblock: true,
+                glass_supports_dust: true,
+                dust_climb_transparent_bends: true,
                 honey_is_conductor: false,
                 copper_bulb_cuts_wire: false,
                 soft_inversion_piston_torch: false,
                 experimental_wire_order: false,
                 piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 1,
+                hostile_spawn_block_light_limit: 7, // Pre-1.18: hostile mobs still spawn at block_light <= 7!
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: true,
+                minecart_speed_experiment: false,
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -243,12 +369,59 @@ impl MinecraftVersion {
                 has_observers: true,
                 has_honey: true,
                 has_target: true,
-                has_sculk: true,
+                has_sculk: false,
                 has_copper_bulb: false,
                 has_crafter: false,
                 has_bubble_columns: true,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: false,
             },
-            MinecraftVersion::Java1_21 | MinecraftVersion::Java1_21Exp => VersionRules {
+            MinecraftVersion::Java1_18 => VersionRules {
+                version: self,
+                quasi_connectivity: true,
+                sticky_piston_spit: true,
+                movable_tile_entities: false,
+                transparent_blocks_downward_dust: true,
+                dust_redirects_into_pistons: false,
+                dust_dot_toggle: true,
+                repeater_locking: true,
+                comparator_through_solid_override_15: true,
+                comparator_side_redstone_block: true,
+                trapdoor_breaks_when_pushed: false,
+                movable_noteblock: true,
+                glass_supports_dust: true,
+                dust_climb_transparent_bends: true,
+                honey_is_conductor: false,
+                copper_bulb_cuts_wire: false,
+                soft_inversion_piston_torch: false,
+                experimental_wire_order: false,
+                piston_travel_gt: 3,
+                bedrock_random_order: false,
+                water_light_opacity: 1,
+                hostile_spawn_block_light_limit: 0, // 1.18+ Caves & Cliffs Pt 2: hostile spawns require block_light == 0!
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: true,
+                minecart_speed_experiment: false,
+                has_comparators: true,
+                has_hoppers_droppers: true,
+                has_redstone_block: true,
+                has_slime: true,
+                has_observers: true,
+                has_honey: true,
+                has_target: true,
+                has_sculk: true, // 1.19–1.20
+                has_copper_bulb: false,
+                has_crafter: false,
+                has_bubble_columns: true,
+                has_wind_charge: false,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: true, // 1.19+ Chest Boat!
+            },
+            MinecraftVersion::Java1_21
+            | MinecraftVersion::Java1_21_4
+            | MinecraftVersion::Java1_21Exp
+            | MinecraftVersion::Java26_1 => VersionRules {
                 version: self,
                 quasi_connectivity: true,
                 sticky_piston_spit: true,
@@ -269,6 +442,11 @@ impl MinecraftVersion {
                 experimental_wire_order: matches!(self, MinecraftVersion::Java1_21Exp),
                 piston_travel_gt: 3,
                 bedrock_random_order: false,
+                water_light_opacity: 1,
+                hostile_spawn_block_light_limit: 0,
+                ender_pearl_loads_chunks: !matches!(self, MinecraftVersion::Java1_21),
+                nether_portal_loads_chunks: true,
+                minecart_speed_experiment: matches!(self, MinecraftVersion::Java1_21Exp),
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -280,28 +458,36 @@ impl MinecraftVersion {
                 has_copper_bulb: true,
                 has_crafter: true,
                 has_bubble_columns: true,
+                has_wind_charge: true,
+                has_shelf_and_copper_golem: matches!(self, MinecraftVersion::Java26_1),
+                has_chest_boat: true,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
-                quasi_connectivity: false,                  // live-verified on BDS: NO QC!
-                sticky_piston_spit: false,                  // live-verified on BDS: NEVER spits!
-                movable_tile_entities: true,                // live-verified on BDS: Chest/Barrel/Hopper/Dropper/Crafter/Lectern/Daylight movable (SculkSensor still immovable!)
-                transparent_blocks_downward_dust: false,    // live-verified on BDS: Glass/CopperBulb/Piston allow downward; TopSlab/Glowstone still block!
-                dust_redirects_into_pistons: true,          // live-verified on BDS!
-                dust_dot_toggle: false,                     // Bedrock has no dust dot toggle
+                quasi_connectivity: false,
+                sticky_piston_spit: false,
+                movable_tile_entities: true,
+                transparent_blocks_downward_dust: false,
+                dust_redirects_into_pistons: true,
+                dust_dot_toggle: false,
                 repeater_locking: true,
-                comparator_through_solid_override_15: false,// live-verified on BDS: container ALWAYS wins over solid power!
-                comparator_side_redstone_block: false,      // live-verified on BDS: RedstoneBlock ignored on Comparator side!
-                trapdoor_breaks_when_pushed: false,         // live-verified on BDS: moved!
-                movable_noteblock: true,                    // live-verified on BDS: moved!
-                glass_supports_dust: true,                  // live-verified on BDS!
-                dust_climb_transparent_bends: true,         // live-verified on BDS!
-                honey_is_conductor: true,                   // live-verified on BDS: Honey IS conductive & cuts wire!
-                copper_bulb_cuts_wire: true,                // live-verified on BDS: Copper Bulb cuts climbing wire & allows downward!
-                soft_inversion_piston_torch: true,          // live-verified on BDS: Torch on powered Piston turns OFF!
+                comparator_through_solid_override_15: false,
+                comparator_side_redstone_block: false,
+                trapdoor_breaks_when_pushed: false,
+                movable_noteblock: true,
+                glass_supports_dust: true,
+                dust_climb_transparent_bends: true,
+                honey_is_conductor: true,
+                copper_bulb_cuts_wire: true,
+                soft_inversion_piston_torch: true,
                 experimental_wire_order: false,
-                piston_travel_gt: 4,                        // Bedrock pistons are slower (extra C-tick cooldown)
-                bedrock_random_order: true,                 // Simultaneous piston/consumer updates have randomized order!
+                piston_travel_gt: 4,
+                bedrock_random_order: true,
+                water_light_opacity: 1,
+                hostile_spawn_block_light_limit: 0,
+                ender_pearl_loads_chunks: false,
+                nether_portal_loads_chunks: false,
+                minecart_speed_experiment: false,
                 has_comparators: true,
                 has_hoppers_droppers: true,
                 has_redstone_block: true,
@@ -313,6 +499,9 @@ impl MinecraftVersion {
                 has_copper_bulb: true,
                 has_crafter: true,
                 has_bubble_columns: true,
+                has_wind_charge: true,
+                has_shelf_and_copper_golem: false,
+                has_chest_boat: true,
             },
         }
     }
@@ -324,7 +513,7 @@ impl fmt::Display for MinecraftVersion {
     }
 }
 
-/// Parameterized vanilla rule table driving mechanics, simulation, DRC, and formal verification.
+/// Parameterized vanilla rule table driving mechanics, simulation, lighting, spawning, DRC, and formal verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionRules {
     pub version: MinecraftVersion,
@@ -344,9 +533,9 @@ pub struct VersionRules {
     pub comparator_side_redstone_block: bool,
     /// True in Java Beta 1.7.3 – 1.8.9 (pistons broke trapdoors before Java 1.9).
     pub trapdoor_breaks_when_pushed: bool,
-    /// True in Java 1.13+ (`java_1_16+`) & Bedrock; FALSE in Java Beta 1.7.3 – 1.12.2 (NoteBlock was a TileEntity!).
+    /// True in Java 1.13+ & Bedrock; FALSE in Java Beta 1.7.3 – 1.12.2 (NoteBlock was a TileEntity!).
     pub movable_noteblock: bool,
-    /// True in Java 1.14+ (`java_1_16+`) & Bedrock; FALSE in Java Beta 1.7.3 – 1.12.2 (dust popped off Glass).
+    /// True in Java 1.14+ & Bedrock; FALSE in Java Beta 1.7.3 – 1.12.2 (dust popped off Glass).
     pub glass_supports_dust: bool,
     /// True in Java 1.16+ & Bedrock; FALSE in pre-1.16 Java (climbing onto Glowstone/TopSlab didn't bend bottom wire).
     pub dust_climb_transparent_bends: bool,
@@ -361,6 +550,16 @@ pub struct VersionRules {
     /// Number of Phase-3 ticks before MovingPiston materializes (3 in Java = 2 GT travel, 4 in Bedrock).
     pub piston_travel_gt: u8,
     pub bedrock_random_order: bool,
+    /// Water vertical/horizontal light attenuation: 3 in Java pre-1.13, 1 in Java 1.13+ & Bedrock.
+    pub water_light_opacity: u8,
+    /// Maximum block_light allowing Overworld hostile mob spawns: 7 in pre-1.18, 0 in Java 1.18+ & Bedrock 1.21.
+    pub hostile_spawn_block_light_limit: u8,
+    /// True in Java 1.21.2+: thrown Ender Pearls keep a 3×3 chunk-loading ticket around the pearl!
+    pub ender_pearl_loads_chunks: bool,
+    /// True in Java 1.14–26.1: entity crossing a Nether Portal keeps a 3×3 chunk ticket loaded for 300 GT (15s)!
+    pub nether_portal_loads_chunks: bool,
+    /// True in Java 1.21.2+ Minecart Improvements experiment (higher max velocity & smooth curves).
+    pub minecart_speed_experiment: bool,
     pub has_comparators: bool,
     pub has_hoppers_droppers: bool,
     pub has_redstone_block: bool,
@@ -372,4 +571,10 @@ pub struct VersionRules {
     pub has_copper_bulb: bool,
     pub has_crafter: bool,
     pub has_bubble_columns: bool,
+    /// True in 1.21+: Wind Charges wirelessly toggle Doors, Trapdoors, Fence Gates, Buttons, Levers & Copper Bulbs!
+    pub has_wind_charge: bool,
+    /// True in Java 1.21.9–26.1 ("The Copper Age" / "Tiny Takeover"): Shelf 3-bit binary comparator (0..7) + Copper Golem sorting + Copper Chest!
+    pub has_shelf_and_copper_golem: bool,
+    /// True in Java 1.19+ & Bedrock: Boats with Chests (27 slots, 1.375 wide -> 4-hopper unloader)!
+    pub has_chest_boat: bool,
 }

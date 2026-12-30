@@ -1,101 +1,120 @@
-# RSEngineMC — Minecraft Redstone & 3D Physics Mechanics Specification
+# RSEngineMC — Minecraft Redstone, World-Logic, Entity & 3D Physics Specification
 
-RSEngineMC (package `rsforge`) models **vanilla Minecraft Java Edition 1.21+ (and 7 additional Java/Bedrock profiles)** redstone mechanics at exact **Game-Tick (20 Hz)** granularity — not a simplified 2D boolean abstraction.
+RSEngineMC (package `rsforge`) models **vanilla Minecraft Java Edition across 12 eras (`Beta 1.7.3` through `Java 26.1` "Copper Age / Tiny Takeover" + `Bedrock 1.21`)** at exact **Game-Tick (20 Hz)** granularity — coupling redstone, lighting, mob spawning, fluids, waterlogging, storage tech, combat/trap tactics, and 23 living mob types in one unified zero-dependency Rust + WebAssembly simulator.
 
-## 1. 3-Phase Game-Tick Execution Order
+## 1. 4-Phase Game-Tick Execution Order
 
-Every game tick (`1 GT = 50 ms`, `1 Redstone Tick (RT) = 2 GT`) executes in vanilla Java's strict 3-phase sequence:
+Every game tick (`1 GT = 50 ms`, `1 Redstone Tick (RT) = 2 GT`) executes in vanilla Java's strict phase sequence with Phase 0–5 sub-tick event logging and causal parent attribution:
 
 1. **Phase 1 — Scheduled Tile Ticks** (`BinaryHeap` sorted by `(trigger_gt, priority, seq)`):
    - **Priority `-3` (EXTREMELY_HIGH)**: Repeater facing directly into another diode (Repeater/Comparator).
-   - **Priority `-2` (VERY_HIGH)**: Repeater turning OFF.
-   - **Priority `-1` (HIGH)**: Repeater turning ON, or Comparator facing into another diode.
-   - **Priority `0` (NORMAL)**: Standard Comparators, Redstone Torches, Observers, Lamps (turn-off), Buttons, Droppers.
-   - After each scheduled tick mutates block state, instant wire & neighbor updates propagate immediately before the next scheduled tick fires (reproducing vanilla Java tick-priority race resolution).
+   - **Priority `-2` (VERY_HIGH)**: Repeater turning OFF, or Comparator turning OFF into another diode.
+   - **Priority `-1` (HIGH)**: Repeater turning ON, or Comparator facing into another diode (ensures 2-GT Observer → Comparator pulses are never dropped!).
+   - **Priority `0` (NORMAL)**: Standard Comparators, Redstone Torches, Observers, Lamps (turn-off), Buttons, Droppers, Dispensers.
+   - After each scheduled tick mutates block state, instant wire & neighbor updates propagate immediately before the next scheduled tick fires.
 2. **Phase 2 — Block Events (Pistons)**:
    - FIFO queue of `PistonExtend` and `PistonRetract` events.
-   - Runs **after** Phase 1 Tile Ticks and **before** Phase 3 Block Entities — the exact architectural reason 1-RT (2-GT) pulses cause sticky piston block spitting!
+   - Runs **after** Phase 1 Tile Ticks and **before** Phase 3 Block Entities — the exact architectural reason 1-RT (2-GT) pulses cause sticky piston block spitting.
 3. **Phase 3 — Block Entities**:
-   - **`MovingPiston` (Block 36 / B36)**: Advances progress `0 -> 1 -> 2 -> materialize` (arrives on tick `+2` Phase 3). If materialized block is an Observer, schedules its 2-GT output pulse.
-   - **Hoppers**: 8-GT (4-RT) item transfer cooldown when unlocked; immediately locks on any adjacent power.
+   - **`MovingPiston` (Block 36 / B36)**: Advances progress `0 -> 1 -> 2 -> materialize` (arrives on tick `+2` Phase 3). Materializing an Observer schedules its 2-GT output pulse.
+   - **Hoppers**: Exact **8-GT (4-RT)** transfer cadence (decrement-before-check); immediately locks on any adjacent power; full 3D AABB entity suction (covering `0.875` Honey/Chest edge-aligned items AND **4-Hopper Chest Boat** unloaders at `36,000 items/hr`!).
+4. **Phase 4 — World Physics, Fluids, Chunk Tickets, Entities & Random Ticks**:
+   - Gravity blocks (Sand, Gravel, Concrete Powder, Anvil, hanging Pointed Dripstone cascade), 5-GT Water / 30-GT Lava + 1.13+ face-aware Waterlogging + flowing water drain, Bubble Columns, TNT & stacked TNT Minecart explosions, 23 Living Mobs, Minecart Improvements, Ender Pearls, Wind Charges, Mace Smash, Nether Portals, Sculk vibrations, and deterministic random ticks.
 
 ## 2. Power Model: Strong vs. Weak vs. Wire Power (`0..15`)
 
 - **Opaque Conductors** (`Solid` except `Ice`/`SeaLantern`/`TintedGlass`, `Target`, `Obsidian`, `GlazedTerracotta`, `Slime`, `Lamp`, `Dropper`, `Dispenser`, `NoteBlock`, `Barrel`, `Furnace`, `Crafter`, `Falling`, `Tnt`):
-  - **Strong Power**: Powered by a Repeater/Comparator/Observer pointing into the block, a Redstone Torch directly *underneath*, or a Lever/Button attached to the block. Strongly powered blocks power **both** adjacent Redstone Dust AND adjacent components.
-  - **Weak Power**: Powered by Redstone Dust sitting on top or pointing horizontally into the block. Weakly powered blocks activate adjacent components (Lamps, Torches, Repeaters, Comparators, Pistons, Copper Bulbs, Droppers, Hoppers), but **never** power adjacent Redstone Dust.
-- **Non-Conductors (Redstone-Transparent)** (`Glass`, `TopSlab`, `Glowstone`, **`CopperBulb`**, `Honey`, `Observer`, `Piston`, `SeaLantern`, `Ice`, `TintedGlass`, `Chest`, `Hopper`, `Lectern`, `Composter`, `Cauldron`):
-  - Never transmit strong or weak power through themselves, never cut climbing redstone dust, and act as **upward-only diodes** on Java Edition.
-- **Redstone Block**: Constant strength 15 source, movable by pistons, powers adjacent dust and components directly, and **never** strongly or weakly powers adjacent solid blocks.
-- **Redstone Dust Geometry (Java 1.16+ / 1.21.4)**:
-  - Decays by 1 per dust hop (`15 -> 0`).
-  - Single unconnected dust defaults to cross (powers all 4 horizontal sides) or `dot=true` (powers only the block directly beneath).
-  - Single-connection dust extends straight through to the opposite side (weakly powering an opposing solid block).
-  - Straight line running *alongside* a solid block or piston does **not** power it — unless that block is a **Target Block**, Comparator, Repeater (front/back), or Observer **back (output) face only**, which redirect adjacent dust directly into themselves.
-  - Matches `RedStoneWireBlock.getConnectingSide`: bottom dust climbing UP onto ANY sturdy-top block (including transparent `Glass`, `Glowstone`, `TopSlab`, `CopperBulb`, `Hopper`) still bends geometrically toward the climb direction even when downward signal transmission is blocked!
-- **Wire Cutting & Transparent Upward-Only Diodes (`Glass`, `TopSlab`, `Glowstone`, `CopperBulb`)**:
-  - A conductor directly above lower dust **cuts** bidirectional diagonal wire connections; a non-conductor (`Glass`, `TopSlab`, `Glowstone`, `CopperBulb`) does **not** cut climbing wire.
-  - Dust on `Glass` / `TopSlab` / `Glowstone` / `CopperBulb` receives signal from lower diagonal dust (**upward transmission works**), while lower dust cannot read from upper dust sitting on a non-conductor (**downward transmission is blocked** — vanilla Java upward-only diode!).
+  - **Strong Power**: Powered by a Repeater/Comparator/Observer pointing into the block, a Redstone Torch directly *underneath*, or a Lever/Button attached to the block. Powers **both** adjacent Redstone Dust AND adjacent components.
+  - **Weak Power**: Powered by Redstone Dust sitting on top or pointing horizontally into the block. Activates adjacent components but **never** powers adjacent Redstone Dust.
+- **Non-Conductors (Redstone-Transparent)** (`Glass`, `TopSlab`, `Glowstone`, **`CopperBulb` (all 8 oxidation/wax variants)**, `Honey`, `Observer`, `Piston`, `SeaLantern`, `Ice`, `TintedGlass`, `Chest`, `CopperChest`, `Hopper`, `Lectern`, `Composter`, `Cauldron`, `Shelf`):
+  - Never transmit strong or weak power through themselves, never cut climbing redstone dust (on Java), and act as **upward-only diodes** on Java Edition.
+- **Redstone Dust Geometry (Java 1.16+ / 1.21–26.1)**:
+  - Cached CSR `DustGraph` for rapid recalculation; decays by 1 per hop (`15 -> 0`); dot/cross modes; Target Block / diode / Observer-back redirection; sturdy-top climb bending; upward-only transparent diodes.
+- **Door / Trapdoor / Fence Gate Edge Tracking**:
+  - Tracks previous redstone power edge (`door_powered`) so Wind Charge or player manual toggles on wooden doors/trapdoors/gates persist until an actual redstone rising/falling edge occurs; **`iron_trapdoor` / `iron_door`** are strictly redstone-only and immune to Wind Charges.
 
-## 3. Component Timings & Special Rules
+## 3. Component Timings & Complete Analog Comparator Table
 
-| Component | Delay / Timing | Vanilla Mechanics Modeled |
+| Component / Block | Delay / Signal | Vanilla Mechanics Modeled |
 |---|---|---|
-| **Redstone Dust** | 0 GT (instant) | 0..15 decay, auto-connection, dot/cross, target/observer-back redirect, sturdy-top climb bending, upward diode |
-| **Redstone Torch** | 2 GT (1 RT) | Strongly powers block above; turns off when attached block is weakly/strongly powered; **burnout** on ≥8 turn-offs in 60 GT (recovers after 160 GT) |
-| **Repeater** | 2/4/6/8 GT (1–4 RT) | Restores power to 15; **side-locking** by powered Repeater/Comparator ONLY (ignores dust/levers/redstone blocks); **pulse lengthening** to full delay; priority `-3/-2/-1` |
-| **Comparator** | 2 GT (1 RT) | `Compare` (`rear >= side ? rear : 0`) & `Subtract` (`max(0, rear - side)`); side inputs ONLY from dust/diode/redstone block (ignores solid blocks/levers/torches); reads containers & Copper Bulbs directly (even when empty/0, overriding direct power!) or **through a solid conductor** (overridden iff solid block power == 15) |
-| **Observer** | 2 GT delay, 2 GT pulse | Watches front face for **BlockState** changes only (ignores Comparator analog-only changes like `5 -> 6`, inventory item count changes, and redstone-powered `Target` blocks whose `power` property is projectile-only); outputs strong 15 out back; pulses when pushed/pulled while `powered=false`, and silently clears `powered=false` without re-pulsing when moved while `powered=true` (`ObserverBlock.onPlace`) |
-| **Piston / Sticky Piston** | Block Event + 2 GT B36 | **12-block push limit**, **Slime/Honey** connected groups (Slime & Honey do NOT stick to each other), **Obsidian / extended-piston / BlockEntity immovability** (`Barrel`, `Chest`, `Hopper`, `Dropper`, `Dispenser`, `Lectern`, `Crafter`, `SculkSensor`, `DaylightDetector`), **movable non-BlockEntities** (`Composter`, `Cauldron`, `NoteBlock`, `CopperBulb`, `Trapdoor`, **`Rail`** onto sturdy floors), **support-loss popping** of Dust/Torch/Repeater/Comparator/Lever/Button/Rail/Plate when support moves, **Glazed Terracotta** push-only non-stick, **Quasi-Connectivity (QC) + BUD** (including tick-0 direct-vs-BUD ordering), and **2-GT (1-RT) Sticky Piston Block Spitting vs. 3-GT/4-GT Pull-Back** |
-| **Copper Bulb (1.21)** | 0 GT (instant) | Non-conductive upward-diode built-in 1-block rising-edge T-flip-flop; comparator reads 15 when lit, 0 when unlit (directly or through 1 solid block) |
-| **Redstone Lamp** | 0 GT ON, **4 GT OFF** | Exact asymmetric turn-off delay |
-| **Target Block** | 0 GT (instant) | Conductive dust-redirecting block; `power` BlockState property is strictly projectile-only (stays `0` under redstone dust, never falsely triggers Observers) |
-| **Hopper** | 8 GT (4 RT) transfer | Locks immediately when powered (`enabled` state triggers Observer; item transfers do not); enables authentic Etho Hopper Clocks |
-| **Dropper** | 4 GT fire delay | QC-enabled rising-edge item transfer into adjacent containers/droppers |
-| **Powered / Activator Rail** | 0 GT (instant) | Instant 9-block line propagation + Observer trigger; pushable by pistons onto sturdy floors |
-| **Note Block / Trapdoor** | 0 GT (instant) | Clean state toggle for Observer triggers & BUD updates; both movable by pistons |
+| **Redstone Dust** | 0 GT (instant) | `0..15` decay, auto-connection, dot/cross, target/observer-back redirect, sturdy-top climb bending, upward diode |
+| **Redstone Torch** | 2 GT (1 RT) | Strongly powers block above; turns off when attached block is powered (supports Target/Observer); burnout on ≥8 turn-offs in 60 GT (recovers after 160 GT) |
+| **Repeater** | 2/4/6/8 GT | Restores 15; side-locking by powered diodes ONLY; pulse lengthening; priority `-3/-2/-1` |
+| **Comparator** | 2 GT | `Compare` & `Subtract`; reads containers/analog blocks directly OR through a solid conductor (overridden iff solid power == 15 on Java; container always wins on Bedrock); reads **`ItemFrame` / `GlowItemFrame`** rotation (`1..8`) directly or through a solid wall |
+| **Shelf (Java 1.21.9–26.1)** | `0..7` (3-bit) | Exact 3-bit binary comparator encoding: `slot0*1 + slot1*2 + slot2*4`; interacted with by **Copper Golems** |
+| **Copper Chest & Copper Bulb** | `0..15` / `0\|15` | All 8 oxidation/wax variants; Copper Bulb is non-conductive T-flip-flop; Copper Chest holds 27 slots and feeds Copper Golems |
+| **Beehive / Bee Nest** | `0..5` | Exact `honey_level` (`0..5`) analog comparator output |
+| **Chiseled Bookshelf** | `1..6` | Last-interacted slot (`1..6`, `0` when empty) |
+| **Decorated Pot** | `0..15` | Single-stack fill comparator output; shatters cleanly on **Wind Charge** / projectile impact |
+| **Jukebox** | `1..15` | Full disc-ID analog comparator table (`13`→1, `cat`→2, ..., `pigstep`→13, `otherside`→14, `5`/`relic`/`creator`/`precipice`/`tears`→15) |
+| **Cake / Candle Cake** | `2..14` | `(7 - bites) * 2` (`14` full down to `2` last slice) |
+| **Respawn Anchor / End Portal Frame** | `0/3/7/11/15` · `0\|15` | Exact `charges` mapping (`0, 3, 7, 11, 15`) and `eye=true` (`15`) |
+| **Cauldron / Composter / Lectern** | `0..3` · `0..8` · `1..15` | Water/Powder Snow/Lava levels, Composter layers (`0..8`), Lectern page ratio |
+| **Observer** | 2 GT delay, 2 GT pulse | BlockState-only detection; silent clear on piston pull while powered; priority `-1` into diodes |
+| **Piston / Sticky Piston** | Block Event + 2 GT B36 | 12-block push limit; Slime/Honey non-stick; Obsidian/BlockEntity immovability; Glazed Terracotta push-only; QC/BUD; 1-RT (2-GT) sticky block spitting vs. 3/4-GT pull-back |
+| **Note Block (incl. Java 26.1)** | 0 GT | Instrument derived from block underneath (including **Java 26.1 Copper Block → Trumpet**); silenced when non-air sits directly above |
 
-## 4. Multi-Version & Multi-Edition Rule Profiles (`versions.rs`)
+## 4. 12-Era Multi-Version & Multi-Edition Matrix (`versions.rs`)
 
-RSEngineMC models **8 distinct Minecraft editions and historical redstone eras**, with every rule flag live-verified against official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4-redstone_experiments`, and Windows **Bedrock Dedicated Server**):
+RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, lighting, spawning, fluid, chunk-loading, minecart, and Copper Age milestone:
 
-| Version Profile | QC / 1-RT Spit | Comp Side `RedstoneBlock` | Comp Through-Solid 15 Override | Trapdoor Push / NoteBlock Push | Glass Dust / Transp. Climb Bend | Honey / Bulb Wire Cut | Downward Dust Transparent | Soft Inversion / Dust→Piston |
-|---|---|---|---|---|---|---|---|---|
-| `java_beta_1_7` | Yes / Yes | N/A | N/A | Breaks / Blocked | No / No | N/A | Blocked | No / No |
-| `java_1_5` (`1.7.10`) | Yes / Yes | **No** | Yes (`15`) | **Breaks** / **Blocked** | **No** / **No** | N/A | Blocked | No / No |
-| `java_1_8` (`1.8.9`) | Yes / Yes | **No** | Yes (`15`) | **Breaks** / **Blocked** | **No** / **No** | N/A | Blocked | No / No |
-| `java_1_11` (`1.12.2`) | Yes / Yes | **Yes** (1.9+) | Yes (`15`) | **Moves** / **Blocked** | **No** / **No** | N/A | Blocked | No / No |
-| `java_1_16` (`1.16.5`/`1.20.4`) | Yes / Yes | Yes | Yes (`15`) | Moves / **Moves** (1.13+) | **Yes** / **Yes** | Non-cond / N/A | Blocked | No / No |
-| `java_1_21` (`1.21.4`) | Yes / Yes | Yes | Yes (`15`) | Moves / Moves | Yes / Yes | Non-cond / No cut | Blocked | No / No |
-| `java_1_21_exp` (`redstone_experiments`) | Yes / Yes | Yes | Yes (`15`) | Moves / Moves | Yes / Yes | Non-cond / No cut | Blocked | No / No (`experimental_wire_order`) |
-| `bedrock_1_21` (`BDS`) | **No / No** | **No** | **No (container ALWAYS wins!)** | Moves / Moves (+ Chest..Daylight; **Sculk still blocked!**) | Yes / Yes | **Honey conductive+cuts; Bulb cuts!** | **Glass/Bulb/Piston allow; TopSlab/Glowstone block!** | **Yes / Yes** |
+| Profile | Era / Release | Key Rule Highlights |
+|---|---|---|
+| `java_beta_1_7` | Beta 1.7.3 | Classic pistons, QC/1-RT spit, no comparators/observers/waterlogging, `water_light_opacity = 3`, hostile light `<= 7` |
+| `java_1_5` | Redstone Update (`1.5–1.7.10`) | Comparators (no RedstoneBlock side), trapdoors break on push, glass cannot hold dust, `water_light_opacity = 3` |
+| `java_1_8` | Bountiful Update (`1.8.9`) | Slime blocks, Armor Stands, `water_light_opacity = 3`, hostile light `<= 7` |
+| `java_1_11` | Exploration (`1.11–1.12.2`) | Observers, Shulker Boxes, Comparator accepts RedstoneBlock side (1.9+), Trapdoors pushable, `water_light_opacity = 3` |
+| `java_1_13` | Update Aquatic (`1.13–1.15`) | **Waterlogging**, `water_light_opacity = 1`, Bubble Columns, Note Blocks pushable, Trident Killers |
+| `java_1_16` | Nether Update (`1.16–1.17`) | Dust on Glass / transparent climb-bending, Target Blocks, Honey Blocks, Respawn Anchors, hostile light `<= 7` |
+| `java_1_18` | Caves & Cliffs Pt II (`1.18–1.20.4`) | **Hostile mob spawning requires `block_light == 0`!** Powder Snow, Pointed Dripstone, Allays, Chest Boats, Calibrated Sculk |
+| `java_1_21` | Tricky Trials (`1.21.0–1.21.1`) | **Copper Bulbs**, **Auto-Crafter**, **Mace** (Density/Breach/Wind Burst), **Wind Charges**, Breeze/Trial mechanics |
+| `java_1_21_4` | Bundles / Garden Awakens (`1.21.2–1.21.4`) | **Ender Pearl 3×3 chunk loading**, **Nether Portal 300-GT chunk tickets**, 1.21.4 parity |
+| `java_1_21_exp` | 1.21.2+ Experiments | `experimental_wire_order` + **Minecart Improvements** (`minecartMaxSpeed`, ramp launch, `0.99`/`0.98` airborne retention) |
+| `java_26_1` | Copper Age / Tiny Takeover (`1.21.9–26.1`) | **3-bit Binary Shelf**, **Copper Golem**, **Copper Chest**, **Copper Note Block Trumpet**, plus all 1.21.4+ rules |
+| `bedrock_1_21` | Bedrock Dedicated Server | No QC / no 1-RT spit, movable Tile Entities, container always beats solid-15 comparator override, Honey/Bulb cut wire, soft inversion |
 
-## 5. Real Minecraft Blocks, 3D Physics, Fluids, TNT & Wireless Sculk (`physics.rs`)
+## 5. World-Logic Engine: Lighting, Spawning, Crops & Fluid Generators (`world_logic.rs`)
 
-- **Real Minecraft Block Material Properties**: `stone`, `smooth_stone`, `cobblestone`, `deepslate`, `dirt`, `grass_block`, `oak_planks`, `oak_log`, `bricks`, `sandstone`, `quartz_block`, `iron_block`, `gold_block`, `diamond_block`, `netherite_block`, `amethyst_block`, `hay_block`, 16 `*_wool` colors, 16 `*_concrete` colors, `bedrock` (`3.6M` blast resistance), `obsidian`/`crying_obsidian` (`1200`), `ice`/`packed_ice` (`0.98` slipperiness), `blue_ice` (`0.989` slipperiness), `soul_sand`, `magma_block`, `sand`/`red_sand`/`gravel`/`*_concrete_powder`/`anvil`.
-- **Gravity & Falling Blocks**: Exact vanilla loop $v_y \leftarrow v_y - 0.04$, integrate with collision, $v \leftarrow v \times 0.98$; Slime block piston launching; Concrete Powder hardens immediately to Concrete on Water contact; Torch/Slab/Rail breaks landing sand into Item entities.
-- **Fluids (`Water`, `Lava`, `BubbleColumn`)**: 5-GT water flow & 30-GT lava flow; Water+Flowing Lava → **Cobblestone**, Water+Lava Source → **Obsidian**, Falling Water+Lava → **Stone**; Water washes away exposed redstone (`WaterFlood` safety assertion); `SoulSand`/`MagmaBlock` Bubble Columns lift/pull entities and update Observers.
-- **TNT & Explosions**: 80-GT fuse (15-GT chain ignition), spherical raycast blast resistance (`Water` absorbs `-30.0` → **0 block damage underwater**), exposure-scaled directional impulse knockback for real **TNT Cannons**!
-- **Entities, Mobs, Farms & Wireless Sensors**:
-  - **Living Mobs (`MobKind`)**: 12 mob types (`Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Creeper`, `Cow`, `Pig`, `Villager`, `Witch`, `Piglin`, `Enderman`) with authentic hitboxes, HP, fall damage, water push, bubble columns, head-height **Lava Blades** suspended by non-collidable signs, campfires, magma blocks, cactus, entity cramming (`>= 24` mobs), Sheep grass-eating & wool regrowth, Chicken egg-laying, and authentic death loot + `XpOrb` drops.
-  - **Minecart Variants (`MinecartKind`)**: `Normal`, `Hopper` (20 items/sec through-full-block suction + container pull, disabled on powered Activator Rail), `Chest` (27 slots), and `Tnt` (primed by Activator Rail), with **Detector Rail + Comparator** analog fill output (`0..15`), **Powered Rail** braking/bumper-launch/rebound, and bidirectional Hopper ↔ Minecart transfers.
-  - **Technical Entities & Projectiles**: `Item` (stack merging, cactus/lava trash, 6000-GT despawn, low-block hopper pickup), `ArmorStand` (Stone Pressure Plate activation, Slime bounce, water/bubble flow), `Boat` (water float & Blue Ice glide), `Arrow`, `Trident` (piston **Trident Killers** dealing 8 dmg), `Egg` (hatching baby Chickens), `Snowball`, `EnderPearl` (bubble-column stasis buoyancy), `XpOrb`, and `FallingBlock`.
-  - **Dispensers, Droppers & 1.21 Auto-Crafter**: 9-slot inventory-driven `Dispenser` (shears, bone meal, water/lava/empty buckets, shulker placement, TNT, projectiles, minecarts, boats, armor stands, spawn eggs), `Dropper` (into containers/minecarts + solid-block upward elevator), and Minecraft 1.21 **Auto-Crafter** (even-fill hopper distribution across unlocked slots + 3×3/2×2/1×1 recipes).
-  - **World Sensors**: `PressurePlate` (`Wood`/`Stone`/`LightWeighted`/`HeavyWeighted`), `Tripwire`, `DaylightDetector` (`world_time` 0..24000), and **`SculkSensor` / `CalibratedSculkSensor`** (frequencies `1..15`, 8/16-block radius, **3D Wool line-of-sight occlusion**).
+- **Flat `Vec<u8>` 16-Bucket Radix-BFS Light Engine**:
+  - Exact block-light emission (`0..15`, e.g., Lantern/Glowstone/SeaLantern/Lava/Lit Bulb = `15`, Regular Torch = `14`, Redstone Torch = `7`, Magma = `3`) and sky-light darkening by `time_of_day` (`0..24000`), `weather` (`clear`/`rain`/`thunder`), and `dimension` (`overworld`/`nether`/`end`).
+  - **Tinted Glass** (`opacity = 15`, blocks sky & block light while visually transparent), **Water** (`opacity = 3` pre-1.13, `1` in 1.13+), Waterlogged blocks, Bottom Slabs, Trapdoors, Leaves.
+- **Mojang Mob-Spawning Analyzer**:
+  - Version-exact thresholds (`block_light == 0` in 1.18+ vs `<= 7` pre-1.18; Nether Fortress Blazes/Wither Skeletons `<= 11`; Slime Chunks `y < 40`).
+  - **Creeper-Only Farms**: Open-air height `1.8125` under top Trapdoor admits Creepers (`1.7` tall) while excluding Zombies/Skeletons (`1.95` tall) and Endermen (`2.9` tall).
+  - **Spider Blocking**: 3×3 carpet grid eliminates `1.4`-wide Spider spawns (`spider_allowed_cells = 0`).
+  - **Wither Rose Spawning**: Only Wither Skeletons spawn directly on Wither Roses (filtered out for other mobs).
+  - **24 / 32 / 128-Block Player Spheres** & **Heightmap `LC` Rate Formula** (quantifies exact spawn rate gain from lowering roofs and reports exterior roof `leak_spawn_cells`).
+- **World-Logic Hill-Climber (`optimize_world_logic`)**:
+  - `Objective::SpawnProof`: Places minimal non-redstone `lantern` / `stone_brick_slab` / `gray_carpet` blocks to achieve 0 spawnable dark cells and prunes redundant placements.
+  - `Objective::MobFarm`: Seals exterior roof leaks with bottom slabs and maximizes analytical `estimated_spawns_per_hour`.
+- **Crops, Plants & Environment**: Farmland hydration (4-block water radius), exact alternating-row **2× crop growth bonus**, Grass spread/decay, Ice melt at `block_light >= 11`, Undead sunlight burn (`can_see_sky`), Copper 4-block oxidation spacing, and Water/Lava Cobblestone/Stone/Obsidian generators.
 
-## 6. Live-Verified Multi-Version Mojang Parity & Differential Fuzzing
+## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
 
-Every core redstone, analog, sequential, Observer, Piston/Slime/Honey, historical Java, and Bedrock Edition mechanic has been differentially verified **live against official Mojang server binaries**:
+- **23 Living Mob Types (`MobKind`)**:
+  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Creeper`, `Cow`, `Pig`, `Villager`, `Witch`, `Piglin`, `Enderman`, `Spider`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `Shulker`, `Cat`, `SnowGolem`, `ZombifiedPiglin`, `Stray`.
+  - **Technical Mob AI & Interactions**:
+    - **Copper Golem**: Picks items from `CopperChest` and sorts into matching containers or open 3-slot `Shelf` blocks.
+    - **Allay**: Collects matching dropped items and delivers toward playing Note Blocks.
+    - **Villager Panic → Iron Golem Summoning**: Panicked Villager near hostile mob summons an Iron Golem on a 600-GT cooldown.
+    - **Cat Fear / Turtle Egg Lure / Snow Golem & Iron Golem Bait / Piglin 120-GT Gold Bartering**.
+    - **Shulker**: Anchored to block (`0` explosion/wind knockback) for shulker farms and bullet mechanics.
+    - **Powder Snow**: Freezes mobs (deals frost damage + converts `Skeleton → Stray`).
+    - **Water Damage**: Damages `Blaze`, `SnowGolem`, and `Enderman`; Snowballs deal `3.0` damage vs Blazes.
+- **Mace Tactics, Wind Charges & Entity Cramming**:
+  - **Exact 1.21+ Mace Smash Formula**: Base `6.0` + for `fall_distance > 1.5`: `4/blk` (first 3), `2/blk` (next 5), `1/blk` (`> 8`), plus **Density I–V** (`+0.5 * level * fall_distance`), **Breach I–IV** (`-15%/lvl` armor bypass in `CombatRules.getDamageAfterAbsorb`), and **Wind Burst I–III** (`vy = 1.2 / 1.75 / 2.2`) with altitude-protected fall reset (`wind_launch_y`).
+  - **Wind Charges**: Zero-drag (`1.0`), 200-GT max flight, self-launch / mob knockback, toggles Wooden Doors/Trapdoors/Fence Gates, Copper Bulbs, Levers, Buttons, rings Bells, extinguishes Candles, shatters Decorated Pots & Chorus Flowers — and **never** toggles Iron Doors/Trapdoors.
+  - **24-Entity Cramming + Climbable Anti-Cramming**: Deals `6.0` cramming damage/tick when `> 24` collidable entities share a block (including 24 Minecarts!), **disabled** while standing inside `ladder`, `vine`, `scaffolding`, `weeping_vines`, or `twisting_vines`.
+  - **Gravity Crush & Hazards**: Falling **Anvil** and hanging **Pointed Dripstone** deal `2 * (fall_dist - 1)` (capped at `40.0`); landing on upward Pointed Dripstone doubles fall damage; **Wither Rose** applies Wither damage; **Sweet Berry Bush** slows and damages moving mobs; head-height **Lava Blades** suspended by signs preserve 100% of dropped loot.
+- **Ender Pearls, Nether Portals, Waterlogging & Transport**:
+  - **Ender Pearls**: Swept FTL raycast collision (supports FTL pearl cannons with exact entity eye-height `+0.2125` explosion vectors!), Bubble Column stasis buoyancy, `VIB_TELEPORT` frequency 4, and **Java 1.21.2+ 3×3 Chunk Ticket loading**.
+  - **Nether Portal Chunk Loader**: Entity/item crossing activates a **300-GT 3×3 Chunk Ticket** with outside-only cooldown so portal loops stay permanently loaded.
+  - **1.13+ Waterlogging**: Face-aware outflow (respects solid faces of slabs/stairs/trapdoors), Java self-contained waterlogged leaves, flowing water drain when sources are removed, and underwater blast immunity (`-30.0` ray absorption).
+  - **Minecarts, Chest Boats & Edge Alignment**: All 10 `RailAxis` shapes (curves + ascending slopes), sub-stepped high-speed rail physics + ramp launch + airborne momentum (`0.99`/`0.98` experimental, `0.95` classic), **Stacked TNT Minecart 0-GT Instant Detonation** (fall `>= 3`, wall crash, stacked cart, lava), **0.875 Honey/Chest Edge Item Alignment** flush-snapped in `move_entity_with_collisions` for adjacent Hopper AABB suction on Blue Ice highways, and **4-Hopper Chest Boat Unloader** (`36,000 items/hr`).
 
-- **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%, 0 mismatches)** across **8 official Mojang server configurations**:
-  - `Java 1.7.10` (`java_1_5`): **33/33**
-  - `Java 1.8.9` (`java_1_8`): **35/35**
-  - `Java 1.12.2` (`java_1_11`): **37/37**
-  - `Java 1.16.5` (`java_1_16`): **42/42**
-  - `Java 1.20.4` (`java_1_16`): **43/43**
-  - `Java 1.21.4` (`java_1_21`): **48/48**
-  - `Java 1.21.4 + redstone_experiments` (`java_1_21_exp`): **48/48**
-  - `Bedrock Dedicated Server` (`bedrock_1_21`): **81/81**
-- **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)** on both Mojang `server-1.21.4.jar` (`java_1_21`) AND `server-1.21.4.jar` with `redstone_experiments` (`java_1_21_exp`).
-- **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 randomized 3D circuits 100% cell-exact (`13,754` blockstates & 3D voxels checked, 0 mismatches)** across Static (`60/60`), Dynamic Pistons/Slime/Honey/Rails (`50/50`), and Extreme Chaos Observers/2-GT/3-GT/4-GT pulses (`100/100`).
-- **Out-of-Scope World Engine Quirks** (intentionally not modeled in the isolated simulator): chunk-border loading/unloading, Java `StackOverflowError` update suppression, and autonomous A* hostile mob pathfinding. (`java_beta_1_7` predates `/setblock` commands so its rule flags are derived from the live-verified `1.7.10` baseline minus 1.5–1.7 additions.)
+## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
+
+- **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
+- **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
+- **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
+- **Automated Regression Suites**: **39/39 Rust release tests**, **10/10 WebAssembly + Browser NBT suites**, and **21/21 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

@@ -59,6 +59,16 @@ pub enum TrialAssertion {
         max_count: usize,
         at_gt: u64,
     },
+    PearlTeleported {
+        name: String,
+        min_count: usize,
+        at_gt: u64,
+    },
+    LoadedChunksMin {
+        name: String,
+        min_chunks: usize,
+        at_gt: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +132,9 @@ fn apply_trial_action(sim: &mut Simulator, action: &TimelineAction) {
         }
         TimelineAction::SpawnEntity { entity } => {
             sim.spawn_entity_live(entity.clone());
+        }
+        TimelineAction::SetEnvironment { env } => {
+            sim.set_environment(env.clone());
         }
     }
 }
@@ -290,6 +303,42 @@ pub fn run_single_trial(
                             t,
                             name.clone(),
                             format!("circuit still active/oscillating at GT {}", t),
+                        ));
+                    }
+                }
+                TrialAssertion::PearlTeleported {
+                    name,
+                    min_count,
+                    at_gt,
+                } if *at_gt == t => {
+                    if sim.pearl_teleports.len() < *min_count {
+                        fail = Some((
+                            t,
+                            name.clone(),
+                            format!(
+                                "pearl_teleports={} (expected >= {}) at GT {}",
+                                sim.pearl_teleports.len(),
+                                min_count,
+                                t
+                            ),
+                        ));
+                    }
+                }
+                TrialAssertion::LoadedChunksMin {
+                    name,
+                    min_chunks,
+                    at_gt,
+                } if *at_gt == t => {
+                    if sim.loaded_chunks.len() < *min_chunks {
+                        fail = Some((
+                            t,
+                            name.clone(),
+                            format!(
+                                "loaded_chunks={} (expected >= {}) at GT {}",
+                                sim.loaded_chunks.len(),
+                                min_chunks,
+                                t
+                            ),
                         ));
                     }
                 }

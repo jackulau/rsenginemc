@@ -1,4 +1,5 @@
 use crate::types::*;
+use crate::versions::MinecraftVersion;
 
 /// Built-in catalog of verified, vanilla-accurate Minecraft Java Edition 1.21+ circuits
 /// spanning combinational logic, analog comparator math, sequential flip-flops/latches,
@@ -45,6 +46,13 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("bonemeal_bamboo_farm", "Automatic Bonemeal Bamboo Farm (Bonemeal Dispenser + Observer + Piston Harvester + Hopper Minecart)"),
         ("dropper_item_elevator", "Auto-Clocked Dropper + Soul Sand Bubble Column + Blue Ice Highway Item Elevator"),
         ("auto_crafter_iron_blocks", "Minecraft 1.21 Auto-Crafter Iron Ingot -> Iron Block Compactor (SS=9 Comparator Trigger)"),
+        ("creeper_trapdoor_farm", "Creeper-Only Trapdoor & Carpet Mob Farm (Tinted Glass, 21 Creeper cells, 0 Spider/Zombie/Roof leaks)"),
+        ("cobblestone_generator", "Zero-Loop Automatic Cobblestone Generator & Horizontal Piston Extruder"),
+        ("daylight_sensor_lamp", "Sky-Light & Weather-Aware Automatic Dusk/Night/Thunder Streetlamp"),
+        ("cactus_auto_farm", "100% Redstone-Less Passive Cactus Farm (Sand + Iron Bars Break Post + Water Canal)"),
+        ("ender_pearl_stasis_chamber", "Ender Pearl Stasis Chamber & Java 1.21.2+ Chunk Loader (Soul Sand Bubble Column + Trapdoor Trigger)"),
+        ("copper_age_wind_shelf_sorter", "Java 1.21.9–26.1 Wind Charge Wireless Copper Bulb + Copper Golem & Shelf 3-Bit Binary Sorter"),
+        ("mace_wind_cramming_trap", "Java 1.21+ Wind Charge + 24-Minecart Cramming Pit + Vine Anti-Cramming + Falling Anvil/Dripstone + Wither Rose Trap"),
     ]
 }
 
@@ -90,6 +98,13 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "bonemeal_bamboo_farm" => Ok(build_bonemeal_bamboo_farm()),
         "dropper_item_elevator" => Ok(build_dropper_item_elevator()),
         "auto_crafter_iron_blocks" => Ok(build_auto_crafter_iron_blocks()),
+        "creeper_trapdoor_farm" => Ok(build_creeper_trapdoor_farm()),
+        "cobblestone_generator" => Ok(build_cobblestone_generator()),
+        "daylight_sensor_lamp" => Ok(build_daylight_sensor_lamp()),
+        "cactus_auto_farm" => Ok(build_cactus_auto_farm()),
+        "ender_pearl_stasis_chamber" => Ok(build_ender_pearl_stasis_chamber()),
+        "copper_age_wind_shelf_sorter" => Ok(build_copper_age_wind_shelf_sorter()),
+        "mace_wind_cramming_trap" => Ok(build_mace_wind_cramming_trap()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1226,56 +1241,73 @@ pub fn build_iron_golem_farm_killchamber() -> Circuit {
     let mut c = Circuit::new("iron_golem_farm_killchamber");
     let custom = |id: &str| Block::custom(id, BTreeMap::new());
 
-    fill_floor(&mut c, 0, 0, 7, 2);
+    fill_floor(&mut c, 0, 0, 7, 4);
 
-    // Layer y=1: Collection Chest + 2 Hoppers + Stone Bricks flume floor + Glass side walls
+    // Layer y=1: Collection Chest at (0,1,1) + 3-wide vanilla Hopper floor (z=1..=3) for 1.4-wide Iron Golem!
     c.set(Pos::new(0, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
     c.set_inventory(Pos::new(0, 1, 1), Inventory::new(27));
+    c.set(Pos::new(0, 1, 2), custom("stone_bricks"));
+    c.set(Pos::new(0, 1, 3), custom("stone_bricks"));
+    // Front row x=1 funnels North into (1,1,1) -> West into Chest (0,1,1)
     c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
     c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
-    c.set(Pos::new(2, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
-    c.set_inventory(Pos::new(2, 1, 1), Inventory::new(5));
-    for x in 3..=6 {
-        c.set(Pos::new(x, 1, 1), custom("stone_bricks"));
+    c.set(Pos::new(1, 1, 2), Block::Hopper { facing: Dir::North, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 2), Inventory::new(5));
+    c.set(Pos::new(1, 1, 3), Block::Hopper { facing: Dir::North, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 3), Inventory::new(5));
+    // Second row x=2 funnels West into x=1
+    for z in 1..=3 {
+        c.set(Pos::new(2, 1, z), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+        c.set_inventory(Pos::new(2, 1, z), Inventory::new(5));
+        for x in 3..=7 {
+            c.set(Pos::new(x, 1, z), custom("stone_bricks"));
+        }
     }
-    c.set(Pos::new(7, 1, 1), custom("stone_bricks"));
 
-    // Glass viewing walls along z=0 and z=2 (y=1..=4) + stone brick end walls
+    // Glass viewing walls along z=0 and z=4 (y=1..=4) + stone brick end walls (true 3-wide channel!)
     for x in 0..=7 {
         for y in 1..=4 {
             c.set(Pos::new(x, y, 0), if x == 0 || x == 7 { custom("stone_bricks") } else { Block::Glass });
-            c.set(Pos::new(x, y, 2), if x == 0 || x == 7 { custom("stone_bricks") } else { Block::Glass });
+            c.set(Pos::new(x, y, 4), if x == 0 || x == 7 { custom("stone_bricks") } else { Block::Glass });
         }
     }
     for y in 2..=4 {
-        c.set(Pos::new(0, y, 1), custom("stone_bricks"));
-        c.set(Pos::new(7, y, 1), custom("stone_bricks"));
+        for z in 1..=3 {
+            c.set(Pos::new(0, y, z), custom("stone_bricks"));
+            c.set(Pos::new(7, y, z), custom("stone_bricks"));
+        }
     }
 
-    // Layer y=2: Water stream flowing West from (6,2,1) -> (1,2,1) pushing Iron Golem onto Hoppers!
-    for (i, x) in (1..=6).rev().enumerate() {
-        c.set(Pos::new(x, 2, 1), Block::Fluid { kind: FluidKind::Water, level: i as u8 });
+    // Layer y=2: 3-wide Water flume flowing West from x=6 -> x=1 pushing Iron Golem cleanly onto Hoppers!
+    for z in 1..=3 {
+        for (i, x) in (1..=6).rev().enumerate() {
+            c.set(Pos::new(x, 2, z), Block::Fluid { kind: FluidKind::Water, level: i as u8 });
+        }
     }
 
-    // Layer y=3: Oak Signs at (1,3,1) and (2,3,1) suspend Lava Blade cleanly above feet while non-collidable!
-    c.set(Pos::new(1, 3, 1), custom("oak_sign"));
-    c.set(Pos::new(2, 3, 1), custom("oak_sign"));
+    // Layer y=3: Oak Signs at x=1..=2, z=1..=3 suspend Lava Blade cleanly above feet while non-collidable!
+    for z in 1..=3 {
+        c.set(Pos::new(1, 3, z), custom("oak_sign"));
+        c.set(Pos::new(2, 3, z), custom("oak_sign"));
+    }
 
-    // Layer y=4: Lava Blade at (1,4,1) + Oak Sign at (2,4,1) holds lava laterally while letting the 2.7-tall Golem walk right into it!
-    c.set(Pos::new(1, 4, 1), Block::Fluid { kind: FluidKind::Lava, level: 0 });
-    c.set(Pos::new(2, 4, 1), custom("oak_sign"));
+    // Layer y=4: 3-wide Lava Blade at x=1 + Oak Signs at x=2 hold lava laterally while letting the 2.7-tall Golem walk in!
+    for z in 1..=3 {
+        c.set(Pos::new(1, 4, z), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+        c.set(Pos::new(2, 4, z), custom("oak_sign"));
+    }
 
-    // Interactive Golem Spawner Dispenser on East wall (6,4,1) + SPAWN lever!
-    c.set(Pos::new(6, 4, 1), Block::Dispenser { facing: Dir::Down, payload: DispenserPayload::Items, items: 4, triggered: false });
+    // Interactive Golem Spawner Dispenser centered at (6,4,2) + SPAWN lever!
+    c.set(Pos::new(6, 4, 2), Block::Dispenser { facing: Dir::Down, payload: DispenserPayload::Items, items: 4, triggered: false });
     let mut spawner_inv = Inventory::new(9);
     spawner_inv.set_slot(0, Some(ItemStack::new("iron_golem_spawn_egg", 4)));
-    c.set_inventory(Pos::new(6, 4, 1), spawner_inv);
-    c.set(Pos::new(6, 5, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set_inventory(Pos::new(6, 4, 2), spawner_inv);
+    c.set(Pos::new(6, 5, 2), Block::Lever { attached: Dir::Down, powered: false });
 
-    // Initial Iron Golem in the water flume heading straight into the Lava Blade!
-    c.entities.push(Entity::new_mob(1, [5.5, 2.02, 1.5], [0.0, 0.0, 0.0], MobKind::IronGolem));
+    // Initial Iron Golem centered in the 3-wide water flume (1.4-wide hitbox clears both glass walls!)
+    c.entities.push(Entity::new_mob(1, [5.5, 2.02, 2.5], [0.0, 0.0, 0.0], MobKind::IronGolem));
 
-    c.add_input("SPAWN", Pos::new(6, 5, 1), PortKind::Digital);
+    c.add_input("SPAWN", Pos::new(6, 5, 2), PortKind::Digital);
     c.add_output("IRON_CHEST_SS", Pos::new(0, 1, 1), PortKind::Analog);
     c
 }
@@ -1502,5 +1534,483 @@ pub fn build_auto_crafter_iron_blocks() -> Circuit {
     c.add_input("PAUSE", Pos::new(1, 1, 0), PortKind::Digital);
     c.add_output("BLOCKS_SS", Pos::new(2, 1, 0), PortKind::Analog);
     c.add_output("CRAFTER_SS", Pos::new(2, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Creeper-Only Trapdoor & Carpet Mob Farm (Tinted Glass viewing wall, 21 Creeper-only cells, 0 Zombie/Skeleton/Spider, 0 roof leaks!)
+pub fn build_creeper_trapdoor_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("creeper_trapdoor_farm");
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([30.5, 4.0, 3.5]),
+        slime_chunk: false,
+        nether_fortress: false,
+        light_floor_y: Some(0),
+        random_tick_speed: 3,
+        minecart_max_speed: None,
+    });
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    let mut td_props = BTreeMap::new();
+    td_props.insert("half".into(), "top".into());
+    td_props.insert("open".into(), "false".into());
+    td_props.insert("facing".into(), "north".into());
+    let ceil_trapdoor = || Block::custom("spruce_trapdoor", td_props.clone());
+    let mut slab_props = BTreeMap::new();
+    slab_props.insert("type".into(), "bottom".into());
+    let bottom_slab = || Block::custom("stone_brick_slab", slab_props.clone());
+
+    // Y=0 foundation + Hopper -> Barrel
+    fill_floor(&mut c, 0, 0, 8, 6);
+    c.set(Pos::new(7, 0, 5), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(7, 0, 5), Inventory::new(5));
+    c.set(Pos::new(8, 0, 5), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(8, 0, 5), Inventory::new(27));
+
+    // Y=1 Hopper Minecart collection under Magma kill floor
+    c.set(Pos::new(7, 1, 5), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    for p in [Pos::new(6, 1, 5), Pos::new(8, 1, 5), Pos::new(7, 1, 4), Pos::new(7, 1, 6)] {
+        c.set(p, brick());
+    }
+
+    // Y=2 canal floor + Magma kill block
+    for x in 1..=8 {
+        for z in 0..=6 {
+            c.set(Pos::new(x, 2, z), brick());
+        }
+    }
+    c.set(Pos::new(7, 2, 5), Block::solid_mat(Material::MagmaBlock));
+
+    // Y=3 spawn platform + perimeter + sunken water flush canal along X=7
+    for x in 1..=8 {
+        for z in 0..=6 {
+            c.set(Pos::new(x, 3, z), brick());
+        }
+    }
+    for (i, z) in (1..=5).enumerate() {
+        c.set(Pos::new(7, 3, z), Block::Fluid { kind: FluidKind::Water, level: i as u8 });
+    }
+
+    // Y=4 dark chamber walls + Tinted Glass south viewing wall + 4 Spider-blocking Carpets
+    for z in 0..=6 {
+        c.set(Pos::new(1, 4, z), brick());
+        c.set(Pos::new(8, 4, z), brick());
+    }
+    for x in 2..=7 {
+        c.set(Pos::new(x, 4, 0), brick());
+        c.set(Pos::new(x, 4, 6), Block::solid_mat(Material::TintedGlass));
+    }
+    c.set(Pos::new(1, 4, 3), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut disp_inv = Inventory::new(9);
+    disp_inv.set_slot(0, Some(ItemStack::new("creeper_spawn_egg", 4)));
+    c.set_inventory(Pos::new(1, 4, 3), disp_inv);
+    c.set(Pos::new(0, 4, 3), Block::Lever { attached: Dir::East, powered: false });
+    for &(cx, cz) in &[(3, 2), (5, 2), (3, 4), (5, 4)] {
+        c.set(Pos::new(cx, 4, cz), Block::custom("gray_carpet", BTreeMap::new()));
+    }
+
+    // Y=5 walls + top-half ceiling trapdoors (1.8125 clearance -> Creeper ONLY!)
+    for z in 0..=6 {
+        c.set(Pos::new(1, 5, z), brick());
+        c.set(Pos::new(8, 5, z), brick());
+    }
+    for x in 2..=7 {
+        c.set(Pos::new(x, 5, 0), brick());
+        c.set(Pos::new(x, 5, 6), Block::solid_mat(Material::TintedGlass));
+        for z in 1..=5 {
+            c.set(Pos::new(x, 5, z), ceil_trapdoor());
+        }
+    }
+
+    // Y=6 light-tight roof + Y=7 spawn-proof bottom slab cap (0 roof leaks!)
+    for x in 1..=8 {
+        for z in 0..=6 {
+            c.set(Pos::new(x, 6, z), brick());
+            c.set(Pos::new(x, 7, z), bottom_slab());
+        }
+    }
+
+    // Hopper Minecart + initial Creeper being flushed to Magma kill chamber
+    c.entities.push(Entity::new_minecart(1, [7.5, 1.0625, 5.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Hopper));
+    c.entities.push(Entity::new_mob(2, [7.5, 3.05, 1.5], [0.0, 0.0, 0.0], MobKind::Creeper));
+
+    c.add_input("SPAWN", Pos::new(0, 4, 3), PortKind::Digital);
+    c.add_output("GUNPOWDER_SS", Pos::new(8, 0, 5), PortKind::Analog);
+    c
+}
+
+/// Zero-Loop Automatic Cobblestone Generator & Horizontal Piston Extruder (Java b1.7–26.1 & Bedrock)!
+/// Top-fed Lava `(2,3,3)` drops into `(2,2,3)` beside stepped-pit Water `(2,2,2)->(2,1,2)`, forming
+/// Cobblestone without turning the source to Obsidian. A Repeater detector at `(2,2,4)` strongly
+/// powers newly formed Cobblestone, energizing Dust directly underneath at `(2,1,3)` -> Repeater ->
+/// Horizontal Piston `(1,2,3)` facing East (zero QC latch!), extruding a 12-block Cobblestone bar!
+pub fn build_cobblestone_generator() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("cobblestone_generator");
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    fill_floor(&mut c, 0, 0, 6, 5);
+    c.set(Pos::new(2, 0, 2), Block::Air); // stepped water drain pocket
+    c.set(Pos::new(2, -1, 2), brick()); // floor plug sealing the drain pocket so water never leaks below y=0!
+
+    // Y=1: Solid support + stepped water pit at (2,1,2)->(2,0,2) + underside Cobble detector Dust->Repeater->Solid
+    c.set(Pos::new(0, 1, 3), Block::solid());
+    c.set(Pos::new(1, 1, 3), Block::Repeater { facing: Dir::West, delay: 2, powered: false, locked: false });
+    c.set(Pos::new(2, 1, 3), Block::dust());
+    for &(x, z) in &[(2, 1), (1, 2), (3, 2), (2, 4), (2, 5)] {
+        c.set(Pos::new(x, 1, z), brick());
+    }
+
+    // Y=2: Water source (2,2,1) -> (2,2,2) -> pit (2,1,2); Piston (1,2,3) pushes East into (3..6,2,3)
+    c.set(Pos::new(0, 2, 3), Block::dust());
+    c.set(Pos::new(1, 2, 3), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+    c.set(Pos::new(2, 2, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(2, 2, 4), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(2, 2, 5), Block::Lever { attached: Dir::Down, powered: true });
+    for &(x, z) in &[(2, 0), (1, 1), (1, 2)] {
+        c.set(Pos::new(x, 2, z), brick());
+    }
+    for &(x, z) in &[(3, 1), (3, 2)] {
+        c.set(Pos::new(x, 2, z), Block::Glass);
+    }
+
+    // Y=3: Top-fed Lava chamber at (2,3,3) ringed by Glass so players can see Lava drop onto the Cobble cell!
+    c.set(Pos::new(2, 3, 3), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    for &(x, z) in &[(1, 3), (3, 3), (2, 2), (2, 4)] {
+        c.set(Pos::new(x, 3, z), Block::Glass);
+    }
+
+    c.add_input("AUTO", Pos::new(2, 2, 5), PortKind::Digital);
+    c.add_output("PISTON", Pos::new(1, 2, 3), PortKind::Digital);
+    c.add_output("COBBLE_1", Pos::new(3, 2, 3), PortKind::BlockState);
+    c.add_output("COBBLE_2", Pos::new(4, 2, 3), PortKind::BlockState);
+    c
+}
+
+/// Sky-Light & Weather-Aware Automatic Dusk / Night / Thunder Streetlamp!
+pub fn build_daylight_sensor_lamp() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("daylight_sensor_lamp");
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    for x in 0..=6 {
+        for z in 0..=2 {
+            c.set(
+                Pos::new(x, 0, z),
+                if z == 1 { brick() } else { Block::solid_mat(Material::GrassBlock) },
+            );
+        }
+    }
+    c.set(Pos::new(0, 1, 1), Block::DaylightDetector { inverted: true, power: 0 });
+    c.set(Pos::new(1, 1, 1), Block::dust());
+    c.set(Pos::new(2, 1, 1), Block::dust());
+    c.set(Pos::new(3, 1, 1), Block::dust());
+    c.set(Pos::new(4, 1, 1), Block::Glass);
+    c.set(Pos::new(5, 1, 1), brick());
+    c.set(Pos::new(6, 1, 1), Block::custom("oak_fence", BTreeMap::new()));
+    c.set(Pos::new(4, 2, 1), Block::dust());
+    c.set(Pos::new(5, 2, 1), Block::Glass);
+    c.set(Pos::new(6, 2, 1), Block::custom("oak_fence", BTreeMap::new()));
+    c.set(Pos::new(5, 3, 1), Block::dust());
+    c.set(Pos::new(6, 3, 1), Block::Lamp { lit: false });
+    let mut sp = BTreeMap::new();
+    sp.insert("type".into(), "bottom".into());
+    c.set(Pos::new(6, 4, 1), Block::custom("stone_brick_slab", sp));
+
+    c.add_output("SENSOR_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c.add_output("THRESHOLD_SS", Pos::new(5, 3, 1), PortKind::Analog);
+    c.add_output("LAMP", Pos::new(6, 3, 1), PortKind::Digital);
+    c
+}
+
+/// 100% Redstone-Less Passive Cactus Farm (Sand + Iron Bars Break Post + Water Canal -> Hopper -> Barrel)!
+pub fn build_cactus_auto_farm() -> Circuit {
+    use crate::storage::Inventory;
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("cactus_auto_farm");
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: None,
+        slime_chunk: false,
+        nether_fortress: false,
+        light_floor_y: Some(0),
+        random_tick_speed: 4096, // Deterministic fast growth for instant farm verification!
+        minecart_max_speed: None,
+    });
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    fill_floor(&mut c, 0, 0, 8, 4);
+
+    for x in 0..=7 {
+        for z in 0..=4 {
+            c.set(Pos::new(x, 1, z), brick());
+        }
+    }
+    c.set(Pos::new(6, 1, 3), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(6, 1, 3), Inventory::new(5));
+    c.set(Pos::new(7, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 1, 3), Inventory::new(27));
+
+    // Y=2 walls, sand planting pads, and flowing water stream along Z=3
+    for x in 0..=7 {
+        c.set(Pos::new(x, 2, 0), brick());
+    }
+    for z in 0..=4 {
+        c.set(Pos::new(0, 2, z), brick());
+        c.set(Pos::new(7, 2, z), brick());
+    }
+    for x in 1..=6 {
+        c.set(Pos::new(x, 2, 1), brick());
+        c.set(Pos::new(x, 2, 2), brick());
+        c.set(Pos::new(x, 2, 4), Block::Glass);
+        c.set(Pos::new(x, 2, 3), Block::Fluid { kind: FluidKind::Water, level: (x - 1) as u8 });
+    }
+    c.set(Pos::new(2, 2, 2), Block::Falling { kind: GravityKind::Sand });
+    c.set(Pos::new(4, 2, 2), Block::Falling { kind: GravityKind::Sand });
+
+    // Y=3 & Y=4 enclosure + base Cacti + Iron Bar break posts
+    for y in 3..=4 {
+        for x in 0..=7 {
+            c.set(Pos::new(x, y, 0), brick());
+        }
+        for z in 0..=4 {
+            c.set(Pos::new(0, y, z), brick());
+            c.set(Pos::new(7, y, z), brick());
+        }
+        for x in 1..=6 {
+            c.set(Pos::new(x, y, 4), Block::Glass);
+        }
+    }
+    let mut cp = BTreeMap::new();
+    cp.insert("age".into(), "0".into());
+    c.set(Pos::new(2, 3, 2), Block::custom("cactus", cp.clone()));
+    c.set(Pos::new(4, 3, 2), Block::custom("cactus", cp));
+    c.set(Pos::new(2, 4, 1), Block::custom("iron_bars", BTreeMap::new()));
+    c.set(Pos::new(4, 4, 1), Block::custom("iron_bars", BTreeMap::new()));
+
+    c.add_output("BARREL_SS", Pos::new(7, 1, 3), PortKind::Analog);
+    c.add_output("HOPPER_SS", Pos::new(6, 1, 3), PortKind::Analog);
+    c
+}
+
+/// Ender Pearl Stasis Chamber & Java 1.21.2+ Chunk Loader!
+/// Soul Sand Bubble Column floats an Ender Pearl cleanly beneath an open Trapdoor (keeping a 3x3 chunk ticket loaded in 1.21.2+).
+/// Flipping `TRIGGER` closes the Trapdoor, immediately colliding with the pearl and triggering teleport!
+pub fn build_ender_pearl_stasis_chamber() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("ender_pearl_stasis_chamber").with_version(MinecraftVersion::Java1_21_4);
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    fill_floor(&mut c, 0, 0, 5, 4);
+
+    // Soul Sand base at (2, 1, 2) + 3-block tall water column (Y=2..=4) enclosed in Glass
+    c.set(Pos::new(2, 1, 2), Block::solid_mat(Material::SoulSand));
+    for y in 2..=4 {
+        c.set(Pos::new(2, y, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        for d in Dir::HORIZONTAL {
+            let wp = Pos::new(2, y, 2).offset(d);
+            c.set(wp, Block::Glass);
+        }
+    }
+    // Open Trapdoor above bubble column at (2, 5, 2) — powered by inverted torch when TRIGGER=0 so it stays OPEN,
+    // then snaps CLOSED when TRIGGER=1!
+    c.set(Pos::new(2, 5, 2), Block::Trapdoor { open: true });
+
+    // Redstone trigger line: Lever (5,5,2) -> Solid (4,5,2) -> WallTorch (3,5,2) -> powers Trapdoor (2,5,2)!
+    for y in 1..=4 {
+        c.set(Pos::new(4, y, 2), brick());
+        c.set(Pos::new(5, y, 2), brick());
+    }
+    c.set(Pos::new(4, 5, 2), Block::solid());
+    c.set(Pos::new(5, 5, 2), Block::Lever { attached: Dir::West, powered: false });
+    c.set(Pos::new(3, 5, 2), Block::Torch { attached: Dir::East, lit: true });
+
+    // Stasis Ender Pearl bobbing at top of Soul Sand bubble column
+    c.entities.push(Entity {
+        id: 1,
+        pos: [2.5, 4.75, 2.5],
+        vel: [0.0, 0.04, 0.0],
+        kind: EntityKind::Projectile {
+            kind: ProjectileKind::EnderPearl,
+            stuck: false,
+        },
+        age: 0,
+        on_ground: false,
+        alive: true,
+    });
+
+    c.add_input("TRIGGER", Pos::new(5, 5, 2), PortKind::Digital);
+    c.add_output("TRAPDOOR", Pos::new(2, 5, 2), PortKind::Digital);
+    c
+}
+
+/// Java 1.21.9–26.1 ("The Copper Age" / "Tiny Takeover") Showcase:
+/// 1. Dispenser fires a 1.21+ Wind Charge across an air gap to wirelessly toggle a Copper Bulb!
+/// 2. A Copper Golem sorts items from a Copper Chest into a 3-slot Shelf, whose Comparator outputs
+///    an exact 3-bit binary signal (0..7) based on occupied slots!
+pub fn build_copper_age_wind_shelf_sorter() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("copper_age_wind_shelf_sorter").with_version(MinecraftVersion::Java26_1);
+    fill_floor(&mut c, 0, 0, 6, 4);
+
+    // Track A (Z=1): Lever (0,1,1) -> Dispenser (1,1,1) loaded with wind_charge -> air gap -> Copper Bulb (5,1,1) + Wall (6,1,1)
+    c.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 1), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut d_inv = Inventory::new(9);
+    d_inv.set_slot(0, Some(ItemStack::new("wind_charge", 4)));
+    c.set_inventory(Pos::new(1, 1, 1), d_inv);
+    c.set(Pos::new(5, 1, 1), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(6, 1, 1), Block::solid());
+
+    // Track B (Z=3): Copper Chest (1,1,3) with diamonds -> Copper Golem at (2.5,1.0,3.5) -> Shelf (3,1,3) -> Comparator (4,1,3) -> Dust (5,1,3)
+    c.set(Pos::new(1, 1, 3), Block::Container { kind: ContainerKind::CopperChest, signal: 0, items: 0 });
+    let mut cc_inv = Inventory::new(27);
+    cc_inv.set_slot(0, Some(ItemStack::new("diamond", 2)));
+    c.set_inventory(Pos::new(1, 1, 3), cc_inv);
+
+    c.set(Pos::new(3, 1, 3), Block::Container { kind: ContainerKind::Shelf, signal: 0, items: 0 });
+    let mut shelf_inv = Inventory::new(3);
+    // Pre-populate slot 1 (bit 1 = value 2) with emerald so slot 0 (bit 0 = value 1) becomes occupied when Copper Golem inserts diamond -> binary 0b011 = 3!
+    shelf_inv.set_slot(1, Some(ItemStack::new("emerald", 1)));
+    c.set_inventory(Pos::new(3, 1, 3), shelf_inv);
+
+    c.set(Pos::new(4, 1, 3), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 2 });
+    c.set(Pos::new(5, 1, 3), Block::dust());
+
+    c.entities.push(Entity::new_mob(1, [2.5, 1.0, 3.5], [0.0, 0.0, 0.0], MobKind::CopperGolem));
+
+    c.add_input("WIND_FIRE", Pos::new(0, 1, 1), PortKind::Digital);
+    c.add_output("BULB", Pos::new(5, 1, 1), PortKind::Digital);
+    c.add_output("SHELF_BIN", Pos::new(5, 1, 3), PortKind::Analog);
+    c
+}
+
+/// Java 1.21+ Technical Combat & Collision Trap Showcase (`9×7×7`, DRC-clean!):
+/// 1. Wind Charge Lane (`Z=1`): wirelessly toggles Copper Bulb + Wood Trapdoor (stays open!), extinguishes Candle,
+///    rings Bell, while Iron Trapdoor negative control remains untouched!
+/// 2. 24-Minecart Cramming Pit + Overhead Falling Anvil & Hanging Pointed Dripstone Dual-Crush (`(4,1,4)`).
+/// 3. Wither Rose + Soul Sand Hopper Kill Chamber (`(6,2,4)` -> armor-ignoring Wither I, 0 item loss!).
+/// 4. Vine Anti-Cramming Toggle Cell (`(2,1,4)` -> Zombie survives 24 Minecarts until Piston breaks the Vine!).
+pub fn build_mace_wind_cramming_trap() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("mace_wind_cramming_trap").with_version(MinecraftVersion::Java1_21_4);
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+
+    // Y=0 Foundation + Loot Bus (Z=4: Hoppers 4..=6 -> Barrel 7)
+    for x in 0..=8 {
+        for z in 0..=6 {
+            c.set(Pos::new(x, 0, z), brick());
+        }
+    }
+    for x in 4..=6 {
+        c.set(Pos::new(x, 0, 4), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+        c.set_inventory(Pos::new(x, 0, 4), Inventory::new(5));
+    }
+    c.set(Pos::new(7, 0, 4), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 0, 4), Inventory::new(27));
+
+    // Subsystem A: Wind Charge Launcher & Wireless Targets (Z=1)
+    c.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 1), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 8, triggered: false });
+    let mut d_inv = Inventory::new(9);
+    d_inv.set_slot(0, Some(ItemStack::new("wind_charge", 8)));
+    c.set_inventory(Pos::new(1, 1, 1), d_inv);
+    c.set(Pos::new(5, 1, 1), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(6, 1, 1), brick());
+    c.set(Pos::new(5, 2, 1), Block::Trapdoor { open: false });
+    let mut iron_td_p = BTreeMap::new();
+    iron_td_p.insert("open".into(), "false".into());
+    c.set(Pos::new(5, 1, 0), Block::custom("iron_trapdoor", iron_td_p));
+    let mut candle_p = BTreeMap::new();
+    candle_p.insert("lit".into(), "true".into());
+    candle_p.insert("candles".into(), "4".into());
+    c.set(Pos::new(5, 2, 0), Block::custom("candle", candle_p));
+    c.set(Pos::new(4, 1, 0), Block::custom("bell", BTreeMap::new()));
+
+    // Subsystem B: 24-Minecart Cramming Pit (4,1,4) + Overhead Hanging Pointed Dripstone & Falling Anvil (4,4..6,4)
+    c.set(Pos::new(4, 1, 4), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    for y in 1..=2 {
+        for &(x, z) in &[(3, 4), (5, 4), (4, 3), (4, 5)] {
+            c.set(Pos::new(x, y, z), Block::Glass);
+        }
+    }
+    let mut drip_p = BTreeMap::new();
+    drip_p.insert("vertical_direction".into(), "down".into());
+    drip_p.insert("thickness".into(), "tip".into());
+    c.set(Pos::new(4, 4, 4), Block::custom("pointed_dripstone", drip_p));
+    c.set(Pos::new(4, 5, 4), Block::solid());
+    c.set(Pos::new(4, 6, 4), Block::Falling { kind: GravityKind::Anvil });
+    c.set(Pos::new(4, 5, 5), Block::PistonHead { facing: Dir::North, sticky: true });
+    c.set(Pos::new(4, 5, 6), Block::Piston { facing: Dir::North, sticky: true, extended: true });
+    c.set(Pos::new(4, 4, 6), brick());
+    c.set(Pos::new(5, 4, 6), brick());
+    c.set(Pos::new(5, 5, 6), Block::Lever { attached: Dir::Down, powered: true });
+
+    // Subsystem C: Wither Rose + Soul Sand Kill Chamber (6,1..2,4)
+    c.set(Pos::new(6, 1, 4), Block::solid_mat(Material::SoulSand));
+    c.set(Pos::new(6, 2, 4), Block::custom("wither_rose", BTreeMap::new()));
+    for &(x, z) in &[(7, 4), (6, 3), (6, 5)] {
+        c.set(Pos::new(x, 2, z), Block::Glass);
+    }
+
+    // Subsystem D: Vine Anti-Cramming Toggle Cell (2,1,4) + Piston Vine Breaker (1,1,4)
+    let mut vine_p = BTreeMap::new();
+    vine_p.insert("north".into(), "true".into());
+    c.set(Pos::new(2, 1, 4), Block::custom("vine", vine_p));
+    for y in 1..=2 {
+        for &(x, z) in &[(2, 3), (2, 5)] {
+            c.set(Pos::new(x, y, z), Block::Glass);
+        }
+    }
+    c.set(Pos::new(1, 1, 4), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+    c.set(Pos::new(0, 1, 4), Block::Button { attached: Dir::Down, wood: false, powered: false });
+
+    // Entities:
+    // 1..=24: 24 Minecarts + 25: Zombie in Cramming Pit (4,1,4)
+    let mut eid = 1u32;
+    for _ in 0..24 {
+        c.entities.push(Entity::new_minecart(
+            eid,
+            [4.5, 1.0625, 4.5],
+            [0.0, 0.0, 0.0],
+            RailAxis::EastWest,
+            MinecartKind::Normal,
+        ));
+        eid += 1;
+    }
+    c.entities.push(Entity::new_mob(eid, [4.5, 1.0625, 4.5], [0.0, 0.0, 0.0], MobKind::Zombie));
+    eid += 1;
+
+    // 26: Slime inside Wither Rose chamber (6,2,4)
+    c.entities.push(Entity::new_mob(eid, [6.5, 2.02, 4.5], [0.0, 0.0, 0.0], MobKind::Slime));
+    eid += 1;
+
+    // 27..=50: 24 Minecarts + 51: Zombie inside Vine Anti-Cramming cell (2,1,4)
+    for _ in 0..24 {
+        c.entities.push(Entity::new_minecart(
+            eid,
+            [2.5, 1.02, 4.5],
+            [0.0, 0.0, 0.0],
+            RailAxis::EastWest,
+            MinecartKind::Normal,
+        ));
+        eid += 1;
+    }
+    c.entities.push(Entity::new_mob(eid, [2.5, 1.02, 4.5], [0.0, 0.0, 0.0], MobKind::Zombie));
+
+    c.add_input("WIND_FIRE", Pos::new(0, 1, 1), PortKind::Digital);
+    c.add_input("DROP_CRUSH", Pos::new(5, 5, 6), PortKind::Digital);
+    c.add_input("BREAK_VINE", Pos::new(0, 1, 4), PortKind::Digital);
+    c.add_output("WIND_BULB", Pos::new(5, 1, 1), PortKind::Digital);
+    c.add_output("WOOD_TRAPDOOR", Pos::new(5, 2, 1), PortKind::Digital);
+    c.add_output("IRON_CTRL", Pos::new(5, 1, 0), PortKind::Digital);
+    c.add_output("LOOT_SS", Pos::new(7, 0, 4), PortKind::Analog);
     c
 }

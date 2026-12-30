@@ -46,19 +46,30 @@ function px(ctx, x, y, color, w = 1, h = 1) {
   ctx.fillRect(x, y, w, h);
 }
 
+let _grainImgData = null;
+
 function fillGrain(ctx, base, jitter, seed, horizBias = 0) {
+  if (!_grainImgData) {
+    _grainImgData = typeof ImageData !== 'undefined'
+      ? new ImageData(16, 16)
+      : ctx.createImageData(16, 16);
+  }
+  const data = _grainImgData.data;
+  const r0 = base[0];
+  const g0 = base[1];
+  const b0 = base[2];
+  let idx = 0;
   for (let y = 0; y < 16; y++) {
     const rowShift = horizBias ? (hash2d(0, y, seed + 99) - 0.5) * horizBias : 0;
     for (let x = 0; x < 16; x++) {
       const n = (hash2d(x, y, seed) - 0.5) * 2 * jitter + rowShift;
-      px(
-        ctx,
-        x,
-        y,
-        `rgb(${clampByte(base[0] + n)},${clampByte(base[1] + n)},${clampByte(base[2] + n)})`
-      );
+      data[idx++] = clampByte(r0 + n);
+      data[idx++] = clampByte(g0 + n);
+      data[idx++] = clampByte(b0 + n);
+      data[idx++] = 255;
     }
   }
+  ctx.putImageData(_grainImgData, 0, 0);
 }
 
 const WOOL_PALETTE = {
@@ -298,6 +309,72 @@ function drawItemSprite(itemKey, ctx) {
     return true;
   }
 
+  if (k.includes('gunpowder')) {
+    px(ctx, 5, 5, '#3b3e42', 6, 6);
+    px(ctx, 4, 7, '#4f5359', 8, 4);
+    px(ctx, 6, 6, '#6e737a', 4, 3);
+    px(ctx, 7, 7, '#90969e', 2, 2);
+    return true;
+  }
+
+  if (k.includes('wind_charge')) {
+    px(ctx, 4, 4, '#93c5fd', 8, 8);
+    px(ctx, 5, 3, '#dbeafe', 6, 10);
+    px(ctx, 3, 5, '#dbeafe', 10, 6);
+    px(ctx, 5, 5, '#ffffff', 6, 6);
+    px(ctx, 6, 6, '#60a5fa', 4, 4);
+    px(ctx, 7, 7, '#ffffff', 2, 2);
+    return true;
+  }
+
+  if (k.includes('copper_ingot')) {
+    px(ctx, 2, 6, '#7c3f24', 12, 6);
+    px(ctx, 3, 5, '#7c3f24', 10, 8);
+    px(ctx, 3, 6, '#d97848', 10, 5);
+    px(ctx, 4, 5, '#f4a273', 7, 2);
+    px(ctx, 9, 8, '#5ea88c', 2, 2);
+    return true;
+  }
+
+  if (k.includes('cactus')) {
+    px(ctx, 5, 2, '#3a6620', 6, 12);
+    px(ctx, 6, 2, '#58822d', 4, 12);
+    px(ctx, 4, 4, '#244214', 1, 1); px(ctx, 11, 6, '#244214', 1, 1);
+    px(ctx, 4, 10, '#244214', 1, 1); px(ctx, 11, 11, '#244214', 1, 1);
+    return true;
+  }
+
+  if (k.includes('blaze_rod')) {
+    for (let i = 0; i < 10; i++) {
+      px(ctx, 3 + i, 12 - i, '#b45309', 2, 2);
+      px(ctx, 3 + i, 12 - i, '#facc15', 1, 1);
+    }
+    return true;
+  }
+
+  if (k.includes('slime_ball')) {
+    px(ctx, 4, 4, '#4d8c34', 8, 8);
+    px(ctx, 5, 5, '#74c65e', 6, 6);
+    px(ctx, 6, 5, '#b8f4a2', 2, 2);
+    return true;
+  }
+
+  if (k.includes('honey')) {
+    px(ctx, 5, 3, '#b8c4cc', 6, 2);
+    px(ctx, 4, 5, '#d97706', 8, 8);
+    px(ctx, 5, 6, '#fbbf24', 6, 6);
+    px(ctx, 6, 7, '#fef08a', 2, 3);
+    return true;
+  }
+
+  if (k.includes('mace')) {
+    for (let i = 0; i < 7; i++) px(ctx, 3 + i, 12 - i, '#93c5fd', 2, 2);
+    px(ctx, 8, 2, '#374151', 6, 6);
+    px(ctx, 9, 3, '#6b7280', 4, 4);
+    px(ctx, 10, 4, '#9ca3af', 2, 2);
+    return true;
+  }
+
   // Generic Minecraft item cube/ingot
   px(ctx, 3, 5, '#595f6d', 10, 6);
   px(ctx, 4, 6, '#9ca3af', 8, 4);
@@ -350,23 +427,29 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'cobblestone': {
-      fillGrain(ctx, [122, 122, 122], 14, 3);
-      const dark = '#555555';
-      const light = '#9c9c9c';
-      px(ctx, 0, 3, dark, 16, 1);
-      px(ctx, 0, 8, dark, 16, 1);
-      px(ctx, 0, 13, dark, 16, 1);
-      px(ctx, 5, 0, dark, 1, 4);
-      px(ctx, 11, 0, dark, 1, 4);
-      px(ctx, 3, 4, dark, 1, 5);
-      px(ctx, 9, 4, dark, 1, 5);
-      px(ctx, 14, 4, dark, 1, 5);
-      px(ctx, 6, 9, dark, 1, 5);
-      px(ctx, 12, 9, dark, 1, 5);
-      px(ctx, 1, 1, light, 3, 1);
-      px(ctx, 7, 5, light, 2, 1);
-      px(ctx, 1, 10, light, 4, 1);
-      px(ctx, 8, 10, light, 3, 1);
+      // Classic organic irregular Minecraft cobblestone pebbles (distinct from straight stone_bricks!)
+      fillGrain(ctx, [132, 132, 132], 12, 3);
+      const crevice = '#4d4d4d';
+      const midDark = '#6b6b6b';
+      const light = '#b4b4b4';
+      const hi = '#cccccc';
+      // Irregular organic stone crevices
+      px(ctx, 0, 4, crevice, 5, 1); px(ctx, 5, 3, crevice, 5, 1); px(ctx, 10, 5, crevice, 6, 1);
+      px(ctx, 0, 10, crevice, 6, 1); px(ctx, 6, 9, crevice, 5, 1); px(ctx, 11, 11, crevice, 5, 1);
+      px(ctx, 2, 15, crevice, 8, 1); px(ctx, 11, 14, crevice, 5, 1);
+      px(ctx, 4, 0, crevice, 1, 5); px(ctx, 10, 0, crevice, 1, 6);
+      px(ctx, 1, 5, crevice, 1, 5); px(ctx, 6, 4, crevice, 1, 6); px(ctx, 13, 5, crevice, 1, 6);
+      px(ctx, 3, 10, crevice, 1, 5); px(ctx, 9, 10, crevice, 1, 5); px(ctx, 14, 11, crevice, 1, 4);
+      // Pebble bevel highlights & mid-shadows
+      px(ctx, 1, 1, hi, 2, 1); px(ctx, 1, 2, light, 3, 1);
+      px(ctx, 6, 1, hi, 3, 1); px(ctx, 6, 2, light, 3, 1);
+      px(ctx, 12, 1, light, 3, 2);
+      px(ctx, 2, 6, hi, 3, 1); px(ctx, 2, 7, light, 3, 2);
+      px(ctx, 8, 5, light, 4, 2); px(ctx, 9, 6, hi, 2, 1);
+      px(ctx, 0, 11, light, 2, 2); px(ctx, 5, 11, hi, 3, 1); px(ctx, 5, 12, light, 3, 2);
+      px(ctx, 11, 12, light, 3, 2);
+      px(ctx, 3, 3, midDark, 1, 1); px(ctx, 9, 3, midDark, 1, 1); px(ctx, 5, 8, midDark, 2, 1);
+      px(ctx, 12, 9, midDark, 2, 1); px(ctx, 8, 13, midDark, 2, 1);
       return false;
     }
     case 'deepslate': {
@@ -959,6 +1042,161 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 11, 3, '#1cc8d0', 2, 10);
       return false;
     }
+    case 'copper_chest':
+    case 'copper_chest_front': {
+      fillGrain(ctx, [192, 108, 72], 10, 61, 4);
+      px(ctx, 0, 0, '#6e3822', 16, 1); px(ctx, 0, 15, '#6e3822', 16, 1);
+      px(ctx, 0, 0, '#6e3822', 1, 16); px(ctx, 15, 0, '#6e3822', 1, 16);
+      px(ctx, 0, 5, '#3a1d10', 16, 1);
+      px(ctx, 2, 2, '#5ca892', 2, 2); px(ctx, 12, 11, '#5ca892', 2, 2);
+      px(ctx, 7, 4, '#56b59b', 2, 4);
+      px(ctx, 7, 6, '#367866', 2, 2);
+      return false;
+    }
+    case 'copper_chest_side':
+    case 'copper_chest_top':
+    case 'copper_chest_bottom': {
+      fillGrain(ctx, [188, 104, 68], 9, 62, 4);
+      px(ctx, 0, 0, '#6e3822', 16, 1); px(ctx, 0, 15, '#6e3822', 16, 1);
+      px(ctx, 0, 0, '#6e3822', 1, 16); px(ctx, 15, 0, '#6e3822', 1, 16);
+      if (kind === 'copper_chest_side') px(ctx, 0, 5, '#3a1d10', 16, 1);
+      px(ctx, 3, 2, '#5ea892', 2, 2); px(ctx, 11, 12, '#5ea892', 2, 2);
+      return false;
+    }
+    case 'copper_chest_latch': {
+      px(ctx, 0, 0, '#64c2a6', 16, 16);
+      px(ctx, 0, 8, '#3a7a68', 16, 8);
+      return false;
+    }
+    case 'shelf':
+    case 'shelf_front': {
+      fillGrain(ctx, [168, 128, 76], 7, 63, 4);
+      px(ctx, 0, 0, '#5e401e', 16, 2); px(ctx, 0, 14, '#5e401e', 16, 2);
+      px(ctx, 0, 0, '#5e401e', 1, 16); px(ctx, 15, 0, '#5e401e', 1, 16);
+      px(ctx, 1, 2, '#2d1e0e', 14, 12);
+      px(ctx, 5, 2, '#825d30', 1, 12); px(ctx, 10, 2, '#825d30', 1, 12);
+      px(ctx, 1, 12, '#a8804a', 14, 2);
+      return false;
+    }
+    case 'shelf_side':
+    case 'shelf_top': {
+      fillGrain(ctx, [164, 124, 74], 7, 64, 6);
+      px(ctx, 0, 0, '#5e401e', 16, 1); px(ctx, 0, 15, '#5e401e', 16, 1);
+      px(ctx, 0, 0, '#5e401e', 1, 16); px(ctx, 15, 0, '#5e401e', 1, 16);
+      return false;
+    }
+    case 'daylight_detector_top':
+    case 'daylight_detector_inverted_top': {
+      const inv = kind.includes('inverted');
+      fillGrain(ctx, inv ? [112, 134, 156] : [188, 168, 124], 9, inv ? 65 : 66);
+      px(ctx, 0, 0, '#5e4226', 16, 2); px(ctx, 0, 14, '#5e4226', 16, 2);
+      px(ctx, 0, 0, '#5e4226', 2, 16); px(ctx, 14, 0, '#5e4226', 2, 16);
+      for (const p of [5, 10]) {
+        px(ctx, p, 2, inv ? '#4b647d' : '#8c7852', 1, 12);
+        px(ctx, 2, p, inv ? '#4b647d' : '#8c7852', 12, 1);
+      }
+      return false;
+    }
+    case 'daylight_detector_side': {
+      fillGrain(ctx, [118, 86, 52], 8, 67, 6);
+      px(ctx, 0, 0, '#54391e', 16, 1); px(ctx, 0, 15, '#54391e', 16, 1);
+      return false;
+    }
+    case 'spruce_trapdoor':
+    case 'oak_trapdoor':
+    case 'iron_trapdoor': {
+      const isIron = kind === 'iron_trapdoor';
+      const isSpruce = kind === 'spruce_trapdoor';
+      const base = isIron ? [210, 214, 220] : (isSpruce ? [114, 84, 52] : [166, 130, 78]);
+      const rim = isIron ? '#7a808c' : (isSpruce ? '#452f1b' : '#6e4f28');
+      fillGrain(ctx, base, 8, hashStr(kind), 6);
+      px(ctx, 0, 0, rim, 16, 2); px(ctx, 0, 14, rim, 16, 2);
+      px(ctx, 0, 0, rim, 2, 16); px(ctx, 14, 0, rim, 2, 16);
+      if (isSpruce) {
+        px(ctx, 0, 5, rim, 16, 1); px(ctx, 0, 10, rim, 16, 1);
+        px(ctx, 3, 2, '#5c6068', 2, 12); px(ctx, 11, 2, '#5c6068', 2, 12);
+        return false;
+      }
+      // Cutout 4 window panes for oak/iron trapdoors
+      ctx.clearRect(3, 3, 4, 4); ctx.clearRect(9, 3, 4, 4);
+      ctx.clearRect(3, 9, 4, 4); ctx.clearRect(9, 9, 4, 4);
+      return true;
+    }
+    case 'cactus_side': {
+      fillGrain(ctx, [86, 130, 44], 10, 68);
+      for (const x of [3, 7, 11]) px(ctx, x, 0, '#3e661e', 1, 16);
+      for (const [sx, sy] of [[2, 3], [6, 8], [10, 4], [13, 11], [4, 13], [9, 14]]) {
+        px(ctx, sx, sy, '#1b2b10', 1, 1);
+      }
+      return false;
+    }
+    case 'cactus_top':
+    case 'cactus_bottom': {
+      fillGrain(ctx, [94, 140, 50], 9, 69);
+      px(ctx, 0, 0, '#3e661e', 16, 1); px(ctx, 0, 15, '#3e661e', 16, 1);
+      px(ctx, 0, 0, '#3e661e', 1, 16); px(ctx, 15, 0, '#3e661e', 1, 16);
+      px(ctx, 5, 5, '#689c36', 6, 6);
+      return false;
+    }
+    case 'iron_bars': {
+      for (const x of [2, 7, 12]) {
+        px(ctx, x, 0, '#5a6069', 2, 16);
+        px(ctx, x, 0, '#9aa2ad', 1, 16);
+      }
+      px(ctx, 0, 4, '#6e747e', 16, 2);
+      px(ctx, 0, 11, '#6e747e', 16, 2);
+      return true;
+    }
+    case 'magma':
+    case 'magma_block': {
+      fillGrain(ctx, [62, 24, 18], 12, 70);
+      px(ctx, 2, 2, '#d9480f', 4, 3); px(ctx, 3, 3, '#ff922b', 2, 1);
+      px(ctx, 9, 5, '#e8590c', 5, 3); px(ctx, 10, 6, '#ffd43b', 3, 1);
+      px(ctx, 4, 10, '#d9480f', 6, 3); px(ctx, 6, 11, '#ff922b', 2, 1);
+      return false;
+    }
+    case 'soul_sand':
+    case 'soul_soil': {
+      fillGrain(ctx, [82, 62, 48], 11, kind === 'soul_sand' ? 71 : 72);
+      px(ctx, 3, 3, '#33241a', 3, 3); px(ctx, 10, 4, '#33241a', 3, 3);
+      px(ctx, 6, 9, '#2b1e15', 4, 4);
+      return false;
+    }
+    case 'beehive_front':
+    case 'bee_nest_front': {
+      const isNest = kind.includes('nest');
+      fillGrain(ctx, isNest ? [204, 158, 72] : [172, 134, 82], 9, 73, 6);
+      for (const y of [0, 4, 8, 12]) px(ctx, 0, y, isNest ? '#8c6522' : '#7a592e', 16, 1);
+      px(ctx, 2, 5, '#2b1c0e', 12, 3);
+      px(ctx, 3, 6, '#f5b82e', 10, 1);
+      return false;
+    }
+    case 'nether_portal': {
+      fillGrain(ctx, [112, 28, 212], 24, 74);
+      px(ctx, 3, 2, '#c084fc', 3, 5); px(ctx, 10, 7, '#a855f7', 3, 6);
+      px(ctx, 5, 10, '#d8b4fe', 2, 4);
+      return true;
+    }
+    case 'wither_rose': {
+      px(ctx, 7, 8, '#1f2419', 2, 8);
+      px(ctx, 5, 4, '#18181b', 6, 5);
+      px(ctx, 6, 3, '#27272a', 4, 4);
+      px(ctx, 7, 5, '#52525b', 2, 2);
+      return true;
+    }
+    case 'pointed_dripstone_down_base':
+    case 'pointed_dripstone': {
+      px(ctx, 5, 0, '#786256', 6, 6);
+      px(ctx, 6, 6, '#8b7365', 4, 5);
+      px(ctx, 7, 11, '#a08778', 2, 5);
+      return true;
+    }
+    case 'ladder': {
+      px(ctx, 2, 0, '#7d5a32', 2, 16);
+      px(ctx, 12, 0, '#7d5a32', 2, 16);
+      for (const y of [2, 6, 10, 14]) px(ctx, 2, y, '#9c7344', 12, 2);
+      return true;
+    }
     default: {
       // Dynamic 6-bit Chiseled Bookshelf procedural fallback (`chiseled_bookshelf_slots_XXXXXX`)
       if (kind.startsWith('chiseled_bookshelf_slots_')) {
@@ -1071,8 +1309,18 @@ const mcAssetState = {
   packBlobUrls: new Map(), // "block/smooth_stone" or "item/diamond" -> blob URL
   imageCache: new Map(),   // url -> HTMLImageElement | 'loading' | 'failed'
   listeners: new Set(),
+  sourceListeners: new Set(),
   _notifyTimer: null,
 };
+
+function notifySourceChanged() {
+  miniTexCache.clear();
+  iconCache.clear();
+  itemIconCache.clear();
+  for (const fn of mcAssetState.sourceListeners) {
+    try { fn(); } catch {}
+  }
+}
 
 function hashStr(s) {
   let h = 2166136261;
@@ -1242,6 +1490,9 @@ const OFFICIAL_TEX_SPEC = {
   lava: { path: 'block/lava_still' },
   tnt: { path: 'block/tnt_side' },
   sculk_sensor: { path: 'block/sculk_sensor_side' },
+  copper_chest: { path: 'block/copper_block' },
+  shelf: { path: 'block/oak_planks' },
+  magma_block: { path: 'block/magma' },
   calibrated_sculk_sensor_amethyst: { path: 'block/calibrated_sculk_sensor_amethyst', transparent: true },
   sculk_sensor_tendril_active: { path: 'block/sculk_sensor_tendril_active', transparent: true },
   sculk_sensor_tendril_inactive: { path: 'block/sculk_sensor_tendril_inactive', transparent: true },
@@ -1314,7 +1565,8 @@ function resolveOfficialSpec(kind) {
       kind.includes('scaffolding') || kind.includes('coral_fan') || kind.includes('dripleaf') ||
       kind.includes('tendril') || kind.includes('amethyst') || kind.includes('vine') || kind.includes('lichen') ||
       kind.includes('frogspawn') || kind.includes('resin_clump') || kind.includes('brewing_stand') ||
-      kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal'
+      kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal' ||
+      kind === 'wither_rose' || kind.includes('pointed_dripstone') || kind.includes('sweet_berry_bush')
     ) {
       spec.transparent = true;
     }
@@ -1338,6 +1590,21 @@ function scheduleAssetNotify() {
       try { fn(); } catch {}
     }
   }, 60);
+}
+
+let _overlayScratchCanvas = null;
+let _overlayScratchCtx = null;
+
+function getOverlayScratchCtx() {
+  if (!_overlayScratchCanvas) {
+    _overlayScratchCanvas = document.createElement('canvas');
+    _overlayScratchCanvas.width = 16;
+    _overlayScratchCanvas.height = 16;
+    _overlayScratchCtx = _overlayScratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  _overlayScratchCtx.clearRect(0, 0, 16, 16);
+  _overlayScratchCtx.imageSmoothingEnabled = false;
+  return _overlayScratchCtx;
 }
 
 function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
@@ -1417,10 +1684,7 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
       }
     }
   } else if (overlayImg) {
-    const tmp = document.createElement('canvas');
-    tmp.width = 16; tmp.height = 16;
-    const tctx = tmp.getContext('2d');
-    tctx.imageSmoothingEnabled = false;
+    const tctx = getOverlayScratchCtx();
     const ow = overlayImg.naturalWidth || overlayImg.width || 16;
     const oh = overlayImg.naturalHeight || overlayImg.height || 16;
     tctx.drawImage(overlayImg, 0, 0, ow, oh > ow ? ow : oh, 0, 0, 16, 16);
@@ -1435,7 +1699,7 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
       }
       tctx.putImageData(id, 0, 0);
     }
-    ctx.drawImage(tmp, 0, 0);
+    ctx.drawImage(_overlayScratchCanvas, 0, 0);
   }
 }
 
@@ -1469,29 +1733,30 @@ function fetchImageCached(url, onReady) {
 }
 fetchImageCached._waiters = new Map();
 
-function applyOfficialTextureIfAvailable(kind, ctx, tex = null) {
+function applyOfficialTextureIfAvailable(kind, ctx, tex = null, onAsyncApplied = null) {
   const spec = resolveOfficialSpec(kind);
   if (!spec) return false;
   const url = getOfficialUrl(spec.path);
   if (!url) return false;
   const overlayUrl = spec.overlay ? getOfficialUrl(spec.overlay) : null;
 
-  const paintBoth = (mainImg, ovImg) => {
+  const paintBoth = (mainImg, ovImg, isAsync) => {
     drawOfficialImageToCanvas(ctx, mainImg, spec, ovImg || null);
     if (tex) tex.needsUpdate = true;
+    if (isAsync && onAsyncApplied) onAsyncApplied(kind);
   };
 
   const mainImg = fetchImageCached(url, (loadedMain) => {
     if (overlayUrl) {
-      const ov = fetchImageCached(overlayUrl, (loadedOv) => paintBoth(loadedMain, loadedOv));
-      paintBoth(loadedMain, ov);
+      const ov = fetchImageCached(overlayUrl, (loadedOv) => paintBoth(loadedMain, loadedOv, true));
+      paintBoth(loadedMain, ov, true);
     } else {
-      paintBoth(loadedMain, null);
+      paintBoth(loadedMain, null, true);
     }
   });
   if (mainImg) {
-    const ovImg = overlayUrl ? fetchImageCached(overlayUrl, (loadedOv) => paintBoth(mainImg, loadedOv)) : null;
-    paintBoth(mainImg, ovImg);
+    const ovImg = overlayUrl ? fetchImageCached(overlayUrl, (loadedOv) => paintBoth(mainImg, loadedOv, true)) : null;
+    paintBoth(mainImg, ovImg, false);
     return true;
   }
   return false;
@@ -1522,31 +1787,35 @@ export async function initMinecraftAssets(onUpdate = null) {
 
   const host = (typeof window !== 'undefined' && window.location?.hostname) || '';
   const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  if (isLocal) {
+
+  // Kick off static catalog fetch in parallel with local asset-server discovery so boot never serializes them
+  const catalogPromise = fetch('./mc_catalog.json')
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+
+  const infoPromise = isLocal
+    ? fetch('/api/mc/assets/info', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null)
+    : Promise.resolve(null);
+
+  const [cat, info] = await Promise.all([catalogPromise, infoPromise]);
+  if (info && info.available) {
+    mcAssetState.serverAvailable = true;
+    mcAssetState.serverVersion = info.version || '1.21.4';
+    mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
+  }
+
+  if (cat) {
+    indexCatalog(cat);
+  } else if (mcAssetState.serverAvailable) {
     try {
-      const infoRes = await fetch('/api/mc/assets/info', { cache: 'no-store' });
-      if (infoRes.ok) {
-        const info = await infoRes.json();
-        if (info && info.available) {
-          mcAssetState.serverAvailable = true;
-          mcAssetState.serverVersion = info.version || '1.21.4';
-          mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
-        }
-      }
+      const res = await fetch('/api/mc/assets/catalog');
+      if (res.ok) indexCatalog(await res.json());
     } catch {}
   }
 
-  // Load 1,087-block catalog from static mc_catalog.json (or server fallback)
-  try {
-    const url = mcAssetState.serverAvailable ? '/api/mc/assets/catalog' : './mc_catalog.json';
-    let res = await fetch(url);
-    if (!res.ok) res = await fetch('./mc_catalog.json');
-    if (res.ok) {
-      const cat = await res.json();
-      indexCatalog(cat);
-    }
-  } catch {}
-
+  notifySourceChanged();
   scheduleAssetNotify();
   return getAssetStatus();
 }
@@ -1600,7 +1869,8 @@ export async function loadResourcePackZip(arrayBuffer, packName = 'Resource Pack
   mcAssetState.packBlobUrls.clear();
   mcAssetState.imageCache.clear();
 
-  let loaded = 0;
+  // Parse Central Directory synchronously into matching entries, then decompress in parallel batches of 32
+  const entries = [];
   for (let i = 0; i < cdEntries && ptr + 46 <= u8.length; i++) {
     if (view.getUint32(ptr, true) !== 0x02014b50) break;
     const method = view.getUint16(ptr + 10, true);
@@ -1622,68 +1892,94 @@ export async function loadResourcePackZip(arrayBuffer, packName = 'Resource Pack
     const lExtraLen = view.getUint16(localOff + 28, true);
     const dataStart = localOff + 30 + lNameLen + lExtraLen;
     const compBytes = u8.subarray(dataStart, dataStart + compSize);
-
-    let pngBytes;
-    if (method === 0) {
-      pngBytes = compBytes;
-    } else if (typeof DecompressionStream !== 'undefined') {
-      try {
-        const ds = new DecompressionStream('deflate-raw');
-        const buf = await new Response(new Blob([compBytes]).stream().pipeThrough(ds)).arrayBuffer();
-        pngBytes = new Uint8Array(buf);
-      } catch {
-        continue;
-      }
-    } else {
-      continue;
-    }
-
     const key = `${m[1].toLowerCase()}/${m[2].toLowerCase()}`;
-    const blobUrl = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
-    mcAssetState.packBlobUrls.set(key, blobUrl);
-    loaded++;
+    entries.push({ key, method, compBytes });
+  }
+
+  let loaded = 0;
+  const hasDecomp = typeof DecompressionStream !== 'undefined';
+  const BATCH = 32;
+  for (let i = 0; i < entries.length; i += BATCH) {
+    const slice = entries.slice(i, i + BATCH);
+    await Promise.all(slice.map(async ({ key, method, compBytes }) => {
+      let pngBytes;
+      if (method === 0) {
+        pngBytes = compBytes;
+      } else if (hasDecomp) {
+        try {
+          const ds = new DecompressionStream('deflate-raw');
+          const buf = await new Response(new Blob([compBytes]).stream().pipeThrough(ds)).arrayBuffer();
+          pngBytes = new Uint8Array(buf);
+        } catch {
+          return;
+        }
+      } else {
+        return;
+      }
+      const blobUrl = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
+      mcAssetState.packBlobUrls.set(key, blobUrl);
+      loaded++;
+    }));
   }
 
   if (loaded === 0) {
     throw new Error('No assets/minecraft/textures/block/*.png files found inside that archive.');
   }
   mcAssetState.packName = packName;
+  notifySourceChanged();
   scheduleAssetNotify();
   return { loaded, packName };
 }
 
-export function createBlockTextures(THREE) {
+export function createBlockTextures(THREE, onTextureUpdated = null) {
   const cache = new Map();
+  const handleAsyncTexReady = (kind) => {
+    if (onTextureUpdated) {
+      try { onTextureUpdated(kind); } catch {}
+    }
+  };
 
   function refreshAll() {
     for (const [kind, entry] of cache.entries()) {
-      const ctx = entry.canvas.getContext('2d');
+      const ctx = entry.ctx;
       ctx.imageSmoothingEnabled = false;
-      drawTextureToCanvas(kind, ctx);
-      applyOfficialTextureIfAvailable(kind, ctx, entry.tex);
-      entry.tex.needsUpdate = true;
+      const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, entry.tex, handleAsyncTexReady);
+      if (!appliedSync) {
+        drawTextureToCanvas(kind, ctx);
+        entry.tex.needsUpdate = true;
+      }
+    }
+    if (onTextureUpdated) {
+      try { onTextureUpdated(null); } catch {}
     }
   }
 
-  onAssetsUpdated(() => refreshAll());
+  // Only refresh all cached textures on global source changes (server detection / pack swap),
+  // NEVER on individual official PNG arrivals (each PNG updates only its own CanvasTexture directly!)
+  mcAssetState.sourceListeners.add(refreshAll);
 
   function getTexture(kind) {
     if (cache.has(kind)) return cache.get(kind);
     const canvas = document.createElement('canvas');
     canvas.width = 16;
     canvas.height = 16;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.imageSmoothingEnabled = false;
-    const transparent = drawTextureToCanvas(kind, ctx);
     const tex = new THREE.CanvasTexture(canvas);
     tex.magFilter = THREE.NearestFilter;
     tex.minFilter = THREE.NearestFilter;
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.generateMipmaps = false;
-    applyOfficialTextureIfAvailable(kind, ctx, tex);
-    tex.needsUpdate = true;
+
     const spec = resolveOfficialSpec(kind);
-    const entry = { tex, transparent: transparent || !!spec?.transparent, canvas };
+    const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, tex, handleAsyncTexReady);
+    let transparent = !!spec?.transparent;
+    if (!appliedSync) {
+      const procTrans = drawTextureToCanvas(kind, ctx);
+      transparent = procTrans || transparent;
+    }
+    tex.needsUpdate = true;
+    const entry = { tex, transparent, canvas, ctx };
     cache.set(kind, entry);
     return entry;
   }
@@ -1694,6 +1990,53 @@ export function createBlockTextures(THREE) {
 // --- Crisp 48x48 Minecraft-style Hotbar, Creative Browser & Inventory Icon Renderers ---
 const iconCache = new Map();
 const itemIconCache = new Map();
+const miniTexCache = new Map();
+
+let _itemScratchCanvas = null;
+let _itemScratchCtx = null;
+let _itemIsoScratchCanvas = null;
+let _itemIsoScratchCtx = null;
+let _hotbarScratchCanvas = null;
+let _hotbarScratchCtx = null;
+
+function getItemScratch() {
+  if (!_itemScratchCanvas) {
+    _itemScratchCanvas = document.createElement('canvas');
+    _itemScratchCanvas.width = 32;
+    _itemScratchCanvas.height = 32;
+    _itemScratchCtx = _itemScratchCanvas.getContext('2d');
+  }
+  _itemScratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+  _itemScratchCtx.clearRect(0, 0, 32, 32);
+  _itemScratchCtx.imageSmoothingEnabled = false;
+  return { canvas: _itemScratchCanvas, ctx: _itemScratchCtx };
+}
+
+function getItemIsoScratch() {
+  if (!_itemIsoScratchCanvas) {
+    _itemIsoScratchCanvas = document.createElement('canvas');
+    _itemIsoScratchCanvas.width = 48;
+    _itemIsoScratchCanvas.height = 48;
+    _itemIsoScratchCtx = _itemIsoScratchCanvas.getContext('2d');
+  }
+  _itemIsoScratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+  _itemIsoScratchCtx.clearRect(0, 0, 48, 48);
+  _itemIsoScratchCtx.imageSmoothingEnabled = false;
+  return { canvas: _itemIsoScratchCanvas, ctx: _itemIsoScratchCtx };
+}
+
+function getHotbarScratch() {
+  if (!_hotbarScratchCanvas) {
+    _hotbarScratchCanvas = document.createElement('canvas');
+    _hotbarScratchCanvas.width = 48;
+    _hotbarScratchCanvas.height = 48;
+    _hotbarScratchCtx = _hotbarScratchCanvas.getContext('2d');
+  }
+  _hotbarScratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+  _hotbarScratchCtx.clearRect(0, 0, 48, 48);
+  _hotbarScratchCtx.imageSmoothingEnabled = false;
+  return { canvas: _hotbarScratchCanvas, ctx: _hotbarScratchCtx };
+}
 
 function drawIsoCube(ctx, topTex, leftTex, rightTex) {
   const drawFace = (srcCanvas, a, b, c, d, e, f, shade) => {
@@ -1729,13 +2072,20 @@ function drawIsoSlab(ctx, topTex, sideTex) {
 }
 
 function makeMiniTex(kind) {
+  if (miniTexCache.has(kind)) return miniTexCache.get(kind);
   const c = document.createElement('canvas');
   c.width = 16;
   c.height = 16;
-  const ctx = c.getContext('2d');
+  const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingEnabled = false;
-  drawTextureToCanvas(kind, ctx);
-  applyOfficialTextureIfAvailable(kind, ctx, null);
+  const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, null, () => {
+    iconCache.clear();
+    itemIconCache.clear();
+  });
+  if (!appliedSync) {
+    drawTextureToCanvas(kind, ctx);
+  }
+  miniTexCache.set(kind, c);
   return c;
 }
 
@@ -1757,17 +2107,10 @@ export function renderItemIcon(itemName) {
   const key = String(itemName || 'generic').toLowerCase().replace(/^minecraft:/, '');
   if (itemIconCache.has(key)) return itemIconCache.get(key);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = 32;
-  canvas.height = 32;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
+  const { canvas, ctx } = getItemScratch();
 
   if (key.includes('shulker') || key.includes('cobble') || key.includes('stone')) {
-    const tmp = document.createElement('canvas');
-    tmp.width = 48; tmp.height = 48;
-    const tctx = tmp.getContext('2d');
-    tctx.imageSmoothingEnabled = false;
+    const { canvas: tmp, ctx: tctx } = getItemIsoScratch();
     const texKey = key.includes('shulker') ? 'shulker_box' : (key.includes('cobble') ? 'cobblestone' : 'smooth_stone');
     const topKey = key.includes('shulker') ? 'shulker_top' : texKey;
     drawIsoCube(tctx, makeMiniTex(topKey), makeMiniTex(texKey), makeMiniTex(texKey));
@@ -1787,11 +2130,7 @@ export function renderItemIcon(itemName) {
  */
 export function renderHotbarIcon(kind) {
   if (iconCache.has(kind)) return iconCache.get(kind);
-  const canvas = document.createElement('canvas');
-  canvas.width = 48;
-  canvas.height = 48;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
+  const { canvas, ctx } = getHotbarScratch();
 
   const catEntry = mcAssetState.catalogById.get(kind);
 
@@ -1846,6 +2185,10 @@ export function renderHotbarIcon(kind) {
   } else if (kind === 'chest' || kind === 'trapped_chest') {
     const pfx = kind === 'trapped_chest' ? 'trapped_chest' : 'chest';
     drawIsoCube(ctx, makeMiniTex(`${pfx}_top`), makeMiniTex(kind === 'chest' ? 'chest' : `${pfx}_front`), makeMiniTex(`${pfx}_side`));
+  } else if (kind === 'copper_chest') {
+    drawIsoCube(ctx, makeMiniTex('copper_chest_top'), makeMiniTex('copper_chest_front'), makeMiniTex('copper_chest_side'));
+  } else if (kind === 'shelf') {
+    drawIsoCube(ctx, makeMiniTex('shelf_top'), makeMiniTex('shelf_front'), makeMiniTex('shelf_side'));
   } else if (kind === 'ender_chest') {
     drawIsoCube(ctx, makeMiniTex('ender_chest_top'), makeMiniTex('ender_chest'), makeMiniTex('ender_chest_side'));
   } else if (kind === 'shulker_box') {

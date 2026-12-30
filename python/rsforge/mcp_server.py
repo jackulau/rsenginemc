@@ -1,18 +1,28 @@
-"""Zero-dependency Model Context Protocol (MCP) stdio JSON-RPC 2.0 server for RedstoneForge.
+"""Zero-dependency Model Context Protocol (MCP) server for RSEngineMC (Code Mode + Full Legacy + HTTP).
 
-Allows any AI agent (Claude, Gemini, Codex, etc.) to natively build, inspect, simulate,
-formally verify (Truth Table, SAT, FSM, LTL-B Temporal, Hazards, Tileability),
-hill-climb, and export Minecraft Java 1.21+ redstone circuits!
+Default Code-Mode architecture exposes only 3 composable tools (`search`, `describe`, `execute`)
+plus MCP resources (`rsenginemc://...`), reducing schema token overhead by ~95% while enabling
+single-roundtrip multi-step Python pipelines over a persistent circuit store.
 
 Run via:
-    python -m rsforge.mcp_server
+    python -m rsforge.mcp_server                          # stdio Code Mode (default)
+    python -m rsforge.mcp_server --mode full              # stdio Legacy full rs_* tool list
+    python -m rsforge.mcp_server --http 127.0.0.1:4312    # loopback Streamable HTTP MCP endpoint
 """
 
 from __future__ import annotations
+
+import argparse
+import ast
+import io
 import json
+import math
+import statistics
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
@@ -21,10 +31,627 @@ from .schematics import export_litematic, load_any_schematic
 from .visualizer import render_html_viewer
 
 
-TOOLS: List[Dict[str, Any]] = [
+# =============================================================================
+# 1. CODE-MODE TOOLS (3 ultra-lean composable tools)
+# =============================================================================
+
+CODE_MODE_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "search",
+        "description": (
+            "Progressive discovery across RSEngineMC namespaces "
+            "(templates, versions, sim, verify, world, optimize, timeline, jit, io, mc, store, dsl). "
+            "Returns matching methods with concise 1-line summaries."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive keyword filter across names, namespaces, tags, and summaries.",
+                },
+                "namespace": {
+                    "type": "string",
+                    "description": "Optional namespace filter (e.g. 'world', 'verify', 'sim', 'optimize', 'templates', 'dsl').",
+                },
+            },
+        },
+    },
+    {
+        "name": "describe",
+        "description": (
+            "Return exact typed signature, parameter docs, return structure, and a concise Python snippet "
+            "for any method or namespace (e.g. 'world.analyze', 'optimize.hill_climb', 'world', 'dsl')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Method name (e.g. 'world.analyze') or namespace name (e.g. 'world', 'dsl', 'store').",
+                },
+            },
+        },
+    },
+    {
+        "name": "execute",
+        "description": (
+            "Run a sandboxed Python pipeline inside the persistent MCP server with pre-bound `rs` API, "
+            "`Circuit` (= CircuitBuilder), persistent `rs.store` dict, `json`, `math`, and `statistics`. "
+            "Returns compact JSON `{ok, result, stdout, store_keys}` safely truncated to `max_output_chars`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["code"],
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Python script to execute; assign `result` or end with an expression to return structured output.",
+                },
+                "max_output_chars": {
+                    "type": "integer",
+                    "default": 16000,
+                    "description": "Maximum JSON response character budget before safe structural truncation (default 16000).",
+                },
+            },
+        },
+    },
+]
+
+
+# =============================================================================
+# 2. PROGRESSIVE DISCLOSURE API CATALOG (search + describe)
+# =============================================================================
+
+NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
+    "templates": {
+        "summary": "Built-in catalog of 46 verified Minecraft redstone, storage-tech, farm, and Copper-Age templates.",
+        "example": "tpls = rs.templates.list()\nc = rs.templates.get('creeper_trapdoor_farm')",
+    },
+    "versions": {
+        "summary": "Inspect all 12 supported Minecraft eras (Beta 1.7.3 through Java 26.1 + Bedrock 1.21) and exact rule flags.",
+        "example": "vers = rs.versions.list()\n[v['version'] for v in vers]",
+    },
+    "sim": {
+        "summary": "3D tick-exact Minecraft redstone + physics simulation, static DRC, and ASCII layer rendering.",
+        "example": "out = rs.sim.run(c, ticks=40, inputs={'A': 1}, version='java_1_21_4')",
+    },
+    "verify": {
+        "summary": "Formal verification: Truth Table, DPLL SAT miter, Hazards, Tileability, 12-Version Matrix, Parallel Trials, FSM, Temporal, Physics.",
+        "example": "rs.verify.cross_version(c, 'Y = A ^ B')",
+    },
+    "world": {
+        "summary": "Mojang-exact light propagation, mob spawning, heightmap LC rates, crops, fluids, copper oxidation, and world-logic hill-climbing.",
+        "example": "rep = rs.world.analyze(c)\nopt = rs.world.optimize(c, objective='spawn_proof')",
+    },
+    "optimize": {
+        "summary": "Formal proof-preserving circuit hill-climbing/compaction and 3D TNT cannon ballistic optimization.",
+        "example": "opt = rs.optimize.hill_climb(c, 'Y = A ^ B', objective='balanced', steps=400)",
+    },
+    "timeline": {
+        "summary": "Deterministic time-travel simulation and sub-tick causal dependency backtracing.",
+        "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20)",
+    },
+    "jit": {
+        "summary": "Flat signal-graph compiled redstone JIT verification and native TPS benchmarking.",
+        "example": "rs.jit.benchmark(rs.templates.get('cpu_pipeline_32'), ticks=50000)",
+    },
+    "io": {
+        "summary": "Load schematics (.litematic/.schem/.nbt/.json), export builds, and decompile 3D builds to code.",
+        "example": "rs.io.export(c, 'litematic', 'out/farm.litematic')",
+    },
+    "mc": {
+        "summary": "Live Minecraft Java 1.21.4 RCON deployment and headed ground-truth differential verification.",
+        "example": "rs.mc.deploy(c, origin=(0, -59, 0))",
+    },
+    "store": {
+        "summary": "Persistent dict (`rs.store[circuit_id] = circuit`) keeping builds in server RAM across execute calls and legacy rs_* tools.",
+        "example": "rs.store['farm'] = rs.templates.get('creeper_trapdoor_farm')\nrs.world.analyze('farm')",
+    },
+    "dsl": {
+        "summary": "Fluent 3D voxel, entity & environment builder bound as `Circuit` (= CircuitBuilder).",
+        "example": (
+            "b = Circuit('room', version='java_1_21_4').set_environment(time_of_day=18000)\n"
+            "b.fill_box((0,0,0), (4,0,4), 'stone').fill_box((0,4,0), (4,4,4), 'stone')\n"
+            "c = b.to_dict()"
+        ),
+    },
+}
+
+API_CATALOG: List[Dict[str, Any]] = [
+    # templates
+    {
+        "name": "templates.list",
+        "namespace": "templates",
+        "summary": "List all 46 built-in verified redstone, storage-tech, farm, and world-logic templates.",
+        "signature": "rs.templates.list() -> list[dict]",
+        "params": {},
+        "returns": "List of {'name': str, 'description': str}.",
+        "tags": ["catalog", "library", "builtin", "farms"],
+        "example": "names = [t['name'] for t in rs.templates.list()]",
+    },
+    {
+        "name": "templates.get",
+        "namespace": "templates",
+        "summary": "Fetch a built-in template circuit dict by name.",
+        "signature": "rs.templates.get(name: str) -> dict",
+        "params": {"name": "Template identifier (e.g. 'xor_gate', 'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber')."},
+        "returns": "Circuit JSON dict with blocks, inputs, outputs, optional entities/inventories/environment.",
+        "tags": ["load", "template", "circuit"],
+        "example": "c = rs.templates.get('creeper_trapdoor_farm')\nrs.store['creeper'] = c",
+    },
+    # versions
+    {
+        "name": "versions.list",
+        "namespace": "versions",
+        "summary": "List all 12 supported Minecraft versions & exact mechanical rule flags.",
+        "signature": "rs.versions.list() -> list[dict]",
+        "params": {},
+        "returns": "List of 12 version rule dicts (java_beta_1_7 .. java_26_1 + bedrock_1_21).",
+        "tags": ["editions", "java", "bedrock", "rules", "26.1"],
+        "example": "rs.versions.list()",
+    },
+    # sim
+    {
+        "name": "sim.run",
+        "namespace": "sim",
+        "summary": "Simulate a circuit for N game ticks with optional inputs, schedule, version, and environment.",
+        "signature": "rs.sim.run(circuit, ticks=20, inputs=None, schedule=None, version=None, environment=None, record_frames=False, world_time=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or circuit_id key in rs.store.",
+            "ticks": "Game ticks to advance (20 GT = 1 sec, default 20).",
+            "inputs": "Optional initial input map {'PORT': value}.",
+            "schedule": "Optional list of {'tick': int, 'port': str, 'value': int}.",
+            "version": "Optional Minecraft version string (e.g. 'java_1_21_4', 'java_26_1', 'bedrock_1_21').",
+            "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, random_tick_speed).",
+        },
+        "returns": "Dict with gt, version, outputs, trace, entities, explosions, pearl_teleports, loaded_chunks_count, burnout_count, items_lost, final_circuit.",
+        "tags": ["simulate", "tick", "physics", "pearl", "wind_charge"],
+        "example": "out = rs.sim.run('stasis', ticks=30, version='java_1_21_4')\n(out['loaded_chunks_count'], out['outputs'])",
+    },
+    {
+        "name": "sim.drc",
+        "namespace": "sim",
+        "summary": "Run static Design Rule Check (floating blocks, support rules, version feature availability).",
+        "signature": "rs.sim.drc(circuit, version=None) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or store key.", "version": "Optional version rules."},
+        "returns": "Dict with valid: bool, errors: int, warnings: int, issues: list.",
+        "tags": ["lint", "rules", "validate"],
+        "example": "rs.sim.drc(c, version='java_26_1')",
+    },
+    {
+        "name": "sim.ascii",
+        "namespace": "sim",
+        "summary": "Render layer-by-layer ASCII map and bounding-box volume/block metrics.",
+        "signature": "rs.sim.ascii(circuit) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or store key."},
+        "returns": "Dict with ascii: str, volume: int, block_count: int, component_count: int, resource_cost: int.",
+        "tags": ["render", "visualize", "layout"],
+        "example": "print(rs.sim.ascii(c)['ascii'])",
+    },
+    # verify
+    {
+        "name": "verify.truth_table",
+        "namespace": "verify",
+        "summary": "Exhaustively verify a Boolean or 0..15 Analog spec against the 3D simulator.",
+        "signature": "rs.verify.truth_table(circuit, spec, version=None, settle_ticks=24, require_drc=True) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "spec": "Spec expression, e.g. 'Y = A ^ B', 'S = A ^ B; C = A & B', 'Y = sub(A, B)'.",
+            "version": "Optional Minecraft version string.",
+            "settle_ticks": "Ticks to settle per test vector (default 24).",
+        },
+        "returns": "Dict with verified: bool, accuracy: float, worst_latency_gt: int, counterexamples: list.",
+        "tags": ["proof", "boolean", "analog", "spec"],
+        "example": "rs.verify.truth_table(rs.templates.get('xor_gate'), 'Y = A ^ B')",
+    },
+    {
+        "name": "verify.sat",
+        "namespace": "verify",
+        "summary": "Formally prove Boolean equivalence over all 2^N inputs via netlist extraction + DPLL SAT miter.",
+        "signature": "rs.verify.sat(circuit, spec, settle_ticks=24) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "spec": "Boolean spec string."},
+        "returns": "Dict with status ('proven_equivalent' | ...), verified: bool, cnf_vars, cnf_clauses, counterexample.",
+        "tags": ["formal", "sat", "miter", "equivalence"],
+        "example": "rs.verify.sat(c, 'Y = A ^ B')",
+    },
+    {
+        "name": "verify.hazards",
+        "namespace": "verify",
+        "summary": "Exhaustively test input transitions for static-0, static-1, and dynamic output glitches.",
+        "signature": "rs.verify.hazards(circuit, settle_ticks=24, all_pairs=False) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "settle_ticks": "Settle ticks.", "all_pairs": "Test multi-bit transitions."},
+        "returns": "Dict with glitch_free: bool, transitions_tested: int, hazard_count: int, hazards: list.",
+        "tags": ["glitch", "timing", "waveform"],
+        "example": "rs.verify.hazards(c)",
+    },
+    {
+        "name": "verify.tileable",
+        "namespace": "verify",
+        "summary": "Prove 1-wide or k-wide side-by-side tileability across 3 adjacent slices with zero crosstalk.",
+        "signature": "rs.verify.tileable(circuit, stride=(0, 0, 1), settle_ticks=20) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "stride": "3-tuple slice offset (default (0, 0, 1))."},
+        "returns": "Dict with tileable: bool, crosstalk_detected: bool, geometric_collisions: list.",
+        "tags": ["slice", "1-wide", "crosstalk"],
+        "example": "rs.verify.tileable(rs.templates.get('tileable_1wide_not'), stride=(0, 0, 1))",
+    },
+    {
+        "name": "verify.cross_version",
+        "namespace": "verify",
+        "summary": "Verify a circuit simultaneously across all 12 Minecraft versions (Java Beta 1.7.3..26.1 + Bedrock 1.21).",
+        "signature": "rs.verify.cross_version(circuit, spec, versions=None, settle_ticks=None, require_drc=True) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "spec": "Boolean/analog spec.", "versions": "Optional subset of version strings."},
+        "returns": "Dict with all_verified: bool, entries: [{version, verified, drc_valid, worst_latency_gt, reason}].",
+        "tags": ["compatibility", "matrix", "bedrock", "java"],
+        "example": "rs.verify.cross_version(rs.templates.get('not_gate'), 'Y = !A')",
+    },
+    {
+        "name": "verify.trials",
+        "namespace": "verify",
+        "summary": "Run automated redstone, storage-tech, entity & farm trials in parallel across CPU cores.",
+        "signature": "rs.verify.trials(circuit, trials, version=None, max_threads=16) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "trials": "List of trial dicts: {name, total_ticks, actions, assertions}.",
+            "version": "Optional Minecraft version string.",
+            "max_threads": "Worker thread cap (default 16).",
+        },
+        "returns": "Dict with total, passed, failed, threads_used, elapsed_ms, outcomes.",
+        "tags": ["parallel", "storage", "farms", "assertions"],
+        "example": "rs.verify.trials(c, [{'name': 't1', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}])",
+    },
+    {
+        "name": "verify.fsm",
+        "namespace": "verify",
+        "summary": "Explicit-state BFS model checker for sequential circuits (T-flip-flops, latches, counters).",
+        "signature": "rs.verify.fsm(circuit, fsm, max_states=256) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "fsm": "FSM specification dict.", "max_states": "State limit."},
+        "returns": "Dict with verified, explored_states, checked_transitions, counterexample_path.",
+        "tags": ["sequential", "latch", "tff"],
+        "example": "rs.verify.fsm(c, fsm_spec)",
+    },
+    {
+        "name": "verify.temporal",
+        "namespace": "verify",
+        "summary": "Verify bounded LTL temporal properties, clock periods, and burnout safety.",
+        "signature": "rs.verify.temporal(circuit, schedule, total_ticks, properties) -> dict",
+        "params": {"circuit": "Circuit.", "schedule": "Input events.", "total_ticks": "Horizon GT.", "properties": "LTL property list."},
+        "returns": "Dict with verified, total_ticks, results, trace.",
+        "tags": ["ltl", "clock", "burnout"],
+        "example": "rs.verify.temporal(rs.templates.get('observer_clock'), [], 40, [{'type': 'no_burnout'}])",
+    },
+    {
+        "name": "verify.physics",
+        "namespace": "verify",
+        "summary": "Verify 3D Minecraft physics assertions (gravity, fluids, TNT explosions, Sculk, items).",
+        "signature": "rs.verify.physics(circuit, assertions, schedule=None, total_ticks=120) -> dict",
+        "params": {"circuit": "Circuit.", "assertions": "Physics assertion list.", "schedule": "Optional input schedule.", "total_ticks": "Ticks."},
+        "returns": "Dict with verified, explosions, water_floods, results.",
+        "tags": ["tnt", "fluid", "gravity", "sculk"],
+        "example": "rs.verify.physics(c, [{'type': 'no_water_flood'}])",
+    },
+    # world
+    {
+        "name": "world.analyze",
+        "namespace": "world",
+        "summary": "Run Mojang-exact light BFS, hostile/creeper/spider spawning, heightmap LC rates, crops, fluids & copper oxidation analysis.",
+        "signature": "rs.world.analyze(circuit, version=None, environment=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "version": "Optional Minecraft version (e.g. 'java_1_16' uses block_light<=7; 'java_1_18'+ uses block_light==0).",
+            "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, light_floor_y).",
+        },
+        "returns": "WorldLogicReport with total_spawnable_cells, interior_spawn_cells, leak_spawn_cells, creeper_only_cells, spider_allowed_cells, estimated_spawns_per_hour, spawn_cells, daylight_detectors, crops, plants, fluid_generators, ice_melt_risks, copper_oxidation, warnings.",
+        "tags": ["light", "spawning", "creeper", "mob_farm", "spawn_proof", "crops", "daylight", "copper"],
+        "example": "rep = rs.world.analyze(rs.templates.get('creeper_trapdoor_farm'))\n{'creeper': rep['creeper_only_cells'], 'leaks': rep['leak_spawn_cells']}",
+    },
+    {
+        "name": "world.optimize",
+        "namespace": "world",
+        "summary": "Hill-climb world-logic goals (`spawn_proof`, `mob_farm`) with minimal block changes.",
+        "signature": "rs.world.optimize(circuit, objective='spawn_proof', version=None, environment=None, steps=200, seed=42) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "objective": "'spawn_proof' (0 dark cells with fewest lights/slabs) or 'mob_farm' (0 roof leaks + max spawns/hr).",
+            "version": "Optional Minecraft version.",
+            "environment": "Optional WorldEnvironment dict.",
+            "steps": "Hill-climb steps (default 200).",
+            "seed": "Deterministic RNG seed (default 42).",
+        },
+        "returns": "Dict with objective, evaluations, blocks_changed, initial_spawn_proof, best_spawn_proof, initial_mob_farm, best_mob_farm, best_circuit.",
+        "tags": ["spawn_proof", "lighting", "mob_farm", "hill_climb"],
+        "example": "opt = rs.world.optimize(room, objective='spawn_proof', steps=160)\nrs.store['proofed'] = opt['best_circuit']\nopt['best_spawn_proof']",
+    },
+    # optimize
+    {
+        "name": "optimize.hill_climb",
+        "namespace": "optimize",
+        "summary": "Synthesize or compact/speed-up a redstone circuit under formal equivalence proof.",
+        "signature": "rs.optimize.hill_climb(circuit, spec, objective='balanced', strategy='hybrid', steps=1200, restarts=2, seed=42, versions=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "spec": "Target Boolean/analog spec.",
+            "objective": "'balanced' | 'volume' | 'latency' | 'components' | 'glitch_free' | 'spawn_proof' | 'mob_farm'.",
+            "strategy": "'hybrid' | 'hill_climb' | 'anneal'.",
+            "steps": "Search steps.",
+            "restarts": "Multi-start count.",
+            "seed": "RNG seed.",
+            "versions": "Optional list of Minecraft versions that must all remain verified.",
+        },
+        "returns": "Dict with elapsed_ms, evaluations, pruned_blocks, initial_metrics, best_metrics, pareto_front, best_circuit.",
+        "tags": ["compact", "synthesize", "anneal", "pareto"],
+        "example": "opt = rs.optimize.hill_climb(rs.templates.get('xor_bulky'), 'Y = A ^ B', steps=300)\nopt['best_metrics']",
+    },
+    {
+        "name": "optimize.tnt_cannon",
+        "namespace": "optimize",
+        "summary": "Hill-climb a TNT cannon's delays & propellant to hit a 3D target with 0 self-damage.",
+        "signature": "rs.optimize.tnt_cannon(circuit, target, steps=40, fire_port='FIRE', total_ticks=140, seed=42) -> dict",
+        "params": {"circuit": "Cannon circuit.", "target": "3-tuple (x, y, z).", "steps": "Optimization steps."},
+        "returns": "Dict with initial_dist, best_dist, best_impact_pos, self_damage, best_circuit.",
+        "tags": ["ballistics", "cannon", "tnt"],
+        "example": "rs.optimize.tnt_cannon(rs.templates.get('tnt_cannon'), (24.0, 2.0, 1.5), steps=25)",
+    },
+    # timeline
+    {
+        "name": "timeline.causal_backtrace",
+        "namespace": "timeline",
+        "summary": "Trace exact sub-tick causal chain explaining why block `pos` changed at tick `gt`.",
+        "signature": "rs.timeline.causal_backtrace(circuit, pos, gt=20, actions=None, window_gt=24, version=None) -> dict",
+        "params": {"circuit": "Circuit.", "pos": "(x, y, z) target block.", "gt": "Target game tick.", "actions": "Optional timed input actions."},
+        "returns": "CausalTrace dict with target_gt, target_pos, events, edges, root_causes.",
+        "tags": ["debug", "subtick", "backtrace", "why"],
+        "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
+    },
+    # jit
+    {
+        "name": "jit.benchmark",
+        "namespace": "jit",
+        "summary": "Compile static circuit to flat signal-graph JIT, prove bit-exactness, and measure native TPS.",
+        "signature": "rs.jit.benchmark(circuit, ticks=50000, version=None) -> dict",
+        "params": {"circuit": "Circuit.", "ticks": "Ticks to benchmark (default 50000).", "version": "Optional version."},
+        "returns": "Dict with compiled, bit_exact, voxel_tps, jit_tps, speedup_x, node_count, edge_count.",
+        "tags": ["speed", "compiler", "tps"],
+        "example": "rs.jit.benchmark(rs.templates.get('cpu_pipeline_32'), ticks=50000)",
+    },
+    # io
+    {
+        "name": "io.load",
+        "namespace": "io",
+        "summary": "Load any real Minecraft schematic (.litematic, .schem, .nbt, or .json) with full blockstates & inventories.",
+        "signature": "rs.io.load(path: str) -> dict",
+        "params": {"path": "Path to .litematic, .schem, .nbt, or .json file."},
+        "returns": "Circuit dict ready for simulation, analysis, or storing in rs.store.",
+        "tags": ["litematic", "schem", "import", "file"],
+        "example": "rs.store['imported'] = rs.io.load('builds/sorter.litematic')",
+    },
+    {
+        "name": "io.export",
+        "namespace": "io",
+        "summary": "Export a circuit to .litematic, .schem, .mcfunction, interactive .html, or .json.",
+        "signature": "rs.io.export(circuit, fmt: str, output_path: str) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcfunction'|'html'|'json'.", "output_path": "Destination path."},
+        "returns": "Dict with exported: str, format: str, bytes: int.",
+        "tags": ["save", "litematic", "mcfunction", "schem", "html"],
+        "example": "rs.io.export('proofed', 'litematic', 'out/proofed.litematic')",
+    },
+    {
+        "name": "io.decompile",
+        "namespace": "io",
+        "summary": "Decompile any 3D Minecraft build into pseudocode, Python, JavaScript, Verilog HDL, and Build DSL.",
+        "signature": "rs.io.decompile(circuit, version=None, lang='all') -> dict",
+        "params": {"circuit": "Circuit.", "version": "Optional version.", "lang": "'all'|'pseudocode'|'python'|'javascript'|'verilog'|'dsl'."},
+        "returns": "DecompileReport dict with kind, headline, latency_gt, equations, code.",
+        "tags": ["verilog", "python", "pseudocode", "reverse_engineer"],
+        "example": "rs.io.decompile(rs.templates.get('half_adder'), lang='verilog')['code']",
+    },
+    # mc
+    {
+        "name": "mc.deploy",
+        "namespace": "mc",
+        "summary": "Paste a circuit directly into a live local Minecraft Java 1.21.4 server via RCON.",
+        "signature": "rs.mc.deploy(circuit, origin=(0, -59, 0), rcon_port=25575, rcon_password='rsforge_rcon') -> dict",
+        "params": {"circuit": "Circuit.", "origin": "World (x,y,z) origin.", "rcon_port": "RCON port.", "rcon_password": "RCON password."},
+        "returns": "Dict with deployed, origin, offset, blocks.",
+        "tags": ["rcon", "live", "minecraft"],
+        "example": "rs.mc.deploy('xor', origin=(0, -59, 0))",
+    },
+    {
+        "name": "mc.verify_ground_truth",
+        "namespace": "mc",
+        "summary": "Headed differential ground-truth verification LIVE inside a real rendered Minecraft Java 1.21.4 client.",
+        "signature": "rs.mc.verify_ground_truth(circuit, spec, **kwargs) -> dict",
+        "params": {"circuit": "Circuit.", "spec": "Boolean/analog spec.", "kwargs": "player, host, settle_ticks, dwell_s, wait_timeout, launch_client, rcon_port, mc_port, rcon_password."},
+        "returns": "Differential ground-truth verification report.",
+        "tags": ["headed", "ground_truth", "live"],
+        "example": "rs.mc.verify_ground_truth('ha', 'S = A ^ B; C = A & B')",
+    },
+    # store
+    {
+        "name": "store",
+        "namespace": "store",
+        "summary": "Persistent dict mapping circuit_id -> circuit dict shared across execute() calls and legacy rs_* tools.",
+        "signature": "rs.store: dict[str, dict]",
+        "params": {},
+        "returns": "Standard Python dict (assigning a CircuitBuilder auto-serializes via .to_dict()).",
+        "tags": ["memory", "workspace", "state", "persistence"],
+        "example": "rs.store['my_build'] = b.to_dict()\nlist(rs.store.keys())",
+    },
+    # dsl
+    {
+        "name": "dsl",
+        "namespace": "dsl",
+        "summary": "Fluent 3D voxel, entity & environment CircuitBuilder (pre-bound as `Circuit`).",
+        "signature": "Circuit(name='circuit', version='java_1_21', world_time=6000)",
+        "params": {
+            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None)",
+            "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
+            "entities": ".ender_pearl(pos, vel), .wind_charge(pos, vel), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
+            "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, light_floor_y=None, random_tick_speed=3)",
+            "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
+        },
+        "returns": "CircuitBuilder instance (chainable; call .to_dict() or .build() for JSON dict).",
+        "tags": ["builder", "circuit", "shelf", "copper_chest", "ender_pearl", "wind_charge", "environment"],
+        "example": (
+            "b = Circuit('stasis', version='java_1_21_4').set_environment(time_of_day=18000)\n"
+            "b.floor(0, 0, 4, 4).soul_sand(2, 1, 2).water(2, 2, 2).ender_pearl((2.5, 2.7, 2.5))\n"
+            "c = b.to_dict()"
+        ),
+    },
+]
+
+_CATALOG_BY_NAME: Dict[str, Dict[str, Any]] = {item["name"]: item for item in API_CATALOG}
+
+
+# =============================================================================
+# 3. MCP RESOURCES
+# =============================================================================
+
+MCP_RESOURCES: List[Dict[str, Any]] = [
+    {
+        "uri": "rsenginemc://guide/code-mode",
+        "name": "RSEngineMC Code-Mode Quickstart & Recipes",
+        "description": "Concise quickstart + recipes for building, world-logic light/spawn analysis, 12-version cross-verify, hill-climb, and .litematic export.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "rsenginemc://mechanics/versions",
+        "name": "Minecraft 12-Version Redstone & World Mechanics Matrix",
+        "description": "Live JSON summary of all 12 Minecraft versions (Beta 1.7.3 through Java 26.1 + Bedrock 1.21) & exact rule flags.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "rsenginemc://mechanics/entities",
+        "name": "Supported Minecraft Entities, Mobs & Copper-Age Blocks",
+        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 18 Mobs, Shelf, Copper Chest, and Crafter.",
+        "mimeType": "application/json",
+    },
+]
+
+CODE_MODE_GUIDE_MD = """# RSEngineMC Code-Mode MCP Quickstart
+
+Use just **3 tools** (`search`, `describe`, `execute`) to compose multi-step Minecraft engineering pipelines in a single round-trip:
+
+1. **Discover**: `search(query="world")` or `search(namespace="verify")`
+2. **Inspect**: `describe(name="world.analyze")` or `describe(name="dsl")`
+3. **Execute**: run Python with pre-bound `rs`, `Circuit`, `rs.store`, `json`, `math`, `statistics`.
+
+## Recipe 1 — Build & Spawn-Proof a Dark Room
+```python
+b = Circuit("vault", version="java_1_21_4").set_environment(time_of_day=18000)
+b.fill_box((0, 0, 0), (4, 0, 4), "stone").fill_box((0, 4, 0), (4, 4, 4), "stone")
+rs.store["vault"] = b.to_dict()
+before = rs.world.analyze("vault")
+opt = rs.world.optimize("vault", objective="spawn_proof", steps=160)
+rs.store["vault_proofed"] = opt["best_circuit"]
+result = {"before_cells": before["total_spawnable_cells"], "after": opt["best_spawn_proof"]}
+```
+
+## Recipe 2 — Creeper Farm World-Logic Analysis
+```python
+farm = rs.templates.get("creeper_trapdoor_farm")
+rs.store["creeper"] = farm
+rep = rs.world.analyze(farm)
+result = {
+    "creeper_only": rep["creeper_only_cells"],
+    "leaks": rep["leak_spawn_cells"],
+    "spiders": rep["spider_allowed_cells"],
+    "creeper_per_hr": round(rep["creeper_spawns_per_hour"], 1),
+}
+```
+
+## Recipe 3 — 12-Version Cross-Verify, Hill-Climb & Export `.litematic`
+```python
+c = rs.templates.get("xor_bulky")
+opt = rs.optimize.hill_climb(c, "Y = A ^ B", objective="balanced", steps=400)
+best = opt["best_circuit"]
+rs.store["xor_opt"] = best
+cv = rs.verify.cross_version(best, "Y = A ^ B")
+exp = rs.io.export(best, "litematic", "out/xor_opt.litematic")
+result = {
+    "volume": f"{opt['initial_metrics']['volume']} -> {opt['best_metrics']['volume']}",
+    "passed_versions": sum(1 for e in cv["entries"] if e["verified"]),
+    "exported": exp,
+}
+```
+"""
+
+ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
+    "projectiles": {
+        "ender_pearl": {
+            "dsl": "Circuit.ender_pearl(pos, vel=(0,0,0))",
+            "mechanics": "Floats in Soul Sand bubble columns for stasis chambers; keeps a 3x3 chunk ticket loaded in Java 1.21.2+ (`java_1_21_4`, `java_1_21_exp`, `java_26_1`), NOT in `java_1_21` or Bedrock; teleports on solid/trapdoor collision.",
+        },
+        "wind_charge": {
+            "dsl": "Circuit.wind_charge(pos, vel=(0,0,0))",
+            "mechanics": "Java 1.21+ / Bedrock 1.21+ projectile; wind burst wirelessly toggles Copper Bulbs, Trapdoors, Doors, Fence Gates, Buttons, and Levers across air gaps.",
+        },
+        "trident": {"dsl": "Circuit.trident(pos, stuck=True)", "mechanics": "Piston-pushed trident killers damage mobs and drop player-kill loot + XP orbs."},
+        "arrow": {"dsl": "Circuit.add_entity('arrow', pos, vel)", "mechanics": "Triggers wooden buttons/pressure plates and Target blocks."},
+        "egg_and_snowball": {"dsl": "Circuit.add_entity('egg'|'snowball', pos, vel)", "mechanics": "Projectile knockback and dispenser farm triggers."},
+    },
+    "vehicles_and_props": {
+        "minecarts": {
+            "variants": ["minecart", "hopper_minecart", "chest_minecart", "tnt_minecart"],
+            "dsl": "Circuit.minecart(variant, pos, vel, axis='east_west', items=None)",
+            "mechanics": "Powered Rail boost/brake, Detector Rail output + comparator inventory read, Hopper Minecart sub-block item pickup through full blocks, Minecart Improvements speed in `java_1_21_exp`.",
+        },
+        "armor_stand": {"dsl": "Circuit.armor_stand(pos)", "mechanics": "Triggers Stone Pressure Plates (unlike items) and bounces on Slime Blocks."},
+        "boat": {"dsl": "Circuit.boat(pos, wood='oak')", "mechanics": "Ultra-low friction over Ice/Packed Ice/Blue Ice highways."},
+        "items_and_tnt": {
+            "variants": ["item", "primed_tnt", "falling_block", "xp_orb"],
+            "mechanics": "3D water flow transport, Blue Ice 0.989 slipperiness, item merging, TNT blast raycasting & cannon momentum, Sand/Gravel/Concrete Powder -0.04/GT gravity.",
+        },
+    },
+    "mobs_18": [
+        {"mob": "sheep", "hp": 8, "height": 1.3, "notes": "Grazes Grass Block -> regrows wool; sheared by Dispenser shears."},
+        {"mob": "chicken", "hp": 4, "height": 0.7, "notes": "Fall-damage immune; drops chicken + feather."},
+        {"mob": "cow", "hp": 10, "height": 1.4, "notes": "Drops beef (cooked if on fire) + leather."},
+        {"mob": "pig", "hp": 10, "height": 0.9, "notes": "Drops porkchop (cooked if on fire)."},
+        {"mob": "iron_golem", "hp": 100, "height": 2.7, "notes": "Fall-damage immune; lava-blade kill yields 4 iron_ingot + 1 poppy."},
+        {"mob": "villager", "hp": 20, "height": 1.95, "notes": "Trading/iron-farm anchor entity."},
+        {"mob": "zombie", "hp": 20, "height": 1.95, "notes": "Undead (burns in clear daylight under open sky); blocked by 1.8125 ceiling trapdoors."},
+        {"mob": "skeleton", "hp": 20, "height": 1.99, "notes": "Undead (burns in sunlight); blocked by 1.8125 ceiling trapdoors."},
+        {"mob": "wither_skeleton", "hp": 20, "height": 2.4, "notes": "Nether Fortress spawn (block_light <= 7, clearance >= 2.4); fire immune."},
+        {"mob": "creeper", "hp": 20, "height": 1.7, "notes": "Fits under 1.8125 ceiling trapdoors (Creeper-only farms!); drops gunpowder."},
+        {"mob": "spider", "hp": 16, "height": 0.9, "notes": "Requires 3x3 clear footprint (blocked by carpets/buttons in 3x3 grid); drops string."},
+        {"mob": "witch", "hp": 26, "height": 1.95, "notes": "Drops redstone + glowstone_dust."},
+        {"mob": "piglin", "hp": 16, "height": 1.95, "notes": "Drops gold_nugget."},
+        {"mob": "enderman", "hp": 40, "height": 2.9, "notes": "Requires 3-block clearance; drops ender_pearl."},
+        {"mob": "allay", "hp": 20, "height": 0.6, "notes": "Fall-damage immune; collects dropped items & delivers near Note Blocks."},
+        {"mob": "copper_golem", "hp": 12, "height": 1.0, "notes": "Java 1.21.9–26.1 Copper Age: sorts items from Copper Chests into matching Shelves/Chests."},
+        {"mob": "blaze", "hp": 20, "height": 1.8, "notes": "Nether Fortress spawn (block_light <= 11); fire & fall immune; drops blaze_rod."},
+        {"mob": "slime", "hp": 16, "height": 1.0, "notes": "Spawns in Slime Chunks at y < 40 regardless of light; drops slime_ball."},
+    ],
+    "redstone_storage_blocks": {
+        "shelf": {
+            "era": "java_26_1 (Java 1.21.9–26.1 The Copper Age)",
+            "dsl": "Circuit.shelf(pos, items=None)",
+            "mechanics": "3-slot container whose Comparator outputs exact 3-bit binary bitmask 0..7 (slot0=1, slot1=2, slot2=4).",
+        },
+        "copper_chest": {
+            "era": "java_26_1 (Java 1.21.9–26.1 The Copper Age)",
+            "dsl": "Circuit.copper_chest(pos, items=None)",
+            "mechanics": "27-slot oxidizable chest automatically emptied/sorted by nearby Copper Golems.",
+        },
+        "crafter": {
+            "era": "java_1_21+ & bedrock_1_21",
+            "dsl": "Circuit.crafter(x, y, z, locked_slots=0)",
+            "mechanics": "9-slot auto-crafting container; Comparator signal 0..9 counts occupied + locked slots.",
+        },
+    },
+}
+
+
+# =============================================================================
+# 4. LEGACY FULL TOOL LIST (exposed in --mode full; always callable via tools/call)
+# =============================================================================
+
+LEGACY_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "rs_list_templates",
-        "description": "List all built-in verified Minecraft Java 1.21+ redstone circuit templates.",
+        "description": "List all built-in verified Minecraft redstone, farm, storage-tech, and world-logic templates.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -50,6 +677,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "blocks": {"type": "array", "items": {"type": "object"}},
                 "inputs": {"type": "array", "items": {"type": "object"}},
                 "outputs": {"type": "array", "items": {"type": "object"}},
+                "environment": {"type": "object"},
             },
         },
     },
@@ -84,12 +712,15 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id"],
-            "properties": {"circuit_id": {"type": "string"}},
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "version": {"type": "string"},
+            },
         },
     },
     {
         "name": "rs_simulate",
-        "description": "Simulate a circuit for N game ticks (20 GT/s) with optional input values or timed schedule.",
+        "description": "Simulate a circuit for N game ticks (20 GT/s) with optional input values, schedule, version, or world environment.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id"],
@@ -98,6 +729,38 @@ TOOLS: List[Dict[str, Any]] = [
                 "ticks": {"type": "integer", "default": 20},
                 "inputs": {"type": "object"},
                 "schedule": {"type": "array", "items": {"type": "object"}},
+                "version": {"type": "string"},
+                "environment": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "rs_analyze_world_logic",
+        "description": "Run Mojang-exact lighting BFS, mob spawning (creeper/spider/hostile/slime/nether), heightmap LC rates, crop growth, fluid generators, ice-melt & copper oxidation analysis.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "version": {"type": "string"},
+                "environment": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "rs_optimize_world_logic",
+        "description": "Hill-climb world-logic objectives (spawn_proof, mob_farm) with minimal block changes.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "objective": {"type": "string", "enum": ["spawn_proof", "mob_farm"], "default": "spawn_proof"},
+                "version": {"type": "string"},
+                "environment": {"type": "object"},
+                "steps": {"type": "integer", "default": 200},
+                "seed": {"type": "integer", "default": 42},
+                "save_as": {"type": "string"},
             },
         },
     },
@@ -112,6 +775,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "spec": {"type": "string", "description": "e.g. 'Y = A ^ B', 'S = A ^ B; C = A & B', 'Y = sub(A, B)'"},
                 "settle_ticks": {"type": "integer", "default": 24},
                 "require_drc": {"type": "boolean", "default": True},
+                "version": {"type": "string"},
             },
         },
     },
@@ -192,7 +856,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "save_as": {"type": "string", "description": "Optional target circuit_id for best optimized circuit."},
                 "spec": {"type": "string"},
                 "strategy": {"type": "string", "enum": ["hybrid", "hill_climb", "anneal"], "default": "hybrid"},
-                "objective": {"type": "string", "enum": ["balanced", "volume", "latency", "components", "glitch_free"], "default": "balanced"},
+                "objective": {
+                    "type": "string",
+                    "enum": ["balanced", "volume", "latency", "components", "glitch_free", "spawn_proof", "mob_farm"],
+                    "default": "balanced",
+                },
                 "steps": {"type": "integer", "default": 1200},
                 "restarts": {"type": "integer", "default": 2},
                 "seed": {"type": "integer", "default": 42},
@@ -202,12 +870,12 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_list_versions",
-        "description": "List all supported Minecraft redstone versions & editions (Java Beta 1.7.3 through Java 1.21 Experimental + Bedrock 1.21) and their exact mechanical rule flags.",
+        "description": "List all 12 supported Minecraft redstone versions & editions (Java Beta 1.7.3 through Java 26.1 + Bedrock 1.21) and their exact mechanical rule flags.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "rs_verify_cross_version",
-        "description": "Formally verify a circuit simultaneously across multiple Minecraft versions & editions (Java + Bedrock compatibility matrix).",
+        "description": "Formally verify a circuit simultaneously across all 12 Minecraft versions & editions (Java + Bedrock compatibility matrix).",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "spec"],
@@ -370,7 +1038,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (mob: sheep/iron_golem/chicken/zombie/skeleton/creeper/cow/pig/villager/enderman, minecart/hopper_minecart/chest_minecart/tnt_minecart, armor_stand, boat, trident, item, primed_tnt) to a workspace circuit.",
+        "description": "Add a Minecraft entity (mob: sheep/iron_golem/chicken/zombie/skeleton/wither_skeleton/creeper/spider/cow/pig/villager/witch/piglin/enderman/allay/copper_golem/blaze/slime, minecart/hopper_minecart/chest_minecart/tnt_minecart, ender_pearl, wind_charge, armor_stand, boat, trident, item, primed_tnt) to a workspace circuit.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -378,7 +1046,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "entity": {
                     "type": "object",
-                    "description": "Entity object with 'type' (e.g. 'sheep', 'iron_golem', 'hopper_minecart', 'chest_minecart', 'armor_stand', 'boat', 'trident', 'item'), 'pos': [x,y,z], optional 'vel', 'items', 'axis', 'count'.",
+                    "description": "Entity object with 'type' (e.g. 'ender_pearl', 'wind_charge', 'copper_golem', 'sheep', 'hopper_minecart'), 'pos': [x,y,z], optional 'vel', 'items', 'axis', 'count'.",
                 },
             },
         },
@@ -399,18 +1067,873 @@ TOOLS: List[Dict[str, Any]] = [
     },
 ]
 
+# Alias preserved for backwards compatibility
+TOOLS: List[Dict[str, Any]] = LEGACY_TOOLS
+
+
+# =============================================================================
+# 5. SANDBOXED CODE-MODE RUNTIME & ERGONOMIC `rs` NAMESPACE
+# =============================================================================
+
+_FORBIDDEN_ATTRS = frozenset(
+    {
+        "__subclasses__",
+        "__globals__",
+        "__builtins__",
+        "__code__",
+        "__closure__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__dict__",
+        "__loader__",
+        "__spec__",
+        "__import__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "gi_frame",
+        "gi_code",
+        "cr_frame",
+        "cr_code",
+        "ag_frame",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_back",
+        "tb_frame",
+    }
+)
+
+
+def _validate_sandbox_ast(tree: ast.AST) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise PermissionError(
+                "Imports are disabled inside sandboxed execute(); `rs`, `Circuit`, `json`, `math`, and `statistics` are already pre-bound."
+            )
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__")):
+                raise PermissionError(f"Access to attribute '{node.attr}' is blocked in sandboxed execute().")
+        if isinstance(node, ast.Name) and node.id in {"__import__", "eval", "exec", "compile", "open", "__builtins__"}:
+            raise PermissionError(f"Builtin '{node.id}' is disabled in sandboxed execute(); use rs.io.load/rs.io.export for file I/O.")
+
+
+def _make_safe_builtins(stdout_buf: io.StringIO) -> Dict[str, Any]:
+    def _safe_print(*args: Any, sep: str = " ", end: str = "\n", **_kw: Any) -> None:
+        stdout_buf.write(sep.join(str(a) for a in args) + end)
+
+    return {
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "ascii": ascii,
+        "bin": bin,
+        "bool": bool,
+        "bytes": bytes,
+        "callable": callable,
+        "chr": chr,
+        "complex": complex,
+        "dict": dict,
+        "dir": dir,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "format": format,
+        "frozenset": frozenset,
+        "hasattr": hasattr,
+        "hash": hash,
+        "hex": hex,
+        "int": int,
+        "isinstance": isinstance,
+        "issubclass": issubclass,
+        "iter": iter,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "next": next,
+        "object": object,
+        "oct": oct,
+        "ord": ord,
+        "pow": pow,
+        "print": _safe_print,
+        "range": range,
+        "repr": repr,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "slice": slice,
+        "sorted": sorted,
+        "str": str,
+        "sum": sum,
+        "tuple": tuple,
+        "type": type,
+        "zip": zip,
+        "Exception": Exception,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "KeyError": KeyError,
+        "IndexError": IndexError,
+        "RuntimeError": RuntimeError,
+        "AssertionError": AssertionError,
+        "ZeroDivisionError": ZeroDivisionError,
+        "AttributeError": AttributeError,
+        "StopIteration": StopIteration,
+        "PermissionError": PermissionError,
+    }
+
+
+def _to_jsonable(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, CircuitBuilder):
+        return val.to_dict()
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, dict):
+        return {str(k): _to_jsonable(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [_to_jsonable(x) for x in val]
+    return repr(val)
+
+
+def _compact_value(val: Any, max_str: int, max_items: int, depth: int = 0) -> Any:
+    if depth > 6:
+        return "<nested>"
+    if isinstance(val, str):
+        if len(val) > max_str:
+            keep = max(16, max_str - 24)
+            return val[:keep] + f"...[+{len(val) - keep} chars]"
+        return val
+    if isinstance(val, list):
+        if len(val) > max_items:
+            head = [_compact_value(x, max_str, max_items, depth + 1) for x in val[:max_items]]
+            return {"_truncated_list": len(val), "shown": max_items, "head": head}
+        return [_compact_value(x, max_str, max_items, depth + 1) for x in val]
+    if isinstance(val, dict):
+        items = list(val.items())
+        if len(items) > max_items * 2:
+            trimmed = {
+                k: _compact_value(v, max_str, max_items, depth + 1)
+                for k, v in items[: max_items * 2]
+            }
+            trimmed["_truncated_keys"] = len(items) - max_items * 2
+            return trimmed
+        return {k: _compact_value(v, max_str, max_items, depth + 1) for k, v in items}
+    return val
+
+
+def _truncate_execute_payload(payload: Dict[str, Any], max_output_chars: int) -> Tuple[Dict[str, Any], str]:
+    budget = max(256, int(max_output_chars))
+    raw = json.dumps(payload, separators=(",", ":"))
+    if len(raw) <= budget:
+        return payload, raw
+
+    trimmed = dict(payload)
+    trimmed["truncated"] = True
+
+    # 1. Trim stdout first if large
+    stdout = trimmed.get("stdout", "")
+    if isinstance(stdout, str) and len(stdout) > budget // 4:
+        keep = max(64, budget // 5)
+        trimmed["stdout"] = stdout[:keep] + f"\n...[truncated {len(stdout) - keep} chars]"
+        raw = json.dumps(trimmed, separators=(",", ":"))
+        if len(raw) <= budget:
+            return trimmed, raw
+
+    # 2. Progressively compact result structure
+    for max_str, max_items in ((2000, 32), (600, 12), (240, 5), (120, 2)):
+        trimmed["result"] = _compact_value(payload.get("result"), max_str=max_str, max_items=max_items)
+        raw = json.dumps(trimmed, separators=(",", ":"))
+        if len(raw) <= budget:
+            return trimmed, raw
+
+    # 3. Hard final preview guarantee
+    preview = json.dumps(payload.get("result"), separators=(",", ":"))
+    head_len = max(48, budget - 160)
+    trimmed["stdout"] = trimmed.get("stdout", "")[:64]
+    trimmed["result"] = {"_truncated_preview": preview[:head_len] + "..."}
+    raw = json.dumps(trimmed, separators=(",", ":"))
+    return trimmed, raw
+
+
+class _CircuitStore(dict):
+    """Persistent dict shared between Code Mode `rs.store` and legacy `self.circuits`."""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if isinstance(value, CircuitBuilder):
+            value = value.to_dict()
+        super().__setitem__(str(key), value)
+
+
+class _RsTemplatesNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def list(self) -> List[Dict[str, str]]:
+        return self._srv.engine.list_templates()
+
+    def get(self, name: str) -> Dict[str, Any]:
+        return self._srv.engine.get_template(str(name))
+
+
+class _RsVersionsNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def list(self) -> List[Dict[str, Any]]:
+        return self._srv.engine.list_versions()
+
+
+class _RsSimNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def run(
+        self,
+        circuit: Any,
+        ticks: int = 20,
+        inputs: Optional[Dict[str, int]] = None,
+        schedule: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+        record_frames: bool = False,
+        world_time: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.simulate(
+            self._srv._resolve_circuit(circuit),
+            ticks=int(ticks),
+            inputs=inputs,
+            schedule=schedule,
+            record_frames=bool(record_frames),
+            version=version,
+            world_time=world_time,
+            environment=environment,
+        )
+
+    def drc(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
+        return self._srv.engine.drc(self._srv._resolve_circuit(circuit), version=version)
+
+    def ascii(self, circuit: Any) -> Dict[str, Any]:
+        return self._srv.engine.render_ascii(self._srv._resolve_circuit(circuit))
+
+
+class _RsVerifyNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def truth_table(
+        self,
+        circuit: Any,
+        spec: str,
+        version: Optional[str] = None,
+        settle_ticks: int = 24,
+        require_drc: bool = True,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.verify_truth_table(
+            self._srv._resolve_circuit(circuit),
+            spec=spec,
+            version=version,
+            settle_ticks=int(settle_ticks),
+            require_drc=bool(require_drc),
+        )
+
+    def sat(self, circuit: Any, spec: str, settle_ticks: int = 24) -> Dict[str, Any]:
+        return self._srv.engine.verify_symbolic_sat(
+            self._srv._resolve_circuit(circuit),
+            spec=spec,
+            settle_ticks=int(settle_ticks),
+        )
+
+    def hazards(self, circuit: Any, settle_ticks: int = 24, all_pairs: bool = False) -> Dict[str, Any]:
+        return self._srv.engine.verify_hazards(
+            self._srv._resolve_circuit(circuit),
+            settle_ticks=int(settle_ticks),
+            all_pairs=bool(all_pairs),
+        )
+
+    def tileable(
+        self,
+        circuit: Any,
+        stride: Tuple[int, int, int] = (0, 0, 1),
+        settle_ticks: int = 20,
+    ) -> Dict[str, Any]:
+        st = (int(stride[0]), int(stride[1]), int(stride[2]))
+        return self._srv.engine.verify_tileable(
+            self._srv._resolve_circuit(circuit),
+            stride=st,
+            settle_ticks=int(settle_ticks),
+        )
+
+    def cross_version(
+        self,
+        circuit: Any,
+        spec: str,
+        versions: Optional[Sequence[str]] = None,
+        settle_ticks: Optional[int] = None,
+        require_drc: bool = True,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.verify_cross_version(
+            self._srv._resolve_circuit(circuit),
+            spec=spec,
+            versions=versions,
+            settle_ticks=settle_ticks,
+            require_drc=bool(require_drc),
+        )
+
+    def trials(
+        self,
+        circuit: Any,
+        trials: List[Dict[str, Any]],
+        version: Optional[str] = None,
+        max_threads: int = 16,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.run_trials(
+            self._srv._resolve_circuit(circuit),
+            trials=trials,
+            version=version,
+            max_threads=int(max_threads),
+        )
+
+    def fsm(self, circuit: Any, fsm: Dict[str, Any], max_states: int = 256) -> Dict[str, Any]:
+        return self._srv.engine.verify_fsm(
+            self._srv._resolve_circuit(circuit),
+            fsm=fsm,
+            max_states=int(max_states),
+        )
+
+    def temporal(
+        self,
+        circuit: Any,
+        schedule: List[Dict[str, Any]],
+        total_ticks: int,
+        properties: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        return self._srv.engine.verify_temporal(
+            self._srv._resolve_circuit(circuit),
+            schedule=schedule,
+            total_ticks=int(total_ticks),
+            properties=properties,
+        )
+
+    def physics(
+        self,
+        circuit: Any,
+        assertions: List[Dict[str, Any]],
+        schedule: Optional[List[Dict[str, Any]]] = None,
+        total_ticks: int = 120,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.verify_physics(
+            self._srv._resolve_circuit(circuit),
+            assertions=assertions,
+            schedule=schedule,
+            total_ticks=int(total_ticks),
+        )
+
+    def bedrock_determinism(
+        self,
+        circuit: Any,
+        spec: str,
+        trials: int = 16,
+        settle_ticks: int = 24,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.verify_bedrock_determinism(
+            self._srv._resolve_circuit(circuit),
+            spec=spec,
+            trials=int(trials),
+            settle_ticks=int(settle_ticks),
+        )
+
+
+class _RsWorldNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def analyze(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.analyze_world_logic(
+            self._srv._resolve_circuit(circuit),
+            version=version,
+            environment=environment,
+        )
+
+    def optimize(
+        self,
+        circuit: Any,
+        objective: str = "spawn_proof",
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+        steps: int = 200,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.optimize_world_logic(
+            self._srv._resolve_circuit(circuit),
+            version=version,
+            environment=environment,
+            objective=objective,
+            steps=int(steps),
+            seed=int(seed),
+        )
+
+
+class _RsOptimizeNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def hill_climb(
+        self,
+        circuit: Any,
+        spec: str,
+        objective: str = "balanced",
+        strategy: str = "hybrid",
+        steps: int = 1200,
+        restarts: int = 2,
+        seed: int = 42,
+        versions: Optional[Sequence[str]] = None,
+        version: Optional[str] = None,
+        tile_stride: Optional[Tuple[int, int, int]] = None,
+    ) -> Dict[str, Any]:
+        ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
+        return self._srv.engine.hill_climb(
+            self._srv._resolve_circuit(circuit),
+            spec=spec,
+            objective=objective,
+            strategy=strategy,
+            steps=int(steps),
+            restarts=int(restarts),
+            seed=int(seed),
+            versions=versions,
+            version=version,
+            tile_stride=ts,
+        )
+
+    def tnt_cannon(
+        self,
+        circuit: Any,
+        target: Tuple[float, float, float],
+        steps: int = 40,
+        fire_port: str = "FIRE",
+        total_ticks: int = 140,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        tgt = (float(target[0]), float(target[1]), float(target[2]))
+        return self._srv.engine.optimize_tnt_cannon(
+            self._srv._resolve_circuit(circuit),
+            target=tgt,
+            fire_port=fire_port,
+            total_ticks=int(total_ticks),
+            steps=int(steps),
+            seed=int(seed),
+        )
+
+
+class _RsJitNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def benchmark(self, circuit: Any, ticks: int = 50000, version: Optional[str] = None) -> Dict[str, Any]:
+        return self._srv.engine.jit_benchmark(
+            self._srv._resolve_circuit(circuit),
+            version=version,
+            ticks=int(ticks),
+        )
+
+
+class _RsTimelineNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def causal_backtrace(
+        self,
+        circuit: Any,
+        pos: Tuple[int, int, int],
+        gt: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        window_gt: int = 24,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        tl = self._srv.engine.timeline_open(c, version=version, actions=actions or [])
+        tid = int(tl["timeline_id"])
+        try:
+            self._srv.engine.timeline_seek(tid, int(gt))
+            p = (int(pos[0]), int(pos[1]), int(pos[2]))
+            return self._srv.engine.timeline_causal_trace(tid, pos=p, gt=int(gt), window_gt=int(window_gt))
+        finally:
+            self._srv.engine.timeline_close(tid)
+
+
+class _RsIoNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def load(self, path: str) -> Dict[str, Any]:
+        return load_any_schematic(path)
+
+    def export(self, circuit: Any, fmt: str, output_path: str) -> Dict[str, Any]:
+        return self._srv._export_circuit(self._srv._resolve_circuit(circuit), fmt, output_path)
+
+    def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
+        rep = self._srv.engine.decompile_circuit(self._srv._resolve_circuit(circuit), version=version)
+        if lang != "all" and lang in rep.get("code", {}):
+            return {
+                "name": rep["name"],
+                "kind": rep["kind"],
+                "kind_label": rep["kind_label"],
+                "headline": rep["headline"],
+                "latency_gt": rep["latency_gt"],
+                "equations": rep["equations"],
+                "lang": lang,
+                "code": rep["code"][lang],
+            }
+        return rep
+
+
+class _RsMcNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def deploy(
+        self,
+        circuit: Any,
+        origin: Tuple[int, int, int] = (0, -59, 0),
+        rcon_port: int = 25575,
+        rcon_password: str = "rsforge_rcon",
+    ) -> Dict[str, Any]:
+        from .mc_server import RconClient, deploy_circuit
+
+        c = self._srv._resolve_circuit(circuit)
+        org = (int(origin[0]), int(origin[1]), int(origin[2]))
+        with RconClient("127.0.0.1", int(rcon_port), str(rcon_password)) as rcon:
+            off = deploy_circuit(rcon, c, origin=org)
+        return {
+            "deployed": c.get("name", "circuit"),
+            "origin": list(org),
+            "offset": list(off),
+            "blocks": len(c.get("blocks", [])),
+        }
+
+    def verify_ground_truth(self, circuit: Any, spec: str, **kwargs: Any) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        return self._srv._run_mc_verify_ground_truth(c, spec=spec, **kwargs)
+
+
+class _RsApiRoot:
+    """Ergonomic pre-bound `rs` object exposed inside Code-Mode `execute()`."""
+
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self.templates = _RsTemplatesNs(srv)
+        self.versions = _RsVersionsNs(srv)
+        self.sim = _RsSimNs(srv)
+        self.verify = _RsVerifyNs(srv)
+        self.world = _RsWorldNs(srv)
+        self.optimize = _RsOptimizeNs(srv)
+        self.timeline = _RsTimelineNs(srv)
+        self.jit = _RsJitNs(srv)
+        self.io = _RsIoNs(srv)
+        self.mc = _RsMcNs(srv)
+        self.store = srv.circuits
+
+
+# =============================================================================
+# 6. MCP SERVER IMPLEMENTATION (stdio + Streamable HTTP)
+# =============================================================================
 
 class RedstoneMcpServer:
-    def __init__(self) -> None:
+    def __init__(self, mode: str = "code") -> None:
+        if mode not in ("code", "full"):
+            raise ValueError(f"Unsupported MCP mode '{mode}'. Use 'code' or 'full'.")
+        self.mode = mode
         self.engine = RedstoneEngine().start()
-        self.circuits: Dict[str, Dict[str, Any]] = {}
+        self.circuits: Dict[str, Dict[str, Any]] = _CircuitStore()
+        self._rs_api = _RsApiRoot(self)
+        self._lock = threading.Lock()
 
     def _get(self, cid: str) -> Dict[str, Any]:
         if cid not in self.circuits:
             raise ValueError(f"Unknown circuit_id '{cid}'. Load a template or create a circuit first.")
         return self.circuits[cid]
 
+    def _resolve_circuit(self, circuit: Any) -> Dict[str, Any]:
+        if isinstance(circuit, CircuitBuilder):
+            return circuit.to_dict()
+        if isinstance(circuit, str):
+            return self._get(circuit)
+        if isinstance(circuit, dict):
+            return circuit
+        raise TypeError(f"Expected circuit dict, CircuitBuilder, or circuit_id string; got {type(circuit).__name__}")
+
+    def _export_circuit(self, c: Dict[str, Any], fmt: str, output_path: str) -> Dict[str, Any]:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "mcfunction":
+            text = export_mcfunction(c)
+            out.write_text(text, encoding="utf-8")
+        elif fmt == "litematic":
+            export_litematic(c, out)
+        elif fmt == "schem":
+            export_sponge_schem(c, out)
+        elif fmt == "html":
+            sim = self.engine.simulate(c, ticks=16, record_frames=True)
+            html = render_html_viewer(c, frames=sim.get("frames"))
+            out.write_text(html, encoding="utf-8")
+        elif fmt == "json":
+            out.write_text(json.dumps(c, indent=2), encoding="utf-8")
+        else:
+            raise ValueError(f"Unsupported format: {fmt}")
+        return {"exported": str(out.resolve()), "format": fmt, "bytes": out.stat().st_size}
+
+    def _run_mc_verify_ground_truth(self, c: Dict[str, Any], spec: str, **args: Any) -> Dict[str, Any]:
+        import time as _time
+        from .mc_server import (
+            MinecraftServer,
+            MineflayerBot,
+            RconClient,
+            configure_headed_studio,
+            differential_verify_truth_table,
+            prep_lab_pad,
+            wait_for_headed_client,
+        )
+
+        host = str(args.get("host", "127.0.0.1"))
+        rcon_port = int(args.get("rcon_port", 25575))
+        mc_port = int(args.get("mc_port", 25565))
+        rcon_pw = str(args.get("rcon_password", "rsforge_rcon"))
+        use_bot = bool(args.get("use_mineflayer", False))
+        auto_start = bool(args.get("auto_start_server", True))
+        settle = int(args.get("settle_ticks", 20))
+        dwell_s = float(args.get("dwell_s", 0.55))
+        wait_timeout = float(args.get("wait_timeout", 180.0))
+        player_arg = args.get("player")
+        launch_client = bool(args.get("launch_client", False))
+
+        srv = None
+        rcon = None
+        bot = None
+        try:
+            try:
+                rcon = RconClient(host, rcon_port, rcon_pw, timeout=2.0).connect()
+                configure_headed_studio(rcon)
+            except Exception:
+                if not auto_start:
+                    raise
+                srv = MinecraftServer(mc_port=mc_port, rcon_port=rcon_port, rcon_password=rcon_pw)
+                rcon = srv.start()
+            if use_bot:
+                bot = MineflayerBot(host, mc_port, username="RedstoneAgent")
+                bot.start_and_connect()
+                rcon.command("gamemode creative RedstoneAgent")
+                rcon.command("tp RedstoneAgent 0 -58 -3")
+                _time.sleep(0.4)
+            headed_player = wait_for_headed_client(
+                rcon,
+                player=player_arg,
+                timeout_s=wait_timeout,
+                mc_host=host,
+                mc_port=mc_port,
+                launch_client=launch_client,
+            )
+            prep_lab_pad(rcon, (0, -59, 0))
+            return differential_verify_truth_table(
+                self.engine,
+                rcon,
+                bot,
+                c,
+                spec=spec,
+                settle_ticks=settle,
+                headed_player=headed_player,
+                dwell_s=dwell_s,
+            )
+        finally:
+            if bot is not None:
+                bot.close()
+            if rcon is not None:
+                try:
+                    rcon.command("tick rate 20")
+                    rcon.command("tick unfreeze")
+                except Exception:
+                    pass
+                rcon.close()
+            if srv is not None:
+                srv.stop()
+
+    # --- Code-Mode Tool Handlers ---
+
+    def _tool_search(self, query: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, Any]:
+        q = (query or "").strip().lower()
+        ns_filter = (namespace or "").strip().lower()
+        matches: List[Dict[str, str]] = []
+        for item in API_CATALOG:
+            if ns_filter and item["namespace"].lower() != ns_filter:
+                continue
+            if q:
+                haystack = " ".join(
+                    [
+                        item["name"],
+                        item["namespace"],
+                        item["summary"],
+                        " ".join(item.get("tags", [])),
+                    ]
+                ).lower()
+                if q not in haystack:
+                    continue
+            matches.append(
+                {
+                    "name": item["name"],
+                    "namespace": item["namespace"],
+                    "summary": item["summary"],
+                }
+            )
+        return {
+            "count": len(matches),
+            "namespaces": list(NAMESPACE_DOCS.keys()),
+            "matches": matches,
+        }
+
+    def _tool_describe(self, name: str) -> Dict[str, Any]:
+        clean = name.strip()
+        if clean.startswith("rs."):
+            clean = clean[3:]
+        if clean in _CATALOG_BY_NAME:
+            item = _CATALOG_BY_NAME[clean]
+            return {
+                "kind": "method" if "." in clean else "object",
+                "name": item["name"],
+                "namespace": item["namespace"],
+                "signature": item["signature"],
+                "summary": item["summary"],
+                "params": item["params"],
+                "returns": item["returns"],
+                "example": item["example"],
+            }
+        if clean in NAMESPACE_DOCS:
+            ns_info = NAMESPACE_DOCS[clean]
+            methods = [
+                {
+                    "name": it["name"],
+                    "signature": it["signature"],
+                    "summary": it["summary"],
+                }
+                for it in API_CATALOG
+                if it["namespace"] == clean
+            ]
+            return {
+                "kind": "namespace",
+                "namespace": clean,
+                "summary": ns_info["summary"],
+                "methods": methods,
+                "example": ns_info["example"],
+            }
+        suggestions = [
+            it["name"]
+            for it in API_CATALOG
+            if clean.lower() in it["name"].lower() or clean.lower() in it["namespace"].lower()
+        ][:8]
+        raise ValueError(f"Unknown method or namespace '{name}'. Suggestions: {suggestions}")
+
+    def _tool_execute(self, code: str, max_output_chars: int = 16000) -> Tuple[Dict[str, Any], str]:
+        stdout_buf = io.StringIO()
+        try:
+            tree = ast.parse(code, filename="<rs-execute>", mode="exec")
+            _validate_sandbox_ast(tree)
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last_expr = tree.body[-1]
+                tree.body[-1] = ast.Assign(
+                    targets=[ast.Name(id="__rs_last_expr__", ctx=ast.Store())],
+                    value=last_expr.value,
+                )
+                ast.fix_missing_locations(tree)
+
+            compiled = compile(tree, "<rs-execute>", "exec")
+            exec_globals: Dict[str, Any] = {
+                "__builtins__": _make_safe_builtins(stdout_buf),
+                "rs": self._rs_api,
+                "Circuit": CircuitBuilder,
+                "json": json,
+                "math": math,
+                "statistics": statistics,
+            }
+            exec(compiled, exec_globals, exec_globals)
+
+            if "result" in exec_globals:
+                res_val = exec_globals["result"]
+            elif "__rs_last_expr__" in exec_globals:
+                res_val = exec_globals["__rs_last_expr__"]
+            else:
+                res_val = None
+
+            payload: Dict[str, Any] = {
+                "ok": True,
+                "result": _to_jsonable(res_val),
+                "stdout": stdout_buf.getvalue(),
+                "store_keys": sorted(self.circuits.keys()),
+            }
+        except Exception as e:
+            payload = {
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "result": None,
+                "stdout": stdout_buf.getvalue(),
+                "store_keys": sorted(self.circuits.keys()),
+            }
+        return _truncate_execute_payload(payload, max_output_chars=max_output_chars)
+
+    # --- MCP Resources ---
+
+    def list_resources(self) -> List[Dict[str, Any]]:
+        return list(MCP_RESOURCES)
+
+    def read_resource(self, uri: str) -> Dict[str, Any]:
+        if uri == "rsenginemc://guide/code-mode":
+            return {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": CODE_MODE_GUIDE_MD}]}
+        if uri == "rsenginemc://mechanics/versions":
+            versions = self.engine.list_versions()
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps({"count": len(versions), "versions": versions}, indent=2),
+                    }
+                ]
+            }
+        if uri == "rsenginemc://mechanics/entities":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(ENTITIES_MECHANICS_DOC, indent=2),
+                    }
+                ]
+            }
+        raise ValueError(f"Unknown resource URI: {uri}")
+
+    # --- Unified Tool Dispatcher (Code Mode + ALL Legacy rs_* tools) ---
+
     def call_tool(self, name: str, args: Dict[str, Any]) -> Any:
+        # Code-Mode 3 tools (always callable in both modes)
+        if name == "search":
+            return self._tool_search(query=args.get("query"), namespace=args.get("namespace"))
+        if name == "describe":
+            return self._tool_describe(str(args["name"]))
+        if name == "execute":
+            payload, _ = self._tool_execute(
+                str(args["code"]),
+                max_output_chars=int(args.get("max_output_chars", 16000)),
+            )
+            return payload
+
+        # Legacy & extended rs_* tools (always callable directly even in --mode code)
         if name == "rs_list_templates":
             return self.engine.list_templates()
 
@@ -424,12 +1947,14 @@ class RedstoneMcpServer:
 
         if name == "rs_create_circuit":
             cid = args["circuit_id"]
-            c = {
+            c: Dict[str, Any] = {
                 "name": cid,
                 "blocks": args.get("blocks", []),
                 "inputs": args.get("inputs", []),
                 "outputs": args.get("outputs", []),
             }
+            if isinstance(args.get("environment"), dict):
+                c["environment"] = dict(args["environment"])
             self.circuits[cid] = c
             return {"circuit_id": cid, **self.engine.render_ascii(c)}
 
@@ -449,7 +1974,7 @@ class RedstoneMcpServer:
             return self.engine.render_ascii(self._get(args["circuit_id"]))
 
         if name == "rs_drc":
-            return self.engine.drc(self._get(args["circuit_id"]))
+            return self.engine.drc(self._get(args["circuit_id"]), version=args.get("version"))
 
         if name == "rs_simulate":
             return self.engine.simulate(
@@ -457,7 +1982,41 @@ class RedstoneMcpServer:
                 ticks=int(args.get("ticks", 20)),
                 inputs=args.get("inputs"),
                 schedule=args.get("schedule"),
+                version=args.get("version"),
+                environment=args.get("environment"),
             )
+
+        if name == "rs_analyze_world_logic":
+            return self.engine.analyze_world_logic(
+                self._get(args["circuit_id"]),
+                version=args.get("version"),
+                environment=args.get("environment"),
+            )
+
+        if name == "rs_optimize_world_logic":
+            cid = args["circuit_id"]
+            res = self.engine.optimize_world_logic(
+                self._get(cid),
+                version=args.get("version"),
+                environment=args.get("environment"),
+                objective=args.get("objective", "spawn_proof"),
+                steps=int(args.get("steps", 200)),
+                seed=int(args.get("seed", 42)),
+            )
+            save_id = args.get("save_as") or cid
+            best = res["best_circuit"]
+            best["name"] = save_id
+            self.circuits[save_id] = best
+            return {
+                "saved_as": save_id,
+                "objective": res["objective"],
+                "evaluations": res["evaluations"],
+                "blocks_changed": res["blocks_changed"],
+                "initial_spawn_proof": res["initial_spawn_proof"],
+                "best_spawn_proof": res["best_spawn_proof"],
+                "initial_mob_farm": res["initial_mob_farm"],
+                "best_mob_farm": res["best_mob_farm"],
+            }
 
         if name == "rs_verify_truth_table":
             return self.engine.verify_truth_table(
@@ -465,6 +2024,7 @@ class RedstoneMcpServer:
                 spec=args["spec"],
                 settle_ticks=int(args.get("settle_ticks", 24)),
                 require_drc=bool(args.get("require_drc", True)),
+                version=args.get("version"),
             )
 
         if name == "rs_verify_symbolic_sat":
@@ -623,26 +2183,11 @@ class RedstoneMcpServer:
                 self.engine.timeline_close(tid)
 
         if name == "rs_export":
-            c = self._get(args["circuit_id"])
-            fmt = args["format"]
-            out = Path(args["output_path"])
-            out.parent.mkdir(parents=True, exist_ok=True)
-            if fmt == "mcfunction":
-                text = export_mcfunction(c)
-                out.write_text(text, encoding="utf-8")
-            elif fmt == "litematic":
-                export_litematic(c, out)
-            elif fmt == "schem":
-                export_sponge_schem(c, out)
-            elif fmt == "html":
-                sim = self.engine.simulate(c, ticks=16, record_frames=True)
-                html = render_html_viewer(c, frames=sim.get("frames"))
-                out.write_text(html, encoding="utf-8")
-            elif fmt == "json":
-                out.write_text(json.dumps(c, indent=2), encoding="utf-8")
-            else:
-                raise ValueError(f"Unsupported format: {fmt}")
-            return {"exported": str(out.resolve()), "format": fmt, "bytes": out.stat().st_size}
+            return self._export_circuit(
+                self._get(args["circuit_id"]),
+                args["format"],
+                args["output_path"],
+            )
 
         if name == "rs_decompile_circuit":
             rep = self.engine.decompile_circuit(
@@ -664,78 +2209,8 @@ class RedstoneMcpServer:
             return rep
 
         if name == "rs_mc_verify_ground_truth":
-            import time as _time
-            from .mc_server import (
-                MinecraftServer,
-                MineflayerBot,
-                RconClient,
-                configure_headed_studio,
-                differential_verify_truth_table,
-                prep_lab_pad,
-                wait_for_headed_client,
-            )
             c = self._get(args["circuit_id"])
-            host = str(args.get("host", "127.0.0.1"))
-            rcon_port = int(args.get("rcon_port", 25575))
-            mc_port = int(args.get("mc_port", 25565))
-            rcon_pw = str(args.get("rcon_password", "rsforge_rcon"))
-            use_bot = bool(args.get("use_mineflayer", False))
-            auto_start = bool(args.get("auto_start_server", True))
-            settle = int(args.get("settle_ticks", 20))
-            dwell_s = float(args.get("dwell_s", 0.55))
-            wait_timeout = float(args.get("wait_timeout", 180.0))
-            player_arg = args.get("player")
-            launch_client = bool(args.get("launch_client", False))
-
-            srv = None
-            rcon = None
-            bot = None
-            try:
-                try:
-                    rcon = RconClient(host, rcon_port, rcon_pw, timeout=2.0).connect()
-                    configure_headed_studio(rcon)
-                except Exception:
-                    if not auto_start:
-                        raise
-                    srv = MinecraftServer(mc_port=mc_port, rcon_port=rcon_port, rcon_password=rcon_pw)
-                    rcon = srv.start()
-                if use_bot:
-                    bot = MineflayerBot(host, mc_port, username="RedstoneAgent")
-                    bot.start_and_connect()
-                    rcon.command("gamemode creative RedstoneAgent")
-                    rcon.command("tp RedstoneAgent 0 -58 -3")
-                    _time.sleep(0.4)
-                headed_player = wait_for_headed_client(
-                    rcon,
-                    player=player_arg,
-                    timeout_s=wait_timeout,
-                    mc_host=host,
-                    mc_port=mc_port,
-                    launch_client=launch_client,
-                )
-                prep_lab_pad(rcon, (0, -59, 0))
-                return differential_verify_truth_table(
-                    self.engine,
-                    rcon,
-                    bot,
-                    c,
-                    spec=args["spec"],
-                    settle_ticks=settle,
-                    headed_player=headed_player,
-                    dwell_s=dwell_s,
-                )
-            finally:
-                if bot is not None:
-                    bot.close()
-                if rcon is not None:
-                    try:
-                        rcon.command("tick rate 20")
-                        rcon.command("tick unfreeze")
-                    except Exception:
-                        pass
-                    rcon.close()
-                if srv is not None:
-                    srv.stop()
+            return self._run_mc_verify_ground_truth(c, spec=args["spec"], **args)
 
         if name == "rs_spawn_entity":
             c = self._get(args["circuit_id"])
@@ -751,6 +2226,7 @@ class RedstoneMcpServer:
 
         if name == "rs_mc_deploy":
             from .mc_server import RconClient, deploy_circuit
+
             c = self._get(args["circuit_id"])
             origin = tuple(args.get("origin", [0, -59, 0]))
             rcon_port = int(args.get("rcon_port", 25575))
@@ -767,6 +2243,10 @@ class RedstoneMcpServer:
         raise ValueError(f"Unknown tool: {name}")
 
     def handle_jsonrpc(self, msg: Dict[str, Any]) -> Dict[str, Any] | None:
+        with self._lock:
+            return self._handle_jsonrpc_unlocked(msg)
+
+    def _handle_jsonrpc_unlocked(self, msg: Dict[str, Any]) -> Dict[str, Any] | None:
         mid = msg.get("id")
         method = msg.get("method", "")
         params = msg.get("params") or {}
@@ -777,18 +2257,47 @@ class RedstoneMcpServer:
                 "id": mid,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "redstoneforge", "version": "0.3.0"},
-                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "redstoneforge", "version": "0.4.0"},
+                    "capabilities": {"tools": {}, "resources": {}},
                 },
             }
         if method == "notifications/initialized":
             return None
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+            listed = CODE_MODE_TOOLS if self.mode == "code" else LEGACY_TOOLS
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": listed}}
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"resources": self.list_resources()}}
+        if method == "resources/read":
+            uri = str(params.get("uri", ""))
+            try:
+                res = self.read_resource(uri)
+                return {"jsonrpc": "2.0", "id": mid, "result": res}
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": str(e)},
+                }
         if method == "tools/call":
             tname = params.get("name", "")
             targs = params.get("arguments") or {}
             try:
+                if tname == "execute":
+                    payload, compact_text = self._tool_execute(
+                        str(targs["code"]),
+                        max_output_chars=int(targs.get("max_output_chars", 16000)),
+                    )
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {
+                            "content": [{"type": "text", "text": compact_text}],
+                            "isError": not bool(payload.get("ok", False)),
+                        },
+                    }
                 res = self.call_tool(tname, targs)
                 return {
                     "jsonrpc": "2.0",
@@ -828,8 +2337,158 @@ class RedstoneMcpServer:
             self.engine.close()
 
 
-def main() -> None:
-    RedstoneMcpServer().run_stdio()
+# =============================================================================
+# 7. LOOPBACK STREAMABLE HTTP MCP SERVER (POST /mcp + GET /health)
+# =============================================================================
+
+def start_http_server(
+    host: str = "127.0.0.1",
+    port: int = 4312,
+    mode: str = "code",
+) -> Tuple[ThreadingHTTPServer, RedstoneMcpServer]:
+    """Create and bind a loopback Streamable HTTP MCP server returning `(httpd, mcp_server)`."""
+    mcp = RedstoneMcpServer(mode=mode)
+
+    class _McpHttpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def _send_json(self, status: int, body: Any) -> None:
+            raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "server": "redstoneforge",
+                        "version": "0.4.0",
+                        "mode": mcp.mode,
+                        "protocol": "2024-11-05",
+                        "store_count": len(mcp.circuits),
+                    },
+                )
+                return
+            self._send_json(404, {"ok": False, "error": "Not found; use GET /health or POST /mcp"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/mcp":
+                self._send_json(404, {"ok": False, "error": "Not found; POST JSON-RPC 2.0 to /mcp"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                payload = json.loads(raw)
+            except Exception as e:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}},
+                )
+                return
+
+            if isinstance(payload, list):
+                out = []
+                for item in payload:
+                    if isinstance(item, dict):
+                        r = mcp.handle_jsonrpc(item)
+                        if r is not None:
+                            out.append(r)
+                if not out:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(200, out)
+                return
+
+            if not isinstance(payload, dict):
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}},
+                )
+                return
+
+            resp = mcp.handle_jsonrpc(payload)
+            if resp is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, resp)
+
+    httpd = ThreadingHTTPServer((host, int(port)), _McpHttpHandler)
+    return httpd, mcp
+
+
+def serve_http(host: str = "127.0.0.1", port: int = 4312, mode: str = "code") -> None:
+    """Run a loopback Streamable HTTP MCP endpoint (`POST /mcp` JSON-RPC 2.0 + `GET /health`)."""
+    httpd, mcp = start_http_server(host=host, port=port, mode=mode)
+    actual_host, actual_port = httpd.server_address[:2]
+    print(
+        f"RSEngineMC MCP HTTP server listening on http://{actual_host}:{actual_port}/mcp "
+        f"(mode={mode}, health=http://{actual_host}:{actual_port}/health)",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        mcp.engine.close()
+
+
+def _parse_host_port(spec: str, default_port: int = 4312) -> Tuple[str, int]:
+    s = spec.strip()
+    if ":" in s:
+        host, port_str = s.rsplit(":", 1)
+        return (host or "127.0.0.1"), int(port_str)
+    if s.isdigit():
+        return "127.0.0.1", int(s)
+    return s, default_port
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    mode: Optional[str] = None,
+    http: Optional[str] = None,
+) -> None:
+    if mode is None and http is None:
+        parser = argparse.ArgumentParser(
+            prog="rsforge-mcp",
+            description="RSEngineMC Model Context Protocol (MCP) server (Code Mode + Full Legacy + HTTP).",
+        )
+        parser.add_argument(
+            "--mode",
+            default="code",
+            choices=["code", "full"],
+            help="Tool surface mode: 'code' (default: 3 tools search/describe/execute) or 'full' (all legacy rs_* tools).",
+        )
+        parser.add_argument(
+            "--http",
+            default=None,
+            metavar="HOST:PORT",
+            help="Optional loopback Streamable HTTP MCP bind address (e.g. 127.0.0.1:4312).",
+        )
+        parsed = parser.parse_args(list(argv) if argv is not None else None)
+        mode = parsed.mode
+        http = parsed.http
+
+    selected_mode = mode or "code"
+    if http:
+        host, port = _parse_host_port(http)
+        serve_http(host=host, port=port, mode=selected_mode)
+    else:
+        RedstoneMcpServer(mode=selected_mode).run_stdio()
 
 
 if __name__ == "__main__":

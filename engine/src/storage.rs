@@ -141,11 +141,21 @@ impl Inventory {
             Block::Hopper { .. } => Some(Self::new(5)),
             Block::Dropper { .. } | Block::Dispenser { .. } => Some(Self::new(9)),
             Block::Container { kind, .. } => match kind {
-                ContainerKind::Barrel | ContainerKind::Chest => Some(Self::new(27)),
+                ContainerKind::Barrel | ContainerKind::Chest | ContainerKind::CopperChest => {
+                    Some(Self::new(27))
+                }
                 ContainerKind::ShulkerBox => Some(Self::shulker()),
-                ContainerKind::Furnace => Some(Self::new(3)),
+                ContainerKind::Furnace | ContainerKind::Shelf => Some(Self::new(3)),
                 ContainerKind::Crafter => Some(Self::new(9)),
                 ContainerKind::Lectern | ContainerKind::Composter | ContainerKind::Cauldron => None,
+            },
+            Block::Custom { id, .. } => match id.as_str() {
+                "decorated_pot" => Some(Self::new(1)),
+                "chiseled_bookshelf" => Some(Self::new(6)),
+                "brewing_stand" => Some(Self::new(5)),
+                "blast_furnace" | "smoker" => Some(Self::new(3)),
+                "trapped_chest" => Some(Self::new(27)),
+                _ => None,
             },
             _ => None,
         }
@@ -222,6 +232,23 @@ impl Inventory {
         }
         let scaled = ((fill_sum / (self.slots.len() as f64)) * 14.0).floor() as u8;
         (scaled + 1).min(15)
+    }
+
+    /// Exact Java 1.21.9+ / 26.1 3-slot Shelf 3-bit binary comparator readout (0..=7).
+    pub fn shelf_comparator_signal(&self) -> u8 {
+        let mut mask = 0u8;
+        for bit in 0..3 {
+            if self
+                .slots
+                .get(bit)
+                .and_then(|s| s.as_ref())
+                .map(|st| st.count > 0)
+                .unwrap_or(false)
+            {
+                mask |= 1 << bit;
+            }
+        }
+        mask
     }
 
     /// True if at least 1 unit of `(item, max_stack)` can be inserted into this inventory.
@@ -483,8 +510,20 @@ pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
         }
         Block::Container { kind, signal, items } => {
             *items = total;
-            let is_crafter = matches!(kind, ContainerKind::Crafter);
-            *signal = inv.comparator_signal(is_crafter);
+            *signal = match kind {
+                ContainerKind::Crafter => inv.comparator_signal(true),
+                ContainerKind::Shelf => {
+                    // Java 1.21.9+ / 26.1 Shelf: 3-bit binary comparator output 0..=7!
+                    let mut mask = 0u8;
+                    for bit in 0..3 {
+                        if inv.slots.get(bit).and_then(|s| s.as_ref()).map(|st| st.count > 0).unwrap_or(false) {
+                            mask |= 1 << bit;
+                        }
+                    }
+                    mask
+                }
+                _ => inv.comparator_signal(false),
+            };
         }
         _ => {}
     }

@@ -38,7 +38,7 @@ class TestRedstoneForge(unittest.TestCase):
         info = self.engine.ping()
         self.assertEqual(info["engine"], "rsforge")
         templates = self.engine.list_templates()
-        self.assertGreaterEqual(len(templates), 18)
+        self.assertGreaterEqual(len(templates), 46)
 
     def test_02_dsl_builder_and_formal_sat(self) -> None:
         # Build a custom 2-input NOR gate using fluent Python DSL!
@@ -211,7 +211,7 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertIn("xor_gate", html)
 
     def test_08_mcp_server_jsonrpc(self) -> None:
-        srv = RedstoneMcpServer()
+        srv = RedstoneMcpServer(mode="full")
         try:
             init = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
             self.assertEqual(init["result"]["serverInfo"]["name"], "redstoneforge")
@@ -249,7 +249,7 @@ class TestRedstoneForge(unittest.TestCase):
 
     def test_09_cross_version_java_bedrock_and_history(self) -> None:
         versions = self.engine.list_versions()
-        self.assertEqual(len(versions), 8)
+        self.assertEqual(len(versions), 12)
 
         # NOT gate verified across ALL 8 Minecraft versions (Beta 1.7.3 -> Java 1.21 Exp + Bedrock 1.21)!
         not_g = self.engine.get_template("not_gate")
@@ -414,7 +414,7 @@ class TestRedstoneForge(unittest.TestCase):
 
         # Ensure MinecraftServer class exists and MCP schema exposes headed parameters
         self.assertTrue(callable(MinecraftServer))
-        srv = RedstoneMcpServer()
+        srv = RedstoneMcpServer(mode="full")
         try:
             tools = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}})
             mc_tool = next(t for t in tools["result"]["tools"] if t["name"] == "rs_mc_verify_ground_truth")
@@ -655,7 +655,7 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertEqual(res["failed"], 0, res)
 
     def test_19_build_to_code_decompiler_exec_and_mcp(self) -> None:
-        # 1. Decompile ALL 40 built-in templates cleanly with zero errors & valid Python/DSL syntax!
+        # 1. Decompile ALL 46 built-in templates cleanly with zero errors & valid Python/DSL syntax!
         tpls = self.engine.list_templates()
         for t in tpls:
             c = self.engine.get_template(t["name"])
@@ -769,6 +769,292 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertGreaterEqual(sp["entity_count"], 2)
         finally:
             srv.engine.close()
+
+    def test_21_world_logic_12_versions_new_farms_and_code_mode_mcp(self) -> None:
+        import threading
+        import urllib.request
+        from rsforge.mcp_server import start_http_server
+
+        # 1. All 12 Minecraft versions (Java Beta 1.7.3 .. Java 26.1 + Bedrock 1.21)
+        versions = self.engine.list_versions()
+        self.assertEqual(len(versions), 12)
+        by_v = {v["version"]: v for v in versions}
+        expected_versions = [
+            "java_beta_1_7",
+            "java_1_5",
+            "java_1_8",
+            "java_1_11",
+            "java_1_13",
+            "java_1_16",
+            "java_1_18",
+            "java_1_21",
+            "java_1_21_4",
+            "java_1_21_exp",
+            "java_26_1",
+            "bedrock_1_21",
+        ]
+        for ev in expected_versions:
+            self.assertIn(ev, by_v)
+        self.assertEqual(by_v["java_1_16"]["hostile_spawn_block_light_limit"], 7)
+        self.assertEqual(by_v["java_1_18"]["hostile_spawn_block_light_limit"], 0)
+        self.assertEqual(by_v["java_1_11"]["water_light_opacity"], 3)
+        self.assertEqual(by_v["java_1_13"]["water_light_opacity"], 1)
+        self.assertFalse(by_v["java_1_21"]["ender_pearl_loads_chunks"])
+        self.assertTrue(by_v["java_1_21_4"]["ender_pearl_loads_chunks"])
+        self.assertTrue(by_v["java_26_1"]["has_shelf_and_copper_golem"])
+
+        # 2. analyze_world_logic on creeper_trapdoor_farm (21 creeper-only cells, 0 leaks, 0 spiders)
+        creeper = self.engine.get_template("creeper_trapdoor_farm")
+        wl = self.engine.analyze_world_logic(creeper, version="java_1_21_4")
+        self.assertEqual(wl["creeper_only_cells"], 21, wl)
+        self.assertEqual(wl["leak_spawn_cells"], 0, wl)
+        self.assertEqual(wl["spider_allowed_cells"], 0, wl)
+
+        # 3. optimize_world_logic (`spawn_proof` reaches is_spawn_proof=True with 0 dark cells)
+        room_b = CircuitBuilder("dark_room_test", version="java_1_21_4").set_environment(
+            time_of_day=18000, weather="clear", dimension="overworld"
+        )
+        room_b.fill_box((0, 0, 0), (4, 0, 4), "smooth_stone")
+        room_b.fill_box((0, 4, 0), (4, 4, 4), "smooth_stone")
+        room_dict = room_b.to_dict()
+        self.assertEqual(room_dict["environment"]["time_of_day"], 18000)
+
+        wl_opt = self.engine.optimize_world_logic(
+            room_dict,
+            version="java_1_21_4",
+            environment={"time_of_day": 18000, "weather": "clear", "dimension": "overworld"},
+            objective="spawn_proof",
+            steps=200,
+            seed=42,
+        )
+        self.assertFalse(wl_opt["initial_spawn_proof"]["is_spawn_proof"], wl_opt)
+        self.assertTrue(wl_opt["best_spawn_proof"]["is_spawn_proof"], wl_opt)
+        self.assertEqual(wl_opt["best_spawn_proof"]["spawnable_dark_cells"], 0, wl_opt)
+
+        # 4. ender_pearl_stasis_chamber chunk loading in java_1_21_4 vs java_1_21 + trigger teleport
+        stasis = self.engine.get_template("ender_pearl_stasis_chamber")
+        ep_old = self.engine.simulate(stasis, ticks=20, version="java_1_21")
+        self.assertEqual(ep_old["loaded_chunks_count"], 0, ep_old)
+
+        ep_new = self.engine.simulate(stasis, ticks=30, version="java_1_21_4")
+        self.assertEqual(ep_new["loaded_chunks_count"], 9, ep_new)
+        self.assertEqual(len(ep_new["pearl_teleports"]), 0, ep_new)
+
+        ep_trig = self.engine.simulate(
+            stasis,
+            ticks=46,
+            schedule=[{"tick": 30, "port": "TRIGGER", "value": 1}],
+            version="java_1_21_4",
+        )
+        self.assertGreaterEqual(len(ep_trig["pearl_teleports"]), 1, ep_trig)
+
+        # 5. copper_age_wind_shelf_sorter in java_26_1 (Wind Charge + Copper Golem + 3-bit binary Shelf!)
+        ca = self.engine.get_template("copper_age_wind_shelf_sorter")
+        ca_init = self.engine.simulate(ca, ticks=4, version="java_26_1")
+        self.assertEqual(ca_init["outputs"]["BULB"], 0, ca_init)
+        self.assertEqual(ca_init["outputs"]["SHELF_BIN"], 2, ca_init)
+
+        ca_run = self.engine.simulate(
+            ca,
+            ticks=40,
+            schedule=[{"tick": 4, "port": "WIND_FIRE", "value": 1}],
+            version="java_26_1",
+        )
+        self.assertEqual(ca_run["outputs"]["BULB"], 1, ca_run)
+        self.assertEqual(ca_run["outputs"]["SHELF_BIN"], 3, ca_run)
+
+        # 6. DSL new block/entity/environment builders sanity check
+        dsl_b = (
+            CircuitBuilder("copper_dsl_check", version="java_26_1")
+            .set_environment(time_of_day=18000, weather="thunder", dimension="overworld", slime_chunk=True)
+            .floor(0, 0, 5, 5)
+            .slime(0, 1, 0)  # Slime block (3 ints)
+            .shelf((2, 1, 2), items=[None, ("emerald", 1)])
+            .copper_chest((1, 1, 2), items=[("diamond", 2)])
+            .ender_pearl((3.5, 2.0, 3.5), vel=(0.0, 0.05, 0.0))
+            .wind_charge((4.5, 2.0, 2.5), vel=(0.2, 0.0, 0.0))
+            .copper_golem((2.5, 1.0, 1.5))
+            .allay((2.5, 2.0, 1.5))
+            .spider((3.5, 1.0, 1.5))
+            .blaze((4.5, 1.0, 1.5))
+            .wither_skeleton((4.5, 1.0, 3.5))
+            .slime((1.5, 1.0, 4.5))  # Slime mob (pos tuple)
+        )
+        dsl_dict = dsl_b.to_dict()
+        self.assertEqual(dsl_dict["environment"]["weather"], "thunder")
+        self.assertTrue(dsl_dict["environment"]["slime_chunk"])
+        self.assertEqual(len(dsl_dict["entities"]), 8)
+        self.assertEqual(len(dsl_dict["inventories"]), 2)
+        self.assertTrue(self.engine.drc(dsl_dict, version="java_26_1")["valid"])
+
+        # 7. Code-Mode MCP Server (default mode="code")
+        srv = RedstoneMcpServer()
+        try:
+            init = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertIn("resources", init["result"]["capabilities"])
+
+            # tools/list exposes ONLY 3 tools: search, describe, execute
+            tlist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            tool_names = [t["name"] for t in tlist["result"]["tools"]]
+            self.assertEqual(tool_names, ["search", "describe", "execute"])
+
+            # search("world")
+            sresp = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "search", "arguments": {"query": "world"}},
+                }
+            )
+            self.assertFalse(sresp["result"]["isError"])
+            sdata = json.loads(sresp["result"]["content"][0]["text"])
+            snames = [m["name"] for m in sdata["matches"]]
+            self.assertIn("world.analyze", snames)
+            self.assertIn("world.optimize", snames)
+
+            # describe("world.analyze")
+            dresp = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "describe", "arguments": {"name": "world.analyze"}},
+                }
+            )
+            self.assertFalse(dresp["result"]["isError"])
+            ddata = json.loads(dresp["result"]["content"][0]["text"])
+            self.assertEqual(ddata["name"], "world.analyze")
+            self.assertIn("rs.world.analyze", ddata["signature"])
+            self.assertIn("example", ddata)
+
+            # execute(): single-roundtrip template load + world analysis + spawn-proof + rs.store persistence
+            script = """
+creeper = rs.templates.get("creeper_trapdoor_farm")
+rs.store["creeper"] = creeper
+rep = rs.world.analyze("creeper", version="java_1_21_4")
+
+b = Circuit("mcp_room", version="java_1_21_4").set_environment(time_of_day=18000)
+b.fill_box((0, 0, 0), (4, 0, 4), "smooth_stone").fill_box((0, 4, 0), (4, 4, 4), "smooth_stone")
+rs.store["raw_room"] = b
+opt = rs.world.optimize("raw_room", objective="spawn_proof", steps=180, seed=42)
+rs.store["proofed_room"] = opt["best_circuit"]
+print("pipeline_done")
+result = {
+    "creeper_only": rep["creeper_only_cells"],
+    "leaks": rep["leak_spawn_cells"],
+    "is_spawn_proof": opt["best_spawn_proof"]["is_spawn_proof"],
+    "dark_after": opt["best_spawn_proof"]["spawnable_dark_cells"],
+}
+"""
+            eresp = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": script}},
+                }
+            )
+            self.assertFalse(eresp["result"]["isError"], eresp)
+            edata = json.loads(eresp["result"]["content"][0]["text"])
+            self.assertTrue(edata["ok"], edata)
+            self.assertEqual(edata["result"]["creeper_only"], 21)
+            self.assertEqual(edata["result"]["leaks"], 0)
+            self.assertTrue(edata["result"]["is_spawn_proof"])
+            self.assertEqual(edata["result"]["dark_after"], 0)
+            self.assertIn("pipeline_done", edata["stdout"])
+            self.assertIn("creeper", edata["store_keys"])
+            self.assertIn("proofed_room", edata["store_keys"])
+
+            # Persistence across calls via rs.store
+            eresp2 = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {"code": "rs.world.analyze('proofed_room')['total_spawnable_cells']"},
+                    },
+                }
+            )
+            edata2 = json.loads(eresp2["result"]["content"][0]["text"])
+            self.assertTrue(edata2["ok"], edata2)
+            self.assertEqual(edata2["result"], 0)
+
+            # Sandbox blocks open() / imports cleanly
+            sbox = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": "open('secret.txt')"}},
+                }
+            )
+            self.assertTrue(sbox["result"]["isError"])
+            sbox_data = json.loads(sbox["result"]["content"][0]["text"])
+            self.assertFalse(sbox_data["ok"])
+            self.assertIn("PermissionError", sbox_data["error"])
+
+            # resources/list & resources/read
+            rlist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "resources/list", "params": {}})
+            uris = [r["uri"] for r in rlist["result"]["resources"]]
+            self.assertEqual(
+                uris,
+                [
+                    "rsenginemc://guide/code-mode",
+                    "rsenginemc://mechanics/versions",
+                    "rsenginemc://mechanics/entities",
+                ],
+            )
+            for idx, uri in enumerate(uris, start=9):
+                rread = srv.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": idx, "method": "resources/read", "params": {"uri": uri}}
+                )
+                content = rread["result"]["contents"][0]
+                self.assertEqual(content["uri"], uri)
+                self.assertTrue(content["text"].strip())
+                if uri == "rsenginemc://mechanics/versions":
+                    vdoc = json.loads(content["text"])
+                    self.assertEqual(vdoc["count"], 12)
+
+            # Legacy rs_list_templates direct dispatch STILL works in Code Mode!
+            leg = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": "rs_list_templates", "arguments": {}},
+                }
+            )
+            self.assertFalse(leg["result"]["isError"])
+            leg_tpls = json.loads(leg["result"]["content"][0]["text"])
+            self.assertGreaterEqual(len(leg_tpls), 46)
+        finally:
+            srv.engine.close()
+
+        # 8. Loopback Streamable HTTP MCP endpoint smoke test (GET /health + POST /mcp)
+        httpd, hm = start_http_server(host="127.0.0.1", port=0, mode="code")
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["mode"], "code")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                rpc = json.loads(r.read().decode("utf-8"))
+                self.assertEqual([t["name"] for t in rpc["result"]["tools"]], ["search", "describe", "execute"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            hm.engine.close()
 
 
 if __name__ == "__main__":

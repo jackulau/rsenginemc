@@ -29,10 +29,12 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 40, `Expected >=40 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 47, `Expected >=47 templates, got ${tpls.length}`);
+  const versions = eng.call('list_versions');
+  assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
   assert.ok(ping.features.includes('auto_crafter'));
-  console.log(`[PASS] ping v${ping.version} | ${tpls.length} templates loaded in WASM`);
+  console.log(`[PASS] ping v${ping.version} | ${tpls.length} templates & ${versions.length} versions loaded in WASM`);
 
   // 2. Deterministic Time-Travel, Branching, Sub-Tick & Causal Backtrace
   const xor = eng.call('get_template', { name: 'xor_gate' });
@@ -117,7 +119,7 @@ async function main() {
   const sat = eng.call('verify_symbolic_sat', { circuit: xor, spec: 'Y = A ^ B' });
   assert.equal(sat.verified, true);
   const cv = eng.call('verify_cross_version', { circuit: xor, spec: 'Y = A ^ B' });
-  assert.equal(cv.entries.length, 8);
+  assert.equal(cv.entries.length, 12);
   const bulky = eng.call('get_template', { name: 'xor_bulky' });
   const hc = eng.call('hill_climb', {
     circuit: bulky,
@@ -128,7 +130,7 @@ async function main() {
   });
   assert.equal(hc.best_metrics.verified, true);
   assert.ok(hc.best_metrics.volume < hc.initial_metrics.volume);
-  console.log(`[PASS] WASM SAT Proof + 8-Version Matrix + Hill-Climb (${hc.initial_metrics.volume} -> ${hc.best_metrics.volume} vol)`);
+  console.log(`[PASS] WASM SAT Proof + 12-Version Matrix + Hill-Climb (${hc.initial_metrics.volume} -> ${hc.best_metrics.volume} vol)`);
 
   // 6. Browser .litematic & .schem round-trip with inventories preserved AND live-simulated in WASM!
   const litematicBytes = await exportLitematicBytes(sorter);
@@ -272,6 +274,191 @@ async function main() {
     assert.equal(fr.failed, 0, `Farm WASM trial '${fname}' failed: ${JSON.stringify(fr)}`);
   }
   console.log(`[PASS] All 6 flagship Farms & Entity templates (Wool, Minecart Unloader, Iron Golem, Bamboo, Bubble Elevator, 1.21 Auto-Crafter) verified in WASM!`);
+
+  // 10. World Logic, 12-Era Physics, Auto Spawn-Proofing & 6 New Flagship Templates in WASM!
+  // 10a. Creeper-only trapdoor & carpet farm: 21 creeper-only cells, 0 roof leaks, gunpowder harvested
+  const creeperFarm = eng.call('get_template', { name: 'creeper_trapdoor_farm' });
+  const cfReport = eng.call('analyze_world_logic', {
+    circuit: creeperFarm,
+    version: 'java_1_21_4',
+  });
+  assert.equal(cfReport.creeper_only_cells, 21, `Expected 21 creeper-only cells, got ${cfReport.creeper_only_cells}`);
+  assert.equal(cfReport.leak_spawn_cells, 0, `Expected 0 roof leak cells, got ${cfReport.leak_spawn_cells}`);
+  const cfTrial = eng.call('run_trials', {
+    circuit: creeperFarm,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'creeper_trapdoor_gunpowder',
+      total_ticks: 300,
+      actions: [],
+      assertions: [
+        { at_gt: 300, type: 'container_has_item', pos: [8, 0, 5], item: 'gunpowder', min_count: 1 },
+        { type: 'no_item_loss' },
+      ],
+    }],
+  });
+  assert.equal(cfTrial.failed, 0, `creeper_trapdoor_farm trial failed: ${JSON.stringify(cfTrial)}`);
+
+  // 10b. World-Logic Auto Spawn-Proof optimizer (5x5 dark stone room at midnight -> 100% spawn-proof!)
+  const darkRoomBlocks = [];
+  for (let x = 0; x <= 4; x++) {
+    for (let z = 0; z <= 4; z++) {
+      darkRoomBlocks.push({ pos: [x, 0, z], type: 'solid' });
+      darkRoomBlocks.push({ pos: [x, 4, z], type: 'solid' });
+    }
+  }
+  const spOpt = eng.call('optimize_world_logic', {
+    circuit: { name: 'dark_room', blocks: darkRoomBlocks, inputs: [], outputs: [] },
+    version: 'java_1_21_4',
+    environment: { time_of_day: 18000, weather: 'clear', dimension: 'overworld' },
+    objective: 'spawn_proof',
+    steps: 120,
+    seed: 42,
+  });
+  assert.ok(spOpt.initial_spawn_proof.spawnable_dark_cells > 0, 'Unlit dark room must initially have dark spawn cells');
+  assert.equal(spOpt.best_spawn_proof.is_spawn_proof, true, `spawn_proof optimizer failed to reach 0 dark cells: ${JSON.stringify(spOpt.best_spawn_proof)}`);
+  assert.ok(spOpt.blocks_changed <= 6, `Expected <=6 blocks changed to spawn-proof 5x5 room, got ${spOpt.blocks_changed}`);
+
+  // 10c. Ender Pearl Stasis Chamber & Java 1.21.2+ Chunk Loading (9 loaded chunks in 1.21.4, 0 in 1.21.0, teleport on TRIGGER=1)
+  const pearlChamber = eng.call('get_template', { name: 'ender_pearl_stasis_chamber' });
+  const epOld = eng.call('simulate', { circuit: pearlChamber, version: 'java_1_21', ticks: 20 });
+  assert.equal(epOld.loaded_chunks_count, 0, `Java 1.21.0 must not load chunks via Ender Pearl (got ${epOld.loaded_chunks_count})`);
+  const epNew = eng.call('simulate', { circuit: pearlChamber, version: 'java_1_21_4', ticks: 30 });
+  assert.equal(epNew.loaded_chunks_count, 9, `Java 1.21.4 Ender Pearl must load 9 chunks (got ${epNew.loaded_chunks_count})`);
+  assert.equal(epNew.pearl_teleports.length, 0, 'Pearl must stay in stasis while trapdoor is open');
+  const epTrig = eng.call('simulate', {
+    circuit: pearlChamber,
+    version: 'java_1_21_4',
+    ticks: 46,
+    schedule: [{ gt: 30, port: 'TRIGGER', value: 1 }],
+  });
+  assert.equal(epTrig.pearl_teleports.length, 1, `Closing trapdoor with TRIGGER=1 must trigger teleport (got ${epTrig.pearl_teleports.length})`);
+
+  // 10d. Java 26.1 Copper Age Wind Charge + Copper Golem & 3-Bit Shelf Sorter
+  const copperAge = eng.call('get_template', { name: 'copper_age_wind_shelf_sorter' });
+  const caTrial = eng.call('run_trials', {
+    circuit: copperAge,
+    version: 'java_26_1',
+    max_threads: 1,
+    trials: [{
+      name: 'copper_age_wind_and_shelf',
+      total_ticks: 42,
+      actions: [{ gt: 5, type: 'set_input', port: 'WIND_FIRE', value: 1 }],
+      assertions: [
+        { at_gt: 4, type: 'output_equals', port: 'BULB', expected: 0 },
+        { at_gt: 4, type: 'output_equals', port: 'SHELF_BIN', expected: 2 },
+        { at_gt: 40, type: 'output_equals', port: 'BULB', expected: 1 },
+        { at_gt: 40, type: 'output_equals', port: 'SHELF_BIN', expected: 3 },
+      ],
+    }],
+  });
+  assert.equal(caTrial.failed, 0, `copper_age_wind_shelf_sorter trial failed: ${JSON.stringify(caTrial)}`);
+
+  // 10e. Cobblestone Generator, Daylight Sensor Lamp & Passive Cactus Auto Farm
+  const cobbleGen = eng.call('get_template', { name: 'cobblestone_generator' });
+  const cgTrial = eng.call('run_trials', {
+    circuit: cobbleGen,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'cobblestone_generator_stack',
+      total_ticks: 100,
+      actions: [],
+      assertions: [
+        { at_gt: 100, type: 'output_equals', port: 'COBBLE_1', expected: 1 },
+        { at_gt: 100, type: 'output_equals', port: 'COBBLE_2', expected: 1 },
+        { type: 'no_water_flood' },
+      ],
+    }],
+  });
+  assert.equal(cgTrial.failed, 0, `cobblestone_generator trial failed: ${JSON.stringify(cgTrial)}`);
+
+  const daylightLamp = eng.call('get_template', { name: 'daylight_sensor_lamp' });
+  const dlTrial = eng.call('run_trials', {
+    circuit: daylightLamp,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [
+      {
+        name: 'daylight_noon_clear',
+        total_ticks: 8,
+        actions: [{ gt: 0, type: 'set_environment', environment: { time_of_day: 6000, weather: 'clear', dimension: 'overworld' } }],
+        assertions: [
+          { at_gt: 6, type: 'output_equals', port: 'SENSOR_SS', expected: 0 },
+          { at_gt: 6, type: 'output_equals', port: 'LAMP', expected: 0 },
+        ],
+      },
+      {
+        name: 'daylight_noon_thunder',
+        total_ticks: 8,
+        actions: [{ gt: 0, type: 'set_environment', environment: { time_of_day: 6000, weather: 'thunder', dimension: 'overworld' } }],
+        assertions: [
+          { at_gt: 6, type: 'output_equals', port: 'SENSOR_SS', expected: 5 },
+          { at_gt: 6, type: 'output_equals', port: 'LAMP', expected: 1 },
+        ],
+      },
+      {
+        name: 'daylight_midnight_clear',
+        total_ticks: 8,
+        actions: [{ gt: 0, type: 'set_environment', environment: { time_of_day: 18000, weather: 'clear', dimension: 'overworld' } }],
+        assertions: [
+          { at_gt: 6, type: 'output_equals', port: 'SENSOR_SS', expected: 11 },
+          { at_gt: 6, type: 'output_equals', port: 'LAMP', expected: 1 },
+        ],
+      },
+      {
+        name: 'daylight_nether',
+        total_ticks: 8,
+        actions: [{ gt: 0, type: 'set_environment', environment: { time_of_day: 18000, weather: 'clear', dimension: 'nether' } }],
+        assertions: [
+          { at_gt: 6, type: 'output_equals', port: 'SENSOR_SS', expected: 0 },
+          { at_gt: 6, type: 'output_equals', port: 'LAMP', expected: 0 },
+        ],
+      },
+    ],
+  });
+  assert.equal(dlTrial.failed, 0, `daylight_sensor_lamp trials failed: ${JSON.stringify(dlTrial)}`);
+
+  const cactusFarm = eng.call('get_template', { name: 'cactus_auto_farm' });
+  const cafTrial = eng.call('run_trials', {
+    circuit: cactusFarm,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'cactus_auto_farm_harvest',
+      total_ticks: 110,
+      actions: [],
+      assertions: [
+        { at_gt: 110, type: 'container_has_item', pos: [7, 1, 3], item: 'cactus', min_count: 4 },
+        { type: 'no_item_loss' },
+      ],
+    }],
+  });
+  assert.equal(cafTrial.failed, 0, `cactus_auto_farm trial failed: ${JSON.stringify(cafTrial)}`);
+  const maceTrap = eng.call('get_template', { name: 'mace_wind_cramming_trap' });
+  const maceTrial = eng.call('run_trials', {
+    circuit: maceTrap,
+    version: 'java_26_1',
+    max_threads: 1,
+    trials: [{
+      name: 'mace_wind_cramming_all',
+      total_ticks: 160,
+      actions: [
+        { gt: 1, type: 'set_input', port: 'WIND_FIRE', value: 1 },
+        { gt: 10, type: 'set_input', port: 'DROP_CRUSH', value: 0 },
+      ],
+      assertions: [
+        { at_gt: 160, type: 'container_has_item', pos: [7, 0, 4], item: 'rotten_flesh', min_count: 1 },
+        { at_gt: 160, type: 'output_equals', port: 'WIND_BULB', expected: 1 },
+        { at_gt: 160, type: 'output_equals', port: 'WOOD_TRAPDOOR', expected: 1 },
+        { at_gt: 160, type: 'output_equals', port: 'IRON_CTRL', expected: 0 },
+      ],
+    }],
+  });
+  assert.equal(maceTrial.failed, 0, `mace_wind_cramming_trap trial failed: ${JSON.stringify(maceTrial)}`);
+  console.log(`[PASS] Suite 10: World-Logic Analysis (21 creeper-only, 0 leaks), SpawnProof Optimizer (${spOpt.blocks_changed} blk), Ender Pearl Chunk Loader (9 vs 0), 26.1 Wind/Shelf Sorter, Mace/Wind/Cramming Trap, Cobble Stacker, Daylight Lamp & Cactus Farm verified in WASM!`);
+
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

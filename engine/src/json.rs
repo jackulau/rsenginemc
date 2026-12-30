@@ -756,10 +756,13 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
         "lamp" | "redstone_lamp" => Ok(Block::Lamp {
             lit: get_bool("lit", false),
         }),
-        "copper_bulb" => Ok(Block::CopperBulb {
-            lit: get_bool("lit", false),
-            powered: get_bool("powered", false),
-        }),
+        "copper_bulb" | "exposed_copper_bulb" | "weathered_copper_bulb" | "oxidized_copper_bulb"
+        | "waxed_copper_bulb" | "waxed_exposed_copper_bulb" | "waxed_weathered_copper_bulb" | "waxed_oxidized_copper_bulb" => {
+            Ok(Block::CopperBulb {
+                lit: get_bool("lit", false),
+                powered: get_bool("powered", false),
+            })
+        }
         "lever" => Ok(Block::Lever {
             attached: get_dir("attached", Dir::Down)?,
             powered: get_bool("powered", false),
@@ -769,11 +772,20 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
             wood: get_bool("wood", kind == "oak_button"),
             powered: get_bool("powered", false),
         }),
-        "container" | "barrel" | "chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" | "shulker_box" => {
+        "container" | "barrel" | "chest" | "copper_chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" | "shulker_box" | "shelf"
+        if true => {
             let ck = match j.get("kind").and_then(Json::as_str) {
                 Some(k) => ContainerKind::from_str(k).ok_or("invalid container kind")?,
                 None => ContainerKind::from_str(kind).unwrap_or(ContainerKind::Barrel),
             };
+            Ok(Block::Container {
+                kind: ck,
+                signal: get_u8("signal", 0).min(ck.max_signal()),
+                items: get_u16("items", 0),
+            })
+        }
+        k if k.ends_with("_shelf") || k.ends_with("_copper_chest") || k.ends_with("_shulker_box") => {
+            let ck = ContainerKind::from_str(k).unwrap_or(ContainerKind::Barrel);
             Ok(Block::Container {
                 kind: ck,
                 signal: get_u8("signal", 0).min(ck.max_signal()),
@@ -818,7 +830,7 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
                     _ => RailKind::Powered,
                 },
             };
-            let axis = match j.get("axis").and_then(Json::as_str) {
+            let axis = match j.get("axis").or_else(|| j.get("shape")).and_then(Json::as_str) {
                 Some(a) => RailAxis::from_str(a).ok_or("invalid rail axis")?,
                 None => RailAxis::EastWest,
             };
@@ -828,9 +840,21 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
                 powered: get_bool("powered", false),
             })
         }
-        "trapdoor" | "iron_trapdoor" | "oak_trapdoor" => Ok(Block::Trapdoor {
+        "trapdoor" | "oak_trapdoor" => Ok(Block::Trapdoor {
             open: get_bool("open", false),
         }),
+        "iron_trapdoor" => {
+            let mut props = BTreeMap::new();
+            if let Some(Json::Obj(pm)) = j.get("props") {
+                for (k, v) in pm {
+                    if let Some(s) = v.as_str() {
+                        props.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            props.entry("open".into()).or_insert_with(|| if get_bool("open", false) { "true".into() } else { "false".into() });
+            Ok(Block::custom("iron_trapdoor", props))
+        }
         "door" | "iron_door" | "oak_door" => Ok(Block::Door {
             iron: get_bool("iron", kind != "oak_door"),
             open: get_bool("open", false),
@@ -984,8 +1008,22 @@ pub fn entity_to_json(e: &Entity) -> Json {
             o.insert("hurt_cooldown", Json::Num(*hurt_cooldown as f64));
             o.insert("on_fire", Json::Num(*on_fire as f64));
         }
-        EntityKind::Boat { wood } => {
+        EntityKind::Boat { wood, inventory } => {
             o.insert("wood", Json::Str(wood.clone()));
+            if let Some(inv) = inventory {
+                o.insert("inventory", inventory_to_json(inv));
+            }
+        }
+        EntityKind::ItemFrame {
+            facing,
+            has_item,
+            rotation,
+            glow,
+        } => {
+            o.insert("facing", Json::Str(facing.as_str().into()));
+            o.insert("has_item", Json::Bool(*has_item));
+            o.insert("rotation", Json::Num(*rotation as f64));
+            o.insert("glow", Json::Bool(*glow));
         }
         EntityKind::ArmorStand => {}
         EntityKind::XpOrb { value } => {
@@ -1098,7 +1136,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
@@ -1114,13 +1152,53 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 .unwrap_or(MobKind::Sheep);
             parse_mob(mk)
         }
-        "boat" | "oak_boat" | "spruce_boat" | "birch_boat" | "jungle_boat" | "acacia_boat" | "dark_oak_boat" => {
+        "boat" | "oak_boat" | "spruce_boat" | "birch_boat" | "jungle_boat" | "acacia_boat" | "dark_oak_boat"
+        | "chest_boat" | "oak_chest_boat" | "spruce_chest_boat" | "birch_chest_boat" | "jungle_chest_boat" | "acacia_chest_boat" | "dark_oak_chest_boat" => {
+            let is_chest = clean.contains("chest_boat") || j.get("inventory").is_some() || j.get("items").is_some();
             let wood = j
                 .get("wood")
                 .and_then(Json::as_str)
                 .map(String::from)
-                .unwrap_or_else(|| clean.strip_suffix("_boat").unwrap_or("oak").to_string());
-            EntityKind::Boat { wood }
+                .unwrap_or_else(|| {
+                    clean
+                        .strip_suffix("_chest_boat")
+                        .or_else(|| clean.strip_suffix("_boat"))
+                        .unwrap_or("oak")
+                        .to_string()
+                });
+            let mut inventory = if let Some(inv_j) = j.get("inventory") {
+                Some(inventory_from_json(inv_j)?)
+            } else if is_chest {
+                Some(Inventory::new(27))
+            } else {
+                None
+            };
+            if let (Some(inv), Some(arr)) = (inventory.as_mut(), j.get("items").and_then(Json::as_arr)) {
+                for entry in arr {
+                    let it = entry.get("item").and_then(Json::as_str).unwrap_or("stone");
+                    let cnt = entry.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+                    let ms = entry
+                        .get("max_stack")
+                        .and_then(Json::as_u64)
+                        .map(|v| v.clamp(1, 64) as u8)
+                        .unwrap_or_else(|| default_max_stack(it));
+                    inv.insert_many(it, cnt, ms);
+                }
+            }
+            EntityKind::Boat { wood, inventory }
+        }
+        "item_frame" | "glow_item_frame" => {
+            let facing = j
+                .get("facing")
+                .and_then(Json::as_str)
+                .and_then(Dir::from_str)
+                .unwrap_or(Dir::North);
+            EntityKind::ItemFrame {
+                facing,
+                has_item: j.get("has_item").and_then(Json::as_bool).unwrap_or(true),
+                rotation: j.get("rotation").and_then(Json::as_u64).unwrap_or(0) as u8 % 8,
+                glow: j.get("glow").and_then(Json::as_bool).unwrap_or(clean == "glow_item_frame"),
+            }
         }
         "armor_stand" => EntityKind::ArmorStand,
         "xp_orb" | "experience_orb" => EntityKind::XpOrb {
@@ -1150,6 +1228,9 @@ pub fn circuit_to_json(c: &Circuit) -> Json {
     o.insert("name", Json::Str(c.name.clone()));
     o.insert("version", Json::Str(c.version.as_str().into()));
     o.insert("world_time", Json::Num(c.world_time as f64));
+    if let Some(env) = &c.environment {
+        o.insert("environment", crate::world_logic::env_to_json(env));
+    }
     let mut blocks = Vec::with_capacity(c.blocks.len());
     for (&pos, blk) in &c.blocks {
         let mut entry = block_to_json(blk);
@@ -1204,6 +1285,12 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
     let mut c = Circuit::new(name).with_version(version);
     if let Some(wt) = j.get("world_time").and_then(Json::as_u64) {
         c.world_time = wt;
+    }
+    if let Some(env_j) = j.get("environment") {
+        if matches!(env_j, Json::Obj(_)) {
+            let env = crate::world_logic::env_from_json(env_j);
+            c.set_environment(env);
+        }
     }
     if let Some(arr) = j.get("blocks").and_then(Json::as_arr) {
         for item in arr {

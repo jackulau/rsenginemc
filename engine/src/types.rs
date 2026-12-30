@@ -350,6 +350,7 @@ pub enum GravityKind {
     Gravel,
     ConcretePowder(u8),
     Anvil,
+    PointedDripstone,
 }
 
 impl GravityKind {
@@ -360,6 +361,7 @@ impl GravityKind {
             GravityKind::Gravel => "gravel".into(),
             GravityKind::ConcretePowder(c) => format!("{}_concrete_powder", DYE_NAMES[(c as usize) % 16]),
             GravityKind::Anvil => "anvil".into(),
+            GravityKind::PointedDripstone => "pointed_dripstone".into(),
         }
     }
 
@@ -372,6 +374,7 @@ impl GravityKind {
             "gravel" => Some(GravityKind::Gravel),
             "concrete_powder" => Some(GravityKind::ConcretePowder(0)),
             "anvil" => Some(GravityKind::Anvil),
+            "pointed_dripstone" => Some(GravityKind::PointedDripstone),
             _ => {
                 for (idx, dye) in DYE_NAMES.iter().enumerate() {
                     if clean == format!("{}_concrete_powder", dye) {
@@ -386,6 +389,7 @@ impl GravityKind {
     pub const fn blast_resistance(self) -> f32 {
         match self {
             GravityKind::Anvil => 1200.0,
+            GravityKind::PointedDripstone => 1.5,
             GravityKind::Gravel => 0.6,
             _ => 0.5,
         }
@@ -516,8 +520,10 @@ pub enum ContainerKind {
     Lectern,   // exact analog page signal 0..15, non-conductor
     Composter,  // fill level 0..8, non-conductor, movable in BOTH Java & Bedrock!
     Cauldron,   // fill level 0..3, non-conductor, movable in BOTH Java & Bedrock!
-    Crafter,    // 0..9 occupied/disabled slots, solid opaque (1.21)
-    ShulkerBox, // 27 slots, non-conductor, breaks/drops when pushed by piston (Storage Tech!)
+    Crafter,     // 0..9 occupied/disabled slots, solid opaque (1.21)
+    ShulkerBox,  // 27 slots, non-conductor, breaks/drops when pushed by piston (Storage Tech!)
+    Shelf,       // 3 slots, 3-bit binary comparator 0..7 (Java 1.21.9+ / 26.1 "The Copper Age"!)
+    CopperChest, // 27 slots, oxidizable storage chest sorted by Copper Golems (Java 1.21.9+ / 26.1!)
 }
 
 impl ContainerKind {
@@ -531,6 +537,8 @@ impl ContainerKind {
             ContainerKind::Cauldron => "cauldron",
             ContainerKind::Crafter => "crafter",
             ContainerKind::ShulkerBox => "shulker_box",
+            ContainerKind::Shelf => "shelf",
+            ContainerKind::CopperChest => "copper_chest",
         }
     }
 
@@ -546,7 +554,11 @@ impl ContainerKind {
             "cauldron" => Some(ContainerKind::Cauldron),
             "crafter" => Some(ContainerKind::Crafter),
             "shulker_box" => Some(ContainerKind::ShulkerBox),
+            "shelf" => Some(ContainerKind::Shelf),
+            "copper_chest" => Some(ContainerKind::CopperChest),
             _ if clean.ends_with("_shulker_box") => Some(ContainerKind::ShulkerBox),
+            _ if clean.ends_with("_shelf") => Some(ContainerKind::Shelf),
+            _ if clean.ends_with("_copper_chest") => Some(ContainerKind::CopperChest),
             _ => None,
         }
     }
@@ -566,12 +578,14 @@ impl ContainerKind {
         match self {
             ContainerKind::Barrel
             | ContainerKind::Chest
+            | ContainerKind::CopperChest
             | ContainerKind::Furnace
             | ContainerKind::Lectern
             | ContainerKind::ShulkerBox => 15,
             ContainerKind::Composter => 8,
             ContainerKind::Cauldron => 3,
             ContainerKind::Crafter => 9,
+            ContainerKind::Shelf => 7, // 3-bit binary bitmask (slot0=1, slot1=2, slot2=4)
         }
     }
 }
@@ -609,6 +623,14 @@ impl RailKind {
 pub enum RailAxis {
     NorthSouth,
     EastWest,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+    AscendingEast,
+    AscendingWest,
+    AscendingNorth,
+    AscendingSouth,
 }
 
 impl RailAxis {
@@ -616,6 +638,14 @@ impl RailAxis {
         match self {
             RailAxis::NorthSouth => "north_south",
             RailAxis::EastWest => "east_west",
+            RailAxis::NorthEast => "north_east",
+            RailAxis::NorthWest => "north_west",
+            RailAxis::SouthEast => "south_east",
+            RailAxis::SouthWest => "south_west",
+            RailAxis::AscendingEast => "ascending_east",
+            RailAxis::AscendingWest => "ascending_west",
+            RailAxis::AscendingNorth => "ascending_north",
+            RailAxis::AscendingSouth => "ascending_south",
         }
     }
 
@@ -623,15 +653,52 @@ impl RailAxis {
         match s.to_ascii_lowercase().as_str() {
             "north_south" | "ns" | "z" => Some(RailAxis::NorthSouth),
             "east_west" | "ew" | "x" => Some(RailAxis::EastWest),
+            "north_east" | "ne" => Some(RailAxis::NorthEast),
+            "north_west" | "nw" => Some(RailAxis::NorthWest),
+            "south_east" | "se" => Some(RailAxis::SouthEast),
+            "south_west" | "sw" => Some(RailAxis::SouthWest),
+            "ascending_east" => Some(RailAxis::AscendingEast),
+            "ascending_west" => Some(RailAxis::AscendingWest),
+            "ascending_north" => Some(RailAxis::AscendingNorth),
+            "ascending_south" => Some(RailAxis::AscendingSouth),
             _ => None,
         }
     }
 
     pub const fn dirs(self) -> [Dir; 2] {
         match self {
-            RailAxis::NorthSouth => [Dir::North, Dir::South],
-            RailAxis::EastWest => [Dir::East, Dir::West],
+            RailAxis::NorthSouth | RailAxis::AscendingNorth | RailAxis::AscendingSouth => [Dir::North, Dir::South],
+            RailAxis::EastWest | RailAxis::AscendingEast | RailAxis::AscendingWest => [Dir::East, Dir::West],
+            RailAxis::NorthEast => [Dir::North, Dir::East],
+            RailAxis::NorthWest => [Dir::North, Dir::West],
+            RailAxis::SouthEast => [Dir::South, Dir::East],
+            RailAxis::SouthWest => [Dir::South, Dir::West],
         }
+    }
+
+    pub const fn is_curve(self) -> bool {
+        matches!(
+            self,
+            RailAxis::NorthEast | RailAxis::NorthWest | RailAxis::SouthEast | RailAxis::SouthWest
+        )
+    }
+
+    pub const fn ascending_dir(self) -> Option<Dir> {
+        match self {
+            RailAxis::AscendingEast => Some(Dir::East),
+            RailAxis::AscendingWest => Some(Dir::West),
+            RailAxis::AscendingNorth => Some(Dir::North),
+            RailAxis::AscendingSouth => Some(Dir::South),
+            _ => None,
+        }
+    }
+
+    pub const fn is_same_powered_line(self, other: Self) -> bool {
+        let a_ns = matches!(self, RailAxis::NorthSouth | RailAxis::AscendingNorth | RailAxis::AscendingSouth);
+        let b_ns = matches!(other, RailAxis::NorthSouth | RailAxis::AscendingNorth | RailAxis::AscendingSouth);
+        let a_ew = matches!(self, RailAxis::EastWest | RailAxis::AscendingEast | RailAxis::AscendingWest);
+        let b_ew = matches!(other, RailAxis::EastWest | RailAxis::AscendingEast | RailAxis::AscendingWest);
+        (a_ns && b_ns) || (a_ew && b_ew)
     }
 }
 
@@ -735,6 +802,19 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_TRANSPARENT;
     }
 
+    // 5c. Underwater plants, passable climbables, powder snow & 1.17+ rails (never washed away by water!)
+    if matches!(
+        clean,
+        "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant" | "powder_snow" | "scaffolding" | "rail"
+    ) {
+        return MC_FLAG_TRANSPARENT;
+    }
+
+    // 5d. Oxidized / waxed custom Copper Bulbs: non-conductive upward diode + sturdy top!
+    if clean.ends_with("copper_bulb") {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE;
+    }
+
     // 6. Non-collidable decorative, plants, torches, carpets, crops
     if clean.ends_with("_carpet")
         || clean.ends_with("_sapling")
@@ -776,10 +856,6 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "fern"
                 | "large_fern"
                 | "dead_bush"
-                | "seagrass"
-                | "tall_seagrass"
-                | "kelp"
-                | "kelp_plant"
                 | "vine"
                 | "glow_lichen"
                 | "sculk_vein"
@@ -804,10 +880,19 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "small_dripleaf"
                 | "bamboo"
                 | "bamboo_sapling"
-                | "rail"
         )
     {
         return MC_FLAG_TRANSPARENT | MC_FLAG_WATER_BREAK;
+    }
+
+    // 6b. Custom trapdoors (spruce_trapdoor, birch_trapdoor, etc.): transparent; collidable only when closed
+    if clean.ends_with("_trapdoor") {
+        let is_open = props.get("open").map(|s| s == "true").unwrap_or(false);
+        return if is_open {
+            MC_FLAG_TRANSPARENT
+        } else {
+            MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE
+        };
     }
 
     // 7. Transparent/non-full collidable blocks (leaves, fences, walls, panes, bars, lanterns, chains, beds, candles, pots, etc.)
@@ -838,7 +923,6 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "conduit"
                 | "lightning_rod"
                 | "end_rod"
-                | "scaffolding"
                 | "cactus"
                 | "cake"
                 | "flower_pot"
@@ -1090,14 +1174,240 @@ impl Block {
         matches!(self, Block::Fluid { .. } | Block::BubbleColumn { .. })
     }
 
-    pub const fn is_water(&self) -> bool {
+    pub fn is_waterlogged(&self) -> bool {
+        matches!(
+            self,
+            Block::Custom { props, .. } if props.get("waterlogged").map(String::as_str) == Some("true")
+        )
+    }
+
+    pub fn is_water(&self) -> bool {
         matches!(
             self,
             Block::Fluid {
                 kind: FluidKind::Water,
                 ..
             } | Block::BubbleColumn { .. }
+        ) || self.is_waterlogged()
+    }
+
+    pub fn is_waterloggable(&self) -> bool {
+        match self {
+            Block::Custom { id, props, .. } => {
+                if id.ends_with("_slab") && props.get("type").map(String::as_str) == Some("double") {
+                    return false;
+                }
+                id.ends_with("_slab")
+                    || id.ends_with("_stairs")
+                    || id.ends_with("_trapdoor")
+                    || id.ends_with("_fence")
+                    || id.ends_with("_wall")
+                    || id.ends_with("_sign")
+                    || id.ends_with("_leaves")
+                    || id.ends_with("_rail")
+                    || id.contains("_grate")
+                    || matches!(
+                        id.as_str(),
+                        "iron_bars"
+                            | "chain"
+                            | "lantern"
+                            | "soul_lantern"
+                            | "ladder"
+                            | "scaffolding"
+                            | "chest"
+                            | "trapped_chest"
+                            | "ender_chest"
+                            | "mangrove_roots"
+                            | "decorated_pot"
+                            | "pointed_dripstone"
+                            | "sculk_sensor"
+                            | "calibrated_sculk_sensor"
+                            | "rail"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Exact vanilla Java 1.13+ waterlogged face-blocking & Java 1.19+ self-contained leaves rule!
+    pub fn waterlogged_can_flow_out(&self, dir: Dir, rules: VersionRules) -> bool {
+        let Block::Custom { id, props, .. } = self else {
+            return true;
+        };
+        if (id.ends_with("_leaves") || id == "mangrove_roots") && !rules.version.is_bedrock() {
+            return false; // Java 1.19+: waterlogged leaves/mangrove roots NEVER leak water out!
+        }
+        if id.ends_with("_slab") {
+            return !(dir == Dir::Down
+                && props.get("type").map(String::as_str).unwrap_or("bottom") == "bottom");
+        }
+        if id.ends_with("_trapdoor") {
+            let open = props.get("open").map(String::as_str) == Some("true");
+            if open {
+                return props
+                    .get("facing")
+                    .and_then(|s| Dir::from_str(s))
+                    .map(|f| dir != f.opposite())
+                    .unwrap_or(true);
+            }
+            return !(dir == Dir::Down
+                && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom");
+        }
+        if id.ends_with("_stairs") {
+            if dir == Dir::Down
+                && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom"
+            {
+                return false;
+            }
+            return props
+                .get("facing")
+                .and_then(|s| Dir::from_str(s))
+                .map(|f| dir != f)
+                .unwrap_or(true);
+        }
+        true
+    }
+
+    /// True if this block is a vanilla climbable block that disables 24-entity cramming!
+    pub fn is_climbable(&self) -> bool {
+        matches!(
+            self,
+            Block::Custom { id, .. }
+                if matches!(
+                    id.as_str(),
+                    "ladder"
+                        | "vine"
+                        | "twisting_vines"
+                        | "twisting_vines_plant"
+                        | "weeping_vines"
+                        | "weeping_vines_plant"
+                        | "cave_vines"
+                        | "cave_vines_plant"
+                        | "scaffolding"
+                )
         )
+    }
+
+    /// Exact Mojang `BlockBehaviour.isSuffocating` (decoupled from light opacity!).
+    /// Glass, TintedGlass, Glowstone, Ice, Leaves, Slabs, Stairs, Trapdoors, Slime, Honey,
+    /// Piston, TNT, Observer, Farmland, DirtPath, Anvil, Chest, Hopper, Scaffolding & PowderSnow
+    /// NEVER suffocate mobs!
+    pub fn is_suffocating(&self) -> bool {
+        match self {
+            Block::Solid { material } => !matches!(
+                material,
+                Material::Ice | Material::SeaLantern | Material::TintedGlass
+            ),
+            Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::RedstoneBlock
+            | Block::Target { .. }
+            | Block::Lamp { .. }
+            | Block::CopperBulb { .. }
+            | Block::Dropper { .. }
+            | Block::Dispenser { .. }
+            | Block::NoteBlock { .. } => true,
+            Block::Container { kind, .. } => matches!(
+                kind,
+                ContainerKind::Barrel
+                    | ContainerKind::Furnace
+                    | ContainerKind::Crafter
+                    | ContainerKind::ShulkerBox
+            ),
+            Block::Falling { kind } => !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone),
+            Block::Custom { id, props, flags } => {
+                if (*flags & MC_FLAG_COLLIDABLE) == 0 {
+                    return false;
+                }
+                if id.ends_with("_slab") {
+                    return props.get("type").map(String::as_str) == Some("double");
+                }
+                if id.ends_with("_stained_glass")
+                    || id.ends_with("_leaves")
+                    || id.ends_with("_stairs")
+                    || id.ends_with("_trapdoor")
+                    || id.ends_with("_door")
+                    || id.ends_with("_fence")
+                    || id.ends_with("_fence_gate")
+                    || id.ends_with("_wall")
+                    || id.ends_with("_glass_pane")
+                    || id.ends_with("_bed")
+                    || id.ends_with("_carpet")
+                    || id.contains("_grate")
+                    || matches!(
+                        id.as_str(),
+                        "glass"
+                            | "tinted_glass"
+                            | "glowstone"
+                            | "ice"
+                            | "frosted_ice"
+                            | "slime_block"
+                            | "honey_block"
+                            | "tnt"
+                            | "observer"
+                            | "piston"
+                            | "sticky_piston"
+                            | "farmland"
+                            | "dirt_path"
+                            | "anvil"
+                            | "chipped_anvil"
+                            | "damaged_anvil"
+                            | "chest"
+                            | "trapped_chest"
+                            | "ender_chest"
+                            | "hopper"
+                            | "scaffolding"
+                            | "powder_snow"
+                            | "cactus"
+                            | "iron_bars"
+                            | "decorated_pot"
+                            | "pointed_dripstone"
+                            | "cake"
+                            | "bell"
+                            | "enchanting_table"
+                            | "end_portal_frame"
+                            | "beacon"
+                    )
+                {
+                    return false;
+                }
+                (*flags & MC_FLAG_CONDUCTIVE) != 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Exact 3D local collision AABB `([x0, y0, z0], [x1, y1, z1])` inside `[0, 1]^3`.
+    /// Captures Mojang `0.875` Honey/Chest/Cactus item alignment (`0.0625..0.9375`), `0.875` SoulSand,
+    /// and exact `0.8125..1.0` ceiling trapdoor Creeper filtering!
+    pub fn collision_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
+        if !self.is_collidable() {
+            return None;
+        }
+        match self {
+            Block::Honey => Some(([0.0625, 0.0, 0.0625], [0.9375, 0.9375, 0.9375])),
+            Block::Container {
+                kind: ContainerKind::Chest | ContainerKind::CopperChest,
+                ..
+            } => Some(([0.0625, 0.0, 0.0625], [0.9375, 0.875, 0.9375])),
+            Block::Solid {
+                material: Material::SoulSand,
+            } => Some(([0.0, 0.0, 0.0], [1.0, 0.875, 1.0])),
+            Block::Custom { id, .. } if matches!(id.as_str(), "honey_block" | "cactus") => {
+                Some(([0.0625, 0.0, 0.0625], [0.9375, 0.9375, 0.9375]))
+            }
+            Block::Custom { id, .. }
+                if matches!(id.as_str(), "chest" | "trapped_chest" | "ender_chest") =>
+            {
+                Some(([0.0625, 0.0, 0.0625], [0.9375, 0.875, 0.9375]))
+            }
+            Block::Custom { id, .. } if id == "soul_sand" => {
+                Some(([0.0, 0.0, 0.0], [1.0, 0.875, 1.0]))
+            }
+            _ => self
+                .collision_y_range()
+                .map(|(y0, y1)| ([0.0, y0, 0.0], [1.0, y1, 1.0])),
+        }
     }
 
     pub fn is_wool(&self) -> bool {
@@ -1124,6 +1434,55 @@ impl Block {
                 material: Material::Dirt
             }
         ) || matches!(self, Block::Custom { id, .. } if id == "dirt")
+    }
+
+    pub fn is_blue_ice(&self) -> bool {
+        matches!(
+            self,
+            Block::Solid {
+                material: Material::BlueIce
+            }
+        ) || matches!(self, Block::Custom { id, .. } if id == "blue_ice")
+    }
+
+    pub fn is_soul_soil(&self) -> bool {
+        matches!(self, Block::Custom { id, .. } if id == "soul_soil")
+    }
+
+    /// Exact vertical collision AABB `[y_min, y_max]` within the block `[0.0, 1.0]`.
+    /// Critical for Mojang ceiling-trapdoor Creeper filtering (`0.8125..1.0` leaves `1.8125` clearance:
+    /// Creepers at `1.7` fit underneath, Zombies `1.95` & Skeletons `1.99` collide!).
+    pub fn collision_y_range(&self) -> Option<(f64, f64)> {
+        if !self.is_collidable() {
+            return None;
+        }
+        match self {
+            Block::TopSlab => Some((0.5, 1.0)),
+            Block::Trapdoor { open: false } => Some((0.0, 0.1875)),
+            Block::Custom { id, props, .. } => {
+                if id.ends_with("_trapdoor") {
+                    if props.get("open").map(|s| s == "true").unwrap_or(false) {
+                        return None;
+                    }
+                    if props.get("half").map(|s| s == "top").unwrap_or(false) {
+                        return Some((0.8125, 1.0));
+                    }
+                    return Some((0.0, 0.1875));
+                }
+                if id.ends_with("_slab") {
+                    return match props.get("type").map(|s| s.as_str()) {
+                        Some("double") => Some((0.0, 1.0)),
+                        Some("top") => Some((0.5, 1.0)),
+                        _ => Some((0.0, 0.5)),
+                    };
+                }
+                if id.ends_with("_carpet") {
+                    return Some((0.0, 0.0625));
+                }
+                Some((0.0, 1.0))
+            }
+            _ => Some((0.0, 1.0)),
+        }
     }
 
     /// True if an entity cannot pass through this block (solid collision volume).
@@ -1414,7 +1773,10 @@ impl Block {
     }
 
     /// True if flowing water destroys/washes away this block!
-    pub const fn is_water_breakable(&self) -> bool {
+    pub fn is_water_breakable(&self) -> bool {
+        if self.is_waterlogged() {
+            return false;
+        }
         if let Block::Custom { flags, .. } = self {
             return (*flags & MC_FLAG_WATER_BREAK) != 0;
         }
@@ -1429,6 +1791,27 @@ impl Block {
                 | Block::Tripwire { .. }
                 | Block::PressurePlate { .. }
         )
+    }
+
+    pub fn is_water_breakable_in(&self, rules: VersionRules) -> bool {
+        if self.is_waterlogged() {
+            return false;
+        }
+        let pre_1_17 = matches!(
+            rules.version,
+            MinecraftVersion::JavaBeta1_7
+                | MinecraftVersion::Java1_5
+                | MinecraftVersion::Java1_8
+                | MinecraftVersion::Java1_11
+                | MinecraftVersion::Java1_13
+        );
+        if pre_1_17
+            && (matches!(self, Block::Rail { .. })
+                || matches!(self, Block::Custom { id, .. } if id == "rail" || id.ends_with("_rail")))
+        {
+            return true;
+        }
+        self.is_water_breakable()
     }
 
     pub fn is_pullable_in(&self, rules: VersionRules) -> bool {
@@ -1494,10 +1877,16 @@ impl Block {
         }
     }
 
-    pub const fn slipperiness(&self) -> f32 {
+    pub fn slipperiness(&self) -> f32 {
         match self {
             Block::Solid { material } => material.slipperiness(),
             Block::Slime => 0.8,
+            Block::Custom { id, .. } => match id.as_str() {
+                "blue_ice" => 0.989,
+                "ice" | "packed_ice" | "frosted_ice" => 0.98,
+                "slime_block" => 0.8,
+                _ => 0.6,
+            },
             _ => 0.6,
         }
     }
@@ -1532,6 +1921,12 @@ impl Block {
                 kind: ContainerKind::Crafter,
                 ..
             } if !rules.has_crafter => Err("Crafter requires Minecraft 1.21+"),
+            Block::Container {
+                kind: ContainerKind::Shelf | ContainerKind::CopperChest,
+                ..
+            } if !rules.has_shelf_and_copper_golem => {
+                Err("Shelf & Copper Chest require Java 1.21.9–26.1")
+            }
             Block::BubbleColumn { .. } if !rules.has_bubble_columns => {
                 Err("Bubble Columns require Java 1.13+ or Bedrock")
             }
@@ -1539,18 +1934,25 @@ impl Block {
         }
     }
 
-    /// Analog comparator output signal using slot-accurate `Inventory` when present (handles 1-stack / 16-stack / 64-stack & Crafter!).
+    /// Analog comparator output signal using slot-accurate `Inventory` when present (handles 1-stack / 16-stack / 64-stack, Crafter, Shelf 3-bit binary, Decorated Pot!).
     pub fn analog_output_with_inv(&self, inv: Option<&Inventory>) -> Option<u8> {
         if let Some(iv) = inv {
             match self {
                 Block::Hopper { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => {
                     return Some(iv.comparator_signal(false));
                 }
+                Block::Container {
+                    kind: ContainerKind::Shelf,
+                    ..
+                } => {
+                    return Some(iv.shelf_comparator_signal());
+                }
                 Block::Container { kind, .. }
                     if matches!(
                         kind,
                         ContainerKind::Barrel
                             | ContainerKind::Chest
+                            | ContainerKind::CopperChest
                             | ContainerKind::ShulkerBox
                             | ContainerKind::Furnace
                             | ContainerKind::Crafter
@@ -1558,19 +1960,33 @@ impl Block {
                 {
                     return Some(iv.comparator_signal(matches!(kind, ContainerKind::Crafter)));
                 }
+                Block::Custom { id, .. }
+                    if matches!(
+                        id.as_str(),
+                        "decorated_pot"
+                            | "brewing_stand"
+                            | "blast_furnace"
+                            | "smoker"
+                            | "trapped_chest"
+                    ) =>
+                {
+                    return Some(iv.comparator_signal(false));
+                }
                 _ => {}
             }
         }
         self.analog_output()
     }
 
-    /// Analog comparator output signal if this block provides one.
+    /// Analog comparator output signal if this block provides one (covers ALL vanilla special comparator sources!).
     pub fn analog_output(&self) -> Option<u8> {
         match self {
             Block::CopperBulb { lit, .. } => Some(if *lit { 15 } else { 0 }),
             Block::SculkSensor { power, .. } => Some(*power),
             Block::Container { kind, signal, items } => {
-                if *signal > 0 || *items == 0 {
+                if matches!(kind, ContainerKind::Shelf) {
+                    Some((*signal).min(7))
+                } else if *signal > 0 || *items == 0 {
                     Some((*signal).min(kind.max_signal()))
                 } else {
                     Some(container_items_to_signal(*items, 27))
@@ -1580,6 +1996,133 @@ impl Block {
             Block::Dropper { items, .. } | Block::Dispenser { items, .. } => {
                 Some(container_items_to_signal(*items, 9))
             }
+            Block::Custom { id, props, .. } => match id.as_str() {
+                "chiseled_bookshelf" => {
+                    if let Some(slot) = props.get("last_interacted_slot").and_then(|s| s.parse::<u8>().ok()) {
+                        return Some(slot.min(6));
+                    }
+                    for i in (0..6u8).rev() {
+                        if props.get(&format!("slot_{}_occupied", i)).map(String::as_str) == Some("true") {
+                            return Some(i + 1);
+                        }
+                    }
+                    Some(0)
+                }
+                "decorated_pot" => {
+                    if let Some(sig) = props.get("signal").and_then(|s| s.parse::<u8>().ok()) {
+                        return Some(sig.min(15));
+                    }
+                    let cnt = props.get("count").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                    let ms = props
+                        .get("max_stack")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(64)
+                        .clamp(1, 64) as u32;
+                    if cnt == 0 {
+                        Some(0)
+                    } else {
+                        Some((1 + (14 * (cnt as u32).min(ms)) / ms).min(15) as u8)
+                    }
+                }
+                "jukebox" => {
+                    if props.get("has_record").map(String::as_str) == Some("false") {
+                        return Some(0);
+                    }
+                    if let Some(rec) = props.get("record").map(String::as_str) {
+                        let clean = rec
+                            .strip_prefix("minecraft:")
+                            .unwrap_or(rec)
+                            .strip_prefix("music_disc_")
+                            .unwrap_or(rec);
+                        let s = match clean {
+                            "13" => 1,
+                            "cat" => 2,
+                            "blocks" => 3,
+                            "chirp" => 4,
+                            "far" => 5,
+                            "mall" => 6,
+                            "mellohi" => 7,
+                            "stal" => 8,
+                            "strad" | "lava_chicken" => 9,
+                            "ward" | "tears" => 10,
+                            "11" | "creator_music_box" => 11,
+                            "wait" | "creator" => 12,
+                            "pigstep" | "precipice" => 13,
+                            "otherside" | "relic" => 14,
+                            "5" => 15,
+                            other => other.parse::<u8>().unwrap_or(0).min(15),
+                        };
+                        return Some(s);
+                    }
+                    Some(if props.get("has_record").map(String::as_str) == Some("true") {
+                        1
+                    } else {
+                        0
+                    })
+                }
+                "cake" => {
+                    let bites = props
+                        .get("bites")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(6);
+                    Some(2 * (7 - bites))
+                }
+                s if s.ends_with("_candle_cake") => Some(14),
+                "respawn_anchor" => Some(
+                    match props.get("charges").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) {
+                        0 => 0,
+                        1 => 3,
+                        2 => 7,
+                        3 => 11,
+                        _ => 15,
+                    },
+                ),
+                "bee_nest" | "beehive" => Some(
+                    props
+                        .get("honey_level")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(5),
+                ),
+                "end_portal_frame" => Some(if props.get("eye").map(String::as_str) == Some("true") {
+                    15
+                } else {
+                    0
+                }),
+                "lava_cauldron" => Some(3),
+                "water_cauldron" | "powder_snow_cauldron" => Some(
+                    props
+                        .get("level")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(1)
+                        .min(3),
+                ),
+                "cauldron" => Some(0),
+                "composter" => Some(
+                    props
+                        .get("level")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(8),
+                ),
+                "sculk_sensor" | "calibrated_sculk_sensor" => Some(
+                    props
+                        .get("frequency")
+                        .or_else(|| props.get("power"))
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
+                ),
+                s if s.ends_with("copper_bulb") => {
+                    Some(if props.get("lit").map(String::as_str) == Some("true") {
+                        15
+                    } else {
+                        0
+                    })
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1802,13 +2345,24 @@ pub enum MobKind {
     IronGolem,
     Zombie,
     Skeleton,
+    Stray,
     Creeper,
+    Spider,
     Cow,
     Pig,
     Villager,
     Witch,
     Piglin,
+    ZombifiedPiglin,
     Enderman,
+    Allay,
+    CopperGolem,
+    Blaze,
+    WitherSkeleton,
+    Slime,
+    Shulker,
+    Cat,
+    SnowGolem,
 }
 
 impl MobKind {
@@ -1819,13 +2373,24 @@ impl MobKind {
             MobKind::IronGolem => "iron_golem",
             MobKind::Zombie => "zombie",
             MobKind::Skeleton => "skeleton",
+            MobKind::Stray => "stray",
             MobKind::Creeper => "creeper",
+            MobKind::Spider => "spider",
             MobKind::Cow => "cow",
             MobKind::Pig => "pig",
             MobKind::Villager => "villager",
             MobKind::Witch => "witch",
             MobKind::Piglin => "piglin",
+            MobKind::ZombifiedPiglin => "zombified_piglin",
             MobKind::Enderman => "enderman",
+            MobKind::Allay => "allay",
+            MobKind::CopperGolem => "copper_golem",
+            MobKind::Blaze => "blaze",
+            MobKind::WitherSkeleton => "wither_skeleton",
+            MobKind::Slime => "slime",
+            MobKind::Shulker => "shulker",
+            MobKind::Cat => "cat",
+            MobKind::SnowGolem => "snow_golem",
         }
     }
 
@@ -1838,26 +2403,47 @@ impl MobKind {
             "chicken" => Some(MobKind::Chicken),
             "iron_golem" | "golem" => Some(MobKind::IronGolem),
             "zombie" | "husk" | "drowned" => Some(MobKind::Zombie),
-            "skeleton" | "stray" | "wither_skeleton" => Some(MobKind::Skeleton),
+            "skeleton" => Some(MobKind::Skeleton),
+            "stray" => Some(MobKind::Stray),
+            "wither_skeleton" => Some(MobKind::WitherSkeleton),
             "creeper" => Some(MobKind::Creeper),
+            "spider" | "cave_spider" => Some(MobKind::Spider),
             "cow" | "mooshroom" => Some(MobKind::Cow),
             "pig" => Some(MobKind::Pig),
             "villager" => Some(MobKind::Villager),
             "witch" => Some(MobKind::Witch),
-            "piglin" | "zombified_piglin" => Some(MobKind::Piglin),
+            "piglin" => Some(MobKind::Piglin),
+            "zombified_piglin" | "zombie_pigman" => Some(MobKind::ZombifiedPiglin),
             "enderman" => Some(MobKind::Enderman),
+            "allay" => Some(MobKind::Allay),
+            "copper_golem" => Some(MobKind::CopperGolem),
+            "blaze" => Some(MobKind::Blaze),
+            "slime" | "magma_cube" => Some(MobKind::Slime),
+            "shulker" => Some(MobKind::Shulker),
+            "cat" | "ocelot" => Some(MobKind::Cat),
+            "snow_golem" => Some(MobKind::SnowGolem),
             _ => None,
         }
     }
 
     pub const fn max_health(self) -> f32 {
         match self {
-            MobKind::Chicken => 4.0,
+            MobKind::Chicken | MobKind::SnowGolem => 4.0,
             MobKind::Sheep => 8.0,
-            MobKind::Cow | MobKind::Pig => 10.0,
-            MobKind::Piglin => 16.0,
-            MobKind::Zombie | MobKind::Skeleton | MobKind::Creeper | MobKind::Villager => 20.0,
+            MobKind::Cow | MobKind::Pig | MobKind::Cat => 10.0,
+            MobKind::CopperGolem => 12.0,
+            MobKind::Piglin | MobKind::Spider | MobKind::Slime => 16.0,
+            MobKind::Zombie
+            | MobKind::Skeleton
+            | MobKind::Stray
+            | MobKind::WitherSkeleton
+            | MobKind::ZombifiedPiglin
+            | MobKind::Creeper
+            | MobKind::Villager
+            | MobKind::Allay
+            | MobKind::Blaze => 20.0,
             MobKind::Witch => 26.0,
+            MobKind::Shulker => 30.0,
             MobKind::Enderman => 40.0,
             MobKind::IronGolem => 100.0,
         }
@@ -1865,8 +2451,13 @@ impl MobKind {
 
     pub const fn half_width(self) -> f64 {
         match self {
-            MobKind::Chicken => 0.2,
+            MobKind::Chicken | MobKind::Allay => 0.2,
+            MobKind::CopperGolem => 0.25,
+            MobKind::SnowGolem => 0.35,
+            MobKind::Shulker => 0.5,
             MobKind::IronGolem => 0.65,
+            MobKind::Spider => 0.7,
+            MobKind::Slime => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
             _ => 0.3,
         }
@@ -1874,19 +2465,49 @@ impl MobKind {
 
     pub const fn height(self) -> f64 {
         match self {
-            MobKind::Chicken => 0.7,
-            MobKind::Pig => 0.9,
+            MobKind::Allay => 0.6,
+            MobKind::Chicken | MobKind::Cat => 0.7,
+            MobKind::Pig | MobKind::Spider => 0.9,
+            MobKind::CopperGolem | MobKind::Slime | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
             MobKind::Cow => 1.4,
             MobKind::Creeper => 1.7,
-            MobKind::Zombie | MobKind::Skeleton | MobKind::Villager | MobKind::Witch | MobKind::Piglin => 1.95,
+            MobKind::Blaze => 1.8,
+            MobKind::SnowGolem => 1.9,
+            MobKind::Zombie
+            | MobKind::Villager
+            | MobKind::Witch
+            | MobKind::Piglin
+            | MobKind::ZombifiedPiglin => 1.95,
+            MobKind::Skeleton | MobKind::Stray => 1.99,
+            MobKind::WitherSkeleton => 2.4,
             MobKind::IronGolem => 2.7,
             MobKind::Enderman => 2.9,
         }
     }
 
     pub const fn immune_to_fall_damage(self) -> bool {
-        matches!(self, MobKind::Chicken | MobKind::IronGolem)
+        matches!(
+            self,
+            MobKind::Chicken
+                | MobKind::IronGolem
+                | MobKind::Allay
+                | MobKind::Blaze
+                | MobKind::CopperGolem
+                | MobKind::Cat
+                | MobKind::Shulker
+        )
+    }
+
+    pub const fn immune_to_fire(self) -> bool {
+        matches!(
+            self,
+            MobKind::Blaze | MobKind::WitherSkeleton | MobKind::ZombifiedPiglin
+        )
+    }
+
+    pub const fn is_undead_sun_burn(self) -> bool {
+        matches!(self, MobKind::Zombie | MobKind::Skeleton | MobKind::Stray)
     }
 
     /// Authentic vanilla loot drops on death `(item_name, count)` (fire-cooked when `cooked == true`).
@@ -1911,30 +2532,45 @@ impl MobKind {
             MobKind::Pig => vec![(if cooked { "cooked_porkchop" } else { "porkchop" }, 2)],
             MobKind::Zombie => vec![("rotten_flesh", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
+            MobKind::Stray => vec![("bone", 1), ("tipped_arrow", 1)],
+            MobKind::WitherSkeleton => vec![("coal", 1), ("bone", 1)],
             MobKind::Creeper => vec![("gunpowder", 1)],
+            MobKind::Spider | MobKind::Cat => vec![("string", 1)],
             MobKind::Witch => vec![("redstone", 1), ("glowstone_dust", 1)],
             MobKind::Piglin => vec![("gold_nugget", 2)],
+            MobKind::ZombifiedPiglin => vec![("gold_nugget", 2), ("rotten_flesh", 1)],
             MobKind::Enderman => vec![("ender_pearl", 1)],
-            MobKind::Villager => vec![],
+            MobKind::Blaze => vec![("blaze_rod", 1)],
+            MobKind::Slime => vec![("slime_ball", 2)],
+            MobKind::Shulker => vec![("shulker_shell", 1)],
+            MobKind::SnowGolem => vec![("snowball", 4)],
+            MobKind::CopperGolem => vec![("copper_ingot", 2)],
+            MobKind::Villager | MobKind::Allay => vec![],
         }
     }
 
     pub const fn xp_value(self) -> u16 {
         match self {
-            MobKind::Villager | MobKind::IronGolem => 0,
-            MobKind::Sheep | MobKind::Chicken | MobKind::Cow | MobKind::Pig => 2,
+            MobKind::Villager
+            | MobKind::IronGolem
+            | MobKind::Allay
+            | MobKind::CopperGolem
+            | MobKind::SnowGolem => 0,
+            MobKind::Sheep | MobKind::Chicken | MobKind::Cow | MobKind::Pig | MobKind::Cat => 2,
+            MobKind::Blaze => 10,
             _ => 5,
         }
     }
 }
 
-/// Non-arrow projectile entities (Trident killers, Egg chicken farms, Snowball knockback, Ender Pearl stasis chambers!).
+/// Non-arrow projectile entities (Trident killers, Egg chicken farms, Snowball knockback, Ender Pearl stasis & chunk loading, 1.21+ Wind Charge wireless redstone!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProjectileKind {
     Trident,
     Egg,
     Snowball,
     EnderPearl,
+    WindCharge,
 }
 
 impl ProjectileKind {
@@ -1944,6 +2580,7 @@ impl ProjectileKind {
             ProjectileKind::Egg => "egg",
             ProjectileKind::Snowball => "snowball",
             ProjectileKind::EnderPearl => "ender_pearl",
+            ProjectileKind::WindCharge => "wind_charge",
         }
     }
 
@@ -1955,6 +2592,7 @@ impl ProjectileKind {
             "egg" => Some(ProjectileKind::Egg),
             "snowball" => Some(ProjectileKind::Snowball),
             "ender_pearl" => Some(ProjectileKind::EnderPearl),
+            "wind_charge" => Some(ProjectileKind::WindCharge),
             _ => None,
         }
     }
@@ -1985,9 +2623,35 @@ pub enum EntityKind {
         hurt_cooldown: u8,
         on_fire: u16,
     },
-    Boat { wood: String },
+    Boat {
+        wood: String,
+        inventory: Option<Inventory>,
+    },
+    ItemFrame {
+        facing: Dir,
+        has_item: bool,
+        rotation: u8,
+        glow: bool,
+    },
     ArmorStand,
     XpOrb { value: u16 },
+}
+
+/// Sidecar runtime physics metadata keyed by `Entity::id` (portal cooldown, Wither/Powder Snow freeze,
+/// Stray conversion, Piglin bartering, Wind Charge launch-altitude fall reset, Mace armor/toughness,
+/// falling-block/TNT-minecart fall distance, and Ender Pearl owner).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EntityMeta {
+    pub portal_cooldown: u16,
+    pub wither_ticks: u16,
+    pub freeze_ticks: u16,
+    pub stray_convert_ticks: u16,
+    pub barter_timer: u16,
+    pub wind_launch_y: Option<f64>,
+    pub armor: f32,
+    pub armor_toughness: f32,
+    pub fall_distance: f32,
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2019,9 +2683,37 @@ impl Entity {
             EntityKind::Projectile { kind, .. } => kind.as_str(),
             EntityKind::Minecart { variant, .. } => variant.as_str(),
             EntityKind::Mob { .. } => "mob",
-            EntityKind::Boat { .. } => "boat",
+            EntityKind::Boat { inventory, .. } => {
+                if inventory.is_some() {
+                    "chest_boat"
+                } else {
+                    "boat"
+                }
+            }
+            EntityKind::ItemFrame { glow, .. } => {
+                if *glow {
+                    "glow_item_frame"
+                } else {
+                    "item_frame"
+                }
+            }
             EntityKind::ArmorStand => "armor_stand",
             EntityKind::XpOrb { .. } => "xp_orb",
+        }
+    }
+
+    pub fn new_chest_boat(id: u32, pos: [f64; 3], vel: [f64; 3], wood: impl Into<String>) -> Self {
+        Self {
+            id,
+            pos,
+            vel,
+            kind: EntityKind::Boat {
+                wood: wood.into(),
+                inventory: Some(Inventory::new(27)),
+            },
+            age: 0,
+            on_ground: false,
+            alive: true,
         }
     }
 
@@ -2069,8 +2761,9 @@ impl Entity {
         match &self.kind {
             EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.35,
             EntityKind::Minecart { .. } => 0.42,
-            EntityKind::Boat { .. } => 0.58,
+            EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
             EntityKind::ArmorStand => 0.25,
+            EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
             EntityKind::Mob { mob_type, .. } => mob_type.half_width(),
             _ => 0.15,
         }
@@ -2080,7 +2773,7 @@ impl Entity {
         match &self.kind {
             EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.98,
             EntityKind::Minecart { .. } => 0.7,
-            EntityKind::Boat { .. } => 0.56,
+            EntityKind::Boat { .. } => 0.5625,
             EntityKind::ArmorStand => 1.97,
             EntityKind::Mob { mob_type, .. } => mob_type.height(),
             _ => 0.25,
@@ -2179,6 +2872,7 @@ pub struct Circuit {
     pub name: String,
     pub version: MinecraftVersion,
     pub world_time: u64, // 0..24000 for DaylightDetector
+    pub environment: Option<crate::world_logic::WorldEnvironment>,
     pub blocks: BTreeMap<Pos, Block>,
     pub inventories: BTreeMap<Pos, Inventory>,
     pub entities: Vec<Entity>,
@@ -2190,14 +2884,33 @@ impl Circuit {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            version: MinecraftVersion::Java1_21,
+            version: MinecraftVersion::Java1_21_4,
             world_time: 6000, // Noon default
+            environment: None,
             blocks: BTreeMap::new(),
             inventories: BTreeMap::new(),
             entities: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    pub fn effective_environment(&self) -> crate::world_logic::WorldEnvironment {
+        match &self.environment {
+            Some(env) => {
+                let mut e = env.clone();
+                if self.world_time != 6000 && e.time_of_day == 6000 {
+                    e.time_of_day = (self.world_time % 24000) as u32;
+                }
+                e
+            }
+            None => crate::world_logic::WorldEnvironment::from_circuit(self),
+        }
+    }
+
+    pub fn set_environment(&mut self, env: crate::world_logic::WorldEnvironment) {
+        self.world_time = (env.time_of_day % 24000) as u64;
+        self.environment = Some(env);
     }
 
     pub fn set_inventory(&mut self, pos: Pos, inv: Inventory) {
@@ -2312,6 +3025,18 @@ impl Circuit {
     pub fn translated(&self, dx: i32, dy: i32, dz: i32) -> Self {
         let mut out = Circuit::new(self.name.clone()).with_version(self.version);
         out.world_time = self.world_time;
+        if let Some(env) = &self.environment {
+            let mut ne = env.clone();
+            if let Some(p) = &mut ne.player_pos {
+                p[0] += dx as f64;
+                p[1] += dy as f64;
+                p[2] += dz as f64;
+            }
+            if let Some(fy) = &mut ne.light_floor_y {
+                *fy += dy;
+            }
+            out.environment = Some(ne);
+        }
         for (&pos, blk) in &self.blocks {
             out.blocks.insert(pos.add(dx, dy, dz), blk.clone());
         }

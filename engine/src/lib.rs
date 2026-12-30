@@ -1,6 +1,7 @@
 pub mod compiler;
 pub mod decompile;
 pub mod drc;
+pub mod fast_hash;
 pub mod json;
 pub mod library;
 pub mod mechanics;
@@ -14,6 +15,7 @@ pub mod trials;
 pub mod types;
 pub mod verify;
 pub mod versions;
+pub mod world_logic;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_api;
 
@@ -1519,5 +1521,364 @@ mod tests {
             }
         }
         assert!(saw_bounce, "Armor Stand falling onto Slime Block must bounce upward!");
+    }
+
+    #[test]
+    fn test_world_logic_all_6_new_templates_12_versions_and_world_hill_climb() {
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{analyze_world_logic, Dimension, Weather, WorldEnvironment};
+
+        // 0. Full 12-era Minecraft version matrix sanity (Beta 1.7.3 .. Java 26.1 + Bedrock 1.21)
+        assert_eq!(MinecraftVersion::ALL.len(), 12);
+        assert_eq!(MinecraftVersion::Java1_16.rules().hostile_spawn_block_light_limit, 7);
+        assert_eq!(MinecraftVersion::Java1_18.rules().hostile_spawn_block_light_limit, 0);
+        assert_eq!(MinecraftVersion::Java1_11.rules().water_light_opacity, 3);
+        assert_eq!(MinecraftVersion::Java1_13.rules().water_light_opacity, 1);
+        assert!(!MinecraftVersion::Java1_21.rules().ender_pearl_loads_chunks);
+        assert!(MinecraftVersion::Java1_21_4.rules().ender_pearl_loads_chunks);
+        assert!(MinecraftVersion::Java26_1.rules().has_shelf_and_copper_golem);
+        assert!(MinecraftVersion::Java1_21Exp.rules().minecart_speed_experiment);
+
+        // 1. Creeper-only trapdoor & carpet farm (21 creeper-only cells, 0 zombie/skeleton/spider, 0 roof leaks, gunpowder collected!)
+        let cf = get_template("creeper_trapdoor_farm").unwrap();
+        assert!(run_drc(&cf).valid, "creeper_trapdoor_farm DRC: {:?}", run_drc(&cf).issues);
+        let cf_env = cf.effective_environment();
+        let rep = analyze_world_logic(&cf, MinecraftVersion::Java1_21_4, &cf_env);
+        assert_eq!(rep.creeper_only_cells, 21, "expected 21 creeper-only cells");
+        assert_eq!(rep.leak_spawn_cells, 0, "roof bottom slabs must prevent all roof leaks");
+        assert!(
+            rep.spawn_cells.iter().all(|c| !c.spawn_classes.iter().any(|s| s == "spider" || s == "generic_hostile")),
+            "trapdoors + carpets must exclude spiders/zombies/skeletons"
+        );
+        let mut cf_sim = Simulator::from_circuit(&cf);
+        cf_sim.step_ticks(400);
+        let gp = cf_sim.inventories.get(&Pos::new(8, 0, 5)).map(|i| i.count_item("gunpowder")).unwrap_or(0);
+        assert!(gp >= 1, "Creeper must flush to Magma and yield gunpowder in Barrel (got {}; ents={:?})", gp, cf_sim.entities);
+        assert_eq!(cf_sim.items_lost, 0);
+
+        // 2. Automatic zero-loop Cobblestone Generator & Horizontal Piston Extruder
+        let cg = get_template("cobblestone_generator").unwrap();
+        assert!(run_drc(&cg).valid, "cobblestone_generator DRC: {:?}", run_drc(&cg).issues);
+        let mut cg_sim = Simulator::from_circuit(&cg);
+        cg_sim.step_ticks(100);
+        assert_eq!(cg_sim.blocks.get(&Pos::new(3, 2, 3)).map(|b| b.kind_name()), Some("cobblestone".into()));
+        assert_eq!(cg_sim.blocks.get(&Pos::new(4, 2, 3)).map(|b| b.kind_name()), Some("cobblestone".into()));
+        assert_eq!(cg_sim.water_floods.len(), 0);
+
+        // 3. Sky-light & Weather-aware Daylight Sensor Streetlamp
+        let dl = get_template("daylight_sensor_lamp").unwrap();
+        assert!(run_drc(&dl).valid, "daylight_sensor_lamp DRC: {:?}", run_drc(&dl).issues);
+        let mut dl_sim = Simulator::from_circuit(&dl);
+        dl_sim.step_ticks(6);
+        assert_eq!(dl_sim.read_output("SENSOR_SS"), Some(0));
+        assert_eq!(dl_sim.read_output("LAMP"), Some(0));
+        dl_sim.set_environment(WorldEnvironment { time_of_day: 6000, weather: Weather::Thunder, ..Default::default() });
+        dl_sim.step_ticks(6);
+        assert_eq!(dl_sim.read_output("SENSOR_SS"), Some(5));
+        assert_eq!(dl_sim.read_output("LAMP"), Some(1));
+        dl_sim.set_environment(WorldEnvironment { time_of_day: 18000, weather: Weather::Clear, ..Default::default() });
+        dl_sim.step_ticks(6);
+        assert_eq!(dl_sim.read_output("SENSOR_SS"), Some(11));
+        assert_eq!(dl_sim.read_output("LAMP"), Some(1));
+        dl_sim.set_environment(WorldEnvironment { time_of_day: 18000, dimension: Dimension::Nether, ..Default::default() });
+        dl_sim.step_ticks(6);
+        assert_eq!(dl_sim.read_output("SENSOR_SS"), Some(0));
+        assert_eq!(dl_sim.read_output("LAMP"), Some(0));
+
+        // 4. 100% Redstone-less Passive Cactus Auto Farm
+        let caf = get_template("cactus_auto_farm").unwrap();
+        assert!(run_drc(&caf).valid, "cactus_auto_farm DRC: {:?}", run_drc(&caf).issues);
+        let mut caf_sim = Simulator::from_circuit(&caf);
+        caf_sim.step_ticks(110);
+        let cacti = caf_sim.inventories.get(&Pos::new(7, 1, 3)).map(|i| i.count_item("cactus")).unwrap_or(0);
+        assert!(cacti >= 4, "Cactus farm must harvest >= 4 cactus into Barrel (got {})", cacti);
+        assert_eq!(caf_sim.items_lost, 0);
+
+        // 5. Ender Pearl Stasis Chamber & Java 1.21.2+ Chunk Loading
+        let ep = get_template("ender_pearl_stasis_chamber").unwrap();
+        assert!(run_drc(&ep).valid, "ender_pearl_stasis_chamber DRC: {:?}", run_drc(&ep).issues);
+        let mut ep_old = Simulator::from_circuit_version(&ep, MinecraftVersion::Java1_21);
+        ep_old.step_ticks(20);
+        assert_eq!(ep_old.loaded_chunks.len(), 0, "Java 1.21.0 Ender Pearls do NOT load chunks yet");
+        let mut ep_new = Simulator::from_circuit_version(&ep, MinecraftVersion::Java1_21_4);
+        ep_new.step_ticks(30);
+        assert_eq!(ep_new.loaded_chunks.len(), 9, "Java 1.21.2+ Ender Pearl keeps 3x3 chunk ticket loaded!");
+        assert_eq!(ep_new.pearl_teleports.len(), 0, "Pearl must remain safely in stasis while trapdoor is open");
+        ep_new.set_input("TRIGGER", 1).unwrap();
+        ep_new.step_ticks(16);
+        assert_eq!(ep_new.pearl_teleports.len(), 1, "Closing trapdoor must trigger Ender Pearl teleport!");
+
+        // 6. Java 1.21.9–26.1 Wind Charge Wireless Toggle + Copper Golem & 3-Bit Binary Shelf Sorter
+        let ca = get_template("copper_age_wind_shelf_sorter").unwrap();
+        assert!(run_drc(&ca).valid, "copper_age_wind_shelf_sorter DRC: {:?}", run_drc(&ca).issues);
+        let mut ca_sim = Simulator::from_circuit_version(&ca, MinecraftVersion::Java26_1);
+        ca_sim.step_ticks(4);
+        assert_eq!(ca_sim.read_output("BULB"), Some(0));
+        assert_eq!(ca_sim.read_output("SHELF_BIN"), Some(2), "Slot 1 occupied = binary 0b010 = 2");
+        ca_sim.set_input("WIND_FIRE", 1).unwrap();
+        ca_sim.step_ticks(35);
+        assert_eq!(ca_sim.read_output("BULB"), Some(1), "Wind Charge must wirelessly toggle Copper Bulb ON!");
+        assert_eq!(ca_sim.read_output("SHELF_BIN"), Some(3), "Copper Golem sorting into slot 0 makes binary 0b011 = 3!");
+
+        // 7. Formal World-Logic Hill-Climber (`SpawnProof` removes 100% of dark spawn leaks on an unlit stone room!)
+        let mut dark_room = Circuit::new("dark_room");
+        for x in 0..=4 {
+            for z in 0..=4 {
+                dark_room.set(Pos::new(x, 0, z), Block::solid());
+                dark_room.set(Pos::new(x, 4, z), Block::solid());
+            }
+        }
+        let night_env = WorldEnvironment { time_of_day: 18000, ..Default::default() };
+        let wl_opt = optimize_world_logic(&dark_room, MinecraftVersion::Java1_21_4, &night_env, Objective::SpawnProof, 120, 42);
+        assert!(wl_opt.initial_spawn_proof.spawnable_dark_cells > 0);
+        assert!(wl_opt.best_spawn_proof.is_spawn_proof, "SpawnProof hill-climber must reach 0 dark spawn cells!");
+        assert!(wl_opt.blocks_changed <= 6, "Should spawn-proof 5x5 floor with minimal torches/slabs (used {})", wl_opt.blocks_changed);
+    }
+
+    #[test]
+    fn test_deep_minecraft_mechanics_mace_cramming_shulkers_beehives_portals_transport() {
+        use std::collections::BTreeMap;
+        use crate::mechanics::note_block_instrument_v;
+        use crate::physics::{mace_damage_after_armor, mace_smash_damage};
+        use crate::storage::Inventory;
+        use crate::versions::MinecraftVersion;
+
+        // 1. Flagship Template #47: Mace/Wind Charge + 24-Minecart Cramming + Vine Anti-Cramming + Anvil/Dripstone + Wither Rose!
+        let trap = get_template("mace_wind_cramming_trap").unwrap();
+        assert!(run_drc(&trap).valid, "mace_wind_cramming_trap DRC: {:?}", run_drc(&trap).issues);
+        let mut tsim = Simulator::from_circuit(&trap);
+        tsim.step_ticks(45);
+        // Zombie in (4,1,4) cramming pit died (24 carts + 1 mob = 25 > 24 -> 6 dmg/10GT); rotten_flesh collected in Barrel!
+        let z_pit_alive = tsim.entities.iter().any(|e| e.alive && e.id == 25);
+        assert!(!z_pit_alive, "24-Minecart cramming pit must kill Zombie within 45 GT");
+        let z_vine_hp = tsim.entities.iter().find_map(|e| {
+            if e.id == 51 {
+                if let EntityKind::Mob { health, .. } = e.kind { Some(health) } else { None }
+            } else { None }
+        });
+        assert_eq!(z_vine_hp, Some(20.0), "Vine anti-cramming rule must keep Zombie at full 20 HP!");
+        // Fire Wind Charge: toggles Copper Bulb + Wood Trapdoor (must NOT revert!), extinguishes Candle, rings Bell, Iron Trapdoor untouched!
+        tsim.set_input("WIND_FIRE", 1).unwrap();
+        tsim.step_ticks(20);
+        assert_eq!(tsim.read_output("WIND_BULB"), Some(1));
+        assert_eq!(tsim.read_output("WOOD_TRAPDOOR"), Some(1), "Wind Charge wood trapdoor toggle must persist!");
+        assert_eq!(tsim.read_output("IRON_CTRL"), Some(0), "Wind Charge must NEVER toggle Iron Trapdoor!");
+        assert!(matches!(tsim.blocks.get(&Pos::new(5, 2, 0)), Some(Block::Custom { props, .. }) if props.get("lit").map(String::as_str) == Some("false")));
+        assert!(matches!(tsim.blocks.get(&Pos::new(4, 1, 0)), Some(Block::Custom { props, .. }) if props.get("ringing").map(String::as_str) == Some("true")));
+        // Break Vine with Piston -> formerly safe Zombie #51 now dies to 24-Minecart cramming!
+        tsim.set_input("BREAK_VINE", 1).unwrap();
+        tsim.step_ticks(65);
+        assert!(!tsim.entities.iter().any(|e| e.alive && e.id == 51), "Breaking vine must immediately activate cramming!");
+        // Drop Falling Anvil & Hanging Pointed Dripstone onto a fresh Zombie at (4,1,4)!
+        let z_crush_id = tsim.next_entity_id;
+        tsim.next_entity_id += 1;
+        tsim.entities.push(Entity::new_mob(z_crush_id, [4.5, 1.0625, 4.5], [0.0, 0.0, 0.0], MobKind::Zombie));
+        tsim.set_input("DROP_CRUSH", 0).unwrap();
+        tsim.step_ticks(30);
+        let z_crush_hp = tsim.entities.iter().find_map(|e| {
+            if e.id == z_crush_id {
+                if let EntityKind::Mob { health, .. } = e.kind { Some(health) } else { None }
+            } else { None }
+        }).unwrap_or(0.0);
+        assert!(z_crush_hp < 15.0, "Falling Anvil + Hanging Pointed Dripstone must deal heavy crush damage (hp={})", z_crush_hp);
+        // Loot collected in Barrel with 0 items lost!
+        assert!(tsim.inventories.get(&Pos::new(7, 0, 4)).map(|i| i.count_item("rotten_flesh")).unwrap_or(0) >= 1);
+        assert_eq!(tsim.items_lost, 0);
+
+        // 2. Mace Smash + Density V + Breach IV + Wind Burst III + Altitude Fall Protection!
+        assert!((mace_smash_damage(10.0, 5) - 55.0).abs() < 1e-6);
+        let no_breach = mace_damage_after_armor(55.0, 20.0, 12.0, 0);
+        let breach4 = mace_damage_after_armor(55.0, 20.0, 12.0, 4);
+        assert!(breach4 > no_breach + 10.0, "Breach IV must bypass 60% armor reduction");
+        let mut mace_c = Circuit::new("mace_arena");
+        for x in 0..=4 {
+            for z in 0..=4 {
+                mace_c.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        let mut attacker = Entity::new_mob(1, [2.5, 4.0, 2.5], [0.0, -0.5, 0.0], MobKind::Villager);
+        if let EntityKind::Mob { fall_distance, .. } = &mut attacker.kind {
+            *fall_distance = 10.0;
+        }
+        mace_c.entities.push(attacker);
+        mace_c.entities.push(Entity::new_mob(2, [2.5, 1.0, 2.5], [0.0, 0.0, 0.0], MobKind::IronGolem));
+        let mut msim = Simulator::from_circuit(&mace_c);
+        msim.entity_meta.entry(2).or_default().armor = 20.0;
+        let dealt = msim.mace_smash_attack(1, 2, 0, 4, 3).unwrap();
+        assert!(dealt > 25.0, "Breach IV Mace Smash must deal heavy damage through full armor (got {})", dealt);
+        assert!((msim.entities[0].vel[1] - 2.2).abs() < 1e-6, "Wind Burst III must relaunch attacker at vy=2.2!");
+        msim.step_ticks(40); // Fall back down from Wind Burst relaunch
+        if let EntityKind::Mob { health, .. } = msim.entities[0].kind {
+            assert!(health >= 17.0, "Wind Burst launch altitude protects fall damage on landing (hp={})", health);
+        }
+
+        // 3. Special Comparator Sources: Beehive (0..5), Chiseled Bookshelf (1..6), Cake (2..14), Respawn Anchor (0/3/7/11/15), Jukebox (1..15), End Portal Frame (0/15), Item Frame (1..8)!
+        let mut sc = Circuit::new("special_comparators");
+        for x in 0..=6 {
+            for z in 0..=6 {
+                sc.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        let mk_props = |k: &str, v: &str| {
+            let mut m = BTreeMap::new();
+            m.insert(k.into(), v.into());
+            m
+        };
+        sc.set(Pos::new(0, 1, 0), Block::custom("beehive", mk_props("honey_level", "5")));
+        sc.set(Pos::new(1, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.set(Pos::new(0, 1, 1), Block::custom("chiseled_bookshelf", mk_props("last_interacted_slot", "6")));
+        sc.set(Pos::new(1, 1, 1), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.set(Pos::new(0, 1, 2), Block::custom("cake", mk_props("bites", "2"))); // (7-2)*2 = 10
+        sc.set(Pos::new(1, 1, 2), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.set(Pos::new(0, 1, 3), Block::custom("respawn_anchor", mk_props("charges", "3"))); // 11
+        sc.set(Pos::new(1, 1, 3), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.set(Pos::new(0, 1, 4), Block::custom("jukebox", mk_props("record", "pigstep"))); // 13
+        sc.set(Pos::new(1, 1, 4), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.set(Pos::new(0, 1, 5), Block::custom("end_portal_frame", mk_props("eye", "true"))); // 15
+        sc.set(Pos::new(1, 1, 5), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        // Item Frame on West side of Solid block (1,1,6) -> read through solid by Comparator at (2,1,6) facing East!
+        sc.set(Pos::new(1, 1, 6), Block::solid());
+        sc.set(Pos::new(2, 1, 6), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        sc.entities.push(Entity {
+            id: 1,
+            pos: [0.5, 1.5, 6.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::ItemFrame { facing: Dir::West, has_item: true, rotation: 5, glow: false }, // 1 + 5 = 6
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        let mut ssim = Simulator::from_circuit(&sc);
+        ssim.step_ticks(4);
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 0)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(5));
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 1)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(6));
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 2)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(10));
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 3)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(11));
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 4)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(13));
+        assert_eq!(ssim.blocks.get(&Pos::new(1, 1, 5)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(15));
+        assert_eq!(ssim.blocks.get(&Pos::new(2, 1, 6)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }), Some(6));
+
+        // 4. Shulker Mob (anchored, zero knockback, shulker_shell drop), Cat Fear, Turtle Egg Lure, Piglin 120-GT Barter, Powder Snow -> Stray!
+        let mut mob_c = Circuit::new("mob_behaviors");
+        for x in 0..=10 {
+            for z in 0..=4 {
+                mob_c.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        mob_c.set(Pos::new(8, 1, 2), Block::custom("turtle_egg", BTreeMap::new()));
+        mob_c.set(Pos::new(1, 1, 4), Block::custom("powder_snow", BTreeMap::new()));
+        mob_c.entities.push(Entity::new_mob(1, [2.5, 1.0, 0.5], [0.0, 0.0, 0.0], MobKind::Shulker));
+        mob_c.entities.push(Entity::new_mob(2, [4.5, 1.0, 2.5], [0.0, 0.0, 0.0], MobKind::ZombifiedPiglin));
+        mob_c.entities.push(Entity::new_mob(3, [2.5, 1.0, 1.5], [0.0, 0.0, 0.0], MobKind::Cat));
+        mob_c.entities.push(Entity::new_mob(4, [4.0, 1.0, 1.5], [0.0, 0.0, 0.0], MobKind::Creeper));
+        mob_c.entities.push(Entity::new_mob(5, [6.5, 1.0, 4.5], [0.0, 0.0, 0.0], MobKind::Piglin));
+        mob_c.entities.push(Entity {
+            id: 6,
+            pos: [6.8, 1.1, 4.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::Item { name: "gold_ingot".into(), count: 1 },
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        mob_c.entities.push(Entity::new_mob(7, [1.5, 1.02, 4.5], [0.0, 0.0, 0.0], MobKind::Skeleton));
+        let mut mbsim = Simulator::from_circuit(&mob_c);
+        mbsim.step_ticks(30);
+        // Shulker stayed anchored!
+        assert!((mbsim.entities.iter().find(|e| e.id == 1).unwrap().pos[0] - 2.5).abs() < 1e-3);
+        assert_eq!(MobKind::Shulker.death_loot(false, false), vec![("shulker_shell", 1)]);
+        // ZombifiedPiglin walked East toward Turtle Egg!
+        assert!(mbsim.entities.iter().find(|e| e.id == 2).unwrap().pos[0] > 5.0, "ZombifiedPiglin must walk toward Turtle Egg");
+        // Creeper fled East away from Cat!
+        assert!(mbsim.entities.iter().find(|e| e.id == 4).unwrap().pos[0] > 5.2, "Creeper must flee away from Cat");
+        // Advance to GT 140: Piglin finishes 120-GT gold bartering & drops barter item!
+        mbsim.step_ticks(120);
+        let has_barter_drop = mbsim.entities.iter().any(|e| {
+            matches!(&e.kind, EntityKind::Item { name, .. } if name != "gold_ingot")
+        });
+        assert!(has_barter_drop, "Piglin must drop vanilla barter loot after 120 GT!");
+        // Advance to GT 460: Skeleton in Powder Snow converts to Stray!
+        mbsim.step_ticks(320);
+        let converted_stray = mbsim.entities.iter().any(|e| e.id == 7 && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Stray, .. }));
+        assert!(converted_stray, "Skeleton in Powder Snow must convert to Stray after 440 GT!");
+
+        // 5. Nether Portal 300-GT Chunk Loader + 4-Hopper Chest Boat Unloader (36k/hr) + Honey 0.875 Edge Item Alignment + Java 26.1 Note Block Trumpet!
+        let mut tr = Circuit::new("portal_chestboat_honey");
+        for x in 0..=4 {
+            for z in 0..=4 {
+                tr.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        // 2x2 Hoppers at (0..=1, 0, 0..=1) beneath ChestBoat centered at [1.0, 1.0, 1.0] -> all 4 pull in parallel!
+        for hx in 0..=1 {
+            for hz in 0..=1 {
+                tr.set(Pos::new(hx, 0, hz), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+                tr.set_inventory(Pos::new(hx, 0, hz), Inventory::new(5));
+            }
+        }
+        let mut cboat = Entity::new_chest_boat(1, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], "oak");
+        if let EntityKind::Boat { inventory: Some(ref mut inv), .. } = cboat.kind {
+            inv.insert_many("iron_ingot", 16, 64);
+        }
+        tr.entities.push(cboat);
+        // Nether Portal at (3, 1, 3) with a Minecart crossing it -> 3x3 chunk ticket stays loaded for 300 GT!
+        tr.set(Pos::new(3, 1, 3), Block::custom("nether_portal", BTreeMap::new()));
+        tr.entities.push(Entity::new_minecart(2, [3.5, 1.05, 3.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+        // Honey 0.875 alignment + Blue Ice adjacent Hopper seam at (0..=2, 1, 3..=4)
+        tr.set(Pos::new(0, 0, 3), Block::solid_mat(Material::BlueIce));
+        tr.set(Pos::new(0, 1, 4), Block::Honey); // face at z = 4.0625 -> item (hw=0.125) aligns to z = 3.9375!
+        tr.entities.push(Entity {
+            id: 3,
+            pos: [0.5, 1.0, 3.5],
+            vel: [0.0, 0.0, 0.8],
+            kind: EntityKind::Item { name: "diamond".into(), count: 1 },
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        // Java 26.1 Copper Trumpet Note Block
+        tr.set(Pos::new(4, 1, 0), Block::custom("oxidized_copper", BTreeMap::new()));
+        tr.set(Pos::new(4, 2, 0), Block::NoteBlock { powered: false, note: 5 });
+        assert_eq!(
+            note_block_instrument_v(&tr.blocks, Pos::new(4, 2, 0), MinecraftVersion::Java26_1.rules()),
+            "trumpet_oxidized"
+        );
+        let mut trsim = Simulator::from_circuit(&tr);
+        trsim.step_ticks(10);
+        // All 4 Hoppers pulled from ChestBoat simultaneously!
+        let pulled_total: u16 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            .iter()
+            .map(|&(x, z)| trsim.inventories.get(&Pos::new(x, 0, z)).map(|i| i.count_item("iron_ingot")).unwrap_or(0))
+            .sum();
+        assert!(pulled_total >= 8, "4-Hopper ChestBoat unloader must pull >= 8 items in 10 GT (got {})", pulled_total);
+        // Honey 0.875 aligned item flush at z = 3.9375!
+        let aligned_z = trsim.entities.iter().find(|e| e.id == 3).unwrap().pos[2];
+        assert!((aligned_z - 3.9375).abs() < 0.02, "Honey block must align item center flush to z=3.9375 (got {})", aligned_z);
+        // Nether Portal 300-GT 3x3 chunk ticket loaded even after removing the cart!
+        assert_eq!(trsim.loaded_chunks.len(), 9, "Nether Portal must keep 3x3 chunk ticket loaded for 300 GT!");
+        trsim.entities.retain(|e| e.id != 2);
+        trsim.step_ticks(100);
+        assert_eq!(trsim.loaded_chunks.len(), 9, "Nether Portal chunk ticket must persist 300 GT after entity leaves!");
+        trsim.step_ticks(210);
+        assert_eq!(trsim.loaded_chunks.len(), 0, "Nether Portal chunk ticket must expire after 300 GT!");
+
+        // 6. P0 Redstone Fixes: Observer -> Comparator 2-GT Pulse + Waterlogging Self-Contained Leaves + Flowing Water Drain!
+        let mut obs_c = Circuit::new("obs_cmp_waterlog");
+        for x in 0..=4 {
+            obs_c.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        obs_c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        obs_c.set(Pos::new(1, 1, 0), Block::Observer { facing: Dir::West, powered: false });
+        obs_c.set(Pos::new(2, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        obs_c.set(Pos::new(3, 1, 0), Block::CopperBulb { lit: false, powered: false });
+        // Waterlogged oak_leaves in Java 1.21.4 must NOT leak water into adjacent air!
+        obs_c.set(Pos::new(2, 1, 2), Block::custom("oak_leaves", mk_props("waterlogged", "true")));
+        obs_c.add_input("IN", Pos::new(0, 1, 0), PortKind::Digital);
+        obs_c.add_output("BULB", Pos::new(3, 1, 0), PortKind::Digital);
+        let mut osim = Simulator::from_circuit(&obs_c);
+        osim.set_input("IN", 1).unwrap();
+        osim.step_ticks(12);
+        assert_eq!(osim.read_output("BULB"), Some(1), "Observer 2-GT pulse into Comparator must NOT be dropped!");
+        assert!(osim.blocks.get(&Pos::new(3, 1, 2)).is_none(), "Java waterlogged leaves must stay self-contained!");
     }
 }

@@ -229,6 +229,8 @@ fn block_human_label(b: &Block) -> String {
             ContainerKind::Cauldron => "Cauldron".into(),
             ContainerKind::Crafter => "Crafter".into(),
             ContainerKind::ShulkerBox => "Shulker Box".into(),
+            ContainerKind::Shelf => "Shelf".into(),
+            ContainerKind::CopperChest => "Copper Chest".into(),
         },
         Block::NoteBlock { .. } => "Note Block".into(),
         Block::SculkSensor { calibrated, .. } => {

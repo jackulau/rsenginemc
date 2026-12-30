@@ -566,6 +566,34 @@ pub fn verify_truth_table_version_ex(
     bedrock_seed: u64,
     fail_fast: bool,
 ) -> TruthTableReport {
+    verify_truth_table_ordered(
+        circuit,
+        version,
+        vectors,
+        settle_ticks,
+        max_counterexamples,
+        require_drc,
+        bedrock_seed,
+        fail_fast,
+        None,
+    )
+}
+
+/// High-performance truth-table verifier with zero-alloc indexed ports, optional Move-to-Front
+/// killer-vector ordering (`order`) for fail-fast hill-climbing, and native multicore parallelization
+/// on large vector suites (`>= 16` vectors)!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_truth_table_ordered(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    settle_ticks: u64,
+    max_counterexamples: usize,
+    require_drc: bool,
+    bedrock_seed: u64,
+    fail_fast: bool,
+    mut killer_order: Option<&mut Vec<usize>>,
+) -> TruthTableReport {
     let drc = run_drc_for_version(circuit, version);
     if fail_fast && require_drc && !drc.valid {
         return TruthTableReport {
@@ -583,6 +611,191 @@ pub fn verify_truth_table_version_ex(
         };
     }
 
+    // Settle baseline Simulator ONCE and clone per input vector!
+    let mut baseline_sim = Simulator::from_circuit_version(circuit, version).with_bedrock_seed(bedrock_seed);
+    baseline_sim.run_until_settled(settle_ticks);
+    let baseline_gt = baseline_sim.gt;
+
+    // Pre-resolve port names to dense usize indices (ZERO BTreeMap / String allocations in hot loop!)
+    let n_out = baseline_sim.outputs.len();
+    let indexed_vecs: Vec<(Vec<(usize, u8)>, Vec<(Option<usize>, u8)>)> = vectors
+        .iter()
+        .map(|v| {
+            let in_idx: Vec<(usize, u8)> = v
+                .inputs
+                .iter()
+                .filter_map(|(k, &val)| {
+                    baseline_sim
+                        .inputs
+                        .iter()
+                        .position(|p| p.name == *k)
+                        .map(|idx| (idx, val))
+                })
+                .collect();
+            let exp_idx: Vec<(Option<usize>, u8)> = v
+                .expected
+                .iter()
+                .map(|(k, &val)| {
+                    let idx = baseline_sim.outputs.iter().position(|p| p.name == *k);
+                    (idx, val)
+                })
+                .collect();
+            (in_idx, exp_idx)
+        })
+        .collect();
+
+    #[inline]
+    fn check_indexed_match(sim: &Simulator, exp_idx: &[(Option<usize>, u8)]) -> bool {
+        for &(oi, exp) in exp_idx {
+            let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
+            if act != exp {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Fast native parallel evaluation for non-fail-fast large vector tables (e.g. 256/512-vector adders)!
+    #[cfg(not(target_arch = "wasm32"))]
+    if !fail_fast && vectors.len() >= 16 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(vectors.len() / 4);
+        if n_threads > 1 {
+            let chunk_size = (vectors.len() + n_threads - 1) / n_threads;
+            let results: Vec<(usize, f64, usize, u64, u64, usize, u32, Vec<Counterexample>)> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for t_id in 0..n_threads {
+                        let start = t_id * chunk_size;
+                        if start >= vectors.len() {
+                            break;
+                        }
+                        let end = (start + chunk_size).min(vectors.len());
+                        let base = &baseline_sim;
+                        let vecs = &vectors[start..end];
+                        let idxs = &indexed_vecs[start..end];
+                        handles.push(s.spawn(move || {
+                            let mut passed = 0usize;
+                            let mut abs_err = 0.0f64;
+                            let mut total_out = 0usize;
+                            let mut worst_lat = 0u64;
+                            let mut lat_sum = 0u64;
+                            let mut unsettled = 0usize;
+                            let mut burnouts = 0u32;
+                            let mut cex = Vec::new();
+                            for (local_i, vec) in vecs.iter().enumerate() {
+                                let (ref in_idx, ref exp_idx) = idxs[local_i];
+                                let mut sim = base.clone();
+                                for &(ii, val) in in_idx {
+                                    sim.set_input_idx(ii, val);
+                                }
+                                let want_trace = cex.len() < max_counterexamples;
+                                let mut trace = if want_trace {
+                                    let mut tr = Vec::with_capacity((settle_ticks as usize).min(64) + 1);
+                                    tr.push((0u64, sim.read_outputs()));
+                                    tr
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut last_mismatch: Option<u64> = if check_indexed_match(&sim, exp_idx) {
+                                    None
+                                } else {
+                                    Some(0)
+                                };
+                                for t in 1..=settle_ticks {
+                                    sim.step_tick();
+                                    if want_trace && trace.len() <= 64 {
+                                        trace.push((t, sim.read_outputs()));
+                                    }
+                                    if !check_indexed_match(&sim, exp_idx) {
+                                        last_mismatch = Some(t);
+                                    }
+                                    if sim.is_quiescent() && t >= 2 {
+                                        break;
+                                    }
+                                }
+                                let settled = sim.is_quiescent();
+                                if !settled {
+                                    unsettled += 1;
+                                }
+                                burnouts += sim.burnout_count;
+                                for &(oi, exp) in exp_idx {
+                                    let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
+                                    abs_err += (act as f64 - exp as f64).abs();
+                                    total_out += 1;
+                                }
+                                let matched = check_indexed_match(&sim, exp_idx) && settled && sim.burnout_count == 0;
+                                if matched {
+                                    passed += 1;
+                                    let lat = match last_mismatch {
+                                        None => 0,
+                                        Some(m) => (m + 1).min(sim.gt - baseline_gt),
+                                    };
+                                    worst_lat = worst_lat.max(lat);
+                                    lat_sum += lat;
+                                } else if want_trace {
+                                    cex.push(Counterexample {
+                                        inputs: vec.inputs.clone(),
+                                        expected: vec.expected.clone(),
+                                        actual: sim.read_outputs(),
+                                        settled,
+                                        burned_out: sim.burnout_count > 0,
+                                        trace,
+                                    });
+                                }
+                            }
+                            (passed, abs_err, total_out, worst_lat, lat_sum, unsettled, burnouts, cex)
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+
+            let mut passed = 0usize;
+            let mut total_abs_err = 0.0f64;
+            let mut total_outputs = 0usize;
+            let mut worst_latency_gt = 0u64;
+            let mut latency_sum = 0u64;
+            let mut unsettled_count = 0usize;
+            let mut total_burnouts = 0u32;
+            let mut counterexamples = Vec::new();
+            for (p, ae, to, wl, ls, us, bo, cx) in results {
+                passed += p;
+                total_abs_err += ae;
+                total_outputs += to;
+                worst_latency_gt = worst_latency_gt.max(wl);
+                latency_sum += ls;
+                unsettled_count += us;
+                total_burnouts += bo;
+                for c in cx {
+                    if counterexamples.len() < max_counterexamples {
+                        counterexamples.push(c);
+                    }
+                }
+            }
+            let total = vectors.len();
+            let accuracy = if total == 0 { 1.0 } else { passed as f64 / total as f64 };
+            let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
+            let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+            let verified = passed == total && total > 0 && unsettled_count == 0 && total_burnouts == 0 && (!require_drc || drc.valid);
+            return TruthTableReport {
+                verified,
+                passed,
+                total,
+                accuracy,
+                analog_mae,
+                worst_latency_gt,
+                avg_latency_gt,
+                unsettled_count,
+                burnout_count: total_burnouts,
+                drc,
+                counterexamples,
+            };
+        }
+    }
+
     let mut passed = 0usize;
     let mut total_abs_err = 0.0f64;
     let mut total_outputs = 0usize;
@@ -591,31 +804,34 @@ pub fn verify_truth_table_version_ex(
     let mut unsettled_count = 0usize;
     let mut total_burnouts = 0u32;
     let mut counterexamples = Vec::new();
+    let _ = n_out;
 
-    // Settle baseline Simulator ONCE and clone per input vector (huge speedup on multi-vector gates!)
-    let mut baseline_sim = Simulator::from_circuit_version(circuit, version).with_bedrock_seed(bedrock_seed);
-    baseline_sim.run_until_settled(settle_ticks);
-    let baseline_gt = baseline_sim.gt;
-
-    for vec in vectors {
+    // Determine vector traversal order (Move-to-Front killer-vector ordering in fail_fast mode!)
+    let mut failed_slot: Option<usize> = None;
+    let len = vectors.len();
+    for slot in 0..len {
+        let v_idx = match killer_order.as_deref() {
+            Some(ord) if ord.len() == len => ord[slot],
+            _ => slot,
+        };
+        let vec = &vectors[v_idx];
+        let (ref in_idx, ref exp_idx) = indexed_vecs[v_idx];
         let mut sim = baseline_sim.clone();
 
-        for (k, &v) in &vec.inputs {
-            let _ = sim.set_input(k, v);
+        for &(ii, v) in in_idx {
+            sim.set_input_idx(ii, v);
         }
 
         let want_trace = counterexamples.len() < max_counterexamples;
         let mut trace = if want_trace {
-            Vec::with_capacity((settle_ticks as usize).min(64) + 1)
+            let mut tr = Vec::with_capacity((settle_ticks as usize).min(64) + 1);
+            tr.push((0u64, sim.read_outputs()));
+            tr
         } else {
             Vec::new()
         };
-        let init_out = sim.read_outputs();
-        if want_trace {
-            trace.push((0u64, init_out.clone()));
-        }
 
-        let mut last_mismatch_tick: Option<u64> = if outputs_match(&init_out, &vec.expected) {
+        let mut last_mismatch_tick: Option<u64> = if check_indexed_match(&sim, exp_idx) {
             None
         } else {
             Some(0)
@@ -623,11 +839,10 @@ pub fn verify_truth_table_version_ex(
 
         for t in 1..=settle_ticks {
             sim.step_tick();
-            let cur_out = sim.read_outputs();
             if want_trace && trace.len() <= 64 {
-                trace.push((t, cur_out.clone()));
+                trace.push((t, sim.read_outputs()));
             }
-            if !outputs_match(&cur_out, &vec.expected) {
+            if !check_indexed_match(&sim, exp_idx) {
                 last_mismatch_tick = Some(t);
             }
             if sim.is_quiescent() && t >= 2 {
@@ -635,20 +850,19 @@ pub fn verify_truth_table_version_ex(
             }
         }
 
-        let final_out = sim.read_outputs();
         let settled = sim.is_quiescent();
         if !settled {
             unsettled_count += 1;
         }
         total_burnouts += sim.burnout_count;
 
-        for (oname, &exp) in &vec.expected {
-            let act = *final_out.get(oname).unwrap_or(&0);
+        for &(oi, exp) in exp_idx {
+            let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
             total_abs_err += (act as f64 - exp as f64).abs();
             total_outputs += 1;
         }
 
-        let matched = outputs_match(&final_out, &vec.expected) && settled && sim.burnout_count == 0;
+        let matched = check_indexed_match(&sim, exp_idx) && settled && sim.burnout_count == 0;
         if matched {
             passed += 1;
             let lat = match last_mismatch_tick {
@@ -662,15 +876,23 @@ pub fn verify_truth_table_version_ex(
                 counterexamples.push(Counterexample {
                     inputs: vec.inputs.clone(),
                     expected: vec.expected.clone(),
-                    actual: final_out,
+                    actual: sim.read_outputs(),
                     settled,
                     burned_out: sim.burnout_count > 0,
                     trace,
                 });
             }
             if fail_fast {
+                failed_slot = Some(slot);
                 break;
             }
+        }
+    }
+
+    if let (Some(slot), Some(ord)) = (failed_slot, killer_order.as_deref_mut()) {
+        if slot > 0 && slot < ord.len() {
+            let killer = ord.remove(slot);
+            ord.insert(0, killer);
         }
     }
 
@@ -2094,7 +2316,18 @@ pub fn verify_hazards(
         m
     };
 
+    let mut base_sim = Simulator::from_circuit(circuit);
+    base_sim.run_until_settled(settle_ticks);
+    let n_in = circuit.inputs.len();
+    let n_out = circuit.outputs.len();
+
     for u in 0..count {
+        let mut from_sim = base_sim.clone();
+        for i in 0..n_in {
+            from_sim.set_input_idx(i, ((u >> i) & 1) as u8);
+        }
+        from_sim.run_until_settled(settle_ticks);
+
         for v in 0..count {
             if u == v {
                 continue;
@@ -2103,45 +2336,30 @@ pub fn verify_hazards(
                 continue;
             }
             transitions_tested += 1;
-            let from_m = to_map(u);
-            let to_m = to_map(v);
+            let mut sim = from_sim.clone();
+            let mut waves: Vec<Vec<u8>> = (0..n_out)
+                .map(|oi| {
+                    let mut w = Vec::with_capacity((settle_ticks as usize).min(32) + 1);
+                    w.push(sim.read_output_idx(oi));
+                    w
+                })
+                .collect();
 
-            let mut sim = Simulator::from_circuit(circuit);
-            for (k, &val) in &from_m {
-                let _ = sim.set_input(k, val);
-            }
-            sim.run_until_settled(settle_ticks);
-            let start_outs = sim.read_outputs();
-
-            // Apply transition
-            for (k, &val) in &to_m {
-                let _ = sim.set_input(k, val);
-            }
-
-            let mut waves: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            for p in &circuit.outputs {
-                waves.insert(
-                    p.name.clone(),
-                    vec![start_outs.get(&p.name).copied().unwrap_or(0)],
-                );
+            for i in 0..n_in {
+                sim.set_input_idx(i, ((v >> i) & 1) as u8);
             }
 
             for _t in 1..=settle_ticks {
                 sim.step_tick();
-                let cur = sim.read_outputs();
-                for p in &circuit.outputs {
-                    waves
-                        .get_mut(&p.name)
-                        .unwrap()
-                        .push(cur.get(&p.name).copied().unwrap_or(0));
+                for oi in 0..n_out {
+                    waves[oi].push(sim.read_output_idx(oi));
                 }
                 if sim.is_quiescent() {
                     break;
                 }
             }
 
-            for (oname, wf) in waves {
-                // Count value changes along waveform
+            for (oi, wf) in waves.into_iter().enumerate() {
                 let mut changes = 0usize;
                 for w in wf.windows(2) {
                     if w[0] != w[1] {
@@ -2164,9 +2382,9 @@ pub fn verify_hazards(
                         "dynamic"
                     };
                     hazards.push(HazardEvent {
-                        from_inputs: from_m.clone(),
-                        to_inputs: to_m.clone(),
-                        output_port: oname,
+                        from_inputs: to_map(u),
+                        to_inputs: to_map(v),
+                        output_port: circuit.outputs[oi].name.clone(),
                         hazard_kind: kind.into(),
                         transitions: changes,
                         waveform: wf,
@@ -2281,26 +2499,26 @@ pub fn verify_tileable(
     ];
 
     let mut cases_tested = 0usize;
+    let mut ref_base = Simulator::from_circuit(circuit);
+    ref_base.run_until_settled(settle_ticks);
+    let mut tiled_base = Simulator::from_circuit(&tiled);
+    tiled_base.run_until_settled(settle_ticks);
 
     for &mid_mask in &mid_patterns {
-        // Compute reference isolated output & internal block state for middle slice
-        let mut ref_sim = Simulator::from_circuit(circuit);
-        ref_sim.run_until_settled(settle_ticks);
+        let mut ref_sim = ref_base.clone();
         for (i, inp) in circuit.inputs.iter().enumerate() {
             let v = if inp.kind == PortKind::Analog {
                 if ((mid_mask >> i) & 1) != 0 { 15 } else { 0 }
             } else {
                 ((mid_mask >> i) & 1) as u8
             };
-            let _ = ref_sim.set_input(&inp.name, v);
+            ref_sim.set_input_idx(i, v);
         }
         ref_sim.run_until_settled(settle_ticks);
-        let ref_outs = ref_sim.read_outputs();
 
         for &(left_mask, right_mask) in &neighbor_patterns {
             cases_tested += 1;
-            let mut tsim = Simulator::from_circuit(&tiled);
-            tsim.run_until_settled(settle_ticks);
+            let mut tsim = tiled_base.clone();
 
             for (slice_idx, mask) in [(0, left_mask), (1, mid_mask), (2, right_mask)] {
                 for (i, inp) in circuit.inputs.iter().enumerate() {
@@ -2309,16 +2527,17 @@ pub fn verify_tileable(
                     } else {
                         ((mask >> i) & 1) as u8
                     };
-                    let _ = tsim.set_input(&format!("s{}_{}", slice_idx, inp.name), v);
+                    tsim.set_input_idx(slice_idx * n + i, v);
                 }
             }
             tsim.run_until_settled(settle_ticks);
 
             // Check middle slice outputs vs isolated reference
             let mut mismatch = false;
-            for out in &circuit.outputs {
-                let got = tsim.read_output(&format!("s1_{}", out.name)).unwrap_or(0);
-                let exp = ref_outs.get(&out.name).copied().unwrap_or(0);
+            let n_out = circuit.outputs.len();
+            for oi in 0..n_out {
+                let got = tsim.read_output_idx(n_out + oi);
+                let exp = ref_sim.read_output_idx(oi);
                 if got != exp {
                     mismatch = true;
                     break;

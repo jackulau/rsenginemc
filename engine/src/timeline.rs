@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use crate::sim::{Simulator, SubTickEvent};
 use crate::types::{Block, Circuit, Entity, Pos};
 use crate::versions::MinecraftVersion;
+use crate::world_logic::WorldEnvironment;
 
 /// Deterministic timeline mutation recorded at a specific game tick (`gt`).
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,7 @@ pub enum TimelineAction {
     InsertItem { pos: Pos, item: String, count: u16, max_stack: u8 },
     SpawnItem { pos: [f64; 3], vel: [f64; 3], item: String, count: u16 },
     SpawnEntity { entity: Entity },
+    SetEnvironment { env: WorldEnvironment },
 }
 
 /// Saved branch created whenever a user rewinds to an earlier tick and edits the past!
@@ -136,6 +138,9 @@ impl Timeline {
             }
             TimelineAction::SpawnEntity { entity } => {
                 sim.spawn_entity_live(entity.clone());
+            }
+            TimelineAction::SetEnvironment { env } => {
+                sim.set_environment(env.clone());
             }
         }
     }
