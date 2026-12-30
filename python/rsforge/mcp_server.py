@@ -369,6 +369,21 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_spawn_entity",
+        "description": "Add a Minecraft entity (mob: sheep/iron_golem/chicken/zombie/skeleton/creeper/cow/pig/villager/enderman, minecart/hopper_minecart/chest_minecart/tnt_minecart, armor_stand, boat, trident, item, primed_tnt) to a workspace circuit.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id", "entity"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "entity": {
+                    "type": "object",
+                    "description": "Entity object with 'type' (e.g. 'sheep', 'iron_golem', 'hopper_minecart', 'chest_minecart', 'armor_stand', 'boat', 'trident', 'item'), 'pos': [x,y,z], optional 'vel', 'items', 'axis', 'count'.",
+                },
+            },
+        },
+    },
+    {
         "name": "rs_mc_deploy",
         "description": "Paste a workspace circuit directly into a live local Minecraft Java 1.21.4 server via RCON at the given world origin.",
         "inputSchema": {
@@ -721,6 +736,18 @@ class RedstoneMcpServer:
                     rcon.close()
                 if srv is not None:
                     srv.stop()
+
+        if name == "rs_spawn_entity":
+            c = self._get(args["circuit_id"])
+            ent = dict(args["entity"])
+            ents = list(c.get("entities") or [])
+            ents.append(ent)
+            c["entities"] = ents
+            return {
+                "circuit_id": args["circuit_id"],
+                "entity_count": len(ents),
+                "added": ent,
+            }
 
         if name == "rs_mc_deploy":
             from .mc_server import RconClient, deploy_circuit

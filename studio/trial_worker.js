@@ -4,7 +4,7 @@ let enginePromise = null;
 
 async function getEngine() {
   if (!enginePromise) {
-    enginePromise = WasmEngine.load('./rsforge.wasm');
+    enginePromise = WasmEngine.load(new URL('./rsforge.wasm', import.meta.url));
   }
   return enginePromise;
 }

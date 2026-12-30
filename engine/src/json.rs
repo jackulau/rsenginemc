@@ -944,8 +944,52 @@ pub fn entity_to_json(e: &Entity) -> Json {
         EntityKind::Arrow { stuck } => {
             o.insert("stuck", Json::Bool(*stuck));
         }
-        EntityKind::Minecart { axis } => {
+        EntityKind::Projectile { kind, stuck } => {
+            o.insert("projectile", Json::Str(kind.as_str().into()));
+            o.insert("stuck", Json::Bool(*stuck));
+        }
+        EntityKind::Minecart {
+            axis,
+            variant,
+            inventory,
+            fuse,
+        } => {
             o.insert("axis", Json::Str(axis.as_str().into()));
+            o.insert("variant", Json::Str(variant.variant_str().into()));
+            if let Some(inv) = inventory {
+                o.insert("inventory", inventory_to_json(inv));
+            }
+            if let Some(f) = fuse {
+                o.insert("fuse", Json::Num(*f as f64));
+            }
+        }
+        EntityKind::Mob {
+            mob_type,
+            health,
+            max_health,
+            sheared,
+            baby,
+            ai_timer,
+            fall_distance,
+            hurt_cooldown,
+            on_fire,
+        } => {
+            o.insert("mob", Json::Str(mob_type.as_str().into()));
+            o.insert("health", Json::Num(*health as f64));
+            o.insert("max_health", Json::Num(*max_health as f64));
+            o.insert("sheared", Json::Bool(*sheared));
+            o.insert("baby", Json::Bool(*baby));
+            o.insert("ai_timer", Json::Num(*ai_timer as f64));
+            o.insert("fall_distance", Json::Num(*fall_distance as f64));
+            o.insert("hurt_cooldown", Json::Num(*hurt_cooldown as f64));
+            o.insert("on_fire", Json::Num(*on_fire as f64));
+        }
+        EntityKind::Boat { wood } => {
+            o.insert("wood", Json::Str(wood.clone()));
+        }
+        EntityKind::ArmorStand => {}
+        EntityKind::XpOrb { value } => {
+            o.insert("value", Json::Num(*value as f64));
         }
     }
     o
@@ -959,7 +1003,72 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         .map(vec3_from_json)
         .transpose()?
         .unwrap_or([0.0, 0.0, 0.0]);
-    let kind = match kind_str.to_ascii_lowercase().as_str() {
+    let low = kind_str.to_ascii_lowercase();
+    let clean = low.strip_prefix("minecraft:").unwrap_or(&low);
+
+    let parse_minecart = |default_variant: MinecartKind| -> Result<EntityKind, String> {
+        let variant = j
+            .get("variant")
+            .and_then(Json::as_str)
+            .and_then(MinecartKind::from_str)
+            .unwrap_or(default_variant);
+        let axis = j
+            .get("axis")
+            .and_then(Json::as_str)
+            .and_then(RailAxis::from_str)
+            .unwrap_or(RailAxis::EastWest);
+        let mut inventory = if let Some(inv_j) = j.get("inventory") {
+            Some(inventory_from_json(inv_j)?)
+        } else {
+            variant.default_inventory()
+        };
+        // Ergonomic shorthand: `"items": [{"item": "iron_ingot", "count": 16}]`
+        if let (Some(inv), Some(arr)) = (inventory.as_mut(), j.get("items").and_then(Json::as_arr)) {
+            for entry in arr {
+                let it = entry.get("item").and_then(Json::as_str).unwrap_or("stone");
+                let cnt = entry.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+                let ms = entry
+                    .get("max_stack")
+                    .and_then(Json::as_u64)
+                    .map(|v| v.clamp(1, 64) as u8)
+                    .unwrap_or_else(|| default_max_stack(it));
+                inv.insert_many(it, cnt, ms);
+            }
+        }
+        let fuse = j.get("fuse").and_then(Json::as_u64).map(|f| f as u16);
+        Ok(EntityKind::Minecart {
+            axis,
+            variant,
+            inventory,
+            fuse,
+        })
+    };
+
+    let parse_mob = |mob_type: MobKind| -> EntityKind {
+        let mh = j
+            .get("max_health")
+            .and_then(Json::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or_else(|| mob_type.max_health());
+        let health = j
+            .get("health")
+            .and_then(Json::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(mh);
+        EntityKind::Mob {
+            mob_type,
+            health,
+            max_health: mh,
+            sheared: j.get("sheared").and_then(Json::as_bool).unwrap_or(false),
+            baby: j.get("baby").and_then(Json::as_bool).unwrap_or(false),
+            ai_timer: j.get("ai_timer").and_then(Json::as_u64).unwrap_or(10) as u16,
+            fall_distance: j.get("fall_distance").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            hurt_cooldown: j.get("hurt_cooldown").and_then(Json::as_u64).unwrap_or(0) as u8,
+            on_fire: j.get("on_fire").and_then(Json::as_u64).unwrap_or(0) as u16,
+        }
+    };
+
+    let kind = match clean {
         "falling_block" => {
             let gk = j
                 .get("block")
@@ -978,14 +1087,52 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         "arrow" => EntityKind::Arrow {
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
-        "minecart" => EntityKind::Minecart {
-            axis: j
-                .get("axis")
+        "projectile" => {
+            let pk = j
+                .get("projectile")
                 .and_then(Json::as_str)
-                .and_then(RailAxis::from_str)
-                .unwrap_or(RailAxis::EastWest),
+                .and_then(ProjectileKind::from_str)
+                .unwrap_or(ProjectileKind::Snowball);
+            EntityKind::Projectile {
+                kind: pk,
+                stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
+            }
+        }
+        "trident" | "egg" | "snowball" | "ender_pearl" => EntityKind::Projectile {
+            kind: ProjectileKind::from_str(clean).unwrap(),
+            stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
-        other => return Err(format!("unknown entity type '{}'", other)),
+        "minecart" => parse_minecart(MinecartKind::Normal)?,
+        "hopper_minecart" | "minecart_hopper" => parse_minecart(MinecartKind::Hopper)?,
+        "chest_minecart" | "minecart_chest" => parse_minecart(MinecartKind::Chest)?,
+        "tnt_minecart" | "minecart_tnt" => parse_minecart(MinecartKind::Tnt)?,
+        "mob" => {
+            let mk = j
+                .get("mob")
+                .and_then(Json::as_str)
+                .and_then(MobKind::from_str)
+                .unwrap_or(MobKind::Sheep);
+            parse_mob(mk)
+        }
+        "boat" | "oak_boat" | "spruce_boat" | "birch_boat" | "jungle_boat" | "acacia_boat" | "dark_oak_boat" => {
+            let wood = j
+                .get("wood")
+                .and_then(Json::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| clean.strip_suffix("_boat").unwrap_or("oak").to_string());
+            EntityKind::Boat { wood }
+        }
+        "armor_stand" => EntityKind::ArmorStand,
+        "xp_orb" | "experience_orb" => EntityKind::XpOrb {
+            value: j.get("value").and_then(Json::as_u64).unwrap_or(5) as u16,
+        },
+        other => {
+            if let Some(mk) = MobKind::from_str(other) {
+                parse_mob(mk)
+            } else {
+                return Err(format!("unknown entity type '{}'", other));
+            }
+        }
     };
     Ok(Entity {
         id: j.get("id").and_then(Json::as_u64).unwrap_or(default_id as u64) as u32,

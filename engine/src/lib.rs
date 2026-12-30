@@ -1301,4 +1301,223 @@ mod tests {
         assert!(rep_door.pseudocode.contains("chiseled stone bricks"), "{}", rep_door.pseudocode);
         assert!(rep_door.dsl.contains("stone_bricks") && rep_door.dsl.contains("oak_stairs"));
     }
+
+    #[test]
+    fn test_farms_entities_dispensers_minecarts_and_auto_crafter() {
+        // 1. Automatic Sheep Wool Farm (Sheep eats grass -> Observer -> Dispenser w/ Shears ->
+        //    Hopper Minecart sucks wool through dirt -> Hopper -> Barrel!)
+        let wool = build_auto_wool_farm();
+        let mut wsim = Simulator::from_circuit(&wool);
+        wsim.step_ticks(90);
+        let wool_in_barrel = wsim
+            .inventories
+            .get(&Pos::new(0, 1, 1))
+            .map(|inv| inv.count_item("white_wool"))
+            .unwrap_or(0);
+        assert!(
+            wool_in_barrel >= 2,
+            "Auto wool farm must shear sheep and deliver white_wool via Hopper Minecart into Barrel! got={}, entities={:?}",
+            wool_in_barrel,
+            wsim.entities
+        );
+        assert_eq!(wsim.items_lost, 0, "Auto wool farm must lose 0 items!");
+
+        // 2. Automatic Chest Minecart Unloader Station:
+        //    Loaded Chest Minecart arrives -> Detector Rail brakes rail -> Hopper empties all 6 iron_ingot into Chest
+        //    -> Rail re-powers -> empty cart launches back East!
+        let unloader = build_minecart_unloader_station();
+        let mut usim = Simulator::from_circuit(&unloader);
+        usim.step_ticks(120);
+        let unloaded_iron = usim
+            .inventories
+            .get(&Pos::new(0, 1, 1))
+            .map(|inv| inv.count_item("iron_ingot"))
+            .unwrap_or(0);
+        assert_eq!(
+            unloaded_iron, 6,
+            "Minecart unloader must unload all 6 iron_ingots into Chest! got={}, entities={:?}",
+            unloaded_iron, usim.entities
+        );
+        let cart_x = usim
+            .entities
+            .iter()
+            .find(|e| matches!(e.kind, EntityKind::Minecart { .. }))
+            .map(|e| e.pos[0])
+            .unwrap_or(0.0);
+        assert!(
+            cart_x > 3.5,
+            "Empty Chest Minecart must relaunch East after unloading! cart_x={}",
+            cart_x
+        );
+
+        // 3. Iron Golem Farm Lava-Blade Kill Chamber:
+        //    Water flume pushes Iron Golem into sign-suspended Lava Blade at head height ->
+        //    kills Iron Golem -> drops 4x iron_ingot + 1x poppy safely at feet -> Hopper -> Chest with 0 item loss!
+        let golem_farm = build_iron_golem_farm_killchamber();
+        let mut gsim = Simulator::from_circuit(&golem_farm);
+        gsim.step_ticks(380);
+        let iron_got = gsim
+            .inventories
+            .get(&Pos::new(0, 1, 1))
+            .map(|inv| inv.count_item("iron_ingot"))
+            .unwrap_or(0);
+        let poppy_got = gsim
+            .inventories
+            .get(&Pos::new(0, 1, 1))
+            .map(|inv| inv.count_item("poppy"))
+            .unwrap_or(0);
+        assert_eq!(
+            iron_got, 4,
+            "Iron Golem kill chamber must collect all 4 iron_ingots in Chest! got={}, lost={}, entities={:?}",
+            iron_got, gsim.items_lost, gsim.entities
+        );
+        assert_eq!(poppy_got, 1, "Iron Golem kill chamber must collect poppy!");
+        assert_eq!(gsim.items_lost, 0, "Sign-suspended Lava Blade must burn ZERO dropped loot!");
+
+        // 4. Automated Bonemeal Bamboo Farm:
+        //    Bonemeal Dispenser grows bamboo -> Observer -> Piston cascades break -> Hopper Minecart collects -> Barrel!
+        let bamboo = build_bonemeal_bamboo_farm();
+        let mut bsim = Simulator::from_circuit(&bamboo);
+        bsim.set_input("BONEMEAL", 1).unwrap();
+        bsim.step_ticks(12);
+        bsim.set_input("BONEMEAL", 0).unwrap();
+        bsim.step_ticks(80);
+        let bamboo_got = bsim
+            .inventories
+            .get(&Pos::new(0, 1, 1))
+            .map(|inv| inv.count_item("bamboo"))
+            .unwrap_or(0);
+        assert!(
+            bamboo_got >= 2,
+            "Bonemeal bamboo farm must grow, harvest & collect bamboo in Barrel! got={}, entities={:?}",
+            bamboo_got, bsim.entities
+        );
+
+        // 5. Auto-Clocked Dropper + Soul Sand Bubble Column + Blue Ice Item Elevator:
+        //    8x diamond automatically fired by comparator clock -> floated up bubble column -> Blue Ice -> Upper Chest!
+        let elev = build_dropper_item_elevator();
+        let mut esim = Simulator::from_circuit(&elev);
+        esim.step_ticks(220);
+        let elev_diamonds = esim
+            .inventories
+            .get(&Pos::new(6, 4, 1))
+            .map(|inv| inv.count_item("diamond"))
+            .unwrap_or(0);
+        assert_eq!(
+            elev_diamonds, 8,
+            "Dropper bubble elevator must deliver all 8 diamonds to upper Chest! got={}, entities={:?}",
+            elev_diamonds, esim.entities
+        );
+        assert_eq!(esim.items_lost, 0);
+
+        // 6. Minecraft 1.21 Auto-Crafter Iron Ingot -> Iron Block Compactor:
+        //    27x iron_ingot fed by Hopper -> Crafter fills 9 slots evenly -> SS=9 triggers Crafter -> 3x iron_block in Barrel!
+        let crafter = build_auto_crafter_iron_blocks();
+        let mut csim = Simulator::from_circuit(&crafter);
+        csim.step_ticks(280);
+        let blocks_crafted = csim
+            .inventories
+            .get(&Pos::new(2, 1, 0))
+            .map(|inv| inv.count_item("iron_block"))
+            .unwrap_or(0);
+        assert_eq!(
+            blocks_crafted, 3,
+            "1.21 Auto-Crafter must compact 27 iron_ingots into 3 iron_blocks! got={}, crafter={:?}, hopper={:?}",
+            blocks_crafted,
+            csim.inventories.get(&Pos::new(2, 1, 1)),
+            csim.inventories.get(&Pos::new(1, 1, 1))
+        );
+
+        // 7. Trident Killer + Mob Damage + Item Merging + Dispenser Bucket/Shulker/SpawnEgg!
+        let mut tk = Circuit::new("trident_killer_test");
+        for x in 0..=3 {
+            for z in 0..=2 {
+                tk.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        tk.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+        tk.set(Pos::new(1, 1, 1), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        tk.add_input("KILL", Pos::new(0, 1, 1), PortKind::Digital);
+        // Stuck Trident at (2,1,1) + Chicken (4 HP) right next to it at (2,1,1)
+        tk.entities.push(Entity {
+            id: 1,
+            pos: [2.4, 1.1, 1.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::Projectile { kind: ProjectileKind::Trident, stuck: true },
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        tk.entities.push(Entity::new_mob(2, [2.6, 1.02, 1.5], [0.0, 0.0, 0.0], MobKind::Chicken));
+        let mut tksim = Simulator::from_circuit(&tk);
+        tksim.set_input("KILL", 1).unwrap();
+        tksim.step_ticks(6);
+        assert!(
+            !tksim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Chicken, .. })),
+            "Trident killer piston push must kill Chicken! entities={:?}",
+            tksim.entities
+        );
+        assert!(
+            tksim.entities.iter().any(|e| matches!(e.kind, EntityKind::Item { ref name, .. } if name == "feather")),
+            "Dead chicken must drop feather loot!"
+        );
+        assert!(
+            tksim.entities.iter().any(|e| matches!(e.kind, EntityKind::XpOrb { .. })),
+            "Dead chicken must drop XP orb!"
+        );
+
+        // 8. Armor Stand on Stone Pressure Plate (vs Item NOT triggering Stone Plate!) + Slime Bounce + Boat on Blue Ice!
+        let mut as_c = Circuit::new("armor_stand_stone_plate");
+        for x in 0..=4 {
+            as_c.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        as_c.set(Pos::new(1, 1, 0), Block::PressurePlate { kind: PlateKind::Stone, power: 0 });
+        as_c.set(Pos::new(2, 1, 0), Block::Lamp { lit: false });
+        as_c.set(Pos::new(3, 0, 0), Block::Slime);
+        as_c.add_output("PLATE", Pos::new(2, 1, 0), PortKind::Digital);
+        // Dropped item on Stone plate must NOT trigger it!
+        as_c.entities.push(Entity {
+            id: 1,
+            pos: [1.5, 1.05, 0.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::Item { name: "diamond".into(), count: 1 },
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        let mut assim = Simulator::from_circuit(&as_c);
+        assim.step_ticks(4);
+        assert_eq!(assim.read_output("PLATE"), Some(0), "Item must NOT trigger Stone Pressure Plate!");
+        // Spawn Armor Stand on Stone plate -> MUST trigger!
+        assim.spawn_entity_live(Entity {
+            id: 0,
+            pos: [1.5, 1.05, 0.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::ArmorStand,
+            age: 0,
+            on_ground: false,
+            alive: true,
+        });
+        assim.step_ticks(4);
+        assert_eq!(assim.read_output("PLATE"), Some(1), "Armor Stand MUST trigger Stone Pressure Plate!");
+        // Armor Stand dropped onto Slime Block from y=5 bounces upward!
+        assim.spawn_entity_live(Entity {
+            id: 0,
+            pos: [3.5, 5.0, 0.5],
+            vel: [0.0, -0.4, 0.0],
+            kind: EntityKind::ArmorStand,
+            age: 0,
+            on_ground: false,
+            alive: true,
+        });
+        let mut saw_bounce = false;
+        for _ in 0..30 {
+            assim.step_tick();
+            if assim.entities.iter().any(|e| matches!(e.kind, EntityKind::ArmorStand) && e.vel[1] > 0.15) {
+                saw_bounce = true;
+                break;
+            }
+        }
+        assert!(saw_bounce, "Armor Stand falling onto Slime Block must bounce upward!");
+    }
 }

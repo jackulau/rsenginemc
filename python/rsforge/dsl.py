@@ -15,6 +15,7 @@ class CircuitBuilder:
         self.world_time = int(world_time)
         self._blocks: Dict[Pos, Dict[str, Any]] = {}
         self._entities: List[Dict[str, Any]] = []
+        self._inventories: Dict[Pos, Dict[str, Any]] = {}
         self._inputs: List[Dict[str, Any]] = []
         self._outputs: List[Dict[str, Any]] = []
 
@@ -29,6 +30,9 @@ class CircuitBuilder:
             pos = tuple(entry["pos"])
             blk = {k: v for k, v in entry.items() if k != "pos"}
             b._blocks[pos] = blk
+        for inv in data.get("inventories", []):
+            pos = tuple(inv["pos"])
+            b._inventories[pos] = {k: v for k, v in inv.items() if k != "pos"}
         b._entities = [dict(e) for e in data.get("entities", [])]
         b._inputs = [dict(p) for p in data.get("inputs", [])]
         b._outputs = [dict(p) for p in data.get("outputs", [])]
@@ -268,6 +272,37 @@ class CircuitBuilder:
     def daylight_detector(self, x: int, y: int, z: int, inverted: bool = False) -> "CircuitBuilder":
         return self.block(x, y, z, "daylight_detector", inverted=inverted)
 
+    def crafter(self, x: int, y: int, z: int, locked_slots: int = 0) -> "CircuitBuilder":
+        self.container(x, y, z, kind="crafter", signal=0, items=0)
+        self._inventories[(int(x), int(y), int(z))] = {"size": 9, "locked_slots": int(locked_slots), "slots": []}
+        return self
+
+    def set_inventory(self, x: int, y: int, z: int, items: List[Tuple[str, int]], size: int = 27, locked_slots: int = 0) -> "CircuitBuilder":
+        """Assign a slot-accurate inventory to a container/hopper/dropper/dispenser/crafter at (x,y,z)."""
+        slots = [{"slot": i, "item": it, "count": int(cnt)} for i, (it, cnt) in enumerate(items)]
+        self._inventories[(int(x), int(y), int(z))] = {"size": int(size), "locked_slots": int(locked_slots), "slots": slots}
+        return self
+
+    def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        """Add a living Minecraft mob entity (sheep, iron_golem, chicken, zombie, skeleton, creeper, cow, pig, villager, witch, piglin, enderman)."""
+        return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
+
+    def minecart(self, variant: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), axis: str = "east_west", items: Optional[List[Dict[str, Any]]] = None) -> "CircuitBuilder":
+        """Add a Minecart entity (variant: 'minecart', 'hopper_minecart', 'chest_minecart', 'tnt_minecart')."""
+        extra: Dict[str, Any] = {"axis": axis}
+        if items:
+            extra["items"] = items
+        return self.add_entity(variant, pos, vel=vel, **extra)
+
+    def armor_stand(self, pos: Tuple[float, float, float]) -> "CircuitBuilder":
+        return self.add_entity("armor_stand", pos)
+
+    def boat(self, pos: Tuple[float, float, float], wood: str = "oak") -> "CircuitBuilder":
+        return self.add_entity("boat", pos, wood=wood)
+
+    def trident(self, pos: Tuple[float, float, float], stuck: bool = True) -> "CircuitBuilder":
+        return self.add_entity("trident", pos, stuck=stuck)
+
     def build(self) -> Dict[str, Any]:
         blocks_list = []
         for pos in sorted(self._blocks.keys()):
@@ -284,4 +319,11 @@ class CircuitBuilder:
         }
         if self._entities:
             out["entities"] = list(self._entities)
+        if self._inventories:
+            invs = []
+            for pos in sorted(self._inventories.keys()):
+                io = dict(self._inventories[pos])
+                io["pos"] = list(pos)
+                invs.append(io)
+            out["inventories"] = invs
         return out

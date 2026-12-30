@@ -18,7 +18,7 @@ export class WasmEngine {
     let bytes;
     if (wasmSource instanceof ArrayBuffer || ArrayBuffer.isView(wasmSource)) {
       bytes = wasmSource;
-    } else if (typeof fetch === 'function' && typeof window !== 'undefined') {
+    } else if (typeof fetch === 'function' && !(typeof process !== 'undefined' && process.versions?.node)) {
       const resp = await fetch(wasmSource);
       if (!resp.ok) throw new Error(`Failed to fetch ${wasmSource}: HTTP ${resp.status}`);
       bytes = await resp.arrayBuffer();
@@ -33,6 +33,9 @@ export class WasmEngine {
 
   async detectNativeBridge() {
     if (typeof fetch !== 'function' || typeof window === 'undefined') return null;
+    const host = window.location?.hostname || '';
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (!isLocal) return null;
     try {
       const r = await fetch('/api/health', { cache: 'no-store' });
       if (r.ok) {
@@ -109,7 +112,7 @@ export class WasmEngine {
       const promises = chunks.map(
         (chunk) =>
           new Promise((resolve, reject) => {
-            const w = new Worker('./trial_worker.js', { type: 'module' });
+            const w = new Worker(new URL('./trial_worker.js', import.meta.url), { type: 'module' });
             w.onmessage = (e) => {
               w.terminate();
               if (e.data.ok) resolve(e.data);

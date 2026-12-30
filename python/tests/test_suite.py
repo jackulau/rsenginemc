@@ -655,7 +655,7 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertEqual(res["failed"], 0, res)
 
     def test_19_build_to_code_decompiler_exec_and_mcp(self) -> None:
-        # 1. Decompile ALL 34 built-in templates cleanly with zero errors & valid Python/DSL syntax!
+        # 1. Decompile ALL 40 built-in templates cleanly with zero errors & valid Python/DSL syntax!
         tpls = self.engine.list_templates()
         for t in tpls:
             c = self.engine.get_template(t["name"])
@@ -703,6 +703,70 @@ class TestRedstoneForge(unittest.TestCase):
             self.assertIn("module ha", mrep["code"])
             self.assertIn("assign S = A ^ B;", mrep["code"])
             self.assertIn("assign C = A & B;", mrep["code"])
+        finally:
+            srv.engine.close()
+
+    def test_20_farms_entities_minecarts_armor_stands_and_auto_crafter(self) -> None:
+        # 1. All 6 flagship farm templates verify cleanly via parallel trials!
+        farm_trials = [
+            ("auto_wool_farm", 95, [], [
+                {"at_gt": 95, "type": "container_has_item", "pos": [0, 1, 1], "item": "white_wool", "min_count": 2},
+                {"at_gt": 95, "type": "entity_count", "kind": "sheep", "min_count": 1, "max_count": 1},
+                {"type": "no_item_loss"},
+            ]),
+            ("minecart_unloader_station", 120, [], [
+                {"at_gt": 120, "type": "container_has_item", "pos": [0, 1, 1], "item": "iron_ingot", "min_count": 6},
+                {"at_gt": 120, "type": "entity_count", "kind": "chest_minecart", "min_count": 1, "max_count": 1},
+                {"type": "no_item_loss"},
+            ]),
+            ("iron_golem_farm_killchamber", 380, [], [
+                {"at_gt": 380, "type": "container_has_item", "pos": [0, 1, 1], "item": "iron_ingot", "min_count": 4},
+                {"at_gt": 380, "type": "container_has_item", "pos": [0, 1, 1], "item": "poppy", "min_count": 1},
+                {"at_gt": 380, "type": "entity_count", "kind": "iron_golem", "min_count": 0, "max_count": 0},
+                {"type": "no_item_loss"},
+            ]),
+            ("bonemeal_bamboo_farm", 95, [
+                {"gt": 1, "type": "set_input", "port": "BONEMEAL", "value": 1},
+                {"gt": 12, "type": "set_input", "port": "BONEMEAL", "value": 0},
+            ], [
+                {"at_gt": 95, "type": "container_has_item", "pos": [0, 1, 1], "item": "bamboo", "min_count": 2},
+                {"type": "no_item_loss"},
+            ]),
+            ("dropper_item_elevator", 220, [], [
+                {"at_gt": 220, "type": "container_has_item", "pos": [6, 4, 1], "item": "diamond", "min_count": 8},
+                {"type": "no_item_loss"},
+                {"type": "no_water_flood"},
+            ]),
+            ("auto_crafter_iron_blocks", 280, [], [
+                {"at_gt": 280, "type": "container_has_item", "pos": [2, 1, 0], "item": "iron_block", "min_count": 3},
+                {"type": "no_item_loss"},
+            ]),
+        ]
+        for tpl_name, ticks, actions, assertions in farm_trials:
+            c = self.engine.get_template(tpl_name)
+            rep = self.engine.run_trials(
+                c,
+                trials=[{"name": f"{tpl_name}_py", "total_ticks": ticks, "actions": actions, "assertions": assertions}],
+            )
+            self.assertEqual(rep["failed"], 0, f"{tpl_name} failed: {rep}")
+
+        # 2. DSL entity builders (mob, minecart, armor_stand, boat, trident) + MCP rs_spawn_entity!
+        b = CircuitBuilder("armor_stand_detector")
+        b.floor(0, 0, 2, 0)
+        b.pressure_plate(1, 1, 0, kind="stone_pressure_plate")
+        b.output_lamp("DETECTED", 2, 1, 0)
+        b.armor_stand((1.5, 1.05, 0.5))
+        sim_out = self.engine.simulate(b.build(), ticks=6)
+        self.assertEqual(sim_out["outputs"]["DETECTED"], 1, sim_out)
+
+        srv = RedstoneMcpServer()
+        try:
+            srv.call_tool("rs_load_template", {"template": "minecart_station", "circuit_id": "mc"})
+            sp = srv.call_tool(
+                "rs_spawn_entity",
+                {"circuit_id": "mc", "entity": {"type": "armor_stand", "pos": [2.5, 1.05, 0.5]}},
+            )
+            self.assertGreaterEqual(sp["entity_count"], 2)
         finally:
             srv.engine.close()
 

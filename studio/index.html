@@ -320,11 +320,33 @@
         <div class="inv-grid" id="invGrid"></div>
         <div class="row">
           <select id="insertItemType" class="grow" aria-label="Item to insert">
-            <option value="diamond">diamond (64)</option>
-            <option value="cobblestone">cobblestone (64)</option>
-            <option value="diamond_sword">diamond_sword (1)</option>
-            <option value="ender_pearl">ender_pearl (16)</option>
-            <option value="shulker_box">shulker_box (1)</option>
+            <optgroup label="Storage &amp; Crafting">
+              <option value="diamond">diamond (64)</option>
+              <option value="iron_ingot">iron_ingot (64)</option>
+              <option value="gold_ingot">gold_ingot (64)</option>
+              <option value="white_wool">white_wool (64)</option>
+              <option value="bamboo">bamboo (64)</option>
+              <option value="cobblestone">cobblestone (64)</option>
+              <option value="ender_pearl">ender_pearl (16)</option>
+              <option value="diamond_sword">diamond_sword (1)</option>
+              <option value="shulker_box">shulker_box (1)</option>
+            </optgroup>
+            <optgroup label="Dispenser Tools &amp; Farm">
+              <option value="shears">shears (1)</option>
+              <option value="bone_meal">bone_meal (64)</option>
+              <option value="water_bucket">water_bucket (1)</option>
+              <option value="lava_bucket">lava_bucket (1)</option>
+              <option value="bucket">bucket (16)</option>
+              <option value="tnt">tnt (64)</option>
+              <option value="arrow">arrow (64)</option>
+              <option value="egg">egg (16)</option>
+              <option value="trident">trident (1)</option>
+              <option value="hopper_minecart">hopper_minecart (1)</option>
+              <option value="chest_minecart">chest_minecart (1)</option>
+              <option value="armor_stand">armor_stand (16)</option>
+              <option value="sheep_spawn_egg">sheep_spawn_egg (64)</option>
+              <option value="iron_golem_spawn_egg">iron_golem_spawn_egg (64)</option>
+            </optgroup>
           </select>
           <input type="number" id="insertItemCount" class="num" value="1" min="1" max="64" aria-label="Insert count" />
           <button id="btnInsertItem">Insert</button>
@@ -332,18 +354,56 @@
       </section>
 
       <section class="card">
-        <div class="card-title"><h2>Drop item</h2></div>
+        <div class="card-title"><h2>Spawn entity / item</h2></div>
         <div class="row">
-          <select id="dropItemType" class="grow" aria-label="Item to drop">
-            <option value="diamond">diamond (64)</option>
-            <option value="cobblestone">cobblestone (64)</option>
-            <option value="diamond_sword">diamond_sword (1)</option>
-            <option value="ender_pearl">ender_pearl (16)</option>
+          <select id="dropItemType" class="grow" aria-label="Entity or item to spawn">
+            <optgroup label="Dropped Items">
+              <option value="diamond">diamond (64)</option>
+              <option value="iron_ingot">iron_ingot (64)</option>
+              <option value="white_wool">white_wool (64)</option>
+              <option value="bamboo">bamboo (64)</option>
+              <option value="cobblestone">cobblestone (64)</option>
+              <option value="diamond_sword">diamond_sword (1)</option>
+              <option value="ender_pearl">ender_pearl (16)</option>
+              <option value="egg">egg (16)</option>
+            </optgroup>
+            <optgroup label="Minecarts">
+              <option value="entity:hopper_minecart">Hopper Minecart</option>
+              <option value="entity:chest_minecart">Chest Minecart (8 iron)</option>
+              <option value="entity:minecart">Minecart</option>
+              <option value="entity:tnt_minecart">TNT Minecart</option>
+            </optgroup>
+            <optgroup label="Living Mobs">
+              <option value="entity:sheep">Sheep</option>
+              <option value="entity:iron_golem">Iron Golem</option>
+              <option value="entity:chicken">Chicken</option>
+              <option value="entity:zombie">Zombie</option>
+              <option value="entity:skeleton">Skeleton</option>
+              <option value="entity:creeper">Creeper</option>
+              <option value="entity:cow">Cow</option>
+              <option value="entity:pig">Pig</option>
+              <option value="entity:villager">Villager</option>
+              <option value="entity:enderman">Enderman</option>
+            </optgroup>
+            <optgroup label="Technical Entities">
+              <option value="entity:armor_stand">Armor Stand</option>
+              <option value="entity:boat">Oak Boat</option>
+              <option value="entity:trident">Trident</option>
+              <option value="entity:primed_tnt">Primed TNT</option>
+            </optgroup>
           </select>
-          <input type="number" id="dropItemCount" class="num" value="4" min="1" max="64" aria-label="Drop count" />
-          <button id="btnDropItem">Drop</button>
+          <input type="number" id="dropItemCount" class="num" value="4" min="1" max="64" aria-label="Spawn count" />
+          <button id="btnDropItem">Spawn</button>
         </div>
-        <p class="hint">Spawns an item entity above the selected block, or above the first hopper if nothing is selected.</p>
+        <p class="hint">Spawns an item, mob, minecart, or armor stand above the selected block (or rail/hopper if nothing is selected).</p>
+      </section>
+
+      <section class="card" id="entitiesCard" hidden>
+        <div class="card-title">
+          <h2>Active entities</h2>
+          <span id="entitiesCount" class="meta mono">0</span>
+        </div>
+        <div class="list-box" id="entitiesList"></div>
       </section>
 
       <section class="card">

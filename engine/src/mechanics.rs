@@ -574,9 +574,42 @@ pub fn repeater_is_locked_v(
     false
 }
 
-pub fn comparator_rear_signal_inv_v(
+/// Read Detector Rail analog output (0..15) if a Chest/Hopper Minecart sits on it!
+pub fn detector_rail_analog_signal(
+    blocks: &BTreeMap<Pos, Block>,
+    entities: Option<&[Entity]>,
+    pos: Pos,
+) -> Option<u8> {
+    if !matches!(
+        get_block(blocks, pos),
+        Block::Rail {
+            kind: RailKind::Detector,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let ents = entities?;
+    for e in ents {
+        if !e.alive || e.block_pos() != pos {
+            continue;
+        }
+        if let EntityKind::Minecart {
+            variant: MinecartKind::Chest | MinecartKind::Hopper,
+            inventory: Some(inv),
+            ..
+        } = &e.kind
+        {
+            return Some(inv.comparator_signal(false));
+        }
+    }
+    Some(0)
+}
+
+pub fn comparator_rear_signal_full_v(
     blocks: &BTreeMap<Pos, Block>,
     inventories: Option<&BTreeMap<Pos, Inventory>>,
+    entities: Option<&[Entity]>,
     pos: Pos,
     facing: Dir,
     rules: VersionRules,
@@ -585,6 +618,9 @@ pub fn comparator_rear_signal_inv_v(
     let rear_pos = pos.offset(rear_dir);
     let rear_blk = get_block(blocks, rear_pos);
 
+    if let Some(analog) = detector_rail_analog_signal(blocks, entities, rear_pos) {
+        return analog;
+    }
     if let Some(analog) = rear_blk.analog_output_with_inv(inventories.and_then(|m| m.get(&rear_pos))) {
         return analog;
     }
@@ -598,6 +634,9 @@ pub fn comparator_rear_signal_inv_v(
         };
         if can_read_through {
             let behind_pos = rear_pos.offset(rear_dir);
+            if let Some(analog) = detector_rail_analog_signal(blocks, entities, behind_pos) {
+                return analog;
+            }
             if let Some(analog) = get_block(blocks, behind_pos)
                 .analog_output_with_inv(inventories.and_then(|m| m.get(&behind_pos)))
             {
@@ -606,6 +645,16 @@ pub fn comparator_rear_signal_inv_v(
         }
     }
     direct
+}
+
+pub fn comparator_rear_signal_inv_v(
+    blocks: &BTreeMap<Pos, Block>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+) -> u8 {
+    comparator_rear_signal_full_v(blocks, inventories, None, pos, facing, rules)
 }
 
 pub fn comparator_rear_signal_v(
@@ -651,15 +700,16 @@ pub fn comparator_side_signal(blocks: &BTreeMap<Pos, Block>, pos: Pos, facing: D
     comparator_side_signal_v(blocks, pos, facing, MinecraftVersion::Java1_21.rules())
 }
 
-pub fn comparator_desired_output_inv_v(
+pub fn comparator_desired_output_full_v(
     blocks: &BTreeMap<Pos, Block>,
     inventories: Option<&BTreeMap<Pos, Inventory>>,
+    entities: Option<&[Entity]>,
     pos: Pos,
     facing: Dir,
     mode: ComparatorMode,
     rules: VersionRules,
 ) -> u8 {
-    let rear = comparator_rear_signal_inv_v(blocks, inventories, pos, facing, rules);
+    let rear = comparator_rear_signal_full_v(blocks, inventories, entities, pos, facing, rules);
     let side = comparator_side_signal_v(blocks, pos, facing, rules);
     match mode {
         ComparatorMode::Compare => {
@@ -671,6 +721,17 @@ pub fn comparator_desired_output_inv_v(
         }
         ComparatorMode::Subtract => rear.saturating_sub(side),
     }
+}
+
+pub fn comparator_desired_output_inv_v(
+    blocks: &BTreeMap<Pos, Block>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
+    pos: Pos,
+    facing: Dir,
+    mode: ComparatorMode,
+    rules: VersionRules,
+) -> u8 {
+    comparator_desired_output_full_v(blocks, inventories, None, pos, facing, mode, rules)
 }
 
 pub fn comparator_desired_output_v(

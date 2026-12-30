@@ -207,6 +207,97 @@ function drawItemSprite(itemKey, ctx) {
     return false;
   }
 
+  if (k === 'iron_block') {
+    fillGrain(ctx, [224, 224, 228], 5, 81, 4);
+    px(ctx, 0, 0, '#9a9fa8', 16, 1); px(ctx, 0, 15, '#8c919a', 16, 1);
+    px(ctx, 0, 0, '#9a9fa8', 1, 16); px(ctx, 15, 0, '#8c919a', 1, 16);
+    px(ctx, 2, 2, '#f4f6fa', 6, 3);
+    return false;
+  }
+
+  if (k.includes('iron_ingot') || k.includes('gold_ingot')) {
+    const isGold = k.includes('gold');
+    const cDark = isGold ? '#8f6210' : '#6c7078';
+    const cMid = isGold ? '#f0c42a' : '#d2d6de';
+    const cHi = isGold ? '#fff08a' : '#f8fafc';
+    px(ctx, 2, 6, cDark, 12, 6);
+    px(ctx, 3, 5, cDark, 10, 8);
+    px(ctx, 3, 6, cMid, 10, 5);
+    px(ctx, 4, 5, cHi, 7, 2);
+    px(ctx, 4, 7, cHi, 4, 1);
+    return true;
+  }
+
+  if (k.includes('wool')) {
+    fillGrain(ctx, [238, 240, 242], 7, 52, 4);
+    px(ctx, 0, 0, '#c6cbd2', 16, 1); px(ctx, 0, 15, '#b8bec7', 16, 1);
+    px(ctx, 0, 0, '#c6cbd2', 1, 16); px(ctx, 15, 0, '#b8bec7', 1, 16);
+    return false;
+  }
+
+  if (k.includes('bamboo') || k.includes('sugar_cane')) {
+    const isBam = k.includes('bamboo');
+    px(ctx, 6, 1, isBam ? '#4f8220' : '#5aa63c', 4, 14);
+    px(ctx, 7, 1, isBam ? '#7eb839' : '#8fd45e', 2, 14);
+    px(ctx, 6, 5, '#3b6318', 4, 1);
+    px(ctx, 6, 10, '#3b6318', 4, 1);
+    if (isBam) {
+      px(ctx, 10, 3, '#6ea330', 3, 2);
+      px(ctx, 3, 8, '#6ea330', 3, 2);
+    }
+    return true;
+  }
+
+  if (k === 'shears') {
+    px(ctx, 3, 9, '#7a7e86', 4, 4); px(ctx, 9, 9, '#7a7e86', 4, 4);
+    px(ctx, 4, 10, '#1e2128', 2, 2); px(ctx, 10, 10, '#1e2128', 2, 2);
+    for (let i = 0; i < 6; i++) {
+      px(ctx, 5 + i, 8 - i, '#c8ced8', 2, 2);
+      px(ctx, 10 - i, 8 - i, '#e4e8f0', 2, 2);
+    }
+    return true;
+  }
+
+  if (k === 'bone_meal' || k === 'bone') {
+    px(ctx, 5, 4, '#d8d4c8', 6, 8);
+    px(ctx, 4, 6, '#efece2', 8, 5);
+    px(ctx, 6, 5, '#ffffff', 3, 3);
+    return true;
+  }
+
+  if (k === 'poppy') {
+    px(ctx, 7, 8, '#3d7d28', 2, 6);
+    px(ctx, 5, 4, '#d92121', 6, 5);
+    px(ctx, 6, 3, '#f03e3e', 4, 4);
+    px(ctx, 7, 5, '#2b1818', 2, 2);
+    return true;
+  }
+
+  if (k === 'egg') {
+    px(ctx, 5, 3, '#c8bfa4', 6, 10);
+    px(ctx, 4, 5, '#e8e0c8', 8, 7);
+    px(ctx, 5, 4, '#f5efe0', 5, 6);
+    px(ctx, 6, 5, '#ffffff', 2, 2);
+    return true;
+  }
+
+  if (k === 'feather') {
+    for (let i = 0; i < 9; i++) {
+      px(ctx, 3 + i, 12 - i, '#d4d8e0', 3, 2);
+      px(ctx, 4 + i, 11 - i, '#ffffff', 2, 1);
+    }
+    px(ctx, 2, 13, '#9a9fa8', 2, 2);
+    return true;
+  }
+
+  if (k.includes('bucket')) {
+    px(ctx, 4, 5, '#686e78', 8, 8);
+    px(ctx, 5, 6, '#a4aab6', 6, 6);
+    if (k.includes('water')) px(ctx, 5, 5, '#3b82f6', 6, 3);
+    else if (k.includes('lava')) px(ctx, 5, 5, '#f97316', 6, 3);
+    return true;
+  }
+
   // Generic Minecraft item cube/ingot
   px(ctx, 3, 5, '#595f6d', 10, 6);
   px(ctx, 4, 6, '#9ca3af', 8, 4);
@@ -1429,17 +1520,21 @@ export async function initMinecraftAssets(onUpdate = null) {
   if (onUpdate) mcAssetState.listeners.add(onUpdate);
   if (typeof fetch === 'undefined') return getAssetStatus();
 
-  try {
-    const infoRes = await fetch('/api/mc/assets/info', { cache: 'no-store' });
-    if (infoRes.ok) {
-      const info = await infoRes.json();
-      if (info && info.available) {
-        mcAssetState.serverAvailable = true;
-        mcAssetState.serverVersion = info.version || '1.21.4';
-        mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
+  const host = (typeof window !== 'undefined' && window.location?.hostname) || '';
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  if (isLocal) {
+    try {
+      const infoRes = await fetch('/api/mc/assets/info', { cache: 'no-store' });
+      if (infoRes.ok) {
+        const info = await infoRes.json();
+        if (info && info.available) {
+          mcAssetState.serverAvailable = true;
+          mcAssetState.serverVersion = info.version || '1.21.4';
+          mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   // Load 1,087-block catalog from static mc_catalog.json (or server fallback)
   try {

@@ -52,7 +52,7 @@ const CONTAINER_TYPES = new Set(['container', 'hopper', 'dropper', 'dispenser', 
 
 const FULL_OCCLUDER_EXCLUDE = new Set([
   'air', 'dust', 'torch', 'repeater', 'comparator', 'lever', 'button', 'hopper',
-  'glass', 'slime', 'honey', 'water', 'lava', 'top_slab', 'piston_head', 'rail', 'trapdoor',
+  'glass', 'slime', 'honey', 'water', 'lava', 'bubble_column', 'top_slab', 'piston_head', 'rail', 'trapdoor',
   'oak_pressure_plate', 'stone_pressure_plate', 'light_weighted_pressure_plate',
   'heavy_weighted_pressure_plate', 'tripwire', 'lectern', 'chest', 'trapped_chest',
   'ender_chest', 'composter', 'cauldron', 'water_cauldron', 'lava_cauldron',
@@ -1058,71 +1058,343 @@ export class RedstoneRenderer3D {
       }
     }
 
-    // Authentic Minecraft Entities (Dropped Items, Primed TNT, Falling Blocks, Minecarts)
+    // Authentic Minecraft Entities (Items, Primed TNT, Falling Blocks, Minecart Variants,
+    // Living Mobs, Boats, Armor Stands, Projectiles, XP Orbs)
     for (const ent of this.lastEntities) {
-      const grp = new THREE.Group();
-      const [ex, ey, ez] = ent.pos || [0, 0, 0];
-      const et = ent.type || ent.kind;
+      const grp = this._buildEntityMesh(ent);
+      if (grp) this.entityGroup.add(grp);
+    }
+  }
 
-      if (et === 'item') {
-        grp.position.set(ex, ey + 0.28, ez);
-        grp.userData.isDroppedItem = true;
-        const nm = String(ent.item || 'diamond').toLowerCase().replace(/^minecraft:/, '');
-        if (nm.includes('shulker') || nm.includes('cobble') || nm.includes('stone')) {
-          const mats = nm.includes('shulker')
-            ? this._makeSixFaceMats(['shulker_side', 'shulker_side', 'shulker_top', 'shulker_bottom', 'shulker_side', 'shulker_side'], 1.0)
-            : this._makeStdMat(nm.includes('cobble') ? 'cobblestone' : 'smooth_stone', 1.0);
-          const m = new THREE.Mesh(this.geoCube, mats);
-          m.scale.setScalar(nm.includes('shulker') ? 0.34 : 0.26);
-          m.castShadow = true;
-          grp.add(m);
-        } else {
-          // Crisp pixel-art Minecraft dropped item sprite (always clearly visible from any camera angle)
-          const entry = this.textures.getTexture(`item_${nm}`);
-          const mat = new THREE.SpriteMaterial({
-            map: entry.tex,
-            transparent: true,
-            alphaTest: 0.15,
-          });
-          const sp = new THREE.Sprite(mat);
-          sp.scale.set(0.46, 0.46, 1);
-          grp.add(sp);
+  _entityBox(w, h, d, colorHex, x = 0, y = 0, z = 0, extraMat = {}) {
+    const geo = new THREE.BoxGeometry(w, h, d);
+    geo.userData.disposeGeo = true;
+    const mat = new THREE.MeshStandardMaterial({
+      color: colorHex,
+      roughness: 0.85,
+      metalness: 0.04,
+      ...extraMat,
+    });
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    return m;
+  }
+
+  _buildEntityMesh(ent) {
+    const grp = new THREE.Group();
+    const [ex, ey, ez] = ent.pos || [0, 0, 0];
+    const et = ent.type || ent.kind;
+
+    if (et === 'item') {
+      grp.position.set(ex, ey + 0.28, ez);
+      grp.userData.isDroppedItem = true;
+      const nm = String(ent.item || 'diamond').toLowerCase().replace(/^minecraft:/, '');
+      const cnt = Number(ent.count || 1);
+      if (nm.includes('shulker') || nm.includes('cobble') || nm.includes('stone') || nm.includes('wool') || nm === 'iron_block' || nm === 'gold_block') {
+        const mats = nm.includes('shulker')
+          ? this._makeSixFaceMats(['shulker_side', 'shulker_side', 'shulker_top', 'shulker_bottom', 'shulker_side', 'shulker_side'], 1.0)
+          : this._makeStdMat(nm.includes('cobble') ? 'cobblestone' : nm.includes('wool') ? 'white_wool' : nm === 'iron_block' ? 'item_iron_block' : 'smooth_stone', 1.0);
+        const m = new THREE.Mesh(this.geoCube, mats);
+        m.scale.setScalar(nm.includes('shulker') ? 0.34 : 0.26);
+        m.castShadow = true;
+        grp.add(m);
+        if (cnt > 1) {
+          const m2 = new THREE.Mesh(this.geoCube, mats);
+          m2.scale.setScalar(0.24);
+          m2.position.set(0.11, 0.07, 0.09);
+          grp.add(m2);
         }
-      } else if (et === 'primed_tnt') {
-        // Authentic Minecraft Java 1.21.4 PrimedTnt: 0.98^3 axis-aligned cube with 6-face tnt_top/side/bottom,
-        // centered at bottom_y + 0.49 (never sunk into floor, never spun like a dropped item!), with fuse white flash!
-        grp.position.set(ex, ey + 0.49, ez);
-        const fuse = typeof ent.fuse === 'number' ? ent.fuse : 79;
-        const fuseFlash = Math.floor(fuse / 5) % 2 === 0;
-        const mats = this._makeSixFaceMats(
+      } else {
+        const entry = this.textures.getTexture(`item_${nm}`);
+        const mat = new THREE.SpriteMaterial({
+          map: entry.tex,
+          transparent: true,
+          alphaTest: 0.15,
+        });
+        const sp = new THREE.Sprite(mat);
+        sp.scale.set(0.46, 0.46, 1);
+        grp.add(sp);
+        if (cnt > 1) {
+          const sp2 = new THREE.Sprite(mat.clone());
+          sp2.scale.set(0.40, 0.40, 1);
+          sp2.position.set(0.10, 0.06, 0.06);
+          grp.add(sp2);
+        }
+      }
+      return grp;
+    }
+
+    if (et === 'primed_tnt') {
+      grp.position.set(ex, ey + 0.49, ez);
+      const fuse = typeof ent.fuse === 'number' ? ent.fuse : 79;
+      const fuseFlash = Math.floor(fuse / 5) % 2 === 0;
+      const mats = this._makeSixFaceMats(
+        ['tnt_side', 'tnt_side', 'tnt_top', 'tnt_bottom', 'tnt_side', 'tnt_side'],
+        1.0,
+        fuseFlash ? { emissive: 0xffffff, emissiveIntensity: 0.42 } : {},
+      );
+      const m = new THREE.Mesh(this.geoCube, mats);
+      m.scale.setScalar(0.98);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      grp.add(m);
+      return grp;
+    }
+
+    if (et === 'falling_block') {
+      grp.position.set(ex, ey + 0.49, ez);
+      const blkTex = String(ent.block || 'sand').toLowerCase();
+      const m = new THREE.Mesh(this.geoCube, this._makeStdMat(blkTex, 1.0));
+      m.scale.setScalar(0.98);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      grp.add(m);
+      return grp;
+    }
+
+    if (et === 'minecart' || et === 'hopper_minecart' || et === 'chest_minecart' || et === 'tnt_minecart') {
+      grp.position.set(ex, ey, ez);
+      if (ent.axis === 'north_south') grp.rotation.y = Math.PI / 2;
+      const metal = { roughness: 0.45, metalness: 0.42 };
+      // Hollow iron minecart hull (base + 4 walls + 4 wheels)
+      grp.add(this._entityBox(0.88, 0.08, 0.70, 0x525660, 0, 0.10, 0, metal));
+      grp.add(this._entityBox(0.88, 0.42, 0.08, 0x626773, 0, 0.31, 0.31, metal));
+      grp.add(this._entityBox(0.88, 0.42, 0.08, 0x626773, 0, 0.31, -0.31, metal));
+      grp.add(this._entityBox(0.08, 0.42, 0.56, 0x686d7a, 0.40, 0.31, 0, metal));
+      grp.add(this._entityBox(0.08, 0.42, 0.56, 0x686d7a, -0.40, 0.31, 0, metal));
+      grp.add(this._entityBox(0.76, 0.06, 0.56, 0x353942, 0, 0.15, 0, metal));
+      for (const wx of [-0.26, 0.26]) {
+        for (const wz of [-0.30, 0.30]) {
+          grp.add(this._entityBox(0.16, 0.12, 0.06, 0x2e3138, wx, 0.06, wz, metal));
+        }
+      }
+      const variant = ent.variant || (et === 'hopper_minecart' ? 'hopper' : et === 'chest_minecart' ? 'chest' : et === 'tnt_minecart' ? 'tnt' : 'normal');
+      if (variant === 'hopper') {
+        grp.add(this._entityBox(0.64, 0.26, 0.54, 0x454952, 0, 0.52, 0, metal));
+        grp.add(this._entityBox(0.50, 0.14, 0.42, 0x272a30, 0, 0.62, 0, metal));
+        grp.add(this._entityBox(0.36, 0.18, 0.34, 0x3a3e47, 0, 0.30, 0, metal));
+      } else if (variant === 'chest') {
+        const chestMats = this._makeSixFaceMats(
+          ['chest_side', 'chest_side', 'chest_top', 'chest_top', 'chest_front', 'chest_side'],
+          1.0,
+        );
+        const cm = new THREE.Mesh(this.geoCube, chestMats);
+        cm.scale.set(0.62, 0.54, 0.54);
+        cm.position.set(0, 0.46, 0);
+        cm.castShadow = true;
+        grp.add(cm);
+      } else if (variant === 'tnt') {
+        const flash = typeof ent.fuse === 'number' && Math.floor(ent.fuse / 5) % 2 === 0;
+        const tntMats = this._makeSixFaceMats(
           ['tnt_side', 'tnt_side', 'tnt_top', 'tnt_bottom', 'tnt_side', 'tnt_side'],
           1.0,
-          fuseFlash ? { emissive: 0xffffff, emissiveIntensity: 0.42 } : {},
+          flash ? { emissive: 0xffffff, emissiveIntensity: 0.45 } : {},
         );
-        const m = new THREE.Mesh(this.geoCube, mats);
-        m.scale.setScalar(0.98);
-        m.castShadow = true;
-        m.receiveShadow = true;
-        grp.add(m);
-      } else if (et === 'minecart') {
-        grp.position.set(ex, ey + 0.28, ez);
-        const bodyGeo = new THREE.BoxGeometry(0.86, 0.56, 0.72);
-        bodyGeo.userData.disposeGeo = true;
-        const m = new THREE.Mesh(bodyGeo, this._makeStdMat('hopper', 1.0));
-        m.castShadow = true;
-        grp.add(m);
-      } else if (et === 'falling_block') {
-        grp.position.set(ex, ey + 0.49, ez);
-        const m = new THREE.Mesh(this.geoCube, this._makeStdMat('sand', 1.0));
-        m.scale.setScalar(0.98);
-        m.castShadow = true;
-        m.receiveShadow = true;
-        grp.add(m);
-      } else {
-        grp.position.set(ex, ey + 0.28, ez);
+        const tm = new THREE.Mesh(this.geoCube, tntMats);
+        tm.scale.set(0.62, 0.54, 0.54);
+        tm.position.set(0, 0.46, 0);
+        tm.castShadow = true;
+        grp.add(tm);
       }
-      this.entityGroup.add(grp);
+      if (ent.inventory && ent.inventory.total_items > 0) {
+        // Subtle cargo fill indicator resting inside cart rim
+        grp.add(this._entityBox(0.24, 0.14, 0.24, 0xd8a848, 0, 0.72, 0));
+      }
+      return grp;
     }
+
+    if (et === 'mob') {
+      grp.position.set(ex, ey, ez);
+      const mob = String(ent.mob || 'sheep').toLowerCase();
+      const hurt = Number(ent.hurt_cooldown || 0) > 5;
+      const fire = Number(ent.on_fire || 0) > 0;
+      const fx = hurt
+        ? { emissive: 0xd92626, emissiveIntensity: 0.45 }
+        : fire
+          ? { emissive: 0xf97316, emissiveIntensity: 0.35 }
+          : {};
+      if (ent.baby) grp.scale.setScalar(0.6);
+
+      if (mob === 'sheep') {
+        const sheared = !!ent.sheared;
+        const legCol = 0xc9a78c;
+        for (const lx of [-0.20, 0.20]) {
+          for (const lz of [-0.30, 0.30]) {
+            grp.add(this._entityBox(0.18, 0.48, 0.18, legCol, lx, 0.24, lz, fx));
+          }
+        }
+        // Body: fluffy white wool vs slim sheared skin
+        grp.add(this._entityBox(
+          sheared ? 0.54 : 0.76,
+          sheared ? 0.42 : 0.62,
+          sheared ? 0.88 : 1.04,
+          sheared ? 0xd9b5a0 : 0xf2f2ef,
+          0, 0.72, 0, fx,
+        ));
+        // Head + snout + eyes
+        grp.add(this._entityBox(0.40, 0.38, 0.46, 0xc9a78c, 0, 0.96, 0.62, fx));
+        if (!sheared) {
+          grp.add(this._entityBox(0.44, 0.16, 0.36, 0xf2f2ef, 0, 1.14, 0.56, fx));
+        }
+        grp.add(this._entityBox(0.08, 0.08, 0.04, 0x1c1e24, -0.11, 1.00, 0.85));
+        grp.add(this._entityBox(0.08, 0.08, 0.04, 0x1c1e24, 0.11, 1.00, 0.85));
+      } else if (mob === 'iron_golem') {
+        const iron = 0xdad7cf;
+        const ironDark = 0xb8b4aa;
+        const vine = 0x4c7c34;
+        // Thick legs (0..0.96)
+        grp.add(this._entityBox(0.34, 0.96, 0.34, ironDark, -0.24, 0.48, 0, fx));
+        grp.add(this._entityBox(0.34, 0.96, 0.34, ironDark, 0.24, 0.48, 0, fx));
+        // Waist + massive chest (0.96..2.18)
+        grp.add(this._entityBox(0.58, 0.34, 0.42, ironDark, 0, 1.13, 0, fx));
+        grp.add(this._entityBox(1.06, 0.88, 0.62, iron, 0, 1.72, 0, fx));
+        // Decorative moss/vine bands on golem chest
+        grp.add(this._entityBox(0.24, 0.52, 0.64, vine, -0.28, 1.76, 0, fx));
+        grp.add(this._entityBox(0.18, 0.36, 0.64, vine, 0.34, 1.60, 0, fx));
+        // Long hanging iron arms
+        grp.add(this._entityBox(0.28, 1.56, 0.32, iron, -0.68, 1.32, 0, fx));
+        grp.add(this._entityBox(0.28, 1.56, 0.32, iron, 0.68, 1.32, 0, fx));
+        // Blocky head + villager nose + glowing red eyes (2.16..2.70)
+        grp.add(this._entityBox(0.48, 0.56, 0.48, iron, 0, 2.42, 0.08, fx));
+        grp.add(this._entityBox(0.12, 0.24, 0.14, ironDark, 0, 2.28, 0.36, fx));
+        grp.add(this._entityBox(0.10, 0.06, 0.04, 0x991b1b, -0.12, 2.46, 0.33, { emissive: 0xef4444, emissiveIntensity: 0.4 }));
+        grp.add(this._entityBox(0.10, 0.06, 0.04, 0x991b1b, 0.12, 2.46, 0.33, { emissive: 0xef4444, emissiveIntensity: 0.4 }));
+      } else if (mob === 'chicken') {
+        grp.add(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, -0.09, 0.10, 0, fx));
+        grp.add(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, 0.09, 0.10, 0, fx));
+        grp.add(this._entityBox(0.36, 0.32, 0.44, 0xf5f5f2, 0, 0.36, 0, fx));
+        grp.add(this._entityBox(0.22, 0.24, 0.22, 0xf5f5f2, 0, 0.56, 0.22, fx));
+        grp.add(this._entityBox(0.14, 0.08, 0.12, 0xe8a825, 0, 0.54, 0.36, fx));
+        grp.add(this._entityBox(0.08, 0.08, 0.06, 0xd92626, 0, 0.46, 0.34, fx));
+      } else if (mob === 'creeper') {
+        const green = 0x4aa83b;
+        for (const lx of [-0.15, 0.15]) {
+          for (const lz of [-0.14, 0.14]) {
+            grp.add(this._entityBox(0.20, 0.38, 0.20, 0x3b8c2e, lx, 0.19, lz, fx));
+          }
+        }
+        grp.add(this._entityBox(0.46, 0.84, 0.28, green, 0, 0.80, 0, fx));
+        grp.add(this._entityBox(0.48, 0.48, 0.48, green, 0, 1.46, 0, fx));
+        grp.add(this._entityBox(0.10, 0.10, 0.04, 0x111318, -0.11, 1.52, 0.24));
+        grp.add(this._entityBox(0.10, 0.10, 0.04, 0x111318, 0.11, 1.52, 0.24));
+        grp.add(this._entityBox(0.14, 0.14, 0.04, 0x111318, 0, 1.38, 0.24));
+      } else if (mob === 'enderman') {
+        const blk = 0x18181f;
+        grp.add(this._entityBox(0.14, 1.45, 0.14, blk, -0.14, 0.725, 0, fx));
+        grp.add(this._entityBox(0.14, 1.45, 0.14, blk, 0.14, 0.725, 0, fx));
+        grp.add(this._entityBox(0.44, 0.76, 0.24, blk, 0, 1.83, 0, fx));
+        grp.add(this._entityBox(0.12, 1.35, 0.12, blk, -0.30, 1.54, 0, fx));
+        grp.add(this._entityBox(0.12, 1.35, 0.12, blk, 0.30, 1.54, 0, fx));
+        grp.add(this._entityBox(0.46, 0.46, 0.46, blk, 0, 2.46, 0, fx));
+        grp.add(this._entityBox(0.12, 0.06, 0.04, 0xd946ef, -0.11, 2.48, 0.24, { emissive: 0xd946ef, emissiveIntensity: 0.9 }));
+        grp.add(this._entityBox(0.12, 0.06, 0.04, 0xd946ef, 0.11, 2.48, 0.24, { emissive: 0xd946ef, emissiveIntensity: 0.9 }));
+      } else if (mob === 'cow' || mob === 'pig') {
+        const isCow = mob === 'cow';
+        const bodyCol = isCow ? 0x5c4230 : 0xeb9eb0;
+        for (const lx of [-0.20, 0.20]) {
+          for (const lz of [-0.30, 0.30]) {
+            grp.add(this._entityBox(0.18, isCow ? 0.52 : 0.34, 0.18, bodyCol, lx, isCow ? 0.26 : 0.17, lz, fx));
+          }
+        }
+        grp.add(this._entityBox(isCow ? 0.70 : 0.58, isCow ? 0.62 : 0.46, isCow ? 1.04 : 0.86, bodyCol, 0, isCow ? 0.82 : 0.56, 0, fx));
+        grp.add(this._entityBox(0.44, 0.44, 0.42, bodyCol, 0, isCow ? 1.02 : 0.68, 0.56, fx));
+      } else {
+        // Humanoid mob: Zombie, Skeleton, Villager, Witch, Piglin
+        const legCol = mob === 'skeleton' ? 0xd6d6ce : mob === 'villager' ? 0x593d29 : mob === 'witch' ? 0x3b1f54 : mob === 'piglin' ? 0x5c3e26 : 0x384b9c;
+        const bodyCol = mob === 'skeleton' ? 0xd6d6ce : mob === 'villager' ? 0x735036 : mob === 'witch' ? 0x4c266e : mob === 'piglin' ? 0xc98a2c : 0x2b8c8c;
+        const headCol = mob === 'skeleton' ? 0xe0e0d8 : mob === 'zombie' ? 0x4f8a42 : mob === 'piglin' ? 0xd99b82 : 0xcfa486;
+        const thin = mob === 'skeleton' ? 0.14 : 0.22;
+        grp.add(this._entityBox(thin, 0.72, thin, legCol, -0.13, 0.36, 0, fx));
+        grp.add(this._entityBox(thin, 0.72, thin, legCol, 0.13, 0.36, 0, fx));
+        grp.add(this._entityBox(0.48, 0.72, 0.26, bodyCol, 0, 1.08, 0, fx));
+        if (mob === 'zombie' || mob === 'skeleton') {
+          grp.add(this._entityBox(thin, thin, 0.68, headCol, -0.34, 1.32, 0.26, fx));
+          grp.add(this._entityBox(thin, thin, 0.68, headCol, 0.34, 1.32, 0.26, fx));
+        } else {
+          grp.add(this._entityBox(0.20, 0.66, 0.22, bodyCol, -0.34, 1.10, 0, fx));
+          grp.add(this._entityBox(0.20, 0.66, 0.22, bodyCol, 0.34, 1.10, 0, fx));
+        }
+        grp.add(this._entityBox(0.48, 0.48, 0.48, headCol, 0, 1.68, 0, fx));
+        if (mob === 'witch') {
+          grp.add(this._entityBox(0.64, 0.08, 0.64, 0x1d1b24, 0, 1.94, 0, fx));
+          grp.add(this._entityBox(0.40, 0.30, 0.40, 0x1d1b24, 0, 2.12, 0, fx));
+        }
+      }
+      if (fire) {
+        grp.add(this._entityBox(0.46, 0.56, 0.46, 0xf97316, 0, 0.45, 0, {
+          emissive: 0xf97316, emissiveIntensity: 0.7, transparent: true, opacity: 0.55,
+        }));
+      }
+      return grp;
+    }
+
+    if (et === 'boat') {
+      grp.position.set(ex, ey, ez);
+      grp.add(this._entityBox(1.26, 0.10, 0.92, 0x9c7848, 0, 0.08, 0));
+      grp.add(this._entityBox(1.26, 0.34, 0.10, 0xa8824e, 0, 0.26, 0.41));
+      grp.add(this._entityBox(1.26, 0.34, 0.10, 0xa8824e, 0, 0.26, -0.41));
+      grp.add(this._entityBox(0.10, 0.34, 0.74, 0x8c6b3f, 0.58, 0.26, 0));
+      grp.add(this._entityBox(0.10, 0.34, 0.74, 0x8c6b3f, -0.58, 0.26, 0));
+      return grp;
+    }
+
+    if (et === 'armor_stand') {
+      grp.position.set(ex, ey, ez);
+      // Stone base slab + oak frame (legs, waist, torso struts, shoulders, arms, head post)
+      grp.add(this._entityBox(0.74, 0.08, 0.74, 0x9c9ea6, 0, 0.04, 0));
+      grp.add(this._entityBox(0.10, 0.68, 0.10, 0xb58d54, -0.12, 0.42, 0));
+      grp.add(this._entityBox(0.10, 0.68, 0.10, 0xb58d54, 0.12, 0.42, 0));
+      grp.add(this._entityBox(0.46, 0.12, 0.14, 0x9e7844, 0, 0.80, 0));
+      grp.add(this._entityBox(0.10, 0.56, 0.10, 0xb58d54, -0.12, 1.12, 0));
+      grp.add(this._entityBox(0.10, 0.56, 0.10, 0xb58d54, 0.12, 1.12, 0));
+      grp.add(this._entityBox(0.78, 0.12, 0.14, 0xb58d54, 0, 1.44, 0));
+      grp.add(this._entityBox(0.10, 0.62, 0.10, 0xa8824c, -0.34, 1.12, 0));
+      grp.add(this._entityBox(0.10, 0.62, 0.10, 0xa8824c, 0.34, 1.12, 0));
+      grp.add(this._entityBox(0.14, 0.44, 0.14, 0xb58d54, 0, 1.72, 0));
+      return grp;
+    }
+
+    if (et === 'trident') {
+      grp.position.set(ex, ey + 0.35, ez);
+      const teal = { roughness: 0.35, metalness: 0.4, emissive: 0x14b8a6, emissiveIntensity: 0.18 };
+      grp.add(this._entityBox(0.08, 0.92, 0.08, 0x2dd4bf, 0, 0, 0, teal));
+      grp.add(this._entityBox(0.32, 0.08, 0.08, 0x14b8a6, 0, 0.40, 0, teal));
+      grp.add(this._entityBox(0.06, 0.24, 0.06, 0x5eead4, -0.13, 0.54, 0, teal));
+      grp.add(this._entityBox(0.06, 0.28, 0.06, 0x5eead4, 0, 0.56, 0, teal));
+      grp.add(this._entityBox(0.06, 0.24, 0.06, 0x5eead4, 0.13, 0.54, 0, teal));
+      return grp;
+    }
+
+    if (et === 'arrow' || et === 'egg' || et === 'snowball' || et === 'ender_pearl') {
+      grp.position.set(ex, ey + 0.18, ez);
+      if (et === 'arrow') {
+        grp.add(this._entityBox(0.46, 0.05, 0.05, 0x8f6231, 0, 0, 0));
+        grp.add(this._entityBox(0.10, 0.08, 0.08, 0x9ca3af, 0.22, 0, 0));
+        grp.add(this._entityBox(0.10, 0.12, 0.12, 0xf3f4f6, -0.20, 0, 0));
+      } else if (et === 'egg') {
+        grp.add(this._entityBox(0.22, 0.28, 0.22, 0xebe3ca, 0, 0, 0));
+      } else if (et === 'snowball') {
+        grp.add(this._entityBox(0.22, 0.22, 0.22, 0xf8fafc, 0, 0, 0));
+      } else {
+        grp.add(this._entityBox(0.24, 0.24, 0.24, 0x0f766e, 0, 0, 0, { emissive: 0x2dd4bf, emissiveIntensity: 0.45 }));
+      }
+      return grp;
+    }
+
+    if (et === 'xp_orb') {
+      grp.position.set(ex, ey + 0.22, ez);
+      grp.userData.isDroppedItem = true;
+      grp.add(this._entityBox(0.20, 0.20, 0.20, 0xa3e635, 0, 0, 0, {
+        emissive: 0x84cc16, emissiveIntensity: 0.75, transparent: true, opacity: 0.85,
+      }));
+      return grp;
+    }
+
+    grp.position.set(ex, ey + 0.28, ez);
+    grp.add(this._entityBox(0.28, 0.28, 0.28, 0x94a3b8, 0, 0, 0));
+    return grp;
   }
 
   _buildTorchAssembly(lit, isDiode = false, opacity = 1.0) {
@@ -2438,18 +2710,39 @@ export class RedstoneRenderer3D {
       grp.rotation.y = FACING_NORTH_YAW[props.facing || 'north'] ?? 0;
       return grp;
     }
-    if (shape === 'fluid') {
-      const lvl = Math.max(0, Math.min(8, Number(b.level ?? props.level ?? 0)));
-      const hPx = lvl === 0 || lvl === 8 ? 14 : Math.max(2, Math.round(((8 - lvl) / 8) * 14));
+    if (shape === 'fluid' || blockId === 'bubble_column') {
+      const isBubble = blockId === 'bubble_column';
+      const lvl = isBubble ? 0 : Math.max(0, Math.min(8, Number(b.level ?? props.level ?? 0)));
+      const hPx = isBubble ? 16 : (lvl === 0 || lvl === 8 ? 14 : Math.max(2, Math.round(((8 - lvl) / 8) * 14)));
       const isLava = blockId === 'lava';
-      return this._makeMcElem([0, 0, 0], [16, hPx, 16], {
+      const waterMesh = this._makeMcElem([0, 0, 0], [16, hPx, 16], {
         up:    { tex: isLava ? 'lava' : 'water', opts: isLava ? { emissive: 0xff6a00, emissiveIntensity: 0.35 } : {} },
         down:  { tex: isLava ? 'lava' : 'water' },
         north: { tex: isLava ? 'lava' : 'water' },
         south: { tex: isLava ? 'lava' : 'water' },
         east:  { tex: isLava ? 'lava' : 'water' },
         west:  { tex: isLava ? 'lava' : 'water' },
-      }, opacity, null, { castShadow: false, receiveShadow: false });
+      }, isBubble ? Math.min(opacity, 0.72) : opacity, null, { castShadow: false, receiveShadow: false });
+      if (!isBubble) return waterMesh;
+      const grp = new THREE.Group();
+      grp.add(waterMesh);
+      const bMat = new THREE.MeshStandardMaterial({
+        color: 0xd9f6ff,
+        emissive: 0x7dd3fc,
+        emissiveIntensity: 0.35,
+        transparent: true,
+        opacity: 0.68,
+        roughness: 0.2,
+        depthWrite: false,
+      });
+      const bGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
+      bGeo.userData.disposeGeo = true;
+      for (const [ox, oy, oz] of [[-0.22, -0.32, 0.16], [0.2, -0.05, -0.18], [-0.08, 0.24, -0.12], [0.16, 0.34, 0.2]]) {
+        const dot = new THREE.Mesh(bGeo, bMat);
+        dot.position.set(ox, oy, oz);
+        grp.add(dot);
+      }
+      return grp;
     }
     if (shape === 'bed') {
       const geo = new THREE.BoxGeometry(1, 0.5625, 1); geo.userData.disposeGeo = true;

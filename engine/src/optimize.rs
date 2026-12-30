@@ -207,6 +207,15 @@ pub fn evaluate_candidate(
     vectors: &[TestVector],
     cfg: &OptimizeConfig,
 ) -> EvalMetrics {
+    evaluate_candidate_mode(circuit, vectors, cfg, false)
+}
+
+fn evaluate_candidate_mode(
+    circuit: &Circuit,
+    vectors: &[TestVector],
+    cfg: &OptimizeConfig,
+    require_verified: bool,
+) -> EvalMetrics {
     let versions: Vec<MinecraftVersion> = if cfg.target_versions.is_empty() {
         vec![circuit.version]
     } else {
@@ -223,7 +232,16 @@ pub fn evaluate_candidate(
     let mut burn_sum = 0u32;
 
     for &ver in &versions {
-        let r = verify_truth_table_version(circuit, ver, vectors, cfg.settle_ticks, 1, cfg.enforce_drc, 0);
+        let r = verify_truth_table_version_ex(
+            circuit,
+            ver,
+            vectors,
+            cfg.settle_ticks,
+            0,
+            cfg.enforce_drc,
+            0,
+            require_verified,
+        );
         all_verified &= r.verified;
         sum_acc += r.accuracy;
         sum_mae += r.analog_mae;
@@ -232,6 +250,9 @@ pub fn evaluate_candidate(
         avg_lat += r.avg_latency_gt;
         unset_sum += r.unsettled_count;
         burn_sum += r.burnout_count;
+        if require_verified && !all_verified {
+            break;
+        }
     }
 
     let n_v = versions.len().max(1) as f64;
@@ -299,7 +320,9 @@ pub fn evaluate_candidate(
                     + (block_count as f64) * 0.2
             }
         };
-        10_000.0 - metric_penalty
+        100_000.0 - metric_penalty
+    } else if require_verified {
+        -5000.0
     } else {
         let acc_pts = mean_acc * 5000.0;
         let max_domain = if circuit.outputs.iter().any(|p| p.kind == PortKind::Analog) {
@@ -823,14 +846,34 @@ fn mutate_shrink_edge_block(circuit: &mut Circuit, bounds: Bounds, rng: &mut Rng
         // Delete outer block
         circuit.set(p, Block::Air);
     } else {
-        // Move it 1 step closer to center of bounding box
-        let cx = (cur_b.min.x + cur_b.max.x) / 2;
-        let cz = (cur_b.min.z + cur_b.max.z) / 2;
-        let nx = p.x + (cx - p.x).signum();
-        let nz = p.z + (cz - p.z).signum();
-        let dst = Pos::new(nx, p.y, nz);
+        // Move 1 step inward along a single boundary axis (preserving orthogonal wire alignment + Y compaction!)
+        let mut axes: Vec<(i32, i32, i32)> = Vec::with_capacity(3);
+        if p.x == cur_b.min.x && cur_b.min.x < cur_b.max.x {
+            axes.push((1, 0, 0));
+        } else if p.x == cur_b.max.x && cur_b.min.x < cur_b.max.x {
+            axes.push((-1, 0, 0));
+        }
+        if p.z == cur_b.min.z && cur_b.min.z < cur_b.max.z {
+            axes.push((0, 0, 1));
+        } else if p.z == cur_b.max.z && cur_b.min.z < cur_b.max.z {
+            axes.push((0, 0, -1));
+        }
+        if p.y == cur_b.max.y && cur_b.max.y > cur_b.min.y + 1 {
+            axes.push((0, -1, 0));
+        }
+        if axes.is_empty() {
+            return;
+        }
+        let (dx, dy, dz) = axes[rng.gen_range(axes.len())];
+        let dst = p.add(dx, dy, dz);
         if dst != p && bounds.contains(dst) && !is_protected_pos(circuit, dst) && circuit.get(dst).is_air() {
             let blk = circuit.get(p).clone();
+            if blk.support_dir() == Some(Dir::Down) {
+                let below = dst.offset(Dir::Down);
+                if circuit.get(below).is_air() && bounds.contains(below) && !is_protected_pos(circuit, below) {
+                    circuit.set(below, Block::solid());
+                }
+            }
             circuit.set(p, Block::Air);
             circuit.set(dst, blk);
         }
@@ -968,16 +1011,26 @@ pub fn prune_and_simplify(
     vectors: &[TestVector],
     cfg: &OptimizeConfig,
 ) -> (Circuit, usize) {
+    let init_eval = evaluate_candidate_mode(circuit, vectors, cfg, true);
+    let (best, _ev, count, _evals) = prune_and_simplify_with_eval(circuit, init_eval, vectors, cfg);
+    (best, count)
+}
+
+fn prune_and_simplify_with_eval(
+    circuit: &Circuit,
+    initial_eval: EvalMetrics,
+    vectors: &[TestVector],
+    cfg: &OptimizeConfig,
+) -> (Circuit, EvalMetrics, usize, usize) {
     let mut best = circuit.clone();
-    let mut best_eval = evaluate_candidate(&best, vectors, cfg);
+    let mut best_eval = initial_eval;
     if !best_eval.verified {
-        return (best, 0);
+        return (best, best_eval, 0, 0);
     }
     let mut pruned_count = 0usize;
+    let mut evals_used = 0usize;
 
     // Pass 0: Fast Delta-Debugging / Coarse-Batch Pruner for large builds (> 64 non-port blocks)!
-    // Drops thousands of redundant decorative/dead blocks in O(log N) verified evaluations instead of O(N^2),
-    // strictly preserving 100% formal verification & DRC on every accepted batch!
     {
         let mut granularity = 2usize;
         loop {
@@ -997,16 +1050,22 @@ pub fn prune_and_simplify(
             }
             let mut removed_batch = false;
             for chunk in candidates.chunks(chunk_size) {
-                let mut trial = best.clone();
+                let mut saved: Vec<(Pos, Block)> = Vec::with_capacity(chunk.len());
                 for &pos in chunk {
-                    trial.set(pos, Block::Air);
+                    if let Some(old) = best.blocks.remove(&pos) {
+                        saved.push((pos, old));
+                    }
                 }
-                let ev = evaluate_candidate(&trial, vectors, cfg);
+                let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+                evals_used += 1;
                 if ev.verified && ev.score >= best_eval.score {
-                    best = trial;
                     best_eval = ev;
-                    pruned_count += chunk.len();
+                    pruned_count += saved.len();
                     removed_batch = true;
+                } else {
+                    for (pos, old) in saved {
+                        best.blocks.insert(pos, old);
+                    }
                 }
             }
             if !removed_batch {
@@ -1020,7 +1079,7 @@ pub fn prune_and_simplify(
         }
     }
 
-    // Pass 1: Iteratively remove redundant blocks (outer bounding-box blocks first!)
+    // Pass 1: Iteratively remove redundant blocks in-place (zero per-trial Circuit clones!)
     loop {
         let mut removed_any = false;
         let b = best.bounds();
@@ -1031,7 +1090,6 @@ pub fn prune_and_simplify(
             .filter(|&p| !is_protected_pos(&best, p))
             .collect();
 
-        // Sort outer boundary blocks first to maximize volume reduction!
         if let Some(bb) = b {
             candidates.sort_by_key(|&p| {
                 let on_edge = p.x == bb.min.x
@@ -1046,14 +1104,17 @@ pub fn prune_and_simplify(
         }
 
         for pos in candidates {
-            let mut trial = best.clone();
-            trial.set(pos, Block::Air);
-            let ev = evaluate_candidate(&trial, vectors, cfg);
+            let Some(old) = best.blocks.remove(&pos) else {
+                continue;
+            };
+            let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+            evals_used += 1;
             if ev.verified && ev.score >= best_eval.score {
-                best = trial;
                 best_eval = ev;
                 pruned_count += 1;
                 removed_any = true;
+            } else {
+                best.blocks.insert(pos, old);
             }
         }
         if !removed_any {
@@ -1061,8 +1122,7 @@ pub fn prune_and_simplify(
         }
     }
 
-    // Pass 2: Tune repeater delays (try all 1..=4 individually AND synchronized across all repeaters,
-    // keeping strictly better score — discovers exact delay-equalization that eliminates glitches & lamp turn-off lag!)
+    // Pass 2: Tune repeater delays (1..=4 + synchronized) AND test Repeater -> Dust simplification in-place!
     let repeaters: Vec<Pos> = best
         .blocks
         .iter()
@@ -1074,101 +1134,103 @@ pub fn prune_and_simplify(
 
     if repeaters.len() >= 2 {
         for sync_d in 1..=4u8 {
-            let mut trial = best.clone();
+            let saved: Vec<(Pos, Block)> = repeaters
+                .iter()
+                .filter_map(|&pos| best.blocks.get(&pos).cloned().map(|b| (pos, b)))
+                .collect();
             for &pos in &repeaters {
-                if let Block::Repeater {
-                    facing,
-                    powered,
-                    locked,
-                    ..
-                } = trial.get(pos).clone()
-                {
-                    trial.set(
-                        pos,
-                        Block::Repeater {
-                            facing,
-                            delay: sync_d,
-                            powered,
-                            locked,
-                        },
-                    );
+                if let Some(Block::Repeater { delay, .. }) = best.blocks.get_mut(&pos) {
+                    *delay = sync_d;
                 }
             }
-            let ev = evaluate_candidate(&trial, vectors, cfg);
+            let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+            evals_used += 1;
             if ev.verified && ev.score > best_eval.score {
-                best = trial;
                 best_eval = ev;
+            } else {
+                for (pos, old) in saved {
+                    best.blocks.insert(pos, old);
+                }
             }
         }
     }
 
     for pos in repeaters {
+        let Some(orig) = best.blocks.get(&pos).cloned() else {
+            continue;
+        };
         if let Block::Repeater {
             facing,
             delay,
             powered,
             locked,
-        } = best.get(pos).clone()
+        } = orig
         {
-            let mut best_d = delay;
+            // First test replacing redundant Repeater with Dust (drops 2 GT latency & cost!)
+            best.blocks.insert(pos, Block::dust());
+            let ev_dust = evaluate_candidate_mode(&best, vectors, cfg, true);
+            evals_used += 1;
+            if ev_dust.verified && ev_dust.score > best_eval.score {
+                best_eval = ev_dust;
+                continue;
+            }
+            best.blocks.insert(pos, orig.clone());
+
+            let mut cur_best_block = orig;
             for d in 1..=4u8 {
                 if d == delay {
                     continue;
                 }
-                let mut trial = best.clone();
-                trial.set(
-                    pos,
-                    Block::Repeater {
-                        facing,
-                        delay: d,
-                        powered,
-                        locked,
-                    },
-                );
-                let ev = evaluate_candidate(&trial, vectors, cfg);
+                let cand_blk = Block::Repeater {
+                    facing,
+                    delay: d,
+                    powered,
+                    locked,
+                };
+                best.blocks.insert(pos, cand_blk.clone());
+                let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+                evals_used += 1;
                 if ev.verified && ev.score > best_eval.score {
-                    best = trial;
                     best_eval = ev;
-                    best_d = d;
+                    cur_best_block = cand_blk;
+                } else {
+                    best.blocks.insert(pos, cur_best_block.clone());
                 }
             }
-            let _ = best_d;
         }
     }
 
-    (best, pruned_count)
+    (best, best_eval, pruned_count, evals_used)
 }
 
 fn update_pareto(front: &mut Vec<ParetoPoint>, circuit: &Circuit, ev: &EvalMetrics) {
     if !ev.verified {
         return;
     }
-    let cand = ParetoPoint {
-        volume: ev.volume,
-        worst_latency_gt: ev.worst_latency_gt,
-        component_count: ev.component_count,
-        resource_cost: ev.resource_cost,
-        circuit: circuit.clone(),
-    };
-    // Check if dominated by any existing point
+    // Check domination BEFORE cloning `circuit`!
     for p in front.iter() {
-        if p.volume <= cand.volume
-            && p.worst_latency_gt <= cand.worst_latency_gt
-            && p.component_count <= cand.component_count
-            && p.resource_cost <= cand.resource_cost
+        if p.volume <= ev.volume
+            && p.worst_latency_gt <= ev.worst_latency_gt
+            && p.component_count <= ev.component_count
+            && p.resource_cost <= ev.resource_cost
         {
             return;
         }
     }
-    // Remove points dominated by cand
     front.retain(|p| {
-        !(cand.volume <= p.volume
-            && cand.worst_latency_gt <= p.worst_latency_gt
-            && cand.component_count <= p.component_count
-            && cand.resource_cost <= p.resource_cost)
+        !(ev.volume <= p.volume
+            && ev.worst_latency_gt <= p.worst_latency_gt
+            && ev.component_count <= p.component_count
+            && ev.resource_cost <= p.resource_cost)
     });
     if front.len() < 16 {
-        front.push(cand);
+        front.push(ParetoPoint {
+            volume: ev.volume,
+            worst_latency_gt: ev.worst_latency_gt,
+            component_count: ev.component_count,
+            resource_cost: ev.resource_cost,
+            circuit: circuit.clone(),
+        });
     }
 }
 
@@ -1201,25 +1263,23 @@ pub fn optimize_circuit(
     // If starting from a verified circuit, run an immediate baseline prune to see instant wins!
     let mut pruned_blocks = 0usize;
     if cfg.run_final_prune && global_best_eval.verified {
-        let (pruned, pcnt) = prune_and_simplify(&global_best, vectors, cfg);
-        if pcnt > 0 {
-            let pev = evaluate_candidate(&pruned, vectors, cfg);
-            evaluations += pcnt + 1;
-            if pev.score >= global_best_eval.score {
-                pruned_blocks += pcnt;
-                global_best = pruned;
-                global_best_eval = pev;
-                update_pareto(&mut pareto_front, &global_best, &global_best_eval);
-                history.push(HistoryPoint {
-                    step: 1,
-                    score: global_best_eval.score,
-                    verified: global_best_eval.verified,
-                    accuracy: global_best_eval.accuracy,
-                    volume: global_best_eval.volume,
-                    worst_latency_gt: global_best_eval.worst_latency_gt,
-                    component_count: global_best_eval.component_count,
-                });
-            }
+        let (pruned, pev, pcnt, pevals) =
+            prune_and_simplify_with_eval(&global_best, global_best_eval.clone(), vectors, cfg);
+        evaluations += pevals;
+        if pev.verified && (pev.score > global_best_eval.score || (pcnt > 0 && pev.score >= global_best_eval.score)) {
+            pruned_blocks += pcnt;
+            global_best = pruned;
+            global_best_eval = pev;
+            update_pareto(&mut pareto_front, &global_best, &global_best_eval);
+            history.push(HistoryPoint {
+                step: 1,
+                score: global_best_eval.score,
+                verified: global_best_eval.verified,
+                accuracy: global_best_eval.accuracy,
+                volume: global_best_eval.volume,
+                worst_latency_gt: global_best_eval.worst_latency_gt,
+                component_count: global_best_eval.component_count,
+            });
         }
     }
 
@@ -1228,17 +1288,16 @@ pub fn optimize_circuit(
     let mut global_step = 0usize;
 
     for restart in 0..total_restarts {
-        // Restart from global best if verified, or from initial/best alternately if still synthesizing
-        let mut current = if global_best_eval.verified || restart % 2 == 0 {
+        let start_from_best = global_best_eval.verified || restart % 2 == 0;
+        let mut current = if start_from_best {
             global_best.clone()
         } else {
             initial.clone()
         };
-        let mut cur_eval = if current == global_best {
+        let mut cur_eval = if start_from_best {
             global_best_eval.clone()
         } else {
-            evaluations += 1;
-            evaluate_candidate(&current, vectors, cfg)
+            initial_metrics.clone()
         };
         let mut visited: HashSet<u64> = HashSet::new();
         visited.insert(circuit_hash(&current));
@@ -1249,7 +1308,6 @@ pub fn optimize_circuit(
             let progress = local_step as f64 / steps_per_restart as f64;
             let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
 
-            // Generate candidate (occasionally apply 2 chained mutations to escape local minima!)
             let mut cand = mutate_circuit(&current, bounds, cfg, &mut rng, cur_eval.verified);
             if stale_steps > 40 && rng.chance(0.35) {
                 cand = mutate_circuit(&cand, bounds, cfg, &mut rng, cur_eval.verified);
@@ -1261,27 +1319,34 @@ pub fn optimize_circuit(
                 continue;
             }
 
-            let cand_eval = evaluate_candidate(&cand, vectors, cfg);
+            let strict_verified = cur_eval.verified
+                && matches!(cfg.strategy, SearchStrategy::HillClimb | SearchStrategy::Hybrid);
+            let cand_eval = evaluate_candidate_mode(&cand, vectors, cfg, strict_verified);
             evaluations += 1;
 
             let delta = cand_eval.score - cur_eval.score;
             let accept = match cfg.strategy {
-                SearchStrategy::HillClimb => delta >= 0.0,
+                SearchStrategy::HillClimb => {
+                    if cur_eval.verified && !cand_eval.verified {
+                        false
+                    } else {
+                        delta >= 0.0
+                    }
+                }
                 SearchStrategy::SimulatedAnnealing => {
-                    if delta >= 0.0 {
-                        true
-                    } else if cur_eval.verified && !cand_eval.verified {
-                        // In verified compaction, occasionally allow small unverified bridge steps only at high temp
+                    if cur_eval.verified && !cand_eval.verified {
                         progress < 0.3 && rng.chance((-5.0 / temp.max(1.0)).exp() * 0.05)
+                    } else if delta >= 0.0 {
+                        true
                     } else {
                         rng.chance((delta / temp.max(1e-6)).exp())
                     }
                 }
                 SearchStrategy::Hybrid => {
-                    if delta >= 0.0 {
+                    if cur_eval.verified && !cand_eval.verified {
+                        false
+                    } else if delta >= 0.0 {
                         true
-                    } else if cur_eval.verified && !cand_eval.verified {
-                        false // once verified, stay strictly on the verified manifold in Hybrid mode!
                     } else {
                         rng.chance((delta / temp.max(1e-6)).exp())
                     }
@@ -1297,50 +1362,50 @@ pub fn optimize_circuit(
                 } else {
                     stale_steps += 1;
                 }
+                let beats_global = (cur_eval.verified && !global_best_eval.verified)
+                    || (cur_eval.verified == global_best_eval.verified
+                        && cur_eval.score > global_best_eval.score);
+                if beats_global {
+                    global_best = current.clone();
+                    global_best_eval = cur_eval.clone();
+                    update_pareto(&mut pareto_front, &global_best, &global_best_eval);
+                    history.push(HistoryPoint {
+                        step: global_step,
+                        score: global_best_eval.score,
+                        verified: global_best_eval.verified,
+                        accuracy: global_best_eval.accuracy,
+                        volume: global_best_eval.volume,
+                        worst_latency_gt: global_best_eval.worst_latency_gt,
+                        component_count: global_best_eval.component_count,
+                    });
+                } else if cur_eval.verified {
+                    update_pareto(&mut pareto_front, &current, &cur_eval);
+                }
             } else {
                 stale_steps += 1;
-            }
-
-            if cur_eval.score > global_best_eval.score {
-                global_best = current.clone();
-                global_best_eval = cur_eval.clone();
-                update_pareto(&mut pareto_front, &global_best, &global_best_eval);
-                history.push(HistoryPoint {
-                    step: global_step,
-                    score: global_best_eval.score,
-                    verified: global_best_eval.verified,
-                    accuracy: global_best_eval.accuracy,
-                    volume: global_best_eval.volume,
-                    worst_latency_gt: global_best_eval.worst_latency_gt,
-                    component_count: global_best_eval.component_count,
-                });
-            } else if cur_eval.verified {
-                update_pareto(&mut pareto_front, &current, &cur_eval);
             }
         }
     }
 
-    // Final deterministic greedy pruning & delay minimization pass!
+    // Final deterministic greedy pruning & delay/repeater minimization pass!
     if cfg.run_final_prune && global_best_eval.verified {
-        let (pruned, pcnt) = prune_and_simplify(&global_best, vectors, cfg);
-        pruned_blocks += pcnt;
-        if pcnt > 0 {
-            let pev = evaluate_candidate(&pruned, vectors, cfg);
-            evaluations += pcnt + 1;
-            if pev.verified && pev.score >= global_best_eval.score {
-                global_best = pruned;
-                global_best_eval = pev;
-                update_pareto(&mut pareto_front, &global_best, &global_best_eval);
-                history.push(HistoryPoint {
-                    step: global_step + 1,
-                    score: global_best_eval.score,
-                    verified: global_best_eval.verified,
-                    accuracy: global_best_eval.accuracy,
-                    volume: global_best_eval.volume,
-                    worst_latency_gt: global_best_eval.worst_latency_gt,
-                    component_count: global_best_eval.component_count,
-                });
-            }
+        let (pruned, pev, pcnt, pevals) =
+            prune_and_simplify_with_eval(&global_best, global_best_eval.clone(), vectors, cfg);
+        evaluations += pevals;
+        if pev.verified && (pev.score > global_best_eval.score || (pcnt > 0 && pev.score >= global_best_eval.score)) {
+            pruned_blocks += pcnt;
+            global_best = pruned;
+            global_best_eval = pev;
+            update_pareto(&mut pareto_front, &global_best, &global_best_eval);
+            history.push(HistoryPoint {
+                step: global_step + 1,
+                score: global_best_eval.score,
+                verified: global_best_eval.verified,
+                accuracy: global_best_eval.accuracy,
+                volume: global_best_eval.volume,
+                worst_latency_gt: global_best_eval.worst_latency_gt,
+                component_count: global_best_eval.component_count,
+            });
         }
     }
 

@@ -52,6 +52,13 @@ pub enum TrialAssertion {
         name: String,
         max_gt: u64,
     },
+    EntityCount {
+        name: String,
+        kind: String,
+        min_count: usize,
+        max_count: usize,
+        at_gt: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +119,9 @@ fn apply_trial_action(sim: &mut Simulator, action: &TimelineAction) {
             count,
         } => {
             sim.spawn_item_entity(*pos, *vel, item, *count);
+        }
+        TimelineAction::SpawnEntity { entity } => {
+            sim.spawn_entity_live(entity.clone());
         }
     }
 }
@@ -280,6 +290,46 @@ pub fn run_single_trial(
                             t,
                             name.clone(),
                             format!("circuit still active/oscillating at GT {}", t),
+                        ));
+                    }
+                }
+                TrialAssertion::EntityCount {
+                    name,
+                    kind,
+                    min_count,
+                    max_count,
+                    at_gt,
+                } if *at_gt == t => {
+                    let target = kind.to_ascii_lowercase();
+                    let got = sim
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            if !e.alive {
+                                return false;
+                            }
+                            if target == "any" || target == "*" {
+                                return true;
+                            }
+                            if e.kind_name() == target {
+                                return true;
+                            }
+                            if let crate::types::EntityKind::Mob { mob_type, .. } = e.kind {
+                                if mob_type.as_str() == target {
+                                    return true;
+                                }
+                            }
+                            false
+                        })
+                        .count();
+                    if got < *min_count || got > *max_count {
+                        fail = Some((
+                            t,
+                            name.clone(),
+                            format!(
+                                "entity count '{}'={} (expected {}..={}) at GT {}",
+                                kind, got, min_count, max_count, t
+                            ),
                         ));
                     }
                 }

@@ -542,7 +542,47 @@ pub fn verify_truth_table_version(
     require_drc: bool,
     bedrock_seed: u64,
 ) -> TruthTableReport {
+    verify_truth_table_version_ex(
+        circuit,
+        version,
+        vectors,
+        settle_ticks,
+        max_counterexamples,
+        require_drc,
+        bedrock_seed,
+        false,
+    )
+}
+
+/// Fast-fail extended truth-table verifier (pre-settles baseline Simulator once, skips trace allocations when
+/// `max_counterexamples == 0`, and optionally exits immediately on DRC failure or first failing vector!).
+pub fn verify_truth_table_version_ex(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    settle_ticks: u64,
+    max_counterexamples: usize,
+    require_drc: bool,
+    bedrock_seed: u64,
+    fail_fast: bool,
+) -> TruthTableReport {
     let drc = run_drc_for_version(circuit, version);
+    if fail_fast && require_drc && !drc.valid {
+        return TruthTableReport {
+            verified: false,
+            passed: 0,
+            total: vectors.len(),
+            accuracy: 0.0,
+            analog_mae: 15.0,
+            worst_latency_gt: 0,
+            avg_latency_gt: 0.0,
+            unsettled_count: 0,
+            burnout_count: 0,
+            drc,
+            counterexamples: Vec::new(),
+        };
+    }
+
     let mut passed = 0usize;
     let mut total_abs_err = 0.0f64;
     let mut total_outputs = 0usize;
@@ -552,18 +592,28 @@ pub fn verify_truth_table_version(
     let mut total_burnouts = 0u32;
     let mut counterexamples = Vec::new();
 
+    // Settle baseline Simulator ONCE and clone per input vector (huge speedup on multi-vector gates!)
+    let mut baseline_sim = Simulator::from_circuit_version(circuit, version).with_bedrock_seed(bedrock_seed);
+    baseline_sim.run_until_settled(settle_ticks);
+    let baseline_gt = baseline_sim.gt;
+
     for vec in vectors {
-        let mut sim = Simulator::from_circuit_version(circuit, version).with_bedrock_seed(bedrock_seed);
-        sim.run_until_settled(settle_ticks);
-        let baseline_gt = sim.gt;
+        let mut sim = baseline_sim.clone();
 
         for (k, &v) in &vec.inputs {
             let _ = sim.set_input(k, v);
         }
 
-        let mut trace = Vec::with_capacity((settle_ticks as usize).min(64) + 1);
+        let want_trace = counterexamples.len() < max_counterexamples;
+        let mut trace = if want_trace {
+            Vec::with_capacity((settle_ticks as usize).min(64) + 1)
+        } else {
+            Vec::new()
+        };
         let init_out = sim.read_outputs();
-        trace.push((0u64, init_out.clone()));
+        if want_trace {
+            trace.push((0u64, init_out.clone()));
+        }
 
         let mut last_mismatch_tick: Option<u64> = if outputs_match(&init_out, &vec.expected) {
             None
@@ -574,7 +624,7 @@ pub fn verify_truth_table_version(
         for t in 1..=settle_ticks {
             sim.step_tick();
             let cur_out = sim.read_outputs();
-            if trace.len() <= 64 {
+            if want_trace && trace.len() <= 64 {
                 trace.push((t, cur_out.clone()));
             }
             if !outputs_match(&cur_out, &vec.expected) {
@@ -607,15 +657,20 @@ pub fn verify_truth_table_version(
             };
             worst_latency_gt = worst_latency_gt.max(lat);
             latency_sum += lat;
-        } else if counterexamples.len() < max_counterexamples {
-            counterexamples.push(Counterexample {
-                inputs: vec.inputs.clone(),
-                expected: vec.expected.clone(),
-                actual: final_out,
-                settled,
-                burned_out: sim.burnout_count > 0,
-                trace,
-            });
+        } else {
+            if want_trace {
+                counterexamples.push(Counterexample {
+                    inputs: vec.inputs.clone(),
+                    expected: vec.expected.clone(),
+                    actual: final_out,
+                    settled,
+                    burned_out: sim.burnout_count > 0,
+                    trace,
+                });
+            }
+            if fail_fast {
+                break;
+            }
         }
     }
 

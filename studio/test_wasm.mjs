@@ -29,7 +29,9 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 33, `Expected >=33 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 40, `Expected >=40 templates, got ${tpls.length}`);
+  assert.ok(ping.features.includes('farm_entities'));
+  assert.ok(ping.features.includes('auto_crafter'));
   console.log(`[PASS] ping v${ping.version} | ${tpls.length} templates loaded in WASM`);
 
   // 2. Deterministic Time-Travel, Branching, Sub-Tick & Causal Backtrace
@@ -224,6 +226,52 @@ async function main() {
   assert.equal(decSort.kind, 'storage');
   assert.ok(decSort.code.pseudocode.includes('diamond'));
   console.log(`[PASS] Build-to-Code WASM decompiler verified across logic (live JS exec 4/4), gatehouse & storage-tech!`);
+
+  // 9. Farms, Living Mobs, Minecarts, Armor Stands, Dispensers & 1.21 Auto-Crafter in WASM!
+  const farmSpecs = [
+    ['auto_wool_farm', 95, [], [
+      { at_gt: 95, type: 'container_has_item', pos: [0, 1, 1], item: 'white_wool', min_count: 2 },
+      { at_gt: 95, type: 'entity_count', kind: 'sheep', min_count: 1, max_count: 1 },
+      { type: 'no_item_loss' },
+    ]],
+    ['minecart_unloader_station', 120, [], [
+      { at_gt: 120, type: 'container_has_item', pos: [0, 1, 1], item: 'iron_ingot', min_count: 6 },
+      { at_gt: 120, type: 'entity_count', kind: 'chest_minecart', min_count: 1, max_count: 1 },
+      { type: 'no_item_loss' },
+    ]],
+    ['iron_golem_farm_killchamber', 380, [], [
+      { at_gt: 380, type: 'container_has_item', pos: [0, 1, 1], item: 'iron_ingot', min_count: 4 },
+      { at_gt: 380, type: 'container_has_item', pos: [0, 1, 1], item: 'poppy', min_count: 1 },
+      { at_gt: 380, type: 'entity_count', kind: 'iron_golem', min_count: 0, max_count: 0 },
+      { type: 'no_item_loss' },
+    ]],
+    ['bonemeal_bamboo_farm', 95, [
+      { gt: 1, type: 'set_input', port: 'BONEMEAL', value: 1 },
+      { gt: 12, type: 'set_input', port: 'BONEMEAL', value: 0 },
+    ], [
+      { at_gt: 95, type: 'container_has_item', pos: [0, 1, 1], item: 'bamboo', min_count: 2 },
+      { type: 'no_item_loss' },
+    ]],
+    ['dropper_item_elevator', 220, [], [
+      { at_gt: 220, type: 'container_has_item', pos: [6, 4, 1], item: 'diamond', min_count: 8 },
+      { type: 'no_item_loss' },
+      { type: 'no_water_flood' },
+    ]],
+    ['auto_crafter_iron_blocks', 280, [], [
+      { at_gt: 280, type: 'container_has_item', pos: [2, 1, 0], item: 'iron_block', min_count: 3 },
+      { type: 'no_item_loss' },
+    ]],
+  ];
+  for (const [fname, ticks, actions, assertions] of farmSpecs) {
+    const fc = eng.call('get_template', { name: fname });
+    const fr = eng.call('run_trials', {
+      circuit: fc,
+      max_threads: 1,
+      trials: [{ name: `${fname}_wasm`, total_ticks: ticks, actions, assertions }],
+    });
+    assert.equal(fr.failed, 0, `Farm WASM trial '${fname}' failed: ${JSON.stringify(fr)}`);
+  }
+  console.log(`[PASS] All 6 flagship Farms & Entity templates (Wool, Minecart Unloader, Iron Golem, Bamboo, Bubble Elevator, 1.21 Auto-Crafter) verified in WASM!`);
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

@@ -283,6 +283,148 @@ impl Inventory {
         false
     }
 
+    /// Insert 1 item using Minecraft 1.21 Crafter even-distribution order:
+    /// prefers empty unlocked slots first, then the unlocked slot holding the same item with the smallest stack!
+    pub fn insert_one_crafter(&mut self, item: &str, max_stack: u8) -> bool {
+        let clean = normalize_item_name(item);
+        let ms = max_stack.clamp(1, 64);
+        let locked = self.locked_slots;
+        let mut best_idx: Option<usize> = None;
+        let mut best_count: u8 = u8::MAX;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i < 16 && ((locked >> i) & 1) != 0 {
+                continue;
+            }
+            match slot {
+                None => {
+                    best_idx = Some(i);
+                    break;
+                }
+                Some(st) if st.item == clean && st.count < st.max_stack.min(ms) => {
+                    if st.count < best_count {
+                        best_count = st.count;
+                        best_idx = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(idx) = best_idx else {
+            return false;
+        };
+        match &mut self.slots[idx] {
+            Some(st) => st.count += 1,
+            slot @ None => {
+                *slot = Some(ItemStack {
+                    item: clean,
+                    count: 1,
+                    max_stack: ms,
+                });
+            }
+        }
+        true
+    }
+
+    /// Match common Minecraft 1.21 Auto-Crafter recipes across the 9-slot crafting grid!
+    /// Returns `(output_item, output_count)` if the occupied slots match a valid recipe.
+    pub fn match_crafter_recipe(&self) -> Option<(&'static str, u16)> {
+        let occupied: Vec<(usize, &str)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .take(9)
+            .filter_map(|(i, s)| s.as_ref().filter(|st| st.count > 0).map(|st| (i, st.item.as_str())))
+            .collect();
+        if occupied.is_empty() {
+            return None;
+        }
+        let first_item = occupied[0].1;
+        let all_same = occupied.iter().all(|(_, it)| *it == first_item);
+        if all_same {
+            match occupied.len() {
+                9 => {
+                    return match first_item {
+                        "iron_ingot" => Some(("iron_block", 1)),
+                        "gold_ingot" => Some(("gold_block", 1)),
+                        "gold_nugget" => Some(("gold_ingot", 1)),
+                        "iron_nugget" => Some(("iron_ingot", 1)),
+                        "diamond" => Some(("diamond_block", 1)),
+                        "emerald" => Some(("emerald_block", 1)),
+                        "coal" => Some(("coal_block", 1)),
+                        "redstone" => Some(("redstone_block", 1)),
+                        "lapis_lazuli" => Some(("lapis_block", 1)),
+                        "copper_ingot" => Some(("copper_block", 1)),
+                        "bamboo" => Some(("bamboo_block", 1)),
+                        "wheat" => Some(("hay_block", 1)),
+                        "melon_slice" => Some(("melon", 1)),
+                        "slime_ball" => Some(("slime_block", 1)),
+                        "bone_meal" => Some(("bone_block", 1)),
+                        "dried_kelp" => Some(("dried_kelp_block", 1)),
+                        _ => None,
+                    };
+                }
+                4 => {
+                    return match first_item {
+                        "quartz" => Some(("quartz_block", 1)),
+                        "glowstone_dust" => Some(("glowstone", 1)),
+                        "oak_planks" => Some(("crafting_table", 1)),
+                        "bamboo" => Some(("bamboo_planks", 2)),
+                        "snowball" => Some(("snow_block", 1)),
+                        "clay_ball" => Some(("clay", 1)),
+                        "brick" => Some(("bricks", 1)),
+                        "string" => Some(("white_wool", 1)),
+                        _ => None,
+                    };
+                }
+                3 => {
+                    return match first_item {
+                        "wheat" => Some(("bread", 1)),
+                        "sugar_cane" => Some(("paper", 3)),
+                        _ => None,
+                    };
+                }
+                2 => {
+                    return match first_item {
+                        "oak_planks" | "bamboo_planks" => Some(("stick", 4)),
+                        "bamboo" => Some(("stick", 1)),
+                        _ => None,
+                    };
+                }
+                1 => {
+                    return match first_item {
+                        "iron_block" => Some(("iron_ingot", 9)),
+                        "gold_block" => Some(("gold_ingot", 9)),
+                        "gold_ingot" => Some(("gold_nugget", 9)),
+                        "iron_ingot" => Some(("iron_nugget", 9)),
+                        "diamond_block" => Some(("diamond", 9)),
+                        "emerald_block" => Some(("emerald", 9)),
+                        "redstone_block" => Some(("redstone", 9)),
+                        "bone" => Some(("bone_meal", 3)),
+                        "bone_block" => Some(("bone_meal", 9)),
+                        "oak_log" => Some(("oak_planks", 4)),
+                        "bamboo_block" => Some(("bamboo_planks", 2)),
+                        "sugar_cane" => Some(("sugar", 1)),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Consume 1 ingredient from every occupied Crafter slot (slots 0..9).
+    pub fn consume_crafter_ingredients(&mut self) {
+        for slot in self.slots.iter_mut().take(9) {
+            if let Some(st) = slot {
+                st.count = st.count.saturating_sub(1);
+                if st.count == 0 {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     /// Insert `count` items of `(item, max_stack)`, returning how many were actually inserted.
     pub fn insert_many(&mut self, item: &str, count: u16, max_stack: u8) -> u16 {
         let mut inserted = 0u16;

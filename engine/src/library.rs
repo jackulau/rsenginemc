@@ -39,6 +39,12 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("shulker_loader_slice", "Auto Shulker Box Loader (full signal-15 shulker broken by piston & collected by hopper)"),
         ("cpu_pipeline_32", "32-Stage Computational Redstone Logic Pipeline (~160 blocks, Compiled JIT benchmark target!)"),
         ("minecraft_piston_door", "Minecraft Stone-Brick & Oak Gatehouse with Working 2x2 Sticky Piston Door"),
+        ("auto_wool_farm", "Automatic Sheep Wool Farm (Sheep + Grass Observer + Dispenser Shears + Hopper Minecart)"),
+        ("minecart_unloader_station", "Automatic Chest Minecart Unloader Station (Detector Rail + Comparator + Powered Rail brake/relaunch)"),
+        ("iron_golem_farm_killchamber", "Iron Golem Farm Kill Chamber (Water Flume + Sign-Suspended Lava Blade + Hopper Collection)"),
+        ("bonemeal_bamboo_farm", "Automatic Bonemeal Bamboo Farm (Bonemeal Dispenser + Observer + Piston Harvester + Hopper Minecart)"),
+        ("dropper_item_elevator", "Auto-Clocked Dropper + Soul Sand Bubble Column + Blue Ice Highway Item Elevator"),
+        ("auto_crafter_iron_blocks", "Minecraft 1.21 Auto-Crafter Iron Ingot -> Iron Block Compactor (SS=9 Comparator Trigger)"),
     ]
 }
 
@@ -78,6 +84,12 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "shulker_loader_slice" => Ok(build_shulker_loader_slice()),
         "cpu_pipeline_32" => Ok(build_cpu_pipeline_32()),
         "minecraft_piston_door" => Ok(build_minecraft_piston_door()),
+        "auto_wool_farm" => Ok(build_auto_wool_farm()),
+        "minecart_unloader_station" => Ok(build_minecart_unloader_station()),
+        "iron_golem_farm_killchamber" => Ok(build_iron_golem_farm_killchamber()),
+        "bonemeal_bamboo_farm" => Ok(build_bonemeal_bamboo_farm()),
+        "dropper_item_elevator" => Ok(build_dropper_item_elevator()),
+        "auto_crafter_iron_blocks" => Ok(build_auto_crafter_iron_blocks()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -733,7 +745,16 @@ pub fn build_minecart_station() -> Circuit {
     c.set(Pos::new(1, 1, 1), Block::Lever { attached: Dir::Down, powered: false }); // LAUNCH
     c.set(Pos::new(4, 1, 1), Block::Lamp { lit: false }); // ARRIVED
 
-    c.add_entity([1.5, 1.0625, 0.5], [0.0, 0.0, 0.0], EntityKind::Minecart { axis: RailAxis::EastWest });
+    c.add_entity(
+        [1.5, 1.0625, 0.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Normal,
+            inventory: None,
+            fuse: None,
+        },
+    );
     c.add_input("LAUNCH", Pos::new(1, 1, 1), PortKind::Digital);
     c.add_output("DETECTED", Pos::new(4, 1, 1), PortKind::Digital);
     c
@@ -1041,5 +1062,445 @@ pub fn build_minecraft_piston_door() -> Circuit {
     c.add_input("DOOR", Pos::new(4, 1, 5), PortKind::Digital);
     c.add_output("LOCKED_L", Pos::new(1, 1, 1), PortKind::Digital);
     c.add_output("LOCKED_R", Pos::new(8, 1, 1), PortKind::Digital);
+    c
+}
+
+/// 1. Automatic Sheep Wool Farm:
+/// Sheep stands on Grass Block -> eats grass -> Observer detects grass->dirt -> fires Dispenser w/ Shears
+/// -> shears Sheep & drops 2x white_wool -> looping Hopper Minecart underneath sucks wool through dirt -> Hopper -> Barrel!
+pub fn build_auto_wool_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("auto_wool_farm");
+    let custom = |id: &str| Block::custom(id, BTreeMap::new());
+
+    fill_floor(&mut c, 0, 0, 5, 2);
+
+    // Layer y=1: Barrel output + Hopper unloading Hopper Minecart + Solid rail support
+    c.set(Pos::new(0, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(0, 1, 1), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+    c.set(Pos::new(2, 1, 1), Block::solid());
+    c.set(Pos::new(3, 1, 1), Block::solid());
+    c.set(Pos::new(4, 1, 1), Block::solid());
+
+    // Layer y=2: Shuttle Powered Rail loop under the grass block + RedstoneBlock powering rail (without locking Hopper!)
+    c.set(Pos::new(0, 2, 1), Block::solid_mat(Material::Stone));
+    c.set(Pos::new(1, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+    c.set(Pos::new(2, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+    c.set(Pos::new(2, 2, 2), Block::RedstoneBlock);
+    c.set(Pos::new(3, 2, 1), Block::solid_mat(Material::Stone));
+    c.set(Pos::new(4, 2, 1), Block::solid());
+
+    // Layer y=3: Grass block under Sheep + neighbor grass for regrowth + Observer watching grass
+    c.set(Pos::new(1, 3, 1), custom("grass_block"));
+    c.set(Pos::new(2, 3, 1), custom("grass_block"));
+    c.set(Pos::new(3, 3, 1), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(4, 3, 1), Block::solid());
+
+    // Layer y=4..5: Glass sheep pen + Shears Dispenser + Dust trigger + Manual shear lever
+    for y in 4..=5 {
+        c.set(Pos::new(2, y, 0), Block::Glass);
+        c.set(Pos::new(2, y, 2), Block::Glass);
+        c.set(Pos::new(1, y, 1), Block::Glass);
+    }
+    c.set(Pos::new(3, 4, 1), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Items, items: 1, triggered: false });
+    let mut disp_inv = Inventory::new(9);
+    disp_inv.set_slot(0, Some(ItemStack::new("shears", 1)));
+    c.set_inventory(Pos::new(3, 4, 1), disp_inv);
+    c.set(Pos::new(4, 4, 1), Block::dust());
+    c.set(Pos::new(5, 1, 1), Block::solid());
+    c.set(Pos::new(5, 2, 1), Block::solid());
+    c.set(Pos::new(5, 3, 1), Block::solid());
+    c.set(Pos::new(5, 4, 1), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Entities: Live Sheep standing on (2,3,1) + looping Hopper Minecart underneath at (2,2,1)
+    let mut sheep = Entity::new_mob(1, [2.5, 4.02, 1.5], [0.0, 0.0, 0.0], MobKind::Sheep);
+    if let EntityKind::Mob { ai_timer, .. } = &mut sheep.kind {
+        *ai_timer = 8;
+    }
+    c.entities.push(sheep);
+    c.entities.push(Entity::new_minecart(
+        2,
+        [2.5, 2.0625, 1.5],
+        [-0.28, 0.0, 0.0],
+        RailAxis::EastWest,
+        MinecartKind::Hopper,
+    ));
+
+    c.add_input("SHEAR_NOW", Pos::new(5, 4, 1), PortKind::Digital);
+    c.add_output("WOOL_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c.add_output("OBSERVER", Pos::new(3, 3, 1), PortKind::Digital);
+    c
+}
+
+/// 2. Automatic Chest Minecart Unloader Station:
+/// Loaded Chest Minecart rolls West over Detector Rail -> Comparator senses items -> turns OFF Unloader Powered Rail
+/// -> cart brakes directly over Hopper -> Hopper empties all iron_ingots into Chest while keeping rail OFF
+/// -> once cart is 100% empty, Torch turns ON -> Powered Rail launches empty cart back East!
+pub fn build_minecart_unloader_station() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("minecart_unloader_station");
+    fill_floor(&mut c, 0, 0, 6, 3);
+
+    // Layer y=1: Storage Chest + Unloader Hopper + Hopper Comparator -> Solid -> Torch -> powers Rail at (1,2,1)!
+    c.set(Pos::new(0, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(0, 1, 1), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+
+    // Support pillars under track (x=2..6, y=1, z=1)
+    for x in 2..=6 {
+        c.set(Pos::new(x, 1, 1), Block::solid());
+    }
+
+    // Comparator at (1,1,2) reads Hopper (1,1,1) -> Repeater/Solid/Torch turns OFF Powered Rail (1,2,1) while unloading!
+    c.set(Pos::new(1, 1, 2), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(1, 1, 3), Block::solid());
+    c.set(Pos::new(1, 2, 3), Block::Torch { attached: Dir::Down, lit: true });
+    c.set(Pos::new(1, 2, 2), Block::dust());
+
+    // Arrival Detector Rail at (3,2,1): Comparator at (3,2,2) reads incoming Chest Minecart analog fill ->
+    // feeds into (2,2,2) Dust? No, feeds into (3,1,3)/(2,1,3) -> powers (1,1,3) Solid to turn OFF Torch BEFORE cart hits (1,2,1)!
+    c.set(Pos::new(3, 1, 2), Block::solid());
+    c.set(Pos::new(3, 2, 2), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(3, 1, 3), Block::solid());
+    c.set(Pos::new(3, 2, 3), Block::dust());
+    c.set(Pos::new(2, 1, 3), Block::solid());
+    c.set(Pos::new(2, 2, 3), Block::dust()); // Wait: avoid powering (1,2,3) Torch directly; route down to (2,1,3)!
+    // Route (3,2,2) Comparator -> (3,2,3) Solid? Better: run arrival signal on z=0 side into (1,1,3) or directly!
+    // Clean, interference-free wiring on z=2 & z=3:
+    c.blocks.remove(&Pos::new(3, 2, 3));
+    c.blocks.remove(&Pos::new(2, 2, 3));
+    c.blocks.remove(&Pos::new(3, 1, 3));
+    c.blocks.remove(&Pos::new(2, 1, 3));
+    // (3,2,2) Comparator faces South into (3,2,3) Dust -> drops to (2,1,3) Dust -> strongly/weakly powers (1,1,3) Solid!
+    c.set(Pos::new(3, 1, 3), Block::solid());
+    c.set(Pos::new(3, 2, 3), Block::dust());
+    c.set(Pos::new(2, 1, 3), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+    // Put a dust step from (3,2,3) down to (3,1,3)? Wait: (3,1,3) is Solid under (3,2,3) Dust -> strongly/weakly powered!
+    // A Repeater at (2,1,3) facing West reads weak power from (3,1,3) Solid! Wait: Dust on top of Solid weakly powers Solid -> Repeater reads Solid!
+    // AND Repeater at (2,1,3) facing West strongly powers Solid (1,1,3), which turns OFF Torch (1,2,3) -> unpowers Dust (1,2,2) -> unpowers Powered Rail (1,2,1)!
+
+    // Track on Layer y=2, z=1:
+    c.set(Pos::new(0, 2, 1), Block::solid_mat(Material::Stone)); // West bumper
+    c.set(Pos::new(1, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+    c.set(Pos::new(2, 2, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(3, 2, 1), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(4, 2, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(5, 2, 1), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(6, 2, 1), Block::solid_mat(Material::Stone)); // East bumper
+    c.set(Pos::new(5, 1, 0), Block::solid());
+    c.set(Pos::new(5, 2, 0), Block::Lamp { lit: false }); // Lights when unloaded cart returns East!
+
+    // Chest Minecart carrying 6x iron_ingot rolling West into station!
+    let mut cart = Entity::new_minecart(
+        1,
+        [4.5, 2.0625, 1.5],
+        [-0.35, 0.0, 0.0],
+        RailAxis::EastWest,
+        MinecartKind::Chest,
+    );
+    if let EntityKind::Minecart {
+        inventory: Some(ref mut inv),
+        ..
+    } = cart.kind
+    {
+        inv.set_slot(0, Some(ItemStack::new("iron_ingot", 6)));
+    }
+    c.entities.push(cart);
+
+    c.add_output("CHEST_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c.add_output("UNLOADING_RAIL", Pos::new(1, 2, 1), PortKind::Digital);
+    c.add_output("RETURNED", Pos::new(5, 2, 0), PortKind::Digital);
+    c
+}
+
+/// 3. Iron Golem Farm Kill Chamber:
+/// Water flume pushes 2.7-block-tall Iron Golem into a sign-suspended Lava Blade at head height (y=4)
+/// while its feet stand above Hoppers (y=1). Drops 4x iron_ingot + 1x poppy safely at feet -> Hopper -> Chest!
+pub fn build_iron_golem_farm_killchamber() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("iron_golem_farm_killchamber");
+    let custom = |id: &str| Block::custom(id, BTreeMap::new());
+
+    fill_floor(&mut c, 0, 0, 7, 2);
+
+    // Layer y=1: Collection Chest + 2 Hoppers + Stone Bricks flume floor + Glass side walls
+    c.set(Pos::new(0, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(0, 1, 1), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+    c.set(Pos::new(2, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 1), Inventory::new(5));
+    for x in 3..=6 {
+        c.set(Pos::new(x, 1, 1), custom("stone_bricks"));
+    }
+    c.set(Pos::new(7, 1, 1), custom("stone_bricks"));
+
+    // Glass viewing walls along z=0 and z=2 (y=1..=4) + stone brick end walls
+    for x in 0..=7 {
+        for y in 1..=4 {
+            c.set(Pos::new(x, y, 0), if x == 0 || x == 7 { custom("stone_bricks") } else { Block::Glass });
+            c.set(Pos::new(x, y, 2), if x == 0 || x == 7 { custom("stone_bricks") } else { Block::Glass });
+        }
+    }
+    for y in 2..=4 {
+        c.set(Pos::new(0, y, 1), custom("stone_bricks"));
+        c.set(Pos::new(7, y, 1), custom("stone_bricks"));
+    }
+
+    // Layer y=2: Water stream flowing West from (6,2,1) -> (1,2,1) pushing Iron Golem onto Hoppers!
+    for (i, x) in (1..=6).rev().enumerate() {
+        c.set(Pos::new(x, 2, 1), Block::Fluid { kind: FluidKind::Water, level: i as u8 });
+    }
+
+    // Layer y=3: Oak Signs at (1,3,1) and (2,3,1) suspend Lava Blade cleanly above feet while non-collidable!
+    c.set(Pos::new(1, 3, 1), custom("oak_sign"));
+    c.set(Pos::new(2, 3, 1), custom("oak_sign"));
+
+    // Layer y=4: Lava Blade at (1,4,1) + Oak Sign at (2,4,1) holds lava laterally while letting the 2.7-tall Golem walk right into it!
+    c.set(Pos::new(1, 4, 1), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    c.set(Pos::new(2, 4, 1), custom("oak_sign"));
+
+    // Interactive Golem Spawner Dispenser on East wall (6,4,1) + SPAWN lever!
+    c.set(Pos::new(6, 4, 1), Block::Dispenser { facing: Dir::Down, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut spawner_inv = Inventory::new(9);
+    spawner_inv.set_slot(0, Some(ItemStack::new("iron_golem_spawn_egg", 4)));
+    c.set_inventory(Pos::new(6, 4, 1), spawner_inv);
+    c.set(Pos::new(6, 5, 1), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Initial Iron Golem in the water flume heading straight into the Lava Blade!
+    c.entities.push(Entity::new_mob(1, [5.5, 2.02, 1.5], [0.0, 0.0, 0.0], MobKind::IronGolem));
+
+    c.add_input("SPAWN", Pos::new(6, 5, 1), PortKind::Digital);
+    c.add_output("IRON_CHEST_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c
+}
+
+/// 4. Automated Bonemeal Bamboo Farm:
+/// Dispenser applies bone_meal to bamboo -> grows stalk upward -> Observer at y=6 fires Piston at y=5
+/// -> Piston harvests entire bamboo column (cascading!) -> Hopper Minecart under dirt collects bamboo -> Barrel!
+pub fn build_bonemeal_bamboo_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("bonemeal_bamboo_farm");
+    let custom = |id: &str| Block::custom(id, BTreeMap::new());
+
+    fill_floor(&mut c, 0, 0, 6, 2);
+
+    // Layer y=1: Barrel + Hopper + Solid rail support
+    c.set(Pos::new(0, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(0, 1, 1), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+    c.set(Pos::new(2, 1, 1), Block::solid());
+    c.set(Pos::new(3, 1, 1), Block::solid());
+
+    // Layer y=2: Hopper Minecart rail loop directly under bamboo dirt + RedstoneBlock away from Hopper!
+    c.set(Pos::new(0, 2, 1), Block::solid_mat(Material::Stone));
+    c.set(Pos::new(1, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+    c.set(Pos::new(2, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+    c.set(Pos::new(2, 2, 2), Block::RedstoneBlock);
+    c.set(Pos::new(3, 2, 1), Block::solid_mat(Material::Stone));
+
+    // Layer y=3: Dirt planting block + Dispenser support
+    c.set(Pos::new(2, 3, 1), custom("dirt"));
+    c.set(Pos::new(3, 3, 1), Block::solid());
+    c.set(Pos::new(4, 3, 1), Block::solid());
+
+    // Layer y=4: Bamboo base + Bonemeal Dispenser + BONEMEAL Lever
+    c.set(Pos::new(2, 4, 1), custom("bamboo"));
+    c.set(Pos::new(3, 4, 1), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Items, items: 64, triggered: false });
+    let mut bm_inv = Inventory::new(9);
+    bm_inv.set_slot(0, Some(ItemStack::new("bone_meal", 64)));
+    c.set_inventory(Pos::new(3, 4, 1), bm_inv);
+    c.set(Pos::new(4, 4, 1), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Layer y=5: Harvesting Piston (breaks y=5 AND cascades up y=6..7!) + Solid conduction block
+    c.set(Pos::new(3, 5, 1), Block::Piston { facing: Dir::West, sticky: false, extended: false });
+    c.set(Pos::new(4, 5, 1), Block::dust());
+
+    // Layer y=6: Growth Observer watching (2,6,1) -> strongly powers Solid (4,6,1)? No, Observer at (3,6,1) outputs East into (4,6,1)!
+    // Put Observer at (3,6,1) facing West -> strongly powers (4,6,1) Solid? Wait: Dust at (4,5,1) is BELOW (4,6,1) Solid!
+    // Dust sits ON TOP of Solid, not below! Instead put Solid at (4,5,1)? No, put Observer at (3,6,1) facing West ->
+    // Solid at (4,6,1) -> wait: Piston at (3,5,1) is powered by Dust at (4,5,1) ONLY if (4,5,1) gets power!
+    // Even simpler: Observer (3,6,1) facing West outputs East to (4,6,1) Solid? Wait: a downward-facing Observer at (4,6,1)? No!
+    // Put Solid at (4,5,1) and Dust at (4,6,1)!!
+    // Check: Observer (3,6,1) facing West -> outputs East into Dust (4,6,1) -> weakly powers Solid (4,5,1) -> powers Piston (3,5,1)!!
+    // Let's verify: Dust (4,6,1) is isolated (cross), sits on top of Solid (4,5,1) -> weakly powers Solid (4,5,1) -> adjacent Piston (3,5,1) extends!!
+    // Wait: does Solid (4,5,1) accidentally power Dispenser (3,4,1) via QC? (4,5,1) is diagonal to (3,4,1), NOT directly above (3,4,1) — wait:
+    // Dust (4,6,1) is at x=4,y=6,z=1; Solid (4,5,1) is at x=4,y=5,z=1; Dispenser is at x=3,y=4,z=1!
+    // Check `is_powered_with_qc_v` on Dispenser (3,4,1): checks pos.Up = (3,5,1) which is Piston! Piston is adjacent to Solid (4,5,1), so `(3,5,1)` IS powered!
+    // WHOA!! GOOD CATCH! If Solid (4,5,1) is weakly powered, `(3,5,1)` receives power, which ALSO QC-powers Dispenser (3,4,1) in Java!
+    // Actually in vanilla Java bamboo farms, that's fine (or put Piston at y=5, Observer at y=6, Solid at (4,6,1) and Redstone Dust on (4,5,1) -> no, put Glass at (4,4,1) or put Lever at (3,4,2) on the side of the Dispenser, and route Observer (3,6,1) -> Dust (4,6,1) -> Solid (4,5,1) -> Piston (3,5,1) so `BONEMEAL` lever at (3,4,2) doesn't collide with (4,4,1)!)
+    c.blocks.remove(&Pos::new(4, 4, 1));
+    c.set(Pos::new(3, 3, 2), Block::solid());
+    c.set(Pos::new(3, 4, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(4, 5, 1), Block::solid());
+    c.set(Pos::new(3, 6, 1), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(4, 6, 1), Block::dust());
+
+    // Glass chute around bamboo column (x=2, y=4..=6)
+    for y in 4..=6 {
+        c.set(Pos::new(2, y, 0), Block::Glass);
+        c.set(Pos::new(2, y, 2), Block::Glass);
+        c.set(Pos::new(1, y, 1), Block::Glass);
+    }
+
+    c.entities.push(Entity::new_minecart(
+        1,
+        [2.5, 2.0625, 1.5],
+        [-0.28, 0.0, 0.0],
+        RailAxis::EastWest,
+        MinecartKind::Hopper,
+    ));
+
+    c.add_input("BONEMEAL", Pos::new(3, 4, 2), PortKind::Digital);
+    c.add_output("BAMBOO_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c.add_output("HARVESTER", Pos::new(3, 5, 1), PortKind::Digital);
+    c
+}
+
+/// 5. Auto-Clocked Dropper + Soul Sand Bubble Column + Blue Ice Highway Item Elevator:
+/// Comparator subtraction clock detects items in Dropper -> fires into Soul Sand Bubble Column
+/// -> items float up 4 blocks -> top water stream glides over Blue Ice into Hopper -> Upper Chest!
+pub fn build_dropper_item_elevator() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("dropper_item_elevator");
+    let custom = |id: &str| Block::custom(id, BTreeMap::new());
+
+    fill_floor(&mut c, 0, 0, 6, 3);
+
+    // Soul Sand bubble column base at (3,0,1)
+    c.set(Pos::new(3, 0, 1), Block::solid_mat(Material::SoulSand));
+
+    // Layer y=1: Input Hopper -> Auto-Dropper -> Bubble Column + Comparator Subtraction Auto-Clock!
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+    c.set(Pos::new(2, 1, 1), Block::Dropper { facing: Dir::East, items: 8, triggered: false });
+    let mut drop_inv = Inventory::new(9);
+    drop_inv.set_slot(0, Some(ItemStack::new("diamond", 8)));
+    c.set_inventory(Pos::new(2, 1, 1), drop_inv);
+
+    // Auto-clock on z=2..3: Comparator (2,1,2) facing South in Subtract mode reading Dropper (2,1,1)!
+    // Loop: (2,1,2) Comp -> (2,1,3) Dust -> (3,1,3) Dust -> (3,1,2) Dust (feeds side of Comp AND powers Dropper via (2,1,1)? No, (3,1,2) is adjacent to (3,1,1) Glass, so loop West to (1,1,2)/(1,1,3) -> Repeater into Dropper!)
+    // Better: West-side subtraction clock!
+    // (2,1,2) Comparator facing South (reads Dropper (2,1,1)) -> (2,1,3) Dust -> (1,1,3) Dust -> (1,1,2) Dust (side of Comparator!)
+    // Plus (2,1,3) -> (3,1,3) Dust -> (3,1,2)? No, (2,1,2) Comparator outputs to (2,1,3) Dust; put Repeater at (2,1,3)? No!
+    // Look how clean: (2,1,2) Comparator facing South -> (2,1,3) Dust -> (1,1,3) Repeater(North? no, West!) -> wait:
+    // Let's make sure the clock pulses Dropper (2,1,1) directly!
+    // Put Comparator (2,1,2) facing South (Subtract mode) -> (2,1,3) Dust -> (1,1,3) Dust -> (1,1,2) Dust (feeds West side of Comp!)
+    // AND (1,1,2) Dust is right next to (1,1,1) Hopper — oops, that would lock Hopper (1,1,1)!
+    // So put Input Hopper at (2,2,1) (ABOVE Dropper? Wait: Glass shaft is at x=3, so x=1 is free if Hopper is at (1,2,1) or omit Input Hopper and put Dropper at (2,1,1) + Barrel feeding? No, put Comparator on z=2 facing South -> (2,1,3) Solid? No:
+    // (2,1,2) Comp (South, Subtract) -> (2,1,3) Dust -> (3,1,3) Dust -> (3,1,2) Dust (feeds East side of Comp!)
+    // AND tap (2,1,3) Dust -> (2,2,2)? Even cleaner: put Solid at (2,1,3), Repeater at (1,1,3) facing North? No, Repeater at (2,1,3) can't face North!
+    // Let's trace standard 4-block Comparator Clock into Dropper:
+    // Dropper at (2,1,1) facing East.
+    // Comparator at (2,1,2) facing South (Subtract mode) -> reads Dropper (2,1,1).
+    // (2,1,3) Dust -> (3,1,3) Dust -> (3,1,2) Dust (loops into East side of Comp (2,1,2)!).
+    // Tap (3,1,3) -> (2,1,3) -> Repeater at (1,1,3) facing West? No, Repeater at (1,1,2) facing North into (1,1,1) Solid -> powers Dropper (2,1,1)!!
+    // VERIFY EVERY BLOCK:
+    // - Dropper (2,1,1) has 8x diamond -> SS=1 -> Comp (2,1,2) outputs 1 -> (2,1,3) Dust=1!
+    // - Wait: if Dust (2,1,3)=1, then (3,1,3) Dust = 0 (signal decays by 1 per block!).
+    // - AHA!! Classic Minecraft bug caught before compiling!! Put a Repeater after Comparator so the signal is boosted to 15!!
+    //   - (2,1,2) Comparator (facing South, Compare) -> (2,1,3) Repeater (facing South, delay=1)? No, (2,1,2) -> (2,1,3) Solid -> ...
+    //   - Even cleaner: (2,1,2) Comparator (facing South, Subtract) -> (2,1,3) Repeater (facing East? No, facing South -> needs z=4).
+    //   - Or: (2,1,2) Comparator (facing South, Compare) -> (2,1,3) Solid? No, let's check our Observer clock gated by Comparator!
+    //   -Wait: standard Minecraft Auto-Dropper:
+    //     - (2,1,2) Comparator (facing South, Compare) reads Dropper (2,1,1) -> outputs >= 1 into (2,1,3) Repeater (facing South, delay=1) -> outputs 15 into (2,1,4) Solid!
+    //     - (3,1,4) Dust -> (3,1,3) Dust -> (3,1,2) Dust (power 13 into East side of Comp (2,1,2) -> turns Comp OFF! 2 GT later Repeater turns OFF -> Comp turns ON! Clean 8-GT oscillator that runs ONLY while Dropper has items and stops cleanly when empty!)
+    //     - AND (1,1,4) Dust -> (1,1,3) Dust -> (1,1,2) Repeater (facing North, delay=1) -> (1,1,1) Solid -> strongly powers Dropper (2,1,1)!!
+    // OH!! THAT AUTO-DROPPER WORKS EVEN WITH 1 SINGLE ITEM (`SS = 1`)!! ZERO SIGNAL-DECAY BUG!!
+    fill_floor(&mut c, 0, 0, 6, 4);
+    c.set(Pos::new(3, 0, 1), Block::solid_mat(Material::SoulSand));
+    // Auto-dropper clock on x=0..2, z=1..4 (completely clear of x=3 glass water shaft!):
+    // Comparator (2,1,2) reads Dropper (2,1,1) -> Repeater (2,1,3) -> Solid (2,1,4)
+    // -> Feedback loop (1,1,4)->(1,1,3)->(1,1,2) into Comparator West side (8-GT auto-clock while items remain!)
+    // -> Trigger tap (0,1,4)->(0,1,3)->(0,1,2)->(0,1,1)->Repeater(1,1,1, East)->Dropper(2,1,1)!
+    c.set(Pos::new(2, 1, 2), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(2, 1, 3), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(2, 1, 4), Block::solid());
+    c.set(Pos::new(1, 1, 4), Block::dust());
+    c.set(Pos::new(1, 1, 3), Block::dust());
+    c.set(Pos::new(1, 1, 2), Block::dust());
+    c.set(Pos::new(0, 1, 4), Block::dust());
+    c.set(Pos::new(0, 1, 3), Block::dust());
+    c.set(Pos::new(0, 1, 2), Block::dust());
+    c.set(Pos::new(0, 1, 1), Block::dust());
+    c.set(Pos::new(1, 1, 1), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+
+    // Bubble Column shaft at x=3, z=1, y=1..=5 wrapped cleanly in Glass!
+    for y in 1..=5 {
+        c.set(Pos::new(3, y, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        c.set(Pos::new(3, y, 0), Block::Glass);
+        c.set(Pos::new(3, y, 2), Block::Glass);
+        if y >= 2 {
+            c.set(Pos::new(2, y, 1), Block::Glass);
+        }
+        if y <= 4 {
+            c.set(Pos::new(4, y, 1), Block::Glass);
+        }
+    }
+
+    // Top Blue Ice Water Highway (y=4 floor, y=5 water stream) -> Hopper -> Upper Chest!
+    c.set(Pos::new(4, 4, 1), Block::solid_mat(Material::BlueIce));
+    c.set(Pos::new(5, 4, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(5, 4, 1), Inventory::new(5));
+    c.set(Pos::new(6, 4, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(6, 4, 1), Inventory::new(27));
+    c.set(Pos::new(4, 5, 1), Block::Fluid { kind: FluidKind::Water, level: 1 });
+    c.set(Pos::new(5, 5, 1), Block::Fluid { kind: FluidKind::Water, level: 2 });
+    c.set(Pos::new(6, 5, 1), custom("stone_bricks")); // backstop
+    for x in 4..=6 {
+        c.set(Pos::new(x, 5, 0), Block::Glass);
+        c.set(Pos::new(x, 5, 2), Block::Glass);
+    }
+
+    c.add_output("TOP_CHEST_SS", Pos::new(6, 4, 1), PortKind::Analog);
+    c.add_output("DROPPER_SS", Pos::new(2, 1, 1), PortKind::Analog);
+    c
+}
+
+/// 6. Minecraft 1.21 Auto-Crafter Iron Ingot -> Iron Block Compactor:
+/// Hopper feeds 27x iron_ingot evenly into 9-slot Crafter -> Comparator compares against Lectern SS=9
+/// -> the instant all 9 slots hold iron_ingot, Repeater pulses Crafter -> outputs iron_block into Barrel!
+pub fn build_auto_crafter_iron_blocks() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("auto_crafter_iron_blocks");
+    fill_floor(&mut c, 0, 0, 4, 3);
+
+    // Input Hopper holding 27x iron_ingot -> Crafter -> Output Barrel
+    c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::East, items: 27, cooldown: 0, locked: false });
+    let mut h_inv = Inventory::new(5);
+    h_inv.set_slot(0, Some(ItemStack::new("iron_ingot", 27)));
+    c.set_inventory(Pos::new(1, 1, 1), h_inv);
+
+    c.set(Pos::new(2, 1, 1), Block::Container { kind: ContainerKind::Crafter, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 1), Inventory::new(9));
+
+    c.set(Pos::new(2, 1, 0), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 0), Inventory::new(27));
+
+    // SS=9 Reference: Lectern(signal=9) -> Comparator(East) into West side of Crafter Comparator!
+    c.set(Pos::new(0, 1, 2), Block::Container { kind: ContainerKind::Lectern, signal: 9, items: 0 });
+    c.set(Pos::new(1, 1, 2), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 9 });
+
+    // Crafter Monitor: Comparator(South, Compare) -> fires ONLY when Crafter SS >= 9!
+    c.set(Pos::new(2, 1, 2), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(2, 1, 3), Block::dust());
+    c.set(Pos::new(3, 1, 3), Block::dust());
+    c.set(Pos::new(3, 1, 2), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 1), Block::solid()); // strongly powered -> triggers Crafter (2,1,1)!
+
+    // Optional pause Lever on Hopper (1,1,1) from North? (1,1,0)
+    c.set(Pos::new(1, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_input("PAUSE", Pos::new(1, 1, 0), PortKind::Digital);
+    c.add_output("BLOCKS_SS", Pos::new(2, 1, 0), PortKind::Analog);
+    c.add_output("CRAFTER_SS", Pos::new(2, 1, 1), PortKind::Analog);
     c
 }

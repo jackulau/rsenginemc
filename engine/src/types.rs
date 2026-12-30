@@ -730,10 +730,13 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return f;
     }
 
-    // 6. Non-collidable decorative, plants, torches, signs, carpets, banners, crops
+    // 5b. Signs & banners: non-collidable to entities, yet BLOCK water & lava flow (exact Mojang lava-blade & water-gate physics!)
+    if clean.ends_with("_sign") || clean.ends_with("_banner") {
+        return MC_FLAG_TRANSPARENT;
+    }
+
+    // 6. Non-collidable decorative, plants, torches, carpets, crops
     if clean.ends_with("_carpet")
-        || clean.ends_with("_sign")
-        || clean.ends_with("_banner")
         || clean.ends_with("_sapling")
         || clean.ends_with("_tulip")
         || clean.ends_with("_coral")
@@ -799,6 +802,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "frogspawn"
                 | "big_dripleaf"
                 | "small_dripleaf"
+                | "bamboo"
                 | "bamboo_sapling"
                 | "rail"
         )
@@ -835,7 +839,6 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "lightning_rod"
                 | "end_rod"
                 | "scaffolding"
-                | "bamboo"
                 | "cactus"
                 | "cake"
                 | "flower_pot"
@@ -1105,6 +1108,24 @@ impl Block {
         }
     }
 
+    pub fn is_grass_block(&self) -> bool {
+        matches!(
+            self,
+            Block::Solid {
+                material: Material::GrassBlock
+            }
+        ) || matches!(self, Block::Custom { id, .. } if id == "grass_block")
+    }
+
+    pub fn is_dirt(&self) -> bool {
+        matches!(
+            self,
+            Block::Solid {
+                material: Material::Dirt
+            }
+        ) || matches!(self, Block::Custom { id, .. } if id == "dirt")
+    }
+
     /// True if an entity cannot pass through this block (solid collision volume).
     pub const fn is_collidable(&self) -> bool {
         if let Block::Custom { flags, .. } = self {
@@ -1292,12 +1313,12 @@ impl Block {
         self.is_piston_movable_in(MinecraftVersion::Java1_21.rules())
     }
 
-    pub const fn breaks_when_pushed(&self) -> bool {
+    pub fn breaks_when_pushed(&self) -> bool {
         self.breaks_when_pushed_in(MinecraftVersion::Java1_21.rules())
     }
 
     /// Version-aware piston destruction (live-verified: Trapdoors broke when pushed in Java b1.7–1.8.9, moved in 1.9+ & Bedrock!).
-    pub const fn breaks_when_pushed_in(&self, rules: VersionRules) -> bool {
+    pub fn breaks_when_pushed_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Trapdoor { .. } => rules.trapdoor_breaks_when_pushed,
             Block::Container {
@@ -1315,7 +1336,64 @@ impl Block {
             | Block::PressurePlate { .. }
             | Block::Tripwire { .. }
             | Block::Door { .. } => true,
-            Block::Custom { flags, .. } => (*flags & MC_FLAG_WATER_BREAK) != 0,
+            Block::Custom { id, flags, .. } => {
+                (*flags & MC_FLAG_WATER_BREAK) != 0
+                    || matches!(
+                        id.as_str(),
+                        "bamboo"
+                            | "cactus"
+                            | "melon"
+                            | "pumpkin"
+                            | "carved_pumpkin"
+                            | "jack_o_lantern"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Authentic vanilla item drop when harvested by a piston or crop break!
+    pub fn harvest_item_drop(&self) -> Option<(&'static str, u16)> {
+        match self {
+            Block::Custom { id, .. } => match id.as_str() {
+                "bamboo" | "bamboo_sapling" => Some(("bamboo", 1)),
+                "sugar_cane" => Some(("sugar_cane", 1)),
+                "melon" => Some(("melon_slice", 4)),
+                "pumpkin" | "carved_pumpkin" => Some(("pumpkin", 1)),
+                "wheat" => Some(("wheat", 1)),
+                "carrots" => Some(("carrot", 2)),
+                "potatoes" => Some(("potato", 2)),
+                "beetroots" => Some(("beetroot", 1)),
+                "cactus" => Some(("cactus", 1)),
+                "kelp" | "kelp_plant" => Some(("kelp", 1)),
+                "nether_wart" => Some(("nether_wart", 2)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// True if this block is a vertical-column plant that breaks upward when a lower segment breaks.
+    pub fn is_column_plant(&self) -> bool {
+        matches!(
+            self,
+            Block::Custom { id, .. }
+                if matches!(id.as_str(), "bamboo" | "sugar_cane" | "cactus" | "kelp" | "kelp_plant")
+        )
+    }
+
+    /// True if this block is a low-height (< 1 full block) floor that normal Hoppers can suck items through
+    /// (Soul Sand, Farmland, Dirt Path, Mud, Bottom Slab, Honey Block).
+    pub fn hopper_can_pull_through(&self) -> bool {
+        match self {
+            Block::Solid {
+                material: Material::SoulSand,
+            }
+            | Block::Honey => true,
+            Block::Custom { id, props, .. } => {
+                matches!(id.as_str(), "farmland" | "dirt_path" | "mud" | "soul_sand")
+                    || (id.ends_with("_slab") && props.get("type").map(|s| s.as_str()) != Some("double") && props.get("type").map(|s| s.as_str()) != Some("top"))
+            }
             _ => false,
         }
     }
@@ -1353,7 +1431,7 @@ impl Block {
         )
     }
 
-    pub const fn is_pullable_in(&self, rules: VersionRules) -> bool {
+    pub fn is_pullable_in(&self, rules: VersionRules) -> bool {
         if let Block::Custom { flags, .. } = self {
             if (*flags & MC_FLAG_NON_STICKY) != 0 {
                 return false;
@@ -1364,7 +1442,7 @@ impl Block {
             && !matches!(self, Block::Air | Block::GlazedTerracotta)
     }
 
-    pub const fn is_pullable(&self) -> bool {
+    pub fn is_pullable(&self) -> bool {
         self.is_pullable_in(MinecraftVersion::Java1_21.rules())
     }
 
@@ -1372,7 +1450,7 @@ impl Block {
         matches!(self, Block::Slime | Block::Honey)
     }
 
-    pub const fn sticks_to_in(&self, other: &Block, rules: VersionRules) -> bool {
+    pub fn sticks_to_in(&self, other: &Block, rules: VersionRules) -> bool {
         match (self, other) {
             (Block::Slime, Block::Honey) | (Block::Honey, Block::Slime) => false,
             (Block::Slime, o) | (Block::Honey, o) => o.is_pullable_in(rules),
@@ -1667,14 +1745,249 @@ impl Block {
     }
 }
 
-/// Dynamic 3D Physics Entities (Falling Sand/Gravel, Primed TNT, Items, Arrows, Minecarts).
+/// Minecart variants (standard, Hopper Minecart with 5-slot through-block suction, Chest Minecart, TNT Minecart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MinecartKind {
+    Normal,
+    Hopper,
+    Chest,
+    Tnt,
+}
+
+impl MinecartKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MinecartKind::Normal => "minecart",
+            MinecartKind::Hopper => "hopper_minecart",
+            MinecartKind::Chest => "chest_minecart",
+            MinecartKind::Tnt => "tnt_minecart",
+        }
+    }
+
+    pub const fn variant_str(self) -> &'static str {
+        match self {
+            MinecartKind::Normal => "normal",
+            MinecartKind::Hopper => "hopper",
+            MinecartKind::Chest => "chest",
+            MinecartKind::Tnt => "tnt",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        let low = s.to_ascii_lowercase();
+        let clean = low.strip_prefix("minecraft:").unwrap_or(&low);
+        match clean {
+            "normal" | "minecart" => Some(MinecartKind::Normal),
+            "hopper" | "hopper_minecart" | "minecart_hopper" => Some(MinecartKind::Hopper),
+            "chest" | "chest_minecart" | "minecart_chest" => Some(MinecartKind::Chest),
+            "tnt" | "tnt_minecart" | "minecart_tnt" => Some(MinecartKind::Tnt),
+            _ => None,
+        }
+    }
+
+    pub fn default_inventory(self) -> Option<Inventory> {
+        match self {
+            MinecartKind::Hopper => Some(Inventory::new(5)),
+            MinecartKind::Chest => Some(Inventory::new(27)),
+            MinecartKind::Normal | MinecartKind::Tnt => None,
+        }
+    }
+}
+
+/// Living Minecraft farm & technical-contraption mob types with exact vanilla hitboxes, HP & loot tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MobKind {
+    Sheep,
+    Chicken,
+    IronGolem,
+    Zombie,
+    Skeleton,
+    Creeper,
+    Cow,
+    Pig,
+    Villager,
+    Witch,
+    Piglin,
+    Enderman,
+}
+
+impl MobKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MobKind::Sheep => "sheep",
+            MobKind::Chicken => "chicken",
+            MobKind::IronGolem => "iron_golem",
+            MobKind::Zombie => "zombie",
+            MobKind::Skeleton => "skeleton",
+            MobKind::Creeper => "creeper",
+            MobKind::Cow => "cow",
+            MobKind::Pig => "pig",
+            MobKind::Villager => "villager",
+            MobKind::Witch => "witch",
+            MobKind::Piglin => "piglin",
+            MobKind::Enderman => "enderman",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        let low = s.to_ascii_lowercase();
+        let clean = low.strip_prefix("minecraft:").unwrap_or(&low);
+        let clean = clean.strip_suffix("_spawn_egg").unwrap_or(clean);
+        match clean {
+            "sheep" => Some(MobKind::Sheep),
+            "chicken" => Some(MobKind::Chicken),
+            "iron_golem" | "golem" => Some(MobKind::IronGolem),
+            "zombie" | "husk" | "drowned" => Some(MobKind::Zombie),
+            "skeleton" | "stray" | "wither_skeleton" => Some(MobKind::Skeleton),
+            "creeper" => Some(MobKind::Creeper),
+            "cow" | "mooshroom" => Some(MobKind::Cow),
+            "pig" => Some(MobKind::Pig),
+            "villager" => Some(MobKind::Villager),
+            "witch" => Some(MobKind::Witch),
+            "piglin" | "zombified_piglin" => Some(MobKind::Piglin),
+            "enderman" => Some(MobKind::Enderman),
+            _ => None,
+        }
+    }
+
+    pub const fn max_health(self) -> f32 {
+        match self {
+            MobKind::Chicken => 4.0,
+            MobKind::Sheep => 8.0,
+            MobKind::Cow | MobKind::Pig => 10.0,
+            MobKind::Piglin => 16.0,
+            MobKind::Zombie | MobKind::Skeleton | MobKind::Creeper | MobKind::Villager => 20.0,
+            MobKind::Witch => 26.0,
+            MobKind::Enderman => 40.0,
+            MobKind::IronGolem => 100.0,
+        }
+    }
+
+    pub const fn half_width(self) -> f64 {
+        match self {
+            MobKind::Chicken => 0.2,
+            MobKind::IronGolem => 0.65,
+            MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
+            _ => 0.3,
+        }
+    }
+
+    pub const fn height(self) -> f64 {
+        match self {
+            MobKind::Chicken => 0.7,
+            MobKind::Pig => 0.9,
+            MobKind::Sheep => 1.3,
+            MobKind::Cow => 1.4,
+            MobKind::Creeper => 1.7,
+            MobKind::Zombie | MobKind::Skeleton | MobKind::Villager | MobKind::Witch | MobKind::Piglin => 1.95,
+            MobKind::IronGolem => 2.7,
+            MobKind::Enderman => 2.9,
+        }
+    }
+
+    pub const fn immune_to_fall_damage(self) -> bool {
+        matches!(self, MobKind::Chicken | MobKind::IronGolem)
+    }
+
+    /// Authentic vanilla loot drops on death `(item_name, count)` (fire-cooked when `cooked == true`).
+    pub fn death_loot(self, sheared: bool, cooked: bool) -> Vec<(&'static str, u16)> {
+        match self {
+            MobKind::IronGolem => vec![("iron_ingot", 4), ("poppy", 1)],
+            MobKind::Sheep => {
+                let mut v = vec![(if cooked { "cooked_mutton" } else { "mutton" }, 2)];
+                if !sheared {
+                    v.push(("white_wool", 1));
+                }
+                v
+            }
+            MobKind::Chicken => vec![
+                (if cooked { "cooked_chicken" } else { "chicken" }, 1),
+                ("feather", 1),
+            ],
+            MobKind::Cow => vec![
+                (if cooked { "cooked_beef" } else { "beef" }, 2),
+                ("leather", 1),
+            ],
+            MobKind::Pig => vec![(if cooked { "cooked_porkchop" } else { "porkchop" }, 2)],
+            MobKind::Zombie => vec![("rotten_flesh", 1)],
+            MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
+            MobKind::Creeper => vec![("gunpowder", 1)],
+            MobKind::Witch => vec![("redstone", 1), ("glowstone_dust", 1)],
+            MobKind::Piglin => vec![("gold_nugget", 2)],
+            MobKind::Enderman => vec![("ender_pearl", 1)],
+            MobKind::Villager => vec![],
+        }
+    }
+
+    pub const fn xp_value(self) -> u16 {
+        match self {
+            MobKind::Villager | MobKind::IronGolem => 0,
+            MobKind::Sheep | MobKind::Chicken | MobKind::Cow | MobKind::Pig => 2,
+            _ => 5,
+        }
+    }
+}
+
+/// Non-arrow projectile entities (Trident killers, Egg chicken farms, Snowball knockback, Ender Pearl stasis chambers!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProjectileKind {
+    Trident,
+    Egg,
+    Snowball,
+    EnderPearl,
+}
+
+impl ProjectileKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProjectileKind::Trident => "trident",
+            ProjectileKind::Egg => "egg",
+            ProjectileKind::Snowball => "snowball",
+            ProjectileKind::EnderPearl => "ender_pearl",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        let low = s.to_ascii_lowercase();
+        let clean = low.strip_prefix("minecraft:").unwrap_or(&low);
+        match clean {
+            "trident" => Some(ProjectileKind::Trident),
+            "egg" => Some(ProjectileKind::Egg),
+            "snowball" => Some(ProjectileKind::Snowball),
+            "ender_pearl" => Some(ProjectileKind::EnderPearl),
+            _ => None,
+        }
+    }
+}
+
+/// Dynamic 3D Physics & Farm Entities (FallingBlocks, PrimedTNT, Items, Projectiles, Minecarts, Mobs, Boats, ArmorStands, XP Orbs).
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityKind {
     FallingBlock { kind: GravityKind },
     PrimedTnt { fuse: u16 },
     Item { name: String, count: u16 },
     Arrow { stuck: bool },
-    Minecart { axis: RailAxis },
+    Projectile { kind: ProjectileKind, stuck: bool },
+    Minecart {
+        axis: RailAxis,
+        variant: MinecartKind,
+        inventory: Option<Inventory>,
+        fuse: Option<u16>,
+    },
+    Mob {
+        mob_type: MobKind,
+        health: f32,
+        max_health: f32,
+        sheared: bool,
+        baby: bool,
+        ai_timer: u16,
+        fall_distance: f32,
+        hurt_cooldown: u8,
+        on_fire: u16,
+    },
+    Boat { wood: String },
+    ArmorStand,
+    XpOrb { value: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1703,7 +2016,74 @@ impl Entity {
             EntityKind::PrimedTnt { .. } => "primed_tnt",
             EntityKind::Item { .. } => "item",
             EntityKind::Arrow { .. } => "arrow",
-            EntityKind::Minecart { .. } => "minecart",
+            EntityKind::Projectile { kind, .. } => kind.as_str(),
+            EntityKind::Minecart { variant, .. } => variant.as_str(),
+            EntityKind::Mob { .. } => "mob",
+            EntityKind::Boat { .. } => "boat",
+            EntityKind::ArmorStand => "armor_stand",
+            EntityKind::XpOrb { .. } => "xp_orb",
+        }
+    }
+
+    pub fn new_minecart(id: u32, pos: [f64; 3], vel: [f64; 3], axis: RailAxis, variant: MinecartKind) -> Self {
+        Self {
+            id,
+            pos,
+            vel,
+            kind: EntityKind::Minecart {
+                axis,
+                variant,
+                inventory: variant.default_inventory(),
+                fuse: None,
+            },
+            age: 0,
+            on_ground: false,
+            alive: true,
+        }
+    }
+
+    pub fn new_mob(id: u32, pos: [f64; 3], vel: [f64; 3], mob_type: MobKind) -> Self {
+        let mh = mob_type.max_health();
+        Self {
+            id,
+            pos,
+            vel,
+            kind: EntityKind::Mob {
+                mob_type,
+                health: mh,
+                max_health: mh,
+                sheared: false,
+                baby: false,
+                ai_timer: 10,
+                fall_distance: 0.0,
+                hurt_cooldown: 0,
+                on_fire: 0,
+            },
+            age: 0,
+            on_ground: false,
+            alive: true,
+        }
+    }
+
+    pub fn half_width(&self) -> f64 {
+        match &self.kind {
+            EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.35,
+            EntityKind::Minecart { .. } => 0.42,
+            EntityKind::Boat { .. } => 0.58,
+            EntityKind::ArmorStand => 0.25,
+            EntityKind::Mob { mob_type, .. } => mob_type.half_width(),
+            _ => 0.15,
+        }
+    }
+
+    pub fn height(&self) -> f64 {
+        match &self.kind {
+            EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.98,
+            EntityKind::Minecart { .. } => 0.7,
+            EntityKind::Boat { .. } => 0.56,
+            EntityKind::ArmorStand => 1.97,
+            EntityKind::Mob { mob_type, .. } => mob_type.height(),
+            _ => 0.25,
         }
     }
 }

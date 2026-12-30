@@ -352,6 +352,8 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                     Json::Str("compiled_jit".into()),
                     Json::Str("parallel_trials".into()),
                     Json::Str("storage_tech".into()),
+                    Json::Str("farm_entities".into()),
+                    Json::Str("auto_crafter".into()),
                     Json::Str("build_to_code".into()),
                     Json::Str("wasm".into()),
                 ]),
@@ -1093,6 +1095,17 @@ fn parse_timeline_action(j: &Json) -> Result<TimelineAction, String> {
             let count = j.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
             Ok(TimelineAction::SpawnItem { pos, vel, item, count })
         }
+        "spawn_entity" => {
+            let ent_j = j.get("entity").unwrap_or(j);
+            let mut normalized = ent_j.clone();
+            if normalized.get("type").and_then(Json::as_str) == Some("spawn_entity") {
+                if let Some(et) = j.get("entity_type").or_else(|| j.get("kind")).and_then(Json::as_str) {
+                    normalized.insert("type", Json::Str(et.into()));
+                }
+            }
+            let entity = entity_from_json(&normalized, 0)?;
+            Ok(TimelineAction::SpawnEntity { entity })
+        }
         other => Err(format!("unknown timeline action '{}'", other)),
     }
 }
@@ -1158,6 +1171,13 @@ fn parse_trial_cases(j: &Json) -> Result<Vec<TrialCase>, String> {
                     "quiescent_by" => assertions.push(TrialAssertion::QuiescentBy {
                         name: aname,
                         max_gt: a.get("max_gt").and_then(Json::as_u64).unwrap_or(total_ticks),
+                    }),
+                    "entity_count" => assertions.push(TrialAssertion::EntityCount {
+                        name: aname,
+                        kind: a.get("kind").and_then(Json::as_str).unwrap_or("any").into(),
+                        min_count: a.get("min_count").and_then(Json::as_u64).unwrap_or(0) as usize,
+                        max_count: a.get("max_count").and_then(Json::as_u64).unwrap_or(usize::MAX as u64) as usize,
+                        at_gt: a.get("at_gt").or_else(|| a.get("tick")).and_then(Json::as_u64).unwrap_or(total_ticks),
                     }),
                     other => return Err(format!("unknown trial assertion '{}'", other)),
                 }
@@ -1530,6 +1550,13 @@ fn sim_event_to_json(ev: &SimEvent) -> Json {
             o.insert("gt", Json::Num(*gt as f64));
             o.insert("pos", pos_to_json(*pos));
             o.insert("freq", Json::Num(*freq as f64));
+        }
+        SimEvent::CrafterCraft { gt, pos, item, count } => {
+            o.insert("type", Json::Str("crafter_craft".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("item", Json::Str(item.clone()));
+            o.insert("count", Json::Num(*count as f64));
         }
     }
     o

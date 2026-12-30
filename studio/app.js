@@ -61,6 +61,12 @@ const TEMPLATE_LABELS = {
   target_redirect: 'Target Block Redirection',
   tileable_1wide_not: '1-Wide Tileable NOT Gate',
   wireless_sculk_bridge: 'Wireless Sculk Sensor Bridge',
+  auto_wool_farm: 'Auto Sheep Wool Farm',
+  minecart_unloader_station: 'Minecart Unloader Station',
+  iron_golem_farm_killchamber: 'Iron Golem Farm Kill Chamber',
+  bonemeal_bamboo_farm: 'Bonemeal Bamboo Farm',
+  dropper_item_elevator: 'Dropper Bubble Item Elevator',
+  auto_crafter_iron_blocks: '1.21 Auto-Crafter (Iron Blocks)',
 };
 
 function formatTemplateName(name) {
@@ -81,6 +87,22 @@ function formatPortLabel(name) {
     OUT_B: 'Out B',
     PUSH: 'Push',
     PULSE: 'Pulse',
+    WOOL_SS: 'Wool Barrel',
+    OBSERVER: 'Observer',
+    SHEAR_NOW: 'Shear Now',
+    CHEST_SS: 'Unloaded Chest',
+    UNLOADING_RAIL: 'Station Rail',
+    RETURNED: 'Returned',
+    IRON_CHEST_SS: 'Iron Chest',
+    SPAWN: 'Spawn Golem',
+    BAMBOO_SS: 'Bamboo Barrel',
+    HARVESTER: 'Harvester',
+    BONEMEAL: 'Bone Meal',
+    TOP_CHEST_SS: 'Top Chest',
+    DROPPER_SS: 'Dropper',
+    BLOCKS_SS: 'Iron Blocks',
+    CRAFTER_SS: 'Crafter Fill',
+    PAUSE: 'Pause Hopper',
   };
   return map[name] || name;
 }
@@ -390,8 +412,10 @@ function renderTimelineState(frameCam = false) {
   const branches = st.branches || [];
   const branch = branches.find((b) => b.id === st.active_branch);
   $('hudCircuitName').textContent = formatTemplateName(state.circuit?.name);
+  const entWord = entities.every((e) => e.type === 'item') ? 'item' : 'entity';
   $('hudCircuitInfo').textContent =
-    plural(blocks.length, 'block') + (entities.length ? `, ${plural(entities.length, 'item')}` : '');
+    plural(blocks.length, 'block') + (entities.length ? `, ${entities.length === 1 ? `1 ${entWord}` : `${entities.length} ${entWord === 'entity' ? 'entities' : 'items'}`}` : '');
+  renderEntitiesList(entities);
   const showBranch = branches.length > 1;
   $('hudBranchWrap').hidden = !showBranch;
   if (showBranch) $('hudBranch').textContent = st.active_branch === 0 ? 'Main' : `Branch #${st.active_branch}`;
@@ -900,6 +924,45 @@ function updateInspector(pos) {
       h('img', { src: renderItemIcon(s.item), alt: s.item, draggable: 'false' }),
       s.count > 1 ? h('span', { class: 'cnt' }, s.count) : h('span', { class: 'cnt' }, '1'))
     : h('div', { class: 'inv-slot', title: 'Empty slot' }))));
+}
+
+function renderEntitiesList(entities) {
+  const card = $('entitiesCard');
+  const list = $('entitiesList');
+  if (!card || !list) return;
+  if (!entities || !entities.length) {
+    card.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  card.hidden = false;
+  $('entitiesCount').textContent = String(entities.length);
+  list.replaceChildren(...entities.slice(0, 24).map((e) => {
+    const posStr = (e.pos || [0, 0, 0]).map((v) => v.toFixed(1)).join(', ');
+    let label = e.type || 'entity';
+    let meta = posStr;
+    if (e.type === 'mob') {
+      label = `${(e.mob || 'mob').replace(/_/g, ' ')}`;
+      const hp = `${Math.max(0, Math.round(e.health ?? 0))}/${Math.round(e.max_health ?? 0)} HP`;
+      const flags = [hp];
+      if (e.sheared) flags.push('sheared');
+      if (e.on_fire > 0) flags.push('burning');
+      if (e.baby) flags.push('baby');
+      meta = `${flags.join(' · ')} · (${posStr})`;
+    } else if (e.type?.includes('minecart')) {
+      label = e.type.replace(/_/g, ' ');
+      const items = e.inventory?.total_items;
+      meta = `${items !== undefined ? `${items} items · ` : ''}(${posStr})`;
+    } else if (e.type === 'item') {
+      label = `${e.count || 1}x ${(e.item || 'item').replace(/_/g, ' ')}`;
+      meta = `(${posStr})`;
+    } else {
+      label = label.replace(/_/g, ' ');
+    }
+    return h('div', { class: 'list-item' },
+      h('span', { class: 'gt' }, `#${e.id}`),
+      h('span', { class: 'main' }, label, h('span', { class: 'sub' }, meta)));
+  }));
 }
 
 /** Draw causal edges in the viewport and list them. emptyText explains an empty list. */
@@ -1560,6 +1623,86 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'auto_wool_farm') {
+    trials = [
+      {
+        name: 'sheep_sheared_and_wool_collected',
+        total_ticks: 95,
+        actions: [],
+        assertions: [
+          { at_gt: 95, type: 'container_has_item', pos: [0, 1, 1], item: 'white_wool', min_count: 2 },
+          { at_gt: 95, type: 'entity_count', kind: 'sheep', min_count: 1, max_count: 1 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'minecart_unloader_station') {
+    trials = [
+      {
+        name: 'cart_unloads_all_iron_and_relaunches',
+        total_ticks: 120,
+        actions: [],
+        assertions: [
+          { at_gt: 120, type: 'container_has_item', pos: [0, 1, 1], item: 'iron_ingot', min_count: 6 },
+          { at_gt: 120, type: 'entity_count', kind: 'chest_minecart', min_count: 1, max_count: 1 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'iron_golem_farm_killchamber') {
+    trials = [
+      {
+        name: 'lava_blade_kills_golem_saves_loot',
+        total_ticks: 380,
+        actions: [],
+        assertions: [
+          { at_gt: 380, type: 'container_has_item', pos: [0, 1, 1], item: 'iron_ingot', min_count: 4 },
+          { at_gt: 380, type: 'container_has_item', pos: [0, 1, 1], item: 'poppy', min_count: 1 },
+          { at_gt: 380, type: 'entity_count', kind: 'iron_golem', min_count: 0, max_count: 0 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'bonemeal_bamboo_farm') {
+    trials = [
+      {
+        name: 'bonemeal_grows_harvests_and_collects',
+        total_ticks: 95,
+        actions: [
+          { gt: 1, type: 'set_input', port: 'BONEMEAL', value: 1 },
+          { gt: 12, type: 'set_input', port: 'BONEMEAL', value: 0 },
+        ],
+        assertions: [
+          { at_gt: 95, type: 'container_has_item', pos: [0, 1, 1], item: 'bamboo', min_count: 2 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'dropper_item_elevator') {
+    trials = [
+      {
+        name: 'bubble_elevator_delivers_all_8_diamonds',
+        total_ticks: 220,
+        actions: [],
+        assertions: [
+          { at_gt: 220, type: 'container_has_item', pos: [6, 4, 1], item: 'diamond', min_count: 8 },
+          { type: 'no_item_loss' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
+  } else if (cname === 'auto_crafter_iron_blocks') {
+    trials = [
+      {
+        name: 'crafter_compacts_27_ingots_to_3_blocks',
+        total_ticks: 280,
+        actions: [],
+        assertions: [
+          { at_gt: 280, type: 'container_has_item', pos: [2, 1, 0], item: 'iron_block', min_count: 3 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -2170,10 +2313,28 @@ function wireInspector() {
     toast(`Inserted ${count} ${item} at ${fmtPos(state.selectedPos)}`);
   });
   $('btnDropItem').onclick = guard(() => {
-    const hoppers = (state.tlState?.blocks || []).filter((b) => b.type === 'hopper');
+    const rawVal = $('dropItemType').value;
+    const blocks = state.tlState?.blocks || [];
+    if (rawVal.startsWith('entity:')) {
+      const et = rawVal.slice('entity:'.length);
+      const isCart = et.includes('minecart');
+      const rails = blocks.filter((b) => b.type === 'rail');
+      const targetPos = state.selectedPos || (isCart && rails[0]?.pos) || blocks[0]?.pos || [1, 1, 1];
+      const spawnPos = isCart && rails.some((r) => samePos(r.pos, targetPos))
+        ? [targetPos[0] + 0.5, targetPos[1] + 0.0625, targetPos[2] + 0.5]
+        : [targetPos[0] + 0.5, targetPos[1] + 1.05, targetPos[2] + 0.5];
+      const entObj = { type: et, pos: spawnPos, vel: [0, 0, 0] };
+      if (et === 'chest_minecart') {
+        entObj.items = [{ item: 'iron_ingot', count: 8 }];
+      }
+      applyTimelineAction({ type: 'spawn_entity', entity: entObj });
+      toast(`Spawned ${et.replace(/_/g, ' ')} at ${fmtPos(targetPos)}`);
+      return;
+    }
+    const hoppers = blocks.filter((b) => b.type === 'hopper');
     hoppers.sort((a, b) => b.pos[1] - a.pos[1]);
     const targetPos = state.selectedPos || hoppers[0]?.pos || [1, 3, 0];
-    const item = $('dropItemType').value;
+    const item = rawVal;
     const count = Number($('dropItemCount').value || 1);
     applyTimelineAction({
       type: 'spawn_item',
@@ -2410,13 +2571,17 @@ async function boot() {
     $('versionSelect').replaceChildren(...versions.map((v) =>
       h('option', { value: v.version, selected: v.version === state.version }, VERSION_LABELS[v.version] || v.version)));
 
-    // Populate templates with clean readable Minecraft names (featured first + Blank Canvas)
+    // Populate templates with clean readable Minecraft names (featured + Farms & Entities + Blank Canvas)
     const tpls = state.engine.call('list_templates');
+    const farms = ['auto_wool_farm', 'iron_golem_farm_killchamber', 'minecart_unloader_station', 'bonemeal_bamboo_farm', 'dropper_item_elevator', 'auto_crafter_iron_blocks'];
     const featured = ['minecraft_piston_door', 'xor_gate', 'impulsesv_item_sorter', 'shulker_loader_slice', 'cpu_pipeline_32', 'xor_bulky', 'unstackable_sorter', 'copper_bulb_tff', 'sticky_piston_tff', 'tnt_cannon'];
+    const farmList = farms.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const featuredList = featured.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
-    const otherList = tpls.filter((t) => !featured.includes(t.name)).sort((a, b) => formatTemplateName(a.name).localeCompare(formatTemplateName(b.name)));
+    const grouped = new Set([...farms, ...featured]);
+    const otherList = tpls.filter((t) => !grouped.has(t.name)).sort((a, b) => formatTemplateName(a.name).localeCompare(formatTemplateName(b.name)));
     $('templateSelect').replaceChildren(
       h('optgroup', { label: 'Featured' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
+      h('optgroup', { label: 'Farms & Entities' }, ...farmList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Create' }, h('option', { value: '__blank__' }, TEMPLATE_LABELS.__blank__)),
       h('optgroup', { label: 'All circuits' }, ...otherList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
     );
