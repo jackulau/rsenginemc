@@ -92,6 +92,9 @@ const TEMPLATE_LABELS = {
   instant_repeater_wire: '3-Stage 0-GT Instant Piston Repeater Wire',
   piston_feed_tape: '4-State Rotating Piston Feed Tape Ring',
   flush_2x2_jeb_door: 'Flush 2×2 Jeb Piston Door',
+  '3x3_spiral_piston_door': '3×3 Spiral Piston Door',
+  shulker_box_unloader_1wide: '1-Wide Shulker Box Unloader',
+  calibrated_sculk_freq_decoder: 'Calibrated Sculk Frequency Decoder',
 };
 
 function formatTemplateName(name) {
@@ -341,6 +344,8 @@ const state = {
   _entitiesSig: '',
   _inspectorDirty: false,
   _inspectorSig: '',
+  undoStack: [],
+  redoStack: [],
 };
 
 // --- DOM helpers ---
@@ -572,9 +577,53 @@ function getSelectedWorldEnvironment() {
 }
 
 function getSelectedWorldSeed() {
-  const el = $('envWorldSeed');
+  const el = $('envWorldSeed') || $('trialWorldSeed');
   const n = el ? Math.floor(Number(el.value || 0)) : 0;
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function setWorldSeedInputs(val) {
+  const n = Math.floor(Number(val || 0));
+  const clean = Number.isFinite(n) && n > 0 ? n : 0;
+  if ($('envWorldSeed')) $('envWorldSeed').value = String(clean);
+  if ($('trialWorldSeed')) $('trialWorldSeed').value = String(clean);
+  return clean;
+}
+
+function syncUndoRedoButtons() {
+  const u = $('btnUndoBuild');
+  const r = $('btnRedoBuild');
+  if (u) u.disabled = state.undoStack.length === 0;
+  if (r) r.disabled = state.redoStack.length === 0;
+}
+
+function recordBuildUndo(pos, prevBlk, nextBlk) {
+  state.undoStack.push({
+    pos: [...pos],
+    prev: prevBlk ? structuredClone(prevBlk) : { type: 'air' },
+    next: nextBlk ? structuredClone(nextBlk) : { type: 'air' },
+  });
+  if (state.undoStack.length > 80) state.undoStack.shift();
+  state.redoStack.length = 0;
+  syncUndoRedoButtons();
+}
+
+function undoBuildEdit() {
+  if (!state.undoStack.length || state.timelineId === null) return;
+  const entry = state.undoStack.pop();
+  state.redoStack.push(entry);
+  applyTimelineAction({ type: 'set_block', pos: entry.pos, block: structuredClone(entry.prev) });
+  syncUndoRedoButtons();
+  toast(`Undid edit at ${fmtPos(entry.pos)}`);
+}
+
+function redoBuildEdit() {
+  if (!state.redoStack.length || state.timelineId === null) return;
+  const entry = state.redoStack.pop();
+  state.undoStack.push(entry);
+  applyTimelineAction({ type: 'set_block', pos: entry.pos, block: structuredClone(entry.next) });
+  syncUndoRedoButtons();
+  toast(`Redid edit at ${fmtPos(entry.pos)}`);
 }
 
 /** resetCamera marks a different layout: it also clears the selection and any results for the previous one. */
@@ -595,6 +644,9 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   showCausalEdges([]);
   state.renderer.setDiffHighlights([]);
   if (resetCamera) {
+    state.undoStack.length = 0;
+    state.redoStack.length = 0;
+    syncUndoRedoButtons();
     clearSelection();
     clearResults();
     if (!preserveLightOverlay) setLightOverlayActive(false);
@@ -659,6 +711,11 @@ function openFresh(circuit) {
 
 function clearResults() {
   $('verifyOutput').textContent = VERIFY_IDLE;
+  const vdb = $('versionDiffBox');
+  if (vdb) {
+    vdb.hidden = true;
+    vdb.replaceChildren();
+  }
   $('trialStats').textContent = '';
   $('trialResultsList').replaceChildren(hint(TRIALS_IDLE));
   state.worldLogicReport = null;
@@ -697,12 +754,23 @@ function _syncTimelineUi(st, blockCount, entities) {
     block_entities: 'P3 BE',
     world_physics: 'P4 Phys',
   };
+  const compactStages = {
+    tile_ticks: 'P1',
+    block_events: 'P2',
+    block_entities: 'P3',
+    world_physics: 'P4',
+  };
+  const isCompactDock = window.innerWidth <= 560;
   const midStage = st.subtick_stage && st.subtick_stage !== 'idle'
-    ? (stageLabels[st.subtick_stage] || st.subtick_stage)
+    ? ((isCompactDock ? compactStages[st.subtick_stage] : stageLabels[st.subtick_stage]) || st.subtick_stage)
     : '';
-  $('gtDisplay').textContent = midStage ? `Tick ${st.gt} · ${midStage}` : `Tick ${st.gt} / ${st.max_gt}`;
+  $('gtDisplay').textContent = isCompactDock
+    ? (midStage ? `T${st.gt} ${midStage}` : `T${st.gt}/${st.max_gt}`)
+    : (midStage ? `Tick ${st.gt} · ${midStage}` : `Tick ${st.gt} / ${st.max_gt}`);
   const subBtn = $('btnStepSubtick');
   if (subBtn) subBtn.dataset.midtick = String(!!midStage);
+  const forkBtn = $('btnForkBranch');
+  if (forkBtn) forkBtn.hidden = !((st.gt | 0) < (st.max_gt | 0));
 
   renderBranches();
   waveform.sample(st);
@@ -927,6 +995,32 @@ function stepSubtick() {
       : `${step.remaining_in_phase} left in ${step.phase_name}`;
     toast(`P${step.phase} ${step.phase_name}: ${step.label} (${tail})`, 2200);
   }
+}
+
+function forkTimelineAtCurrentGt() {
+  if (state.timelineId === null || !state.tlState) return;
+  stopPlayback();
+  const targetGt = state.tlState.gt | 0;
+  if (targetGt >= (state.tlState.max_gt | 0)) {
+    toast('Scrub earlier in the timeline to fork a new branch.');
+    return;
+  }
+  const blocks = getBlocksArray();
+  const anchor = blocks[0];
+  const action = anchor
+    ? { type: 'set_block', pos: [...anchor.pos], block: structuredClone(anchor) }
+    : { type: 'set_block', pos: [0, -64, 0], block: { type: 'air' } };
+  const res = state.engine.call('timeline_edit_at', {
+    timeline_id: state.timelineId,
+    gt: targetGt,
+    action,
+  });
+  state.tlState = res.state;
+  rebuildBlockIndex(state.tlState?.blocks);
+  ruler.reset();
+  waveform.truncateAfter(targetGt);
+  renderTimelineState(false);
+  toast(`Forked Branch #${res.branch_id} at GT ${targetGt}`);
 }
 
 function seekTimeline(gt) {
@@ -1237,6 +1331,8 @@ function setSubtickOverlayActive(active) {
   if (topBtn) topBtn.setAttribute('aria-pressed', String(state.subtickOverlayActive));
   const chk = $('chkSubtickOverlay');
   if (chk) chk.checked = state.subtickOverlayActive;
+  const legend = $('phaseLegend');
+  if (legend) legend.hidden = !state.subtickOverlayActive;
   if (state.subtickOverlayActive && state.tlState && state.timelineId !== null) {
     refreshSubticks(state.tlState.gt, true);
   }
@@ -1886,6 +1982,19 @@ function renderBlockQuickActions(blk) {
       h('span', { class: 'action-label' }, 'Power'),
       h('button', { class: 'sm', onclick: guard(() => toggleInteractiveBlock(blk)) }, blk.powered ? 'Turn OFF' : 'Turn ON')));
   }
+  if (
+    blk.type === 'trapdoor' || blk.type?.endsWith('_trapdoor') ||
+    blk.type === 'iron_door' || blk.type === 'oak_door' || blk.type?.endsWith('_door') ||
+    blk.type === 'oak_fence_gate' || blk.type?.endsWith('_fence_gate')
+  ) {
+    const isOpen = !!(blk.open || blk.props?.open === 'true');
+    rows.push(h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'State'),
+      h('button', {
+        class: 'sm',
+        onclick: guard(() => toggleOpenableBlock(blk)),
+      }, isOpen ? 'Close' : 'Open')));
+  }
   if (blk.type === 'daylight_detector') {
     const inv = !!blk.inverted;
     rows.push(h('div', { class: 'action-row' },
@@ -2164,14 +2273,52 @@ function getEffectivePlaceFacing(kind) {
   return state.renderer?.getHorizontalLookFacing() || 'east';
 }
 
+function toggleOpenableBlock(blk) {
+  const nextOpen = !(blk.open || blk.props?.open === 'true');
+  const buildPatch = (b) => {
+    const next = { ...b };
+    if (b.open !== undefined || b.type === 'trapdoor' || b.type === 'iron_door' || b.type === 'oak_door' || b.type === 'oak_fence_gate') {
+      next.open = nextOpen;
+    }
+    if (b.props || b.type?.endsWith('_trapdoor') || b.type?.endsWith('_door') || b.type?.endsWith('_fence_gate')) {
+      next.props = { ...(b.props || {}), open: String(nextOpen) };
+    }
+    return next;
+  };
+  applyTimelineAction({ type: 'set_block', pos: blk.pos, block: buildPatch(blk) });
+  // Sync companion upper/lower half of 2-block doors if present
+  if (blk.type === 'iron_door' || blk.type === 'oak_door' || blk.type?.endsWith('_door')) {
+    const half = blk.props?.half || 'lower';
+    const dy = half === 'upper' ? -1 : 1;
+    const otherPos = [blk.pos[0], blk.pos[1] + dy, blk.pos[2]];
+    const other = state.blockByPos.get(posStr(otherPos));
+    if (other && other.type === blk.type) {
+      applyTimelineAction({ type: 'set_block', pos: otherPos, block: buildPatch(other) });
+    }
+  }
+  toast(`${getBlockLabel(blk.type)}: ${nextOpen ? 'Open' : 'Closed'}`);
+}
+
 function updateBuildBanner() {
   const banner = $('buildBanner');
-  if (state.tool !== 'place') {
+  if (state.tool !== 'place' && state.tool !== 'erase') {
     const key = `nonplace:${state.tool}`;
     if (updateBuildBanner._key === key) return;
     updateBuildBanner._key = key;
     banner.hidden = true;
     state.renderer?.setHoverConfig({ tool: state.tool, showArrow: false });
+    return;
+  }
+  if (state.tool === 'erase') {
+    const key = 'erase';
+    if (updateBuildBanner._key !== key) {
+      updateBuildBanner._key = key;
+      banner.hidden = false;
+      $('btnRotateBlock').hidden = true;
+      $('buildBannerText').textContent = 'Erasing blocks';
+      state.renderer?.setHoverConfig({ tool: 'erase', showArrow: false });
+    }
+    syncUndoRedoButtons();
     return;
   }
   const kind = state.hotbar[state.slot];
@@ -2186,6 +2333,7 @@ function updateBuildBanner() {
   $('buildBannerText').textContent = directional
     ? `Placing ${label} · Facing ${facing}`
     : `Placing ${label}`;
+  syncUndoRedoButtons();
   state.renderer?.setHoverConfig({ tool: 'place', facing, showArrow: directional });
 }
 
@@ -2207,13 +2355,18 @@ function onBlockClick3D(blk, adjPos, normal) {
     return;
   }
   if (state.tool === 'erase') {
+    const prevBlk = state.blockByPos.get(posStr(blk.pos)) || blk;
+    recordBuildUndo(blk.pos, prevBlk, { type: 'air' });
     pruneCircuitPortsAt(blk.pos);
     applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { type: 'air' } });
     return;
   }
   if (state.tool === 'place') {
     const kind = state.hotbar[state.slot];
-    applyTimelineAction({ type: 'set_block', pos: adjPos, block: makePaletteBlock(kind, normal) });
+    const nextBlk = makePaletteBlock(kind, normal);
+    const prevBlk = state.blockByPos.get(posStr(adjPos)) || null;
+    recordBuildUndo(adjPos, prevBlk, nextBlk);
+    applyTimelineAction({ type: 'set_block', pos: adjPos, block: nextBlk });
     return;
   }
 
@@ -2232,19 +2385,31 @@ function onBlockClick3D(blk, adjPos, normal) {
     const nextInv = !blk.inverted;
     applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, inverted: nextInv } });
     toast(`Daylight Detector: ${nextInv ? 'Inverted (Night)' : 'Day'} mode`);
+  } else if (
+    blk.type === 'trapdoor' || blk.type?.endsWith('_trapdoor') ||
+    blk.type === 'iron_door' || blk.type === 'oak_door' || blk.type?.endsWith('_door') ||
+    blk.type === 'oak_fence_gate' || blk.type?.endsWith('_fence_gate')
+  ) {
+    toggleOpenableBlock(blk);
   } else if (isLecternBlock(blk)) {
-    const nextSig = ((blk.signal | 0) + 5) % 16;
+    const nextSig = ((blk.signal | 0) % 15) + 1;
     const port = (state.circuit.inputs || []).find((p) => samePos(p.pos, blk.pos));
     if (port) applyTimelineAction({ type: 'set_input', port: port.name, value: nextSig });
-    else applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, signal: nextSig } });
-    toast(`Lectern signal: ${nextSig}/15`);
+    else {
+      const nextProps = blk.props ? { ...blk.props, page: String(nextSig) } : undefined;
+      applyTimelineAction({ type: 'set_block', pos: blk.pos, block: nextProps ? { ...blk, signal: nextSig, props: nextProps } : { ...blk, signal: nextSig } });
+    }
+    toast(`Lectern page ${nextSig}/15`);
   }
 }
 
 function onFloorPlace3D(adjPos, normal) {
   if (state.tool !== 'place') return;
   const kind = state.hotbar[state.slot];
-  applyTimelineAction({ type: 'set_block', pos: adjPos, block: makePaletteBlock(kind, normal) });
+  const nextBlk = makePaletteBlock(kind, normal);
+  const prevBlk = state.blockByPos.get(posStr(adjPos)) || null;
+  recordBuildUndo(adjPos, prevBlk, nextBlk);
+  applyTimelineAction({ type: 'set_block', pos: adjPos, block: nextBlk });
 }
 
 function onPickBlock3D(blk) {
@@ -3350,7 +3515,7 @@ async function runParallelTrialsUI() {
         class: `list-item ${o.passed ? 'pass' : 'fail'}`,
         title: `Open this trial at GT ${jumpGt}${trialSeed > 0 ? ` (seed ${trialSeed})` : ''}`,
         onclick: guard(() => {
-          if ($('envWorldSeed') && trialSeed >= 0) $('envWorldSeed').value = String(trialSeed);
+          if (trialSeed >= 0) setWorldSeedInputs(trialSeed);
           openCircuit(circuit, { resetCamera: false, actions: suite[idx]?.actions || [], seed: trialSeed });
           seekTimeline(jumpGt);
           toast(`${o.name} at GT ${jumpGt}${trialSeed > 0 ? ` (seed ${trialSeed})` : ''}. Use Trace on a block to see why it changed.`);
@@ -3432,7 +3597,7 @@ async function runSeedSweepUI() {
       class: `list-item ${r.passed ? 'pass' : 'fail'}`,
       title: `Open world_seed=${r.seed} at GT ${r.jumpGt} in 3D Time-Travel`,
       onclick: guard(() => {
-        if ($('envWorldSeed')) $('envWorldSeed').value = String(r.seed);
+        setWorldSeedInputs(r.seed);
         openCircuit(circuit, { resetCamera: false, actions: r.actions, seed: r.seed });
         seekTimeline(r.jumpGt);
         toast(`Seed ${r.seed} at GT ${r.jumpGt} (${r.passed ? 'PASS' : 'FAIL'}). Use Trace or Wave to inspect.`);
@@ -3441,6 +3606,248 @@ async function runSeedSweepUI() {
     icon(r.passed ? 'check' : 'x'),
     h('span', { class: 'main' }, `world_seed = ${r.seed}`, h('span', { class: 'sub' }, r.detail)),
     h('span', { class: 'aside' }, r.failGt !== null ? `GT ${r.failGt}` : (r.passed ? 'PASS' : 'FAIL')))));
+  });
+}
+
+// --- Spec-Free Multi-Version Diff (Java 1.21.4 vs Java 26.1 vs Bedrock 1.21) ---
+const DIFF_VERSIONS = [
+  { id: 'java_1_21_4', label: 'Java 1.21.4' },
+  { id: 'java_26_1', label: 'Java 26.1' },
+  { id: 'bedrock_1_21', label: 'Bedrock 1.21' },
+];
+
+function blockDiffSig(b) {
+  if (!b) return 'air';
+  return JSON.stringify([
+    b.type || '',
+    b.facing || '',
+    b.attached || '',
+    b.powered ? 1 : 0,
+    b.lit ? 1 : 0,
+    b.extended ? 1 : 0,
+    b.power | 0,
+    b.output | 0,
+    b.signal | 0,
+    (b.open || b.props?.open === 'true') ? 1 : 0,
+    b.delay || 0,
+    b.mode || '',
+    b.locked ? 1 : 0,
+    b.kind || '',
+    b.inverted ? 1 : 0,
+    b.triggered ? 1 : 0,
+    b.progress || 0,
+    b.extending ? 1 : 0,
+    b.moved?.type || '',
+    b.props ? Object.entries(b.props).sort(([a], [c]) => a.localeCompare(c)) : null,
+  ]);
+}
+
+function diffSimulatedBlocks(blocksA, blocksB) {
+  const mapA = new Map();
+  const mapB = new Map();
+  for (const b of blocksA || []) if (b?.pos && b.type !== 'air') mapA.set(posStr(b.pos), b);
+  for (const b of blocksB || []) if (b?.pos && b.type !== 'air') mapB.set(posStr(b.pos), b);
+  const coords = [];
+  const seen = new Set();
+  for (const [k, a] of mapA) {
+    seen.add(k);
+    const b = mapB.get(k);
+    if (!b || blockDiffSig(a) !== blockDiffSig(b)) coords.push(a.pos);
+  }
+  for (const [k, b] of mapB) {
+    if (seen.has(k)) continue;
+    coords.push(b.pos);
+  }
+  return coords;
+}
+
+function findFirstTraceDivergence(traceA, traceB) {
+  const n = Math.min(traceA?.length || 0, traceB?.length || 0);
+  for (let i = 0; i < n; i++) {
+    const oa = traceA[i]?.outputs || {};
+    const ob = traceB[i]?.outputs || {};
+    const keys = new Set([...Object.keys(oa), ...Object.keys(ob)]);
+    for (const k of keys) {
+      if ((oa[k] ?? 0) !== (ob[k] ?? 0)) {
+        return { gt: traceA[i].gt ?? i, port: k, baseVal: oa[k] ?? 0, otherVal: ob[k] ?? 0 };
+      }
+    }
+  }
+  return null;
+}
+
+async function runVersionDiff(ticks = 40) {
+  if (!state.circuit) return null;
+  const circuit = state.circuit;
+  const seed = getSelectedWorldSeed();
+  const simFor = async (version, nTicks, schedule, withTrace = false) => {
+    const payload = { circuit, version, ticks: nTicks, trace: withTrace };
+    if (schedule && schedule.length) payload.schedule = schedule;
+    if (seed > 0) {
+      payload.world_seed = seed;
+      payload.bedrock_seed = seed;
+    }
+    return state.engine.callAsync('simulate', payload);
+  };
+
+  const evaluateSchedule = async (schedule) => {
+    const runs = {};
+    for (const v of DIFF_VERSIONS) {
+      runs[v.id] = await simFor(v.id, ticks, schedule, true);
+    }
+    const base = runs[DIFF_VERSIONS[0].id];
+    const results = [];
+    let anyDiv = false;
+    for (const v of DIFF_VERSIONS) {
+      if (v.id === DIFF_VERSIONS[0].id) {
+        results.push({ ...v, baseline: true, diverged: false, firstGt: null, coords: [], outputDiff: null });
+        continue;
+      }
+      const cur = runs[v.id];
+      const traceDiff = findFirstTraceDivergence(base.trace, cur.trace);
+      const finalCoords = diffSimulatedBlocks(base.final_circuit?.blocks, cur.final_circuit?.blocks);
+      const entDiff = (base.entities?.length || 0) !== (cur.entities?.length || 0);
+      const diverged = !!traceDiff || finalCoords.length > 0 || entDiff;
+      if (diverged) anyDiv = true;
+      results.push({
+        ...v,
+        baseline: false,
+        diverged,
+        firstGt: traceDiff ? traceDiff.gt : null,
+        coords: finalCoords,
+        outputDiff: traceDiff,
+        entDiff,
+      });
+    }
+    return { results, anyDiv, schedule };
+  };
+
+  return withBusy('btnDiffVersions', 'Diffing...', async () => {
+    const t0 = performance.now();
+    let evalRes = await evaluateSchedule([]);
+    let autoPulseLabel = '';
+    if (!evalRes.anyDiv && (circuit.inputs || []).length > 0) {
+      const inp = circuit.inputs[0];
+      const pulseVal = (inp.kind === 'analog' || inp.analog) ? 15 : 1;
+      const pulsed = await evaluateSchedule([{ gt: 1, port: inp.name, value: pulseVal }]);
+      if (pulsed.anyDiv) {
+        evalRes = pulsed;
+        autoPulseLabel = ` (with ${inp.name}=${pulseVal} @ GT 1)`;
+      }
+    }
+
+    // Binary-search exact earliest diverging tick for each diverging version
+    const allCoordMap = new Map();
+    let globalFirstGt = null;
+    for (const r of evalRes.results) {
+      if (!r.diverged) continue;
+      let lo = 1;
+      let hi = r.firstGt !== null ? Math.max(1, r.firstGt) : ticks;
+      let bestGt = hi;
+      let bestCoords = r.coords;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const [rb, ro] = await Promise.all([
+          simFor(DIFF_VERSIONS[0].id, mid, evalRes.schedule, false),
+          simFor(r.id, mid, evalRes.schedule, false),
+        ]);
+        const cMid = diffSimulatedBlocks(rb.final_circuit?.blocks, ro.final_circuit?.blocks);
+        const outDiffMid = JSON.stringify(rb.outputs || {}) !== JSON.stringify(ro.outputs || {});
+        const entDiffMid = (rb.entities?.length || 0) !== (ro.entities?.length || 0);
+        if (cMid.length > 0 || outDiffMid || entDiffMid) {
+          bestGt = mid;
+          if (cMid.length > 0) bestCoords = cMid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      r.firstGt = bestGt;
+      if (bestCoords.length) r.coords = bestCoords;
+      if (globalFirstGt === null || bestGt < globalFirstGt) globalFirstGt = bestGt;
+      for (const pos of r.coords) allCoordMap.set(posStr(pos), pos);
+    }
+
+    const elapsedMs = performance.now() - t0;
+    const allCoords = Array.from(allCoordMap.values());
+    state.renderer.setDiffHighlights(allCoords);
+
+    const box = $('versionDiffBox');
+    if (box) {
+      const cardChildren = [
+        h('div', { class: 'vdiff-row' },
+          h('span', { class: 'status', 'data-tone': evalRes.anyDiv ? 'fail' : 'pass' },
+            evalRes.anyDiv ? `Diverged @ GT ${globalFirstGt}` : `All 3 versions match (${ticks} GT)`),
+          h('span', { class: 'meta mono' }, `${elapsedMs.toFixed(1)} ms`)),
+      ];
+      if (autoPulseLabel) {
+        cardChildren.push(h('div', { class: 'hint' }, `Auto-stimulated${autoPulseLabel}`));
+      }
+      for (const r of evalRes.results) {
+        const detail = r.baseline
+          ? 'Baseline'
+          : (r.diverged
+            ? `GT ${r.firstGt}${r.coords.length ? ` · ${plural(r.coords.length, 'block')}` : ''}${r.outputDiff ? ` · ${r.outputDiff.port}: ${r.outputDiff.baseVal} vs ${r.outputDiff.otherVal}` : ''}`
+            : 'Identical');
+        cardChildren.push(h('div', { class: 'vdiff-row' },
+          h('strong', {}, r.label),
+          h('span', { class: 'mono', style: r.diverged ? 'color: var(--fail);' : 'color: var(--dim);' }, detail)));
+      }
+      if (allCoords.length) {
+        const shown = allCoords.slice(0, 12);
+        cardChildren.push(h('div', { class: 'vdiff-coords' },
+          ...shown.map((pos) => h('button', {
+            class: 'sm mono',
+            title: `Focus diverging block at (${fmtPos(pos)})`,
+            onclick: () => {
+              state.renderer.focusBlock(pos);
+              updateInspector(pos);
+            },
+          }, `(${fmtPos(pos)})`)),
+          allCoords.length > shown.length ? h('span', { class: 'meta mono' }, `+${allCoords.length - shown.length} more`) : null));
+      }
+      if (evalRes.anyDiv && globalFirstGt !== null) {
+        const firstDivVer = evalRes.results.find((r) => r.diverged);
+        cardChildren.push(h('div', { class: 'row compact' },
+          h('button', {
+            class: 'sm primary',
+            onclick: guard(() => {
+              const actions = (evalRes.schedule || []).map((s) => ({ gt: s.gt, type: 'set_input', port: s.port, value: s.value }));
+              openCircuit(circuit, { resetCamera: false, actions, seed });
+              seekTimeline(globalFirstGt);
+              state.renderer.setDiffHighlights(allCoords);
+              if (allCoords[0]) state.renderer.focusBlock(allCoords[0]);
+              toast(`Jumped to first diverging tick GT ${globalFirstGt}`);
+            }),
+          }, `Jump to GT ${globalFirstGt}`),
+          firstDivVer ? h('button', {
+            class: 'sm',
+            onclick: guard(() => {
+              state.version = firstDivVer.id;
+              if ($('versionSelect')) $('versionSelect').value = firstDivVer.id;
+              const actions = (evalRes.schedule || []).map((s) => ({ gt: s.gt, type: 'set_input', port: s.port, value: s.value }));
+              openCircuit(circuit, { resetCamera: false, actions, seed });
+              seekTimeline(globalFirstGt);
+              state.renderer.setDiffHighlights(allCoords);
+              toast(`Switched to ${firstDivVer.label} at GT ${globalFirstGt}`);
+            }),
+          }, `View in ${firstDivVer.label}`) : null,
+          h('button', {
+            class: 'sm',
+            onclick: () => { state.renderer.setDiffHighlights([]); toast('Cleared diff highlights'); },
+          }, 'Clear')));
+      }
+      box.hidden = false;
+      box.replaceChildren(h('div', { class: 'vdiff-card' }, ...cardChildren));
+    }
+
+    showVerdict(!evalRes.anyDiv,
+      evalRes.anyDiv ? `Version diff: DIVERGED @ GT ${globalFirstGt}` : `Version diff: IDENTICAL (${ticks} GT)`,
+      ...evalRes.results.map((r) => `${(r.diverged ? 'DIFF' : 'OK  ')}  ${r.label.padEnd(13)} ${r.baseline ? 'baseline' : (r.diverged ? `GT ${r.firstGt} (${plural(r.coords.length, 'block')})` : 'matches')}`));
+    toast(evalRes.anyDiv
+      ? `Version divergence at GT ${globalFirstGt} (${plural(allCoords.length, 'block')} highlighted)`
+      : `Identical across Java 1.21.4, Java 26.1 & Bedrock 1.21 (${ticks} GT)`);
+    return { ...evalRes, firstGt: globalFirstGt, coords: allCoords };
   });
 }
 
@@ -3843,9 +4250,10 @@ function toggleUiTheme() {
   toast(`Interface theme: ${next === 'light' ? 'Light' : 'Dark'}`);
 }
 
-// --- Searchable 60-Template Gallery Modal (Ctrl+K) ---
+// --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'flush_2x2_jeb_door', '3x3_spiral_piston_door', 'shulker_box_unloader_1wide', 'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
     'qc_tree_farm_utf', 'slimestone_mbe_flying_machine',
     'flying_machine_2way', 'slimestone_interleaved_quarry', 'minecraft_piston_door',
@@ -3853,6 +4261,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
     'slimestone_mbe_flying_machine', 'slimestone_interleaved_quarry',
     'flying_machine_2way', 'java_tnt_duper', 'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber',
@@ -3868,12 +4277,47 @@ const GALLERY_CATS = {
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'shulker_box_unloader_1wide',
     'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
     'dropper_item_elevator', 'chest_boat_4hopper_unloader', 'blue_ice_item_highway', 'minecart_station',
     'copper_age_wind_shelf_sorter', 'bedrock_movable_chest', 'portal_chunk_loader_rollercoaster',
     'slimestone_mbe_flying_machine',
   ]),
 };
+
+function updateDynamicUiCounts() {
+  const tplCount = state.allTemplates?.length || 0;
+  if (tplCount > 0) {
+    const btnT = $('btnTemplates');
+    if (btnT) {
+      btnT.title = `Browse all ${tplCount} templates (Ctrl+K)`;
+      btnT.setAttribute('aria-label', `Browse all ${tplCount} templates`);
+    }
+    const mobT = $('mobileTemplatesLabel');
+    if (mobT) mobT.textContent = `Template gallery (${tplCount})`;
+    const scT = $('scTemplatesRow');
+    if (scT) scT.textContent = `Browse all ${tplCount} templates`;
+    const galCnt = $('tplGalleryCount');
+    if (galCnt && !state.tplGalleryQuery && state.tplGalleryCat === 'all') {
+      galCnt.textContent = `${tplCount} templates`;
+    }
+  }
+  const blkCount = getBlockCatalog().length || 0;
+  if (blkCount > 0) {
+    const fmt = blkCount.toLocaleString();
+    const moreBtn = $('btnMoreBlocks');
+    if (moreBtn) {
+      moreBtn.title = `Browse all ${fmt} Minecraft blocks (B)`;
+      moreBtn.setAttribute('aria-label', `All ${fmt} Minecraft blocks`);
+    }
+    const bSearch = $('blockSearchInput');
+    if (bSearch) bSearch.placeholder = `Search ${fmt} Minecraft blocks...`;
+    const bCnt = $('blockBrowserCount');
+    if (bCnt && !bCnt.textContent.trim()) bCnt.textContent = `${fmt} blocks`;
+    const scB = $('scBlocksRow');
+    if (scB) scB.textContent = `Open ${fmt}-block creative browser`;
+  }
+}
 
 function classifyTemplate(name) {
   if (GALLERY_CATS.world.has(name)) return 'World Logic';
@@ -4283,6 +4727,13 @@ function wireViewport() {
     setPanelVisible(true);
     selectTab($('tabbtn-code'));
   });
+  if ($('btnQuickDiff')) {
+    $('btnQuickDiff').onclick = guard(async () => {
+      setPanelVisible(true);
+      selectTab($('tabbtn-ai'));
+      await runVersionDiff();
+    });
+  }
 
   // 1,090-Block Searchable Creative Browser
   $('blockMenu').addEventListener('beforetoggle', (e) => {
@@ -4321,6 +4772,8 @@ function wireViewport() {
   };
 
   $('btnRotateBlock').onclick = () => rotatePlaceFacing();
+  if ($('btnUndoBuild')) $('btnUndoBuild').onclick = guard(undoBuildEdit);
+  if ($('btnRedoBuild')) $('btnRedoBuild').onclick = guard(redoBuildEdit);
   buildCompass();
 
   // Files (builds OR Minecraft resource packs .zip/.jar) can be quick-dropped anywhere in the window
@@ -4388,6 +4841,7 @@ function wireTimeline() {
     waveform.reset(false);
     renderTimelineState(false);
   });
+  if ($('btnForkBranch')) $('btnForkBranch').onclick = guard(forkTimelineAtCurrentGt);
   $('btnClearCausal').onclick = guard(() => showCausalEdges([]));
   $('subtickStrip').addEventListener('wheel', (e) => {
     if (!e.deltaY || e.shiftKey) return;
@@ -4528,6 +4982,7 @@ function wireInspector() {
   $('btnVerifySat').onclick = guard(() => runFormalCheck('sat'));
   $('btnVerifyHazards').onclick = guard(() => runFormalCheck('hazards'));
   $('btnVerifyTile').onclick = guard(() => runFormalCheck('tile'));
+  if ($('btnDiffVersions')) $('btnDiffVersions').onclick = guard(() => runVersionDiff());
   $('btnCrossVersion').onclick = guard(() => runFormalCheck('cross'));
   if ($('btnToggleLightOverlayCard')) $('btnToggleLightOverlayCard').onclick = guard(toggleLightOverlayUI);
   if ($('btnAnalyzeWorldLogic')) {
@@ -4537,15 +4992,15 @@ function wireInspector() {
   for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE']) {
     if ($(id)) $(id).onchange = guard(applyWorldEnvironmentChange);
   }
-  if ($('envWorldSeed')) {
-    $('envWorldSeed').onchange = guard(() => {
-      const s = getSelectedWorldSeed();
-      if (state.circuit) {
-        openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: s });
-      }
-      toast(s > 0 ? `World seed set to ${s}` : 'World seed reset to engine default');
-    });
-  }
+  const onSeedInputChange = guard((e) => {
+    const s = setWorldSeedInputs(e.target.value);
+    if (state.circuit) {
+      openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: s });
+    }
+    toast(s > 0 ? `World seed set to ${s}` : 'World seed reset to engine default');
+  });
+  if ($('envWorldSeed')) $('envWorldSeed').onchange = onSeedInputChange;
+  if ($('trialWorldSeed')) $('trialWorldSeed').onchange = onSeedInputChange;
   $('btnHillClimb').onclick = guard(runHillClimbUI);
   $('btnToggleBeforeAfter').onclick = guard(() => showBeforeAfter(!state.showingBefore));
   if ($('btnToggleSpawnProofBefore')) {
@@ -4644,15 +5099,31 @@ function wireKeyboard() {
 
   window.addEventListener('keydown', (e) => {
     usedPointer = false;
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      openTemplateGallery();
-      return;
-    }
-    if (e.ctrlKey || e.altKey || e.metaKey) return;
     const el = document.activeElement;
     const inField = !!el?.matches('textarea, select, input[type="text"], input[type="number"]');
     const openDialog = document.querySelector('dialog[open]');
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'k') {
+        e.preventDefault();
+        openTemplateGallery();
+        return;
+      }
+      if (!inField && !openDialog) {
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          guard(undoBuildEdit)();
+          return;
+        }
+        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          guard(redoBuildEdit)();
+          return;
+        }
+      }
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
 
     if (e.key === 'Escape') {
       if (openDialog || document.querySelector(':popover-open')) return; // the browser closes it
@@ -4764,13 +5235,19 @@ async function boot() {
       toggleSubtickOverlayUI,
       toggleWaveformUI,
       runSeedSweepUI,
+      runVersionDiff,
+      forkTimelineAtCurrentGt,
+      undoBuildEdit,
+      redoBuildEdit,
+      updateDynamicUiCounts,
       waveform,
     };
     state.renderer.resize();
 
-    // Load full 1,087-block Minecraft catalog + compile rsforge.wasm in parallel!
+    // Load full Minecraft catalog + compile rsforge.wasm in parallel!
     onAssetsUpdated(() => {
       refreshVisibleIcons();
+      updateDynamicUiCounts();
       if (state.selectedPos) updateInspector(state.selectedPos, true);
     });
     const [, engine] = await Promise.all([
@@ -4779,6 +5256,7 @@ async function boot() {
     ]);
     state.engine = engine;
     refreshVisibleIcons();
+    updateDynamicUiCounts();
 
     // Detect optional native bridge non-blocking so initial circuit render is never delayed
     $('backendBadge').hidden = true;
@@ -4804,8 +5282,13 @@ async function boot() {
     // Populate templates with clean readable Minecraft names (Technical Benchmarks & Contraptions first!)
     const tpls = state.engine.call('list_templates');
     state.allTemplates = tpls;
+    updateDynamicUiCounts();
     const featured = [
       'minecraft_piston_door',
+      'flush_2x2_jeb_door',
+      '3x3_spiral_piston_door',
+      'shulker_box_unloader_1wide',
+      'calibrated_sculk_freq_decoder',
       'zero_tick_update_order',
       'double_piston_extender',
       'instant_repeater_wire',

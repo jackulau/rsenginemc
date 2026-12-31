@@ -593,21 +593,17 @@ window.addEventListener("resize", () => {{ drawIso(); drawRightChart(); }});
 # ZERO-DEPENDENCY VECTOR SVG & ASCII VISUALIZERS (Isometric 3D + Waveforms)
 # =============================================================================
 
-_PHASE_COLORS: Dict[int, str] = {
-    1: "#38bdf8",  # Phase 1: Input / TileTick
-    2: "#f59e0b",  # Phase 2: BlockEvent / Piston
-    3: "#22c55e",  # Phase 3: Entity / Physics
-    4: "#a855f7",  # Phase 4: Neighbor / Wire Update
-    5: "#f43f5e",  # Phase 5: End / Settle
+PHASE_META: Dict[int, Tuple[str, str]] = {
+    0: ("P0 Input", "#94a3b8"),
+    1: ("P1 TileTick", "#38bdf8"),
+    2: ("P2 BlockEvent", "#f59e0b"),
+    3: ("P3 BlockEntity", "#22c55e"),
+    4: ("P4 Physics", "#a855f7"),
+    5: ("P5 Instant", "#f43f5e"),
 }
 
-_PHASE_LABELS: Dict[int, str] = {
-    1: "P1 TileTick",
-    2: "P2 BlockEvent",
-    3: "P3 Entity",
-    4: "P4 Update",
-    5: "P5 End",
-}
+_PHASE_COLORS: Dict[int, str] = {k: v[1] for k, v in PHASE_META.items()}
+_PHASE_LABELS: Dict[int, str] = {k: v[0] for k, v in PHASE_META.items()}
 
 _WAVE_LANE_COLORS: Tuple[str, ...] = (
     "#22c55e",
@@ -773,6 +769,24 @@ def _block_height_factor(b: Dict[str, Any]) -> float:
     if t in _HALF_BLOCK_TYPES or t.endswith("_slab") or t.endswith("_button"):
         return 0.55
     return 1.0
+
+
+def _is_block_actively_powered(blk: Dict[str, Any]) -> bool:
+    """Return True if a block dict represents an actively powered/emitting redstone state."""
+    t = str(blk.get("type") or "")
+    if t == "redstone_block":
+        return True
+    if t == "torch":
+        return bool(blk.get("lit", True))
+    if t in ("lamp", "copper_bulb"):
+        return bool(blk.get("lit")) or bool(blk.get("powered"))
+    if t == "comparator":
+        return int(blk.get("output") or 0) > 0
+    if t in ("dust", "sculk_sensor", "calibrated_sculk_sensor", "daylight_detector", "target"):
+        return int(blk.get("power") or 0) > 0
+    if t in ("lever", "button", "repeater", "observer", "rail", "note_block") or t.endswith("_pressure_plate") or t.endswith("_button"):
+        return bool(blk.get("powered")) or int(blk.get("power") or 0) > 0
+    return False
 
 
 def render_isometric_svg(
@@ -960,10 +974,11 @@ def render_isometric_svg(
                     f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{txt}</text>'
                 )
 
-    # Dashed cyan Java QC/BUD links
-    qc_elems: List[str] = []
+    # Dashed Java QC/BUD links: bright cyan (#22d3ee) when live QC-powered, muted slate (#64748b) when unpowered BUD-potential
+    qc_live_elems: List[str] = []
+    qc_bud_elems: List[str] = []
     if qc_links and version.lower() != "bedrock_1_21":
-        qc_pairs: Set[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = set()
+        qc_pairs: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], bool] = {}
         qc_offsets = ((0, 1, 0), (0, 2, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1))
         adj6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
         for dst_pos, dst_blk in pos_to_blk.items():
@@ -977,15 +992,18 @@ def render_isometric_svg(
                     continue
                 st = str(src_blk.get("type") or "")
                 is_qc_src = st in _QC_SOURCE_TYPES
+                is_live = _is_block_actively_powered(src_blk) if is_qc_src else False
                 if not is_qc_src and st in ("solid", "stone", "smooth_stone", "cobblestone", "deepslate"):
                     # Solid block above piston that itself touches a redstone power component
                     for ax, ay, az in adj6:
                         nb = pos_to_blk.get((src_pos[0] + ax, src_pos[1] + ay, src_pos[2] + az))
                         if nb is not None and str(nb.get("type") or "") in _QC_SOURCE_TYPES:
                             is_qc_src = True
-                            break
+                            if _is_block_actively_powered(nb):
+                                is_live = True
                 if is_qc_src:
-                    qc_pairs.add((src_pos, dst_pos))
+                    pair = (src_pos, dst_pos)
+                    qc_pairs[pair] = qc_pairs.get(pair, False) or is_live
         if subticks:
             for ev in subticks:
                 detail = f"{ev.get('kind', '')} {ev.get('detail', '')}".lower()
@@ -995,8 +1013,8 @@ def render_isometric_svg(
                         dst_p = (int(ep[0]), int(ep[1]), int(ep[2]))
                         for cp in ev.get("causes") or []:
                             if cp and len(cp) == 3:
-                                qc_pairs.add(((int(cp[0]), int(cp[1]), int(cp[2])), dst_p))
-        for src_pos, dst_pos in sorted(qc_pairs):
+                                qc_pairs[((int(cp[0]), int(cp[1]), int(cp[2])), dst_p)] = True
+        for (src_pos, dst_pos), is_live in sorted(qc_pairs.items()):
             p1 = top_centers.get(src_pos)
             p2 = top_centers.get(dst_pos)
             if p1 is None:
@@ -1007,13 +1025,19 @@ def render_isometric_svg(
                 p2 = (sx2, sy2 + tile_h - bh2)
             mx = (p1[0] + p2[0]) * 0.5
             my = (p1[1] + p2[1]) * 0.5
-            qc_elems.append(
-                f'<line x1="{_fmt_num(p1[0])}" y1="{_fmt_num(p1[1])}" x2="{_fmt_num(p2[0])}" y2="{_fmt_num(p2[1])}"/>'
-            )
-            if show_labels:
-                qc_elems.append(
-                    f'<text class="qcl" x="{_fmt_num(mx)}" y="{_fmt_num(my - 2)}">QC</text>'
-                )
+            line_svg = f'<line x1="{_fmt_num(p1[0])}" y1="{_fmt_num(p1[1])}" x2="{_fmt_num(p2[0])}" y2="{_fmt_num(p2[1])}"/>'
+            if is_live:
+                qc_live_elems.append(line_svg)
+                if show_labels:
+                    qc_live_elems.append(
+                        f'<text class="qcl" x="{_fmt_num(mx)}" y="{_fmt_num(my - 2)}">QC</text>'
+                    )
+            else:
+                qc_bud_elems.append(line_svg)
+                if show_labels:
+                    qc_bud_elems.append(
+                        f'<text class="budl" x="{_fmt_num(mx)}" y="{_fmt_num(my - 2)}">BUD</text>'
+                    )
 
     # Port badges (IN / OUT)
     badge_elems: List[str] = []
@@ -1102,6 +1126,7 @@ def render_isometric_svg(
         ".sb{fill:#0b101b;font:700 8px ui-monospace,monospace;text-anchor:middle}",
         ".ent{fill:#f9a8d4;font:600 8.5px ui-monospace,monospace;text-anchor:middle}",
         ".qcl{fill:#22d3ee;font:700 8px ui-monospace,monospace;text-anchor:middle;stroke:none}",
+        ".budl{fill:#94a3b8;font:700 7.5px ui-monospace,monospace;text-anchor:middle;stroke:none}",
         ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}",
     ]
     for color, cname in color_classes.items():
@@ -1122,8 +1147,10 @@ def render_isometric_svg(
         ("#86efac", "Piston"),
         ("#facc15", "Lamp"),
     ]
-    if qc_elems:
-        legend_swatches.append(("#22d3ee", "QC/BUD"))
+    if qc_live_elems:
+        legend_swatches.append(("#22d3ee", "QC Live"))
+    if qc_bud_elems:
+        legend_swatches.append(("#64748b", "BUD"))
     for pnum in sorted(used_phases):
         legend_swatches.append((_PHASE_COLORS.get(pnum, "#38bdf8"), _PHASE_LABELS.get(pnum, f"P{pnum}")))
 
@@ -1153,10 +1180,16 @@ def render_isometric_svg(
     )
     if label_elems:
         parts.append("<g>" + "".join(label_elems) + "</g>")
-    if qc_elems:
+    if qc_bud_elems:
         parts.append(
-            '<g stroke="#22d3ee" stroke-dasharray="4 3" stroke-width="1.5" fill="none" stroke-linecap="round">'
-            + "".join(qc_elems)
+            '<g stroke="#64748b" stroke-dasharray="3 3" stroke-width="1.1" opacity="0.72" fill="none" stroke-linecap="round">'
+            + "".join(qc_bud_elems)
+            + "</g>"
+        )
+    if qc_live_elems:
+        parts.append(
+            '<g stroke="#22d3ee" stroke-dasharray="4 3" stroke-width="1.6" fill="none" stroke-linecap="round">'
+            + "".join(qc_live_elems)
             + "</g>"
         )
     if entity_elems:
@@ -1293,11 +1326,11 @@ def render_waveform_svg(
                 continue
             bx = _x_at(idx)
             active_phases = sorted(int(pk) for pk, cnt in pmap.items() if int(cnt) > 0)
-            for j, pnum in enumerate(active_phases[:5]):
+            for j, pnum in enumerate(active_phases[:6]):
                 pcol = _PHASE_COLORS.get(pnum, "#38bdf8")
-                px_pip = bx + 3.0 + j * 4.5
+                px_pip = bx + 2.5 + j * 4.0
                 pip_elems.append(
-                    f'<circle cx="{_fmt_num(px_pip)}" cy="{_fmt_num(strip_y)}" r="2.2" fill="{pcol}"/>'
+                    f'<circle cx="{_fmt_num(px_pip)}" cy="{_fmt_num(strip_y)}" r="2.1" fill="{pcol}"/>'
                 )
 
     # Channel rows
@@ -1365,18 +1398,18 @@ def render_waveform_svg(
             f'<text class="t2" x="{_fmt_num(pad_l)}" y="{_fmt_num(plot_top + 18)}">No channels recorded</text>'
         )
 
-    # Footer Phase 1-5 legend
+    # Footer Phase 0-5 legend
     leg_elems: List[str] = []
     lx = 12.0
     ly = total_h - 8.0
-    for pnum in (1, 2, 3, 4, 5):
+    for pnum in (0, 1, 2, 3, 4, 5):
         pcol = _PHASE_COLORS[pnum]
         plbl = _PHASE_LABELS[pnum]
         leg_elems.append(
             f'<circle cx="{_fmt_num(lx + 4)}" cy="{_fmt_num(ly - 3)}" r="3" fill="{pcol}"/>'
             f'<text class="leg" x="{_fmt_num(lx + 10)}" y="{_fmt_num(ly)}">{plbl}</text>'
         )
-        lx += 20.0 + len(plbl) * 5.8
+        lx += 16.0 + len(plbl) * 5.6
 
     hdr_title = str(title or "Redstone Logic Analyzer Waveform")
     hdr_meta = f"GT {gt_start}..{gt_start + span_ticks} | {len(ch_names)} channels"
@@ -1410,3 +1443,314 @@ def render_waveform_svg(
     parts.append("<g>" + "".join(leg_elems) + "</g>")
     parts.append("</svg>")
     return "\n".join(parts)
+
+
+_DIR_ARROW: Dict[str, str] = {
+    "north": "^",
+    "south": "v",
+    "east": ">",
+    "west": "<",
+    "up": "^",
+    "down": "v",
+}
+
+
+def _block_slice_token(blk: Dict[str, Any], *, waterlogged: bool = False, show_state: bool = True) -> Tuple[str, str]:
+    """Return `(compact_token, legend_description)` for a block in `render_slice_ascii`."""
+    t = str(blk.get("type") or "")
+    facing = str(blk.get("facing") or "")
+    arrow = _DIR_ARROW.get(facing, "")
+
+    if t == "dust":
+        p = max(0, min(15, int(blk.get("power") or 0)))
+        tok = f"D{p:X}" if show_state else "DU"
+        desc = "redstone_dust (D0..DF power)" if show_state else "redstone_dust"
+    elif t == "repeater":
+        delay = max(1, min(4, int(blk.get("delay") or 1)))
+        tok = f"R{delay}{arrow or '>'}"
+        desc = "repeater (R<delay><dir>)"
+    elif t == "comparator":
+        out = max(0, min(15, int(blk.get("output") or 0)))
+        if show_state and out > 0:
+            tok = f"C{out:X}"
+        else:
+            tok = "C-" if blk.get("mode") == "subtract" else "C="
+        desc = "comparator (C=/C-/C1..CF)"
+    elif t in ("piston", "sticky_piston"):
+        ext = bool(blk.get("extended"))
+        if show_state and ext:
+            tok = f"P{arrow or '^'}"
+            desc = "extended_piston (P<dir>)"
+        elif t == "sticky_piston":
+            tok = f"S{arrow or '^'}"
+            desc = "sticky_piston (S<dir>)"
+        else:
+            tok = f"p{arrow or '^'}"
+            desc = "piston (p<dir>)"
+    elif t == "piston_head":
+        tok, desc = "PH", "piston_head"
+    elif t == "moving_piston":
+        tok, desc = "MP", "moving_piston"
+    elif t == "observer":
+        tok = "O*" if (show_state and blk.get("powered")) else "OB"
+        desc = "observer (OB / O* powered)"
+    elif t == "torch":
+        tok = "T*" if (not show_state or blk.get("lit", True)) else "T."
+        desc = "redstone_torch (T* lit / T. off)"
+    elif t == "hopper":
+        tok = f"H{arrow or 'v'}"
+        desc = "hopper (H<dir>)"
+    elif t == "dropper":
+        tok, desc = "DR", "dropper"
+    elif t == "dispenser":
+        tok, desc = "DS", "dispenser"
+    elif t == "lever":
+        tok = "L*" if (show_state and blk.get("powered")) else "LV"
+        desc = "lever (LV / L* on)"
+    elif t == "button" or t.endswith("_button"):
+        tok = "B*" if (show_state and blk.get("powered")) else "BT"
+        desc = "button (BT / B* pressed)"
+    elif t == "lamp":
+        tok = "L#" if (show_state and blk.get("lit")) else "LM"
+        desc = "redstone_lamp (LM / L# lit)"
+    elif t == "copper_bulb":
+        tok = "K#" if (show_state and blk.get("lit")) else "KB"
+        desc = "copper_bulb (KB / K# lit)"
+    elif t == "redstone_block":
+        tok, desc = "RB", "redstone_block"
+    elif t in ("slime", "slime_block"):
+        tok, desc = "SL", "slime_block"
+    elif t in ("honey", "honey_block"):
+        tok, desc = "HN", "honey_block"
+    elif t == "obsidian":
+        tok, desc = "OX", "obsidian"
+    elif t == "glazed_terracotta":
+        tok, desc = "GT", "glazed_terracotta"
+    elif t == "target":
+        tok, desc = "TG", "target"
+    elif t == "glowstone":
+        tok, desc = "GL", "glowstone"
+    elif t == "glass":
+        tok, desc = "GS", "glass"
+    elif t == "top_slab" or t.endswith("_slab"):
+        tok, desc = "TS", "top_slab"
+    elif t == "trapdoor" or t.endswith("_trapdoor"):
+        tok = "To" if (show_state and blk.get("open")) else "TD"
+        desc = "trapdoor (TD closed / To open)"
+    elif t == "rail" or t.endswith("_rail"):
+        tok = "R*" if (show_state and blk.get("powered")) else "RL"
+        desc = "rail (RL / R* powered)"
+    elif t == "note_block":
+        tok, desc = "NB", "note_block"
+    elif t == "tnt":
+        tok, desc = "TN", "tnt"
+    elif t == "water":
+        tok, desc = "WT", "water"
+    elif t == "bubble_column":
+        tok, desc = "BC", "bubble_column"
+    elif t == "lava":
+        tok, desc = "LA", "lava"
+    elif t in ("sand", "red_sand"):
+        tok, desc = "SD", "sand"
+    elif t == "gravel":
+        tok, desc = "GV", "gravel"
+    elif t in ("sculk_sensor", "calibrated_sculk_sensor"):
+        tok, desc = "SC", t
+    elif t == "daylight_detector":
+        tok, desc = "DD", "daylight_detector"
+    elif t == "container":
+        ck = str(blk.get("kind") or "")
+        if "shulker" in ck:
+            tok, desc = "SB", "shulker_box"
+        elif "chest" in ck:
+            tok, desc = "CH", ck
+        elif "furnace" in ck or ck == "smoker":
+            tok, desc = "FN", ck
+        elif ck == "crafter":
+            tok, desc = "CR", "crafter"
+        elif ck == "shelf":
+            tok, desc = "SH", "shelf"
+        elif ck == "lectern":
+            tok, desc = "LC", "lectern"
+        else:
+            tok, desc = "CN", ck or "container"
+    elif t in ("solid", "stone", "smooth_stone", "cobblestone", "deepslate") or t.endswith("_wool") or t.endswith("_planks"):
+        tok, desc = "##", "solid_block"
+    elif "shulker" in t:
+        tok, desc = "SB", t
+    elif "chest" in t:
+        tok, desc = "CH", t
+    elif "furnace" in t:
+        tok, desc = "FN", t
+    else:
+        clean = t.replace("minecraft:", "")
+        tok = (clean[:2].upper() if clean else "??")
+        desc = clean or "unknown"
+
+    if waterlogged:
+        tok = (tok[:2] + "~") if len(tok) >= 2 else (tok + "~")
+        desc = f"{desc} (WL/~ waterlogged)"
+    return tok, desc
+
+
+def render_slice_ascii(
+    circuit_or_state: Any,
+    axis: str = "y",
+    layers: Optional[Sequence[int]] = None,
+    bounds: Optional[Any] = None,
+    show_state: bool = True,
+) -> Dict[str, Any]:
+    """Slice a 3D circuit or live simulation/timeline state along `'y'`, `'x'`, or `'z'` into crisp LLM-friendly ASCII + structured cells."""
+    if hasattr(circuit_or_state, "to_dict") and callable(circuit_or_state.to_dict):
+        data = circuit_or_state.to_dict()
+    elif isinstance(circuit_or_state, dict):
+        data = circuit_or_state
+    else:
+        raise TypeError(f"Expected circuit/state dict or CircuitBuilder, got {type(circuit_or_state).__name__}")
+
+    ax = str(axis or "y").strip().lower()
+    if ax not in ("x", "y", "z"):
+        raise ValueError(f"Invalid slice axis '{axis}'; expected 'x', 'y', or 'z'.")
+
+    # Support circuit dict, simulate() output (final_circuit), or timeline state (blocks at top level)
+    if "blocks" in data:
+        raw_blocks = list(data.get("blocks") or [])
+        wl_raw = list(data.get("waterlogged") or [])
+    elif isinstance(data.get("final_circuit"), dict):
+        fc = data["final_circuit"]
+        raw_blocks = list(fc.get("blocks") or [])
+        wl_raw = list(fc.get("waterlogged") or [])
+    elif isinstance(data.get("state"), dict):
+        st = data["state"]
+        raw_blocks = list(st.get("blocks") or [])
+        wl_raw = list(st.get("waterlogged") or [])
+    else:
+        raw_blocks = []
+        wl_raw = []
+
+    wl_set: Set[Tuple[int, int, int]] = set()
+    for wp in wl_raw:
+        if wp and len(wp) >= 3:
+            wl_set.add((int(wp[0]), int(wp[1]), int(wp[2])))
+
+    bmin: Optional[Tuple[int, int, int]] = None
+    bmax: Optional[Tuple[int, int, int]] = None
+    if bounds is not None:
+        if isinstance(bounds, dict) and "min" in bounds and "max" in bounds:
+            p0, p1 = bounds["min"], bounds["max"]
+        else:
+            p0, p1 = bounds[0], bounds[1]
+        bmin = (min(int(p0[0]), int(p1[0])), min(int(p0[1]), int(p1[1])), min(int(p0[2]), int(p1[2])))
+        bmax = (max(int(p0[0]), int(p1[0])), max(int(p0[1]), int(p1[1])), max(int(p0[2]), int(p1[2])))
+
+    bmap: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for b in raw_blocks:
+        pos = b.get("pos")
+        if not pos or len(pos) < 3:
+            continue
+        pt = (int(pos[0]), int(pos[1]), int(pos[2]))
+        if bmin is not None and bmax is not None:
+            if not (bmin[0] <= pt[0] <= bmax[0] and bmin[1] <= pt[1] <= bmax[1] and bmin[2] <= pt[2] <= bmax[2]):
+                continue
+        if b.get("waterlogged") is True or (isinstance(b.get("props"), dict) and b["props"].get("waterlogged") == "true"):
+            wl_set.add(pt)
+        bmap[pt] = b
+
+    if not bmap:
+        return {
+            "axis": ax,
+            "bounds": {"min": [0, 0, 0], "max": [0, 0, 0]},
+            "layers": [],
+            "legend": {},
+            "cells": [],
+            "ascii": f"(empty slice on axis={ax})",
+        }
+
+    xs = [p[0] for p in bmap]
+    ys = [p[1] for p in bmap]
+    zs = [p[2] for p in bmap]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    min_z, max_z = min(zs), max(zs)
+
+    if ax == "y":
+        avail_layers = sorted(set(ys))
+        col_axis, row_axis = "X", "Z"
+        col_vals = list(range(min_x, max_x + 1))
+        row_vals = list(range(min_z, max_z + 1))
+    elif ax == "x":
+        avail_layers = sorted(set(xs))
+        col_axis, row_axis = "Z", "Y"
+        col_vals = list(range(min_z, max_z + 1))
+        row_vals = list(range(max_y, min_y - 1, -1))
+    else:
+        avail_layers = sorted(set(zs))
+        col_axis, row_axis = "X", "Y"
+        col_vals = list(range(min_x, max_x + 1))
+        row_vals = list(range(max_y, min_y - 1, -1))
+
+    if layers is not None:
+        layer_list = [int(lv) for lv in layers]
+    else:
+        layer_list = avail_layers
+
+    used_legend: Dict[str, str] = {}
+    cells: List[Dict[str, Any]] = []
+    out_lines: List[str] = []
+    has_any_wl = False
+
+    col_hdr = " ".join(f"{c:>3}" for c in col_vals)
+    row_lbl_w = max(3, max((len(str(r)) for r in row_vals), default=2) + 2)
+
+    for lv in layer_list:
+        out_lines.append(f"=== {ax.upper()}={lv} ({col_axis} cols, {row_axis} rows) ===")
+        out_lines.append(f"{' ' * row_lbl_w} {col_hdr}")
+        for rv in row_vals:
+            row_toks: List[str] = []
+            for cv in col_vals:
+                if ax == "y":
+                    pt = (cv, lv, rv)
+                elif ax == "x":
+                    pt = (lv, rv, cv)
+                else:
+                    pt = (cv, rv, lv)
+                blk = bmap.get(pt)
+                if blk is None:
+                    row_toks.append("  .")
+                    continue
+                is_wl = pt in wl_set
+                if is_wl:
+                    has_any_wl = True
+                tok, desc = _block_slice_token(blk, waterlogged=is_wl, show_state=show_state)
+                used_legend.setdefault(tok, desc)
+                row_toks.append(f"{tok:>3}")
+                cell: Dict[str, Any] = {"pos": [pt[0], pt[1], pt[2]], "token": tok, "type": blk.get("type")}
+                if is_wl:
+                    cell["waterlogged"] = True
+                if show_state:
+                    st_info = {
+                        k: v
+                        for k, v in blk.items()
+                        if k not in ("pos", "type") and v not in (False, 0, None, "")
+                    }
+                    if st_info:
+                        cell["state"] = st_info
+                cells.append(cell)
+            rlbl = f"{row_axis}{rv}".rjust(row_lbl_w)
+            out_lines.append(f"{rlbl} {' '.join(row_toks)}")
+
+    if has_any_wl:
+        used_legend.setdefault("WL", "~ suffix marks waterlogged block")
+
+    if used_legend:
+        leg_str = ", ".join(f"{k}={v}" for k, v in list(used_legend.items())[:18])
+        out_lines.append(f"Legend: {leg_str}")
+
+    return {
+        "axis": ax,
+        "bounds": {"min": [min_x, min_y, min_z], "max": [max_x, max_y, max_z]},
+        "layers": layer_list,
+        "legend": used_legend,
+        "cells": cells,
+        "ascii": "\n".join(out_lines),
+    }

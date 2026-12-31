@@ -146,7 +146,7 @@
     <div class="sep"></div>
 
     <select id="templateSelect" class="topbar-select" title="Circuit template" aria-label="Circuit template"></select>
-    <button id="btnTemplates" class="ghost icon-only" aria-label="Browse all 64 templates" title="Browse all 64 templates (Ctrl+K)">
+    <button id="btnTemplates" class="ghost icon-only" aria-label="Browse all templates" title="Browse all templates (Ctrl+K)">
       <svg class="i"><use href="#i-search" /></svg>
     </button>
     <select id="versionSelect" class="topbar-select desktop-only" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
@@ -214,7 +214,7 @@
       <svg class="i"><use href="#i-more" /></svg>
     </button>
     <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
-      <button data-mobile="templates"><span>Template gallery (64)</span><code>Ctrl+K</code></button>
+      <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
       <button data-mobile="import"><span>Import / Quick drop</span><code>files</code></button>
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
@@ -257,20 +257,34 @@
           <button id="btnQuickCode" class="hud-btn" title="Convert this build to human-readable code (Plain English, Python, JS, Verilog, Build DSL)">
             <svg class="i i-sm"><use href="#i-code" /></svg><span>Code</span>
           </button>
+          <button id="btnQuickDiff" class="hud-btn" title="Spec-free diff across Java 1.21.4, Java 26.1 &amp; Bedrock 1.21 to catch version divergences">
+            <svg class="i i-sm"><use href="#i-branch" /></svg><span>Diff versions</span>
+          </button>
         </div>
       </div>
       <div class="hud-row" id="hudInputs" role="group" aria-label="Inputs"></div>
       <div class="hud-row" id="hudOutputs" role="group" aria-label="Outputs"></div>
+      <div class="phase-legend" id="phaseLegend" hidden role="note" aria-label="Sub-tick execution phases">
+        <span class="phase-pill p0"><i></i>P0 Input</span>
+        <span class="phase-pill p1"><i></i>P1 TileTick</span>
+        <span class="phase-pill p2"><i></i>P2 BlockEvent</span>
+        <span class="phase-pill p3"><i></i>P3 BlockEntity</span>
+        <span class="phase-pill p4"><i></i>P4 Physics</span>
+        <span class="phase-pill p5"><i></i>P5 Instant</span>
+        <span class="phase-pill pqc"><i></i>QC/BUD</span>
+      </div>
     </div>
 
     <div class="build-banner" id="buildBanner" hidden>
       <span id="buildBannerText">Placing Smooth stone</span>
       <button id="btnRotateBlock" class="sm" title="Rotate placement direction (R)">Rotate (R)</button>
+      <button id="btnUndoBuild" class="sm" disabled title="Undo last block edit (Ctrl+Z)">Undo</button>
+      <button id="btnRedoBuild" class="sm" disabled title="Redo block edit (Ctrl+Y / Ctrl+Shift+Z)">Redo</button>
     </div>
 
     <div class="hotbar" id="hotbar" role="group" aria-label="Block hotbar">
       <div class="hotbar-slots" id="hotbarSlots"></div>
-      <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all 1,090 Minecraft blocks (B)">
+      <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all Minecraft blocks (B)">
         <svg class="i"><use href="#i-grid" /></svg>
       </button>
     </div>
@@ -278,9 +292,9 @@
       <div class="bb-head">
         <div class="bb-search-wrap">
           <svg class="i i-sm"><use href="#i-search" /></svg>
-          <input type="text" id="blockSearchInput" class="bb-search" placeholder="Search 1,090 Minecraft blocks..." spellcheck="false" autocomplete="off" aria-label="Search Minecraft blocks" />
+          <input type="text" id="blockSearchInput" class="bb-search" placeholder="Search Minecraft blocks..." spellcheck="false" autocomplete="off" aria-label="Search Minecraft blocks" />
         </div>
-        <span id="blockBrowserCount" class="bb-count mono">1,090</span>
+        <span id="blockBrowserCount" class="bb-count mono"></span>
       </div>
       <div class="bb-cats" id="blockCatTabs" role="tablist" aria-label="Block categories">
         <button data-cat="all" aria-selected="true">All</button>
@@ -348,6 +362,7 @@
         <select id="branchSelect" class="mono" aria-label="Timeline branch"></select>
       </label>
 
+      <button id="btnForkBranch" class="ghost" hidden aria-label="Fork timeline branch" title="Fork a new Git-style timeline branch from the current tick"><svg class="i"><use href="#i-branch" /></svg><span class="lbl">Fork</span></button>
       <button id="btnClearCausal" class="ghost" aria-label="Clear traces" title="Clear trace lines from the viewport"><svg class="i"><use href="#i-x" /></svg><span class="lbl">Clear traces</span></button>
       <button id="btnWaveform" class="ghost" aria-pressed="false" aria-label="Logic Analyzer waveform" title="Toggle Logic Analyzer waveform (G)"><svg class="i"><use href="#i-wave" /></svg><span class="lbl">Wave</span></button>
     </div>
@@ -622,6 +637,7 @@
 
         <div class="row between">
           <label class="field"><span>Replicas</span><input type="number" id="trialReplicas" class="num" value="1" min="1" max="64" title="Repeat the suite with different seeds" /></label>
+          <label class="field"><span>Seed</span><input type="number" id="trialWorldSeed" class="num mono" value="0" min="0" step="1" title="Deterministic world_seed synced with Environment Seed (0 = default)" /></label>
           <button id="btnPlayTrialLive" title="Replay this scenario live in the 3D viewport from tick 0">Watch 3D</button>
         </div>
         <div class="row equal">
@@ -649,9 +665,11 @@
           <button id="btnVerifySat">SAT proof</button>
           <button id="btnVerifyHazards">Hazards</button>
           <button id="btnVerifyTile">Tileable</button>
-          <button id="btnCrossVersion" class="wide">Compare 12 versions</button>
+          <button id="btnDiffVersions" class="wide primary" title="Simulate 40 GT across Java 1.21.4, Java 26.1 &amp; Bedrock 1.21 without needing a Boolean spec">Diff versions (no spec)</button>
+          <button id="btnCrossVersion" class="wide">Compare 12 versions (spec)</button>
         </div>
-        <pre class="log-box" id="verifyOutput">Choose a check to run it against the spec.</pre>
+        <div id="versionDiffBox" hidden></div>
+        <pre class="log-box" id="verifyOutput">Choose a check to run it against the spec, or click Diff versions for a spec-free Java vs Bedrock check.</pre>
       </section>
 
       <section class="card">
@@ -659,7 +677,7 @@
           <h2>Lighting &amp; Spawning</h2>
           <button id="btnToggleLightOverlayCard" class="sm" aria-pressed="false" title="Toggle 3D light &amp; mob-spawning overlay">Toggle 3D overlay</button>
         </div>
-        <div class="row">
+        <div class="row env-select-row">
           <select id="envTimeOfDay" class="grow" aria-label="Time of day" title="Time of day">
             <option value="6000" selected>Noon</option>
             <option value="12800">Dusk</option>
@@ -783,19 +801,19 @@
   </aside>
 </div>
 
-<!-- SEARCHABLE 64-TEMPLATE GALLERY MODAL (Ctrl+K) -->
+<!-- SEARCHABLE TEMPLATE GALLERY MODAL (Ctrl+K) -->
 <dialog id="templateGalleryModal" class="modal modal-wide" aria-label="Circuit template gallery">
   <div class="modal-head">
     <div class="modal-title-wrap">
       <h2>Template gallery</h2>
-      <span id="tplGalleryCount" class="meta mono">64 templates</span>
+      <span id="tplGalleryCount" class="meta mono">templates</span>
     </div>
     <button id="btnCloseTplGallery" class="ghost icon-only" aria-label="Close template gallery"><svg class="i"><use href="#i-x" /></svg></button>
   </div>
   <div class="modal-body">
     <div class="bb-search-wrap">
       <svg class="i i-sm"><use href="#i-search" /></svg>
-      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 64 builds (e.g. jeb door, 0-tick, dpe, instant wire, feed tape, tree farm, flying, mbe, creeper, pearl)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
+      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter templates (e.g. jeb door, spiral, shulker, sculk, 0-tick, dpe, flying, mbe, pearl)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
     </div>
     <div class="bb-cats" id="tplGalleryCats" role="tablist" aria-label="Template categories">
       <button data-cat="all" aria-selected="true">All</button>
@@ -876,8 +894,9 @@
       <div class="sc-row"><span>Play / Pause simulation</span><kbd>Space</kbd></div>
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
       <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
-      <div class="sc-row"><span>Browse all 64 templates</span><kbd>Ctrl+K</kbd></div>
-      <div class="sc-row"><span>Open 1,090-block creative browser</span><kbd>B</kbd></div>
+      <div class="sc-row"><span id="scTemplatesRow">Browse all templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
+      <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
       <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd></span></div>
       <div class="sc-row"><span>Rotate placement direction</span><kbd>R</kbd></div>

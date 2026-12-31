@@ -351,3 +351,79 @@ pub fn run_drc_fast(circuit: &Circuit, version: MinecraftVersion, fail_fast: boo
         issues: Vec::new(),
     }
 }
+
+/// O(1) incremental local DRC check for hill-climbing candidates whose parent already had 0 DRC errors!
+/// Since every DRC rule in `run_drc_fast` depends strictly on `{pos} U N6(pos)`, checking only the
+/// mutated positions in `touched` and their 6 immediate neighbors is 100% mathematically equivalent to `run_drc_fast`!
+#[inline]
+pub fn has_drc_error_local(circuit: &Circuit, version: MinecraftVersion, touched: &[Pos]) -> bool {
+    let rules = version.rules();
+    let check_pos = |pos: Pos| -> bool {
+        let Some(blk) = circuit.blocks.get(&pos) else {
+            return false;
+        };
+        if blk.check_version_support(rules).is_err() {
+            return true;
+        }
+        match blk {
+            Block::Dust { .. }
+            | Block::Repeater { .. }
+            | Block::Comparator { .. }
+            | Block::Rail { .. }
+            | Block::PressurePlate { .. } => {
+                if !get_block(&circuit.blocks, pos.offset(Dir::Down)).has_sturdy_top_in(rules) {
+                    return true;
+                }
+                if let Block::Repeater { facing, delay, .. } = blk {
+                    if !facing.is_horizontal() || *delay < 1 || *delay > 4 {
+                        return true;
+                    }
+                }
+                if let Block::Comparator { facing, .. } = blk {
+                    if !facing.is_horizontal() {
+                        return true;
+                    }
+                }
+                false
+            }
+            Block::Torch { attached, .. } => {
+                if *attached == Dir::Up {
+                    return true;
+                }
+                let sup = get_block(&circuit.blocks, pos.offset(*attached));
+                let ok = if *attached == Dir::Down {
+                    sup.has_sturdy_top_in(rules)
+                } else {
+                    sup.has_sturdy_face_in(attached.opposite(), rules)
+                };
+                !ok
+            }
+            Block::Lever { attached, .. } | Block::Button { attached, .. } => {
+                let sup = get_block(&circuit.blocks, pos.offset(*attached));
+                let ok = if *attached == Dir::Down {
+                    sup.has_sturdy_top_in(rules)
+                } else {
+                    sup.has_sturdy_face_in(attached.opposite(), rules)
+                };
+                !ok
+            }
+            Block::Piston { facing, extended: true, .. } => {
+                !matches!(get_block(&circuit.blocks, pos.offset(*facing)), Block::PistonHead { .. })
+            }
+            Block::Hopper { facing: Dir::Up, .. } => true,
+            _ => false,
+        }
+    };
+
+    for &p in touched {
+        if check_pos(p) {
+            return true;
+        }
+        for d in Dir::ALL {
+            if check_pos(p.offset(d)) {
+                return true;
+            }
+        }
+    }
+    false
+}

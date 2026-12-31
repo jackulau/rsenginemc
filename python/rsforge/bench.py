@@ -51,6 +51,7 @@ def run_wasm_bench(repo_root: Optional[Path] = None, quick: bool = False) -> Lis
     if not wasm_path.exists() or not node_bin:
         return []
     ticks = 200_000 if quick else 500_000
+    v_ticks = 2_000 if quick else 10_000
     script = f"""
 import fs from 'fs';
 const bytes = fs.readFileSync({json.dumps(str(wasm_path))});
@@ -76,10 +77,20 @@ const jc = rpc('jit_compile', {{ circuit: pipe, version: 'java_1_21' }});
 const t0 = process.hrtime.bigint();
 rpc('jit_bench_active', {{ jit_id: jc.jit_id, ticks: {ticks} }});
 const dtJ = Number(process.hrtime.bigint() - t0) / 1e9;
-const vTicks = 2000;
-const t1 = process.hrtime.bigint();
-rpc('voxel_bench_active', {{ circuit: pipe, version: 'java_1_21', ticks: vTicks }});
-const dtV = Number(process.hrtime.bigint() - t1) / 1e9;
+const vTicks = {v_ticks};
+const simOpen = rpc('sim_open', {{ circuit: pipe, version: 'java_1_21' }});
+let dtV;
+try {{
+  const t1 = process.hrtime.bigint();
+  rpc('sim_bench_active', {{ session_id: simOpen.session_id, ticks: vTicks }});
+  dtV = Number(process.hrtime.bigint() - t1) / 1e9;
+}} catch (_e) {{
+  const t1 = process.hrtime.bigint();
+  rpc('voxel_bench_active', {{ circuit: pipe, version: 'java_1_21', ticks: vTicks }});
+  dtV = Number(process.hrtime.bigint() - t1) / 1e9;
+}} finally {{
+  rpc('sim_close', {{ session_id: simOpen.session_id }});
+}}
 rpc('jit_close', {{ jit_id: jc.jit_id }});
 const jitTps = {ticks} / Math.max(dtJ, 1e-9);
 const voxTps = vTicks / Math.max(dtV, 1e-9);
@@ -156,7 +167,42 @@ def run_synthesis_bench(eng: RedstoneEngine, quick: bool = False) -> List[Dict[s
 
 
 def run_timeline_delta_bench(eng: RedstoneEngine, quick: bool = False) -> List[Dict[str, Any]]:
-    """Measure live per-tick `timeline_step_delta(1)` throughput on an active moving flying machine."""
+    """Measure live per-tick `timeline_step_delta(1)` throughput on an active moving flying machine.
+
+    Uses pure-Rust `bench_timeline_delta` RPC when supported by the compiled binary (zero per-tick
+    stdio serialization overhead), with graceful fallback to the Python RPC stepping loop.
+    """
+    rust_ticks = 500 if quick else 2000
+    try:
+        rep = eng.bench_timeline_delta(
+            template="flying_machine_2way",
+            version="java_1_21_4",
+            ticks=rust_ticks,
+            keyframe_interval=16,
+            include_json=False,
+        )
+        ticks_done = int(rep.get("ticks") or rust_ticks)
+        elapsed_ms = float(rep.get("elapsed_ms") or 0.0)
+        tps = float(rep.get("tps") or (ticks_done / max(elapsed_ms / 1000.0, 1e-9)))
+        ms_per_frame = float(rep.get("ms_per_frame") or (elapsed_ms / max(1, ticks_done)))
+        total_changed = int(rep.get("total_changed", rep.get("changed_blocks", 0)))
+        total_removed = int(rep.get("total_removed", rep.get("removed_positions", 0)))
+        return [
+            {
+                "name": "timeline_step_delta",
+                "category": "physics",
+                "value": tps,
+                "unit": "TPS",
+                "elapsed_ms": elapsed_ms,
+                "detail": (
+                    f"flying_machine_2way native ({ticks_done} GT, {ms_per_frame:.4f} ms/frame, "
+                    f"{total_changed} changed, {total_removed} removed)"
+                ),
+            }
+        ]
+    except Exception:
+        pass
+
     ticks = 100 if quick else 200
     fm = eng.get_template("flying_machine_2way")
     tl = eng.timeline_open(

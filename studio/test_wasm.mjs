@@ -815,6 +815,56 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
+  // 18. Wave 7: 67 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder),
+  //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
+  const allTpls = eng.call('list_templates');
+  assert.equal(allTpls.length, 67, `Expected 67 templates in WASM, got ${allTpls.length}`);
+
+  const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
+  const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
+  assert.equal(spiralJava.outputs.CENTER, 1, '3x3 Spiral Door must close CENTER on Java');
+  const spiralBedrock = eng.call('simulate', { circuit: spiralDoor, version: 'bedrock_1_21', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
+  assert.equal(spiralBedrock.outputs.CENTER, 0, '3x3 Spiral Door must fail CENTER spit on Bedrock');
+
+  const shulkUnload = eng.call('get_template', { name: 'shulker_box_unloader_1wide' });
+  const shulkTile = eng.call('verify_tileable', { circuit: shulkUnload, stride: [0, 0, 1], settle_ticks: 20 });
+  assert.equal(shulkTile.tileable, true, '1-Wide Shulker Unloader must be formally tileable in WASM');
+  const shulkTrial = eng.call('run_trials', {
+    circuit: shulkUnload,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'shulker_unloader_wasm',
+      total_ticks: 90,
+      actions: [{ gt: 0, type: 'set_input', port: 'RUN', value: 1 }],
+      assertions: [
+        { at_gt: 88, type: 'container_has_item', pos: [4, 2, 1], item: 'diamond', min_count: 4 },
+        { at_gt: 88, type: 'container_has_item', pos: [4, 1, 1], item: 'shulker_box', min_count: 1 },
+        { at_gt: 88, type: 'output_equals', port: 'BOX_PRESENT', expected: 0 },
+      ],
+    }],
+  });
+  assert.equal(shulkTrial.failed, 0, `shulker_box_unloader_1wide trial failed in WASM: ${JSON.stringify(shulkTrial)}`);
+
+  const sculkDec = eng.call('get_template', { name: 'calibrated_sculk_freq_decoder' });
+  const sculkSim = eng.call('simulate', { circuit: sculkDec, version: 'java_1_21_4', ticks: 12, schedule: [{ gt: 0, port: 'CH_NOTE', value: 1 }] });
+  assert.equal(sculkSim.outputs.CH10_FREQ, 10, 'Calibrated Sculk Decoder Ch10 must output frequency 10 in WASM');
+  assert.equal(sculkSim.outputs.CH13_FREQ, 0, 'Calibrated Sculk Decoder Ch13 must ignore freq 10 in WASM');
+  const ch10Blk = (sculkSim.final_circuit.blocks || []).find((b) => b.pos[0] === 7 && b.pos[1] === 1 && b.pos[2] === 1);
+  assert.equal(ch10Blk?.frequency, 10, 'SculkSensor JSON must serialize frequency field');
+
+  // Stateful sim_bench_active & bench_timeline_delta RPCs
+  const pipeTpl = eng.call('get_template', { name: 'cpu_pipeline_32' });
+  const sOpen = eng.call('sim_open', { circuit: pipeTpl, version: 'java_1_21' });
+  const sBench = eng.call('sim_bench_active', { session_id: sOpen.session_id, ticks: 256 });
+  assert.equal(sBench.gt, 256, 'sim_bench_active must advance 256 GT');
+  eng.call('sim_close', { session_id: sOpen.session_id });
+
+  const tlBench = eng.call('bench_timeline_delta', { template: 'flying_machine_2way', ticks: 64, keyframe_interval: 16 });
+  assert.equal(tlBench.ticks, 64);
+  assert.ok(tlBench.total_changed > 20, `bench_timeline_delta must record changed blocks, got ${tlBench.total_changed}`);
+  console.log('[PASS] Suite 18: Wave 7 (67 Templates, 3x3 Spiral Door, 1-Wide Shulker Unloader, Calibrated Sculk Decoder, sim_bench_active & bench_timeline_delta) verified in WASM!');
+
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

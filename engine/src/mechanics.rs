@@ -97,6 +97,23 @@ pub const FC_FALLBACK: u8 = 31;
 
 const FC_BIT_COND: u64 = 1u64 << 24;
 const FC_BIT_REACTIVE: u64 = 1u64 << 25;
+pub const FC_BIT_COLLIDABLE: u64 = 1u64 << 26;
+pub const FC_BIT_FULL_CUBE: u64 = 1u64 << 27;
+pub const FC_BIT_SLIME: u64 = 1u64 << 28;
+pub const FC_BIT_WATER: u64 = 1u64 << 29;
+pub const FC_BIT_LAVA: u64 = 1u64 << 30;
+pub const FC_BIT_BUBBLE_UP: u64 = 1u64 << 31;
+pub const FC_BIT_BUBBLE_DOWN: u64 = 1u64 << 32;
+pub const FC_BIT_SUFFOCATING: u64 = 1u64 << 33;
+pub const FC_BIT_HAZARD: u64 = 1u64 << 34;
+pub const FC_BIT_STURDY_TOP: u64 = 1u64 << 35;
+pub const FC_ENV_CHECK_MASK: u64 = FC_BIT_SLIME
+    | FC_BIT_WATER
+    | FC_BIT_LAVA
+    | FC_BIT_BUBBLE_UP
+    | FC_BIT_BUBBLE_DOWN
+    | FC_BIT_SUFFOCATING
+    | FC_BIT_HAZARD;
 const FC_BIT_B0: u64 = 1u64 << 14;
 const FC_BIT_B1: u64 = 1u64 << 15;
 
@@ -193,8 +210,159 @@ impl FastCell {
         if is_reactive_target_block(blk) {
             flags |= FC_BIT_REACTIVE;
         }
+        if blk.is_collidable() {
+            flags |= FC_BIT_COLLIDABLE;
+        }
+        if blk.has_sturdy_top_in(rules) {
+            flags |= FC_BIT_STURDY_TOP;
+        }
+        // Pack exact fast physics/collision flags into free bits 27..34 for zero-BTreeMap `physics.rs`!
+        match blk {
+            Block::Solid { material } => {
+                if !matches!(material, Material::SoulSand) {
+                    flags |= FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING;
+                } else {
+                    flags |= FC_BIT_HAZARD;
+                }
+                if matches!(material, Material::MagmaBlock) {
+                    flags |= FC_BIT_HAZARD;
+                }
+            }
+            Block::Glass | Block::Glowstone => {
+                flags |= FC_BIT_FULL_CUBE;
+            }
+            Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::RedstoneBlock
+            | Block::Lamp { .. }
+            | Block::CopperBulb { .. }
+            | Block::Target { .. }
+            | Block::Observer { .. }
+            | Block::Dropper { .. }
+            | Block::Dispenser { .. }
+            | Block::NoteBlock { .. }
+            | Block::Tnt
+            | Block::Falling { .. } => {
+                flags |= FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING;
+            }
+            Block::Piston { .. } => {
+                flags |= FC_BIT_FULL_CUBE;
+            }
+            Block::Slime => {
+                flags |= FC_BIT_FULL_CUBE | FC_BIT_SLIME;
+            }
+            Block::Honey => {
+                flags |= FC_BIT_HAZARD;
+            }
+            Block::Container { kind, .. } => {
+                if matches!(
+                    kind,
+                    ContainerKind::Barrel
+                        | ContainerKind::Furnace
+                        | ContainerKind::Crafter
+                        | ContainerKind::ShulkerBox
+                        | ContainerKind::Composter
+                        | ContainerKind::Cauldron
+                        | ContainerKind::Lectern
+                        | ContainerKind::Shelf
+                ) {
+                    flags |= FC_BIT_FULL_CUBE;
+                    if matches!(kind, ContainerKind::Barrel | ContainerKind::Furnace | ContainerKind::Crafter) {
+                        flags |= FC_BIT_SUFFOCATING;
+                    }
+                }
+            }
+            Block::Fluid { kind: FluidKind::Water, .. } => {
+                flags |= FC_BIT_WATER;
+            }
+            Block::Fluid { kind: FluidKind::Lava, .. } => {
+                flags |= FC_BIT_LAVA | FC_BIT_HAZARD;
+            }
+            Block::BubbleColumn { upward } => {
+                flags |= FC_BIT_WATER | if *upward { FC_BIT_BUBBLE_UP } else { FC_BIT_BUBBLE_DOWN };
+            }
+            Block::Trapdoor { open: true } => {
+                flags |= FC_BIT_COLLIDABLE;
+            }
+            Block::Custom { id, props, .. } => {
+                let is_open_trap = id.ends_with("_trapdoor")
+                    && props.get("open").map(String::as_str) == Some("true");
+                if is_open_trap {
+                    flags |= FC_BIT_COLLIDABLE;
+                }
+                if id == "slime_block" {
+                    flags |= FC_BIT_SLIME;
+                }
+                let is_non_full_custom = is_open_trap
+                    || id.ends_with("_trapdoor")
+                    || id.ends_with("_slab")
+                    || id.ends_with("_carpet")
+                    || id.ends_with("_bed")
+                    || id.ends_with("_fence")
+                    || id.ends_with("_wall")
+                    || id.ends_with("_glass_pane")
+                    || matches!(
+                        id.as_str(),
+                        "honey_block"
+                            | "cactus"
+                            | "chest"
+                            | "trapped_chest"
+                            | "ender_chest"
+                            | "soul_sand"
+                            | "mud"
+                            | "glass_pane"
+                            | "iron_bars"
+                            | "chain"
+                            | "sea_pickle"
+                            | "farmland"
+                            | "dirt_path"
+                            | "enchanting_table"
+                            | "campfire"
+                            | "soul_campfire"
+                            | "cake"
+                            | "sculk_sensor"
+                            | "calibrated_sculk_sensor"
+                            | "daylight_detector"
+                    );
+                if (flags & FC_BIT_COLLIDABLE) != 0 && !is_non_full_custom {
+                    flags |= FC_BIT_FULL_CUBE;
+                    if (flags & FC_BIT_COND) != 0 {
+                        flags |= FC_BIT_SUFFOCATING;
+                    }
+                }
+                if matches!(
+                    id.as_str(),
+                    "campfire"
+                        | "soul_campfire"
+                        | "magma_block"
+                        | "powder_snow"
+                        | "cobweb"
+                        | "sweet_berry_bush"
+                        | "wither_rose"
+                        | "nether_portal"
+                        | "cactus"
+                        | "vine"
+                        | "ladder"
+                        | "scaffolding"
+                        | "soul_sand"
+                        | "honey_block"
+                        | "fire"
+                        | "soul_fire"
+                        | "pointed_dripstone"
+                        | "water_cauldron"
+                        | "lava_cauldron"
+                        | "powder_snow_cauldron"
+                ) {
+                    flags |= FC_BIT_HAZARD;
+                }
+            }
+            _ => {}
+        }
         match blk {
             Block::Air => Self::AIR,
+            Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => {
+                Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags)
+            }
             Block::Solid { .. }
             | Block::Glass
             | Block::TopSlab
@@ -350,6 +518,14 @@ impl FastCell {
                 0,
                 flags,
             ),
+            Block::Custom { id, .. }
+                if !matches!(
+                    id.as_str(),
+                    "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox"
+                ) =>
+            {
+                Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
+            }
             _ => Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags),
         }
     }
@@ -372,6 +548,61 @@ impl FastCell {
     #[inline(always)]
     pub const fn b0(self) -> bool {
         (self.0 & FC_BIT_B0) != 0
+    }
+
+    #[inline(always)]
+    pub const fn b1(self) -> bool {
+        (self.0 & FC_BIT_B1) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_collidable(self) -> bool {
+        (self.0 & FC_BIT_COLLIDABLE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_full_cube(self) -> bool {
+        (self.0 & FC_BIT_FULL_CUBE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_slime(self) -> bool {
+        (self.0 & FC_BIT_SLIME) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_water(self) -> bool {
+        (self.0 & FC_BIT_WATER) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_lava(self) -> bool {
+        (self.0 & FC_BIT_LAVA) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_bubble_up(self) -> bool {
+        (self.0 & FC_BIT_BUBBLE_UP) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_bubble_down(self) -> bool {
+        (self.0 & FC_BIT_BUBBLE_DOWN) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_suffocating(self) -> bool {
+        (self.0 & FC_BIT_SUFFOCATING) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_hazard(self) -> bool {
+        (self.0 & FC_BIT_HAZARD) != 0
+    }
+
+    #[inline(always)]
+    pub const fn has_sturdy_top(self) -> bool {
+        (self.0 & FC_BIT_STURDY_TOP) != 0
     }
 
     #[inline(always)]
@@ -490,6 +721,7 @@ fn is_potential_dust_direct_source_dir(b: &Block, dir_from_dust: Dir) -> bool {
         }
         Block::Observer { facing, .. } => facing.opposite() == dir_from_dust.opposite(),
         Block::Rail { kind: RailKind::Detector, .. } => true,
+        Block::Container { kind: ContainerKind::Lectern, .. } => true,
         Block::Custom { id, .. } => matches!(
             id.as_str(),
             "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox"
@@ -507,6 +739,7 @@ fn is_potential_strong_emitter_toward(b: &Block, toward: Dir) -> bool {
         Block::Lever { attached, .. } | Block::Button { attached, .. } => *attached == toward,
         Block::PressurePlate { .. } => toward == Dir::Down,
         Block::Rail { kind: RailKind::Detector, .. } => toward == Dir::Down,
+        Block::Container { kind: ContainerKind::Lectern, .. } => toward == Dir::Down,
         Block::Custom { id, .. } => matches!(
             id.as_str(),
             "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
@@ -849,6 +1082,7 @@ impl DustGraph {
                     {
                         15
                     }
+                    Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
                     Block::Custom { id, props, .. }
                         if id == "lectern"
                             && props.get("powered").map(String::as_str) == Some("true") =>
@@ -1139,8 +1373,9 @@ pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionR
         | Block::PressurePlate { .. }
         | Block::DaylightDetector { .. } => true,
         Block::SculkSensor { .. } => true,
+        Block::Container { kind: ContainerKind::Lectern, .. } => true,
         Block::Custom { id, .. }
-            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox") =>
+            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox" | "lectern") =>
         {
             true
         }
@@ -1287,6 +1522,11 @@ pub fn emitted_strong_power(blocks: &BTreeMap<Pos, Block>, src: Pos, toward: Dir
                 .and_then(|s| Dir::from_str(s))
                 .map(Dir::opposite);
             if attached_dir == Some(toward) { 15 } else { 0 }
+        }
+        Block::Container { kind: ContainerKind::Lectern, items, .. }
+            if toward == Dir::Down && *items > 0 =>
+        {
+            15
         }
         Block::Custom { id, props, .. }
             if id == "lectern" && toward == Dir::Down && props.get("powered").map(String::as_str) == Some("true") =>
@@ -1580,13 +1820,7 @@ pub fn component_power_fast(
             FC_OBSERVER if nc.b0() && nc.dir().opposite() == d.opposite() => 15,
             FC_RAIL if nc.sub() == 2 && nc.b0() => 15,
             FC_TARGET => nc.sig().max(weak_power_of_block_fast(view, npos, dust_masks)),
-            FC_FALLBACK => {
-                if nc.is_conductor() {
-                    weak_power_of_block_fast(view, npos, dust_masks)
-                } else {
-                    power_from_neighbor_to_component_v(view.blocks, pos, d, view.rules)
-                }
-            }
+            FC_FALLBACK => power_from_neighbor_to_component_v(view.blocks, pos, d, view.rules),
             _ => {
                 if nc.is_conductor() {
                     weak_power_of_block_fast(view, npos, dust_masks)
@@ -1664,13 +1898,7 @@ pub fn diode_rear_signal_fast(
         FC_OBSERVER if rc.b0() && rc.dir().opposite() == facing => 15,
         FC_RAIL if rc.sub() == 2 && rc.b0() => 15,
         FC_TARGET => rc.sig().max(weak_power_of_block_fast(view, rear_pos, dust_masks)),
-        FC_FALLBACK => {
-            if rc.is_conductor() {
-                weak_power_of_block_fast(view, rear_pos, dust_masks)
-            } else {
-                diode_rear_signal_v(view.blocks, pos, facing, view.rules)
-            }
-        }
+        FC_FALLBACK => diode_rear_signal_v(view.blocks, pos, facing, view.rules),
         _ => {
             if rc.is_conductor() {
                 weak_power_of_block_fast(view, rear_pos, dust_masks)
@@ -1736,6 +1964,7 @@ pub fn dust_external_power_v(
                 props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
             }
             Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+            Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
             Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Custom { id, props, .. } if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") => 15,
             Block::Repeater {
@@ -1876,7 +2105,9 @@ pub fn power_from_neighbor_to_component_v(
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }
         Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
         Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") => 15,
         Block::Repeater {
             facing,
             powered: true,
@@ -2030,6 +2261,7 @@ pub fn diode_rear_signal_v(
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }
         Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
         Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Repeater {
             facing: f2,

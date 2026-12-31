@@ -16,6 +16,7 @@ import argparse
 import ast
 import base64
 import collections
+import copy
 import io
 import itertools
 import json
@@ -37,9 +38,11 @@ from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem
 from .schematics import export_litematic, load_any_schematic
 from .visualizer import (
+    PHASE_META,
     format_waveform_ascii,
     render_html_viewer,
     render_isometric_svg,
+    render_slice_ascii,
     render_waveform_svg,
 )
 
@@ -61,7 +64,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "search",
         "description": (
             "Progressive discovery across RSEngineMC namespaces "
-            "(templates, versions, sim, verify, trials, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
+            "(templates, versions, sim, viz, verify, trials, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
             "Returns matching methods with concise 1-line summaries."
         ),
         "annotations": {
@@ -111,8 +114,9 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "execute",
         "description": (
             "Run a sandboxed Python pipeline inside the persistent MCP server with pre-bound `rs` API, "
-            "`Circuit` / `CircuitBuilder`, persistent `rs.store` dict, `json`, `math`, `statistics`, "
-            "`collections`, `itertools`, `re`, and `perf_counter`. "
+            "`Circuit` / `CircuitBuilder`, persistent `rs.store` dict, `copy`/`deepcopy`, `json`, `math`, `statistics`, "
+            "`collections`, `itertools`, `re`, and `perf_counter`. Supports MCP SVG image attachments via "
+            "`rs.viz.attach_svg(svg)` or returning `{'_mcp_image_svg': svg}`. "
             "Returns compact JSON `{ok, result, stdout, store_keys}` safely truncated to `max_output_chars`."
         ),
         "annotations": {
@@ -146,7 +150,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
 
 NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
     "templates": {
-        "summary": "Built-in catalog of 56 verified Minecraft redstone, storage-tech, farm, contraption, and Copper-Age templates.",
+        "summary": "Built-in catalog of verified Minecraft redstone, storage-tech, farm, contraption, and Copper-Age templates.",
         "example": "tpls = rs.templates.list()\nc = rs.templates.get('creeper_trapdoor_farm')",
     },
     "versions": {
@@ -154,8 +158,12 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "vers = rs.versions.list()\n[v['version'] for v in vers]",
     },
     "sim": {
-        "summary": "3D tick-exact Minecraft redstone + physics simulation, stateful sessions, static DRC, and ASCII layer rendering.",
+        "summary": "3D tick-exact Minecraft redstone + physics simulation, stateful sessions, circuit diffing, static DRC, SVG snapshots, and ASCII rendering.",
         "example": "out = rs.sim.run(c, ticks=40, inputs={'A': 1}, version='java_1_21_4')",
+    },
+    "viz": {
+        "summary": "Visual inspection for AI agents: 3D axis ASCII slices (`rs.viz.slice`), isometric SVGs, waveforms, and Code-Mode MCP image attachment (`rs.viz.attach_svg`).",
+        "example": "sl = rs.viz.slice(c, axis='y', gt=4, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
     "verify": {
         "summary": "Formal verification: Truth Table, DPLL SAT miter, Hazards, Tileability, 12-Version Matrix, Bedrock Determinism, Parallel Trials, FSM, Temporal, Physics.",
@@ -212,7 +220,7 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "templates.list",
         "namespace": "templates",
-        "summary": "List all 56 built-in verified redstone, storage-tech, farm, contraption, and world-logic templates.",
+        "summary": "List all built-in verified redstone, storage-tech, farm, contraption, and world-logic templates.",
         "signature": "rs.templates.list() -> list[dict]",
         "params": {},
         "returns": "List of {'name': str, 'description': str}.",
@@ -316,23 +324,97 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "sim.render_svg",
         "namespace": "sim",
-        "summary": "Render a compact 2.5D isometric vector SVG snapshot (with optional live GT stepping, sub-tick badges, and Java QC/BUD links).",
-        "signature": "rs.sim.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None) -> dict",
+        "summary": "Render a compact 2.5D isometric vector SVG snapshot (with optional live GT stepping, sub-tick badges, and live QC vs BUD-potential links).",
+        "signature": "rs.sim.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None, width=720, height=460, show_labels=True, title=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
             "gt": "Optional target game tick to simulate before rendering.",
             "actions": "Optional timed timeline actions.",
             "rotation": "Isometric quarter-turn rotation 0..3 (default 0).",
             "layer_max_y": "Optional Y-slice cutoff.",
-            "show_subticks": "Overlay numbered Phase 1-5 sub-tick execution badges (default False).",
-            "qc_links": "Overlay dashed cyan Java QC/BUD links (default True).",
+            "show_subticks": "Overlay numbered P0-P5 sub-tick execution badges (default False).",
+            "qc_links": "Overlay bright cyan live QC & muted slate BUD-potential links (default True).",
             "output_path": "Optional destination .svg file path.",
             "version": "Optional Minecraft version string.",
             "world_seed": "Optional deterministic world RNG seed.",
+            "width": "SVG viewport width in px (default 720).",
+            "height": "SVG viewport height in px (default 460).",
+            "show_labels": "Show component power/delay/port/QC labels (default True).",
+            "title": "Optional custom header title.",
         },
-        "returns": "Dict with svg, width, height, blocks, gt, saved_to.",
-        "tags": ["svg", "render", "isometric", "visualize", "qc", "subtick"],
+        "returns": "Dict with svg, svg_bytes, width, height, blocks, gt, saved_to.",
+        "tags": ["svg", "render", "isometric", "visualize", "qc", "bud", "subtick"],
         "example": "snap = rs.sim.render_svg(c, gt=2, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], show_subticks=True)",
+    },
+    {
+        "name": "sim.decompile",
+        "namespace": "sim",
+        "summary": "Alias for rs.io.decompile: convert any 3D Minecraft build into pseudocode, Python, JavaScript, Verilog, or Build DSL.",
+        "signature": "rs.sim.decompile(circuit, version=None, lang='all') -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "version": "Optional version.", "lang": "'all'|'pseudocode'|'python'|'javascript'|'verilog'|'dsl'."},
+        "returns": "DecompileReport dict with kind, headline, latency_gt, equations, code.",
+        "tags": ["decompile", "verilog", "dsl", "reverse_engineer"],
+        "example": "rs.sim.decompile(c, lang='dsl')['code']",
+    },
+    {
+        "name": "sim.diff_circuits",
+        "namespace": "sim",
+        "summary": "Compute exact block-by-block, port, waterlogged, and metadata diff between two 3D circuits.",
+        "signature": "rs.sim.diff_circuits(circuit_a, circuit_b) -> dict",
+        "params": {"circuit_a": "Baseline circuit dict/builder/store key.", "circuit_b": "Target circuit dict/builder/store key."},
+        "returns": "Dict with identical, summary, added, removed, modified, ports_diff, waterlogged_diff, metadata_diff.",
+        "tags": ["diff", "compare", "blocks", "ports", "waterlogged"],
+        "example": "rs.sim.diff_circuits('orig', 'edited')['summary']",
+    },
+    # viz
+    {
+        "name": "viz.slice",
+        "namespace": "viz",
+        "summary": "Render crisp 2-char compact ASCII slices along 'y', 'x', or 'z' (optionally simulating live state at `gt` with `actions`).",
+        "signature": "rs.viz.slice(circuit, axis='y', layers=None, bounds=None, gt=None, actions=None, version='java_1_21_4', show_state=True) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "axis": "Slice normal axis: 'y' (horizontal layers), 'x', or 'z' (cross-sections).",
+            "layers": "Optional list of layer indices along axis.",
+            "bounds": "Optional ((x0,y0,z0), (x1,y1,z1)) or {min, max} filter.",
+            "gt": "Optional game tick to simulate before slicing.",
+            "actions": "Optional timed timeline actions.",
+            "version": "Minecraft version string (default 'java_1_21_4').",
+            "show_state": "Include live power/delay/lit/extended tokens (default True).",
+        },
+        "returns": "Dict with axis, gt, version, bounds, layers, legend, cells, ascii.",
+        "tags": ["slice", "ascii", "layer", "cross_section", "inspect", "debug"],
+        "example": "sl = rs.viz.slice(c, axis='y', gt=4, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
+    },
+    {
+        "name": "viz.attach_svg",
+        "namespace": "viz",
+        "summary": "Attach a vector SVG string as a real MCP `image/svg+xml` image block on the current execute() response.",
+        "signature": "rs.viz.attach_svg(svg: str, title=None) -> dict",
+        "params": {"svg": "Valid `<svg>...</svg>` string (e.g. from rs.sim.render_svg or rs.timeline.waveform).", "title": "Optional caption."},
+        "returns": "Dict with attached: True, svg_bytes, title.",
+        "tags": ["svg", "image", "mcp", "attach", "visual"],
+        "example": "snap = rs.sim.render_svg(c)\nrs.viz.attach_svg(snap['svg'], title='Snapshot')",
+    },
+    {
+        "name": "viz.render_svg",
+        "namespace": "viz",
+        "summary": "Render isometric SVG snapshot (alias for rs.sim.render_svg; pass attach=True to also attach as MCP image).",
+        "signature": "rs.viz.render_svg(circuit, ..., attach=False) -> dict",
+        "params": {"circuit": "Circuit.", "attach": "When True, automatically calls rs.viz.attach_svg(svg)."},
+        "returns": "Dict with svg, svg_bytes, width, height, blocks, gt, saved_to.",
+        "tags": ["svg", "isometric", "attach", "image"],
+        "example": "rs.viz.render_svg(c, show_subticks=True, attach=True)",
+    },
+    {
+        "name": "viz.waveform",
+        "namespace": "viz",
+        "summary": "Alias for rs.timeline.waveform (pass attach=True with svg=True to attach waveform SVG as MCP image).",
+        "signature": "rs.viz.waveform(circuit, ticks=20, ..., svg=False, attach=False) -> dict",
+        "params": {"circuit": "Circuit.", "attach": "When True, generates & attaches waveform SVG as MCP image."},
+        "returns": "Waveform dict with channels, transitions, subtick_phases, ascii, optional svg.",
+        "tags": ["waveform", "svg", "attach", "timing"],
+        "example": "rs.viz.waveform(c, ticks=20, svg=True, attach=True)",
     },
     # verify
     {
@@ -400,6 +482,22 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with all_verified: bool, entries: [{version, verified, drc_valid, worst_latency_gt, reason}].",
         "tags": ["compatibility", "matrix", "bedrock", "java"],
         "example": "rs.verify.cross_version(rs.templates.get('not_gate'), 'Y = !A')",
+    },
+    {
+        "name": "verify.diff_versions",
+        "namespace": "verify",
+        "summary": "Spec-free multi-version behavioral diff: find first_diff_gt, diverged blocks/outputs/entities, and explain differing Minecraft rule flags.",
+        "signature": "rs.verify.diff_versions(circuit, versions=['java_1_21_4','java_26_1','bedrock_1_21'], ticks=40, actions=None, seed=0) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "versions": "List of versions to compare against versions[0] baseline.",
+            "ticks": "Game ticks to simulate identically on each version (default 40).",
+            "actions": "Optional timed timeline actions.",
+            "seed": "Deterministic RNG / Bedrock tie-break seed (default 0).",
+        },
+        "returns": "Dict with baseline, versions, ticks, all_identical, diffs ([{version, identical, first_diff_gt, changed_blocks, output_deltas, entity_count_delta, divergent_rule_flags, rule_explanation}]).",
+        "tags": ["diff", "versions", "java", "bedrock", "parity", "qc", "spit"],
+        "example": "rs.verify.diff_versions(rs.templates.get('sticky_piston_tff'), ['java_1_21_4', 'bedrock_1_21'], ticks=16, actions=[{'gt': 0, 'type': 'set_input', 'port': 'PULSE', 'value': 1}])",
     },
     {
         "name": "verify.trials",
@@ -548,18 +646,51 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "timeline.causal_backtrace",
         "namespace": "timeline",
         "summary": "Trace exact sub-tick causal chain explaining why block `pos` changed at tick `gt`.",
-        "signature": "rs.timeline.causal_backtrace(circuit, pos, gt=20, actions=None, window_gt=24, version=None, world_seed=None) -> dict",
-        "params": {"circuit": "Circuit.", "pos": "(x, y, z) target block.", "gt": "Target game tick.", "actions": "Optional timed input actions.", "world_seed": "Optional deterministic world RNG seed."},
+        "signature": "rs.timeline.causal_backtrace(circuit, pos, gt=20, actions=None, window_gt=24, max_depth=16, version=None, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit.",
+            "pos": "(x, y, z) target block.",
+            "gt": "Target game tick.",
+            "actions": "Optional timed input actions.",
+            "window_gt": "Lookback window in GT (default 24).",
+            "max_depth": "Maximum causal graph traversal depth (default 16).",
+            "version": "Optional Minecraft version string.",
+            "world_seed": "Optional deterministic world RNG seed.",
+        },
         "returns": "CausalTrace dict with target_gt, target_pos, events, edges, root_causes.",
         "tags": ["debug", "subtick", "backtrace", "why"],
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
     {
+        "name": "timeline.explain",
+        "namespace": "timeline",
+        "summary": "Auto-locate and explain in plain English (P0..P5 sub-tick phases) why block `pos` changed, including 3x3x3 neighborhood before/after.",
+        "signature": "rs.timeline.explain(circuit, pos, gt=None, actions=None, max_depth=8, version='java_1_21_4') -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "pos": "(x, y, z) block coordinate to explain.",
+            "gt": "Optional target GT (if None, auto-scans up to 40 GT for the latest tick where `pos` changed).",
+            "actions": "Optional timed timeline actions.",
+            "max_depth": "Causal backtrace depth limit (default 8).",
+            "version": "Minecraft version string (default 'java_1_21_4').",
+        },
+        "returns": "Dict with pos, target_gt, version, changed, before_block, after_block, neighborhood_before, neighborhood_after, root_causes, subtick_events, causal_events, causal_edges, explanation.",
+        "tags": ["debug", "explain", "subtick", "causal", "p0", "p5", "why"],
+        "example": "rs.timeline.explain(c, pos=(5, 1, 1), actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])['explanation']",
+    },
+    {
         "name": "timeline.open",
         "namespace": "timeline",
         "summary": "Open a stateful time-travel timeline session supporting branching, seek, and delta/sub-tick stepping.",
-        "signature": "rs.timeline.open(circuit, version=None, keyframe_interval=10, actions=None, world_seed=None) -> dict",
-        "params": {"circuit": "Circuit.", "version": "Optional version.", "keyframe_interval": "Keyframe interval GT.", "actions": "Optional initial actions.", "world_seed": "Optional deterministic world RNG seed."},
+        "signature": "rs.timeline.open(circuit, version=None, keyframe_interval=10, actions=None, world_seed=None, bedrock_seed=0) -> dict",
+        "params": {
+            "circuit": "Circuit.",
+            "version": "Optional version.",
+            "keyframe_interval": "Keyframe interval GT.",
+            "actions": "Optional initial actions.",
+            "world_seed": "Optional deterministic world RNG seed.",
+            "bedrock_seed": "Optional Bedrock piston tie-break seed (default 0).",
+        },
         "returns": "Dict with timeline_id, state.",
         "tags": ["time_travel", "branch", "session", "seed"],
         "example": "tl = rs.timeline.open(c); tid = tl['timeline_id']; rs.timeline.step(tid, 10); rs.timeline.close(tid)",
@@ -826,12 +957,35 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "store",
         "namespace": "store",
-        "summary": "Persistent dict mapping circuit_id -> circuit dict shared across execute() calls and legacy rs_* tools.",
-        "signature": "rs.store: dict[str, dict]",
-        "params": {},
+        "summary": "Persistent dict mapping circuit_id -> circuit dict shared across execute() calls and legacy rs_* tools (with .summary() and .clone(src, dst)).",
+        "signature": "rs.store: dict[str, dict]  (.summary() -> dict, .clone(src_key, dst_key) -> dict)",
+        "params": {
+            "summary()": "Return compact inventory of all stored circuits (id, version, blocks, ports, entities, waterlogged).",
+            "clone(src_key, dst_key)": "Deep-copy stored circuit `src_key` into `dst_key`.",
+        },
         "returns": "Standard Python dict (assigning a CircuitBuilder auto-serializes via .to_dict()).",
-        "tags": ["memory", "workspace", "state", "persistence"],
-        "example": "rs.store['my_build'] = b.to_dict()\nlist(rs.store.keys())",
+        "tags": ["memory", "workspace", "state", "persistence", "summary", "clone"],
+        "example": "rs.store['my_build'] = b.to_dict()\nrs.store.clone('my_build', 'variant')\nrs.store.summary()",
+    },
+    {
+        "name": "mc.verify",
+        "namespace": "mc",
+        "summary": "Alias for rs.mc.verify_ground_truth (live headed Minecraft Java 1.21.4 differential verification).",
+        "signature": "rs.mc.verify(circuit, spec, **kwargs) -> dict",
+        "params": {"circuit": "Circuit.", "spec": "Boolean/analog spec."},
+        "returns": "Differential ground-truth verification report.",
+        "tags": ["alias", "headed", "ground_truth"],
+        "example": "rs.mc.verify('ha', 'S = A ^ B; C = A & B')",
+    },
+    {
+        "name": "verify.bedrock",
+        "namespace": "verify",
+        "summary": "Alias for rs.verify.bedrock_determinism (randomized simultaneous Bedrock piston tie-break race detector).",
+        "signature": "rs.verify.bedrock(circuit, spec, trials=16, settle_ticks=None) -> dict",
+        "params": {"circuit": "Circuit.", "spec": "Spec.", "trials": "Randomized order trials."},
+        "returns": "Bedrock determinism report.",
+        "tags": ["alias", "bedrock", "determinism"],
+        "example": "rs.verify.bedrock(c, 'Y = A ^ B')",
     },
     # dsl
     {
@@ -857,6 +1011,13 @@ API_CATALOG: List[Dict[str, Any]] = [
 ]
 
 _CATALOG_BY_NAME: Dict[str, Dict[str, Any]] = {item["name"]: item for item in API_CATALOG}
+_ALIAS_MAP: Dict[str, str] = {
+    "opt": "optimize",
+    "opt.hill_climb": "optimize.hill_climb",
+    "opt.tnt_cannon": "optimize.tnt_cannon",
+    "verify.bedrock": "verify.bedrock_determinism",
+    "mc.verify": "mc.verify_ground_truth",
+}
 
 
 # =============================================================================
@@ -888,7 +1049,7 @@ MCP_RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
     {
         "uriTemplate": "rsenginemc://templates/{name}",
         "name": "Built-in Minecraft Circuit Template",
-        "description": "Fetch any of the 56 built-in verified Minecraft redstone, farm, storage-tech, or contraption templates as JSON.",
+        "description": "Fetch any built-in verified Minecraft redstone, farm, storage-tech, or contraption template as JSON.",
         "mimeType": "application/json",
     },
     {
@@ -923,6 +1084,15 @@ MCP_PROMPTS: List[Dict[str, Any]] = [
         "arguments": [
             {"name": "suite", "description": "all | native | jit | verify | optimize | trials | physics | world (default: native).", "required": False},
             {"name": "quick", "description": "true for fast sweep, false for full precision (default: true).", "required": False},
+        ],
+    },
+    {
+        "name": "debug_subtick",
+        "description": "Inspect a 0-tick / update-order / QC redstone circuit using 3D slices, waveforms, P0..P5 causal explanations, and annotated isometric SVGs.",
+        "arguments": [
+            {"name": "template", "description": "Built-in template name or store key (default: zero_tick_update_order).", "required": False},
+            {"name": "pos", "description": "Optional target block coordinate x,y,z to explain.", "required": False},
+            {"name": "version", "description": "Minecraft version (default: java_1_21_4).", "required": False},
         ],
     },
 ]
@@ -1204,6 +1374,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "spec": {"type": "string"},
                 "settle_ticks": {"type": "integer", "default": 24},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1217,6 +1388,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "fsm": {"type": "object"},
                 "max_states": {"type": "integer", "default": 256},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1231,6 +1403,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "schedule": {"type": "array", "items": {"type": "object"}, "default": []},
                 "total_ticks": {"type": "integer", "default": 60},
                 "properties": {"type": "array", "items": {"type": "object"}},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1244,6 +1417,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "settle_ticks": {"type": "integer", "default": 24},
                 "all_pairs": {"type": "boolean", "default": False},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1257,6 +1431,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "stride": {"type": "array", "items": {"type": "integer"}, "default": [0, 0, 1]},
                 "settle_ticks": {"type": "integer", "default": 20},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1281,6 +1456,9 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "seed": {"type": "integer", "default": 42},
                 "settle_ticks": {"type": "integer", "default": 24},
                 "tile_stride": {"type": "array", "items": {"type": "integer"}},
+                "editable_bounds": {"type": "object", "description": "Optional {'min': [x,y,z], 'max': [x,y,z]} or [[x0,y0,z0],[x1,y1,z1]]."},
+                "version": {"type": "string"},
+                "versions": {"type": "array", "items": {"type": "string"}},
             },
         },
     },
@@ -1327,6 +1505,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "schedule": {"type": "array", "items": {"type": "object"}, "default": []},
                 "total_ticks": {"type": "integer", "default": 120},
                 "assertions": {"type": "array", "items": {"type": "object"}},
+                "version": {"type": "string"},
             },
         },
     },
@@ -1397,7 +1576,70 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "gt": {"type": "integer", "default": 20},
                 "actions": {"type": "array", "items": {"type": "object"}, "default": []},
                 "window_gt": {"type": "integer", "default": 24},
+                "max_depth": {"type": "integer", "default": 16},
+                "version": {"type": "string"},
                 "world_seed": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "rs_explain_change",
+        "description": "Auto-locate and explain in plain English (P0..P5 sub-tick phases) why a block at `pos` changed, including 3x3x3 neighborhood state before/after.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id", "pos"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "pos": {"type": "array", "items": {"type": "integer"}},
+                "gt": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "object"}, "default": []},
+                "max_depth": {"type": "integer", "default": 8},
+                "version": {"type": "string", "default": "java_1_21_4"},
+            },
+        },
+    },
+    {
+        "name": "rs_slice_view",
+        "description": "Slice a 3D workspace circuit (or live simulated state at `gt`) along 'y', 'x', or 'z' into crisp compact ASCII layers + structured cells.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "axis": {"type": "string", "enum": ["y", "x", "z"], "default": "y"},
+                "layers": {"type": "array", "items": {"type": "integer"}},
+                "bounds": {"type": "object"},
+                "gt": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "object"}},
+                "version": {"type": "string", "default": "java_1_21_4"},
+                "show_state": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "rs_diff_versions",
+        "description": "Spec-free multi-version behavioral diff across Minecraft editions (Java/Bedrock) reporting first_diff_gt, block/output/entity deltas, and divergent rule flags.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "versions": {"type": "array", "items": {"type": "string"}, "default": ["java_1_21_4", "java_26_1", "bedrock_1_21"]},
+                "ticks": {"type": "integer", "default": 40},
+                "actions": {"type": "array", "items": {"type": "object"}},
+                "seed": {"type": "integer", "default": 0},
+            },
+        },
+    },
+    {
+        "name": "rs_diff_circuits",
+        "description": "Compute exact block-by-block, port, waterlogged, and metadata diff between two workspace circuits.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_a", "circuit_b"],
+            "properties": {
+                "circuit_a": {"type": "string"},
+                "circuit_b": {"type": "string"},
             },
         },
     },
@@ -1430,6 +1672,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "probes": {"type": "array", "items": {}},
                 "include_subticks": {"type": "boolean", "default": True},
                 "svg": {"type": "boolean", "default": False},
+                "include_svg_text": {"type": "boolean", "default": False, "description": "Include raw SVG string inside JSON text response (default False; visual is always delivered via MCP image block)."},
                 "output_path": {"type": "string"},
                 "version": {"type": "string"},
                 "world_seed": {"type": "integer"},
@@ -1450,6 +1693,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "layer_max_y": {"type": "integer"},
                 "show_subticks": {"type": "boolean", "default": False},
                 "qc_links": {"type": "boolean", "default": True},
+                "include_svg_text": {"type": "boolean", "default": False, "description": "Include raw SVG string inside JSON text response (default False; visual is always delivered via MCP image block)."},
                 "output_path": {"type": "string"},
                 "version": {"type": "string"},
                 "world_seed": {"type": "integer"},
@@ -1611,12 +1855,20 @@ def _validate_sandbox_ast(tree: ast.AST) -> None:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise PermissionError(
-                "Imports are disabled inside sandboxed execute(); `rs`, `Circuit`, `json`, `math`, `statistics`, `collections`, `itertools`, `re`, and `perf_counter` are pre-bound."
+                "Imports are disabled inside sandboxed execute(); `rs`, `Circuit`, `copy`, `deepcopy`, `json`, `math`, `statistics`, `collections`, `itertools`, `re`, and `perf_counter` are pre-bound."
             )
         if isinstance(node, ast.Attribute):
+            if node.attr in ("format", "format_map"):
+                raise PermissionError(
+                    f"String .{node.attr}() is blocked in sandboxed execute() for security; use Python f-strings (e.g. f'{{val:.2f}}') instead."
+                )
             if node.attr in _FORBIDDEN_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__")):
                 raise PermissionError(f"Access to attribute '{node.attr}' is blocked in sandboxed execute().")
         if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
+            if node.id == "format":
+                raise PermissionError(
+                    "Builtin 'format' is disabled in sandboxed execute(); use Python f-strings (e.g. f'{val:.2f}') instead."
+                )
             raise PermissionError(f"Builtin '{node.id}' is disabled in sandboxed execute(); use rs.io.load/rs.io.export for file I/O.")
 
 
@@ -1703,7 +1955,13 @@ def _to_jsonable(val: Any) -> Any:
     return repr(val)
 
 
-def _compact_value(val: Any, max_str: int, max_items: int, depth: int = 0) -> Any:
+def _compact_value(
+    val: Any,
+    max_str: int,
+    max_items: int,
+    depth: int = 0,
+    ascii_str_limit: Optional[int] = None,
+) -> Any:
     if depth > 6:
         return "<nested>"
     if isinstance(val, str):
@@ -1713,24 +1971,38 @@ def _compact_value(val: Any, max_str: int, max_items: int, depth: int = 0) -> An
         return val
     if isinstance(val, list):
         if len(val) > max_items:
-            head = [_compact_value(x, max_str, max_items, depth + 1) for x in val[:max_items]]
+            head = [_compact_value(x, max_str, max_items, depth + 1, ascii_str_limit) for x in val[:max_items]]
             return {"_truncated_list": len(val), "shown": max_items, "head": head}
-        return [_compact_value(x, max_str, max_items, depth + 1) for x in val]
+        return [_compact_value(x, max_str, max_items, depth + 1, ascii_str_limit) for x in val]
     if isinstance(val, dict):
         items = list(val.items())
         if len(items) > max_items * 2:
-            trimmed = {
-                k: _compact_value(v, max_str, max_items, depth + 1)
-                for k, v in items[: max_items * 2]
-            }
+            trimmed = {}
+            for k, v in items[: max_items * 2]:
+                str_lim = max(max_str, ascii_str_limit) if (k == "ascii" and ascii_str_limit) else max_str
+                trimmed[k] = _compact_value(v, str_lim, max_items, depth + 1, ascii_str_limit)
             trimmed["_truncated_keys"] = len(items) - max_items * 2
             return trimmed
-        return {k: _compact_value(v, max_str, max_items, depth + 1) for k, v in items}
+        out_d = {}
+        for k, v in items:
+            str_lim = max(max_str, ascii_str_limit) if (k == "ascii" and ascii_str_limit) else max_str
+            out_d[k] = _compact_value(v, str_lim, max_items, depth + 1, ascii_str_limit)
+        return out_d
     return val
+
+
+def _has_ascii_view(val: Any) -> bool:
+    if isinstance(val, dict):
+        if isinstance(val.get("ascii"), str) and "\n" in val["ascii"]:
+            return True
+    return False
 
 
 def _truncate_execute_payload(payload: Dict[str, Any], max_output_chars: int) -> Tuple[Dict[str, Any], str]:
     budget = max(256, int(max_output_chars))
+    if budget == 16000 and _has_ascii_view(payload.get("result")):
+        # Raise default cap gently for explicit ASCII slice/waveform diagrams so they don't clip prematurely
+        budget = 32000
     raw = json.dumps(payload, separators=(",", ":"))
     if len(raw) <= budget:
         return payload, raw
@@ -1747,9 +2019,20 @@ def _truncate_execute_payload(payload: Dict[str, Any], max_output_chars: int) ->
         if len(raw) <= budget:
             return trimmed, raw
 
-    # 2. Progressively compact result structure
-    for max_str, max_items in ((2000, 32), (600, 12), (240, 5), (120, 2)):
-        trimmed["result"] = _compact_value(payload.get("result"), max_str=max_str, max_items=max_items)
+    # 2. Progressively compact result structure (preserving clean ASCII views longer than noisy lists)
+    ascii_cap = max(4000, budget // 2)
+    for max_str, max_items, a_lim in (
+        (2400, 32, ascii_cap),
+        (800, 12, ascii_cap),
+        (300, 5, max(1200, budget // 3)),
+        (120, 2, 600),
+    ):
+        trimmed["result"] = _compact_value(
+            payload.get("result"),
+            max_str=max_str,
+            max_items=max_items,
+            ascii_str_limit=a_lim,
+        )
         raw = json.dumps(trimmed, separators=(",", ":"))
         if len(raw) <= budget:
             return trimmed, raw
@@ -1771,6 +2054,45 @@ class _CircuitStore(dict):
             value = value.to_dict()
         super().__setitem__(str(key), value)
 
+    def summary(self) -> Dict[str, Any]:
+        """Return compact inventory of all circuits currently in rs.store."""
+        rows: List[Dict[str, Any]] = []
+        for cid in sorted(self.keys()):
+            c = self[cid]
+            if not isinstance(c, dict):
+                rows.append({"id": cid, "type": type(c).__name__})
+                continue
+            rows.append(
+                {
+                    "id": cid,
+                    "name": c.get("name", cid),
+                    "version": c.get("version", "java_1_21"),
+                    "blocks": len(c.get("blocks") or []),
+                    "inputs": [p.get("name") for p in (c.get("inputs") or [])],
+                    "outputs": [p.get("name") for p in (c.get("outputs") or [])],
+                    "entities": len(c.get("entities") or []),
+                    "inventories": len(c.get("inventories") or []),
+                    "waterlogged": len(c.get("waterlogged") or []),
+                }
+            )
+        return {"count": len(rows), "circuits": rows}
+
+    def clone(self, src_key: str, dst_key: str) -> Dict[str, Any]:
+        """Deep-copy a stored circuit from `src_key` to `dst_key`."""
+        src = str(src_key)
+        dst = str(dst_key)
+        if src not in self:
+            raise KeyError(f"Unknown circuit_id '{src}' in rs.store.")
+        cloned = copy.deepcopy(self[src])
+        if isinstance(cloned, dict):
+            cloned["name"] = dst
+        super().__setitem__(dst, cloned)
+        return {
+            "cloned_from": src,
+            "cloned_to": dst,
+            "blocks": len(cloned.get("blocks") or []) if isinstance(cloned, dict) else 0,
+        }
+
 
 class _RsTemplatesNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -1789,6 +2111,104 @@ class _RsVersionsNs:
 
     def list(self) -> List[Dict[str, Any]]:
         return self._srv.engine.list_versions()
+
+
+def _normalize_bounds_pair(
+    bounds: Any,
+) -> Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]:
+    if bounds is None:
+        return None
+    if isinstance(bounds, dict) and "min" in bounds and "max" in bounds:
+        p0, p1 = bounds["min"], bounds["max"]
+    else:
+        p0, p1 = bounds[0], bounds[1]
+    return (
+        (int(p0[0]), int(p0[1]), int(p0[2])),
+        (int(p1[0]), int(p1[1]), int(p1[2])),
+    )
+
+
+def _block_state_sig(blk: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not blk:
+        return None
+    return {k: v for k, v in blk.items() if k != "pos"}
+
+
+def _brief_block_desc(blk: Optional[Dict[str, Any]]) -> str:
+    if not blk:
+        return "air"
+    btype = str(blk.get("type") or "unknown")
+    extras: List[str] = []
+    for k in ("facing", "delay", "mode", "power", "output", "signal", "lit", "powered", "extended", "open", "locked", "honey_level", "shape", "kind", "waterlogged"):
+        if k in blk and blk[k] not in (None, ""):
+            extras.append(f"{k}={blk[k]}")
+    if extras:
+        return f"{btype}({', '.join(extras)})"
+    return btype
+
+
+def _collect_returned_ints(val: Any, out: set, depth: int = 0) -> None:
+    if depth > 8:
+        return
+    if isinstance(val, int) and not isinstance(val, bool):
+        out.add(val)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _collect_returned_ints(v, out, depth + 1)
+    elif isinstance(val, (list, tuple, set, frozenset)):
+        for x in val:
+            _collect_returned_ints(x, out, depth + 1)
+
+
+def _extract_mcp_image_svgs(val: Any, attachments: List[Dict[str, Any]], depth: int = 0) -> Any:
+    if depth > 8:
+        return val
+    if isinstance(val, dict):
+        if isinstance(val.get("_mcp_image_svg"), str) and val["_mcp_image_svg"].strip():
+            svg_str = val["_mcp_image_svg"]
+            svg_bytes = len(svg_str.encode("utf-8"))
+            title = val.get("title")
+            attachments.append({"svg": svg_str, "title": str(title) if title is not None else None, "svg_bytes": svg_bytes})
+            cleaned: Dict[str, Any] = {}
+            for k, v in val.items():
+                if k == "_mcp_image_svg":
+                    cleaned["image_attached"] = True
+                    cleaned["svg_bytes"] = svg_bytes
+                else:
+                    cleaned[k] = _extract_mcp_image_svgs(v, attachments, depth + 1)
+            return cleaned
+        return {k: _extract_mcp_image_svgs(v, attachments, depth + 1) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_extract_mcp_image_svgs(x, attachments, depth + 1) for x in val]
+    return val
+
+
+_VERSION_RULE_DESCRIPTIONS: Dict[str, str] = {
+    "quasi_connectivity": "Java quasi-connectivity (BUD powering pistons/droppers/dispensers from 1 block above)",
+    "qc": "Java quasi-connectivity (BUD powering pistons/droppers/dispensers from 1 block above)",
+    "sticky_piston_spit": "Java 1-tick sticky piston block spitting (2-gt pulse drops block; Bedrock retracts it)",
+    "piston_spit_block": "Java 1-tick sticky piston block spitting (0-tick/2-gt T-flip-flop pulse drops block)",
+    "spit_block": "Java 1-tick sticky piston block spitting (0-tick/2-gt T-flip-flop pulse drops block)",
+    "bedrock_random_order": "Bedrock randomized simultaneous piston/component update order",
+    "random_update_order": "Bedrock randomized simultaneous piston/component update order",
+    "copper_bulb_1gt": "Copper Bulb 1-game-tick toggle delay (1.21+)",
+    "copper_bulb_cuts_wire": "Bedrock Copper Bulb cuts redstone dust wire connections",
+    "dust_redirects_into_pistons": "Bedrock redstone dust auto-redirects into adjacent pistons",
+    "glass_blocks_downward_dust": "Java glass/slabs block downward redstone dust signal transmission",
+    "honey_is_conductor": "Bedrock Honey Block conducts redstone power as opaque block",
+    "soft_inversion_piston_torch": "Bedrock soft-inversion piston-torch behavior",
+    "comparator_side_redstone_block": "Java comparator reads Redstone Block on side input",
+    "comparator_through_solid_override_15": "Java comparator reading container through solid block overridden by power 15",
+    "movable_tile_entities": "Bedrock / Carpet movable block entities (pistons push chests/hoppers/dispensers)",
+    "movable_block_entities": "Bedrock / Carpet movable block entities (pistons push chests/hoppers/dispensers)",
+    "update_order": "Edition-specific redstone update ordering",
+    "ender_pearl_loads_chunks": "Java 1.21.2+ Ender Pearl 3x3 chunk ticket loading",
+    "nether_portal_loads_chunks": "Java Nether Portal 3x3 chunk ticket loading",
+    "has_shelf_and_copper_golem": "Java 26.1 Copper Age Shelf + Copper Golem mechanics",
+    "hostile_spawn_block_light_limit": "Hostile mob spawn block-light threshold (0 in 1.18+ vs 7 in <=1.16)",
+    "water_light_opacity": "Water skylight attenuation per block (1 in 1.13+ vs 3 in <=1.11)",
+    "minecart_improvements": "Java 1.21 experimental Minecart Improvements velocity/slope physics",
+}
 
 
 class _RsSimNs:
@@ -1840,11 +2260,14 @@ class _RsSimNs:
                 resolved["world_time"] = int(world_time)
             if environment is not None:
                 resolved["environment"] = dict(environment)
-        return self._srv.engine.sim_open(
+        res = self._srv.engine.sim_open(
             resolved,
             version=version,
             settle_ticks=int(settle_ticks),
         )
+        if isinstance(res, dict) and "session_id" in res:
+            self._srv._track_handle("sim", int(res["session_id"]))
+        return res
 
     def step(
         self,
@@ -1855,6 +2278,7 @@ class _RsSimNs:
         return self._srv.engine.sim_step(int(session_id), inputs=inputs, ticks=int(ticks))
 
     def close(self, session_id: int) -> Dict[str, Any]:
+        self._srv._untrack_handle("sim", int(session_id))
         return self._srv.engine.sim_close(int(session_id))
 
     def render_svg(
@@ -1932,6 +2356,7 @@ class _RsSimNs:
             saved_to = str(out_p.resolve())
         return {
             "svg": svg_text,
+            "svg_bytes": len(svg_text.encode("utf-8")),
             "width": int(width),
             "height": int(height),
             "blocks": len(live_blocks),
@@ -1939,8 +2364,297 @@ class _RsSimNs:
             "saved_to": saved_to,
         }
 
+    def diff_circuits(self, circuit_a: Any, circuit_b: Any) -> Dict[str, Any]:
+        ca = self._srv._resolve_circuit(circuit_a)
+        cb = self._srv._resolve_circuit(circuit_b)
+
+        map_a: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for b in ca.get("blocks") or []:
+            pos = b.get("pos")
+            if pos and len(pos) >= 3:
+                map_a[(int(pos[0]), int(pos[1]), int(pos[2]))] = _block_state_sig(b) or {}
+
+        map_b: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for b in cb.get("blocks") or []:
+            pos = b.get("pos")
+            if pos and len(pos) >= 3:
+                map_b[(int(pos[0]), int(pos[1]), int(pos[2]))] = _block_state_sig(b) or {}
+
+        all_pos = sorted(set(map_a.keys()) | set(map_b.keys()))
+        added: List[Dict[str, Any]] = []
+        removed: List[Dict[str, Any]] = []
+        modified: List[Dict[str, Any]] = []
+        for p in all_pos:
+            ba = map_a.get(p)
+            bb = map_b.get(p)
+            if ba is None and bb is not None:
+                added.append({"pos": [p[0], p[1], p[2]], "block": bb})
+            elif bb is None and ba is not None:
+                removed.append({"pos": [p[0], p[1], p[2]], "block": ba})
+            elif ba != bb and ba is not None and bb is not None:
+                changed_fields = sorted(k for k in (set(ba.keys()) | set(bb.keys())) if ba.get(k) != bb.get(k))
+                modified.append(
+                    {
+                        "pos": [p[0], p[1], p[2]],
+                        "before": ba,
+                        "after": bb,
+                        "changed_fields": changed_fields,
+                    }
+                )
+
+        def _diff_port_list(pa_list: Any, pb_list: Any) -> Dict[str, Any]:
+            da = {str(p.get("name", f"#{i}")): p for i, p in enumerate(pa_list or [])}
+            db = {str(p.get("name", f"#{i}")): p for i, p in enumerate(pb_list or [])}
+            p_added = [db[k] for k in sorted(set(db) - set(da))]
+            p_removed = [da[k] for k in sorted(set(da) - set(db))]
+            p_mod = [
+                {"name": k, "before": da[k], "after": db[k]}
+                for k in sorted(set(da) & set(db))
+                if da[k] != db[k]
+            ]
+            out_p: Dict[str, Any] = {}
+            if p_added:
+                out_p["added"] = p_added
+            if p_removed:
+                out_p["removed"] = p_removed
+            if p_mod:
+                out_p["modified"] = p_mod
+            return out_p
+
+        in_diff = _diff_port_list(ca.get("inputs"), cb.get("inputs"))
+        out_diff = _diff_port_list(ca.get("outputs"), cb.get("outputs"))
+        ports_diff: Dict[str, Any] = {}
+        if in_diff:
+            ports_diff["inputs"] = in_diff
+        if out_diff:
+            ports_diff["outputs"] = out_diff
+
+        wl_a = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (ca.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        wl_b = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (cb.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        wl_diff = {
+            "added": [[p[0], p[1], p[2]] for p in sorted(wl_b - wl_a)],
+            "removed": [[p[0], p[1], p[2]] for p in sorted(wl_a - wl_b)],
+        }
+
+        meta_diff: Dict[str, Any] = {}
+        for mkey in ("version", "world_time", "environment"):
+            va = ca.get(mkey)
+            vb = cb.get(mkey)
+            if va != vb:
+                meta_diff[mkey] = {"before": va, "after": vb}
+        ent_a = len(ca.get("entities") or [])
+        ent_b = len(cb.get("entities") or [])
+        if ent_a != ent_b:
+            meta_diff["entity_count"] = {"before": ent_a, "after": ent_b}
+        inv_a = len(ca.get("inventories") or [])
+        inv_b = len(cb.get("inventories") or [])
+        if inv_a != inv_b:
+            meta_diff["inventory_count"] = {"before": inv_a, "after": inv_b}
+
+        identical = (
+            not added
+            and not removed
+            and not modified
+            and not ports_diff
+            and not wl_diff["added"]
+            and not wl_diff["removed"]
+            and not meta_diff
+        )
+        summary = (
+            "Circuits are structurally identical."
+            if identical
+            else (
+                f"+{len(added)} added, -{len(removed)} removed, ~{len(modified)} modified blocks"
+                + (f", port diffs ({', '.join(ports_diff.keys())})" if ports_diff else "")
+                + (
+                    f", waterlogged +{len(wl_diff['added'])}/-{len(wl_diff['removed'])}"
+                    if (wl_diff["added"] or wl_diff["removed"])
+                    else ""
+                )
+            )
+        )
+        return {
+            "circuit_a": ca.get("name", "circuit_a"),
+            "circuit_b": cb.get("name", "circuit_b"),
+            "identical": identical,
+            "counts": {
+                "blocks_a": len(map_a),
+                "blocks_b": len(map_b),
+                "added": len(added),
+                "removed": len(removed),
+                "modified": len(modified),
+            },
+            "added": added,
+            "removed": removed,
+            "modified": modified,
+            "ports_diff": ports_diff,
+            "waterlogged_diff": wl_diff,
+            "metadata_diff": meta_diff,
+            "summary": summary,
+        }
+
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
         return self._srv._rs_api.io.decompile(circuit, version=version, lang=lang)
+
+
+class _RsVizNs:
+    """Visual inspection & MCP image attachment helpers (3D ASCII slices, isometric SVGs, waveforms)."""
+
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def attach_svg(self, svg: str, title: Optional[str] = None) -> Dict[str, Any]:
+        if not isinstance(svg, str) or not svg.strip():
+            raise ValueError("attach_svg requires a non-empty SVG XML string.")
+        svg_bytes = len(svg.encode("utf-8"))
+        count = 0
+        if self._srv._exec_svg_attachments is not None:
+            self._srv._exec_svg_attachments.append(
+                {"svg": svg, "title": str(title) if title is not None else None, "svg_bytes": svg_bytes}
+            )
+            count = len(self._srv._exec_svg_attachments)
+        return {"attached": True, "title": title, "svg_bytes": svg_bytes, "attachments_count": count}
+
+    def slice(
+        self,
+        circuit: Any,
+        axis: str = "y",
+        layers: Optional[Sequence[int]] = None,
+        bounds: Optional[Any] = None,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: str = "java_1_21_4",
+        show_state: bool = True,
+        world_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        live = gt is not None or bool(actions)
+        effective_gt: Optional[int] = int(gt) if gt is not None else (0 if actions else None)
+        live_outputs: Optional[Dict[str, Any]] = None
+        state_obj: Dict[str, Any] = c
+
+        if live:
+            eff_gt = int(effective_gt or 0)
+            tl = self._srv.engine.timeline_open(
+                c,
+                version=version,
+                actions=actions or [],
+                world_seed=world_seed,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if eff_gt > 0:
+                    st = self._srv.engine.timeline_seek(tid, eff_gt)
+                else:
+                    st = tl.get("state") or self._srv.engine.timeline_state(tid)
+                live_outputs = dict(st.get("outputs") or {})
+                state_obj = dict(c)
+                state_obj["blocks"] = list(st.get("blocks") or [])
+                if "waterlogged" in st:
+                    state_obj["waterlogged"] = list(st.get("waterlogged") or [])
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        rep = render_slice_ascii(
+            state_obj,
+            axis=axis,
+            layers=layers,
+            bounds=bounds,
+            show_state=bool(show_state),
+        )
+        rep["circuit"] = c.get("name", "circuit")
+        rep["version"] = version if live else str(c.get("version") or version)
+        rep["live"] = live
+        rep["gt"] = effective_gt
+        if live_outputs is not None:
+            rep["outputs"] = live_outputs
+        return rep
+
+    def render_svg(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        rotation: int = 0,
+        layer_max_y: Optional[int] = None,
+        show_subticks: bool = False,
+        qc_links: bool = True,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        width: int = 720,
+        height: int = 460,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._srv._rs_api.sim.render_svg(
+            circuit,
+            gt=gt,
+            actions=actions,
+            rotation=rotation,
+            layer_max_y=layer_max_y,
+            show_subticks=show_subticks,
+            qc_links=qc_links,
+            output_path=output_path,
+            version=version,
+            world_seed=world_seed,
+            width=width,
+            height=height,
+            show_labels=show_labels,
+            title=title,
+        )
+        if attach and isinstance(res.get("svg"), str) and res["svg"]:
+            self.attach_svg(res["svg"], title=title or f"Isometric GT {res.get('gt', 0)}")
+            out = dict(res)
+            out.pop("svg", None)
+            out["image_attached"] = True
+            return out
+        return res
+
+    isometric = render_svg
+
+    def waveform(
+        self,
+        circuit: Any,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        ports: Optional[Sequence[str]] = None,
+        probes: Optional[Any] = None,
+        include_subticks: bool = True,
+        svg: bool = False,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._srv._rs_api.timeline.waveform(
+            circuit,
+            ticks=ticks,
+            actions=actions,
+            ports=ports,
+            probes=probes,
+            include_subticks=include_subticks,
+            svg=bool(svg) or bool(attach),
+            output_path=output_path,
+            version=version,
+            world_seed=world_seed,
+        )
+        if attach and isinstance(res.get("svg"), str) and res["svg"]:
+            self.attach_svg(res["svg"], title="Signal Waveform")
+            out = dict(res)
+            out.pop("svg", None)
+            out["image_attached"] = True
+            return out
+        return res
 
 
 class _RsVerifyNs:
@@ -2102,6 +2816,205 @@ class _RsVerifyNs:
 
     bedrock = bedrock_determinism
 
+    def diff_versions(
+        self,
+        circuit: Any,
+        versions: Optional[Sequence[str]] = None,
+        ticks: int = 40,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        seed: int = 0,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        ver_list = [str(v) for v in (versions if versions else ["java_1_21_4", "java_26_1", "bedrock_1_21"])]
+        if not ver_list:
+            raise ValueError("diff_versions requires at least one Minecraft version.")
+        total_ticks = max(0, int(ticks))
+        seed_val = int(seed)
+        baseline_ver = ver_list[0]
+
+        ver_meta: Dict[str, Dict[str, Any]] = {}
+        try:
+            for vm in self._srv.engine.list_versions():
+                vk = str(vm.get("version") or vm.get("id") or "")
+                if vk:
+                    ver_meta[vk] = vm
+        except Exception:
+            pass
+
+        runs: Dict[str, Dict[str, Any]] = {}
+        for ver in ver_list:
+            tl = self._srv.engine.timeline_open(
+                c,
+                version=ver,
+                keyframe_interval=max(4, min(16, total_ticks or 4)),
+                bedrock_seed=seed_val,
+                actions=actions or [],
+                world_seed=seed_val,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                st0 = tl.get("state") or self._srv.engine.timeline_state(tid)
+                block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+                for b in st0.get("blocks") or []:
+                    pos = b.get("pos")
+                    if pos and len(pos) >= 3:
+                        block_map[(int(pos[0]), int(pos[1]), int(pos[2]))] = _block_state_sig(b) or {}
+                ent_count = len(st0.get("entities") or [])
+                snaps: List[Dict[str, Any]] = [
+                    {
+                        "blocks": dict(block_map),
+                        "outputs": dict(st0.get("outputs") or {}),
+                        "entity_count": ent_count,
+                    }
+                ]
+                for _gt_val in range(1, total_ticks + 1):
+                    delta = self._srv.engine.timeline_step_delta(tid, 1)
+                    for rpos in delta.get("removed_positions") or []:
+                        if rpos and len(rpos) >= 3:
+                            block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                    for cb in delta.get("changed_blocks") or []:
+                        cpos = cb.get("pos")
+                        if cpos and len(cpos) >= 3:
+                            block_map[(int(cpos[0]), int(cpos[1]), int(cpos[2]))] = _block_state_sig(cb) or {}
+                    if "entities" in delta and isinstance(delta["entities"], list):
+                        ent_count = len(delta["entities"])
+                    elif "entity_count" in delta and delta["entity_count"] is not None:
+                        ent_count = int(delta["entity_count"])
+                    snaps.append(
+                        {
+                            "blocks": dict(block_map),
+                            "outputs": dict(delta.get("outputs") or {}),
+                            "entity_count": ent_count,
+                        }
+                    )
+                final_st = self._srv.engine.timeline_state(tid)
+                final_ent = len(final_st.get("entities") or [])
+                snaps[-1]["entity_count"] = final_ent
+                runs[ver] = {
+                    "snaps": snaps,
+                    "final_outputs": dict(final_st.get("outputs") or snaps[-1]["outputs"]),
+                    "final_entity_count": final_ent,
+                }
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        base_run = runs[baseline_ver]
+        base_snaps = base_run["snaps"]
+        base_meta = ver_meta.get(baseline_ver, {})
+        meta_ignore = {"version", "id", "name", "display_name", "label", "description", "era", "release_year", "notes"}
+
+        diffs: List[Dict[str, Any]] = []
+        for ver in ver_list[1:]:
+            var_run = runs[ver]
+            var_snaps = var_run["snaps"]
+            first_diff_gt: Optional[int] = None
+            changed_blocks: List[Dict[str, Any]] = []
+            total_changed_blocks = 0
+            output_deltas: Dict[str, Dict[str, Any]] = {}
+            ent_delta_at_first = 0
+
+            for gt_i in range(total_ticks + 1):
+                bs = base_snaps[gt_i]
+                vs = var_snaps[gt_i]
+                if bs["blocks"] != vs["blocks"] or bs["outputs"] != vs["outputs"] or bs["entity_count"] != vs["entity_count"]:
+                    first_diff_gt = gt_i
+                    all_coords = sorted(set(bs["blocks"].keys()) | set(vs["blocks"].keys()))
+                    for p in all_coords:
+                        bb = bs["blocks"].get(p)
+                        vb = vs["blocks"].get(p)
+                        if bb != vb:
+                            total_changed_blocks += 1
+                            if len(changed_blocks) < 32:
+                                changed_blocks.append(
+                                    {"pos": [p[0], p[1], p[2]], "baseline": bb, "variant": vb}
+                                )
+                    all_ports = sorted(set(bs["outputs"].keys()) | set(vs["outputs"].keys()))
+                    for pk in all_ports:
+                        if bs["outputs"].get(pk) != vs["outputs"].get(pk):
+                            output_deltas[pk] = {
+                                "baseline": bs["outputs"].get(pk),
+                                "variant": vs["outputs"].get(pk),
+                            }
+                    ent_delta_at_first = int(vs["entity_count"]) - int(bs["entity_count"])
+                    break
+
+            final_output_deltas: Dict[str, Dict[str, Any]] = {}
+            all_final_ports = sorted(set(base_run["final_outputs"].keys()) | set(var_run["final_outputs"].keys()))
+            for pk in all_final_ports:
+                if base_run["final_outputs"].get(pk) != var_run["final_outputs"].get(pk):
+                    final_output_deltas[pk] = {
+                        "baseline": base_run["final_outputs"].get(pk),
+                        "variant": var_run["final_outputs"].get(pk),
+                    }
+            final_ent_delta = int(var_run["final_entity_count"]) - int(base_run["final_entity_count"])
+
+            var_meta = ver_meta.get(ver, {})
+            divergent_flags: Dict[str, Dict[str, Any]] = {}
+            rule_notes: List[str] = []
+            for fk in sorted(set(base_meta.keys()) | set(var_meta.keys())):
+                if fk in meta_ignore:
+                    continue
+                bv = base_meta.get(fk)
+                vv = var_meta.get(fk)
+                if bv != vv:
+                    divergent_flags[fk] = {"baseline": bv, "variant": vv}
+                    desc = _VERSION_RULE_DESCRIPTIONS.get(fk)
+                    if desc:
+                        rule_notes.append(f"{fk} ({bv} -> {vv}): {desc}")
+                    else:
+                        rule_notes.append(f"{fk}: {bv} -> {vv}")
+
+            identical = first_diff_gt is None and not final_output_deltas and final_ent_delta == 0
+            if identical:
+                expl = f"{ver} matches {baseline_ver} across GT 0..{total_ticks}."
+            else:
+                parts_e = [f"{ver} diverges from {baseline_ver} starting at GT {first_diff_gt}"]
+                if total_changed_blocks:
+                    parts_e.append(f"{total_changed_blocks} block(s) differ")
+                if output_deltas or final_output_deltas:
+                    parts_e.append(f"output deltas={output_deltas or final_output_deltas}")
+                if ent_delta_at_first or final_ent_delta:
+                    parts_e.append(f"entity delta={final_ent_delta:+d}")
+                if rule_notes:
+                    parts_e.append("differing rule flags: " + "; ".join(rule_notes[:5]))
+                expl = "; ".join(parts_e) + "."
+
+            diffs.append(
+                {
+                    "version": ver,
+                    "identical": identical,
+                    "first_diff_gt": first_diff_gt,
+                    "total_changed_blocks": total_changed_blocks,
+                    "changed_blocks": changed_blocks,
+                    "output_deltas": output_deltas,
+                    "final_output_deltas": final_output_deltas,
+                    "entity_count_delta": ent_delta_at_first if first_diff_gt is not None else final_ent_delta,
+                    "final_entity_count_delta": final_ent_delta,
+                    "divergent_rule_flags": divergent_flags,
+                    "explanation": expl,
+                }
+            )
+
+        all_identical = all(d["identical"] for d in diffs)
+        divergent_vers = [d["version"] for d in diffs if not d["identical"]]
+        summary = (
+            f"All {len(ver_list)} versions match {baseline_ver} across GT 0..{total_ticks}."
+            if all_identical
+            else f"Behavioral divergence vs {baseline_ver} detected in: {', '.join(divergent_vers)}."
+        )
+        return {
+            "circuit": c.get("name", "circuit"),
+            "baseline": baseline_ver,
+            "versions": ver_list,
+            "ticks": total_ticks,
+            "seed": seed_val,
+            "all_identical": all_identical,
+            "baseline_final_outputs": base_run["final_outputs"],
+            "baseline_final_entity_count": base_run["final_entity_count"],
+            "diffs": diffs,
+            "summary": summary,
+        }
+
 
 class _RsTrialsNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -2231,6 +3144,7 @@ class _RsOptimizeNs:
         settle_ticks: Optional[int] = 24,
     ) -> Dict[str, Any]:
         ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
+        eb = _normalize_bounds_pair(editable_bounds)
         return self._srv.engine.hill_climb(
             self._srv._resolve_circuit(circuit),
             spec=spec,
@@ -2242,7 +3156,7 @@ class _RsOptimizeNs:
             versions=versions,
             version=version,
             tile_stride=ts,
-            editable_bounds=editable_bounds,
+            editable_bounds=eb,
             vectors=vectors,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
@@ -2308,7 +3222,10 @@ class _RsJitNs:
             self._srv.engine.jit_close(jid)
 
     def compile(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
-        return self._srv.engine.jit_compile(self._srv._resolve_circuit(circuit), version=version)
+        res = self._srv.engine.jit_compile(self._srv._resolve_circuit(circuit), version=version)
+        if isinstance(res, dict) and res.get("compiled") and "jit_id" in res:
+            self._srv._track_handle("jit", int(res["jit_id"]))
+        return res
 
     def set_input(self, jit_id: int, port: str, value: int) -> Dict[str, Any]:
         return self._srv.engine.jit_set_input(int(jit_id), str(port), int(value))
@@ -2322,6 +3239,7 @@ class _RsJitNs:
         return self._srv.engine.jit_step(int(jit_id), ticks=int(ticks), inputs=inputs)
 
     def close(self, jit_id: int) -> Dict[str, Any]:
+        self._srv._untrack_handle("jit", int(jit_id))
         return self._srv.engine.jit_close(int(jit_id))
 
 
@@ -2378,14 +3296,19 @@ class _RsTimelineNs:
         keyframe_interval: int = 10,
         actions: Optional[List[Dict[str, Any]]] = None,
         world_seed: Optional[int] = None,
+        bedrock_seed: int = 0,
     ) -> Dict[str, Any]:
-        return self._srv.engine.timeline_open(
+        res = self._srv.engine.timeline_open(
             self._srv._resolve_circuit(circuit),
             version=version,
             keyframe_interval=int(keyframe_interval),
+            bedrock_seed=int(bedrock_seed),
             actions=actions,
             world_seed=world_seed,
         )
+        if isinstance(res, dict) and "timeline_id" in res:
+            self._srv._track_handle("timeline", int(res["timeline_id"]))
+        return res
 
     def step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
         return self._srv.engine.timeline_step(int(timeline_id), ticks=int(ticks))
@@ -2421,6 +3344,7 @@ class _RsTimelineNs:
         return self._srv.engine.timeline_subticks(int(timeline_id), int(gt))
 
     def close(self, timeline_id: int) -> Dict[str, Any]:
+        self._srv._untrack_handle("timeline", int(timeline_id))
         return self._srv.engine.timeline_close(int(timeline_id))
 
     def causal_backtrace(
@@ -2430,6 +3354,7 @@ class _RsTimelineNs:
         gt: int = 20,
         actions: Optional[List[Dict[str, Any]]] = None,
         window_gt: int = 24,
+        max_depth: int = 16,
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -2439,9 +3364,218 @@ class _RsTimelineNs:
         try:
             self._srv.engine.timeline_seek(tid, int(gt))
             p = (int(pos[0]), int(pos[1]), int(pos[2]))
-            return self._srv.engine.timeline_causal_trace(tid, pos=p, gt=int(gt), window_gt=int(window_gt))
+            return self._srv.engine.timeline_causal_trace(
+                tid,
+                pos=p,
+                gt=int(gt),
+                window_gt=int(window_gt),
+                max_depth=int(max_depth),
+            )
         finally:
             self._srv.engine.timeline_close(tid)
+
+    def explain(
+        self,
+        circuit: Any,
+        pos: Sequence[int],
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        max_depth: int = 8,
+        version: str = "java_1_21_4",
+        world_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        tx, ty, tz = int(pos[0]), int(pos[1]), int(pos[2])
+        target_pos = (tx, ty, tz)
+        target_list = [tx, ty, tz]
+        auto_detected = gt is None
+
+        tl = self._srv.engine.timeline_open(
+            c,
+            version=version,
+            keyframe_interval=8,
+            actions=actions or [],
+            world_seed=world_seed,
+        )
+        tid = int(tl["timeline_id"])
+        try:
+            if gt is not None:
+                target_gt = max(0, int(gt))
+                if target_gt > 0:
+                    self._srv.engine.timeline_seek(tid, target_gt)
+            else:
+                last_block_change_gt: Optional[int] = None
+                last_event_gt: Optional[int] = None
+                for cur_gt in range(1, 41):
+                    delta = self._srv.engine.timeline_step_delta(tid, 1)
+                    hit_change = False
+                    for rpos in delta.get("removed_positions") or []:
+                        if rpos and len(rpos) >= 3 and (int(rpos[0]), int(rpos[1]), int(rpos[2])) == target_pos:
+                            hit_change = True
+                            break
+                    if not hit_change:
+                        for cb in delta.get("changed_blocks") or []:
+                            cpos = cb.get("pos")
+                            if cpos and len(cpos) >= 3 and (int(cpos[0]), int(cpos[1]), int(cpos[2])) == target_pos:
+                                hit_change = True
+                                break
+                    if hit_change:
+                        last_block_change_gt = cur_gt
+                    sub_scan = self._srv.engine.timeline_subticks(tid, cur_gt)
+                    for ev in sub_scan.get("events") or []:
+                        ep = ev.get("pos")
+                        if ep and len(ep) >= 3 and (int(ep[0]), int(ep[1]), int(ep[2])) == target_pos:
+                            last_event_gt = cur_gt
+                            break
+                if last_block_change_gt is not None:
+                    target_gt = last_block_change_gt
+                elif last_event_gt is not None:
+                    target_gt = last_event_gt
+                else:
+                    target_gt = 0
+
+            before_gt = max(0, target_gt - 1)
+            st_before = self._srv.engine.timeline_seek(tid, before_gt) if before_gt > 0 else (
+                self._srv.engine.timeline_seek(tid, 0)
+            )
+            st_after = self._srv.engine.timeline_seek(tid, target_gt) if target_gt != before_gt else st_before
+
+            def _nb_map(st: Dict[str, Any]) -> Dict[Tuple[int, int, int], Dict[str, Any]]:
+                out_m: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+                for b in st.get("blocks") or []:
+                    bp = b.get("pos")
+                    if not bp or len(bp) < 3:
+                        continue
+                    bx, by, bz = int(bp[0]), int(bp[1]), int(bp[2])
+                    if abs(bx - tx) <= 1 and abs(by - ty) <= 1 and abs(bz - tz) <= 1:
+                        out_m[(bx, by, bz)] = _block_state_sig(b) or {}
+                return out_m
+
+            nb_before_map = _nb_map(st_before)
+            nb_after_map = _nb_map(st_after)
+            block_before = nb_before_map.get(target_pos)
+            block_after = nb_after_map.get(target_pos)
+            changed_at_pos = block_before != block_after
+
+            neighborhood_before = [
+                {"pos": [p[0], p[1], p[2]], "offset": [p[0] - tx, p[1] - ty, p[2] - tz], "block": nb_before_map[p]}
+                for p in sorted(nb_before_map.keys())
+            ]
+            neighborhood_after = [
+                {"pos": [p[0], p[1], p[2]], "offset": [p[0] - tx, p[1] - ty, p[2] - tz], "block": nb_after_map[p]}
+                for p in sorted(nb_after_map.keys())
+            ]
+            neighborhood_changes: List[Dict[str, Any]] = []
+            for p in sorted(set(nb_before_map.keys()) | set(nb_after_map.keys())):
+                if nb_before_map.get(p) != nb_after_map.get(p):
+                    neighborhood_changes.append(
+                        {
+                            "pos": [p[0], p[1], p[2]],
+                            "offset": [p[0] - tx, p[1] - ty, p[2] - tz],
+                            "before": nb_before_map.get(p),
+                            "after": nb_after_map.get(p),
+                        }
+                    )
+
+            sub_rep = self._srv.engine.timeline_subticks(tid, target_gt)
+            tick_events = list(sub_rep.get("events") or [])
+            events_at_pos: List[Dict[str, Any]] = []
+            phase_counts: Dict[int, int] = {}
+            for ev in tick_events:
+                ph = int(ev.get("phase") if ev.get("phase") is not None else 1)
+                phase_counts[ph] = phase_counts.get(ph, 0) + 1
+                ep = ev.get("pos")
+                if ep and len(ep) >= 3 and (int(ep[0]), int(ep[1]), int(ep[2])) == target_pos:
+                    ph_label = PHASE_META.get(ph, (f"P{ph}", "#38bdf8", ""))[0]
+                    events_at_pos.append({**ev, "phase_label": ph_label})
+
+            try:
+                causal = self._srv.engine.timeline_causal_trace(
+                    tid,
+                    pos=target_pos,
+                    gt=target_gt,
+                    window_gt=max(24, target_gt + 4),
+                    max_depth=int(max_depth),
+                )
+            except Exception as exc:
+                causal = {"edges": [], "nodes": [], "error": str(exc)}
+        finally:
+            self._srv.engine.timeline_close(tid)
+
+        phase_summary: Dict[str, int] = {}
+        for ph in sorted(phase_counts.keys()):
+            label = PHASE_META.get(ph, (f"P{ph}", "#38bdf8", ""))[0]
+            phase_summary[label] = phase_counts[ph]
+
+        narrative: List[str] = []
+        if changed_at_pos:
+            narrative.append(
+                f"At GT {target_gt} ({version}), block at {target_list} changed from "
+                f"{_brief_block_desc(block_before)} to {_brief_block_desc(block_after)}."
+            )
+        elif auto_detected and target_gt == 0:
+            narrative.append(
+                f"Block at {target_list} ({_brief_block_desc(block_after)}) did not change during GT 0..40 under {version}."
+            )
+        else:
+            narrative.append(
+                f"At GT {target_gt} ({version}), block at {target_list} remained {_brief_block_desc(block_after)}."
+            )
+
+        if phase_summary:
+            ph_str = ", ".join(f"{k} ({v})" for k, v in phase_summary.items())
+            narrative.append(f"Sub-tick phases active at GT {target_gt}: {ph_str}.")
+        else:
+            narrative.append(f"No P0..P5 sub-tick events were recorded at GT {target_gt}.")
+
+        if events_at_pos:
+            narrative.append(f"Direct events at {target_list}:")
+            for ev in events_at_pos[:8]:
+                ev_kind = ev.get("kind") or ev.get("event") or ev.get("type") or "update"
+                ev_det = ev.get("detail") or ev.get("reason") or ev.get("summary") or ""
+                tail = f" — {ev_det}" if ev_det else ""
+                narrative.append(f"  - [{ev['phase_label']}] {ev_kind}{tail}")
+
+        edges = list(causal.get("edges") or []) if isinstance(causal, dict) else []
+        if edges:
+            narrative.append(f"Causal backtrace ({len(edges)} edge(s), max_depth={int(max_depth)}):")
+            for ed in edges[: max(1, int(max_depth))]:
+                src = ed.get("from") or ed.get("from_pos") or ed.get("source")
+                dst = ed.get("to") or ed.get("to_pos") or ed.get("target")
+                egt = ed.get("gt", ed.get("from_gt", "?"))
+                ep = ed.get("phase")
+                plab = PHASE_META.get(int(ep), (f"P{ep}", "", ""))[0] if ep is not None else "Causal"
+                reason = ed.get("reason") or ed.get("kind") or ed.get("label") or "propagated"
+                narrative.append(f"  - GT {egt} [{plab}]: {src} -> {dst} ({reason})")
+
+        if neighborhood_changes:
+            nb_desc = ", ".join(
+                f"{nc['pos']} ({_brief_block_desc(nc['before'])} -> {_brief_block_desc(nc['after'])})"
+                for nc in neighborhood_changes[:6]
+            )
+            narrative.append(
+                f"3x3x3 neighborhood changes between GT {before_gt} and GT {target_gt} "
+                f"({len(neighborhood_changes)}): {nb_desc}."
+            )
+
+        return {
+            "pos": target_list,
+            "gt": target_gt,
+            "before_gt": before_gt,
+            "auto_detected_gt": auto_detected,
+            "changed": changed_at_pos,
+            "version": version,
+            "block_before": block_before,
+            "block_after": block_after,
+            "phase_summary": phase_summary,
+            "events_at_pos": events_at_pos,
+            "tick_events_count": len(tick_events),
+            "causal_trace": causal,
+            "neighborhood_before": neighborhood_before,
+            "neighborhood_after": neighborhood_after,
+            "neighborhood_changes": neighborhood_changes,
+            "explanation": "\n".join(narrative),
+        }
 
     def waveform(
         self,
@@ -2588,6 +3722,7 @@ class _RsTimelineNs:
         }
         if svg or output_path:
             svg_text = render_waveform_svg(res, title=f"{c.get('name', 'circuit')} Waveform")
+            res["svg_bytes"] = len(svg_text.encode("utf-8"))
             if svg:
                 res["svg"] = svg_text
             if output_path:
@@ -2697,6 +3832,7 @@ class _RsApiRoot:
         self.templates = _RsTemplatesNs(srv)
         self.versions = _RsVersionsNs(srv)
         self.sim = _RsSimNs(srv)
+        self.viz = _RsVizNs(srv)
         self.verify = _RsVerifyNs(srv)
         self.trials = _RsTrialsNs(srv)
         self.world = _RsWorldNs(srv)
@@ -2727,6 +3863,32 @@ class RedstoneMcpServer:
         self._rs_api = _RsApiRoot(self)
         self._lock = threading.Lock()
         self._log_level = "info"
+        self._exec_svg_attachments: Optional[List[Dict[str, Any]]] = None
+        self._exec_handles: Optional[Dict[str, set]] = None
+        self._template_count_cache: Optional[int] = None
+
+    def _track_handle(self, kind: str, hid: int) -> None:
+        if self._exec_handles is not None and kind in self._exec_handles:
+            self._exec_handles[kind].add(int(hid))
+
+    def _untrack_handle(self, kind: str, hid: int) -> None:
+        if self._exec_handles is not None and kind in self._exec_handles:
+            self._exec_handles[kind].discard(int(hid))
+
+    def _template_count(self) -> int:
+        if self._template_count_cache is None:
+            try:
+                self._template_count_cache = len(self.engine.list_templates())
+            except Exception:
+                self._template_count_cache = 0
+        return self._template_count_cache
+
+    def _dynamic_summary(self, name: str, summary: str) -> str:
+        if name in ("templates", "templates.list"):
+            cnt = self._template_count()
+            if cnt > 0:
+                return f"{summary} ({cnt} built-in templates currently registered.)"
+        return summary
 
     def close(self) -> None:
         self.engine.close()
@@ -2853,6 +4015,8 @@ class RedstoneMcpServer:
     def _tool_search(self, query: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, Any]:
         q = (query or "").strip().lower()
         ns_filter = (namespace or "").strip().lower()
+        if ns_filter in _ALIAS_MAP:
+            ns_filter = _ALIAS_MAP[ns_filter].split(".", 1)[0].lower()
         matches: List[Dict[str, str]] = []
         for item in API_CATALOG:
             if ns_filter and item["namespace"].lower() != ns_filter:
@@ -2872,7 +4036,7 @@ class RedstoneMcpServer:
                 {
                     "name": item["name"],
                     "namespace": item["namespace"],
-                    "summary": item["summary"],
+                    "summary": self._dynamic_summary(item["name"], item["summary"]),
                 }
             )
         return {
@@ -2885,36 +4049,50 @@ class RedstoneMcpServer:
         clean = name.strip()
         if clean.startswith("rs."):
             clean = clean[3:]
+        alias_of: Optional[str] = None
+        if clean in _ALIAS_MAP:
+            alias_of = _ALIAS_MAP[clean]
+            clean = alias_of
+        elif clean.startswith("opt."):
+            alias_of = "optimize." + clean[4:]
+            clean = alias_of
+
         if clean in _CATALOG_BY_NAME:
             item = _CATALOG_BY_NAME[clean]
-            return {
+            out: Dict[str, Any] = {
                 "kind": "method" if "." in clean else "object",
                 "name": item["name"],
                 "namespace": item["namespace"],
                 "signature": item["signature"],
-                "summary": item["summary"],
+                "summary": self._dynamic_summary(item["name"], item["summary"]),
                 "params": item["params"],
                 "returns": item["returns"],
                 "example": item["example"],
             }
+            if alias_of is not None:
+                out["alias_of"] = alias_of
+            return out
         if clean in NAMESPACE_DOCS:
             ns_info = NAMESPACE_DOCS[clean]
             methods = [
                 {
                     "name": it["name"],
                     "signature": it["signature"],
-                    "summary": it["summary"],
+                    "summary": self._dynamic_summary(it["name"], it["summary"]),
                 }
                 for it in API_CATALOG
                 if it["namespace"] == clean
             ]
-            return {
+            out_ns: Dict[str, Any] = {
                 "kind": "namespace",
                 "namespace": clean,
-                "summary": ns_info["summary"],
+                "summary": self._dynamic_summary(clean, ns_info["summary"]),
                 "methods": methods,
                 "example": ns_info["example"],
             }
+            if alias_of is not None:
+                out_ns["alias_of"] = alias_of
+            return out_ns
         suggestions = [
             it["name"]
             for it in API_CATALOG
@@ -2922,8 +4100,18 @@ class RedstoneMcpServer:
         ][:8]
         raise ValueError(f"Unknown method or namespace '{name}'. Suggestions: {suggestions}")
 
-    def _tool_execute(self, code: str, max_output_chars: int = 16000) -> Tuple[Dict[str, Any], str]:
+    def _tool_execute_full(
+        self,
+        code: str,
+        max_output_chars: int = 16000,
+    ) -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], Optional[str]]:
         stdout_buf = io.StringIO()
+        attached_svgs: List[Dict[str, Any]] = []
+        unwrapped_ascii: Optional[str] = None
+        returned_ints: set = set()
+        auto_closed: Dict[str, List[int]] = {}
+        self._exec_svg_attachments = attached_svgs
+        self._exec_handles = {"sim": set(), "timeline": set(), "jit": set()}
         try:
             tree = ast.parse(code, filename="<rs-execute>", mode="exec")
             _validate_sandbox_ast(tree)
@@ -2941,6 +4129,8 @@ class RedstoneMcpServer:
                 "rs": self._rs_api,
                 "Circuit": CircuitBuilder,
                 "CircuitBuilder": CircuitBuilder,
+                "copy": copy,
+                "deepcopy": copy.deepcopy,
                 "json": json,
                 "math": math,
                 "statistics": statistics,
@@ -2958,12 +4148,27 @@ class RedstoneMcpServer:
             else:
                 res_val = None
 
+            jsonable_res = _to_jsonable(res_val)
+            _collect_returned_ints(jsonable_res, returned_ints)
+            jsonable_res = _extract_mcp_image_svgs(jsonable_res, attached_svgs)
+            if (
+                isinstance(jsonable_res, dict)
+                and isinstance(jsonable_res.get("ascii"), str)
+                and "\n" in jsonable_res["ascii"]
+            ):
+                unwrapped_ascii = jsonable_res["ascii"]
+
             payload: Dict[str, Any] = {
                 "ok": True,
-                "result": _to_jsonable(res_val),
+                "result": jsonable_res,
                 "stdout": stdout_buf.getvalue(),
                 "store_keys": sorted(self.circuits.keys()),
             }
+            if attached_svgs:
+                payload["attached_images"] = [
+                    {"title": a.get("title"), "svg_bytes": a.get("svg_bytes"), "mimeType": "image/svg+xml"}
+                    for a in attached_svgs
+                ]
         except Exception as e:
             payload = {
                 "ok": False,
@@ -2972,7 +4177,37 @@ class RedstoneMcpServer:
                 "stdout": stdout_buf.getvalue(),
                 "store_keys": sorted(self.circuits.keys()),
             }
-        return _truncate_execute_payload(payload, max_output_chars=max_output_chars)
+        finally:
+            handles = self._exec_handles or {}
+            self._exec_handles = None
+            self._exec_svg_attachments = None
+            for kind, ids in handles.items():
+                leaked = sorted(hid for hid in ids if hid not in returned_ints)
+                if not leaked:
+                    continue
+                closed_ids: List[int] = []
+                for hid in leaked:
+                    try:
+                        if kind == "sim":
+                            self.engine.sim_close(hid)
+                        elif kind == "timeline":
+                            self.engine.timeline_close(hid)
+                        elif kind == "jit":
+                            self.engine.jit_close(hid)
+                        closed_ids.append(hid)
+                    except Exception:
+                        pass
+                if closed_ids:
+                    auto_closed[kind] = closed_ids
+
+        if auto_closed:
+            payload["auto_closed_handles"] = auto_closed
+        final_payload, compact_text = _truncate_execute_payload(payload, max_output_chars=max_output_chars)
+        return final_payload, compact_text, attached_svgs, unwrapped_ascii
+
+    def _tool_execute(self, code: str, max_output_chars: int = 16000) -> Tuple[Dict[str, Any], str]:
+        payload, compact_text, _svgs, _ascii = self._tool_execute_full(code, max_output_chars=max_output_chars)
+        return payload, compact_text
 
     # --- MCP Resources & Prompts ---
 
@@ -2980,7 +4215,17 @@ class RedstoneMcpServer:
         return list(MCP_RESOURCES)
 
     def list_resource_templates(self) -> List[Dict[str, Any]]:
-        return list(MCP_RESOURCE_TEMPLATES)
+        out: List[Dict[str, Any]] = []
+        cnt = self._template_count()
+        for tpl in MCP_RESOURCE_TEMPLATES:
+            item = dict(tpl)
+            if item.get("uriTemplate") == "rsenginemc://templates/{name}" and cnt > 0:
+                item["description"] = (
+                    f"Fetch any of the {cnt} built-in verified Minecraft redstone, farm, "
+                    "storage-tech, or contraption templates as JSON."
+                )
+            out.append(item)
+        return out
 
     def list_prompts(self) -> List[Dict[str, Any]]:
         return list(MCP_PROMPTS)
@@ -3022,6 +4267,22 @@ class RedstoneMcpServer:
             )
             return {
                 "description": f"Run RSEngineMC '{suite}' benchmark suite",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "debug_subtick":
+            tpl = str(args.get("template") or "zero_tick_update_order")
+            pos = args.get("pos")
+            ver = str(args.get("version") or "java_1_21_4")
+            pos_hint = f" at coordinate [{pos}]" if pos else ""
+            text = (
+                f"Use RSEngineMC Code Mode `execute` to load `{tpl}` into `rs.store`, inspect its 3D layout "
+                f"with `rs.viz.slice('{tpl}', axis='y', version='{ver}')`, capture timing with "
+                f"`rs.timeline.waveform('{tpl}', ticks=20, include_subticks=True, version='{ver}')`, explain the "
+                f"exact P0..P5 sub-tick root cause{pos_hint} via `rs.timeline.explain(...)`, and attach an "
+                f"annotated isometric SVG via `rs.viz.render_svg('{tpl}', show_subticks=True, qc_links=True, attach=True)`."
+            )
+            return {
+                "description": f"Debug P0..P5 sub-tick timing and QC behavior of '{tpl}' on {ver}",
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
         raise ValueError(f"Unknown prompt: {name}")
@@ -3205,6 +4466,7 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 spec=args["spec"],
                 settle_ticks=int(args.get("settle_ticks", 24)),
+                version=args.get("version"),
             )
 
         if name == "rs_verify_fsm":
@@ -3212,6 +4474,7 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 fsm=args["fsm"],
                 max_states=int(args.get("max_states", 256)),
+                version=args.get("version"),
             )
 
         if name == "rs_verify_temporal":
@@ -3220,6 +4483,7 @@ class RedstoneMcpServer:
                 schedule=args.get("schedule", []),
                 total_ticks=int(args.get("total_ticks", 60)),
                 properties=args["properties"],
+                version=args.get("version"),
             )
 
         if name == "rs_verify_hazards":
@@ -3227,6 +4491,7 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 settle_ticks=int(args.get("settle_ticks", 24)),
                 all_pairs=bool(args.get("all_pairs", False)),
+                version=args.get("version"),
             )
 
         if name == "rs_verify_tileable":
@@ -3235,11 +4500,13 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 stride=stride,
                 settle_ticks=int(args.get("settle_ticks", 20)),
+                version=args.get("version"),
             )
 
         if name == "rs_hill_climb":
             cid = args["circuit_id"]
             ts = tuple(args["tile_stride"]) if args.get("tile_stride") else None
+            eb = _normalize_bounds_pair(args.get("editable_bounds"))
             res = self.engine.hill_climb(
                 self._get(cid),
                 spec=args.get("spec"),
@@ -3250,7 +4517,10 @@ class RedstoneMcpServer:
                 restarts=int(args.get("restarts", 2)),
                 seed=int(args.get("seed", 42)),
                 settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else 24,
+                editable_bounds=eb,
                 tile_stride=ts,
+                version=args.get("version"),
+                versions=args.get("versions"),
             )
             save_id = args.get("save_as") or cid
             best = res["best_circuit"]
@@ -3291,6 +4561,7 @@ class RedstoneMcpServer:
                 assertions=args["assertions"],
                 schedule=args.get("schedule", []),
                 total_ticks=int(args.get("total_ticks", 120)),
+                version=args.get("version"),
             )
 
         if name == "rs_optimize_tnt_cannon":
@@ -3349,6 +4620,7 @@ class RedstoneMcpServer:
             gt = int(args.get("gt", 20))
             tl = self.engine.timeline_open(
                 c,
+                version=args.get("version"),
                 actions=args.get("actions", []),
                 world_seed=args.get("world_seed"),
             )
@@ -3357,10 +4629,53 @@ class RedstoneMcpServer:
                 self.engine.timeline_seek(tid, gt)
                 pos = tuple(int(v) for v in args["pos"][:3])
                 return self.engine.timeline_causal_trace(
-                    tid, pos=pos, gt=gt, window_gt=int(args.get("window_gt", 24))
+                    tid,
+                    pos=pos,
+                    gt=gt,
+                    window_gt=int(args.get("window_gt", 24)),
+                    max_depth=int(args.get("max_depth", 16)),
                 )
             finally:
                 self.engine.timeline_close(tid)
+
+        if name == "rs_explain_change":
+            return self._rs_api.timeline.explain(
+                self._get(args["circuit_id"]),
+                pos=args["pos"],
+                gt=int(args["gt"]) if args.get("gt") is not None else None,
+                actions=args.get("actions"),
+                max_depth=int(args.get("max_depth", 8)),
+                version=str(args.get("version") or "java_1_21_4"),
+                world_seed=args.get("world_seed"),
+            )
+
+        if name == "rs_slice_view":
+            return self._rs_api.viz.slice(
+                self._get(args["circuit_id"]),
+                axis=str(args.get("axis") or "y"),
+                layers=args.get("layers"),
+                bounds=args.get("bounds"),
+                gt=int(args["gt"]) if args.get("gt") is not None else None,
+                actions=args.get("actions"),
+                version=str(args.get("version") or "java_1_21_4"),
+                show_state=bool(args.get("show_state", True)),
+                world_seed=args.get("world_seed"),
+            )
+
+        if name == "rs_diff_versions":
+            return self._rs_api.verify.diff_versions(
+                self._get(args["circuit_id"]),
+                versions=args.get("versions"),
+                ticks=int(args.get("ticks", 40)),
+                actions=args.get("actions"),
+                seed=int(args.get("seed", 0)),
+            )
+
+        if name == "rs_diff_circuits":
+            return self._rs_api.sim.diff_circuits(
+                self._get(args["circuit_a"]),
+                self._get(args["circuit_b"]),
+            )
 
         if name in ("rs_timeline_step_subtick", "timeline.step_subtick"):
             steps = max(1, int(args.get("steps", 1)))
@@ -3575,37 +4890,73 @@ class RedstoneMcpServer:
             targs = params.get("arguments") or {}
             try:
                 if tname == "execute":
-                    payload, compact_text = self._tool_execute(
+                    payload, compact_text, attached_svgs, unwrapped_ascii = self._tool_execute_full(
                         str(targs["code"]),
                         max_output_chars=int(targs.get("max_output_chars", 16000)),
                     )
+                    exec_content: List[Dict[str, Any]] = [{"type": "text", "text": compact_text}]
+                    if unwrapped_ascii:
+                        exec_content.append({"type": "text", "text": unwrapped_ascii})
+                    for att in attached_svgs:
+                        svg_str = att.get("svg")
+                        if isinstance(svg_str, str) and svg_str:
+                            exec_content.append(
+                                {
+                                    "type": "image",
+                                    "data": base64.b64encode(svg_str.encode("utf-8")).decode("ascii"),
+                                    "mimeType": "image/svg+xml",
+                                }
+                            )
                     return {
                         "jsonrpc": "2.0",
                         "id": mid,
                         "result": {
-                            "content": [{"type": "text", "text": compact_text}],
+                            "content": exec_content,
                             "structuredContent": payload,
                             "isError": not bool(payload.get("ok", False)),
                         },
                     }
                 res = self.call_tool(tname, targs)
-                content_blocks: List[Dict[str, Any]] = [
-                    {"type": "text", "text": json.dumps(res, indent=2)}
-                ]
                 if (
                     tname in ("rs_render_svg", "rs_timeline_waveform")
                     and isinstance(res, dict)
                     and isinstance(res.get("svg"), str)
                     and res["svg"]
                 ):
-                    content_blocks.append(
+                    svg_raw = res["svg"]
+                    svg_bytes = len(svg_raw.encode("utf-8"))
+                    include_svg_text = bool(targs.get("include_svg_text", False))
+                    text_payload = dict(res)
+                    text_payload["svg_bytes"] = svg_bytes
+                    if not include_svg_text:
+                        text_payload.pop("svg", None)
+                        text_payload["image_attached"] = True
+                    content_blocks: List[Dict[str, Any]] = [
+                        {"type": "text", "text": json.dumps(text_payload, indent=2)},
                         {
                             "type": "image",
-                            "data": base64.b64encode(res["svg"].encode("utf-8")).decode("ascii"),
+                            "data": base64.b64encode(svg_raw.encode("utf-8")).decode("ascii"),
                             "mimeType": "image/svg+xml",
-                        }
-                    )
-                out_result: Dict[str, Any] = {
+                        },
+                    ]
+                    out_result: Dict[str, Any] = {
+                        "content": content_blocks,
+                        "structuredContent": text_payload,
+                        "isError": False,
+                    }
+                    return {"jsonrpc": "2.0", "id": mid, "result": out_result}
+
+                content_blocks = [
+                    {"type": "text", "text": json.dumps(res, indent=2)}
+                ]
+                if (
+                    tname == "rs_slice_view"
+                    and isinstance(res, dict)
+                    and isinstance(res.get("ascii"), str)
+                    and "\n" in res["ascii"]
+                ):
+                    content_blocks.append({"type": "text", "text": res["ascii"]})
+                out_result = {
                     "content": content_blocks,
                     "isError": False,
                 }

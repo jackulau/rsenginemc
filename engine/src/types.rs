@@ -804,6 +804,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     }
 
     // 5a. Tile-entity custom blocks: immovable on Java, MOVABLE on Bedrock (`is_piston_movable_in` checks `rules.movable_tile_entities`!)
+    // Note: `decorated_pot` has PushReaction.DESTROY on BOTH Java & Bedrock (breaks when pushed!).
     if matches!(
         clean,
         "jukebox"
@@ -1164,10 +1165,12 @@ pub enum Block {
         triggered: bool,
     },
     /// Sculk Sensor (8-block) or Calibrated Sculk Sensor (16-block + side frequency filter), Wool-occluded!
+    /// Direct redstone power (`power`: distance-based 1..15) is distinct from comparator output (`frequency`: 1..15).
     SculkSensor {
         calibrated: bool,
         facing: Dir,
         power: u8,
+        frequency: u8,
         cooldown: u8,
     },
     /// Daylight Detector driven by world `time_of_day` (0..24000).
@@ -1500,7 +1503,7 @@ impl Block {
                 }
                 Some(([x0, 0.0, z0], [x1, 0.875, z1]))
             }
-            Block::Custom { id, .. } if id == "soul_sand" => {
+            Block::Custom { id, .. } if id == "soul_sand" || id == "mud" => {
                 Some(([0.0, 0.0, 0.0], [1.0, 0.875, 1.0]))
             }
             Block::Custom { id, props, .. }
@@ -1585,12 +1588,19 @@ impl Block {
         Some((bmin, bmax))
     }
 
+    /// Full wool blocks ONLY (`#minecraft:occludes_vibration_signals` — carpets do NOT occlude mid-air Sculk rays!).
     pub fn is_wool(&self) -> bool {
         match self {
             Block::Solid { material } => material.is_wool(),
-            Block::Custom { id, .. } => id.ends_with("_wool") || id.ends_with("_carpet"),
+            Block::Custom { id, .. } => id.ends_with("_wool"),
             _ => false,
         }
+    }
+
+    /// Full wool OR carpet blocks (`#minecraft:dampens_vibrations` for footsteps/landing).
+    pub fn is_wool_or_carpet(&self) -> bool {
+        self.is_wool()
+            || matches!(self, Block::Custom { id, .. } if id.ends_with("_carpet") || id == "carpet")
     }
 
     pub fn is_grass_block(&self) -> bool {
@@ -1656,6 +1666,7 @@ impl Block {
                 }
                 match id.as_str() {
                     "farmland" | "dirt_path" => return Some((0.0, 0.9375)),
+                    "mud" | "soul_sand" => return Some((0.0, 0.875)),
                     "enchanting_table" => return Some((0.0, 0.75)),
                     "campfire" | "soul_campfire" => return Some((0.0, 0.4375)),
                     "cake" => return Some((0.0, 0.5)),
@@ -1874,26 +1885,28 @@ impl Block {
             Block::Custom { id, flags, .. } => {
                 if (*flags & MC_FLAG_IMMOVABLE) != 0 {
                     false
-                } else if id.ends_with("_sign")
+                } else if id.as_str() == "decorated_pot"
+                    || id.ends_with("_sign")
                     || id.ends_with("_banner")
-                    || matches!(
-                        id.as_str(),
-                        "jukebox"
-                            | "chiseled_bookshelf"
-                            | "decorated_pot"
-                            | "beehive"
-                            | "bee_nest"
-                            | "brewing_stand"
-                            | "blast_furnace"
-                            | "smoker"
-                            | "trapped_chest"
-                            | "campfire"
-                            | "soul_campfire"
-                            | "suspicious_sand"
-                            | "suspicious_gravel"
-                            | "lectern"
-                    )
                 {
+                    // PushReaction.DESTROY on both Java and Bedrock!
+                    true
+                } else if matches!(
+                    id.as_str(),
+                    "jukebox"
+                        | "chiseled_bookshelf"
+                        | "beehive"
+                        | "bee_nest"
+                        | "brewing_stand"
+                        | "blast_furnace"
+                        | "smoker"
+                        | "trapped_chest"
+                        | "campfire"
+                        | "soul_campfire"
+                        | "suspicious_sand"
+                        | "suspicious_gravel"
+                        | "lectern"
+                ) {
                     rules.movable_tile_entities
                 } else {
                     true
@@ -1931,6 +1944,10 @@ impl Block {
     pub fn breaks_when_pushed_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Trapdoor { .. } => rules.trapdoor_breaks_when_pushed,
+            Block::Rail { .. } => matches!(
+                rules.version,
+                MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8
+            ),
             Block::Container {
                 kind: ContainerKind::ShulkerBox,
                 ..
@@ -1950,6 +1967,8 @@ impl Block {
                 (*flags & MC_FLAG_WATER_BREAK) != 0
                     || id.ends_with("_leaves")
                     || id.ends_with("_bed")
+                    || id.ends_with("_sign")
+                    || id.ends_with("_banner")
                     || id.ends_with("_amethyst_bud")
                     || id.ends_with("_candle_cake")
                     || id.ends_with("_shulker_box")
@@ -1962,7 +1981,8 @@ impl Block {
                     || (rules.trapdoor_breaks_when_pushed && id.ends_with("_trapdoor"))
                     || matches!(
                         id.as_str(),
-                        "bamboo"
+                        "decorated_pot"
+                            | "bamboo"
                             | "cactus"
                             | "melon"
                             | "pumpkin"
@@ -2086,6 +2106,7 @@ impl Block {
                         | "dirt_path"
                         | "mud"
                         | "soul_sand"
+                        | "honey_block"
                         | "campfire"
                         | "soul_campfire"
                         | "enchanting_table"
@@ -2105,7 +2126,7 @@ impl Block {
     }
 
     /// Returns the support direction required for this dependent block to survive (breaks if support is lost).
-    pub const fn support_dir(&self) -> Option<Dir> {
+    pub fn support_dir(&self) -> Option<Dir> {
         match self {
             Block::Dust { .. }
             | Block::Repeater { .. }
@@ -2115,6 +2136,45 @@ impl Block {
             Block::Torch { attached, .. }
             | Block::Lever { attached, .. }
             | Block::Button { attached, .. } => Some(*attached),
+            Block::Custom { id, props, .. } => {
+                if id.ends_with("_carpet")
+                    || id == "carpet"
+                    || id.ends_with("_pressure_plate")
+                    || id == "redstone_torch"
+                    || id == "torch"
+                    || id == "soul_torch"
+                    || (id.ends_with("_coral_fan") && !id.ends_with("_wall_fan"))
+                {
+                    Some(Dir::Down)
+                } else if id == "lantern" || id == "soul_lantern" {
+                    Some(if props.get("hanging").map(String::as_str) == Some("true") {
+                        Dir::Up
+                    } else {
+                        Dir::Down
+                    })
+                } else if id == "redstone_wall_torch"
+                    || id == "wall_torch"
+                    || id == "soul_wall_torch"
+                    || id == "tripwire_hook"
+                    || id.ends_with("_wall_fan")
+                {
+                    props
+                        .get("facing")
+                        .and_then(|s| Dir::from_str(s))
+                        .map(|f| f.opposite())
+                } else if id.ends_with("_button") || id == "lever" {
+                    match props.get("face").map(String::as_str) {
+                        Some("ceiling") => Some(Dir::Up),
+                        Some("wall") => props
+                            .get("facing")
+                            .and_then(|s| Dir::from_str(s))
+                            .map(|f| f.opposite()),
+                        _ => Some(Dir::Down),
+                    }
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -2330,14 +2390,24 @@ impl Block {
     pub fn analog_output(&self) -> Option<u8> {
         match self {
             Block::CopperBulb { lit, .. } => Some(if *lit { 15 } else { 0 }),
-            Block::SculkSensor { power, .. } => Some(*power),
+            Block::SculkSensor { power, frequency, .. } => {
+                Some(if *frequency > 0 { *frequency } else { *power })
+            }
             Block::Container { kind, signal, items } => {
                 if matches!(kind, ContainerKind::Shelf) {
                     Some((*signal).min(7))
-                } else if *signal > 0 || *items == 0 {
+                } else if matches!(kind, ContainerKind::Lectern | ContainerKind::Composter | ContainerKind::Cauldron)
+                    || *signal > 0
+                    || *items == 0
+                {
                     Some((*signal).min(kind.max_signal()))
                 } else {
-                    Some(container_items_to_signal(*items, 27))
+                    let slots = match kind {
+                        ContainerKind::Furnace => 3,
+                        ContainerKind::Crafter => 9,
+                        _ => 27,
+                    };
+                    Some(container_items_to_signal(*items, slots))
                 }
             }
             Block::Hopper { items, .. } => Some(container_items_to_signal(*items, 5)),

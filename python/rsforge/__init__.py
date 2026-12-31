@@ -35,9 +35,11 @@ from .mc_server import (
     wait_for_headed_client,
 )
 from .visualizer import (
+    PHASE_META,
     format_waveform_ascii,
     render_html_viewer,
     render_isometric_svg,
+    render_slice_ascii,
     render_waveform_svg,
 )
 
@@ -58,8 +60,10 @@ __all__ = [
     "load_any_schematic",
     "from_minecraft_blockstate",
     "to_minecraft_blockstate",
+    "PHASE_META",
     "render_html_viewer",
     "render_isometric_svg",
+    "render_slice_ascii",
     "render_waveform_svg",
     "format_waveform_ascii",
     "HeadedVerificationRequiredError",

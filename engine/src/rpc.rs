@@ -52,7 +52,8 @@ impl RpcState {
             Some(m) => m,
             None => return err_resp(id, "missing 'method'"),
         };
-        let params = req.get("params").cloned().unwrap_or_else(Json::obj);
+        let empty_params = Json::Null;
+        let params = req.get("params").unwrap_or(&empty_params);
 
         let res = match method {
             // === Stateful Co-Simulation Sessions (MuJoCo / RL) ===
@@ -90,6 +91,23 @@ impl RpcState {
                 sim.step_ticks(ticks);
                 let mut o = Json::obj();
                 o.insert("gt", Json::Num(sim.gt as f64));
+                o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
+                Ok(o)
+            })(),
+            "sim_bench_active" => (|| -> Result<Json, String> {
+                let sid = params.get("session_id").and_then(Json::as_u64).ok_or("missing session_id")?;
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(2_000);
+                let sim = self.sessions.get_mut(&sid).ok_or("unknown session_id")?;
+                let has_in0 = !sim.inputs.is_empty();
+                for t in 0..ticks {
+                    if has_in0 && (t & 7) == 0 {
+                        sim.set_input_idx(0, ((t >> 3) & 1) as u8);
+                    }
+                    sim.step_tick();
+                }
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(sim.gt as f64));
+                o.insert("ticks", Json::Num(ticks as f64));
                 o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
                 Ok(o)
             })(),
@@ -194,7 +212,7 @@ impl RpcState {
                 let gt = params.get("gt").and_then(Json::as_u64).unwrap_or_else(|| {
                     self.timelines.get(&tid).map(|t| t.current_gt).unwrap_or(0)
                 });
-                let act_j = params.get("action").unwrap_or(&params);
+                let act_j = params.get("action").unwrap_or(params);
                 let act = parse_timeline_action(act_j)?;
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
                 let branch_id = tl.edit_at(gt, act);
@@ -377,12 +395,20 @@ impl RpcState {
                     .and_then(MinecraftVersion::from_str)
                     .unwrap_or(c.version);
                 let max_threads = params.get("max_threads").and_then(Json::as_u64).unwrap_or(16) as usize;
-                let trials = parse_trial_cases(params.get("trials").ok_or("missing 'trials'")?)?;
+                let default_ws = params.get("world_seed").and_then(Json::as_u64).filter(|&w| w != 0);
+                let mut trials = parse_trial_cases(params.get("trials").ok_or("missing 'trials'")?)?;
+                if let Some(ws) = default_ws {
+                    for tc in &mut trials {
+                        if tc.world_seed.is_none() {
+                            tc.world_seed = Some(ws);
+                        }
+                    }
+                }
                 let rep = run_trials_parallel(&c, ver, &trials, max_threads);
                 Ok(trial_report_to_json(&rep))
             })(),
 
-            _ => dispatch_stateless(method, &params),
+            _ => dispatch_stateless(method, params),
         };
 
         match res {
@@ -780,6 +806,77 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             let filter = params.get("filter").and_then(Json::as_str);
             Ok(run_native_bench_json(quick, filter))
         }
+        "bench_timeline_delta" => {
+            let tpl_name = params
+                .get("template")
+                .and_then(Json::as_str)
+                .unwrap_or("flying_machine_2way");
+            let ver = params
+                .get("version")
+                .and_then(Json::as_str)
+                .and_then(MinecraftVersion::from_str)
+                .unwrap_or(MinecraftVersion::Java1_21_4);
+            let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(2_000).max(1);
+            let kf_interval = params
+                .get("keyframe_interval")
+                .and_then(Json::as_u64)
+                .unwrap_or(16);
+            let include_json = params
+                .get("include_json")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let c = get_template(tpl_name)?;
+            let mut tl = Timeline::new(c.clone(), ver, kf_interval);
+            let launch_port = if c.inputs.iter().any(|p| p.name == "LAUNCH") {
+                Some("LAUNCH".to_string())
+            } else {
+                c.inputs.first().map(|p| p.name.clone())
+            };
+            if let Some(port) = launch_port {
+                tl.edit_at(0, TimelineAction::SetInput { port, value: 1 });
+            }
+            let mut total_changed = 0usize;
+            let mut total_removed = 0usize;
+            let mut json_bytes = 0usize;
+            let mut checksum = 0u64;
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
+            for _ in 0..ticks {
+                let (ch, rm) = tl.step_delta(1);
+                total_changed += ch.len();
+                total_removed += rm.len();
+                checksum = checksum
+                    .wrapping_mul(31)
+                    .wrapping_add((ch.len() as u64) ^ ((rm.len() as u64) << 16));
+                if include_json {
+                    let s = timeline_delta_to_json(&tl, &ch, &rm).to_json_string();
+                    json_bytes += s.len();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let dt = t0.elapsed().as_secs_f64().max(1e-9);
+            #[cfg(target_arch = "wasm32")]
+            let dt = 1e-6;
+            let elapsed_ms = dt * 1000.0;
+            let tps = (ticks as f64) / dt;
+            let ms_per_frame = elapsed_ms / (ticks as f64);
+            let mut o = Json::obj();
+            o.insert("template", Json::Str(tpl_name.into()));
+            o.insert("version", Json::Str(ver.as_str().into()));
+            o.insert("ticks", Json::Num(ticks as f64));
+            o.insert("elapsed_ms", Json::Num(elapsed_ms));
+            o.insert("tps", Json::Num(tps));
+            o.insert("ms_per_frame", Json::Num(ms_per_frame));
+            o.insert("total_changed", Json::Num(total_changed as f64));
+            o.insert("total_removed", Json::Num(total_removed as f64));
+            o.insert("avg_changed_per_tick", Json::Num((total_changed as f64) / (ticks as f64)));
+            o.insert("keyframes", Json::Num(tl.keyframes.len() as f64));
+            o.insert("checksum", Json::Num((checksum & 0x001F_FFFF_FFFF_FFFF) as f64));
+            if include_json {
+                o.insert("json_bytes", Json::Num(json_bytes as f64));
+            }
+            Ok(o)
+        }
         "verify_physics" => {
             let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
             if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
@@ -1152,7 +1249,7 @@ fn timeline_delta_to_json(
     o.insert("quiescent", Json::Bool(tl.sim.is_quiescent()));
     o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
     o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
-    o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("pending_ticks", Json::Num(tl.sim.pending_tick_count() as f64));
     o.insert("subtick_stage", Json::Str(tl.sim.subtick_stage.as_str().into()));
     o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
     o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));
@@ -1656,7 +1753,7 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("quiescent", Json::Bool(tl.sim.is_quiescent()));
     o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
     o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
-    o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("pending_ticks", Json::Num(tl.sim.pending_tick_count() as f64));
     o.insert("subtick_stage", Json::Str(tl.sim.subtick_stage.as_str().into()));
     o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
     o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));

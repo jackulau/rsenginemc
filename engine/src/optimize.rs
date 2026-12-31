@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-use crate::drc::run_drc;
+use crate::drc::{has_drc_error_local, run_drc};
 use crate::fast_hash::{fast_set, FastHasher, FastSet};
 use crate::mechanics::get_block;
 use crate::sim::Simulator;
@@ -195,13 +195,27 @@ pub struct OptimizeReport {
     pub pareto_front: Vec<ParetoPoint>,
 }
 
-fn circuit_hash(c: &Circuit) -> u64 {
-    let mut h = FastHasher::new();
-    for (p, b) in &c.blocks {
-        p.hash(&mut h);
-        b.hash(&mut h);
+/// O(1) per-block order-independent Zobrist hash contribution for incremental hill-climbing!
+#[inline]
+fn block_zobrist(pos: Pos, blk: &Block) -> u64 {
+    if blk.is_air() {
+        return 0;
     }
-    h.finish()
+    let mut h = FastHasher::new();
+    pos.hash(&mut h);
+    blk.hash(&mut h);
+    let mut z = h.finish().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn circuit_hash(c: &Circuit) -> u64 {
+    let mut z = 0u64;
+    for (&p, b) in &c.blocks {
+        z ^= block_zobrist(p, b);
+    }
+    z
 }
 
 /// Evaluate a candidate circuit on a smooth lexicographic + shaping fitness function.
@@ -271,6 +285,19 @@ fn evaluate_candidate_ordered(
     vectors: &[TestVector],
     cfg: &OptimizeConfig,
     require_verified: bool,
+    killer_order: Option<&mut Vec<usize>>,
+) -> EvalMetrics {
+    evaluate_candidate_fast(circuit, vectors, None, cfg, require_verified, false, killer_order)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate_fast(
+    circuit: &Circuit,
+    vectors: &[TestVector],
+    flat_vecs: Option<&FlatVectors>,
+    cfg: &OptimizeConfig,
+    require_verified: bool,
+    drc_known_valid: bool,
     mut killer_order: Option<&mut Vec<usize>>,
 ) -> EvalMetrics {
     let single_ver = [circuit.version];
@@ -289,20 +316,29 @@ fn evaluate_candidate_ordered(
     let mut avg_lat = 0.0;
     let mut unset_sum = 0usize;
     let mut burn_sum = 0u32;
+    let mut combined_hz: Option<usize> = None;
+    let want_hz = cfg.objective == Objective::GlitchFree;
 
     for (vi, &ver) in versions.iter().enumerate() {
         let ord = if vi == 0 { killer_order.as_deref_mut() } else { None };
-        let r = verify_truth_table_ordered(
+        let ask_hz = want_hz && ver == circuit.version && combined_hz.is_none();
+        let (r, hz_opt) = verify_truth_table_and_hazards_flat(
             circuit,
             ver,
             vectors,
+            flat_vecs,
             cfg.settle_ticks,
             0,
             cfg.enforce_drc,
+            drc_known_valid,
             0,
             require_verified,
             ord,
+            ask_hz,
         );
+        if ask_hz && hz_opt.is_some() {
+            combined_hz = hz_opt;
+        }
         all_verified &= r.verified;
         sum_acc += r.accuracy;
         sum_mae += r.analog_mae;
@@ -358,8 +394,11 @@ fn evaluate_candidate_ordered(
     }
 
     let mut hazard_count = 0usize;
-    if all_verified && cfg.objective == Objective::GlitchFree {
-        hazard_count = verify_hazards_count_only(circuit, circuit.version, cfg.settle_ticks, false);
+    if all_verified && want_hz {
+        hazard_count = match combined_hz {
+            Some(hz) => hz,
+            None => verify_hazards_count_only(circuit, circuit.version, cfg.settle_ticks, false),
+        };
     }
 
     let fully_verified = all_verified && tile_ok;
@@ -1819,6 +1858,8 @@ fn prune_and_simplify_with_eval(
         return (best, best_eval, 0, 0);
     }
     let protected_set = build_protected_set(&best);
+    let flat_vecs = FlatVectors::from_circuit_vectors(&best, vectors);
+    let fv_ref = flat_vecs.as_ref();
     let mut killer_order: Vec<usize> = (0..vectors.len()).collect();
     let mut pruned_count = 0usize;
     let mut evals_used = 0usize;
@@ -1857,7 +1898,7 @@ fn prune_and_simplify_with_eval(
                     saved.push((pos, old));
                 }
             }
-            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+            let ev = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, false, Some(&mut killer_order));
             evals_used += 1;
             if ev.verified && ev.score >= best_eval.score {
                 best_eval = ev;
@@ -1896,7 +1937,7 @@ fn prune_and_simplify_with_eval(
                         saved.push((pos, old));
                     }
                 }
-                let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+                let ev = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, false, Some(&mut killer_order));
                 evals_used += 1;
                 if ev.verified && ev.score >= best_eval.score {
                     best_eval = ev;
@@ -1923,27 +1964,37 @@ fn prune_and_simplify_with_eval(
     loop {
         let mut removed_any = false;
         let b = best.bounds();
-        let mut candidates: Vec<Pos> = best
+        let mut candidates: Vec<(Pos, bool)> = best
             .blocks
-            .keys()
-            .copied()
-            .filter(|p| !protected_set.contains(p))
+            .iter()
+            .filter_map(|(&p, blk)| {
+                if !protected_set.contains(&p) {
+                    Some((p, matches!(blk, Block::Solid { .. })))
+                } else {
+                    None
+                }
+            })
             .collect();
 
         if let Some(bb) = b {
-            candidates.sort_by_key(|&p| {
+            candidates.sort_unstable_by_key(|&(p, is_solid)| {
                 let on_edge = p.x == bb.min.x
                     || p.x == bb.max.x
                     || p.y == bb.min.y
                     || p.y == bb.max.y
                     || p.z == bb.min.z
                     || p.z == bb.max.z;
-                let is_solid = matches!(best.get(p), Block::Solid { .. });
                 (!on_edge, is_solid, p)
             });
         }
 
-        for pos in candidates {
+        let single_ver_arr = [best.version];
+        let check_vers: &[MinecraftVersion] = if cfg.target_versions.is_empty() {
+            &single_ver_arr
+        } else {
+            &cfg.target_versions
+        };
+        for (pos, _) in candidates {
             // Fast O(1) DRC pre-filter: skip removing blocks directly supporting a top-mounted component!
             if cfg.enforce_drc {
                 let above = best.get(pos.offset(Dir::Up));
@@ -1964,7 +2015,15 @@ fn prune_and_simplify_with_eval(
             let Some(old) = best.blocks.remove(&pos) else {
                 continue;
             };
-            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+            let local_drc_bad = cfg.enforce_drc
+                && best_eval.drc_errors == 0
+                && check_vers.iter().any(|&v| has_drc_error_local(&best, v, &[pos]));
+            if local_drc_bad {
+                best.blocks.insert(pos, old);
+                continue;
+            }
+            let drc_ok_hint = cfg.enforce_drc && best_eval.drc_errors == 0;
+            let ev = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, drc_ok_hint, Some(&mut killer_order));
             evals_used += 1;
             if ev.verified && ev.score >= best_eval.score {
                 best_eval = ev;
@@ -2006,7 +2065,7 @@ fn prune_and_simplify_with_eval(
             if !any_changed {
                 continue;
             }
-            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+            let ev = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, best_eval.drc_errors == 0, Some(&mut killer_order));
             evals_used += 1;
             if ev.verified && ev.score > best_eval.score {
                 best_eval = ev;
@@ -2031,7 +2090,7 @@ fn prune_and_simplify_with_eval(
         {
             // First test replacing redundant Repeater with Dust (drops 2 GT latency & cost!)
             best.blocks.insert(pos, Block::dust());
-            let ev_dust = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+            let ev_dust = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, best_eval.drc_errors == 0, Some(&mut killer_order));
             evals_used += 1;
             if ev_dust.verified && ev_dust.score > best_eval.score {
                 best_eval = ev_dust;
@@ -2051,7 +2110,7 @@ fn prune_and_simplify_with_eval(
                     locked,
                 };
                 best.blocks.insert(pos, cand_blk.clone());
-                let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+                let ev = evaluate_candidate_fast(&best, vectors, fv_ref, cfg, true, best_eval.drc_errors == 0, Some(&mut killer_order));
                 evals_used += 1;
                 if ev.verified && ev.score > best_eval.score {
                     best_eval = ev;
@@ -2151,6 +2210,8 @@ pub fn optimize_circuit(
     let global_step = steps_per_restart * total_restarts;
 
     let protected_set = build_protected_set(initial);
+    let flat_vecs = FlatVectors::from_circuit_vectors(initial, vectors);
+    let fv_ref = flat_vecs.as_ref();
 
     let run_one_restart = |restart: usize, start_circuit: Circuit, start_eval: EvalMetrics| {
         let mut r_rng = Rng::new(cfg.seed ^ ((restart as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
@@ -2158,8 +2219,9 @@ pub fn optimize_circuit(
         let mut cur_eval = start_eval.clone();
         let mut r_best = start_circuit;
         let mut r_best_eval = start_eval;
+        let mut cur_hash = circuit_hash(&current);
         let mut visited: FastSet<u64> = fast_set();
-        visited.insert(circuit_hash(&current));
+        visited.insert(cur_hash);
         let mut stale_steps = 0usize;
         let mut r_evals = 0usize;
         let mut r_accepted = 0usize;
@@ -2170,6 +2232,13 @@ pub fn optimize_circuit(
         let mut killer_order: Vec<usize> = (0..vectors.len()).collect();
         let mut undo: Vec<(Pos, Option<Block>)> = Vec::with_capacity(32);
         let mut scratch: Vec<Pos> = Vec::with_capacity(current.blocks.len().max(32));
+        let mut touched_buf: Vec<Pos> = Vec::with_capacity(32);
+        let single_ver_arr = [current.version];
+        let check_vers: &[MinecraftVersion] = if cfg.target_versions.is_empty() {
+            &single_ver_arr
+        } else {
+            &cfg.target_versions
+        };
 
         for local_step in 0..steps_per_restart {
             let step_num = restart * steps_per_restart + local_step + 1;
@@ -2209,8 +2278,22 @@ pub fn optimize_circuit(
                 continue;
             }
 
-            let h = circuit_hash(&current);
-            if !visited.insert(h) {
+            // O(1) incremental Zobrist hash delta across ONLY the unique positions touched in `undo`!
+            touched_buf.clear();
+            let mut next_hash = cur_hash;
+            for (idx, (p, orig_opt)) in undo.iter().enumerate() {
+                if undo[..idx].iter().any(|(prev_p, _)| prev_p == p) {
+                    continue;
+                }
+                touched_buf.push(*p);
+                if let Some(ob) = orig_opt {
+                    next_hash ^= block_zobrist(*p, ob);
+                }
+                if let Some(nb) = current.blocks.get(p) {
+                    next_hash ^= block_zobrist(*p, nb);
+                }
+            }
+            if !visited.insert(next_hash) {
                 undo_rollback(&mut current, &mut undo);
                 stale_steps += 1;
                 continue;
@@ -2218,11 +2301,26 @@ pub fn optimize_circuit(
 
             let strict_verified = cur_eval.verified
                 && matches!(cfg.strategy, SearchStrategy::HillClimb | SearchStrategy::Hybrid);
-            let cand_eval = evaluate_candidate_ordered(
+            let mut drc_known_valid = false;
+            if cfg.enforce_drc && cur_eval.drc_errors == 0 {
+                let local_bad = check_vers
+                    .iter()
+                    .any(|&v| has_drc_error_local(&current, v, &touched_buf));
+                if local_bad && strict_verified {
+                    undo_rollback(&mut current, &mut undo);
+                    r_evals += 1;
+                    stale_steps += 1;
+                    continue;
+                }
+                drc_known_valid = !local_bad;
+            }
+            let cand_eval = evaluate_candidate_fast(
                 &current,
                 vectors,
+                fv_ref,
                 cfg,
                 strict_verified,
+                drc_known_valid,
                 if strict_verified { Some(&mut killer_order) } else { None },
             );
             r_evals += 1;
@@ -2258,6 +2356,7 @@ pub fn optimize_circuit(
 
             if accept {
                 undo.clear();
+                cur_hash = next_hash;
                 cur_eval = cand_eval;
                 r_accepted += 1;
                 if delta > 1e-6 {

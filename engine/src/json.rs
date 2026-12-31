@@ -622,6 +622,7 @@ pub fn block_to_json(b: &Block) -> Json {
             calibrated,
             facing,
             power,
+            frequency,
             cooldown,
         } => {
             if *calibrated {
@@ -630,6 +631,9 @@ pub fn block_to_json(b: &Block) -> Json {
             }
             if *power != 0 {
                 o.insert("power", Json::Num(*power as f64));
+            }
+            if *frequency != 0 {
+                o.insert("frequency", Json::Num(*frequency as f64));
             }
             if *cooldown != 0 {
                 o.insert("cooldown", Json::Num(*cooldown as f64));
@@ -965,6 +969,7 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
             calibrated: get_bool("calibrated", kind == "calibrated_sculk_sensor"),
             facing: get_dir("facing", Dir::North)?,
             power: get_u8("power", 0).min(15),
+            frequency: get_u8("frequency", 0).min(15),
             cooldown: get_u8("cooldown", 0),
         }),
         "daylight_detector" => Ok(Block::DaylightDetector {

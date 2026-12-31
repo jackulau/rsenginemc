@@ -235,7 +235,7 @@ impl Timeline {
                 && !self.keyframes.contains_key(&self.current_gt)
             {
                 let gt = self.current_gt;
-                let sim_snap = self.sim.clone();
+                let sim_snap = self.sim.clone_snapshot();
                 self.store_keyframe(gt, sim_snap);
             }
         }
@@ -265,7 +265,7 @@ impl Timeline {
                 && !self.keyframes.contains_key(&self.current_gt)
             {
                 let gt = self.current_gt;
-                let sim_snap = self.sim.clone();
+                let sim_snap = self.sim.clone_snapshot();
                 self.store_keyframe(gt, sim_snap);
             }
             self.sync_active_branch_max_gt();
@@ -314,17 +314,26 @@ impl Timeline {
         self.sim.track_dirty = false;
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        let mut emitted_changed = crate::fast_hash::fast_set();
+        let need_wl = prev_wl.is_some() || !self.sim.waterlogged.is_empty();
+        let mut emitted_changed = if need_wl {
+            Some(crate::fast_hash::fast_set())
+        } else {
+            None
+        };
         for (pos, orig) in self.sim.dirty_orig.drain() {
             match (orig, self.sim.blocks.get(&pos)) {
                 (Some(old_b), Some(new_b)) => {
                     if &old_b != new_b {
-                        emitted_changed.insert(pos);
+                        if let Some(ec) = emitted_changed.as_mut() {
+                            ec.insert(pos);
+                        }
                         changed.push((pos, new_b.clone()));
                     }
                 }
                 (None, Some(new_b)) => {
-                    emitted_changed.insert(pos);
+                    if let Some(ec) = emitted_changed.as_mut() {
+                        ec.insert(pos);
+                    }
                     changed.push((pos, new_b.clone()));
                 }
                 (Some(_), None) => {
@@ -333,11 +342,12 @@ impl Timeline {
                 (None, None) => {}
             }
         }
-        if prev_wl.is_some() || !self.sim.waterlogged.is_empty() {
+        if need_wl {
             let empty_wl = std::collections::BTreeSet::new();
             let before = prev_wl.as_ref().unwrap_or(&empty_wl);
+            let ec = emitted_changed.as_ref().unwrap();
             for &pos in before.symmetric_difference(&self.sim.waterlogged) {
-                if !emitted_changed.contains(&pos) {
+                if !ec.contains(&pos) {
                     if let Some(blk) = self.sim.blocks.get(&pos) {
                         changed.push((pos, blk.clone()));
                     }

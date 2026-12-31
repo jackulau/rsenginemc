@@ -70,6 +70,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("instant_repeater_wire", "3-Stage 0-GT Instant Piston Repeater Wire (Single-Tick Block-Event BED Chain Across 24 Blocks)"),
         ("piston_feed_tape", "4-State Rotating Piston Feed Tape Memory Ring (Clockwise Ring Shift Register)"),
         ("flush_2x2_jeb_door", "Classic Flush 2x2 Jeb Piston Door (12 Sticky Pistons, Java QC + ABBA Timing, Zero Exposed Wiring)"),
+        ("3x3_spiral_piston_door", "3x3 Seamless Spiral Piston Door (Vertical Double Piston Extender + Java 1-Tick Block Spit + Spiral Timing)"),
+        ("shulker_box_unloader_1wide", "1-Wide Tileable Auto Shulker Box Unloader (Dispenser Placement, Hopper Drain, Piston Break & Anti-Nesting Return)"),
+        ("calibrated_sculk_freq_decoder", "3-Channel Calibrated Sculk Frequency Decoder (Java 1.20+ Frequencies 10/12/13, Lectern Tuning & Amethyst/Wool Routing)"),
     ]
 }
 
@@ -139,6 +142,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "instant_repeater_wire" => Ok(build_instant_repeater_wire()),
         "piston_feed_tape" => Ok(build_piston_feed_tape()),
         "flush_2x2_jeb_door" => Ok(build_flush_2x2_jeb_door()),
+        "3x3_spiral_piston_door" => Ok(build_3x3_spiral_piston_door()),
+        "shulker_box_unloader_1wide" => Ok(build_shulker_box_unloader_1wide()),
+        "calibrated_sculk_freq_decoder" => Ok(build_calibrated_sculk_freq_decoder()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -769,8 +775,8 @@ pub fn build_concrete_hardener() -> Circuit {
 }
 
 /// Wireless Calibrated Sculk Sensor Bridge:
-/// Lever `TRIGGER` rings NoteBlock (freq 6) at (1,1,0).
-/// Calibrated Sculk Sensor at (7,1,0) tuned to freq 6 via Lectern (signal=6) receives wireless vibration!
+/// Lever `TRIGGER` rings NoteBlock (Java 1.20+ freq 10) at (1,1,0).
+/// Calibrated Sculk Sensor at (7,1,0) tuned to freq 10 via Lectern (signal=10) receives wireless vibration!
 /// Placing Wool at (4,1,0) occludes the line-of-sight and blocks reception!
 pub fn build_wireless_sculk_bridge() -> Circuit {
     let mut c = Circuit::new("wireless_sculk_bridge");
@@ -779,9 +785,9 @@ pub fn build_wireless_sculk_bridge() -> Circuit {
     c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
     c.set(Pos::new(1, 1, 0), Block::NoteBlock { powered: false, note: 0 });
     // Receiver: Calibrated Sculk Sensor at (7,1,0) facing North (so rear/amethyst side input is South (7,1,1)!)
-    c.set(Pos::new(7, 1, 0), Block::SculkSensor { calibrated: true, facing: Dir::North, power: 0, cooldown: 0 });
-    c.set(Pos::new(7, 1, 2), Block::Container { kind: ContainerKind::Lectern, signal: 6, items: 0 });
-    c.set(Pos::new(7, 1, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 6 });
+    c.set(Pos::new(7, 1, 0), Block::SculkSensor { calibrated: true, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 });
+    c.set(Pos::new(7, 1, 2), Block::Container { kind: ContainerKind::Lectern, signal: 10, items: 0 });
+    c.set(Pos::new(7, 1, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 10 });
     c.set(Pos::new(8, 1, 0), Block::Lamp { lit: false });
 
     c.add_input("TRIGGER", Pos::new(0, 1, 0), PortKind::Digital);
@@ -3175,5 +3181,348 @@ pub fn build_flush_2x2_jeb_door() -> Circuit {
     c.add_output("DOOR_TL", Pos::new(3, 2, 3), PortKind::BlockState);
     c.add_output("DOOR_BR", Pos::new(4, 1, 3), PortKind::BlockState);
     c.add_output("DOOR_TR", Pos::new(4, 2, 3), PortKind::BlockState);
+    c
+}
+
+/// Template #65: 3x3 Seamless Spiral Piston Door!
+/// Uses a vertical Double Piston Extender (`P_B` + `P_T`) with a Java 1-tick (2-GT) sticky-piston block spit
+/// for the center block, ABBA hold timing for full clean 3x3 retraction, and spiral-delayed perimeter pistons!
+/// Passes cleanly on Java 1.11-26.1; fails center block spit on Bedrock Edition (classic Java vs Bedrock diff!).
+pub fn build_3x3_spiral_piston_door() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("3x3_spiral_piston_door");
+    let stone_bricks = || Block::custom("deepslate_bricks", BTreeMap::new());
+    let panel = || Block::custom("chiseled_deepslate", BTreeMap::new());
+    let center_panel = || Block::custom("sea_lantern", BTreeMap::new());
+
+    fill_floor(&mut c, 0, 0, 8, 4);
+
+    // 3x3 Archway frame at z=2 around doorway x=3..=5, y=4..=6 (raised so vertical DPE at y=1..=3 is fully visible!)
+    for x in 2..=6 {
+        for y in 3..=7 {
+            if (3..=5).contains(&x) && (4..=6).contains(&y) {
+                continue;
+            }
+            if x == 4 && y == 3 {
+                continue; // Vertical DPE shaft!
+            }
+            if x == 4 && y == 7 {
+                continue; // Top-center piston holds panel here!
+            }
+            if (x == 2 || x == 6) && (4..=6).contains(&y) {
+                continue; // Side pistons hold panels here!
+            }
+            c.set(Pos::new(x, y, 2), stone_bricks());
+        }
+    }
+    // Decorative stone brick surround on z=3 framing the 3x3 opening cleanly!
+    for x in 2..=6 {
+        c.set(Pos::new(x, 3, 3), stone_bricks());
+        c.set(Pos::new(x, 7, 3), stone_bricks());
+    }
+    for y in 4..=6 {
+        c.set(Pos::new(2, y, 3), stone_bricks());
+        c.set(Pos::new(6, y, 3), stone_bricks());
+    }
+
+    // Left 3 Sticky Pistons at x=1, y=4..=6, z=2 facing East holding panels at x=2
+    // Right 3 Sticky Pistons at x=7, y=4..=6, z=2 facing West holding panels at x=6
+    for y in 4..=6 {
+        c.set(Pos::new(1, y, 2), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+        c.set(Pos::new(2, y, 2), panel());
+        c.set(Pos::new(7, y, 2), Block::Piston { facing: Dir::West, sticky: true, extended: false });
+        c.set(Pos::new(6, y, 2), panel());
+    }
+    // Top-Center Sticky Piston at (4,8,2) facing Down holding panel at (4,7,2)
+    c.set(Pos::new(4, 8, 2), Block::Piston { facing: Dir::Down, sticky: true, extended: false });
+    c.set(Pos::new(4, 7, 2), panel());
+
+    // Bottom-Center Vertical Double Piston Extender at x=4, z=2:
+    // P_B at (4,1,2) Up, P_T at (4,2,2) Up, Center Block (Sea Lantern!) at (4,3,2)
+    c.set(Pos::new(4, 1, 2), Block::Piston { facing: Dir::Up, sticky: true, extended: false });
+    c.set(Pos::new(4, 2, 2), Block::Piston { facing: Dir::Up, sticky: true, extended: false });
+    c.set(Pos::new(4, 3, 2), center_panel());
+
+    // Bottom-Center horizontal Sticky Piston `P_BC` at (4,4,0) facing South holding panel at (4,4,1)
+    c.set(Pos::new(4, 4, 0), Block::Piston { facing: Dir::South, sticky: true, extended: false });
+    c.set(Pos::new(4, 4, 1), panel());
+
+    // Master Input Lever `CLOSE` at (0, 1, 0) on floor
+    // Repeater(4,1,0, East, 1) prevents strongly-powered Solid(4,1,1) from back-feeding the z=0 floor bus!
+    c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+    for x in 1..=7 {
+        c.set(Pos::new(x, 1, 0), Block::dust());
+    }
+    c.set(Pos::new(4, 1, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+
+    // 1. P_B ABBA Hold Bus: ON @ 2 GT (Repeater delay=1), OFF @ 16 GT (2x Repeater delay=4 = 16 GT)!
+    //    Both Repeaters feed Solid(4,1,1) directly -> strongly powers P_B(4,1,2) with zero directional-dust ambiguity!
+    c.set(Pos::new(2, 1, 1), Block::dust());
+    c.set(Pos::new(3, 1, 1), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(4, 1, 1), Block::solid());
+    c.set(Pos::new(5, 1, 1), Block::Repeater { facing: Dir::West, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(6, 1, 1), Block::Repeater { facing: Dir::West, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(7, 1, 1), Block::dust());
+
+    // 2. P_T 2-GT Edge Pulse at (4,3,2) (when extended by P_B):
+    //    Clean staircase from Lever(0,1,0) -> (0,1,-1) -> (1,2,-1) -> (2,3,-1) -> (2,3,0)!
+    //    Repeater(2,3,0, East, 1) + Repeater(3,3,0, East, 4) = 10 GT total delay into NoteBlock(4,3,0) -> Observer(4,3,1, North)!
+    //    On CLOSE 0->1: P_B arrives at t=4 -> P_T spits Center into (4,5,2) at t=10..12 -> P_BC extends at t=16!
+    //    On CLOSE 1->0: P_BC retracts at t=6 (clear at t=8) -> P_T pulls Center to (4,4,2) at t=10 -> P_B retracts at t=16 -> Grab at t=22!
+    fill_floor(&mut c, 0, -4, 8, -1);
+    c.set(Pos::new(0, 1, -1), Block::dust());
+    c.set(Pos::new(1, 1, -1), Block::solid());
+    c.set(Pos::new(1, 2, -1), Block::dust());
+    c.set(Pos::new(2, 1, -1), Block::solid());
+    c.set(Pos::new(2, 2, -1), Block::solid());
+    c.set(Pos::new(2, 3, -1), Block::dust());
+    c.set(Pos::new(1, 2, 0), Block::solid());
+    c.set(Pos::new(1, 3, 0), Block::dust());
+    c.set(Pos::new(2, 2, 0), Block::solid());
+    c.set(Pos::new(2, 3, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(3, 2, 0), Block::solid());
+    c.set(Pos::new(3, 3, 0), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(4, 2, 0), Block::Trapdoor { open: false });
+    c.set(Pos::new(4, 3, 0), Block::Trapdoor { open: false });
+    c.set(Pos::new(4, 3, 1), Block::Observer { facing: Dir::North, powered: false });
+
+    // 3. Final Center-Down Grab Pulse at (4,2,2) after P_B retracts (t=24 GT):
+    //    (7,1,0) Dust -> (7,2,-1) -> (7,2,-2) -> Rep(6,2,-2, West, 4) -> Rep(5,2,-2, West, 4) -> Dust(4,2,-2)
+    //    -> Rep(4,2,-1, South, 3) -> Trapdoor(4,2,0) -> Observer(4,2,1, North)!
+    c.set(Pos::new(7, 1, -1), Block::TopSlab);
+    c.set(Pos::new(7, 2, -1), Block::dust());
+    for x in 4..=7 {
+        c.set(Pos::new(x, 1, -2), Block::solid());
+    }
+    c.set(Pos::new(4, 1, -1), Block::solid());
+    c.set(Pos::new(7, 2, -2), Block::dust());
+    c.set(Pos::new(6, 2, -2), Block::Repeater { facing: Dir::West, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(5, 2, -2), Block::Repeater { facing: Dir::West, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(4, 2, -2), Block::dust());
+    c.set(Pos::new(4, 2, -1), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(4, 2, 1), Block::Observer { facing: Dir::North, powered: false });
+
+    // 4. Bottom-Center Piston `P_BC(4,4,0)` Fast-OFF (t=6 GT) / Slow-ON (t=16 GT) 3-Torch AND Gate at y=4, z=-4..-1:
+    //    Climb from (1,3,0) Dust -> (0,4,0) Dust (on TopSlab(0,3,0))!
+    //    Slow B (12 GT): (0,4,-2) Dust -> (1,4,-2) Rep(East,4) -> (2,4,-2) Rep(East,2) -> Solid(3,4,-2) -> Torch(3,5,-2)
+    //    Fast A (2 GT):  (0,4,-2) -> (0,4,-3) -> (0,4,-4)..(5,4,-4) Dust -> (5,4,-3) Rep(South,1) -> Solid(5,4,-2) -> Torch(5,5,-2)
+    //    Bridge (4,5,-2) Dust on Solid(4,4,-2) -> Wall Torch(4,4,-1, North) -> P_BC(4,4,0)!
+    c.set(Pos::new(0, 3, 0), Block::TopSlab);
+    c.set(Pos::new(0, 4, 0), Block::dust());
+    c.set(Pos::new(0, 3, -1), Block::solid());
+    for x in 0..=5 {
+        c.set(Pos::new(x, 3, -2), Block::solid());
+        c.set(Pos::new(x, 3, -3), Block::solid());
+        c.set(Pos::new(x, 3, -4), Block::solid());
+    }
+    c.set(Pos::new(0, 4, -1), Block::dust());
+    c.set(Pos::new(0, 4, -2), Block::dust());
+    c.set(Pos::new(1, 4, -2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(2, 4, -2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(3, 4, -2), Block::solid());
+    c.set(Pos::new(3, 5, -2), Block::Torch { attached: Dir::Down, lit: true });
+
+    c.set(Pos::new(0, 4, -3), Block::dust());
+    for x in 0..=5 {
+        c.set(Pos::new(x, 4, -4), Block::dust());
+    }
+    c.set(Pos::new(5, 4, -3), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(5, 4, -2), Block::solid());
+    c.set(Pos::new(5, 5, -2), Block::Torch { attached: Dir::Down, lit: true });
+
+    c.set(Pos::new(4, 4, -2), Block::solid());
+    c.set(Pos::new(4, 5, -2), Block::dust());
+    c.set(Pos::new(4, 4, -1), Block::Torch { attached: Dir::North, lit: false });
+
+    // 5. Spiral Perimeter Wiring (Left @ 2 GT -> Top-Center @ 4 GT -> Right @ 6 GT)!
+    //    Uses canonical Dust-on-Solid / Repeater-into-Solid powering so directional dust rules are 100% authentic!
+    //    Left Bottom: Repeater(0,4,1, South, 1) -> Solid(0,4,2) (powers Left Bottom Piston (1,4,2)!)
+    //    Left Climb:  Solid(0,4,2) -> Dust(0,4,3) -> Dust(0,5,4) -> Dust(0,6,3) -> Dust(0,7,2) on Solid(0,6,2)
+    //                 (powers Left Top Piston (1,6,2) directly & Left Mid Piston (1,5,2) via Java QC!)
+    c.set(Pos::new(0, 3, 1), Block::solid());
+    c.set(Pos::new(0, 4, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(0, 3, 2), Block::solid());
+    c.set(Pos::new(0, 4, 2), Block::solid());
+    c.set(Pos::new(0, 3, 3), Block::solid());
+    c.set(Pos::new(0, 4, 3), Block::dust());
+    c.set(Pos::new(0, 4, 4), Block::solid());
+    c.set(Pos::new(0, 5, 4), Block::dust());
+    c.set(Pos::new(0, 5, 3), Block::TopSlab);
+    c.set(Pos::new(0, 6, 3), Block::dust());
+    c.set(Pos::new(0, 6, 2), Block::solid());
+    c.set(Pos::new(0, 7, 2), Block::dust());
+
+    // Roof bridge: Dust(0,7,2) -> Dust(0,7,1) -> Dust(1,8,1) -> Dust(2,9,1) -> Rep(3,9,1, East, 1)
+    // -> Dust(4,9,1) on Solid(4,8,1) (powers Top-Center Piston (4,8,2) @ 4 GT!) -> Rep(5,9,1, East, 1) -> Dust(6,9,1)
+    c.set(Pos::new(0, 6, 1), Block::solid());
+    c.set(Pos::new(0, 7, 1), Block::dust());
+    c.set(Pos::new(1, 7, 1), Block::solid());
+    c.set(Pos::new(1, 8, 1), Block::dust());
+    for x in 2..=6 {
+        c.set(Pos::new(x, 8, 1), Block::solid());
+    }
+    c.set(Pos::new(2, 9, 1), Block::dust());
+    c.set(Pos::new(3, 9, 1), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(4, 9, 1), Block::dust());
+    c.set(Pos::new(5, 9, 1), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(6, 9, 1), Block::dust());
+
+    // Right column step-down: Dust(6,9,1) -> Dust(7,8,1) -> Dust(8,7,1) -> Dust(8,7,2) on Solid(8,6,2)
+    // (powers Right Top (7,6,2) & Right Mid (7,5,2) QC!) -> Dust(9,6,2) -> Dust(9,5,3) -> Dust(8,5,3)
+    // -> Dust(8,5,2) on Solid(8,4,2) (powers Right Bottom (7,4,2)!)
+    c.set(Pos::new(7, 7, 1), Block::solid());
+    c.set(Pos::new(7, 8, 1), Block::dust());
+    c.set(Pos::new(8, 6, 1), Block::solid());
+    c.set(Pos::new(8, 7, 1), Block::dust());
+    c.set(Pos::new(8, 6, 2), Block::solid());
+    c.set(Pos::new(8, 7, 2), Block::dust());
+    c.set(Pos::new(9, 5, 2), Block::solid());
+    c.set(Pos::new(9, 6, 2), Block::dust());
+    c.set(Pos::new(9, 4, 3), Block::solid());
+    c.set(Pos::new(9, 5, 3), Block::dust());
+    c.set(Pos::new(8, 4, 3), Block::solid());
+    c.set(Pos::new(8, 5, 3), Block::dust());
+    c.set(Pos::new(8, 4, 2), Block::solid());
+    c.set(Pos::new(8, 5, 2), Block::dust());
+
+    c.add_input("CLOSE", Pos::new(0, 1, 0), PortKind::Digital);
+    c.add_output("CENTER", Pos::new(4, 5, 2), PortKind::BlockState);
+    c.add_output("BOT_MID", Pos::new(4, 4, 2), PortKind::BlockState);
+    c.add_output("TOP_MID", Pos::new(4, 6, 2), PortKind::BlockState);
+    c.add_output("LEFT_MID", Pos::new(3, 5, 2), PortKind::BlockState);
+    c.add_output("RIGHT_MID", Pos::new(5, 5, 2), PortKind::BlockState);
+    c
+}
+
+/// Template #66: 1-Wide Tileable Auto Shulker Box Unloader!
+/// Strictly 1-wide (`z=1` only -> formally tileable with zero cross-slice interference!).
+/// Flip `RUN=1` to unlock the drain hopper -> all 4 diamonds drain into `BULK_OUT` Shulker Box
+/// (anti-nesting rejects empty shulker boxes) -> Comparator hits 0 -> Torch + 1-wide Repeater fires top Break Piston
+/// -> empty Shulker Box shatters and routes down into `SHULKER_RETURN` Barrel!
+pub fn build_shulker_box_unloader_1wide() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("shulker_box_unloader_1wide");
+    for x in -1..=6 {
+        c.set(Pos::new(x, 0, 1), Block::solid());
+    }
+    // 1. RUN Lever(-1,2,1) -> Solid(0,2,1) -> Wall Torch(1,2,1, West, lit) -> Repeater(2,2,1, East, 1) -> locks Hopper(3,2,1)!
+    //    Repeater(2,2,1) never powers Dispenser(2,3,1) above it, guaranteeing zero cross-slice bleed when tiled 1-wide!
+    c.set(Pos::new(-1, 1, 1), Block::solid());
+    c.set(Pos::new(-1, 2, 1), Block::Lever { attached: Dir::East, powered: false });
+    c.set(Pos::new(0, 1, 1), Block::solid());
+    c.set(Pos::new(0, 2, 1), Block::solid());
+    c.set(Pos::new(1, 1, 1), Block::solid());
+    c.set(Pos::new(1, 2, 1), Block::Torch { attached: Dir::West, lit: true });
+    c.set(Pos::new(2, 1, 1), Block::solid());
+    c.set(Pos::new(2, 2, 1), Block::Repeater { facing: Dir::East, delay: 1, powered: true, locked: false });
+
+    // 2. Active Loaded Shulker Box #1 at (3, 3, 1) (4x diamond) + Dispenser at (2, 3, 1) holding Box #2 (3x emerald)
+    c.set(Pos::new(3, 3, 1), Block::Container { kind: ContainerKind::ShulkerBox, signal: 1, items: 4 });
+    let mut box1 = Inventory::shulker();
+    box1.set_slot(0, Some(ItemStack::new("diamond", 4)));
+    c.set_inventory(Pos::new(3, 3, 1), box1);
+
+    c.set(Pos::new(2, 3, 1), Block::Dispenser {
+        facing: Dir::East,
+        payload: DispenserPayload::Items,
+        items: 1,
+        triggered: false,
+    });
+    let mut box2 = Inventory::shulker();
+    box2.set_slot(0, Some(ItemStack::new("emerald", 3)));
+    let mut disp2_inv = Inventory::new(9);
+    disp2_inv.set_slot(0, Some(ItemStack::with_contents("shulker_box", 1, Some(box2))));
+    c.set_inventory(Pos::new(2, 3, 1), disp2_inv);
+
+    // 3. Drain Hopper (3, 2, 1) -> BULK_OUT Shulker Box (4, 2, 1) & Return Hopper (3, 1, 1) -> SHULKER_RETURN Barrel (4, 1, 1)
+    c.set(Pos::new(3, 2, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: true });
+    c.set_inventory(Pos::new(3, 2, 1), Inventory::new(5));
+    c.set(Pos::new(4, 2, 1), Block::Container { kind: ContainerKind::ShulkerBox, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(4, 2, 1), Inventory::shulker());
+
+    c.set(Pos::new(3, 1, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: true });
+    c.set_inventory(Pos::new(3, 1, 1), Inventory::new(5));
+    c.set(Pos::new(4, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(4, 1, 1), Inventory::new(27));
+
+    // 4. 1-Wide Empty Detector, Auto-Break & Delayed Return-Hopper Unlock (zero dust -> 100% 1-wide tileable!):
+    //    While Box(3,3,1) has items, Solid(5,3,1) holds Sticky Piston(5,2,1) extended -> RedstoneBlock(5,0,1)
+    //    -> Repeater(4,0,1, West, delay=4) -> locks Return Hopper(3,1,1) so all 4 diamonds route into BULK_OUT(4,2,1).
+    //    When Box empties, Torch(5,4,1) breaks the empty box AND Return Hopper unlocks 8 GT later to route it to SHULKER_RETURN!
+    c.set(Pos::new(4, 3, 1), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 1 });
+    c.set(Pos::new(5, 3, 1), Block::solid());
+    c.set(Pos::new(5, 4, 1), Block::Torch { attached: Dir::Down, lit: false });
+    c.set(Pos::new(4, 4, 1), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(3, 4, 1), Block::Piston { facing: Dir::Down, sticky: false, extended: false });
+    c.set(Pos::new(5, 2, 1), Block::Piston { facing: Dir::Down, sticky: true, extended: true });
+    c.set(Pos::new(5, 1, 1), Block::PistonHead { facing: Dir::Down, sticky: true });
+    c.set(Pos::new(5, 0, 1), Block::RedstoneBlock);
+    c.set(Pos::new(4, -1, 1), Block::solid());
+    c.set(Pos::new(5, -1, 1), Block::solid());
+    c.set(Pos::new(4, 0, 1), Block::Repeater { facing: Dir::West, delay: 4, powered: true, locked: false });
+
+    c.add_input("RUN", Pos::new(-1, 2, 1), PortKind::Digital);
+    c.add_output("BULK_OUT", Pos::new(4, 2, 1), PortKind::Analog);
+    c.add_output("SHULKER_RETURN", Pos::new(4, 1, 1), PortKind::Analog);
+    c.add_output("BOX_PRESENT", Pos::new(3, 3, 1), PortKind::BlockState);
+    c
+}
+
+/// Template #67: 3-Channel Calibrated Sculk Frequency Decoder (Wireless Bus)!
+/// Showcases Java 1.20+ Sculk frequencies (`10 = note_block_play`, `12 = block_destroy`, `13 = block_place`),
+/// exact split between distance-based direct redstone power vs frequency-based Comparator output,
+/// Lectern channel tuning, Wool mid-air occlusion baffle vs Carpet non-occlusion, and Amethyst resonance!
+pub fn build_calibrated_sculk_freq_decoder() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("calibrated_sculk_freq_decoder");
+    fill_floor(&mut c, 0, 0, 10, 11);
+
+    // Transmitters on West (x=1), spaced cleanly on z=1, z=5, z=9:
+    // 1. CH_NOTE: Lever (0,1,1) -> NoteBlock (1,1,1) -> emits VIB_NOTE_BLOCK (freq 10)
+    c.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 1), Block::NoteBlock { powered: false, note: 12 });
+    // 2. CH_PLACE: BlockState input at (1,1,5) -> 0->1 emits VIB_BLOCK_PLACE (freq 13), 1->0 emits VIB_BLOCK_DESTROY (freq 12)!
+    // 3. CH_BREAK: RedstoneBlock starting present at (1,1,9) -> 1->0 emits VIB_BLOCK_DESTROY (freq 12)!
+    c.set(Pos::new(1, 1, 9), Block::RedstoneBlock);
+
+    // Carpet at (4,1,1) on the path to Ch10: proves Carpets do NOT occlude mid-air Sculk vibration rays!
+    c.set(Pos::new(4, 1, 1), Block::custom("light_blue_carpet", BTreeMap::new()));
+    // Wool channel-separator baffles at z=3 and z=7 (out of direct channel line-of-sight!)
+    c.set(Pos::new(4, 1, 3), Block::solid_mat(Material::Wool(0)));
+    c.set(Pos::new(4, 1, 7), Block::solid_mat(Material::Wool(0)));
+
+    // 3 Calibrated Sculk Receivers at x=7 (facing West -> East side is amethyst filter input!):
+    // - z=1: tuned to freq 10 (Note Block) -> CH10_FREQ Comparator at (7,1,2), CH10_LAMP at (7,1,0)
+    // - z=5: tuned to freq 13 (Block Place) -> CH13_FREQ Comparator at (7,1,6), Lamp at (7,1,4)
+    // - z=9: tuned to freq 12 (Block Destroy) -> CH12_FREQ Comparator at (7,1,10), Lamp at (7,1,8)
+    for &(z, freq) in &[(1i32, 10u8), (5i32, 13u8), (9i32, 12u8)] {
+        c.set(
+            Pos::new(7, 1, z),
+            Block::SculkSensor {
+                calibrated: true,
+                facing: Dir::West,
+                power: 0,
+                frequency: 0,
+                cooldown: 0,
+            },
+        );
+        // East rear amethyst input: Lectern(9,1,z) -> Comparator(8,1,z, West) -> SculkSensor(7,1,z)
+        c.set(Pos::new(9, 1, z), Block::Container { kind: ContainerKind::Lectern, signal: freq, items: 0 });
+        c.set(Pos::new(8, 1, z), Block::Comparator { facing: Dir::West, mode: ComparatorMode::Compare, output: freq });
+        // South output Comparator reads exact vibration frequency (10/13/12), while North Lamp reads direct distance power!
+        c.set(Pos::new(7, 1, z + 1), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+        c.set(Pos::new(7, 1, z - 1), Block::Lamp { lit: false });
+    }
+
+    // Amethyst Resonance Block at (6, 1, 5) beside Ch13 sensor!
+    c.set(Pos::new(6, 1, 5), Block::solid_mat(Material::AmethystBlock));
+
+    c.add_input("CH_NOTE", Pos::new(0, 1, 1), PortKind::Digital);
+    c.add_input("CH_PLACE", Pos::new(1, 1, 5), PortKind::BlockState);
+    c.add_input("CH_BREAK", Pos::new(1, 1, 9), PortKind::BlockState);
+    c.add_output("CH10_FREQ", Pos::new(7, 1, 2), PortKind::Analog);
+    c.add_output("CH13_FREQ", Pos::new(7, 1, 6), PortKind::Analog);
+    c.add_output("CH12_FREQ", Pos::new(7, 1, 10), PortKind::Analog);
+    c.add_output("CH10_LAMP", Pos::new(7, 1, 0), PortKind::Digital);
     c
 }

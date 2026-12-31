@@ -49,16 +49,30 @@ impl ItemStack {
     }
 }
 
+/// Zero-allocation item normalization when `raw` is already trimmed, lowercase, and unprefixed (99.9% of calls!).
+#[inline]
+pub fn normalize_item_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("minecraft:").unwrap_or(trimmed);
+    if !stripped.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(stripped)
+    } else {
+        let low = trimmed.to_ascii_lowercase();
+        let s = low.strip_prefix("minecraft:").unwrap_or(&low);
+        std::borrow::Cow::Owned(s.to_string())
+    }
+}
+
 pub fn normalize_item_name(raw: &str) -> String {
-    let low = raw.trim().to_ascii_lowercase();
-    low.strip_prefix("minecraft:").unwrap_or(&low).to_string()
+    normalize_item_cow(raw).into_owned()
 }
 
 /// Vanilla Minecraft stack-size classes (1 = unstackable, 16 = pearls/snowballs/eggs/signs, 64 = normal).
 pub fn default_max_stack(item: &str) -> u8 {
-    let clean = normalize_item_name(item);
+    let clean = normalize_item_cow(item);
+    let clean = clean.as_ref();
     if matches!(
-        clean.as_str(),
+        clean,
         "shulker_box"
             | "minecart"
             | "hopper_minecart"
@@ -106,11 +120,12 @@ pub fn default_max_stack(item: &str) -> u8 {
         || clean.ends_with("_minecart")
         || clean.ends_with("_boat")
         || clean.ends_with("_bed")
+        || clean.starts_with("music_disc_")
     {
         return 1;
     }
     if matches!(
-        clean.as_str(),
+        clean,
         "ender_pearl"
             | "snowball"
             | "egg"
@@ -157,30 +172,41 @@ impl Inventory {
         }
     }
 
-    pub fn for_block(blk: &Block) -> Option<Self> {
+    /// Zero-allocation `(slot_count, is_shulker)` container descriptor for a block.
+    #[inline]
+    pub fn slot_spec_for_block(blk: &Block) -> Option<(usize, bool)> {
         match blk {
-            Block::Hopper { .. } => Some(Self::new(5)),
-            Block::Dropper { .. } | Block::Dispenser { .. } => Some(Self::new(9)),
+            Block::Hopper { .. } => Some((5, false)),
+            Block::Dropper { .. } | Block::Dispenser { .. } => Some((9, false)),
             Block::Container { kind, .. } => match kind {
                 ContainerKind::Barrel | ContainerKind::Chest | ContainerKind::CopperChest => {
-                    Some(Self::new(27))
+                    Some((27, false))
                 }
-                ContainerKind::ShulkerBox => Some(Self::shulker()),
-                ContainerKind::Furnace | ContainerKind::Shelf => Some(Self::new(3)),
-                ContainerKind::Crafter => Some(Self::new(9)),
+                ContainerKind::ShulkerBox => Some((27, true)),
+                ContainerKind::Furnace | ContainerKind::Shelf => Some((3, false)),
+                ContainerKind::Crafter => Some((9, false)),
                 ContainerKind::Lectern | ContainerKind::Composter | ContainerKind::Cauldron => None,
             },
             Block::Custom { id, .. } => match id.as_str() {
-                "decorated_pot" => Some(Self::new(1)),
-                "chiseled_bookshelf" => Some(Self::new(6)),
-                "brewing_stand" => Some(Self::new(5)),
-                "blast_furnace" | "smoker" => Some(Self::new(3)),
-                "trapped_chest" => Some(Self::new(27)),
-                s if s == "shulker_box" || s.ends_with("_shulker_box") => Some(Self::shulker()),
+                "decorated_pot" | "jukebox" => Some((1, false)),
+                "chiseled_bookshelf" => Some((6, false)),
+                "brewing_stand" => Some((5, false)),
+                "blast_furnace" | "smoker" => Some((3, false)),
+                "trapped_chest" => Some((27, false)),
+                s if s == "shulker_box" || s.ends_with("_shulker_box") => Some((27, true)),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    pub fn for_block(blk: &Block) -> Option<Self> {
+        let (slots, is_shulker) = Self::slot_spec_for_block(blk)?;
+        Some(if is_shulker {
+            Self::shulker()
+        } else {
+            Self::new(slots)
+        })
     }
 
     pub fn slot_count(&self) -> usize {
@@ -275,7 +301,8 @@ impl Inventory {
 
     /// True if at least 1 unit of `(item, max_stack)` can be inserted into this inventory.
     pub fn can_insert_one(&self, item: &str, max_stack: u8) -> bool {
-        let clean = normalize_item_name(item);
+        let clean = normalize_item_cow(item);
+        let clean = clean.as_ref();
         if self.is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
             return false;
         }
@@ -296,8 +323,9 @@ impl Inventory {
     /// Insert 1 item using vanilla Minecraft slot order (merge into first matching partial stack,
     /// else place into first unlocked empty slot).
     pub fn insert_one(&mut self, item: &str, max_stack: u8) -> bool {
-        let clean = normalize_item_name(item);
-        if self.is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
+        let clean = normalize_item_cow(item);
+        let clean_ref = clean.as_ref();
+        if self.is_shulker && (clean_ref == "shulker_box" || clean_ref.ends_with("_shulker_box")) {
             return false;
         }
         let ms = max_stack.clamp(1, 64);
@@ -309,7 +337,7 @@ impl Inventory {
             }
             if let Some(st) = slot {
                 let lim = st.max_stack.min(ms);
-                if st.item == clean && st.count < lim {
+                if st.item == clean_ref && st.count < lim {
                     st.count += 1;
                     return true;
                 }
@@ -322,7 +350,7 @@ impl Inventory {
             }
             if slot.is_none() {
                 *slot = Some(ItemStack {
-                    item: clean,
+                    item: clean.into_owned(),
                     count: 1,
                     max_stack: ms,
                     contents: None,
@@ -709,6 +737,20 @@ pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
                 _ => inv.comparator_signal(false),
             };
         }
+        Block::Custom { id, props, .. } if id == "jukebox" => {
+            if let Some(Some(st)) = inv.slots.first() {
+                if st.count > 0 {
+                    props.insert("has_record".into(), "true".into());
+                    props.insert("record".into(), st.item.clone());
+                } else {
+                    props.insert("has_record".into(), "false".into());
+                    props.remove("record");
+                }
+            } else {
+                props.insert("has_record".into(), "false".into());
+                props.remove("record");
+            }
+        }
         _ => {}
     }
 }
@@ -750,8 +792,9 @@ pub fn double_chest_comparator_signal(a: &Inventory, b: &Inventory) -> u8 {
 
 /// Vanilla Minecraft smelting recipes (Furnace = 200 GT, Blast Furnace = 100 GT ores, Smoker = 100 GT food).
 pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&'static str> {
-    let clean = normalize_item_name(item);
-    let ore_out = match clean.as_str() {
+    let clean = normalize_item_cow(item);
+    let clean = clean.as_ref();
+    let ore_out = match clean {
         "raw_iron" | "iron_ore" | "deepslate_iron_ore" => Some("iron_ingot"),
         "raw_gold" | "gold_ore" | "deepslate_gold_ore" | "nether_gold_ore" => Some("gold_ingot"),
         "raw_copper" | "copper_ore" | "deepslate_copper_ore" => Some("copper_ingot"),
@@ -761,7 +804,7 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
     if let Some(o) = ore_out {
         return if smoker_only { None } else { Some(o) };
     }
-    let food_out = match clean.as_str() {
+    let food_out = match clean {
         "kelp" => Some("dried_kelp"),
         "beef" => Some("cooked_beef"),
         "porkchop" => Some("cooked_porkchop"),
@@ -778,7 +821,7 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
     if blast_only || smoker_only {
         return None;
     }
-    match clean.as_str() {
+    match clean {
         "cobblestone" => Some("stone"),
         "stone" => Some("smooth_stone"),
         "sand" | "red_sand" => Some("glass"),
@@ -795,8 +838,9 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
 
 /// Vanilla Minecraft Furnace fuel burn duration in Game Ticks (`200 GT` per item smelted).
 pub fn fuel_burn_ticks(item: &str) -> u16 {
-    let clean = normalize_item_name(item);
-    match clean.as_str() {
+    let clean = normalize_item_cow(item);
+    let clean = clean.as_ref();
+    match clean {
         "lava_bucket" => 20_000,
         "coal_block" => 16_000,
         "dried_kelp_block" => 4_000,
@@ -812,12 +856,14 @@ pub fn fuel_burn_ticks(item: &str) -> u16 {
 }
 
 /// Exact vanilla Minecraft Composter fill probability (percentage `0..=100`).
+/// Note: Sugar Cane is NOT compostable in vanilla Minecraft!
 pub fn composter_fill_percent(item: &str) -> Option<u8> {
-    let clean = normalize_item_name(item);
-    match clean.as_str() {
+    let clean = normalize_item_cow(item);
+    let clean = clean.as_ref();
+    match clean {
         "wheat_seeds" | "beetroot_seeds" | "melon_seeds" | "pumpkin_seeds" | "kelp" | "dried_kelp"
         | "short_grass" | "oak_leaves" | "oak_sapling" | "sweet_berries" | "glow_berries" | "moss_carpet" => Some(30),
-        "sugar_cane" | "cactus" | "melon_slice" | "vine" | "dried_kelp_block" | "tall_grass" => Some(50),
+        "cactus" | "melon_slice" | "vine" | "dried_kelp_block" | "tall_grass" => Some(50),
         "wheat" | "carrot" | "potato" | "beetroot" | "apple" | "melon" | "pumpkin" | "carved_pumpkin"
         | "moss_block" | "poppy" | "dandelion" | "fern" | "lily_pad" | "nether_wart" | "cocoa_beans"
         | "shroomlight" | "crimson_fungus" | "warped_fungus" => Some(65),
@@ -831,9 +877,9 @@ pub fn composter_fill_percent(item: &str) -> Option<u8> {
 /// True if `item` can be inserted into a Chiseled Bookshelf (`minecraft:bookshelf_books` tag).
 #[inline]
 pub fn is_bookshelf_book(item: &str) -> bool {
-    let clean = normalize_item_name(item);
+    let clean = normalize_item_cow(item);
     matches!(
-        clean.as_str(),
+        clean.as_ref(),
         "book" | "writable_book" | "written_book" | "enchanted_book" | "knowledge_book"
     )
 }
@@ -841,11 +887,18 @@ pub fn is_bookshelf_book(item: &str) -> bool {
 /// True if `item` is a potion/bottle accepted by Brewing Stand bottom slots `0..3`.
 #[inline]
 pub fn is_brewing_bottle(item: &str) -> bool {
-    let clean = normalize_item_name(item);
+    let clean = normalize_item_cow(item);
     matches!(
-        clean.as_str(),
+        clean.as_ref(),
         "glass_bottle" | "potion" | "splash_potion" | "lingering_potion"
     )
+}
+
+/// True if `item` is a vanilla Music Disc accepted by Jukeboxes (Java 1.19.4+ hopper/dropper automation).
+#[inline]
+pub fn is_music_disc(item: &str) -> bool {
+    let clean = normalize_item_cow(item);
+    clean.starts_with("music_disc_")
 }
 
 /// Exact vanilla `WorldlyContainer.canPlaceItemThroughFace` check shared by BOTH Hoppers & Droppers!
@@ -858,7 +911,8 @@ pub fn can_insert_worldly(
     st: &ItemStack,
 ) -> bool {
     use crate::types::{ContainerKind, Dir};
-    let clean = normalize_item_name(&st.item);
+    let clean = normalize_item_cow(&st.item);
+    let clean = clean.as_ref();
     let is_shulker = matches!(
         dst_blk,
         Block::Container { kind: ContainerKind::ShulkerBox, .. }
@@ -925,12 +979,18 @@ pub fn can_insert_worldly(
         return false;
     }
     if matches!(dst_blk, Block::Custom { id, .. } if id == "chiseled_bookshelf") {
-        if !is_bookshelf_book(&clean) {
+        if !is_bookshelf_book(clean) {
             return false;
         }
         return dst_inv.slots.iter().take(6).any(|s| s.is_none());
     }
-    dst_inv.can_insert_one(&clean, st.max_stack)
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "jukebox") {
+        if !is_music_disc(clean) {
+            return false;
+        }
+        return dst_inv.slots.first().map(|s| s.is_none()).unwrap_or(false);
+    }
+    dst_inv.can_insert_one(clean, st.max_stack)
 }
 
 /// Exact vanilla `WorldlyContainer` insertion shared by Hoppers & Droppers!
@@ -1014,6 +1074,23 @@ pub fn insert_one_worldly(
                     props.insert(format!("slot_{}_occupied", k), if occ { "true" } else { "false" }.into());
                 }
                 props.insert("last_interacted_slot".into(), (si + 1).to_string());
+            }
+            return (true, true);
+        }
+        return (false, false);
+    }
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "jukebox") {
+        if dst_inv.slots.first().map(|s| s.is_none()).unwrap_or(false) {
+            let disc_name = clean.clone();
+            dst_inv.slots[0] = Some(ItemStack {
+                item: clean,
+                count: 1,
+                max_stack: 1,
+                contents: None,
+            });
+            if let Block::Custom { props, .. } = dst_blk {
+                props.insert("has_record".into(), "true".into());
+                props.insert("record".into(), disc_name);
             }
             return (true, true);
         }

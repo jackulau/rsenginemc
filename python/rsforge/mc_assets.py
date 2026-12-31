@@ -346,8 +346,20 @@ def classify_shape(bid: str, parent_chain: List[str]) -> str:
         return "composter"
     if bid in ("cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron"):
         return "cauldron"
-    if bid in ("sculk_sensor", "calibrated_sculk_sensor", "daylight_detector"):
+    if bid in ("sculk_sensor", "calibrated_sculk_sensor"):
         return "sculk"
+    if bid == "daylight_detector":
+        return "daylight_detector"
+    if bid == "beacon":
+        return "beacon"
+    if bid == "nether_portal":
+        return "nether_portal"
+    if bid in ("end_portal", "end_gateway"):
+        return "end_portal"
+    if bid == "decorated_pot":
+        return "decorated_pot"
+    if bid == "scaffolding":
+        return "scaffolding"
     if bid in ("chest", "trapped_chest", "ender_chest"):
         return "chest"
     if bid == "shulker_box" or bid.endswith("_shulker_box"):
@@ -408,8 +420,14 @@ def classify_shape(bid: str, parent_chain: List[str]) -> str:
         return "grindstone"
     if bid == "bell":
         return "bell"
-    if bid in ("heavy_core", "conduit", "dragon_egg", "turtle_egg", "sea_pickle", "cocoa", "sniffer_egg"):
+    if bid in ("heavy_core", "conduit"):
         return "skull"
+    if bid in ("dragon_egg", "turtle_egg", "sea_pickle", "cocoa", "sniffer_egg"):
+        return "egg"
+    if bid in ("azalea", "flowering_azalea"):
+        return "azalea"
+    if bid in ("big_dripleaf", "big_dripleaf_stem"):
+        return "big_dripleaf"
     if bid.endswith("_candle") or bid == "candle":
         return "candle"
     if bid.endswith("_bed"):
@@ -432,13 +450,13 @@ def classify_shape(bid: str, parent_chain: List[str]) -> str:
             return "cross"
     if any(bid.endswith(s) for s in ("_sapling", "_tulip", "_bush", "_fern", "_grass", "_coral", "_coral_fan", "_coral_wall_fan", "_fungus", "_roots", "_sprouts", "_vines", "_vines_plant")):
         return "cross"
-    if bid in ("poppy", "dandelion", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower", "open_eyeblossom", "closed_eyeblossom", "sunflower", "lilac", "peony", "pitcher_plant", "pitcher_crop", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant", "cobweb", "sugar_cane", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "nether_sprouts", "sweet_berry_bush", "wheat", "carrots", "potatoes", "beetroots", "nether_wart", "crimson_roots", "warped_roots", "attached_melon_stem", "attached_pumpkin_stem", "mangrove_propagule", "pointed_dripstone", "spore_blossom", "big_dripleaf", "big_dripleaf_stem", "small_dripleaf"):
+    if bid in ("poppy", "dandelion", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower", "open_eyeblossom", "closed_eyeblossom", "sunflower", "lilac", "peony", "pitcher_plant", "pitcher_crop", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant", "cobweb", "sugar_cane", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "nether_sprouts", "sweet_berry_bush", "wheat", "carrots", "potatoes", "beetroots", "nether_wart", "crimson_roots", "warped_roots", "attached_melon_stem", "attached_pumpkin_stem", "mangrove_propagule", "pointed_dripstone", "spore_blossom", "small_dripleaf"):
         return "cross"
     return "cube"
 
 
 def is_translucent_block(bid: str, shape: str) -> bool:
-    if shape in ("cross", "pane", "torch", "lantern", "chain", "rod", "rail", "door", "trapdoor", "candle", "pot", "brewing_stand"):
+    if shape in ("cross", "pane", "torch", "lantern", "chain", "rod", "rail", "door", "trapdoor", "candle", "pot", "brewing_stand", "azalea", "big_dripleaf", "scaffolding", "beacon", "nether_portal"):
         return True
     if (
         "glass" in bid

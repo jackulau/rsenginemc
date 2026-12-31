@@ -173,6 +173,9 @@ class RedstoneEngine:
     def sim_close(self, session_id: int) -> Dict[str, Any]:
         return self.call("sim_close", {"session_id": int(session_id)})
 
+    def sim_bench_active(self, session_id: int, ticks: int = 2000) -> Dict[str, Any]:
+        return self.call("sim_bench_active", {"session_id": int(session_id), "ticks": int(ticks)})
+
     def drc(self, circuit: Dict[str, Any], version: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"circuit": circuit}
         if version:
@@ -557,6 +560,26 @@ class RedstoneEngine:
         if filter:
             params["filter"] = str(filter)
         return self.call("bench", params)
+
+    def bench_timeline_delta(
+        self,
+        template: str = "flying_machine_2way",
+        version: str = "java_1_21_4",
+        ticks: int = 2000,
+        keyframe_interval: int = 16,
+        include_json: bool = False,
+    ) -> Dict[str, Any]:
+        """Run pure-Rust `bench_timeline_delta` benchmark inside the engine (zero stdio per-tick overhead)."""
+        return self.call(
+            "bench_timeline_delta",
+            {
+                "template": str(template),
+                "version": str(version),
+                "ticks": int(ticks),
+                "keyframe_interval": int(keyframe_interval),
+                "include_json": bool(include_json),
+            },
+        )
 
     # --- Multi-Core Parallel Trials ---
 

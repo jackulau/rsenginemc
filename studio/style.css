@@ -203,6 +203,11 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 14px; background: va
 .menu button:hover, .menu button:focus-visible { background: var(--line); }
 .menu code { font-size: 11px; color: var(--text-2); }
 
+#mobileMoreMenu {
+  max-height: calc(100dvh - var(--topbar-h, 46px) - 24px);
+  overflow-y: auto;
+}
+
 /* ---------- Top bar ---------- */
 .topbar {
   grid-column: 1 / -1;
@@ -231,7 +236,13 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 14px; background: va
   position: relative; overflow: hidden; background: var(--bg);
   container: viewport / inline-size;
 }
-#viewport3d { width: 100%; height: 100%; display: block; outline: none; }
+#viewport3d {
+  width: 100%; height: 100%; display: block; outline: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
 .viewport-wrap[data-tool="place"] #viewport3d,
 .viewport-wrap[data-tool="erase"] #viewport3d,
 .viewport-wrap[data-tool="causal"] #viewport3d { cursor: crosshair; }
@@ -250,10 +261,83 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 14px; background: va
   border: 1px solid var(--line); border-radius: 5px;
   font: 11px/1 var(--sans); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.hud-chip { gap: 6px; }
-.hud-name { font-weight: 600; color: var(--text); }
-.hud-chip > .dim { padding-left: 4px; font-family: var(--mono); }
-.hud-branch { display: inline-flex; align-items: center; gap: 4px; }
+.hud-chip { gap: 6px; max-width: 100%; min-width: 0; }
+.hud-name {
+  font-weight: 600; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; min-width: 0; white-space: nowrap;
+}
+.hud-chip > .dim { padding-left: 4px; font-family: var(--mono); flex: none; }
+.hud-branch { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+
+/* Sub-tick phase legend strip shown when 3D Order & QC/BUD Overlay (O) is active */
+.phase-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 6px;
+  background: var(--overlay);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  pointer-events: auto;
+}
+.phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 10px/1.2 var(--mono);
+  color: var(--text);
+  white-space: nowrap;
+}
+.phase-pill i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.phase-pill.p0 i { background: #64748b; }
+.phase-pill.p1 i { background: #d97706; }
+.phase-pill.p2 i { background: #9333ea; }
+.phase-pill.p3 i { background: #16a34a; }
+.phase-pill.p4 i { background: #0284c7; }
+.phase-pill.p5 i { background: #e11d48; }
+.phase-pill.pqc i { background: #0891b2; }
+
+/* Spec-free cross-version diff card */
+.vdiff-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  font-size: 11px;
+}
+.vdiff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.vdiff-rows { display: flex; flex-direction: column; gap: 4px; }
+.vdiff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 11px/1.35 var(--mono);
+}
+.vdiff-coords {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.vdiff-coords button.sm {
+  height: 20px;
+  padding: 0 6px;
+  font: 10px/1 var(--mono);
+}
 
 /* Clear interactive Input toggle switches & clean Output readouts (zero confusing red/green dots) */
 .port { pointer-events: auto; }
@@ -945,13 +1029,25 @@ kbd {
 }
 @container dock (max-width: 760px) {
   #btnClearCausal .lbl,
-  #btnWaveform .lbl { display: none; }
+  #btnWaveform .lbl,
+  #btnForkBranch .lbl { display: none; }
   .events-summary { width: 104px; }
 }
 @container dock (max-width: 560px) {
-  .dock-controls { gap: 6px; }
+  .dock-controls {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    column-gap: 6px;
+    padding: 4px 6px;
+  }
+  .dock-controls .transport { order: 1; }
+  .dock-controls .gt-display { order: 2; margin-left: auto; font-size: 11px; min-width: 0; }
+  .dock-controls #btnForkBranch { order: 3; }
+  .dock-controls #btnClearCausal { order: 4; }
+  .dock-controls #btnWaveform { order: 5; }
+  .dock-controls .scrubber { order: 6; flex: 1 1 140px; min-width: 110px; }
+  .dock-controls .branch-field { order: 7; flex: 0 1 110px; min-width: 78px; }
   #playSpeed { display: none; }
-  .gt-display { font-size: 11px; min-width: 54px; }
 }
 
 @media (max-width: 1360px) {
@@ -990,8 +1086,13 @@ kbd {
 }
 
 @media (max-width: 560px) {
-  :root { --topbar-h: 46px; --dock-h: 106px; }
-  .app-shell.wave-open { --dock-h: 242px; }
+  :root {
+    --topbar-h: 46px;
+    --dock-h: calc(130px + env(safe-area-inset-bottom, 0px));
+  }
+  .app-shell.wave-open { --dock-h: calc(268px + env(safe-area-inset-bottom, 0px)); }
+  .dock { grid-template-rows: auto 24px minmax(0, 1fr); }
+  .app-shell.wave-open .dock { grid-template-rows: auto 24px 136px minmax(0, 1fr); }
   .topbar button, .topbar select { min-height: 34px; }
   .topbar button.icon-only { width: 34px; }
   .topbar .segmented button { height: 30px; padding: 0 7px; }
@@ -1002,8 +1103,8 @@ kbd {
   .quick-bar { gap: 3px; flex-wrap: wrap; }
   .hud-btn { padding: 4px 8px; font-size: 11px; min-height: 32px; }
   .compass { right: 8px; bottom: 56px; transform: scale(0.72); transform-origin: bottom right; opacity: 0.92; }
-  .build-banner { left: 8px; bottom: 56px; transform: none; max-width: calc(100% - 94px); padding: 4px 6px 4px 8px; }
-  .toast { top: auto; left: 8px; right: 88px; bottom: 94px; max-width: none; }
+  .build-banner { left: 8px; bottom: 58px; transform: none; max-width: calc(100% - 94px); padding: 4px 6px 4px 8px; }
+  .toast { top: auto; left: 8px; right: 88px; bottom: 98px; max-width: none; }
   .hotbar {
     bottom: 8px;
     left: 8px;
@@ -1019,18 +1120,26 @@ kbd {
     position: sticky;
     right: 0;
     flex: none;
-    width: 38px;
-    min-height: 38px;
+    width: 42px;
+    min-height: 42px;
     background: var(--chrome);
     border-color: var(--line-strong);
   }
   .transport button { width: 28px; height: 28px; }
   .transport #btnStepSubtick, .transport #btnStep100 { width: auto; padding: 0 5px; font-size: 10px; }
   .transport .play { width: 34px; }
-  .scrubber { flex: 1 1 36px; min-width: 36px; }
-  .tab-btn { height: 38px; }
+  .scrubber { flex: 1 1 110px; min-width: 96px; }
+  .tab-bar { overflow-x: auto; scrollbar-width: none; }
+  .tab-bar::-webkit-scrollbar { display: none; }
+  .tab-btn { flex: 0 0 auto; padding: 0 11px; height: 38px; white-space: nowrap; }
+  .env-select-row { flex-direction: column; align-items: stretch; }
+  .vblock { flex-wrap: wrap; padding: 4px 0; }
+  .vblock input { min-width: 64px; width: 68px; height: 28px; font-size: 13px; }
+  .vblock input.wide { width: 108px; flex: 1 1 96px; }
   .dock-controls { gap: 4px; padding: 4px 6px; }
-  .dock-controls #btnClearCausal .lbl { display: none; }
+  .dock-controls #btnClearCausal .lbl,
+  .dock-controls #btnWaveform .lbl,
+  .dock-controls #btnForkBranch .lbl { display: none; }
   .gt-display { display: inline-block; font-size: 10.5px; min-width: 0; }
   .block-browser { width: calc(100vw - 16px); max-height: calc(100dvh - 150px); }
   .bb-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -1054,9 +1163,14 @@ kbd {
   .hotbar-more { width: 42px; min-height: 42px; }
   .hud-btn, .port { min-height: 34px; }
   .menu button { height: 38px; }
+  #tlScrubber { height: 32px; }
+  #tlScrubber::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; }
+  #tlScrubber::-moz-range-track { height: 6px; border-radius: 3px; }
+  #tlScrubber::-webkit-slider-thumb { width: 24px; height: 24px; border-radius: 50%; margin-top: -9px; }
+  #tlScrubber::-moz-range-thumb { width: 24px; height: 24px; border-radius: 50%; }
 }
 
-/* Mobile 360px-520px hotbar fit: keep all 9 slots & More button cleanly separated with zero overlap */
+/* Mobile 360px-520px hotbar fit: keep >=40-42px touch targets, horizontally scrollable, zero overlap with More button */
 @media (max-width: 520px) {
   .hotbar {
     left: 6px;
@@ -1069,25 +1183,26 @@ kbd {
   .hotbar-slots {
     flex: 1 1 0;
     min-width: 0;
-    gap: 2px;
+    gap: 4px;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     justify-content: flex-start;
   }
   .hotbar-slots::-webkit-scrollbar { display: none; }
   .slot {
     flex: none;
-    width: clamp(30px, calc((100vw - 68px) / 9), 36px);
-    height: clamp(30px, calc((100vw - 68px) / 9), 36px);
+    width: 42px;
+    height: 42px;
   }
-  .slot img { width: 22px; height: 22px; }
+  .slot img { width: 28px; height: 28px; }
   .slot .key { display: none; }
   .hotbar-more {
     position: static;
     flex: none;
-    width: 34px;
-    height: clamp(30px, calc((100vw - 68px) / 9), 36px);
-    min-height: 30px;
+    width: 42px;
+    height: 42px;
+    min-height: 42px;
   }
 }
 

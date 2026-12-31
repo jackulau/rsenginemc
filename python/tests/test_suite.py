@@ -1734,7 +1734,7 @@ result = {
                                 "utf = rs.templates.get('qc_tree_farm_utf')\n"
                                 "rs.store['utf_snap'] = utf\n"
                                 "snap = rs.sim.render_svg(\n"
-                                "    utf, gt=1,\n"
+                                "    utf, gt=2,\n"
                                 "    actions=[{'gt': 0, 'type': 'set_input', 'port': 'BONEMEAL', 'value': 1}],\n"
                                 "    show_subticks=True, qc_links=True, version='java_1_21_4',\n"
                                 "    output_path=" + repr(svg_iso_path) + ",\n"
@@ -2170,6 +2170,378 @@ result = {
             self.assertGreater(total_deltas, 0)
         finally:
             self.engine.timeline_close(tid_fm)
+
+    def test_28_wave7_mcp_viz_slice_explain_diff_and_sandbox(self) -> None:
+        import base64
+        import xml.etree.ElementTree as ET
+        from rsforge.mc_assets import classify_shape
+        from rsforge.visualizer import PHASE_META, render_isometric_svg, render_slice_ascii
+
+        # 1. PHASE_META exact P0..P5 alignment with Rust engine & Studio
+        self.assertEqual(PHASE_META[0][0], "P0 Input")
+        self.assertEqual(PHASE_META[1][0], "P1 TileTick")
+        self.assertEqual(PHASE_META[2][0], "P2 BlockEvent")
+        self.assertEqual(PHASE_META[3][0], "P3 BlockEntity")
+        self.assertEqual(PHASE_META[4][0], "P4 Physics")
+        self.assertEqual(PHASE_META[5][0], "P5 Instant")
+
+        # 2. Live QC-powered (#22d3ee) vs unpowered BUD-potential (#64748b) distinction in isometric SVG
+        qc_bud_b = (
+            CircuitBuilder("qc_vs_bud", version="java_1_21_4")
+            .floor(0, 0, 5, 1)
+            .sticky_piston(1, 1, 0, facing="east")
+            .set(1, 3, 0, {"type": "redstone_block"})  # Live QC source 2 blocks above piston
+            .sticky_piston(4, 1, 0, facing="east")
+            .set(4, 3, 0, {"type": "dust", "power": 0})  # Unpowered BUD-potential 2 blocks above piston
+        )
+        svg_qc_bud = render_isometric_svg(qc_bud_b.to_dict(), qc_links=True)
+        ET.fromstring(svg_qc_bud)
+        self.assertIn('stroke="#22d3ee"', svg_qc_bud)
+        self.assertIn('stroke="#64748b"', svg_qc_bud)
+        self.assertIn("QC Live", svg_qc_bud)
+        self.assertIn("BUD", svg_qc_bud)
+
+        # 3. mc_assets.classify_shape dedicated Wave 7 shapes
+        expected_shapes = {
+            "beacon": "beacon",
+            "nether_portal": "nether_portal",
+            "end_portal": "end_portal",
+            "decorated_pot": "decorated_pot",
+            "scaffolding": "scaffolding",
+            "dragon_egg": "egg",
+            "turtle_egg": "egg",
+            "sea_pickle": "egg",
+            "sniffer_egg": "egg",
+            "cocoa": "egg",
+            "daylight_detector": "daylight_detector",
+            "azalea": "azalea",
+            "flowering_azalea": "azalea",
+            "big_dripleaf": "big_dripleaf",
+        }
+        for bname, exp_shape in expected_shapes.items():
+            self.assertEqual(classify_shape(bname, []), exp_shape, f"classify_shape({bname})")
+
+        # 4. Direct render_slice_ascii check across x/y/z axes with waterlogged block
+        wl_slice_c = (
+            CircuitBuilder("slice_demo", version="java_1_21_4")
+            .floor(0, 0, 2, 1)
+            .set(0, 1, 0, {"type": "dust", "power": 9})
+            .repeater(1, 1, 0, facing="east", delay=2)
+            .trapdoor(2, 1, 0, waterlogged=True)
+            .to_dict()
+        )
+        for ax in ("y", "x", "z"):
+            sl = render_slice_ascii(wl_slice_c, axis=ax, show_state=True)
+            self.assertEqual(sl["axis"], ax)
+            self.assertIn("D9", sl["ascii"])
+            self.assertIn("R2>", sl["ascii"])
+            self.assertIn("~", sl["ascii"])
+            self.assertIn("WL", sl["legend"])
+            self.assertGreaterEqual(len(sl["cells"]), 3)
+
+        # 5. Full MCP Server Wave 7 tests (visual delivery, 4 workflows, sandbox, catalog, legacy parity)
+        srv = RedstoneMcpServer(mode="code")
+        try:
+            # 5a. Legacy rs_render_svg strips raw SVG text by default, keeps svg_bytes & image/svg+xml in content[1]
+            srv.call_tool("rs_load_template", {"template": "xor_gate", "circuit_id": "w7_xor"})
+            r_svg = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {"name": "rs_render_svg", "arguments": {"circuit_id": "w7_xor"}},
+                }
+            )
+            self.assertFalse(r_svg["result"]["isError"], r_svg)
+            self.assertEqual(len(r_svg["result"]["content"]), 2)
+            meta_json = json.loads(r_svg["result"]["content"][0]["text"])
+            self.assertNotIn("svg", meta_json)
+            self.assertTrue(meta_json["image_attached"])
+            self.assertGreater(meta_json["svg_bytes"], 200)
+            self.assertEqual(r_svg["result"]["content"][1]["type"], "image")
+            self.assertEqual(r_svg["result"]["content"][1]["mimeType"], "image/svg+xml")
+            ET.fromstring(base64.b64decode(r_svg["result"]["content"][1]["data"]).decode("utf-8"))
+
+            # include_svg_text=True includes raw SVG in content[0] as opt-in
+            r_svg_inc = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_render_svg",
+                        "arguments": {"circuit_id": "w7_xor", "include_svg_text": True},
+                    },
+                }
+            )
+            meta_inc = json.loads(r_svg_inc["result"]["content"][0]["text"])
+            self.assertIn("svg", meta_inc)
+            self.assertTrue(meta_inc["svg"].startswith("<svg"))
+
+            # Legacy rs_timeline_waveform with svg=True also strips raw SVG text by default & attaches image
+            r_wf = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 103,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_timeline_waveform",
+                        "arguments": {
+                            "circuit_id": "w7_xor",
+                            "ticks": 12,
+                            "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                            "svg": True,
+                        },
+                    },
+                }
+            )
+            self.assertFalse(r_wf["result"]["isError"], r_wf)
+            wf_meta = json.loads(r_wf["result"]["content"][0]["text"])
+            self.assertNotIn("svg", wf_meta)
+            self.assertTrue(wf_meta["image_attached"])
+            self.assertGreater(wf_meta["svg_bytes"], 200)
+            self.assertEqual(r_wf["result"]["content"][1]["type"], "image")
+            self.assertEqual(r_wf["result"]["content"][1]["mimeType"], "image/svg+xml")
+
+            # 5b. Code Mode execute(): rs.viz.attach_svg, _mcp_image_svg auto-detection, copy.deepcopy, store.summary/clone, handle cleanup
+            exec_viz = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 104,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "rs.store.clone('w7_xor', 'w7_xor_copy')\n"
+                                "summ = rs.store.summary()\n"
+                                "dup = deepcopy(rs.store['w7_xor_copy'])\n"
+                                "dup['name'] = 'w7_xor_mod'\n"
+                                "dup['blocks'].append({'pos': [9, 1, 9], 'type': 'glass'})\n"
+                                "rs.store['w7_xor_mod'] = dup\n"
+                                "diff_c = rs.sim.diff_circuits('w7_xor', 'w7_xor_mod')\n"
+                                "svg1 = rs.viz.render_svg('w7_xor', attach=True)\n"
+                                "raw_svg = rs.sim.render_svg('w7_xor')['svg']\n"
+                                "sl = rs.viz.slice('w7_xor', axis='y', gt=12, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])\n"
+                                "# Intentionally leak a sim session handle so sandbox auto-cleanup closes it\n"
+                                "_leaked = rs.sim.open('w7_xor')\n"
+                                "result = {\n"
+                                "    'store_count': summ['count'],\n"
+                                "    'diff_added': diff_c['counts']['added'],\n"
+                                "    'svg1_attached': svg1['image_attached'],\n"
+                                "    'inline_img': {'_mcp_image_svg': raw_svg, 'title': 'Inline'},\n"
+                                "    'ascii': sl['ascii'],\n"
+                                "    'outputs': sl['outputs'],\n"
+                                "}\n"
+                            ),
+                        },
+                    },
+                }
+            )
+            self.assertFalse(exec_viz["result"]["isError"], exec_viz)
+            exec_content = exec_viz["result"]["content"]
+            parsed_exec = json.loads(exec_content[0]["text"])
+            self.assertTrue(parsed_exec["ok"], parsed_exec)
+            self.assertEqual(parsed_exec["result"]["store_count"], 2)
+            self.assertEqual(parsed_exec["result"]["diff_added"], 1)
+            self.assertTrue(parsed_exec["result"]["svg1_attached"])
+            self.assertTrue(parsed_exec["result"]["inline_img"]["image_attached"])
+            self.assertNotIn("_mcp_image_svg", parsed_exec["result"]["inline_img"])
+            self.assertEqual(parsed_exec["result"]["outputs"]["Y"], 1)
+            self.assertIn("sim", parsed_exec.get("auto_closed_handles", {}))
+            # Unwrapped ASCII text block + 2 MCP image/svg+xml blocks!
+            text_blocks = [b for b in exec_content if b.get("type") == "text"]
+            img_blocks = [b for b in exec_content if b.get("type") == "image"]
+            self.assertGreaterEqual(len(text_blocks), 2)
+            self.assertIn("=== Y=", text_blocks[1]["text"])
+            self.assertEqual(len(img_blocks), 2)
+            for ib in img_blocks:
+                self.assertEqual(ib["mimeType"], "image/svg+xml")
+                ET.fromstring(base64.b64decode(ib["data"]).decode("utf-8"))
+
+            # 5c. Actionable f-string hint on blocked .format()
+            exec_fmt = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": "x = '{}'.format(1)"}},
+                }
+            )
+            self.assertTrue(exec_fmt["result"]["isError"])
+            self.assertIn("f-string", exec_fmt["result"]["structuredContent"]["error"])
+
+            # 5d. rs.timeline.explain & legacy rs_explain_change (P0..P5 narrative + 3x3x3 neighborhood)
+            ypos = list(srv.circuits["w7_xor"]["outputs"][0]["pos"])
+            exp_legacy = srv.call_tool(
+                "rs_explain_change",
+                {
+                    "circuit_id": "w7_xor",
+                    "pos": ypos,
+                    "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                    "version": "java_1_21_4",
+                },
+            )
+            self.assertTrue(exp_legacy["auto_detected_gt"])
+            self.assertGreater(exp_legacy["gt"], 0, exp_legacy)
+            self.assertTrue(exp_legacy["changed"], exp_legacy)
+            self.assertIn("GT ", exp_legacy["explanation"])
+            self.assertGreater(len(exp_legacy["neighborhood_after"]), 0)
+            self.assertGreater(len(exp_legacy["neighborhood_changes"]), 0)
+
+            # 5e. rs.verify.diff_versions & legacy rs_diff_versions (Java vs Bedrock divergence on sticky_piston_tff)
+            srv.call_tool("rs_load_template", {"template": "sticky_piston_tff", "circuit_id": "w7_tff"})
+            diff_v = srv.call_tool(
+                "rs_diff_versions",
+                {
+                    "circuit_id": "w7_tff",
+                    "versions": ["java_1_21_4", "bedrock_1_21"],
+                    "ticks": 24,
+                    "actions": [
+                        {"gt": 1, "type": "set_input", "port": "PULSE", "value": 1},
+                        {"gt": 3, "type": "set_input", "port": "PULSE", "value": 0},
+                    ],
+                },
+            )
+            self.assertEqual(diff_v["baseline"], "java_1_21_4")
+            self.assertFalse(diff_v["all_identical"], diff_v)
+            br_diff = diff_v["diffs"][0]
+            self.assertEqual(br_diff["version"], "bedrock_1_21")
+            self.assertIsNotNone(br_diff["first_diff_gt"], br_diff)
+            self.assertGreater(len(br_diff["divergent_rule_flags"]), 0, br_diff)
+
+            # 5f. Legacy rs_diff_circuits & rs_slice_view
+            dc_res = srv.call_tool("rs_diff_circuits", {"circuit_a": "w7_xor", "circuit_b": "w7_xor_mod"})
+            self.assertFalse(dc_res["identical"])
+            self.assertEqual(dc_res["counts"]["added"], 1)
+            sv_res = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 106,
+                    "method": "tools/call",
+                    "params": {"name": "rs_slice_view", "arguments": {"circuit_id": "w7_xor", "axis": "z"}},
+                }
+            )
+            self.assertFalse(sv_res["result"]["isError"], sv_res)
+            self.assertEqual(len(sv_res["result"]["content"]), 2)
+            self.assertIn("=== Z=", sv_res["result"]["content"][1]["text"])
+
+            # 5g. Aliases in describe(), dynamic template count, and debug_subtick prompt
+            for alias, canonical in (
+                ("opt", "optimize"),
+                ("verify.bedrock", "verify.bedrock_determinism"),
+                ("mc.verify", "mc.verify_ground_truth"),
+            ):
+                desc = srv.call_tool("describe", {"name": alias})
+                self.assertEqual(desc.get("alias_of"), canonical, desc)
+            for method_name in ("sim.decompile", "viz.slice", "timeline.explain", "verify.diff_versions", "sim.diff_circuits"):
+                desc_m = srv.call_tool("describe", {"name": method_name})
+                self.assertEqual(desc_m["name"], method_name)
+            actual_tpl_cnt = len(self.engine.list_templates())
+            rt_list = srv.list_resource_templates()
+            self.assertIn(str(actual_tpl_cnt), rt_list[0]["description"])
+            prompts = srv.list_prompts()
+            self.assertIn("debug_subtick", [p["name"] for p in prompts])
+            dbg_prompt = srv.get_prompt("debug_subtick", {"template": "zero_tick_update_order"})
+            self.assertIn("P0..P5", dbg_prompt["messages"][0]["content"]["text"])
+
+            # 5h. Legacy version parameter propagation across rs_verify_* / rs_causal_backtrace / rs_hill_climb
+            sat_v = srv.call_tool(
+                "rs_verify_symbolic_sat",
+                {"circuit_id": "w7_xor", "spec": "Y = A ^ B", "version": "java_1_21_4"},
+            )
+            self.assertTrue(sat_v["verified"], sat_v)
+            haz_v = srv.call_tool(
+                "rs_verify_hazards",
+                {"circuit_id": "w7_xor", "version": "java_1_21_4"},
+            )
+            self.assertIn("glitch_free", haz_v)
+            tff_fsm = {
+                "initial_state": "OFF",
+                "initial_inputs": {"PULSE": 0},
+                "initial_expected_outputs": {"Q": 0},
+                "settle_ticks": 16,
+                "transitions": [
+                    {
+                        "from": "OFF",
+                        "to": "ON",
+                        "event": "spit_2gt",
+                        "action": {"type": "pulse", "port": "PULSE", "duration_gt": 2},
+                        "expected": {"Q": 1},
+                    },
+                    {
+                        "from": "ON",
+                        "to": "OFF",
+                        "event": "pull_2gt",
+                        "action": {"type": "pulse", "port": "PULSE", "duration_gt": 2},
+                        "expected": {"Q": 0},
+                    },
+                ],
+            }
+            fsm_java = srv.call_tool(
+                "rs_verify_fsm",
+                {"circuit_id": "w7_tff", "fsm": tff_fsm, "version": "java_1_21_4"},
+            )
+            self.assertTrue(fsm_java["verified"], fsm_java)
+            fsm_br = srv.call_tool(
+                "rs_verify_fsm",
+                {"circuit_id": "w7_tff", "fsm": tff_fsm, "version": "bedrock_1_21"},
+            )
+            self.assertFalse(fsm_br["verified"], fsm_br)
+            phys_v = srv.call_tool(
+                "rs_verify_physics",
+                {
+                    "circuit_id": "w7_xor",
+                    "assertions": [],
+                    "total_ticks": 6,
+                    "version": "java_1_21_4",
+                },
+            )
+            self.assertIn("verified", phys_v)
+            tile_v = srv.call_tool(
+                "rs_verify_tileable",
+                {"circuit_id": "w7_xor", "stride": [0, 0, 10], "version": "java_1_21_4"},
+            )
+            self.assertIn("tileable", tile_v)
+            tmp_v = srv.call_tool(
+                "rs_verify_temporal",
+                {
+                    "circuit_id": "w7_xor",
+                    "schedule": [{"tick": 0, "port": "A", "value": 1}],
+                    "total_ticks": 16,
+                    "properties": [{"type": "no_burnout", "name": "safe"}],
+                    "version": "java_1_21_4",
+                },
+            )
+            self.assertTrue(tmp_v["verified"], tmp_v)
+            cb_v = srv.call_tool(
+                "rs_causal_backtrace",
+                {
+                    "circuit_id": "w7_xor",
+                    "pos": ypos,
+                    "gt": 14,
+                    "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                    "max_depth": 6,
+                    "version": "java_1_21_4",
+                },
+            )
+            self.assertIn("edges", cb_v)
+            hc_v = srv.call_tool(
+                "rs_hill_climb",
+                {
+                    "circuit_id": "w7_xor",
+                    "save_as": "w7_xor_hc",
+                    "spec": "Y = A ^ B",
+                    "steps": 15,
+                    "restarts": 1,
+                    "version": "java_1_21_4",
+                    "versions": ["java_1_21_4"],
+                    "editable_bounds": {"min": [0, 0, 0], "max": [10, 5, 10]},
+                },
+            )
+            self.assertEqual(hc_v["saved_as"], "w7_xor_hc")
+        finally:
+            srv.engine.close()
 
 
 if __name__ == "__main__":

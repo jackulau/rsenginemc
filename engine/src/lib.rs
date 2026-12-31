@@ -753,7 +753,7 @@ mod tests {
         s_rail.step_ticks(8);
         assert!(matches!(s_rail.blocks.get(&Pos::new(3, 1, 0)), Some(Block::Rail { .. })), "Piston MUST push rail onto sturdy floor!");
 
-        assert!(!Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 }.is_piston_movable());
+        assert!(!Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 }.is_piston_movable());
         assert!(!Block::DaylightDetector { inverted: false, power: 0 }.is_piston_movable());
 
         // 6. Observer ignores Comparator analog changes (5 -> 6) and redstone-powered Target blocks!
@@ -888,7 +888,7 @@ mod tests {
         assert!(nb.is_piston_movable_in(MV::Java1_16.rules()));
         assert!(nb.is_piston_movable_in(MV::Bedrock1_21.rules()));
 
-        let sculk = Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 };
+        let sculk = Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 };
         assert!(!sculk.is_piston_movable_in(MV::Java1_21.rules()));
         assert!(!sculk.is_piston_movable_in(MV::Bedrock1_21.rules()));
 
@@ -2023,9 +2023,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 64 built-in templates instantiate cleanly!
+        // 1. All 67 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 64, "Expected 64 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 67, "Expected 67 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2224,13 +2224,13 @@ mod tests {
         for x in 0..=8 {
             sc.set(Pos::new(x, 0, 0), Block::solid());
         }
-        sc.set(Pos::new(6, 1, 0), Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 });
+        sc.set(Pos::new(6, 1, 0), Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 });
         sc.set(Pos::new(2, 0, 2), Block::solid_mat(Material::Wool(0)));
         let mut ssim = Simulator::from_circuit(&sc);
-        // Source on wool must be silenced completely!
-        ssim.emit_vibration(Pos::new(2, 1, 2), VIB_NOTE_BLOCK);
+        // Dampenable vibration (footstep) on wool must be silenced completely!
+        ssim.emit_vibration(Pos::new(2, 1, 2), crate::physics::VIB_STEP);
         ssim.step_ticks(8);
-        assert_eq!(ssim.blocks.get(&Pos::new(6, 1, 0)), Some(&Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 }));
+        assert_eq!(ssim.blocks.get(&Pos::new(6, 1, 0)), Some(&Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 }));
         // Source 5 blocks away from sensor at (6,1,0) -> arrives after 5 GT (still 0 at GT+3, active at GT+5)!
         ssim.emit_vibration(Pos::new(1, 1, 0), VIB_NOTE_BLOCK);
         ssim.step_ticks(3);
@@ -3392,10 +3392,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 64 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 67 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 64, "Expected 64 built-in templates");
+        assert_eq!(all_templates.len(), 67, "Expected 67 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -3671,6 +3671,342 @@ mod tests {
             let pipe = get_template("cpu_pipeline_32").unwrap();
             let jrep = verify_and_benchmark_jit(&pipe, MinecraftVersion::Java1_21, 100_000);
             assert!(jrep.compiled && jrep.bit_exact, "Pure-shift 16-GT BitJit64 MUST be bit-exact on cpu_pipeline_32!");
+        }
+    }
+
+    #[test]
+    fn test_wave7_parity_and_3_new_templates() {
+        use crate::compiler::compile_direct_flat16;
+        use crate::library::*;
+        use crate::sim::Simulator;
+        use crate::storage::{composter_fill_percent, Inventory, ItemStack};
+        use crate::types::*;
+        use crate::verify::{build_vectors_from_spec, verify_hazards, verify_hazards_count_only, verify_tileable, verify_truth_table_version};
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        // 1. Template #65: 3x3 Spiral Piston Door (Java closes 9/9 & opens 0/9; Bedrock fails center spit!)
+        {
+            let door = get_template("3x3_spiral_piston_door").unwrap();
+            let mut jsim = Simulator::from_circuit_version(&door, MinecraftVersion::Java1_21_4);
+            assert_eq!(jsim.read_output("CENTER"), Some(0), "3x3 door starts OPEN");
+            jsim.set_input("CLOSE", 1).unwrap();
+            jsim.step_ticks(30);
+            for y in 4..=6 {
+                for x in 3..=5 {
+                    assert!(
+                        !jsim.blocks.get(&Pos::new(x, y, 2)).map(Block::is_air).unwrap_or(true),
+                        "3x3 spiral door CLOSED must fill ({}, {}, 2), found {:?}",
+                        x, y, jsim.blocks.get(&Pos::new(x, y, 2))
+                    );
+                }
+            }
+            assert_eq!(jsim.read_output("CENTER"), Some(1));
+            jsim.set_input("CLOSE", 0).unwrap();
+            jsim.step_ticks(40);
+            for y in 4..=6 {
+                for x in 3..=5 {
+                    assert!(
+                        jsim.blocks.get(&Pos::new(x, y, 2)).map(Block::is_air).unwrap_or(true),
+                        "3x3 spiral door OPEN must clear ({}, {}, 2), found {:?}",
+                        x, y, jsim.blocks.get(&Pos::new(x, y, 2))
+                    );
+                }
+            }
+            assert_eq!(jsim.read_output("CENTER"), Some(0));
+
+            let mut bsim = Simulator::from_circuit_version(&door, MinecraftVersion::Bedrock1_21).with_bedrock_seed(0);
+            bsim.set_input("CLOSE", 1).unwrap();
+            bsim.step_ticks(30);
+            assert_eq!(
+                bsim.read_output("CENTER"),
+                Some(0),
+                "Bedrock Edition lacks 1-tick sticky piston block spitting so center block must NOT stay in (4,5,2)!"
+            );
+        }
+
+        // 2. Template #66: 1-Wide Tileable Auto Shulker Box Unloader (drains 4x diamond -> breaks box -> returns empty shulker -> 1-wide tileable!)
+        {
+            let unloader = get_template("shulker_box_unloader_1wide").unwrap();
+            let tile_rep = verify_tileable(&unloader, (0, 0, 1), 20);
+            assert!(tile_rep.tileable, "shulker_box_unloader_1wide MUST be formally 1-wide tileable: {:?}", tile_rep);
+
+            let mut usim = Simulator::from_circuit_version(&unloader, MinecraftVersion::Java1_21_4);
+            assert_eq!(usim.read_output("BOX_PRESENT"), Some(1));
+            usim.set_input("RUN", 1).unwrap();
+            usim.step_ticks(90);
+            assert_eq!(
+                usim.inventories.get(&Pos::new(4, 2, 1)).map(|i| i.count_item("diamond")),
+                Some(4),
+                "BULK_OUT Shulker Box must receive all 4 diamonds!"
+            );
+            assert_eq!(
+                usim.inventories.get(&Pos::new(4, 2, 1)).map(|i| i.count_item("shulker_box")),
+                Some(0),
+                "Anti-nesting must block empty shulker_box from entering BULK_OUT!"
+            );
+            assert_eq!(
+                usim.inventories.get(&Pos::new(4, 1, 1)).map(|i| i.count_item("shulker_box")),
+                Some(1),
+                "SHULKER_RETURN Barrel must receive the broken empty shulker_box!"
+            );
+            assert_eq!(usim.read_output("BOX_PRESENT"), Some(0), "Empty shulker box must be broken by top piston!");
+        }
+
+        // 3. Template #67: 3-Channel Calibrated Sculk Frequency Decoder (Java 1.20+ freqs 10/13/12, split power vs frequency, Carpet non-occlusion!)
+        {
+            let dec = get_template("calibrated_sculk_freq_decoder").unwrap();
+            let mut ssim = Simulator::from_circuit_version(&dec, MinecraftVersion::Java1_21_4);
+            ssim.set_input("CH_NOTE", 1).unwrap();
+            ssim.step_ticks(12);
+            assert_eq!(ssim.read_output("CH10_FREQ"), Some(10), "Note Block must trigger Ch10 with Comparator frequency=10 through Carpet!");
+            assert_eq!(ssim.read_output("CH10_LAMP"), Some(1), "Ch10 sensor must emit direct redstone power!");
+            assert_eq!(ssim.read_output("CH13_FREQ"), Some(0), "Ch13 must ignore freq 10!");
+            assert_eq!(ssim.read_output("CH12_FREQ"), Some(0), "Ch12 must ignore freq 10!");
+            if let Some(Block::SculkSensor { power, frequency, .. }) = ssim.blocks.get(&Pos::new(7, 1, 1)) {
+                assert_eq!(*frequency, 10);
+                assert_eq!(*power, 10, "Calibrated Sculk distance power at dist=6 (range=16) is 15 - floor(15*6/16) = 10!");
+            } else {
+                panic!("Expected SculkSensor at (7,1,1)");
+            }
+
+            ssim.set_input("CH_PLACE", 1).unwrap();
+            ssim.step_ticks(12);
+            assert_eq!(ssim.read_output("CH13_FREQ"), Some(13), "Block place must trigger Ch13 with freq=13!");
+            if let Some(Block::SculkSensor { power, frequency, .. }) = ssim.blocks.get(&Pos::new(7, 1, 5)) {
+                assert_eq!(*frequency, 13);
+                assert_eq!(*power, 10, "Direct distance power (10 at dist=6) must differ from Comparator frequency (13)!");
+            } else {
+                panic!("Expected SculkSensor at (7,1,5)");
+            }
+
+            ssim.set_input("CH_BREAK", 0).unwrap();
+            ssim.step_ticks(12);
+            assert_eq!(ssim.read_output("CH12_FREQ"), Some(12), "Block destroy must trigger Ch12 with freq=12!");
+        }
+
+        // 4. Retracting-Piston 2-GT Immovability & Cooldown!
+        {
+            let mut pc = Circuit::new("retracting_piston_cooldown");
+            for x in 0..=4 {
+                pc.set(Pos::new(x, 0, 1), Block::solid());
+            }
+            pc.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: true });
+            pc.set(Pos::new(1, 1, 1), Block::Piston { facing: Dir::East, sticky: false, extended: true });
+            pc.set(Pos::new(2, 1, 1), Block::PistonHead { facing: Dir::East, sticky: false });
+            // Side pusher trying to push Piston(1,1,1) South on the same tick it starts retracting!
+            pc.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+            pc.set(Pos::new(1, 1, -1), Block::Lever { attached: Dir::Down, powered: false });
+            pc.add_input("HOLD", Pos::new(0, 1, 1), PortKind::Digital);
+            pc.add_input("PUSH", Pos::new(1, 1, -1), PortKind::Digital);
+
+            let mut psim = Simulator::from_circuit_version(&pc, MinecraftVersion::Java1_21_4);
+            psim.set_input("HOLD", 0).unwrap();
+            psim.set_input("PUSH", 1).unwrap();
+            psim.step_tick();
+            assert!(
+                matches!(psim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Piston { extended: false, .. })),
+                "Retracting piston must remain immovable during its 2-GT retraction B36 window!"
+            );
+        }
+
+        // 5. Lectern 2-GT Page-Turn Pulse (`turn_lectern_page`)!
+        {
+            let mut lc = Circuit::new("lectern_page_pulse");
+            for x in 0..=3 {
+                lc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            lc.set(Pos::new(1, 1, 0), Block::Container { kind: ContainerKind::Lectern, signal: 1, items: 0 });
+            lc.set(Pos::new(2, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 1 });
+            lc.set(Pos::new(1, 2, 0), Block::Lamp { lit: false });
+            lc.add_output("PAGE_SS", Pos::new(2, 1, 0), PortKind::Analog);
+            lc.add_output("PULSE_LAMP", Pos::new(1, 2, 0), PortKind::Digital);
+
+            let mut lsim = Simulator::from_circuit_version(&lc, MinecraftVersion::Java1_21_4);
+            assert_eq!(lsim.read_output("PULSE_LAMP"), Some(0));
+            assert!(lsim.turn_lectern_page(Pos::new(1, 1, 0), 9));
+            assert_eq!(lsim.read_output("PULSE_LAMP"), Some(1), "Turning lectern page must emit immediate 2-GT pulse!");
+            lsim.step_ticks(2);
+            assert_eq!(lsim.read_output("PAGE_SS"), Some(9), "Comparator must read updated lectern page signal=9!");
+            lsim.step_ticks(6);
+            assert_eq!(lsim.read_output("PULSE_LAMP"), Some(0), "Lectern 2-GT pulse must end and Lamp must turn OFF!");
+        }
+
+        // 6. Composter: Sugar Cane rejected, Level-0 100% guaranteed fill, Empty Hopper extracts bone_meal from Level-8!
+        {
+            assert_eq!(composter_fill_percent("sugar_cane"), None, "Sugar Cane MUST NOT be compostable!");
+            let mut cc = Circuit::new("composter_exact");
+            cc.set(Pos::new(1, 3, 1), Block::Hopper { facing: Dir::Down, items: 1, cooldown: 0, locked: false });
+            let mut top_h = Inventory::new(5);
+            top_h.set_slot(0, Some(ItemStack::new("wheat_seeds", 1)));
+            cc.set_inventory(Pos::new(1, 3, 1), top_h);
+            cc.set(Pos::new(1, 2, 1), Block::Container { kind: ContainerKind::Composter, signal: 0, items: 0 });
+            let mut csim = Simulator::from_circuit_version(&cc, MinecraftVersion::Java1_21_4).with_world_seed(999);
+            csim.step_ticks(2);
+            assert!(
+                matches!(csim.blocks.get(&Pos::new(1, 2, 1)), Some(Block::Container { kind: ContainerKind::Composter, signal: 1, .. })),
+                "Empty Level-0 Composter MUST guarantee 100% fill even with 30% wheat_seeds!"
+            );
+
+            // Empty Hopper below Level-8 Composter extracts bone_meal cleanly without pre-existing Inventory entry!
+            let mut ec = Circuit::new("composter_empty_hopper_extract");
+            ec.set(Pos::new(1, 2, 1), Block::Container { kind: ContainerKind::Composter, signal: 8, items: 0 });
+            ec.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            let mut esim = Simulator::from_circuit_version(&ec, MinecraftVersion::Java1_21_4);
+            esim.step_ticks(2);
+            assert_eq!(
+                esim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.count_item("bone_meal")),
+                Some(1),
+                "Empty Hopper under Level-8 Composter must extract bone_meal!"
+            );
+        }
+
+        // 7. Brewing Stand Bottle-Only Bottom Extraction + Jukebox Disc Automation + Stationary Flat Powered Rail + Waterlogged Pop + Decorated Pot Destroy!
+        {
+            // Brewing Stand bottom pull -> ONLY bottle slot 0, NEVER nether_wart (3) or blaze_powder (4)!
+            let mut bc = Circuit::new("brewing_stand_bottle_only");
+            bc.set(Pos::new(1, 2, 1), Block::custom("brewing_stand", BTreeMap::new()));
+            let mut binv = Inventory::new(5);
+            binv.set_slot(3, Some(ItemStack::new("nether_wart", 4)));
+            binv.set_slot(4, Some(ItemStack::new("blaze_powder", 4)));
+            bc.set_inventory(Pos::new(1, 2, 1), binv);
+            bc.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            bc.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+            let mut bsim = Simulator::from_circuit_version(&bc, MinecraftVersion::Java1_21_4);
+            bsim.step_ticks(10);
+            assert_eq!(
+                bsim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.total_items()),
+                Some(0),
+                "Hopper below Brewing Stand MUST NOT pull ingredient/blaze_powder slots 3..4!"
+            );
+
+            // Jukebox Hopper disc insert -> weak power 15!
+            let mut jc = Circuit::new("jukebox_power");
+            jc.set(Pos::new(1, 2, 1), Block::Hopper { facing: Dir::Down, items: 1, cooldown: 0, locked: false });
+            let mut jh = Inventory::new(5);
+            jh.set_slot(0, Some(ItemStack::new("music_disc_13", 1)));
+            jc.set_inventory(Pos::new(1, 2, 1), jh);
+            jc.set(Pos::new(1, 1, 1), Block::custom("jukebox", BTreeMap::new()));
+            jc.set(Pos::new(2, 1, 1), Block::Lamp { lit: false });
+            jc.add_output("PLAYING", Pos::new(2, 1, 1), PortKind::Digital);
+            let mut jsim = Simulator::from_circuit_version(&jc, MinecraftVersion::Java1_21_4);
+            jsim.step_ticks(4);
+            assert_eq!(jsim.read_output("PLAYING"), Some(1), "Playing Jukebox must emit weak redstone power 15!");
+
+            // Stationary Minecart on flat powered rail with NO bumper stays at rest!
+            let mut mc = Circuit::new("flat_rail_no_bumper");
+            for x in 0..=4 {
+                mc.set(Pos::new(x, 0, 0), Block::solid());
+                mc.set(Pos::new(x, 1, 0), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+            }
+            mc.set(Pos::new(2, 1, 1), Block::RedstoneBlock);
+            mc.entities.push(Entity::new_minecart(1, [2.5, 1.0625, 0.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+            let mut msim = Simulator::from_circuit_version(&mc, MinecraftVersion::Java1_21_4);
+            msim.step_ticks(10);
+            assert!((msim.entities[0].pos[0] - 2.5).abs() < 1e-6, "Stationary minecart on flat powered rail with NO bumper must NOT self-launch!");
+
+            // Decorated Pot pushed by Piston is DESTROYED (not pushed) & Waterlogged Rail pop leaves Water source!
+            let mut dc = Circuit::new("pot_and_wl_pop");
+            dc.set(Pos::new(0, 0, 0), Block::solid());
+            dc.set(Pos::new(1, 0, 0), Block::solid());
+            dc.set(Pos::new(2, 0, 0), Block::solid());
+            dc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            dc.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+            dc.set(Pos::new(2, 1, 0), Block::custom("decorated_pot", BTreeMap::new()));
+            dc.add_input("FIRE", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut dsim = Simulator::from_circuit_version(&dc, MinecraftVersion::Java1_21_4);
+            dsim.set_input("FIRE", 1).unwrap();
+            dsim.step_ticks(5);
+            assert!(
+                !matches!(dsim.blocks.get(&Pos::new(3, 1, 0)), Some(Block::Custom { id, .. }) if id == "decorated_pot"),
+                "Piston pushing decorated_pot MUST destroy it rather than move it to (3,1,0)!"
+            );
+
+            let mut wlc = Circuit::new("wl_rail_pop");
+            wlc.set(Pos::new(0, 0, 0), Block::solid());
+            wlc.set(Pos::new(1, 0, 0), Block::solid());
+            wlc.set(Pos::new(2, 0, 0), Block::solid());
+            wlc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+            wlc.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: true, extended: true });
+            wlc.set(Pos::new(2, 1, 0), Block::PistonHead { facing: Dir::East, sticky: true });
+            wlc.set(Pos::new(3, 1, 0), Block::solid());
+            wlc.set(Pos::new(3, 2, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            wlc.waterlog(Pos::new(3, 2, 0));
+            wlc.add_input("HOLD", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut wlsim = Simulator::from_circuit_version(&wlc, MinecraftVersion::Java1_21_4);
+            wlsim.set_input("HOLD", 0).unwrap();
+            wlsim.step_ticks(3);
+            assert!(
+                matches!(wlsim.blocks.get(&Pos::new(3, 2, 0)), Some(Block::Fluid { kind: FluidKind::Water, level: 0 })),
+                "Popping a waterlogged Rail must leave a Water source block behind, got {:?}",
+                wlsim.blocks.get(&Pos::new(3, 2, 0))
+            );
+        }
+
+        // 8. Wave 7 Multi-Timestamp Timed DAG (`eval_dag_timed_verify_x16` & `eval_dag_timed_hazards_x16`) Bit-Exactness!
+        {
+            let sub = get_template("analog_subtractor").unwrap();
+            let prog = compile_direct_flat16(&sub, MinecraftVersion::Java1_21_4).expect("analog_subtractor compiles to DirectFlat16");
+            assert!(prog.dag_timed_valid && !prog.dag_equal_delay, "analog_subtractor MUST use Wave 7 multi-timestamp timed DAG!");
+            let avecs = build_vectors_from_spec(&sub, "Y = sub(A, B)", None).unwrap();
+            let fast = verify_truth_table_version(&sub, MinecraftVersion::Java1_21_4, &avecs, 16, 0, false, 0);
+            let voxel = verify_truth_table_version(&sub, MinecraftVersion::Java1_21_4, &avecs, 16, 1, false, 0);
+            assert!(fast.verified && voxel.verified);
+            assert_eq!(fast.passed, voxel.passed);
+            assert_eq!(fast.worst_latency_gt, voxel.worst_latency_gt, "Timed DAG worst_latency_gt must match Voxel Simulator!");
+            assert!((fast.avg_latency_gt - voxel.avg_latency_gt).abs() < 1e-6, "Timed DAG avg_latency_gt ({}) must match Voxel ({})!", fast.avg_latency_gt, voxel.avg_latency_gt);
+
+            let mut timed_dag_checked = 0usize;
+            let mut saw_nonzero_glitch = false;
+            for (tname, _) in list_templates() {
+                let c = get_template(tname).unwrap();
+                if c.inputs.is_empty() || c.inputs.len() > 4 || c.outputs.is_empty() {
+                    continue;
+                }
+                if let Some(cprog) = compile_direct_flat16(&c, c.version) {
+                    if cprog.dag_timed_valid {
+                        timed_dag_checked += 1;
+                        let hz_fast = verify_hazards_count_only(&c, c.version, 24, false);
+                        let hz_full = verify_hazards(&c, 24, false).hazard_count;
+                        assert_eq!(
+                            hz_fast, hz_full,
+                            "Timed DAG 16-lane hazard count ({}) must match full verify_hazards ({}) on {}!",
+                            hz_fast, hz_full, tname
+                        );
+                        if hz_fast > 0 {
+                            saw_nonzero_glitch = true;
+                        }
+                    }
+                }
+            }
+            assert!(timed_dag_checked >= 8, "Expected >=8 timed DAG templates, found {}", timed_dag_checked);
+
+            // Deliberately unbalanced static-1 hazard circuit: Y = A | !A (0 GT fast branch + 2 GT Torch branch)
+            let mut gc = Circuit::new("static1_glitch_probe");
+            for x in 0..=4 {
+                for z in 0..=2 {
+                    gc.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            gc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            gc.set(Pos::new(1, 1, 0), Block::dust());
+            gc.set(Pos::new(2, 1, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+            gc.set(Pos::new(3, 1, 0), Block::dust());
+            gc.set(Pos::new(1, 1, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+            gc.set(Pos::new(1, 1, 2), Block::solid());
+            gc.set(Pos::new(2, 1, 2), Block::Torch { attached: Dir::West, lit: true });
+            gc.set(Pos::new(3, 1, 2), Block::dust());
+            gc.set(Pos::new(3, 1, 1), Block::dust());
+            gc.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+            gc.add_output("Y", Pos::new(3, 1, 0), PortKind::Digital);
+            let gprog = compile_direct_flat16(&gc, MinecraftVersion::Java1_21_4)
+                .expect("glitch probe compiles to DirectFlat16");
+            assert!(gprog.dag_timed_valid, "glitch probe MUST use Wave 7 timed DAG!");
+            let ghz_fast = verify_hazards_count_only(&gc, MinecraftVersion::Java1_21_4, 24, false);
+            let ghz_full = verify_hazards(&gc, 24, false).hazard_count;
+            assert_eq!(ghz_fast, ghz_full, "Timed DAG 16-lane glitch count must match full verify_hazards!");
+            assert!(ghz_fast > 0, "Unbalanced A | !A probe MUST detect static-1 hazard!");
+            let _ = saw_nonzero_glitch;
         }
     }
 }

@@ -2074,9 +2074,9 @@ fn emit_dsl(c: &Circuit) -> String {
                     "b.block({}, {}, {}, \"tripwire\", triggered={})",
                     pos.x, pos.y, pos.z, py_bool(*triggered)
                 ),
-                Block::SculkSensor { calibrated, facing, power, cooldown } => format!(
-                    "b.block({}, {}, {}, \"{}\", calibrated={}, facing=\"{}\", power={}, cooldown={})",
-                    pos.x, pos.y, pos.z, if *calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }, py_bool(*calibrated), facing.as_str(), power, cooldown
+                Block::SculkSensor { calibrated, facing, power, frequency, cooldown } => format!(
+                    "b.block({}, {}, {}, \"{}\", calibrated={}, facing=\"{}\", power={}, frequency={}, cooldown={})",
+                    pos.x, pos.y, pos.z, if *calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }, py_bool(*calibrated), facing.as_str(), power, frequency, cooldown
                 ),
                 Block::DaylightDetector { inverted, power } => format!(
                     "b.block({}, {}, {}, \"daylight_detector\", inverted={}, power={})",

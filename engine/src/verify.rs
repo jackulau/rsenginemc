@@ -416,6 +416,40 @@ pub struct TestVector {
     pub expected: BTreeMap<String, u8>,
 }
 
+/// Pre-indexed dense `[u8; 8]` truth-table vectors eliminating `BTreeMap<String, u8>` lookups inside hot loops!
+#[derive(Debug, Clone)]
+pub struct FlatVectors {
+    pub n_in: usize,
+    pub n_out: usize,
+    pub rows: Vec<([u8; 8], [u8; 8])>,
+}
+
+impl FlatVectors {
+    pub fn from_circuit_vectors(circuit: &Circuit, vectors: &[TestVector]) -> Option<Self> {
+        let n_in = circuit.inputs.len();
+        let n_out = circuit.outputs.len();
+        if n_in > 8 || n_out > 8 || vectors.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(vectors.len());
+        for v in vectors {
+            if v.inputs.len() != n_in || v.expected.len() != n_out {
+                return None;
+            }
+            let mut iv = [0u8; 8];
+            let mut ev = [0u8; 8];
+            for (ii, inp) in circuit.inputs.iter().enumerate() {
+                iv[ii] = *v.inputs.get(&inp.name)?;
+            }
+            for (oi, out) in circuit.outputs.iter().enumerate() {
+                ev[oi] = *v.expected.get(&out.name)?;
+            }
+            rows.push((iv, ev));
+        }
+        Some(Self { n_in, n_out, rows })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Counterexample {
     pub inputs: BTreeMap<String, u8>,
@@ -981,11 +1015,13 @@ fn try_verify_direct_flat16(
     circuit: &Circuit,
     version: MinecraftVersion,
     vectors: &[TestVector],
+    flat_vecs: Option<&FlatVectors>,
     settle_ticks: u64,
     require_drc: bool,
     fail_fast: bool,
     drc: &DrcReport,
     mut killer_order: Option<&mut Vec<usize>>,
+    mut hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
     let prog = compile_direct_flat16(circuit, version)?;
     let n_in = prog.input_count;
@@ -995,30 +1031,34 @@ fn try_verify_direct_flat16(
         return None;
     }
 
+    let fv_ok = flat_vecs.filter(|fv| fv.n_in == n_in && fv.n_out == n_out && fv.rows.len() == len);
+
     // Pre-sort port names lexicographically (matching `BTreeMap<String, u8>` iteration order!)
     // so vector I/O extraction zips in O(n_in + n_out) with ZERO linear string searches!
     let mut in_map: [(&str, usize); 8] = [("", 0); 8];
-    for (ii, p) in circuit.inputs.iter().enumerate() {
-        in_map[ii] = (p.name.as_str(), ii);
-    }
-    if n_in == 2 {
-        if in_map[0].0 > in_map[1].0 {
-            in_map.swap(0, 1);
-        }
-    } else if n_in > 2 {
-        in_map[..n_in].sort_unstable_by_key(|&(name, _)| name);
-    }
-
     let mut out_map: [(&str, Option<usize>); 8] = [("", None); 8];
-    for (oi, p) in circuit.outputs.iter().enumerate() {
-        out_map[oi] = (p.name.as_str(), Some(oi));
-    }
-    if n_out == 2 {
-        if out_map[0].0 > out_map[1].0 {
-            out_map.swap(0, 1);
+    if fv_ok.is_none() {
+        for (ii, p) in circuit.inputs.iter().enumerate() {
+            in_map[ii] = (p.name.as_str(), ii);
         }
-    } else if n_out > 2 {
-        out_map[..n_out].sort_unstable_by_key(|&(name, _)| name);
+        if n_in == 2 {
+            if in_map[0].0 > in_map[1].0 {
+                in_map.swap(0, 1);
+            }
+        } else if n_in > 2 {
+            in_map[..n_in].sort_unstable_by_key(|&(name, _)| name);
+        }
+
+        for (oi, p) in circuit.outputs.iter().enumerate() {
+            out_map[oi] = (p.name.as_str(), Some(oi));
+        }
+        if n_out == 2 {
+            if out_map[0].0 > out_map[1].0 {
+                out_map.swap(0, 1);
+            }
+        } else if n_out > 2 {
+            out_map[..n_out].sort_unstable_by_key(|&(name, _)| name);
+        }
     }
 
     // Helper: fill stack-allocated `(ii, val)` and `(Option<oi>, exp)` slices with ZERO heap allocs!
@@ -1138,8 +1178,18 @@ fn try_verify_direct_flat16(
                 Some(ord) if ord.len() == len => ord[slot],
                 _ => slot,
             };
-            let vec = &vectors[v_idx];
-            let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
+            let (in_len, exp_len) = if let Some(fv) = fv_ok {
+                let (ref iv, ref ev) = fv.rows[v_idx];
+                for ii in 0..n_in {
+                    in_buf[ii] = (ii, iv[ii]);
+                }
+                for oi in 0..n_out {
+                    exp_buf[oi] = (Some(oi), ev[oi]);
+                }
+                (n_in, n_out)
+            } else {
+                extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+            };
             let exp_slice = &exp_buf[..exp_len];
 
             if in_len == n_in {
@@ -1192,6 +1242,11 @@ fn try_verify_direct_flat16(
         let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
         let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
         let verified = passed == len && (!require_drc || drc.valid);
+        if verified {
+            if let Some(hout) = hazards_out.as_deref_mut() {
+                *hout = Some(0);
+            }
+        }
 
         return Some(TruthTableReport {
             verified,
@@ -1223,8 +1278,18 @@ fn try_verify_direct_flat16(
                 Some(ord) if ord.len() == len => ord[slot],
                 _ => slot,
             };
-            let vec = &vectors[v_idx];
-            let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
+            let (in_len, exp_len) = if let Some(fv) = fv_ok {
+                let (ref iv, ref ev) = fv.rows[v_idx];
+                for ii in 0..n_in {
+                    in_buf[ii] = (ii, iv[ii]);
+                }
+                for oi in 0..n_out {
+                    exp_buf[oi] = (Some(oi), ev[oi]);
+                }
+                (n_in, n_out)
+            } else {
+                extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+            };
             if in_len == n_in {
                 prog.eval_dag_steady_inplace(&in_buf[..in_len], &mut cur_out, &mut cur_state);
             } else {
@@ -1260,6 +1325,123 @@ fn try_verify_direct_flat16(
                     counterexamples: Vec::new(),
                 });
             }
+        }
+    }
+
+    // Fast-path 1b: 16-lane SIMD-friendly multi-timestamp analytic timed DAG verifier!
+    // Accelerates unequal-delay acyclic circuits (`analog_subtractor`, `analog_compare`, `xor_bulky`) 5x-20x
+    // with 100% bit-exact latency & output values!
+    if prog.dag_timed_valid && settle_ticks >= (prog.max_dag_delay as u64) + 4 && n_in > 0 && n_out > 0 {
+        let mut base_out = [0u8; 16];
+        let mut base_state = [0u8; 16];
+        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+
+        let mut passed = 0usize;
+        let mut total_abs_err_u32 = 0u32;
+        let mut total_outputs = 0usize;
+        let mut worst_latency_gt = 0u64;
+        let mut latency_sum = 0u64;
+        let mut val_masks = [0u16; 8];
+        let mut bit_matches = 0usize;
+        let mut batch_ok = true;
+
+        let mut in_lanes = [[0u8; 16]; 8];
+        let mut exp_lanes = [[0u8; 16]; 8];
+        let mut base_slot = 0usize;
+        'timed_batches: while base_slot < len {
+            let blen = (len - base_slot).min(16);
+            for l in 0..blen {
+                let v_idx = match killer_order.as_deref() {
+                    Some(ord) if ord.len() == len => ord[base_slot + l],
+                    _ => base_slot + l,
+                };
+                if let Some(fv) = fv_ok {
+                    let (ref iv, ref ev) = fv.rows[v_idx];
+                    for ii in 0..n_in {
+                        in_lanes[ii][l] = iv[ii];
+                    }
+                    for oi in 0..n_out {
+                        exp_lanes[oi][l] = ev[oi];
+                    }
+                } else {
+                    let Some((in_len, exp_len)) =
+                        extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
+                    else {
+                        batch_ok = false;
+                        break 'timed_batches;
+                    };
+                    if in_len != n_in || exp_len != n_out {
+                        batch_ok = false;
+                        break 'timed_batches;
+                    }
+                    for &(ii, v) in &in_buf[..in_len] {
+                        in_lanes[ii][l] = v;
+                    }
+                    for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                        let Some(oi) = oi_opt else {
+                            batch_ok = false;
+                            break 'timed_batches;
+                        };
+                        exp_lanes[oi][l] = ev;
+                    }
+                }
+            }
+            let (final_outs, lats) = prog.eval_dag_timed_verify_x16(
+                &base_out,
+                &base_state,
+                blen,
+                &in_lanes,
+                &exp_lanes,
+                settle_ticks,
+            );
+            for l in 0..blen {
+                let mut all_match = true;
+                for oi in 0..n_out {
+                    let act = final_outs[oi][l];
+                    let exp = exp_lanes[oi][l];
+                    val_masks[oi] |= 1u16 << act.min(15);
+                    if act == exp {
+                        bit_matches += 1;
+                    } else {
+                        all_match = false;
+                    }
+                    total_abs_err_u32 += act.abs_diff(exp) as u32;
+                    total_outputs += 1;
+                }
+                if all_match {
+                    passed += 1;
+                    let lat = lats[l] as u64;
+                    worst_latency_gt = worst_latency_gt.max(lat);
+                    latency_sum += lat;
+                }
+            }
+            base_slot += blen;
+        }
+        if batch_ok {
+            let accuracy = passed as f64 / len as f64;
+            let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err_u32 as f64 / total_outputs as f64 };
+            let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+            let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
+            let verified = passed == len && (!require_drc || drc.valid);
+            if verified {
+                if let Some(hout) = hazards_out.as_deref_mut() {
+                    *hout = count_hazards_flat16(&prog, settle_ticks, false);
+                }
+            }
+            return Some(TruthTableReport {
+                verified,
+                passed,
+                total: len,
+                accuracy,
+                analog_mae,
+                sensitivity_score,
+                worst_latency_gt,
+                avg_latency_gt,
+                unsettled_count: 0,
+                burnout_count: 0,
+                drc: drc.clone(),
+                counterexamples: Vec::new(),
+            });
         }
     }
 
@@ -1302,8 +1484,18 @@ fn try_verify_direct_flat16(
             Some(ord) if ord.len() == len => ord[slot],
             _ => slot,
         };
-        let vec = &vectors[v_idx];
-        let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
+        let (in_len, exp_len) = if let Some(fv) = fv_ok {
+            let (ref iv, ref ev) = fv.rows[v_idx];
+            for ii in 0..n_in {
+                in_buf[ii] = (ii, iv[ii]);
+            }
+            for oi in 0..n_out {
+                exp_buf[oi] = (Some(oi), ev[oi]);
+            }
+            (n_in, n_out)
+        } else {
+            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+        };
         let exp_slice = &exp_buf[..exp_len];
 
         work.reset_from(&base_st, &prog);
@@ -1389,6 +1581,11 @@ fn try_verify_direct_flat16(
     let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
     let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
     let verified = passed == len && (!require_drc || drc.valid);
+    if verified {
+        if let Some(hout) = hazards_out.as_deref_mut() {
+            *hout = count_hazards_flat16(&prog, settle_ticks, false);
+        }
+    }
 
     Some(TruthTableReport {
         verified,
@@ -1413,12 +1610,14 @@ fn try_verify_truth_table_compiled(
     circuit: &Circuit,
     version: MinecraftVersion,
     vectors: &[TestVector],
+    flat_vecs: Option<&FlatVectors>,
     settle_ticks: u64,
     max_counterexamples: usize,
     require_drc: bool,
     fail_fast: bool,
     drc: &DrcReport,
     mut killer_order: Option<&mut Vec<usize>>,
+    mut hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
     if max_counterexamples == 0 {
         if circuit.inputs.len() <= 8 && circuit.outputs.len() <= 8 && circuit.blocks.len() <= 256 {
@@ -1426,11 +1625,13 @@ fn try_verify_truth_table_compiled(
                 circuit,
                 version,
                 vectors,
+                flat_vecs,
                 settle_ticks,
                 require_drc,
                 fail_fast,
                 drc,
                 killer_order.as_deref_mut(),
+                hazards_out.as_deref_mut(),
             ) {
                 return Some(rep);
             }
@@ -1652,10 +1853,46 @@ pub fn verify_truth_table_ordered(
     require_drc: bool,
     bedrock_seed: u64,
     fail_fast: bool,
-    mut killer_order: Option<&mut Vec<usize>>,
+    killer_order: Option<&mut Vec<usize>>,
 ) -> TruthTableReport {
+    verify_truth_table_and_hazards_flat(
+        circuit,
+        version,
+        vectors,
+        None,
+        settle_ticks,
+        max_counterexamples,
+        require_drc,
+        false,
+        bedrock_seed,
+        fail_fast,
+        killer_order,
+        false,
+    )
+    .0
+}
+
+/// Unified single-compile truth-table + optional hazard verifier for hill-climbing!
+/// - Accepts pre-indexed `FlatVectors` (zero `BTreeMap` lookups),
+/// - Skips full `run_drc_fast` when `drc_known_valid == true` (proven by `has_drc_error_local`),
+/// - Reuses the SAME compiled `DirectFlat16Program` for `Objective::GlitchFree` hazard counting!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_truth_table_and_hazards_flat(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    flat_vecs: Option<&FlatVectors>,
+    settle_ticks: u64,
+    max_counterexamples: usize,
+    require_drc: bool,
+    drc_known_valid: bool,
+    bedrock_seed: u64,
+    fail_fast: bool,
+    mut killer_order: Option<&mut Vec<usize>>,
+    want_hazards: bool,
+) -> (TruthTableReport, Option<usize>) {
     let drc = if max_counterexamples == 0 {
-        if require_drc {
+        if require_drc && !drc_known_valid {
             run_drc_fast(circuit, version, fail_fast)
         } else {
             DrcReport {
@@ -1670,35 +1907,41 @@ pub fn verify_truth_table_ordered(
         run_drc_for_version(circuit, version)
     };
     if fail_fast && require_drc && !drc.valid {
-        return TruthTableReport {
-            verified: false,
-            passed: 0,
-            total: vectors.len(),
-            accuracy: 0.0,
-            analog_mae: 15.0,
-            sensitivity_score: 0.0,
-            worst_latency_gt: 0,
-            avg_latency_gt: 0.0,
-            unsettled_count: 0,
-            burnout_count: 0,
-            drc,
-            counterexamples: Vec::new(),
-        };
+        return (
+            TruthTableReport {
+                verified: false,
+                passed: 0,
+                total: vectors.len(),
+                accuracy: 0.0,
+                analog_mae: 15.0,
+                sensitivity_score: 0.0,
+                worst_latency_gt: 0,
+                avg_latency_gt: 0.0,
+                unsettled_count: 0,
+                burnout_count: 0,
+                drc,
+                counterexamples: Vec::new(),
+            },
+            None,
+        );
     }
 
+    let mut hz_opt: Option<usize> = None;
     if bedrock_seed == 0 {
         if let Some(fast_report) = try_verify_truth_table_compiled(
             circuit,
             version,
             vectors,
+            flat_vecs,
             settle_ticks,
             max_counterexamples,
             require_drc,
             fail_fast,
             &drc,
             killer_order.as_deref_mut(),
+            if want_hazards { Some(&mut hz_opt) } else { None },
         ) {
-            return fast_report;
+            return (fast_report, hz_opt);
         }
     }
 
@@ -1889,20 +2132,23 @@ pub fn verify_truth_table_ordered(
             let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
             let sensitivity_score = compute_sensitivity_from_masks(&merged_masks, total_bit_matches, total_outputs);
             let verified = passed == total && total > 0 && unsettled_count == 0 && total_burnouts == 0 && (!require_drc || drc.valid);
-            return TruthTableReport {
-                verified,
-                passed,
-                total,
-                accuracy,
-                analog_mae,
-                sensitivity_score,
-                worst_latency_gt,
-                avg_latency_gt,
-                unsettled_count,
-                burnout_count: total_burnouts,
-                drc,
-                counterexamples,
-            };
+            return (
+                TruthTableReport {
+                    verified,
+                    passed,
+                    total,
+                    accuracy,
+                    analog_mae,
+                    sensitivity_score,
+                    worst_latency_gt,
+                    avg_latency_gt,
+                    unsettled_count,
+                    burnout_count: total_burnouts,
+                    drc,
+                    counterexamples,
+                },
+                None,
+            );
         }
     }
 
@@ -2038,20 +2284,23 @@ pub fn verify_truth_table_ordered(
         && total_burnouts == 0
         && (!require_drc || drc.valid);
 
-    TruthTableReport {
-        verified,
-        passed,
-        total,
-        accuracy,
-        analog_mae,
-        sensitivity_score,
-        worst_latency_gt,
-        avg_latency_gt,
-        unsettled_count,
-        burnout_count: total_burnouts,
-        drc,
-        counterexamples,
-    }
+    (
+        TruthTableReport {
+            verified,
+            passed,
+            total,
+            accuracy,
+            analog_mae,
+            sensitivity_score,
+            worst_latency_gt,
+            avg_latency_gt,
+            unsettled_count,
+            burnout_count: total_burnouts,
+            drc,
+            counterexamples,
+        },
+        None,
+    )
 }
 
 #[inline]
@@ -3426,8 +3675,175 @@ pub struct HazardReport {
     pub hazards: Vec<HazardEvent>,
 }
 
+/// Shared `DirectFlat16Program` hazard counter:
+/// - 0 ns for equal-delay DAGs,
+/// - 16-lane SIMD `eval_dag_timed_hazards_x16` for unequal-delay acyclic DAGs (e.g. `xor_bulky` = 1 batch!),
+/// - Exact wheel-skipping scalar `DirectFlat16State` for cyclic/complex circuits!
+fn count_hazards_flat16(
+    prog: &DirectFlat16Program,
+    settle_ticks: u64,
+    all_pairs: bool,
+) -> Option<usize> {
+    let n_in = prog.input_count;
+    let n_out = prog.output_count;
+    if n_in == 0 || n_in > 8 || n_out == 0 || n_out > 8 {
+        return Some(0);
+    }
+    if !all_pairs && prog.dag_valid && prog.dag_equal_delay && settle_ticks >= (prog.max_dag_delay as u64) + 4 {
+        return Some(0);
+    }
+    let count = 1usize << n_in;
+
+    // 16-lane SIMD timed DAG hazard scan (all 8 transitions of 2-input `xor_bulky` in ONE single batch!)
+    if prog.dag_timed_valid && settle_ticks >= (prog.max_dag_delay as u64) + 4 && count <= 256 {
+        let mut base_out = [0u8; 16];
+        let mut base_state = [0u8; 16];
+        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+
+        let mut u_outs = [[0u8; 16]; 256];
+        let mut u_states = [[0u8; 16]; 256];
+        let mut in_buf = [(0usize, 0u8); 8];
+        for u in 0..count {
+            for i in 0..n_in {
+                in_buf[i] = (i, ((u >> i) & 1) as u8);
+            }
+            prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut u_outs[u], &mut u_states[u]);
+        }
+
+        let mut init_out = [[0u8; 16]; 16];
+        let mut init_state = [[0u8; 16]; 16];
+        let mut to_in = [[0u8; 16]; 8];
+        let mut lane = 0usize;
+        let mut total_hz = 0usize;
+
+        for u in 0..count {
+            for v in 0..count {
+                if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                    continue;
+                }
+                for ni in 0..prog.n {
+                    init_out[ni][lane] = u_outs[u][ni];
+                    init_state[ni][lane] = u_states[u][ni];
+                }
+                for ii in 0..n_in {
+                    to_in[ii][lane] = ((v >> ii) & 1) as u8;
+                }
+                lane += 1;
+                if lane == 16 {
+                    total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, 16, &to_in, settle_ticks);
+                    lane = 0;
+                }
+            }
+        }
+        if lane > 0 {
+            total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks);
+        }
+        return Some(total_hz);
+    }
+
+    let mut base_st = DirectFlat16State::from_program(prog);
+    let mut base_gt = 0u64;
+    base_st.run_until_settled(prog, &mut base_gt, settle_ticks);
+    if base_st.burnout_detected || base_st.overflow || !base_st.is_quiescent() {
+        return None;
+    }
+    let mut from_st = base_st.clone();
+    let mut work_st = base_st.clone();
+    let mut hazard_cnt = 0usize;
+    let mut start_v = [0u8; 8];
+    let mut prev_v = [0u8; 8];
+    let mut changes = [0u16; 8];
+
+    for u in 0..count {
+        from_st.reset_from(&base_st, prog);
+        let mut u_gt = base_gt;
+        for i in 0..n_in {
+            from_st.set_input_idx(prog, i, ((u >> i) & 1) as u8, u_gt);
+        }
+        from_st.run_until_settled(prog, &mut u_gt, settle_ticks);
+        if from_st.burnout_detected || from_st.overflow || !from_st.is_quiescent() {
+            return None;
+        }
+        for v in 0..count {
+            if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                continue;
+            }
+            work_st.reset_from(&from_st, prog);
+            let mut gt = u_gt;
+            for oi in 0..n_out {
+                let val = prog.read_output(&work_st, oi);
+                start_v[oi] = val;
+                prev_v[oi] = val;
+                changes[oi] = 0;
+            }
+            for i in 0..n_in {
+                work_st.set_input_idx(prog, i, ((v >> i) & 1) as u8, gt);
+            }
+            let mut t = 1u64;
+            while t <= settle_ticks {
+                let skip = work_st.next_event_skip(gt);
+                if skip == u64::MAX {
+                    for oi in 0..n_out {
+                        let val = prog.read_output(&work_st, oi);
+                        if val != prev_v[oi] {
+                            changes[oi] += 1;
+                            prev_v[oi] = val;
+                        }
+                    }
+                    break;
+                }
+                if skip > 0 {
+                    if t == 1 {
+                        for oi in 0..n_out {
+                            let val = prog.read_output(&work_st, oi);
+                            if val != prev_v[oi] {
+                                changes[oi] += 1;
+                                prev_v[oi] = val;
+                            }
+                        }
+                    }
+                    let jump = skip.min(settle_ticks - t + 1);
+                    gt += jump;
+                    t += jump;
+                    if t > settle_ticks {
+                        break;
+                    }
+                }
+                gt += 1;
+                work_st.step_tick(prog, gt);
+                for oi in 0..n_out {
+                    let val = prog.read_output(&work_st, oi);
+                    if val != prev_v[oi] {
+                        changes[oi] += 1;
+                        prev_v[oi] = val;
+                    }
+                }
+                if work_st.is_quiescent() {
+                    break;
+                }
+                t += 1;
+            }
+            if work_st.burnout_detected || work_st.overflow || !work_st.is_quiescent() {
+                return None;
+            }
+            for oi in 0..n_out {
+                let is_hz = if start_v[oi] == prev_v[oi] {
+                    changes[oi] > 0
+                } else {
+                    changes[oi] > 1
+                };
+                if is_hz {
+                    hazard_cnt += 1;
+                }
+            }
+        }
+    }
+    Some(hazard_cnt)
+}
+
 /// Zero-allocation hazard counter for `Objective::GlitchFree` hill-climbing!
-/// Proves 0 hazards in 0ns for equal-delay DAGs, and runs wheel-skipping scalar transition counts on DirectFlat16!
+/// Proves 0 hazards in 0ns for equal-delay DAGs, runs 16-lane SIMD timed DAG for unequal-delay DAGs,
+/// and runs wheel-skipping scalar transition counts on DirectFlat16!
 pub fn verify_hazards_count_only(
     circuit: &Circuit,
     version: MinecraftVersion,
@@ -3439,116 +3855,11 @@ pub fn verify_hazards_count_only(
     if n_in == 0 || n_in > 10 || n_out == 0 {
         return 0;
     }
-    let count = 1usize << n_in;
 
     if n_in <= 8 && n_out <= 8 && circuit.blocks.len() <= 256 {
         if let Some(prog) = compile_direct_flat16(circuit, version) {
-            if !all_pairs && prog.dag_valid && prog.dag_equal_delay && settle_ticks >= (prog.max_dag_delay as u64) + 4 {
-                return 0;
-            }
-            let mut base_st = DirectFlat16State::from_program(&prog);
-            let mut base_gt = 0u64;
-            base_st.run_until_settled(&prog, &mut base_gt, settle_ticks);
-            if !base_st.burnout_detected && !base_st.overflow && base_st.is_quiescent() {
-                let mut from_st = base_st.clone();
-                let mut work_st = base_st.clone();
-                let mut ok_exact = true;
-                let mut hazard_cnt = 0usize;
-                let mut start_v = [0u8; 8];
-                let mut prev_v = [0u8; 8];
-                let mut changes = [0u16; 8];
-
-                'h16: for u in 0..count {
-                    from_st.reset_from(&base_st, &prog);
-                    let mut u_gt = base_gt;
-                    for i in 0..n_in {
-                        from_st.set_input_idx(&prog, i, ((u >> i) & 1) as u8, u_gt);
-                    }
-                    from_st.run_until_settled(&prog, &mut u_gt, settle_ticks);
-                    if from_st.burnout_detected || from_st.overflow || !from_st.is_quiescent() {
-                        ok_exact = false;
-                        break 'h16;
-                    }
-                    for v in 0..count {
-                        if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
-                            continue;
-                        }
-                        work_st.reset_from(&from_st, &prog);
-                        let mut gt = u_gt;
-                        for oi in 0..n_out {
-                            let val = prog.read_output(&work_st, oi);
-                            start_v[oi] = val;
-                            prev_v[oi] = val;
-                            changes[oi] = 0;
-                        }
-                        for i in 0..n_in {
-                            work_st.set_input_idx(&prog, i, ((v >> i) & 1) as u8, gt);
-                        }
-                        let mut t = 1u64;
-                        while t <= settle_ticks {
-                            let skip = work_st.next_event_skip(gt);
-                            if skip == u64::MAX {
-                                // Check once at t=1 (for instant 0-GT changes from set_input_idx)
-                                for oi in 0..n_out {
-                                    let val = prog.read_output(&work_st, oi);
-                                    if val != prev_v[oi] {
-                                        changes[oi] += 1;
-                                        prev_v[oi] = val;
-                                    }
-                                }
-                                break;
-                            }
-                            if skip > 0 {
-                                // Check instant 0-GT change before skipping empty ticks
-                                if t == 1 {
-                                    for oi in 0..n_out {
-                                        let val = prog.read_output(&work_st, oi);
-                                        if val != prev_v[oi] {
-                                            changes[oi] += 1;
-                                            prev_v[oi] = val;
-                                        }
-                                    }
-                                }
-                                let jump = skip.min(settle_ticks - t + 1);
-                                gt += jump;
-                                t += jump;
-                                if t > settle_ticks {
-                                    break;
-                                }
-                            }
-                            gt += 1;
-                            work_st.step_tick(&prog, gt);
-                            for oi in 0..n_out {
-                                let val = prog.read_output(&work_st, oi);
-                                if val != prev_v[oi] {
-                                    changes[oi] += 1;
-                                    prev_v[oi] = val;
-                                }
-                            }
-                            if work_st.is_quiescent() {
-                                break;
-                            }
-                            t += 1;
-                        }
-                        if work_st.burnout_detected || work_st.overflow || !work_st.is_quiescent() {
-                            ok_exact = false;
-                            break 'h16;
-                        }
-                        for oi in 0..n_out {
-                            let is_hz = if start_v[oi] == prev_v[oi] {
-                                changes[oi] > 0
-                            } else {
-                                changes[oi] > 1
-                            };
-                            if is_hz {
-                                hazard_cnt += 1;
-                            }
-                        }
-                    }
-                }
-                if ok_exact {
-                    return hazard_cnt;
-                }
+            if let Some(cnt) = count_hazards_flat16(&prog, settle_ticks, all_pairs) {
+                return cnt;
             }
         }
     }
@@ -4149,6 +4460,20 @@ pub fn verify_tileable(
         for (&pos, blk) in &circuit.blocks {
             tiled.set(pos.add(ox, oy, oz), blk.clone());
         }
+        for (&pos, inv) in &circuit.inventories {
+            tiled.set_inventory(pos.add(ox, oy, oz), inv.clone());
+        }
+        for &pos in &circuit.waterlogged {
+            tiled.waterlogged.insert(pos.add(ox, oy, oz));
+        }
+        for (ei, ent) in circuit.entities.iter().enumerate() {
+            let mut e = ent.clone();
+            e.id = ((slice_idx as u32) * 10_000) + (ei as u32) + 1;
+            e.pos[0] += ox as f64;
+            e.pos[1] += oy as f64;
+            e.pos[2] += oz as f64;
+            tiled.entities.push(e);
+        }
         for inp in &circuit.inputs {
             tiled.add_input(
                 format!("s{}_{}", slice_idx, inp.name),
@@ -4237,6 +4562,16 @@ pub fn verify_tileable(
             }
 
             if mismatch || !leaked.is_empty() {
+                let detail = leaked.first().map(|&p| {
+                    format!(
+                        " [first @{}: ref={:?} vs tiled={:?} (ref_gt={}, tiled_gt={})]",
+                        p,
+                        get_block(&ref_sim.blocks, p),
+                        get_block(&tsim.blocks, p.add(dx, dy, dz)),
+                        ref_sim.gt,
+                        tsim.gt,
+                    )
+                }).unwrap_or_default();
                 return TileabilityReport {
                     tileable: false,
                     stride,
@@ -4244,12 +4579,13 @@ pub fn verify_tileable(
                     crosstalk_detected: true,
                     cases_tested,
                     crosstalk_witness: Some(format!(
-                        "Crosstalk with middle={:#b}, left={:#b}, right={:#b}: {} leaked block(s), output_mismatch={}",
+                        "Crosstalk with middle={:#b}, left={:#b}, right={:#b}: {} leaked block(s), output_mismatch={}{}",
                         mid_mask,
                         left_mask,
                         right_mask,
                         leaked.len(),
-                        mismatch
+                        mismatch,
+                        detail,
                     )),
                     leaked_positions: leaked,
                 };

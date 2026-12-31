@@ -816,7 +816,8 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 2, 6, '#d8dde2', 2, 4);
       return false;
     }
-    case 'slime': {
+    case 'slime':
+    case 'slime_block': {
       px(ctx, 0, 0, 'rgba(116, 198, 94, 0.72)', 16, 16);
       px(ctx, 2, 2, 'rgba(134, 214, 110, 0.88)', 12, 12);
       px(ctx, 4, 4, 'rgba(162, 234, 138, 0.94)', 8, 8);
@@ -827,10 +828,21 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 15, 0, 'rgba(84, 156, 66, 0.92)', 1, 16);
       return true;
     }
-    case 'honey': {
+    case 'honey':
+    case 'honey_block_side':
+    case 'honey_block_top':
+    case 'honey_block_bottom': {
       px(ctx, 0, 0, 'rgba(235, 164, 34, 0.78)', 16, 16);
-      px(ctx, 2, 2, 'rgba(250, 196, 56, 0.9)', 12, 12);
+      px(ctx, 2, 2, 'rgba(250, 196, 56, 0.90)', 12, 12);
       px(ctx, 4, 4, 'rgba(255, 224, 112, 0.94)', 8, 7);
+      if (kind === 'honey_block_side') {
+        px(ctx, 2, 1, 'rgba(255, 242, 168, 0.92)', 12, 2);
+        px(ctx, 3, 3, 'rgba(255, 232, 132, 0.85)', 3, 3);
+        px(ctx, 10, 3, 'rgba(255, 232, 132, 0.85)', 2, 4);
+      } else if (kind === 'honey_block_top') {
+        px(ctx, 3, 3, 'rgba(255, 242, 168, 0.92)', 10, 10);
+        px(ctx, 5, 5, 'rgba(244, 178, 40, 0.88)', 6, 6);
+      }
       px(ctx, 0, 0, 'rgba(186, 116, 18, 0.94)', 16, 1);
       px(ctx, 0, 15, 'rgba(186, 116, 18, 0.94)', 16, 1);
       px(ctx, 0, 0, 'rgba(186, 116, 18, 0.94)', 1, 16);
@@ -2660,13 +2672,268 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 7, 7, '#38bdf8', 2, 2);
       return false;
     }
-    case 'heavy_core': {
-      fillGrain(ctx, [86, 92, 102], 10, 249);
+    case 'heavy_core':
+    case 'heavy_core_top':
+    case 'heavy_core_bottom':
+    case 'heavy_core_side': {
+      fillGrain(ctx, [86, 92, 102], 10, kind === 'heavy_core_side' ? 249 : 248);
       px(ctx, 0, 0, '#3e424c', 16, 2); px(ctx, 0, 14, '#3e424c', 16, 2);
       px(ctx, 0, 0, '#3e424c', 2, 16); px(ctx, 14, 0, '#3e424c', 2, 16);
-      px(ctx, 4, 4, '#6e7686', 8, 8);
-      px(ctx, 6, 6, '#383c46', 4, 4);
+      if (kind === 'heavy_core_side') {
+        px(ctx, 2, 6, '#505664', 12, 4);
+        px(ctx, 5, 3, '#a0a8b8', 6, 2);
+        px(ctx, 5, 11, '#a0a8b8', 6, 2);
+      } else if (kind === 'heavy_core_bottom') {
+        px(ctx, 3, 3, '#585e6c', 10, 10);
+        px(ctx, 6, 6, '#2a2e38', 4, 4);
+      } else {
+        px(ctx, 4, 4, '#6e7686', 8, 8);
+        px(ctx, 6, 6, '#383c46', 4, 4);
+      }
       return false;
+    }
+    // --- Offline Procedural Cutout & Workstation Block Textures ---
+    case 'brewing_stand': {
+      ctx.clearRect(0, 0, 16, 16);
+      // Central blaze rod at x=7..8, y=2..15 (exact Mojang UV [7,2,9,16])
+      px(ctx, 7, 2, '#facc15', 2, 3);
+      px(ctx, 7, 5, '#e8961c', 2, 6);
+      px(ctx, 7, 11, '#a85a14', 2, 5);
+      px(ctx, 7, 3, '#fef08a', 1, 2);
+      // Radiating angled holder arm at u=[8..16], v=[0..16]
+      px(ctx, 9, 2, '#d97706', 3, 2);
+      px(ctx, 11, 4, '#b45309', 2, 4);
+      px(ctx, 10, 8, '#92400e', 4, 2);
+      px(ctx, 9, 10, '#78350f', 1, 3);
+      px(ctx, 14, 10, '#78350f', 1, 3);
+      return true;
+    }
+    case 'brewing_stand_base': {
+      fillGrain(ctx, [116, 118, 122], 12, 270);
+      px(ctx, 0, 0, '#5a5c62', 16, 1); px(ctx, 0, 15, '#5a5c62', 16, 1);
+      px(ctx, 0, 0, '#5a5c62', 1, 16); px(ctx, 15, 0, '#5a5c62', 1, 16);
+      px(ctx, 4, 5, '#767880', 4, 4); px(ctx, 9, 9, '#62646a', 5, 4);
+      return false;
+    }
+    case 'campfire_fire':
+    case 'soul_campfire_fire': {
+      const isSoul = kind.startsWith('soul_');
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 2, 11, isSoul ? '#0284c7' : '#ea580c', 12, 5);
+      px(ctx, 1, 13, isSoul ? '#0369a1' : '#dc2626', 14, 3);
+      px(ctx, 3, 6, isSoul ? '#06b6d4' : '#f97316', 4, 7);
+      px(ctx, 9, 5, isSoul ? '#06b6d4' : '#f97316', 4, 8);
+      px(ctx, 6, 3, isSoul ? '#22d3ee' : '#fb923c', 4, 10);
+      px(ctx, 4, 9, isSoul ? '#67e8f9' : '#facc15', 3, 5);
+      px(ctx, 9, 8, isSoul ? '#67e8f9' : '#facc15', 3, 6);
+      px(ctx, 6, 10, isSoul ? '#cffafe' : '#fef08a', 4, 5);
+      return true;
+    }
+    case 'campfire_log': {
+      // Exact Mojang packed sheet: y=0..3 horizontal bark [0,0,16,4], x=0..3,y=4..7 log end [0,4,4,8]
+      fillGrain(ctx, [98, 72, 44], 10, 271, 6);
+      px(ctx, 0, 0, '#4f371e', 16, 1); px(ctx, 0, 3, '#4f371e', 16, 1);
+      px(ctx, 3, 1, '#7c5a34', 5, 1); px(ctx, 10, 2, '#624626', 4, 1);
+      // Log end grain [0,4,4,8]
+      px(ctx, 0, 4, '#4f371e', 4, 4);
+      px(ctx, 1, 5, '#b89460', 2, 2);
+      // Charred embers in lower half
+      px(ctx, 0, 8, '#261e1a', 16, 8);
+      px(ctx, 2, 10, '#ea580c', 3, 2); px(ctx, 9, 11, '#f97316', 4, 2); px(ctx, 10, 11, '#facc15', 2, 1);
+      return false;
+    }
+    case 'torch':
+    case 'soul_torch':
+    case 'redstone_torch':
+    case 'redstone_torch_off': {
+      ctx.clearRect(0, 0, 16, 16);
+      // Exact vanilla UV [7,6,9,16]: wooden handle [7..8, 8..15], glowing head [7..8, 6..7]
+      px(ctx, 7, 8, '#8c6234', 2, 8);
+      px(ctx, 7, 8, '#a47642', 1, 8);
+      px(ctx, 7, 14, '#5e401e', 2, 2);
+      if (kind === 'soul_torch') {
+        px(ctx, 7, 6, '#38bdf8', 2, 2); px(ctx, 7, 6, '#cffafe', 1, 1);
+      } else if (kind === 'redstone_torch') {
+        px(ctx, 7, 6, '#ef2818', 2, 2); px(ctx, 7, 6, '#ffa898', 1, 1);
+      } else if (kind === 'redstone_torch_off') {
+        px(ctx, 7, 6, '#521814', 2, 2); px(ctx, 7, 6, '#70241e', 1, 1);
+      } else {
+        px(ctx, 7, 6, '#f97316', 2, 2); px(ctx, 7, 6, '#fef08a', 1, 1);
+      }
+      return true;
+    }
+    case 'tripwire': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 0, 7, 'rgba(226, 232, 240, 0.78)', 16, 1);
+      px(ctx, 0, 8, 'rgba(148, 163, 184, 0.55)', 16, 1);
+      return true;
+    }
+    case 'cauldron_top': {
+      fillGrain(ctx, [66, 68, 74], 8, 272);
+      px(ctx, 0, 0, '#36383e', 16, 1); px(ctx, 0, 15, '#36383e', 16, 1);
+      px(ctx, 0, 0, '#36383e', 1, 16); px(ctx, 15, 0, '#36383e', 1, 16);
+      px(ctx, 2, 2, '#24262b', 12, 12);
+      return false;
+    }
+    case 'cauldron_bottom': {
+      fillGrain(ctx, [58, 60, 66], 8, 273);
+      px(ctx, 0, 0, '#303238', 16, 2); px(ctx, 0, 14, '#303238', 16, 2);
+      px(ctx, 0, 0, '#303238', 2, 16); px(ctx, 14, 0, '#303238', 2, 16);
+      px(ctx, 4, 4, '#44464e', 8, 8);
+      return false;
+    }
+    case 'cauldron_side': {
+      fillGrain(ctx, [64, 66, 72], 8, 274, 4);
+      px(ctx, 0, 0, '#868a94', 16, 1);
+      px(ctx, 0, 1, '#32343a', 16, 1);
+      px(ctx, 0, 13, '#32343a', 16, 1);
+      px(ctx, 0, 0, '#383a40', 1, 16); px(ctx, 15, 0, '#383a40', 1, 16);
+      px(ctx, 3, 5, '#4c4e56', 2, 2); px(ctx, 11, 5, '#4c4e56', 2, 2);
+      return false;
+    }
+    case 'cauldron_inner': {
+      fillGrain(ctx, [42, 44, 48], 6, 275);
+      px(ctx, 0, 0, '#2a2c32', 16, 2); px(ctx, 0, 14, '#2a2c32', 16, 2);
+      px(ctx, 0, 0, '#2a2c32', 2, 16); px(ctx, 14, 0, '#2a2c32', 2, 16);
+      return false;
+    }
+    case 'composter_top': {
+      fillGrain(ctx, [132, 92, 52], 8, 276, 4);
+      px(ctx, 0, 0, '#5a3a1e', 16, 1); px(ctx, 0, 15, '#5a3a1e', 16, 1);
+      px(ctx, 0, 0, '#5a3a1e', 1, 16); px(ctx, 15, 0, '#5a3a1e', 1, 16);
+      px(ctx, 2, 2, '#3c2512', 12, 12);
+      return false;
+    }
+    case 'composter_bottom': {
+      fillGrain(ctx, [120, 82, 46], 9, 277, 6);
+      for (const y of [0, 4, 8, 12]) px(ctx, 0, y, '#5a3a1e', 16, 1);
+      px(ctx, 0, 0, '#4e3218', 1, 16); px(ctx, 15, 0, '#4e3218', 1, 16);
+      return false;
+    }
+    case 'composter_side': {
+      fillGrain(ctx, [134, 92, 50], 9, 278, 4);
+      for (const x of [0, 4, 8, 12, 15]) px(ctx, x, 0, '#5e3c1e', 1, 16);
+      px(ctx, 0, 2, '#6c4824', 16, 2); px(ctx, 0, 12, '#6c4824', 16, 2);
+      px(ctx, 0, 0, '#4c3016', 16, 1); px(ctx, 0, 15, '#4c3016', 16, 1);
+      return false;
+    }
+    case 'composter_compost': {
+      fillGrain(ctx, [94, 62, 34], 14, 279);
+      px(ctx, 2, 3, '#5c7c2e', 3, 2); px(ctx, 10, 5, '#7c5628', 3, 2);
+      px(ctx, 5, 10, '#4e6c24', 3, 2); px(ctx, 11, 11, '#8c6838', 2, 2);
+      return false;
+    }
+    case 'composter_ready': {
+      fillGrain(ctx, [118, 86, 54], 14, 280);
+      px(ctx, 2, 2, '#e8e4d4', 4, 3); px(ctx, 9, 4, '#f4f0e4', 4, 3);
+      px(ctx, 4, 9, '#dcd6c4', 5, 4); px(ctx, 11, 10, '#f4f0e4', 3, 3);
+      return false;
+    }
+    case 'enchanting_table_bottom': {
+      fillGrain(ctx, [24, 18, 36], 8, 281);
+      px(ctx, 3, 4, '#3c2a58', 3, 3); px(ctx, 10, 9, '#3c2a58', 3, 3);
+      return false;
+    }
+    case 'enchanting_table_top': {
+      fillGrain(ctx, [28, 22, 42], 7, 282);
+      px(ctx, 2, 2, '#9e1c24', 12, 12);
+      px(ctx, 3, 3, '#c42630', 10, 10);
+      px(ctx, 0, 0, '#42d4e8', 2, 2); px(ctx, 14, 0, '#42d4e8', 2, 2);
+      px(ctx, 0, 14, '#42d4e8', 2, 2); px(ctx, 14, 14, '#42d4e8', 2, 2);
+      px(ctx, 4, 4, '#e6b834', 8, 1); px(ctx, 4, 11, '#e6b834', 8, 1);
+      return false;
+    }
+    case 'enchanting_table_side': {
+      // Used at uv [0,4,16,16]: crimson cloth y=4..6, obsidian body y=7..15, diamond studs at corners
+      fillGrain(ctx, [26, 20, 38], 8, 283);
+      px(ctx, 0, 4, '#a61e28', 16, 3);
+      px(ctx, 2, 7, '#a61e28', 12, 2);
+      px(ctx, 0, 4, '#42d4e8', 2, 2); px(ctx, 14, 4, '#42d4e8', 2, 2);
+      px(ctx, 4, 6, '#e6b834', 8, 1);
+      px(ctx, 0, 15, '#14101e', 16, 1);
+      return false;
+    }
+    case 'stonecutter_top': {
+      fillGrain(ctx, [132, 134, 138], 8, 284);
+      px(ctx, 0, 0, '#6c6e74', 16, 1); px(ctx, 0, 15, '#6c6e74', 16, 1);
+      px(ctx, 0, 0, '#6c6e74', 1, 16); px(ctx, 15, 0, '#6c6e74', 1, 16);
+      px(ctx, 1, 7, '#22242a', 14, 2);
+      px(ctx, 2, 6, '#8c8e96', 12, 1);
+      return false;
+    }
+    case 'stonecutter_bottom': {
+      fillGrain(ctx, [120, 122, 126], 9, 285);
+      px(ctx, 0, 0, '#64666c', 16, 1); px(ctx, 0, 15, '#64666c', 16, 1);
+      px(ctx, 0, 0, '#64666c', 1, 16); px(ctx, 15, 0, '#64666c', 1, 16);
+      return false;
+    }
+    case 'stonecutter_side': {
+      // Used at uv [0,7,16,16]
+      fillGrain(ctx, [128, 130, 134], 9, 286);
+      px(ctx, 0, 7, '#64666c', 16, 1); px(ctx, 0, 15, '#64666c', 16, 1);
+      px(ctx, 0, 7, '#64666c', 1, 9); px(ctx, 15, 7, '#64666c', 1, 9);
+      px(ctx, 7, 8, '#72747c', 1, 7); px(ctx, 1, 11, '#72747c', 14, 1);
+      return false;
+    }
+    case 'grindstone_round': {
+      // Used at uv [0,0,8,12]: textured stone grinding wheel tread
+      fillGrain(ctx, [138, 138, 136], 10, 287, 4);
+      px(ctx, 0, 0, '#686a70', 1, 16); px(ctx, 7, 0, '#686a70', 1, 16);
+      for (const y of [2, 5, 8, 11]) px(ctx, 1, y, '#9c9ea4', 6, 1);
+      return false;
+    }
+    case 'grindstone_side': {
+      // Used at uv [0,0,12,12]: stone wheel side with central dark hub
+      fillGrain(ctx, [134, 134, 132], 10, 288);
+      px(ctx, 0, 0, '#66686e', 12, 1); px(ctx, 0, 11, '#66686e', 12, 1);
+      px(ctx, 0, 0, '#66686e', 1, 12); px(ctx, 11, 0, '#66686e', 1, 12);
+      px(ctx, 4, 4, '#54565c', 4, 4); px(ctx, 5, 5, '#2a2c32', 2, 2);
+      return false;
+    }
+    case 'sculk_shrieker_top': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 0, 0, '#0e2832', 16, 3); px(ctx, 0, 13, '#0e2832', 16, 3);
+      px(ctx, 0, 0, '#0e2832', 3, 16); px(ctx, 13, 0, '#0e2832', 3, 16);
+      px(ctx, 1, 1, '#d8d4c2', 3, 3); px(ctx, 12, 1, '#d8d4c2', 3, 3);
+      px(ctx, 1, 12, '#d8d4c2', 3, 3); px(ctx, 12, 12, '#d8d4c2', 3, 3);
+      px(ctx, 3, 3, '#1e8a9c', 10, 1); px(ctx, 3, 12, '#1e8a9c', 10, 1);
+      return true;
+    }
+    case 'sculk_shrieker_side': {
+      ctx.clearRect(0, 0, 16, 16);
+      // Lower sculk body y=8..15
+      px(ctx, 0, 8, '#0c222c', 16, 8);
+      px(ctx, 1, 9, '#123846', 14, 6);
+      px(ctx, 3, 11, '#22d3ee', 2, 2); px(ctx, 11, 11, '#22d3ee', 2, 2);
+      // Upper bone-white corner rib spires y=0..7 with cutout gaps between them
+      px(ctx, 1, 1, '#d8d4c2', 3, 7); px(ctx, 2, 0, '#edeae0', 2, 2);
+      px(ctx, 12, 1, '#d8d4c2', 3, 7); px(ctx, 12, 0, '#edeae0', 2, 2);
+      px(ctx, 6, 4, '#b8b4a2', 4, 4);
+      return true;
+    }
+    case 'sculk_shrieker_inner_top': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 2, 2, '#0b1e26', 12, 12);
+      px(ctx, 3, 3, '#164e63', 10, 10);
+      px(ctx, 4, 4, '#d8d4c2', 8, 8);
+      px(ctx, 5, 5, '#0c2630', 6, 6);
+      px(ctx, 6, 6, '#22d3ee', 4, 4);
+      px(ctx, 7, 7, '#06141a', 2, 2);
+      return true;
+    }
+    case 'lantern':
+    case 'soul_lantern': {
+      const isSoul = kind.startsWith('soul_');
+      ctx.clearRect(0, 0, 16, 16);
+      // Official Mojang lantern.png layout: body [0..5, 2..8], cap [0..5, 9..14], chain [11..14, 1..12]
+      px(ctx, 0, 2, '#3a404c', 6, 7);
+      px(ctx, 1, 3, isSoul ? '#22d3ee' : '#f97316', 4, 5);
+      px(ctx, 2, 4, isSoul ? '#cffafe' : '#fef08a', 2, 3);
+      px(ctx, 0, 9, '#3a404c', 6, 6);
+      px(ctx, 1, 10, '#586070', 4, 4);
+      px(ctx, 11, 1, '#4b5262', 3, 10);
+      ctx.clearRect(12, 3, 1, 2); ctx.clearRect(12, 7, 1, 2);
+      return true;
     }
     case 'mob_warden_face': {
       fillGrain(ctx, [18, 42, 52], 8, 243);
@@ -2841,6 +3108,16 @@ function drawTextureToCanvas(kind, ctx) {
         px(ctx, 9, 9, hi, 2, 2);
         px(ctx, 11, 2, dark, 3, 3); px(ctx, 2, 11, dark, 3, 3);
         return false;
+      }
+      // Glass pane top rim textures (`glass_pane_top`, `<color>_stained_glass_pane_top`)
+      if (kind === 'glass_pane_top' || kind.endsWith('_stained_glass_pane_top')) {
+        const baseGlass = kind.replace(/_pane_top$/, '');
+        const gRgb = baseGlass === 'glass' ? [205, 232, 248] : getCatalogFallbackRgb(baseGlass);
+        px(ctx, 0, 0, `rgba(${gRgb[0]},${gRgb[1]},${gRgb[2]},0.62)`, 16, 16);
+        const rim = `rgba(${clampByte(gRgb[0] * 0.78)},${clampByte(gRgb[1] * 0.78)},${clampByte(gRgb[2] * 0.78)},0.88)`;
+        px(ctx, 0, 0, rim, 16, 2); px(ctx, 0, 14, rim, 16, 2);
+        px(ctx, 7, 0, 'rgba(255,255,255,0.45)', 2, 16);
+        return true;
       }
       // Universal procedural pixel-art fallback for ALL 1,087 Minecraft blocks using exact mc_catalog.json RGB!
       const rgb = getCatalogFallbackRgb(kind);
@@ -3188,6 +3465,9 @@ const OFFICIAL_TEX_SPEC = {
   decorated_pot: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
   conduit: { path: 'entity/conduit/base', crop: [6, 6, 6, 6], sheet: [32, 16] },
   heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
+  heavy_core_top: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
+  heavy_core_bottom: { path: 'block/heavy_core', crop: [8, 0, 8, 8], sheet: [32, 32] },
+  heavy_core_side: { path: 'block/heavy_core', crop: [0, 8, 8, 8], sheet: [32, 32] },
   minecart_side: { path: 'entity/minecart', crop: [2, 2, 16, 8], sheet: [64, 32] },
   minecart_bottom: { path: 'entity/minecart', crop: [2, 12, 20, 16], sheet: [64, 32] },
   calibrated_sculk_sensor_amethyst: { path: 'block/calibrated_sculk_sensor_amethyst', transparent: true },
@@ -3350,8 +3630,8 @@ function resolveOfficialSpec(kind) {
       if (part === 'foot_top') return { path, crop: [6, 28, 16, 16], sheet: [64, 64] };
       if (part === 'foot_side') return { path, crop: [0, 28, 6, 16], rot: -90, sheet: [64, 64] };
       if (part === 'head_side' || part === 'side') return { path, crop: [0, 6, 6, 16], rot: -90, sheet: [64, 64] };
-      if (part === 'foot_end') return { path, crop: [22, 22, 16, 6], sheet: [64, 64] };
-      return { path, crop: [6, 0, 16, 6], sheet: [64, 64] };
+      if (part === 'foot_end') return { path, crop: [22, 22, 16, 6], rot: 180, sheet: [64, 64] };
+      return { path, crop: [6, 0, 16, 6], rot: 180, sheet: [64, 64] };
     }
   }
   if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
@@ -4171,15 +4451,31 @@ export function renderHotbarIcon(kind) {
     } else if (kind === 'chiseled_bookshelf') {
       drawIsoCube(ctx, makeMiniTex('chiseled_bookshelf_top'), makeMiniTex('chiseled_bookshelf_occupied'), makeMiniTex('chiseled_bookshelf_side'));
     } else if (kind === 'lectern') {
-      const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-      p(2, 12, 12, 2, '#9a7442'); p(2, 14, 12, 1, '#684b26');
-      p(5, 6, 6, 6, '#876335'); p(5, 6, 2, 6, '#6e4f28');
-      p(2, 3, 12, 3, '#b89056'); p(3, 2, 10, 2, '#cca468');
-      p(4, 2, 8, 2, '#96281c'); p(5, 2, 6, 1, '#f0e6d2');
+      const topT = makeMiniTex('lectern_top');
+      const frontT = makeMiniTex('lectern_front');
+      const sideT = makeMiniTex('lectern_sides');
+      const baseT = makeMiniTex('lectern_base');
+      drawIsoSlab(ctx, baseT, sideT);
+      ctx.drawImage(frontT, 0, 0, 8, 12, 18, 18, 12, 18);
+      ctx.save();
+      ctx.transform(1.05, 0.35, -0.95, 0.55, 24, 9);
+      ctx.drawImage(topT, 0, 0, 16, 16);
+      ctx.restore();
     } else if (kind === 'hopper') {
-      const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-      p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');
-      p(4, 7, 8, 3, '#4c4e56'); p(6, 10, 4, 3, '#404248'); p(2, 3, 12, 1, '#787b84');
+      const hSide = makeMiniTex('hopper');
+      const hTop = makeMiniTex('hopper_top');
+      const hIn = makeMiniTex('hopper_inside');
+      // Isometric tapered hopper bowl + funnel + spout rendered from live Mojang / procedural hopper textures
+      ctx.save();
+      ctx.save(); ctx.transform(1.08, 0.54, -1.08, 0.54, 24, 5); ctx.drawImage(hTop, 0, 0, 16, 16); ctx.restore();
+      ctx.save(); ctx.transform(0.76, 0.38, -0.76, 0.38, 24, 8.5); ctx.drawImage(hIn, 0, 0, 16, 16); ctx.restore();
+      ctx.save(); ctx.transform(1.08, 0.54, 0, 0.45, 6.7, 13.6); ctx.drawImage(hSide, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.16)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+      ctx.save(); ctx.transform(1.08, -0.54, 0, 0.45, 24, 22.2); ctx.drawImage(hSide, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.32)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+      ctx.drawImage(hSide, 0, 0, 16, 16, 15, 27, 18, 7);
+      ctx.fillStyle = 'rgba(0,0,0,0.24)'; ctx.fillRect(24, 27, 9, 7);
+      ctx.drawImage(hSide, 0, 0, 16, 16, 20, 34, 8, 8);
+      ctx.fillStyle = 'rgba(0,0,0,0.28)'; ctx.fillRect(24, 34, 4, 8);
+      ctx.restore();
     } else if (kind.endsWith('_bed')) {
       const col = kind.slice(0, -4);
       drawIsoSlab(ctx, makeMiniTex(`bed_${col}_head_top`), makeMiniTex(`bed_${col}_side`));
