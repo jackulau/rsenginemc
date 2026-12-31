@@ -60,6 +60,7 @@ pub struct Timeline {
     pub initial_circuit: Circuit,
     pub version: MinecraftVersion,
     pub bedrock_seed: u64,
+    pub world_seed: Option<u64>,
     pub keyframe_interval: u64,
     pub keyframes: BTreeMap<u64, Simulator>,
     pub input_log: BTreeMap<u64, Vec<TimelineAction>>,
@@ -88,6 +89,7 @@ impl Timeline {
             initial_circuit: circuit,
             version,
             bedrock_seed: 0,
+            world_seed: None,
             keyframe_interval: interval,
             keyframes,
             input_log: BTreeMap::new(),
@@ -101,12 +103,26 @@ impl Timeline {
 
     pub fn with_bedrock_seed(mut self, seed: u64) -> Self {
         self.bedrock_seed = seed;
-        self.sim = Simulator::from_circuit_version(&self.initial_circuit, self.version)
+        self.rebuild_sim_from_seeds();
+        self
+    }
+
+    pub fn with_world_seed(mut self, seed: u64) -> Self {
+        self.world_seed = Some(seed);
+        self.rebuild_sim_from_seeds();
+        self
+    }
+
+    fn rebuild_sim_from_seeds(&mut self) {
+        let mut sim = Simulator::from_circuit_version(&self.initial_circuit, self.version)
             .with_events(true)
-            .with_bedrock_seed(seed);
+            .with_bedrock_seed(self.bedrock_seed);
+        if let Some(ws) = self.world_seed {
+            sim = sim.with_world_seed(ws);
+        }
+        self.sim = sim;
         self.keyframes.clear();
         self.keyframes.insert(0, self.sim.clone());
-        self
     }
 
     fn apply_action(sim: &mut Simulator, action: &TimelineAction) {
@@ -145,6 +161,17 @@ impl Timeline {
         }
     }
 
+    /// Apply any GT-0 actions already recorded in `self.input_log[0]` onto `self.sim` and sync branch 0
+    /// WITHOUT duplicating them into `self.input_log` (used by `timeline_open`).
+    pub fn apply_loaded_actions(&mut self) {
+        if let Some(acts0) = self.input_log.get(&0).cloned() {
+            for a in &acts0 {
+                Self::apply_action(&mut self.sim, a);
+            }
+        }
+        self.sync_active_branch_meta();
+    }
+
     fn sync_active_branch_meta(&mut self) {
         if let Some(br) = self.branches.get_mut(self.active_branch) {
             br.max_gt = self.max_gt;
@@ -159,11 +186,10 @@ impl Timeline {
         }
     }
 
-    fn store_keyframe(&mut self, gt: u64, sim: &Simulator) {
+    fn store_keyframe(&mut self, gt: u64, mut kf: Simulator) {
         if self.keyframes.contains_key(&gt) {
             return;
         }
-        let mut kf = sim.clone();
         kf.record_trace = false;
         kf.trace.clear();
         // Prevent O(T^2) memory growth by stripping historical event logs from cached keyframes!
@@ -208,7 +234,7 @@ impl Timeline {
             {
                 let gt = self.current_gt;
                 let sim_snap = self.sim.clone();
-                self.store_keyframe(gt, &sim_snap);
+                self.store_keyframe(gt, sim_snap);
             }
         }
         // Keep active sim event log bounded during very long interactive playback sessions
@@ -238,7 +264,7 @@ impl Timeline {
             {
                 let gt = self.current_gt;
                 let sim_snap = self.sim.clone();
-                self.store_keyframe(gt, &sim_snap);
+                self.store_keyframe(gt, sim_snap);
             }
             self.sync_active_branch_max_gt();
         } else if self.current_gt > self.max_gt {
@@ -267,6 +293,8 @@ impl Timeline {
             && !self.sim.has_furnaces
             && !self.sim.has_random_tickables
             && !self.sim.has_daylight_detectors
+            && self.sim.cached_spawners.is_empty()
+            && self.sim.sensor_hold_until.is_empty()
             && self.sim.entities.is_empty()
             && self.sim.chunk_tickets.is_empty()
         {
@@ -292,7 +320,8 @@ impl Timeline {
 
     /// Deterministically jump backward or forward to `target_gt` with zero drift!
     pub fn seek(&mut self, target_gt: u64) {
-        if target_gt == self.current_gt {
+        let is_mid_subtick = self.sim.subtick_stage != crate::sim::SubTickStage::Idle;
+        if target_gt == self.current_gt && !is_mid_subtick {
             return;
         }
         // Find nearest cached keyframe `<= target_gt`
@@ -302,8 +331,8 @@ impl Timeline {
             .next_back()
             .expect("keyframe 0 always exists");
 
-        // If moving forward and our current_gt is closer than the best keyframe, just step forward!
-        if target_gt > self.current_gt && self.current_gt >= kf_gt {
+        // If moving forward from a clean GT boundary and current_gt is closer than the best keyframe, just step forward!
+        if !is_mid_subtick && target_gt > self.current_gt && self.current_gt >= kf_gt {
             let delta = target_gt - self.current_gt;
             self.step(delta);
             return;
@@ -327,7 +356,7 @@ impl Timeline {
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                self.store_keyframe(cur, &sim);
+                self.store_keyframe(cur, sim.clone());
             }
         }
         self.sim = sim;
@@ -384,7 +413,7 @@ impl Timeline {
         if target_gt > 0 && target_gt % self.keyframe_interval == 0 {
             self.keyframes.remove(&target_gt);
             let sim_snap = self.sim.clone();
-            self.store_keyframe(target_gt, &sim_snap);
+            self.store_keyframe(target_gt, sim_snap);
         }
         self.sync_active_branch_meta();
         self.active_branch
@@ -437,7 +466,7 @@ impl Timeline {
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                self.store_keyframe(cur, &sim);
+                self.store_keyframe(cur, sim.clone());
             }
         }
         self.sim = sim;

@@ -79,6 +79,7 @@ pub enum TrialAssertion {
 pub struct TrialCase {
     pub name: String,
     pub seed: u64,
+    pub world_seed: Option<u64>,
     pub total_ticks: u64,
     pub actions: BTreeMap<u64, Vec<TimelineAction>>,
     pub assertions: Vec<TrialAssertion>,
@@ -475,8 +476,11 @@ fn run_single_trial_with_sim(
     trial: &TrialCase,
 ) -> TrialOutcome {
     sim.reset_from(base);
-    sim.record_events = true;
+    sim.record_events = false;
     sim.bedrock_rng_state = trial.seed;
+    if let Some(ws) = trial.world_seed {
+        sim.world_rng_state = ws;
+    }
     run_single_trial_inner(sim, trial)
 }
 
@@ -486,8 +490,10 @@ pub fn run_single_trial(
     trial: &TrialCase,
 ) -> TrialOutcome {
     let mut sim = Simulator::from_circuit_version(circuit, version)
-        .with_events(true)
         .with_bedrock_seed(trial.seed);
+    if let Some(ws) = trial.world_seed {
+        sim = sim.with_world_seed(ws);
+    }
     run_single_trial_inner(&mut sim, trial)
 }
 

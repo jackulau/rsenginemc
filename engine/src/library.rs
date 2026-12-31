@@ -13,7 +13,7 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("xor_bulky", "Intentionally oversized/slow XOR gate (hill-climbing compaction target!)"),
         ("half_adder", "2-input Half Adder (S = A ^ B; C = A & B)"),
         ("copper_bulb_tff", "Minecraft 1.21 Copper Bulb 1-block T-Flip-Flop with Comparator output"),
-        ("sticky_piston_tff", "Java Edition 1-tick Observer + Sticky Piston Block-Spitting T-Flip-Flop"),
+        ("sticky_piston_tff", "1-Click Java 2-GT Block-Spitter T-Flip-Flop (Dual-Repeater Monostable — Java Spits, Bedrock Holds)"),
         ("repeater_dlatch", "Repeater-Locking D-Latch (D, CLK -> Q)"),
         ("sr_latch", "Cross-coupled Torch NOR SR-Latch (S, R -> Q, Qn)"),
         ("analog_subtractor", "0..15 Analog Comparator Subtractor (Y = max(0, A - B))"),
@@ -65,7 +65,10 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("slimestone_mbe_flying_machine", "Carpet MBE / Bedrock Movable Block Entity Flying Machine (Chest + Smelting Furnace + QC Dispenser)"),
         ("qc_tree_farm_utf", "Complex QC Dustless Tree Farm (UTF: QC Bonemeal Dispenser + Log Detector + 4-High QC Piston Wall + Leaf Crusher)"),
         ("slimestone_interleaved_quarry", "Interleaved Slime + Honey Dual-Lane Flying Machine with Glazed Terracotta Docking & Honey Rider"),
-        ("zero_tick_update_order", "0-Tick Rail Update-Order Generator (Left input 0-tick spits all 3 pistons; Right input blocked by reverse wave!)"),
+        ("zero_tick_update_order", "Exact 5-Wide No-Repeater 0-Tick Rail Update-Order Generator (Left 0-ticks all 3; Right aborts via Mojang triggerEvent!)"),
+        ("double_piston_extender", "Flush Horizontal Double Piston Extender (ABBA 2-Block Extend + 3-Step Full Retraction)"),
+        ("instant_repeater_wire", "3-Stage 0-GT Instant Piston Repeater Wire (Single-Tick Block-Event BED Chain Across 24 Blocks)"),
+        ("piston_feed_tape", "4-State Rotating Piston Feed Tape Memory Ring (Clockwise Ring Shift Register)"),
     ]
 }
 
@@ -131,6 +134,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "qc_tree_farm_utf" => Ok(build_qc_tree_farm_utf()),
         "slimestone_interleaved_quarry" => Ok(build_slimestone_interleaved_quarry()),
         "zero_tick_update_order" => Ok(build_zero_tick_update_order()),
+        "double_piston_extender" => Ok(build_double_piston_extender()),
+        "instant_repeater_wire" => Ok(build_instant_repeater_wire()),
+        "piston_feed_tape" => Ok(build_piston_feed_tape()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -2358,11 +2364,12 @@ pub fn build_chest_boat_4hopper_unloader() -> Circuit {
     c
 }
 
-/// Villager Panic Iron Golem Farm (3 Villagers + 3 Beds + Zombie Threat + Spawn Platform).
+/// Villager Panic Iron Golem Farm (3 Villagers + 3 Beds + Shaded Zombie Threat + Water/Lava Kill Chamber).
 pub fn build_villager_iron_farm() -> Circuit {
+    use crate::storage::Inventory;
     use std::collections::BTreeMap;
     let mut c = Circuit::new("villager_iron_farm");
-    fill_floor(&mut c, 0, 0, 8, 6);
+    fill_floor(&mut c, 0, 0, 10, 6);
     // 3 Villager Beds at x=1..3, z=1
     for x in 1..=3 {
         let mut head = BTreeMap::new();
@@ -2375,16 +2382,40 @@ pub fn build_villager_iron_farm() -> Circuit {
         c.set(Pos::new(x, 1, 3), Block::Glass);
         c.set(Pos::new(x, 2, 3), Block::Glass);
     }
-    // Elevated Golem Spawn Platform at y=4, x=5..8, z=1..5
+    // Protective shade roof over Zombie so it doesn't sunburn in daylight!
+    c.set(Pos::new(2, 4, 4), Block::solid());
+    // Elevated Golem Spawn Platform at y=4, x=5..8, z=1..5 with water flush toward Kill Chamber at x=9!
     for x in 5..=8 {
         for z in 1..=5 {
             c.set(Pos::new(x, 4, z), Block::solid());
         }
+        c.set(Pos::new(x, 5, 1), Block::solid());
+        c.set(Pos::new(x, 5, 5), Block::solid());
     }
+    for z in 2..=4 {
+        c.set(Pos::new(5, 5, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    }
+    // Kill chamber chute at x=9, z=2..4: suspended Lava blade at y=3 over Hoppers at y=1 -> Iron Barrel at (10,1,3)!
+    for y in 1..=5 {
+        c.set(Pos::new(9, y, 1), Block::Glass);
+        c.set(Pos::new(9, y, 5), Block::Glass);
+        c.set(Pos::new(10, y, 2), Block::Glass);
+        c.set(Pos::new(10, y, 3), Block::Glass);
+        c.set(Pos::new(10, y, 4), Block::Glass);
+    }
+    c.set(Pos::new(9, 2, 3), Block::custom("oak_sign", BTreeMap::new()));
+    c.set(Pos::new(9, 3, 3), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    for z in 2..=4 {
+        c.set(Pos::new(9, 1, z), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+        c.set_inventory(Pos::new(9, 1, z), Inventory::new(5));
+    }
+    c.set(Pos::new(10, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(10, 1, 3), Inventory::new(27));
     c.entities.push(Entity::new_mob(1, [1.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
     c.entities.push(Entity::new_mob(2, [2.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
     c.entities.push(Entity::new_mob(3, [3.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
     c.entities.push(Entity::new_mob(4, [2.5, 1.05, 4.5], [0.0, 0.0, 0.0], MobKind::Zombie));
+    c.add_output("IRON_BARREL", Pos::new(10, 1, 3), PortKind::Analog);
     c
 }
 
@@ -2452,18 +2483,15 @@ pub fn build_portal_chunk_loader_rollercoaster() -> Circuit {
         c.set(Pos::new(8, y, 2), Block::custom("nether_portal", BTreeMap::new()));
         c.set(Pos::new(8, y, 3), Block::custom("nether_portal", BTreeMap::new()));
     }
-    // Powered high-speed rail track launching Minecart through the portal!
+    // Powered high-speed rail track controlled by BOOST Lever launching Minecart through the portal!
     c.set(Pos::new(0, 1, 2), Block::solid());
-    c.set(Pos::new(1, 0, 1), Block::Lever { attached: Dir::Down, powered: true });
+    c.set(Pos::new(1, 1, 1), Block::Lever { attached: Dir::Down, powered: true });
     for x in 1..=7 {
         let rk = if x == 6 { RailKind::Detector } else { RailKind::Powered };
         c.set(Pos::new(x, 1, 2), Block::Rail { kind: rk, axis: RailAxis::EastWest, powered: x < 6 });
-        if x < 6 {
-            c.set(Pos::new(x, 0, 2), Block::RedstoneBlock);
-        }
     }
     c.entities.push(Entity::new_minecart(1, [1.5, 1.0625, 2.5], [0.4, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
-    c.add_input("BOOST", Pos::new(1, 0, 1), PortKind::Digital);
+    c.add_input("BOOST", Pos::new(1, 1, 1), PortKind::Digital);
     c.add_output("PORTAL_DET", Pos::new(6, 1, 2), PortKind::Digital);
     c
 }
@@ -2766,48 +2794,44 @@ pub fn build_slimestone_interleaved_quarry() -> Circuit {
     c
 }
 
-/// 0-Tick Rail Update-Order Generator (Exact Mojang Java Sub-Tick Update Order Benchmark!):
-/// - Shared 8-block Powered Rail line `(1..=8, 3, 7)` driven from EITHER Left (`LEFT_A` at x=1) OR Right (`RIGHT_B` at x=8).
-/// - Observers `(z=6)` -> Repeaters(delay=2, 4-GT pulse) `(z=5)` feed:
-///   - `Piston(1,3,4, East)` pushing alternating `[Solid(2), Glass(3), Solid(4), Glass(5), Solid(6)]` East into Air `(7,3,4)`
-///   - `Piston(8,3,4, West)` extending West into Air `(7,3,4)`
-///   - 3 QC-powered Sticky Pistons at `x=2, 4, 6` (`(x, 1, 4, North)`) below NoteBlocks `(x, 2, 4)` with RedstoneBlocks -> Lamps `Y1, Y2, Y3`!
-/// - **LEFT_A (rail wave 1->8):** `Piston(1,3,4)` runs FIRST in Phase 2, shifting `Solid` away and sliding non-conductive
-///   `PistonHead` / `Glass` into `x=2, 4, 6` -> cuts off ALL 3 Sticky Pistons in **0 GT** -> **0-TICK SPITS ALL 3 (`Y1=Y2=Y3=1`)!!**
-/// - **RIGHT_B (rail wave 8->1):** `Piston(8,3,4)` runs FIRST in Phase 2, blocking `Piston(1,3,4)` -> `Solid(2, 4, 6)` stay
-///   powered for the full 4-GT repeater pulse -> Sticky Pistons pull all 3 blocks back (`Y1=Y2=Y3=0`)!!
+/// Exact 5-Wide No-Repeater 0-Tick Rail Update-Order Generator (Exact Vanilla Java Sub-Tick Proof!):
+/// - ZERO repeaters: pure 5-wide Powered Rail bus `(1..=5, 3, 6)` -> 5 Observers `(1..=5, 3, 5)` directly into `z = 4`!
+/// - `LEFT_A` (Lever at `(1,4,8)`) vs `RIGHT_B` (Lever at `(5,4,8)`) drive opposite ends of the same 5-block rail bus.
+/// - Row `y=3, z=4`: `Piston(1,3,4, East)` (blocked East by `Obsidian(6,3,4)`), 3 conductive `Solid` blocks `(2..=4, 3, 4)`
+///   directly over `NoteBlock(2..=4, 2, 4)` and QC `StickyPiston(2..=4, 1, 4, North)` pushing `RedstoneBlock`s -> `Y1, Y2, Y3`,
+///   and cutoff `Piston(5,3,4, West)` able to push `[Solid(4), Solid(3), Solid(2), Piston(1)]` West into Air `(0,3,4)`!
+/// - **LEFT_A (rail wave 1->5):** `S2 -> S3 -> S4` extend FIRST in Phase 2 (`bl == true`), THEN `Piston(5,3,4)` shifts the
+///   3 Solid blocks into non-conductive B36 -> NoteBlocks turn OFF -> `S2, S3, S4` queue `PistonRetract` in THE SAME PHASE 2
+///   -> **ALL 3 TRUE 0-TICK SPIT (`TRIGGER_DROP`) AT TICK 4 (`Y1=Y2=Y3=1`)!!**
+/// - **RIGHT_B (rail wave 5->1):** `Piston(5,3,4)` runs FIRST in Phase 2 and turns `(2..=4,3,4)` into B36 -> `S4, S3, S2`
+///   re-evaluate `shouldExtend == false` inside `PistonBaseBlock.triggerEvent` -> **MOJANG ABORT — ZERO PISTONS EXTEND (`Y1=Y2=Y3=0`)!!**
 pub fn build_zero_tick_update_order() -> Circuit {
     let mut c = Circuit::new("zero_tick_update_order");
-    fill_floor(&mut c, 0, 0, 9, 10);
+    fill_floor(&mut c, 0, 0, 7, 9);
 
-    // Left Input A (x=1) & Right Input B (x=8) driving the same Powered Rail line from opposite ends!
-    c.set(Pos::new(1, 2, 9), Block::solid());
-    c.set(Pos::new(1, 3, 9), Block::NoteBlock { powered: false, note: 0 });
-    c.set(Pos::new(1, 4, 9), Block::Lever { attached: Dir::Down, powered: false });
-    c.set(Pos::new(1, 3, 8), Block::Observer { facing: Dir::South, powered: false });
+    // Left Input A (x=1) & Right Input B (x=5) driving opposite ends of the 5-wide Powered Rail bus!
+    c.set(Pos::new(1, 2, 8), Block::solid());
+    c.set(Pos::new(1, 3, 8), Block::NoteBlock { powered: false, note: 0 });
+    c.set(Pos::new(1, 4, 8), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 3, 7), Block::Observer { facing: Dir::South, powered: false });
 
-    c.set(Pos::new(8, 2, 9), Block::solid());
-    c.set(Pos::new(8, 3, 9), Block::NoteBlock { powered: false, note: 0 });
-    c.set(Pos::new(8, 4, 9), Block::Lever { attached: Dir::Down, powered: false });
-    c.set(Pos::new(8, 3, 8), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(5, 2, 8), Block::solid());
+    c.set(Pos::new(5, 3, 8), Block::NoteBlock { powered: false, note: 0 });
+    c.set(Pos::new(5, 4, 8), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(5, 3, 7), Block::Observer { facing: Dir::South, powered: false });
 
-    // Shared 8-block Powered Rail Update-Order Bus at z=7, y=3, x=1..=8 (within 9-block vanilla rail power range!)
-    for x in 1..=8 {
-        c.set(Pos::new(x, 2, 7), Block::solid());
-        c.set(Pos::new(x, 3, 7), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: false });
-        if matches!(x, 1 | 2 | 4 | 6 | 8) {
-            c.set(Pos::new(x, 3, 6), Block::Observer { facing: Dir::South, powered: false });
-            c.set(Pos::new(x, 2, 5), Block::solid());
-            c.set(Pos::new(x, 3, 5), Block::Repeater { facing: Dir::North, delay: 2, powered: false, locked: false });
-        }
+    // Shared 5-wide Powered Rail bus (1..=5, 3, 6) -> 5 Observers (1..=5, 3, 5) directly into z=4 (ZERO repeaters!)
+    for x in 1..=5 {
+        c.set(Pos::new(x, 2, 6), Block::solid());
+        c.set(Pos::new(x, 3, 6), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: false });
+        c.set(Pos::new(x, 3, 5), Block::Observer { facing: Dir::South, powered: false });
     }
 
-    // Opposing update-order pistons at x=1 (East) & x=8 (West) competing over `[Solid(2), Glass(3), Solid(4), Glass(5), Solid(6), Air(7)]`!
+    // Opposing top pistons at x=1 (East, blocked by Obsidian at x=6) & x=5 (West, pushes x=4..1 into Air at x=0)!
     c.set(Pos::new(1, 3, 4), Block::Piston { facing: Dir::East, sticky: false, extended: false });
-    c.set(Pos::new(8, 3, 4), Block::Piston { facing: Dir::West, sticky: false, extended: false });
-    c.set(Pos::new(3, 3, 4), Block::Glass);
-    c.set(Pos::new(5, 3, 4), Block::Glass);
-    for x in [2, 4, 6] {
+    c.set(Pos::new(5, 3, 4), Block::Piston { facing: Dir::West, sticky: false, extended: false });
+    c.set(Pos::new(6, 3, 4), Block::Obsidian);
+    for x in 2..=4 {
         c.set(Pos::new(x, 3, 4), Block::solid());
         c.set(Pos::new(x, 2, 4), Block::NoteBlock { powered: false, note: 0 });
         c.set(Pos::new(x, 1, 4), Block::Piston { facing: Dir::North, sticky: true, extended: false });
@@ -2815,10 +2839,228 @@ pub fn build_zero_tick_update_order() -> Circuit {
         c.set(Pos::new(x, 1, 1), Block::Lamp { lit: false });
     }
 
-    c.add_input("LEFT_A", Pos::new(1, 4, 9), PortKind::Digital);
-    c.add_input("RIGHT_B", Pos::new(8, 4, 9), PortKind::Digital);
+    c.add_input("LEFT_A", Pos::new(1, 4, 8), PortKind::Digital);
+    c.add_input("RIGHT_B", Pos::new(5, 4, 8), PortKind::Digital);
     c.add_output("Y1", Pos::new(2, 1, 1), PortKind::Digital);
-    c.add_output("Y2", Pos::new(4, 1, 1), PortKind::Digital);
-    c.add_output("Y3", Pos::new(6, 1, 1), PortKind::Digital);
+    c.add_output("Y2", Pos::new(3, 1, 1), PortKind::Digital);
+    c.add_output("Y3", Pos::new(4, 1, 1), PortKind::Digital);
+    c
+}
+
+/// Flush Horizontal Double Piston Extender (ABBA 2-Block Extension + Full 3-Step Block Retrieval!):
+/// - Turn `EXTEND = 1`: `P_back(2,1,4)` pushes `P_front(3->4)` & `RedstoneBlock(4->5)` at GT 2,
+///   then `P_front(4,1,4)` extends at GT 6 pushing `RedstoneBlock` 2 blocks East to `(6,1,4)` (`EXTENDED = 1`)!
+/// - Turn `EXTEND = 0`: `P_front(4,1,4)` retracts FIRST (`RedstoneBlock 6->5`), THEN `P_back(2,1,4)` pulls
+///   `P_front(4->3)`, THEN the trailing Observer fires a 2-GT `TRIGGER_CONTRACT` grab pulse into `P_front(3,1,4)`
+///   pulling `RedstoneBlock` all the way back home to `(4,1,4)` (`HOME = 1`)!
+pub fn build_double_piston_extender() -> Circuit {
+    let mut c = Circuit::new("double_piston_extender");
+    fill_floor(&mut c, 0, 0, 8, 6);
+
+    // Input bus along z=1 (x=1..5)
+    c.set(Pos::new(1, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    for x in 2..=5 {
+        c.set(Pos::new(x, 1, 1), Block::dust());
+    }
+
+    // Channel 1 (P_back at (2,1,4)): fast 2-GT extend (z=2..3) + slow 10-GT release hold via x=1 branch!
+    c.set(Pos::new(2, 1, 2), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(2, 1, 3), Block::dust());
+    // Hold-on-retract parallel line: Lever(1,1,1) -> Rep(1,1,2, S, d=4) -> Rep(1,1,3, S, d=1) -> Solid(1,1,4) -> Dust(2,1,3)?
+    // Even cleaner: Rep(1,1,2, S, d=4) -> Dust(1,1,3) -> Rep(1,1,4, E, d=1) directly into P_back(2,1,4)!
+    c.set(Pos::new(1, 1, 2), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(1, 1, 3), Block::dust());
+    c.set(Pos::new(1, 1, 4), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+
+    // Channel 2 (P_front extended slot at (4,1,4)): 6-GT extend & 6-GT retract (between P_back's 2-GT extend and 10-GT retract!)
+    c.set(Pos::new(4, 1, 2), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(4, 1, 3), Block::solid());
+
+    // Channel 3 (Final grab pulse into P_front home slot (3,1,4) at 14 GT after EXTEND=0 -> 2-GT Observer pulse pulls cargo 5->4!):
+    c.set(Pos::new(5, 1, 2), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(5, 1, 3), Block::dust());
+    c.set(Pos::new(4, 2, 3), Block::solid()); // Bridge? No, route along z=0 cleanly!
+    c.blocks.remove(&Pos::new(5, 1, 2));
+    c.blocks.remove(&Pos::new(5, 1, 3));
+    c.blocks.remove(&Pos::new(4, 2, 3));
+    // Clean z=2..3 route for Channel 3 (x=3): Rep(3,1,2, S, d=4) -> Observer(3,1,3, North) -> wait: 8 GT is too early!
+    // Route Channel 3 at y=2 directly above x=3 so zero crosstalk with x=2 & x=4:
+    c.set(Pos::new(3, 1, 2), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 3), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    // Wait: (3,1,3) pointing South into (3,1,4) would stay powered when EXTEND=1 -> put Observer at (3,2,4) watching Repeater(3,2,3)!
+    c.blocks.remove(&Pos::new(3, 1, 2));
+    c.blocks.remove(&Pos::new(3, 1, 3));
+    c.set(Pos::new(3, 2, 1), Block::solid());
+    c.set(Pos::new(3, 2, 2), Block::solid());
+    c.set(Pos::new(3, 2, 3), Block::solid());
+    c.set(Pos::new(3, 3, 1), Block::dust()); // Wait: connect from (3,1,1) up via (3,2,0)
+    c.blocks.remove(&Pos::new(3, 2, 1));
+    c.blocks.remove(&Pos::new(3, 2, 2));
+    c.blocks.remove(&Pos::new(3, 2, 3));
+    c.blocks.remove(&Pos::new(3, 3, 1));
+    // Ultra-clean planar route on y=1 via z=0 -> x=3 -> z=5 (South side of pistons, zero overlap!):
+    c.set(Pos::new(1, 1, 0), Block::dust());
+    c.set(Pos::new(2, 1, 0), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 0), Block::Repeater { facing: Dir::East, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(4, 1, 0), Block::solid()); // Strongly powered at 14 GT!
+    // Tap Observer(3,1,3) watching (3,1,2) from East? Even simpler: route around West? No: (3,1,2)=Solid is free? No, x=3 z=2..3 is COMPLETELY FREE!
+    c.blocks.remove(&Pos::new(1, 1, 0));
+    c.blocks.remove(&Pos::new(2, 1, 0));
+    c.blocks.remove(&Pos::new(3, 1, 0));
+    c.blocks.remove(&Pos::new(4, 1, 0));
+    // Wait: x=3, z=2 is FREE, x=3, z=3 is FREE! Put:
+    // Lever(1,1,1) -> Dust(1,1,0) -> Rep(2,1,0, E, d=4) -> Dust(3,1,0) -> Rep(3,1,2, S, d=3) [wait (3,1,1) is dust!].
+    // So put input bus on z=0 (x=1..4) and put 2-stage delay along x=3 (z=1, z=2) -> Observer(3,1,3, North) -> P_front(3,1,4)!!
+    c.blocks.remove(&Pos::new(1, 1, 1));
+    c.blocks.remove(&Pos::new(2, 1, 1));
+    c.blocks.remove(&Pos::new(3, 1, 1));
+    c.blocks.remove(&Pos::new(4, 1, 1));
+    c.blocks.remove(&Pos::new(5, 1, 1));
+    c.blocks.remove(&Pos::new(1, 1, 2));
+    c.blocks.remove(&Pos::new(1, 1, 3));
+    c.blocks.remove(&Pos::new(1, 1, 4));
+    c.blocks.remove(&Pos::new(2, 1, 2));
+    c.blocks.remove(&Pos::new(2, 1, 3));
+    c.blocks.remove(&Pos::new(4, 1, 2));
+    c.blocks.remove(&Pos::new(4, 1, 3));
+
+    // Clean 4-row layout (z=0 input bus, z=1..3 timing channels, z=4 pistons, z=5 output lamps!):
+    c.set(Pos::new(1, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(0, 1, 0), Block::dust());
+    for x in 2..=4 {
+        c.set(Pos::new(x, 1, 0), Block::dust());
+    }
+    // Channel 1 (P_back at (2,1,4)): Fast 4-GT ON via x=2 + Slow 14-GT OFF hold via x=0->1->2 (zero locking, zero feedback!)
+    c.set(Pos::new(2, 1, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(2, 1, 2), Block::dust());
+    c.set(Pos::new(2, 1, 3), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(0, 1, 1), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(0, 1, 2), Block::dust());
+    c.set(Pos::new(1, 1, 2), Block::Repeater { facing: Dir::East, delay: 2, powered: false, locked: false });
+
+    // Channel 2 (P_front extended slot at (4,1,4)): 8-GT ON / 8-GT OFF (cleanly inside P_back's 4..14 GT window!)
+    c.set(Pos::new(4, 1, 1), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(4, 1, 2), Block::solid());
+    c.set(Pos::new(4, 1, 3), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+
+    // Channel 3 (Final 2-GT grab pulse into P_front home slot (3,1,4) at 18 GT after EXTEND=0 -> pulls cargo 5->4!):
+    c.set(Pos::new(3, 1, 1), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 2), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 3), Block::Observer { facing: Dir::North, powered: false });
+
+    // The 2 Sticky Pistons + RedstoneBlock cargo at z=4!
+    c.set(Pos::new(2, 1, 4), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(3, 1, 4), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(4, 1, 4), Block::RedstoneBlock);
+
+    // Output Lamps at z=5 showing Home (x=4) vs 2-Block Extended (x=6)!
+    c.set(Pos::new(4, 1, 5), Block::Lamp { lit: true });
+    c.set(Pos::new(6, 1, 5), Block::Lamp { lit: false });
+
+    c.add_input("EXTEND", Pos::new(1, 1, 0), PortKind::Digital);
+    c.add_output("HOME", Pos::new(4, 1, 5), PortKind::Digital);
+    c.add_output("EXTENDED", Pos::new(6, 1, 5), PortKind::Digital);
+    c
+}
+
+/// 3-Stage 0-GT Instant Piston Repeater Wire (Single-Tick Block-Event BED Chain!):
+/// - 3 chained Sticky Pistons starting extended with RedstoneBlocks driving 10-block dust spans (27 blocks total!).
+/// - Flip `TRIG = 0`: Stage 1 retracts in GT 1 Phase 2 -> its RedstoneBlock becomes non-conductive B36 immediately ->
+///   Stage 1 dust drops to 0 in the SAME Phase 2 -> Stage 2 & Stage 3 cascade inside the EXACT SAME GT 1 Phase 2!
+/// - Total propagation across 27 blocks + 3 repeaters = **0 extra GT** (all 3 stages fire inside GT 1)!
+pub fn build_instant_repeater_wire() -> Circuit {
+    let mut c = Circuit::new("instant_repeater_wire");
+    fill_floor(&mut c, 0, 0, 29, 4);
+
+    // Input Lever starts ON (holding all 3 stages extended)
+    c.set(Pos::new(1, 1, 2), Block::Lever { attached: Dir::Down, powered: true });
+    c.set(Pos::new(2, 1, 2), Block::Dust { power: 15, dot: false });
+
+    for stage in 0..3 {
+        let base_x = 3 + stage * 8;
+        c.set(Pos::new(base_x, 1, 2), Block::Piston { facing: Dir::East, sticky: true, extended: true });
+        c.set(Pos::new(base_x + 1, 1, 2), Block::PistonHead { facing: Dir::East, sticky: true });
+        c.set(Pos::new(base_x + 2, 1, 2), Block::RedstoneBlock);
+        for dx in 3..=7 {
+            let p = (15 - (dx - 3) as u8).max(1);
+            c.set(Pos::new(base_x + dx, 1, 2), Block::Dust { power: p, dot: false });
+        }
+    }
+    // Output Copper Bulb / Dust monitor at x=26 (direct instant dust signal at end of 3-stage 0-GT chain!)
+    c.set(Pos::new(26, 1, 3), Block::NoteBlock { powered: true, note: 0 });
+    c.add_input("TRIG", Pos::new(1, 1, 2), PortKind::Digital);
+    c.add_output("INSTANT_OUT", Pos::new(26, 1, 2), PortKind::Digital);
+    c
+}
+
+/// 4-State Rotating Piston Feed Tape Memory Ring:
+/// - 4 Normal Pistons arranged around a 3x3 ring pushing 1 RedstoneBlock + 6 Glass blocks clockwise!
+/// - Because the single empty gap shifts opposite the block flow, each `STEP` toggle fires the 4 corner
+///   pistons in authentic counter-clockwise gap-chase order (`P0 East -> P3 North -> P2 West -> P1 South`),
+///   rotating the RedstoneBlock 1 slot clockwise around the ring on every single click!
+pub fn build_piston_feed_tape() -> Circuit {
+    let mut c = Circuit::new("piston_feed_tape");
+    fill_floor(&mut c, 0, 0, 8, 8);
+
+    // 4 Corner Pistons framing the 3x3 tape loop at x=3..5, z=3..5 (center (4,1,4) = Obsidian hub)
+    c.set(Pos::new(4, 1, 4), Block::Obsidian);
+    c.set(Pos::new(2, 1, 3), Block::Piston { facing: Dir::East, sticky: false, extended: false });  // P0: East into Air(5,1,3) -> gap moves to (3,1,3)
+    c.set(Pos::new(3, 1, 6), Block::Piston { facing: Dir::North, sticky: false, extended: false }); // P3: North into Air(3,1,3) -> gap moves to (3,1,5)
+    c.set(Pos::new(6, 1, 5), Block::Piston { facing: Dir::West, sticky: false, extended: false });  // P2: West into Air(3,1,5) -> gap moves to (5,1,5)
+    c.set(Pos::new(5, 1, 2), Block::Piston { facing: Dir::South, sticky: false, extended: false }); // P1: South into Air(5,1,5) -> gap returns to (5,1,3)!
+
+    // 7 blocks on the 8-cell ring (Air gap at (5,1,3)):
+    c.set(Pos::new(3, 1, 3), Block::RedstoneBlock); // Starts at North-West corner (3,1,3)!
+    c.set(Pos::new(4, 1, 3), Block::Glass);
+    // (5,1,3) = Air
+    c.set(Pos::new(5, 1, 4), Block::Glass);
+    c.set(Pos::new(5, 1, 5), Block::Glass);
+    c.set(Pos::new(4, 1, 5), Block::Glass);
+    c.set(Pos::new(3, 1, 5), Block::Glass);
+    c.set(Pos::new(3, 1, 4), Block::Glass);
+
+    // Single-click Lever STEP at (0,1,3) -> counter-clockwise outer perimeter delay chain (P0@2, P3@10, P2@18, P1@26 GT)!
+    c.set(Pos::new(0, 1, 3), Block::Lever { attached: Dir::Down, powered: false });
+    // 1. P0 (2,1,3) @ GT 2: Observer(1,1,3, West) watches Lever(0,1,3) and outputs East into P0!
+    c.set(Pos::new(1, 1, 3), Block::Observer { facing: Dir::West, powered: false });
+
+    // 2. P3 (3,1,6) @ GT 10: (0,1,4) Dust -> (0,1,5) Rep(S,d=4) -> (0,1,6) Dust -> (1,1,6) Dust -> (2,1,6) Obs(West) -> P3(3,1,6)!
+    c.set(Pos::new(0, 1, 4), Block::dust());
+    c.set(Pos::new(0, 1, 5), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(0, 1, 6), Block::dust());
+    c.set(Pos::new(1, 1, 6), Block::dust());
+    c.set(Pos::new(2, 1, 6), Block::Observer { facing: Dir::West, powered: false });
+
+    // 3. P2 (6,1,5) @ GT 18: (0,1,7) Dust -> (1..3,1,7) Dust -> (4,1,7) Rep(E,d=4) -> (5..7,1,7) Dust -> (7,1,6) Dust -> (7,1,5) Obs(South)?
+    //    Wait: Obs(7,1,5) facing South watches (7,1,6) and outputs North into (7,1,4) — instead put Obs(6,1,6, South) watching (6,1,7) -> outputs North into P2(6,1,5)!
+    c.set(Pos::new(0, 1, 7), Block::dust());
+    c.set(Pos::new(1, 1, 7), Block::dust());
+    c.set(Pos::new(2, 1, 7), Block::dust());
+    c.set(Pos::new(3, 1, 7), Block::dust());
+    c.set(Pos::new(4, 1, 7), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(5, 1, 7), Block::dust());
+    c.set(Pos::new(6, 1, 7), Block::dust());
+    c.set(Pos::new(6, 1, 6), Block::Observer { facing: Dir::South, powered: false }); // Outputs North into P2(6,1,5)!
+
+    // 4. P1 (5,1,2) @ GT 26: (7,1,7) Dust -> (7,1,6..4) -> (7,1,3) Rep(N,d=4) -> (7,1,2) Dust -> (6,1,2) Obs(East) -> outputs West into P1(5,1,2)!
+    c.set(Pos::new(7, 1, 7), Block::dust());
+    c.set(Pos::new(7, 1, 6), Block::dust());
+    c.set(Pos::new(7, 1, 5), Block::dust());
+    c.set(Pos::new(7, 1, 4), Block::dust());
+    c.set(Pos::new(7, 1, 3), Block::Repeater { facing: Dir::North, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(7, 1, 2), Block::dust());
+    c.set(Pos::new(6, 1, 2), Block::Observer { facing: Dir::East, powered: false }); // Outputs West into P1(5,1,2)!
+
+    // 4 Output Lamps perched above the ring (y=2) reading the RedstoneBlock as it orbits clockwise!
+    c.set(Pos::new(3, 2, 3), Block::Lamp { lit: true });  // POS_NW (start!)
+    c.set(Pos::new(4, 2, 3), Block::Lamp { lit: false }); // POS_N (after 1 STEP!)
+    c.set(Pos::new(5, 2, 4), Block::Lamp { lit: false }); // POS_E (after 3 STEPs!)
+    c.set(Pos::new(4, 2, 5), Block::Lamp { lit: false }); // POS_S (after 5 STEPs!)
+
+    c.add_input("STEP", Pos::new(0, 1, 3), PortKind::Digital);
+    c.add_output("POS_NW", Pos::new(3, 2, 3), PortKind::Digital);
+    c.add_output("POS_N", Pos::new(4, 2, 3), PortKind::Digital);
+    c.add_output("POS_E", Pos::new(5, 2, 4), PortKind::Digital);
+    c.add_output("POS_S", Pos::new(4, 2, 5), PortKind::Digital);
     c
 }

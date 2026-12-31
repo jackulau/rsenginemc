@@ -2360,7 +2360,7 @@ pub fn optimize_tnt_cannon(
         .collect();
 
     let eval_cannon = |c: &Circuit| -> (f64, [f64; 3], usize) {
-        let mut sim = Simulator::from_circuit(c).with_events(true);
+        let mut sim = Simulator::from_circuit(c);
         let _ = sim.set_input(fire_port, 1);
         sim.step_ticks(4);
         let _ = sim.set_input(fire_port, 0);

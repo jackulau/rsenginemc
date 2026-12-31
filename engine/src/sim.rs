@@ -1,4 +1,12 @@
 use std::cmp::Ordering;
+macro_rules! trace_sim {
+    ($self:expr, $phase:expr, $pos:expr, $kind:expr, $detail:expr, $causes:expr $(,)?) => {
+        if $self.record_trace {
+            $self.push_trace($phase, $pos, $kind, $detail, $causes);
+        }
+    };
+}
+
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::hash::{Hash, Hasher};
 
@@ -588,6 +596,12 @@ impl Simulator {
         self
     }
 
+    /// Pin the deterministic SplitMix64 world RNG seed (Dispenser/Dropper slot choice, random ticks, sapling growth, etc.).
+    pub fn with_world_seed(mut self, seed: u64) -> Self {
+        self.world_rng_state = seed;
+        self
+    }
+
     fn next_rand_u64(&mut self) -> u64 {
         let mut z = self.bedrock_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         self.bedrock_rng_state = z;
@@ -1029,7 +1043,10 @@ impl Simulator {
         if !self.tick_queue.is_empty() || !self.block_events.is_empty() || !self.pending_vibrations.is_empty() {
             return false;
         }
-        if self.has_moving_pistons {
+        if self.has_moving_pistons
+            || !self.sensor_hold_until.is_empty()
+            || !self.cached_spawners.is_empty()
+        {
             return false;
         }
         // Moving physics entities (falling sand, primed TNT, flying projectiles, rolling minecarts, burning mobs) keep simulation active!
@@ -1349,7 +1366,7 @@ impl Simulator {
             }
         }
         if changed {
-            self.push_trace(
+            trace_sim!(self, 
                 0,
                 pos,
                 "input",
@@ -1364,7 +1381,7 @@ impl Simulator {
     }
 
     pub fn trigger_block_update(&mut self, pos: Pos) {
-        self.push_trace(0, pos, "update", "manual block update", vec![]);
+        trace_sim!(self, 0, pos, "update", "manual block update", vec![]);
         self.propagate_instant(&[pos], true);
     }
 
@@ -1386,7 +1403,7 @@ impl Simulator {
             self.blocks.insert(pos, blk);
         }
         self.dust_graph_dirty = true;
-        self.push_trace(0, pos, "edit", detail, vec![]);
+        trace_sim!(self, 0, pos, "edit", detail, vec![]);
         let mut changed = vec![pos];
         if is_break {
             // Removing a strong emitter updates its formerly strongly powered block (while removing a RedstoneBlock stays BUD-safe!).
@@ -1444,7 +1461,7 @@ impl Simulator {
             if let Some(bmut) = self.blocks.get_mut(&pos) {
                 sync_block_from_inventory(bmut, inv);
             }
-            self.push_trace(
+            trace_sim!(self, 
                 0,
                 pos,
                 "insert_item",
@@ -1473,7 +1490,7 @@ impl Simulator {
             alive: true,
         });
         let bp = Pos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
-        self.push_trace(0, bp, "spawn_item", format!("{}x {}", count, item), vec![]);
+        trace_sim!(self, 0, bp, "spawn_item", format!("{}x {}", count, item), vec![]);
         id
     }
 
@@ -1490,7 +1507,7 @@ impl Simulator {
             _ => entity.kind_name().to_string(),
         };
         self.entities.push(entity);
-        self.push_trace(0, bp, "spawn_entity", desc, vec![]);
+        trace_sim!(self, 0, bp, "spawn_entity", desc, vec![]);
         let s_ch = update_entity_sensors(&mut self.blocks, &self.entities);
         if !s_ch.is_empty() {
             self.propagate_instant(&s_ch, true);
@@ -1565,14 +1582,15 @@ impl Simulator {
         due_now.clear();
         while let Some(top) = self.tick_queue.peek() {
             if top.trigger_gt <= self.gt {
-                due_now.push(self.tick_queue.pop().unwrap());
+                let t = self.tick_queue.pop().unwrap();
+                self.pending_ticks.remove(&(t.pos, t.kind));
+                due_now.push(t);
             } else {
                 break;
             }
         }
         for i in 0..due_now.len() {
             let tick = due_now[i].clone();
-            self.pending_ticks.remove(&(tick.pos, tick.kind));
             let cause = if self.record_trace {
                 self.pending_tick_causes.remove(&(tick.pos, tick.kind))
             } else {
@@ -2046,13 +2064,13 @@ impl Simulator {
                     if let Some(Block::Repeater { powered: p, .. }) = self.blocks.get_mut(&pos) {
                         *p = false;
                     }
-                    self.push_trace(1, pos, "repeater", "powered true -> false", causes);
+                    trace_sim!(self, 1, pos, "repeater", "powered true -> false", causes);
                     self.propagate_instant(&[pos], true);
                 } else if !powered {
                     if let Some(Block::Repeater { powered: p, .. }) = self.blocks.get_mut(&pos) {
                         *p = true;
                     }
-                    self.push_trace(1, pos, "repeater", "powered false -> true", causes);
+                    trace_sim!(self, 1, pos, "repeater", "powered false -> true", causes);
                     if !has_input {
                         let prio = if get_block(&self.blocks, pos.offset(facing)).is_diode() {
                             -3
@@ -2087,7 +2105,7 @@ impl Simulator {
                     if let Some(Block::Comparator { output: o, .. }) = self.blocks.get_mut(&pos) {
                         *o = desired;
                     }
-                    self.push_trace(
+                    trace_sim!(self, 
                         1,
                         pos,
                         "comparator",
@@ -2123,14 +2141,14 @@ impl Simulator {
                         *l = false;
                     }
                     self.light_cache_dirty = true;
-                    self.push_trace(1, pos, "torch", "lit true -> false", causes);
+                    trace_sim!(self, 1, pos, "torch", "lit true -> false", causes);
                     if burned_out {
                         self.burned_out_torches.insert(pos);
                         self.burnout_count += 1;
                         if self.record_events {
                             self.events.push(SimEvent::TorchBurnout { gt: self.gt, pos });
                         }
-                        self.push_trace(1, pos, "torch_burnout", "8 toggles in 60 GT", vec![pos]);
+                        trace_sim!(self, 1, pos, "torch_burnout", "8 toggles in 60 GT", vec![pos]);
                         self.schedule_tick(pos, TickKind::TorchBurnoutRecover, 160, 0);
                     }
                     self.propagate_instant(&[pos], true);
@@ -2142,7 +2160,7 @@ impl Simulator {
                         *l = true;
                     }
                     self.light_cache_dirty = true;
-                    self.push_trace(1, pos, "torch", "lit false -> true", causes);
+                    trace_sim!(self, 1, pos, "torch", "lit false -> true", causes);
                     self.propagate_instant(&[pos], true);
                 }
             }
@@ -2154,7 +2172,7 @@ impl Simulator {
                         if let Some(Block::Torch { lit: l, .. }) = self.blocks.get_mut(&pos) {
                             *l = true;
                         }
-                        self.push_trace(1, pos, "torch_recover", "lit false -> true", vec![pos]);
+                        trace_sim!(self, 1, pos, "torch_recover", "lit false -> true", vec![pos]);
                         self.propagate_instant(&[pos], true);
                     }
                 }
@@ -2166,7 +2184,9 @@ impl Simulator {
                         if self.record_events {
                             self.events.push(SimEvent::ObserverPulse { gt: self.gt, pos });
                         }
-                        self.push_trace(1, pos, "observer", "pulse ON (2 GT)", causes);
+                        if self.record_trace {
+                            trace_sim!(self, 1, pos, "observer", "pulse ON (2 GT)", causes);
+                        }
                         self.schedule_tick_caused(pos, TickKind::ObserverOff, 2, 0, Some(pos));
                         self.propagate_instant(&[pos], true);
                     }
@@ -2176,7 +2196,7 @@ impl Simulator {
                 if let Some(Block::Observer { powered, .. }) = self.blocks.get_mut(&pos) {
                     if *powered {
                         *powered = false;
-                        self.push_trace(1, pos, "observer", "pulse OFF", causes);
+                        trace_sim!(self, 1, pos, "observer", "pulse OFF", causes);
                         self.propagate_instant(&[pos], true);
                     }
                 }
@@ -2187,7 +2207,7 @@ impl Simulator {
                         if let Some(Block::Lamp { lit }) = self.blocks.get_mut(&pos) {
                             *lit = false;
                         }
-                        self.push_trace(1, pos, "lamp", "lit true -> false", causes);
+                        trace_sim!(self, 1, pos, "lamp", "lit true -> false", causes);
                         self.propagate_instant(&[pos], true);
                     }
                 }
@@ -2196,7 +2216,7 @@ impl Simulator {
                 if let Some(Block::Button { powered, .. }) = self.blocks.get_mut(&pos) {
                     if *powered {
                         *powered = false;
-                        self.push_trace(1, pos, "button", "released", vec![pos]);
+                        trace_sim!(self, 1, pos, "button", "released", vec![pos]);
                         self.propagate_instant(&[pos], true);
                     }
                 }
@@ -2209,7 +2229,12 @@ impl Simulator {
                 let dst = pos.offset(facing);
                 // Slot-accurate inventory mode if source has a typed Inventory!
                 if self.inventories.contains_key(&pos) {
-                    let extracted = self.inventories.get_mut(&pos).and_then(|inv| inv.extract_first());
+                    let chosen_slot = self
+                        .inventories
+                        .get(&pos)
+                        .and_then(|inv| inv.pick_random_non_empty_slot(&mut self.world_rng_state));
+                    let extracted = chosen_slot
+                        .and_then(|idx| self.inventories.get_mut(&pos).and_then(|inv| inv.extract_one_at(idx)));
                     let Some(stack) = extracted else {
                         return;
                     };
@@ -2217,6 +2242,7 @@ impl Simulator {
                         sync_block_from_inventory(blk, inv);
                     }
                     let mut inserted_container = false;
+                    let mut held_stack = Some(stack);
                     if let Some(dst_blk) = self.blocks.get(&dst).cloned() {
                         if Inventory::for_block(&dst_blk).is_some() {
                             let is_crafter = matches!(
@@ -2230,10 +2256,11 @@ impl Simulator {
                                 .inventories
                                 .entry(dst)
                                 .or_insert_with(|| Inventory::for_block(&dst_blk).unwrap());
+                            let st_ref = held_stack.as_ref().unwrap();
                             let ok = if is_crafter {
-                                dst_inv.insert_one_crafter(&stack.item, stack.max_stack)
+                                dst_inv.insert_one_crafter(&st_ref.item, st_ref.max_stack)
                             } else {
-                                dst_inv.insert_one(&stack.item, stack.max_stack)
+                                dst_inv.insert_one_stack(st_ref.clone())
                             };
                             if ok {
                                 if let Some(bmut) = self.blocks.get_mut(&dst) {
@@ -2242,8 +2269,8 @@ impl Simulator {
                                 inserted_container = true;
                             } else {
                                 // Destination container full: put item back in dropper!
-                                if let Some(src_inv) = self.inventories.get_mut(&pos) {
-                                    src_inv.insert_one(&stack.item, stack.max_stack);
+                                if let (Some(src_inv), Some(st_back)) = (self.inventories.get_mut(&pos), held_stack.take()) {
+                                    src_inv.insert_one_stack(st_back);
                                     if let Some(bmut) = self.blocks.get_mut(&pos) {
                                         sync_block_from_inventory(bmut, src_inv);
                                     }
@@ -2252,6 +2279,7 @@ impl Simulator {
                             }
                         }
                     }
+                    let stack = held_stack.unwrap();
                     // Also insert into Chest/Hopper Minecart OR Chest Boat intersecting `dst`!
                     if !inserted_container {
                         for ent in &mut self.entities {
@@ -2259,7 +2287,7 @@ impl Simulator {
                                 continue;
                             }
                             if let Some(minv) = entity_inventory_mut(ent) {
-                                if minv.insert_one(&stack.item, stack.max_stack) {
+                                if minv.insert_one_stack(stack.clone()) {
                                     inserted_container = true;
                                     break;
                                 }
@@ -2283,6 +2311,9 @@ impl Simulator {
                         }
                         let id = self.next_entity_id;
                         self.next_entity_id += 1;
+                        if let Some(sc) = stack.contents.clone() {
+                            self.entity_meta.entry(id).or_default().shulker_contents = Some(*sc);
+                        }
                         self.entities.push(Entity {
                             id,
                             pos: [spawn_bp.x as f64 + 0.5, spawn_bp.y as f64 + 0.3, spawn_bp.z as f64 + 0.5],
@@ -2303,13 +2334,15 @@ impl Simulator {
                             to: dst,
                         });
                     }
-                    self.push_trace(
-                        1,
-                        pos,
-                        "dropper",
-                        format!("{} -> {}", stack.item, dst),
-                        causes,
-                    );
+                    if self.record_trace {
+                        trace_sim!(self, 
+                            1,
+                            pos,
+                            "dropper",
+                            format!("{} -> {}", stack.item, dst),
+                            causes,
+                        );
+                    }
                     self.propagate_instant_ex(&[pos, dst], true, false);
                     return;
                 }
@@ -2397,7 +2430,7 @@ impl Simulator {
                         to: dst,
                     });
                 }
-                self.push_trace(1, pos, "dropper", format!("item -> {}", dst), causes);
+                trace_sim!(self, 1, pos, "dropper", format!("item -> {}", dst), causes);
                 self.propagate_instant_ex(&[pos, dst], true, false);
             }
             TickKind::DispenserFire => {
@@ -2417,13 +2450,18 @@ impl Simulator {
                 // Authentic 9-slot Inventory-driven Dispenser mode (Shears, Bone Meal, Buckets, Shulker Boxes,
                 // Minecarts, Boats, Armor Stands, Spawn Eggs, Projectiles, TNT, Generic Items)!
                 if self.inventories.contains_key(&pos) {
-                    let slot_pick = self.inventories.get(&pos).and_then(|inv| {
-                        inv.slots
-                            .iter()
-                            .enumerate()
-                            .find_map(|(idx, s)| s.as_ref().filter(|st| st.count > 0).map(|st| (idx, st.item.clone())))
+                    let slot_idx_opt = self
+                        .inventories
+                        .get(&pos)
+                        .and_then(|inv| inv.pick_random_non_empty_slot(&mut self.world_rng_state));
+                    let slot_pick = slot_idx_opt.and_then(|idx| {
+                        self.inventories
+                            .get(&pos)
+                            .and_then(|inv| inv.slots.get(idx))
+                            .and_then(|s| s.as_ref())
+                            .map(|st| (idx, st.item.clone(), st.contents.clone()))
                     });
-                    let Some((slot_idx, item_name)) = slot_pick else {
+                    let Some((slot_idx, item_name, shulker_contents)) = slot_pick else {
                         return;
                     };
 
@@ -2814,15 +2852,18 @@ impl Simulator {
                         },
                         s if s == "shulker_box" || s.ends_with("_shulker_box") => {
                             if get_block(&self.blocks, dst).is_air() {
-                                self.blocks.insert(
-                                    dst,
-                                    Block::Container {
-                                        kind: ContainerKind::ShulkerBox,
-                                        signal: 0,
-                                        items: 0,
-                                    },
-                                );
-                                self.inventories.insert(dst, Inventory::shulker());
+                                let restored_inv = shulker_contents
+                                    .as_ref()
+                                    .map(|b| (**b).clone())
+                                    .unwrap_or_else(Inventory::shulker);
+                                let mut sblk = Block::Container {
+                                    kind: ContainerKind::ShulkerBox,
+                                    signal: 0,
+                                    items: 0,
+                                };
+                                sync_block_from_inventory(&mut sblk, &restored_inv);
+                                self.blocks.insert(dst, sblk);
+                                self.inventories.insert(dst, restored_inv);
                                 changed.push(dst);
                                 consume_one = true;
                             }
@@ -3034,7 +3075,7 @@ impl Simulator {
                     if let (Some(blk), Some(inv)) = (self.blocks.get_mut(&pos), self.inventories.get(&pos)) {
                         sync_block_from_inventory(blk, inv);
                     }
-                    self.push_trace(1, pos, "dispenser", trace_detail, causes);
+                    trace_sim!(self, 1, pos, "dispenser", trace_detail, causes);
                     self.propagate_instant(&changed, true);
                     return;
                 }
@@ -3236,7 +3277,7 @@ impl Simulator {
                         count: out_count,
                     });
                 }
-                self.push_trace(
+                trace_sim!(self, 
                     1,
                     pos,
                     "crafter",
@@ -3265,7 +3306,7 @@ impl Simulator {
                 if let Some(Block::Target { power }) = self.blocks.get_mut(&pos) {
                     if *power != 0 {
                         *power = 0;
-                        self.push_trace(1, pos, "target", "power -> 0", causes);
+                        trace_sim!(self, 1, pos, "target", "power -> 0", causes);
                         self.propagate_instant(&[pos], true);
                     }
                 }
@@ -3311,7 +3352,7 @@ impl Simulator {
                             if let Some(Block::Custom { props: mp, .. }) = self.blocks.get_mut(&pos) {
                                 mp.insert("distance".into(), best.to_string());
                             }
-                            self.push_trace(1, pos, "leafstone", format!("distance {} -> {}", cur, best), causes);
+                            trace_sim!(self, 1, pos, "leafstone", format!("distance {} -> {}", cur, best), causes);
                             self.propagate_instant(&[pos], true);
                         }
                     }
@@ -3356,14 +3397,14 @@ impl Simulator {
                                 on_ground: false,
                                 alive: true,
                             });
-                            self.push_trace(1, pos, "scaffolding", "distance=7 fell", causes);
+                            trace_sim!(self, 1, pos, "scaffolding", "distance=7 fell", causes);
                             self.propagate_instant(&[pos], true);
                         } else if best != cur {
                             if let Some(Block::Custom { props: mp, .. }) = self.blocks.get_mut(&pos) {
                                 mp.insert("distance".into(), best.to_string());
                                 mp.insert("bottom".into(), if best > 0 && below_is_air { "true" } else { "false" }.into());
                             }
-                            self.push_trace(1, pos, "scaffolding", format!("distance {} -> {}", cur, best), causes);
+                            trace_sim!(self, 1, pos, "scaffolding", format!("distance {} -> {}", cur, best), causes);
                             self.propagate_instant(&[pos], true);
                         }
                     }
@@ -3388,6 +3429,11 @@ impl Simulator {
                 if extended {
                     return;
                 }
+                // Exact Mojang `PistonBaseBlock.triggerEvent` (`if (!bl && i == 0) return false;`):
+                // If an earlier Phase 2 piston moved away this piston's power source, abort extension!
+                if !is_powered_with_qc_v(&self.blocks, pos, Some(facing), self.rules) {
+                    return;
+                }
                 let head_pos = pos.offset(facing);
                 let Some(structure) =
                     resolve_piston_structure_v(&self.blocks, pos, facing, head_pos, self.rules)
@@ -3396,7 +3442,7 @@ impl Simulator {
                     if self.record_events {
                         self.events.push(SimEvent::PistonBlocked { gt: self.gt, pos });
                     }
-                    self.push_trace(2, pos, "piston_blocked", "push limit or immovable block", causes);
+                    trace_sim!(self, 2, pos, "piston_blocked", "push limit or immovable block", causes);
                     return;
                 };
 
@@ -3404,7 +3450,7 @@ impl Simulator {
                 let pre_existing_ent_len = self.entities.len();
                 for &dpos in &structure.to_destroy {
                     if let Some(destroyed) = self.blocks.remove(&dpos) {
-                        self.inventories.remove(&dpos);
+                        let removed_inv = self.inventories.remove(&dpos);
                         self.furnace_state.remove(&dpos);
                         self.crafter_powered.remove(&dpos);
                         if matches!(
@@ -3416,6 +3462,9 @@ impl Simulator {
                         ) {
                             let id = self.next_entity_id;
                             self.next_entity_id += 1;
+                            if let Some(inv) = removed_inv {
+                                self.entity_meta.entry(id).or_default().shulker_contents = Some(inv);
+                            }
                             self.entities.push(Entity {
                                 id,
                                 pos: [dpos.x as f64 + 0.5, dpos.y as f64 + 0.25, dpos.z as f64 + 0.5],
@@ -3428,7 +3477,9 @@ impl Simulator {
                                 on_ground: false,
                                 alive: true,
                             });
-                            self.push_trace(2, dpos, "shulker_break", "dropped shulker_box item", vec![pos]);
+                            if self.record_trace {
+                                trace_sim!(self, 2, dpos, "shulker_break", "dropped shulker_box item", vec![pos]);
+                            }
                         } else if let Some(sap_item) = destroyed.leaf_sapling_drop() {
                             // Vanilla leaf crusher (~1/16 deterministic sapling drop rate so canopies yield saplings cleanly!)
                             let h = dpos
@@ -3452,7 +3503,7 @@ impl Simulator {
                                     on_ground: false,
                                     alive: true,
                                 });
-                                self.push_trace(2, dpos, "leaf_crush", format!("1x {}", sap_item), vec![pos]);
+                                trace_sim!(self, 2, dpos, "leaf_crush", format!("1x {}", sap_item), vec![pos]);
                             }
                         } else if let Some((drop_item, drop_cnt)) = destroyed.harvest_item_drop() {
                             // Crop / Plant harvest drop (bamboo, sugar_cane, melon, pumpkin, wheat, cactus)!
@@ -3470,7 +3521,7 @@ impl Simulator {
                                 on_ground: false,
                                 alive: true,
                             });
-                            self.push_trace(
+                            trace_sim!(self, 
                                 2,
                                 dpos,
                                 "harvest",
@@ -3574,7 +3625,7 @@ impl Simulator {
                         if self.record_events {
                             self.events.push(SimEvent::TntIgnited { gt: self.gt, pos: *tp });
                         }
-                        self.push_trace(2, *tp, "tnt_dupe", "Java coral+rail TNT dupe (fuse=80 GT)", vec![pos]);
+                        trace_sim!(self, 2, *tp, "tnt_dupe", "Java coral+rail TNT dupe (fuse=80 GT)", vec![pos]);
                     }
                 }
 
@@ -3770,7 +3821,7 @@ impl Simulator {
                         moved: moved_count,
                     });
                 }
-                self.push_trace(
+                trace_sim!(self, 
                     2,
                     pos,
                     "piston_extend",
@@ -3793,16 +3844,23 @@ impl Simulator {
                 if !extended {
                     return;
                 }
+                // Exact Mojang `PistonBaseBlock.triggerEvent` (`if (bl && (i == 1 || i == 2)) return false;`):
+                // If this piston regained power before its queued Retract ran, keep it extended!
+                if is_powered_with_qc_v(&self.blocks, pos, Some(facing), self.rules) {
+                    return;
+                }
                 let head_pos = pos.offset(facing);
                 let mut changed = vec![pos, head_pos];
 
-                let head_is_moving = matches!(
-                    self.blocks.get(&head_pos),
+                let head_moving_progress = match self.blocks.get(&head_pos) {
                     Some(Block::MovingPiston {
                         extending: true,
+                        progress,
                         ..
-                    })
-                );
+                    }) => Some(*progress),
+                    _ => None,
+                };
+                let head_is_moving = head_moving_progress.is_some();
 
                 // In Java (`rules.sticky_piston_spit == true`), retracting while head is still MovingPiston SPITS pushed blocks!
                 // In Bedrock (`rules.sticky_piston_spit == false`), sticky piston finishes extension AND STILL PULLS IT BACK!
@@ -3864,7 +3922,9 @@ impl Simulator {
                         },
                     );
                     let mut pulled_count = 0usize;
-                    if sticky && !did_spit {
+                    // Mojang TRIGGER_DROP (same-tick progress==0) never pulls a stationary block;
+                    // TRIGGER_CONTRACT (1-RT / progress>=1) pulls when nothing was spit!
+                    if sticky && !did_spit && head_moving_progress.unwrap_or(1) > 0 {
                         pulled_count = self.try_sticky_pull(pos, facing, &mut changed);
                     }
                     if self.record_events {
@@ -3875,13 +3935,15 @@ impl Simulator {
                             spit: did_spit,
                         });
                     }
-                    self.push_trace(
-                        2,
-                        pos,
-                        "piston_retract",
-                        format!("spit={} pulled={}", did_spit, pulled_count),
-                        causes,
-                    );
+                    if self.record_trace {
+                        trace_sim!(self, 
+                            2,
+                            pos,
+                            "piston_retract",
+                            format!("spit={} pulled={}", did_spit, pulled_count),
+                            causes,
+                        );
+                    }
                     self.pop_unsupported_dependents(&mut changed);
                     self.propagate_instant(&changed, true);
                     self.emit_vibration(pos, VIB_PISTON);
@@ -3952,7 +4014,7 @@ impl Simulator {
                         spit: false,
                     });
                 }
-                self.push_trace(
+                trace_sim!(self, 
                     2,
                     pos,
                     "piston_retract",
@@ -4168,11 +4230,16 @@ impl Simulator {
         let finish_threshold = self.rules.piston_travel_gt;
 
         if self.has_moving_pistons {
-            let moving_positions: Vec<Pos> = self
-                .blocks
-                .iter()
-                .filter_map(|(&p, b)| matches!(b, Block::MovingPiston { .. }).then_some(p))
-                .collect();
+            let moving_positions: Vec<Pos> = if !self.moving_owners.is_empty() {
+                let mut v: Vec<Pos> = self.moving_owners.keys().copied().collect();
+                v.sort_unstable();
+                v
+            } else {
+                self.blocks
+                    .iter()
+                    .filter_map(|(&p, b)| matches!(b, Block::MovingPiston { .. }).then_some(p))
+                    .collect()
+            };
 
             let mut still_moving = false;
             for mpos in moving_positions {
@@ -4198,7 +4265,7 @@ impl Simulator {
                             schedule_obs_pulse = true;
                         }
                     }
-                    let arrived_name = blk.kind_name().to_string();
+                    let arrived_name = if self.record_trace { blk.kind_name() } else { String::new() };
                     if blk.is_air() {
                         self.blocks.remove(&mpos);
                         self.moving_inventories.remove(&mpos);
@@ -4221,13 +4288,15 @@ impl Simulator {
                     if schedule_obs_pulse {
                         self.schedule_tick_caused(mpos, TickKind::ObserverOn, 2, 0, owner);
                     }
-                    self.push_trace(
-                        3,
-                        mpos,
-                        "piston_arrive",
-                        format!("{} arrived", arrived_name),
-                        owner.into_iter().collect(),
-                    );
+                    if self.record_trace {
+                        trace_sim!(self, 
+                            3,
+                            mpos,
+                            "piston_arrive",
+                            format!("{} arrived", arrived_name),
+                            owner.into_iter().collect(),
+                        );
+                    }
                     changed.push(mpos);
                 }
             }
@@ -4377,13 +4446,14 @@ impl Simulator {
                                                 item: pick.item.clone(),
                                                 count: 1,
                                                 max_stack: pick.max_stack,
+                                                contents: pick.contents.clone(),
                                             });
                                         }
                                     }
                                 } else if is_crafter {
                                     di.insert_one_crafter(&pick.item, pick.max_stack);
                                 } else {
-                                    di.insert_one(&pick.item, pick.max_stack);
+                                    di.insert_one_stack(pick.clone());
                                 }
                             }
                             if let (Some(sb), Some(hi)) = (self.blocks.get_mut(&hpos), self.inventories.get(&hpos)) {
@@ -4421,7 +4491,7 @@ impl Simulator {
                                     to: dst,
                                 });
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 3,
                                 dst,
                                 "hopper_push",
@@ -4543,7 +4613,7 @@ impl Simulator {
                             if let (Some(sb), Some(hi)) = (self.blocks.get_mut(&hpos), self.inventories.get(&hpos)) {
                                 sync_block_from_inventory(sb, hi);
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 3,
                                 dst,
                                 "hopper_push_cart",
@@ -4610,7 +4680,7 @@ impl Simulator {
                                 }
                             }
                             if let Some(hi) = self.inventories.get_mut(&hpos) {
-                                hi.insert_one(&pick.item, pick.max_stack);
+                                hi.insert_one_stack(pick.clone());
                             }
                             if let (Some(ab), Some(ai)) = (self.blocks.get_mut(&above), self.inventories.get(&above)) {
                                 sync_block_from_inventory(ab, ai);
@@ -4625,7 +4695,7 @@ impl Simulator {
                                     to: hpos,
                                 });
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 3,
                                 hpos,
                                 "hopper_pull",
@@ -4724,7 +4794,7 @@ impl Simulator {
                                 minv.extract_one_where(|s| s.item == pick.item && s.max_stack == pick.max_stack);
                             }
                             if let Some(hi) = self.inventories.get_mut(&hpos) {
-                                hi.insert_one(&pick.item, pick.max_stack);
+                                hi.insert_one_stack(pick.clone());
                             }
                             if let (Some(hb), Some(hi)) = (self.blocks.get_mut(&hpos), self.inventories.get(&hpos)) {
                                 sync_block_from_inventory(hb, hi);
@@ -4736,7 +4806,7 @@ impl Simulator {
                                     to: hpos,
                                 });
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 3,
                                 hpos,
                                 "hopper_pull_cart",
@@ -4808,7 +4878,7 @@ impl Simulator {
                         to: dst,
                     });
                 }
-                self.push_trace(3, dst, "hopper_push", format!("1 item from {}", hpos), vec![hpos]);
+                trace_sim!(self, 3, dst, "hopper_push", format!("1 item from {}", hpos), vec![hpos]);
                 inv_changed.push(hpos);
                 inv_changed.push(dst);
             }
@@ -5011,7 +5081,7 @@ impl Simulator {
                         .copied()
                         .into_iter()
                         .collect();
-                    self.push_trace(5, dp, "dust", format!("power={}", pwr), cause);
+                    trace_sim!(self, 5, dp, "dust", format!("power={}", pwr), cause);
                 }
             }
             newly_changed.extend_from_slice(&dust_changed);
@@ -5028,7 +5098,7 @@ impl Simulator {
                             .copied()
                             .into_iter()
                             .collect();
-                        self.push_trace(5, rp, "rail", format!("powered={}", pwr), cause);
+                        trace_sim!(self, 5, rp, "rail", format!("powered={}", pwr), cause);
                     }
                 }
                 newly_changed.extend(rail_changed);
@@ -5047,7 +5117,7 @@ impl Simulator {
                 for &cpos in &newly_changed[obs_start..] {
                     for d in Dir::UPDATE_ORDER {
                         let opos = cpos.offset(d);
-                        if let Some(Block::Observer { facing, .. }) = self.blocks.get(&opos) {
+                        if let Some(Block::Observer { facing, powered: false }) = self.blocks.get(&opos) {
                             if opos.offset(*facing) == cpos {
                                 self.schedule_tick_caused(opos, TickKind::ObserverOn, 2, 0, Some(cpos));
                             }
@@ -5168,16 +5238,18 @@ impl Simulator {
                             }
                         }
                     } else if cascade_through_air && self.has_qc_blocks {
-                        // Redstone Dust sends distance-2 neighbor updates across Air to QC blocks below!
-                        let n2 = n1.offset(Dir::Down);
-                        if let Some(n2b) = self.blocks.get(&n2) {
-                            if matches!(
-                                n2b,
-                                Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. }
-                            ) {
-                                self.scratch.mark_target(n2);
-                                if self.record_trace {
-                                    self.scratch.cause_map.entry(n2).or_insert(cpos);
+                        // Redstone Dust sends Manhattan distance-2 neighbor updates across Air to ALL 6 neighbors of n1!
+                        for d2 in Dir::UPDATE_ORDER {
+                            let n2 = n1.offset(d2);
+                            if let Some(n2b) = self.blocks.get(&n2) {
+                                if matches!(
+                                    n2b,
+                                    Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. }
+                                ) {
+                                    self.scratch.mark_target(n2);
+                                    if self.record_trace {
+                                        self.scratch.cause_map.entry(n2).or_insert(cpos);
+                                    }
                                 }
                             }
                         }
@@ -5299,7 +5371,7 @@ impl Simulator {
                 };
                 match blk {
                     Block::Tnt => {
-                        if component_power_v(&self.blocks, tpos, None, self.rules) > 0 {
+                        if component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0 {
                             self.blocks.remove(&tpos);
                             let id = self.next_entity_id;
                             self.next_entity_id += 1;
@@ -5315,7 +5387,7 @@ impl Simulator {
                             if self.record_events {
                                 self.events.push(SimEvent::TntIgnited { gt: self.gt, pos: tpos });
                             }
-                            self.push_trace(5, tpos, "tnt_ignite", "fuse=80 GT", cause_opt.into_iter().collect());
+                            trace_sim!(self, 5, tpos, "tnt_ignite", "fuse=80 GT", cause_opt.into_iter().collect());
                             newly_changed.push(tpos);
                             pending_vibs.push((tpos, VIB_ACTIVATE));
                         }
@@ -5327,7 +5399,7 @@ impl Simulator {
                                 *l = true;
                             }
                             self.light_cache_dirty = true;
-                            self.push_trace(5, tpos, "lamp", "lit false -> true", cause_opt.into_iter().collect());
+                            trace_sim!(self, 5, tpos, "lamp", "lit false -> true", cause_opt.into_iter().collect());
                             newly_changed.push(tpos);
                         } else if !pow && lit {
                             self.schedule_tick_caused(tpos, TickKind::LampOff, 4, 0, cause_opt);
@@ -5356,18 +5428,20 @@ impl Simulator {
                                     });
                                 }
                             }
-                            self.push_trace(
-                                5,
-                                tpos,
-                                "copper_bulb",
-                                format!("lit={} powered={}", new_lit, now_pow),
-                                cause_opt.into_iter().collect(),
-                            );
+                            if self.record_trace {
+                                trace_sim!(self, 
+                                    5,
+                                    tpos,
+                                    "copper_bulb",
+                                    format!("lit={} powered={}", new_lit, now_pow),
+                                    cause_opt.into_iter().collect(),
+                                );
+                            }
                             newly_changed.push(tpos);
                         }
                     }
                     Block::NoteBlock { powered, note } => {
-                        let now_pow = component_power_v(&self.blocks, tpos, None, self.rules) > 0;
+                        let now_pow = component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0;
                         if now_pow != powered {
                             if let Some(Block::NoteBlock { powered: p, .. }) =
                                 self.blocks.get_mut(&tpos)
@@ -5375,21 +5449,23 @@ impl Simulator {
                                 *p = now_pow;
                             }
                             if now_pow && !powered && get_block(&self.blocks, tpos.offset(Dir::Up)).is_air() {
-                                let inst = note_block_instrument_v(&self.blocks, tpos, self.rules);
-                                self.push_trace(
-                                    5,
-                                    tpos,
-                                    "note_block",
-                                    format!("instrument={} note={}", inst, note),
-                                    cause_opt.into_iter().collect(),
-                                );
+                                if self.record_trace {
+                                    let inst = note_block_instrument_v(&self.blocks, tpos, self.rules);
+                                    trace_sim!(self, 
+                                        5,
+                                        tpos,
+                                        "note_block",
+                                        format!("instrument={} note={}", inst, note),
+                                        cause_opt.into_iter().collect(),
+                                    );
+                                }
                                 pending_vibs.push((tpos, VIB_NOTE_BLOCK));
                             }
                             newly_changed.push(tpos);
                         }
                     }
                     Block::Trapdoor { open } => {
-                        let now_pow = component_power_v(&self.blocks, tpos, None, self.rules) > 0;
+                        let now_pow = component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0;
                         let was_pow = self.door_powered.contains(&tpos);
                         if now_pow != was_pow {
                             if now_pow {
@@ -5407,7 +5483,7 @@ impl Simulator {
                         }
                     }
                     Block::Door { open, .. } => {
-                        let now_pow = component_power_v(&self.blocks, tpos, None, self.rules) > 0;
+                        let now_pow = component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0;
                         let was_pow = self.door_powered.contains(&tpos);
                         if now_pow != was_pow {
                             if now_pow {
@@ -5501,7 +5577,7 @@ impl Simulator {
                             if let Some(Block::Custom { props: cp, .. }) = self.blocks.get_mut(&tpos) {
                                 cp.insert("up".into(), if want_up { "true" } else { "false" }.into());
                             }
-                            self.push_trace(5, tpos, "wallstone", format!("up {} -> {}", cur_up, want_up), cause_opt.into_iter().collect());
+                            trace_sim!(self, 5, tpos, "wallstone", format!("up {} -> {}", cur_up, want_up), cause_opt.into_iter().collect());
                             newly_changed.push(tpos);
                         }
                     }
@@ -5520,7 +5596,7 @@ impl Simulator {
                             {
                                 *l = now_locked;
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 5,
                                 tpos,
                                 "hopper_lock",
@@ -5543,7 +5619,7 @@ impl Simulator {
                             {
                                 *l = now_locked;
                             }
-                            self.push_trace(
+                            trace_sim!(self, 
                                 5,
                                 tpos,
                                 "repeater_lock",
@@ -5597,14 +5673,9 @@ impl Simulator {
                         if desired != output {
                             let into_diode =
                                 get_block(&self.blocks, tpos.offset(facing)).is_diode();
-                            // Vanilla DiodeBlock priority (-3/-2/-1) guarantees 2-GT Observer pulses into Comparators are never dropped!
-                            let prio = if into_diode {
-                                -3
-                            } else if desired < output {
-                                -2
-                            } else {
-                                -1
-                            };
+                            // Mojang DiodeBlock priority: Repeater uses -3/-2/-1; Comparator uses -2 (into diode) / -1 (normal),
+                            // strictly below Repeaters into diodes (-3) and above ObserverOff (0) so 2-GT Observer pulses are never dropped!
+                            let prio = if into_diode { -2 } else { -1 };
                             self.schedule_tick_caused(tpos, TickKind::Comparator, 2, prio, cause_opt);
                         }
                     }
@@ -5612,7 +5683,7 @@ impl Simulator {
                         kind: ContainerKind::Crafter,
                         ..
                     } if self.rules.has_crafter => {
-                        let now_pow = component_power_v(&self.blocks, tpos, None, self.rules) > 0;
+                        let now_pow = component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0;
                         let was_pow = self.crafter_powered.contains(&tpos);
                         if now_pow && !was_pow {
                             self.crafter_powered.insert(tpos);
@@ -5660,7 +5731,7 @@ impl Simulator {
                     }
                     Block::Dropper { triggered, .. } => {
                         let now_pow = if !triggered && !allow_bud_qc {
-                            component_power_v(&self.blocks, tpos, None, self.rules) > 0
+                            component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0
                         } else {
                             is_powered_with_qc_v(&self.blocks, tpos, None, self.rules)
                         };
@@ -5683,7 +5754,7 @@ impl Simulator {
                     }
                     Block::Dispenser { triggered, .. } => {
                         let now_pow = if !triggered && !allow_bud_qc {
-                            component_power_v(&self.blocks, tpos, None, self.rules) > 0
+                            component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0
                         } else {
                             is_powered_with_qc_v(&self.blocks, tpos, None, self.rules)
                         };
@@ -5708,7 +5779,7 @@ impl Simulator {
                         facing, extended, ..
                     } => {
                         let want = if !extended && !allow_bud_qc {
-                            component_power_v(&self.blocks, tpos, Some(facing), self.rules) > 0
+                            component_power_cached(&self.blocks, tpos, Some(facing), self.rules, &self.dust_graph.pointing_masks) > 0
                         } else {
                             is_powered_with_qc_v(&self.blocks, tpos, Some(facing), self.rules)
                         };

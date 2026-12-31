@@ -1171,6 +1171,7 @@ mod tests {
             trials.push(TrialCase {
                 name: format!("xor_trial_{}", i),
                 seed: i + 1,
+                world_seed: None,
                 total_ticks: 24,
                 actions,
                 assertions: vec![
@@ -2022,9 +2023,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 60 built-in templates instantiate cleanly!
+        // 1. All 63 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 60, "Expected 60 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 63, "Expected 63 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2721,13 +2722,13 @@ mod tests {
             }
         }
         assert!(saw_tile && saw_be, "step_subtick MUST expose both Phase 1 TileTicks and Phase 2 BlockEvents!");
-        if let (Some(i1), Some(i8)) = (
-            be_order.iter().position(|&p| p == Pos::new(1, 3, 4)),
-            be_order.iter().position(|&p| p == Pos::new(8, 3, 4)),
+        if let (Some(i2), Some(i5)) = (
+            be_order.iter().position(|&p| p == Pos::new(2, 1, 4)),
+            be_order.iter().position(|&p| p == Pos::new(5, 3, 4)),
         ) {
-            saw_p1_before_p6 = i1 < i8;
+            saw_p1_before_p6 = i2 < i5;
         }
-        assert!(saw_p1_before_p6, "LEFT_A MUST execute Piston(1,3,4) BEFORE Piston(8,3,4) in Phase 2 BlockEvents: {:?}", be_order);
+        assert!(saw_p1_before_p6, "LEFT_A MUST execute StickyPiston(2,1,4) BEFORE Cutoff Piston(5,3,4) in Phase 2 BlockEvents: {:?}", be_order);
 
         // 6d. 1-Click Sticky Piston Block-Spitter TFF spits on SINGLE Lever flip (no manual toggle-off needed)!
         let tff = get_template("sticky_piston_tff").unwrap();
@@ -2739,5 +2740,106 @@ mod tests {
         tff_be.set_input("PULSE", 1).unwrap();
         tff_be.step_ticks(12);
         assert_eq!(tff_be.read_output("Q"), Some(0), "1-click Lever flip MUST NOT spit RedstoneBlock on Bedrock!");
+
+        // =====================================================================
+        // 7. WAVE 2 REGRESSIONS: SHULKER CONTENT PRESERVATION, WORLD_SEED RNG,
+        //    TIMELINE MID-SUBTICK SEEK, DPE, 0-GT INSTANT WIRE & FEED TAPE!
+        // =====================================================================
+        // 7a. Piston-breaking a filled Shulker Box preserves all items through Hopper -> Dispenser!
+        {
+            use crate::storage::{Inventory, ItemStack};
+            let mut sh = Circuit::new("shulker_roundtrip");
+            for x in 0..=3 {
+                sh.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            // Leave (4, 0, 0) as Air so Dispenser(3, 0, 0, East) can place the Shulker Box there!
+            sh.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            sh.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+            sh.set(Pos::new(2, 1, 0), Block::Container { kind: ContainerKind::ShulkerBox, signal: 15, items: 64 });
+            let mut sinv = Inventory::shulker();
+            sinv.set_slot(0, Some(ItemStack::new("diamond", 64)));
+            sh.set_inventory(Pos::new(2, 1, 0), sinv);
+            sh.set(Pos::new(2, 0, 0), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+            sh.set_inventory(Pos::new(2, 0, 0), Inventory::new(5));
+            sh.set(Pos::new(3, 0, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 0, triggered: false });
+            sh.set_inventory(Pos::new(3, 0, 0), Inventory::new(9));
+            sh.set(Pos::new(3, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            sh.add_input("BREAK", Pos::new(0, 1, 0), PortKind::Digital);
+            sh.add_input("PLACE", Pos::new(3, 1, 0), PortKind::Digital);
+            let mut ssim = Simulator::from_circuit(&sh);
+            ssim.set_input("BREAK", 1).unwrap();
+            ssim.step_ticks(20);
+            ssim.set_input("PLACE", 1).unwrap();
+            ssim.step_ticks(12);
+            let restored_diamonds = ssim.inventories.get(&Pos::new(4, 0, 0)).map(|i| i.count_item("diamond")).unwrap_or(0);
+            assert_eq!(restored_diamonds, 64, "Shulker Box broken by piston -> Hopper -> Dispenser MUST preserve all 64 diamonds!");
+        }
+
+        // 7b. Deterministic world_seed RNG controls Dispenser multi-slot selection & Timeline rewind!
+        {
+            use crate::storage::{Inventory, ItemStack};
+            let mut rng_c = Circuit::new("dispenser_rng");
+            rng_c.set(Pos::new(0, 0, 0), Block::solid());
+            rng_c.set(Pos::new(1, 0, 0), Block::solid());
+            rng_c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            rng_c.set(Pos::new(1, 1, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 2, triggered: false });
+            let mut dinv = Inventory::new(9);
+            dinv.set_slot(0, Some(ItemStack::new("diamond", 1)));
+            dinv.set_slot(1, Some(ItemStack::new("emerald", 1)));
+            rng_c.set_inventory(Pos::new(1, 1, 0), dinv);
+            rng_c.add_input("FIRE", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut seen_diamond = false;
+            let mut seen_emerald = false;
+            for seed in 1u64..=32 {
+                let mut r1 = Simulator::from_circuit(&rng_c).with_world_seed(seed);
+                r1.set_input("FIRE", 1).unwrap();
+                r1.step_ticks(8);
+                let mut r2 = Simulator::from_circuit(&rng_c).with_world_seed(seed);
+                r2.set_input("FIRE", 1).unwrap();
+                r2.step_ticks(8);
+                let n1 = r1.entities.iter().find_map(|e| match &e.kind { EntityKind::Item { name, .. } => Some(name.clone()), _ => None });
+                let n2 = r2.entities.iter().find_map(|e| match &e.kind { EntityKind::Item { name, .. } => Some(name.clone()), _ => None });
+                assert_eq!(n1, n2, "Same world_seed MUST produce identical dispenser item!");
+                if n1.as_deref() == Some("diamond") { seen_diamond = true; }
+                if n1.as_deref() == Some("emerald") { seen_emerald = true; }
+            }
+            assert!(seen_diamond && seen_emerald, "Multi-slot Dispenser MUST pick uniformly across non-empty slots with world_seed!");
+        }
+
+        // 7c. Timeline::seek mid-subtick lands cleanly on target GT (no off-by-1!)
+        {
+            let mut tl_seek = Timeline::new(zt.clone(), MinecraftVersion::Java1_21_4, 16);
+            tl_seek.edit_at(0, TimelineAction::SetInput { port: "LEFT_A".into(), value: 1 });
+            tl_seek.step_subtick(); // Now paused mid-GT 1!
+            tl_seek.seek(10);
+            assert_eq!(tl_seek.current_gt, 10);
+            assert_eq!(tl_seek.sim.subtick_stage, crate::sim::SubTickStage::Idle);
+            assert_eq!(tl_seek.sim.read_output("Y1"), Some(1));
+        }
+
+        // 7d. 3 New Iconic Technical Templates: DPE, 0-GT Instant Wire & Piston Feed Tape!
+        let dpe = get_template("double_piston_extender").unwrap();
+        let mut dsim = Simulator::from_circuit_version(&dpe, MinecraftVersion::Java1_21_4);
+        dsim.set_input("EXTEND", 1).unwrap();
+        dsim.step_ticks(16);
+        assert_eq!(dsim.read_output("EXTENDED"), Some(1), "DPE MUST extend RedstoneBlock 2 blocks East!");
+        dsim.set_input("EXTEND", 0).unwrap();
+        dsim.step_ticks(30);
+        assert_eq!(dsim.read_output("HOME"), Some(1), "DPE MUST retrieve RedstoneBlock all the way back home!");
+        assert_eq!(dsim.read_output("EXTENDED"), Some(0));
+
+        let iw = get_template("instant_repeater_wire").unwrap();
+        let mut isim = Simulator::from_circuit_version(&iw, MinecraftVersion::Java1_21_4);
+        assert_eq!(isim.read_output("INSTANT_OUT"), Some(1));
+        isim.set_input("TRIG", 0).unwrap();
+        isim.step_ticks(1); // 1 SINGLE GAME TICK across 27 blocks & 3 pistons!
+        assert_eq!(isim.read_output("INSTANT_OUT"), Some(0), "3-stage 0-GT Instant Wire MUST drop to 0 in 1 single GT via BED chain!");
+
+        let ft = get_template("piston_feed_tape").unwrap();
+        let mut fsim = Simulator::from_circuit_version(&ft, MinecraftVersion::Java1_21_4);
+        assert_eq!(fsim.read_output("POS_NW"), Some(1));
+        fsim.set_input("STEP", 1).unwrap();
+        fsim.step_ticks(32);
+        assert_eq!(fsim.read_output("POS_N"), Some(1), "Piston Feed Tape MUST rotate RedstoneBlock clockwise to POS_N!");
     }
 }

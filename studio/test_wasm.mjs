@@ -31,7 +31,7 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 60, `Expected >=60 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 63, `Expected >=63 templates, got ${tpls.length}`);
   const versions = eng.call('list_versions');
   assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
@@ -598,7 +598,46 @@ async function main() {
   assert.equal(qSim.outputs.SLIME_EAST, 1);
   assert.equal(qSim.outputs.HONEY_STAYED_UNGLUED, 1);
   assert.equal(qSim.outputs.GLAZED_STAYED, 1);
-  console.log('[PASS] Suite 13: 0-Tick Update Order (Left vs Right), Live Sub-Tick Stepping, 1-Click Spitter, Carpet MBE, QC Tree Farm & Interleaved Quarry verified in WASM!');
+  console.log('[PASS] Suite 13: 5-Wide No-Repeater 0-Tick Update Order (Left vs Right), Live Sub-Tick Stepping, 1-Click Spitter, Carpet MBE, QC Tree Farm & Interleaved Quarry verified in WASM!');
+
+  // 14. Double Piston Extender, 3-Stage 0-GT Instant Wire, Rotating Piston Feed Tape & Deterministic world_seed RNG in WASM!
+  const dpe = eng.call('get_template', { name: 'double_piston_extender' });
+  const dpeTrial = eng.call('run_trials', {
+    circuit: dpe,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'dpe_wasm',
+      total_ticks: 48,
+      actions: [
+        { gt: 0, type: 'set_input', port: 'EXTEND', value: 1 },
+        { gt: 16, type: 'set_input', port: 'EXTEND', value: 0 },
+      ],
+      assertions: [
+        { at_gt: 15, type: 'output_equals', port: 'EXTENDED', expected: 1 },
+        { at_gt: 46, type: 'output_equals', port: 'HOME', expected: 1 },
+        { at_gt: 46, type: 'output_equals', port: 'EXTENDED', expected: 0 },
+      ],
+    }],
+  });
+  assert.equal(dpeTrial.failed, 0, `double_piston_extender failed: ${JSON.stringify(dpeTrial)}`);
+
+  const iw = eng.call('get_template', { name: 'instant_repeater_wire' });
+  const iwSim = eng.call('simulate', { circuit: iw, version: 'java_1_21_4', ticks: 1, schedule: [{ gt: 0, port: 'TRIG', value: 0 }] });
+  assert.equal(iwSim.outputs.INSTANT_OUT, 0, '3-stage 0-GT instant wire must drop to 0 in 1 GT');
+
+  const ft = eng.call('get_template', { name: 'piston_feed_tape' });
+  const ftSim = eng.call('simulate', { circuit: ft, version: 'java_1_21_4', ticks: 32, schedule: [{ gt: 0, port: 'STEP', value: 1 }] });
+  assert.equal(ftSim.outputs.POS_N, 1, 'Piston feed tape must rotate clockwise to POS_N');
+
+  const seedTl = eng.call('timeline_open', { circuit: zt, version: 'java_1_21_4', world_seed: 1337, actions: [{ gt: 0, type: 'set_input', port: 'LEFT_A', value: 1 }] });
+  assert.equal(seedTl.state.world_seed, 1337, 'timeline_open must persist world_seed');
+  eng.call('timeline_step_subtick', { timeline_id: seedTl.timeline_id });
+  const seeked = eng.call('timeline_seek', { timeline_id: seedTl.timeline_id, gt: 10 });
+  assert.equal(seeked.gt, 10, 'timeline_seek mid-subtick must land cleanly on target GT 10');
+  assert.equal(seeked.outputs.Y1, 1, 'seeked 5-wide 0-tick build must preserve Y1=1');
+  eng.call('timeline_close', { timeline_id: seedTl.timeline_id });
+  console.log('[PASS] Suite 14: Double Piston Extender, 3-Stage 0-GT Instant Wire, Piston Feed Tape, world_seed RNG & Mid-Subtick Seek verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

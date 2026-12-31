@@ -1370,6 +1370,243 @@ result = {
         for expected in ("slimestone_2way_flying", "carpet_mbe_flying", "qc_tree_farm_utf", "zero_tick_update_order"):
             self.assertIn(expected, snames, snames)
 
+    def test_24_mcp_p0_fixes_rng_seed_sweep_and_5wide_0tick(self) -> None:
+        from rsforge.mcp_server import API_CATALOG, LEGACY_TOOLS
+
+        # 1. DSL set_environment(..., movable_block_entities=...) serialization
+        c_mbe_true = CircuitBuilder("mbe_on").set_environment(movable_block_entities=True).to_dict()
+        self.assertIn("environment", c_mbe_true)
+        self.assertIs(c_mbe_true["environment"]["movable_block_entities"], True)
+        rt_mbe = CircuitBuilder.from_dict(c_mbe_true).to_dict()
+        self.assertIs(rt_mbe["environment"]["movable_block_entities"], True)
+
+        c_mbe_false = CircuitBuilder("mbe_off").set_environment(movable_block_entities=False).to_dict()
+        self.assertIs(c_mbe_false["environment"]["movable_block_entities"], False)
+
+        c_mbe_default = CircuitBuilder("mbe_default").set_environment().to_dict()
+        self.assertNotIn("movable_block_entities", c_mbe_default["environment"])
+
+        # 2. Catalog & Legacy Tool registration for timeline.step_subtick and trials.sweep_seeds
+        catalog_names = [item["name"] for item in API_CATALOG]
+        self.assertIn("timeline.step_subtick", catalog_names)
+        self.assertIn("trials.sweep_seeds", catalog_names)
+        legacy_names = [tool["name"] for tool in LEGACY_TOOLS]
+        self.assertIn("rs_timeline_step_subtick", legacy_names)
+
+        # 3. Direct SDK world_seed & hill_climb(settle_ticks=None) checks
+        xor = self.engine.get_template("xor_gate")
+        sim_seeded = self.engine.simulate(xor, ticks=20, inputs={"A": 1, "B": 0}, world_seed=12345)
+        self.assertEqual(sim_seeded["outputs"]["Y"], 1)
+
+        tl_seeded = self.engine.timeline_open(xor, version="java_1_21_4", world_seed=12345)
+        tid_seeded = int(tl_seeded["timeline_id"])
+        try:
+            self.assertGreater(tid_seeded, 0)
+        finally:
+            self.engine.timeline_close(tid_seeded)
+
+        tr_seeded = self.engine.run_trials(
+            xor,
+            trials=[
+                {
+                    "name": "xor_seeded",
+                    "seed": 7,
+                    "world_seed": 7,
+                    "total_ticks": 24,
+                    "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                    "assertions": [{"at_gt": 20, "type": "output_equals", "port": "Y", "expected": 1}],
+                }
+            ],
+            version="java_1_21_4",
+            world_seed=7,
+        )
+        self.assertEqual(tr_seeded["failed"], 0, tr_seeded)
+
+        xor_bulky = self.engine.get_template("xor_bulky")
+        hc_none = self.engine.hill_climb(xor_bulky, spec="Y = A ^ B", steps=20, restarts=1, settle_ticks=None)
+        self.assertTrue(hc_none["best_metrics"]["verified"], hc_none)
+
+        # 4. Code-Mode MCP regression tests for P0 #1, P0 #2, timeline.step_subtick, and rs.trials.sweep_seeds
+        with RedstoneMcpServer(mode="code") as srv:
+            # 4a. describe() & search() expose timeline.step_subtick and trials.sweep_seeds
+            d_sub = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "describe", "arguments": {"name": "timeline.step_subtick"}},
+                }
+            )
+            self.assertFalse(d_sub["result"]["isError"], d_sub)
+            self.assertIn("step_subtick", d_sub["result"]["structuredContent"]["signature"])
+
+            d_sweep = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "describe", "arguments": {"name": "trials.sweep_seeds"}},
+                }
+            )
+            self.assertFalse(d_sweep["result"]["isError"], d_sweep)
+            self.assertIn("sweep_seeds", d_sweep["result"]["structuredContent"]["signature"])
+
+            # 4b. Legacy rs_timeline_step_subtick dispatch works cleanly
+            load_zt = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_load_template",
+                        "arguments": {"template": "zero_tick_update_order", "circuit_id": "zt_sub"},
+                    },
+                }
+            )
+            self.assertFalse(load_zt["result"]["isError"], load_zt)
+            leg_sub = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_timeline_step_subtick",
+                        "arguments": {
+                            "circuit_id": "zt_sub",
+                            "version": "java_1_21_4",
+                            "steps": 2,
+                            "actions": [{"gt": 0, "type": "set_input", "port": "LEFT_A", "value": 1}],
+                        },
+                    },
+                }
+            )
+            self.assertFalse(leg_sub["result"]["isError"], leg_sub)
+            self.assertGreaterEqual(leg_sub["result"]["structuredContent"]["subtick_step"]["phase"], 1)
+
+            # 4c. P0 Crash #1 fix: rs.sim.open / rs.sim.step / rs.sim.close via execute()
+            p0_sim = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "c = rs.templates.get('xor_gate')\n"
+                                "s = rs.sim.open(c, version='java_1_21_4', settle_ticks=4)\n"
+                                "sid = int(s['session_id'])\n"
+                                "st1 = rs.sim.step(sid, ticks=20, inputs={'A': 1, 'B': 0})\n"
+                                "st2 = rs.sim.step(sid, ticks=20, inputs={'A': 1, 'B': 1})\n"
+                                "cl = rs.sim.close(sid)\n"
+                                "result = {'y1': st1['outputs']['Y'], 'y2': st2['outputs']['Y'], 'gt': st2['gt'], 'closed': cl['closed']}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(p0_sim["result"]["isError"], p0_sim)
+            sim_res = p0_sim["result"]["structuredContent"]["result"]
+            self.assertEqual(sim_res["y1"], 1)
+            self.assertEqual(sim_res["y2"], 0)
+            self.assertGreaterEqual(sim_res["gt"], 40)
+            self.assertTrue(sim_res["closed"])
+
+            # 4d. P0 Crash #2 fix: rs.optimize.hill_climb with default settle_ticks & settle_ticks=None
+            p0_opt = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "c = rs.templates.get('xor_bulky')\n"
+                                "opt_default = rs.optimize.hill_climb(c, 'Y = A ^ B', steps=20, restarts=1)\n"
+                                "opt_none = rs.optimize.hill_climb(c, 'Y = A ^ B', steps=20, restarts=1, settle_ticks=None)\n"
+                                "result = {\n"
+                                "    'default_ok': opt_default['best_metrics']['verified'],\n"
+                                "    'none_ok': opt_none['best_metrics']['verified'],\n"
+                                "    'evals': opt_default['evaluations'],\n"
+                                "}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(p0_opt["result"]["isError"], p0_opt)
+            opt_res = p0_opt["result"]["structuredContent"]["result"]
+            self.assertTrue(opt_res["default_ok"])
+            self.assertTrue(opt_res["none_ok"])
+            self.assertGreater(opt_res["evals"], 0)
+
+            # 4e. rs.trials.sweep_seeds helper (passing sweep, failing sweep, empty sweep + world_seed wiring)
+            p0_sweep = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "c = rs.templates.get('xor_gate')\n"
+                                "pass_trial = {\n"
+                                "    'name': 'xor_pass',\n"
+                                "    'total_ticks': 24,\n"
+                                "    'actions': [{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}],\n"
+                                "    'assertions': [{'at_gt': 20, 'type': 'output_equals', 'port': 'Y', 'expected': 1}],\n"
+                                "}\n"
+                                "fail_trial = {\n"
+                                "    'name': 'xor_fail',\n"
+                                "    'total_ticks': 24,\n"
+                                "    'actions': [{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}],\n"
+                                "    'assertions': [{'at_gt': 20, 'type': 'output_equals', 'port': 'Y', 'expected': 0}],\n"
+                                "}\n"
+                                "sw_pass = rs.trials.sweep_seeds(c, pass_trial, range(1, 6))\n"
+                                "sw_fail = rs.trials.sweep_seeds(c, fail_trial, [10, 20, 30], max_threads=4)\n"
+                                "sw_empty = rs.trials.sweep_seeds(c, pass_trial, [])\n"
+                                "sim_ws = rs.sim.run(c, ticks=20, inputs={'A': 1, 'B': 0}, world_seed=99)\n"
+                                "result = {\n"
+                                "    'pass': sw_pass,\n"
+                                "    'fail': sw_fail,\n"
+                                "    'empty': sw_empty,\n"
+                                "    'sim_y': sim_ws['outputs']['Y'],\n"
+                                "}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(p0_sweep["result"]["isError"], p0_sweep)
+            sw_res = p0_sweep["result"]["structuredContent"]["result"]
+            self.assertEqual(sw_res["sim_y"], 1)
+
+            sp = sw_res["pass"]
+            self.assertEqual(set(sp.keys()), {"total", "passed", "failed", "pass_rate", "failing_seeds", "results"})
+            self.assertEqual(sp["total"], 5)
+            self.assertEqual(sp["passed"], 5)
+            self.assertEqual(sp["failed"], 0)
+            self.assertAlmostEqual(sp["pass_rate"], 1.0)
+            self.assertEqual(sp["failing_seeds"], [])
+            self.assertEqual(len(sp["results"]), 5)
+
+            sf = sw_res["fail"]
+            self.assertEqual(sf["total"], 3)
+            self.assertEqual(sf["passed"], 0)
+            self.assertEqual(sf["failed"], 3)
+            self.assertAlmostEqual(sf["pass_rate"], 0.0)
+            self.assertEqual(sf["failing_seeds"], [10, 20, 30])
+            self.assertEqual(len(sf["results"]), 3)
+
+            se = sw_res["empty"]
+            self.assertEqual(se["total"], 0)
+            self.assertEqual(se["passed"], 0)
+            self.assertEqual(se["failed"], 0)
+            self.assertEqual(se["failing_seeds"], [])
+            self.assertEqual(se["results"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

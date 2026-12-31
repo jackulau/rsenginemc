@@ -189,6 +189,7 @@ class RedstoneEngine:
         version: Optional[str] = None,
         world_time: Optional[int] = None,
         environment: Optional[Dict[str, Any]] = None,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
@@ -201,6 +202,8 @@ class RedstoneEngine:
             params["world_time"] = int(world_time)
         if environment is not None:
             params["environment"] = environment
+        if world_seed is not None:
+            params["world_seed"] = int(world_seed)
         if inputs is not None:
             params["inputs"] = inputs
         if schedule is not None:
@@ -390,7 +393,7 @@ class RedstoneEngine:
         steps: int = 1500,
         restarts: int = 2,
         seed: int = 42,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = 24,
         editable_bounds: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
         enforce_drc: bool = True,
         allow_analog: bool = True,
@@ -405,10 +408,11 @@ class RedstoneEngine:
             "steps": int(steps),
             "restarts": int(restarts),
             "seed": int(seed),
-            "settle_ticks": int(settle_ticks),
             "enforce_drc": bool(enforce_drc),
             "allow_analog": bool(allow_analog),
         }
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
         if version is not None:
             params["version"] = version
         if versions is not None:
@@ -435,6 +439,7 @@ class RedstoneEngine:
         keyframe_interval: int = 16,
         bedrock_seed: int = 0,
         actions: Optional[List[Dict[str, Any]]] = None,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
@@ -445,6 +450,8 @@ class RedstoneEngine:
             params["version"] = version
         if actions is not None:
             params["actions"] = actions
+        if world_seed is not None:
+            params["world_seed"] = int(world_seed)
         return self.call("timeline_open", params)
 
     def timeline_step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
@@ -558,15 +565,18 @@ class RedstoneEngine:
         circuit: Dict[str, Any],
         trials: List[Dict[str, Any]],
         version: Optional[str] = None,
-        max_threads: int = 16,
+        max_threads: Optional[int] = 16,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "circuit": circuit,
             "trials": trials,
-            "max_threads": int(max_threads),
+            "max_threads": int(max_threads) if max_threads is not None else 16,
         }
         if version is not None:
             params["version"] = version
+        if world_seed is not None:
+            params["world_seed"] = int(world_seed)
         return self.call("run_trials", params)
 
     # --- Build-to-Code Decompiler ---

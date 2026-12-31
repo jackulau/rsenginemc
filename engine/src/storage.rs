@@ -6,6 +6,8 @@ pub struct ItemStack {
     pub item: String,
     pub count: u8,
     pub max_stack: u8,
+    /// Preserved nested container inventory for Shulker Box items!
+    pub contents: Option<Box<Inventory>>,
 }
 
 impl ItemStack {
@@ -16,6 +18,7 @@ impl ItemStack {
             item: name,
             count: count.min(ms),
             max_stack: ms,
+            contents: None,
         }
     }
 
@@ -26,6 +29,18 @@ impl ItemStack {
             item: name,
             count: count.min(ms),
             max_stack: ms,
+            contents: None,
+        }
+    }
+
+    pub fn with_contents(item: impl Into<String>, max_stack: u8, contents: Option<Inventory>) -> Self {
+        let name = normalize_item_name(&item.into());
+        let ms = max_stack.clamp(1, 64);
+        Self {
+            item: name,
+            count: 1,
+            max_stack: ms,
+            contents: contents.map(Box::new),
         }
     }
 
@@ -309,6 +324,34 @@ impl Inventory {
                     item: clean,
                     count: 1,
                     max_stack: ms,
+                    contents: None,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Insert 1 item preserving any nested Shulker Box `contents`!
+    pub fn insert_one_stack(&mut self, stack: ItemStack) -> bool {
+        if stack.contents.is_none() {
+            return self.insert_one(&stack.item, stack.max_stack);
+        }
+        let clean = normalize_item_name(&stack.item);
+        if self.is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
+            return false;
+        }
+        let locked = self.locked_slots;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if i < 16 && ((locked >> i) & 1) != 0 {
+                continue;
+            }
+            if slot.is_none() {
+                *slot = Some(ItemStack {
+                    item: clean,
+                    count: 1,
+                    max_stack: stack.max_stack.clamp(1, 64),
+                    contents: stack.contents,
                 });
                 return true;
             }
@@ -352,6 +395,7 @@ impl Inventory {
                     item: clean,
                     count: 1,
                     max_stack: ms,
+                    contents: None,
                 });
             }
         }
@@ -569,6 +613,7 @@ impl Inventory {
                         item: st.item.clone(),
                         count: 1,
                         max_stack: st.max_stack,
+                        contents: st.contents.clone(),
                     };
                     st.count -= 1;
                     if st.count == 0 {
@@ -579,6 +624,52 @@ impl Inventory {
             }
         }
         None
+    }
+
+    /// Extract 1 item from a specific slot index (preserving nested Shulker Box contents).
+    pub fn extract_one_at(&mut self, idx: usize) -> Option<ItemStack> {
+        let slot = self.slots.get_mut(idx)?;
+        if let Some(st) = slot {
+            if st.count > 0 {
+                let out = ItemStack {
+                    item: st.item.clone(),
+                    count: 1,
+                    max_stack: st.max_stack,
+                    contents: st.contents.clone(),
+                };
+                st.count -= 1;
+                if st.count == 0 {
+                    *slot = None;
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Vanilla Dispenser/Dropper slot picker: returns the single non-empty slot deterministically,
+    /// or picks uniformly among `k >= 2` non-empty slots using deterministic SplitMix64 `rng`!
+    pub fn pick_random_non_empty_slot(&self, rng: &mut u64) -> Option<usize> {
+        let mut chosen: Option<usize> = None;
+        let mut count = 0u64;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.as_ref().map(|st| st.count > 0).unwrap_or(false) {
+                count += 1;
+                if count == 1 {
+                    chosen = Some(idx);
+                } else {
+                    let mut z = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    *rng = z;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    if z % count == 0 {
+                        chosen = Some(idx);
+                    }
+                }
+            }
+        }
+        chosen
     }
 
     /// Extract 1 item from the first non-empty slot.

@@ -1322,13 +1322,28 @@ fn try_verify_truth_table_compiled(
     version: MinecraftVersion,
     vectors: &[TestVector],
     settle_ticks: u64,
+    max_counterexamples: usize,
     require_drc: bool,
     fail_fast: bool,
     drc: &DrcReport,
     mut killer_order: Option<&mut Vec<usize>>,
 ) -> Option<TruthTableReport> {
-    if circuit.inputs.len() <= 8 && circuit.outputs.len() <= 8 && circuit.blocks.len() <= 256 {
-        if let Some(rep) = try_verify_direct_flat16(
+    if max_counterexamples == 0 {
+        if circuit.inputs.len() <= 8 && circuit.outputs.len() <= 8 && circuit.blocks.len() <= 256 {
+            if let Some(rep) = try_verify_direct_flat16(
+                circuit,
+                version,
+                vectors,
+                settle_ticks,
+                require_drc,
+                fail_fast,
+                drc,
+                killer_order.as_deref_mut(),
+            ) {
+                return Some(rep);
+            }
+        }
+        if let Some(rep) = try_verify_direct_bit64(
             circuit,
             version,
             vectors,
@@ -1340,30 +1355,18 @@ fn try_verify_truth_table_compiled(
         ) {
             return Some(rep);
         }
-    }
-    if let Some(rep) = try_verify_direct_bit64(
-        circuit,
-        version,
-        vectors,
-        settle_ticks,
-        require_drc,
-        fail_fast,
-        drc,
-        killer_order.as_deref_mut(),
-    ) {
-        return Some(rep);
-    }
-    if let Some(rep) = try_verify_direct_flat64(
-        circuit,
-        version,
-        vectors,
-        settle_ticks,
-        require_drc,
-        fail_fast,
-        drc,
-        killer_order.as_deref_mut(),
-    ) {
-        return Some(rep);
+        if let Some(rep) = try_verify_direct_flat64(
+            circuit,
+            version,
+            vectors,
+            settle_ticks,
+            require_drc,
+            fail_fast,
+            drc,
+            killer_order.as_deref_mut(),
+        ) {
+            return Some(rep);
+        }
     }
     if !is_compiled_verify_eligible(circuit) {
         return None;
@@ -1437,6 +1440,7 @@ fn try_verify_truth_table_compiled(
     let mut val_masks = vec![0u16; n_out];
     let mut bit_matches = 0usize;
     let mut failed_slot: Option<usize> = None;
+    let mut cex: Vec<Counterexample> = Vec::new();
     let len = vectors.len();
 
     for slot in 0..len {
@@ -1449,6 +1453,14 @@ fn try_verify_truth_table_compiled(
         for &(ii, v) in in_idx {
             work.set_input_idx(ii, v);
         }
+        let want_trace = cex.len() < max_counterexamples;
+        let mut trace = if want_trace {
+            let mut tr = Vec::with_capacity((settle_ticks as usize).min(64) + 1);
+            tr.push((0u64, work.read_outputs()));
+            tr
+        } else {
+            Vec::new()
+        };
         let mut last_mismatch: Option<u64> = if check_jit_match(&work, exp_idx) {
             None
         } else {
@@ -1456,6 +1468,9 @@ fn try_verify_truth_table_compiled(
         };
         for t in 1..=settle_ticks {
             work.step_tick();
+            if want_trace && trace.len() <= 64 {
+                trace.push((t, work.read_outputs()));
+            }
             if !check_jit_match(&work, exp_idx) {
                 last_mismatch = Some(t);
             }
@@ -1485,9 +1500,21 @@ fn try_verify_truth_table_compiled(
             };
             worst_latency_gt = worst_latency_gt.max(lat);
             latency_sum += lat;
-        } else if fail_fast {
-            failed_slot = Some(slot);
-            break;
+        } else {
+            if want_trace {
+                cex.push(Counterexample {
+                    inputs: vectors[v_idx].inputs.clone(),
+                    expected: vectors[v_idx].expected.clone(),
+                    actual: work.read_outputs(),
+                    settled: true,
+                    burned_out: false,
+                    trace,
+                });
+            }
+            if fail_fast {
+                failed_slot = Some(slot);
+                break;
+            }
         }
     }
 
@@ -1517,7 +1544,7 @@ fn try_verify_truth_table_compiled(
         unsettled_count: 0,
         burnout_count: 0,
         drc: drc.clone(),
-        counterexamples: Vec::new(),
+        counterexamples: cex,
     })
 }
 
@@ -1567,12 +1594,13 @@ pub fn verify_truth_table_ordered(
         };
     }
 
-    if max_counterexamples == 0 && bedrock_seed == 0 {
+    if bedrock_seed == 0 {
         if let Some(fast_report) = try_verify_truth_table_compiled(
             circuit,
             version,
             vectors,
             settle_ticks,
+            max_counterexamples,
             require_drc,
             fail_fast,
             &drc,

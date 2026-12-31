@@ -53,8 +53,9 @@ class CircuitBuilder:
         light_floor_y: Optional[int] = None,
         random_tick_speed: int = 3,
         minecart_max_speed: Optional[float] = None,
+        movable_block_entities: Optional[bool] = None,
     ) -> "CircuitBuilder":
-        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed)."""
+        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities)."""
         tod = int(time_of_day) % 24000
         self.world_time = tod
         env: Dict[str, Any] = {
@@ -72,6 +73,8 @@ class CircuitBuilder:
             env["light_floor_y"] = int(light_floor_y)
         if minecart_max_speed is not None:
             env["minecart_max_speed"] = float(minecart_max_speed)
+        if movable_block_entities is not None:
+            env["movable_block_entities"] = bool(movable_block_entities)
         self._environment = env
         return self
 

@@ -110,10 +110,20 @@ impl RpcState {
                     .and_then(MinecraftVersion::from_str)
                     .unwrap_or(c.version);
                 let kf_interval = params.get("keyframe_interval").and_then(Json::as_u64).unwrap_or(16);
-                let seed = params.get("bedrock_seed").and_then(Json::as_u64).unwrap_or(0);
+                let seed = params
+                    .get("bedrock_seed")
+                    .or_else(|| params.get("seed"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let world_seed = params.get("world_seed").and_then(Json::as_u64);
                 let mut tl = Timeline::new(c, ver, kf_interval);
                 if seed != 0 {
                     tl = tl.with_bedrock_seed(seed);
+                }
+                if let Some(ws) = world_seed {
+                    if ws != 0 {
+                        tl = tl.with_world_seed(ws);
+                    }
                 }
                 if let Some(arr) = params.get("actions").and_then(Json::as_arr) {
                     for item in arr {
@@ -121,11 +131,7 @@ impl RpcState {
                         let act = parse_timeline_action(item)?;
                         tl.input_log.entry(gt).or_default().push(act);
                     }
-                    if let Some(acts0) = tl.input_log.get(&0).cloned() {
-                        for a in acts0 {
-                            tl.edit_at(0, a);
-                        }
-                    }
+                    tl.apply_loaded_actions();
                 }
                 let tid = self.alloc_id();
                 let st = timeline_state_to_json(&tl);
@@ -592,6 +598,16 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             let schedule = parse_schedule(params.get("schedule"))?;
 
             let mut sim = Simulator::from_circuit_version(&c, ver).with_events(true);
+            if let Some(bseed) = params.get("bedrock_seed").and_then(Json::as_u64) {
+                if bseed != 0 {
+                    sim = sim.with_bedrock_seed(bseed);
+                }
+            }
+            if let Some(wseed) = params.get("world_seed").and_then(Json::as_u64) {
+                if wseed != 0 {
+                    sim = sim.with_world_seed(wseed);
+                }
+            }
             if let Some(wt) = params.get("world_time").and_then(Json::as_u64) {
                 sim.set_world_time(wt);
             }
@@ -1140,6 +1156,8 @@ fn timeline_delta_to_json(
     o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
     o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));
     o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
+    o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
+    o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
     o.insert("delta", Json::Bool(true));
 
@@ -1399,6 +1417,7 @@ pub fn run_native_bench_json(quick: bool, filter: Option<&str>) -> Json {
             trials.push(TrialCase {
                 name: format!("t{}", i),
                 seed: i + 1,
+                world_seed: None,
                 total_ticks: 40,
                 actions,
                 assertions: vec![
@@ -1638,6 +1657,8 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
     o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));
     o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
+    o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
+    o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
 
     let mut blocks = Vec::with_capacity(tl.sim.blocks.len());
@@ -1805,6 +1826,10 @@ fn parse_trial_cases(j: &Json) -> Result<Vec<TrialCase>, String> {
             .map(String::from)
             .unwrap_or_else(|| format!("trial_{}", idx + 1));
         let seed = item.get("seed").and_then(Json::as_u64).unwrap_or(0);
+        let world_seed = item
+            .get("world_seed")
+            .and_then(Json::as_u64)
+            .filter(|&w| w != 0);
         let total_ticks = item.get("total_ticks").and_then(Json::as_u64).unwrap_or(40);
         let mut actions: BTreeMap<u64, Vec<TimelineAction>> = BTreeMap::new();
         if let Some(acts) = item.get("actions").and_then(Json::as_arr) {
@@ -1881,6 +1906,7 @@ fn parse_trial_cases(j: &Json) -> Result<Vec<TrialCase>, String> {
         out.push(TrialCase {
             name,
             seed,
+            world_seed,
             total_ticks,
             actions,
             assertions,

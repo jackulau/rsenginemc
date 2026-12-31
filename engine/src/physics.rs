@@ -1397,9 +1397,23 @@ pub fn tick_entities_full_fast(
                 }
 
                 if let Some(hbp) = hopper_target {
+                    let shulk_box = if name == "shulker_box" || name.ends_with("_shulker_box") {
+                        entity_meta.get(&entities[i].id).and_then(|m| m.shulker_contents.clone())
+                    } else {
+                        None
+                    };
                     if let Some(inv) = inventories.get_mut(&hbp) {
                         let ms = default_max_stack(&name);
-                        let inserted = inv.insert_many(&name, count, ms);
+                        let inserted = if let Some(sc) = shulk_box {
+                            if inv.insert_one_stack(crate::storage::ItemStack::with_contents(&name, ms, Some(sc))) {
+                                entity_meta.remove(&entities[i].id);
+                                1
+                            } else {
+                                0
+                            }
+                        } else {
+                            inv.insert_many(&name, count, ms)
+                        };
                         if inserted > 0 {
                             if let Some(blk) = blocks.get_mut(&hbp) {
                                 sync_block_from_inventory(blk, inv);
@@ -1425,7 +1439,16 @@ pub fn tick_entities_full_fast(
                         if any_typed {
                             let mut inv = Inventory::new(5);
                             let ms = default_max_stack(&name);
-                            let inserted = inv.insert_many(&name, count, ms);
+                            let inserted = if let Some(sc) = shulk_box {
+                                if inv.insert_one_stack(crate::storage::ItemStack::with_contents(&name, ms, Some(sc))) {
+                                    entity_meta.remove(&entities[i].id);
+                                    1
+                                } else {
+                                    0
+                                }
+                            } else {
+                                inv.insert_many(&name, count, ms)
+                            };
                             if inserted > 0 {
                                 if let Some(blk) = blocks.get_mut(&hbp) {
                                     sync_block_from_inventory(blk, &inv);
@@ -1867,7 +1890,21 @@ pub fn tick_entities_full_fast(
                             }
                             if let EntityKind::Item { name: ref iname, count: icnt } = entities[j].kind {
                                 let ms = default_max_stack(iname);
-                                let inserted = minv.insert_many(iname, icnt, ms);
+                                let shulk_box = if iname == "shulker_box" || iname.ends_with("_shulker_box") {
+                                    entity_meta.get(&entities[j].id).and_then(|m| m.shulker_contents.clone())
+                                } else {
+                                    None
+                                };
+                                let inserted = if let Some(sc) = shulk_box {
+                                    if minv.insert_one_stack(crate::storage::ItemStack::with_contents(iname, ms, Some(sc))) {
+                                        entity_meta.remove(&entities[j].id);
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    minv.insert_many(iname, icnt, ms)
+                                };
                                 if inserted > 0 {
                                     inv_dirty = true;
                                     if inserted >= icnt {
@@ -1914,7 +1951,7 @@ pub fn tick_entities_full_fast(
                                 if let Some(slot2) = above_inv.slots.get_mut(2) {
                                     if let Some(st) = slot2.as_mut() {
                                         if st.count > 0 && minv.can_insert_one(&st.item, st.max_stack) {
-                                            got = Some(crate::storage::ItemStack { item: st.item.clone(), count: 1, max_stack: st.max_stack });
+                                            got = Some(crate::storage::ItemStack { item: st.item.clone(), count: 1, max_stack: st.max_stack, contents: st.contents.clone() });
                                             st.count -= 1;
                                             if st.count == 0 { *slot2 = None; }
                                         }
@@ -1924,7 +1961,7 @@ pub fn tick_entities_full_fast(
                                     if let Some(slot1) = above_inv.slots.get_mut(1) {
                                         if let Some(st) = slot1.as_mut() {
                                             if st.item == "bucket" && st.count > 0 && minv.can_insert_one("bucket", 16) {
-                                                got = Some(crate::storage::ItemStack { item: "bucket".into(), count: 1, max_stack: 16 });
+                                                got = Some(crate::storage::ItemStack { item: "bucket".into(), count: 1, max_stack: 16, contents: None });
                                                 st.count -= 1;
                                                 if st.count == 0 { *slot1 = None; }
                                             }
@@ -1936,7 +1973,7 @@ pub fn tick_entities_full_fast(
                                 above_inv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack))
                             };
                             if let Some(st) = picked {
-                                minv.insert_one(&st.item, st.max_stack);
+                                minv.insert_one_stack(st);
                                 if let Some(ab) = blocks.get_mut(&above_bp) {
                                     sync_block_from_inventory(ab, above_inv);
                                 }

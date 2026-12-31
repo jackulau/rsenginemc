@@ -27,7 +27,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from .bench import run_benchmarks
@@ -55,7 +55,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "search",
         "description": (
             "Progressive discovery across RSEngineMC namespaces "
-            "(templates, versions, sim, verify, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
+            "(templates, versions, sim, verify, trials, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
             "Returns matching methods with concise 1-line summaries."
         ),
         "annotations": {
@@ -155,6 +155,10 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "summary": "Formal verification: Truth Table, DPLL SAT miter, Hazards, Tileability, 12-Version Matrix, Bedrock Determinism, Parallel Trials, FSM, Temporal, Physics.",
         "example": "rs.verify.cross_version(c, 'Y = A ^ B')",
     },
+    "trials": {
+        "summary": "Parallel multi-core trial execution and deterministic RNG seed sweeps for flakiness analysis.",
+        "example": "rs.trials.sweep_seeds(c, {'name': 'farm', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}, range(1, 17))",
+    },
     "world": {
         "summary": "Mojang-exact light propagation, mob spawning, heightmap LC rates, crops, fluids, copper oxidation, and world-logic hill-climbing.",
         "example": "rep = rs.world.analyze(c)\nopt = rs.world.optimize(c, objective='spawn_proof')",
@@ -234,19 +238,20 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "sim.run",
         "namespace": "sim",
-        "summary": "Simulate a circuit for N game ticks with optional inputs, schedule, version, and environment.",
-        "signature": "rs.sim.run(circuit, ticks=20, inputs=None, schedule=None, version=None, environment=None, record_frames=False, world_time=None) -> dict",
+        "summary": "Simulate a circuit for N game ticks with optional inputs, schedule, version, environment, and deterministic world_seed.",
+        "signature": "rs.sim.run(circuit, ticks=20, inputs=None, schedule=None, version=None, environment=None, record_frames=False, world_time=None, world_seed=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or circuit_id key in rs.store.",
             "ticks": "Game ticks to advance (20 GT = 1 sec, default 20).",
             "inputs": "Optional initial input map {'PORT': value}.",
             "schedule": "Optional list of {'tick': int, 'port': str, 'value': int}.",
             "version": "Optional Minecraft version string (e.g. 'java_1_21_4', 'java_26_1', 'bedrock_1_21').",
-            "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, random_tick_speed).",
+            "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, random_tick_speed, movable_block_entities).",
+            "world_seed": "Optional deterministic world RNG seed (int).",
         },
         "returns": "Dict with gt, version, outputs, trace, entities, explosions, pearl_teleports, loaded_chunks_count, burnout_count, items_lost, final_circuit.",
-        "tags": ["simulate", "tick", "physics", "pearl", "wind_charge"],
-        "example": "out = rs.sim.run('stasis', ticks=30, version='java_1_21_4')\n(out['loaded_chunks_count'], out['outputs'])",
+        "tags": ["simulate", "tick", "physics", "pearl", "wind_charge", "seed", "rng"],
+        "example": "out = rs.sim.run('stasis', ticks=30, version='java_1_21_4', world_seed=42)\n(out['loaded_chunks_count'], out['outputs'])",
     },
     {
         "name": "sim.drc",
@@ -272,9 +277,13 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "sim.open",
         "namespace": "sim",
         "summary": "Open a persistent interactive simulator session for step-by-step stepping.",
-        "signature": "rs.sim.open(circuit, version=None, world_time=None, environment=None) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "version": "Optional version string."},
-        "returns": "Dict with session_id, gt, outputs.",
+        "signature": "rs.sim.open(circuit, version=None, settle_ticks=0, world_time=None, environment=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "version": "Optional version string.",
+            "settle_ticks": "Optional initial settle ticks (default 0).",
+        },
+        "returns": "Dict with session_id, outputs.",
         "tags": ["session", "step", "interactive"],
         "example": "s = rs.sim.open(c); out = rs.sim.step(s['session_id'], ticks=10); rs.sim.close(s['session_id'])",
     },
@@ -284,7 +293,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "summary": "Advance a stateful simulator session by N game ticks with optional live input overrides.",
         "signature": "rs.sim.step(session_id: int, ticks=1, inputs=None) -> dict",
         "params": {"session_id": "Session id from rs.sim.open.", "ticks": "Ticks to advance.", "inputs": "Optional input map."},
-        "returns": "Dict with gt, outputs, entities, trace.",
+        "returns": "Dict with gt, outputs.",
         "tags": ["session", "step", "tick"],
         "example": "rs.sim.step(sid, ticks=4, inputs={'A': 1})",
     },
@@ -369,16 +378,50 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "verify.trials",
         "namespace": "verify",
         "summary": "Run automated redstone, storage-tech, entity & farm trials in parallel across CPU cores.",
-        "signature": "rs.verify.trials(circuit, trials, version=None, max_threads=16) -> dict",
+        "signature": "rs.verify.trials(circuit, trials, version=None, max_threads=16, world_seed=None) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
             "trials": "List of trial dicts: {name, total_ticks, actions, assertions}.",
             "version": "Optional Minecraft version string.",
             "max_threads": "Worker thread cap (default 16).",
+            "world_seed": "Optional default deterministic world RNG seed.",
         },
         "returns": "Dict with total, passed, failed, threads_used, elapsed_ms, outcomes.",
-        "tags": ["parallel", "storage", "farms", "assertions"],
+        "tags": ["parallel", "storage", "farms", "assertions", "seed", "rng"],
         "example": "rs.verify.trials(c, [{'name': 't1', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}])",
+    },
+    # trials
+    {
+        "name": "trials.run",
+        "namespace": "trials",
+        "summary": "Run automated redstone, storage-tech, entity & farm trials in parallel across CPU cores with optional world_seed.",
+        "signature": "rs.trials.run(circuit, trials, version=None, max_threads=16, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "trials": "List of trial dicts: {name, total_ticks, seed?, world_seed?, actions, assertions}.",
+            "version": "Optional Minecraft version string.",
+            "max_threads": "Worker thread cap (default 16).",
+            "world_seed": "Optional default deterministic world RNG seed.",
+        },
+        "returns": "Dict with total, passed, failed, threads_used, elapsed_ms, outcomes.",
+        "tags": ["parallel", "trials", "storage", "farms", "assertions", "seed", "rng"],
+        "example": "rs.trials.run(c, [{'name': 't1', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}], world_seed=42)",
+    },
+    {
+        "name": "trials.sweep_seeds",
+        "namespace": "trials",
+        "summary": "Sweep a single trial across a list/range of RNG seeds (setting both seed & world_seed) to detect RNG flakiness in 1 call.",
+        "signature": "rs.trials.sweep_seeds(circuit, trial, seeds, version='java_1_21_4', max_threads=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "trial": "Base trial dict: {name, total_ticks, actions, assertions}.",
+            "seeds": "List, tuple, or range of integer RNG seeds to sweep.",
+            "version": "Minecraft version string (default 'java_1_21_4').",
+            "max_threads": "Optional worker thread cap (default None -> 16).",
+        },
+        "returns": "Dict with total, passed, failed, pass_rate, failing_seeds, results.",
+        "tags": ["rng", "seed", "sweep", "flakiness", "determinism", "trials", "parallel"],
+        "example": "rs.trials.sweep_seeds(c, {'name': 'farm', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}, range(1, 17))",
     },
     {
         "name": "verify.fsm",
@@ -447,16 +490,17 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "optimize.hill_climb",
         "namespace": "optimize",
         "summary": "Synthesize or compact/speed-up a redstone circuit under formal equivalence proof.",
-        "signature": "rs.optimize.hill_climb(circuit, spec, objective='balanced', strategy='hybrid', steps=1200, restarts=2, seed=42, versions=None) -> dict",
+        "signature": "rs.optimize.hill_climb(circuit, spec=None, objective='balanced', strategy='hybrid', steps=1200, restarts=2, seed=42, versions=None, version=None, tile_stride=None, editable_bounds=None, vectors=None, settle_ticks=24) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
-            "spec": "Target Boolean/analog spec.",
+            "spec": "Target Boolean/analog spec (or pass vectors).",
             "objective": "'balanced' | 'volume' | 'latency' | 'components' | 'glitch_free' | 'spawn_proof' | 'mob_farm'.",
             "strategy": "'hybrid' | 'hill_climb' | 'anneal'.",
             "steps": "Search steps.",
             "restarts": "Multi-start count.",
             "seed": "RNG seed.",
             "versions": "Optional list of Minecraft versions that must all remain verified.",
+            "settle_ticks": "Optional settle ticks per vector (default 24).",
         },
         "returns": "Dict with elapsed_ms, evaluations, pruned_blocks, initial_metrics, best_metrics, pareto_front, best_circuit.",
         "tags": ["compact", "synthesize", "anneal", "pareto"],
@@ -477,8 +521,8 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "timeline.causal_backtrace",
         "namespace": "timeline",
         "summary": "Trace exact sub-tick causal chain explaining why block `pos` changed at tick `gt`.",
-        "signature": "rs.timeline.causal_backtrace(circuit, pos, gt=20, actions=None, window_gt=24, version=None) -> dict",
-        "params": {"circuit": "Circuit.", "pos": "(x, y, z) target block.", "gt": "Target game tick.", "actions": "Optional timed input actions."},
+        "signature": "rs.timeline.causal_backtrace(circuit, pos, gt=20, actions=None, window_gt=24, version=None, world_seed=None) -> dict",
+        "params": {"circuit": "Circuit.", "pos": "(x, y, z) target block.", "gt": "Target game tick.", "actions": "Optional timed input actions.", "world_seed": "Optional deterministic world RNG seed."},
         "returns": "CausalTrace dict with target_gt, target_pos, events, edges, root_causes.",
         "tags": ["debug", "subtick", "backtrace", "why"],
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
@@ -486,11 +530,11 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.open",
         "namespace": "timeline",
-        "summary": "Open a stateful time-travel timeline session supporting branching, seek, and delta stepping.",
-        "signature": "rs.timeline.open(circuit, version=None, keyframe_interval=10, actions=None) -> dict",
-        "params": {"circuit": "Circuit.", "version": "Optional version.", "keyframe_interval": "Keyframe interval GT.", "actions": "Optional initial actions."},
-        "returns": "Dict with timeline_id, gt, branch_id, outputs.",
-        "tags": ["time_travel", "branch", "session"],
+        "summary": "Open a stateful time-travel timeline session supporting branching, seek, and delta/sub-tick stepping.",
+        "signature": "rs.timeline.open(circuit, version=None, keyframe_interval=10, actions=None, world_seed=None) -> dict",
+        "params": {"circuit": "Circuit.", "version": "Optional version.", "keyframe_interval": "Keyframe interval GT.", "actions": "Optional initial actions.", "world_seed": "Optional deterministic world RNG seed."},
+        "returns": "Dict with timeline_id, state.",
+        "tags": ["time_travel", "branch", "session", "seed"],
         "example": "tl = rs.timeline.open(c); tid = tl['timeline_id']; rs.timeline.step(tid, 10); rs.timeline.close(tid)",
     },
     {
@@ -512,6 +556,16 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with gt, outputs, changed_blocks, removed_positions, entities.",
         "tags": ["time_travel", "delta", "fast"],
         "example": "rs.timeline.step_delta(tid, 4)",
+    },
+    {
+        "name": "timeline.step_subtick",
+        "namespace": "timeline",
+        "summary": "Step an open timeline forward by a single Mojang sub-tick micro-phase (TileTick -> BlockEvent -> Entity/Update).",
+        "signature": "rs.timeline.step_subtick(timeline_id: int) -> dict",
+        "params": {"timeline_id": "Timeline id from rs.timeline.open."},
+        "returns": "TimelineState snapshot with subtick_step ({gt, phase, phase_name, label, pos, finished_gt, remaining_in_phase, stage_after, new_events}).",
+        "tags": ["time_travel", "subtick", "microstep", "0tick", "update_order", "debug"],
+        "example": "st = rs.timeline.step_subtick(tid); st['subtick_step']",
     },
     {
         "name": "timeline.seek",
@@ -722,7 +776,7 @@ API_CATALOG: List[Dict[str, Any]] = [
             "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None)",
             "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
             "entities": ".ender_pearl(pos, vel), .wind_charge(pos, vel), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
-            "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, light_floor_y=None, random_tick_speed=3)",
+            "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None)",
             "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
         },
         "returns": "CircuitBuilder instance (chainable; call .to_dict() or .build() for JSON dict).",
@@ -1007,7 +1061,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_simulate",
-        "description": "Simulate a circuit for N game ticks (20 GT/s) with optional input values, schedule, version, or world environment.",
+        "description": "Simulate a circuit for N game ticks (20 GT/s) with optional input values, schedule, version, world environment, or world_seed.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id"],
@@ -1018,6 +1072,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "schedule": {"type": "array", "items": {"type": "object"}},
                 "version": {"type": "string"},
                 "environment": {"type": "object"},
+                "world_seed": {"type": "integer"},
             },
         },
     },
@@ -1151,6 +1206,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "steps": {"type": "integer", "default": 1200},
                 "restarts": {"type": "integer", "default": 2},
                 "seed": {"type": "integer", "default": 42},
+                "settle_ticks": {"type": "integer", "default": 24},
                 "tile_stride": {"type": "array", "items": {"type": "integer"}},
             },
         },
@@ -1252,6 +1308,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "trials": {"type": "array", "items": {"type": "object"}},
                 "max_threads": {"type": "integer", "default": 16},
                 "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
             },
         },
     },
@@ -1267,6 +1324,22 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "gt": {"type": "integer", "default": 20},
                 "actions": {"type": "array", "items": {"type": "object"}, "default": []},
                 "window_gt": {"type": "integer", "default": 24},
+                "world_seed": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_step_subtick",
+        "description": "Advance a timeline by a single Mojang sub-tick micro-phase (timeline.step_subtick: TileTick -> BlockEvent -> Entity/Update) using an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeline_id": {"type": "integer", "description": "Existing open timeline_id to advance by one sub-tick."},
+                "circuit_id": {"type": "string", "description": "Workspace circuit_id (opens a temporary timeline if timeline_id is omitted)."},
+                "steps": {"type": "integer", "default": 1, "description": "Number of sub-tick micro-steps to execute."},
+                "actions": {"type": "array", "items": {"type": "object"}, "default": []},
+                "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
             },
         },
     },
@@ -1615,6 +1688,7 @@ class _RsSimNs:
         environment: Optional[Dict[str, Any]] = None,
         record_frames: bool = False,
         world_time: Optional[int] = None,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.simulate(
             self._srv._resolve_circuit(circuit),
@@ -1625,6 +1699,7 @@ class _RsSimNs:
             version=version,
             world_time=world_time,
             environment=environment,
+            world_seed=world_seed,
         )
 
     def drc(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
@@ -1637,14 +1712,21 @@ class _RsSimNs:
         self,
         circuit: Any,
         version: Optional[str] = None,
+        settle_ticks: int = 0,
         world_time: Optional[int] = None,
         environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return self._srv.engine.open_session(
-            self._srv._resolve_circuit(circuit),
+        resolved = self._srv._resolve_circuit(circuit)
+        if world_time is not None or environment is not None:
+            resolved = dict(resolved)
+            if world_time is not None:
+                resolved["world_time"] = int(world_time)
+            if environment is not None:
+                resolved["environment"] = dict(environment)
+        return self._srv.engine.sim_open(
+            resolved,
             version=version,
-            world_time=world_time,
-            environment=environment,
+            settle_ticks=int(settle_ticks),
         )
 
     def step(
@@ -1653,10 +1735,10 @@ class _RsSimNs:
         ticks: int = 1,
         inputs: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
-        return self._srv.engine.step_session(int(session_id), ticks=int(ticks), inputs=inputs)
+        return self._srv.engine.sim_step(int(session_id), inputs=inputs, ticks=int(ticks))
 
     def close(self, session_id: int) -> Dict[str, Any]:
-        return self._srv.engine.close_session(int(session_id))
+        return self._srv.engine.sim_close(int(session_id))
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
         return self._srv._rs_api.io.decompile(circuit, version=version, lang=lang)
@@ -1748,13 +1830,15 @@ class _RsVerifyNs:
         circuit: Any,
         trials: List[Dict[str, Any]],
         version: Optional[str] = None,
-        max_threads: int = 16,
+        max_threads: Optional[int] = 16,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=trials,
             version=version,
-            max_threads=int(max_threads),
+            max_threads=int(max_threads) if max_threads is not None else 16,
+            world_seed=world_seed,
         )
 
     def fsm(
@@ -1820,6 +1904,78 @@ class _RsVerifyNs:
     bedrock = bedrock_determinism
 
 
+class _RsTrialsNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def run(
+        self,
+        circuit: Any,
+        trials: List[Dict[str, Any]],
+        version: Optional[str] = None,
+        max_threads: Optional[int] = 16,
+        world_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.run_trials(
+            self._srv._resolve_circuit(circuit),
+            trials=trials,
+            version=version,
+            max_threads=int(max_threads) if max_threads is not None else 16,
+            world_seed=world_seed,
+        )
+
+    def sweep_seeds(
+        self,
+        circuit: Any,
+        trial: Dict[str, Any],
+        seeds: Iterable[int],
+        version: Optional[str] = "java_1_21_4",
+        max_threads: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        seed_list = [int(s) for s in seeds]
+        if not seed_list:
+            return {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "pass_rate": 0.0,
+                "failing_seeds": [],
+                "results": [],
+            }
+        base_name = str(trial.get("name") or "trial")
+        replicas: List[Dict[str, Any]] = []
+        for s in seed_list:
+            replica = dict(trial)
+            replica["name"] = f"{base_name}_seed_{s}"
+            replica["seed"] = s
+            replica["world_seed"] = s
+            replicas.append(replica)
+        rep = self._srv.engine.run_trials(
+            self._srv._resolve_circuit(circuit),
+            trials=replicas,
+            version=version,
+            max_threads=int(max_threads) if max_threads is not None else 16,
+        )
+        outcomes = list(rep.get("outcomes", []))
+        total = int(rep.get("total", len(outcomes)))
+        passed = int(rep.get("passed", sum(1 for o in outcomes if o.get("passed"))))
+        failed = int(rep.get("failed", total - passed))
+        pass_rate = (float(passed) / float(total)) if total > 0 else 0.0
+        failing_seeds: List[int] = []
+        for idx, o in enumerate(outcomes):
+            if not o.get("passed"):
+                raw_seed = o.get("seed", seed_list[idx] if idx < len(seed_list) else idx)
+                failing_seeds.append(int(raw_seed))
+        return {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "pass_rate": pass_rate,
+            "failing_seeds": failing_seeds,
+            "results": outcomes,
+        }
+
+
 class _RsWorldNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
@@ -1862,7 +2018,7 @@ class _RsOptimizeNs:
     def hill_climb(
         self,
         circuit: Any,
-        spec: str,
+        spec: Optional[str] = None,
         objective: str = "balanced",
         strategy: str = "hybrid",
         steps: int = 1200,
@@ -1873,7 +2029,7 @@ class _RsOptimizeNs:
         tile_stride: Optional[Tuple[int, int, int]] = None,
         editable_bounds: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
         vectors: Optional[List[Dict[str, Any]]] = None,
-        settle_ticks: Optional[int] = None,
+        settle_ticks: Optional[int] = 24,
     ) -> Dict[str, Any]:
         ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
         return self._srv.engine.hill_climb(
@@ -1999,12 +2155,14 @@ class _RsTimelineNs:
         version: Optional[str] = None,
         keyframe_interval: int = 10,
         actions: Optional[List[Dict[str, Any]]] = None,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_open(
             self._srv._resolve_circuit(circuit),
             version=version,
             keyframe_interval=int(keyframe_interval),
             actions=actions,
+            world_seed=world_seed,
         )
 
     def step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
@@ -2051,9 +2209,10 @@ class _RsTimelineNs:
         actions: Optional[List[Dict[str, Any]]] = None,
         window_gt: int = 24,
         version: Optional[str] = None,
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
-        tl = self._srv.engine.timeline_open(c, version=version, actions=actions or [])
+        tl = self._srv.engine.timeline_open(c, version=version, actions=actions or [], world_seed=world_seed)
         tid = int(tl["timeline_id"])
         try:
             self._srv.engine.timeline_seek(tid, int(gt))
@@ -2129,6 +2288,7 @@ class _RsApiRoot:
         self.versions = _RsVersionsNs(srv)
         self.sim = _RsSimNs(srv)
         self.verify = _RsVerifyNs(srv)
+        self.trials = _RsTrialsNs(srv)
         self.world = _RsWorldNs(srv)
         self.optimize = _RsOptimizeNs(srv)
         self.opt = self.optimize
@@ -2562,6 +2722,7 @@ class RedstoneMcpServer:
                 schedule=args.get("schedule"),
                 version=args.get("version"),
                 environment=args.get("environment"),
+                world_seed=args.get("world_seed"),
             )
 
         if name == "rs_analyze_world_logic":
@@ -2647,12 +2808,14 @@ class RedstoneMcpServer:
             ts = tuple(args["tile_stride"]) if args.get("tile_stride") else None
             res = self.engine.hill_climb(
                 self._get(cid),
-                spec=args["spec"],
+                spec=args.get("spec"),
+                vectors=args.get("vectors"),
                 strategy=args.get("strategy", "hybrid"),
                 objective=args.get("objective", "balanced"),
                 steps=int(args.get("steps", 1200)),
                 restarts=int(args.get("restarts", 2)),
                 seed=int(args.get("seed", 42)),
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else 24,
                 tile_stride=ts,
             )
             save_id = args.get("save_as") or cid
@@ -2743,13 +2906,18 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 trials=args["trials"],
                 version=args.get("version"),
-                max_threads=int(args.get("max_threads", 16)),
+                max_threads=int(args["max_threads"]) if args.get("max_threads") is not None else 16,
+                world_seed=args.get("world_seed"),
             )
 
         if name == "rs_causal_backtrace":
             c = self._get(args["circuit_id"])
             gt = int(args.get("gt", 20))
-            tl = self.engine.timeline_open(c, actions=args.get("actions", []))
+            tl = self.engine.timeline_open(
+                c,
+                actions=args.get("actions", []),
+                world_seed=args.get("world_seed"),
+            )
             tid = int(tl["timeline_id"])
             try:
                 self.engine.timeline_seek(tid, gt)
@@ -2759,6 +2927,42 @@ class RedstoneMcpServer:
                 )
             finally:
                 self.engine.timeline_close(tid)
+
+        if name in ("rs_timeline_step_subtick", "timeline.step_subtick"):
+            steps = max(1, int(args.get("steps", 1)))
+            if args.get("timeline_id") is not None:
+                tid = int(args["timeline_id"])
+                out: Dict[str, Any] = {}
+                trace: List[Dict[str, Any]] = []
+                for _ in range(steps):
+                    out = self.engine.timeline_step_subtick(tid)
+                    if steps > 1:
+                        trace.append(out.get("subtick_step", {}))
+                if steps > 1:
+                    out["subtick_steps"] = trace
+                return out
+            if args.get("circuit_id") is not None:
+                c = self._get(args["circuit_id"])
+                tl = self.engine.timeline_open(
+                    c,
+                    version=args.get("version"),
+                    actions=args.get("actions", []),
+                    world_seed=args.get("world_seed"),
+                )
+                tid = int(tl["timeline_id"])
+                try:
+                    out = {}
+                    trace = []
+                    for _ in range(steps):
+                        out = self.engine.timeline_step_subtick(tid)
+                        if steps > 1:
+                            trace.append(out.get("subtick_step", {}))
+                    if steps > 1:
+                        out["subtick_steps"] = trace
+                    return out
+                finally:
+                    self.engine.timeline_close(tid)
+            raise ValueError("rs_timeline_step_subtick requires either 'timeline_id' or 'circuit_id'")
 
         if name == "rs_export":
             return self._export_circuit(

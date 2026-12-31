@@ -1792,27 +1792,50 @@ struct FastSpawnStats {
 
 /// Zero-allocation, zero-BTreeMap-lookup flat-grid spawn & farm evaluator used by
 /// `evaluate_spawn_proof` and `evaluate_mob_farm` for high-speed hill-climbing.
+struct FastSpawnScratch {
+    opacity: Vec<u8>,
+    block_light: Vec<u8>,
+    sky_light: Vec<u8>,
+    heightmap: Vec<i32>,
+    flags: Vec<u8>,
+    buckets: [Vec<LightNode>; 16],
+    surfaces: Vec<(Pos, usize, bool)>,
+    water_positions: Vec<Pos>,
+}
+
+impl Default for FastSpawnScratch {
+    fn default() -> Self {
+        Self {
+            opacity: Vec::new(),
+            block_light: Vec::new(),
+            sky_light: Vec::new(),
+            heightmap: Vec::new(),
+            flags: Vec::new(),
+            buckets: Default::default(),
+            surfaces: Vec::new(),
+            water_positions: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static FAST_SPAWN_SCRATCH: std::cell::RefCell<FastSpawnScratch> =
+        std::cell::RefCell::new(FastSpawnScratch::default());
+}
+
 fn evaluate_spawns_fast(
     blocks: &BTreeMap<Pos, Block>,
     version: MinecraftVersion,
     env: &WorldEnvironment,
 ) -> FastSpawnStats {
-    let light = compute_light_grid_with_water_opacity(blocks, env, version.rules().water_light_opacity);
-    let sx = light.size_x;
-    let sy = light.size_y;
-    let sz = light.size_z;
-    let stride_z = sx;
-    let stride_y = sx * sz;
+    let water_opacity = version.rules().water_light_opacity;
+    let has_sky_light = env.dimension.has_sky_light();
+    let spawn_sky_darken = spawn_sky_darken_for_env(env);
+    let max_bl = hostile_max_block_light(version);
 
-    let mut flags = vec![CF_AIR_DEFAULT; sx * sy * sz];
     let mut bmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
     let mut bmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
     let mut block_count = 0usize;
-    let mut proof_blocks_used = 0usize;
-    let mut light_sources_used = 0usize;
-
-    let mut surfaces: Vec<(Pos, usize, bool)> = Vec::new();
-
     for (&p, blk) in blocks {
         if blk.is_air() {
             continue;
@@ -1824,184 +1847,344 @@ fn evaluate_spawns_fast(
         bmax.x = bmax.x.max(p.x);
         bmax.y = bmax.y.max(p.y);
         bmax.z = bmax.z.max(p.z);
-
-        if block_light_emission(blk) >= 7 {
-            light_sources_used += 1;
-            proof_blocks_used += 1;
-        } else if is_spawn_proofing_fixture(blk) {
-            proof_blocks_used += 1;
-        }
-
-        let dx = (p.x - light.min.x) as usize;
-        let dy = (p.y - light.min.y) as usize;
-        let dz = (p.z - light.min.z) as usize;
-        let idx = dy * stride_y + dz * stride_z + dx;
-        let cf = encode_cell_flags(blk);
-        flags[idx] = cf;
-        if (cf & CF_SPAWN_SURF) != 0 {
-            surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
-        }
     }
 
-    let volume = if block_count == 0 {
-        0
-    } else {
-        ((bmax.x - bmin.x + 1) as u64)
-            * ((bmax.y - bmin.y + 1) as u64)
-            * ((bmax.z - bmin.z + 1) as u64)
-    };
+    if block_count == 0 {
+        return FastSpawnStats {
+            total_cells: 0,
+            interior_cells: 0,
+            leak_cells: 0,
+            creeper_only_cells: 0,
+            spider_allowed_cells: 0,
+            interior_spawns_per_hour: 0.0,
+            creeper_spawns_per_hour: 0.0,
+            avg_interior_heightmap_span: 0.0,
+            volume: 0,
+            block_count: 0,
+            proof_blocks_used: 0,
+            light_sources_used: 0,
+        };
+    }
 
-    const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
-    let max_bl = hostile_max_block_light(version);
+    let floor_y = env.light_floor_y.unwrap_or(bmin.y);
+    let min = Pos::new(bmin.x - 2, bmin.y.min(floor_y), bmin.z - 2);
+    let max = Pos::new(bmax.x + 2, bmax.y + 3, bmax.z + 2);
+    let sx = (max.x - min.x + 1) as usize;
+    let sy = (max.y - min.y + 1) as usize;
+    let sz = (max.z - min.z + 1) as usize;
+    let total = sx * sy * sz;
+    let stride_z = sx;
+    let stride_y = sx * sz;
+    let volume = ((bmax.x - bmin.x + 1) as u64)
+        * ((bmax.y - bmin.y + 1) as u64)
+        * ((bmax.z - bmin.z + 1) as u64);
 
-    let mut total_cells = 0usize;
-    let mut interior_cells = 0usize;
-    let mut leak_cells = 0usize;
-    let mut creeper_only_cells = 0usize;
-    let mut spider_allowed_cells = 0usize;
-    let mut hm_sum = 0i64;
-    let mut raw_total = 0.0;
-    let mut raw_creeper = 0.0;
-
-    for (surf_pos, surf_idx, magma) in surfaces {
-        let pos = surf_pos.offset(Dir::Up);
-        let dy = (pos.y - light.min.y) as usize;
-        if dy >= sy {
-            continue;
+    FAST_SPAWN_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.opacity.clear();
+        sc.opacity.resize(total, 0);
+        sc.block_light.clear();
+        sc.block_light.resize(total, 0);
+        sc.sky_light.clear();
+        sc.sky_light.resize(total, 0);
+        sc.heightmap.clear();
+        sc.heightmap.resize(sx * sz, floor_y);
+        sc.flags.clear();
+        sc.flags.resize(total, CF_AIR_DEFAULT);
+        for b in &mut sc.buckets {
+            b.clear();
         }
-        let idx0 = surf_idx + stride_y;
-        if (flags[idx0] & CF_NON_BLOCKING) == 0 {
-            continue;
+        sc.surfaces.clear();
+        sc.water_positions.clear();
+
+        let mut proof_blocks_used = 0usize;
+        let mut light_sources_used = 0usize;
+        let mut has_block_emitters = false;
+        let want_ocean = env.ocean_monument && env.dimension == Dimension::Overworld;
+
+        for (&p, blk) in blocks {
+            if blk.is_air() {
+                continue;
+            }
+            let dx = (p.x - min.x) as usize;
+            let dy = (p.y - min.y) as usize;
+            let dz = (p.z - min.z) as usize;
+            let idx = dy * stride_y + dz * stride_z + dx;
+
+            let mut op = block_light_opacity(blk);
+            if water_opacity > 1 && blk.is_water() && op < water_opacity {
+                op = water_opacity;
+            }
+            sc.opacity[idx] = op;
+
+            let col = dz * sx + dx;
+            let top_y = p.y + 1;
+            if top_y > sc.heightmap[col] {
+                sc.heightmap[col] = top_y;
+            }
+
+            let emit = block_light_emission(blk);
+            if emit > 0 {
+                sc.block_light[idx] = emit;
+                if emit > 1 {
+                    has_block_emitters = true;
+                    sc.buckets[emit as usize].push(LightNode {
+                        idx: idx as u32,
+                        x: dx as u16,
+                        y: dy as u16,
+                        z: dz as u16,
+                    });
+                }
+            }
+            if emit >= 7 {
+                light_sources_used += 1;
+                proof_blocks_used += 1;
+            } else if is_spawn_proofing_fixture(blk) {
+                proof_blocks_used += 1;
+            }
+
+            let cf = encode_cell_flags(blk);
+            sc.flags[idx] = cf;
+            if (cf & CF_SPAWN_SURF) != 0 {
+                sc.surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
+            }
+            if want_ocean && blk.is_water() {
+                sc.water_positions.push(p);
+            }
         }
 
-        // Fast clearance using flat array
-        let clearance = if dy + 1 < sy {
-            if let Some(h1) = decode_overhead(flags[idx0 + stride_y]) {
-                1.0 + h1
-            } else if dy + 2 < sy {
-                if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
-                    2.0 + h2
+        let FastSpawnScratch {
+            opacity,
+            block_light,
+            sky_light,
+            heightmap,
+            flags,
+            buckets,
+            surfaces,
+            water_positions,
+        } = &mut *sc;
+
+        if has_block_emitters {
+            run_light_bfs(block_light, opacity, buckets, sx, sy, sz);
+        }
+
+        if has_sky_light {
+            let mut any_dark_cell = false;
+            for dz in 0..sz {
+                for dx in 0..sx {
+                    let mut sky: u8 = 15;
+                    for dy in (0..sy).rev() {
+                        let y = min.y + dy as i32;
+                        if let Some(fy) = env.light_floor_y {
+                            if y < fy {
+                                any_dark_cell = true;
+                                break;
+                            }
+                        }
+                        let idx = dy * stride_y + dz * stride_z + dx;
+                        let op = opacity[idx];
+                        if op >= 15 {
+                            any_dark_cell = true;
+                            break;
+                        }
+                        if op > 0 {
+                            sky = sky.saturating_sub(op);
+                            any_dark_cell = true;
+                        }
+                        if sky == 0 {
+                            any_dark_cell = true;
+                            break;
+                        }
+                        sky_light[idx] = sky;
+                    }
+                }
+            }
+            if any_dark_cell {
+                let max_x = sx - 1;
+                let max_y = sy - 1;
+                let max_z = sz - 1;
+                let scan_top_dy = ((bmax.y - min.y + 1) as usize).min(max_y);
+                let mut has_sky_frontier = false;
+                for dy in 0..=scan_top_dy {
+                    let y_off = dy * stride_y;
+                    for dz in 0..sz {
+                        let row_off = y_off + dz * stride_z;
+                        for dx in 0..sx {
+                            let idx = row_off + dx;
+                            let s = sky_light[idx];
+                            if s <= 1 {
+                                continue;
+                            }
+                            let need = s - 1;
+                            let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                                || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                                || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                                || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                                || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                                || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                            if is_frontier {
+                                has_sky_frontier = true;
+                                buckets[s as usize].push(LightNode {
+                                    idx: idx as u32,
+                                    x: dx as u16,
+                                    y: dy as u16,
+                                    z: dz as u16,
+                                });
+                            }
+                        }
+                    }
+                }
+                if has_sky_frontier {
+                    run_light_bfs(sky_light, opacity, buckets, sx, sy, sz);
+                }
+            }
+        }
+
+        const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
+        let mut total_cells = 0usize;
+        let mut interior_cells = 0usize;
+        let mut leak_cells = 0usize;
+        let mut creeper_only_cells = 0usize;
+        let mut spider_allowed_cells = 0usize;
+        let mut hm_sum = 0i64;
+        let mut raw_total = 0.0;
+        let mut raw_creeper = 0.0;
+
+        for &(surf_pos, surf_idx, magma) in surfaces.iter() {
+            let pos = surf_pos.offset(Dir::Up);
+            let dy = (pos.y - min.y) as usize;
+            if dy >= sy {
+                continue;
+            }
+            let idx0 = surf_idx + stride_y;
+            if (flags[idx0] & CF_NON_BLOCKING) == 0 {
+                continue;
+            }
+
+            let clearance = if dy + 1 < sy {
+                if let Some(h1) = decode_overhead(flags[idx0 + stride_y]) {
+                    1.0 + h1
+                } else if dy + 2 < sy {
+                    if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
+                        2.0 + h2
+                    } else {
+                        3.0
+                    }
                 } else {
                     3.0
                 }
             } else {
                 3.0
+            };
+
+            let spider_blocked = (flags[idx0 - 1]
+                | flags[idx0 + 1]
+                | flags[idx0 - stride_z]
+                | flags[idx0 + stride_z]
+                | flags[idx0 - stride_z - 1]
+                | flags[idx0 - stride_z + 1]
+                | flags[idx0 + stride_z - 1]
+                | flags[idx0 + stride_z + 1])
+                & CF_SPIDER_BLOCK
+                != 0;
+
+            let bl = block_light[idx0];
+            let sl_raw = sky_light[idx0];
+            let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
+            let mut mask = spawn_mask_from_params(
+                pos.y,
+                magma,
+                clearance,
+                spider_blocked,
+                bl,
+                sl_spawn,
+                max_bl,
+                env,
+            );
+            if (flags[idx0] & CF_WITHER_ROSE) != 0 {
+                mask &= MOB_WITHER_SKELETON;
             }
+            if mask == 0 {
+                continue;
+            }
+
+            total_cells += 1;
+            let col = ((pos.z - min.z) as usize) * sx + ((pos.x - min.x) as usize);
+            let hm_y = heightmap[col];
+            let heightmap_span = (hm_y - floor_y + 1).max(1);
+
+            let on_top_surface = pos.y >= hm_y;
+            let on_outer_edge =
+                pos.x == bmin.x || pos.x == bmax.x || pos.z == bmin.z || pos.z == bmax.z;
+            let is_leak = on_top_surface || (on_outer_edge && sl_raw >= 12);
+
+            if is_leak {
+                leak_cells += 1;
+            } else {
+                interior_cells += 1;
+                hm_sum += heightmap_span as i64;
+                if mask == MOB_CREEPER {
+                    creeper_only_cells += 1;
+                }
+                if !spider_blocked {
+                    spider_allowed_cells += 1;
+                }
+                let zf = spawn_sphere_zone(pos, env.player_pos).rate_factor();
+                if zf > 0.0 {
+                    let cell_rate = BASE_FACTOR * zf / (heightmap_span as f64);
+                    raw_total += cell_rate;
+                    raw_creeper += cell_rate * creeper_weight_share_mask(mask);
+                }
+            }
+        }
+
+        if want_ocean {
+            for &wpos in water_positions.iter() {
+                if !blocks.get(&wpos.offset(Dir::Up)).map(|b| b.is_water()).unwrap_or(false) {
+                    continue;
+                }
+                let zf = spawn_sphere_zone(wpos, env.player_pos).rate_factor();
+                if zf <= 0.0 {
+                    continue;
+                }
+                let open_sky = ((wpos.y + 1)..=max.y).all(|yy| {
+                    blocks
+                        .get(&Pos::new(wpos.x, yy, wpos.z))
+                        .map(|b| b.is_air() || b.is_water())
+                        .unwrap_or(true)
+                });
+                let sky_mult = if open_sky { 0.05 } else { 1.0 };
+                let col = ((wpos.z - min.z) as usize) * sx + ((wpos.x - min.x) as usize);
+                let hm_y = heightmap[col];
+                let heightmap_span = (hm_y - floor_y + 1).max(1);
+                total_cells += 1;
+                interior_cells += 1;
+                hm_sum += heightmap_span as i64;
+                raw_total += BASE_FACTOR * zf * sky_mult / (heightmap_span as f64);
+            }
+        }
+
+        let avg_interior_heightmap_span = if interior_cells == 0 {
+            0.0
         } else {
-            3.0
+            hm_sum as f64 / interior_cells as f64
         };
 
-        // Fast 8-neighbor spider check using flat array (grid is padded by +-2 in X/Z!)
-        let spider_blocked = (flags[idx0 - 1]
-            | flags[idx0 + 1]
-            | flags[idx0 - stride_z]
-            | flags[idx0 + stride_z]
-            | flags[idx0 - stride_z - 1]
-            | flags[idx0 - stride_z + 1]
-            | flags[idx0 + stride_z - 1]
-            | flags[idx0 + stride_z + 1])
-            & CF_SPIDER_BLOCK
-            != 0;
-
-        let bl = light.block_light[idx0];
-        let sl_raw = light.sky_light[idx0];
-        let sl_spawn = sl_raw.saturating_sub(light.spawn_sky_darken);
-        let mut mask = spawn_mask_from_params(
-            pos.y,
-            magma,
-            clearance,
-            spider_blocked,
-            bl,
-            sl_spawn,
-            max_bl,
-            env,
-        );
-        if (flags[idx0] & CF_WITHER_ROSE) != 0 {
-            mask &= MOB_WITHER_SKELETON;
+        FastSpawnStats {
+            total_cells,
+            interior_cells,
+            leak_cells,
+            creeper_only_cells,
+            spider_allowed_cells,
+            interior_spawns_per_hour: apply_mobcap_saturation(raw_total),
+            creeper_spawns_per_hour: apply_mobcap_saturation(raw_creeper),
+            avg_interior_heightmap_span,
+            volume,
+            block_count,
+            proof_blocks_used,
+            light_sources_used,
         }
-        if mask == 0 {
-            continue;
-        }
-
-        total_cells += 1;
-        let col = ((pos.z - light.min.z) as usize) * sx + ((pos.x - light.min.x) as usize);
-        let hm_y = light.heightmap[col];
-        let heightmap_span = (hm_y - light.floor_y + 1).max(1);
-
-        let on_top_surface = pos.y >= hm_y;
-        let on_outer_edge =
-            pos.x == bmin.x || pos.x == bmax.x || pos.z == bmin.z || pos.z == bmax.z;
-        let is_leak = on_top_surface || (on_outer_edge && sl_raw >= 12);
-
-        if is_leak {
-            leak_cells += 1;
-        } else {
-            interior_cells += 1;
-            hm_sum += heightmap_span as i64;
-            if mask == MOB_CREEPER {
-                creeper_only_cells += 1;
-            }
-            if !spider_blocked {
-                spider_allowed_cells += 1;
-            }
-            let zf = spawn_sphere_zone(pos, env.player_pos).rate_factor();
-            if zf > 0.0 {
-                let cell_rate = BASE_FACTOR * zf / (heightmap_span as f64);
-                raw_total += cell_rate;
-                raw_creeper += cell_rate * creeper_weight_share_mask(mask);
-            }
-        }
-    }
-
-    // Ocean Monument Guardian spawning inside water blocks (95% failure when open to sky!)
-    if env.ocean_monument && env.dimension == Dimension::Overworld {
-        for (&wpos, blk) in blocks {
-            if !blk.is_water() {
-                continue;
-            }
-            if !blocks.get(&wpos.offset(Dir::Up)).map(|b| b.is_water()).unwrap_or(false) {
-                continue;
-            }
-            let zf = spawn_sphere_zone(wpos, env.player_pos).rate_factor();
-            if zf <= 0.0 {
-                continue;
-            }
-            let open_sky = ((wpos.y + 1)..=light.max.y).all(|yy| {
-                blocks
-                    .get(&Pos::new(wpos.x, yy, wpos.z))
-                    .map(|b| b.is_air() || b.is_water())
-                    .unwrap_or(true)
-            });
-            let sky_mult = if open_sky { 0.05 } else { 1.0 }; // Exact Mojang Guardian.checkGuardianSpawnRules 95% sky-access failure!
-            let hm_y = light.heightmap_y(wpos.x, wpos.z);
-            let heightmap_span = (hm_y - light.floor_y + 1).max(1);
-            total_cells += 1;
-            interior_cells += 1;
-            hm_sum += heightmap_span as i64;
-            raw_total += BASE_FACTOR * zf * sky_mult / (heightmap_span as f64);
-        }
-    }
-
-    let avg_interior_heightmap_span = if interior_cells == 0 {
-        0.0
-    } else {
-        hm_sum as f64 / interior_cells as f64
-    };
-
-    FastSpawnStats {
-        total_cells,
-        interior_cells,
-        leak_cells,
-        creeper_only_cells,
-        spider_allowed_cells,
-        interior_spawns_per_hour: apply_mobcap_saturation(raw_total),
-        creeper_spawns_per_hour: apply_mobcap_saturation(raw_creeper),
-        avg_interior_heightmap_span,
-        volume,
-        block_count,
-        proof_blocks_used,
-        light_sources_used,
-    }
+    })
 }
 
 /// Apply strictly monotonic asymptotic mob-cap saturation (`C * raw / (C + raw)`).

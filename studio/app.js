@@ -87,7 +87,10 @@ const TEMPLATE_LABELS = {
   slimestone_mbe_flying_machine: 'Carpet MBE Flying Machine (Chest/Furnace/QC)',
   qc_tree_farm_utf: 'Dustless QC Tree Farm (UTF + Leaf Crusher)',
   slimestone_interleaved_quarry: 'Interleaved Slime & Honey Quarry',
-  zero_tick_update_order: '0-Tick Rail Update-Order Generator',
+  zero_tick_update_order: '5-Wide 0-Tick Rail Update-Order Generator',
+  double_piston_extender: 'Flush Double Piston Extender (ABBA)',
+  instant_repeater_wire: '3-Stage 0-GT Instant Piston Repeater Wire',
+  piston_feed_tape: '4-State Rotating Piston Feed Tape Ring',
 };
 
 function formatTemplateName(name) {
@@ -537,8 +540,14 @@ function getSelectedWorldEnvironment() {
   return out;
 }
 
+function getSelectedWorldSeed() {
+  const el = $('envWorldSeed');
+  const n = el ? Math.floor(Number(el.value || 0)) : 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 /** resetCamera marks a different layout: it also clears the selection and any results for the previous one. */
-function openCircuit(circuit, { resetCamera = true, actions = null, preserveLightOverlay = false } = {}) {
+function openCircuit(circuit, { resetCamera = true, actions = null, preserveLightOverlay = false, seed = null } = {}) {
   stopPlayback();
   if (state.timelineId !== null) {
     try { state.engine.call('timeline_close', { timeline_id: state.timelineId }); } catch {}
@@ -565,6 +574,12 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
     version: state.version,
     keyframe_interval: 8,
   };
+  const rawSeed = seed !== null && seed !== undefined ? Number(seed) : getSelectedWorldSeed();
+  const effSeed = Number.isFinite(rawSeed) && rawSeed > 0 ? Math.floor(rawSeed) : 0;
+  if (effSeed > 0) {
+    params.world_seed = effSeed;
+    params.bedrock_seed = effSeed;
+  }
   if (actions && actions.length) params.actions = actions;
   const opened = state.engine.call('timeline_open', params);
   state.timelineId = opened.timeline_id;
@@ -1581,7 +1596,7 @@ function makePaletteBlock(kind, normal = [0, 1, 0]) {
   if (kind.endsWith('_shulker_box')) return { type: kind, props: { facing: 'up' } };
   if (kind === 'iron_door' || kind === 'oak_door') return { type: kind, open: false };
   if (kind.endsWith('_door')) return { type: kind, props: { facing, half: 'lower', open: 'false' } };
-  if (kind === 'iron_trapdoor') return { type: 'trapdoor', open: false, props: { _mc_id: kind, facing, half: 'bottom' } };
+  if (kind === 'iron_trapdoor') return { type: 'iron_trapdoor', props: { facing, half: 'bottom', open: 'false' } };
   if (kind.endsWith('_trapdoor')) return { type: kind, props: { facing, half: 'bottom', open: 'false' } };
   if (kind === 'oak_fence_gate') return { type: 'oak_fence_gate', open: false };
   if (kind.endsWith('_fence_gate')) return { type: kind, props: { facing, open: 'false' } };
@@ -2405,6 +2420,44 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'double_piston_extender') {
+    trials = [
+      {
+        name: 'extend_2_blocks_and_retract_home',
+        total_ticks: 48,
+        actions: [
+          { gt: 0, type: 'set_input', port: 'EXTEND', value: 1 },
+          { gt: 16, type: 'set_input', port: 'EXTEND', value: 0 },
+        ],
+        assertions: [
+          { at_gt: 15, type: 'output_equals', port: 'EXTENDED', expected: 1 },
+          { at_gt: 46, type: 'output_equals', port: 'HOME', expected: 1 },
+          { at_gt: 46, type: 'output_equals', port: 'EXTENDED', expected: 0 },
+        ],
+      },
+    ];
+  } else if (cname === 'instant_repeater_wire') {
+    trials = [
+      {
+        name: 'single_tick_3stage_bed_chain',
+        total_ticks: 4,
+        actions: [{ gt: 0, type: 'set_input', port: 'TRIG', value: 0 }],
+        assertions: [
+          { at_gt: 1, type: 'output_equals', port: 'INSTANT_OUT', expected: 0 },
+        ],
+      },
+    ];
+  } else if (cname === 'piston_feed_tape') {
+    trials = [
+      {
+        name: 'rotate_clockwise_one_slot',
+        total_ticks: 34,
+        actions: [{ gt: 0, type: 'set_input', port: 'STEP', value: 1 }],
+        assertions: [
+          { at_gt: 32, type: 'output_equals', port: 'POS_N', expected: 1 },
+        ],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -2559,7 +2612,8 @@ function playTrialLiveIn3D() {
   const trial = baseTrials[0];
   if (!trial) return;
   const totalGt = Math.max(1, Number(trial.total_ticks || 60));
-  openCircuit(state.circuit, { resetCamera: false, actions: trial.actions || [] });
+  const seed = Number(trial.seed || 0) || getSelectedWorldSeed();
+  openCircuit(state.circuit, { resetCamera: false, actions: trial.actions || [], seed });
   if (totalGt >= 120 && Number($('playSpeed').value) < 60) {
     $('playSpeed').value = '60';
   }
@@ -2576,15 +2630,20 @@ async function runParallelTrialsUI() {
     toast(`Invalid trial JSON: ${err.message}`, 4000);
     return;
   }
+  const worldSeed = getSelectedWorldSeed();
   const reps = Math.max(1, Math.min(64, Number($('trialReplicas').value || 1)));
   const suite = [];
   for (let r = 0; r < reps; r++) {
     for (const tr of baseTrials) {
-      suite.push({
+      const baseSeed = Number(tr.seed || 0) || worldSeed;
+      const repSeed = baseSeed + r;
+      const entry = {
         ...tr,
         name: reps > 1 ? `${tr.name}_r${r + 1}` : tr.name,
-        seed: (tr.seed || 0) + r,
-      });
+        seed: repSeed,
+      };
+      if (repSeed > 0) entry.world_seed = repSeed;
+      suite.push(entry);
     }
   }
 
@@ -2603,13 +2662,15 @@ async function runParallelTrialsUI() {
     $('trialResultsList').replaceChildren(...(rep.outcomes || []).map((o, idx) => {
       const failed = o.fail_gt !== null && o.fail_gt !== undefined;
       const jumpGt = failed ? o.fail_gt : (suite[idx]?.total_ticks || 40);
+      const trialSeed = o.seed ?? suite[idx]?.seed ?? 0;
       return h('button', {
         class: `list-item ${o.passed ? 'pass' : 'fail'}`,
-        title: `Open this trial at GT ${jumpGt}`,
+        title: `Open this trial at GT ${jumpGt}${trialSeed > 0 ? ` (seed ${trialSeed})` : ''}`,
         onclick: guard(() => {
-          openCircuit(circuit, { resetCamera: false, actions: suite[idx]?.actions || [] });
+          if ($('envWorldSeed') && trialSeed >= 0) $('envWorldSeed').value = String(trialSeed);
+          openCircuit(circuit, { resetCamera: false, actions: suite[idx]?.actions || [], seed: trialSeed });
           seekTimeline(jumpGt);
-          toast(`${o.name} at GT ${jumpGt}. Use Trace on a block to see why it changed.`);
+          toast(`${o.name} at GT ${jumpGt}${trialSeed > 0 ? ` (seed ${trialSeed})` : ''}. Use Trace on a block to see why it changed.`);
         }),
       },
       icon(o.passed ? 'check' : 'x'),
@@ -3020,13 +3081,15 @@ function toggleUiTheme() {
 // --- Searchable 60-Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
-    'zero_tick_update_order', 'qc_tree_farm_utf', 'slimestone_mbe_flying_machine',
+    'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
+    'qc_tree_farm_utf', 'slimestone_mbe_flying_machine',
     'flying_machine_2way', 'slimestone_interleaved_quarry', 'minecraft_piston_door',
     'java_tnt_duper', 'sticky_piston_tff', 'impulsesv_item_sorter', 'shulker_loader_slice',
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
-    'zero_tick_update_order', 'slimestone_mbe_flying_machine', 'slimestone_interleaved_quarry',
+    'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
+    'slimestone_mbe_flying_machine', 'slimestone_interleaved_quarry',
     'flying_machine_2way', 'java_tnt_duper', 'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber',
     'copper_age_wind_shelf_sorter', 'mace_wind_cramming_trap', 'instant_wallstone_leafstone',
     'dripstone_lava_basalt_farm', 'beehive_froglight_smelter', 'cobblestone_generator',
@@ -3699,6 +3762,15 @@ function wireInspector() {
   for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE']) {
     if ($(id)) $(id).onchange = guard(applyWorldEnvironmentChange);
   }
+  if ($('envWorldSeed')) {
+    $('envWorldSeed').onchange = guard(() => {
+      const s = getSelectedWorldSeed();
+      if (state.circuit) {
+        openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: s });
+      }
+      toast(s > 0 ? `World seed set to ${s}` : 'World seed reset to engine default');
+    });
+  }
   $('btnHillClimb').onclick = guard(runHillClimbUI);
   $('btnToggleBeforeAfter').onclick = guard(() => showBeforeAfter(!state.showingBefore));
   if ($('btnToggleSpawnProofBefore')) {
@@ -3946,6 +4018,9 @@ async function boot() {
     const featured = [
       'minecraft_piston_door',
       'zero_tick_update_order',
+      'double_piston_extender',
+      'instant_repeater_wire',
+      'piston_feed_tape',
       'qc_tree_farm_utf',
       'slimestone_mbe_flying_machine',
       'flying_machine_2way',

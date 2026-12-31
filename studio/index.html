@@ -665,6 +665,11 @@
           </label>
         </div>
         <div class="row">
+          <label class="field grow"><span>Seed</span>
+            <input type="number" id="envWorldSeed" class="num mono grow" value="0" min="0" step="1" aria-label="Deterministic world seed" title="Deterministic world RNG seed (0 = engine default). Applied to 3D timeline and trial runs." />
+          </label>
+        </div>
+        <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
         </div>
@@ -747,19 +752,19 @@
   </aside>
 </div>
 
-<!-- SEARCHABLE 60-TEMPLATE GALLERY MODAL (Ctrl+K) -->
+<!-- SEARCHABLE 63-TEMPLATE GALLERY MODAL (Ctrl+K) -->
 <dialog id="templateGalleryModal" class="modal modal-wide" aria-label="Circuit template gallery">
   <div class="modal-head">
     <div class="modal-title-wrap">
       <h2>Template gallery</h2>
-      <span id="tplGalleryCount" class="meta mono">60 templates</span>
+      <span id="tplGalleryCount" class="meta mono">63 templates</span>
     </div>
     <button id="btnCloseTplGallery" class="ghost icon-only" aria-label="Close template gallery"><svg class="i"><use href="#i-x" /></svg></button>
   </div>
   <div class="modal-body">
     <div class="bb-search-wrap">
       <svg class="i i-sm"><use href="#i-search" /></svg>
-      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 60 builds (e.g. 0-tick, tree farm, flying, mbe, creeper, pearl, sorter, 26.1)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
+      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 63 builds (e.g. 0-tick, dpe, instant wire, feed tape, tree farm, flying, mbe, creeper, pearl)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
     </div>
     <div class="bb-cats" id="tplGalleryCats" role="tablist" aria-label="Template categories">
       <button data-cat="all" aria-selected="true">All</button>
@@ -840,7 +845,7 @@
       <div class="sc-row"><span>Play / Pause simulation</span><kbd>Space</kbd></div>
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
       <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
-      <div class="sc-row"><span>Browse all 60 templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span>Browse all 63 templates</span><kbd>Ctrl+K</kbd></div>
       <div class="sc-row"><span>Open 1,090-block creative browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
       <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd></span></div>

@@ -307,7 +307,7 @@ impl Material {
     }
 
     pub const fn is_conductor(self) -> bool {
-        !matches!(self, Material::Ice | Material::TintedGlass)
+        !matches!(self, Material::Ice | Material::TintedGlass | Material::SeaLantern)
     }
 
     pub const fn is_immovable(self) -> bool {
@@ -2929,6 +2929,8 @@ pub struct EntityMeta {
     pub bee_pollen: bool,
     /// Creeper charged/powered state (explosion power 6.0 vs 3.0).
     pub charged: bool,
+    /// Preserved Shulker Box inventory on dropped `shulker_box` item entities!
+    pub shulker_contents: Option<crate::storage::Inventory>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
