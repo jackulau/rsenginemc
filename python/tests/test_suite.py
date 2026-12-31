@@ -8960,6 +8960,998 @@ result = {
             self.assertEqual(dmaj["total_vectors"], 4)
             self.assertEqual([v["outputs"]["OUT"] for v in dmaj["vectors"]], [0, 5, 10, 15])
 
+    def test_39_wave18_datapack_mca_vcd_static_checks_sessions_mcp_cli(self):
+        """Wave 18 E2E: Datapack .zip round-trip, Java 1.21.4 .mca extractor, Wave 18 mobs/meta,
+        VCD parser+diff, loop+push-chain DRC, Wave 16-18 DSL helpers, footprint+netlist SVGs,
+        HTML report Sec 08/09, TimelineSession/JitSession, Code-Mode MCP parity+resources+CI gates+HTTP,
+        CLI subcommands/fixes, and live Wave 18 engine auto-check."""
+        import os as _os
+        import struct as _struct
+        import subprocess as _subproc
+        import sys as _sys
+        import threading as _threading
+        import urllib.error as _urlerr
+        import urllib.request as _urlreq
+        import zipfile as _zipfile
+        import zlib as _zlib
+
+        import rsforge
+        from rsforge import (
+            CircuitBuilder,
+            JitSession,
+            RedstoneEngine,
+            RedstoneMcpServer,
+            TimelineSession,
+            batch_test_files,
+            check_piston_push_chains,
+            detect_combinational_loops,
+            diff_waveforms,
+            export_circuit,
+            export_datapack,
+            export_litematic,
+            export_mcfunction,
+            export_sponge_schem,
+            export_vcd,
+            extract_region_mca,
+            inspect_schematic,
+            load_any_schematic,
+            load_datapack,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            measure_propagation_matrix,
+            parse_vcd,
+            render_chunk_footprint_svg,
+            render_html_report,
+            render_netlist_svg,
+            resolve_datapack_pack_format,
+            save_mcstructure,
+            save_structure_nbt,
+        )
+        from rsforge.mcp_server import start_http_server
+        from rsforge.schematics import (
+            NbtTag,
+            TAG_BYTE,
+            TAG_COMPOUND,
+            TAG_DOUBLE,
+            TAG_FLOAT,
+            TAG_INT,
+            TAG_INT_ARRAY,
+            TAG_LIST,
+            TAG_LONG_ARRAY,
+            TAG_SHORT,
+            write_nbt_bytes,
+        )
+
+        # Verify top-level __all__ exports
+        for sym in (
+            "TimelineSession",
+            "JitSession",
+            "parse_vcd",
+            "diff_waveforms",
+            "detect_combinational_loops",
+            "check_piston_push_chains",
+            "resolve_datapack_pack_format",
+            "load_datapack",
+            "extract_region_mca",
+            "render_chunk_footprint_svg",
+            "render_netlist_svg",
+        ):
+            self.assertIn(sym, rsforge.__all__)
+            self.assertTrue(hasattr(rsforge, sym))
+
+        def _build_mca_file(path: Path, chunks_by_local: Dict[Tuple[int, int], Dict[str, Any]]) -> None:
+            """Write a valid Java 1.21.4 Anvil .mca region file with 4KiB sectors and zlib chunks."""
+            locations = bytearray(4096)
+            timestamps = bytearray(4096)
+            body = bytearray()
+            next_sector = 2
+            for (lx, lz), chunk_root in chunks_by_local.items():
+                raw_nbt = write_nbt_bytes("", chunk_root, compress=False)
+                comp = _zlib.compress(raw_nbt)
+                payload = _struct.pack(">IB", len(comp) + 1, 2) + comp
+                sector_cnt = (len(payload) + 4095) // 4096
+                padded = payload + b"\x00" * (sector_cnt * 4096 - len(payload))
+                idx = (lx & 31) + (lz & 31) * 32
+                loc_val = ((next_sector & 0xFFFFFF) << 8) | (sector_cnt & 0xFF)
+                _struct.pack_into(">I", locations, idx * 4, loc_val)
+                _struct.pack_into(">I", timestamps, idx * 4, 1700000000)
+                body.extend(padded)
+                next_sector += sector_cnt
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(bytes(locations) + bytes(timestamps) + bytes(body))
+
+        def _pack_1_21_section_indices(indices_4096: List[int], bits: int = 4) -> List[int]:
+            """Pack 4096 palette indices into Java 1.16-1.21.4 non-spanned signed 64-bit longs."""
+            per_long = 64 // bits
+            long_cnt = (4096 + per_long - 1) // per_long
+            mask = (1 << bits) - 1
+            out_longs: List[int] = []
+            for li in range(long_cnt):
+                val = 0
+                base = li * per_long
+                for j in range(per_long):
+                    idx = base + j
+                    if idx < 4096:
+                        val |= (indices_4096[idx] & mask) << (j * bits)
+                if val >= (1 << 63):
+                    val -= 1 << 64
+                out_longs.append(val)
+            return out_longs
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ================================================================
+            # W18-PY1: Datapack .zip round-trip, pack_format, load_tag, .mca, Wave 18 mobs/meta
+            # ================================================================
+            self.assertEqual(resolve_datapack_pack_format("1.21"), 48)
+            self.assertEqual(resolve_datapack_pack_format("1.21.2"), 57)
+            self.assertEqual(resolve_datapack_pack_format("1.21.4"), 61)
+            self.assertEqual(resolve_datapack_pack_format("1.21.5"), 71)
+
+            xor_c = self.engine.get_template("xor_gate")
+            dp_1215 = td_p / "xor_1215.zip"
+            dp_out_p = export_datapack(
+                xor_c,
+                dp_1215,
+                namespace="w18pack",
+                mc_version="1.21.5",
+                load_tag=True,
+                max_commands_per_file=3,
+            )
+            self.assertEqual(dp_out_p, dp_1215)
+            with _zipfile.ZipFile(dp_1215, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("pack.mcmeta", names)
+                self.assertIn("data/minecraft/tags/function/load.json", names)
+                self.assertIn("data/w18pack/structure/xor_gate.nbt", names)
+                mcmeta = json.loads(zf.read("pack.mcmeta").decode("utf-8"))
+                self.assertEqual(mcmeta["pack"]["pack_format"], 71)
+                load_json = json.loads(zf.read("data/minecraft/tags/function/load.json").decode("utf-8"))
+                self.assertEqual(load_json["values"], ["w18pack:build"])
+                part_files = [n for n in names if n.startswith("data/w18pack/function/part_")]
+                self.assertGreaterEqual(len(part_files), 2)
+
+            dp_121 = td_p / "xor_121.zip"
+            export_datapack(xor_c, dp_121, mc_version="1.21", load_tag=False)
+            with _zipfile.ZipFile(dp_121, "r") as zf:
+                self.assertEqual(json.loads(zf.read("pack.mcmeta").decode("utf-8"))["pack"]["pack_format"], 48)
+                self.assertNotIn("data/minecraft/tags/function/load.json", zf.namelist())
+
+            # Load datapack via structure NBT AND via concatenated mcfunction parts
+            loaded_dp_nbt = load_datapack(dp_1215, prefer_structure=True)
+            loaded_dp_fn = load_datapack(dp_1215, prefer_structure=False)
+            self.assertEqual(len(loaded_dp_nbt["blocks"]), len(xor_c["blocks"]))
+            self.assertEqual(len(loaded_dp_fn["blocks"]), len(xor_c["blocks"]))
+
+            # load_any_schematic & inspect_schematic on .zip
+            loaded_any_dp = load_any_schematic(dp_1215)
+            self.assertEqual(len(loaded_any_dp["blocks"]), len(xor_c["blocks"]))
+            insp_dp = inspect_schematic(dp_1215)
+            self.assertEqual(insp_dp["format"], "datapack")
+            self.assertEqual(insp_dp["block_count"], len(xor_c["blocks"]))
+
+            # export_circuit parity for "datapack" and "vcd"
+            ec_dp = td_p / "ec_pack.zip"
+            export_circuit(xor_c, "datapack", ec_dp, mc_version="1.21.2", load_tag=True)
+            with _zipfile.ZipFile(ec_dp, "r") as zf:
+                self.assertEqual(json.loads(zf.read("pack.mcmeta").decode("utf-8"))["pack"]["pack_format"], 57)
+                self.assertIn("data/minecraft/tags/function/load.json", zf.namelist())
+            ec_vcd = td_p / "ec_xor.vcd"
+            export_circuit(xor_c, "vcd", ec_vcd, engine=self.engine, ticks=10)
+            self.assertTrue(ec_vcd.exists())
+            self.assertIn("$timescale", ec_vcd.read_text(encoding="utf-8"))
+            wf_xor = parse_vcd(ec_vcd)
+
+            # Synthetic Java 1.21.4 Anvil .mca region + entities extraction
+            world_dir = td_p / "test_world"
+            palette = [
+                {"Name": "minecraft:air"},
+                {"Name": "minecraft:stone"},
+                {"Name": "minecraft:redstone_wire", "Properties": {"power": "0"}},
+                {
+                    "Name": "minecraft:repeater",
+                    "Properties": {"delay": "3", "facing": "west", "locked": "false", "powered": "false"},
+                },
+                {"Name": "minecraft:chest", "Properties": {"facing": "north", "type": "single"}},
+            ]
+            sec_indices = [0] * 4096
+            for sx in range(5):
+                for sz in range(5):
+                    sec_indices[(0 << 8) | (sz << 4) | sx] = 1  # stone floor at y=0
+            sec_indices[(1 << 8) | (2 << 4) | 0] = 2  # redstone_wire at (0,1,2)
+            sec_indices[(1 << 8) | (2 << 4) | 1] = 3  # repeater at (1,1,2), facing=west -> outputs east, delay=3
+            sec_indices[(1 << 8) | (2 << 4) | 2] = 4  # chest at (2,1,2)
+            packed_data = _pack_1_21_section_indices(sec_indices, bits=4)
+            region_chunk = {
+                "DataVersion": NbtTag(TAG_INT, 4189),
+                "xPos": NbtTag(TAG_INT, 0),
+                "zPos": NbtTag(TAG_INT, 0),
+                "yPos": NbtTag(TAG_INT, -4),
+                "sections": NbtTag(
+                    TAG_LIST,
+                    (
+                        TAG_COMPOUND,
+                        [
+                            {
+                                "Y": NbtTag(TAG_BYTE, 0),
+                                "block_states": {
+                                    "palette": NbtTag(TAG_LIST, (TAG_COMPOUND, palette)),
+                                    "data": NbtTag(TAG_LONG_ARRAY, packed_data),
+                                },
+                            }
+                        ],
+                    ),
+                ),
+                "block_entities": NbtTag(
+                    TAG_LIST,
+                    (
+                        TAG_COMPOUND,
+                        [
+                            {
+                                "id": "minecraft:chest",
+                                "x": NbtTag(TAG_INT, 2),
+                                "y": NbtTag(TAG_INT, 1),
+                                "z": NbtTag(TAG_INT, 2),
+                                "Items": NbtTag(
+                                    TAG_LIST,
+                                    (
+                                        TAG_COMPOUND,
+                                        [
+                                            {
+                                                "Slot": NbtTag(TAG_BYTE, 0),
+                                                "id": "minecraft:redstone",
+                                                "count": NbtTag(TAG_INT, 16),
+                                            }
+                                        ],
+                                    ),
+                                ),
+                            }
+                        ],
+                    ),
+                ),
+            }
+            entities_chunk = {
+                "DataVersion": NbtTag(TAG_INT, 4189),
+                "Position": NbtTag(TAG_INT_ARRAY, [0, 0]),
+                "Entities": NbtTag(
+                    TAG_LIST,
+                    (
+                        TAG_COMPOUND,
+                        [
+                            {
+                                "id": "minecraft:dolphin",
+                                "Pos": NbtTag(TAG_LIST, (TAG_DOUBLE, [1.5, 1.0, 3.5])),
+                                "Motion": NbtTag(TAG_LIST, (TAG_DOUBLE, [0.0, 0.0, 0.0])),
+                                "Rotation": NbtTag(TAG_LIST, (TAG_FLOAT, [0.0, 0.0])),
+                                "Air": NbtTag(TAG_SHORT, 180),
+                            },
+                            {
+                                "id": "minecraft:strider",
+                                "Pos": NbtTag(TAG_LIST, (TAG_DOUBLE, [3.5, 1.0, 3.5])),
+                                "Motion": NbtTag(TAG_LIST, (TAG_DOUBLE, [0.0, 0.0, 0.0])),
+                                "Rotation": NbtTag(TAG_LIST, (TAG_FLOAT, [0.0, 0.0])),
+                                "Shivering": NbtTag(TAG_BYTE, 1),
+                            },
+                            {
+                                "id": "minecraft:squid",
+                                "Pos": NbtTag(TAG_LIST, (TAG_DOUBLE, [12.5, 1.0, 12.5])),  # out of bounds!
+                                "Motion": NbtTag(TAG_LIST, (TAG_DOUBLE, [0.0, 0.0, 0.0])),
+                                "Rotation": NbtTag(TAG_LIST, (TAG_FLOAT, [0.0, 0.0])),
+                            },
+                        ],
+                    ),
+                ),
+            }
+            _build_mca_file(world_dir / "region" / "r.0.0.mca", {(0, 0): region_chunk})
+            _build_mca_file(world_dir / "entities" / "r.0.0.mca", {(0, 0): entities_chunk})
+
+            extracted = extract_region_mca(world_dir, (0, 0, 0, 4, 3, 4), include_entities=True)
+            ext_by_pos = {tuple(b["pos"]): b for b in extracted["blocks"]}
+            self.assertEqual(len(extracted["blocks"]), 25 + 3)
+            self.assertEqual(ext_by_pos[(0, 1, 2)]["type"], "dust")
+            self.assertEqual(ext_by_pos[(1, 1, 2)]["type"], "repeater")
+            self.assertEqual(ext_by_pos[(1, 1, 2)]["delay"], 3)
+            self.assertEqual(ext_by_pos[(1, 1, 2)]["facing"], "east")
+            self.assertEqual(ext_by_pos[(2, 1, 2)]["type"], "container")
+            self.assertEqual(ext_by_pos[(2, 1, 2)].get("kind"), "chest")
+            inv_by_pos = {tuple(iv["pos"]): iv for iv in extracted.get("inventories") or []}
+            self.assertIn((2, 1, 2), inv_by_pos)
+            chest_inv = inv_by_pos[(2, 1, 2)]
+            self.assertGreater(len(chest_inv.get("slots") or []), 0)
+            self.assertEqual(chest_inv["slots"][0]["item"], "redstone")
+            self.assertEqual(chest_inv["slots"][0]["count"], 16)
+            ext_mobs = {e.get("mob"): e for e in extracted.get("entities") or []}
+            self.assertEqual(set(ext_mobs.keys()), {"dolphin", "strider"})
+            self.assertTrue(ext_mobs["strider"].get("strider_shivering"))
+            self.assertEqual(ext_mobs["dolphin"].get("air_lost"), 120)
+
+            # Direct region/ directory extraction with normalize_origin=False
+            extracted_raw = extract_region_mca(
+                world_dir / "region", (1, 1, 2, 2, 1, 2), include_entities=False, normalize_origin=False
+            )
+            self.assertEqual({tuple(b["pos"]) for b in extracted_raw["blocks"]}, {(1, 1, 2), (2, 1, 2)})
+
+            # Wave 18 mobs, shulker_bullet, and all 10 Wave 18 entity metadata fields round-trip across 5 formats
+            w18_ent_c = (
+                CircuitBuilder("w18_entities_rt")
+                .floor(0, 0, 8, 4, y=0)
+                .add_mob("cave_spider", (1.5, 1.0, 1.5), levitation_ticks=60, fire_resistance_ticks=140)
+                .add_mob("dolphin", (2.5, 1.0, 1.5), air_lost=120, dolphins_grace_ticks=80, water_breathing_ticks=200)
+                .add_mob("strider", (3.5, 1.0, 1.5), strider_shivering=True)
+                .add_mob("sniffer", (4.5, 1.0, 1.5))
+                .add_mob("squid", (5.5, 1.0, 1.5))
+                .add_mob("glow_squid", (6.5, 1.0, 1.5))
+                .add_mob("shulker", (1.5, 1.0, 2.5), shulker_peek=50)
+                .add_mob("enderman", (2.5, 1.0, 2.5), enderman_held_block="redstone_block")
+                .add_mob("zombified_piglin", (3.5, 1.0, 2.5), zombified_piglin_anger=450)
+                .shulker_bullet((4.5, 2.0, 2.5), vel=(0.2, 0.0, 0.0))
+                .add_entity("primed_tnt", (5.5, 1.0, 2.5), fuse=40, underwater_tnt=True)
+                .to_dict()
+            )
+            p_lit = td_p / "w18.litematic"
+            p_sch = td_p / "w18.schem"
+            p_nbt = td_p / "w18.nbt"
+            p_mcs = td_p / "w18.mcstructure"
+            p_mcf = td_p / "w18.mcfunction"
+            export_litematic(w18_ent_c, p_lit)
+            export_sponge_schem(w18_ent_c, p_sch, version=3)
+            save_structure_nbt(w18_ent_c, p_nbt)
+            save_mcstructure(w18_ent_c, p_mcs)
+            p_mcf.write_text(export_mcfunction(w18_ent_c, include_nbt=True), encoding="utf-8")
+
+            for fmt_label, rt_c in (
+                ("litematic", load_litematic(p_lit)),
+                ("schem_v3", load_schem(p_sch)),
+                ("structure_nbt", load_structure_nbt(p_nbt)),
+                ("mcstructure", load_mcstructure(p_mcs)),
+                ("mcfunction", load_mcfunction(p_mcf)),
+            ):
+                ents = rt_c.get("entities") or []
+                mobs_by_kind = {e.get("mob"): e for e in ents if e.get("type") == "mob"}
+                for expected_mob in ("cave_spider", "dolphin", "strider", "sniffer", "squid", "glow_squid", "shulker", "enderman", "zombified_piglin"):
+                    self.assertIn(expected_mob, mobs_by_kind, f"Missing mob {expected_mob} in {fmt_label}")
+                self.assertTrue(
+                    any(e.get("type") == "shulker_bullet" for e in ents),
+                    f"Missing shulker_bullet in {fmt_label}",
+                )
+                self.assertEqual(mobs_by_kind["shulker"].get("shulker_peek"), 50, f"shulker_peek in {fmt_label}")
+                self.assertTrue(mobs_by_kind["strider"].get("strider_shivering"), f"strider_shivering in {fmt_label}")
+                self.assertEqual(
+                    mobs_by_kind["enderman"].get("enderman_held_block"),
+                    "redstone_block",
+                    f"enderman_held_block in {fmt_label}",
+                )
+                self.assertEqual(
+                    mobs_by_kind["zombified_piglin"].get("zombified_piglin_anger"),
+                    450,
+                    f"zombified_piglin_anger in {fmt_label}",
+                )
+                self.assertEqual(mobs_by_kind["dolphin"].get("air_lost"), 120, f"air_lost in {fmt_label}")
+                self.assertEqual(
+                    mobs_by_kind["dolphin"].get("dolphins_grace_ticks"),
+                    80,
+                    f"dolphins_grace_ticks in {fmt_label}",
+                )
+                self.assertEqual(
+                    mobs_by_kind["dolphin"].get("water_breathing_ticks"),
+                    200,
+                    f"water_breathing_ticks in {fmt_label}",
+                )
+                self.assertEqual(
+                    mobs_by_kind["cave_spider"].get("levitation_ticks"),
+                    60,
+                    f"levitation_ticks in {fmt_label}",
+                )
+                self.assertEqual(
+                    mobs_by_kind["cave_spider"].get("fire_resistance_ticks"),
+                    140,
+                    f"fire_resistance_ticks in {fmt_label}",
+                )
+                tnts = [e for e in ents if e.get("type") == "primed_tnt"]
+                self.assertTrue(tnts and tnts[0].get("underwater_tnt"), f"underwater_tnt in {fmt_label}")
+
+            # ================================================================
+            # W18-PY2: parse_vcd, diff_waveforms, loop & push-chain DRC, Wave 16-18 DSL helpers
+            # ================================================================
+            vcd_text = export_vcd(wf_xor, timescale="50ms")
+            vcd_path = td_p / "golden_xor.vcd"
+            vcd_path.write_text(vcd_text, encoding="utf-8")
+            parsed_str = parse_vcd(vcd_text)
+            parsed_file = parse_vcd(vcd_path)
+            self.assertEqual(parsed_str["timescale"], "50ms")
+            self.assertEqual(parsed_str["channels"], parsed_file["channels"])
+            self.assertGreater(parsed_str["ticks"], 1)
+            self.assertIsInstance(parsed_str["analog_channels"], list)
+            self.assertIsInstance(parsed_str["transitions"], list)
+
+            diff_eq = diff_waveforms(parsed_str, wf_xor)
+            self.assertTrue(diff_eq["match"])
+            self.assertEqual(diff_eq["mismatch_count"], 0)
+            self.assertIsNone(diff_eq["first_mismatch"])
+
+            # Shifted waveform: fails tolerance_gt=0, passes tolerance_gt=1
+            wf_a = {"channels": {"OUT": [0, 0, 1, 1, 0, 0]}}
+            wf_shift = {"channels": {"OUT": [0, 0, 0, 1, 1, 0]}}
+            d0 = diff_waveforms(wf_a, wf_shift, tolerance_gt=0)
+            d1 = diff_waveforms(wf_a, wf_shift, tolerance_gt=1)
+            self.assertFalse(d0["match"])
+            self.assertGreaterEqual(d0["mismatch_count"], 1)
+            self.assertIsNotNone(d0["first_mismatch"])
+            self.assertTrue(d1["match"])
+
+            # detect_combinational_loops: acyclic vs repeater ring vs comparator clock vs observer clock
+            acyclic_c = (
+                CircuitBuilder("acyclic")
+                .floor(0, 0, 5, 2, y=0)
+                .lever(0, 1, 1)
+                .dust(1, 1, 1)
+                .repeater(2, 1, 1, facing="east", delay=1)
+                .dust(3, 1, 1)
+                .lamp(4, 1, 1)
+                .to_dict()
+            )
+            self.assertFalse(detect_combinational_loops(acyclic_c)["has_loops"])
+
+            rep_ring = (
+                CircuitBuilder("rep_ring")
+                .floor(0, 0, 4, 4, y=0)
+                .repeater(1, 1, 1, facing="east", delay=1)
+                .dust(2, 1, 1)
+                .repeater(2, 1, 2, facing="south", delay=1)
+                .dust(2, 1, 3)
+                .repeater(1, 1, 3, facing="west", delay=1)
+                .dust(0, 1, 3)
+                .repeater(0, 1, 2, facing="north", delay=1)
+                .dust(0, 1, 1)
+                .to_dict()
+            )
+            res_ring = detect_combinational_loops(rep_ring)
+            self.assertTrue(res_ring["has_loops"])
+            self.assertGreaterEqual(res_ring["min_period_gt"], 8)
+
+            comp_clk = (
+                CircuitBuilder("comp_clk")
+                .floor(0, 0, 4, 4, y=0)
+                .lever(0, 1, 1, powered=True)
+                .comparator(1, 1, 1, facing="east", mode="subtract")
+                .dust(2, 1, 1)
+                .dust(2, 1, 2)
+                .dust(1, 1, 2)
+                .to_dict()
+            )
+            res_comp_clk = detect_combinational_loops(comp_clk)
+            self.assertTrue(res_comp_clk["has_loops"])
+            self.assertGreaterEqual(res_comp_clk["min_period_gt"], 2)
+
+            obs_clk = (
+                CircuitBuilder("obs_clk")
+                .observer(1, 1, 1, facing="west")
+                .observer(2, 1, 1, facing="east")
+                .to_dict()
+            )
+            res_obs_clk = detect_combinational_loops(obs_clk)
+            self.assertTrue(res_obs_clk["has_loops"])
+            self.assertGreaterEqual(res_obs_clk["min_period_gt"], 4)
+
+            # check_piston_push_chains: OK vs >12 push limit vs immovable obsidian jam
+            ok_push = (
+                CircuitBuilder("ok_push")
+                .piston(0, 1, 0, facing="east")
+                .block(1, 1, 0, "slime_block")
+                .block(2, 1, 0, "stone")
+                .block(1, 2, 0, "stone")
+                .to_dict()
+            )
+            pc_ok = check_piston_push_chains(ok_push)
+            self.assertTrue(pc_ok["ok"])
+            self.assertEqual(pc_ok["violation_count"], 0)
+
+            over_push_b = CircuitBuilder("over_push").piston(0, 1, 0, facing="east")
+            for px in range(1, 14):
+                over_push_b.block(px, 1, 0, "stone")
+            pc_over = check_piston_push_chains(over_push_b.to_dict())
+            self.assertFalse(pc_over["ok"])
+            self.assertEqual(pc_over["violation_count"], 1)
+            self.assertEqual(pc_over["violations"][0]["code"], "push_limit_exceeded")
+            self.assertEqual(pc_over["violations"][0]["push_count"], 13)
+
+            jam_push = (
+                CircuitBuilder("jam_push")
+                .piston(0, 1, 0, facing="east")
+                .block(1, 1, 0, "slime_block")
+                .block(1, 2, 0, "obsidian")
+                .to_dict()
+            )
+            pc_jam = check_piston_push_chains(jam_push)
+            self.assertFalse(pc_jam["ok"])
+            self.assertEqual(pc_jam["violations"][0]["code"], "immovable_block")
+
+            # Wave 16-18 fluent CircuitBuilder helpers
+            fluent_c = (
+                CircuitBuilder("w18_fluent")
+                .jukebox(0, 1, 0, record="pigstep")
+                .spawner(1, 1, 0, mob="cave_spider", delay=40)
+                .campfire(2, 1, 0, lit=True, signal_fire=True, soul=False, cooking_slots=[{"item": "beef", "time": 100}])
+                .end_portal_frame(3, 1, 0, facing="east", eye=True)
+                .respawn_anchor(4, 1, 0, charges=3)
+                .decorated_pot(5, 1, 0, sherds=["angler", "burn", "danger", "skull"], item="diamond")
+                .crafter(6, 1, 0, orientation="east_up", disabled_slots=[0, 4, 8])
+                .add_mob("dolphin", (1.5, 2.0, 1.5), air_lost=50)
+                .to_dict()
+            )
+            fl_by_pos = {tuple(b["pos"]): b for b in fluent_c["blocks"]}
+            fl_invs = {tuple(iv["pos"]): iv for iv in fluent_c.get("inventories") or []}
+            self.assertEqual(fl_by_pos[(0, 1, 0)]["type"], "jukebox")
+            self.assertEqual(fl_by_pos[(0, 1, 0)]["props"]["record"], "music_disc_pigstep")
+            self.assertEqual(fl_by_pos[(1, 1, 0)]["type"], "spawner")
+            self.assertEqual(fl_by_pos[(1, 1, 0)]["spawn_mob"], "cave_spider")
+            self.assertEqual(fl_by_pos[(1, 1, 0)]["delay"], 40)
+            self.assertEqual(fl_by_pos[(2, 1, 0)]["type"], "campfire")
+            self.assertEqual(fl_by_pos[(2, 1, 0)]["props"]["signal_fire"], "true")
+            self.assertEqual(fl_invs[(2, 1, 0)]["slots"][0]["item"], "beef")
+            self.assertEqual(fl_by_pos[(3, 1, 0)]["type"], "end_portal_frame")
+            self.assertEqual(fl_by_pos[(3, 1, 0)]["props"]["eye"], "true")
+            self.assertEqual(fl_by_pos[(4, 1, 0)]["type"], "respawn_anchor")
+            self.assertEqual(fl_by_pos[(4, 1, 0)]["props"]["charges"], "3")
+            self.assertEqual(fl_by_pos[(5, 1, 0)]["type"], "decorated_pot")
+            self.assertEqual(fl_by_pos[(5, 1, 0)]["item"]["item"], "diamond")
+            self.assertEqual(fl_by_pos[(6, 1, 0)]["type"], "container")
+            self.assertEqual(fl_by_pos[(6, 1, 0)]["kind"], "crafter")
+            self.assertEqual(fl_by_pos[(6, 1, 0)]["props"]["orientation"], "east_up")
+            self.assertEqual(fl_by_pos[(6, 1, 0)]["disabled_slots"], [0, 4, 8])
+            self.assertEqual(fl_invs[(6, 1, 0)]["locked_slots"], (1 << 0) | (1 << 4) | (1 << 8))
+            self.assertEqual(fluent_c["entities"][0]["mob"], "dolphin")
+
+            # ================================================================
+            # W18-PY3: Chunk-Footprint & Redstone-Netlist SVGs + HTML Report Sec 08/09
+            # ================================================================
+            straddle_c = (
+                CircuitBuilder("w18_straddle")
+                .floor(14, 14, 18, 18, y=0)
+                .lever(14, 1, 15, powered=True)
+                .dust(15, 1, 15)
+                .dust(16, 1, 15)
+                .dust(17, 1, 15)
+                .lamp(18, 1, 15)
+                .to_dict()
+            )
+            dead_wire_b = CircuitBuilder("w18_dead_wire").floor(0, 0, 20, 2, y=0).lever(0, 1, 1, powered=True)
+            for dx in range(1, 18):
+                dead_wire_b.dust(dx, 1, 1)
+            dead_wire_b.lamp(18, 1, 1)
+            dead_wire_c = dead_wire_b.to_dict()
+
+            fp_svg = render_chunk_footprint_svg(straddle_c, world_seed=12345)
+            net_svg = render_netlist_svg(dead_wire_c)
+            for svg_txt in (fp_svg, net_svg):
+                self.assertIn("<svg", svg_txt)
+                self.assertIn("#0d0f14", svg_txt)
+                self.assertIn("#38bdf8", svg_txt)
+                self.assertTrue(all(ord(ch) < 0x1F300 for ch in svg_txt))
+            self.assertIn("Border Crossing", fp_svg)
+            self.assertIn("fp_slime_hatch", fp_svg)
+            self.assertIn("cross-mark", fp_svg)
+            self.assertIn("DEAD", net_svg)
+
+            dm_xor = measure_propagation_matrix(self.engine, xor_c, settle_ticks=24, transition_matrix=True)
+            html_rep = render_html_report(xor_c, delay_matrix=dm_xor)
+            self.assertIn("svg-chunk-footprint", html_rep)
+            self.assertIn("svg-netlist", html_rep)
+            self.assertIn("t_PLH", html_rep)
+            self.assertIn("t_PHL", html_rep)
+            self.assertIn("Hamming-1", html_rep)
+            self.assertTrue(all(ord(ch) < 0x1F300 for ch in html_rep))
+
+            # ================================================================
+            # W18-PY4: TimelineSession, JitSession, verify_golden_vcd, 5 Wave 18 RPCs
+            # ================================================================
+            with self.engine.open_timeline(xor_c) as tl_sess:
+                self.assertIsInstance(tl_sess, TimelineSession)
+                self.assertTrue(tl_sess.is_open)
+                self.assertFalse(tl_sess.closed)
+                st_step = tl_sess.step(4)
+                self.assertEqual(int(st_step.get("gt", st_step.get("tick", -1))), 4)
+            self.assertTrue(tl_sess.closed)
+            self.assertFalse(tl_sess.is_open)
+
+            # Verify TimelineSession closes reliably even when exception is raised
+            tl_err_ref = None
+            with self.assertRaises(RuntimeError):
+                with self.engine.open_timeline(xor_c) as tl_err:
+                    tl_err_ref = tl_err
+                    raise RuntimeError("forced_exit_test")
+            self.assertIsNotNone(tl_err_ref)
+            self.assertTrue(tl_err_ref.closed)
+
+            with self.engine.open_jit(xor_c) as jit_sess:
+                self.assertIsInstance(jit_sess, JitSession)
+                self.assertTrue(jit_sess.is_open)
+                self.assertFalse(jit_sess.closed)
+                self.assertIsInstance(jit_sess.jit_id, int)
+                jit_sess.set_input("A", 1)
+                jit_sess.set_input("B", 0)
+                jit_res = jit_sess.step(12)
+                self.assertEqual(int((jit_res.get("outputs") or {}).get("Y", 0)), 1)
+            self.assertTrue(jit_sess.closed)
+            self.assertFalse(jit_sess.is_open)
+
+            # verify_golden_vcd: pass on golden VCD, fail on tampered VCD
+            gv_ok = self.engine.verify_golden_vcd(xor_c, vcd_path)
+            self.assertTrue(gv_ok["match"])
+            self.assertEqual(gv_ok["mismatch_count"], 0)
+            tampered_vcd = td_p / "tampered_xor.vcd"
+            # Invert all 0/1 transitions in the VCD body after $enddefinitions $end
+            hdr_part, body_part = vcd_text.split("$enddefinitions $end", 1)
+            tampered_lines = []
+            for ln in body_part.splitlines():
+                if ln.startswith("0"):
+                    tampered_lines.append("1" + ln[1:])
+                elif ln.startswith("1"):
+                    tampered_lines.append("0" + ln[1:])
+                else:
+                    tampered_lines.append(ln)
+            tampered_vcd.write_text(hdr_part + "$enddefinitions $end" + "\n".join(tampered_lines) + "\n", encoding="utf-8")
+            gv_bad = self.engine.verify_golden_vcd(xor_c, tampered_vcd)
+            self.assertFalse(gv_bad["match"])
+            self.assertGreater(gv_bad["mismatch_count"], 0)
+
+            # Stub verification for all 5 Wave 18 RPCs
+            rec18: List[Tuple[str, Any]] = []
+            stub18 = RedstoneEngine()
+
+            def _stub18_call(method: str, params: Any = None):
+                rec18.append((method, params))
+                return {"ok": True}
+
+            stub18.call = _stub18_call  # type: ignore[method-assign]
+            stub18.timeline_provoke_zombified_piglins(12, entity_id=7, pos=(1, 1, 2), anger_ticks=650)
+            stub18.timeline_eat_cake(12, (2, 1, 2))
+            stub18.timeline_set_shulker_peek(12, 9, 45)
+            stub18.timeline_enderman_block(12, 11, action="pickup", pos=(3, 1, 2))
+            stub18.timeline_compost_item(12, (4, 1, 2), "wheat")
+            self.assertEqual(
+                rec18,
+                [
+                    (
+                        "timeline_provoke_zombified_piglins",
+                        {"timeline_id": 12, "entity_id": 7, "pos": [1, 1, 2], "anger_ticks": 650},
+                    ),
+                    ("timeline_eat_cake", {"timeline_id": 12, "pos": [2, 1, 2]}),
+                    ("timeline_set_shulker_peek", {"timeline_id": 12, "entity_id": 9, "peek": 45}),
+                    (
+                        "timeline_enderman_block",
+                        {"timeline_id": 12, "entity_id": 11, "action": "pickup", "pos": [3, 1, 2]},
+                    ),
+                    ("timeline_compost_item", {"timeline_id": 12, "pos": [4, 1, 2], "item": "wheat"}),
+                ],
+            )
+
+            # ================================================================
+            # W18-PY5: Code-Mode MCP parity, read-only resources, batch CI gates, HTTP OPTIONS/DELETE
+            # ================================================================
+            mcp = RedstoneMcpServer(mode="code", engine=self.engine)
+            # Search & describe Wave 18 APIs
+            for q in ("detect_combinational_loops", "check_piston_push_chains", "extract_region_mca", "chunk_footprint_svg", "netlist_svg", "provoke_zombified_piglins"):
+                sres = mcp._tool_search(query=q)
+                self.assertGreaterEqual(sres["count"], 1, f"Search failed for {q}")
+            desc_exp = mcp._tool_describe("io.export")
+            self.assertIn("datapack", desc_exp["summary"].lower())
+            self.assertIn("vcd", desc_exp["summary"].lower())
+
+            # Code-Mode execution: io.export datapack & vcd + analysis helpers + verify.golden_vcd
+            mcp_dp_out = td_p / "mcp_pack.zip"
+            mcp_vcd_out = td_p / "mcp_xor.vcd"
+            exec_payload, _exec_raw = mcp._tool_execute(
+                f"""
+cid = "xor_w18"
+rs.store[cid] = rs.templates.get("xor_gate")
+exp_dp = rs.io.export(cid, "datapack", {str(mcp_dp_out)!r}, mc_version="1.21.5", load_tag=True)
+exp_vcd = rs.io.export(cid, "vcd", {str(mcp_vcd_out)!r}, ticks=10)
+parsed = rs.io.parse_vcd({str(mcp_vcd_out)!r})
+gv = rs.verify.golden_vcd(cid, {str(mcp_vcd_out)!r})
+loops = rs.circuit.detect_combinational_loops({rep_ring!r})
+chains = rs.circuit.check_piston_push_chains({over_push_b.to_dict()!r})
+ext = rs.io.extract_region_mca({str(world_dir)!r}, [0, 0, 0, 4, 3, 4])
+fp_s = rs.viz.chunk_footprint_svg(cid)
+net_s = rs.viz.netlist_svg(cid)
+result = {{
+    "cid": cid,
+    "dp_pack_format": exp_dp["pack_format"],
+    "vcd_bytes": exp_vcd["bytes"],
+    "parsed_ticks": parsed["ticks"],
+    "gv_match": gv["match"],
+    "has_loops": loops["has_loops"],
+    "push_ok": chains["ok"],
+    "ext_blocks": len(ext["blocks"]),
+    "fp_svg": "<svg" in fp_s["svg"],
+    "net_svg": "<svg" in net_s["svg"],
+}}
+"""
+            )
+            self.assertTrue(exec_payload["ok"], f"Code-Mode execute failed: {exec_payload}")
+            ev = exec_payload["result"]
+            cid_xor = ev["cid"]
+            self.assertEqual(ev["dp_pack_format"], 71)
+            self.assertGreater(ev["vcd_bytes"], 50)
+            self.assertGreater(ev["parsed_ticks"], 1)
+            self.assertTrue(ev["gv_match"])
+            self.assertTrue(ev["has_loops"])
+            self.assertFalse(ev["push_ok"])
+            self.assertEqual(ev["ext_blocks"], 28)
+            self.assertTrue(ev["fp_svg"])
+            self.assertTrue(ev["net_svg"])
+
+            # Read-only MCP analysis resource templates & reads
+            tpl_resp = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 101, "method": "resources/templates/list", "params": {}})
+            tpl_uris = [t["uriTemplate"] for t in tpl_resp["result"]["resourceTemplates"]]
+            for expected_uri in (
+                "rsenginemc://analysis/{circuit_id}/nets",
+                "rsenginemc://analysis/{circuit_id}/nets.svg",
+                "rsenginemc://analysis/{circuit_id}/footprint",
+                "rsenginemc://analysis/{circuit_id}/footprint.svg",
+                "rsenginemc://analysis/{circuit_id}/bom",
+            ):
+                self.assertIn(expected_uri, tpl_uris)
+
+            for suffix, expect_mime in (
+                ("nets", "application/json"),
+                ("footprint", "application/json"),
+                ("bom", "application/json"),
+                ("nets.svg", "image/svg+xml"),
+                ("footprint.svg", "image/svg+xml"),
+            ):
+                rr = mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "resources/read",
+                        "params": {"uri": f"rsenginemc://analysis/{cid_xor}/{suffix}"},
+                    }
+                )
+                content0 = rr["result"]["contents"][0]
+                self.assertEqual(content0["mimeType"], expect_mime)
+                if expect_mime == "application/json":
+                    self.assertIsInstance(json.loads(content0["text"]), dict)
+                else:
+                    self.assertIn("<svg", content0["text"])
+
+            # Batch CI VCD & DRC gates (golden_vcd, max_dead_wires, max_chunk_crossings)
+            ci_pass_dir = td_p / "ci_pass"
+            ci_fail_dir = td_p / "ci_fail"
+            ci_pass_dir.mkdir()
+            ci_fail_dir.mkdir()
+            (ci_pass_dir / "xor_ok.json").write_text(json.dumps(xor_c), encoding="utf-8")
+            (ci_pass_dir / "xor_ok.golden.vcd").write_text(vcd_text, encoding="utf-8")
+            (ci_pass_dir / "xor_ok.trials.json").write_text(
+                json.dumps({"golden_vcd": "xor_ok.golden.vcd", "max_dead_wires": 0, "max_chunk_crossings": 0}),
+                encoding="utf-8",
+            )
+            bp_ok = batch_test_files(ci_pass_dir, engine=self.engine)
+            self.assertTrue(bp_ok["passed"], f"Expected batch CI pass, got: {bp_ok}")
+            self.assertEqual(bp_ok["failed_count"], 0, f"Expected batch CI pass, got: {bp_ok}")
+            self.assertEqual(bp_ok["passed_count"], 1)
+
+            (ci_fail_dir / "bad_wire.json").write_text(json.dumps(dead_wire_c), encoding="utf-8")
+            (ci_fail_dir / "bad_wire.trials.json").write_text(json.dumps({"max_dead_wires": 0}), encoding="utf-8")
+            (ci_fail_dir / "bad_cross.json").write_text(json.dumps(straddle_c), encoding="utf-8")
+            (ci_fail_dir / "bad_cross.trials.json").write_text(json.dumps({"max_chunk_crossings": 0}), encoding="utf-8")
+            (ci_fail_dir / "bad_vcd.json").write_text(json.dumps(xor_c), encoding="utf-8")
+            (ci_fail_dir / "bad_vcd.bad.vcd").write_text(tampered_vcd.read_text(encoding="utf-8"), encoding="utf-8")
+            (ci_fail_dir / "bad_vcd.trials.json").write_text(json.dumps({"golden_vcd": "bad_vcd.bad.vcd"}), encoding="utf-8")
+            bp_fail = batch_test_files(ci_fail_dir, engine=self.engine)
+            self.assertFalse(bp_fail["passed"])
+            self.assertEqual(bp_fail["failed_count"], 3, f"Expected 3 batch CI gate failures, got: {bp_fail}")
+
+            # Loopback HTTP MCP server: OPTIONS CORS + non-loopback 403 + DELETE /mcp handle cleanup
+            httpd, http_mcp = start_http_server(host="127.0.0.1", port=0, mode="code")
+            http_port = httpd.server_address[1]
+            t_srv = _threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                base_url = f"http://127.0.0.1:{http_port}/mcp"
+                # 1) OPTIONS with loopback Origin -> 204 + CORS headers
+                req_opt = _urlreq.Request(base_url, method="OPTIONS", headers={"Origin": "http://localhost:5173"})
+                with _urlreq.urlopen(req_opt, timeout=5) as resp_opt:
+                    self.assertEqual(resp_opt.status, 204)
+                    self.assertEqual(resp_opt.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173")
+                    self.assertIn("DELETE", resp_opt.headers.get("Access-Control-Allow-Methods", ""))
+
+                # 2) OPTIONS with non-loopback Origin -> 403 without ACAO
+                req_evil = _urlreq.Request(base_url, method="OPTIONS", headers={"Origin": "https://evil.example.com"})
+                with self.assertRaises(_urlerr.HTTPError) as cm_evil:
+                    _urlreq.urlopen(req_evil, timeout=5)
+                try:
+                    self.assertEqual(cm_evil.exception.code, 403)
+                    self.assertIsNone(cm_evil.exception.headers.get("Access-Control-Allow-Origin"))
+                finally:
+                    cm_evil.exception.close()
+
+                # 3) Open a timeline handle via POST /mcp without closing, verify DELETE /mcp cleans it up!
+                rpc_open = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 201,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": "c = rs.templates.get('xor_gate'); result = rs.timeline.open(c)['timeline_id']"
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+                req_post = _urlreq.Request(
+                    base_url,
+                    data=rpc_open,
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:5173"},
+                )
+                with _urlreq.urlopen(req_post, timeout=10) as resp_post:
+                    self.assertEqual(resp_post.status, 200)
+                    self.assertEqual(resp_post.headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1:5173")
+                self.assertGreaterEqual(len(http_mcp._open_handles["timeline"]), 1)
+
+                req_del = _urlreq.Request(base_url, method="DELETE", headers={"Origin": "http://127.0.0.1:5173"})
+                with _urlreq.urlopen(req_del, timeout=5) as resp_del:
+                    self.assertEqual(resp_del.status, 204)
+                self.assertEqual(len(http_mcp._open_handles["timeline"]), 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                http_mcp.close()
+
+            # ================================================================
+            # W18-PY6: CLI fixes (--no-compress-fill, convert .zip) & new subcommands
+            # ================================================================
+            env_cli = dict(_os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            p_xor_j = td_p / "cli_xor.json"
+            p_xor_j.write_text(json.dumps(xor_c), encoding="utf-8")
+            p_dead_j = td_p / "cli_dead.json"
+            p_dead_j.write_text(json.dumps(dead_wire_c), encoding="utf-8")
+            p_str_j = td_p / "cli_straddle.json"
+            p_str_j.write_text(json.dumps(straddle_c), encoding="utf-8")
+
+            # 1) convert -> .zip with --no-compress-fill, --mc-version 1.21.5, --load-tag
+            p_conv_zip = td_p / "cli_conv.zip"
+            res_conv = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "convert",
+                    str(p_xor_j), str(p_conv_zip),
+                    "--mc-version", "1.21.5", "--load-tag", "--no-compress-fill", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            conv_j = json.loads(res_conv.stdout)
+            self.assertEqual(conv_j["pack_format"], 71)
+            self.assertTrue(conv_j["load_tag"])
+            self.assertFalse(conv_j["compress_fill"])
+            with _zipfile.ZipFile(p_conv_zip, "r") as zf:
+                self.assertIn("data/minecraft/tags/function/load.json", zf.namelist())
+                build_fn = [n for n in zf.namelist() if n.endswith("build.mcfunction")][0]
+                build_lines = zf.read(build_fn).decode("utf-8").splitlines()
+                self.assertFalse(
+                    any(ln.startswith("fill ") and not ln.endswith("minecraft:air") for ln in build_lines),
+                    f"Unexpected compressed fill line with --no-compress-fill: {build_lines[:10]}",
+                )
+                self.assertTrue(any(ln.startswith("setblock ~0 ~0 ~0 minecraft:smooth_stone") for ln in build_lines))
+
+            # 2) export-datapack with --no-compress-fill --mc-version 1.21.2 --load-tag
+            p_exp_zip = td_p / "cli_exp_nofill.zip"
+            res_edp = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "export-datapack", "xor_gate",
+                    "-o", str(p_exp_zip), "--mc-version", "1.21.2", "--load-tag", "--no-compress-fill", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            edp_j = json.loads(res_edp.stdout)
+            self.assertEqual(edp_j["pack_format"], 57)
+            self.assertTrue(edp_j["load_tag"])
+            self.assertFalse(edp_j["compress_fill"])
+
+            # 3) diff-vcd: VCD vs VCD (match exit 0, mismatch exit 1) & VCD vs live circuit
+            res_dv_ok = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "diff-vcd", str(vcd_path), str(vcd_path), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertTrue(json.loads(res_dv_ok.stdout)["match"])
+
+            res_dv_bad = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "diff-vcd", str(vcd_path), str(tampered_vcd), "--json"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(res_dv_bad.returncode, 1)
+            self.assertFalse(json.loads(res_dv_bad.stdout)["match"])
+
+            res_dv_live = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "diff-vcd", str(vcd_path), "xor_gate", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertTrue(json.loads(res_dv_live.stdout)["match"])
+
+            # 4) extract-region CLI
+            p_ext_out = td_p / "cli_extracted.json"
+            res_ext = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "extract-region",
+                    str(world_dir), "--bounds", "0,0,0,4,3,4", "-o", str(p_ext_out), "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            ext_j = json.loads(res_ext.stdout)
+            self.assertEqual(ext_j["blocks"], 28)
+            self.assertEqual(ext_j["entities"], 2)
+            self.assertTrue(p_ext_out.exists())
+
+            # 5) nets --svg and footprint --svg
+            p_nets_svg = td_p / "cli_nets.svg"
+            p_fp_svg = td_p / "cli_fp.svg"
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "nets", str(p_dead_j), "--svg", str(p_nets_svg), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "footprint", str(p_str_j), "--svg", str(p_fp_svg), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("<svg", p_nets_svg.read_text(encoding="utf-8"))
+            self.assertIn("<svg", p_fp_svg.read_text(encoding="utf-8"))
+
+            # ================================================================
+            # Live Wave 18 Rust binary auto-check (templates >= 100 + 5 Wave 18 RPCs)
+            # ================================================================
+            tpl_names = [t["name"] for t in self.engine.list_templates()]
+            if len(tpl_names) >= 100:
+                for idx_t in (97, 98, 99):
+                    tpl_18 = self.engine.get_template(tpl_names[idx_t])
+                    self.assertGreater(len(tpl_18.get("blocks") or []), 0)
+                live18_c = (
+                    CircuitBuilder("w18_live_rpc")
+                    .floor(0, 0, 8, 4, y=0)
+                    .block(2, 1, 1, "cake")
+                    .block(4, 1, 1, "composter")
+                    .block(6, 1, 1, "grass_block")
+                    .add_mob("zombified_piglin", (1.5, 1.0, 2.5))
+                    .add_mob("shulker", (3.5, 1.0, 2.5))
+                    .add_mob("enderman", (5.5, 1.0, 2.5))
+                    .to_dict()
+                )
+                with self.engine.open_timeline(live18_c, version="java_1_21_4") as tl18:
+                    ents18 = (tl18.state().get("entities") or [])
+                    zp18 = [e for e in ents18 if e.get("mob") == "zombified_piglin" and "id" in e]
+                    sh18 = [e for e in ents18 if e.get("mob") == "shulker" and "id" in e]
+                    em18 = [e for e in ents18 if e.get("mob") == "enderman" and "id" in e]
+                    self.assertIsInstance(
+                        self.engine.timeline_provoke_zombified_piglins(
+                            tl18.timeline_id,
+                            entity_id=int(zp18[0]["id"]) if zp18 else None,
+                            pos=(1, 1, 2),
+                            anger_ticks=600,
+                        ),
+                        dict,
+                    )
+                    self.assertIsInstance(self.engine.timeline_eat_cake(tl18.timeline_id, (2, 1, 1)), dict)
+                    if sh18:
+                        self.assertIsInstance(
+                            self.engine.timeline_set_shulker_peek(tl18.timeline_id, int(sh18[0]["id"]), 50),
+                            dict,
+                        )
+                    if em18:
+                        self.assertIsInstance(
+                            self.engine.timeline_enderman_block(
+                                tl18.timeline_id, int(em18[0]["id"]), action="pickup", pos=(6, 1, 1)
+                            ),
+                            dict,
+                        )
+                    self.assertIsInstance(
+                        self.engine.timeline_compost_item(tl18.timeline_id, (4, 1, 1), "wheat"),
+                        dict,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 def default_binary_path() -> Path:
@@ -205,6 +205,247 @@ def _eval_declarative_condition(
 
 class RedstoneEngineError(RuntimeError):
     pass
+
+
+def _client_sample_block_signal(blk: Optional[Dict[str, Any]]) -> int:
+    if not blk:
+        return 0
+    btype = str(blk.get("type") or "")
+    if "power" in blk:
+        return int(blk["power"])
+    if "output" in blk:
+        return int(blk["output"])
+    if "signal" in blk:
+        return int(blk["signal"])
+    if btype in ("torch", "lamp", "copper_bulb") and "lit" in blk:
+        return 1 if blk["lit"] else 0
+    if "powered" in blk:
+        return 1 if blk["powered"] else 0
+    if "extended" in blk:
+        return 1 if blk["extended"] else 0
+    if "open" in blk:
+        return 1 if blk["open"] else 0
+    if btype == "redstone_block":
+        return 15
+    return 0
+
+
+class TimelineSession:
+    """Context manager wrapping an open engine timeline handle (`timeline_open` / `timeline_close`)."""
+
+    def __init__(
+        self,
+        engine: "RedstoneEngine",
+        circuit: Any,
+        *,
+        version: Optional[str] = None,
+        keyframe_interval: int = 16,
+        bedrock_seed: int = 0,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        world_seed: Optional[int] = None,
+    ) -> None:
+        self._engine = engine
+        self._circuit = circuit
+        self._version = version
+        self._keyframe_interval = int(keyframe_interval)
+        self._bedrock_seed = int(bedrock_seed)
+        self._actions = actions
+        self._world_seed = world_seed
+        self.timeline_id: Optional[int] = None
+        self.open_result: Optional[Dict[str, Any]] = None
+        self._closed = False
+
+    def open(self) -> "TimelineSession":
+        if self.timeline_id is None and not self._closed:
+            res = self._engine.timeline_open(
+                self._circuit,
+                version=self._version,
+                keyframe_interval=self._keyframe_interval,
+                bedrock_seed=self._bedrock_seed,
+                actions=self._actions,
+                world_seed=self._world_seed,
+            )
+            self.open_result = res
+            self.timeline_id = int(res["timeline_id"])
+        return self
+
+    def close(self) -> Optional[Dict[str, Any]]:
+        if self._closed or self.timeline_id is None:
+            self._closed = True
+            return None
+        tid = self.timeline_id
+        self._closed = True
+        self.timeline_id = None
+        return self._engine.timeline_close(tid)
+
+    @property
+    def is_open(self) -> bool:
+        return self.timeline_id is not None and not self._closed
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _tid(self) -> int:
+        if self.timeline_id is None or self._closed:
+            raise RedstoneEngineError("TimelineSession is not open (use `with eng.open_timeline(...) as tl:`).")
+        return self.timeline_id
+
+    def __enter__(self) -> "TimelineSession":
+        return self.open()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc is None:
+                raise
+
+    def step(self, ticks: int = 1) -> Dict[str, Any]:
+        return self._engine.timeline_step(self._tid(), ticks=int(ticks))
+
+    def step_delta(self, ticks: int = 1) -> Dict[str, Any]:
+        return self._engine.timeline_step_delta(self._tid(), ticks=int(ticks))
+
+    def step_subtick(self) -> Dict[str, Any]:
+        return self._engine.timeline_step_subtick(self._tid())
+
+    def seek(self, gt: int) -> Dict[str, Any]:
+        return self._engine.timeline_seek(self._tid(), int(gt))
+
+    def edit_at(self, gt: int, action: Dict[str, Any]) -> Dict[str, Any]:
+        return self._engine.timeline_edit_at(self._tid(), int(gt), action)
+
+    def switch_branch(self, branch_id: int, gt: Optional[int] = None) -> Dict[str, Any]:
+        return self._engine.timeline_switch_branch(self._tid(), int(branch_id), gt=gt)
+
+    def state(self) -> Dict[str, Any]:
+        return self._engine.timeline_state(self._tid())
+
+    def subticks(self, gt: Optional[int] = None) -> Dict[str, Any]:
+        return self._engine.timeline_subticks(self._tid(), gt=gt)
+
+    def subticks_filtered(
+        self,
+        gt: Optional[int] = None,
+        phases: Optional[Sequence[int]] = None,
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_subticks_filtered(self._tid(), gt=gt, phases=phases, pos=pos)
+
+    def causal_trace(
+        self,
+        pos: Tuple[int, int, int],
+        gt: Optional[int] = None,
+        window_gt: int = 24,
+        max_depth: int = 16,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_causal_trace(
+            self._tid(), pos=pos, gt=gt, window_gt=window_gt, max_depth=max_depth
+        )
+
+    def provoke_zombified_piglins(
+        self,
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[Union[int, float]]] = None,
+        anger_ticks: int = 600,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_provoke_zombified_piglins(
+            self._tid(), entity_id=entity_id, pos=pos, anger_ticks=anger_ticks
+        )
+
+    def eat_cake(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_eat_cake(self._tid(), pos)
+
+    def set_shulker_peek(self, entity_id: int, peek: int) -> Dict[str, Any]:
+        return self._engine.timeline_set_shulker_peek(self._tid(), entity_id, peek)
+
+    def enderman_block(
+        self,
+        entity_id: int,
+        action: str = "pickup",
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_enderman_block(self._tid(), entity_id, action=action, pos=pos)
+
+    def compost_item(self, pos: Sequence[int], item: str) -> Dict[str, Any]:
+        return self._engine.timeline_compost_item(self._tid(), pos, item)
+
+
+class JitSession:
+    """Context manager wrapping a compiled signal-graph JIT handle (`jit_compile` / `jit_close`)."""
+
+    def __init__(
+        self,
+        engine: "RedstoneEngine",
+        circuit: Any,
+        *,
+        version: Optional[str] = None,
+    ) -> None:
+        self._engine = engine
+        self._circuit = circuit
+        self._version = version
+        self.jit_id: Optional[int] = None
+        self.compile_result: Optional[Dict[str, Any]] = None
+        self.node_count: int = 0
+        self.edge_count: int = 0
+        self.collapsed_dust: int = 0
+        self._closed = False
+
+    def open(self) -> "JitSession":
+        if self.jit_id is None and not self._closed:
+            res = self._engine.jit_compile(self._circuit, version=self._version)
+            self.compile_result = res
+            if not res.get("compiled") or "jit_id" not in res:
+                raise RedstoneEngineError(
+                    f"Circuit could not be compiled by JIT: {res.get('reason', 'unsupported dynamic blocks')}"
+                )
+            self.jit_id = int(res["jit_id"])
+            self.node_count = int(res.get("node_count", 0))
+            self.edge_count = int(res.get("edge_count", 0))
+            self.collapsed_dust = int(res.get("collapsed_dust", 0))
+        return self
+
+    def close(self) -> Optional[Dict[str, Any]]:
+        if self._closed or self.jit_id is None:
+            self._closed = True
+            return None
+        jid = self.jit_id
+        self._closed = True
+        self.jit_id = None
+        return self._engine.jit_close(jid)
+
+    @property
+    def is_open(self) -> bool:
+        return self.jit_id is not None and not self._closed
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _jid(self) -> int:
+        if self.jit_id is None or self._closed:
+            raise RedstoneEngineError("JitSession is not open (use `with eng.open_jit(...) as jit:`).")
+        return self.jit_id
+
+    def __enter__(self) -> "JitSession":
+        return self.open()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc is None:
+                raise
+
+    def set_input(self, port: str, value: int) -> Dict[str, Any]:
+        return self._engine.jit_set_input(self._jid(), str(port), int(value))
+
+    def step(self, ticks: int = 1, inputs: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+        return self._engine.jit_step(self._jid(), ticks=int(ticks), inputs=inputs)
+
+    def bench_active(self, ticks: int = 200000) -> Dict[str, Any]:
+        return self._engine.jit_bench_active(self._jid(), ticks=int(ticks))
 
 
 class RedstoneEngine:
@@ -1199,6 +1440,231 @@ class RedstoneEngine:
                 "action": str(action),
             },
         )
+
+    def timeline_provoke_zombified_piglins(
+        self,
+        timeline_id: int,
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[Union[int, float]]] = None,
+        anger_ticks: int = 600,
+    ) -> Dict[str, Any]:
+        """Provoke a Zombified Piglin (and nearby pack) on an open timeline (`entity_id` and/or `pos`, `anger_ticks`)."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "anger_ticks": int(anger_ticks),
+        }
+        if entity_id is not None:
+            params["entity_id"] = int(entity_id)
+        if pos is not None:
+            p_vals = []
+            for v in pos[:3]:
+                fv = float(v)
+                p_vals.append(int(fv) if fv.is_integer() else fv)
+            params["pos"] = p_vals
+        return self.call("timeline_provoke_zombified_piglins", params)
+
+    def timeline_eat_cake(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        """Eat one slice of a Cake at `pos` on an open timeline (steps `bites=0..6`, comparator SS `14..2`, removes on bite 7)."""
+        return self.call(
+            "timeline_eat_cake",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_set_shulker_peek(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        peek: int,
+    ) -> Dict[str, Any]:
+        """Set a Shulker entity's shell peek opening (`0..100`) on an open timeline."""
+        return self.call(
+            "timeline_set_shulker_peek",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "peek": int(peek),
+            },
+        )
+
+    def timeline_enderman_block(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str = "pickup",
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """Command an Enderman entity to `'pickup'` or `'place'` a carryable block at optional `pos` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+            "action": str(action),
+        }
+        if pos is not None:
+            params["pos"] = [int(pos[0]), int(pos[1]), int(pos[2])]
+        return self.call("timeline_enderman_block", params)
+
+    def timeline_compost_item(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str,
+    ) -> Dict[str, Any]:
+        """Attempt to compost `item` into a Composter at `pos` on an open timeline (advances fill level 0..8 -> bone meal)."""
+        return self.call(
+            "timeline_compost_item",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "item": str(item),
+            },
+        )
+
+    def open_timeline(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        keyframe_interval: int = 16,
+        bedrock_seed: int = 0,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        world_seed: Optional[int] = None,
+    ) -> TimelineSession:
+        """Create a `TimelineSession` context manager that reliably closes its engine handle on exit."""
+        return TimelineSession(
+            self,
+            circuit,
+            version=version,
+            keyframe_interval=keyframe_interval,
+            bedrock_seed=bedrock_seed,
+            actions=actions,
+            world_seed=world_seed,
+        )
+
+    def open_jit(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+    ) -> JitSession:
+        """Create a `JitSession` context manager that compiles the circuit on enter and closes `jit_id` on exit."""
+        return JitSession(self, circuit, version=version)
+
+    def verify_golden_vcd(
+        self,
+        circuit: Any,
+        vcd_path: Union[str, Path],
+        *,
+        ticks: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        ports: Optional[Sequence[str]] = None,
+        world_seed: Optional[int] = None,
+        tolerance_gt: int = 0,
+    ) -> Dict[str, Any]:
+        """Simulate `circuit` and compare its recorded port waveform against a golden IEEE 1364 `.vcd` file or text."""
+        from .dsl import diff_waveforms, parse_vcd
+
+        c_dict = _coerce_circuit(circuit)
+        golden = parse_vcd(vcd_path)
+        sim_ticks = int(ticks) if ticks is not None else max(0, int(golden.get("ticks", 1)) - 1)
+        port_filter = {str(p) for p in ports} if ports is not None else None
+
+        in_ports = list(c_dict.get("inputs") or [])
+        out_ports = list(c_dict.get("outputs") or [])
+        in_names = {str(p.get("name", "")) for p in in_ports}
+        out_names = {str(p.get("name", "")) for p in out_ports}
+        colliding = in_names & out_names
+
+        channel_specs: List[Tuple[str, str, Any, bool]] = []
+        for p in in_ports:
+            pname = str(p.get("name") or "")
+            if not pname:
+                continue
+            ch_name = f"IN:{pname}" if pname in colliding else pname
+            if port_filter is not None and pname not in port_filter and ch_name not in port_filter:
+                continue
+            pos = p.get("pos")
+            ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+            channel_specs.append((ch_name, "input", (pname, ptup), str(p.get("kind", "")) == "analog"))
+
+        for p in out_ports:
+            pname = str(p.get("name") or "")
+            if not pname:
+                continue
+            ch_name = f"OUT:{pname}" if pname in colliding else pname
+            if port_filter is not None and pname not in port_filter and ch_name not in port_filter:
+                continue
+            pos = p.get("pos")
+            ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+            channel_specs.append((ch_name, "output", (pname, ptup), str(p.get("kind", "")) == "analog"))
+
+        channels: Dict[str, List[int]] = {spec[0]: [] for spec in channel_specs}
+        analog_set = {spec[0] for spec in channel_specs if spec[3]}
+
+        with self.open_timeline(
+            c_dict,
+            version=version,
+            keyframe_interval=max(4, min(16, sim_ticks or 4)),
+            actions=actions or [],
+            world_seed=world_seed,
+        ) as tl:
+            st0 = (tl.open_result or {}).get("state") or tl.state()
+            block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+            for b in st0.get("blocks") or []:
+                pos = b.get("pos")
+                if pos and len(pos) >= 3:
+                    block_map[(int(pos[0]), int(pos[1]), int(pos[2]))] = b
+
+            def _rec(outs: Dict[str, Any]) -> None:
+                for ch_name, kind, ref, _hint in channel_specs:
+                    pname, ptup = ref
+                    if kind == "output" and pname in outs:
+                        val = int(outs[pname])
+                    else:
+                        val = _client_sample_block_signal(block_map.get(ptup) if ptup is not None else None)
+                    channels[ch_name].append(val)
+                    if val > 1:
+                        analog_set.add(ch_name)
+
+            _rec(st0.get("outputs") or {})
+            for _gt in range(1, sim_ticks + 1):
+                delta = tl.step_delta(1)
+                for rpos in delta.get("removed_positions") or []:
+                    if rpos and len(rpos) >= 3:
+                        block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                for cb in delta.get("changed_blocks") or []:
+                    cpos = cb.get("pos")
+                    if cpos and len(cpos) >= 3:
+                        block_map[(int(cpos[0]), int(cpos[1]), int(cpos[2]))] = cb
+                _rec(delta.get("outputs") or {})
+
+        actual_wf: Dict[str, Any] = {
+            "circuit": str(c_dict.get("name") or "circuit"),
+            "ticks": sim_ticks,
+            "gt_range": [0, sim_ticks],
+            "channels": channels,
+            "analog_channels": sorted(analog_set),
+        }
+        diff_res = diff_waveforms(golden, actual_wf, tolerance_gt=int(tolerance_gt))
+        return {
+            "verified": bool(diff_res["match"]),
+            "match": bool(diff_res["match"]),
+            "mismatch_count": int(diff_res["mismatch_count"]),
+            "first_mismatch": diff_res["first_mismatch"],
+            "mismatches": diff_res["mismatches"],
+            "channels_compared": diff_res["channels_compared"],
+            "tolerance_gt": int(tolerance_gt),
+            "summary": diff_res["summary"],
+            "ticks": sim_ticks,
+            "version": str(version or c_dict.get("version") or "java_1_21_4"),
+            "golden": golden,
+            "actual": actual_wf,
+        }
 
     def timeline_close(self, timeline_id: int) -> Dict[str, Any]:
         return self.call("timeline_close", {"timeline_id": int(timeline_id)})

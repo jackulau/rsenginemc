@@ -13,6 +13,9 @@ use crate::versions::{MinecraftVersion, VersionRules};
 pub struct PointingCache {
     pub grid: DenseGrid3D<u8>,
     pub overflow: FastMap<Pos, u8>,
+    pub tiny: [(Pos, u8); 4],
+    pub tiny_len: u8,
+    pub use_tiny: bool,
 }
 
 impl Default for PointingCache {
@@ -20,6 +23,9 @@ impl Default for PointingCache {
         Self {
             grid: DenseGrid3D::empty(),
             overflow: fast_map(),
+            tiny: [(Pos::new(0, 0, 0), 0xFF); 4],
+            tiny_len: 0,
+            use_tiny: false,
         }
     }
 }
@@ -27,11 +33,23 @@ impl Default for PointingCache {
 impl PointingCache {
     #[inline]
     pub fn clear(&mut self) {
-        self.grid.clear_fill(0xFF);
+        self.tiny_len = 0;
+        if !self.use_tiny {
+            self.grid.clear_fill(0xFF);
+        }
+        self.overflow.clear();
+    }
+
+    #[inline]
+    pub fn init_tiny(&mut self) {
+        self.use_tiny = true;
+        self.tiny_len = 0;
         self.overflow.clear();
     }
 
     pub fn init_bounds(&mut self, min: Pos, max: Pos) {
+        self.use_tiny = false;
+        self.tiny_len = 0;
         self.overflow.clear();
         let sx = (max.x as i64 - min.x as i64 + 1).max(0) as u64;
         let sy = (max.y as i64 - min.y as i64 + 1).max(0) as u64;
@@ -46,6 +64,22 @@ impl PointingCache {
 
     #[inline]
     pub fn insert(&mut self, pos: Pos, mask: u8) {
+        if self.use_tiny {
+            let len = self.tiny_len as usize;
+            for i in 0..len {
+                if self.tiny[i].0 == pos {
+                    self.tiny[i].1 = mask;
+                    return;
+                }
+            }
+            if len < 4 {
+                self.tiny[len] = (pos, mask);
+                self.tiny_len = (len + 1) as u8;
+            } else {
+                self.overflow.insert(pos, mask);
+            }
+            return;
+        }
         if !self.grid.set_if_in_bounds(pos, mask) {
             self.overflow.insert(pos, mask);
         }
@@ -53,6 +87,18 @@ impl PointingCache {
 
     #[inline(always)]
     pub fn get(&self, pos: &Pos) -> Option<u8> {
+        if self.use_tiny {
+            let len = self.tiny_len as usize;
+            for i in 0..len {
+                if self.tiny[i].0 == *pos {
+                    return Some(self.tiny[i].1);
+                }
+            }
+            if !self.overflow.is_empty() {
+                return self.overflow.get(pos).copied();
+            }
+            return None;
+        }
         if let Some(&v) = self.grid.get(*pos) {
             if v != 0xFF {
                 return Some(v);
@@ -1205,6 +1251,24 @@ impl DustGraph {
         {
             return 0;
         }
+        // Wave 18 P1.4: For tiny dust graphs (<= 4 dust), check positions directly in L1 registers (0 DenseGrid3D traffic)!
+        if self.positions.len() <= 4 {
+            let mut m = 0u8;
+            for &dp in &self.positions {
+                let dx = (p.x - dp.x).abs();
+                let dy = (p.y - dp.y).abs();
+                let dz = (p.z - dp.z).abs();
+                if dx <= 1 && dy <= 1 && dz <= 1 {
+                    m |= 0x01;
+                } else if (dx == 2 && dy == 0 && dz == 0)
+                    || (dy == 2 && dx == 0 && dz == 0)
+                    || (dz == 2 && dx == 0 && dy == 0)
+                {
+                    m |= 0x02;
+                }
+            }
+            return m;
+        }
         if !self.dust_adj.is_empty() {
             self.dust_adj.get(p).copied().unwrap_or(0)
         } else {
@@ -1295,34 +1359,40 @@ impl DustGraph {
             self.min_pad = min_p.add(-2, -2, -2);
             self.max_pad = max_p.add(2, 2, 2);
             self.has_bounds = true;
-            let pad_vol = ((self.max_pad.x as i64 - self.min_pad.x as i64 + 1).max(0) as u64)
-                .saturating_mul((self.max_pad.y as i64 - self.min_pad.y as i64 + 1).max(0) as u64)
-                .saturating_mul((self.max_pad.z as i64 - self.min_pad.z as i64 + 1).max(0) as u64);
-            if pad_vol > 0 && pad_vol <= 65_536 {
-                self.dust_adj.reset_bounds_fill(self.min_pad, self.max_pad, 0u8);
-                for &dp in &self.positions {
-                    for dy in -1..=1i32 {
-                        for dz in -1..=1i32 {
-                            for dx in -1..=1i32 {
-                                let p3 = dp.add(dx, dy, dz);
-                                let prev = self.dust_adj.get(p3).copied().unwrap_or(0);
-                                self.dust_adj.set_if_in_bounds(p3, prev | 0x01);
+            if n <= 4 {
+                // Wave 18 P1.4: Tiny-dust fast path skips DenseGrid3D allocations/memsets completely!
+                self.dust_adj = DenseGrid3D::empty();
+                self.pointing_masks.init_tiny();
+            } else {
+                let pad_vol = ((self.max_pad.x as i64 - self.min_pad.x as i64 + 1).max(0) as u64)
+                    .saturating_mul((self.max_pad.y as i64 - self.min_pad.y as i64 + 1).max(0) as u64)
+                    .saturating_mul((self.max_pad.z as i64 - self.min_pad.z as i64 + 1).max(0) as u64);
+                if pad_vol > 0 && pad_vol <= 65_536 {
+                    self.dust_adj.reset_bounds_fill(self.min_pad, self.max_pad, 0u8);
+                    for &dp in &self.positions {
+                        for dy in -1..=1i32 {
+                            for dz in -1..=1i32 {
+                                for dx in -1..=1i32 {
+                                    let p3 = dp.add(dx, dy, dz);
+                                    let prev = self.dust_adj.get(p3).copied().unwrap_or(0);
+                                    self.dust_adj.set_if_in_bounds(p3, prev | 0x01);
+                                }
                             }
                         }
+                        // Strictly axial distance-2 cells (can only affect dust via strong emission into an adjacent conductor!)
+                        for &(dx, dy, dz) in &[
+                            (2, 0, 0), (-2, 0, 0), (0, 2, 0), (0, -2, 0), (0, 0, 2), (0, 0, -2),
+                        ] {
+                            let p2 = dp.add(dx, dy, dz);
+                            let prev = self.dust_adj.get(p2).copied().unwrap_or(0);
+                            self.dust_adj.set_if_in_bounds(p2, prev | 0x02);
+                        }
                     }
-                    // Strictly axial distance-2 cells (can only affect dust via strong emission into an adjacent conductor!)
-                    for &(dx, dy, dz) in &[
-                        (2, 0, 0), (-2, 0, 0), (0, 2, 0), (0, -2, 0), (0, 0, 2), (0, 0, -2),
-                    ] {
-                        let p2 = dp.add(dx, dy, dz);
-                        let prev = self.dust_adj.get(p2).copied().unwrap_or(0);
-                        self.dust_adj.set_if_in_bounds(p2, prev | 0x02);
-                    }
+                } else {
+                    self.dust_adj = DenseGrid3D::empty();
                 }
-            } else {
-                self.dust_adj = DenseGrid3D::empty();
+                self.pointing_masks.init_bounds(min_p, max_p);
             }
-            self.pointing_masks.init_bounds(min_p, max_p);
             self.pos_to_idx.reserve(n);
             for (i, &p) in self.positions.iter().enumerate() {
                 self.pos_to_idx.insert(p, i as u32);
@@ -1618,16 +1688,21 @@ impl DustGraph {
             self.tmp_cursors[cid] = (slot + 1) as u32;
         }
 
-        let em_min = self.min_pad.add(-1, -1, -1);
-        let em_max = self.max_pad.add(1, 1, 1);
-        let em_sx = (em_max.x as i64 - em_min.x as i64 + 1).max(0) as u64;
-        let em_sy = (em_max.y as i64 - em_min.y as i64 + 1).max(0) as u64;
-        let em_sz = (em_max.z as i64 - em_min.z as i64 + 1).max(0) as u64;
-        let em_vol = em_sx.saturating_mul(em_sy).saturating_mul(em_sz);
-        if em_vol > 0 && em_vol <= 65_536 {
-            self.emitter_comp_grid.reset_bounds_fill(em_min, em_max, (0, 0));
-        } else {
+        if n <= 4 {
+            // Wave 18 P1.4: Skip DenseGrid3D<(u32, u32)> allocation/memset for tiny dust graphs!
             self.emitter_comp_grid = DenseGrid3D::empty();
+        } else {
+            let em_min = self.min_pad.add(-1, -1, -1);
+            let em_max = self.max_pad.add(1, 1, 1);
+            let em_sx = (em_max.x as i64 - em_min.x as i64 + 1).max(0) as u64;
+            let em_sy = (em_max.y as i64 - em_min.y as i64 + 1).max(0) as u64;
+            let em_sz = (em_max.z as i64 - em_min.z as i64 + 1).max(0) as u64;
+            let em_vol = em_sx.saturating_mul(em_sy).saturating_mul(em_sz);
+            if em_vol > 0 && em_vol <= 65_536 {
+                self.emitter_comp_grid.reset_bounds_fill(em_min, em_max, (0, 0));
+            } else {
+                self.emitter_comp_grid = DenseGrid3D::empty();
+            }
         }
         self.tmp_em_pairs.sort_unstable();
         self.tmp_em_pairs.dedup();
@@ -3883,19 +3958,24 @@ pub fn recompute_all_rails_ordered_rails_v(
         let mut changed_mask = 0u64;
         let mut changed_count = 0usize;
         let mut single_pos = Pos::new(0, 0, 0);
+        // Wave 18 P5.1: Direct fast_idx slice guard eliminating Option wrapping per rail!
+        let fg_len = if fast_grid_valid {
+            fast_grid.as_deref().map_or(0, |g| g.len())
+        } else {
+            0
+        };
         for (i, r) in rails.iter().enumerate() {
             let want = ((final_mask >> i) & 1) != 0;
-            if fast_grid_valid {
+            if fg_len > 0 {
                 if let Some(g) = fast_grid.as_deref() {
-                    let c_opt = if (r.fast_idx as usize) < g.len() {
-                        Some(g.get_idx_copy(r.fast_idx as usize))
+                    let fidx = r.fast_idx as usize;
+                    let c = if fidx < fg_len {
+                        g.get_idx_copy(fidx)
                     } else {
-                        g.get(r.pos).copied()
+                        g.get(r.pos).copied().unwrap_or(FastCell::AIR)
                     };
-                    if let Some(c) = c_opt {
-                        if c.tag() == FC_RAIL && c.b0() == want {
-                            continue;
-                        }
+                    if c.tag() == FC_RAIL && c.b0() == want {
+                        continue;
                     }
                 }
             }
@@ -3910,8 +3990,9 @@ pub fn recompute_all_rails_ordered_rails_v(
                     }
                     *powered = want;
                     if let Some(g) = fast_grid.as_deref_mut() {
-                        if (r.fast_idx as usize) < g.len() {
-                            let cell = g.get_idx_mut(r.fast_idx as usize);
+                        let fidx = r.fast_idx as usize;
+                        if fidx < fg_len {
+                            let cell = g.get_idx_mut(fidx);
                             *cell = cell.with_b0(want);
                         } else if let Some(cell) = g.get_mut(r.pos) {
                             *cell = cell.with_b0(want);

@@ -4980,6 +4980,8 @@ pub struct DirectFlat16Program {
     pub base_state: [u8; 16],
     pub base_port: [u8; 8],
     pub out0_depends_on_input: bool,
+    pub has_fast_2in_1out: bool,
+    pub fast_2in_1out_meta: [u8; 6],
 }
 
 #[derive(Debug, Clone)]
@@ -5532,6 +5534,196 @@ impl DirectFlat16Program {
         }
     }
 
+    #[inline(always)]
+    fn eval_span_x16_n4(&self, out_val: &[[u8; 16]; 4], start: u8, len: u8) -> [u8; 16] {
+        if len == 0 {
+            return [0u8; 16];
+        }
+        let s = start as usize;
+        if len == 1 {
+            let (src, atten) = self.edges[s & 63];
+            let src_arr = out_val[(src as usize) & 3];
+            return if atten == 0 {
+                src_arr
+            } else {
+                simd16::sub_u8_splat(src_arr, atten)
+            };
+        }
+        let e = s + (len as usize);
+        let (src0, atten0) = self.edges[s & 63];
+        let mut best = if atten0 == 0 {
+            out_val[(src0 as usize) & 3]
+        } else {
+            simd16::sub_u8_splat(out_val[(src0 as usize) & 3], atten0)
+        };
+        let mut k = s + 1;
+        while k < e {
+            let (src, atten) = self.edges[k & 63];
+            let src_arr = out_val[(src as usize) & 3];
+            best = simd16::max_sub_u8(best, src_arr, atten);
+            k += 1;
+        }
+        best
+    }
+
+    #[inline(always)]
+    fn compute_comparator_desired_x16_n4(&self, out_val: &[[u8; 16]; 4], i: usize) -> [u8; 16] {
+        let mut rear = self.eval_span_x16_n4(out_val, self.rear_start[i], self.rear_len[i]);
+        let ov_len = self.ov15_len[i];
+        if ov_len > 0 {
+            let ov = self.eval_span_x16_n4(out_val, self.ov15_start[i], ov_len);
+            rear = simd16::override_15(rear, ov);
+        }
+        let side = self.eval_span_x16_n4(out_val, self.side_start[i], self.side_len[i]);
+        if (self.flags[i] & 2) != 0 {
+            simd16::sub_u8(rear, side)
+        } else {
+            simd16::cmp_ge_select(rear, side)
+        }
+    }
+
+    #[inline(always)]
+    fn read_output_nolamp_x16_n4(&self, out_val: &[[u8; 16]; 4], out_idx: usize) -> [u8; 16] {
+        match self.output_readers[out_idx & 7] {
+            FlatOutReader::NodeOut(nid, is_analog) => {
+                let raw = out_val[(nid as usize) & 3];
+                if is_analog { raw } else { simd16::to_bool_u8(raw) }
+            }
+            FlatOutReader::EdgeSpan(start, len, is_analog) => {
+                let raw = self.eval_span_x16_n4(out_val, start as u8, len);
+                if is_analog { raw } else { simd16::to_bool_u8(raw) }
+            }
+            _ => [0u8; 16],
+        }
+    }
+
+    /// Wave 18 P2.1: Register-only 4-node 1-output delay-2 SIMD evaluator (`[[u8; 16]; 4]` = 64 B, 4 XMM/v128 regs!).
+    #[inline]
+    fn eval_dag_timed_verify_x16_n4_1out(
+        &self,
+        base_out: &[u8; 16],
+        lanes: usize,
+        in_vals: &[[u8; 16]; 8],
+        exp_val: [u8; 16],
+    ) -> ([u8; 16], u16, u64, u64) {
+        let lane_mask: u16 = if lanes >= 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+        let mut out_val = [
+            [base_out[0]; 16],
+            [base_out[1]; 16],
+            [base_out[2]; 16],
+            [base_out[3]; 16],
+        ];
+        for ii in 0..self.input_count {
+            let ni = (self.input_nodes[ii] as usize) & 3;
+            let raw = in_vals[ii];
+            out_val[ni] = match self.kind[ni] {
+                BK_LEVER => simd16::select_gt0(raw, 15, 0),
+                BK_CONTAINER => simd16::min_u8_splat(raw, self.delay[ni]),
+                BK_COMPARATOR => simd16::min_u8_splat(raw, 15),
+                _ => simd16::select_gt0(raw, 15, 0),
+            };
+        }
+        let match0 = if self.base_cached && !self.out0_depends_on_input {
+            lane_mask & !simd16::ne_mask([self.base_port[0]; 16], exp_val)
+        } else {
+            let act0 = self.read_output_nolamp_x16_n4(&out_val, 0);
+            lane_mask & !simd16::ne_mask(act0, exp_val)
+        };
+        let has_t4 = (self.active_times_mask & (1u64 << 4)) != 0;
+
+        let mut due2 = [0u16; 4];
+        let mut first_des = [0u8; 16];
+        let mut first_v = 255usize;
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 3;
+            if (self.node_times[v] & (1u64 << 2)) == 0 {
+                continue;
+            }
+            let (d0, diff) = match self.kind[v] {
+                BK_REPEATER => {
+                    let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                    let d = simd16::select_gt0(rear, 15, 0);
+                    (d, simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v]))
+                }
+                BK_COMPARATOR => {
+                    let d = self.compute_comparator_desired_x16_n4(&out_val, v);
+                    (d, simd16::ne_mask(d, out_val[v]))
+                }
+                BK_TORCH => {
+                    let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                    let d = simd16::select_gt0(rear, 0, 15);
+                    (d, !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v])))
+                }
+                _ => (out_val[v], 0),
+            };
+            let dm = diff & lane_mask;
+            due2[v] = dm;
+            if dm != 0 && first_v == 255 {
+                first_v = v;
+                first_des = d0;
+            }
+        }
+        let mut updated_w2 = false;
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 3;
+            let dm = due2[v];
+            if dm == 0 {
+                continue;
+            }
+            let des = if !updated_w2 {
+                first_des
+            } else {
+                match self.kind[v] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16_n4(&out_val, v),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v],
+                }
+            };
+            out_val[v] = simd16::blend_u16(out_val[v], des, dm);
+            updated_w2 = true;
+        }
+        let act2 = self.read_output_nolamp_x16_n4(&out_val, 0);
+        let match2 = lane_mask & !simd16::ne_mask(act2, exp_val);
+        if !has_t4 {
+            let lat2_m = (!match0) & match2;
+            let lat_sum = 2 * (lat2_m.count_ones() as u64);
+            let worst = if lat2_m != 0 { 2 } else { 0 };
+            return (act2, match2, lat_sum, worst);
+        }
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 3;
+            if (self.node_times[v] & (1u64 << 4)) == 0 {
+                continue;
+            }
+            out_val[v] = match self.kind[v] {
+                BK_REPEATER => {
+                    let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                    simd16::select_gt0(rear, 15, 0)
+                }
+                BK_COMPARATOR => self.compute_comparator_desired_x16_n4(&out_val, v),
+                BK_TORCH => {
+                    let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v], self.rear_len[v]);
+                    simd16::select_gt0(rear, 0, 15)
+                }
+                _ => out_val[v],
+            };
+        }
+        let act4 = self.read_output_nolamp_x16_n4(&out_val, 0);
+        let match4 = lane_mask & !simd16::ne_mask(act4, exp_val);
+        let lat2_m = (!match0) & match2 & match4;
+        let lat4_m = (!match2) & match4;
+        let lat_sum = 2 * (lat2_m.count_ones() as u64) + 4 * (lat4_m.count_ones() as u64);
+        let worst = if lat4_m != 0 { 4 } else if lat2_m != 0 { 2 } else { 0 };
+        (act4, match4, lat_sum, worst)
+    }
+
     #[inline]
     pub fn eval_dag_timed_verify_x16_1out(
         &self,
@@ -5540,6 +5732,9 @@ impl DirectFlat16Program {
         in_vals: &[[u8; 16]; 8],
         exp_val: [u8; 16],
     ) -> ([u8; 16], u16, u64, u64) {
+        if self.n <= 4 {
+            return self.eval_dag_timed_verify_x16_n4_1out(base_out, lanes, in_vals, exp_val);
+        }
         let lane_mask: u16 = if lanes >= 16 { u16::MAX } else { (1u16 << lanes) - 1 };
         let mut out_val = [[0u8; 16]; 8];
         for i in 0..self.n {
@@ -8150,56 +8345,59 @@ const fn material_to_code(m: Material) -> u16 {
     }
 }
 
-/// Bijective lossless 64-bit exact encoding for all `DirectFlat16`-supported `Block` variants.
+/// Bijective lossless 32-bit exact encoding for all `DirectFlat16`-supported `Block` variants.
+/// Wave 18 P2.3: Solid/Dust-first ordering & 16-byte `(Pos, u32)` cache lines (33% less memory bandwidth!).
 /// Zero collisions possible (1-to-1 exact bit packing, NOT a hash); returns `None` for rare/custom variants.
 #[inline(always)]
-fn pack_flat16_block_exact(b: &Block) -> Option<u64> {
+fn pack_flat16_block_exact(b: &Block) -> Option<u32> {
     match b {
-        Block::Air => Some(1),
-        Block::Solid { material } => Some(2 | ((material_to_code(*material) as u64) << 8)),
-        Block::Obsidian => Some(3),
-        Block::GlazedTerracotta => Some(4),
-        Block::Slime => Some(5),
-        Block::Glass => Some(6),
-        Block::TopSlab => Some(7),
-        Block::Glowstone => Some(8),
-        Block::Honey => Some(9),
-        Block::RedstoneBlock => Some(10),
-        Block::Target { power } => Some(11 | ((*power as u64) << 8)),
-        Block::Dust { power, dot } => Some(12 | ((*power as u64) << 8) | ((*dot as u64) << 16)),
-        Block::Lever { attached, powered } => {
-            Some(13 | ((dir_to_code(*attached) as u64) << 8) | ((*powered as u64) << 16))
+        Block::Solid { material } => Some(1 | ((material_to_code(*material) as u32) << 5)),
+        Block::Dust { power, dot } => {
+            Some(2 | (((*power as u32) & 0x1F) << 5) | ((*dot as u32) << 10))
         }
-        Block::Button { attached, wood, powered } => Some(
-            14 | ((dir_to_code(*attached) as u64) << 8)
-                | ((*wood as u64) << 16)
-                | ((*powered as u64) << 17),
-        ),
-        Block::Container { kind, signal, items } => Some(
-            15 | ((*kind as u8 as u64) << 8)
-                | ((*signal as u64) << 16)
-                | ((*items as u64) << 24),
-        ),
+        Block::Air => Some(3),
         Block::Repeater { facing, delay, powered, locked } => Some(
-            16 | ((dir_to_code(*facing) as u64) << 8)
-                | ((*delay as u64) << 16)
-                | ((*powered as u64) << 24)
-                | ((*locked as u64) << 25),
+            4 | ((dir_to_code(*facing) & 7) << 5)
+                | (((*delay as u32) & 7) << 8)
+                | ((*powered as u32) << 11)
+                | ((*locked as u32) << 12),
         ),
         Block::Comparator { facing, mode, output } => Some(
-            17 | ((dir_to_code(*facing) as u64) << 8)
-                | ((matches!(mode, ComparatorMode::Subtract) as u64) << 16)
-                | ((*output as u64) << 24),
+            5 | ((dir_to_code(*facing) & 7) << 5)
+                | ((matches!(mode, ComparatorMode::Subtract) as u32) << 8)
+                | (((*output as u32) & 0x1F) << 9),
         ),
         Block::Torch { attached, lit } => {
-            Some(18 | ((dir_to_code(*attached) as u64) << 8) | ((*lit as u64) << 16))
+            Some(6 | ((dir_to_code(*attached) & 7) << 5) | ((*lit as u32) << 8))
         }
+        Block::Lever { attached, powered } => {
+            Some(7 | ((dir_to_code(*attached) & 7) << 5) | ((*powered as u32) << 8))
+        }
+        Block::Lamp { lit } => Some(8 | ((*lit as u32) << 5)),
+        Block::Container { kind, signal, items } => Some(
+            9 | (((*kind as u8 as u32) & 0x3F) << 5)
+                | (((*signal as u32) & 0x1F) << 11)
+                | ((*items as u32) << 16),
+        ),
+        Block::Obsidian => Some(10),
+        Block::GlazedTerracotta => Some(11),
+        Block::Slime => Some(12),
+        Block::Glass => Some(13),
+        Block::TopSlab => Some(14),
+        Block::Glowstone => Some(15),
+        Block::Honey => Some(16),
+        Block::RedstoneBlock => Some(17),
+        Block::Target { power } => Some(18 | (((*power as u32) & 0x1F) << 5)),
+        Block::Button { attached, wood, powered } => Some(
+            19 | ((dir_to_code(*attached) & 7) << 5)
+                | ((*wood as u32) << 8)
+                | ((*powered as u32) << 9),
+        ),
         Block::Observer { facing, powered } => {
-            Some(19 | ((dir_to_code(*facing) as u64) << 8) | ((*powered as u64) << 16))
+            Some(20 | ((dir_to_code(*facing) & 7) << 5) | ((*powered as u32) << 8))
         }
-        Block::Lamp { lit } => Some(20 | ((*lit as u64) << 8)),
         Block::CopperBulb { lit, powered } => {
-            Some(21 | ((*lit as u64) << 8) | ((*powered as u64) << 9))
+            Some(21 | ((*lit as u32) << 5) | ((*powered as u32) << 6))
         }
         _ => None,
     }
@@ -8211,13 +8409,13 @@ struct Flat16CompileScratch {
     raw_entries: Vec<(i32, i32, i32, u32)>,
     atten: [[u8; 16]; 32],
     prog: DirectFlat16Program,
-    // Wave 16/17 P3: Bijective collision-free 1-slot content-verified TLS cache (`20 B/entry` compact key!).
+    // Wave 16/17/18 P2.3: Bijective collision-free 1-slot content-verified TLS cache (`16 B/entry` compact key!).
     cached_valid: bool,
     cached_compact_valid: bool,
     cached_ver: MinecraftVersion,
     cached_check_drc: bool,
     cached_status: CompileInPlaceStatus,
-    cached_compact: Vec<(Pos, u64)>,
+    cached_compact: Vec<(Pos, u32)>,
     cached_blocks: Vec<(Pos, Block)>,
     cached_inputs: Vec<Port>,
     cached_outputs: Vec<Port>,
@@ -8275,6 +8473,8 @@ impl Default for Flat16CompileScratch {
                 base_state: [0; 16],
                 base_port: [0; 8],
                 out0_depends_on_input: true,
+                has_fast_2in_1out: false,
+                fast_2in_1out_meta: [0; 6],
             };
         Self {
             grid: [0u32; 1024],
@@ -8519,6 +8719,21 @@ fn compile_direct_flat16_into_scratch(
     prog.max_dag_delay = 0;
     prog.base_cached = false;
     prog.out0_depends_on_input = true;
+    prog.has_fast_2in_1out = false;
+    if circuit.inputs.len() == 2
+        && circuit.outputs.len() == 1
+        && circuit.inputs[0].name.len() == 1
+        && circuit.inputs[1].name.len() == 1
+        && circuit.outputs[0].name.len() == 1
+    {
+        let b0 = circuit.inputs[0].name.as_bytes()[0];
+        let b1 = circuit.inputs[1].name.as_bytes()[0];
+        if b0 != b1 {
+            let (lo_b, lo_i, hi_b, hi_i) = if b0 < b1 { (b0, 0u8, b1, 1u8) } else { (b1, 1u8, b0, 0u8) };
+            prog.has_fast_2in_1out = true;
+            prog.fast_2in_1out_meta = [lo_b, lo_i, hi_b, hi_i, circuit.outputs[0].name.as_bytes()[0], 0];
+        }
+    }
 
     let mut n_nodes = 0usize;
     let mut n_dust = 0usize;

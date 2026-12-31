@@ -4537,6 +4537,530 @@ def _render_subtick_phase_summary_svg(
     return "".join(elems)
 
 
+# =============================================================================
+# WAVE 18 FLAT-CAD CHUNK-FOOTPRINT & REDSTONE-NETLIST VECTOR SVGS
+# =============================================================================
+
+_NETLIST_ATTEN_HEX: Tuple[str, ...] = (
+    "#475569",  # 0 (dead/off)
+    "#64748b",  # 1
+    "#7f1d1d",  # 2
+    "#991b1b",  # 3
+    "#b91c1c",  # 4
+    "#dc2626",  # 5
+    "#ef4444",  # 6
+    "#f97316",  # 7
+    "#fb923c",  # 8
+    "#f59e0b",  # 9
+    "#eab308",  # 10
+    "#facc15",  # 11
+    "#84cc16",  # 12
+    "#22c55e",  # 13
+    "#38bdf8",  # 14
+    "#0ea5e9",  # 15 (full strength)
+)
+
+
+def _netlist_ss_color(ss: int) -> str:
+    return _NETLIST_ATTEN_HEX[max(0, min(15, int(ss)))]
+
+
+def render_chunk_footprint_svg(
+    circuit: Any,
+    *,
+    world_seed: int = 0,
+    width: int = 640,
+    height: int = 420,
+    title: Optional[str] = None,
+    version: Optional[str] = None,
+) -> str:
+    """Render a flat-CAD top-down 16x16 chunk-footprint vector SVG (zero emojis, pure stdlib).
+
+    Displays 16x16 chunk boundaries, Java-LCG slime-chunk shading, top-down block footprint
+    (highlighting redstone components vs structural blocks), and red cross-boundary markers.
+    """
+    from .dsl import circuit_footprint
+
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    eff_ver = str(version or c_dict.get("version") or "java_1_21_4")
+    fp = circuit_footprint(c_dict, world_seed=int(world_seed), version=eff_ver)
+    w = max(360, int(width))
+    h = max(240, int(height))
+    cname = str(title or c_dict.get("name") or "Chunk Footprint")
+
+    header_h = 38.0
+    footer_h = 28.0
+    pad_x = 34.0
+    pad_y = 22.0
+    plot_w = max(120.0, w - 2.0 * pad_x)
+    plot_h = max(100.0, h - header_h - footer_h - 2.0 * pad_y)
+
+    ch_bounds = fp.get("chunk_bounds") or {"min_cx": 0, "max_cx": 0, "min_cz": 0, "max_cz": 0}
+    min_cx = int(ch_bounds.get("min_cx", 0))
+    max_cx = int(ch_bounds.get("max_cx", 0))
+    min_cz = int(ch_bounds.get("min_cz", 0))
+    max_cz = int(ch_bounds.get("max_cz", 0))
+    cx_span = max(1, max_cx - min_cx + 1)
+    cz_span = max(1, max_cz - min_cz + 1)
+
+    world_x0 = min_cx * 16
+    world_z0 = min_cz * 16
+    total_bx = cx_span * 16
+    total_bz = cz_span * 16
+
+    scale = min(plot_w / float(total_bx), plot_h / float(total_bz))
+    draw_w = total_bx * scale
+    draw_h = total_bz * scale
+    ox_px = (w - draw_w) * 0.5
+    oy_px = header_h + pad_y + (plot_h - draw_h) * 0.5
+
+    def _wx_to_px(wx: float) -> float:
+        return ox_px + (wx - world_x0) * scale
+
+    def _wz_to_px(wz: float) -> float:
+        return oy_px + (wz - world_z0) * scale
+
+    chunk_meta_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for ch in fp.get("chunks") or []:
+        chunk_meta_map[(int(ch["cx"]), int(ch["cz"]))] = ch
+
+    # Chunk rectangles & slime shading
+    chunk_elems: List[str] = []
+    for cz in range(min_cz, max_cz + 1):
+        for cx in range(min_cx, max_cx + 1):
+            x_px = _wx_to_px(cx * 16)
+            y_px = _wz_to_px(cz * 16)
+            cw_px = 16.0 * scale
+            ch_px = 16.0 * scale
+            cinfo = chunk_meta_map.get((cx, cz))
+            is_slime = bool(cinfo.get("slime_chunk")) if cinfo else False
+            if not cinfo:
+                from .dsl import is_slime_chunk as _is_slime
+
+                is_slime = _is_slime(cx, cz, seed=int(world_seed), version=eff_ver)
+            fill_cls = "ch-slime" if is_slime else "ch-norm"
+            chunk_elems.append(
+                f'<rect class="{fill_cls}" x="{_fmt_num(x_px)}" y="{_fmt_num(y_px)}" '
+                f'width="{_fmt_num(cw_px)}" height="{_fmt_num(ch_px)}"/>'
+            )
+            if is_slime:
+                chunk_elems.append(
+                    f'<rect x="{_fmt_num(x_px)}" y="{_fmt_num(y_px)}" width="{_fmt_num(cw_px)}" '
+                    f'height="{_fmt_num(ch_px)}" fill="url(#fp_slime_hatch)" pointer-events="none"/>'
+                )
+            blk_cnt = int(cinfo["block_count"]) if cinfo else 0
+            lbl = f"({cx},{cz})" + (f" [{blk_cnt}]" if blk_cnt > 0 else "")
+            chunk_elems.append(
+                f'<text class="ch-lbl" x="{_fmt_num(x_px + 4)}" y="{_fmt_num(y_px + 11)}">{html.escape(lbl)}</text>'
+            )
+            if is_slime:
+                chunk_elems.append(
+                    f'<text class="sl-lbl" x="{_fmt_num(x_px + cw_px - 4)}" y="{_fmt_num(y_px + 11)}" text-anchor="end">SLIME</text>'
+                )
+
+    # Fine 4-block subgrid inside chunks (subtle CAD reference)
+    grid_elems: List[str] = []
+    if scale >= 4.0:
+        for gx in range(0, total_bx + 1, 4):
+            if gx % 16 == 0:
+                continue
+            px = _wx_to_px(world_x0 + gx)
+            grid_elems.append(
+                f'<line class="subgrid" x1="{_fmt_num(px)}" y1="{_fmt_num(oy_px)}" x2="{_fmt_num(px)}" y2="{_fmt_num(oy_px + draw_h)}"/>'
+            )
+        for gz in range(0, total_bz + 1, 4):
+            if gz % 16 == 0:
+                continue
+            py = _wz_to_px(world_z0 + gz)
+            grid_elems.append(
+                f'<line class="subgrid" x1="{_fmt_num(ox_px)}" y1="{_fmt_num(py)}" x2="{_fmt_num(ox_px + draw_w)}" y2="{_fmt_num(py)}"/>'
+            )
+
+    # Bold 16x16 chunk boundary gridlines
+    for ix in range(cx_span + 1):
+        px = _wx_to_px((min_cx + ix) * 16)
+        grid_elems.append(
+            f'<line class="ch-grid" x1="{_fmt_num(px)}" y1="{_fmt_num(oy_px)}" x2="{_fmt_num(px)}" y2="{_fmt_num(oy_px + draw_h)}"/>'
+        )
+    for iz in range(cz_span + 1):
+        py = _wz_to_px((min_cz + iz) * 16)
+        grid_elems.append(
+            f'<line class="ch-grid" x1="{_fmt_num(ox_px)}" y1="{_fmt_num(py)}" x2="{_fmt_num(ox_px + draw_w)}" y2="{_fmt_num(py)}"/>'
+        )
+
+    # Top-down block footprint projection (respecting we_offset)
+    we_off = fp.get("we_offset") or [0, 0, 0]
+    wox, woz = int(we_off[0]), int(we_off[2])
+    # Map (wx, wz) -> highest priority block type for crisp color coding
+    col_cat: Dict[Tuple[int, int], int] = {}  # 1=solid, 2=redstone, 3=piston/hopper
+    for b in c_dict.get("blocks") or []:
+        if not isinstance(b, dict) or not b.get("pos") or len(b["pos"]) < 3:
+            continue
+        wx = int(b["pos"][0]) + wox
+        wz = int(b["pos"][2]) + woz
+        bt = str(b.get("type") or "").lower()
+        if bt in ("piston", "sticky_piston", "slime", "honey", "hopper", "dropper", "dispenser", "observer"):
+            pri = 3
+        elif _is_schem_active_block(b):
+            pri = 2
+        else:
+            pri = 1
+        if pri > col_cat.get((wx, wz), 0):
+            col_cat[(wx, wz)] = pri
+
+    block_elems: List[str] = []
+    inset = max(0.3, min(1.2, scale * 0.08))
+    cell_sz = max(1.0, scale - 2.0 * inset)
+    for (wx, wz), pri in sorted(col_cat.items()):
+        bx_px = _wx_to_px(wx) + inset
+        bz_px = _wz_to_px(wz) + inset
+        bcls = "blk-mech" if pri == 3 else ("blk-rs" if pri == 2 else "blk-solid")
+        block_elems.append(
+            f'<rect class="{bcls}" x="{_fmt_num(bx_px)}" y="{_fmt_num(bz_px)}" '
+            f'width="{_fmt_num(cell_sz)}" height="{_fmt_num(cell_sz)}"/>'
+        )
+
+    # Red cross-boundary wire/piston/hopper/rail markers
+    cross_elems: List[str] = []
+    crossings = list(fp.get("boundary_crossings") or [])
+    seen_cross_2d: Set[Tuple[int, int, int, int]] = set()
+    for cr in crossings:
+        fp0 = cr.get("from_pos")
+        fp1 = cr.get("to_pos")
+        if not (isinstance(fp0, (list, tuple)) and isinstance(fp1, (list, tuple)) and len(fp0) >= 3 and len(fp1) >= 3):
+            continue
+        key2d = (int(fp0[0]), int(fp0[2]), int(fp1[0]), int(fp1[2]))
+        if key2d in seen_cross_2d:
+            continue
+        seen_cross_2d.add(key2d)
+        x1 = _wx_to_px(int(fp0[0]) + 0.5)
+        z1 = _wz_to_px(int(fp0[2]) + 0.5)
+        x2 = _wx_to_px(int(fp1[0]) + 0.5)
+        z2 = _wz_to_px(int(fp1[2]) + 0.5)
+        mx = (x1 + x2) * 0.5
+        mz = (z1 + z2) * 0.5
+        mr = max(2.8, min(5.5, scale * 0.32))
+        cross_elems.append(
+            f'<line class="cross-line" x1="{_fmt_num(x1)}" y1="{_fmt_num(z1)}" x2="{_fmt_num(x2)}" y2="{_fmt_num(z2)}"/>'
+        )
+        cross_elems.append(
+            f'<polygon class="cross-mark" points="{_fmt_num(mx)},{_fmt_num(mz - mr)} '
+            f'{_fmt_num(mx + mr)},{_fmt_num(mz)} {_fmt_num(mx)},{_fmt_num(mz + mr)} {_fmt_num(mx - mr)},{_fmt_num(mz)}"/>'
+        )
+
+    # Header & footer legend (zero emojis)
+    slime_cnt = len(fp.get("slime_chunks") or [])
+    cross_cnt = int(fp.get("crossing_count", len(crossings)))
+    meta_s = (
+        f"Span {fp.get('chunk_span_str', '0x0')} | Seed {int(world_seed)} | "
+        f"Slime {slime_cnt}/{len(fp.get('chunks') or [])} | Crossings {cross_cnt}"
+    )
+
+    css = (
+        ".bg{fill:#0d0f14}.hdr{fill:#131722;stroke:#243044}"
+        ".t1{fill:#38bdf8;font:700 12px ui-monospace,monospace;letter-spacing:.04em}"
+        ".t2{fill:#94a3b8;font:10px ui-monospace,monospace}"
+        ".ch-norm{fill:#141925;stroke:none}"
+        ".ch-slime{fill:#102920;stroke:none}"
+        ".subgrid{stroke:#1c2536;stroke-width:.6}"
+        ".ch-grid{stroke:#38bdf8;stroke-width:1.2;stroke-dasharray:4 3;opacity:.72}"
+        ".ch-lbl{fill:#94a3b8;font:700 9px ui-monospace,monospace}"
+        ".sl-lbl{fill:#4ade80;font:700 8.5px ui-monospace,monospace}"
+        ".blk-solid{fill:#475569;opacity:.82}"
+        ".blk-rs{fill:#38bdf8;opacity:.95}"
+        ".blk-mech{fill:#f59e0b;opacity:.95}"
+        ".cross-line{stroke:#ef4444;stroke-width:2.2;stroke-linecap:round}"
+        ".cross-mark{fill:#ef4444;stroke:#0d0f14;stroke-width:.9}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+    )
+
+    ly = h - 9.0
+    legend = (
+        f'<rect x="12" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#141925" stroke="#38bdf8" stroke-width=".8"/>'
+        f'<text class="leg" x="25" y="{_fmt_num(ly)}">16x16 Chunk</text>'
+        f'<rect x="110" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#102920" stroke="#4ade80" stroke-width=".8"/>'
+        f'<text class="leg" x="123" y="{_fmt_num(ly)}">Slime Chunk</text>'
+        f'<rect x="208" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#475569"/>'
+        f'<text class="leg" x="221" y="{_fmt_num(ly)}">Solid</text>'
+        f'<rect x="266" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#38bdf8"/>'
+        f'<text class="leg" x="279" y="{_fmt_num(ly)}">Redstone</text>'
+        f'<rect x="344" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#f59e0b"/>'
+        f'<text class="leg" x="357" y="{_fmt_num(ly)}">Piston/Mech</text>'
+        f'<polygon class="cross-mark" points="444,{_fmt_num(ly - 8)} 449,{_fmt_num(ly - 3.5)} 444,{_fmt_num(ly + 1)} 439,{_fmt_num(ly - 3.5)}"/>'
+        f'<text class="leg" x="454" y="{_fmt_num(ly)}">Border Crossing</text>'
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        "<defs>"
+        '<pattern id="fp_slime_hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<line x1="0" y1="0" x2="0" y2="8" stroke="#22c55e" stroke-width="1" opacity="0.28"/>'
+        "</pattern>"
+        "</defs>",
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{h}"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="34"/>',
+        f'<text class="t1" x="12" y="21">CHUNK FOOTPRINT // {html.escape(cname.upper())}</text>',
+        f'<text class="t2" x="{w - 12}" y="21" text-anchor="end">{html.escape(meta_s)}</text>',
+        '<g class="fp-chunks">' + "".join(chunk_elems) + "</g>",
+        '<g class="fp-grid">' + "".join(grid_elems) + "</g>",
+        '<g class="fp-blocks">' + "".join(block_elems) + "</g>",
+        '<g class="fp-crossings">' + "".join(cross_elems) + "</g>",
+        '<g class="fp-legend">' + legend + "</g>",
+        "</svg>",
+    ]
+    return "\n".join(parts)
+
+
+def render_netlist_svg(
+    circuit: Any,
+    *,
+    width: int = 720,
+    height: int = 440,
+    title: Optional[str] = None,
+) -> str:
+    """Render a flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()` (zero emojis, pure stdlib).
+
+    Shows Drivers (left), wire segments colored by attenuation 15..0 (center) with red dead-wire
+    `> 15` callouts, and downstream Sinks (right).
+    """
+    from .dsl import analyze_redstone_nets
+
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    net_rep = analyze_redstone_nets(c_dict)
+    stats = net_rep.get("stats") or {}
+    all_nets = list(net_rep.get("nets") or [])
+    cname = str(title or net_rep.get("circuit") or c_dict.get("name") or "Redstone Netlist")
+
+    w = max(480, int(width))
+    max_display_nets = 20
+    nets = all_nets[:max_display_nets]
+    truncated = max(0, len(all_nets) - len(nets))
+
+    header_h = 38.0
+    col_hdr_h = 22.0
+    footer_h = 32.0
+    row_h = max(32.0, min(52.0, (max(240, int(height)) - header_h - col_hdr_h - footer_h - 16.0) / max(1, len(nets))))
+    total_h = max(int(height), int(header_h + col_hdr_h + footer_h + 18.0 + len(nets) * row_h))
+
+    pad_l = 16.0
+    pad_r = 16.0
+    col_gap = 28.0
+    inner_w = w - pad_l - pad_r - 2.0 * col_gap
+    drv_w = inner_w * 0.27
+    net_w = inner_w * 0.44
+    snk_w = inner_w * 0.29
+
+    x_drv = pad_l
+    x_net = x_drv + drv_w + col_gap
+    x_snk = x_net + net_w + col_gap
+
+    def _short_node(d: Dict[str, Any]) -> str:
+        pos = d.get("pos") or [0, 0, 0]
+        base = f"{d['port']}:{d['type']}" if d.get("port") else str(d.get("type") or "node")
+        return f"{base} ({pos[0]},{pos[1]},{pos[2]})"
+
+    elems: List[str] = []
+    # Column headers
+    cy_hdr = header_h + 15.0
+    elems.append(f'<text class="col-h" x="{_fmt_num(x_drv)}" y="{_fmt_num(cy_hdr)}">DRIVERS</text>')
+    elems.append(f'<text class="col-h" x="{_fmt_num(x_net)}" y="{_fmt_num(cy_hdr)}">WIRE NETS (ATTENUATION 15..0)</text>')
+    elems.append(f'<text class="col-h" x="{_fmt_num(x_snk)}" y="{_fmt_num(cy_hdr)}">SINKS</text>')
+    elems.append(
+        f'<line class="sep" x1="{_fmt_num(pad_l)}" y1="{_fmt_num(header_h + col_hdr_h)}" '
+        f'x2="{_fmt_num(w - pad_r)}" y2="{_fmt_num(header_h + col_hdr_h)}"/>'
+    )
+
+    if not nets:
+        elems.append(
+            f'<text class="t2" x="{_fmt_num(w * 0.5)}" y="{_fmt_num(total_h * 0.5)}" text-anchor="middle">'
+            "No redstone electrical nets detected in circuit.</text>"
+        )
+    else:
+        top_y = header_h + col_hdr_h + 8.0
+        for idx, n in enumerate(nets):
+            ry = top_y + idx * row_h
+            box_h = max(22.0, row_h - 8.0)
+            mid_y = ry + box_h * 0.5
+
+            drvs = list(n.get("drivers") or [])
+            snks = list(n.get("sinks") or [])
+            is_dead = bool(n.get("dead_wire"))
+            is_undriven = bool(n.get("undriven"))
+            wlen = int(n.get("wire_length", 0))
+            max_ss = int(n.get("max_signal", 0))
+            min_ss = int(n.get("min_signal", 0))
+            kind = str(n.get("kind") or "wire")
+
+            # Driver box
+            drv_txt = _short_node(drvs[0]) if drvs else "UNDRIVEN"
+            if len(drvs) > 1:
+                drv_txt += f" (+{len(drvs) - 1})"
+            drv_cls = "box-warn" if not drvs else "box-drv"
+            elems.append(
+                f'<rect class="{drv_cls}" x="{_fmt_num(x_drv)}" y="{_fmt_num(ry)}" '
+                f'width="{_fmt_num(drv_w)}" height="{_fmt_num(box_h)}"/>'
+            )
+            elems.append(
+                f'<text class="node-lbl" x="{_fmt_num(x_drv + 6)}" y="{_fmt_num(mid_y + 3.5)}">'
+                f'{html.escape(drv_txt[:28])}</text>'
+            )
+
+            # Trace driver -> net
+            tr_col = _netlist_ss_color(max_ss) if not is_undriven else "#f59e0b"
+            elems.append(
+                f'<line x1="{_fmt_num(x_drv + drv_w)}" y1="{_fmt_num(mid_y)}" '
+                f'x2="{_fmt_num(x_net)}" y2="{_fmt_num(mid_y)}" stroke="{tr_col}" stroke-width="2"/>'
+            )
+
+            # Net container box + segmented attenuation strip (15..0)
+            net_cls = "box-dead" if is_dead else ("box-warn" if is_undriven else "box-net")
+            elems.append(
+                f'<rect class="{net_cls}" x="{_fmt_num(x_net)}" y="{_fmt_num(ry)}" '
+                f'width="{_fmt_num(net_w)}" height="{_fmt_num(box_h)}"/>'
+            )
+
+            # Draw attenuation segments along bottom strip of net box
+            strip_x = x_net + 4.0
+            strip_w = max(24.0, net_w - 8.0)
+            strip_y = ry + box_h - 6.0
+            if kind == "wire" and wlen > 0:
+                seg_n = min(max(wlen, 1), 20)
+                seg_w = strip_w / float(seg_n)
+                for si in range(seg_n):
+                    # Map segment index to signal strength attenuation
+                    dist_step = int(round((si / float(max(1, seg_n - 1))) * max(0, wlen - 1))) if seg_n > 1 else 0
+                    ss_val = 0 if is_undriven else max(0, max_ss - dist_step)
+                    scol = "#ef4444" if (is_dead and ss_val == 0 and not is_undriven) else _netlist_ss_color(ss_val)
+                    elems.append(
+                        f'<rect x="{_fmt_num(strip_x + si * seg_w)}" y="{_fmt_num(strip_y)}" '
+                        f'width="{_fmt_num(max(1.0, seg_w - 0.8))}" height="4" fill="{scol}"/>'
+                    )
+            else:
+                elems.append(
+                    f'<rect x="{_fmt_num(strip_x)}" y="{_fmt_num(strip_y)}" '
+                    f'width="{_fmt_num(strip_w)}" height="4" fill="{_netlist_ss_color(max_ss)}"/>'
+                )
+
+            net_lbl = (
+                f"{n['net_id']} | len={wlen} | SS {max_ss}..{min_ss}"
+                if kind == "wire"
+                else f"{n['net_id']} | direct | SS {max_ss}"
+            )
+            elems.append(
+                f'<text class="node-lbl" x="{_fmt_num(x_net + 6)}" y="{_fmt_num(ry + 12.5)}">'
+                f'{html.escape(net_lbl)}</text>'
+            )
+            if is_dead:
+                dead_cnt = len(n.get("dead_positions") or [])
+                badge_txt = f"DEAD >15 ({dead_cnt})" if dead_cnt else f"DEAD LEN={wlen}"
+                bw = len(badge_txt) * 5.8 + 10.0
+                elems.append(
+                    f'<rect class="dead-pill" x="{_fmt_num(x_net + net_w - bw - 4)}" y="{_fmt_num(ry + 3)}" '
+                    f'width="{_fmt_num(bw)}" height="12"/>'
+                )
+                elems.append(
+                    f'<text class="dead-txt" x="{_fmt_num(x_net + net_w - bw * 0.5 - 4)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    f'{html.escape(badge_txt)}</text>'
+                )
+            elif is_undriven:
+                bw = 56.0
+                elems.append(
+                    f'<rect class="warn-pill" x="{_fmt_num(x_net + net_w - bw - 4)}" y="{_fmt_num(ry + 3)}" '
+                    f'width="{_fmt_num(bw)}" height="12"/>'
+                )
+                elems.append(
+                    f'<text class="warn-txt" x="{_fmt_num(x_net + net_w - bw * 0.5 - 4)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    "UNDRIVEN</text>"
+                )
+
+            # Trace net -> sink
+            out_col = "#ef4444" if is_dead else _netlist_ss_color(min_ss if kind == "wire" else max_ss)
+            dash_attr = ' stroke-dasharray="4 2"' if is_dead else ""
+            elems.append(
+                f'<line x1="{_fmt_num(x_net + net_w)}" y1="{_fmt_num(mid_y)}" '
+                f'x2="{_fmt_num(x_snk)}" y2="{_fmt_num(mid_y)}" stroke="{out_col}" stroke-width="2"{dash_attr}/>'
+            )
+
+            # Sink box
+            snk_txt = _short_node(snks[0]) if snks else "OPEN (fanout 0)"
+            if len(snks) > 1:
+                snk_txt += f" (+{len(snks) - 1})"
+            snk_cls = "box-snk" if snks else "box-open"
+            elems.append(
+                f'<rect class="{snk_cls}" x="{_fmt_num(x_snk)}" y="{_fmt_num(ry)}" '
+                f'width="{_fmt_num(snk_w)}" height="{_fmt_num(box_h)}"/>'
+            )
+            elems.append(
+                f'<text class="node-lbl" x="{_fmt_num(x_snk + 6)}" y="{_fmt_num(mid_y + 3.5)}">'
+                f'{html.escape(snk_txt[:30])}</text>'
+            )
+
+        if truncated > 0:
+            elems.append(
+                f'<text class="t2" x="{_fmt_num(w * 0.5)}" y="{_fmt_num(total_h - footer_h - 4)}" text-anchor="middle">'
+                f"... +{truncated} additional net(s) omitted for display clarity</text>"
+            )
+
+    # Footer attenuation legend (15..0) + dead wire indicator (zero emojis)
+    ly = total_h - 10.0
+    leg_elems: List[str] = [
+        f'<text class="leg" x="14" y="{_fmt_num(ly)}">SS 15</text>',
+    ]
+    rx0 = 52.0
+    for step_i, ss_v in enumerate(range(15, -1, -1)):
+        leg_elems.append(
+            f'<rect x="{_fmt_num(rx0 + step_i * 9)}" y="{_fmt_num(ly - 8)}" width="8" height="8" fill="{_netlist_ss_color(ss_v)}"/>'
+        )
+    leg_elems.append(f'<text class="leg" x="{_fmt_num(rx0 + 16 * 9 + 4)}" y="{_fmt_num(ly)}">0</text>')
+    leg_elems.append(
+        f'<rect x="228" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#13251f" stroke="#22c55e" stroke-width="1"/>'
+        f'<text class="leg" x="242" y="{_fmt_num(ly)}">Driver</text>'
+        f'<rect x="294" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#111d2e" stroke="#38bdf8" stroke-width="1"/>'
+        f'<text class="leg" x="308" y="{_fmt_num(ly)}">Sink</text>'
+        f'<rect x="352" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#2a1215" stroke="#ef4444" stroke-width="1"/>'
+        f'<text class="leg" x="366" y="{_fmt_num(ly)}">Dead Wire (&gt;15)</text>'
+    )
+
+    meta_s = (
+        f"Nets {int(stats.get('net_count', 0))} | Dust {int(stats.get('total_dust', 0))} | "
+        f"MaxLen {int(stats.get('max_wire_length', 0))} | Dead {int(stats.get('dead_wire_count', 0))}"
+    )
+
+    css = (
+        ".bg{fill:#0d0f14}.hdr{fill:#131722;stroke:#243044}"
+        ".t1{fill:#38bdf8;font:700 12px ui-monospace,monospace;letter-spacing:.04em}"
+        ".t2{fill:#94a3b8;font:10px ui-monospace,monospace}"
+        ".col-h{fill:#38bdf8;font:700 9.5px ui-monospace,monospace;letter-spacing:.06em}"
+        ".sep{stroke:#243044;stroke-width:1}"
+        ".box-drv{fill:#11221c;stroke:#22c55e;stroke-width:1.1}"
+        ".box-net{fill:#131824;stroke:#38bdf8;stroke-width:1.1}"
+        ".box-dead{fill:#261216;stroke:#ef4444;stroke-width:1.5}"
+        ".box-warn{fill:#241c10;stroke:#f59e0b;stroke-width:1.2}"
+        ".box-snk{fill:#111d2e;stroke:#38bdf8;stroke-width:1.1}"
+        ".box-open{fill:#141821;stroke:#475569;stroke-width:1;stroke-dasharray:3 2}"
+        ".node-lbl{fill:#e2e8f0;font:600 9.5px ui-monospace,monospace}"
+        ".dead-pill{fill:#dc2626;stroke:#fca5a5;stroke-width:.6}"
+        ".dead-txt{fill:#ffffff;font:700 8px ui-monospace,monospace}"
+        ".warn-pill{fill:#b45309;stroke:#fcd34d;stroke-width:.6}"
+        ".warn-txt{fill:#ffffff;font:700 8px ui-monospace,monospace}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {total_h}" width="{w}" height="{total_h}">',
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{total_h}"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="34"/>',
+        f'<text class="t1" x="12" y="21">REDSTONE NETLIST // {html.escape(cname.upper())}</text>',
+        f'<text class="t2" x="{w - 12}" y="21" text-anchor="end">{html.escape(meta_s)}</text>',
+        '<g class="netlist-graph">' + "".join(elems) + "</g>",
+        '<g class="netlist-legend">' + "".join(leg_elems) + "</g>",
+        "</svg>",
+    ]
+    return "\n".join(parts)
+
+
 def render_html_report(
     circuit: Any,
     *,
@@ -5028,6 +5552,50 @@ def render_html_report(
         if not dm_rows_html:
             colspan = len(hdr_cells)
             dm_rows_html.append(f'<tr><td colspan="{colspan}" class="muted">No input vectors evaluated.</td></tr>')
+        tm_obj = dm_rep.get("transition_matrix") if isinstance(dm_rep.get("transition_matrix"), dict) else None
+        tm_html = ""
+        tm_kpis_html = ""
+        if tm_obj is not None:
+            t_plh_v = int(tm_obj.get("t_PLH", dm_rep.get("t_PLH", 0)))
+            t_phl_v = int(tm_obj.get("t_PHL", dm_rep.get("t_PHL", 0)))
+            tr_total = int(tm_obj.get("total_transitions", len(tm_obj.get("transitions") or [])))
+            tr_haz = int(tm_obj.get("transition_hazard_count", 0))
+            tm_kpis_html = (
+                f'<div class="kpi"><div class="kpi-k">t_PLH (Rise)</div><div class="kpi-v">{t_plh_v} GT</div></div>'
+                f'<div class="kpi"><div class="kpi-k">t_PHL (Fall)</div><div class="kpi-v">{t_phl_v} GT</div></div>'
+            )
+            tr_rows_html: List[str] = []
+            for ti, tr in enumerate((tm_obj.get("transitions") or [])[:64]):
+                if not isinstance(tr, dict):
+                    continue
+                fr_in = ",".join(f"{n}={int((tr.get('from_inputs') or {}).get(n, 0))}" for n in dm_in_names)
+                to_in = ",".join(f"{n}={int((tr.get('to_inputs') or {}).get(n, 0))}" for n in dm_in_names)
+                out_ch = ", ".join(
+                    f"{o}:{int((tr.get('from_outputs') or {}).get(o, 0))}->{int((tr.get('to_outputs') or {}).get(o, 0))}"
+                    for o in dm_out_names
+                ) or "--"
+                thaz = list(tr.get("hazards") or [])
+                hz_b = '<span class="badge badge-ok">CLEAN</span>' if not thaz else f'<span class="badge badge-fail">HAZARD ({len(thaz)})</span>'
+                tr_rows_html.append(
+                    "<tr>"
+                    f'<td class="num">{ti}</td>'
+                    f'<td class="mono">{html.escape(fr_in)} -&gt; {html.escape(to_in)}</td>'
+                    f'<td class="mono">{html.escape(str(tr.get("changed_port", "")))} ({html.escape(str(tr.get("input_edge", "")))})</td>'
+                    f'<td class="mono">{html.escape(out_ch)}</td>'
+                    f'<td class="num">{int(tr.get("settle_gt", 0))} GT</td>'
+                    f"<td>{hz_b}</td>"
+                    "</tr>"
+                )
+            if tr_rows_html:
+                tm_html = (
+                    f'<div class="sub-block"><div class="sub-title">Hamming-1 Rise/Fall Transition Timings '
+                    f'(t_PLH={t_plh_v} GT | t_PHL={t_phl_v} GT | {tr_total} edges | {tr_haz} hazard(s))</div>'
+                    '<table class="cad-table compact mono"><thead><tr>'
+                    '<th class="num">#</th><th>Transition</th><th>Input Edge</th><th>Output Change</th>'
+                    '<th class="num">Delay (GT)</th><th>Hazards</th>'
+                    f'</tr></thead><tbody>{"".join(tr_rows_html)}</tbody></table></div>'
+                )
+
         delay_matrix_section_html = (
             '<section class="cad-section page-break" id="sec-delay-matrix">'
             '<div class="sec-hdr"><h2>08 // TRUTH-TABLE &amp; PROPAGATION-DELAY MATRIX</h2>'
@@ -5039,9 +5607,11 @@ def render_html_report(
             f'<div class="kpi"><div class="kpi-k">Glitch Vectors</div><div class="kpi-v">{dm_glitches}</div></div>'
             f'<div class="kpi"><div class="kpi-k">Hazard Status</div><div class="kpi-v">{haz_badge}</div></div>'
             f'<div class="kpi"><div class="kpi-k">Settle Window</div><div class="kpi-v">{dm_settle_win} GT</div></div>'
+            f"{tm_kpis_html}"
             "</div>"
             '<table class="cad-table compact mono"><thead><tr>'
             f'{"".join(hdr_cells)}</tr></thead><tbody>{"".join(dm_rows_html)}</tbody></table>'
+            f"{tm_html}"
             "</section>"
         )
 
@@ -5143,6 +5713,20 @@ def render_html_report(
                 f'<ul class="findings-list">{dw_lis}</ul></div>'
             )
 
+        fp_svg = render_chunk_footprint_svg(
+            c_dict,
+            world_seed=int(world_seed),
+            width=640,
+            height=380,
+            title=report_title,
+            version=eff_ver,
+        )
+        net_svg = render_netlist_svg(
+            c_dict,
+            width=720,
+            height=380,
+            title=report_title,
+        )
         footprint_section_html = (
             '<section class="cad-section page-break" id="sec-footprint">'
             '<div class="sec-hdr"><h2>09 // CHUNK FOOTPRINT &amp; REDSTONE NETLIST</h2>'
@@ -5155,6 +5739,10 @@ def render_html_report(
             f'<div class="kpi"><div class="kpi-k">Slime Chunks</div><div class="kpi-v">{fp_slime_cnt} / {len(fp_chunks)}</div></div>'
             f'<div class="kpi"><div class="kpi-k">Redstone Nets</div><div class="kpi-v">{int(net_stats.get("net_count", 0))}</div></div>'
             f'<div class="kpi"><div class="kpi-k">Wire Reach Status</div><div class="kpi-v">{dead_badge}</div></div>'
+            "</div>"
+            '<div class="svg-pair">'
+            f'<div><div class="sub-title">Chunk Footprint Diagram (16x16 Grid &amp; Slime Chunks)</div>{_embed_svg_scoped(fp_svg, "svg-chunk-footprint")}</div>'
+            f'<div><div class="sub-title">Redstone Electrical Netlist Diagram</div>{_embed_svg_scoped(net_svg, "svg-netlist")}</div>'
             "</div>"
             '<div class="sub-block"><div class="sub-title">Touched 16x16 Chunks &amp; Slime-Chunk Membership</div>'
             '<table class="cad-table compact"><thead><tr><th>Chunk (CX, CZ)</th><th class="num">Blocks</th><th>Slime Status</th></tr></thead>'
@@ -5448,6 +6036,15 @@ def render_html_report(
     width: 100%;
     height: auto;
     display: block;
+  }}
+  .svg-pair {{
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+    margin-bottom: 12px;
+  }}
+  @media (max-width: 900px) {{
+    .svg-pair {{ grid-template-columns: 1fr; }}
   }}
   .kpi-grid {{
     display: grid;

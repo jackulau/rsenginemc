@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 97, "Expected 97 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 100, "Expected 100 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 97, "Expected 97 built-in templates");
+        assert_eq!(all_templates.len(), 100, "Expected 100 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6045,7 +6045,7 @@ mod tests {
 
         // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 97, "Expected 97 templates in Wave 17, got {}", tpls.len());
+        assert_eq!(tpls.len(), 100, "Expected 100 templates in Wave 18, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6250,8 +6250,8 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
-        // 0. Total template count == 97!
-        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
+        // 0. Total template count == 100!
+        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6528,8 +6528,8 @@ mod tests {
         use crate::library::{get_template, list_templates};
         use crate::versions::MinecraftVersion;
 
-        // 0. Total template count == 97!
-        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
+        // 0. Total template count == 100!
+        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
 
         // 1. Template #92 (`auto_melon_moss_campfire_farm`):
         //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
@@ -6756,8 +6756,8 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use crate::world_logic::{Dimension, WorldEnvironment};
 
-        // 0. Total template count == 97!
-        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
+        // 0. Total template count == 100!
+        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
 
         // 1. Template #95 (`spawner_disc_silverfish_arena`):
         //    Mid-Air Spawner (ignores 6 Chickens same-type cap, light-disable switch, Spawn Egg RPC),
@@ -6998,6 +6998,290 @@ mod tests {
             sim_sun.step_ticks(5);
             let ph_burning = sim_sun.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Phantom, on_fire, .. } if on_fire > 0));
             assert!(ph_burning, "Un-aliased Phantom must burn in Overworld daylight!");
+            sim.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave18_witch_shulker_spider_nether_aquatic_sniffer_underwater_tnt() {
+        use crate::library::{get_template, list_templates};
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        // 0. 100-TEMPLATE MILESTONE!
+        let tpls = list_templates();
+        assert_eq!(tpls.len(), 100, "Expected 100 templates in Wave 18, got {}", tpls.len());
+
+        // 1. Template #98 (`witch_shulker_spider_combat_lab`):
+        //    Witch 85% magic resistance + 32-GT fire_resistance drinking + mid-drink held potion drop,
+        //    Closed Shulker +20 armor & arrow deflection + Open Shulker homing ShulkerBullet levitation + self-dup,
+        //    Spider 100% cobweb immunity + wall-climb stopped by overhang + CaveSpider Poison + Candle-Cake comparator!
+        {
+            let lab = get_template("witch_shulker_spider_combat_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            // Witch #1: 85% magic damage resistance (6.0 * 0.15 = 0.9 HP)!
+            let witch1_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Witch, .. }) && e.pos[2] < 4.0).unwrap().id;
+            let witch2_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Witch, .. }) && e.pos[2] > 5.0).unwrap().id;
+            let sh1_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Shulker, .. }) && e.pos[0] < 8.5).unwrap().id;
+            let sh2_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Shulker, .. }) && e.pos[0] > 8.5).unwrap().id;
+            let sp_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Spider, .. })).unwrap().id;
+            let golem_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. })).unwrap().id;
+
+            // Closed Shulker (+20 armor, 0 toughness): vanilla 10 * (1 - max(4, 20 - 10/2)/25) = 10 * 0.4 = 4.0 HP!
+            let (sh_dmg, _, _) = sim.damage_mob_ex(sh1_id, 10.0);
+            assert!((sh_dmg - 4.0).abs() < 0.05, "Closed Shulker (+20 armor) must mitigate 10.0 dmg to 4.0! got {}", sh_dmg);
+
+            // Trigger SPLASH_WITCH (harming) and FIRE_SHULKER (arrow vs closed Shulker)
+            sim.set_input("SPLASH_WITCH", 1).unwrap();
+            sim.set_input("FIRE_SHULKER", 1).unwrap();
+            sim.step_ticks(20);
+
+            // Witch #1 took 0.9 HP (26.0 -> 25.1), NOT 6.0 HP!
+            let w1_hp = sim.entities.iter().find(|e| e.id == witch1_id).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert!((w1_hp - 25.1).abs() < 0.25, "Witch must have 85% magic resistance (26.0 - 0.9 = 25.1 HP)! got {}", w1_hp);
+
+            // Witch #2 standing on fire started drinking fire_resistance (32 GT); check held potion & mid-drink drop on clone!
+            assert_eq!(sim.entity_meta.get(&witch2_id).and_then(|m| m.witch_drinking_potion.as_deref()), Some("fire_resistance"), "Burning Witch must start drinking fire_resistance!");
+            {
+                let mut sim_drop = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+                sim_drop.step_ticks(10);
+                let w2_d = sim_drop.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Witch, .. }) && e.pos[2] > 5.0).unwrap().id;
+                let (_, died, _) = sim_drop.damage_mob_ex(w2_d, 100.0);
+                assert!(died);
+                assert!(
+                    sim_drop.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "potion_fire_resistance")),
+                    "Killing Witch mid-drink must drop held potion_fire_resistance!"
+                );
+            }
+
+            // Closed Shulker #1 deflected arrow (took 0 additional damage after initial melee test)!
+            let sh1_hp_after = sim.entities.iter().find(|e| e.id == sh1_id).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert!((sh1_hp_after - (30.0 - sh_dmg)).abs() < 0.05, "Closed Shulker must deflect arrows with 0 damage! expected {} got {}", 30.0 - sh_dmg, sh1_hp_after);
+
+            // CaveSpider Poison bite applied poison_ticks to IronGolem!
+            assert!(sim.entity_meta.get(&golem_id).map(|m| m.poison_ticks > 0).unwrap_or(false), "CaveSpider bite must inflict Poison on IronGolem!");
+
+            // Step 55 more GT (75 total): Witch #2 finishes 32-GT Fire Resistance; Open Shulker bullet levitates Villager into Tripwire;
+            // Spider crosses cobweb without stalling and climbs wall up to overhang lip without exceeding y=2.6!
+            sim.step_ticks(55);
+            assert!(sim.entity_meta.get(&witch2_id).map(|m| m.fire_resistance_ticks > 0).unwrap_or(false), "Witch #2 must gain fire_resistance_ticks after 32-GT drink!");
+            assert_eq!(sim.read_output("LEVITATION_HIT"), Some(1), "Open Shulker homing ShulkerBullet must levitate Villager into Tripwire (LEVITATION_HIT=1)!");
+            let sp = sim.entities.iter().find(|e| e.id == sp_id).unwrap();
+            assert!(sp.pos[0] >= 12.8, "Spider must cross Cobweb unhindered! x={}", sp.pos[0]);
+            assert!(sp.pos[1] < 2.95, "Overhang lip at (13,3,2) must cap Spider wall-climb below y=3! y={}", sp.pos[1]);
+
+            // Shulker peek RPC + ShulkerBullet self-duplication!
+            let (pk, armor_b) = sim.set_shulker_peek(sh1_id, 100).unwrap();
+            assert_eq!((pk, armor_b), (100, 0));
+            let sh_before = sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Shulker, .. })).count();
+            let sb_id = sim.next_entity_id;
+            sim.next_entity_id += 1;
+            sim.entities.push(Entity {
+                id: sb_id,
+                pos: [9.5, 1.5, 2.5],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::Projectile { kind: ProjectileKind::ShulkerBullet, stuck: false },
+                age: 0,
+                on_ground: false,
+                alive: true,
+            });
+            sim.entity_meta.entry(sb_id).or_default().shulker_bullet_target = Some(sh2_id);
+            sim.step_ticks(4);
+            let sh_after = sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Shulker, .. })).count();
+            assert!(sh_after > sh_before, "Shulker hit by another Shulker's bullet while open must duplicate! before={} after={}", sh_before, sh_after);
+
+            // Candle-Cake eat_cake: pops red_candle & steps comparator 14 -> 12 -> ... -> 0!
+            assert_eq!(sim.read_output("CAKE_SIGNAL"), Some(14));
+            let (bites1, sig1, popped, eaten1) = sim.eat_cake(Pos::new(12, 1, 7)).unwrap();
+            assert_eq!((bites1, sig1, popped.as_deref(), eaten1), (1, 12, Some("red_candle"), false));
+            sim.step_ticks(4);
+            assert_eq!(sim.read_output("CAKE_SIGNAL"), Some(12));
+            for _ in 0..6 {
+                let _ = sim.eat_cake(Pos::new(12, 1, 7)).unwrap();
+            }
+            sim.step_ticks(4);
+            assert_eq!(sim.read_output("CAKE_SIGNAL"), Some(0));
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #99 (`nether_gold_blaze_strider_farm`):
+        //    Zombified Piglin magma immunity + 35x10x35 anger cascade + Java 1.21.4 vs 26.1 angry XP/gold drop parity,
+        //    Blaze 3-SmallFireball volley + Snowball 3-HP kill, Strider lava-walk vs shivering land + splash water!
+        {
+            let lab = get_template("nether_gold_blaze_strider_farm").unwrap();
+            let mut sim21 = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut sim26 = Simulator::from_circuit_version(&lab, MinecraftVersion::Java26_1);
+
+            let zp_ids: Vec<u32> = sim21.entities.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombifiedPiglin, .. })).map(|e| e.id).collect();
+            let blaze_id = sim21.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Blaze, .. })).unwrap().id;
+            let lava_strider_id = sim21.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Strider, .. }) && e.pos[2] < 3.0).unwrap().id;
+            let land_strider_id = sim21.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Strider, .. }) && e.pos[2] > 5.0).unwrap().id;
+
+            // Provoke 1 Zombified Piglin -> 35x10x35 cascade angers ALL 3!
+            let angered21 = sim21.provoke_zombified_piglins(Some(zp_ids[0]), None, 600).unwrap();
+            assert_eq!(angered21.len(), 3, "35x10x35 alertOthers() must anger all 3 Zombified Piglins! got {:?}", angered21);
+            let zp26_first = sim26.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombifiedPiglin, .. })).unwrap().id;
+            let angered26 = sim26.provoke_zombified_piglins(Some(zp26_first), None, 600).unwrap();
+            assert_eq!(angered26.len(), 3);
+
+            // Cross-version angry environmental death (via fall damage): Java 1.21.4 drops XP + gold_ingot; Java 26.1 drops 0 XP without player hurt!
+            if let Some(e) = sim21.entities.iter_mut().find(|e| e.id == zp_ids[0]) {
+                if let EntityKind::Mob { ref mut health, ref mut fall_distance, .. } = e.kind {
+                    *health = 1.0;
+                    *fall_distance = 10.0;
+                }
+                e.pos[1] = 2.5;
+                e.vel[1] = -0.8;
+                e.on_ground = false;
+            }
+            if let Some(e) = sim26.entities.iter_mut().find(|e| e.id == zp26_first) {
+                if let EntityKind::Mob { ref mut health, ref mut fall_distance, .. } = e.kind {
+                    *health = 1.0;
+                    *fall_distance = 10.0;
+                }
+                e.pos[1] = 2.5;
+                e.vel[1] = -0.8;
+                e.on_ground = false;
+            }
+            sim21.step_ticks(4);
+            sim26.step_ticks(4);
+            let xp21 = sim21.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::XpOrb { .. })).count();
+            let xp26 = sim26.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::XpOrb { .. })).count();
+            assert!(xp21 >= 1, "Java 1.21.4 angry Zombified Piglin environmental death MUST drop XP orb!");
+            assert_eq!(xp26, 0, "Java 26.1 angry Zombified Piglin environmental death must NOT drop XP without player damage! got {}", xp26);
+
+            // Splash Strider + Fire Snowball at Blaze + step 85 GT!
+            sim21.set_input("FIRE_SNOWBALL", 1).unwrap();
+            sim21.set_input("SPLASH_STRIDER", 1).unwrap();
+            let mut saw_small_fb = false;
+            for _ in 0..85 {
+                sim21.step_tick();
+                if sim21.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::SmallFireball, .. })) {
+                    saw_small_fb = true;
+                }
+            }
+            assert!(saw_small_fb, "Blaze must charge & fire SmallFireball volley at Villager target!");
+
+            // Remaining Zombified Piglins survived Magma Block at full 20 HP!
+            for &zid in &zp_ids[1..] {
+                let hp = sim21.entities.iter().find(|e| e.id == zid).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+                assert_eq!(hp, 20.0, "Zombified Piglin must be fire/magma immune! hp={}", hp);
+            }
+
+            // Blaze took 3.0 HP snowball damage (20 -> 17)!
+            let bl_hp = sim21.entities.iter().find(|e| e.id == blaze_id).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert!(bl_hp <= 17.01, "Snowball must deal 3.0 HP to Blaze! hp={}", bl_hp);
+
+            // Lava Strider stays afloat on lava (y >= 1.45, not shivering) & triggers STRIDER_WALK; Land Strider shivers & took water damage!
+            let ls = sim21.entities.iter().find(|e| e.id == lava_strider_id).unwrap();
+            assert!(ls.pos[1] >= 1.45, "Strider must walk on top of Lava! y={}", ls.pos[1]);
+            assert!(!sim21.entity_meta.get(&lava_strider_id).map(|m| m.strider_shivering).unwrap_or(true), "Lava Strider must NOT shiver!");
+            assert_eq!(sim21.read_output("STRIDER_WALK"), Some(1), "Lava Strider must cross Tripwire -> STRIDER_WALK=1!");
+            assert!(sim21.entity_meta.get(&land_strider_id).map(|m| m.strider_shivering).unwrap_or(false), "Land Strider must shiver out of lava!");
+            let land_hp = sim21.entities.iter().find(|e| e.id == land_strider_id).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 20.0 }).unwrap();
+            assert!(land_hp < 20.0, "Splash water bottle must damage land Strider! hp={}", land_hp);
+            sim21.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #100 (`milestone_100_aquatic_sniffer_tnt_park`):
+        //    Dolphin's Grace + Turtle Helmet + Bubble Column Air Refill + Dry-Land Squid Suffocation,
+        //    Underwater Coral/Seagrass Bonemeal, Sniffer Digging (1.21.4 vs 1.19.4 gate), Composter 1.21 Table,
+        //    Enderman Block Pickup/Drop, Sand-Capped Underwater TNT Piercing & Bedrock Underwater TNT!
+        {
+            let lab = get_template("milestone_100_aquatic_sniffer_tnt_park").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            let diver_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })).unwrap().id;
+            let em_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Enderman, .. })).unwrap().id;
+            let land_squid_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Squid, .. })).unwrap().id;
+
+            // Enderman picks up grass_block at (6,1,6) -> block removed, held set; on clone killing drops grass_block!
+            let (held, ok_pick) = sim.enderman_block(em_id, "pickup", Some(Pos::new(6, 1, 6))).unwrap();
+            assert!(ok_pick && held.as_deref() == Some("grass_block"));
+            assert!(sim.blocks.get(&Pos::new(6, 1, 6)).is_none());
+            {
+                let mut sim_em = sim.clone();
+                let (_, died, _) = sim_em.damage_mob_ex(em_id, 100.0);
+                assert!(died);
+                assert!(sim_em.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "grass_block")), "Killed Enderman must drop held grass_block!");
+            }
+
+            // Composter 1.21 table (`seagrass` / `torchflower_seeds` / `pumpkin_pie`) raises COMPOST_LEVEL!
+            let mut lvl = 0u8;
+            for _ in 0..8 {
+                let (pct, l, _) = sim.compost_item(Pos::new(9, 1, 5), "pumpkin_pie").unwrap();
+                assert_eq!(pct, 100);
+                lvl = l;
+            }
+            assert!(lvl >= 1, "Composting pumpkin_pie must fill composter! lvl={}", lvl);
+            let (tf_pct, _, _) = sim.compost_item(Pos::new(9, 1, 5), "torchflower_seeds").unwrap();
+            assert_eq!(tf_pct, 30);
+
+            // Underwater bone meal + Sand-capped underwater TNT ignition!
+            sim.set_input("BONEMEAL_REEF", 1).unwrap();
+            sim.set_input("IGNITE_UW_TNT", 1).unwrap();
+            sim.step_ticks(30);
+
+            // Dolphin granted Dolphin's Grace to diver!
+            assert!(sim.entity_meta.get(&diver_id).map(|m| m.dolphins_grace_ticks > 0).unwrap_or(false), "Dolphin must grant dolphins_grace_ticks to nearby swimmer!");
+
+            // Underwater bonemeal grew tube_coral_fan or seagrass at (2,1,4)!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(2, 1, 4)), Some(Block::Custom { id, .. }) if id == "tube_coral_fan" || id == "seagrass" || id == "tall_seagrass"),
+                "Underwater bone_meal over tube_coral_block must grow coral/seagrass! got {:?}",
+                sim.blocks.get(&Pos::new(2, 1, 4))
+            );
+
+            // Step to GT 105: Sand-capped underwater TNT explodes & destroys Stone at (14,1,2) (water floods into the crater!); Sniffer digs ancient seeds!
+            sim.step_ticks(75);
+            assert!(
+                !matches!(sim.blocks.get(&Pos::new(14, 1, 2)), Some(Block::Solid { .. })),
+                "Sand-capped underwater TNT MUST pierce water and destroy Stone at (14,1,2)! got {:?}",
+                sim.blocks.get(&Pos::new(14, 1, 2))
+            );
+            assert!(
+                sim.explosions.iter().any(|ex| ex.destroyed_positions.contains(&Pos::new(14, 1, 2))),
+                "Explosion record must list destroyed Stone at (14,1,2)!"
+            );
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "torchflower_seeds" || name == "pitcher_pod")),
+                "Sniffer on moss_block must dig torchflower_seeds or pitcher_pod!"
+            );
+            assert!(sim.read_output("COMPOST_LEVEL").unwrap_or(0) >= 1, "Composter comparator must report COMPOST_LEVEL >= 1!");
+
+            // Version gate: Sniffer must NOT dig on Java 1.18 (has_sniffer == false)!
+            let mut sim18 = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_18);
+            sim18.step_ticks(120);
+            assert!(
+                !sim18.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "torchflower_seeds" || name == "pitcher_pod")),
+                "Java 1.18 must gate Sniffer digging (has_sniffer=false)!"
+            );
+
+            // Dry-land Squid suffocates after 300 GT + damage ticks -> drops ink_sac!
+            sim.step_ticks(320);
+            let squid_alive = sim.entities.iter().any(|e| e.id == land_squid_id && e.alive);
+            assert!(!squid_alive, "Dry-land Squid must suffocate & die after 300 GT out of water!");
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "ink_sac")),
+                "Suffocated Squid must drop ink_sac!"
+            );
+
+            // Bedrock `underwater_tnt` destroys underwater Stone without Sand cap; Java ignores underwater_tnt!
+            let mut uw_c = Circuit::new("uw_tnt_bedrock");
+            for x in 0..=4 { for z in 0..=4 { uw_c.set(Pos::new(x, 0, z), Block::Obsidian); } }
+            for x in 1..=3 { for z in 1..=3 { uw_c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Water, level: 0 }); } }
+            uw_c.set(Pos::new(2, 1, 2), Block::custom("underwater_tnt", BTreeMap::new()));
+            uw_c.set(Pos::new(3, 1, 2), Block::Solid { material: Material::Stone });
+            let mut uw_bed = Simulator::from_circuit_version(&uw_c, MinecraftVersion::Bedrock1_21);
+            let _ = uw_bed.ignite_block(Pos::new(2, 1, 2), false).unwrap();
+            uw_bed.step_ticks(85);
+            assert!(
+                !matches!(uw_bed.blocks.get(&Pos::new(3, 1, 2)), Some(Block::Solid { .. })),
+                "Bedrock underwater_tnt MUST destroy submerged Stone without Sand cap! got {:?}",
+                uw_bed.blocks.get(&Pos::new(3, 1, 2))
+            );
+            assert!(uw_bed.explosions.iter().any(|ex| ex.destroyed_positions.contains(&Pos::new(3, 1, 2))));
             sim.assert_fast_grid_in_sync();
         }
     }

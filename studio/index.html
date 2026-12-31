@@ -175,6 +175,12 @@
     <symbol id="i-bookmark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 2.2L13.6 8 8 13.8 2.4 8z" />
     </symbol>
+    <symbol id="i-star" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.1l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 2 .7-4.1-3-2.9 4.1-.6z" />
+    </symbol>
+    <symbol id="i-star-fill" viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.1l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 2 .7-4.1-3-2.9 4.1-.6z" />
+    </symbol>
   </defs>
 </svg>
 
@@ -228,6 +234,8 @@
       <button data-export="nbt"><span>Vanilla Structure</span><code>.nbt</code></button>
       <button data-export="mcstructure"><span>Bedrock Structure</span><code>.mcstructure</code></button>
       <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
+      <button data-export="datapack"><span>Datapack (1.21.4)</span><code>.zip</code></button>
+      <button data-export="vcd"><span>Waveform (IEEE 1364)</span><code>.vcd</code></button>
       <button data-export="blueprint_png"><span>6-Angle Blueprint</span><code>.png</code></button>
       <button id="btnExportHtmlReport" data-export="html_report"><span>Offline HTML Report</span><code>.html</code></button>
       <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
@@ -293,8 +301,8 @@
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
       <button data-mobile="finder"><span>Find (Ctrl+F)</span><code>Ctrl+F</code></button>
       <button data-mobile="breakpoints"><span>Breakpoints</span><code>Break</code></button>
-      <button data-mobile="undo"><span>Undo block edit</span><code>Ctrl+Z</code></button>
-      <button data-mobile="redo"><span>Redo block edit</span><code>Ctrl+Y</code></button>
+      <button id="mobileUndoBtn" data-mobile="undo"><span>Undo block edit</span><code id="mobileUndoCode">Ctrl+Z</code></button>
+      <button id="mobileRedoBtn" data-mobile="redo"><span>Redo block edit</span><code id="mobileRedoCode">Ctrl+Y</code></button>
       <button data-mobile="select"><span>Region select</span><code>S</code></button>
       <button data-mobile="measure"><span>3D Measure ruler</span><code>M</code></button>
       <button data-mobile="quick-xray"><span>Redstone X-Ray</span><code>V</code></button>
@@ -304,6 +312,8 @@
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
       <button data-mobile="export-mcstructure"><span>Export .mcstructure</span><code>Bedrock</code></button>
+      <button data-mobile="export-datapack"><span>Export Datapack (.zip)</span><code>ZIP</code></button>
+      <button data-mobile="export-vcd"><span>Export Waveform (.vcd)</span><code>VCD</code></button>
       <button data-mobile="export-blueprint"><span>6-Angle Blueprint (.png)</span><code>PNG</code></button>
       <button data-mobile="export-html-report"><span>Offline HTML Report (.html)</span><code>HTML</code></button>
       <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
@@ -314,6 +324,7 @@
       <button data-mobile="env-cycle"><span>Cycle 3D lighting</span><code id="mobileEnvLabel">Dark</code></button>
       <button data-mobile="light-overlay"><span>3D light &amp; spawns</span><code>L</code></button>
       <button data-mobile="subtick-overlay"><span>3D order &amp; QC/BUD</span><code>O</code></button>
+      <button data-mobile="signal-labels"><span>3D signal labels (SS)</span><code>Shift+S</code></button>
       <button data-mobile="waveform"><span>Logic waveform</span><code>G</code></button>
       <button data-mobile="toggle-hud"><span>Toggle HUD overlay</span><code>H</code></button>
       <button data-mobile="bench"><span>Live WASM benchmarks</span><code>TPS</code></button>
@@ -357,6 +368,9 @@
           </button>
           <button id="btnQuickDiff" class="hud-btn" title="Spec-free diff across Java 1.21.4, Java 26.1 &amp; Bedrock 1.21 to catch version divergences">
             <svg class="i i-sm"><use href="#i-branch" /></svg><span>Diff versions</span>
+          </button>
+          <button id="btnHudSignalLabels" class="hud-btn mono" aria-pressed="false" title="Toggle 3D signal strength &amp; block badges (Shift+S)">
+            <span>SS</span>
           </button>
         </div>
       </div>
@@ -517,7 +531,7 @@
 
     <div class="drop-overlay" id="dropOverlay">
       <div class="drop-title" id="dropTitle">Drop build to open &amp; test</div>
-      <div class="drop-sub" id="dropSub">Hold Shift to merge into current world · Drop .zip / .jar for Minecraft textures</div>
+      <div class="drop-sub" id="dropSub">Hold Shift to merge into current world · Drop .zip datapacks or .zip/.jar Minecraft texture packs</div>
       <code>.litematic  .schem  .schematic  .nbt  .mcstructure  .mcfunction  .json  .zip/.jar</code>
     </div>
 
@@ -590,6 +604,7 @@
         <div class="wave-actions">
           <button id="btnWavePhases" class="sm" aria-pressed="true" title="Toggle sub-tick phase pips (P1-P5)">Phases</button>
           <button id="btnWaveCapture" class="sm" title="Capture missing ticks into waveform">Capture</button>
+          <button id="btnWaveVcd" class="sm mono" title="Export IEEE 1364 Value Change Dump (.vcd)">VCD</button>
           <button id="btnWaveClearPins" class="sm" title="Clear all pinned block channels">Clear pins</button>
         </div>
       </div>
@@ -904,11 +919,16 @@
               <option value="entity:ravager">Ravager</option>
               <option value="entity:vex">Vex</option>
               <option value="entity:armadillo">Armadillo</option>
+              <option value="entity:dolphin">Dolphin</option>
+              <option value="entity:sniffer">Sniffer</option>
+              <option value="entity:squid">Squid</option>
+              <option value="entity:glow_squid">Glow Squid</option>
             </optgroup>
             <optgroup label="Projectiles &amp; Technical">
               <option value="entity:end_crystal">End Crystal</option>
               <option value="entity:arrow">Arrow</option>
               <option value="entity:large_fireball">Large Fireball</option>
+              <option value="entity:shulker_bullet">Shulker Bullet</option>
               <option value="entity:splash_potion">Splash Potion</option>
               <option value="entity:lingering_potion">Lingering Potion</option>
               <option value="entity:experience_bottle">Experience Bottle</option>
@@ -1416,6 +1436,19 @@
       <button data-cat="storage" aria-selected="false">Storage &amp; Transport</button>
       <button data-cat="logic" aria-selected="false">Logic &amp; CPU</button>
     </div>
+    <div class="tpl-tags" id="tplGalleryTags" role="group" aria-label="Filter by redstone mechanic">
+      <button type="button" data-tag="all" aria-pressed="true">All</button>
+      <button type="button" data-tag="piston" aria-pressed="false">Piston</button>
+      <button type="button" data-tag="sculk" aria-pressed="false">Sculk</button>
+      <button type="button" data-tag="copper" aria-pressed="false">Copper</button>
+      <button type="button" data-tag="nether" aria-pressed="false">Nether</button>
+      <button type="button" data-tag="mob_farm" aria-pressed="false">Mob Farm</button>
+      <button type="button" data-tag="villager" aria-pressed="false">Villager</button>
+      <button type="button" data-tag="minecart" aria-pressed="false">Minecart</button>
+      <button type="button" data-tag="analog" aria-pressed="false">Analog</button>
+      <button type="button" data-tag="zero_tick" aria-pressed="false">Zero-Tick</button>
+      <button type="button" data-tag="favorites" aria-pressed="false">Favorites</button>
+    </div>
     <div id="tplGalleryGrid" class="tpl-grid"></div>
   </div>
 </dialog>
@@ -1462,7 +1495,7 @@
       <button id="btnDropMergeFile"><span>Merge file</span></button>
       <button id="btnDropLoadPack"><span>Texture pack</span></button>
     </div>
-    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcstructure</code>, <code>.mcfunction</code>, <code>.json</code>, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
+    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcstructure</code>, <code>.mcfunction</code>, <code>.json</code>, <code>.zip</code> datapacks, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
     <label class="stack">
       <span class="hint">Or paste RSEngineMC JSON or <code>.mcfunction</code> commands directly:</span>
       <textarea id="quickPasteInput" class="mono" rows="6" placeholder="setblock 0 0 0 minecraft:smooth_stone&#10;setblock 0 1 0 minecraft:redstone_wire" spellcheck="false"></textarea>
@@ -1508,6 +1541,7 @@
       <div class="sc-row"><span>4-Corner Isometric &amp; Ortho Camera Snap</span><span><kbd>Alt+1</kbd>..<kbd>Alt+6</kbd></span></div>
       <div class="sc-row"><span>Toggle 3D light &amp; spawn overlay</span><kbd>L</kbd></div>
       <div class="sc-row"><span>Toggle 3D sub-tick order &amp; QC/BUD overlay</span><kbd>O</kbd></div>
+      <div class="sc-row"><span>Toggle 3D signal strength &amp; block badges</span><kbd>Shift+S</kbd></div>
       <div class="sc-row"><span>Toggle Logic Analyzer waveform</span><kbd>G</kbd></div>
       <div class="sc-row"><span>Fly camera / vertical</span><span><kbd>WASD</kbd> <kbd>Q</kbd> <kbd>E</kbd></span></div>
       <div class="sc-row"><span>Pick block from viewport</span><span><kbd>Middle Click</kbd> <kbd>Alt+Click</kbd> <kbd>C</kbd></span></div>

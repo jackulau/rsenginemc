@@ -604,11 +604,123 @@ impl RpcState {
                 o.insert("ok", Json::Bool(true));
                 o.insert("action", Json::Str(action.into()));
                 o.insert("angered_count", Json::Num(angered.len() as f64));
+                o.insert("angered_ids", Json::Arr(angered.into_iter().map(|id| Json::Num(id as f64)).collect()));
+                o.insert("bypassed_gold_armor", Json::Bool(true));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_provoke_zombified_piglins" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).map(|v| v as u32);
+                let pos = match params.get("pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(pos_from_json(v)?),
+                    _ => None,
+                };
+                let anger_ticks = params.get("anger_ticks").and_then(Json::as_u64).unwrap_or(600).min(u16::MAX as u64) as u16;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let angered = tl.sim.provoke_zombified_piglins(eid, pos, anger_ticks)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("angered_count", Json::Num(angered.len() as f64));
                 o.insert(
                     "angered_ids",
                     Json::Arr(angered.into_iter().map(|id| Json::Num(id as f64)).collect()),
                 );
-                o.insert("bypassed_gold_armor", Json::Bool(true));
+                o.insert("anger_ticks", Json::Num(anger_ticks as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_eat_cake" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (bites, signal, popped_candle, eaten_all) = tl.sim.eat_cake(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("bites", Json::Num(bites as f64));
+                o.insert("comparator_signal", Json::Num(signal as f64));
+                o.insert(
+                    "popped_candle",
+                    match popped_candle {
+                        Some(c) => Json::Str(c),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("eaten_all", Json::Bool(eaten_all));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_set_shulker_peek" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let peek = params.get("peek").and_then(Json::as_u64).unwrap_or(100).min(100) as u8;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (new_peek, armor_bonus) = tl.sim.set_shulker_peek(eid, peek)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("peek", Json::Num(new_peek as f64));
+                o.insert("armor_bonus", Json::Num(armor_bonus as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_enderman_block" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let action = params.get("action").and_then(Json::as_str).unwrap_or("pickup");
+                let pos = match params.get("pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(pos_from_json(v)?),
+                    _ => None,
+                };
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (held_block, changed_world) = tl.sim.enderman_block(eid, action, pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("action", Json::Str(action.into()));
+                o.insert(
+                    "held_block",
+                    match held_block {
+                        Some(b) => Json::Str(b),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("changed_world", Json::Bool(changed_world));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_compost_item" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (chance_pct, level, increased) = tl.sim.compost_item(pos, item)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("item", Json::Str(item.into()));
+                o.insert("chance_pct", Json::Num(chance_pct as f64));
+                o.insert("level", Json::Num(level as f64));
+                o.insert("increased", Json::Bool(increased));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),

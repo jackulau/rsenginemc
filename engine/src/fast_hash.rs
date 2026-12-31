@@ -500,6 +500,38 @@ impl<T> DenseGrid3D<T> {
         self.data.resize(vol, val);
     }
 
+    /// Resize and fill the grid, or skip filling when `precleared == true` and bounds match!
+    #[inline]
+    pub fn reset_bounds_precleared(&mut self, min: Pos, max: Pos, val: T, precleared: bool)
+    where
+        T: Clone,
+    {
+        let sx = (max.x - min.x + 1).max(0) as usize;
+        let sy = (max.y - min.y + 1).max(0) as usize;
+        let sz = (max.z - min.z + 1).max(0) as usize;
+        let vol = sx.saturating_mul(sy).saturating_mul(sz);
+        if precleared
+            && self.min_x == min.x
+            && self.min_y == min.y
+            && self.min_z == min.z
+            && self.sx == sx
+            && self.sy == sy
+            && self.sz == sz
+            && self.data.len() == vol
+        {
+            return;
+        }
+        self.min_x = min.x;
+        self.min_y = min.y;
+        self.min_z = min.z;
+        self.sx = sx;
+        self.sy = sy;
+        self.sz = sz;
+        self.stride_y = sx.saturating_mul(sz);
+        self.data.clear();
+        self.data.resize(vol, val);
+    }
+
     /// Write `val` at `pos`. Returns `true` if `pos` is in bounds, `false` otherwise.
     #[inline]
     pub fn set(&mut self, pos: Pos, val: T) -> bool {
@@ -705,6 +737,34 @@ impl PosBitSet {
     pub fn from_bounds_padded(bounds: Bounds, pad: i32) -> Self {
         let p = pad.max(0);
         Self::new(bounds.min.add(-p, -p, -p), bounds.max.add(p, p, p))
+    }
+
+    /// Resize/re-anchor to `bounds` and clear all bits, skipping memset if `already_clean` and bounds match!
+    #[inline]
+    pub fn reset_bounds_clean(&mut self, bounds: Bounds, already_clean: bool) {
+        let (sx, sy, sz, stride_y, total_bits) = compute_grid_dims(bounds.min, bounds.max);
+        let word_len = (total_bits + 63) / 64;
+        if already_clean
+            && self.min_x == bounds.min.x
+            && self.min_y == bounds.min.y
+            && self.min_z == bounds.min.z
+            && self.sx == sx
+            && self.sy == sy
+            && self.sz == sz
+            && self.words.len() == word_len
+        {
+            return;
+        }
+        self.min_x = bounds.min.x;
+        self.min_y = bounds.min.y;
+        self.min_z = bounds.min.z;
+        self.sx = sx;
+        self.sy = sy;
+        self.sz = sz;
+        self.stride_y = stride_y;
+        self.total_bits = total_bits;
+        self.words.clear();
+        self.words.resize(word_len, 0u64);
     }
 
     /// Resize/re-anchor to `bounds` and clear all bits, reusing existing `words` capacity.
@@ -1088,10 +1148,10 @@ impl PowerScratch {
     pub fn reset_bounds(&mut self, bounds: Bounds) {
         self.dirty_bounds = Some(bounds);
         if self.dirty_bits.bit_capacity() > 0 {
-            self.dirty_bits.reset_bounds(bounds);
+            self.dirty_bits.reset_bounds_clean(bounds, !self.using_dirty_bits);
         }
         if self.visited_bits.bit_capacity() > 0 {
-            self.visited_bits.reset_bounds(bounds);
+            self.visited_bits.reset_bounds_clean(bounds, self.visited_vec.is_empty());
         }
         self.dirty_overflow.clear();
         self.visited_overflow.clear();

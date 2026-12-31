@@ -3503,6 +3503,12 @@ pub enum MobKind {
     Armadillo,
     Ghast,
     Phantom,
+    CaveSpider,
+    Dolphin,
+    Strider,
+    Sniffer,
+    Squid,
+    GlowSquid,
 }
 
 impl MobKind {
@@ -3560,6 +3566,12 @@ impl MobKind {
             MobKind::Armadillo => "armadillo",
             MobKind::Ghast => "ghast",
             MobKind::Phantom => "phantom",
+            MobKind::CaveSpider => "cave_spider",
+            MobKind::Dolphin => "dolphin",
+            MobKind::Strider => "strider",
+            MobKind::Sniffer => "sniffer",
+            MobKind::Squid => "squid",
+            MobKind::GlowSquid => "glow_squid",
         }
     }
 
@@ -3577,7 +3589,8 @@ impl MobKind {
             "stray" => Some(MobKind::Stray),
             "wither_skeleton" => Some(MobKind::WitherSkeleton),
             "creeper" => Some(MobKind::Creeper),
-            "spider" | "cave_spider" => Some(MobKind::Spider),
+            "spider" => Some(MobKind::Spider),
+            "cave_spider" => Some(MobKind::CaveSpider),
             "cow" => Some(MobKind::Cow),
             "mooshroom" => Some(MobKind::Mooshroom),
             "pig" => Some(MobKind::Pig),
@@ -3620,6 +3633,11 @@ impl MobKind {
             "turtle" => Some(MobKind::Turtle),
             "fox" => Some(MobKind::Fox),
             "wolf" => Some(MobKind::Wolf),
+            "dolphin" => Some(MobKind::Dolphin),
+            "strider" => Some(MobKind::Strider),
+            "sniffer" => Some(MobKind::Sniffer),
+            "squid" => Some(MobKind::Squid),
+            "glow_squid" => Some(MobKind::GlowSquid),
             _ => None,
         }
     }
@@ -3628,11 +3646,11 @@ impl MobKind {
         match self {
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
-            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast => 10.0,
-            MobKind::CopperGolem | MobKind::Armadillo => 12.0,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
+            MobKind::CopperGolem | MobKind::Armadillo | MobKind::CaveSpider => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
-            MobKind::Vex => 14.0,
+            MobKind::Vex | MobKind::Sniffer => 14.0,
             MobKind::Zombie
             | MobKind::ZombieVillager
             | MobKind::Drowned
@@ -3644,7 +3662,8 @@ impl MobKind {
             | MobKind::Villager
             | MobKind::Allay
             | MobKind::Blaze
-            | MobKind::Phantom => 20.0,
+            | MobKind::Phantom
+            | MobKind::Strider => 20.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
             MobKind::Shulker | MobKind::Guardian | MobKind::Breeze | MobKind::Turtle => 30.0,
@@ -3661,16 +3680,18 @@ impl MobKind {
         match self {
             MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex => 0.2,
             MobKind::CopperGolem | MobKind::Frog => 0.25,
-            MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo => 0.35,
+            MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider => 0.35,
+            MobKind::Squid | MobKind::GlowSquid => 0.4,
             MobKind::Guardian => 0.425,
             MobKind::ElderGuardian => 0.99875,
             MobKind::Turtle => 0.6,
             MobKind::Fox | MobKind::Wolf => 0.3,
-            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom => 0.45,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::Ghast => 2.0,
             MobKind::IronGolem => 0.7,
             MobKind::Ravager => 0.975,
+            MobKind::Sniffer => 0.95,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.42,
@@ -3682,18 +3703,19 @@ impl MobKind {
         match self {
             MobKind::Endermite | MobKind::Silverfish => 0.3,
             MobKind::Turtle => 0.4,
-            MobKind::Frog | MobKind::Phantom => 0.5,
-            MobKind::Allay | MobKind::Bee => 0.6,
+            MobKind::Frog | MobKind::Phantom | MobKind::CaveSpider => 0.5,
+            MobKind::Allay | MobKind::Bee | MobKind::Dolphin => 0.6,
             MobKind::Armadillo => 0.65,
             MobKind::Chicken | MobKind::Cat | MobKind::Fox => 0.7,
-            MobKind::Vex => 0.8,
+            MobKind::Vex | MobKind::Squid | MobKind::GlowSquid => 0.8,
             MobKind::Guardian | MobKind::Wolf => 0.85,
             MobKind::ElderGuardian => 1.9975,
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
-            MobKind::Creeper => 1.7,
+            MobKind::Creeper | MobKind::Strider => 1.7,
+            MobKind::Sniffer => 1.75,
             MobKind::Breeze => 1.77,
             MobKind::Blaze => 1.8,
             MobKind::SnowGolem => 1.9,
@@ -3755,7 +3777,56 @@ impl MobKind {
                 | MobKind::Warden
                 | MobKind::Wither
                 | MobKind::Ghast
+                | MobKind::Strider
         )
+    }
+
+    pub const fn is_aquatic(self) -> bool {
+        matches!(
+            self,
+            MobKind::Squid
+                | MobKind::GlowSquid
+                | MobKind::Dolphin
+                | MobKind::Guardian
+                | MobKind::ElderGuardian
+                | MobKind::Turtle
+        )
+    }
+
+    pub const fn is_undead_mob(self) -> bool {
+        matches!(
+            self,
+            MobKind::Zombie
+                | MobKind::ZombieVillager
+                | MobKind::Drowned
+                | MobKind::Skeleton
+                | MobKind::Stray
+                | MobKind::WitherSkeleton
+                | MobKind::Bogged
+                | MobKind::ZombifiedPiglin
+                | MobKind::Zoglin
+                | MobKind::Wither
+                | MobKind::Phantom
+        )
+    }
+
+    pub const fn breathes_air(self) -> bool {
+        !self.is_undead_mob()
+            && !self.is_aquatic()
+            && !matches!(
+                self,
+                MobKind::IronGolem
+                    | MobKind::SnowGolem
+                    | MobKind::CopperGolem
+                    | MobKind::Warden
+                    | MobKind::Creaking
+                    | MobKind::Blaze
+                    | MobKind::MagmaCube
+                    | MobKind::Ghast
+                    | MobKind::Vex
+                    | MobKind::Shulker
+                    | MobKind::Allay
+            )
     }
 
     pub const fn knockback_resistance(self) -> f64 {
@@ -3869,6 +3940,11 @@ impl MobKind {
             MobKind::WitherSkeleton => vec![("coal", 1), ("bone", 1)],
             MobKind::Creeper => vec![("gunpowder", 1)],
             MobKind::Spider | MobKind::Cat => vec![("string", 1)],
+            MobKind::CaveSpider => vec![("string", 1), ("spider_eye", 1)],
+            MobKind::Dolphin => vec![("cod", 1)],
+            MobKind::Strider => vec![("string", 3)],
+            MobKind::Squid => vec![("ink_sac", 2)],
+            MobKind::GlowSquid => vec![("glow_ink_sac", 2)],
             MobKind::Witch => vec![
                 ("redstone", 1),
                 ("glowstone_dust", 1),
@@ -3910,7 +3986,8 @@ impl MobKind {
             | MobKind::Creaking
             | MobKind::Vex
             | MobKind::PiglinBrute
-            | MobKind::Armadillo => vec![],
+            | MobKind::Armadillo
+            | MobKind::Sniffer => vec![],
         }
     }
 
@@ -3921,7 +3998,8 @@ impl MobKind {
             | MobKind::Allay
             | MobKind::CopperGolem
             | MobKind::SnowGolem
-            | MobKind::Creaking => 0,
+            | MobKind::Creaking
+            | MobKind::Sniffer => 0,
             MobKind::Sheep
             | MobKind::Chicken
             | MobKind::Cow
@@ -3933,7 +4011,11 @@ impl MobKind {
             | MobKind::Turtle
             | MobKind::Fox
             | MobKind::Wolf
-            | MobKind::Armadillo => 2,
+            | MobKind::Armadillo
+            | MobKind::Dolphin
+            | MobKind::Strider
+            | MobKind::Squid
+            | MobKind::GlowSquid => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
             MobKind::Ravager | MobKind::PiglinBrute => 20,
@@ -3959,6 +4041,7 @@ pub enum ProjectileKind {
     FishingBobber,
     SplashPotion,
     LingeringPotion,
+    ShulkerBullet,
 }
 
 impl ProjectileKind {
@@ -3977,6 +4060,7 @@ impl ProjectileKind {
             ProjectileKind::FishingBobber => "fishing_bobber",
             ProjectileKind::SplashPotion => "splash_potion",
             ProjectileKind::LingeringPotion => "lingering_potion",
+            ProjectileKind::ShulkerBullet => "shulker_bullet",
         }
     }
 
@@ -3997,6 +4081,7 @@ impl ProjectileKind {
             "fishing_bobber" | "fishing_hook" => Some(ProjectileKind::FishingBobber),
             "splash_potion" | "potion" | "thrown_potion" => Some(ProjectileKind::SplashPotion),
             "lingering_potion" => Some(ProjectileKind::LingeringPotion),
+            "shulker_bullet" => Some(ProjectileKind::ShulkerBullet),
             _ => None,
         }
     }
@@ -4187,6 +4272,37 @@ pub struct EntityMeta {
     /// Wave 17: Ghast `LargeFireball` reflection state ("Return to Sender" 1000-dmg instant Ghast kill) & source Ghast ID.
     pub fireball_reflected: bool,
     pub fireball_source_id: Option<u32>,
+    /// Wave 18: General mob air supply (`0` = full 300 GT air, `>= 300` drowning), 20-GT drown cadence,
+    /// Water Breathing, Fire Resistance, Swiftness, Levitation & Dolphin's Grace timers.
+    pub air_lost: u16,
+    pub drown_dmg_timer: u8,
+    pub water_breathing_ticks: u16,
+    pub fire_resistance_ticks: u16,
+    pub swiftness_ticks: u16,
+    pub levitation_ticks: u16,
+    pub dolphins_grace_ticks: u16,
+    /// Wave 18: Witch 32-GT potion-drinking state machine & currently held drinking potion.
+    pub witch_drink_ticks: u8,
+    pub witch_drinking_potion: Option<String>,
+    /// Wave 18: Blaze 60-GT flame charge + 3-SmallFireball 6-GT burst + 100-GT recharge state machine.
+    pub blaze_attack_step: u8,
+    pub blaze_charge_ticks: u8,
+    /// Wave 18: Zombified Piglin 35-block anger timer (`400..=799 GT`) & player-hit credit (`100 GT`).
+    pub zombified_piglin_anger: u16,
+    pub last_hurt_by_player_ticks: u16,
+    /// Wave 18: Shulker shell peek (`0` closed = +20 armor & projectile deflection, `30` idle peek, `100` open) & homing bullet target.
+    pub shulker_peek: u8,
+    pub shulker_bullet_target: Option<u32>,
+    /// Wave 18: Dolphin dry-out timer (`2400 GT`), Strider shivering state, Sniffer dig state/cooldown/20-pos history.
+    pub dolphin_dry_ticks: u16,
+    pub strider_shivering: bool,
+    pub sniffer_dig_ticks: u8,
+    pub sniffer_cooldown: u16,
+    pub sniffer_dug_history: Vec<Pos>,
+    /// Wave 18: Enderman `#enderman_holdable` carried block ID (persists & drops on death).
+    pub enderman_held_block: Option<String>,
+    /// Wave 18: Bedrock `underwater_tnt` flag on `PrimedTnt` (destroys submerged blocks without Sand).
+    pub underwater_tnt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4317,6 +4433,7 @@ impl Entity {
             EntityKind::ArmorStand => 0.25,
             EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
             EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. } => 0.5, // Vanilla 1.0x1.0 Ghast fireball!
+            EntityKind::Projectile { kind: ProjectileKind::ShulkerBullet, .. } => 0.15625, // Vanilla 0.3125x0.3125 ShulkerBullet!
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
                 if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
                     // Exact Mojang Slime/MagmaCube bounding box: width = 0.5202 * size (half = 0.2601 * size)!
@@ -4342,6 +4459,7 @@ impl Entity {
             EntityKind::EndCrystal { .. } => 2.0,
             EntityKind::ArmorStand => 1.97,
             EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. } => 1.0, // Vanilla 1.0x1.0 Ghast fireball!
+            EntityKind::Projectile { kind: ProjectileKind::ShulkerBullet, .. } => 0.3125, // Vanilla 0.3125x0.3125 ShulkerBullet!
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
                 if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
                     // Exact Mojang Slime/MagmaCube bounding box: height = 0.5202 * size!

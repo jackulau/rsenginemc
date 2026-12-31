@@ -304,8 +304,36 @@ function getMcId(blk) {
   return (blk?.props?._mc_id || blk?._mc_id || '');
 }
 
-function isWaterloggedBlock(blk) {
-  return !!blk && (blk.waterlogged === true || blk.props?.waterlogged === 'true');
+export function buildWaterloggedSet(circuit) {
+  const set = new Set();
+  const list = circuit?.waterlogged;
+  if (!Array.isArray(list)) return set;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const p = Array.isArray(item) ? item : (Array.isArray(item?.pos) ? item.pos : null);
+    if (p && p.length >= 3) {
+      set.add(`${Math.trunc(Number(p[0]) || 0)},${Math.trunc(Number(p[1]) || 0)},${Math.trunc(Number(p[2]) || 0)}`);
+    }
+  }
+  return set;
+}
+
+function applyWaterloggedToBlock(blk, wlSet) {
+  if (!blk || !wlSet || !wlSet.size || !Array.isArray(blk.pos) || blk.pos.length < 3) return blk;
+  if (isWaterloggedBlock(blk)) return blk;
+  if (blk.type === 'water' || blk.type === 'lava' || blk.type === 'air' || blk.type === 'bubble_column') return blk;
+  const key = `${Math.trunc(Number(blk.pos[0]) || 0)},${Math.trunc(Number(blk.pos[1]) || 0)},${Math.trunc(Number(blk.pos[2]) || 0)}`;
+  if (!wlSet.has(key)) return blk;
+  return { ...blk, waterlogged: true, props: { ...(blk.props || {}), waterlogged: 'true' } };
+}
+
+function isWaterloggedBlock(blk, wlSet = null) {
+  if (!blk) return false;
+  if (blk.waterlogged === true || blk.props?.waterlogged === 'true') return true;
+  if (wlSet && wlSet.size && Array.isArray(blk.pos) && blk.pos.length >= 3) {
+    return wlSet.has(`${Math.trunc(Number(blk.pos[0]) || 0)},${Math.trunc(Number(blk.pos[1]) || 0)},${Math.trunc(Number(blk.pos[2]) || 0)}`);
+  }
+  return false;
 }
 
 function formatBlockstate(mcId, propObj = null) {
@@ -345,13 +373,14 @@ export function parseBlockstateString(str) {
   return { name: s, props: {} };
 }
 
-export function toMinecraftBlockstate(blk) {
+export function toMinecraftBlockstate(blk, wlSet = null) {
   if (!blk) return 'minecraft:air';
+  if (wlSet && wlSet.size) blk = applyWaterloggedToBlock(blk, wlSet);
   let t = blk.type || 'air';
   if (t === 'air') return 'minecraft:air';
   if (t === 'solid') return WOOL_COLORS[(blk.color | 0) % WOOL_COLORS.length];
   if (DIRECT_MC_BLOCKS.has(t) || t.endsWith('_wool') || t.endsWith('_concrete') || t.endsWith('_concrete_powder')) {
-    return `minecraft:${t}`;
+    return isWaterloggedBlock(blk) ? `minecraft:${t}[waterlogged=true]` : `minecraft:${t}`;
   }
   if (t === 'water' || t === 'lava') return `minecraft:${t}[level=${blk.level | 0}]`;
   if (t === 'bubble_column') return `minecraft:bubble_column[drag=${blk.upward === false ? 'true' : 'false'}]`;
@@ -2253,118 +2282,115 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
   return out;
 }
 
-export async function exportLitematicBytes(circuit, { weOffset = null } = {}) {
-  const blocks = circuit.blocks || [];
-  let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
-  if (blocks.length) {
-    minX = Math.min(...blocks.map((b) => b.pos[0]));
-    maxX = Math.max(...blocks.map((b) => b.pos[0]));
-    minY = Math.min(...blocks.map((b) => b.pos[1]));
-    maxY = Math.max(...blocks.map((b) => b.pos[1]));
-    minZ = Math.min(...blocks.map((b) => b.pos[2]));
-    maxZ = Math.max(...blocks.map((b) => b.pos[2]));
-  }
-  const sx = maxX - minX + 1, sy = maxY - minY + 1, sz = maxZ - minZ + 1;
-  const posMap = new Map();
-  for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
+export async function exportLitematicBytes(circuit, { weOffset = null, regions = null } = {}) {
+  const cname = String(circuit.name || 'rsenginemc_circuit');
+  const buildRegionPayload = (regSpec, fallbackPos, globalOrigin = null) => {
+    const wlSet = buildWaterloggedSet(regSpec);
+    const blocks = (regSpec.blocks || []).map((b) => applyWaterloggedToBlock(b, wlSet));
+    let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+    if (blocks.length) {
+      minX = Math.min(...blocks.map((b) => b.pos[0]));
+      maxX = Math.max(...blocks.map((b) => b.pos[0]));
+      minY = Math.min(...blocks.map((b) => b.pos[1]));
+      maxY = Math.max(...blocks.map((b) => b.pos[1]));
+      minZ = Math.min(...blocks.map((b) => b.pos[2]));
+      maxZ = Math.max(...blocks.map((b) => b.pos[2]));
+    }
+    const sx = maxX - minX + 1, sy = maxY - minY + 1, sz = maxZ - minZ + 1;
+    const posMap = new Map();
+    for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
 
-  const palIdx = new Map([['minecraft:air', 0]]);
-  const palEntries = [{ Name: tStr('minecraft:air') }];
-  const indices = [];
-  let totalBlocks = 0;
+    const palIdx = new Map([['minecraft:air', 0]]);
+    const palEntries = [{ Name: tStr('minecraft:air') }];
+    const indices = [];
+    let totalBlocks = 0;
 
-  for (let y = 0; y < sy; y++) {
-    for (let z = 0; z < sz; z++) {
-      for (let x = 0; x < sx; x++) {
-        const blk = posMap.get(`${x},${y},${z}`);
-        const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
-        if (st !== 'minecraft:air') totalBlocks++;
-        let pid = palIdx.get(st);
-        if (pid === undefined) {
-          pid = palEntries.length;
-          palIdx.set(st, pid);
-          const { name, props } = parseBlockstateString(st);
-          const entry = { Name: tStr(name) };
-          if (Object.keys(props).length) {
-            const pObj = {};
-            for (const [k, v] of Object.entries(props)) pObj[k] = tStr(v);
-            entry.Properties = pObj;
+    for (let y = 0; y < sy; y++) {
+      for (let z = 0; z < sz; z++) {
+        for (let x = 0; x < sx; x++) {
+          const blk = posMap.get(`${x},${y},${z}`);
+          const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
+          if (st !== 'minecraft:air') totalBlocks++;
+          let pid = palIdx.get(st);
+          if (pid === undefined) {
+            pid = palEntries.length;
+            palIdx.set(st, pid);
+            const { name, props } = parseBlockstateString(st);
+            const entry = { Name: tStr(name) };
+            if (Object.keys(props).length) {
+              const pObj = {};
+              for (const [k, v] of Object.entries(props)) pObj[k] = tStr(v);
+              entry.Properties = pObj;
+            }
+            palEntries.push(entry);
           }
-          palEntries.push(entry);
+          indices.push(pid);
         }
-        indices.push(pid);
       }
     }
-  }
 
-  const bits = Math.max(2, Math.ceil(Math.log2(Math.max(2, palEntries.length))));
-  const packed = packLitematicStates(indices, bits);
+    const bits = Math.max(2, Math.ceil(Math.log2(Math.max(2, palEntries.length))));
+    const packed = packLitematicStates(indices, bits);
 
-  const tileEntities = collectBlockEntities(circuit, posMap, minX, minY, minZ).map(({ rx, ry, rz, teId, fields }) => ({
-    id: tStr(teId),
-    x: tInt(rx),
-    y: tInt(ry),
-    z: tInt(rz),
-    ...fields,
-  }));
-  const litematicEntities = [];
-  for (const ent of circuit.entities || []) {
-    const built = entityToNbtData(ent, minX, minY, minZ);
-    if (built) {
-      litematicEntities.push({
-        id: tStr(built.mcId),
-        Pos: tList(TAG_DOUBLE, built.pos),
-        ...built.data,
-      });
+    const tileEntities = collectBlockEntities(regSpec, posMap, minX, minY, minZ).map(({ rx, ry, rz, teId, fields }) => ({
+      id: tStr(teId),
+      x: tInt(rx),
+      y: tInt(ry),
+      z: tInt(rz),
+      ...fields,
+    }));
+    const litematicEntities = [];
+    for (const ent of regSpec.entities || []) {
+      const built = entityToNbtData(ent, minX, minY, minZ);
+      if (built) {
+        litematicEntities.push({
+          id: tStr(built.mcId),
+          Pos: tList(TAG_DOUBLE, built.pos),
+          ...built.data,
+        });
+      }
     }
-  }
 
-  const pendingBlockNbt = (circuit.pending_block_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
-    const blk = String(t.block || 'stone');
-    return {
-      Block: tStr(blk.includes(':') ? blk : `minecraft:${blk}`),
-      Time: tInt(Number(t.time || 0)),
-      Priority: tInt(Number(t.priority || 0)),
-      SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
-      x: tInt(Math.round(Number(t.pos[0]) - minX)),
-      y: tInt(Math.round(Number(t.pos[1]) - minY)),
-      z: tInt(Math.round(Number(t.pos[2]) - minZ)),
-    };
-  });
-  const pendingFluidNbt = (circuit.pending_fluid_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
-    const fl = String(t.fluid || t.block || 'water');
-    return {
-      Fluid: tStr(fl.includes(':') ? fl : `minecraft:${fl}`),
-      Time: tInt(Number(t.time || 0)),
-      Priority: tInt(Number(t.priority || 0)),
-      SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
-      x: tInt(Math.round(Number(t.pos[0]) - minX)),
-      y: tInt(Math.round(Number(t.pos[1]) - minY)),
-      z: tInt(Math.round(Number(t.pos[2]) - minZ)),
-    };
-  });
+    const pendingBlockNbt = (regSpec.pending_block_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
+      const blk = String(t.block || 'stone');
+      return {
+        Block: tStr(blk.includes(':') ? blk : `minecraft:${blk}`),
+        Time: tInt(Number(t.time || 0)),
+        Priority: tInt(Number(t.priority || 0)),
+        SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
+        x: tInt(Math.round(Number(t.pos[0]) - minX)),
+        y: tInt(Math.round(Number(t.pos[1]) - minY)),
+        z: tInt(Math.round(Number(t.pos[2]) - minZ)),
+      };
+    });
+    const pendingFluidNbt = (regSpec.pending_fluid_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
+      const fl = String(t.fluid || t.block || 'water');
+      return {
+        Fluid: tStr(fl.includes(':') ? fl : `minecraft:${fl}`),
+        Time: tInt(Number(t.time || 0)),
+        Priority: tInt(Number(t.priority || 0)),
+        SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
+        x: tInt(Math.round(Number(t.pos[0]) - minX)),
+        y: tInt(Math.round(Number(t.pos[1]) - minY)),
+        z: tInt(Math.round(Number(t.pos[2]) - minZ)),
+      };
+    });
 
-  const now = BigInt(Date.now());
-  const cname = String(circuit.name || 'rsenginemc_circuit');
-  const litematicPos = resolveSchemOffset(circuit, weOffset, [0, 0, 0]);
-  const root = {
-    MinecraftDataVersion: tInt(4189),
-    Version: tInt(7),
-    SubVersion: tInt(1),
-    Metadata: {
-      Author: tStr('RSEngineMC Studio'),
-      Description: tStr('Exported by RSEngineMC Studio'),
-      EnclosingSize: { x: tInt(sx), y: tInt(sy), z: tInt(sz) },
-      Name: tStr(cname),
-      RegionCount: tInt(1),
-      TimeCreated: tLong(now),
-      TimeModified: tLong(now),
-      TotalBlocks: tInt(totalBlocks),
-      TotalVolume: tInt(sx * sy * sz),
-    },
-    Regions: {
-      [cname]: {
-        Position: { x: tInt(litematicPos[0]), y: tInt(litematicPos[1]), z: tInt(litematicPos[2]) },
+    const explicitPos = Array.isArray(regSpec.position) && regSpec.position.length >= 3
+      ? regSpec.position.map((v) => Math.trunc(Number(v) || 0))
+      : (Array.isArray(regSpec.pos) && regSpec.pos.length >= 3
+        ? regSpec.pos.map((v) => Math.trunc(Number(v) || 0))
+        : (globalOrigin
+          ? [minX - globalOrigin[0], minY - globalOrigin[1], minZ - globalOrigin[2]]
+          : resolveSchemOffset(regSpec, regSpec.weOffset ?? null, fallbackPos)));
+
+    return {
+      pos: explicitPos,
+      size: [sx, sy, sz],
+      totalBlocks,
+      volume: sx * sy * sz,
+      nbt: {
+        Position: { x: tInt(explicitPos[0]), y: tInt(explicitPos[1]), z: tInt(explicitPos[2]) },
         Size: { x: tInt(sx), y: tInt(sy), z: tInt(sz) },
         BlockStatePalette: tList(TAG_COMPOUND, palEntries),
         BlockStates: tLongArr(packed),
@@ -2373,7 +2399,91 @@ export async function exportLitematicBytes(circuit, { weOffset = null } = {}) {
         PendingBlockTicks: tList(TAG_COMPOUND, pendingBlockNbt),
         PendingFluidTicks: tList(TAG_COMPOUND, pendingFluidNbt),
       },
+    };
+  };
+
+  // Multi-region `{ regions }` support (array or named object map, or `circuit.regions`)
+  const rawRegions = regions ?? circuit.regions ?? null;
+  const regionList = [];
+  if (Array.isArray(rawRegions) && rawRegions.length) {
+    for (let i = 0; i < rawRegions.length; i++) {
+      const r = rawRegions[i];
+      if (!r || typeof r !== 'object') continue;
+      regionList.push([String(r.name || `Region_${i + 1}`), { waterlogged: circuit.waterlogged, ...r }]);
+    }
+  } else if (rawRegions && typeof rawRegions === 'object' && !Array.isArray(rawRegions)) {
+    for (const [rName, r] of Object.entries(rawRegions)) {
+      if (!r || typeof r !== 'object') continue;
+      regionList.push([String(rName), { waterlogged: circuit.waterlogged, ...r }]);
+    }
+  }
+
+  const regionsNbt = {};
+  let totalBlocks = 0;
+  let totalVolume = 0;
+  let encMinX = Infinity, encMinY = Infinity, encMinZ = Infinity;
+  let encMaxX = -Infinity, encMaxY = -Infinity, encMaxZ = -Infinity;
+
+  if (regionList.length > 0) {
+    let gMinX = Infinity, gMinY = Infinity, gMinZ = Infinity;
+    for (let i = 0; i < regionList.length; i++) {
+      const blks = regionList[i][1]?.blocks || [];
+      for (let j = 0; j < blks.length; j++) {
+        const p = blks[j]?.pos;
+        if (!p) continue;
+        if (p[0] < gMinX) gMinX = p[0];
+        if (p[1] < gMinY) gMinY = p[1];
+        if (p[2] < gMinZ) gMinZ = p[2];
+      }
+    }
+    const globalOrigin = Number.isFinite(gMinX) ? [gMinX, gMinY, gMinZ] : [0, 0, 0];
+    for (let i = 0; i < regionList.length; i++) {
+      const [rName, rSpec] = regionList[i];
+      const built = buildRegionPayload(rSpec, [0, 0, 0], globalOrigin);
+      regionsNbt[rName] = built.nbt;
+      totalBlocks += built.totalBlocks;
+      totalVolume += built.volume;
+      encMinX = Math.min(encMinX, built.pos[0]);
+      encMinY = Math.min(encMinY, built.pos[1]);
+      encMinZ = Math.min(encMinZ, built.pos[2]);
+      encMaxX = Math.max(encMaxX, built.pos[0] + built.size[0]);
+      encMaxY = Math.max(encMaxY, built.pos[1] + built.size[1]);
+      encMaxZ = Math.max(encMaxZ, built.pos[2] + built.size[2]);
+    }
+  } else {
+    const litematicPos = resolveSchemOffset(circuit, weOffset, [0, 0, 0]);
+    const built = buildRegionPayload(circuit, litematicPos);
+    regionsNbt[cname] = built.nbt;
+    totalBlocks = built.totalBlocks;
+    totalVolume = built.volume;
+    encMinX = built.pos[0]; encMinY = built.pos[1]; encMinZ = built.pos[2];
+    encMaxX = built.pos[0] + built.size[0];
+    encMaxY = built.pos[1] + built.size[1];
+    encMaxZ = built.pos[2] + built.size[2];
+  }
+
+  const encX = Number.isFinite(encMinX) ? Math.max(1, encMaxX - encMinX) : 1;
+  const encY = Number.isFinite(encMinY) ? Math.max(1, encMaxY - encMinY) : 1;
+  const encZ = Number.isFinite(encMinZ) ? Math.max(1, encMaxZ - encMinZ) : 1;
+  const regionCount = Object.keys(regionsNbt).length;
+
+  const now = BigInt(Date.now());
+  const root = {
+    MinecraftDataVersion: tInt(4189),
+    Version: tInt(7),
+    SubVersion: tInt(1),
+    Metadata: {
+      Author: tStr('RSEngineMC Studio'),
+      Description: tStr('Exported by RSEngineMC Studio'),
+      EnclosingSize: { x: tInt(encX), y: tInt(encY), z: tInt(encZ) },
+      Name: tStr(cname),
+      RegionCount: tInt(regionCount),
+      TimeCreated: tLong(now),
+      TimeModified: tLong(now),
+      TotalBlocks: tInt(totalBlocks),
+      TotalVolume: tInt(totalVolume),
     },
+    Regions: regionsNbt,
   };
 
   const w = new NbtWriter();
@@ -2503,7 +2613,8 @@ function resolveSchemOffset(circuit, weOffset, fallback) {
 
 export async function exportSchemBytes(circuit, { version = 2, weOffset = null } = {}) {
   if (version === 3) return await exportSchemV3Bytes(circuit, { weOffset });
-  const blocks = circuit.blocks || [];
+  const wlSet = buildWaterloggedSet(circuit);
+  const blocks = (circuit.blocks || []).map((b) => applyWaterloggedToBlock(b, wlSet));
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
     minX = Math.min(...blocks.map((b) => b.pos[0]));
@@ -2574,7 +2685,8 @@ export async function exportSchemBytes(circuit, { version = 2, weOffset = null }
 
 /** Export official Sponge Schematic v3 (.schem) with nested Blocks compound + BlockEntities.Data + Entities.Data + BlockTicks/FluidTicks. */
 export async function exportSchemV3Bytes(circuit, { weOffset = null } = {}) {
-  const blocks = circuit.blocks || [];
+  const wlSet = buildWaterloggedSet(circuit);
+  const blocks = (circuit.blocks || []).map((b) => applyWaterloggedToBlock(b, wlSet));
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
     minX = Math.min(...blocks.map((b) => b.pos[0]));
@@ -2849,16 +2961,29 @@ function greedyFillBoxes(stateGrid) {
 }
 
 export function exportMcfunctionText(circuit, opts = {}) {
-  const blocks = circuit.blocks || [];
+  const wlSet = buildWaterloggedSet(circuit);
+  const blocks = (circuit.blocks || []).map((b) => applyWaterloggedToBlock(b, wlSet));
   if (!blocks.length) return `# RSEngineMC empty circuit\n`;
   const compressFill = Boolean(opts.compressFill ?? opts.compress_fill ?? false);
   const includeNbt = opts.includeNbt !== undefined ? Boolean(opts.includeNbt)
     : (opts.include_nbt !== undefined ? Boolean(opts.include_nbt) : true);
   const dataMerge = Boolean(opts.dataMerge ?? opts.data_merge ?? false);
+  const absolute = Boolean(opts.absolute ?? false);
+  const clearArea = opts.clearArea !== undefined ? Boolean(opts.clearArea)
+    : (opts.clear_area !== undefined ? Boolean(opts.clear_area) : true);
+  const rawPosOrigin = opts.positionedOrigin ?? opts.positioned_origin ?? null;
+  const positionedOrigin = Array.isArray(rawPosOrigin) && rawPosOrigin.length >= 3
+    ? rawPosOrigin.map((v) => Math.trunc(Number(v) || 0))
+    : null;
   const origin = Array.isArray(opts.origin) && opts.origin.length >= 3
     ? opts.origin.map((v) => Math.trunc(Number(v) || 0))
     : [0, 0, 0];
   const [ox, oy, oz] = origin;
+  const coordPrefix = absolute ? '' : '~';
+  const cmdPrefix = (!absolute && positionedOrigin)
+    ? `execute positioned ${positionedOrigin[0]} ${positionedOrigin[1]} ${positionedOrigin[2]} run `
+    : '';
+  const fmtPos = (x, y, z) => `${coordPrefix}${x} ${coordPrefix}${y} ${coordPrefix}${z}`;
 
   const minX = Math.min(...blocks.map((b) => b.pos[0]));
   const maxX = Math.max(...blocks.map((b) => b.pos[0]));
@@ -2876,8 +3001,10 @@ export function exportMcfunctionText(circuit, opts = {}) {
   ];
 
   // Chunk /fill commands so every fill region strictly satisfies Minecraft's <= 32,768 block limit!
-  for (const [[cx0, cy0, cz0], [cx1, cy1, cz1]] of splitFillBox(ox, oy, oz, ox + dx, oy + dy, oz + dz, 32768)) {
-    lines.push(`fill ~${cx0} ~${cy0} ~${cz0} ~${cx1} ~${cy1} ~${cz1} minecraft:air`);
+  if (clearArea) {
+    for (const [[cx0, cy0, cz0], [cx1, cy1, cz1]] of splitFillBox(ox, oy, oz, ox + dx, oy + dy, oz + dz, 32768)) {
+      lines.push(`${cmdPrefix}fill ${fmtPos(cx0, cy0, cz0)} ${fmtPos(cx1, cy1, cz1)} minecraft:air`);
+    }
   }
 
   const posMap = new Map();
@@ -2907,7 +3034,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
     const state = toMinecraftBlockstate(b);
     const beEntry = emitInlineNbt ? beByRel.get(relKey) : null;
     const snbtSuffix = beEntry ? nbtToSnbt(beEntry.body) : '';
-    lines.push(`setblock ~${ox + rxRel} ~${oy + ryRel} ~${oz + rzRel} ${state}${snbtSuffix}`);
+    lines.push(`${cmdPrefix}setblock ${fmtPos(ox + rxRel, oy + ryRel, oz + rzRel)} ${state}${snbtSuffix}`);
   };
 
   if (compressFill) {
@@ -2925,9 +3052,9 @@ export function exportMcfunctionText(circuit, opts = {}) {
     for (const [[x0, y0, z0], [x1, y1, z1], st] of greedyFillBoxes(mergeable)) {
       for (const [[sx0, sy0, sz0], [sx1, sy1, sz1]] of splitFillBox(x0, y0, z0, x1, y1, z1, 32768)) {
         if (sx0 === sx1 && sy0 === sy1 && sz0 === sz1) {
-          lines.push(`setblock ~${ox + sx0} ~${oy + sy0} ~${oz + sz0} ${st}`);
+          lines.push(`${cmdPrefix}setblock ${fmtPos(ox + sx0, oy + sy0, oz + sz0)} ${st}`);
         } else {
-          lines.push(`fill ~${ox + sx0} ~${oy + sy0} ~${oz + sz0} ~${ox + sx1} ~${oy + sy1} ~${oz + sz1} ${st}`);
+          lines.push(`${cmdPrefix}fill ${fmtPos(ox + sx0, oy + sy0, oz + sz0)} ${fmtPos(ox + sx1, oy + sy1, oz + sz1)} ${st}`);
         }
       }
     }
@@ -2941,7 +3068,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
   if (includeNbt && dataMerge && beByRel.size) {
     const sortedBes = Array.from(beByRel.values()).sort((a, b) => (a.ry - b.ry) || (a.rz - b.rz) || (a.rx - b.rx));
     for (const be of sortedBes) {
-      lines.push(`data merge block ~${ox + be.rx} ~${oy + be.ry} ~${oz + be.rz} ${nbtToSnbt(be.body)}`);
+      lines.push(`${cmdPrefix}data merge block ${fmtPos(ox + be.rx, oy + be.ry, oz + be.rz)} ${nbtToSnbt(be.body)}`);
     }
   }
 
@@ -2958,15 +3085,54 @@ export function exportMcfunctionText(circuit, opts = {}) {
         if (k !== 'id' && k !== 'Id' && k !== 'Pos') entBody[k] = v;
       }
       const snbtEnt = Object.keys(entBody).length ? ` ${nbtToSnbt(entBody)}` : '';
-      lines.push(`summon ${built.mcId} ~${ex} ~${ey} ~${ez}${snbtEnt}`);
+      lines.push(`${cmdPrefix}summon ${built.mcId} ${fmtPos(ex, ey, ez)}${snbtEnt}`);
     }
   }
 
   return lines.join('\n') + '\n';
 }
 
+export function splitMcfunction(text, maxLines = 10000, baseName = 'build', namespace = 'rsenginemc') {
+  const limit = Math.max(1, Math.trunc(Number(maxLines) || 10000));
+  const cleanBase = String(baseName || 'build').toLowerCase().replace(/[^a-z0-9_.-]/g, '_') || 'build';
+  const cleanNs = String(namespace || 'rsenginemc').toLowerCase().replace(/[^a-z0-9_.-]/g, '_') || 'rsenginemc';
+  const rawLines = String(text || '').split(/\r?\n/);
+  const headers = [];
+  const cmds = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const ln = rawLines[i];
+    const trimmed = ln.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#')) {
+      if (cmds.length === 0) headers.push(ln);
+    } else {
+      cmds.push(ln);
+    }
+  }
+  if (cmds.length <= limit) {
+    const content = [...headers, ...cmds].join('\n') + '\n';
+    return [{ name: cleanBase, filename: `${cleanBase}.mcfunction`, content, lineCount: cmds.length }];
+  }
+  const parts = [];
+  const masterCmds = [...headers, `# Master entrypoint (${cmds.length} commands split into chunks of <= ${limit})`];
+  let partIdx = 1;
+  for (let off = 0; off < cmds.length; off += limit) {
+    const slice = cmds.slice(off, off + limit);
+    const pName = `${cleanBase}_part_${partIdx}`;
+    const pContent = `# Part ${partIdx} (${slice.length} commands)\n` + slice.join('\n') + '\n';
+    parts.push({ name: pName, filename: `${pName}.mcfunction`, content: pContent, lineCount: slice.length });
+    masterCmds.push(`function ${cleanNs}:${pName}`);
+    partIdx++;
+  }
+  return [
+    { name: cleanBase, filename: `${cleanBase}.mcfunction`, content: masterCmds.join('\n') + '\n', lineCount: parts.length },
+    ...parts,
+  ];
+}
+
 export async function exportStructureNbtBytes(circuit) {
-  const blocks = circuit.blocks || [];
+  const wlSet = buildWaterloggedSet(circuit);
+  const blocks = (circuit.blocks || []).map((b) => applyWaterloggedToBlock(b, wlSet));
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
     minX = Math.min(...blocks.map((b) => b.pos[0]));
@@ -4046,6 +4212,16 @@ const BEDROCK_RAIL_SHAPES = [
   'ascending_north', 'ascending_south', 'south_east', 'south_west', 'north_west', 'north_east',
 ];
 
+const BEDROCK_TRIAL_STATES = [
+  'inactive', 'waiting_for_players', 'active', 'waiting_for_reward_ejection', 'ejecting_reward', 'cooldown',
+];
+const BEDROCK_TURTLE_COUNT_TO_JAVA = { one_egg: '1', two_egg: '2', three_egg: '3', four_egg: '4' };
+const JAVA_TURTLE_COUNT_TO_BEDROCK = { '1': 'one_egg', '2': 'two_egg', '3': 'three_egg', '4': 'four_egg' };
+const BEDROCK_CRACKED_TO_JAVA = { no_cracks: '0', cracked: '1', max_cracked: '2' };
+const JAVA_CRACKED_TO_BEDROCK = { '0': 'no_cracks', '1': 'cracked', '2': 'max_cracked' };
+const BEDROCK_BELL_ATTACH_TO_JAVA = { standing: 'floor', hanging: 'ceiling', side: 'single_wall', multiple: 'double_wall' };
+const JAVA_BELL_ATTACH_TO_BEDROCK = { floor: 'standing', ceiling: 'hanging', single_wall: 'side', double_wall: 'multiple' };
+
 function bedrockBlockToJava(rawName, rawStates = {}) {
   let name = stripNs(rawName || 'air');
   const st = rawStates && typeof rawStates === 'object' ? rawStates : {};
@@ -4077,17 +4253,26 @@ function bedrockBlockToJava(rawName, rawStates = {}) {
     noteblock: ['note_block', null],
     standing_sign: ['oak_sign', null],
     wall_sign: ['oak_wall_sign', null],
+    waxed_copper_bulb: ['waxed_copper_bulb', null],
   };
   if (aliases[name]) {
     const [mapped, extra] = aliases[name];
     name = mapped;
     if (extra) Object.assign(props, extra);
   }
+  // Bedrock `minecraft:anvil[damage=...]` -> Java `anvil` / `chipped_anvil` / `damaged_anvil`
+  if (name === 'anvil' && st.damage) {
+    const dmg = String(st.damage).toLowerCase();
+    if (dmg === 'slightly_damaged') name = 'chipped_anvil';
+    else if (dmg === 'very_damaged' || dmg === 'broken') name = 'damaged_anvil';
+  }
 
-  // Copy existing string/number/boolean states cleanly
+  // Copy existing string/number/boolean states cleanly (Wave 15-18 Bedrock parity!)
   for (const [k, v] of Object.entries(st)) {
     if (v === undefined || v === null) continue;
-    if (k === 'minecraft:cardinal_direction' || k === 'minecraft:facing_direction') {
+    if (k === 'damage' && (name === 'anvil' || name === 'chipped_anvil' || name === 'damaged_anvil')) {
+      continue;
+    } else if (k === 'minecraft:cardinal_direction' || k === 'minecraft:facing_direction') {
       props.facing = String(v);
     } else if (k === 'facing_direction') {
       const idx = Number(v) | 0;
@@ -4145,13 +4330,61 @@ function bedrockBlockToJava(rawName, rawStates = {}) {
     } else if (k === 'composter_fill_level') {
       props.level = String(Number(v) | 0);
     } else if (k === 'toggle_bit') {
-      props.enabled = Number(v) ? 'false' : 'true';
+      if (name === 'bell') props.powered = Number(v) ? 'true' : 'false';
+      else props.enabled = Number(v) ? 'false' : 'true';
     } else if (k === 'lit_bit') {
       props.lit = Number(v) ? 'true' : 'false';
     } else if (k === 'triggered_bit') {
       props.triggered = Number(v) ? 'true' : 'false';
     } else if (k === 'in_wall_bit') {
       props.in_wall = Number(v) ? 'true' : 'false';
+    } else if (k === 'crafting') {
+      props.crafting = (v === true || v === 'true' || Number(v) === 1) ? 'true' : 'false';
+    } else if (k === 'trial_spawner_state') {
+      props.trial_spawner_state = typeof v === 'number' ? (BEDROCK_TRIAL_STATES[v] || 'inactive') : String(v);
+    } else if (k === 'ominous') {
+      props.ominous = (v === true || v === 'true' || Number(v) === 1) ? 'true' : 'false';
+    } else if (k === 'vault_state') {
+      props.vault_state = String(v);
+    } else if (k === 'creaking_heart_state') {
+      props.creaking_heart_state = String(v);
+    } else if (k === 'natural') {
+      props.natural = (v === true || v === 'true' || Number(v) === 1) ? 'true' : 'false';
+    } else if (k === 'tip') {
+      props.tip = (v === true || v === 'true' || Number(v) === 1) ? 'true' : 'false';
+    } else if (k === 'multi_face_direction_bits') {
+      const mask = Number(v) | 0;
+      if (mask & 1) props.down = 'true';
+      if (mask & 2) props.up = 'true';
+      if (mask & 4) props.north = 'true';
+      if (mask & 8) props.south = 'true';
+      if (mask & 16) props.west = 'true';
+      if (mask & 32) props.east = 'true';
+    } else if (k === 'brewing_stand_slot_a_bit') {
+      props.has_bottle_0 = Number(v) ? 'true' : 'false';
+    } else if (k === 'brewing_stand_slot_b_bit') {
+      props.has_bottle_1 = Number(v) ? 'true' : 'false';
+    } else if (k === 'brewing_stand_slot_c_bit') {
+      props.has_bottle_2 = Number(v) ? 'true' : 'false';
+    } else if (k === 'turtle_egg_count') {
+      props.eggs = BEDROCK_TURTLE_COUNT_TO_JAVA[String(v)] || String(v);
+    } else if (k === 'cracked_state') {
+      props.hatch = BEDROCK_CRACKED_TO_JAVA[String(v)] || '0';
+    } else if (k === 'attachment' && name === 'bell') {
+      props.attachment = BEDROCK_BELL_ATTACH_TO_JAVA[String(v)] || String(v);
+    } else if (k === 'extinguished' && (name === 'campfire' || name === 'soul_campfire')) {
+      props.lit = Number(v) ? 'false' : 'true';
+    } else if (k === 'respawn_anchor_charge') {
+      props.charges = String(Math.max(0, Math.min(4, Number(v) | 0)));
+    } else if (k === 'cluster_count' && name === 'sea_pickle') {
+      props.pickles = String(Math.max(1, Math.min(4, (Number(v) | 0) + 1)));
+    } else if (k === 'dead_bit' && name === 'sea_pickle') {
+      props.waterlogged = Number(v) ? 'false' : 'true';
+    } else if (k === 'books_stored' && name === 'chiseled_bookshelf') {
+      const bits = Number(v) | 0;
+      for (let bi = 0; bi < 6; bi++) {
+        props[`slot_${bi}_occupied`] = ((bits >> bi) & 1) ? 'true' : 'false';
+      }
     } else {
       props[k] = typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
     }
@@ -4229,6 +4462,68 @@ function javaBlockToBedrockPaletteEntry(blk) {
     const rIdx = Math.max(0, BEDROCK_RAIL_SHAPES.indexOf(props.shape || 'north_south'));
     states.rail_direction = tInt(rIdx);
     if (short !== 'rail') states.rail_data_bit = tByte(props.powered === 'true' ? 1 : 0);
+  } else if (short === 'crafter') {
+    states.orientation = tStr(props.orientation || `${props.facing || 'north'}_up`);
+    states.triggered_bit = tByte(props.triggered === 'true' ? 1 : 0);
+    states.crafting = tByte(props.crafting === 'true' ? 1 : 0);
+  } else if (short === 'trial_spawner') {
+    const stIdx = Math.max(0, BEDROCK_TRIAL_STATES.indexOf(props.trial_spawner_state || 'inactive'));
+    states.trial_spawner_state = tInt(stIdx);
+    states.ominous = tByte(props.ominous === 'true' ? 1 : 0);
+  } else if (short === 'vault') {
+    states['minecraft:cardinal_direction'] = tStr(props.facing || 'north');
+    states.vault_state = tStr(props.vault_state || 'inactive');
+    states.ominous = tByte(props.ominous === 'true' ? 1 : 0);
+  } else if (short === 'creaking_heart') {
+    states.pillar_axis = tStr(props.axis || 'y');
+    states.creaking_heart_state = tStr(props.creaking_heart_state || 'uprooted');
+    states.natural = tByte(props.natural === 'true' ? 1 : 0);
+  } else if (short === 'pale_hanging_moss') {
+    states.tip = tByte(props.tip === 'true' ? 1 : 0);
+  } else if (short === 'resin_clump' || short === 'glow_lichen' || short === 'sculk_vein') {
+    let mask = 0;
+    if (props.down === 'true') mask |= 1;
+    if (props.up === 'true') mask |= 2;
+    if (props.north === 'true') mask |= 4;
+    if (props.south === 'true') mask |= 8;
+    if (props.west === 'true') mask |= 16;
+    if (props.east === 'true') mask |= 32;
+    states.multi_face_direction_bits = tInt(mask);
+  } else if (short === 'copper_chest' || short.endsWith('_copper_chest') || short === 'shelf' || short.endsWith('_shelf')) {
+    states['minecraft:cardinal_direction'] = tStr(props.facing || 'north');
+    if (props.powered === 'true') states.powered_bit = tByte(1);
+    if (props.type) states.type = tStr(props.type);
+  } else if (short === 'brewing_stand') {
+    states.brewing_stand_slot_a_bit = tByte(props.has_bottle_0 === 'true' ? 1 : 0);
+    states.brewing_stand_slot_b_bit = tByte(props.has_bottle_1 === 'true' ? 1 : 0);
+    states.brewing_stand_slot_c_bit = tByte(props.has_bottle_2 === 'true' ? 1 : 0);
+  } else if (short === 'anvil' || short === 'chipped_anvil' || short === 'damaged_anvil') {
+    bName = 'minecraft:anvil';
+    states['minecraft:cardinal_direction'] = tStr(props.facing || 'north');
+    states.damage = tStr(short === 'chipped_anvil' ? 'slightly_damaged' : (short === 'damaged_anvil' ? 'very_damaged' : 'undamaged'));
+  } else if (short === 'turtle_egg') {
+    states.turtle_egg_count = tStr(JAVA_TURTLE_COUNT_TO_BEDROCK[String(props.eggs || '1')] || 'one_egg');
+    states.cracked_state = tStr(JAVA_CRACKED_TO_BEDROCK[String(props.hatch || '0')] || 'no_cracks');
+  } else if (short === 'bell') {
+    states.direction = tInt(c4(props.facing || 'north'));
+    states.attachment = tStr(JAVA_BELL_ATTACH_TO_BEDROCK[props.attachment || 'floor'] || 'standing');
+    states.toggle_bit = tByte(props.powered === 'true' ? 1 : 0);
+  } else if (short === 'campfire' || short === 'soul_campfire') {
+    states['minecraft:cardinal_direction'] = tStr(props.facing || 'north');
+    states.extinguished = tByte(props.lit === 'false' ? 1 : 0);
+  } else if (short === 'respawn_anchor') {
+    states.respawn_anchor_charge = tInt(Math.max(0, Math.min(4, Number(props.charges || 0) | 0)));
+  } else if (short === 'sea_pickle') {
+    const pCnt = Math.max(1, Math.min(4, Number(props.pickles || 1) | 0));
+    states.cluster_count = tInt(pCnt - 1);
+    states.dead_bit = tByte(isWaterloggedBlock(blk) ? 0 : 1);
+  } else if (short === 'chiseled_bookshelf') {
+    states.direction = tInt(c4(props.facing || 'north'));
+    let bits = 0;
+    for (let bi = 0; bi < 6; bi++) {
+      if (props[`slot_${bi}_occupied`] === 'true') bits |= (1 << bi);
+    }
+    states.books_stored = tInt(bits);
   } else {
     for (const [k, v] of Object.entries(props)) {
       if (k === 'waterlogged') continue; // encoded in Bedrock Layer 1!
@@ -4269,6 +4564,7 @@ export async function parseMcstructure(rawBytes, fallbackName = 'imported') {
 
   const blocks = [];
   const inventories = [];
+  const pendingBlockTicks = [];
   const isWaterPal = (idx) => {
     if (idx === undefined || idx === null || idx < 0 || idx >= blockPalette.length) return false;
     const nm = stripNs(blockPalette[idx]?.name || '');
@@ -4306,6 +4602,17 @@ export async function parseMcstructure(rawBytes, fallbackName = 'imported') {
           const inv = extractInventory(be, blk);
           if (inv) inventories.push({ pos: [x, y, z], ...inv });
         }
+        if (Array.isArray(pd?.tick_queue_data)) {
+          for (const tq of pd.tick_queue_data) {
+            if (!tq || typeof tq !== 'object') continue;
+            pendingBlockTicks.push({
+              pos: [x, y, z],
+              block: stripNs(tq.block || blk.type || 'stone'),
+              time: Math.trunc(Number(tq.tick_delay ?? tq.time ?? 1) || 0),
+              priority: Math.trunc(Number(tq.priority ?? 0) || 0),
+            });
+          }
+        }
       }
     }
   }
@@ -4324,12 +4631,20 @@ export async function parseMcstructure(rawBytes, fallbackName = 'imported') {
   const out = { name: fallbackName, blocks, inputs, outputs };
   if (inventories.length) out.inventories = inventories;
   if (entities.length) out.entities = entities;
+  if (pendingBlockTicks.length) out.pending_block_ticks = pendingBlockTicks;
   return out;
 }
 
 const BEDROCK_BLOCK_ENTITY_ID_MAP = {
   chest: 'Chest',
   trapped_chest: 'Chest',
+  ender_chest: 'EnderChest',
+  copper_chest: 'CopperChest',
+  exposed_copper_chest: 'CopperChest',
+  weathered_copper_chest: 'CopperChest',
+  oxidized_copper_chest: 'CopperChest',
+  shelf: 'Shelf',
+  oak_shelf: 'Shelf',
   hopper: 'Hopper',
   furnace: 'Furnace',
   blast_furnace: 'BlastFurnace',
@@ -4350,12 +4665,20 @@ const BEDROCK_BLOCK_ENTITY_ID_MAP = {
   chiseled_bookshelf: 'ChiseledBookshelf',
   jukebox: 'Jukebox',
   beacon: 'Beacon',
+  bell: 'Bell',
   command_block: 'CommandBlock',
   campfire: 'Campfire',
   soul_campfire: 'Campfire',
   spawner: 'MobSpawner',
   mob_spawner: 'MobSpawner',
   trial_spawner: 'TrialSpawner',
+  vault: 'Vault',
+  creaking_heart: 'CreakingHeart',
+  sculk_sensor: 'SculkSensor',
+  calibrated_sculk_sensor: 'CalibratedSculkSensor',
+  sculk_shrieker: 'SculkShrieker',
+  sculk_catalyst: 'SculkCatalyst',
+  enchanting_table: 'EnchantTable',
 };
 
 function javaTeIdToBedrockId(teId) {
@@ -4366,7 +4689,8 @@ function javaTeIdToBedrockId(teId) {
 }
 
 export async function exportMcstructureBytes(circuit) {
-  const blocks = (circuit.blocks || []).filter((b) => b.type !== 'air');
+  const wlSet = buildWaterloggedSet(circuit);
+  const blocks = (circuit.blocks || []).filter((b) => b.type !== 'air').map((b) => applyWaterloggedToBlock(b, wlSet));
   if (!blocks.length) throw new Error('Circuit has no blocks to export.');
 
   let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -4439,6 +4763,33 @@ export async function exportMcstructureBytes(circuit) {
       },
     };
   }
+  // Wave 18: Serialize pending block/fluid ticks into Bedrock `tick_queue_data`
+  const ticksByIdx = new Map();
+  const addBedrockTick = (pt, fallbackId) => {
+    if (!pt || !Array.isArray(pt.pos) || pt.pos.length < 3) return;
+    const lx = Math.trunc(Number(pt.pos[0]) || 0) - minX;
+    const ly = Math.trunc(Number(pt.pos[1]) || 0) - minY;
+    const lz = Math.trunc(Number(pt.pos[2]) || 0) - minZ;
+    if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) return;
+    const flatIdx = String((lx * sy + ly) * sz + lz);
+    const blkId = String(pt.block || pt.fluid || fallbackId);
+    const rec = {
+      tick_delay: tInt(Math.max(0, Math.trunc(Number(pt.time ?? pt.delay ?? 1) || 0))),
+      block: tStr(blkId.includes(':') ? blkId : `minecraft:${blkId}`),
+    };
+    if (pt.priority !== undefined) rec.priority = tInt(Math.trunc(Number(pt.priority) || 0));
+    let arr = ticksByIdx.get(flatIdx);
+    if (!arr) { arr = []; ticksByIdx.set(flatIdx, arr); }
+    arr.push(rec);
+  };
+  for (const pt of circuit.pending_block_ticks || []) addBedrockTick(pt, 'stone');
+  for (const ft of circuit.pending_fluid_ticks || []) addBedrockTick(ft, 'water');
+  for (const [flatIdx, arr] of ticksByIdx.entries()) {
+    blockPositionData[flatIdx] = {
+      ...(blockPositionData[flatIdx] || {}),
+      tick_queue_data: tList(TAG_COMPOUND, arr),
+    };
+  }
 
   const nbtEntities = [];
   for (const e of circuit.entities || []) {
@@ -4478,10 +4829,272 @@ export async function exportMcstructureBytes(circuit) {
   return w.finish();
 }
 
+// --- W18-UX1: Pure-JS Zero-Dep PKZIP STORE + CRC-32 Datapack Export & Import ---
+const _CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Bytes(u8) {
+  let c = 0xffffffff;
+  for (let i = 0; i < u8.length; i++) {
+    c = _CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function writeZipStore(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0x0f) << 5) | (now.getDate() & 0x1f);
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const nameBytes = utf8Enc.encode(String(e.path || '').replace(/^\/+/, ''));
+    const dataBytes = typeof e.data === 'string' ? utf8Enc.encode(e.data) : (e.data instanceof Uint8Array ? e.data : new Uint8Array(e.data));
+    const crc = crc32Bytes(dataBytes);
+    const sz = dataBytes.length;
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true); // Local file header signature
+    lv.setUint16(4, 20, true);         // Version needed (2.0)
+    lv.setUint16(6, 0x0800, true);     // UTF-8 filename flag
+    lv.setUint16(8, 0, true);          // Method 0 = STORE
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, sz, true);
+    lv.setUint32(22, sz, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    lh.set(nameBytes, 30);
+    localParts.push(lh, dataBytes);
+
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(ch.buffer);
+    cv.setUint32(0, 0x02014b50, true); // Central directory header signature
+    cv.setUint16(4, 20, true);         // Version made by
+    cv.setUint16(6, 20, true);         // Version needed
+    cv.setUint16(8, 0x0800, true);     // UTF-8 flag
+    cv.setUint16(10, 0, true);         // STORE
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, sz, true);
+    cv.setUint32(24, sz, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+    centralParts.push(ch);
+
+    offset += lh.length + dataBytes.length;
+  }
+
+  let cdSize = 0;
+  for (let i = 0; i < centralParts.length; i++) cdSize += centralParts[i].length;
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const out = new Uint8Array(offset + cdSize + 22);
+  let ptr = 0;
+  for (let i = 0; i < localParts.length; i++) { out.set(localParts[i], ptr); ptr += localParts[i].length; }
+  for (let i = 0; i < centralParts.length; i++) { out.set(centralParts[i], ptr); ptr += centralParts[i].length; }
+  out.set(eocd, ptr);
+  return out;
+}
+
+function listZipDirectory(rawBytes) {
+  const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  if (u8.length < 22) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let eocdOff = -1;
+  const minScan = Math.max(0, u8.length - 65558);
+  for (let i = u8.length - 22; i >= minScan; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocdOff = i;
+      break;
+    }
+  }
+  if (eocdOff < 0) return null;
+  const total = dv.getUint16(eocdOff + 10, true);
+  const cdOff = dv.getUint32(eocdOff + 16, true);
+  const entries = [];
+  let pos = cdOff;
+  for (let i = 0; i < total && pos + 46 <= u8.length; i++) {
+    if (dv.getUint32(pos, true) !== 0x02014b50) break;
+    const method = dv.getUint16(pos + 10, true);
+    const compSize = dv.getUint32(pos + 20, true);
+    const uncompSize = dv.getUint32(pos + 24, true);
+    const nameLen = dv.getUint16(pos + 28, true);
+    const extraLen = dv.getUint16(pos + 30, true);
+    const commentLen = dv.getUint16(pos + 32, true);
+    const localOff = dv.getUint32(pos + 42, true);
+    const path = utf8Dec.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
+    entries.push({ path, method, compSize, uncompSize, localOff });
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+async function readZipEntries(rawBytes) {
+  const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  const dir = listZipDirectory(u8);
+  if (!dir) throw new Error('Invalid ZIP archive (missing End of Central Directory).');
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const out = [];
+  for (let i = 0; i < dir.length; i++) {
+    const e = dir[i];
+    if (e.path.endsWith('/')) continue;
+    const lo = e.localOff;
+    if (lo + 30 > u8.length || dv.getUint32(lo, true) !== 0x04034b50) continue;
+    const lNameLen = dv.getUint16(lo + 26, true);
+    const lExtraLen = dv.getUint16(lo + 28, true);
+    const dataStart = lo + 30 + lNameLen + lExtraLen;
+    const compSlice = u8.subarray(dataStart, dataStart + e.compSize);
+    let data;
+    if (e.method === 0) {
+      data = new Uint8Array(compSlice);
+    } else if (e.method === 8) {
+      if (typeof DecompressionStream !== 'undefined') {
+        const ds = new DecompressionStream('deflate-raw');
+        const w = ds.writable.getWriter();
+        w.write(compSlice);
+        w.close();
+        const chunks = [];
+        const r = ds.readable.getReader();
+        while (true) {
+          const { done, value } = await r.read();
+          if (done) break;
+          chunks.push(value);
+        }
+        let tot = 0;
+        for (const c of chunks) tot += c.length;
+        data = new Uint8Array(tot);
+        let p = 0;
+        for (const c of chunks) { data.set(c, p); p += c.length; }
+      } else {
+        throw new Error(`Compressed ZIP entry "${e.path}" requires DecompressionStream('deflate-raw').`);
+      }
+    } else {
+      continue;
+    }
+    out.push({ path: e.path, data });
+  }
+  return out;
+}
+
+export function isDatapackZipBytes(rawBytes) {
+  const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  if (u8.length < 30 || u8[0] !== 0x50 || u8[1] !== 0x4b) return false;
+  const dir = listZipDirectory(u8);
+  if (!dir || !dir.length) return false;
+  let hasMcmeta = false;
+  let hasDataBuild = false;
+  for (let i = 0; i < dir.length; i++) {
+    const p = dir[i].path.toLowerCase();
+    if (p === 'pack.mcmeta' || p.endsWith('/pack.mcmeta')) hasMcmeta = true;
+    if (
+      p.includes('data/') &&
+      (p.endsWith('.mcfunction') || (p.includes('/structure/') && p.endsWith('.nbt')) || (p.includes('/structures/') && p.endsWith('.nbt')))
+    ) {
+      hasDataBuild = true;
+    }
+  }
+  return hasDataBuild || (hasMcmeta && dir.some((e) => e.path.toLowerCase().includes('data/')));
+}
+
+function sanitizeMcIdent(raw, fallback = 'build') {
+  const s = String(raw || '').toLowerCase().replace(/[^a-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '');
+  return s || fallback;
+}
+
+export async function exportDatapackZipBytes(circuit, opts = {}) {
+  const ns = sanitizeMcIdent(opts.namespace || 'rsenginemc', 'rsenginemc');
+  const fnName = sanitizeMcIdent(opts.functionName || circuit?.name || 'build', 'build');
+  const maxLines = Math.max(100, Math.trunc(Number(opts.maxLines ?? 10000) || 10000));
+  const includeStructure = opts.includeStructure !== false;
+
+  const packMcmeta = JSON.stringify({
+    pack: {
+      pack_format: 61,
+      description: `RSEngineMC Studio Datapack: ${circuit?.name || fnName}`,
+    },
+  }, null, 2) + '\n';
+
+  const mcfText = exportMcfunctionText(circuit, opts);
+  const fnParts = splitMcfunction(mcfText, maxLines, fnName, ns);
+  const zipEntries = [
+    { path: 'pack.mcmeta', data: packMcmeta },
+  ];
+  for (const part of fnParts) {
+    zipEntries.push({ path: `data/${ns}/function/${part.filename}`, data: part.content });
+  }
+  if (includeStructure && Array.isArray(circuit?.blocks) && circuit.blocks.length > 0) {
+    const structBytes = await exportStructureNbtBytes(circuit);
+    zipEntries.push({ path: `data/${ns}/structure/${fnName}.nbt`, data: structBytes });
+  }
+  return writeZipStore(zipEntries);
+}
+
+export async function parseDatapackZipBytes(rawBytes, fallbackName = 'datapack') {
+  const entries = await readZipEntries(rawBytes);
+  // Prefer lossless Minecraft Structure NBT (`data/<ns>/structure/*.nbt`) when present!
+  const nbtEntry = entries.find((e) => /(?:^|\/)data\/[^/]+\/structures?\/[^/]+\.nbt$/i.test(e.path));
+  if (nbtEntry) {
+    const base = nbtEntry.path.split('/').pop().replace(/\.nbt$/i, '') || fallbackName;
+    return await parseStructureNbt(nbtEntry.data, base);
+  }
+  // Fallback: collect `.mcfunction` files (combining `_part_N` chunks in order if present!)
+  const fnEntries = entries.filter((e) => /(?:^|\/)data\/[^/]+\/functions?\/.+\.mcfunction$/i.test(e.path));
+  if (!fnEntries.length) {
+    throw new Error('Datapack ZIP contains no structure .nbt or .mcfunction files.');
+  }
+  const partEntries = fnEntries.filter((e) => /_part_\d+\.mcfunction$/i.test(e.path));
+  if (partEntries.length) {
+    partEntries.sort((a, b) => {
+      const na = parseInt(a.path.match(/_part_(\d+)\.mcfunction$/i)?.[1] || '0', 10);
+      const nb = parseInt(b.path.match(/_part_(\d+)\.mcfunction$/i)?.[1] || '0', 10);
+      return na - nb;
+    });
+    const combined = partEntries.map((e) => utf8Dec.decode(e.data)).join('\n');
+    const base = partEntries[0].path.split('/').pop().replace(/_part_\d+\.mcfunction$/i, '') || fallbackName;
+    return parseMcfunctionText(combined, base);
+  }
+  fnEntries.sort((a, b) => b.data.length - a.data.length);
+  const best = fnEntries[0];
+  const base = best.path.split('/').pop().replace(/\.mcfunction$/i, '') || fallbackName;
+  return parseMcfunctionText(utf8Dec.decode(best.data), base);
+}
+
 export async function parseAnySchematicFile(filename, arrayBuffer) {
   const lower = filename.toLowerCase();
   const base = filename.replace(/\.[^.]+$/, '');
   const u8 = new Uint8Array(arrayBuffer);
+  if (lower.endsWith('.zip') && isDatapackZipBytes(u8)) {
+    return await parseDatapackZipBytes(u8, base);
+  }
   if (lower.endsWith('.json')) {
     return JSON.parse(utf8Dec.decode(u8));
   }
@@ -4499,6 +5112,9 @@ export async function parseAnySchematicFile(filename, arrayBuffer) {
     return await parseSchem(u8, base);
   }
   // Sniff
+  if (u8.length >= 30 && u8[0] === 0x50 && u8[1] === 0x4b && isDatapackZipBytes(u8)) {
+    return await parseDatapackZipBytes(u8, base);
+  }
   const textHead = utf8Dec.decode(u8.subarray(0, 64)).trim();
   if (textHead.startsWith('{')) return JSON.parse(utf8Dec.decode(u8));
   if (/^(#|\/?execute\b|\/?setblock\b|\/?fill\b|\/?summon\b|\/?data\s+merge\b|\/?clone\b|\/?kill\b)/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);

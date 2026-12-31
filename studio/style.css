@@ -2938,3 +2938,110 @@ kbd {
 .block-swap-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--text-2); }
 .block-swap-field select,
 .block-swap-field input[type="text"] { width: 100%; height: 30px; font-size: 12px; }
+
+/* Wave 18 UX: Gallery Mechanics Filter Chips, Metadata Pills, Favorites, 3D SS HUD Toggle & Mobile Polish */
+.tpl-tags {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+  flex-shrink: 0;
+}
+.tpl-tags button {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  font: 500 10.5px/1 var(--mono);
+  background: var(--chrome);
+  color: var(--text-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tpl-tags button:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.tpl-tags button[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tpl-card {
+  position: relative;
+}
+.tpl-card.kbd-focus,
+.tpl-card:focus-visible {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+  background: var(--raised);
+}
+.tpl-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tpl-fav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  flex: none;
+}
+.tpl-fav-btn:hover {
+  color: var(--accent);
+  border-color: var(--line);
+  background: var(--chrome);
+}
+.tpl-fav-btn[aria-pressed="true"] {
+  color: #f59e0b;
+}
+.tpl-card-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.tpl-pill {
+  font: 500 9.5px/1 var(--mono);
+  color: var(--text-2);
+  background: var(--chrome);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 2px 5px;
+  letter-spacing: 0.02em;
+}
+#btnHudSignalLabels[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+#mobileMoreMenu button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+body.slice-hud-open .draft-banner {
+  bottom: 136px;
+}
+@media (max-width: 560px) {
+  body.slice-hud-open .draft-banner {
+    bottom: 168px;
+  }
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.selection-pill:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.build-banner:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.region-bar:not([hidden])) .draft-banner {
+    bottom: 204px;
+  }
+}

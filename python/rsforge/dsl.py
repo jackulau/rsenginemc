@@ -1951,10 +1951,48 @@ class CircuitBuilder:
                     total += cnt
         return slots, total
 
-    def crafter(self, x: int, y: int, z: int, locked_slots: Any = 0) -> "CircuitBuilder":
-        mask = _parse_locked_slots_mask(locked_slots)
-        self.container(x, y, z, kind="crafter", signal=0, items=0)
-        self._inventories[(int(x), int(y), int(z))] = {"size": 9, "locked_slots": mask, "slots": []}
+    def crafter(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        orientation: Any = "north_up",
+        disabled_slots: Any = None,
+        *,
+        locked_slots: Any = None,
+        triggered: bool = False,
+        crafting: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a 1.21+ 9-slot Crafter with orientation (e.g. 'north_up') and disabled/locked slots."""
+        if not isinstance(orientation, str):
+            # Backwards-compatible legacy positional call: crafter(x, y, z, locked_slots)
+            if locked_slots is None and disabled_slots is None:
+                locked_slots = orientation
+            orient_str = "north_up"
+        else:
+            orient_str = str(orientation or "north_up").strip().lower()
+        raw_mask_src = disabled_slots if disabled_slots is not None else locked_slots
+        mask = _parse_locked_slots_mask(raw_mask_src)
+        disabled_list = [i for i in range(9) if (mask & (1 << i)) != 0]
+        blk: Dict[str, Any] = {
+            "type": "container",
+            "kind": "crafter",
+            "signal": 0,
+            "items": 0,
+            "props": {
+                "orientation": orient_str,
+                "triggered": "true" if triggered else "false",
+                "crafting": "true" if crafting else "false",
+            },
+        }
+        if disabled_list:
+            blk["disabled_slots"] = disabled_list
+        self.set(x, y, z, blk)
+        self._inventories[(int(x), int(y), int(z))] = {
+            "size": 9,
+            "locked_slots": mask,
+            "slots": [],
+        }
         return self
 
     def shelf(self, pos: Pos, items: Optional[Any] = None) -> "CircuitBuilder":
@@ -2045,8 +2083,36 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add any of 36 living Minecraft mob entities (sheep, iron_golem, chicken, zombie, drowned, skeleton, stray, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, zombified_piglin, enderman, endermite, allay, copper_golem, blaze, slime, magma_cube, shulker, cat, snow_golem, bee, frog, guardian, breeze, silverfish, hoglin, zoglin, warden, bogged, creaking)."""
-        return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
+        """Add any living Minecraft mob entity (58+ mobs supported including Wave 18 cave_spider, dolphin, strider, sniffer, squid, glow_squid)."""
+        clean_kind = str(mob_type or "sheep").strip().lower()
+        if ":" in clean_kind:
+            clean_kind = clean_kind.split(":", 1)[1]
+        return self.add_entity("mob", pos, vel=vel, mob=clean_kind, **props)
+
+    def add_mob(self, kind: str, pos: Tuple[float, float, float], **attrs: Any) -> "CircuitBuilder":
+        """Fluent helper spawning any of the 58+ supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
+        extra = dict(attrs)
+        raw_vel = extra.pop("vel", (0.0, 0.0, 0.0))
+        vel = (float(raw_vel[0]), float(raw_vel[1]), float(raw_vel[2]))
+        return self.mob(kind, (float(pos[0]), float(pos[1]), float(pos[2])), vel=vel, **extra)
+
+    def dolphin(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("dolphin", pos, vel=vel, **props)
+
+    def sniffer(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("sniffer", pos, vel=vel, **props)
+
+    def squid(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("squid", pos, vel=vel, **props)
+
+    def glow_squid(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("glow_squid", pos, vel=vel, **props)
+
+    def cave_spider(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("cave_spider", pos, vel=vel, **props)
+
+    def shulker_bullet(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.add_entity("shulker_bullet", pos, vel=vel, **props)
 
     def minecart(
         self,
@@ -2490,17 +2556,18 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
-        *,
-        soul: bool = False,
         lit: bool = True,
         signal_fire: bool = False,
+        soul: bool = False,
+        cooking_slots: Optional[Sequence[Any]] = None,
+        *,
         facing: str = "north",
         waterlogged: bool = False,
         items: Optional[Sequence[Any]] = None,
         cooking_times: Optional[Sequence[int]] = None,
         cooking_total_times: Optional[Sequence[int]] = None,
     ) -> "CircuitBuilder":
-        """Place a Campfire or Soul Campfire (`lit`, `signal_fire`, `facing`, `waterlogged`, optional `items`/`cooking_times`)."""
+        """Place a Campfire or Soul Campfire (`lit`, `signal_fire`, `soul`, `cooking_slots`/`items`, `facing`, `waterlogged`)."""
         fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
         btype = "soul_campfire" if soul else "campfire"
         blk: Dict[str, Any] = {
@@ -2522,9 +2589,10 @@ class CircuitBuilder:
             while len(blk["cooking_total_times"]) < 4:
                 blk["cooking_total_times"].append(600)
         self.set(x, y, z, blk)
-        if items is not None:
+        eff_items = cooking_slots if cooking_slots is not None else items
+        if eff_items is not None:
             slots_norm: List[Dict[str, Any]] = []
-            for s_idx, it in enumerate(list(items)[:4]):
+            for s_idx, it in enumerate(list(eff_items)[:4]):
                 if it is None:
                     continue
                 if isinstance(it, str):
@@ -2554,7 +2622,6 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
-        *,
         facing: str = "north",
         eye: bool = False,
     ) -> "CircuitBuilder":
@@ -2566,6 +2633,84 @@ class CircuitBuilder:
             z,
             {"type": "end_portal_frame", "props": {"eye": "true" if eye else "false", "facing": fac}},
         )
+
+    def respawn_anchor(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        charges: int = 0,
+    ) -> "CircuitBuilder":
+        """Place a Respawn Anchor (`charges=0..4`, comparator output 0/3/7/11/15)."""
+        ch = max(0, min(4, int(charges)))
+        return self.set(x, y, z, {"type": "respawn_anchor", "props": {"charges": str(ch)}})
+
+    def decorated_pot(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        sherds: Optional[Sequence[str]] = None,
+        item: Optional[Any] = None,
+        *,
+        facing: str = "north",
+        cracked: bool = False,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a 1.20.3+ Decorated Pot (4 `sherds` + optional single-stack `item` for comparator SS 0..15)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        blk: Dict[str, Any] = {
+            "type": "decorated_pot",
+            "props": {
+                "facing": fac,
+                "cracked": "true" if cracked else "false",
+            },
+        }
+        if sherds is not None:
+            norm_sh: List[str] = []
+            for sh in list(sherds)[:4]:
+                s_clean = str(sh or "brick").strip().lower()
+                if ":" in s_clean:
+                    s_clean = s_clean.split(":", 1)[1]
+                norm_sh.append(s_clean or "brick")
+            while len(norm_sh) < 4:
+                norm_sh.append("brick")
+            blk["sherds"] = norm_sh
+        item_st: Optional[Dict[str, Any]] = None
+        if item is not None:
+            if isinstance(item, str) and item.strip():
+                it_clean = item.strip().lower()
+                if ":" in it_clean:
+                    it_clean = it_clean.split(":", 1)[1]
+                item_st = {"slot": 0, "item": it_clean, "count": 1, "max_stack": 64}
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                it_clean = str(item[0]).strip().lower()
+                if ":" in it_clean:
+                    it_clean = it_clean.split(":", 1)[1]
+                ms = int(item[2]) if len(item) > 2 and item[2] is not None else 64
+                item_st = {"slot": 0, "item": it_clean, "count": max(1, int(item[1])), "max_stack": ms}
+            elif isinstance(item, dict) and item.get("item"):
+                it_clean = str(item["item"]).strip().lower()
+                if ":" in it_clean:
+                    it_clean = it_clean.split(":", 1)[1]
+                item_st = {
+                    "slot": 0,
+                    "item": it_clean,
+                    "count": max(1, int(item.get("count", 1))),
+                    "max_stack": int(item.get("max_stack", 64)),
+                }
+        if item_st is not None:
+            blk["item"] = {"item": item_st["item"], "count": item_st["count"], "max_stack": item_st["max_stack"]}
+        if waterlogged:
+            blk["waterlogged"] = True
+        self.set(x, y, z, blk)
+        if item_st is not None:
+            self._inventories[(int(x), int(y), int(z))] = {
+                "size": 1,
+                "locked_slots": 0,
+                "slots": [item_st],
+            }
+        return self
 
     def melon_stem(
         self,
@@ -2708,9 +2853,9 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
-        *,
         mob: str = "zombie",
         delay: int = 20,
+        *,
         spawn_data: Optional[Dict[str, Any]] = None,
         spawn_count: Optional[int] = None,
         spawn_range: Optional[int] = None,
@@ -2750,8 +2895,8 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
-        *,
         record: Optional[str] = None,
+        *,
         ticks_since_song_started: Optional[int] = None,
     ) -> "CircuitBuilder":
         """Place a Jukebox block (with optional music disc `record` & `ticks_since_song_started`)."""
@@ -6606,3 +6751,754 @@ def export_vcd(
         p_out.parent.mkdir(parents=True, exist_ok=True)
         p_out.write_text(vcd_text, encoding="utf-8")
     return vcd_text
+
+
+# =============================================================================
+# WAVE 18: IEEE 1364 .VCD PARSER/DIFF & STATIC LOOP / PISTON PUSH-CHAIN CHECKS
+# =============================================================================
+
+def parse_vcd(text_or_path: Union[str, Path]) -> Dict[str, Any]:
+    """Pure-stdlib IEEE 1364 `.vcd` (Value Change Dump) parser.
+
+    Accepts either raw VCD text or a path to a `.vcd` file, returning:
+      `{timescale, ticks, gt_range, channels, analog_channels, transitions, widths}`.
+    """
+    if isinstance(text_or_path, Path):
+        raw_text = text_or_path.read_text(encoding="utf-8")
+    elif isinstance(text_or_path, str):
+        if "\n" not in text_or_path and "\r" not in text_or_path:
+            cand = Path(text_or_path)
+            if cand.exists() and cand.is_file():
+                raw_text = cand.read_text(encoding="utf-8")
+            else:
+                raw_text = text_or_path
+        else:
+            raw_text = text_or_path
+    else:
+        raise TypeError(f"parse_vcd expects a str or Path, got {type(text_or_path).__name__}")
+
+    tokens = raw_text.split()
+    n_tok = len(tokens)
+    idx = 0
+    timescale = "50ms"
+    scope_stack: List[str] = []
+    # vid -> (channel_name, width)
+    id_to_meta: Dict[str, Tuple[str, int]] = {}
+    channel_order: List[str] = []
+    channel_widths: Dict[str, int] = {}
+    analog_channels: List[str] = []
+    in_defs = True
+
+    # Header parsing until $enddefinitions
+    while idx < n_tok and in_defs:
+        tok = tokens[idx]
+        idx += 1
+        if tok == "$timescale":
+            ts_parts: List[str] = []
+            while idx < n_tok and tokens[idx] != "$end":
+                ts_parts.append(tokens[idx])
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            if ts_parts:
+                timescale = "".join(ts_parts) if len(ts_parts) == 2 and ts_parts[0].isdigit() else " ".join(ts_parts)
+        elif tok == "$scope":
+            sc_parts: List[str] = []
+            while idx < n_tok and tokens[idx] != "$end":
+                sc_parts.append(tokens[idx])
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            if len(sc_parts) >= 2:
+                scope_stack.append(sc_parts[1])
+            elif sc_parts:
+                scope_stack.append(sc_parts[0])
+        elif tok == "$upscope":
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            if scope_stack:
+                scope_stack.pop()
+        elif tok == "$var":
+            v_parts: List[str] = []
+            while idx < n_tok and tokens[idx] != "$end":
+                v_parts.append(tokens[idx])
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            # Format: <type> <size> <identifier_code> <reference> [<bit_select>]
+            if len(v_parts) >= 4:
+                width = max(1, int(v_parts[1]))
+                vid = v_parts[2]
+                ref = v_parts[3]
+                if len(scope_stack) > 1:
+                    cname = ".".join(scope_stack[1:] + [ref])
+                else:
+                    cname = ref
+                if cname in channel_widths and vid not in id_to_meta:
+                    cname = ".".join(scope_stack + [ref]) if scope_stack else f"{ref}_{len(channel_order)}"
+                id_to_meta[vid] = (cname, width)
+                if cname not in channel_widths:
+                    channel_order.append(cname)
+                    channel_widths[cname] = width
+                    if width > 1:
+                        analog_channels.append(cname)
+        elif tok == "$enddefinitions":
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            in_defs = False
+        elif tok.startswith("$"):
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+
+    # Value-change section parsing
+    events_by_t: Dict[int, List[Tuple[str, int]]] = {}
+    cur_t = 0
+    seen_timestamps: List[int] = []
+    seen_first_t = False
+
+    def _parse_scalar_bit(ch: str) -> int:
+        return 1 if ch == "1" else 0
+
+    def _parse_bin_vec(bits: str) -> int:
+        cleaned = bits.lower().replace("x", "0").replace("z", "0").replace("_", "")
+        return int(cleaned, 2) if cleaned else 0
+
+    while idx < n_tok:
+        tok = tokens[idx]
+        idx += 1
+        if tok.startswith("#") and len(tok) > 1 and tok[1:].lstrip("-").isdigit():
+            cur_t = int(tok[1:])
+            seen_first_t = True
+            seen_timestamps.append(cur_t)
+            events_by_t.setdefault(cur_t, [])
+            continue
+        if tok == "$comment":
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            continue
+        if tok in ("$dumpvars", "$dumpall", "$dumpon", "$dumpoff", "$end"):
+            continue
+        if tok.startswith("$"):
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            if idx < n_tok and tokens[idx] == "$end":
+                idx += 1
+            continue
+        if tok[0] in ("b", "B") and len(tok) > 1:
+            if idx < n_tok:
+                vid = tokens[idx]
+                idx += 1
+                meta = id_to_meta.get(vid)
+                if meta is not None:
+                    if not seen_first_t:
+                        seen_first_t = True
+                        seen_timestamps.append(cur_t)
+                    events_by_t.setdefault(cur_t, []).append((meta[0], _parse_bin_vec(tok[1:])))
+            continue
+        if tok[0] in ("r", "R") and len(tok) > 1:
+            if idx < n_tok:
+                vid = tokens[idx]
+                idx += 1
+                meta = id_to_meta.get(vid)
+                if meta is not None:
+                    if not seen_first_t:
+                        seen_first_t = True
+                        seen_timestamps.append(cur_t)
+                    try:
+                        val_i = int(round(float(tok[1:])))
+                    except ValueError:
+                        val_i = 0
+                    events_by_t.setdefault(cur_t, []).append((meta[0], val_i))
+            continue
+        if len(tok) >= 2 and tok[0] in ("0", "1", "x", "X", "z", "Z"):
+            vid = tok[1:]
+            meta = id_to_meta.get(vid)
+            if meta is not None:
+                if not seen_first_t:
+                    seen_first_t = True
+                    seen_timestamps.append(cur_t)
+                events_by_t.setdefault(cur_t, []).append((meta[0], _parse_scalar_bit(tok[0])))
+
+    if not seen_timestamps:
+        return {
+            "timescale": timescale,
+            "ticks": 0,
+            "gt_range": [0, 0],
+            "channels": {cn: [] for cn in channel_order},
+            "analog_channels": analog_channels,
+            "transitions": [],
+            "widths": channel_widths,
+        }
+
+    gt_start = min(seen_timestamps)
+    gt_end = max(seen_timestamps)
+    cur_vals: Dict[str, int] = {cn: 0 for cn in channel_order}
+    channels: Dict[str, List[int]] = {cn: [] for cn in channel_order}
+    transitions: List[Dict[str, Any]] = []
+
+    for t in range(gt_start, gt_end + 1):
+        prev_snap = dict(cur_vals)
+        for cn, new_v in events_by_t.get(t, ()):
+            cur_vals[cn] = int(new_v)
+        for cn in channel_order:
+            channels[cn].append(cur_vals[cn])
+            if t > gt_start and cur_vals[cn] != prev_snap[cn]:
+                transitions.append(
+                    {"gt": t, "channel": cn, "from": prev_snap[cn], "to": cur_vals[cn]}
+                )
+
+    return {
+        "timescale": timescale,
+        "ticks": gt_end - gt_start + 1,
+        "gt_range": [gt_start, gt_end],
+        "channels": channels,
+        "analog_channels": analog_channels,
+        "transitions": transitions,
+        "widths": channel_widths,
+    }
+
+
+def _coerce_waveform_channels(wf: Any) -> Tuple[Dict[str, List[int]], int]:
+    if isinstance(wf, (str, Path)):
+        parsed = parse_vcd(wf)
+        gt_r = parsed.get("gt_range") or [0, 0]
+        return dict(parsed.get("channels") or {}), int(gt_r[0]) if gt_r else 0
+    if not isinstance(wf, dict):
+        raise TypeError(f"Expected waveform dict, VCD string, or Path; got {type(wf).__name__}")
+    gt_r = wf.get("gt_range")
+    gt_start = int(gt_r[0]) if isinstance(gt_r, (list, tuple)) and len(gt_r) >= 1 else 0
+    raw_ch = wf.get("channels")
+    if isinstance(raw_ch, dict):
+        return {str(k): [int(v) for v in vals] for k, vals in raw_ch.items() if isinstance(vals, (list, tuple))}, gt_start
+    return {
+        str(k): [int(v) for v in vals]
+        for k, vals in wf.items()
+        if isinstance(vals, (list, tuple)) and all(isinstance(x, (int, float)) for x in vals)
+    }, gt_start
+
+
+def diff_waveforms(
+    expected: Any,
+    actual: Any,
+    *,
+    tolerance_gt: int = 0,
+    strict_channels: bool = False,
+) -> Dict[str, Any]:
+    """Compare two waveforms (or `.vcd` files/strings) cycle-by-cycle with optional timing tolerance `tolerance_gt`.
+
+    Returns `{match, mismatch_count, first_mismatch, mismatches, channels_compared, missing_channels, extra_channels, tolerance_gt, summary}`.
+    """
+    tol = max(0, int(tolerance_gt))
+    exp_ch, exp_start = _coerce_waveform_channels(expected)
+    act_ch, _act_start = _coerce_waveform_channels(actual)
+
+    missing_channels = [c for c in exp_ch if c not in act_ch]
+    extra_channels = [c for c in act_ch if c not in exp_ch]
+    compared = [c for c in exp_ch if c in act_ch]
+
+    mismatches: List[Dict[str, Any]] = []
+    for mc in missing_channels:
+        mismatches.append(
+            {
+                "gt": exp_start,
+                "channel": mc,
+                "expected": exp_ch[mc][0] if exp_ch[mc] else None,
+                "actual": None,
+                "reason": f"channel '{mc}' missing from actual waveform",
+            }
+        )
+    if strict_channels:
+        for ec in extra_channels:
+            mismatches.append(
+                {
+                    "gt": exp_start,
+                    "channel": ec,
+                    "expected": None,
+                    "actual": act_ch[ec][0] if act_ch[ec] else None,
+                    "reason": f"unexpected extra channel '{ec}' in actual waveform",
+                }
+            )
+
+    for ch in compared:
+        e_vals = exp_ch[ch]
+        a_vals = act_ch[ch]
+        n_exp = len(e_vals)
+        n_act = len(a_vals)
+        cmp_len = max(n_exp, n_act) if strict_channels else n_exp
+        for t in range(cmp_len):
+            ev = e_vals[t] if t < n_exp else None
+            av = a_vals[t] if t < n_act else None
+            if ev == av:
+                continue
+            if ev is not None and tol > 0 and n_act > 0:
+                lo = max(0, t - tol)
+                hi = min(n_act - 1, t + tol)
+                if any(a_vals[k] == ev for k in range(lo, hi + 1)):
+                    continue
+            mismatches.append(
+                {
+                    "gt": exp_start + t,
+                    "channel": ch,
+                    "expected": ev,
+                    "actual": av,
+                }
+            )
+
+    mismatches.sort(key=lambda m: (int(m["gt"]), str(m["channel"])))
+    first = mismatches[0] if mismatches else None
+    if not mismatches:
+        summary = f"Waveforms match across {len(compared)} channel(s) (tolerance_gt={tol})"
+    else:
+        summary = (
+            f"Waveform mismatch: {len(mismatches)} difference(s); first at GT {first['gt']} "
+            f"channel '{first['channel']}' (expected={first['expected']}, actual={first['actual']})"
+        )
+    return {
+        "match": len(mismatches) == 0,
+        "mismatch_count": len(mismatches),
+        "first_mismatch": first,
+        "mismatches": mismatches,
+        "channels_compared": compared,
+        "missing_channels": missing_channels,
+        "extra_channels": extra_channels,
+        "tolerance_gt": tol,
+        "summary": summary,
+    }
+
+
+def _static_component_delay_gt(blk: Dict[str, Any]) -> int:
+    bt = _net_block_kind(blk)
+    if bt == "repeater":
+        return 2 * max(1, min(4, int(blk.get("delay", 1) or 1)))
+    if bt in ("comparator", "torch", "observer"):
+        return 2
+    if bt in ("piston", "sticky_piston"):
+        return 2
+    return 0
+
+
+def _static_is_inverting(blk: Dict[str, Any]) -> bool:
+    bt = _net_block_kind(blk)
+    if bt == "torch":
+        return True
+    if bt == "comparator" and str(blk.get("mode") or "compare").lower() == "subtract":
+        return True
+    return False
+
+
+def detect_combinational_loops(circuit: Any) -> Dict[str, Any]:
+    """Static directed cycle detection across repeater, comparator, torch, observer, and dust nets.
+
+    Returns `{has_loops, loop_count, loops, min_period_gt}`.
+    """
+    c = _coerce_circuit_dict(circuit)
+    pos_map: Dict[Pos, Dict[str, Any]] = {}
+    for b in c.get("blocks") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pos_map[(int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))] = b
+
+    net_rep = analyze_redstone_nets(c)
+    adj: Dict[Pos, Set[Pos]] = {}
+
+    def _add_edge(u: Pos, v: Pos) -> None:
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set())
+
+    for n in net_rep.get("nets") or []:
+        drvs = [tuple(int(x) for x in d["pos"]) for d in (n.get("drivers") or [])]
+        snks = [tuple(int(x) for x in s["pos"]) for s in (n.get("sinks") or [])]
+        for u in drvs:
+            for v in snks:
+                _add_edge(u, v)
+
+    # Also capture observer-watch edges (e.g. face-to-face observer clocks) and repeater side-locks
+    for pos, blk in pos_map.items():
+        bt = _net_block_kind(blk)
+        px, py, pz = pos
+        if bt == "observer":
+            fac = str(blk.get("facing") or "west").lower()
+            dx, dy, dz = _DIR6_DELTA.get(fac, (-1, 0, 0))
+            watched = (px + dx, py + dy, pz + dz)
+            wblk = pos_map.get(watched)
+            if wblk is not None:
+                wbt = _net_block_kind(wblk)
+                if wbt in ("observer", "repeater", "comparator", "torch", "piston", "sticky_piston", "lamp", "copper_bulb", "note_block", "dust"):
+                    _add_edge(watched, pos)
+        elif bt == "repeater":
+            fac = str(blk.get("facing") or "east").lower()
+            for sdir in _SIDE_DIRS_4.get(fac, ("north", "south")):
+                sd = _DIR6_DELTA[sdir]
+                spos = (px + sd[0], py + sd[1], pz + sd[2])
+                sblk = pos_map.get(spos)
+                if sblk is not None and _net_block_kind(sblk) in ("repeater", "comparator"):
+                    sfac = str(sblk.get("facing") or "east").lower()
+                    if sfac == _OPP_DIR6.get(sdir):
+                        _add_edge(spos, pos)
+
+    # Extract canonical simple cycles (including length-1 self-loops like comparator subtract clock)
+    canonical_seen: Set[Tuple[Pos, ...]] = set()
+    raw_cycles: List[List[Pos]] = []
+    max_cycles = 64
+
+    nodes_sorted = sorted(adj.keys())
+    for start in nodes_sorted:
+        if len(raw_cycles) >= max_cycles:
+            break
+        # Direct self-loop
+        if start in adj.get(start, ()):
+            key = (start,)
+            if key not in canonical_seen:
+                canonical_seen.add(key)
+                raw_cycles.append([start])
+
+        # Iterative DFS for simple cycles starting at `start` (only traversing nodes >= start to avoid duplicates)
+        stack: List[Tuple[Pos, List[Pos], List[Pos]]] = [
+            (start, [start], sorted(nb for nb in adj.get(start, ()) if nb >= start and nb != start))
+        ]
+        while stack and len(raw_cycles) < max_cycles:
+            cur, path, nbrs = stack[-1]
+            if not nbrs:
+                stack.pop()
+                continue
+            nxt = nbrs.pop()
+            if nxt in path:
+                continue
+            if start in adj.get(nxt, ()):
+                cyc = path + [nxt]
+                key = tuple(cyc)
+                if key not in canonical_seen:
+                    canonical_seen.add(key)
+                    raw_cycles.append(cyc)
+            if len(path) < 24:
+                next_nbrs = sorted(nb for nb in adj.get(nxt, ()) if nb > start and nb not in path)
+                if next_nbrs:
+                    stack.append((nxt, path + [nxt], next_nbrs))
+
+    loops: List[Dict[str, Any]] = []
+    for cyc in raw_cycles:
+        nodes_info: List[Dict[str, Any]] = []
+        loop_delay = 0
+        inversions = 0
+        for p in cyc:
+            b = pos_map.get(p, {})
+            d_gt = _static_component_delay_gt(b)
+            loop_delay += d_gt
+            if _static_is_inverting(b):
+                inversions += 1
+            nodes_info.append(
+                {"pos": [p[0], p[1], p[2]], "type": _net_block_kind(b), "delay_gt": d_gt}
+            )
+        if loop_delay == 0:
+            period_gt = 0
+        elif inversions % 2 == 1:
+            period_gt = max(2, loop_delay * 2)
+        else:
+            period_gt = max(2, loop_delay)
+        loops.append(
+            {
+                "length": len(cyc),
+                "nodes": nodes_info,
+                "loop_delay_gt": loop_delay,
+                "period_gt": period_gt,
+                "inversions": inversions,
+                "is_oscillator": (inversions % 2 == 1) or any(n["type"] in ("observer", "repeater") for n in nodes_info),
+            }
+        )
+
+    loops.sort(key=lambda lp: (int(lp["period_gt"]), int(lp["length"])))
+    min_period_gt = min((int(lp["period_gt"]) for lp in loops), default=None)
+    return {
+        "has_loops": len(loops) > 0,
+        "loop_count": len(loops),
+        "loops": loops,
+        "min_period_gt": min_period_gt,
+    }
+
+
+_PISTON_IMMOVABLE_TYPES: Set[str] = {
+    "obsidian",
+    "crying_obsidian",
+    "bedrock",
+    "respawn_anchor",
+    "reinforced_deepslate",
+    "end_portal_frame",
+    "end_portal",
+    "end_gateway",
+    "nether_portal",
+    "command_block",
+    "repeating_command_block",
+    "chain_command_block",
+    "structure_block",
+    "jigsaw",
+    "barrier",
+    "light",
+    "spawner",
+    "mob_spawner",
+    "trial_spawner",
+    "vault",
+    "beacon",
+    "lodestone",
+    "budding_amethyst",
+    "enchanting_table",
+    "ender_chest",
+    "grindstone",
+    "anvil",
+    "chipped_anvil",
+    "damaged_anvil",
+    "piston_head",
+    "moving_piston",
+    "b36",
+}
+
+_PISTON_BE_IMMOVABLE_TYPES: Set[str] = {
+    "container",
+    "chest",
+    "trapped_chest",
+    "copper_chest",
+    "barrel",
+    "hopper",
+    "dropper",
+    "dispenser",
+    "crafter",
+    "furnace",
+    "blast_furnace",
+    "smoker",
+    "brewing_stand",
+    "lectern",
+    "jukebox",
+    "chiseled_bookshelf",
+    "decorated_pot",
+    "beehive",
+    "bee_nest",
+    "campfire",
+    "soul_campfire",
+    "shulker_box",
+    "shelf",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "sculk_catalyst",
+    "sculk_shrieker",
+    "daylight_detector",
+}
+
+_PISTON_BREAKABLE_TYPES: Set[str] = {
+    "air",
+    "water",
+    "lava",
+    "bubble_column",
+    "dust",
+    "torch",
+    "lever",
+    "button",
+    "repeater",
+    "comparator",
+    "tripwire",
+    "tripwire_hook",
+    "oak_pressure_plate",
+    "stone_pressure_plate",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+    "rail",
+    "powered_rail",
+    "detector_rail",
+    "activator_rail",
+    "snow",
+    "fire",
+    "soul_fire",
+    "carpet",
+    "white_carpet",
+    "open_eyeblossom",
+    "closed_eyeblossom",
+    "pale_hanging_moss",
+    "pink_petals",
+    "spore_blossom",
+    "resin_clump",
+    "melon_stem",
+    "pumpkin_stem",
+    "attached_melon_stem",
+    "attached_pumpkin_stem",
+    "turtle_egg",
+    "amethyst_cluster",
+    "small_amethyst_bud",
+    "medium_amethyst_bud",
+    "large_amethyst_bud",
+    "pointed_dripstone",
+    "big_dripleaf",
+    "big_dripleaf_stem",
+    "flower_pot",
+    "sugar_cane",
+    "wheat",
+    "carrots",
+    "potatoes",
+    "beetroots",
+}
+
+
+def _piston_block_category(blk: Optional[Dict[str, Any]], *, movable_be: bool = False) -> str:
+    """Return 'empty' | 'breakable' | 'immovable' | 'slime' | 'honey' | 'glazed' | 'solid'."""
+    if blk is None:
+        return "empty"
+    bt = str(blk.get("type") or "").strip().lower()
+    if bt in ("air", ""):
+        return "empty"
+    if bt in ("slime", "slime_block"):
+        return "slime"
+    if bt in ("honey", "honey_block"):
+        return "honey"
+    if bt == "glazed_terracotta" or bt.endswith("_glazed_terracotta"):
+        return "glazed"
+    if bt in ("piston", "sticky_piston"):
+        return "immovable" if bool(blk.get("extended")) else "solid"
+    if bt in _PISTON_IMMOVABLE_TYPES:
+        return "immovable"
+    if bt.endswith("_bed") or bt.endswith("_banner") or bt.endswith("_sign") or bt.endswith("_door"):
+        return "immovable"
+    if bt in _PISTON_BREAKABLE_TYPES or bt.endswith(("_button", "_pressure_plate", "_carpet", "_rail")):
+        return "breakable"
+    if bt in _PISTON_BE_IMMOVABLE_TYPES or bt.endswith(("_shulker_box", "_copper_chest", "_shelf")):
+        # Note: shulker boxes pop/break when pushed in vanilla Java; other BEs are immovable unless MBE enabled
+        if bt == "shulker_box" or bt.endswith("_shulker_box") or (bt == "container" and str(blk.get("kind") or "") == "shulker_box"):
+            return "breakable"
+        return "solid" if movable_be else "immovable"
+    return "solid"
+
+
+def check_piston_push_chains(circuit: Any, *, push_limit: int = 12) -> Dict[str, Any]:
+    """Static Mojang-exact BFS over slime/honey/solid push chains ahead of every piston.
+
+    Flags `push_limit_exceeded` (`> 12` blocks pushed) and `immovable_block` jams (e.g., obsidian,
+    bedrock, extended pistons, or non-movable block entities in the push/sticky chain).
+    Returns `{ok, piston_count, max_push_count, violation_count, violations, pistons}`.
+    """
+    c = _coerce_circuit_dict(circuit)
+    limit = max(1, int(push_limit))
+    env = c.get("environment") if isinstance(c.get("environment"), dict) else {}
+    ver_s = str(c.get("version") or "java_1_21_4").lower()
+    movable_be = bool(env.get("movable_block_entities")) or ver_s.startswith("bedrock")
+
+    pos_map: Dict[Pos, Dict[str, Any]] = {}
+    for b in c.get("blocks") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pos_map[(int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))] = b
+
+    pistons_out: List[Dict[str, Any]] = []
+    all_violations: List[Dict[str, Any]] = []
+
+    piston_positions = sorted(
+        p for p, b in pos_map.items() if str(b.get("type") or "").lower() in ("piston", "sticky_piston")
+    )
+
+    for ppos in piston_positions:
+        pblk = pos_map[ppos]
+        ptype = str(pblk.get("type") or "piston").lower()
+        fac = str(pblk.get("facing") or "east").lower()
+        dx, dy, dz = _DIR6_DELTA.get(fac, (1, 0, 0))
+        front = (ppos[0] + dx, ppos[1] + dy, ppos[2] + dz)
+
+        to_push: List[Pos] = []
+        visited: Set[Pos] = set()
+        immovable_hits: List[Tuple[Pos, str]] = []
+        seen_imm: Set[Pos] = set()
+        scan_cap = max(limit + 32, 64)
+
+        def _add_line(origin: Pos) -> None:
+            cur = origin
+            while len(to_push) < scan_cap:
+                if cur == ppos:
+                    if cur not in seen_imm:
+                        seen_imm.add(cur)
+                        immovable_hits.append((cur, ptype))
+                    return
+                if cur in visited:
+                    return
+                blk_c = pos_map.get(cur)
+                cat = _piston_block_category(blk_c, movable_be=movable_be)
+                if cat in ("empty", "breakable"):
+                    return
+                if cat == "immovable":
+                    if cur not in seen_imm:
+                        seen_imm.add(cur)
+                        immovable_hits.append((cur, _net_block_kind(blk_c or {})))
+                    return
+                visited.add(cur)
+                to_push.append(cur)
+                cur = (cur[0] + dx, cur[1] + dy, cur[2] + dz)
+
+        _add_line(front)
+        scan_idx = 0
+        while scan_idx < len(to_push) and len(to_push) < scan_cap:
+            cur_p = to_push[scan_idx]
+            scan_idx += 1
+            cur_cat = _piston_block_category(pos_map.get(cur_p), movable_be=movable_be)
+            if cur_cat not in ("slime", "honey"):
+                continue
+            for ndx, ndy, ndz in _DIR6_DELTA.values():
+                nb = (cur_p[0] + ndx, cur_p[1] + ndy, cur_p[2] + ndz)
+                if nb == ppos or nb in visited:
+                    continue
+                nb_blk = pos_map.get(nb)
+                nb_cat = _piston_block_category(nb_blk, movable_be=movable_be)
+                if nb_cat in ("empty", "breakable", "glazed"):
+                    continue
+                if (cur_cat == "slime" and nb_cat == "honey") or (cur_cat == "honey" and nb_cat == "slime"):
+                    continue
+                if nb_cat == "immovable":
+                    if nb not in seen_imm:
+                        seen_imm.add(nb)
+                        immovable_hits.append((nb, _net_block_kind(nb_blk or {})))
+                    continue
+                _add_line(nb)
+
+        p_viols: List[Dict[str, Any]] = []
+        for imm_p, imm_t in immovable_hits:
+            v_obj = {
+                "code": "immovable_block",
+                "piston_pos": [ppos[0], ppos[1], ppos[2]],
+                "facing": fac,
+                "blocker_pos": [imm_p[0], imm_p[1], imm_p[2]],
+                "blocker_type": imm_t,
+                "message": f"{ptype}@{ppos} facing {fac} jammed by immovable {imm_t}@{imm_p}",
+            }
+            p_viols.append(v_obj)
+            all_violations.append(v_obj)
+        if len(to_push) > limit:
+            v_obj = {
+                "code": "push_limit_exceeded",
+                "piston_pos": [ppos[0], ppos[1], ppos[2]],
+                "facing": fac,
+                "push_count": len(to_push),
+                "push_limit": limit,
+                "message": f"{ptype}@{ppos} facing {fac} push chain has {len(to_push)} blocks (exceeds limit of {limit})",
+            }
+            p_viols.append(v_obj)
+            all_violations.append(v_obj)
+
+        pistons_out.append(
+            {
+                "piston_pos": [ppos[0], ppos[1], ppos[2]],
+                "type": ptype,
+                "facing": fac,
+                "push_count": len(to_push),
+                "pushed_positions": [[p[0], p[1], p[2]] for p in to_push],
+                "ok": len(p_viols) == 0,
+                "violations": p_viols,
+            }
+        )
+
+    return {
+        "ok": len(all_violations) == 0,
+        "piston_count": len(pistons_out),
+        "max_push_count": max((int(p["push_count"]) for p in pistons_out), default=0),
+        "push_limit": limit,
+        "violation_count": len(all_violations),
+        "violations": all_violations,
+        "pistons": pistons_out,
+    }

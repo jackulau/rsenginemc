@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-17: 97 Templates (#65-#97),
+  // 18. Wave 7-18: 100 Templates (#65-#100),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 97, `Expected 97 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 100, `Expected 100 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1122,7 +1122,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 97, `Expected 97 templates in Wave 17 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1321,7 +1321,7 @@ async function main() {
 
   // 28. Wave 17: 97 Templates (#95 Spawner/Disc/Silverfish, #96 Frost Walker/Dripstone/Copper/Jukebox, #97 Nether/Piglin/Armadillo/Ghast/Phantom) + 5 Wave 17 RPCs in WASM!
   {
-    assert.equal(tpls.length, 97, `Expected 97 templates in Wave 17 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
 
     // #95 Spawner Cage, Skeleton Music Disc Drop, Charged Creeper Head Parity & Silverfish Swarm
     const spLab = eng.call('get_template', { name: 'spawner_disc_silverfish_arena' });
@@ -1396,6 +1396,70 @@ async function main() {
     eng.call('timeline_close', { timeline_id: tl97j.timeline_id });
     eng.call('timeline_close', { timeline_id: tl97b.timeline_id });
     console.log('[PASS] Suite 28: Wave 17 (97 Templates, Spawner/Disc/Silverfish, Frost Walker/Dripstone/Copper/Jukebox, Nether/Piglin/Armadillo/Ghast/Phantom + 5 RPCs) verified in WASM!');
+  }
+
+  // 29. Wave 18: 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 Nether ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT) + 5 Wave 18 RPCs in WASM!
+  {
+    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
+
+    // #98 Witch 85% Magic Res + Fire-Res Drink, Shulker Deflection/Peek/Levitation Bullet, Spider Cobweb/Climb & Candle-Cake RPC
+    const lab98 = eng.call('get_template', { name: 'witch_shulker_spider_combat_lab' });
+    const tl98 = eng.call('timeline_open', { circuit: lab98, version: 'java_1_21_4' });
+    const st98_0 = eng.call('timeline_state', { timeline_id: tl98.timeline_id });
+    const sh1 = (st98_0.entities || []).find(e => e.mob === 'shulker' && e.pos[0] < 8.5);
+    assert.ok(sh1, 'WASM #98 must have closed Shulker');
+    eng.call('timeline_edit_at', { timeline_id: tl98.timeline_id, gt: 0, action: { type: 'set_input', port: 'SPLASH_WITCH', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl98.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_SHULKER', value: 1 } });
+    const st98a = eng.call('timeline_step', { timeline_id: tl98.timeline_id, ticks: 75 });
+    assert.equal(st98a.outputs?.LEVITATION_HIT, 1, 'WASM #98 Open Shulker bullet must levitate Villager into Tripwire');
+    const pkRes = eng.call('timeline_set_shulker_peek', { timeline_id: tl98.timeline_id, entity_id: sh1.id, peek: 100 });
+    assert.equal(pkRes.ok, true, 'WASM #98 timeline_set_shulker_peek must succeed');
+    assert.equal(pkRes.peek, 100);
+    assert.equal(pkRes.armor_bonus, 0);
+    const cake1 = eng.call('timeline_eat_cake', { timeline_id: tl98.timeline_id, pos: [12, 1, 7] });
+    assert.equal(cake1.ok, true, 'WASM #98 timeline_eat_cake must succeed');
+    assert.equal(cake1.popped_candle, 'red_candle', `WASM #98 candle_cake must pop red_candle, got ${cake1.popped_candle}`);
+    assert.equal(cake1.comparator_signal, 12, `WASM #98 cake signal after 1st bite must be 12, got ${cake1.comparator_signal}`);
+    eng.call('timeline_close', { timeline_id: tl98.timeline_id });
+
+    // #99 ZombifiedPiglin 35x10x35 Anger Cascade, Blaze Volley & Snowball, Strider Lava-Walk vs Shivering
+    const lab99 = eng.call('get_template', { name: 'nether_gold_blaze_strider_farm' });
+    const tl99 = eng.call('timeline_open', { circuit: lab99, version: 'java_1_21_4' });
+    const st99_0 = eng.call('timeline_state', { timeline_id: tl99.timeline_id });
+    const zp0 = (st99_0.entities || []).find(e => e.mob === 'zombified_piglin');
+    assert.ok(zp0, 'WASM #99 must have ZombifiedPiglin');
+    const provRes = eng.call('timeline_provoke_zombified_piglins', { timeline_id: tl99.timeline_id, entity_id: zp0.id, anger_ticks: 600 });
+    assert.equal(provRes.ok, true, 'WASM #99 timeline_provoke_zombified_piglins must succeed');
+    assert.equal(provRes.angered_count, 3, `WASM #99 35x10x35 cascade must anger all 3 Zombified Piglins, got ${provRes.angered_count}`);
+    eng.call('timeline_edit_at', { timeline_id: tl99.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_SNOWBALL', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl99.timeline_id, gt: 0, action: { type: 'set_input', port: 'SPLASH_STRIDER', value: 1 } });
+    const st99a = eng.call('timeline_step', { timeline_id: tl99.timeline_id, ticks: 85 });
+    assert.equal(st99a.outputs?.STRIDER_WALK, 1, 'WASM #99 Lava Strider must walk over lava into Tripwire');
+    const blazeEnt = (st99a.entities || []).find(e => e.mob === 'blaze');
+    assert.ok(blazeEnt && blazeEnt.health <= 17.01, `WASM #99 Snowball must deal 3 HP to Blaze, got ${blazeEnt?.health}`);
+    eng.call('timeline_close', { timeline_id: tl99.timeline_id });
+
+    // #100 Milestone 100: Dolphin, Sniffer, Composter 1.21 Table, Enderman Block Pickup, Sand-Capped Underwater TNT
+    const lab100 = eng.call('get_template', { name: 'milestone_100_aquatic_sniffer_tnt_park' });
+    const tl100 = eng.call('timeline_open', { circuit: lab100, version: 'java_1_21_4' });
+    const st100_0 = eng.call('timeline_state', { timeline_id: tl100.timeline_id });
+    const emEnt = (st100_0.entities || []).find(e => e.mob === 'enderman');
+    assert.ok(emEnt, 'WASM #100 must have Enderman');
+    const emRes = eng.call('timeline_enderman_block', { timeline_id: tl100.timeline_id, entity_id: emEnt.id, action: 'pickup', pos: [6, 1, 6] });
+    assert.equal(emRes.ok, true, 'WASM #100 timeline_enderman_block pickup must succeed');
+    assert.equal(emRes.held_block, 'grass_block', `WASM #100 Enderman held_block must be grass_block, got ${emRes.held_block}`);
+    const compRes = eng.call('timeline_compost_item', { timeline_id: tl100.timeline_id, pos: [9, 1, 5], item: 'pumpkin_pie' });
+    assert.equal(compRes.ok, true, 'WASM #100 timeline_compost_item must succeed');
+    assert.equal(compRes.chance_pct, 100);
+    assert.ok(compRes.level >= 1, `WASM #100 pumpkin_pie must fill composter >= 1, got ${compRes.level}`);
+    eng.call('timeline_edit_at', { timeline_id: tl100.timeline_id, gt: 0, action: { type: 'set_input', port: 'BONEMEAL_REEF', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl100.timeline_id, gt: 0, action: { type: 'set_input', port: 'IGNITE_UW_TNT', value: 1 } });
+    const st100a = eng.call('timeline_step', { timeline_id: tl100.timeline_id, ticks: 105 });
+    assert.ok((st100a.outputs?.COMPOST_LEVEL ?? 0) >= 1, 'WASM #100 COMPOST_LEVEL must be >= 1');
+    const stoneLeft = (st100a.blocks || []).some(b => b.pos?.[0] === 14 && b.pos?.[1] === 1 && b.pos?.[2] === 2 && b.type === 'solid');
+    assert.equal(stoneLeft, false, 'WASM #100 Sand-capped underwater TNT must break Stone at (14,1,2)');
+    eng.call('timeline_close', { timeline_id: tl100.timeline_id });
+    console.log('[PASS] Suite 29: Wave 18 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT + 5 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

@@ -25,6 +25,11 @@ import {
   exportStructureNbtBytes,
   exportMcstructureBytes,
   exportMcfunctionText,
+  exportDatapackZipBytes,
+  parseDatapackZipBytes,
+  isDatapackZipBytes,
+  splitMcfunction,
+  buildWaterloggedSet,
   toMinecraftBlockstate,
   mergeCircuits,
 } from './nbt.js';
@@ -125,6 +130,9 @@ const TEMPLATE_LABELS = {
   spawner_disc_silverfish_arena: 'Mob Spawner, Skeleton Disc, Silverfish Infest & Cat Lab',
   frost_dripstone_copper_jukebox_lab: 'Frost Walker, Dripstone Cauldron, Copper Scrape & Jukebox Lab',
   nether_piglin_armadillo_ghast_arena: 'Piglin Gold Aggro, Armadillo Scute & Ghast Fireball Lab',
+  witch_shulker_spider_combat_lab: 'Witch Potion, Dyed Shulker & Cave Spider Combat Lab',
+  nether_gold_blaze_strider_farm: 'Nether Gold, Blaze & Cold Strider Farm',
+  milestone_100_aquatic_sniffer_tnt_park: 'Milestone 100: Aquatic, Sniffer & TNT Park',
 };
 
 function formatTemplateName(name) {
@@ -541,7 +549,11 @@ const state = {
   allVersions: [],
   diffScope: 'core',
   tplGalleryCat: 'all',
+  tplGalleryTag: 'all',
   tplGalleryQuery: '',
+  tplGalleryFocusIdx: -1,
+  tplFavorites: new Set(),
+  _tplMetaCache: new Map(),
   lastBenchRows: null,
   jitId: null,
   tool: 'interact',
@@ -1119,12 +1131,18 @@ function renderHistoryPopover() {
 }
 
 function syncUndoRedoButtons() {
-  const noUndo = state.undoStack.length === 0;
-  const noRedo = state.redoStack.length === 0;
+  const uLen = state.undoStack.length;
+  const rLen = state.redoStack.length;
+  const noUndo = uLen === 0;
+  const noRedo = rLen === 0;
   if ($('btnUndoBuild')) $('btnUndoBuild').disabled = noUndo;
   if ($('btnRedoBuild')) $('btnRedoBuild').disabled = noRedo;
   if ($('btnHistoryUndo')) $('btnHistoryUndo').disabled = noUndo;
   if ($('btnHistoryRedo')) $('btnHistoryRedo').disabled = noRedo;
+  if ($('mobileUndoBtn')) $('mobileUndoBtn').disabled = noUndo;
+  if ($('mobileRedoBtn')) $('mobileRedoBtn').disabled = noRedo;
+  if ($('mobileUndoCode')) $('mobileUndoCode').textContent = uLen ? `${uLen} · Ctrl+Z` : 'Ctrl+Z';
+  if ($('mobileRedoCode')) $('mobileRedoCode').textContent = rLen ? `${rLen} · Ctrl+Y` : 'Ctrl+Y';
   renderHistoryPopover();
 }
 
@@ -2957,9 +2975,112 @@ const waveform = {
       };
     }
     if ($('btnWaveCapture')) $('btnWaveCapture').onclick = guard(() => this.capture());
+    if ($('btnWaveVcd')) $('btnWaveVcd').onclick = guard(() => exportCurrentCircuit('vcd'));
     if ($('btnWaveClearPins')) $('btnWaveClearPins').onclick = () => this.clearPins();
   },
 };
+
+function vcdSignalId(index) {
+  let n = index | 0;
+  let id = '';
+  do {
+    id = String.fromCharCode(33 + (n % 94)) + id;
+    n = Math.floor(n / 94) - 1;
+  } while (n >= 0);
+  return id;
+}
+
+function buildWaveformVcdText(options = {}) {
+  const autoCapture = options.autoCapture !== false;
+  if (state.tlState && waveform.samples.size === 0) {
+    waveform.sample(state.tlState);
+  }
+  if (autoCapture && waveform.samples.size <= 1 && state.timelineId !== null && state.tlState) {
+    try { waveform.capture(); } catch {}
+  }
+  const channels = waveform.getChannels();
+  const sortedGts = Array.from(waveform.samples.keys()).sort((a, b) => a - b);
+  if (!sortedGts.length) sortedGts.push(state.tlState?.gt | 0);
+
+  const moduleName = fileBase(state.circuit?.name || 'rsenginemc_circuit').replace(/^[0-9]/, 'c_$&');
+  const usedRefs = new Set();
+  const defs = channels.map((ch, idx) => {
+    let analog = !!ch.analog;
+    if (!analog) {
+      for (let i = 0; i < sortedGts.length; i++) {
+        const v = waveform.samples.get(sortedGts[i])?.get(ch.key);
+        if (v !== undefined && (v > 1 || v < 0)) { analog = true; break; }
+      }
+    }
+    const width = analog ? 4 : 1;
+    const rawRef = String(ch.name || ch.label || ch.key || `sig_${idx}`).replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+|_+$/g, '') || `sig_${idx}`;
+    let ref = /^[0-9]/.test(rawRef) ? `s_${rawRef}` : rawRef;
+    if (usedRefs.has(ref)) {
+      let k = 2;
+      while (usedRefs.has(`${ref}_${k}`)) k++;
+      ref = `${ref}_${k}`;
+    }
+    usedRefs.add(ref);
+    return { key: ch.key, id: vcdSignalId(idx), width, ref };
+  });
+
+  const formatVcdVal = (val, width, id) => {
+    if (val === undefined || val === null || val < 0) {
+      return width === 1 ? `x${id}` : `bx ${id}`;
+    }
+    const n = val | 0;
+    if (width === 1) return `${n > 0 ? '1' : '0'}${id}`;
+    const clamped = Math.max(0, Math.min(15, n));
+    return `b${clamped.toString(2).padStart(width, '0')} ${id}`;
+  };
+
+  const lines = [
+    `$date ${new Date().toISOString()} $end`,
+    '$version RSEngineMC Studio 1.21.4 $end',
+    '$timescale 50ms $end',
+    `$scope module ${moduleName} $end`,
+  ];
+  for (let i = 0; i < defs.length; i++) {
+    const d = defs[i];
+    lines.push(`$var wire ${d.width} ${d.id} ${d.ref} $end`);
+  }
+  lines.push('$upscope $end');
+  lines.push('$enddefinitions $end');
+
+  const prevVals = new Map();
+  for (let gi = 0; gi < sortedGts.length; gi++) {
+    const gt = sortedGts[gi];
+    const row = waveform.samples.get(gt);
+    if (gi === 0) {
+      lines.push(`#${gt}`);
+      lines.push('$dumpvars');
+      for (let i = 0; i < defs.length; i++) {
+        const d = defs[i];
+        const v = row?.get(d.key);
+        const enc = formatVcdVal(v, d.width, d.id);
+        prevVals.set(d.key, enc);
+        lines.push(enc);
+      }
+      lines.push('$end');
+    } else {
+      const changes = [];
+      for (let i = 0; i < defs.length; i++) {
+        const d = defs[i];
+        const v = row?.get(d.key);
+        const enc = formatVcdVal(v, d.width, d.id);
+        if (prevVals.get(d.key) !== enc) {
+          prevVals.set(d.key, enc);
+          changes.push(enc);
+        }
+      }
+      if (changes.length) {
+        lines.push(`#${gt}`);
+        for (let ci = 0; ci < changes.length; ci++) lines.push(changes[ci]);
+      }
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
 
 function toggleWaveformUI() {
   waveform.setOpen(!waveform.open);
@@ -3471,6 +3592,22 @@ function renderBlockQuickActions(blk) {
       onclick: guard(() => callTimelineTriggerRpc('timeline_ring_bell', { pos: blk.pos }, `Rang Bell at (${fmtPos(blk.pos)})`)),
     }, 'Ring Bell'));
   }
+  if (bMcId === 'cake') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Eat 1 slice of Cake (increments bites 0..6, reducing comparator signal 14 -> 2 -> air)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_eat_cake', { pos: blk.pos }, `Ate Cake slice at (${fmtPos(blk.pos)})`)),
+    }, 'Eat Slice'));
+  }
+  if (bMcId === 'composter') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Insert compostable item into Composter (raises level 0..8 for comparator & bonemeal)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_compost_item', { pos: blk.pos, item: 'wheat' }, `Composted wheat at (${fmtPos(blk.pos)})`)),
+    }, 'Compost Item'));
+  }
   if (triggerBtns.length) {
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Trigger'),
@@ -3498,7 +3635,13 @@ function renderBlockQuickActions(blk) {
         class: 'sm',
         title: 'Throw Splash Weakness Potion at this block (prepares Zombie Villagers for Golden Apple cure)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'weakness', effect: 'weakness' }, `Threw Splash Weakness Potion at (${fmtPos(blk.pos)})`)),
-      }, 'Splash Weakness'))));
+      }, 'Splash Weakness'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Provoke nearby Zombified Piglins into pack aggro around this coordinate',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_provoke_zombified_piglins', { pos: blk.pos }, `Provoked Zombified Piglins near (${fmtPos(blk.pos)})`)),
+      }, 'Provoke Piglins'))));
 
   // Custom Port Binding UI for port-eligible blocks (Input/Output bind, rename, unbind)
   if (isPortEligibleBlock(blk)) {
@@ -4195,7 +4338,7 @@ function renderEntitiesList(entities, force = false) {
     } else if (entKind === 'item') {
       label = `${e.count || 1}x ${(e.item || 'item').replace(/_/g, ' ')}`;
       meta = `(${posTxt})`;
-    } else if (e.projectile || ['wind_charge', 'ender_pearl', 'trident', 'arrow', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'wither_skull', 'fishing_bobber', 'large_fireball', 'fireball'].includes(entKind)) {
+    } else if (e.projectile || ['wind_charge', 'ender_pearl', 'trident', 'arrow', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'wither_skull', 'fishing_bobber', 'large_fireball', 'fireball', 'shulker_bullet'].includes(entKind)) {
       label = (e.projectile || entKind).replace(/_/g, ' ');
       if (e.fireball_reflected || e.reflected) badges.push(h('span', { class: 'ent-badge hp' }, 'REFLECTED'));
       const pTag = e.potion || e.effect ? `${e.potion || e.effect} · ` : '';
@@ -4301,6 +4444,37 @@ function renderEntitiesList(entities, force = false) {
         title: 'Brush Armadillo to drop Armadillo Scute (-16 brush durability)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_brush_armadillo', { entity_id: e.id, brush_durability: 64 }, `Brushed Armadillo #${e.id} for Scute`)),
       }, 'Brush Scute'));
+    } else if (mobName === 'zombified_piglin') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Provoke Zombified Piglin and alert nearby pack within 32 blocks',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_provoke_zombified_piglins', { entity_id: e.id, pos: e.pos }, `Provoked Zombified Piglin #${e.id}`)),
+      }, 'Provoke Pack'));
+    } else if (mobName === 'shulker') {
+      for (const peekVal of [0, 30, 100]) {
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm mono',
+          title: `Set Shulker shell peek amount to ${peekVal} (0 = closed armored, 30 = peeking, 100 = full open)`,
+          onclick: guard(() => callTimelineTriggerRpc('timeline_set_shulker_peek', { entity_id: e.id, peek: peekVal }, `Set Shulker #${e.id} peek to ${peekVal}`)),
+        }, `Peek ${peekVal}`));
+      }
+    } else if (mobName === 'enderman') {
+      actBtns.push(
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Trigger Enderman block pickup from nearby pickable block',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_enderman_block', { entity_id: e.id, action: 'pickup', pos: state.selectedPos || undefined }, `Enderman #${e.id} block pickup`)),
+        }, 'Pick Up'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Trigger Enderman to place held block at target coordinate',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_enderman_block', { entity_id: e.id, action: 'place', pos: state.selectedPos || undefined }, `Enderman #${e.id} placed block`)),
+        }, 'Place Block'),
+      );
     }
     if (entKind === 'fishing_bobber') {
       actBtns.push(h('button', {
@@ -8611,11 +8785,24 @@ async function importPackFile(file) {
 async function importSchematicFile(file, { merge = false } = {}) {
   try {
     const lower = file.name.toLowerCase();
+    const buf = await file.arrayBuffer();
     if (lower.endsWith('.zip') || lower.endsWith('.jar')) {
+      if (isDatapackZipBytes(new Uint8Array(buf))) {
+        const parsedDp = await parseDatapackZipBytes(buf, file.name);
+        const circuit = merge && state.circuit
+          ? mergeCircuits({ ...state.circuit, blocks: state.tlState ? getBlocksArray() : state.circuit.blocks, inventories: state.tlState?.inventories || state.circuit.inventories }, parsedDp)
+          : parsedDp;
+        openFresh(circuit);
+        const sel = $('templateSelect');
+        sel.querySelector('option[value=""]')?.remove();
+        sel.prepend(h('option', { value: '', hidden: true }, circuit.name));
+        sel.value = '';
+        toast(`${merge ? 'Merged' : 'Imported'} datapack ${file.name} (${plural(circuit.blocks.length, 'block')})`, 3800);
+        return;
+      }
       await importPackFile(file);
       return;
     }
-    const buf = await file.arrayBuffer();
     const parsed = await parseAnySchematicFile(file.name, buf);
     const circuit = merge && state.circuit
       ? mergeCircuits({ ...state.circuit, blocks: state.tlState ? getBlocksArray() : state.circuit.blocks, inventories: state.tlState?.inventories || state.circuit.inventories }, parsed)
@@ -8894,6 +9081,20 @@ async function exportCurrentCircuit(fmt) {
     toast(`Exported ${repName}`);
     return;
   }
+  if (fmt === 'datapack') {
+    const dpBytes = await exportDatapackZipBytes(liveCircuit, { namespace: 'rsenginemc' });
+    const dpName = `${fileBase(liveCircuit.name)}_datapack.zip`;
+    downloadBlob(new Blob([dpBytes], { type: 'application/zip' }), dpName);
+    toast(`Exported ${dpName}`);
+    return;
+  }
+  if (fmt === 'vcd') {
+    const vcdText = buildWaveformVcdText({ autoCapture: true });
+    const vcdName = `${fileBase(liveCircuit.name)}.vcd`;
+    downloadBlob(new Blob([vcdText], { type: 'text/plain;charset=utf-8' }), vcdName);
+    toast(`Exported ${vcdName}`);
+    return;
+  }
   const ext = fmt === 'schem3' ? 'schem' : fmt;
   const filename = `${fileBase(liveCircuit.name)}${fmt === 'schem3' ? '_v3' : ''}.${ext}`;
   if (fmt === 'litematic') {
@@ -8978,6 +9179,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
@@ -8995,6 +9197,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
@@ -9012,6 +9215,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall',
     'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
@@ -9069,6 +9273,74 @@ function updateDynamicUiCounts() {
   }
 }
 
+const TPL_FAV_STORAGE_KEY = 'rsenginemc_tpl_favorites_v1';
+
+function loadTemplateFavorites() {
+  try {
+    const raw = localStorage.getItem(TPL_FAV_STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    state.tplFavorites = new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    state.tplFavorites = new Set();
+  }
+}
+
+function saveTemplateFavorites() {
+  try {
+    localStorage.setItem(TPL_FAV_STORAGE_KEY, JSON.stringify(Array.from(state.tplFavorites)));
+  } catch {}
+}
+
+function toggleTemplateFavorite(name) {
+  if (!name) return false;
+  let added = false;
+  if (state.tplFavorites.has(name)) {
+    state.tplFavorites.delete(name);
+  } else {
+    state.tplFavorites.add(name);
+    added = true;
+  }
+  saveTemplateFavorites();
+  renderTemplateGallery();
+  return added;
+}
+
+function ensureTemplateMetaCache() {
+  if (!state.engine || !state.allTemplates?.length) return;
+  for (let i = 0; i < state.allTemplates.length; i++) {
+    const name = state.allTemplates[i]?.name;
+    if (!name || state._tplMetaCache.has(name)) continue;
+    try {
+      const c = state.engine.call('get_template', { name });
+      state._tplMetaCache.set(name, {
+        blk: Array.isArray(c?.blocks) ? c.blocks.length : 0,
+        io: (Array.isArray(c?.inputs) ? c.inputs.length : 0) + (Array.isArray(c?.outputs) ? c.outputs.length : 0),
+        ent: Array.isArray(c?.entities) ? c.entities.length : 0,
+      });
+    } catch {
+      state._tplMetaCache.set(name, { blk: 0, io: 0, ent: 0 });
+    }
+  }
+}
+
+function classifyTemplateTags(t) {
+  const name = String(t?.name || '');
+  const text = `${name} ${formatTemplateName(name)} ${t?.description || ''}`.toLowerCase();
+  const tags = new Set();
+  if (/piston|jeb|spiral|door|dpe|flying|slime|honey|quarry|bolt|tape|bud|qc_|duper|extender|pusher|cobble|tree_farm|gravity/.test(text)) tags.add('piston');
+  if (/sculk|warden|catalyst|calibrat/.test(text)) tags.add('sculk');
+  if (/copper|bulb|lightning|patina|shelf|golem|trial|vault/.test(text)) tags.add('copper');
+  if (/nether|piglin|ghast|blaze|strider|hoglin|wither|anchor|basalt|lava|barter|portal/.test(text)) tags.add('nether');
+  if (/farm|arena|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic/.test(text)) tags.add('mob_farm');
+  if (/villager|trading|raid|bell|cure|gossip/.test(text)) tags.add('villager');
+  if (/minecart|rail|cart|boat|station|smelter|unloader|rollercoaster|highway|ice/.test(text)) tags.add('minecart');
+  if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|enchant|signal/.test(text)) tags.add('analog');
+  if (/zero_tick|0-tick|0-gt|instant|wallstone|leafstone/.test(text)) tags.add('zero_tick');
+  const meta = state._tplMetaCache.get(name);
+  if (meta && meta.ent > 0 && /mob|farm|arena|lab|park/.test(text)) tags.add('mob_farm');
+  return tags;
+}
+
 function classifyTemplate(name) {
   if (GALLERY_CATS.world.has(name)) return 'World Logic';
   if (GALLERY_CATS.farms.has(name)) return 'Farms';
@@ -9077,11 +9349,34 @@ function classifyTemplate(name) {
   return 'Logic';
 }
 
+function applyTemplateGalleryFocus(idx) {
+  const grid = $('tplGalleryGrid');
+  if (!grid) return;
+  const cards = grid.querySelectorAll('.tpl-card');
+  if (!cards.length) { state.tplGalleryFocusIdx = -1; return; }
+  const clamped = Math.max(0, Math.min(cards.length - 1, idx));
+  state.tplGalleryFocusIdx = clamped;
+  for (let i = 0; i < cards.length; i++) {
+    cards[i].classList.toggle('kbd-focus', i === clamped);
+  }
+  cards[clamped].scrollIntoView({ block: 'nearest' });
+}
+
+function loadTemplateFromGalleryCard(name) {
+  $('templateGalleryModal')?.close();
+  const sel = $('templateSelect');
+  if (sel) {
+    sel.value = name;
+    sel.dispatchEvent(new Event('change'));
+  }
+}
+
 function renderTemplateGallery() {
   const grid = $('tplGalleryGrid');
   if (!grid) return;
   const q = state.tplGalleryQuery.trim().toLowerCase();
   const cat = state.tplGalleryCat;
+  const tag = state.tplGalleryTag || 'all';
   const all = [
     ...state.allTemplates,
     { name: '__blank__', description: 'Start from an empty 7×7 smooth stone platform and build freely.' },
@@ -9092,32 +9387,76 @@ function renderTemplateGallery() {
     if (cat === 'farms' && !GALLERY_CATS.farms.has(t.name)) return false;
     if (cat === 'storage' && !GALLERY_CATS.storage.has(t.name)) return false;
     if (cat === 'logic' && (GALLERY_CATS.world.has(t.name) || GALLERY_CATS.farms.has(t.name) || GALLERY_CATS.storage.has(t.name))) return false;
+    if (tag === 'favorites') {
+      if (!state.tplFavorites.has(t.name)) return false;
+    } else if (tag !== 'all') {
+      if (t.name === '__blank__' || !classifyTemplateTags(t).has(tag)) return false;
+    }
     if (!q) return true;
     const lbl = formatTemplateName(t.name).toLowerCase();
     return lbl.includes(q) || t.name.toLowerCase().includes(q) || (t.description || '').toLowerCase().includes(q);
   });
-  $('tplGalleryCount').textContent = `${filtered.length} / ${state.allTemplates.length} templates`;
+  const tplFilteredCnt = filtered.filter((t) => t.name !== '__blank__').length;
+  $('tplGalleryCount').textContent = `${tplFilteredCnt} / ${state.allTemplates.length} templates`;
   if (!filtered.length) {
-    grid.replaceChildren(h('div', { class: 'bb-empty' }, `No templates match "${state.tplGalleryQuery}".`));
+    state.tplGalleryFocusIdx = -1;
+    const emptyMsg = tag === 'favorites' && !q
+      ? 'No favorite templates yet. Click the star on any template card to pin it.'
+      : `No templates match "${state.tplGalleryQuery || tag}".`;
+    grid.replaceChildren(h('div', { class: 'bb-empty' }, emptyMsg));
     return;
   }
   const curName = state.circuit?.name;
-  grid.replaceChildren(...filtered.map((t) => h('button', {
-    class: `tpl-card${t.name === curName ? ' active' : ''}`,
-    onclick: guard(() => {
-      $('templateGalleryModal').close();
-      $('templateSelect').value = t.name;
-      $('templateSelect').dispatchEvent(new Event('change'));
-    }),
-  },
-  h('span', { class: 'tpl-card-cat' }, t.name === '__blank__' ? 'Blank' : classifyTemplate(t.name)),
-  h('span', { class: 'tpl-card-name' }, formatTemplateName(t.name)),
-  h('span', { class: 'tpl-card-desc' }, t.description || t.name))));
+  if (state.tplGalleryFocusIdx >= filtered.length) state.tplGalleryFocusIdx = 0;
+  grid.replaceChildren(...filtered.map((t, idx) => {
+    const isFav = state.tplFavorites.has(t.name);
+    const meta = t.name === '__blank__'
+      ? { blk: 49, io: 0, ent: 0 }
+      : (state._tplMetaCache.get(t.name) || null);
+    const favBtn = h('button', {
+      type: 'button',
+      class: 'tpl-fav-btn',
+      'aria-pressed': String(isFav),
+      'aria-label': `${isFav ? 'Remove' : 'Add'} ${formatTemplateName(t.name)} ${isFav ? 'from' : 'to'} favorites`,
+      title: isFav ? 'Remove from favorites' : 'Pin to favorites',
+      onclick: (ev) => {
+        ev.stopPropagation();
+        toggleTemplateFavorite(t.name);
+      },
+    }, icon(isFav ? 'star-fill' : 'star', 'i i-sm'));
+    const pills = meta
+      ? h('span', { class: 'tpl-card-pills' },
+          h('span', { class: 'tpl-pill' }, `BLK ${meta.blk}`),
+          h('span', { class: 'tpl-pill' }, `I/O ${meta.io}`),
+          h('span', { class: 'tpl-pill' }, `ENT ${meta.ent}`))
+      : null;
+    return h('div', {
+      role: 'button',
+      tabindex: '0',
+      'data-tpl-name': t.name,
+      class: `tpl-card${t.name === curName ? ' active' : ''}${idx === state.tplGalleryFocusIdx ? ' kbd-focus' : ''}`,
+      onclick: guard(() => loadTemplateFromGalleryCard(t.name)),
+      onkeydown: (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          guard(() => loadTemplateFromGalleryCard(t.name))();
+        }
+      },
+    },
+    h('span', { class: 'tpl-card-head' },
+      h('span', { class: 'tpl-card-cat' }, t.name === '__blank__' ? 'Blank' : classifyTemplate(t.name)),
+      favBtn),
+    h('span', { class: 'tpl-card-name' }, formatTemplateName(t.name)),
+    h('span', { class: 'tpl-card-desc' }, t.description || t.name),
+    pills);
+  }));
 }
 
 function openTemplateGallery() {
   const dlg = $('templateGalleryModal');
   if (!dlg) return;
+  ensureTemplateMetaCache();
+  state.tplGalleryFocusIdx = 0;
   renderTemplateGallery();
   if (!dlg.open) dlg.showModal();
   if (!window.matchMedia('(pointer: coarse)').matches) {
@@ -9347,6 +9686,8 @@ function wireTopbar() {
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
         else if (act === 'export-mcstructure') await exportCurrentCircuit('mcstructure');
+        else if (act === 'export-datapack') await exportCurrentCircuit('datapack');
+        else if (act === 'export-vcd') await exportCurrentCircuit('vcd');
         else if (act === 'export-blueprint') await exportCurrentCircuit('blueprint_png');
         else if (act === 'export-html-report') await exportCurrentCircuit('html_report');
         else if (act === 'export-json') await exportCurrentCircuit('json');
@@ -9373,6 +9714,7 @@ function wireTopbar() {
           setEnvMode(envOrder[(idx + 1) % envOrder.length]);
         } else if (act === 'light-overlay') await toggleLightOverlayUI();
         else if (act === 'subtick-overlay') toggleSubtickOverlayUI();
+        else if (act === 'signal-labels') toggleSignalLabelsHud();
         else if (act === 'waveform') toggleWaveformUI();
         else if (act === 'bench') openBenchModal();
         else if (act === 'theme') toggleUiTheme();
@@ -9404,12 +9746,60 @@ function wireTopbar() {
     for (const btn of $('tplGalleryCats').querySelectorAll('button')) {
       btn.onclick = () => {
         state.tplGalleryCat = btn.dataset.cat;
+        state.tplGalleryFocusIdx = 0;
         for (const b of $('tplGalleryCats').querySelectorAll('button')) {
           b.setAttribute('aria-selected', String(b === btn));
         }
         renderTemplateGallery();
       };
     }
+  }
+  if ($('tplGalleryTags')) {
+    for (const btn of $('tplGalleryTags').querySelectorAll('button')) {
+      btn.onclick = () => {
+        state.tplGalleryTag = btn.dataset.tag || 'all';
+        state.tplGalleryFocusIdx = 0;
+        for (const b of $('tplGalleryTags').querySelectorAll('button')) {
+          b.setAttribute('aria-pressed', String(b === btn));
+        }
+        renderTemplateGallery();
+      };
+    }
+  }
+  if ($('templateGalleryModal')) {
+    $('templateGalleryModal').addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) return;
+      const grid = $('tplGalleryGrid');
+      if (!grid) return;
+      const cards = Array.from(grid.querySelectorAll('.tpl-card'));
+      if (!cards.length) return;
+      const inSearch = document.activeElement === $('tplGallerySearch');
+      if (inSearch && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+      if (e.key === 'Enter') {
+        if (document.activeElement?.classList?.contains('tpl-fav-btn')) return;
+        const idx = state.tplGalleryFocusIdx >= 0 ? state.tplGalleryFocusIdx : 0;
+        const target = cards[idx];
+        if (target?.dataset?.tplName) {
+          e.preventDefault();
+          guard(() => loadTemplateFromGalleryCard(target.dataset.tplName))();
+        }
+        return;
+      }
+      e.preventDefault();
+      let cols = 1;
+      if (cards.length > 1) {
+        const top0 = cards[0].offsetTop;
+        let c = 1;
+        while (c < cards.length && Math.abs(cards[c].offsetTop - top0) < 4) c++;
+        cols = Math.max(1, c);
+      }
+      let nextIdx = state.tplGalleryFocusIdx < 0 ? 0 : state.tplGalleryFocusIdx;
+      if (e.key === 'ArrowRight') nextIdx += 1;
+      else if (e.key === 'ArrowLeft') nextIdx -= 1;
+      else if (e.key === 'ArrowDown') nextIdx += inSearch && state.tplGalleryFocusIdx < 0 ? 0 : cols;
+      else if (e.key === 'ArrowUp') nextIdx -= cols;
+      applyTemplateGalleryFocus(nextIdx);
+    });
   }
 
   if ($('btnCloseBenchModal')) $('btnCloseBenchModal').onclick = () => $('benchModal').close();
@@ -9543,6 +9933,9 @@ function wireViewport() {
       selectTab($('tabbtn-ai'));
       await runVersionDiff();
     });
+  }
+  if ($('btnHudSignalLabels')) {
+    $('btnHudSignalLabels').onclick = () => toggleSignalLabelsHud();
   }
 
   // 1,090-Block Searchable Creative Browser
@@ -9923,7 +10316,7 @@ function wireInspector() {
       let vel = [0, 0, 0];
       const look = state.renderer?.getHorizontalLookFacing() || 'east';
       const fwdDir = { east: [1, 0, 0], west: [-1, 0, 0], south: [0, 0, 1], north: [0, 0, -1] }[look] || [1, 0, 0];
-      if (et === 'wind_charge' || et === 'wither_skull' || et === 'large_fireball') {
+      if (et === 'wind_charge' || et === 'wither_skull' || et === 'large_fireball' || et === 'shulker_bullet') {
         vel = [fwdDir[0] * 0.8, 0, fwdDir[2] * 0.8];
         spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.4, targetPos[2] + 0.5];
       } else if (et === 'arrow' || et === 'trident') {
@@ -10189,7 +10582,10 @@ function wireCamera() {
   for (const id of ['cutMinY', 'cutMaxY', 'opSolid', 'opContainer', 'opRedstone']) {
     $(id).oninput = scheduleXray;
   }
-  $('chkSignalLabels').onchange = scheduleXray;
+  $('chkSignalLabels').onchange = (e) => {
+    syncSignalLabelsUi();
+    scheduleXray(e);
+  };
   if ($('btnQuickXrayCard')) $('btnQuickXrayCard').onclick = guard(toggleQuickXray);
   if ($('heatmapModeGroup')) {
     for (const btn of $('heatmapModeGroup').querySelectorAll('button')) {
@@ -10213,6 +10609,7 @@ function wireCamera() {
     $('cutMaxY').value = $('cutMaxY').max;
     for (const id of ['opSolid', 'opContainer', 'opRedstone']) $(id).value = 100;
     $('chkSignalLabels').checked = false;
+    syncSignalLabelsUi();
     state.sliceHud.cut = { x: null, y: null, z: null };
     state.sliceHud.flip = { x: false, y: false, z: false };
     state.renderer.xray.minX = -Infinity;
@@ -10451,8 +10848,12 @@ function wireKeyboard() {
       e.preventDefault();
       e.stopPropagation();
       state.renderer?.keysDown?.delete('KeyS');
-      setTool('select');
-      toast('Region Select: click Corner A then Corner B', 1800);
+      if (e.shiftKey) {
+        toggleSignalLabelsHud();
+      } else {
+        setTool('select');
+        toast('Region Select: click Corner A then Corner B', 1800);
+      }
     } else if (e.code === 'KeyV') {
       e.preventDefault();
       guard(toggleQuickXray)();
@@ -10508,7 +10909,24 @@ function wireKeyboard() {
   document.addEventListener('change', release('select, input[type="range"]'));
 }
 
+function syncSignalLabelsUi() {
+  const on = !!$('chkSignalLabels')?.checked;
+  if ($('btnHudSignalLabels')) $('btnHudSignalLabels').setAttribute('aria-pressed', String(on));
+  return on;
+}
+
+function toggleSignalLabelsHud(force) {
+  const chk = $('chkSignalLabels');
+  const next = typeof force === 'boolean' ? force : !(chk ? chk.checked : !!state.renderer?.xray?.showSignalLabels);
+  if (chk) chk.checked = next;
+  syncSignalLabelsUi();
+  state.renderer?.setXray({ showSignalLabels: next });
+  toast(next ? '3D Signal Strength & Block Badges: ON' : '3D Signal Strength & Block Badges: OFF', 1800);
+  return next;
+}
+
 function wireUI() {
+  loadTemplateFavorites();
   try {
     const savedTheme = localStorage.getItem('rsenginemc_theme');
     if (savedTheme === 'light' || savedTheme === 'dark') applyUiTheme(savedTheme, false);
@@ -10519,6 +10937,8 @@ function wireUI() {
   wireInspector();
   wireCamera();
   wireKeyboard();
+  syncSignalLabelsUi();
+  syncUndoRedoButtons();
   if (window.innerWidth <= 768 || window.matchMedia('(max-width: 900px)').matches) setPanelVisible(false);
 }
 
@@ -10616,6 +11036,19 @@ async function boot() {
       getChunkFootprint,
       snapToChunkOrigin,
       nudgeBuildFootprint,
+      buildWaveformVcdText,
+      exportDatapackZipBytes,
+      parseDatapackZipBytes,
+      isDatapackZipBytes,
+      splitMcfunction,
+      buildWaterloggedSet,
+      toggleSignalLabelsHud,
+      exportCurrentCircuit,
+      openFresh,
+      renderTemplateGallery,
+      classifyTemplateTags,
+      toggleTemplateFavorite,
+      syncSliceHudUi,
     };
     state.renderer.resize();
 
@@ -12158,6 +12591,7 @@ function syncSliceHudUi() {
   const sliderVal = cutVal !== null && cutVal !== undefined ? cutVal : (flipped ? bMin : bMax);
 
   if (hud) hud.hidden = !s.open;
+  document.body.classList.toggle('slice-hud-open', !!s.open);
   if ($('btnSliceHud')) $('btnSliceHud').setAttribute('aria-pressed', String(!!s.open));
   if ($('sliceAxisGroup')) {
     for (const btn of $('sliceAxisGroup').querySelectorAll('button')) {
@@ -12758,6 +13192,7 @@ function buildCommandPaletteCatalog() {
   add('view:xray', 'View', 'Toggle Quick X-Ray Solid Opacity', 'See redstone through solid blocks', 'V', () => toggleQuickXray());
   add('view:light', 'View', 'Toggle 3D Light & Spawn Overlay', 'Inspect block/sky light & dark spots', 'L', () => toggleLightOverlayUI());
   add('view:subtick', 'View', 'Toggle 3D Sub-Tick Order Overlay', 'Visualize update-order numbers in 3D', 'O', () => toggleSubtickOverlayUI());
+  add('view:signalLabels', 'View', 'Toggle 3D Signal Strength & Block Badges (SS)', 'Show live SS, repeater delay, hopper/jukebox/lectern badges', 'Shift+S', () => toggleSignalLabelsHud());
   add('view:waveform', 'View', 'Toggle Signal Waveform Drawer', 'Inspect port timing diagrams', 'G', () => toggleWaveformUI());
   add('view:chunks', 'View', 'Toggle 16x16 Chunk Borders', 'Show chunk boundaries & slime chunks', '', () => setChunkBordersVisible(!state.chunkBordersVisible));
   add('view:heatCycle', 'View', 'Heatmap: Cycle Mode (Off / Signal / Activity)', 'Toggle 3D viewport heatmap legend', 'Shift+H', () => cycleHeatmapMode());
@@ -12843,6 +13278,8 @@ function buildCommandPaletteCatalog() {
     ['nbt', 'Export Vanilla Structure (.nbt)', 'Structure block NBT'],
     ['mcstructure', 'Export Bedrock Structure (.mcstructure)', 'Bedrock little-endian NBT'],
     ['mcfunction', 'Export Commands (.mcfunction)', 'Relative setblock command list'],
+    ['datapack', 'Export Minecraft 1.21.4 Datapack (.zip)', 'Packaged structure + place/clear mcfunction ZIP'],
+    ['vcd', 'Export Waveform Value Change Dump (.vcd)', 'IEEE 1364 standard Value Change Dump'],
     ['blueprint_png', 'Export 6-Angle Blueprint (.png)', 'Orthographic & iso engineering sheet'],
     ['json', 'Export RSEngineMC JSON (.json)', 'Full circuit & port definition'],
     ['share', 'Copy Shareable Permalink URL', 'Compressed URL hash'],

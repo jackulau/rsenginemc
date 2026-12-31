@@ -1142,6 +1142,42 @@ def _sanitize_datapack_id(raw: Any, fallback: str) -> str:
     return s or fallback
 
 
+_DATAPACK_PACK_FORMAT_MAP: Dict[str, int] = {
+    "1.21": 48,
+    "1.21.0": 48,
+    "1.21.1": 48,
+    "1.21.2": 57,
+    "1.21.3": 57,
+    "1.21.4": 61,
+    "1.21.5": 71,
+    "1.21.6": 80,
+    "1.21.7": 81,
+    "1.21.8": 81,
+    "1.21.9": 88,
+    "1.21.10": 88,
+    "1.21.11": 94,
+    "26.1": 94,
+}
+
+
+def resolve_datapack_pack_format(mc_version: str = "1.21.4") -> int:
+    """Map a Minecraft Java version string (e.g. '1.21', '1.21.2', '1.21.4', '1.21.5', 'java_1_21_4') to its exact pack_format."""
+    raw = str(mc_version or "1.21.4").strip().lower()
+    if raw.isdigit():
+        return int(raw)
+    norm = raw.replace("-", ".").replace("_", ".")
+    if norm.startswith("java."):
+        norm = norm[5:]
+    if norm.startswith("v") and len(norm) > 1 and norm[1].isdigit():
+        norm = norm[1:]
+    if norm in _DATAPACK_PACK_FORMAT_MAP:
+        return _DATAPACK_PACK_FORMAT_MAP[norm]
+    raise ValueError(
+        f"Unsupported datapack mc_version '{mc_version}'. "
+        f"Supported versions: {', '.join(sorted(_DATAPACK_PACK_FORMAT_MAP.keys()))}."
+    )
+
+
 def export_datapack(
     circuit: Any,
     out_zip_path: str | Path,
@@ -1152,20 +1188,24 @@ def export_datapack(
     clear_area: bool = True,
     max_commands_per_file: int = 60000,
     structure_name: Optional[str] = None,
+    mc_version: str = "1.21.4",
+    load_tag: bool = False,
 ) -> Path:
-    """Build a drop-in Minecraft Java 1.21.4 Datapack `.zip` (pure stdlib `zipfile`).
+    """Build a drop-in Minecraft Java 1.21+ Datapack `.zip` (pure stdlib `zipfile`).
 
     Contents:
-      - `pack.mcmeta` (`pack_format: 61` for Minecraft Java 1.21.4)
+      - `pack.mcmeta` (`pack_format` mapped from `mc_version`: 48 for 1.21, 57 for 1.21.2, 61 for 1.21.4, 71 for 1.21.5)
       - `data/<ns>/function/build.mcfunction` (auto-splitting into `part_00.mcfunction`,
         `part_01.mcfunction`, ... whenever commands exceed `max_commands_per_file=60000`
         to stay safely under vanilla `maxCommandChainLength=65536`)
       - `data/<ns>/function/clear.mcfunction` (chunked <= 32,768 air-clear `/fill` commands)
       - `data/<ns>/function/reset_inputs.mcfunction` (resets all circuit input ports to 0/OFF)
-      - `data/<ns>/structure/<name>.nbt` (lossless Java 1.21.4 Structure `.nbt`)
+      - `data/<ns>/structure/<name>.nbt` (lossless Java 1.21+ Structure `.nbt`)
+      - Optional `data/minecraft/tags/function/load.json` when `load_tag=True`
     """
     from .schematics import save_structure_nbt
 
+    pack_format = resolve_datapack_pack_format(mc_version)
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
     ns = _sanitize_datapack_id(namespace, "rsforge")
     raw_name = structure_name if structure_name is not None else c_dict.get("name", "circuit")
@@ -1256,7 +1296,7 @@ def export_datapack(
     pack_mcmeta = json.dumps(
         {
             "pack": {
-                "pack_format": 61,
+                "pack_format": pack_format,
                 "description": f"RSEngineMC Datapack: {c_dict.get('name', struct_name)} ({len(blocks)} blocks)",
             }
         },
@@ -1282,6 +1322,9 @@ def export_datapack(
         zf.writestr(f"data/{ns}/function/clear.mcfunction", clear_mcf.encode("utf-8"))
         zf.writestr(f"data/{ns}/function/reset_inputs.mcfunction", reset_mcf.encode("utf-8"))
         zf.writestr(f"data/{ns}/structure/{struct_name}.nbt", nbt_bytes)
+        if load_tag:
+            load_tag_json = json.dumps({"values": [f"{ns}:build"]}, indent=2) + "\n"
+            zf.writestr("data/minecraft/tags/function/load.json", load_tag_json.encode("utf-8"))
 
     return out_path
 
@@ -1697,7 +1740,7 @@ def export_html_report(circuit: Any, path: str | Path, **kwargs: Any) -> Path:
 
 
 def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) -> Path:
-    """Unified exporter supporting litematic, schem/schem_v2/schem_v3, mcstructure, nbt, mcfunction, svg, html, report/html_report, and json."""
+    """Unified exporter supporting litematic, schem/schem_v2/schem_v3, mcstructure, nbt, mcfunction, datapack/zip, vcd, svg, html, report/html_report, and json."""
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit)
     fmt_low = str(fmt or "").strip().lower()
     out = Path(out_path)
@@ -1764,11 +1807,83 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
             clear_area=bool(kwargs.get("clear_area", True)),
             max_commands_per_file=int(kwargs.get("max_commands_per_file", 60000)),
             structure_name=kwargs.get("structure_name"),
+            mc_version=str(kwargs.get("mc_version", "1.21.4")),
+            load_tag=bool(kwargs.get("load_tag", False)),
         )
+    if fmt_low == "vcd":
+        from .dsl import export_vcd
+
+        wf = kwargs.get("waveform")
+        if wf is None:
+            if isinstance(c_dict.get("channels"), dict):
+                wf = c_dict
+            else:
+                eng_arg = kwargs.get("engine")
+                sim_ticks = int(kwargs.get("ticks", 20))
+                sim_actions = kwargs.get("actions")
+                sim_version = kwargs.get("version") or c_dict.get("version")
+                sim_ports = kwargs.get("ports")
+                sim_seed = kwargs.get("world_seed")
+                if eng_arg is not None:
+                    from .mcp_server import RedstoneMcpServer
+
+                    srv_tmp = RedstoneMcpServer(mode="code", engine=eng_arg)
+                    try:
+                        wf = srv_tmp._rs_api.timeline.waveform(
+                            c_dict,
+                            ticks=sim_ticks,
+                            actions=sim_actions,
+                            ports=sim_ports,
+                            include_subticks=False,
+                            version=sim_version,
+                            world_seed=sim_seed,
+                        )
+                    finally:
+                        srv_tmp.close()
+                else:
+                    from .client import RedstoneEngine, default_binary_path
+
+                    if default_binary_path().exists():
+                        with RedstoneEngine() as _eng:
+                            from .mcp_server import RedstoneMcpServer
+
+                            srv_tmp = RedstoneMcpServer(mode="code", engine=_eng)
+                            try:
+                                wf = srv_tmp._rs_api.timeline.waveform(
+                                    c_dict,
+                                    ticks=sim_ticks,
+                                    actions=sim_actions,
+                                    ports=sim_ports,
+                                    include_subticks=False,
+                                    version=sim_version,
+                                    world_seed=sim_seed,
+                                )
+                            finally:
+                                srv_tmp.close()
+                    else:
+                        # Pure-offline fallback waveform from circuit port definitions
+                        ch_map: Dict[str, List[int]] = {}
+                        analog_chs: List[str] = []
+                        for plist in (c_dict.get("inputs") or [], c_dict.get("outputs") or []):
+                            for pt in plist:
+                                if isinstance(pt, dict) and pt.get("name"):
+                                    pname = str(pt["name"])
+                                    ch_map.setdefault(pname, [0] * (sim_ticks + 1))
+                                    if str(pt.get("kind") or "") == "analog" and pname not in analog_chs:
+                                        analog_chs.append(pname)
+                        wf = {
+                            "circuit": str(c_dict.get("name") or "rsforge_circuit"),
+                            "ticks": sim_ticks,
+                            "gt_range": [0, sim_ticks],
+                            "channels": ch_map,
+                            "analog_channels": analog_chs,
+                        }
+        export_vcd(wf, output_path=out, timescale=str(kwargs.get("timescale", "50ms")))
+        return out
     if fmt_low == "json":
         out.write_text(json.dumps(c_dict, indent=2), encoding="utf-8")
         return out
     raise ValueError(
         f"Unsupported export format '{fmt}'. Expected one of: litematic, schem, schem_v2, schem_v3, "
-        "mcstructure, nbt, mcfunction, datapack, zip, svg, html, report, html_report, json."
+        "mcstructure, nbt, mcfunction, datapack, zip, vcd, svg, html, report, html_report, json."
     )

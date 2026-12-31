@@ -1064,10 +1064,18 @@ fn try_verify_direct_flat16_prog(
     let fv_ok = flat_vecs.filter(|fv| fv.n_in == n_in && fv.n_out == n_out && fv.rows.len() == len);
 
     // Pre-sort port names lexicographically (matching `BTreeMap<String, u8>` iteration order!)
-    // so vector I/O extraction zips in O(n_in + n_out) with ZERO linear string searches!
+    // Wave 18 P2.3: Skip sorting completely on cached `fast_2in_1out` circuits (like `xor_verify` / `analog_verify`)!
     let mut in_map: [(&str, usize); 8] = [("", 0); 8];
     let mut out_map: [(&str, Option<usize>); 8] = [("", None); 8];
-    if fv_ok.is_none() {
+    let mut maps_built = false;
+    #[inline]
+    fn fill_io_maps<'a>(
+        circuit: &'a Circuit,
+        n_in: usize,
+        n_out: usize,
+        in_map: &mut [(&'a str, usize); 8],
+        out_map: &mut [(&'a str, Option<usize>); 8],
+    ) {
         for (ii, p) in circuit.inputs.iter().enumerate() {
             in_map[ii] = (p.name.as_str(), ii);
         }
@@ -1078,7 +1086,6 @@ fn try_verify_direct_flat16_prog(
         } else if n_in > 2 {
             in_map[..n_in].sort_unstable_by_key(|&(name, _)| name);
         }
-
         for (oi, p) in circuit.outputs.iter().enumerate() {
             out_map[oi] = (p.name.as_str(), Some(oi));
         }
@@ -1089,6 +1096,14 @@ fn try_verify_direct_flat16_prog(
         } else if n_out > 2 {
             out_map[..n_out].sort_unstable_by_key(|&(name, _)| name);
         }
+    }
+    let build_io_maps = |in_map: &mut _, out_map: &mut _| {
+        fill_io_maps(circuit, n_in, n_out, in_map, out_map);
+    };
+    let fast_2in_1out_prog = fv_ok.is_none() && prog.has_fast_2in_1out;
+    if fv_ok.is_none() && !fast_2in_1out_prog {
+        build_io_maps(&mut in_map, &mut out_map);
+        maps_built = true;
     }
 
     // Helper: fill stack-allocated `(ii, val)` and `(Option<oi>, exp)` slices with ZERO heap allocs!
@@ -1177,10 +1192,16 @@ fn try_verify_direct_flat16_prog(
         Some((in_len, exp_len))
     }
 
-    let in_map_slice = &in_map[..n_in];
-    let out_map_slice = &out_map[..n_out];
     let mut in_buf = [(0usize, 0u8); 8];
     let mut exp_buf = [(None::<usize>, 0u8); 8];
+    let (p_in_b0, p_in_i0, p_in_b1, p_in_i1, p_out_b0, p_out_i0) = (
+        prog.fast_2in_1out_meta[0],
+        prog.fast_2in_1out_meta[1] as usize,
+        prog.fast_2in_1out_meta[2],
+        prog.fast_2in_1out_meta[3] as usize,
+        prog.fast_2in_1out_meta[4],
+        prog.fast_2in_1out_meta[5] as usize,
+    );
 
     // Fast-path 1: Mathematically exact 0-tick analytic verification for equal-delay acyclic DAGs!
     if prog.dag_valid && prog.dag_equal_delay && settle_ticks >= (prog.max_dag_delay as u64) + 4 {
@@ -1203,43 +1224,111 @@ fn try_verify_direct_flat16_prog(
             let mut exp_lanes = [[0u8; 16]; 8];
             let mut out_x16 = [[0u8; 16]; 16];
             let mut state_x16 = [[0u8; 16]; 16];
+            let fast_eq_2in = fast_2in_1out_prog && killer_order.is_none();
 
             let mut base_slot = 0usize;
             'eq_simd: while base_slot < len {
                 let blen = (len - base_slot).min(16);
-                for l in 0..blen {
-                    let v_idx = match killer_order.as_deref() {
-                        Some(ord) if ord.len() == len => ord[base_slot + l],
-                        _ => base_slot + l,
-                    };
-                    if let Some(fv) = fv_ok {
-                        let (ref iv, ref ev) = fv.rows[v_idx];
-                        for ii in 0..n_in {
-                            in_lanes[ii][l] = iv[ii];
+                if fast_eq_2in {
+                    let mut direct_ok = true;
+                    for l in 0..blen {
+                        let v = &vectors[base_slot + l];
+                        if v.inputs.len() == 2 && v.expected.len() == 1 {
+                            let mut it = v.inputs.iter();
+                            if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
+                                it.next(),
+                                it.next(),
+                                v.expected.first_key_value(),
+                            ) {
+                                if k0.len() == 1
+                                    && k0.as_bytes()[0] == p_in_b0
+                                    && k1.len() == 1
+                                    && k1.as_bytes()[0] == p_in_b1
+                                    && ek.len() == 1
+                                    && ek.as_bytes()[0] == p_out_b0
+                                {
+                                    in_lanes[p_in_i0][l] = v0;
+                                    in_lanes[p_in_i1][l] = v1;
+                                    exp_lanes[p_out_i0][l] = ev;
+                                    continue;
+                                }
+                            }
                         }
-                        for oi in 0..n_out {
-                            exp_lanes[oi][l] = ev[oi];
+                        direct_ok = false;
+                        break;
+                    }
+                    if !direct_ok {
+                        if !maps_built {
+                            build_io_maps(&mut in_map, &mut out_map);
+                            maps_built = true;
                         }
-                    } else {
-                        let Some((in_len, exp_len)) =
-                            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
-                        else {
-                            batch_ok = false;
-                            break 'eq_simd;
-                        };
-                        if in_len != n_in || exp_len != n_out {
-                            batch_ok = false;
-                            break 'eq_simd;
-                        }
-                        for &(ii, v) in &in_buf[..in_len] {
-                            in_lanes[ii][l] = v;
-                        }
-                        for &(oi_opt, ev) in &exp_buf[..exp_len] {
-                            let Some(oi) = oi_opt else {
+                        for l in 0..blen {
+                            let Some((in_len, exp_len)) = extract_io(
+                                circuit,
+                                &in_map[..n_in],
+                                &out_map[..n_out],
+                                &vectors[base_slot + l],
+                                &mut in_buf,
+                                &mut exp_buf,
+                            ) else {
                                 batch_ok = false;
                                 break 'eq_simd;
                             };
-                            exp_lanes[oi][l] = ev;
+                            if in_len != n_in || exp_len != n_out {
+                                batch_ok = false;
+                                break 'eq_simd;
+                            }
+                            for &(ii, v) in &in_buf[..in_len] {
+                                in_lanes[ii][l] = v;
+                            }
+                            for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                                let Some(oi) = oi_opt else {
+                                    batch_ok = false;
+                                    break 'eq_simd;
+                                };
+                                exp_lanes[oi][l] = ev;
+                            }
+                        }
+                    }
+                } else {
+                    for l in 0..blen {
+                        let v_idx = match killer_order.as_deref() {
+                            Some(ord) if ord.len() == len => ord[base_slot + l],
+                            _ => base_slot + l,
+                        };
+                        if let Some(fv) = fv_ok {
+                            let (ref iv, ref ev) = fv.rows[v_idx];
+                            for ii in 0..n_in {
+                                in_lanes[ii][l] = iv[ii];
+                            }
+                            for oi in 0..n_out {
+                                exp_lanes[oi][l] = ev[oi];
+                            }
+                        } else {
+                            if !maps_built {
+                                build_io_maps(&mut in_map, &mut out_map);
+                                maps_built = true;
+                            }
+                            let Some((in_len, exp_len)) =
+                                extract_io(circuit, &in_map[..n_in], &out_map[..n_out], &vectors[v_idx], &mut in_buf, &mut exp_buf)
+                            else {
+                                batch_ok = false;
+                                break 'eq_simd;
+                            };
+                            if in_len != n_in || exp_len != n_out {
+                                batch_ok = false;
+                                break 'eq_simd;
+                            }
+                            for &(ii, v) in &in_buf[..in_len] {
+                                in_lanes[ii][l] = v;
+                            }
+                            for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                                let Some(oi) = oi_opt else {
+                                    batch_ok = false;
+                                    break 'eq_simd;
+                                };
+                                exp_lanes[oi][l] = ev;
+                            }
                         }
                     }
                 }
@@ -1324,25 +1413,7 @@ fn try_verify_direct_flat16_prog(
         let mut val_masks = [0u16; 8];
         let mut bit_matches = 0usize;
         let mut failed_slot: Option<usize> = None;
-        let fast_2in_1out_sc = fv_ok.is_none()
-            && n_in == 2
-            && n_out == 1
-            && in_map[0].0.len() == 1
-            && in_map[1].0.len() == 1
-            && out_map[0].0.len() == 1
-            && out_map[0].1.is_some();
-        let (sc_b0, sc_i0, sc_b1, sc_i1, sc_ob0, sc_oi0) = if fast_2in_1out_sc {
-            (
-                in_map[0].0.as_bytes()[0],
-                in_map[0].1,
-                in_map[1].0.as_bytes()[0],
-                in_map[1].1,
-                out_map[0].0.as_bytes()[0],
-                out_map[0].1.unwrap(),
-            )
-        } else {
-            (0, 0, 0, 0, 0, 0)
-        };
+        let fast_2in_1out_sc = fast_2in_1out_prog;
 
         for slot in 0..len {
             let v_idx = match killer_order.as_deref() {
@@ -1370,24 +1441,36 @@ fn try_verify_direct_flat16_prog(
                     v.expected.first_key_value(),
                 ) {
                     if k0.len() == 1
-                        && k0.as_bytes()[0] == sc_b0
+                        && k0.as_bytes()[0] == p_in_b0
                         && k1.len() == 1
-                        && k1.as_bytes()[0] == sc_b1
+                        && k1.as_bytes()[0] == p_in_b1
                         && ek.len() == 1
-                        && ek.as_bytes()[0] == sc_ob0
+                        && ek.as_bytes()[0] == p_out_b0
                     {
-                        in_buf[0] = (sc_i0, v0);
-                        in_buf[1] = (sc_i1, v1);
-                        exp_buf[0] = (Some(sc_oi0), ev);
+                        in_buf[0] = (p_in_i0, v0);
+                        in_buf[1] = (p_in_i1, v1);
+                        exp_buf[0] = (Some(p_out_i0), ev);
                         (2, 1)
                     } else {
-                        extract_io(circuit, in_map_slice, out_map_slice, v, &mut in_buf, &mut exp_buf)?
+                        if !maps_built {
+                            build_io_maps(&mut in_map, &mut out_map);
+                            maps_built = true;
+                        }
+                        extract_io(circuit, &in_map[..n_in], &out_map[..n_out], v, &mut in_buf, &mut exp_buf)?
                     }
                 } else {
-                    extract_io(circuit, in_map_slice, out_map_slice, v, &mut in_buf, &mut exp_buf)?
+                    if !maps_built {
+                        build_io_maps(&mut in_map, &mut out_map);
+                        maps_built = true;
+                    }
+                    extract_io(circuit, &in_map[..n_in], &out_map[..n_out], v, &mut in_buf, &mut exp_buf)?
                 }
             } else {
-                extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+                if !maps_built {
+                    build_io_maps(&mut in_map, &mut out_map);
+                    maps_built = true;
+                }
+                extract_io(circuit, &in_map[..n_in], &out_map[..n_out], &vectors[v_idx], &mut in_buf, &mut exp_buf)?
             };
             let exp_slice = &exp_buf[..exp_len];
 
@@ -1464,13 +1547,11 @@ fn try_verify_direct_flat16_prog(
     }
 
     // Fast-path 2: In `fail_fast` hill-climbing mode, reject broken acyclic DAG candidates in ~15ns
-    // BEFORE constructing `DirectFlat16State`, settling `base_st`, or stepping a single game tick!
+    // BEFORE calling `ensure_base_steady()`, constructing `DirectFlat16State`, or stepping a single game tick!
+    // Wave 18 P3.2: Skip `ensure_base_steady()` completely when `in_len == n_in` (all inputs provided)!
     if prog.dag_valid && fail_fast {
-        prog.ensure_base_steady();
-        let base_out = prog.base_out;
-        let base_state = prog.base_state;
-        let mut cur_out = base_out;
-        let mut cur_state = base_state;
+        let mut cur_out = prog.init_out;
+        let mut cur_state = prog.init_state;
 
         for slot in 0..len {
             let v_idx = match killer_order.as_deref() {
@@ -1487,11 +1568,18 @@ fn try_verify_direct_flat16_prog(
                 }
                 (n_in, n_out)
             } else {
-                extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+                if !maps_built {
+                    build_io_maps(&mut in_map, &mut out_map);
+                    maps_built = true;
+                }
+                extract_io(circuit, &in_map[..n_in], &out_map[..n_out], &vectors[v_idx], &mut in_buf, &mut exp_buf)?
             };
             if in_len == n_in {
                 prog.eval_dag_steady_inplace(&in_buf[..in_len], &mut cur_out, &mut cur_state);
             } else {
+                prog.ensure_base_steady();
+                let base_out = prog.base_out;
+                let base_state = prog.base_state;
                 prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..in_len], &mut cur_out, &mut cur_state);
             }
             let mut ok = true;
@@ -1547,41 +1635,13 @@ fn try_verify_direct_flat16_prog(
 
         let mut in_lanes = [[0u8; 16]; 8];
         let mut exp_lanes = [[0u8; 16]; 8];
-        let fast_2in_1out = fv_ok.is_none()
-            && killer_order.is_none()
-            && n_in == 2
-            && n_out == 1
-            && in_map[0].0.len() == 1
-            && in_map[1].0.len() == 1
-            && out_map[0].0.len() == 1
-            && out_map[0].1.is_some();
-        let (in_b0, in_i0, in_b1, in_i1, out_b0, out_i0) = if fast_2in_1out {
-            (
-                in_map[0].0.as_bytes()[0],
-                in_map[0].1,
-                in_map[1].0.as_bytes()[0],
-                in_map[1].1,
-                out_map[0].0.as_bytes()[0],
-                out_map[0].1.unwrap(),
-            )
-        } else {
-            (0, 0, 0, 0, 0, 0)
-        };
+        let fast_2in_1out = fast_2in_1out_prog && killer_order.is_none();
         let mut base_slot = 0usize;
         'timed_batches: while base_slot < len {
             let blen = (len - base_slot).min(16);
             if fast_2in_1out {
                 let mut direct_ok = true;
                 for l in 0..blen {
-                    #[cfg(target_arch = "x86_64")]
-                    if base_slot + l + 2 < len {
-                        unsafe {
-                            std::arch::x86_64::_mm_prefetch(
-                                (&vectors[base_slot + l + 2] as *const TestVector) as *const i8,
-                                std::arch::x86_64::_MM_HINT_T0,
-                            );
-                        }
-                    }
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
                         let mut it = v.inputs.iter();
@@ -1591,15 +1651,15 @@ fn try_verify_direct_flat16_prog(
                             v.expected.first_key_value(),
                         ) {
                             if k0.len() == 1
-                                && k0.as_bytes()[0] == in_b0
+                                && k0.as_bytes()[0] == p_in_b0
                                 && k1.len() == 1
-                                && k1.as_bytes()[0] == in_b1
+                                && k1.as_bytes()[0] == p_in_b1
                                 && ek.len() == 1
-                                && ek.as_bytes()[0] == out_b0
+                                && ek.as_bytes()[0] == p_out_b0
                             {
-                                in_lanes[in_i0][l] = v0;
-                                in_lanes[in_i1][l] = v1;
-                                exp_lanes[out_i0][l] = ev;
+                                in_lanes[p_in_i0][l] = v0;
+                                in_lanes[p_in_i1][l] = v1;
+                                exp_lanes[p_out_i0][l] = ev;
                                 continue;
                             }
                         }
@@ -1608,11 +1668,15 @@ fn try_verify_direct_flat16_prog(
                     break;
                 }
                 if !direct_ok {
+                    if !maps_built {
+                        build_io_maps(&mut in_map, &mut out_map);
+                        maps_built = true;
+                    }
                     for l in 0..blen {
                         let Some((in_len, exp_len)) = extract_io(
                             circuit,
-                            in_map_slice,
-                            out_map_slice,
+                            &in_map[..n_in],
+                            &out_map[..n_out],
                             &vectors[base_slot + l],
                             &mut in_buf,
                             &mut exp_buf,
@@ -1651,8 +1715,12 @@ fn try_verify_direct_flat16_prog(
                             exp_lanes[oi][l] = ev[oi];
                         }
                     } else {
+                        if !maps_built {
+                            build_io_maps(&mut in_map, &mut out_map);
+                            maps_built = true;
+                        }
                         let Some((in_len, exp_len)) =
-                            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
+                            extract_io(circuit, &in_map[..n_in], &out_map[..n_out], &vectors[v_idx], &mut in_buf, &mut exp_buf)
                         else {
                             batch_ok = false;
                             break 'timed_batches;
@@ -1674,21 +1742,21 @@ fn try_verify_direct_flat16_prog(
                     }
                 }
             }
-            if blen == 16 && n_out == 1 && prog.can_eval_dag_timed_verify_x16_1out(settle_ticks) {
+            if n_out == 1 && prog.can_eval_dag_timed_verify_x16_1out(settle_ticks) {
                 let (act, match_mask, batch_lat_sum, batch_worst) = prog.eval_dag_timed_verify_x16_1out(
                     &base_out,
-                    16,
+                    blen,
                     &in_lanes,
                     exp_lanes[0],
                 );
                 if val_masks[0] != 0xFFFF {
                     let mut om = val_masks[0];
-                    for l in 0..16 {
+                    for l in 0..blen {
                         om |= 1u16 << act[l].min(15);
                     }
                     val_masks[0] = om;
                 }
-                total_outputs += 16;
+                total_outputs += blen;
                 let n_pass = match_mask.count_ones() as usize;
                 passed += n_pass;
                 bit_matches += n_pass;
@@ -1696,53 +1764,15 @@ fn try_verify_direct_flat16_prog(
                 if batch_worst > worst_latency_gt {
                     worst_latency_gt = batch_worst;
                 }
-                if match_mask != u16::MAX {
-                    let mut miss = !match_mask;
+                let lane_mask: u16 = if blen == 16 { u16::MAX } else { (1u16 << blen) - 1 };
+                if match_mask != lane_mask {
+                    let mut miss = lane_mask & !match_mask;
                     let exp = exp_lanes[0];
                     while miss != 0 {
                         let l = miss.trailing_zeros() as usize;
                         miss &= miss - 1;
                         total_abs_err_u32 += act[l].abs_diff(exp[l]) as u32;
                     }
-                }
-            } else if blen <= 4 {
-                let (final_outs4, lats4) = prog.eval_dag_timed_verify_x4(
-                    &base_out,
-                    &base_state,
-                    blen,
-                    &in_lanes,
-                    &exp_lanes,
-                    settle_ticks,
-                );
-                let mut lane_match_mask: u8 = ((1u16 << blen) - 1) as u8;
-                for oi in 0..n_out {
-                    let act = &final_outs4[oi];
-                    let exp = &exp_lanes[oi];
-                    let mut omask = val_masks[oi];
-                    for l in 0..blen {
-                        let a = act[l];
-                        let e = exp[l];
-                        omask |= 1u16 << a.min(15);
-                        if a == e {
-                            bit_matches += 1;
-                        } else {
-                            lane_match_mask &= !(1u8 << l);
-                        }
-                        total_abs_err_u32 += a.abs_diff(e) as u32;
-                    }
-                    val_masks[oi] = omask;
-                    total_outputs += blen;
-                }
-                let mut m = lane_match_mask;
-                passed += m.count_ones() as usize;
-                while m != 0 {
-                    let l = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let lat = lats4[l] as u64;
-                    if lat > worst_latency_gt {
-                        worst_latency_gt = lat;
-                    }
-                    latency_sum += lat;
                 }
             } else {
             let (final_outs, lats) = prog.eval_dag_timed_verify_x16(
@@ -1891,7 +1921,11 @@ fn try_verify_direct_flat16_prog(
             }
             (n_in, n_out)
         } else {
-            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
+            if !maps_built {
+                build_io_maps(&mut in_map, &mut out_map);
+                maps_built = true;
+            }
+            extract_io(circuit, &in_map[..n_in], &out_map[..n_out], &vectors[v_idx], &mut in_buf, &mut exp_buf)?
         };
         let exp_slice = &exp_buf[..exp_len];
 
@@ -4177,22 +4211,22 @@ fn count_hazards_flat16_with_base(
             (prog.base_out, prog.base_state)
         };
 
-        // Compact 4-base / 8-lane path for 1..=2 input circuits (single-bit transitions <= 8):
-        // ~500 B stack vs 1.4 KB for x16, single `eval_dag_steady_x4` instead of 4 scalar evals!
+        // Wave 18 P3.1: Route 1..=2 input hazard checks through 16-lane SSE2/simd128 `eval_dag_steady_x16` + `eval_dag_timed_hazards_x16`
+        // instead of scalar `x4`/`x8` loops!
         if count <= 4 && !all_pairs {
-            let mut from_in4 = [[0u8; 4]; 8];
+            let mut from_in16 = [[0u8; 16]; 8];
             for u in 0..count {
                 for i in 0..n_in {
-                    from_in4[i][u] = ((u >> i) & 1) as u8;
+                    from_in16[i][u] = ((u >> i) & 1) as u8;
                 }
             }
-            let mut u_out4 = [[0u8; 4]; 16];
-            let mut u_state4 = [[0u8; 4]; 16];
-            prog.eval_dag_steady_x4(&base_out, &base_state, &from_in4, &mut u_out4, &mut u_state4);
+            let mut u_out16 = [[0u8; 16]; 16];
+            let mut u_state16 = [[0u8; 16]; 16];
+            prog.eval_dag_steady_x16(&base_out, &base_state, &from_in16, &mut u_out16, &mut u_state16);
 
-            let mut init_out8 = [[0u8; 8]; 16];
-            let mut init_state8 = [[0u8; 8]; 16];
-            let mut to_in8 = [[0u8; 8]; 8];
+            let mut init_out = [[0u8; 16]; 16];
+            let mut init_state = [[0u8; 16]; 16];
+            let mut to_in = [[0u8; 16]; 8];
             let mut lane = 0usize;
             let has_lamps = prog.dag_has_lamps;
             for u in 0..count {
@@ -4200,22 +4234,22 @@ fn count_hazards_flat16_with_base(
                     let v = u ^ (1usize << bit);
                     if has_lamps {
                         for ni in 0..prog.n {
-                            init_out8[ni][lane] = u_out4[ni][u];
-                            init_state8[ni][lane] = u_state4[ni][u];
+                            init_out[ni][lane] = u_out16[ni][u];
+                            init_state[ni][lane] = u_state16[ni][u];
                         }
                     } else {
                         for ni in 0..prog.n {
-                            init_out8[ni][lane] = u_out4[ni][u];
+                            init_out[ni][lane] = u_out16[ni][u];
                         }
                     }
                     for ii in 0..n_in {
-                        to_in8[ii][lane] = ((v >> ii) & 1) as u8;
+                        to_in[ii][lane] = ((v >> ii) & 1) as u8;
                     }
                     lane += 1;
                 }
             }
             let hz = if lane > 0 {
-                prog.eval_dag_timed_hazards_x8(&init_out8, &init_state8, lane, &to_in8, settle_ticks)
+                prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks)
             } else {
                 0
             };

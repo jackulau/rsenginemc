@@ -107,7 +107,7 @@ pub struct WorldEnvironment {
     pub snowy: bool,
     /// Vanilla game difficulty (`"peaceful"`, `"easy"`, `"normal"`, `"hard"`; default `"normal"`).
     /// Controls Villager zombification rate (`0%` Easy / `50%` Normal / `100%` Hard) & Warden damage (`10` vs `15` HP)!
-    pub difficulty: String,
+    pub difficulty: std::borrow::Cow<'static, str>,
     /// Wave 17: True when the simulated player wears at least 1 piece of golden armor (keeps adult Piglins neutral).
     pub player_gold_armor: bool,
 }
@@ -143,7 +143,7 @@ impl Default for WorldEnvironment {
             movable_block_entities: None,
             world_seed: None,
             snowy: false,
-            difficulty: "normal".to_string(),
+            difficulty: std::borrow::Cow::Borrowed("normal"),
             player_gold_armor: false,
         }
     }
@@ -888,19 +888,15 @@ fn stamp_opacity_border(opacity: &mut [u8], gx: usize, gy: usize, gz: usize) {
 
 /// Run exact 16-bucket decreasing-light BFS on a 1-voxel sentinel-padded flat 3D `Vec<u8>` buffer.
 /// Stores compact 4-byte `u32` flat indices (2x denser L1 buckets) with ZERO bounds checks or bit unpacking!
-fn run_light_bfs_padded(
+fn run_light_bfs_padded_mask(
     light: &mut [u8],
     opacity: &[u8],
     buckets: &mut [Vec<u32>; 16],
     stride_z: usize,
     stride_y: usize,
+    mut active_mask: u16,
+    mut touched: Option<&mut Vec<u32>>,
 ) {
-    let mut active_mask: u16 = 0;
-    for lvl in 2usize..=15usize {
-        if !buckets[lvl].is_empty() {
-            active_mask |= 1u16 << lvl;
-        }
-    }
     while active_mask != 0 {
         let level = (15 - active_mask.leading_zeros()) as usize;
         active_mask &= !(1u16 << level);
@@ -919,6 +915,7 @@ fn run_light_bfs_padded(
                 opacity: &[u8],
                 buckets: &mut [Vec<u32>; 16],
                 active_mask: &mut u16,
+                touched: &mut Option<&mut Vec<u32>>,
             ) {
                 let op = opacity[vi];
                 if op >= 15 {
@@ -927,6 +924,11 @@ fn run_light_bfs_padded(
                 let atten = if op == 0 { 1 } else { op };
                 let nl = lvl_u8.saturating_sub(atten);
                 if nl > light[vi] {
+                    if let Some(t) = touched.as_deref_mut() {
+                        if light[vi] == 0 {
+                            t.push(vi as u32);
+                        }
+                    }
                     light[vi] = nl;
                     if nl > 1 {
                         buckets[nl as usize].push(vi as u32);
@@ -935,25 +937,40 @@ fn run_light_bfs_padded(
                 }
             }
 
-            relax(u - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-            relax(u + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-            relax(u - stride_z, lvl_u8, light, opacity, buckets, &mut active_mask);
-            relax(u + stride_z, lvl_u8, light, opacity, buckets, &mut active_mask);
-            relax(u - stride_y, lvl_u8, light, opacity, buckets, &mut active_mask);
-            relax(u + stride_y, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u - 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax(u + 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax(u - stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax(u + stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax(u - stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax(u + stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
         }
     }
 }
 
-/// Exact sentinel-padded vertical sky-light trace + target-driven direct-relax frontier + 3D BFS.
-/// Skips all open-sky layers above `max_dark_ly` and relaxes only dark transparent cells (`sky < 14 && op < 15`),
-/// bypassing the entire `buckets[15]` wave with 100% mathematical bit-exactness!
+fn run_light_bfs_padded(
+    light: &mut [u8],
+    opacity: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    stride_z: usize,
+    stride_y: usize,
+) {
+    let mut active_mask: u16 = 0;
+    for lvl in 2usize..=15usize {
+        if !buckets[lvl].is_empty() {
+            active_mask |= 1u16 << lvl;
+        }
+    }
+    run_light_bfs_padded_mask(light, opacity, buckets, stride_z, stride_y, active_mask, None);
+}
+
+/// Exact sentinel-padded vertical sky-light trace + sequential direct-relax pass + 3D BFS.
 #[allow(clippy::too_many_arguments)]
 fn fill_sky_light_and_bfs_padded(
     sky_light: &mut [u8],
     opacity: &[u8],
     buckets: &mut [Vec<u32>; 16],
     col_sky: &mut Vec<u8>,
+    _dark_cells: &mut Vec<u32>,
     min_y: i32,
     light_floor_y: Option<i32>,
     sx: usize,
@@ -971,15 +988,13 @@ fn fill_sky_light_and_bfs_padded(
         col_sky.resize(cols, 15u8);
     }
 
-    let mut max_dark_ly = 0usize;
+    let mut any_dark = false;
     for ly in (1..=sy).rev() {
         let y = min_y + (ly - 1) as i32;
         if let Some(fy) = light_floor_y {
             if y < fy {
-                if ly > max_dark_ly {
-                    max_dark_ly = ly;
-                }
                 sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
+                any_dark = true;
                 break;
             }
         }
@@ -992,46 +1007,40 @@ fn fill_sky_light_and_bfs_padded(
             let cs_row = &mut col_sky[col_off..col_off + sx];
             for dx in 0..sx {
                 let mut s = cs_row[dx];
+                let op = op_row[dx];
                 if s == 0 {
                     sky_row[dx] = 0;
                     continue;
                 }
-                let op = op_row[dx];
                 if op == 0 {
                     sky_row[dx] = s;
                 } else if op >= 15 {
                     cs_row[dx] = 0;
                     sky_row[dx] = 0;
-                    if ly > max_dark_ly {
-                        max_dark_ly = ly;
-                    }
+                    any_dark = true;
                 } else {
                     s = s.saturating_sub(op);
                     cs_row[dx] = s;
                     sky_row[dx] = s;
-                    if ly > max_dark_ly {
-                        max_dark_ly = ly;
+                    if s < 14 {
+                        any_dark = true;
                     }
                 }
             }
         }
     }
 
-    if max_dark_ly == 0 {
+    if !any_dark {
         return;
     }
 
-    // Target-driven direct-relax pass over layers 1..=max_dark_ly (pure L1 sequential scan!):
-    // Every non-vertical sky propagation loses >= 1, so only cells with `sky < 14 && opacity < 15`
-    // can ever improve. Relaxing them directly from their 6 neighbors skips all exterior `sky=15` cells
-    // and eliminates the entire `buckets[15]` BFS wave!
-    let mut has_bfs_work = false;
-    for ly in 1..=max_dark_ly {
+    // Sequential cache-friendly direct-relax pass feeding `active_mask` straight into `run_light_bfs_padded_mask`!
+    let mut active_mask: u16 = 0;
+    for ly in 1..=sy {
         let y_off = ly * stride_y_g;
         for lz in 1..=sz {
             let row_start = y_off + lz * gx + 1;
-            let row_end = row_start + sx;
-            for idx in row_start..row_end {
+            for idx in row_start..(row_start + sx) {
                 let cur = sky_light[idx];
                 if cur >= 14 {
                     continue;
@@ -1053,15 +1062,15 @@ fn fill_sky_light_and_bfs_padded(
                         sky_light[idx] = nl;
                         if nl > 1 {
                             buckets[nl as usize].push(idx as u32);
-                            has_bfs_work = true;
+                            active_mask |= 1u16 << nl;
                         }
                     }
                 }
             }
         }
     }
-    if has_bfs_work {
-        run_light_bfs_padded(sky_light, opacity, buckets, gx, stride_y_g);
+    if active_mask != 0 {
+        run_light_bfs_padded_mask(sky_light, opacity, buckets, gx, stride_y_g, active_mask, None);
     }
 }
 
@@ -1192,14 +1201,16 @@ pub fn compute_light_grid_with_water_opacity(
         run_light_bfs_padded(&mut block_light_g, &opacity_g, &mut buckets, gx, stride_y_g);
     }
 
-    // Step 3: Sky-light vertical column trace + target-driven direct-relax + 3D BFS flood
+    // Step 3: Sky-light vertical column trace + dark-cell frontier + 3D BFS flood
     if has_sky_light {
         let mut col_sky = Vec::new();
+        let mut dark_cells = Vec::new();
         fill_sky_light_and_bfs_padded(
             &mut sky_light_g,
             &opacity_g,
             &mut buckets,
             &mut col_sky,
+            &mut dark_cells,
             min.y,
             env.light_floor_y,
             size_x,
@@ -1631,6 +1642,22 @@ pub fn spawn_classes_at(
     version: MinecraftVersion,
     env: &WorldEnvironment,
 ) -> (Vec<&'static str>, f64, bool) {
+    // Wave 18 Gap #7: Overworld aquatic spawning (Squid Y=50..=64, GlowSquid Y<=30 & block_light==0, Ocean Monument Guardian)!
+    if env.dimension == Dimension::Overworld && blocks.get(&pos).map(|b| b.is_water()).unwrap_or(false) {
+        let mut aquatics: Vec<&'static str> = Vec::with_capacity(3);
+        if env.ocean_monument && blocks.get(&pos.offset(Dir::Up)).map(|b| b.is_water()).unwrap_or(false) {
+            aquatics.push("guardian");
+        }
+        if (50..=64).contains(&pos.y) {
+            aquatics.push("squid");
+        }
+        if pos.y <= 30 && light.block_light_at(pos) == 0 {
+            aquatics.push("glow_squid");
+        }
+        if !aquatics.is_empty() {
+            return (aquatics, 1.0, true);
+        }
+    }
     let Some(below) = blocks.get(&pos.offset(Dir::Down)) else {
         return (Vec::new(), 0.0, true);
     };
@@ -2152,12 +2179,20 @@ struct FastSpawnScratch {
     opacity: Vec<u8>,
     block_light: Vec<u8>,
     sky_light: Vec<u8>,
+    grid_dims: (usize, usize, usize),
+    bl_dims: (usize, usize, usize),
     sky_dims: (usize, usize, usize),
     heightmap: Vec<i32>,
     flags: Vec<u8>,
     buckets: [Vec<u32>; 16],
     col_sky: Vec<u8>,
+    dark_cells: Vec<u32>,
+    touched_block_idx: Vec<u32>,
+    touched_bl_idx: Vec<u32>,
+    bl_full_dirty: bool,
     surfaces: Vec<(Pos, u32)>,
+    surf_idx: Vec<u32>,
+    surf_pos: Vec<Pos>,
     emitters: Vec<(Pos, u8)>,
     water_positions: Vec<Pos>,
     raw_blocks: Vec<(Pos, u8, u8)>,
@@ -2169,12 +2204,20 @@ impl Default for FastSpawnScratch {
             opacity: Vec::new(),
             block_light: Vec::new(),
             sky_light: Vec::new(),
+            grid_dims: (0, 0, 0),
+            bl_dims: (0, 0, 0),
             sky_dims: (0, 0, 0),
             heightmap: Vec::new(),
             flags: Vec::new(),
             buckets: Default::default(),
             col_sky: Vec::new(),
+            dark_cells: Vec::new(),
+            touched_block_idx: Vec::new(),
+            touched_bl_idx: Vec::new(),
+            bl_full_dirty: false,
             surfaces: Vec::new(),
+            surf_idx: Vec::new(),
+            surf_pos: Vec::new(),
             emitters: Vec::new(),
             water_positions: Vec::new(),
             raw_blocks: Vec::new(),
@@ -2250,18 +2293,41 @@ fn evaluate_spawns_fast(
 
     FAST_SPAWN_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
-        if sc.opacity.len() == total {
-            sc.opacity.fill(0);
+        let sc = &mut *sc;
+        let use_sparse_clear = total > 8192 && blocks.len().saturating_mul(12) < total;
+        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total {
+            if !sc.touched_block_idx.is_empty() {
+                for &ti in &sc.touched_block_idx {
+                    let u = ti as usize;
+                    sc.opacity[u] = 0;
+                    sc.flags[u] = CF_AIR_DEFAULT;
+                }
+                sc.touched_block_idx.clear();
+            } else {
+                sc.opacity.fill(0);
+                stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+                sc.flags.fill(CF_AIR_DEFAULT);
+            }
         } else {
             sc.opacity.clear();
             sc.opacity.resize(total, 0);
+            stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+            sc.flags.clear();
+            sc.flags.resize(total, CF_AIR_DEFAULT);
+            sc.grid_dims = (gx, gy, gz);
+            sc.touched_block_idx.clear();
         }
-        stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
-        if sc.block_light.len() == total {
-            sc.block_light.fill(0);
+        if sc.bl_dims == (gx, gy, gz) && sc.block_light.len() == total && !sc.bl_full_dirty {
+            for &ti in &sc.touched_bl_idx {
+                sc.block_light[ti as usize] = 0;
+            }
+            sc.touched_bl_idx.clear();
         } else {
             sc.block_light.clear();
             sc.block_light.resize(total, 0);
+            sc.bl_dims = (gx, gy, gz);
+            sc.touched_bl_idx.clear();
+            sc.bl_full_dirty = false;
         }
         if sc.sky_dims != (gx, gy, gz) {
             sc.sky_light.clear();
@@ -2274,21 +2340,12 @@ fn evaluate_spawns_fast(
             sc.heightmap.clear();
             sc.heightmap.resize(sx * sz, floor_y);
         }
-        if sc.flags.len() == total {
-            sc.flags.fill(CF_AIR_DEFAULT);
-        } else {
-            sc.flags.clear();
-            sc.flags.resize(total, CF_AIR_DEFAULT);
-        }
-        for b in &mut sc.buckets {
-            b.clear();
-        }
         sc.surfaces.clear();
         sc.water_positions.clear();
 
         let mut proof_blocks_used = 0usize;
         let mut light_sources_used = 0usize;
-        let mut has_block_emitters = false;
+        let mut bl_active_mask: u16 = 0;
         let want_ocean = env.ocean_monument && env.dimension == Dimension::Overworld;
 
         for (&p, blk) in blocks {
@@ -2302,6 +2359,10 @@ fn evaluate_spawns_fast(
 
             let (op, emit, cf) = classify_world_logic_block(blk, water_opacity);
             sc.opacity[idx] = op;
+            sc.flags[idx] = cf;
+            if use_sparse_clear {
+                sc.touched_block_idx.push(idx as u32);
+            }
 
             let col = dz * sx + dx;
             let top_y = p.y + 1;
@@ -2310,9 +2371,12 @@ fn evaluate_spawns_fast(
             }
 
             if emit > 0 {
+                if sc.block_light[idx] == 0 {
+                    sc.touched_bl_idx.push(idx as u32);
+                }
                 sc.block_light[idx] = emit;
                 if emit > 1 {
-                    has_block_emitters = true;
+                    bl_active_mask |= 1u16 << emit;
                     sc.buckets[emit as usize].push(idx as u32);
                 }
             }
@@ -2323,7 +2387,6 @@ fn evaluate_spawns_fast(
                 proof_blocks_used += 1;
             }
 
-            sc.flags[idx] = cf;
             if (cf & CF_SPAWN_SURF) != 0 {
                 let packed = (idx as u32) | (if (cf & CF_MAGMA_SURF) != 0 { 1u32 << 31 } else { 0 });
                 sc.surfaces.push((p, packed));
@@ -2341,13 +2404,23 @@ fn evaluate_spawns_fast(
             flags,
             buckets,
             col_sky,
+            dark_cells,
+            touched_bl_idx,
             surfaces,
             water_positions,
             ..
         } = &mut *sc;
 
-        if has_block_emitters {
-            run_light_bfs_padded(block_light, opacity, buckets, gx, stride_y);
+        if bl_active_mask != 0 {
+            run_light_bfs_padded_mask(
+                block_light,
+                opacity,
+                buckets,
+                gx,
+                stride_y,
+                bl_active_mask,
+                Some(touched_bl_idx),
+            );
         }
 
         if has_sky_light {
@@ -2356,6 +2429,7 @@ fn evaluate_spawns_fast(
                 opacity,
                 buckets,
                 col_sky,
+                dark_cells,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -4037,19 +4111,43 @@ pub fn analyze_world_logic(
         let stride_y = gx * gz;
         let total = gy * stride_y;
 
-        if sc.opacity.len() == total {
-            sc.opacity.fill(0);
+        // Wave 18 Perf P4.1: Sparse-clear ONLY large sparse grids (> 8 KB); small L1-resident grids use single SIMD fill!
+        let sc = &mut *sc;
+        let use_sparse_clear = total > 8192 && sc.raw_blocks.len().saturating_mul(12) < total;
+        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total {
+            if !sc.touched_block_idx.is_empty() {
+                for &ti in &sc.touched_block_idx {
+                    let u = ti as usize;
+                    sc.opacity[u] = 0;
+                    sc.flags[u] = CF_AIR_DEFAULT;
+                }
+                sc.touched_block_idx.clear();
+            } else {
+                sc.opacity.fill(0);
+                stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+                sc.flags.fill(CF_AIR_DEFAULT);
+            }
         } else {
             sc.opacity.clear();
             sc.opacity.resize(total, 0);
+            stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+            sc.flags.clear();
+            sc.flags.resize(total, CF_AIR_DEFAULT);
+            sc.grid_dims = (gx, gy, gz);
+            sc.touched_block_idx.clear();
         }
-        stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
         if any_block_emit {
-            if sc.block_light.len() == total {
-                sc.block_light.fill(0);
+            if sc.bl_dims == (gx, gy, gz) && sc.block_light.len() == total && !sc.bl_full_dirty {
+                for &ti in &sc.touched_bl_idx {
+                    sc.block_light[ti as usize] = 0;
+                }
+                sc.touched_bl_idx.clear();
             } else {
                 sc.block_light.clear();
                 sc.block_light.resize(total, 0);
+                sc.bl_dims = (gx, gy, gz);
+                sc.touched_bl_idx.clear();
+                sc.bl_full_dirty = false;
             }
         }
         if has_sky_light && sc.sky_dims != (gx, gy, gz) {
@@ -4063,16 +4161,8 @@ pub fn analyze_world_logic(
             sc.heightmap.clear();
             sc.heightmap.resize(sx * sz, floor_y);
         }
-        if sc.flags.len() == total {
-            sc.flags.fill(CF_AIR_DEFAULT);
-        } else {
-            sc.flags.clear();
-            sc.flags.resize(total, CF_AIR_DEFAULT);
-        }
-        for b in &mut sc.buckets {
-            b.clear();
-        }
-        sc.surfaces.clear();
+        sc.surf_idx.clear();
+        sc.surf_pos.clear();
 
         let FastSpawnScratch {
             opacity,
@@ -4082,7 +4172,11 @@ pub fn analyze_world_logic(
             flags,
             buckets,
             col_sky,
-            surfaces,
+            dark_cells,
+            touched_block_idx,
+            touched_bl_idx,
+            surf_idx,
+            surf_pos,
             emitters,
             water_positions,
             raw_blocks,
@@ -4096,33 +4190,99 @@ pub fn analyze_world_logic(
             let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
 
             opacity[idx] = op;
+            flags[idx] = cf;
+            if use_sparse_clear {
+                touched_block_idx.push(idx as u32);
+            }
             let col = dz * sx + dx;
             let top_y = p.y + 1;
             if top_y > heightmap[col] {
                 heightmap[col] = top_y;
             }
-            flags[idx] = cf;
             if (cf & CF_SPAWN_SURF) != 0 {
                 let packed = (idx as u32) | (if (cf & CF_MAGMA_SURF) != 0 { 1u32 << 31 } else { 0 });
-                surfaces.push((p, packed));
+                surf_idx.push(packed);
+                surf_pos.push(p);
             }
         }
 
         if any_block_emit {
-            let mut has_block_emitters = false;
-            for &(p, emit) in emitters.iter() {
-                let dx = (p.x - min.x) as usize;
-                let dy = (p.y - min.y) as usize;
-                let dz = (p.z - min.z) as usize;
-                let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
-                block_light[idx] = emit;
-                if emit > 1 {
-                    has_block_emitters = true;
-                    buckets[emit as usize].push(idx as u32);
+            // Wave 18 Perf P4.2: Ultra-fast stack-only 2-hop relaxation when all emitters have emit <= 3 (e.g. Magma Block)!
+            let max_emit = emitters.iter().map(|&(_, e)| e).max().unwrap_or(0);
+            if max_emit <= 3 && emitters.len() <= 8 {
+                let mut lvl2_buf = [0usize; 48];
+                let mut lvl2_n = 0usize;
+                for &(p, emit) in emitters.iter() {
+                    let dx = (p.x - min.x) as usize;
+                    let dy = (p.y - min.y) as usize;
+                    let dz = (p.z - min.z) as usize;
+                    let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
+                    if emit > block_light[idx] {
+                        if block_light[idx] == 0 {
+                            touched_bl_idx.push(idx as u32);
+                        }
+                        block_light[idx] = emit;
+                    }
+                    if emit > 1 {
+                        for vi in [idx - 1, idx + 1, idx - gx, idx + gx, idx - stride_y, idx + stride_y] {
+                            let op = opacity[vi];
+                            if op < 15 {
+                                let nl = emit.saturating_sub(if op == 0 { 1 } else { op });
+                                if nl > block_light[vi] {
+                                    if block_light[vi] == 0 {
+                                        touched_bl_idx.push(vi as u32);
+                                    }
+                                    block_light[vi] = nl;
+                                    if nl == 2 && lvl2_n < 48 {
+                                        lvl2_buf[lvl2_n] = vi;
+                                        lvl2_n += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            if has_block_emitters {
-                run_light_bfs_padded(block_light, opacity, buckets, gx, stride_y);
+                for &u in &lvl2_buf[..lvl2_n] {
+                    if block_light[u] != 2 {
+                        continue;
+                    }
+                    for vi in [u - 1, u + 1, u - gx, u + gx, u - stride_y, u + stride_y] {
+                        let op = opacity[vi];
+                        if op < 2 && block_light[vi] == 0 {
+                            block_light[vi] = 1;
+                            touched_bl_idx.push(vi as u32);
+                        }
+                    }
+                }
+            } else {
+                let mut bl_active_mask: u16 = 0;
+                for &(p, emit) in emitters.iter() {
+                    let dx = (p.x - min.x) as usize;
+                    let dy = (p.y - min.y) as usize;
+                    let dz = (p.z - min.z) as usize;
+                    let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
+                    if emit > block_light[idx] {
+                        if block_light[idx] == 0 {
+                            touched_bl_idx.push(idx as u32);
+                        }
+                        block_light[idx] = emit;
+                        if emit > 1 {
+                            bl_active_mask |= 1u16 << emit;
+                            buckets[emit as usize].push(idx as u32);
+                        }
+                    }
+                }
+                if bl_active_mask != 0 {
+                    run_light_bfs_padded_mask(
+                        block_light,
+                        opacity,
+                        buckets,
+                        gx,
+                        stride_y,
+                        bl_active_mask,
+                        Some(touched_bl_idx),
+                    );
+                }
             }
         }
 
@@ -4132,6 +4292,7 @@ pub fn analyze_world_logic(
                 opacity,
                 buckets,
                 col_sky,
+                dark_cells,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -4141,7 +4302,7 @@ pub fn analyze_world_logic(
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
-        let mut spawn_cells = Vec::with_capacity(surfaces.len().min(24));
+        let mut spawn_cells = Vec::with_capacity(surf_idx.len().min(64));
         let mut leak_spawn_cells = 0usize;
         let mut creeper_only_cells = 0usize;
         let mut spider_allowed_cells = 0usize;
@@ -4152,15 +4313,11 @@ pub fn analyze_world_logic(
         let mut raw_creeper_int = 0.0f64;
         let is_overworld_std =
             env.dimension == Dimension::Overworld && !env.slime_chunk && env.world_seed.is_none();
-        for &(surf_pos, packed_idx) in surfaces.iter() {
-            let surf_idx = (packed_idx & 0x7FFF_FFFF) as usize;
+        // Wave 18 Perf P4.4: SoA `surf_idx` prefilter skips ~90% buried/lit surfaces before loading `surf_pos`!
+        for (si, &packed_idx) in surf_idx.iter().enumerate() {
+            let s_idx = (packed_idx & 0x7FFF_FFFF) as usize;
             let magma = (packed_idx & 0x8000_0000) != 0;
-            let pos = surf_pos.offset(Dir::Up);
-            let dy = (pos.y - min.y) as usize;
-            if dy >= sy {
-                continue;
-            }
-            let idx0 = surf_idx + stride_y;
+            let idx0 = s_idx + stride_y;
             if (flags[idx0] & CF_NON_BLOCKING) == 0 {
                 continue;
             }
@@ -4168,6 +4325,11 @@ pub fn analyze_world_logic(
             let sl_raw = if has_sky_light { sky_light[idx0] } else { 0 };
             let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
             if is_overworld_std && (magma || bl > max_bl || sl_spawn > 7) {
+                continue;
+            }
+            let pos = surf_pos[si].offset(Dir::Up);
+            let dy = (pos.y - min.y) as usize;
+            if dy >= sy {
                 continue;
             }
 
@@ -4252,7 +4414,7 @@ pub fn analyze_world_logic(
             );
             let mut has_hoglin = false;
             if env.dimension == Dimension::Nether && !magma && bl <= 7 && clearance >= 1.4 && !spider_blocked {
-                if matches!(blocks.get(&surf_pos), Some(Block::Custom { id, .. }) if matches!(clean_id(id), "crimson_nylium" | "netherrack")) {
+                if matches!(blocks.get(&surf_pos[si]), Some(Block::Custom { id, .. }) if matches!(clean_id(id), "crimson_nylium" | "netherrack")) {
                     has_hoglin = true;
                 }
             }
@@ -4987,7 +5149,12 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(diff) = j.get("difficulty").and_then(Json::as_str) {
         let d = diff.to_ascii_lowercase();
         if matches!(d.as_str(), "peaceful" | "easy" | "normal" | "hard") {
-            env.difficulty = d;
+            env.difficulty = match d.as_str() {
+                "peaceful" => std::borrow::Cow::Borrowed("peaceful"),
+                "easy" => std::borrow::Cow::Borrowed("easy"),
+                "normal" => std::borrow::Cow::Borrowed("normal"),
+                _ => std::borrow::Cow::Borrowed("hard"),
+            };
         }
     }
     if let Some(pga) = j.get("player_gold_armor").and_then(Json::as_bool) {
@@ -5031,8 +5198,8 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     if env.snowy {
         o.insert("snowy", Json::Bool(true));
     }
-    if env.difficulty != "normal" {
-        o.insert("difficulty", Json::Str(env.difficulty.clone()));
+    if env.difficulty.as_ref() != "normal" {
+        o.insert("difficulty", Json::Str(env.difficulty.to_string()));
     }
     if env.player_gold_armor {
         o.insert("player_gold_armor", Json::Bool(true));

@@ -47,12 +47,15 @@ from .dsl import (
     analyze_redstone_nets,
     apply_mcfunction_patch,
     auto_ports,
+    check_piston_push_chains,
     circuit_bom,
     circuit_footprint,
     compose_circuits,
     crop_circuit,
+    detect_combinational_loops,
     diff_bom,
     diff_mcfunction_patch,
+    diff_waveforms,
     export_vcd,
     find_blocks,
     find_slime_seeds,
@@ -61,22 +64,41 @@ from .dsl import (
     measure_propagation_matrix,
     mirror_circuit,
     normalize_origin,
+    parse_vcd,
     patch_circuit_blocks,
     replace_blocks,
     rotate_circuit,
     tile_circuit,
     transform_circuit_dict,
 )
-from .export import decode_studio_url, export_datapack, export_html_report, export_mcfunction, export_sponge_schem, studio_url
-from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_mcstructure, save_structure_nbt
+from .export import (
+    decode_studio_url,
+    export_datapack,
+    export_html_report,
+    export_mcfunction,
+    export_sponge_schem,
+    resolve_datapack_pack_format,
+    studio_url,
+)
+from .schematics import (
+    export_litematic,
+    extract_region_mca,
+    inspect_schematic,
+    load_any_schematic,
+    load_datapack,
+    save_mcstructure,
+    save_structure_nbt,
+)
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
+    render_chunk_footprint_svg,
     render_contact_sheet_svg,
     render_diff_svg,
     render_html_report,
     render_html_viewer,
     render_isometric_svg,
+    render_netlist_svg,
     render_six_view_svg,
     render_slice_ascii,
     render_waveform_svg,
@@ -712,6 +734,29 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["ports", "inputs", "outputs", "auto_ports", "detect"],
         "example": "rs.circuit.auto_ports('imported', save_as='imported_ports')",
     },
+    {
+        "name": "circuit.detect_combinational_loops",
+        "namespace": "circuit",
+        "summary": "Static directed cycle detector across repeater, comparator, torch, observer, and dust nets returning detected feedback loops and minimum oscillation period in GT.",
+        "signature": "rs.circuit.detect_combinational_loops(circuit) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or rs.store key."},
+        "returns": "Dict with has_loops, loop_count, loops, min_period_gt.",
+        "tags": ["loops", "cycles", "oscillator", "clock", "static", "lint", "feedback"],
+        "example": "rs.circuit.detect_combinational_loops(rs.templates.get('observer_clock'))",
+    },
+    {
+        "name": "circuit.check_piston_push_chains",
+        "namespace": "circuit",
+        "summary": "Static Mojang-exact BFS over slime/honey/solid push chains ahead of every piston flagging >12 block push-limit violations and immovable-block jams.",
+        "signature": "rs.circuit.check_piston_push_chains(circuit, push_limit=12) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "push_limit": "Maximum movable block count per push chain (default 12).",
+        },
+        "returns": "Dict with ok, piston_count, max_push_count, violation_count, violations, pistons.",
+        "tags": ["piston", "slime", "honey", "push_limit", "immovable", "static", "drc"],
+        "example": "rs.circuit.check_piston_push_chains('my_flying_machine')",
+    },
     # sim
     {
         "name": "sim.run_until",
@@ -976,6 +1021,39 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "rs.viz.wiring_schematic('xor', gt=6, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], attach=True)",
     },
     {
+        "name": "viz.chunk_footprint_svg",
+        "namespace": "viz",
+        "summary": "Render a pure-stdlib flat-CAD top-down 16x16 chunk-footprint vector SVG showing chunk borders, Java-LCG slime-chunk shading, block footprint, and red cross-boundary markers.",
+        "signature": "rs.viz.chunk_footprint_svg(circuit, world_seed=0, width=640, height=420, title=None, version=None, output_path=None, attach=False) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "world_seed": "64-bit world seed for Java-LCG slime-chunk shading (default 0).",
+            "width": "SVG width in px (default 640).",
+            "height": "SVG height in px (default 420).",
+            "output_path": "Optional destination `.svg` file path.",
+            "attach": "When True, attaches SVG as MCP `image/svg+xml` block.",
+        },
+        "returns": "Dict with circuit, svg_bytes, saved_to, svg (or image_attached).",
+        "tags": ["chunk", "footprint", "slime_chunk", "svg", "cad", "boundary", "viz"],
+        "example": "rs.viz.chunk_footprint_svg('my_build', world_seed=12345, attach=True)",
+    },
+    {
+        "name": "viz.netlist_svg",
+        "namespace": "viz",
+        "summary": "Render a pure-stdlib flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()` showing Drivers, signal-attenuation wire strips (15..0), red dead-wire >15 callouts, and Sinks.",
+        "signature": "rs.viz.netlist_svg(circuit, width=720, height=440, title=None, output_path=None, attach=False) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "width": "SVG width in px (default 720).",
+            "height": "SVG height in px (default 440).",
+            "output_path": "Optional destination `.svg` file path.",
+            "attach": "When True, attaches SVG as MCP `image/svg+xml` block.",
+        },
+        "returns": "Dict with circuit, svg_bytes, saved_to, svg (or image_attached).",
+        "tags": ["netlist", "nets", "dead_wire", "attenuation", "svg", "cad", "viz"],
+        "example": "rs.viz.netlist_svg('xor_gate', attach=True)",
+    },
+    {
         "name": "viz.html_report",
         "namespace": "viz",
         "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG (+ optional Power Heatmap tab & Interactive Offline Y-Layer Slicer), 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Entity Roster, Bookmarked Timing Waveform SVG + P0-P5 Phase Summary, 12-Version Compatibility & DRC/Lint Matrix, optional Section 07 A/B Diff, and optional Section 08 Truth-Table & Propagation-Delay Matrix.",
@@ -1118,6 +1196,23 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with critical_path_gt, min_latency_gt, total_vectors, glitch_vectors, hazard_free, vectors, markdown, and optional transition_matrix/t_PLH/t_PHL.",
         "tags": ["delay", "latency", "critical_path", "truth_table", "hazards", "timing", "matrix", "transitions", "tplh", "tphl"],
         "example": "rs.verify.delay_matrix(rs.templates.get('xor_gate'), settle_ticks=24, transition_matrix=True)",
+    },
+    {
+        "name": "verify.golden_vcd",
+        "namespace": "verify",
+        "summary": "Simulate a circuit and compare its recorded port waveform cycle-by-cycle against a golden IEEE 1364 `.vcd` file or VCD string.",
+        "signature": "rs.verify.golden_vcd(circuit, vcd_path, ticks=None, actions=None, version=None, ports=None, world_seed=None, tolerance_gt=0) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "vcd_path": "Path to golden `.vcd` file or raw VCD string.",
+            "ticks": "Optional tick count override (defaults to golden VCD duration).",
+            "actions": "Optional timed timeline actions.",
+            "version": "Optional Minecraft version string.",
+            "tolerance_gt": "Allowed timing slack in GT (default 0 = cycle-exact).",
+        },
+        "returns": "Dict with verified, match, mismatch_count, first_mismatch, mismatches, summary, ticks.",
+        "tags": ["vcd", "golden", "waveform", "diff", "regression", "verify"],
+        "example": "rs.verify.golden_vcd('xor_gate', 'golden/xor.vcd', actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
     {
         "name": "verify.trials",
@@ -1912,6 +2007,102 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "rs.timeline.interact_piglin_trigger(tid, [4, 1, 2], action='open_container')",
     },
     {
+        "name": "timeline.provoke_zombified_piglins",
+        "namespace": "timeline",
+        "summary": "Provoke a Zombified Piglin (and nearby pack) on an open timeline (`entity_id` and/or `pos`, `anger_ticks=600`).",
+        "signature": "rs.timeline.provoke_zombified_piglins(timeline_id: int, entity_id=None, pos=None, anger_ticks=600) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Optional target Zombified Piglin entity id.",
+            "pos": "Optional `[x, y, z]` provocation coordinate.",
+            "anger_ticks": "Anger duration in game ticks (default 600).",
+        },
+        "returns": "Dict with angered Zombified Piglins and updated TimelineState.",
+        "tags": ["zombified_piglin", "gold_farm", "aggro", "nether", "timeline"],
+        "example": "rs.timeline.provoke_zombified_piglins(tid, entity_id=zpid, anger_ticks=600)",
+    },
+    {
+        "name": "timeline.eat_cake",
+        "namespace": "timeline",
+        "summary": "Eat one slice of a Cake block at `pos` on an open timeline (`bites=0..6`, comparator SS `14..2`, breaks on bite 7).",
+        "signature": "rs.timeline.eat_cake(timeline_id: int, pos) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Cake voxel `[x, y, z]`.",
+        },
+        "returns": "Dict with remaining slices, comparator SS, and updated TimelineState.",
+        "tags": ["cake", "comparator", "signal_strength", "interact", "timeline"],
+        "example": "rs.timeline.eat_cake(tid, [2, 1, 1])",
+    },
+    {
+        "name": "timeline.set_shulker_peek",
+        "namespace": "timeline",
+        "summary": "Set a Shulker entity's shell peek opening (`0..100`) on an open timeline.",
+        "signature": "rs.timeline.set_shulker_peek(timeline_id: int, entity_id: int, peek: int) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target Shulker entity id.",
+            "peek": "Shell peek opening `0..100`.",
+        },
+        "returns": "Dict with updated Shulker state and TimelineState.",
+        "tags": ["shulker", "peek", "farm", "entity", "timeline"],
+        "example": "rs.timeline.set_shulker_peek(tid, shulker_id, 30)",
+    },
+    {
+        "name": "timeline.enderman_block",
+        "namespace": "timeline",
+        "summary": "Command an Enderman entity to `'pickup'` or `'place'` a carryable block at optional `pos` on an open timeline.",
+        "signature": "rs.timeline.enderman_block(timeline_id: int, entity_id: int, action='pickup', pos=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target Enderman entity id.",
+            "action": "'pickup' or 'place' (default 'pickup').",
+            "pos": "Optional target block voxel `[x, y, z]`.",
+        },
+        "returns": "Dict with carried block state and updated TimelineState.",
+        "tags": ["enderman", "pickup", "place", "block", "timeline"],
+        "example": "rs.timeline.enderman_block(tid, eid, action='pickup', pos=[2, 0, 1])",
+    },
+    {
+        "name": "timeline.compost_item",
+        "namespace": "timeline",
+        "summary": "Attempt to compost `item` into a Composter at `pos` on an open timeline (steps level `0..8` -> bone meal).",
+        "signature": "rs.timeline.compost_item(timeline_id: int, pos, item: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Composter voxel `[x, y, z]`.",
+            "item": "Compostable item ID (e.g. `'wheat_seeds'`, `'pumpkin_pie'`, `'cake'`).",
+        },
+        "returns": "Dict with updated composter level, comparator SS, and TimelineState.",
+        "tags": ["composter", "bonemeal", "farm", "comparator", "timeline"],
+        "example": "rs.timeline.compost_item(tid, [3, 1, 1], 'pumpkin_pie')",
+    },
+    {
+        "name": "timeline.parse_vcd",
+        "namespace": "timeline",
+        "summary": "Parse an IEEE 1364 `.vcd` file or text string into structured `{timescale, ticks, channels, analog_channels, transitions}`.",
+        "signature": "rs.timeline.parse_vcd(text_or_path: str) -> dict",
+        "params": {"text_or_path": "Path to a `.vcd` file or raw VCD text."},
+        "returns": "Dict with timescale, ticks, gt_range, channels, analog_channels, transitions, widths.",
+        "tags": ["vcd", "parse", "waveform", "gtkwave", "ieee1364"],
+        "example": "wf = rs.timeline.parse_vcd('golden/xor.vcd')",
+    },
+    {
+        "name": "timeline.diff_waveforms",
+        "namespace": "timeline",
+        "summary": "Compare two waveforms (or `.vcd` files/strings) cycle-by-cycle with optional timing tolerance `tolerance_gt`.",
+        "signature": "rs.timeline.diff_waveforms(expected, actual, tolerance_gt=0, strict_channels=False) -> dict",
+        "params": {
+            "expected": "Reference waveform dict, VCD string, or `.vcd` path.",
+            "actual": "Actual waveform dict, VCD string, or `.vcd` path.",
+            "tolerance_gt": "Allowed timing slack in GT (default 0).",
+            "strict_channels": "When True, fail on extra channels in `actual`.",
+        },
+        "returns": "Dict with match, mismatch_count, first_mismatch, mismatches, summary.",
+        "tags": ["vcd", "diff", "waveform", "compare", "regression"],
+        "example": "rs.timeline.diff_waveforms('golden/xor.vcd', wf_actual)",
+    },
+    {
         "name": "timeline.export_vcd",
         "namespace": "timeline",
         "summary": "Export a digital/analog redstone waveform (or record one from a circuit) to IEEE 1364 `.vcd` (Value Change Dump) readable by GTKWave and Surfer.",
@@ -2044,23 +2235,46 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT, 32,768-block `/fill` chunking, optional compress_fill, data_merge, absolute, positioned_origin & clear_area), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
-        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False, data_merge=False, absolute=False, positioned_origin=None, clear_area=True) -> dict",
+        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction, .zip datapack ('datapack'/'zip'), IEEE 1364 .vcd ('vcd'), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
+        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False, data_merge=False, absolute=False, positioned_origin=None, clear_area=True, namespace='rsforge', mc_version='1.21.4', load_tag=False, waveform=None, ticks=20, actions=None, timescale='50ms') -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
-            "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'report'|'html_report'|'svg'|'json'.",
+            "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'datapack'|'zip'|'vcd'|'html'|'report'|'html_report'|'svg'|'json'.",
             "output_path": "Destination path.",
-            "version": "Optional Sponge schematic version (2 or 3) when fmt='schem'.",
-            "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction (default True).",
-            "compress_fill": "Merge identical NBT-free structural blocks into chunked 3D fill commands in .mcfunction (default False).",
+            "version": "Optional Sponge schematic version (2 or 3) when fmt='schem', or Minecraft version for fmt='vcd'.",
+            "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction / datapack (default True).",
+            "compress_fill": "Merge identical NBT-free structural blocks into chunked 3D fill commands (default False for mcfunction, True for datapack unless explicitly False).",
             "data_merge": "Emit SNBT-free `setblock`/`fill` followed by separate `data merge block` commands in .mcfunction (default False).",
             "absolute": "Emit integer `x y z` coordinates instead of relative `~x ~y ~z` in .mcfunction (default False).",
             "positioned_origin": "Optional `[x, y, z]` prefixing .mcfunction lines with `execute positioned X Y Z run `.",
-            "clear_area": "Emit initial air-clearing `/fill` commands in .mcfunction (default True; False to skip).",
+            "clear_area": "Emit initial air-clearing `/fill` commands (default True; False to skip).",
+            "namespace": "Datapack namespace when fmt in ('datapack', 'zip') (default 'rsforge').",
+            "mc_version": "Datapack Minecraft version ('1.21', '1.21.2', '1.21.4', '1.21.5') mapping pack_format (default '1.21.4').",
+            "load_tag": "Include `data/minecraft/tags/function/load.json` in datapack (default False).",
+            "waveform": "Optional pre-recorded waveform dict when fmt='vcd'.",
+            "ticks": "Ticks to record when fmt='vcd' and waveform is omitted (default 20).",
+            "actions": "Optional timed actions when fmt='vcd' and waveform is omitted.",
+            "timescale": "IEEE 1364 VCD timescale when fmt='vcd' (default '50ms').",
         },
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "data_merge", "schem", "schem_v3", "html", "report", "svg"],
-        "example": "rs.io.export('proofed', 'mcfunction', 'out/proofed.mcfunction', compress_fill=True, absolute=True, clear_area=False)",
+        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "datapack", "zip", "vcd", "data_merge", "schem", "schem_v3", "html", "report", "svg"],
+        "example": "rs.io.export('proofed', 'datapack', 'out/proofed.zip', mc_version='1.21.4', load_tag=True)",
+    },
+    {
+        "name": "io.extract_region_mca",
+        "namespace": "io",
+        "summary": "Pure-stdlib Java 1.18–1.21.4 Anvil `.mca` region extractor reading `region/r.<rx>.<rz>.mca` and optional `entities/r.<rx>.<rz>.mca` inside `[x0,y0,z0]..[x1,y1,z1]` into an RSEngineMC circuit dict.",
+        "signature": "rs.io.extract_region_mca(world_or_region_dir: str, bounds, include_entities=True, normalize_origin=True, save_as=None) -> dict",
+        "params": {
+            "world_or_region_dir": "Path to Minecraft world folder, `region/` folder, or single `.mca` file.",
+            "bounds": "Inclusive 3D bounds `((x0,y0,z0), (x1,y1,z1))`, `[x0,y0,z0,x1,y1,z1]`, or `{'min':..., 'max':...}`.",
+            "include_entities": "Include entities from chunk NBT and `entities/r.<rx>.<rz>.mca` (default True).",
+            "normalize_origin": "Normalize min corner to `(0,0,0)` with `we_offset` set to `[min_x, min_y, min_z]` (default True).",
+            "save_as": "Optional rs.store key to persist the extracted circuit.",
+        },
+        "returns": "Circuit dict with blocks, inputs, outputs, inventories, entities, region_bounds, chunks_read.",
+        "tags": ["mca", "anvil", "region", "world", "extract", "import", "save"],
+        "example": "rs.io.extract_region_mca('saves/RedstoneLab', ((0, -60, 0), (15, -50, 15)), save_as='lab_slice')",
     },
     {
         "name": "io.diff_patch",
@@ -2319,6 +2533,36 @@ MCP_RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
         "name": "Isometric SVG Snapshot of a Circuit",
         "description": "Render a compact 2.5D isometric vector SVG snapshot for any circuit stored in rs.store (or built-in template fallback).",
         "mimeType": "image/svg+xml",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/nets",
+        "name": "Redstone Electrical Netlist Analysis (JSON)",
+        "description": "Read-only BFS electrical netlist analysis (drivers, wire reach 15..0, dead-wire warnings, sinks, fanout stats) for a stored circuit or template.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/nets.svg",
+        "name": "Redstone Electrical Netlist Diagram (SVG)",
+        "description": "Read-only flat-CAD vector SVG diagram of electrically connected redstone nets and dead-wire callouts.",
+        "mimeType": "image/svg+xml",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/footprint",
+        "name": "Chunk Footprint & Boundary Analysis (JSON)",
+        "description": "Read-only 16x16 chunk footprint, slime-chunk membership, and cross-boundary redstone/piston/hopper warnings for a stored circuit or template.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/footprint.svg",
+        "name": "Chunk Footprint Diagram (SVG)",
+        "description": "Read-only flat-CAD top-down 16x16 chunk-footprint vector SVG with slime-chunk shading and red boundary-crossing markers.",
+        "mimeType": "image/svg+xml",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/bom",
+        "name": "Survival Bill of Materials (JSON)",
+        "description": "Read-only Minecraft survival Bill of Materials (64/16/1 stack-aware counts, Shulker Boxes, container items, per-Y layers) for a stored circuit or template.",
+        "mimeType": "application/json",
     },
 ]
 
@@ -5213,6 +5457,18 @@ class _RsCircuitNs:
             "added_outputs": len(outs) if replace else max(0, len(outs) - before_out),
         }
 
+    def detect_combinational_loops(self, circuit: Any) -> Dict[str, Any]:
+        """Static directed cycle detection across repeater, comparator, torch, observer, and dust nets."""
+        return detect_combinational_loops(self._srv._resolve_circuit(circuit))
+
+    detect_loops = detect_combinational_loops
+
+    def check_piston_push_chains(self, circuit: Any, push_limit: int = 12) -> Dict[str, Any]:
+        """Static Mojang-exact BFS over slime/honey/solid push chains flagging >12 block limits and immovable-block jams."""
+        return check_piston_push_chains(self._srv._resolve_circuit(circuit), push_limit=int(push_limit))
+
+    check_push_chains = check_piston_push_chains
+
 
 class _RsSimNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -6157,6 +6413,86 @@ class _RsVizNs:
             "html": html_text,
         }
 
+    def chunk_footprint_svg(
+        self,
+        circuit: Any,
+        world_seed: int = 0,
+        width: int = 640,
+        height: int = 420,
+        title: Optional[str] = None,
+        version: Optional[str] = None,
+        output_path: Optional[str] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        """Render a flat-CAD top-down 16x16 chunk-footprint vector SVG."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = _validate_version_id(version) or str(c.get("version") or "java_1_21_4")
+        svg_text = render_chunk_footprint_svg(
+            c,
+            world_seed=int(world_seed),
+            width=int(width),
+            height=int(height),
+            title=title,
+            version=eff_ver,
+        )
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        res: Dict[str, Any] = {
+            "circuit": str(c.get("name") or "circuit"),
+            "world_seed": int(world_seed),
+            "version": eff_ver,
+            "width": int(width),
+            "height": int(height),
+            "svg_bytes": len(svg_text.encode("utf-8")),
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or f"{res['circuit']} Chunk Footprint")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
+
+    render_chunk_footprint_svg = chunk_footprint_svg
+
+    def netlist_svg(
+        self,
+        circuit: Any,
+        width: int = 720,
+        height: int = 440,
+        title: Optional[str] = None,
+        output_path: Optional[str] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        """Render a flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()`."""
+        c = self._srv._resolve_circuit(circuit)
+        svg_text = render_netlist_svg(c, width=int(width), height=int(height), title=title)
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        res: Dict[str, Any] = {
+            "circuit": str(c.get("name") or "circuit"),
+            "width": int(width),
+            "height": int(height),
+            "svg_bytes": len(svg_text.encode("utf-8")),
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or f"{res['circuit']} Netlist")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
+
+    render_netlist_svg = netlist_svg
+
 
 class _RsVerifyNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -6195,6 +6531,40 @@ class _RsVerifyNs:
             version=eff_ver,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
+
+    def golden_vcd(
+        self,
+        circuit: Any,
+        vcd_path: str,
+        ticks: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        ports: Optional[Sequence[str]] = None,
+        world_seed: Optional[int] = None,
+        tolerance_gt: int = 0,
+    ) -> Dict[str, Any]:
+        """Simulate `circuit` and compare its waveform cycle-by-cycle against a golden IEEE 1364 `.vcd` file/text."""
+        eff_ver = _validate_version_id(version)
+        return self._srv.engine.verify_golden_vcd(
+            self._srv._resolve_circuit(circuit),
+            vcd_path,
+            ticks=int(ticks) if ticks is not None else None,
+            actions=actions,
+            version=eff_ver,
+            ports=ports,
+            world_seed=world_seed,
+            tolerance_gt=int(tolerance_gt),
+        )
+
+    def diff_waveforms(
+        self,
+        expected: Any,
+        actual: Any,
+        tolerance_gt: int = 0,
+        strict_channels: bool = False,
+    ) -> Dict[str, Any]:
+        """Compare two waveforms (or `.vcd` files/strings) cycle-by-cycle."""
+        return diff_waveforms(expected, actual, tolerance_gt=int(tolerance_gt), strict_channels=bool(strict_channels))
 
     def hazards(
         self,
@@ -6710,7 +7080,7 @@ class _RsVerifyNs:
 
 
 _BATCH_SUPPORTED_EXTS = frozenset(
-    {".litematic", ".schem", ".schematic", ".mcstructure", ".nbt", ".mcfunction", ".json"}
+    {".litematic", ".schem", ".schematic", ".mcstructure", ".nbt", ".mcfunction", ".json", ".zip"}
 )
 
 
@@ -6801,6 +7171,16 @@ def _load_sidecar_test_config(fpath: Path, trials_suffix: str) -> Dict[str, Any]
                     out["ticks"] = int(raw["ticks"])
                 if isinstance(raw.get("actions"), list):
                     out["actions"] = raw["actions"]
+                if raw.get("golden_vcd") is not None:
+                    out["golden_vcd"] = raw["golden_vcd"]
+                if raw.get("max_dead_wires") is not None:
+                    out["max_dead_wires"] = int(raw["max_dead_wires"])
+                if raw.get("max_chunk_crossings") is not None:
+                    out["max_chunk_crossings"] = int(raw["max_chunk_crossings"])
+                if raw.get("world_seed") is not None:
+                    out["world_seed"] = int(raw["world_seed"])
+                if raw.get("tolerance_gt") is not None:
+                    out["tolerance_gt"] = int(raw["tolerance_gt"])
             out["trials_file"] = str(tp)
             break
 
@@ -6826,6 +7206,16 @@ def _load_sidecar_test_config(fpath: Path, trials_suffix: str) -> Dict[str, Any]
                     out["ticks"] = int(raw_s["ticks"])
                 if isinstance(raw_s.get("actions"), list) and "actions" not in out:
                     out["actions"] = raw_s["actions"]
+                if raw_s.get("golden_vcd") is not None and "golden_vcd" not in out:
+                    out["golden_vcd"] = raw_s["golden_vcd"]
+                if raw_s.get("max_dead_wires") is not None and "max_dead_wires" not in out:
+                    out["max_dead_wires"] = int(raw_s["max_dead_wires"])
+                if raw_s.get("max_chunk_crossings") is not None and "max_chunk_crossings" not in out:
+                    out["max_chunk_crossings"] = int(raw_s["max_chunk_crossings"])
+                if raw_s.get("world_seed") is not None and "world_seed" not in out:
+                    out["world_seed"] = int(raw_s["world_seed"])
+                if raw_s.get("tolerance_gt") is not None and "tolerance_gt" not in out:
+                    out["tolerance_gt"] = int(raw_s["tolerance_gt"])
             elif isinstance(raw_s, str) and raw_s.strip() and "spec" not in out:
                 out["spec"] = raw_s.strip()
             out["spec_file"] = str(sp)
@@ -7038,6 +7428,70 @@ def batch_test_files(
                             if not d.get("identical")
                         ]
                         file_failures.append(f"cross_version behavioral diff: {', '.join(div_v)}")
+
+                # 5. Wave 18 CI Gate: optional golden_vcd waveform verification
+                raw_gvcd = sidecar.get("golden_vcd")
+                if raw_gvcd is not None:
+                    if isinstance(raw_gvcd, dict):
+                        vcd_rel = str(raw_gvcd.get("path") or raw_gvcd.get("vcd") or "")
+                        vcd_ticks = int(raw_gvcd["ticks"]) if raw_gvcd.get("ticks") is not None else sidecar.get("ticks")
+                        vcd_actions = raw_gvcd.get("actions") if raw_gvcd.get("actions") is not None else sidecar.get("actions")
+                        vcd_ports = raw_gvcd.get("ports")
+                        vcd_tol = int(raw_gvcd.get("tolerance_gt", sidecar.get("tolerance_gt", 0)))
+                    else:
+                        vcd_rel = str(raw_gvcd)
+                        vcd_ticks = sidecar.get("ticks")
+                        vcd_actions = sidecar.get("actions")
+                        vcd_ports = None
+                        vcd_tol = int(sidecar.get("tolerance_gt", 0))
+                    vcd_p = Path(vcd_rel)
+                    if not vcd_p.is_absolute():
+                        vcd_p = fpath.parent / vcd_p
+                    gv_rep = srv.engine.verify_golden_vcd(
+                        circuit,
+                        vcd_p,
+                        ticks=int(vcd_ticks) if vcd_ticks is not None else None,
+                        actions=vcd_actions,
+                        version=file_ver,
+                        ports=vcd_ports,
+                        world_seed=sidecar.get("world_seed"),
+                        tolerance_gt=vcd_tol,
+                    )
+                    checks["golden_vcd"] = {
+                        "path": str(vcd_p),
+                        "match": bool(gv_rep["match"]),
+                        "mismatch_count": int(gv_rep["mismatch_count"]),
+                        "first_mismatch": gv_rep["first_mismatch"],
+                        "summary": str(gv_rep["summary"]),
+                    }
+                    if not gv_rep["match"]:
+                        file_failures.append(f"golden_vcd: {gv_rep['summary']}")
+
+                # 6. Wave 18 CI Gate: optional max_dead_wires netlist DRC gate
+                if sidecar.get("max_dead_wires") is not None:
+                    max_dw = int(sidecar["max_dead_wires"])
+                    net_rep_ci = analyze_redstone_nets(circuit)
+                    dw_cnt = int((net_rep_ci.get("stats") or {}).get("dead_wire_count", 0))
+                    dw_ok = dw_cnt <= max_dw
+                    checks["dead_wires"] = {"count": dw_cnt, "max": max_dw, "passed": dw_ok}
+                    if not dw_ok:
+                        file_failures.append(f"max_dead_wires: found {dw_cnt} dead wire(s), max allowed {max_dw}")
+
+                # 7. Wave 18 CI Gate: optional max_chunk_crossings footprint DRC gate
+                if sidecar.get("max_chunk_crossings") is not None:
+                    max_cc = int(sidecar["max_chunk_crossings"])
+                    fp_rep_ci = circuit_footprint(
+                        circuit,
+                        world_seed=int(sidecar.get("world_seed", 0)),
+                        version=file_ver,
+                    )
+                    cc_cnt = int(fp_rep_ci.get("crossing_count", 0))
+                    cc_ok = cc_cnt <= max_cc
+                    checks["chunk_crossings"] = {"count": cc_cnt, "max": max_cc, "passed": cc_ok}
+                    if not cc_ok:
+                        file_failures.append(
+                            f"max_chunk_crossings: found {cc_cnt} chunk-boundary crossing(s), max allowed {max_cc}"
+                        )
 
             except Exception as exc:
                 file_failures.append(f"error: {exc}")
@@ -7863,6 +8317,71 @@ class _RsTimelineNs:
             action=str(action),
         )
 
+    def provoke_zombified_piglins(
+        self,
+        timeline_id: int,
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[Any]] = None,
+        anger_ticks: int = 600,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_provoke_zombified_piglins(
+            int(timeline_id),
+            entity_id=int(entity_id) if entity_id is not None else None,
+            pos=pos,
+            anger_ticks=int(anger_ticks),
+        )
+
+    def eat_cake(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_eat_cake(int(timeline_id), pos)
+
+    def set_shulker_peek(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        peek: int,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_set_shulker_peek(int(timeline_id), int(entity_id), int(peek))
+
+    def enderman_block(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str = "pickup",
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_enderman_block(
+            int(timeline_id),
+            int(entity_id),
+            action=str(action),
+            pos=pos,
+        )
+
+    def compost_item(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_compost_item(int(timeline_id), pos, str(item))
+
+    def parse_vcd(self, text_or_path: str) -> Dict[str, Any]:
+        """Parse an IEEE 1364 `.vcd` file path or VCD text into structured channels and transitions."""
+        return parse_vcd(text_or_path)
+
+    def diff_waveforms(
+        self,
+        expected: Any,
+        actual: Any,
+        tolerance_gt: int = 0,
+        strict_channels: bool = False,
+    ) -> Dict[str, Any]:
+        """Compare two waveforms (or `.vcd` files/strings) cycle-by-cycle."""
+        return diff_waveforms(expected, actual, tolerance_gt=int(tolerance_gt), strict_channels=bool(strict_channels))
+
     def export_vcd(
         self,
         waveform_or_circuit: Any,
@@ -8298,19 +8817,69 @@ class _RsIoNs:
     def load(self, path: str) -> Dict[str, Any]:
         return load_any_schematic(path)
 
+    def load_datapack(
+        self,
+        path: str,
+        *,
+        prefer_structure: bool = True,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Load a Minecraft Datapack `.zip` into an RSEngineMC circuit dict (optionally persisting to `rs.store[save_as]`)."""
+        c = load_datapack(path, prefer_structure=bool(prefer_structure))
+        if save_as:
+            c["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = c
+        return c
+
+    def extract_region_mca(
+        self,
+        world_or_region_dir: str,
+        bounds: Any,
+        *,
+        include_entities: bool = True,
+        normalize_origin: bool = True,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Pure-stdlib Java 1.18–1.21.4 Anvil `.mca` region extractor returning an RSEngineMC circuit dict."""
+        c = extract_region_mca(
+            world_or_region_dir,
+            bounds,
+            include_entities=bool(include_entities),
+            normalize_origin=bool(normalize_origin),
+        )
+        if save_as:
+            c["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = c
+        return c
+
+    def parse_vcd(self, text_or_path: str) -> Dict[str, Any]:
+        """Parse an IEEE 1364 `.vcd` file path or VCD text."""
+        return parse_vcd(text_or_path)
+
     def export(
         self,
         circuit: Any,
         fmt: str,
         output_path: str,
         *,
-        version: Optional[int] = None,
+        version: Optional[Any] = None,
         include_nbt: bool = True,
-        compress_fill: bool = False,
+        compress_fill: Optional[bool] = None,
         data_merge: bool = False,
         absolute: bool = False,
         positioned_origin: Optional[Sequence[int]] = None,
         clear_area: bool = True,
+        namespace: str = "rsforge",
+        origin: Sequence[int] = (0, 0, 0),
+        mc_version: str = "1.21.4",
+        load_tag: bool = False,
+        max_commands_per_file: int = 60000,
+        waveform: Optional[Dict[str, Any]] = None,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        ports: Optional[Sequence[str]] = None,
+        timescale: str = "50ms",
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv._export_circuit(
             self._srv._resolve_circuit(circuit),
@@ -8318,11 +8887,22 @@ class _RsIoNs:
             output_path,
             version=version,
             include_nbt=bool(include_nbt),
-            compress_fill=bool(compress_fill),
+            compress_fill=compress_fill,
             data_merge=bool(data_merge),
             absolute=bool(absolute),
             positioned_origin=positioned_origin,
             clear_area=bool(clear_area),
+            namespace=str(namespace),
+            origin=origin,
+            mc_version=str(mc_version),
+            load_tag=bool(load_tag),
+            max_commands_per_file=int(max_commands_per_file),
+            waveform=waveform,
+            ticks=int(ticks),
+            actions=actions,
+            ports=ports,
+            timescale=str(timescale),
+            world_seed=world_seed,
         )
 
     def diff_patch(
@@ -8485,9 +9065,12 @@ class _RsIoNs:
         clear_area: bool = True,
         max_commands_per_file: int = 60000,
         structure_name: Optional[str] = None,
+        mc_version: str = "1.21.4",
+        load_tag: bool = False,
     ) -> Dict[str, Any]:
-        """Export a drop-in Minecraft Java 1.21.4 Datapack `.zip` (`pack_format: 61`, functions + Structure `.nbt`)."""
+        """Export a drop-in Minecraft Java 1.21+ Datapack `.zip` (functions + Structure `.nbt` + optional load tag)."""
         c = self._srv._resolve_circuit(circuit)
+        pack_fmt = resolve_datapack_pack_format(mc_version)
         out_p = export_datapack(
             c,
             output_path,
@@ -8498,6 +9081,8 @@ class _RsIoNs:
             clear_area=bool(clear_area),
             max_commands_per_file=int(max_commands_per_file),
             structure_name=structure_name,
+            mc_version=str(mc_version),
+            load_tag=bool(load_tag),
         )
         with zipfile.ZipFile(out_p, "r") as zf:
             files = sorted(zf.namelist())
@@ -8505,7 +9090,9 @@ class _RsIoNs:
             "exported": str(out_p.resolve()),
             "format": "datapack",
             "namespace": str(namespace),
-            "pack_format": 61,
+            "mc_version": str(mc_version),
+            "pack_format": pack_fmt,
+            "load_tag": bool(load_tag),
             "bytes": out_p.stat().st_size,
             "files": files,
             "circuit": str(c.get("name") or "circuit"),
@@ -8636,16 +9223,43 @@ class RedstoneMcpServer:
         self._log_level = "info"
         self._exec_svg_attachments: Optional[List[Dict[str, Any]]] = None
         self._exec_handles: Optional[Dict[str, set]] = None
+        self._open_handles: Dict[str, set] = {"sim": set(), "timeline": set(), "jit": set()}
         self._template_count_cache: Optional[int] = None
         self._template_names_cache: Optional[set] = None
 
     def _track_handle(self, kind: str, hid: int) -> None:
+        h = int(hid)
+        if kind in self._open_handles:
+            self._open_handles[kind].add(h)
         if self._exec_handles is not None and kind in self._exec_handles:
-            self._exec_handles[kind].add(int(hid))
+            self._exec_handles[kind].add(h)
 
     def _untrack_handle(self, kind: str, hid: int) -> None:
+        h = int(hid)
+        if kind in self._open_handles:
+            self._open_handles[kind].discard(h)
         if self._exec_handles is not None and kind in self._exec_handles:
-            self._exec_handles[kind].discard(int(hid))
+            self._exec_handles[kind].discard(h)
+
+    def close_session_handles(self) -> Dict[str, List[int]]:
+        """Close and release all tracked open sim, timeline, and JIT handles for this MCP session."""
+        closed: Dict[str, List[int]] = {"sim": [], "timeline": [], "jit": []}
+        with self._lock:
+            for kind in ("sim", "timeline", "jit"):
+                ids = sorted(self._open_handles.get(kind, set()))
+                self._open_handles[kind] = set()
+                for hid in ids:
+                    try:
+                        if kind == "sim":
+                            self.engine.sim_close(hid)
+                        elif kind == "timeline":
+                            self.engine.timeline_close(hid)
+                        elif kind == "jit":
+                            self.engine.jit_close(hid)
+                        closed[kind].append(hid)
+                    except Exception:
+                        pass
+        return closed
 
     def _template_names(self) -> set:
         if self._template_names_cache is None:
@@ -8670,6 +9284,10 @@ class RedstoneMcpServer:
         return summary
 
     def close(self) -> None:
+        try:
+            self.close_session_handles()
+        except Exception:
+            pass
         if self._owns_engine:
             self.engine.close()
 
@@ -8699,17 +9317,29 @@ class RedstoneMcpServer:
         fmt: str,
         output_path: str,
         *,
-        version: Optional[int] = None,
+        version: Optional[Any] = None,
         include_nbt: bool = True,
-        compress_fill: bool = False,
+        compress_fill: Optional[bool] = None,
         data_merge: bool = False,
         absolute: bool = False,
         positioned_origin: Optional[Sequence[int]] = None,
         clear_area: bool = True,
+        namespace: str = "rsforge",
+        origin: Sequence[int] = (0, 0, 0),
+        mc_version: str = "1.21.4",
+        load_tag: bool = False,
+        max_commands_per_file: int = 60000,
+        waveform: Optional[Dict[str, Any]] = None,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        ports: Optional[Sequence[str]] = None,
+        timescale: str = "50ms",
+        world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         fmt_low = str(fmt).strip().lower()
+        extra_meta: Dict[str, Any] = {}
         if fmt_low == "mcfunction":
             pos_o = (
                 (int(positioned_origin[0]), int(positioned_origin[1]), int(positioned_origin[2]))
@@ -8718,14 +9348,61 @@ class RedstoneMcpServer:
             )
             text = export_mcfunction(
                 c,
+                origin=(int(origin[0]), int(origin[1]), int(origin[2])),
                 include_nbt=bool(include_nbt),
-                compress_fill=bool(compress_fill),
+                compress_fill=bool(compress_fill) if compress_fill is not None else False,
                 data_merge=bool(data_merge),
                 absolute=bool(absolute),
                 positioned_origin=pos_o,
                 clear_area=bool(clear_area),
             )
             out.write_text(text, encoding="utf-8")
+        elif fmt_low in ("datapack", "zip"):
+            pack_fmt = resolve_datapack_pack_format(mc_version)
+            export_datapack(
+                c,
+                out,
+                namespace=str(namespace),
+                origin=(int(origin[0]), int(origin[1]), int(origin[2])),
+                include_nbt=bool(include_nbt),
+                compress_fill=True if compress_fill is None else bool(compress_fill),
+                clear_area=bool(clear_area),
+                max_commands_per_file=int(max_commands_per_file),
+                mc_version=str(mc_version),
+                load_tag=bool(load_tag),
+            )
+            with zipfile.ZipFile(out, "r") as zf:
+                dp_files = sorted(zf.namelist())
+            extra_meta.update(
+                {
+                    "namespace": str(namespace),
+                    "mc_version": str(mc_version),
+                    "pack_format": pack_fmt,
+                    "load_tag": bool(load_tag),
+                    "files": dp_files,
+                }
+            )
+        elif fmt_low == "vcd":
+            if isinstance(waveform, dict) and isinstance(waveform.get("channels"), dict):
+                wf = waveform
+            else:
+                ver_str = str(version) if isinstance(version, str) and version.strip() else None
+                wf = self._rs_api.timeline.waveform(
+                    c,
+                    ticks=int(ticks),
+                    actions=actions,
+                    ports=ports,
+                    include_subticks=False,
+                    version=ver_str,
+                    world_seed=world_seed,
+                )
+            export_vcd(wf, output_path=out, timescale=str(timescale))
+            extra_meta.update(
+                {
+                    "timescale": str(timescale),
+                    "channels": list((wf.get("channels") or {}).keys()),
+                }
+            )
         elif fmt_low == "litematic":
             export_litematic(c, out)
         elif fmt_low == "schem_v3":
@@ -8757,7 +9434,7 @@ class RedstoneMcpServer:
             out.write_text(json.dumps(c, indent=2), encoding="utf-8")
         else:
             raise ValueError(f"Unsupported format: {fmt}")
-        return {"exported": str(out.resolve()), "format": fmt_low, "bytes": out.stat().st_size}
+        return {"exported": str(out.resolve()), "format": fmt_low, "bytes": out.stat().st_size, **extra_meta}
 
     def _run_mc_verify_ground_truth(self, c: Dict[str, Any], spec: str, **args: Any) -> Dict[str, Any]:
         import time as _time
@@ -9014,6 +9691,8 @@ class RedstoneMcpServer:
                             self.engine.timeline_close(hid)
                         elif kind == "jit":
                             self.engine.jit_close(hid)
+                        if kind in self._open_handles:
+                            self._open_handles[kind].discard(hid)
                         closed_ids.append(hid)
                     except Exception:
                         pass
@@ -9179,6 +9858,52 @@ class RedstoneMcpServer:
                     }
                 ]
             }
+        if uri.startswith("rsenginemc://analysis/"):
+            tail = uri[len("rsenginemc://analysis/") :].strip("/")
+            parts = tail.rsplit("/", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise _ResourceNotFoundError(
+                    f"Invalid analysis resource URI '{uri}'; expected rsenginemc://analysis/<circuit_id>/<nets|nets.svg|footprint|footprint.svg|bom>"
+                )
+            cid, view = parts[0], parts[1].lower()
+            if cid in self.circuits:
+                circuit = self.circuits[cid]
+            else:
+                try:
+                    circuit = self.engine.get_template(cid)
+                except Exception as e:
+                    raise _ResourceNotFoundError(f"Unknown circuit_id '{cid}': {e}") from e
+            if view == "nets":
+                payload = analyze_redstone_nets(circuit)
+                return {
+                    "contents": [
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
+                    ]
+                }
+            if view == "nets.svg":
+                svg_text = render_netlist_svg(circuit)
+                return {"contents": [{"uri": uri, "mimeType": "image/svg+xml", "text": svg_text}]}
+            if view == "footprint":
+                payload = circuit_footprint(circuit, version=str(circuit.get("version") or "java_1_21_4"))
+                return {
+                    "contents": [
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
+                    ]
+                }
+            if view == "footprint.svg":
+                svg_text = render_chunk_footprint_svg(
+                    circuit,
+                    version=str(circuit.get("version") or "java_1_21_4"),
+                )
+                return {"contents": [{"uri": uri, "mimeType": "image/svg+xml", "text": svg_text}]}
+            if view == "bom":
+                payload = circuit_bom(circuit, by_layer=True)
+                return {
+                    "contents": [
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
+                    ]
+                }
+            raise _ResourceNotFoundError(f"Unknown analysis view '{view}' in URI: {uri}")
         raise _ResourceNotFoundError(f"Unknown resource URI: {uri}")
 
     # --- Unified Tool Dispatcher (Code Mode + ALL Legacy rs_* tools) ---
@@ -9933,16 +10658,40 @@ def start_http_server(
                 return False
             return True
 
+        def _cors_headers(self) -> Dict[str, str]:
+            origin = self.headers.get("Origin", "")
+            if origin and _is_loopback_origin(origin):
+                return {
+                    "Access-Control-Allow-Origin": origin,
+                    "Vary": "Origin",
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+                    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+                }
+            return {}
+
         def _send_json(self, status: int, body: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
             raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            merged_hdrs = self._cors_headers()
             if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
+                merged_hdrs.update(extra_headers)
+            for k, v in merged_hdrs.items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            if not self._check_origin():
+                return
+            self.send_response(204)
+            self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_origin():
@@ -9965,7 +10714,7 @@ def start_http_server(
                 self._send_json(
                     405,
                     {"ok": False, "error": "SSE GET stream not used; POST JSON-RPC 2.0 to /mcp"},
-                    extra_headers={"Allow": "POST, DELETE"},
+                    extra_headers={"Allow": "POST, DELETE, OPTIONS"},
                 )
                 return
             self._send_json(404, {"ok": False, "error": "Not found; use GET /health or POST /mcp"})
@@ -9976,7 +10725,10 @@ def start_http_server(
             if self.path.split("?", 1)[0] != "/mcp":
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
+            mcp.close_session_handles()
             self.send_response(204)
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -10064,7 +10816,7 @@ def serve_http(host: str = "127.0.0.1", port: int = 4312, mode: str = "code") ->
     finally:
         httpd.shutdown()
         httpd.server_close()
-        mcp.engine.close()
+        mcp.close()
 
 
 def _parse_host_port(spec: str, default_port: int = 4312) -> Tuple[str, int]:

@@ -266,19 +266,38 @@ impl Inventory {
         if self.slots.is_empty() {
             return 0;
         }
-        let mut fill_sum = 0.0_f64;
+        // Wave 18 Perf P1.3: Fast integer path when all occupied stacks have `max_stack == 64` (and 0-cost early empty exit!).
+        let mut sum64 = 0u32;
+        let mut all64 = true;
         let mut has_any = false;
         for slot in &self.slots {
             if let Some(st) = slot {
                 if st.count > 0 {
                     has_any = true;
-                    let ms = (st.max_stack.max(1) as f64).min(64.0);
-                    fill_sum += (st.count as f64) / ms;
+                    if st.max_stack == 64 {
+                        sum64 += st.count as u32;
+                    } else {
+                        all64 = false;
+                        break;
+                    }
                 }
             }
         }
         if !has_any {
             return 0;
+        }
+        if all64 {
+            let scaled = ((sum64 as u64 * 14) / ((self.slots.len() as u64) * 64)) as u8;
+            return (scaled + 1).min(15);
+        }
+        let mut fill_sum = 0.0_f64;
+        for slot in &self.slots {
+            if let Some(st) = slot {
+                if st.count > 0 {
+                    let ms = (st.max_stack.max(1) as f64).min(64.0);
+                    fill_sum += (st.count as f64) / ms;
+                }
+            }
         }
         let scaled = ((fill_sum / (self.slots.len() as f64)) * 14.0).floor() as u8;
         (scaled + 1).min(15)
@@ -1173,12 +1192,16 @@ pub fn composter_fill_percent(item: &str) -> Option<u8> {
     match clean {
         "wheat_seeds" | "beetroot_seeds" | "melon_seeds" | "pumpkin_seeds" | "kelp" | "dried_kelp"
         | "short_grass" | "oak_leaves" | "oak_sapling" | "sweet_berries" | "glow_berries" | "moss_carpet"
-        | "pale_moss_carpet" | "pale_hanging_moss" => Some(30),
-        "cactus" | "melon_slice" | "vine" | "dried_kelp_block" | "tall_grass" => Some(50),
+        | "pale_moss_carpet" | "pale_hanging_moss" | "seagrass" | "hanging_roots" | "small_dripleaf"
+        | "pink_petals" | "pitcher_pod" | "torchflower_seeds" | "cactus_flower" | "mangrove_propagule" => Some(30),
+        "cactus" | "melon_slice" | "vine" | "dried_kelp_block" | "tall_grass" | "nether_sprouts"
+        | "flowering_azalea_leaves" | "glow_lichen" => Some(50),
         "wheat" | "carrot" | "potato" | "beetroot" | "apple" | "melon" | "pumpkin" | "carved_pumpkin"
-        | "moss_block" | "pale_moss_block" | "azalea" | "poppy" | "dandelion" | "fern" | "lily_pad" | "nether_wart" | "cocoa_beans"
-        | "shroomlight" | "crimson_fungus" | "warped_fungus" => Some(65),
-        "hay_block" | "bread" | "baked_potato" | "cookie" | "flowering_azalea" => Some(85),
+        | "moss_block" | "pale_moss_block" | "azalea" | "poppy" | "dandelion" | "fern" | "lily_pad"
+        | "nether_wart" | "cocoa_beans" | "shroomlight" | "crimson_fungus" | "warped_fungus"
+        | "big_dripleaf" | "crimson_roots" | "warped_roots" | "spore_blossom" => Some(65),
+        "hay_block" | "bread" | "baked_potato" | "cookie" | "flowering_azalea"
+        | "torchflower" | "pitcher_plant" => Some(85),
         "cake" | "pumpkin_pie" => Some(100),
         _ if clean.ends_with("_leaves") || clean.ends_with("_sapling") || clean.ends_with("_seeds") => Some(30),
         _ => None,

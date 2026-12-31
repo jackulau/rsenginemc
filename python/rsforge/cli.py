@@ -19,10 +19,12 @@ from .dsl import (
     crop_circuit,
     diff_bom,
     diff_mcfunction_patch,
+    diff_waveforms,
     export_vcd,
     find_blocks,
     mirror_circuit,
     normalize_origin,
+    parse_vcd,
     replace_blocks,
     rotate_circuit,
     translate_circuit,
@@ -33,21 +35,25 @@ from .export import (
     export_html_report,
     export_mcfunction,
     export_sponge_schem,
+    resolve_datapack_pack_format,
     studio_url,
 )
 from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_xml, main as mcp_main
 from .schematics import (
     export_litematic,
+    extract_region_mca,
     inspect_schematic,
     load_any_schematic,
     save_mcstructure,
     save_structure_nbt,
 )
 from .visualizer import (
+    render_chunk_footprint_svg,
     render_diff_svg,
     render_html_report,
     render_html_viewer,
     render_isometric_svg,
+    render_netlist_svg,
     render_wiring_schematic_svg,
 )
 
@@ -402,14 +408,18 @@ def main(argv: list[str] | None = None) -> None:
 
     p_conv = sub.add_parser(
         "convert",
-        help="Losslessly convert between .litematic, .schem (v2/v3), .schematic (input), .mcstructure (Bedrock), .nbt, .json, and .mcfunction",
+        help="Losslessly convert between .litematic, .schem (v2/v3), .schematic (input), .mcstructure (Bedrock), .nbt, .json, .mcfunction, and .zip (datapack)",
     )
-    p_conv.add_argument("input", help="Input schematic file path or built-in template name")
-    p_conv.add_argument("output", help="Output file path (.litematic, .schem, .mcstructure, .nbt, .json, .mcfunction)")
+    p_conv.add_argument("input", help="Input schematic file path (.litematic/.schem/.schematic/.mcstructure/.nbt/.mcfunction/.zip/.json) or built-in template name")
+    p_conv.add_argument("output", help="Output file path (.litematic, .schem, .mcstructure, .nbt, .json, .mcfunction, .zip)")
     p_conv.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
-    p_conv.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands when exporting .mcfunction")
+    p_conv.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands when exporting .mcfunction or .zip")
     p_conv.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands for .mcfunction")
+    p_conv.add_argument("--no-compress-fill", action="store_true", help="Disable 3D greedy /fill compression when exporting .zip datapack")
     p_conv.add_argument("--data-merge", action="store_true", help="Emit SNBT-free setblock/fill geometry followed by `data merge block` lines for .mcfunction")
+    p_conv.add_argument("--namespace", default="rsforge", help="Datapack namespace when converting to .zip (default rsforge)")
+    p_conv.add_argument("--mc-version", default="1.21.4", help="Datapack target Minecraft version for .zip (1.21, 1.21.2, 1.21.4, 1.21.5)")
+    p_conv.add_argument("--load-tag", action="store_true", help="Include data/minecraft/tags/function/load.json when converting to .zip")
     p_conv.add_argument("--json", dest="as_json", action="store_true")
 
     p_export = sub.add_parser(
@@ -426,9 +436,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_export.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version (2 or 3, default 3)")
     p_export.add_argument("--namespace", default="rsforge", help="Datapack namespace when exporting .zip datapack (default rsforge)")
+    p_export.add_argument("--mc-version", default="1.21.4", help="Datapack target Minecraft version (1.21, 1.21.2, 1.21.4, 1.21.5)")
+    p_export.add_argument("--load-tag", action="store_true", help="Include data/minecraft/tags/function/load.json in datapack .zip")
     p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction or datapack export")
-    p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
+    p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction or datapack export")
     p_export.add_argument("--compress-fill", action="store_true", help="Enable 3D RLE fill compression for .mcfunction export")
+    p_export.add_argument("--no-compress-fill", action="store_true", help="Disable 3D greedy /fill compression for .zip datapack export")
     p_export.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
     p_export.add_argument("--absolute", action="store_true", help="Emit integer absolute x y z coords instead of ~x ~y ~z for .mcfunction export")
     p_export.add_argument("--positioned-origin", default=None, metavar="X,Y,Z", help="Prefix .mcfunction commands with `execute positioned X Y Z run `")
@@ -452,11 +465,13 @@ def main(argv: list[str] | None = None) -> None:
 
     p_dp = sub.add_parser(
         "export-datapack",
-        help="Export a drop-in Minecraft Java 1.21.4 Datapack .zip (pack_format=61, build/clear/reset_inputs functions + Structure .nbt)",
+        help="Export a drop-in Minecraft Java 1.21+ Datapack .zip (build/clear/reset_inputs functions + Structure .nbt + optional load tag)",
     )
     p_dp.add_argument("target", help="Template name or path to schematic/circuit")
     p_dp.add_argument("-o", "--out", required=True, help="Output .zip datapack path")
     p_dp.add_argument("--namespace", default="rsforge", help="Datapack namespace (default rsforge)")
+    p_dp.add_argument("--mc-version", default="1.21.4", help="Target Minecraft version (1.21, 1.21.2, 1.21.4, 1.21.5; default 1.21.4)")
+    p_dp.add_argument("--load-tag", action="store_true", help="Include data/minecraft/tags/function/load.json")
     p_dp.add_argument("--origin", default="0,0,0", help="Relative origin offset X,Y,Z (default 0,0,0)")
     p_dp.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands")
     p_dp.add_argument("--no-compress-fill", action="store_true", help="Disable 3D greedy /fill compression")
@@ -466,24 +481,52 @@ def main(argv: list[str] | None = None) -> None:
 
     p_nets = sub.add_parser(
         "nets",
-        help="Analyze electrically connected redstone nets (drivers, dust reach 15->0, dead-wire warnings, sinks, fanout, Graphviz DOT)",
+        help="Analyze electrically connected redstone nets (drivers, dust reach 15->0, dead-wire warnings, sinks, fanout, Graphviz DOT, flat-CAD SVG)",
     )
     p_nets.add_argument("target", help="Template name or path to schematic/circuit")
     p_nets.add_argument("--dot", default=None, help="Optional destination path for Graphviz .dot graph")
+    p_nets.add_argument("--svg", default=None, metavar="OUT.svg", help="Optional destination path for flat-CAD netlist SVG")
     p_nets.add_argument("--markdown", action="store_true", help="Print GitHub-flavored Markdown netlist table")
     p_nets.add_argument("--json", dest="as_json", action="store_true")
 
     p_fp = sub.add_parser(
         "footprint",
-        help="Analyze 16x16 chunk footprint, slime-chunk membership, chunk-boundary crossings, and optional 1-call chunk alignment",
+        help="Analyze 16x16 chunk footprint, slime-chunk membership, chunk-boundary crossings, optional SVG diagram, and 1-call chunk alignment",
     )
     p_fp.add_argument("target", help="Template name or path to schematic/circuit")
     p_fp.add_argument("--seed", type=int, default=0, help="64-bit world seed for slime-chunk check (default 0)")
     p_fp.add_argument("--version", default=None, help="Minecraft version profile for slime-chunk algorithm")
+    p_fp.add_argument("--svg", default=None, metavar="OUT.svg", help="Optional destination path for flat-CAD chunk-footprint SVG")
     p_fp.add_argument("--align-out", default=None, help="Align build flush into target chunk and write to this path (.litematic/.schem/.nbt/.mcstructure/.json/.mcfunction)")
     p_fp.add_argument("--target-chunk", default="0,0", metavar="CX,CZ", help="Target chunk coordinate for --align-out (default 0,0)")
     p_fp.add_argument("--align-mode", default="we_offset", choices=["we_offset", "translate"], help="Alignment mode for --align-out (default we_offset)")
     p_fp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_dvcd = sub.add_parser(
+        "diff-vcd",
+        help="Compare two IEEE 1364 .vcd waveforms cycle-by-cycle OR verify a circuit/template against a golden .vcd",
+    )
+    p_dvcd.add_argument("expected", help="Path to expected/golden .vcd file")
+    p_dvcd.add_argument("actual", help="Path to actual .vcd file OR template name / circuit file to simulate")
+    p_dvcd.add_argument("--tolerance-gt", type=int, default=0, help="Allowed timing tolerance in game ticks (default 0)")
+    p_dvcd.add_argument("--ticks", type=int, default=None, help="Optional tick count override when simulating a circuit")
+    p_dvcd.add_argument("--action", dest="action_specs", action="append", default=None, help="Timed input action GT:PORT=VAL (repeatable)")
+    p_dvcd.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_dvcd.add_argument("--version", default=None, help="Minecraft version profile when simulating a circuit")
+    p_dvcd.add_argument("--world-seed", type=int, default=None, help="Optional world seed when simulating a circuit")
+    p_dvcd.add_argument("--json", dest="as_json", action="store_true")
+
+    p_exreg = sub.add_parser(
+        "extract-region",
+        help="Extract a 3D bounding box directly from a Java 1.18-1.21.4 Anvil world/region .mca directory into any circuit/schematic format",
+    )
+    p_exreg.add_argument("world_dir", help="Path to Minecraft world folder, region/ folder, or single r.<rx>.<rz>.mca file")
+    p_exreg.add_argument("--bounds", nargs="+", required=True, metavar="X0,Y0,Z0,X1,Y1,Z1", help="Inclusive world bounding box (6 ints or comma-separated X0,Y0,Z0,X1,Y1,Z1)")
+    p_exreg.add_argument("-o", "--out", default=None, help="Optional destination path (.json, .litematic, .schem, .mcstructure, .nbt, .mcfunction, .zip)")
+    p_exreg.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
+    p_exreg.add_argument("--no-entities", action="store_true", help="Skip entity extraction from chunk NBT / entities/*.mca")
+    p_exreg.add_argument("--no-normalize", action="store_true", help="Preserve raw world coordinates instead of normalizing min corner to (0,0,0)")
+    p_exreg.add_argument("--json", dest="as_json", action="store_true")
 
     p_find = sub.add_parser(
         "find",
@@ -687,6 +730,85 @@ def main(argv: list[str] | None = None) -> None:
                 + (f" -> {args.out}" if args.out else "")
             )
         return
+
+    if args.cmd == "extract-region":
+        b_tokens: list[str] = []
+        for tok in args.bounds:
+            b_tokens.extend(t.strip() for t in str(tok).split(",") if t.strip())
+        if len(b_tokens) != 6:
+            raise ValueError(f"--bounds requires exactly 6 integers (X0 Y0 Z0 X1 Y1 Z1); got {args.bounds!r}")
+        x0, y0, z0, x1, y1, z1 = (int(v) for v in b_tokens)
+        c_reg = extract_region_mca(
+            args.world_dir,
+            ((x0, y0, z0), (x1, y1, z1)),
+            include_entities=not bool(args.no_entities),
+            normalize_origin=not bool(args.no_normalize),
+        )
+        saved_path = None
+        out_fmt = None
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            ext = out_p.suffix.lower()
+            if ext == ".litematic":
+                export_litematic(c_reg, out_p)
+                out_fmt = "litematic"
+            elif ext == ".schem":
+                export_sponge_schem(c_reg, out_p, version=args.schem_version)
+                out_fmt = f"schem_v{args.schem_version}"
+            elif ext == ".mcstructure":
+                save_mcstructure(c_reg, out_p)
+                out_fmt = "mcstructure"
+            elif ext == ".nbt":
+                save_structure_nbt(c_reg, out_p)
+                out_fmt = "structure_nbt"
+            elif ext == ".mcfunction":
+                out_p.write_text(export_mcfunction(c_reg, include_nbt=True), encoding="utf-8")
+                out_fmt = "mcfunction"
+            elif ext == ".zip":
+                export_datapack(c_reg, out_p)
+                out_fmt = "datapack"
+            else:
+                out_p.write_text(json.dumps(c_reg, indent=2), encoding="utf-8")
+                out_fmt = "json"
+            saved_path = str(out_p.resolve())
+        rep_reg = {
+            "name": c_reg["name"],
+            "region_bounds": c_reg["region_bounds"],
+            "chunks_read": c_reg["chunks_read"],
+            "blocks": len(c_reg.get("blocks") or []),
+            "inventories": len(c_reg.get("inventories") or []),
+            "entities": len(c_reg.get("entities") or []),
+            "we_offset": c_reg.get("we_offset"),
+            "output": saved_path,
+            "format": out_fmt,
+        }
+        if args.as_json:
+            print(json.dumps(rep_reg, indent=2))
+        else:
+            print(
+                f"Extracted region {c_reg['region_bounds']['min']}..{c_reg['region_bounds']['max']} "
+                f"(chunks={c_reg['chunks_read']}, blocks={rep_reg['blocks']}, "
+                f"inventories={rep_reg['inventories']}, entities={rep_reg['entities']})"
+                + (f" -> {saved_path} ({out_fmt})" if saved_path else "")
+            )
+        return
+
+    if args.cmd == "diff-vcd":
+        act_p = Path(args.actual)
+        if act_p.exists() and act_p.is_file() and act_p.suffix.lower() == ".vcd":
+            rep_vcd = diff_waveforms(args.expected, act_p, tolerance_gt=int(args.tolerance_gt))
+            if args.as_json:
+                print(json.dumps(rep_vcd, indent=2))
+            else:
+                print(rep_vcd["summary"])
+                for mm in rep_vcd["mismatches"][:32]:
+                    print(
+                        f"  GT {mm['gt']:>4}  {mm['channel']:<16} expected={mm['expected']} actual={mm['actual']}"
+                    )
+            if not rep_vcd["match"]:
+                sys.exit(1)
+            return
 
     if args.cmd == "mcp":
         mcp_main(mode=args.mode, http=args.http)
@@ -1318,9 +1440,20 @@ def main(argv: list[str] | None = None) -> None:
                     encoding="utf-8",
                 )
                 fmt = "mcfunction"
+            elif ext == ".zip":
+                export_datapack(
+                    c,
+                    out_p,
+                    namespace=str(args.namespace),
+                    include_nbt=not bool(args.no_nbt),
+                    compress_fill=not bool(args.no_compress_fill),
+                    mc_version=str(args.mc_version),
+                    load_tag=bool(args.load_tag),
+                )
+                fmt = "datapack"
             else:
                 raise ValueError(
-                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .mcstructure, .nbt, .json, or .mcfunction."
+                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .mcstructure, .nbt, .json, .mcfunction, or .zip."
                 )
             rep_conv = {
                 "input": str(args.input),
@@ -1329,6 +1462,12 @@ def main(argv: list[str] | None = None) -> None:
                 "blocks": len(c.get("blocks") or []),
                 "bytes": out_p.stat().st_size,
             }
+            if fmt == "datapack":
+                rep_conv["namespace"] = str(args.namespace)
+                rep_conv["mc_version"] = str(args.mc_version)
+                rep_conv["pack_format"] = resolve_datapack_pack_format(args.mc_version)
+                rep_conv["load_tag"] = bool(args.load_tag)
+                rep_conv["compress_fill"] = not bool(args.no_compress_fill)
             if args.as_json:
                 print(json.dumps(rep_conv, indent=2))
             else:
@@ -1389,8 +1528,10 @@ def main(argv: list[str] | None = None) -> None:
                     namespace=str(args.namespace),
                     origin=(ox, oy, oz),
                     include_nbt=not bool(args.no_nbt),
-                    compress_fill=bool(args.compress_fill) or True,
+                    compress_fill=not bool(args.no_compress_fill),
                     clear_area=not bool(args.no_clear),
+                    mc_version=str(args.mc_version),
+                    load_tag=bool(args.load_tag),
                 )
                 fmt_out = "datapack"
             elif fmt_req == "svg":
@@ -1475,6 +1616,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "export-datapack":
             c = load_target(args.target)
             ox, oy, oz = _parse_xyz_arg(args.origin)
+            pack_fmt = resolve_datapack_pack_format(args.mc_version)
             out_p = export_datapack(
                 c,
                 args.out,
@@ -1484,6 +1626,8 @@ def main(argv: list[str] | None = None) -> None:
                 compress_fill=not bool(args.no_compress_fill),
                 clear_area=not bool(args.no_clear),
                 max_commands_per_file=int(args.max_commands),
+                mc_version=str(args.mc_version),
+                load_tag=bool(args.load_tag),
             )
             with zipfile.ZipFile(out_p, "r") as zf:
                 dp_files = sorted(zf.namelist())
@@ -1492,7 +1636,10 @@ def main(argv: list[str] | None = None) -> None:
                 "output": str(out_p.resolve()),
                 "format": "datapack",
                 "namespace": str(args.namespace),
-                "pack_format": 61,
+                "mc_version": str(args.mc_version),
+                "pack_format": pack_fmt,
+                "load_tag": bool(args.load_tag),
+                "compress_fill": not bool(args.no_compress_fill),
                 "origin": [ox, oy, oz],
                 "blocks": len(c.get("blocks") or []),
                 "bytes": out_p.stat().st_size,
@@ -1502,9 +1649,31 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(rep_dp, indent=2))
             else:
                 print(
-                    f"Exported Minecraft 1.21.4 Datapack -> {out_p} "
-                    f"(ns={args.namespace}, {len(dp_files)} files, {rep_dp['bytes']} bytes)"
+                    f"Exported Minecraft {args.mc_version} Datapack -> {out_p} "
+                    f"(ns={args.namespace}, pack_format={pack_fmt}, {len(dp_files)} files, {rep_dp['bytes']} bytes)"
                 )
+        elif args.cmd == "diff-vcd":
+            c = load_target(args.actual)
+            acts = _parse_cli_actions(args.action_specs, args.actions)
+            rep_vcd = eng.verify_golden_vcd(
+                c,
+                args.expected,
+                ticks=int(args.ticks) if args.ticks is not None else None,
+                actions=acts or None,
+                version=args.version,
+                world_seed=args.world_seed,
+                tolerance_gt=int(args.tolerance_gt),
+            )
+            if args.as_json:
+                print(json.dumps(rep_vcd, indent=2))
+            else:
+                print(rep_vcd["summary"])
+                for mm in rep_vcd["mismatches"][:32]:
+                    print(
+                        f"  GT {mm['gt']:>4}  {mm['channel']:<16} expected={mm['expected']} actual={mm['actual']}"
+                    )
+            if not rep_vcd["match"]:
+                sys.exit(1)
         elif args.cmd == "nets":
             c = load_target(args.target)
             rep_nets = analyze_redstone_nets(c)
@@ -1515,6 +1684,15 @@ def main(argv: list[str] | None = None) -> None:
                 dp.write_text(rep_nets["dot"], encoding="utf-8")
                 saved_dot = str(dp.resolve())
                 rep_nets["saved_dot"] = saved_dot
+            saved_svg = None
+            if args.svg:
+                sp = Path(args.svg)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                net_svg_txt = render_netlist_svg(c)
+                sp.write_text(net_svg_txt, encoding="utf-8")
+                saved_svg = str(sp.resolve())
+                rep_nets["saved_svg"] = saved_svg
+                rep_nets["svg_bytes"] = len(net_svg_txt.encode("utf-8"))
             if args.as_json:
                 print(json.dumps(rep_nets, indent=2))
             elif args.markdown:
@@ -1538,10 +1716,19 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"  WARN: {dw['message']}")
                 if saved_dot:
                     print(f"Saved Graphviz DOT -> {saved_dot}")
+                if saved_svg:
+                    print(f"Saved Netlist SVG ({rep_nets['svg_bytes']} bytes) -> {saved_svg}")
         elif args.cmd == "footprint":
             c = load_target(args.target)
             eff_ver = str(args.version or c.get("version") or "java_1_21_4")
             rep_fp = circuit_footprint(c, world_seed=int(args.seed), version=eff_ver)
+            if args.svg:
+                sp_fp = Path(args.svg)
+                sp_fp.parent.mkdir(parents=True, exist_ok=True)
+                fp_svg_txt = render_chunk_footprint_svg(c, world_seed=int(args.seed), version=eff_ver)
+                sp_fp.write_text(fp_svg_txt, encoding="utf-8")
+                rep_fp["saved_svg"] = str(sp_fp.resolve())
+                rep_fp["svg_bytes"] = len(fp_svg_txt.encode("utf-8"))
             if args.align_out:
                 tc_parts = [p.strip() for p in str(args.target_chunk).replace(" ", ",").split(",") if p.strip()]
                 if len(tc_parts) != 2:
@@ -1591,6 +1778,8 @@ def main(argv: list[str] | None = None) -> None:
                         f"Aligned -> {rep_fp['aligned_output']} ({rep_fp['aligned_format']}, "
                         f"span={afp['chunk_span_str']}, crossings={afp['crossing_count']})"
                     )
+                if rep_fp.get("saved_svg"):
+                    print(f"Saved Chunk Footprint SVG ({rep_fp['svg_bytes']} bytes) -> {rep_fp['saved_svg']}")
         elif args.cmd == "find":
             c = load_target(args.target)
             kind_arg = None

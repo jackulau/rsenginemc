@@ -1643,30 +1643,41 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'crafter':
-    case 'crafter_north': {
+    case 'crafter_north':
+    case 'crafter_north_crafting': {
+      const cr = kind === 'crafter_north_crafting';
       fillGrain(ctx, [132, 134, 138], 8, 24);
       px(ctx, 0, 0, '#505258', 16, 1); px(ctx, 0, 15, '#505258', 16, 1);
       px(ctx, 0, 0, '#505258', 1, 16); px(ctx, 15, 0, '#505258', 1, 16);
-      px(ctx, 3, 4, '#a63428', 10, 8);
-      px(ctx, 5, 6, '#23252b', 6, 4);
+      px(ctx, 3, 4, cr ? '#ef4444' : '#a63428', 10, 8);
+      px(ctx, 5, 6, cr ? '#fef08a' : '#23252b', 6, 4);
       return false;
     }
-    case 'crafter_south': {
+    case 'crafter_south':
+    case 'crafter_south_triggered': {
+      const tr = kind === 'crafter_south_triggered';
       fillGrain(ctx, [122, 124, 128], 8, 174);
       px(ctx, 0, 0, '#4c4e54', 16, 1); px(ctx, 0, 15, '#4c4e54', 16, 1);
       px(ctx, 0, 0, '#4c4e54', 1, 16); px(ctx, 15, 0, '#4c4e54', 1, 16);
       px(ctx, 3, 3, '#5c5e66', 10, 10);
-      px(ctx, 6, 6, '#8f241c', 4, 4);
+      px(ctx, 6, 6, tr ? '#ff3b30' : '#8f241c', 4, 4);
+      if (tr) px(ctx, 7, 7, '#fca5a5', 2, 2);
       return false;
     }
     case 'crafter_east':
-    case 'crafter_west': {
+    case 'crafter_west':
+    case 'crafter_east_crafting':
+    case 'crafter_west_crafting':
+    case 'crafter_east_triggered':
+    case 'crafter_west_triggered': {
+      const cr = kind.endsWith('_crafting');
+      const tr = kind.endsWith('_triggered');
       fillGrain(ctx, [126, 128, 134], 8, 175);
       px(ctx, 0, 0, '#4e5058', 16, 1); px(ctx, 0, 15, '#4e5058', 16, 1);
       px(ctx, 0, 0, '#4e5058', 1, 16); px(ctx, 15, 0, '#4e5058', 1, 16);
       px(ctx, 2, 2, '#5a5c64', 12, 1); px(ctx, 2, 13, '#5a5c64', 12, 1);
-      px(ctx, 3, 7, '#a63428', 10, 2);
-      px(ctx, 7, 3, '#464850', 2, 10);
+      px(ctx, 3, 7, cr ? '#f97316' : (tr ? '#ef4444' : '#a63428'), 10, 2);
+      px(ctx, 7, 3, tr ? '#ef4444' : '#464850', 2, 10);
       return false;
     }
     case 'crafter_bottom': {
@@ -1676,19 +1687,22 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'crafter_top':
+    case 'crafter_top_crafting':
     case 'crafter_top_triggered': {
-      const trig = kind === 'crafter_top_triggered';
+      const cr = kind === 'crafter_top_crafting';
+      const trig = kind === 'crafter_top_triggered' || cr;
       fillGrain(ctx, [138, 140, 144], 6, 52);
       px(ctx, 0, 0, '#4f5158', 16, 1); px(ctx, 0, 15, '#4f5158', 16, 1);
       px(ctx, 0, 0, '#4f5158', 1, 16); px(ctx, 15, 0, '#4f5158', 1, 16);
-      px(ctx, 2, 2, '#7d5734', 12, 12);
+      px(ctx, 2, 2, cr ? '#9a6838' : '#7d5734', 12, 12);
       for (const p of [5, 9]) {
         px(ctx, p, 2, trig ? '#ef4444' : '#3d2a18', 1, 12);
         px(ctx, 2, p, trig ? '#ef4444' : '#3d2a18', 12, 1);
       }
       if (trig) {
-        px(ctx, 1, 1, '#ff453a', 2, 2); px(ctx, 13, 1, '#ff453a', 2, 2);
-        px(ctx, 1, 13, '#ff453a', 2, 2); px(ctx, 13, 13, '#ff453a', 2, 2);
+        const corner = cr ? '#facc15' : '#ff453a';
+        px(ctx, 1, 1, corner, 2, 2); px(ctx, 13, 1, corner, 2, 2);
+        px(ctx, 1, 13, corner, 2, 2); px(ctx, 13, 13, corner, 2, 2);
       }
       return false;
     }
@@ -2231,12 +2245,32 @@ function drawTextureToCanvas(kind, ctx) {
       }
       return false;
     }
-    case 'decorated_pot': {
+    case 'decorated_pot':
+    case 'decorated_pot_side': {
       fillGrain(ctx, [154, 88, 62], 9, 189);
       px(ctx, 0, 0, '#6e3b28', 16, 2); px(ctx, 0, 14, '#6e3b28', 16, 2);
       px(ctx, 0, 0, '#6e3b28', 1, 16); px(ctx, 15, 0, '#6e3b28', 1, 16);
       px(ctx, 3, 3, '#b87254', 10, 1); px(ctx, 3, 12, '#b87254', 10, 1);
-      px(ctx, 5, 5, '#7c4430', 6, 6); px(ctx, 6, 6, '#c48060', 4, 4);
+      return false;
+    }
+    case 'decorated_pot_top':
+    case 'decorated_pot_bottom':
+    case 'decorated_pot_neck_side':
+    case 'decorated_pot_neck_top': {
+      fillGrain(ctx, [144, 80, 62], 8, 190);
+      px(ctx, 0, 0, '#683624', 16, 2); px(ctx, 0, 14, '#683624', 16, 2);
+      px(ctx, 0, 0, '#683624', 2, 16); px(ctx, 14, 0, '#683624', 2, 16);
+      if (kind === 'decorated_pot_neck_top') {
+        px(ctx, 4, 4, '#26140e', 8, 8);
+      }
+      return false;
+    }
+    case 'shulker_spark':
+    case 'shulker_spark_alt': {
+      fillGrain(ctx, [232, 208, 166], 10, kind === 'shulker_spark' ? 271 : 272);
+      px(ctx, 0, 0, '#fff7e6', 16, 2); px(ctx, 0, 14, '#c4a472', 16, 2);
+      px(ctx, 4, 4, '#fef3c7', 8, 8);
+      px(ctx, 6, 6, '#e9d5ff', 4, 4);
       return false;
     }
     case 'flower_pot': {
@@ -3549,21 +3583,46 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 7, 4, '#26262a', 2, 2); px(ctx, 7, 10, '#26262a', 2, 2); // coal buttons
       return false;
     }
-    case 'mob_bee_face': {
+    case 'mob_bee_face':
+    case 'mob_bee_nectar_face':
+    case 'mob_bee_angry_face':
+    case 'mob_bee_angry_nectar_face': {
+      const angry = kind.includes('angry');
+      const nectar = kind.includes('nectar');
       fillGrain(ctx, [244, 198, 46], 10, 237);
       px(ctx, 1, 4, '#18181b', 4, 6); px(ctx, 11, 4, '#18181b', 4, 6);
-      px(ctx, 2, 5, '#38bdf8', 2, 2); px(ctx, 12, 5, '#38bdf8', 2, 2);
+      px(ctx, 2, 5, angry ? '#ef4444' : '#38bdf8', 2, 2);
+      px(ctx, 12, 5, angry ? '#ef4444' : '#38bdf8', 2, 2);
+      if (nectar) {
+        px(ctx, 5, 11, '#fef08a', 6, 3);
+        px(ctx, 3, 12, '#fde047', 2, 2); px(ctx, 11, 12, '#fde047', 2, 2);
+      }
       return false;
     }
-    case 'mob_bee_body': {
+    case 'mob_bee_body':
+    case 'mob_bee_nectar_body':
+    case 'mob_bee_angry_body':
+    case 'mob_bee_angry_nectar_body': {
+      const nectar = kind.includes('nectar');
       fillGrain(ctx, [244, 198, 46], 10, 238);
       px(ctx, 0, 4, '#2c2218', 16, 3); px(ctx, 0, 10, '#2c2218', 16, 3);
+      if (nectar) {
+        px(ctx, 2, 1, '#fef9c3', 3, 2); px(ctx, 10, 2, '#fef08a', 3, 2);
+        px(ctx, 4, 8, '#fef08a', 3, 2); px(ctx, 11, 13, '#fef9c3', 3, 2);
+      }
       return false;
     }
-    case 'mob_bee_side': {
+    case 'mob_bee_side':
+    case 'mob_bee_nectar_side':
+    case 'mob_bee_angry_side':
+    case 'mob_bee_angry_nectar_side': {
+      const nectar = kind.includes('nectar');
       fillGrain(ctx, [244, 198, 46], 10, 259);
       px(ctx, 4, 0, '#2c2218', 3, 16); px(ctx, 10, 0, '#2c2218', 3, 16);
       px(ctx, 0, 13, '#523c1a', 16, 3);
+      if (nectar) {
+        px(ctx, 1, 9, '#fef08a', 3, 3); px(ctx, 7, 10, '#fef9c3', 3, 2); px(ctx, 13, 8, '#fef08a', 2, 3);
+      }
       return false;
     }
     case 'mob_frog_face': {
@@ -3709,21 +3768,109 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'mob_strider_body':
-    case 'mob_strider_top': {
-      fillGrain(ctx, [164, 58, 56], 12, 259);
-      px(ctx, 0, 0, '#78282a', 16, 2); px(ctx, 3, 5, '#c44644', 4, 4); px(ctx, 10, 9, '#c44644', 4, 4);
+    case 'mob_strider_top':
+    case 'mob_strider_saddled_body':
+    case 'mob_strider_saddled_top':
+    case 'mob_strider_cold_body':
+    case 'mob_strider_cold_top':
+    case 'mob_strider_cold_saddled_body':
+    case 'mob_strider_cold_saddled_top': {
+      const cold = kind.includes('_cold_');
+      const sad = kind.includes('_saddled_');
+      fillGrain(ctx, cold ? [126, 98, 132] : [164, 58, 56], 12, cold ? 269 : 259);
+      px(ctx, 0, 0, cold ? '#544060' : '#78282a', 16, 2);
+      px(ctx, 3, 5, cold ? '#9478a4' : '#c44644', 4, 4);
+      px(ctx, 10, 9, cold ? '#9478a4' : '#c44644', 4, 4);
+      if (sad) {
+        px(ctx, 2, 2, '#783c1c', 12, 12);
+        px(ctx, 4, 4, '#9a5228', 8, 8);
+        px(ctx, 6, 1, '#522610', 4, 3);
+      }
       return false;
     }
-    case 'mob_strider_face': {
-      fillGrain(ctx, [172, 62, 58], 12, 260);
+    case 'mob_strider_face':
+    case 'mob_strider_saddled_face':
+    case 'mob_strider_cold_face':
+    case 'mob_strider_cold_saddled_face': {
+      const cold = kind.includes('_cold_');
+      fillGrain(ctx, cold ? [134, 104, 140] : [172, 62, 58], 12, cold ? 270 : 260);
       px(ctx, 2, 6, '#f8fafc', 3, 3); px(ctx, 3, 7, '#1c1917', 2, 2);
       px(ctx, 11, 6, '#f8fafc', 3, 3); px(ctx, 11, 7, '#1c1917', 2, 2);
-      px(ctx, 4, 11, '#6b2022', 8, 2);
+      px(ctx, 4, 11, cold ? '#4c385a' : '#6b2022', 8, 2);
       return false;
     }
-    case 'mob_strider_leg': {
-      fillGrain(ctx, [72, 56, 62], 10, 261);
-      px(ctx, 0, 12, '#3c2e34', 16, 4);
+    case 'mob_strider_leg':
+    case 'mob_strider_cold_leg': {
+      const cold = kind.includes('_cold_');
+      fillGrain(ctx, cold ? [88, 76, 102] : [72, 56, 62], 10, cold ? 271 : 261);
+      px(ctx, 0, 12, cold ? '#483b58' : '#3c2e34', 16, 4);
+      return false;
+    }
+    case 'mob_dolphin_body':
+    case 'mob_dolphin_top':
+    case 'mob_dolphin_head': {
+      fillGrain(ctx, [164, 184, 204], 8, 274);
+      px(ctx, 0, 12, '#dce6f0', 16, 4);
+      return false;
+    }
+    case 'mob_dolphin_belly': {
+      fillGrain(ctx, [212, 224, 236], 6, 275);
+      return false;
+    }
+    case 'mob_dolphin_face': {
+      fillGrain(ctx, [162, 182, 202], 8, 276);
+      px(ctx, 2, 7, '#1e293b', 2, 2); px(ctx, 12, 7, '#1e293b', 2, 2);
+      px(ctx, 4, 12, '#dbe4ee', 8, 4);
+      return false;
+    }
+    case 'mob_sniffer_body':
+    case 'mob_sniffer_leg': {
+      fillGrain(ctx, [106, 22, 24], 10, 277);
+      px(ctx, 0, 0, '#6e1416', 16, 2);
+      return false;
+    }
+    case 'mob_sniffer_moss':
+    case 'mob_sniffer_moss_side': {
+      fillGrain(ctx, [44, 122, 82], 12, 278);
+      px(ctx, 2, 3, '#62b26e', 4, 3); px(ctx, 9, 8, '#62b26e', 5, 3);
+      return false;
+    }
+    case 'mob_sniffer_head':
+    case 'mob_sniffer_head_eye': {
+      fillGrain(ctx, [112, 24, 26], 10, 279);
+      px(ctx, 0, 12, '#3a9b64', 16, 4);
+      if (kind === 'mob_sniffer_head_eye') {
+        px(ctx, 6, 5, '#18181b', 3, 3); px(ctx, 7, 5, '#f8fafc', 1, 1);
+      }
+      return false;
+    }
+    case 'mob_sniffer_snout':
+    case 'mob_sniffer_snout_top': {
+      fillGrain(ctx, [238, 192, 62], 10, 280);
+      if (kind === 'mob_sniffer_snout') {
+        px(ctx, 4, 5, '#7c4c18', 2, 4); px(ctx, 10, 5, '#7c4c18', 2, 4);
+      }
+      return false;
+    }
+    case 'mob_squid_body':
+    case 'mob_squid_top':
+    case 'mob_squid_tentacle': {
+      fillGrain(ctx, [56, 80, 98], 12, 281);
+      if (kind === 'mob_squid_body') {
+        px(ctx, 2, 8, '#f8fafc', 3, 3); px(ctx, 3, 9, '#111827', 2, 2);
+        px(ctx, 11, 8, '#f8fafc', 3, 3); px(ctx, 11, 9, '#111827', 2, 2);
+      }
+      return false;
+    }
+    case 'mob_glow_squid_body':
+    case 'mob_glow_squid_top':
+    case 'mob_glow_squid_tentacle': {
+      fillGrain(ctx, [36, 138, 136], 12, 282);
+      px(ctx, 3, 2, '#5eead4', 2, 2); px(ctx, 11, 4, '#67e8f9', 2, 2);
+      if (kind === 'mob_glow_squid_body') {
+        px(ctx, 2, 8, '#ccfbf1', 3, 3); px(ctx, 3, 9, '#0f172a', 2, 2);
+        px(ctx, 11, 8, '#ccfbf1', 3, 3); px(ctx, 11, 9, '#0f172a', 2, 2);
+      }
       return false;
     }
     case 'mob_wolf_fur': {
@@ -4643,6 +4790,61 @@ function drawTextureToCanvas(kind, ctx) {
         }
         return false;
       }
+      if (kind.startsWith('pottery_')) {
+        fillGrain(ctx, [154, 88, 62], 9, hashStr(kind));
+        px(ctx, 0, 0, '#6e3b28', 16, 1); px(ctx, 0, 15, '#6e3b28', 16, 1);
+        px(ctx, 0, 0, '#6e3b28', 1, 16); px(ctx, 15, 0, '#6e3b28', 1, 16);
+        px(ctx, 3, 3, '#52291c', 10, 10);
+        px(ctx, 5, 5, '#c48060', 6, 6);
+        px(ctx, 7, 4, '#52291c', 2, 8);
+        return false;
+      }
+      if (kind === 'torchflower_crop_stage0' || kind === 'torchflower_crop_stage1') {
+        ctx.clearRect(0, 0, 16, 16);
+        const st1 = kind === 'torchflower_crop_stage1';
+        px(ctx, 7, st1 ? 7 : 11, '#3b7c32', 2, st1 ? 9 : 5);
+        px(ctx, 5, st1 ? 9 : 12, '#4ea23e', 6, 2);
+        if (st1) {
+          px(ctx, 6, 4, '#f97316', 4, 4);
+          px(ctx, 7, 3, '#facc15', 2, 2);
+        }
+        return true;
+      }
+      if (kind.startsWith('pitcher_crop_')) {
+        ctx.clearRect(0, 0, 16, 16);
+        if (kind.includes('_top_')) {
+          const st4 = kind.endsWith('_4');
+          px(ctx, 4, st4 ? 2 : 6, '#38bdf8', 8, st4 ? 10 : 6);
+          px(ctx, 5, st4 ? 4 : 8, '#a855f7', 6, st4 ? 7 : 4);
+          px(ctx, 6, 11, '#3b7c32', 4, 5);
+        } else {
+          const m = /_stage_(\d)$/.exec(kind);
+          const st = m ? Number(m[1]) : 0;
+          const h = 4 + st * 3;
+          px(ctx, 6, 16 - h, '#3b7c32', 4, h);
+          px(ctx, 4, 15 - Math.min(11, h), '#0ea5e9', 8, Math.max(2, st + 1));
+        }
+        return true;
+      }
+      if (kind === 'bamboo_stalk') {
+        fillGrain(ctx, [118, 154, 48], 8, 285);
+        px(ctx, 0, 0, '#5a8026', 16, 2); px(ctx, 0, 8, '#5a8026', 16, 1);
+        px(ctx, 2, 2, '#92bc44', 4, 14);
+        return false;
+      }
+      if (kind === 'bamboo_small_leaves' || kind === 'bamboo_large_leaves' || kind === 'bamboo_stage0') {
+        ctx.clearRect(0, 0, 16, 16);
+        if (kind === 'bamboo_stage0') {
+          px(ctx, 7, 8, '#6ca430', 2, 8);
+          px(ctx, 5, 6, '#84bc3c', 6, 3);
+        } else {
+          const big = kind === 'bamboo_large_leaves';
+          px(ctx, 2, 3, '#548e28', big ? 12 : 9, big ? 4 : 3);
+          px(ctx, 4, 9, '#6ca634', big ? 10 : 8, big ? 4 : 3);
+          px(ctx, 6, 2, '#86be42', 4, 2);
+        }
+        return true;
+      }
       const cropStageM = /^(wheat|carrots|potatoes|beetroots|nether_wart|sweet_berry_bush)_stage(\d+)$/.exec(kind);
       if (cropStageM) {
         const [, cropName, stStr] = cropStageM;
@@ -4921,8 +5123,20 @@ const OFFICIAL_TEX_SPEC = {
   barrel_top_open: { path: 'block/barrel_top_open' },
   barrel_bottom: { path: 'block/barrel_bottom' },
   crafter: { path: 'block/crafter_north' },
+  crafter_north: { path: 'block/crafter_north' },
+  crafter_north_crafting: { path: 'block/crafter_north_crafting' },
+  crafter_south: { path: 'block/crafter_south' },
+  crafter_south_triggered: { path: 'block/crafter_south_triggered' },
+  crafter_east: { path: 'block/crafter_east' },
+  crafter_east_crafting: { path: 'block/crafter_east_crafting' },
+  crafter_east_triggered: { path: 'block/crafter_east_triggered' },
+  crafter_west: { path: 'block/crafter_west' },
+  crafter_west_crafting: { path: 'block/crafter_west_crafting' },
+  crafter_west_triggered: { path: 'block/crafter_west_triggered' },
   crafter_top: { path: 'block/crafter_top' },
+  crafter_top_crafting: { path: 'block/crafter_top_crafting' },
   crafter_top_triggered: { path: 'block/crafter_top_triggered' },
+  crafter_bottom: { path: 'block/crafter_bottom' },
   furnace: { path: 'block/furnace_front' },
   furnace_on: { path: 'block/furnace_front_on' },
   furnace_side: { path: 'block/furnace_side' },
@@ -5053,6 +5267,13 @@ const OFFICIAL_TEX_SPEC = {
   bee_nest_front_honey: { path: 'block/bee_nest_front_honey' },
   armor_stand_wood: { path: 'entity/armorstand/wood', crop: [0, 26, 12, 6], sheet: [64, 64] },
   decorated_pot: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
+  decorated_pot_side: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
+  decorated_pot_top: { path: 'entity/decorated_pot/decorated_pot_base', crop: [0, 13, 14, 14], sheet: [32, 32] },
+  decorated_pot_bottom: { path: 'entity/decorated_pot/decorated_pot_base', crop: [14, 13, 14, 14], sheet: [32, 32] },
+  decorated_pot_neck_side: { path: 'entity/decorated_pot/decorated_pot_base', crop: [0, 8, 8, 3], sheet: [32, 32] },
+  decorated_pot_neck_top: { path: 'entity/decorated_pot/decorated_pot_base', crop: [8, 0, 8, 8], sheet: [32, 32] },
+  shulker_spark: { path: 'entity/shulker/spark', crop: [6, 2, 8, 8], sheet: [64, 32] },
+  shulker_spark_alt: { path: 'entity/shulker/spark', crop: [6, 18, 8, 8], sheet: [64, 32] },
   conduit: { path: 'entity/conduit/base', crop: [6, 6, 6, 6], sheet: [32, 16] },
   heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
   heavy_core_top: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
@@ -5330,6 +5551,35 @@ const OFFICIAL_TEX_SPEC = {
   mob_strider_body: { path: 'entity/strider/strider', crop: [0, 16, 16, 14], sheet: [64, 128] },
   mob_strider_top: { path: 'entity/strider/strider', crop: [16, 0, 16, 16], sheet: [64, 128] },
   mob_strider_leg: { path: 'entity/strider/strider', crop: [4, 36, 4, 17], sheet: [64, 128] },
+  mob_strider_saddled_face: { path: 'entity/strider/strider', overlay: 'entity/strider/strider_saddle', crop: [16, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_saddled_body: { path: 'entity/strider/strider', overlay: 'entity/strider/strider_saddle', crop: [0, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_saddled_top: { path: 'entity/strider/strider', overlay: 'entity/strider/strider_saddle', crop: [16, 0, 16, 16], sheet: [64, 128] },
+  mob_strider_cold_face: { path: 'entity/strider/strider_cold', crop: [16, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_cold_body: { path: 'entity/strider/strider_cold', crop: [0, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_cold_top: { path: 'entity/strider/strider_cold', crop: [16, 0, 16, 16], sheet: [64, 128] },
+  mob_strider_cold_leg: { path: 'entity/strider/strider_cold', crop: [4, 36, 4, 17], sheet: [64, 128] },
+  mob_strider_cold_saddled_face: { path: 'entity/strider/strider_cold', overlay: 'entity/strider/strider_saddle', crop: [16, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_cold_saddled_body: { path: 'entity/strider/strider_cold', overlay: 'entity/strider/strider_saddle', crop: [0, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_cold_saddled_top: { path: 'entity/strider/strider_cold', overlay: 'entity/strider/strider_saddle', crop: [16, 0, 16, 16], sheet: [64, 128] },
+  mob_dolphin_face: { path: 'entity/dolphin', crop: [6, 6, 8, 7], sheet: [64, 64] },
+  mob_dolphin_head: { path: 'entity/dolphin', crop: [0, 6, 6, 7], sheet: [64, 64] },
+  mob_dolphin_body: { path: 'entity/dolphin', crop: [22, 13, 13, 7], sheet: [64, 64] },
+  mob_dolphin_top: { path: 'entity/dolphin', crop: [35, 0, 8, 13], sheet: [64, 64] },
+  mob_dolphin_belly: { path: 'entity/dolphin', crop: [43, 0, 8, 13], sheet: [64, 64] },
+  mob_sniffer_body: { path: 'entity/sniffer/sniffer', crop: [64, 108, 32, 24], sheet: [192, 192] },
+  mob_sniffer_moss: { path: 'entity/sniffer/sniffer', crop: [102, 0, 25, 32], sheet: [192, 192] },
+  mob_sniffer_moss_side: { path: 'entity/sniffer/sniffer', crop: [102, 38, 25, 20], sheet: [192, 192] },
+  mob_sniffer_head: { path: 'entity/sniffer/sniffer', crop: [2, 8, 16, 14], sheet: [192, 192] },
+  mob_sniffer_head_eye: { path: 'entity/sniffer/sniffer', crop: [36, 26, 16, 14], sheet: [192, 192] },
+  mob_sniffer_snout: { path: 'entity/sniffer/sniffer', crop: [10, 66, 24, 12], sheet: [192, 192] },
+  mob_sniffer_snout_top: { path: 'entity/sniffer/sniffer', crop: [20, 46, 12, 8], sheet: [192, 192] },
+  mob_sniffer_leg: { path: 'entity/sniffer/sniffer', crop: [8, 92, 7, 10], sheet: [192, 192] },
+  mob_squid_body: { path: 'entity/squid/squid', crop: [12, 12, 12, 16], sheet: [64, 32] },
+  mob_squid_top: { path: 'entity/squid/squid', crop: [12, 0, 12, 12], sheet: [64, 32] },
+  mob_squid_tentacle: { path: 'entity/squid/squid', crop: [48, 2, 2, 18], sheet: [64, 32] },
+  mob_glow_squid_body: { path: 'entity/squid/glow_squid', crop: [12, 12, 12, 16], sheet: [64, 32] },
+  mob_glow_squid_top: { path: 'entity/squid/glow_squid', crop: [12, 0, 12, 12], sheet: [64, 32] },
+  mob_glow_squid_tentacle: { path: 'entity/squid/glow_squid', crop: [48, 2, 2, 18], sheet: [64, 32] },
   mob_wolf_face: { path: 'entity/wolf/wolf', crop: [4, 4, 6, 6], sheet: [64, 32] },
   mob_wolf_fur: { path: 'entity/wolf/wolf', crop: [24, 20, 6, 9], sheet: [64, 32] },
   mob_wolf_mane: { path: 'entity/wolf/wolf', crop: [28, 7, 8, 6], sheet: [64, 32] },
@@ -5363,6 +5613,16 @@ const CHISELED_BOOKSHELF_SLOTS = [
   [11, 9, 4, 6],  // slot 5: bottom_right
 ];
 
+const OFFICIAL_DECORATED_POT_SHERDS = new Set([
+  'angler', 'archer', 'arms_up', 'blade', 'brewer', 'burn', 'danger', 'explorer',
+  'flow', 'friend', 'guster', 'heart', 'heartbreak', 'howl', 'miner', 'mourner',
+  'plenty', 'prize', 'scrape', 'sheaf', 'shelter', 'skull', 'snort',
+]);
+const OFFICIAL_SHULKER_COLORS = new Set([
+  'white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray',
+  'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black',
+]);
+
 function resolveOfficialSpec(kind) {
   if (
     !kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off' ||
@@ -5372,9 +5632,22 @@ function resolveOfficialSpec(kind) {
     kind === 'exposed_lightning_rod' || kind === 'waxed_exposed_lightning_rod' ||
     kind === 'weathered_lightning_rod' || kind === 'waxed_weathered_lightning_rod' ||
     kind === 'oxidized_lightning_rod' || kind === 'waxed_oxidized_lightning_rod' ||
-    kind === 'end_portal_void'
+    kind === 'end_portal_void' || kind.startsWith('banner_pat_')
   ) {
     return null; // Keep crisp dedicated procedural textures (zero network 404s)
+  }
+  if (kind.startsWith('pottery_')) {
+    const sh = kind.slice('pottery_'.length);
+    if (OFFICIAL_DECORATED_POT_SHERDS.has(sh)) {
+      return { path: `entity/decorated_pot/${sh}_pottery_pattern`, crop: [1, 0, 14, 16], sheet: [16, 16] };
+    }
+    return { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] };
+  }
+  const beeSpecM = /^mob_bee_(nectar|angry|angry_nectar)_(face|side|body)$/.exec(kind);
+  if (beeSpecM) {
+    const [, variant, part] = beeSpecM;
+    const crop = part === 'face' ? [10, 10, 7, 7] : (part === 'side' ? [0, 10, 10, 7] : [10, 0, 7, 10]);
+    return { path: `entity/bee/bee_${variant}`, crop, sheet: [64, 64] };
   }
   const stemM = /^(attached_)?(melon|pumpkin)_stem(?:_age(\d))?$/.exec(kind);
   if (stemM) {
@@ -5435,7 +5708,7 @@ function resolveOfficialSpec(kind) {
   }
   if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
     const m = /^shulker_([a-z_]+)_(top|side|bottom)$/.exec(kind);
-    if (m) {
+    if (m && OFFICIAL_SHULKER_COLORS.has(m[1])) {
       const col = m[1];
       const part = m[2];
       const path = `entity/shulker/shulker_${col}`;
@@ -5580,6 +5853,8 @@ function resolveOfficialSpec(kind) {
       kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots') ||
       kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom' ||
       kind.includes('pale_hanging_moss') || kind.includes('eyeblossom') ||
+      kind.startsWith('pitcher_crop_') || kind.startsWith('torchflower_crop_') ||
+      kind === 'bamboo_small_leaves' || kind === 'bamboo_large_leaves' || kind === 'bamboo_stage0' ||
       /_stage\d+$/.test(kind) || kind === 'soul_fire_0' || kind === 'fire_0' || kind.startsWith('turtle_egg')
     ) {
       spec.transparent = true;
@@ -6255,9 +6530,35 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
     const py0 = tile.row * TILE_SIZE;
     ctx.clearRect(px0, py0, TILE_SIZE, TILE_SIZE);
     ctx.imageSmoothingEnabled = false;
-    const cw = tile.entry.canvas.width || TILE_SIZE;
-    const ch = tile.entry.canvas.height || TILE_SIZE;
-    ctx.drawImage(tile.entry.canvas, 0, 0, cw, ch, px0, py0, TILE_SIZE, TILE_SIZE);
+    const src = tile.customCanvas || tile.entry?.canvas;
+    if (!src) return;
+    const cw = src.width || TILE_SIZE;
+    const ch = src.height || TILE_SIZE;
+    ctx.drawImage(src, 0, 0, cw, ch, px0, py0, TILE_SIZE, TILE_SIZE);
+  }
+
+  function registerCanvasTile(texKey, srcCanvas) {
+    if (!texKey || !srcCanvas) return null;
+    const existing = tiles.get(texKey);
+    if (existing) {
+      existing.customCanvas = srcCanvas;
+      blitTile(existing);
+      tex.needsUpdate = true;
+      return existing;
+    }
+    if (tiles.size >= MAX_TILES) return null;
+    const idx = tiles.size;
+    const col = idx % GRID_COLS;
+    const row = (idx / GRID_COLS) | 0;
+    const u0 = (col * TILE_SIZE) / ATLAS_SIZE;
+    const u1 = ((col + 1) * TILE_SIZE) / ATLAS_SIZE;
+    const v1 = 1 - (row * TILE_SIZE) / ATLAS_SIZE;
+    const v0 = 1 - ((row + 1) * TILE_SIZE) / ATLAS_SIZE;
+    const tile = { col, row, u0, v0, u1, v1, span: TILE_SPAN, entry: null, customCanvas: srcCanvas };
+    tiles.set(texKey, tile);
+    blitTile(tile);
+    tex.needsUpdate = true;
+    return tile;
   }
 
   function getTile(texKey) {
@@ -6306,7 +6607,7 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
     tex.dispose();
   }
 
-  return { tex, canvas, getTile, syncTile, syncAll, dispose, get size() { return tiles.size; } };
+  return { tex, canvas, getTile, registerCanvasTile, syncTile, syncAll, dispose, get size() { return tiles.size; } };
 }
 
 /**

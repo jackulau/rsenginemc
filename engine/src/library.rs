@@ -103,6 +103,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("spawner_disc_silverfish_arena", "Authentic Monster Spawner (Mid-Air Spawn, 6-Mob Same-Type Cap & Light-Disable), Skeleton-Kills-Creeper Music Disc Farm, Charged Creeper Wither-Skull (Java 1 vs Bedrock Multi) & Silverfish 21x11x21 Infested-Stone Swarm Lab"),
         ("frost_dripstone_copper_jukebox_lab", "Frost Walker Frosted-Ice Sunlit Melt vs Dark Preservation, Pointed Dripstone Stalactite/Stalagmite Growth, Water-Bottle Mud->Clay Loop, 4-Block Manhattan Copper Oxidation & Jukebox Song-Timer Hopper Lock Lab"),
         ("nether_piglin_armadillo_ghast_arena", "Hoglin Respawn-Anchor Repellent, Piglin Gold-Armor/Container Aggro vs Piglin Brute, Armadillo Scute Farm & Undead Roll-Up Shell Armor, Ghast LargeFireball Reflection & Phantom 16-Block Cat-Flee Arena"),
+        ("witch_shulker_spider_combat_lab", "Witch 32-GT Potion Drinking & 85% Magic Resistance, Shulker Closed Armor / Deflection & Homing Levitation Bullet Farm, Spider/CaveSpider Cobweb Immunity & Overhang Wall-Climb Lab, and Candle-Cake Comparator Bench"),
+        ("nether_gold_blaze_strider_farm", "Zombified Piglin 35x10x35 Anger Cascade & Magma Platform Cross-Version Gold/XP Farm, Blaze 3-SmallFireball Volley & Snowball Kill Chamber, and Strider Lava-Walk Highway vs Shivering Land Pen"),
+        ("milestone_100_aquatic_sniffer_tnt_park", "Milestone #100 Park: Dolphin's Grace Highway, Squid/GlowSquid & Turtle-Helmet Bubble-Air Station, Underwater Seagrass/Coral Bonemeal, Sniffer Ancient-Seed Digging & Composter Garden, and Sand-Capped Underwater TNT Piercing Chamber"),
     ]
 }
 
@@ -205,6 +208,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "spawner_disc_silverfish_arena" => Ok(build_spawner_disc_silverfish_arena()),
         "frost_dripstone_copper_jukebox_lab" => Ok(build_frost_dripstone_copper_jukebox_lab()),
         "nether_piglin_armadillo_ghast_arena" => Ok(build_nether_piglin_armadillo_ghast_arena()),
+        "witch_shulker_spider_combat_lab" => Ok(build_witch_shulker_spider_combat_lab()),
+        "nether_gold_blaze_strider_farm" => Ok(build_nether_gold_blaze_strider_farm()),
+        "milestone_100_aquatic_sniffer_tnt_park" => Ok(build_milestone_100_aquatic_sniffer_tnt_park()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -8007,5 +8013,419 @@ pub fn build_nether_piglin_armadillo_ghast_arena() -> Circuit {
     c.add_output("HOGLIN_REPELLED", Pos::new(5, 1, 2), PortKind::Digital);
     c.add_output("SCUTE_COLLECTED", Pos::new(7, 1, 0), PortKind::Analog);
     c.add_output("PHANTOM_FLED", Pos::new(15, 2, 6), PortKind::Digital);
+    c
+}
+
+/// Template #98: Witch 32-GT Potion Drinking & 85% Magic Resistance, Shulker Closed Armor / Deflection
+/// & Homing Levitation Bullet Farm, Spider/CaveSpider Cobweb Immunity & Overhang Wall-Climb Lab, and Candle-Cake Comparator Bench!
+pub fn build_witch_shulker_spider_combat_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("witch_shulker_spider_combat_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 3,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "deepslate_bricks"
+            } else if x <= 10 {
+                "purpur_block"
+            } else {
+                "cobblestone"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Witch 85% Magic Resistance & 32-GT Fire-Resistance Drinking Lab ===
+    for y in 1..=2 {
+        for z in 1..=4 {
+            c.set(Pos::new(2, y, z), Block::Glass);
+            c.set(Pos::new(4, y, z), Block::Glass);
+        }
+        c.set(Pos::new(3, y, 1), Block::Glass);
+        c.set(Pos::new(3, y, 4), Block::Glass);
+    }
+    c.set(Pos::new(2, 1, 2), Block::custom("deepslate_bricks", BTreeMap::new()));
+    c.set(Pos::new(2, 2, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut harm_inv = Inventory::new(9);
+    harm_inv.set_slot(0, Some(ItemStack::with_max_stack("splash_potion_harming", 4, 1)));
+    c.set_inventory(Pos::new(2, 2, 2), harm_inv);
+    c.set(Pos::new(2, 3, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([3.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Witch, health: 26.0, max_health: 26.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Fire-Resistance Drinking Witch Stall (x=2..=4, z=5..=7)
+    for y in 1..=2 {
+        c.set(Pos::new(2, y, 5), Block::Glass);
+        c.set(Pos::new(2, y, 6), Block::Glass);
+        c.set(Pos::new(4, y, 5), Block::Glass);
+        c.set(Pos::new(4, y, 6), Block::Glass);
+        c.set(Pos::new(3, y, 7), Block::Glass);
+    }
+    c.set(Pos::new(3, 1, 6), Block::custom("netherrack", BTreeMap::new()));
+    c.set(Pos::new(3, 2, 6), Block::custom("fire", BTreeMap::new()));
+    c.add_entity([3.5, 2.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Witch, health: 26.0, max_health: 26.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 2 (x=6..=10): Shulker Closed Armor / Deflection & Homing Levitation Bullet Range ===
+    c.set(Pos::new(7, 1, 1), Block::custom("purpur_pillar", BTreeMap::new()));
+    c.set(Pos::new(7, 2, 1), Block::custom("purpur_pillar", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 5), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut arr_inv = Inventory::new(9);
+    arr_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(7, 1, 5), arr_inv);
+    c.set(Pos::new(7, 2, 5), Block::Lever { attached: Dir::Down, powered: false });
+    let sh1_id = c.add_entity([7.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Shulker, health: 30.0, max_health: 30.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.entity_meta.entry(sh1_id).or_default().shulker_peek = 0;
+
+    // Open Shulker firing Homing ShulkerBullet at Villager -> Levitates into Tripwire at y=3!
+    c.set(Pos::new(9, 1, 1), Block::custom("purpur_pillar", BTreeMap::new()));
+    c.set(Pos::new(9, 2, 1), Block::custom("purpur_pillar", BTreeMap::new()));
+    let sh2_id = c.add_entity([9.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Shulker, health: 30.0, max_health: 30.0, sheared: false, baby: false, ai_timer: 1, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.entity_meta.entry(sh2_id).or_default().shulker_peek = 100;
+    c.add_entity([9.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    for y in 1..=3 {
+        c.set(Pos::new(8, y, 5), Block::custom("purpur_block", BTreeMap::new()));
+        c.set(Pos::new(10, y, 5), Block::custom("purpur_block", BTreeMap::new()));
+    }
+    c.set(Pos::new(9, 3, 5), Block::Tripwire { triggered: false });
+    c.set(Pos::new(8, 4, 5), Block::Glass);
+    c.set(Pos::new(9, 4, 5), Block::Glass);
+    c.set(Pos::new(10, 3, 6), Block::custom("purpur_block", BTreeMap::new()));
+    c.set(Pos::new(10, 1, 6), Block::custom("purpur_block", BTreeMap::new()));
+    c.set(Pos::new(10, 2, 6), Block::custom("purpur_block", BTreeMap::new()));
+    c.set(Pos::new(10, 4, 5), Block::CopperBulb { lit: false, powered: false });
+
+    // === Zone 3 (x=11..=15): Spider Cobweb Immunity & Overhang Wall-Climb + CaveSpider Poison + Candle-Cake Bench ===
+    for y in 1..=3 {
+        c.set(Pos::new(11, y, 2), Block::Glass);
+        c.set(Pos::new(14, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    // Overhang lip at (13, 3, 2) blocks Spider climbing past y=2!
+    c.set(Pos::new(13, 3, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(13, 1, 2), Block::custom("cobweb", BTreeMap::new()));
+    c.add_entity([12.2, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Spider, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([15.2, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // CaveSpider Poison Bite Stall (x=12..=14, z=4..=6)
+    for y in 1..=2 {
+        c.set(Pos::new(11, y, 5), Block::Glass);
+        c.set(Pos::new(15, y, 5), Block::Glass);
+        c.set(Pos::new(12, y, 4), Block::Glass);
+        c.set(Pos::new(13, y, 4), Block::Glass);
+        c.set(Pos::new(14, y, 4), Block::Glass);
+        c.set(Pos::new(12, y, 6), Block::Glass);
+        c.set(Pos::new(13, y, 6), Block::Glass);
+        c.set(Pos::new(14, y, 6), Block::Glass);
+    }
+    c.add_entity([12.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::CaveSpider, health: 12.0, max_health: 12.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([13.6, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::IronGolem, health: 100.0, max_health: 100.0, sheared: false, baby: false, ai_timer: 40, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Candle-Cake Comparator Bench (x=12..=14, z=7)
+    let mut cc_p = BTreeMap::new();
+    cc_p.insert("lit".into(), "true".into());
+    c.set(Pos::new(12, 1, 7), Block::custom("red_candle_cake", cc_p));
+    c.set(Pos::new(13, 1, 7), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 14 });
+    c.set(Pos::new(14, 1, 7), Block::Dust { power: 14, dot: false });
+
+    c.add_input("SPLASH_WITCH", Pos::new(2, 3, 2), PortKind::Digital);
+    c.add_input("FIRE_SHULKER", Pos::new(7, 2, 5), PortKind::Digital);
+    c.add_output("CAKE_SIGNAL", Pos::new(13, 1, 7), PortKind::Analog);
+    c.add_output("LEVITATION_HIT", Pos::new(9, 3, 5), PortKind::Digital);
+    c
+}
+
+/// Template #99: Zombified Piglin 35x10x35 Anger Cascade & Magma Platform Cross-Version Gold/XP Farm,
+/// Blaze 3-SmallFireball Volley & Snowball Kill Chamber, and Strider Lava-Walk Highway vs Shivering Land Pen!
+pub fn build_nether_gold_blaze_strider_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("nether_gold_blaze_strider_farm");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Nether,
+        random_tick_speed: 3,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "netherrack"
+            } else if x <= 10 {
+                "nether_bricks"
+            } else {
+                "polished_blackstone_bricks"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Zombified Piglin Magma Platform & 35x10x35 Anger Cascade ===
+    for x in 1..=4 {
+        for z in 1..=3 {
+            c.set(Pos::new(x, 1, z), Block::Solid { material: Material::MagmaBlock });
+        }
+    }
+    for y in 2..=3 {
+        for x in 0..=5 {
+            c.set(Pos::new(x, y, 0), Block::Glass);
+            c.set(Pos::new(x, y, 4), Block::Glass);
+        }
+        for z in 1..=3 {
+            c.set(Pos::new(0, y, z), Block::Glass);
+            c.set(Pos::new(5, y, z), Block::Glass);
+        }
+    }
+    c.set(Pos::new(0, 1, 0), Block::custom("netherrack", BTreeMap::new()));
+    c.set(Pos::new(5, 1, 2), Block::custom("netherrack", BTreeMap::new()));
+    c.set(Pos::new(4, 2, 2), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.add_entity([1.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::ZombifiedPiglin, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([2.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::ZombifiedPiglin, health: 20.0, max_health: 20.0, sheared: false, baby: true, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([3.5, 2.05, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::ZombifiedPiglin, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Gold Loot Collection Bench (x=1..=3, z=6)
+    c.set(Pos::new(1, 1, 6), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 6), Inventory::new(5));
+    c.set(Pos::new(2, 1, 6), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 6), Inventory::new(27));
+    c.set(Pos::new(3, 1, 6), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+
+    // === Zone 2 (x=6..=10): Blaze 3-SmallFireball Volley & Snowball Kill Chamber ===
+    for y in 1..=3 {
+        for x in 6..=10 {
+            c.set(Pos::new(x, y, 0), Block::custom("nether_bricks", BTreeMap::new()));
+            c.set(Pos::new(x, y, 4), Block::Glass);
+        }
+        for z in 1..=3 {
+            c.set(Pos::new(6, y, z), Block::custom("nether_bricks", BTreeMap::new()));
+            c.set(Pos::new(10, y, z), Block::custom("nether_bricks", BTreeMap::new()));
+        }
+    }
+    c.set(Pos::new(7, 1, 4), Block::custom("nether_bricks", BTreeMap::new()));
+    c.set(Pos::new(7, 2, 4), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Items, items: 8, triggered: false });
+    let mut sb_inv = Inventory::new(9);
+    sb_inv.set_slot(0, Some(ItemStack::with_max_stack("snowball", 8, 16)));
+    c.set_inventory(Pos::new(7, 2, 4), sb_inv);
+    c.set(Pos::new(7, 3, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([7.35, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Blaze, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([9.6, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 40, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Strider Lava-Walk Highway vs Shivering Land Pen ===
+    for x in 11..=15 {
+        c.set(Pos::new(x, 1, 0), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+        c.set(Pos::new(x, 1, 3), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+        c.set(Pos::new(x, 1, 1), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+        c.set(Pos::new(x, 1, 2), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    }
+    c.set(Pos::new(15, 1, 1), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 2), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 2, 2), Block::custom("warped_nylium", BTreeMap::new()));
+    c.set(Pos::new(15, 3, 2), Block::custom("warped_fungus", BTreeMap::new()));
+    c.set(Pos::new(11, 2, 0), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 2, 0), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(14, 2, 2), Block::Tripwire { triggered: false });
+    c.add_entity([12.5, 1.55, 2.2], [0.14, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Strider, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Shivering Land Strider + Splash Water Dispenser (x=11..=15, z=5..=7)
+    for y in 1..=2 {
+        c.set(Pos::new(11, y, 5), Block::Glass);
+        c.set(Pos::new(11, y, 6), Block::Glass);
+        c.set(Pos::new(13, y, 5), Block::Glass);
+        c.set(Pos::new(13, y, 6), Block::Glass);
+        c.set(Pos::new(12, y, 7), Block::Glass);
+    }
+    c.set(Pos::new(13, 1, 6), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut wat_inv = Inventory::new(9);
+    wat_inv.set_slot(0, Some(ItemStack::with_max_stack("splash_water_bottle", 4, 1)));
+    c.set_inventory(Pos::new(13, 1, 6), wat_inv);
+    c.set(Pos::new(13, 2, 6), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([12.5, 1.05, 6.0], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Strider, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    c.add_input("FIRE_SNOWBALL", Pos::new(7, 3, 4), PortKind::Digital);
+    c.add_input("SPLASH_STRIDER", Pos::new(13, 2, 6), PortKind::Digital);
+    c.add_output("PIGLIN_AGGRO", Pos::new(4, 2, 2), PortKind::Digital);
+    c.add_output("GOLD_LOOT", Pos::new(3, 1, 6), PortKind::Analog);
+    c.add_output("STRIDER_WALK", Pos::new(14, 2, 2), PortKind::Digital);
+    c
+}
+
+/// Template #100 (MILESTONE!): Dolphin's Grace Highway, Squid/GlowSquid & Turtle-Helmet Bubble-Air Station,
+/// Underwater Seagrass/Coral Bonemeal, Sniffer Ancient-Seed Digging & Composter Garden, and Sand-Capped Underwater TNT Piercing Chamber!
+pub fn build_milestone_100_aquatic_sniffer_tnt_park() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("milestone_100_aquatic_sniffer_tnt_park");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 4096,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "prismarine_bricks"
+            } else if x <= 10 {
+                "moss_block"
+            } else {
+                "smooth_stone"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Dolphin's Grace Aquarium, Bubble-Column Air Station, Underwater Bonemeal & Squid ===
+    for y in 1..=2 {
+        for x in 1..=5 {
+            c.set(Pos::new(x, y, 0), Block::Glass);
+            c.set(Pos::new(x, y, 5), Block::Glass);
+        }
+        for z in 1..=4 {
+            c.set(Pos::new(1, y, z), Block::Glass);
+            c.set(Pos::new(5, y, z), Block::Glass);
+        }
+    }
+    // SoulSand bubble base at (4, 0, 2) + coral block at (2, 0, 4)
+    c.set(Pos::new(4, 0, 2), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(2, 0, 4), Block::custom("tube_coral_block", BTreeMap::new()));
+    for y in 1..=2 {
+        for x in 2..=4 {
+            for z in 1..=4 {
+                c.set(Pos::new(x, y, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            }
+        }
+    }
+    // Underwater Bone Meal Dispenser facing East into (2, 1, 4) over tube_coral_block!
+    c.set(Pos::new(1, 1, 4), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 8, triggered: false });
+    let mut bm_inv = Inventory::new(9);
+    bm_inv.set_slot(0, Some(ItemStack::new("bone_meal", 8)));
+    c.set_inventory(Pos::new(1, 1, 4), bm_inv);
+    c.set(Pos::new(0, 1, 4), Block::Lever { attached: Dir::East, powered: false });
+
+    c.add_entity([2.5, 1.2, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Dolphin, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let diver_id = c.add_entity([3.5, 1.1, 2.5], [0.1, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.entity_meta.entry(diver_id).or_default().helmet = Some("turtle_helmet".into());
+    c.add_entity([3.5, 1.2, 4.0], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::GlowSquid, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    // Dry land Squid pen (x=1..=3, z=6..=7) -> tests 300-GT land suffocation -> ink_sac!
+    c.add_entity([2.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Squid, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 2 (x=6..=10): Sniffer Ancient-Seed Digging Garden, Torchflower/Pitcher Crops & Composter Comparator ===
+    for x in 6..=9 {
+        for z in 1..=3 {
+            c.set(Pos::new(x, 1, z), Block::custom("moss_block", BTreeMap::new()));
+        }
+    }
+    c.add_entity([7.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Sniffer, health: 14.0, max_health: 14.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(7, 1, 5), Block::custom("farmland", BTreeMap::new()));
+    let mut tf_p = BTreeMap::new();
+    tf_p.insert("age".into(), "0".into());
+    c.set(Pos::new(7, 2, 5), Block::custom("torchflower_crop", tf_p));
+    c.set(Pos::new(8, 1, 5), Block::custom("farmland", BTreeMap::new()));
+    let mut pc_p = BTreeMap::new();
+    pc_p.insert("age".into(), "0".into());
+    pc_p.insert("half".into(), "lower".into());
+    c.set(Pos::new(8, 2, 5), Block::custom("pitcher_crop", pc_p));
+    c.set(Pos::new(9, 1, 5), Block::Container { kind: ContainerKind::Composter, signal: 0, items: 0 });
+    c.set(Pos::new(10, 1, 5), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+
+    // Enderman holdable-block bench (x=6..=8, z=6..=7)
+    c.set(Pos::new(6, 1, 6), Block::custom("grass_block", BTreeMap::new()));
+    c.add_entity([7.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Enderman, health: 40.0, max_health: 40.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Sand-Capped Underwater TNT Piercing Chamber ===
+    for x in 11..=15 {
+        for z in 0..=4 {
+            if x == 11 || x == 15 || z == 0 || z == 4 {
+                c.set(Pos::new(x, 1, z), Block::Obsidian);
+                c.set(Pos::new(x, 2, z), Block::Glass);
+            }
+        }
+    }
+    for x in 12..=14 {
+        for z in 1..=3 {
+            c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            c.set(Pos::new(x, 2, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        }
+    }
+    // Underwater target stone block adjacent to TNT + Sand block sitting right above TNT!
+    c.set(Pos::new(14, 1, 2), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(13, 1, 2), Block::Tnt);
+    c.set(Pos::new(13, 2, 2), Block::Falling { kind: GravityKind::Sand });
+    // Trigger lever directly powering solid block (12,1,2) face-adjacent to underwater TNT (13,1,2)!
+    c.set(Pos::new(12, 1, 2), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(12, 2, 2), Block::Obsidian);
+    c.blocks.remove(&Pos::new(11, 2, 2));
+    c.set(Pos::new(11, 1, 2), Block::Lever { attached: Dir::East, powered: false });
+    c.set(Pos::new(15, 1, 6), Block::CopperBulb { lit: true, powered: false });
+
+    c.add_input("BONEMEAL_REEF", Pos::new(0, 1, 4), PortKind::Digital);
+    c.add_input("IGNITE_UW_TNT", Pos::new(11, 1, 2), PortKind::Digital);
+    c.add_output("COMPOST_LEVEL", Pos::new(10, 1, 5), PortKind::Analog);
+    c.add_output("PARK_READY", Pos::new(15, 1, 6), PortKind::Digital);
     c
 }

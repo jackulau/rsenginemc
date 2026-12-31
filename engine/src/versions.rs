@@ -190,6 +190,9 @@ impl MinecraftVersion {
                 min_world_y: 0,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: false,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -250,6 +253,9 @@ impl MinecraftVersion {
                 min_world_y: 0,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: false,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -310,6 +316,9 @@ impl MinecraftVersion {
                 min_world_y: 0,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: false,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -370,6 +379,9 @@ impl MinecraftVersion {
                 min_world_y: 0,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: false,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_13 => VersionRules {
                 version: self,
@@ -430,6 +442,9 @@ impl MinecraftVersion {
                 min_world_y: 0,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: false,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -490,6 +505,9 @@ impl MinecraftVersion {
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: true,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_18 => VersionRules {
                 version: self,
@@ -550,6 +568,9 @@ impl MinecraftVersion {
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: true,
+                has_sniffer: false,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Java1_21
             | MinecraftVersion::Java1_21_4
@@ -613,6 +634,9 @@ impl MinecraftVersion {
                 min_world_y: -64,
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
+                zombified_piglin_angry_xp_drop: !matches!(self, MinecraftVersion::Java26_1), // Java 1.16–1.21.4: angry ZP environmental deaths drop XP & gold_ingot; Java 26.1 (25w02a): requires direct player hit!
+                has_sniffer: true,
+                has_underwater_tnt: false,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
@@ -673,6 +697,9 @@ impl MinecraftVersion {
                 min_world_y: -64,
                 charged_creeper_multi_head: true,  // Bedrock 1.21+: single Charged Creeper drops heads for ALL killed eligible mobs!
                 brush_armadillo_durability: 13,    // Bedrock 1.21+: Brushing Armadillo costs 13 durability (Java = 16)!
+                zombified_piglin_angry_xp_drop: true,
+                has_sniffer: true,
+                has_underwater_tnt: true, // Bedrock Education/Chemistry `underwater_tnt` destroys submerged blocks without Sand!
             },
         }
     }
@@ -786,4 +813,11 @@ pub struct VersionRules {
     pub charged_creeper_multi_head: bool,
     /// Brush durability consumed per Armadillo scute (`16` Java 1.20.5+, `13` Bedrock 1.21+).
     pub brush_armadillo_durability: u8,
+    /// True in Java 1.16–1.21.4 & Bedrock 1.21 (angry Zombified Piglin environmental deaths still grant XP & rare gold loot);
+    /// FALSE in Java 26.1 / 1.21.5+ (`25w02a` AFK Gold Farm nerf).
+    pub zombified_piglin_angry_xp_drop: bool,
+    /// True in Java 1.20+/1.21+ & Bedrock 1.21: Sniffer digging (`torchflower_seeds`/`pitcher_pod`).
+    pub has_sniffer: bool,
+    /// True on Bedrock 1.21: `underwater_tnt` explodes underwater destroying blocks without Sand capping.
+    pub has_underwater_tnt: bool,
 }

@@ -1329,6 +1329,66 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if let Some(fs) = m.fireball_source_id {
             o.insert("fireball_source_id", Json::Num(fs as f64));
         }
+        if m.air_lost > 0 {
+            o.insert("air_lost", Json::Num(m.air_lost as f64));
+        }
+        if m.water_breathing_ticks > 0 {
+            o.insert("water_breathing_ticks", Json::Num(m.water_breathing_ticks as f64));
+        }
+        if m.fire_resistance_ticks > 0 {
+            o.insert("fire_resistance_ticks", Json::Num(m.fire_resistance_ticks as f64));
+        }
+        if m.swiftness_ticks > 0 {
+            o.insert("swiftness_ticks", Json::Num(m.swiftness_ticks as f64));
+        }
+        if m.levitation_ticks > 0 {
+            o.insert("levitation_ticks", Json::Num(m.levitation_ticks as f64));
+        }
+        if m.dolphins_grace_ticks > 0 {
+            o.insert("dolphins_grace_ticks", Json::Num(m.dolphins_grace_ticks as f64));
+        }
+        if m.witch_drink_ticks > 0 {
+            o.insert("witch_drink_ticks", Json::Num(m.witch_drink_ticks as f64));
+        }
+        if let Some(ref wp) = m.witch_drinking_potion {
+            o.insert("witch_drinking_potion", Json::Str(wp.clone()));
+        }
+        if m.blaze_attack_step > 0 {
+            o.insert("blaze_attack_step", Json::Num(m.blaze_attack_step as f64));
+        }
+        if m.blaze_charge_ticks > 0 {
+            o.insert("blaze_charge_ticks", Json::Num(m.blaze_charge_ticks as f64));
+        }
+        if m.zombified_piglin_anger > 0 {
+            o.insert("zombified_piglin_anger", Json::Num(m.zombified_piglin_anger as f64));
+        }
+        if m.last_hurt_by_player_ticks > 0 {
+            o.insert("last_hurt_by_player_ticks", Json::Num(m.last_hurt_by_player_ticks as f64));
+        }
+        if m.shulker_peek > 0 {
+            o.insert("shulker_peek", Json::Num(m.shulker_peek as f64));
+        }
+        if let Some(st) = m.shulker_bullet_target {
+            o.insert("shulker_bullet_target", Json::Num(st as f64));
+        }
+        if m.dolphin_dry_ticks > 0 {
+            o.insert("dolphin_dry_ticks", Json::Num(m.dolphin_dry_ticks as f64));
+        }
+        if m.strider_shivering {
+            o.insert("strider_shivering", Json::Bool(true));
+        }
+        if m.sniffer_dig_ticks > 0 {
+            o.insert("sniffer_dig_ticks", Json::Num(m.sniffer_dig_ticks as f64));
+        }
+        if m.sniffer_cooldown > 0 {
+            o.insert("sniffer_cooldown", Json::Num(m.sniffer_cooldown as f64));
+        }
+        if let Some(ref hb) = m.enderman_held_block {
+            o.insert("enderman_held_block", Json::Str(hb.clone()));
+        }
+        if m.underwater_tnt {
+            o.insert("underwater_tnt", Json::Bool(true));
+        }
     }
     o
 }
@@ -1597,6 +1657,69 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.fireball_source_id = Some(fs as u32);
         any = true;
     }
+    if let Some(v) = j.get("air_lost").and_then(Json::as_u64) {
+        if v > 0 { m.air_lost = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("water_breathing_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.water_breathing_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("fire_resistance_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.fire_resistance_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("swiftness_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.swiftness_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("levitation_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.levitation_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("dolphins_grace_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.dolphins_grace_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("witch_drink_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.witch_drink_ticks = v.min(255) as u8; any = true; }
+    }
+    if let Some(s) = j.get("witch_drinking_potion").and_then(Json::as_str) {
+        if !s.is_empty() { m.witch_drinking_potion = Some(s.to_string()); any = true; }
+    }
+    if let Some(v) = j.get("blaze_attack_step").and_then(Json::as_u64) {
+        if v > 0 { m.blaze_attack_step = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("blaze_charge_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.blaze_charge_ticks = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("zombified_piglin_anger").and_then(Json::as_u64) {
+        if v > 0 { m.zombified_piglin_anger = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("last_hurt_by_player_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.last_hurt_by_player_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("shulker_peek").and_then(Json::as_u64) {
+        if v > 0 { m.shulker_peek = v.min(100) as u8; any = true; }
+    }
+    if let Some(v) = j.get("shulker_bullet_target").and_then(Json::as_u64) {
+        m.shulker_bullet_target = Some(v as u32);
+        any = true;
+    }
+    if let Some(v) = j.get("dolphin_dry_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.dolphin_dry_ticks = v.min(65535) as u16; any = true; }
+    }
+    if j.get("strider_shivering").and_then(Json::as_bool).unwrap_or(false) {
+        m.strider_shivering = true;
+        any = true;
+    }
+    if let Some(v) = j.get("sniffer_dig_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.sniffer_dig_ticks = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("sniffer_cooldown").and_then(Json::as_u64) {
+        if v > 0 { m.sniffer_cooldown = v.min(65535) as u16; any = true; }
+    }
+    if let Some(s) = j.get("enderman_held_block").and_then(Json::as_str) {
+        if !s.is_empty() { m.enderman_held_block = Some(s.to_string()); any = true; }
+    }
+    if j.get("underwater_tnt").and_then(Json::as_bool).unwrap_or(false) {
+        m.underwater_tnt = true;
+        any = true;
+    }
     if any { Some(m) } else { None }
 }
 
@@ -1703,7 +1826,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" | "shulker_bullet" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
