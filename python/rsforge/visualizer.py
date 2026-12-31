@@ -742,6 +742,8 @@ def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
         return ("#38bdf8", "#0284c7", "#0369a1") if int(b.get("output") or 0) > 0 else ("#94a3b8", "#64748b", "#475569")
     if t == "observer":
         return ("#f43f5e", "#475569", "#334155") if b.get("powered") else ("#64748b", "#475569", "#334155")
+    if t in ("moving_piston", "b36"):
+        return ("rgba(192,132,252,0.58)", "rgba(147,51,234,0.48)", "rgba(107,33,168,0.48)")
     if t in ("piston", "sticky_piston", "piston_head"):
         is_sticky = t == "sticky_piston" or bool(b.get("sticky"))
         return ("#86efac", "#92400e", "#78350f") if is_sticky else ("#d6d3d1", "#92400e", "#78350f")
@@ -789,6 +791,71 @@ def _is_block_actively_powered(blk: Dict[str, Any]) -> bool:
     return False
 
 
+_DIR_VECTORS: Dict[str, Tuple[float, float, float]] = {
+    "east": (1.0, 0.0, 0.0),
+    "west": (-1.0, 0.0, 0.0),
+    "south": (0.0, 0.0, 1.0),
+    "north": (0.0, 0.0, -1.0),
+    "up": (0.0, 1.0, 0.0),
+    "down": (0.0, -1.0, 0.0),
+}
+
+_DIRECTIONAL_SVG_TYPES = {
+    "piston",
+    "sticky_piston",
+    "observer",
+    "hopper",
+    "repeater",
+    "comparator",
+    "dropper",
+    "dispenser",
+}
+
+
+def _extract_overlay_cells(
+    light_overlay: Any,
+    spawn_cells: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    cells: List[Dict[str, Any]] = []
+    if isinstance(light_overlay, dict):
+        raw = light_overlay.get("spawn_cells") or light_overlay.get("cells") or []
+        if isinstance(raw, list):
+            for it in raw:
+                if isinstance(it, dict) and it.get("pos"):
+                    cells.append(it)
+    elif isinstance(light_overlay, list):
+        for it in light_overlay:
+            if isinstance(it, dict) and it.get("pos"):
+                cells.append(it)
+            elif isinstance(it, (list, tuple)) and len(it) >= 3:
+                cells.append({"pos": [int(it[0]), int(it[1]), int(it[2])]})
+    if spawn_cells:
+        for it in spawn_cells:
+            if isinstance(it, dict) and it.get("pos"):
+                cells.append(it)
+            elif isinstance(it, (list, tuple)) and len(it) >= 3:
+                cells.append({"pos": [int(it[0]), int(it[1]), int(it[2])]})
+    return cells
+
+
+def _chevron_svg(cx: float, cy: float, vx: float, vy: float, size: float, cls: str = "dir") -> str:
+    mag = math.hypot(vx, vy)
+    if mag < 1e-6:
+        return ""
+    ux, uy = vx / mag, vy / mag
+    px, py = -uy, ux
+    tip_x, tip_y = cx + ux * size, cy + uy * size
+    back_x, back_y = cx - ux * (size * 0.55), cy - uy * (size * 0.55)
+    wing = size * 0.68
+    w1x, w1y = back_x + px * wing, back_y + py * wing
+    w2x, w2y = back_x - px * wing, back_y - py * wing
+    return (
+        f'<path class="{cls}" d="M{_fmt_num(w1x)} {_fmt_num(w1y)}'
+        f'L{_fmt_num(tip_x)} {_fmt_num(tip_y)}'
+        f'L{_fmt_num(w2x)} {_fmt_num(w2y)}"/>'
+    )
+
+
 def render_isometric_svg(
     circuit: Dict[str, Any],
     *,
@@ -803,11 +870,20 @@ def render_isometric_svg(
     show_labels: bool = True,
     title: Optional[str] = None,
     gt: Optional[int] = None,
+    projection: str = "iso",
+    light_overlay: Optional[Any] = None,
+    spawn_cells: Optional[List[Dict[str, Any]]] = None,
+    id_prefix: str = "",
 ) -> str:
-    """Render a compact, zero-dependency 2.5D isometric vector SVG of a 3D redstone circuit."""
-    w = max(240, int(width))
-    h = max(180, int(height))
+    """Render a compact, zero-dependency 2.5D isometric or orthographic ('top'|'front'|'side') vector SVG."""
+    w = max(200, int(width))
+    h = max(160, int(height))
     rot = int(rotation) % 4
+    proj = str(projection or "iso").strip().lower()
+    if proj not in ("iso", "top", "front", "side"):
+        raise ValueError(f"Unsupported projection '{projection}'; expected 'iso', 'top', 'front', or 'side'.")
+    pfx = str(id_prefix or "")
+
     all_blocks = list(blocks if blocks is not None else (circuit.get("blocks") or []))
     all_entities = list(entities if entities is not None else (circuit.get("entities") or []))
     version = str(circuit.get("version") or "java_1_21")
@@ -853,13 +929,22 @@ def render_isometric_svg(
             rx, rz = rz, (span_x - 1) - rx
         return rx, ry, rz
 
+    def _rot_dir_vec(dx: float, dy: float, dz: float) -> Tuple[float, float, float]:
+        if rot == 1:
+            return (-dz, dy, dx)
+        if rot == 2:
+            return (-dx, dy, -dz)
+        if rot == 3:
+            return (dz, dy, -dx)
+        return (dx, dy, dz)
+
     # Compute exact unit-tile bounding box so every build centers & fits cleanly
     unit_th = 0.52
     unit_bh = 0.62
     header_h = 40.0
     footer_h = 24.0
-    pad_x = 28.0
-    pad_y = 22.0
+    pad_x = 24.0
+    pad_y = 20.0
     avail_w = max(80.0, w - 2.0 * pad_x)
     avail_h = max(80.0, h - header_h - footer_h - 2.0 * pad_y)
 
@@ -872,12 +957,31 @@ def render_isometric_svg(
         px, py, pz = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
         rx, ry, rz = _rot_coords(float(px), float(py), float(pz))
         hf = _block_height_factor(b)
-        ux = rx - rz
-        uy = (rx + rz) * unit_th - ry * unit_bh
-        ux_min = min(ux_min, ux - 1.0)
-        ux_max = max(ux_max, ux + 1.0)
-        uy_min = min(uy_min, uy - hf * unit_bh - 0.35)
-        uy_max = max(uy_max, uy + 2.0 * unit_th)
+        if proj == "iso":
+            ux = rx - rz
+            uy = (rx + rz) * unit_th - ry * unit_bh
+            ux_min = min(ux_min, ux - 1.0)
+            ux_max = max(ux_max, ux + 1.0)
+            uy_min = min(uy_min, uy - hf * unit_bh - 0.35)
+            uy_max = max(uy_max, uy + 2.0 * unit_th)
+        elif proj == "top":
+            ux, uy = rx, rz
+            ux_min = min(ux_min, ux - 0.5)
+            ux_max = max(ux_max, ux + 0.5)
+            uy_min = min(uy_min, uy - 0.5)
+            uy_max = max(uy_max, uy + 0.5)
+        elif proj == "front":
+            ux, uy = rx, -ry
+            ux_min = min(ux_min, ux - 0.5)
+            ux_max = max(ux_max, ux + 0.5)
+            uy_min = min(uy_min, uy - 0.5)
+            uy_max = max(uy_max, uy + 0.5)
+        else:  # side (+Z right, +Y up)
+            ux, uy = rz, -ry
+            ux_min = min(ux_min, ux - 0.5)
+            ux_max = max(ux_max, ux + 0.5)
+            uy_min = min(uy_min, uy - 0.5)
+            uy_max = max(uy_max, uy + 0.5)
         transformed.append({"b": b, "pos": (px, py, pz), "rx": rx, "ry": ry, "rz": rz, "hf": hf})
 
     if not transformed:
@@ -885,80 +989,139 @@ def render_isometric_svg(
 
     unit_w = max(2.0, ux_max - ux_min)
     unit_h = max(2.0, uy_max - uy_min)
-    tile_w = min(34.0, avail_w / unit_w, avail_h / unit_h)
-    tile_w = max(4.0, tile_w)
+    max_tw = 34.0 if proj == "iso" else 42.0
+    tile_w = max(4.0, min(max_tw, avail_w / unit_w, avail_h / unit_h))
     tile_h = tile_w * unit_th
     block_h = tile_w * unit_bh
 
     cx = (w * 0.5) - ((ux_min + ux_max) * 0.5) * tile_w
     cy = header_h + pad_y + (avail_h * 0.5) - ((uy_min + uy_max) * 0.5) * tile_w
 
-    def _project(px: float, py: float, pz: float, hf: float = 1.0) -> Tuple[float, float, float]:
+    def _project_point(px: float, py: float, pz: float, hf: float = 1.0) -> Tuple[float, float]:
         rx, ry, rz = _rot_coords(px, py, pz)
-        sx = cx + (rx - rz) * tile_w
-        sy = cy + (rx + rz) * tile_h - ry * block_h
-        bh = block_h * hf
-        return sx, sy, bh
+        if proj == "iso":
+            sx = cx + (rx - rz) * tile_w
+            sy = cy + (rx + rz) * tile_h - ry * block_h
+            return sx, sy + tile_h - block_h * hf
+        if proj == "top":
+            return cx + rx * tile_w, cy + rz * tile_w
+        if proj == "front":
+            return cx + rx * tile_w, cy - ry * tile_w
+        return cx + rz * tile_w, cy - ry * tile_w
 
-    # Painter's algorithm order
-    transformed.sort(key=lambda it: (it["ry"], it["rx"] + it["rz"], it["rx"]))
+    def _dir_screen_vec(facing: str) -> Tuple[float, float]:
+        dv = _DIR_VECTORS.get(facing.lower())
+        if dv is None:
+            return (0.0, 0.0)
+        rdx, rdy, rdz = _rot_dir_vec(*dv)
+        if proj == "iso":
+            return ((rdx - rdz) * tile_w, (rdx + rdz) * tile_h - rdy * block_h)
+        if proj == "top":
+            return (rdx, rdz) if (abs(rdx) > 1e-6 or abs(rdz) > 1e-6) else (0.0, -rdy)
+        if proj == "front":
+            return (rdx, -rdy) if (abs(rdx) > 1e-6 or abs(rdy) > 1e-6) else (rdz * 0.5, rdz * 0.5)
+        return (rdz, -rdy) if (abs(rdz) > 1e-6 or abs(rdy) > 1e-6) else (rdx * 0.5, rdx * 0.5)
+
+    # Painter's algorithm order per projection
+    if proj == "iso":
+        transformed.sort(key=lambda it: (it["ry"], it["rx"] + it["rz"], it["rx"]))
+    elif proj == "top":
+        transformed.sort(key=lambda it: (it["ry"], it["rz"], it["rx"]))
+    elif proj == "front":
+        transformed.sort(key=lambda it: (it["rz"], it["ry"], it["rx"]))
+    else:  # side
+        transformed.sort(key=lambda it: (it["rx"], it["ry"], it["rz"]))
 
     # Deduplicate face fill colors (.c0, .c1, ...) and block glyphs (<defs><g id="b0">...)
     color_classes: Dict[str, str] = {}
-    glyph_defs: Dict[Tuple[str, str, str, str], str] = {}
+    glyph_defs: Dict[Tuple[str, str, str, str, str], str] = {}
     def_elems: List[str] = []
 
     def _cls_for(color: str) -> str:
         c = color_classes.get(color)
         if c is None:
-            c = f"c{len(color_classes)}"
+            c = f"{pfx}c{len(color_classes)}"
             color_classes[color] = c
         return c
 
     tw_s = _fmt_num(tile_w)
     th_s = _fmt_num(tile_h)
 
-    def _glyph_for(hf: float, top_c: str, left_c: str, right_c: str) -> str:
+    def _glyph_for(hf: float, top_c: str, left_c: str, right_c: str, is_b36: bool = False) -> str:
         bh_val = block_h * hf
         bh_s = _fmt_num(bh_val)
-        key = (bh_s, top_c, left_c, right_c)
+        tag = "b36" if is_b36 else "std"
+        key = (bh_s, top_c, left_c, right_c, tag)
         gid = glyph_defs.get(key)
         if gid is None:
-            gid = f"b{len(glyph_defs)}"
+            gid = f"{pfx}b{len(glyph_defs)}"
             glyph_defs[key] = gid
             tc, lc, rc = _cls_for(top_c), _cls_for(left_c), _cls_for(right_c)
-            ly_s = _fmt_num(tile_h - bh_val)
-            def_elems.append(
-                f'<g id="{gid}">'
-                f'<path class="{tc}" d="M0 -{bh_s}l{tw_s} {th_s} -{tw_s} {th_s} -{tw_s} -{th_s}z"/>'
-                f'<path class="{lc}" d="M-{tw_s} {ly_s}l{tw_s} {th_s}v{bh_s}l-{tw_s} -{th_s}z"/>'
-                f'<path class="{rc}" d="M{tw_s} {ly_s}l-{tw_s} {th_s}v{bh_s}l{tw_s} -{th_s}z"/>'
-                "</g>"
-            )
+            extra = ' class="b36"' if is_b36 else ""
+            if proj == "iso":
+                ly_s = _fmt_num(tile_h - bh_val)
+                def_elems.append(
+                    f'<g id="{gid}"{extra}>'
+                    f'<path class="{tc}" d="M0 -{bh_s}l{tw_s} {th_s} -{tw_s} {th_s} -{tw_s} -{th_s}z"/>'
+                    f'<path class="{lc}" d="M-{tw_s} {ly_s}l{tw_s} {th_s}v{bh_s}l-{tw_s} -{th_s}z"/>'
+                    f'<path class="{rc}" d="M{tw_s} {ly_s}l-{tw_s} {th_s}v{bh_s}l{tw_s} -{th_s}z"/>'
+                    "</g>"
+                )
+            else:
+                half_s = _fmt_num(tile_w * 0.48)
+                rect_s = _fmt_num(tile_w * 0.96)
+                face_cls = tc if proj == "top" else (lc if proj == "front" else rc)
+                def_elems.append(
+                    f'<g id="{gid}"{extra}>'
+                    f'<rect class="{face_cls}" x="-{half_s}" y="-{half_s}" width="{rect_s}" height="{rect_s}" rx="1.5"/>'
+                    "</g>"
+                )
         return gid
 
     face_elems: List[str] = []
+    dir_elems: List[str] = []
     label_elems: List[str] = []
     top_centers: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
     pos_to_blk: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    has_b36 = False
 
     for it in transformed:
         b = it["b"]
         pos = it["pos"]
         pos_to_blk[pos] = b
-        sx = cx + (it["rx"] - it["rz"]) * tile_w
-        sy = cy + (it["rx"] + it["rz"]) * tile_h - it["ry"] * block_h
-        bh = block_h * it["hf"]
+        btype = str(b.get("type") or "")
+        is_b36 = btype in ("moving_piston", "b36")
+        if is_b36:
+            has_b36 = True
 
         top_c, left_c, right_c = _svg_block_colors(b)
-        gid = _glyph_for(it["hf"], top_c, left_c, right_c)
-        face_elems.append(f'<use href="#{gid}" x="{_fmt_num(sx)}" y="{_fmt_num(sy)}"/>')
-        top_cx = sx
-        top_cy = sy + tile_h - bh
+        gid = _glyph_for(it["hf"], top_c, left_c, right_c, is_b36=is_b36)
+        if proj == "iso":
+            sx = cx + (it["rx"] - it["rz"]) * tile_w
+            sy = cy + (it["rx"] + it["rz"]) * tile_h - it["ry"] * block_h
+            bh = block_h * it["hf"]
+            face_elems.append(f'<use href="#{gid}" x="{_fmt_num(sx)}" y="{_fmt_num(sy)}"/>')
+            top_cx = sx
+            top_cy = sy + tile_h - bh
+        else:
+            top_cx, top_cy = _project_point(float(pos[0]), float(pos[1]), float(pos[2]), it["hf"])
+            face_elems.append(f'<use href="#{gid}" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy)}"/>')
         top_centers[pos] = (top_cx, top_cy)
 
+        # Directional facing chevrons on pistons, observers, hoppers, repeaters, comparators, droppers, dispensers
+        if btype in _DIRECTIONAL_SVG_TYPES and tile_w >= 7.0:
+            facing = str(b.get("facing") or ("down" if btype == "hopper" else "east")).lower()
+            vx, vy = _dir_screen_vec(facing)
+            chev_sz = max(2.8, min(5.2, tile_w * 0.24))
+            mag = math.hypot(vx, vy)
+            if mag > 1e-6:
+                shift = chev_sz * 0.65 if btype in ("repeater", "comparator") else 0.0
+                ch_x = top_cx + (vx / mag) * shift
+                ch_y = top_cy + (vy / mag) * shift
+                dir_cls = "dirw" if btype in ("observer", "hopper", "dropper", "dispenser") else "dir"
+                dir_elems.append(_chevron_svg(ch_x, ch_y, vx, vy, chev_sz, cls=dir_cls))
+
         if show_labels and tile_w >= 8.0:
-            btype = str(b.get("type") or "")
             if btype == "dust" and int(b.get("power") or 0) > 0:
                 label_elems.append(
                     f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{int(b["power"])}</text>'
@@ -972,6 +1135,10 @@ def render_isometric_svg(
                 txt = "C-" if b.get("mode") == "subtract" else "C="
                 label_elems.append(
                     f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{txt}</text>'
+                )
+            elif is_b36:
+                label_elems.append(
+                    f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">B36</text>'
                 )
 
     # Dashed Java QC/BUD links: bright cyan (#22d3ee) when live QC-powered, muted slate (#64748b) when unpowered BUD-potential
@@ -1015,14 +1182,8 @@ def render_isometric_svg(
                             if cp and len(cp) == 3:
                                 qc_pairs[((int(cp[0]), int(cp[1]), int(cp[2])), dst_p)] = True
         for (src_pos, dst_pos), is_live in sorted(qc_pairs.items()):
-            p1 = top_centers.get(src_pos)
-            p2 = top_centers.get(dst_pos)
-            if p1 is None:
-                sx1, sy1, bh1 = _project(float(src_pos[0]), float(src_pos[1]), float(src_pos[2]), 0.8)
-                p1 = (sx1, sy1 + tile_h - bh1)
-            if p2 is None:
-                sx2, sy2, bh2 = _project(float(dst_pos[0]), float(dst_pos[1]), float(dst_pos[2]), 0.8)
-                p2 = (sx2, sy2 + tile_h - bh2)
+            p1 = top_centers.get(src_pos) or _project_point(float(src_pos[0]), float(src_pos[1]), float(src_pos[2]), 0.8)
+            p2 = top_centers.get(dst_pos) or _project_point(float(dst_pos[0]), float(dst_pos[1]), float(dst_pos[2]), 0.8)
             mx = (p1[0] + p2[0]) * 0.5
             my = (p1[1] + p2[1]) * 0.5
             line_svg = f'<line x1="{_fmt_num(p1[0])}" y1="{_fmt_num(p1[1])}" x2="{_fmt_num(p2[0])}" y2="{_fmt_num(p2[1])}"/>'
@@ -1039,6 +1200,43 @@ def render_isometric_svg(
                         f'<text class="budl" x="{_fmt_num(mx)}" y="{_fmt_num(my - 2)}">BUD</text>'
                     )
 
+    # Optional light / mob-spawn cell overlay (from world.analyze)
+    overlay_elems: List[str] = []
+    overlay_cells = _extract_overlay_cells(light_overlay, spawn_cells)
+    has_leak_overlay = False
+    has_spawn_overlay = False
+    for cell in overlay_cells[:160]:
+        cp = cell.get("pos")
+        if not cp or len(cp) < 3:
+            continue
+        cx0, cy0, cz0 = int(cp[0]), int(cp[1]), int(cp[2])
+        if layer_max_y is not None and cy0 > int(layer_max_y):
+            continue
+        ox_s, oy_s = _project_point(float(cx0), float(cy0), float(cz0), 0.25)
+        is_leak = bool(cell.get("is_leak") or cell.get("leak"))
+        s_classes = [str(s).lower() for s in (cell.get("spawn_classes") or [])]
+        is_creeper_only = bool(cell.get("creeper_only")) or (s_classes == ["creeper"])
+        if is_leak:
+            has_leak_overlay = True
+            col_o = "#ef4444"
+            tag_o = f"L{int(cell.get('block_light', 0))}"
+        elif is_creeper_only:
+            has_spawn_overlay = True
+            col_o = "#f59e0b"
+            tag_o = "Cr"
+        else:
+            has_spawn_overlay = True
+            col_o = "#a855f7"
+            tag_o = f"S{int(cell.get('block_light', 0))}"
+        r_o = max(3.2, min(5.5, tile_w * 0.22))
+        overlay_elems.append(
+            f'<circle cx="{_fmt_num(ox_s)}" cy="{_fmt_num(oy_s)}" r="{_fmt_num(r_o)}" fill="{col_o}" fill-opacity="0.78" stroke="#0b101b" stroke-width="0.8"/>'
+        )
+        if show_labels and tile_w >= 10.0:
+            overlay_elems.append(
+                f'<text class="ovl" x="{_fmt_num(ox_s)}" y="{_fmt_num(oy_s + 2.5)}">{html.escape(tag_o)}</text>'
+            )
+
     # Port badges (IN / OUT)
     badge_elems: List[str] = []
     if show_labels:
@@ -1052,8 +1250,8 @@ def render_isometric_svg(
                     continue
                 tc_pt = top_centers.get(ptup)
                 if tc_pt is None:
-                    sx_p, sy_p, bh_p = _project(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.5)
-                    bx, by = sx_p, sy_p + tile_h - bh_p - 12.0
+                    px_p, py_p = _project_point(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.5)
+                    bx, by = px_p, py_p - 12.0
                 else:
                     bx, by = tc_pt[0], tc_pt[1] - 12.0
                 tag = f"{role}:{port.get('name', '?')}"
@@ -1072,8 +1270,7 @@ def render_isometric_svg(
         ex, ey, ez = float(epos[0]), float(epos[1]), float(epos[2])
         if layer_max_y is not None and ey > float(layer_max_y) + 1.0:
             continue
-        sx_e, sy_e, bh_e = _project(ex - 0.5, ey, ez - 0.5, 0.5)
-        ey_scr = sy_e + tile_h - bh_e
+        sx_e, ey_scr = _project_point(ex - 0.5, ey, ez - 0.5, 0.5)
         ename = str(ent.get("mob") or ent.get("type") or "entity")
         entity_elems.append(
             f'<circle cx="{_fmt_num(sx_e)}" cy="{_fmt_num(ey_scr)}" r="4.5" fill="#ec4899" stroke="#fff" stroke-width="1"/>'
@@ -1083,7 +1280,7 @@ def render_isometric_svg(
                 f'<text class="ent" x="{_fmt_num(sx_e)}" y="{_fmt_num(ey_scr - 7)}">{html.escape(ename)}</text>'
             )
 
-    # Numbered sub-tick execution badges (1, 2, 3... colored by Phase 1-5)
+    # Numbered sub-tick execution badges (1, 2, 3... colored by Phase 0-5)
     subtick_elems: List[str] = []
     used_phases: Set[int] = set()
     if subticks:
@@ -1102,8 +1299,7 @@ def render_isometric_svg(
             pos_hits[ptup] = hit + 1
             tc_pt = top_centers.get(ptup)
             if tc_pt is None:
-                sx_s, sy_s, bh_s = _project(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.8)
-                cx_b, cy_b = sx_s, sy_s + tile_h - bh_s
+                cx_b, cy_b = _project_point(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.8)
             else:
                 cx_b, cy_b = tc_pt
             cx_b += hit * 11.5
@@ -1120,8 +1316,12 @@ def render_isometric_svg(
         ".t1{fill:#f1f5f9;font:700 13px system-ui,sans-serif}",
         ".t2{fill:#94a3b8;font:10.5px ui-monospace,monospace}",
         ".f{stroke:rgba(0,0,0,.35);stroke-width:.7;stroke-linejoin:round}",
+        ".b36{stroke:#e879f9;stroke-dasharray:3 2;stroke-width:1.1}",
+        ".dir{fill:none;stroke:#0f172a;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}",
+        ".dirw{fill:none;stroke:#f8fafc;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}",
         ".lbl{font:700 8.5px ui-monospace,monospace;text-anchor:middle}",
         ".lw{fill:#fff}.ld{fill:#0f172a}",
+        ".ovl{fill:#0b101b;font:700 7px ui-monospace,monospace;text-anchor:middle}",
         ".pb{fill:#fff;font:700 8px ui-monospace,monospace;text-anchor:middle}",
         ".sb{fill:#0b101b;font:700 8px ui-monospace,monospace;text-anchor:middle}",
         ".ent{fill:#f9a8d4;font:600 8.5px ui-monospace,monospace;text-anchor:middle}",
@@ -1133,6 +1333,10 @@ def render_isometric_svg(
         css_parts.append(f".{cname}{{fill:{color}}}")
 
     meta_text = f"{span_x}x{span_y}x{span_z} | {len(visible_blocks)} blocks | {version} | GT {gt_val}"
+    if proj != "iso":
+        meta_text += f" | {proj.upper()}"
+    elif rot != 0:
+        meta_text += f" | ROT {rot * 90}deg"
     if layer_max_y is not None:
         meta_text += f" | Y<={int(layer_max_y)}"
 
@@ -1147,15 +1351,21 @@ def render_isometric_svg(
         ("#86efac", "Piston"),
         ("#facc15", "Lamp"),
     ]
+    if has_b36:
+        legend_swatches.append(("#c084fc", "B36"))
     if qc_live_elems:
         legend_swatches.append(("#22d3ee", "QC Live"))
     if qc_bud_elems:
         legend_swatches.append(("#64748b", "BUD"))
+    if has_leak_overlay:
+        legend_swatches.append(("#ef4444", "Leak"))
+    if has_spawn_overlay:
+        legend_swatches.append(("#f59e0b", "Spawn"))
     for pnum in sorted(used_phases):
         legend_swatches.append((_PHASE_COLORS.get(pnum, "#38bdf8"), _PHASE_LABELS.get(pnum, f"P{pnum}")))
 
     for col, lab in legend_swatches:
-        if lx_cur > w - 70:
+        if lx_cur > w - 64:
             break
         leg_items.append(
             f'<rect x="{_fmt_num(lx_cur)}" y="{_fmt_num(ly_base - 7)}" width="8" height="8" rx="1.5" fill="{col}"/>'
@@ -1178,8 +1388,12 @@ def render_isometric_svg(
             '<g class="f">' + "".join(face_elems) + "</g>",
         ]
     )
+    if dir_elems:
+        parts.append("<g>" + "".join(dir_elems) + "</g>")
     if label_elems:
         parts.append("<g>" + "".join(label_elems) + "</g>")
+    if overlay_elems:
+        parts.append("<g>" + "".join(overlay_elems) + "</g>")
     if qc_bud_elems:
         parts.append(
             '<g stroke="#64748b" stroke-dasharray="3 3" stroke-width="1.1" opacity="0.72" fill="none" stroke-linecap="round">'
@@ -1199,6 +1413,89 @@ def render_isometric_svg(
     if subtick_elems:
         parts.append("<g>" + "".join(subtick_elems) + "</g>")
     parts.append("<g>" + "".join(leg_items) + "</g>")
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def render_contact_sheet_svg(
+    circuit: Dict[str, Any],
+    *,
+    blocks: Optional[List[Dict[str, Any]]] = None,
+    entities: Optional[List[Dict[str, Any]]] = None,
+    subticks: Optional[List[Dict[str, Any]]] = None,
+    qc_links: bool = True,
+    angles: Sequence[int] = (0, 1, 2, 3),
+    projections: Optional[Sequence[str]] = None,
+    layer_max_y: Optional[int] = None,
+    light_overlay: Optional[Any] = None,
+    spawn_cells: Optional[List[Dict[str, Any]]] = None,
+    width: int = 960,
+    height: int = 640,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+    gt: Optional[int] = None,
+) -> str:
+    """Compose a multi-angle (default 2x2) contact-sheet SVG combining multiple isometric or ortho views."""
+    views: List[Tuple[str, int, str]] = []
+    if projections:
+        for pr in projections:
+            views.append((str(pr), 0, f"{str(pr).upper()} view"))
+    else:
+        for ang in angles:
+            r = int(ang) % 4
+            views.append(("iso", r, f"Iso {r * 90}deg (rot={r})"))
+    if not views:
+        views = [("iso", 0, "Iso 0deg (rot=0)")]
+
+    n = len(views)
+    cols = 1 if n == 1 else 2
+    rows = (n + cols - 1) // cols
+    w = max(320, int(width))
+    h = max(240, int(height))
+    top_bar = 30
+    gap = 6
+    cell_w = max(200, (w - gap * (cols + 1)) // cols)
+    cell_h = max(160, (h - top_bar - gap * (rows + 1)) // rows)
+    total_w = cols * cell_w + gap * (cols + 1)
+    total_h = top_bar + rows * cell_h + gap * (rows + 1)
+
+    base_name = str(title or circuit.get("name") or "Circuit")
+    gt_str = f"GT {int(gt)}" if gt is not None else "Static"
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} {total_h}" width="{total_w}" height="{total_h}">',
+        f'<rect width="{total_w}" height="{total_h}" rx="10" fill="#070b14"/>',
+        f'<text x="14" y="20" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="13" font-weight="700">'
+        f'{html.escape(base_name)} — {n}-View Contact Sheet ({html.escape(gt_str)})</text>',
+    ]
+    for idx, (proj_name, rot_val, label) in enumerate(views):
+        r_idx = idx // cols
+        c_idx = idx % cols
+        vx = gap + c_idx * (cell_w + gap)
+        vy = top_bar + gap + r_idx * (cell_h + gap)
+        panel_svg = render_isometric_svg(
+            circuit,
+            blocks=blocks,
+            entities=entities,
+            subticks=subticks,
+            qc_links=qc_links,
+            rotation=rot_val,
+            layer_max_y=layer_max_y,
+            width=cell_w,
+            height=cell_h,
+            show_labels=show_labels,
+            title=label,
+            gt=gt,
+            projection=proj_name,
+            light_overlay=light_overlay,
+            spawn_cells=spawn_cells,
+            id_prefix=f"p{idx}_",
+        )
+        inner = panel_svg.replace(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
+            f'<svg x="{vx}" y="{vy}" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
+            1,
+        )
+        parts.append(inner)
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -1507,6 +1804,8 @@ def _block_slice_token(blk: Dict[str, Any], *, waterlogged: bool = False, show_s
     elif t == "lever":
         tok = "L*" if (show_state and blk.get("powered")) else "LV"
         desc = "lever (LV / L* on)"
+    elif t in ("moving_piston", "b36"):
+        tok, desc = "B36", "moving_piston (Block 36)"
     elif t == "button" or t.endswith("_button"):
         tok = "B*" if (show_state and blk.get("powered")) else "BT"
         desc = "button (BT / B* pressed)"

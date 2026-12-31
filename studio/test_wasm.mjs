@@ -815,10 +815,11 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7: 67 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder),
+  // 18. Wave 7: 70 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
+  //     plus Wave 8 #68 16-Channel Redcoder, #69 Instant Vertical Droppervator, #70 Enderman XP Farm),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 67, `Expected 67 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 70, `Expected 70 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -863,7 +864,33 @@ async function main() {
   const tlBench = eng.call('bench_timeline_delta', { template: 'flying_machine_2way', ticks: 64, keyframe_interval: 16 });
   assert.equal(tlBench.ticks, 64);
   assert.ok(tlBench.total_changed > 20, `bench_timeline_delta must record changed blocks, got ${tlBench.total_changed}`);
-  console.log('[PASS] Suite 18: Wave 7 (67 Templates, 3x3 Spiral Door, 1-Wide Shulker Unloader, Calibrated Sculk Decoder, sim_bench_active & bench_timeline_delta) verified in WASM!');
+  console.log('[PASS] Suite 18: Wave 7 (3x3 Spiral Door, 1-Wide Shulker Unloader, Calibrated Sculk Decoder, sim_bench_active & bench_timeline_delta) verified in WASM!');
+
+  // 19. Wave 8: 70 Templates (#68 16-Channel Redcoder, #69 Instant Vertical Droppervator Java QC vs Bedrock, #70 Enderman XP Farm) in WASM!
+  const redcoder = eng.call('get_template', { name: 'analog_redcoder_16ch' });
+  for (const ch of [0, 1, 7, 15]) {
+    const rSim = eng.call('simulate', { circuit: redcoder, version: 'java_1_21_4', ticks: 20, schedule: [{ gt: 0, port: 'A', value: ch }] });
+    for (let k = 1; k <= 15; k++) {
+      assert.equal(rSim.outputs[`Y${k}`], ch === k ? 1 : 0, `Redcoder A=${ch} Y${k} mismatch in WASM`);
+    }
+  }
+
+  const dv = eng.call('get_template', { name: 'instant_vertical_droppervator' });
+  const dvJava = eng.call('simulate', { circuit: dv, version: 'java_1_21_4', ticks: 8, schedule: [{ gt: 0, port: 'PULSE', value: 1 }] });
+  assert.equal(dvJava.outputs.HAS_ITEM, 1, 'Instant Vertical Droppervator must light HAS_ITEM in 1 pulse on Java in WASM');
+  const dvBedrock = eng.call('simulate', { circuit: dv, version: 'bedrock_1_21', ticks: 12, schedule: [{ gt: 0, port: 'PULSE', value: 1 }] });
+  assert.equal(dvBedrock.outputs.HAS_ITEM, 0, 'Instant Vertical Droppervator must stall on Bedrock (no QC) in WASM');
+
+  const ef = eng.call('get_template', { name: 'enderman_xp_farm_endermite' });
+  const efSim = eng.call('simulate', {
+    circuit: ef,
+    version: 'java_1_21_4',
+    ticks: 130,
+    world_seed: 42,
+    schedule: [{ gt: 90, port: 'AUTO_KILL', value: 1 }],
+  });
+  assert.ok(efSim.final_circuit.environment?.dimension === 'end', 'Enderman XP Farm must preserve dimension="end" in WASM');
+  console.log('[PASS] Suite 19: Wave 8 (70 Templates, 16-Channel 1-Hot Redcoder, Instant Vertical Droppervator Java-vs-Bedrock QC & Enderman XP Farm) verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

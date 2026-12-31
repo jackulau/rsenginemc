@@ -1961,6 +1961,8 @@ fn prune_and_simplify_with_eval(
     }
 
     // Pass 1: Iteratively remove redundant blocks in-place (zero per-trial Circuit clones!)
+    // Cache positions whose removal failed and only invalidate nearby blocks (Manhattan <= 4) when a block is removed!
+    let mut failed_prune: FastSet<Pos> = fast_set();
     loop {
         let mut removed_any = false;
         let b = best.bounds();
@@ -1968,7 +1970,7 @@ fn prune_and_simplify_with_eval(
             .blocks
             .iter()
             .filter_map(|(&p, blk)| {
-                if !protected_set.contains(&p) {
+                if !protected_set.contains(&p) && !failed_prune.contains(&p) {
                     Some((p, matches!(blk, Block::Solid { .. })))
                 } else {
                     None
@@ -2009,6 +2011,7 @@ fn prune_and_simplify_with_eval(
                         | Block::Rail { .. }
                         | Block::PressurePlate { .. }
                 ) {
+                    failed_prune.insert(pos);
                     continue;
                 }
             }
@@ -2020,6 +2023,7 @@ fn prune_and_simplify_with_eval(
                 && check_vers.iter().any(|&v| has_drc_error_local(&best, v, &[pos]));
             if local_drc_bad {
                 best.blocks.insert(pos, old);
+                failed_prune.insert(pos);
                 continue;
             }
             let drc_ok_hint = cfg.enforce_drc && best_eval.drc_errors == 0;
@@ -2029,8 +2033,12 @@ fn prune_and_simplify_with_eval(
                 best_eval = ev;
                 pruned_count += 1;
                 removed_any = true;
+                failed_prune.retain(|fp| {
+                    (fp.x - pos.x).abs() + (fp.y - pos.y).abs() + (fp.z - pos.z).abs() > 4
+                });
             } else {
                 best.blocks.insert(pos, old);
+                failed_prune.insert(pos);
             }
         }
         if !removed_any {

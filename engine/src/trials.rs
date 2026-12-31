@@ -166,6 +166,24 @@ fn trial_is_compiled_eligible(trial: &TrialCase) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+enum FastAsrt {
+    None,
+    OutEq { idx: u16, oi: u8, expected: u8, at_gt: u64 },
+    OutNever { idx: u16, oi: u8, forbidden: u8 },
+    Quiescent { idx: u16, max_gt: u64 },
+}
+
+#[inline]
+fn find_port_u8(ports: &[crate::types::Port], name: &str) -> u8 {
+    for (i, p) in ports.iter().enumerate() {
+        if p.name == name {
+            return i as u8;
+        }
+    }
+    0xFF
+}
+
 fn run_single_trial_direct16(
     circuit: &Circuit,
     prog: &DirectFlat16Program,
@@ -176,37 +194,55 @@ fn run_single_trial_direct16(
     work.reset_from(base_st, prog);
     let mut gt = 0u64;
 
-    // Pre-index assertions to avoid per-tick port name scans
-    enum FastAsrt {
-        OutEq { idx: usize, oi: Option<usize>, expected: u8, at_gt: u64 },
-        OutNever { idx: usize, oi: Option<usize>, forbidden: u8 },
-        Quiescent { idx: usize, max_gt: u64 },
+    // Zero-alloc stack buffer for up to 8 assertions (covers 99% of trials!)
+    let mut stack_asrt = [FastAsrt::None; 8];
+    let mut heap_asrt: Vec<FastAsrt> = Vec::new();
+    let use_heap = trial.assertions.len() > 8;
+    if use_heap {
+        heap_asrt.reserve(trial.assertions.len());
     }
-    let mut fast_asrt: Vec<FastAsrt> = Vec::with_capacity(trial.assertions.len());
+    let mut stack_len = 0usize;
     let mut has_never = false;
     for (idx, a) in trial.assertions.iter().enumerate() {
-        match a {
-            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => {
-                let oi = circuit.outputs.iter().position(|p| &p.name == port);
-                fast_asrt.push(FastAsrt::OutEq { idx, oi, expected: *expected, at_gt: *at_gt });
-            }
+        let fa = match a {
+            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => FastAsrt::OutEq {
+                idx: idx as u16,
+                oi: find_port_u8(&circuit.outputs, port),
+                expected: *expected,
+                at_gt: *at_gt,
+            },
             TrialAssertion::OutputNever { port, forbidden, .. } => {
                 has_never = true;
-                let oi = circuit.outputs.iter().position(|p| &p.name == port);
-                fast_asrt.push(FastAsrt::OutNever { idx, oi, forbidden: *forbidden });
+                FastAsrt::OutNever {
+                    idx: idx as u16,
+                    oi: find_port_u8(&circuit.outputs, port),
+                    forbidden: *forbidden,
+                }
             }
-            TrialAssertion::QuiescentBy { max_gt, .. } => {
-                fast_asrt.push(FastAsrt::Quiescent { idx, max_gt: *max_gt });
-            }
-            _ => {}
+            TrialAssertion::QuiescentBy { max_gt, .. } => FastAsrt::Quiescent {
+                idx: idx as u16,
+                max_gt: *max_gt,
+            },
+            _ => continue,
+        };
+        if use_heap {
+            heap_asrt.push(fa);
+        } else {
+            stack_asrt[stack_len] = fa;
+            stack_len += 1;
         }
     }
+    let fast_asrt: &[FastAsrt] = if use_heap { &heap_asrt } else { &stack_asrt[..stack_len] };
 
-    if let Some(acts0) = trial.actions.get(&0) {
+    // Single sorted cursor across `trial.actions` (eliminates O(log K) BTreeMap lookups every tick!)
+    let mut act_iter = trial.actions.iter().peekable();
+    if let Some(&(&0, acts0)) = act_iter.peek() {
+        act_iter.next();
         for a in acts0 {
             if let TimelineAction::SetInput { port, value } = a {
-                if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
-                    work.set_input_idx(prog, ii, *value, gt);
+                let ii = find_port_u8(&circuit.inputs, port);
+                if ii != 0xFF {
+                    work.set_input_idx(prog, ii as usize, *value, gt);
                 }
             }
         }
@@ -216,13 +252,16 @@ fn run_single_trial_direct16(
     let total_ticks = trial.total_ticks;
     let mut t = 1u64;
 
-    // Check continuous OutputNever once at t=0? No, original checks inside `for t in 1..=total_ticks` AFTER step_tick.
     while t <= total_ticks {
-        if let Some(acts) = trial.actions.get(&t) {
-            for a in acts {
-                if let TimelineAction::SetInput { port, value } = a {
-                    if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
-                        work.set_input_idx(prog, ii, *value, gt);
+        if let Some(&(&at_t, acts)) = act_iter.peek() {
+            if at_t == t {
+                act_iter.next();
+                for a in acts {
+                    if let TimelineAction::SetInput { port, value } = a {
+                        let ii = find_port_u8(&circuit.inputs, port);
+                        if ii != 0xFF {
+                            work.set_input_idx(prog, ii as usize, *value, gt);
+                        }
                     }
                 }
             }
@@ -231,27 +270,25 @@ fn run_single_trial_direct16(
         // Wheel-skip empty ticks when no action, no exact-tick assertion, and outputs won't change!
         let skip = work.next_event_skip(gt);
         if skip > 0 {
-            // Find earliest future tick with an action or exact-tick assertion
             let mut next_stop = total_ticks + 1;
-            if let Some((&ak, _)) = trial.actions.range((t + 1)..).next() {
+            if let Some(&(&ak, _)) = act_iter.peek() {
                 if ak < next_stop {
                     next_stop = ak;
                 }
             }
-            for fa in &fast_asrt {
-                match *fa {
+            for &fa in fast_asrt {
+                match fa {
                     FastAsrt::OutEq { at_gt, .. } if at_gt >= t && at_gt < next_stop => next_stop = at_gt,
                     FastAsrt::Quiescent { max_gt, .. } if max_gt >= t && max_gt < next_stop => next_stop = max_gt,
                     _ => {}
                 }
             }
             if has_never {
-                // Check continuous OutputNever once before jumping across quiescent ticks
-                for fa in &fast_asrt {
-                    if let FastAsrt::OutNever { idx, oi, forbidden } = *fa {
-                        let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                for &fa in fast_asrt {
+                    if let FastAsrt::OutNever { idx, oi, forbidden } = fa {
+                        let got = if oi != 0xFF { prog.read_output(work, oi as usize) } else { 0 };
                         if got == forbidden {
-                            if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx] {
+                            if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx as usize] {
                                 fail = Some((t, name.clone(), format!("port {} hit forbidden value {} at GT {}", port, forbidden, t)));
                             }
                             break;
@@ -277,30 +314,30 @@ fn run_single_trial_direct16(
             return None;
         }
 
-        for fa in &fast_asrt {
+        for &fa in fast_asrt {
             if fail.is_some() {
                 break;
             }
-            match *fa {
+            match fa {
                 FastAsrt::OutEq { idx, oi, expected, at_gt } if at_gt == t => {
-                    let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                    let got = if oi != 0xFF { prog.read_output(work, oi as usize) } else { 0 };
                     if got != expected {
-                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx] {
+                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx as usize] {
                             fail = Some((t, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, t)));
                         }
                     }
                 }
                 FastAsrt::OutNever { idx, oi, forbidden } => {
-                    let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                    let got = if oi != 0xFF { prog.read_output(work, oi as usize) } else { 0 };
                     if got == forbidden {
-                        if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx] {
+                        if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx as usize] {
                             fail = Some((t, name.clone(), format!("port {} hit forbidden value {} at GT {}", port, forbidden, t)));
                         }
                     }
                 }
                 FastAsrt::Quiescent { idx, max_gt } if max_gt == t => {
                     if !work.is_quiescent() {
-                        if let TrialAssertion::QuiescentBy { name, .. } = &trial.assertions[idx] {
+                        if let TrialAssertion::QuiescentBy { name, .. } = &trial.assertions[idx as usize] {
                             fail = Some((t, name.clone(), format!("circuit still active/oscillating at GT {}", t)));
                         }
                     }
@@ -347,33 +384,65 @@ fn run_single_trial_direct(
     work.reset_from(base_st, prog);
     let mut gt = 0u64;
 
-    if let Some(acts0) = trial.actions.get(&0) {
+    let mut stack_asrt = [FastAsrt::None; 8];
+    let mut heap_asrt: Vec<FastAsrt> = Vec::new();
+    let use_heap = trial.assertions.len() > 8;
+    if use_heap {
+        heap_asrt.reserve(trial.assertions.len());
+    }
+    let mut stack_len = 0usize;
+    for (idx, a) in trial.assertions.iter().enumerate() {
+        let fa = match a {
+            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => FastAsrt::OutEq {
+                idx: idx as u16,
+                oi: find_port_u8(&circuit.outputs, port),
+                expected: *expected,
+                at_gt: *at_gt,
+            },
+            TrialAssertion::OutputNever { port, forbidden, .. } => FastAsrt::OutNever {
+                idx: idx as u16,
+                oi: find_port_u8(&circuit.outputs, port),
+                forbidden: *forbidden,
+            },
+            TrialAssertion::QuiescentBy { max_gt, .. } => FastAsrt::Quiescent {
+                idx: idx as u16,
+                max_gt: *max_gt,
+            },
+            _ => continue,
+        };
+        if use_heap {
+            heap_asrt.push(fa);
+        } else {
+            stack_asrt[stack_len] = fa;
+            stack_len += 1;
+        }
+    }
+    let fast_asrt: &[FastAsrt] = if use_heap { &heap_asrt } else { &stack_asrt[..stack_len] };
+
+    let mut act_iter = trial.actions.iter().peekable();
+    if let Some(&(&0, acts0)) = act_iter.peek() {
+        act_iter.next();
         for a in acts0 {
             if let TimelineAction::SetInput { port, value } = a {
-                if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
-                    work.set_input_idx(prog, ii, *value, gt);
+                let ii = find_port_u8(&circuit.inputs, port);
+                if ii != 0xFF {
+                    work.set_input_idx(prog, ii as usize, *value, gt);
                 }
             }
         }
     }
 
     let mut fail: Option<(u64, String, String)> = None;
-    let mut has_continuous_never = false;
-    let mut has_no_burnout = false;
-    for asrt in &trial.assertions {
-        match asrt {
-            TrialAssertion::OutputNever { .. } => has_continuous_never = true,
-            TrialAssertion::NoBurnout { .. } => has_no_burnout = true,
-            _ => {}
-        }
-    }
-
     for t in 1..=trial.total_ticks {
-        if let Some(acts) = trial.actions.get(&t) {
-            for a in acts {
-                if let TimelineAction::SetInput { port, value } = a {
-                    if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
-                        work.set_input_idx(prog, ii, *value, gt);
+        if let Some(&(&at_t, acts)) = act_iter.peek() {
+            if at_t == t {
+                act_iter.next();
+                for a in acts {
+                    if let TimelineAction::SetInput { port, value } = a {
+                        let ii = find_port_u8(&circuit.inputs, port);
+                        if ii != 0xFF {
+                            work.set_input_idx(prog, ii as usize, *value, gt);
+                        }
                     }
                 }
             }
@@ -384,62 +453,35 @@ fn run_single_trial_direct(
             return None; // Fall back to full voxel Simulator for exact burnout count!
         }
 
-        if has_continuous_never || has_no_burnout || !trial.assertions.is_empty() {
-            for asrt in &trial.assertions {
-                if fail.is_some() {
-                    break;
+        for &fa in fast_asrt {
+            if fail.is_some() {
+                break;
+            }
+            match fa {
+                FastAsrt::OutEq { idx, oi, expected, at_gt } if at_gt == t => {
+                    let got = if oi != 0xFF { prog.read_output(work, oi as usize) } else { 0 };
+                    if got != expected {
+                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx as usize] {
+                            fail = Some((t, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, t)));
+                        }
+                    }
                 }
-                match asrt {
-                    TrialAssertion::OutputEquals {
-                        name,
-                        port,
-                        expected,
-                        at_gt,
-                    } if *at_gt == t => {
-                        let got = circuit
-                            .outputs
-                            .iter()
-                            .position(|p| &p.name == port)
-                            .map(|oi| prog.read_output(work, oi))
-                            .unwrap_or(0);
-                        if got != *expected {
-                            fail = Some((
-                                t,
-                                name.clone(),
-                                format!("port {}={} (expected {}) at GT {}", port, got, expected, t),
-                            ));
+                FastAsrt::OutNever { idx, oi, forbidden } => {
+                    let got = if oi != 0xFF { prog.read_output(work, oi as usize) } else { 0 };
+                    if got == forbidden {
+                        if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx as usize] {
+                            fail = Some((t, name.clone(), format!("port {} hit forbidden value {} at GT {}", port, forbidden, t)));
                         }
                     }
-                    TrialAssertion::OutputNever {
-                        name,
-                        port,
-                        forbidden,
-                    } => {
-                        let got = circuit
-                            .outputs
-                            .iter()
-                            .position(|p| &p.name == port)
-                            .map(|oi| prog.read_output(work, oi))
-                            .unwrap_or(0);
-                        if got == *forbidden {
-                            fail = Some((
-                                t,
-                                name.clone(),
-                                format!("port {} hit forbidden value {} at GT {}", port, forbidden, t),
-                            ));
-                        }
-                    }
-                    TrialAssertion::QuiescentBy { name, max_gt } if *max_gt == t => {
-                        if !work.is_quiescent() {
-                            fail = Some((
-                                t,
-                                name.clone(),
-                                format!("circuit still active/oscillating at GT {}", t),
-                            ));
-                        }
-                    }
-                    _ => {}
                 }
+                FastAsrt::Quiescent { idx, max_gt } if max_gt == t => {
+                    if !work.is_quiescent() {
+                        if let TrialAssertion::QuiescentBy { name, .. } = &trial.assertions[idx as usize] {
+                            fail = Some((t, name.clone(), format!("circuit still active/oscillating at GT {}", t)));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if fail.is_some() {

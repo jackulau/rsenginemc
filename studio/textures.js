@@ -1964,12 +1964,23 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'beehive_front':
-    case 'bee_nest_front': {
+    case 'bee_nest_front':
+    case 'beehive_front_honey':
+    case 'bee_nest_front_honey': {
       const isNest = kind.includes('nest');
+      const isHoney = kind.endsWith('_honey');
       fillGrain(ctx, isNest ? [204, 158, 72] : [172, 134, 82], 9, 73, 6);
       for (const y of [0, 4, 8, 12]) px(ctx, 0, y, isNest ? '#8c6522' : '#7a592e', 16, 1);
       px(ctx, 2, 5, '#2b1c0e', 12, 3);
-      px(ctx, 3, 6, '#f5b82e', 10, 1);
+      px(ctx, 3, 6, isHoney ? '#fbbf24' : '#f5b82e', 10, 1);
+      if (isHoney) {
+        px(ctx, 2, 6, '#f59e0b', 12, 2);
+        px(ctx, 3, 8, '#fbbf24', 2, 3);
+        px(ctx, 7, 8, '#f59e0b', 3, 4);
+        px(ctx, 11, 8, '#fbbf24', 2, 2);
+        px(ctx, 4, 9, '#fef08a', 1, 1);
+        px(ctx, 8, 9, '#fef08a', 1, 2);
+      }
       return false;
     }
     case 'nether_portal': {
@@ -2729,17 +2740,49 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 6, 10, isSoul ? '#cffafe' : '#fef08a', 4, 5);
       return true;
     }
-    case 'campfire_log': {
+    case 'campfire_log':
+    case 'campfire_log_lit':
+    case 'soul_campfire_log_lit': {
+      const isLitLog = kind.endsWith('_lit');
+      const isSoulLog = kind.startsWith('soul_');
       // Exact Mojang packed sheet: y=0..3 horizontal bark [0,0,16,4], x=0..3,y=4..7 log end [0,4,4,8]
-      fillGrain(ctx, [98, 72, 44], 10, 271, 6);
+      fillGrain(ctx, isLitLog ? [72, 52, 34] : [98, 72, 44], 10, 271, 6);
       px(ctx, 0, 0, '#4f371e', 16, 1); px(ctx, 0, 3, '#4f371e', 16, 1);
       px(ctx, 3, 1, '#7c5a34', 5, 1); px(ctx, 10, 2, '#624626', 4, 1);
+      if (isLitLog) {
+        const em1 = isSoulLog ? '#06b6d4' : '#ea580c';
+        const em2 = isSoulLog ? '#67e8f9' : '#facc15';
+        px(ctx, 4, 1, em1, 3, 2); px(ctx, 5, 1, em2, 1, 1);
+        px(ctx, 9, 1, em1, 3, 2); px(ctx, 10, 2, em2, 1, 1);
+      }
       // Log end grain [0,4,4,8]
       px(ctx, 0, 4, '#4f371e', 4, 4);
       px(ctx, 1, 5, '#b89460', 2, 2);
       // Charred embers in lower half
       px(ctx, 0, 8, '#261e1a', 16, 8);
-      px(ctx, 2, 10, '#ea580c', 3, 2); px(ctx, 9, 11, '#f97316', 4, 2); px(ctx, 10, 11, '#facc15', 2, 1);
+      if (isSoulLog) {
+        px(ctx, 2, 10, '#0284c7', 3, 2); px(ctx, 9, 11, '#06b6d4', 4, 2); px(ctx, 10, 11, '#67e8f9', 2, 1);
+      } else {
+        px(ctx, 2, 10, '#ea580c', 3, 2); px(ctx, 9, 11, '#f97316', 4, 2); px(ctx, 10, 11, '#facc15', 2, 1);
+      }
+      return false;
+    }
+    case 'item_frame_back':
+    case 'glow_item_frame_back': {
+      const isGlow = kind.startsWith('glow_');
+      fillGrain(ctx, isGlow ? [132, 112, 86] : [132, 74, 46], 8, 290);
+      const rim = isGlow ? '#2dd4bf' : '#5e321d';
+      px(ctx, 0, 0, rim, 16, 1); px(ctx, 0, 15, rim, 16, 1);
+      px(ctx, 0, 0, rim, 1, 16); px(ctx, 15, 0, rim, 1, 16);
+      if (isGlow) {
+        px(ctx, 2, 2, '#5eead4', 2, 1); px(ctx, 12, 13, '#5eead4', 2, 1);
+      }
+      return false;
+    }
+    case 'armor_stand_wood': {
+      fillGrain(ctx, [174, 138, 86], 8, 291, 6);
+      px(ctx, 0, 0, '#785a32', 16, 1); px(ctx, 0, 15, '#785a32', 16, 1);
+      px(ctx, 4, 4, '#c49d62', 8, 2);
       return false;
     }
     case 'torch':
@@ -3462,6 +3505,12 @@ const OFFICIAL_TEX_SPEC = {
   shelf_side: { path: 'block/chiseled_bookshelf_side' },
   magma_block: { path: 'block/magma' },
   item_frame_back: { path: 'block/item_frame' },
+  glow_item_frame_back: { path: 'block/glow_item_frame' },
+  campfire_log_lit: { path: 'block/campfire_log_lit' },
+  soul_campfire_log_lit: { path: 'block/soul_campfire_log_lit' },
+  beehive_front_honey: { path: 'block/beehive_front_honey' },
+  bee_nest_front_honey: { path: 'block/bee_nest_front_honey' },
+  armor_stand_wood: { path: 'entity/armorstand/wood', crop: [0, 26, 12, 6], sheet: [64, 64] },
   decorated_pot: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
   conduit: { path: 'entity/conduit/base', crop: [6, 6, 6, 6], sheet: [32, 16] },
   heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
@@ -3651,12 +3700,12 @@ function resolveOfficialSpec(kind) {
       };
     }
   }
+  if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
   if (kind.startsWith('item_')) {
     const raw = kind.slice(5).replace(/^minecraft:/, '');
     const mapped = raw.includes('filter') ? 'stick' : raw;
     return { path: `item/${mapped}`, transparent: true };
   }
-  if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
   if (/^[a-z0-9_]+$/.test(kind)) {
     const texPath = kind.endsWith('_coral_wall_fan') ? kind.replace(/_wall_fan$/, '_fan') : kind;
     const spec = { path: `block/${texPath}` };

@@ -7,11 +7,14 @@ from .mcp_server import RedstoneMcpServer
 from .export import export_mcfunction, export_sponge_schem, to_minecraft_blockstate
 from .schematics import (
     export_litematic,
+    export_structure_nbt,
     from_minecraft_blockstate,
     load_any_schematic,
     load_litematic,
     load_schem,
     load_structure_nbt,
+    save_litematic,
+    save_structure_nbt,
 )
 from .mc_server import (
     HeadedVerificationRequiredError,
@@ -37,6 +40,7 @@ from .mc_server import (
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
+    render_contact_sheet_svg,
     render_html_viewer,
     render_isometric_svg,
     render_slice_ascii,
@@ -54,6 +58,9 @@ __all__ = [
     "export_mcfunction",
     "export_sponge_schem",
     "export_litematic",
+    "save_litematic",
+    "save_structure_nbt",
+    "export_structure_nbt",
     "load_litematic",
     "load_schem",
     "load_structure_nbt",
@@ -63,6 +70,7 @@ __all__ = [
     "PHASE_META",
     "render_html_viewer",
     "render_isometric_svg",
+    "render_contact_sheet_svg",
     "render_slice_ascii",
     "render_waveform_svg",
     "format_waveform_ascii",

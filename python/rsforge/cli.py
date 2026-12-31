@@ -10,9 +10,35 @@ from pathlib import Path
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
 from .export import export_mcfunction, export_sponge_schem
-from .mcp_server import main as mcp_main
-from .schematics import export_litematic, load_any_schematic
-from .visualizer import render_html_viewer
+from .mcp_server import RedstoneMcpServer, main as mcp_main
+from .schematics import export_litematic, load_any_schematic, save_structure_nbt
+from .visualizer import render_html_viewer, render_isometric_svg
+
+
+def _parse_json_arg(raw: str | None, default: object = None):
+    if raw is None:
+        return default
+    s = raw.strip()
+    if not s:
+        return default
+    p = Path(s)
+    if p.exists() and p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(s)
+
+
+def _parse_kv_inputs(kv_list: list[str] | None, json_raw: str | None) -> dict[str, int] | None:
+    out: dict[str, int] = {}
+    if json_raw:
+        parsed = _parse_json_arg(json_raw, {})
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                out[str(k)] = int(v)
+    for item in kv_list or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = int(v.strip())
+    return out if out else None
 
 
 def _repo_root() -> Path:
@@ -114,11 +140,14 @@ def main(argv: list[str] | None = None) -> None:
     p_opt.add_argument("--restarts", type=int, default=2)
     p_opt.add_argument("--seed", type=int, default=42)
     p_opt.add_argument("--json", dest="as_json", action="store_true")
+    p_opt.add_argument("--include-circuit", action="store_true", help="Include full best_circuit dict in --json output")
     p_opt.add_argument("--out-json")
     p_opt.add_argument("--out-litematic")
     p_opt.add_argument("--out-schem")
+    p_opt.add_argument("--out-nbt")
     p_opt.add_argument("--out-mcfunction")
     p_opt.add_argument("--out-html")
+    p_opt.add_argument("--out-svg")
 
     p_wl = sub.add_parser(
         "world-logic",
@@ -154,8 +183,89 @@ def main(argv: list[str] | None = None) -> None:
     p_sp.add_argument("--out-json")
     p_sp.add_argument("--out-litematic")
     p_sp.add_argument("--out-schem")
+    p_sp.add_argument("--out-nbt")
     p_sp.add_argument("--out-mcfunction")
+    p_sp.add_argument("--out-svg")
     p_sp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_sim = sub.add_parser("simulate", help="Simulate a template or schematic for N game ticks")
+    p_sim.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_sim.add_argument("--ticks", type=int, default=20)
+    p_sim.add_argument("--version", default=None)
+    p_sim.add_argument("--input", dest="input_kv", action="append", help="Input assignment PORT=VAL (repeatable)")
+    p_sim.add_argument("--inputs", default=None, help="JSON object or file of input port values")
+    p_sim.add_argument("--schedule", default=None, help="JSON array or file of timed schedule events")
+    p_sim.add_argument("--world-seed", type=int, default=None)
+    p_sim.add_argument("--out-nbt", default=None)
+    p_sim.add_argument("--out-svg", default=None)
+    p_sim.add_argument("--out-litematic", default=None)
+    p_sim.add_argument("--json", dest="as_json", action="store_true")
+
+    p_dv = sub.add_parser("diff-versions", help="Spec-free multi-version behavioral diff across Minecraft editions")
+    p_dv.add_argument("target", help="Template name or path to schematic/circuit")
+    p_dv.add_argument("--versions", default="java_1_21_4,java_26_1,bedrock_1_21", help="Comma-separated Minecraft versions")
+    p_dv.add_argument("--ticks", type=int, default=40)
+    p_dv.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_dv.add_argument("--seed", type=int, default=0)
+    p_dv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_sl = sub.add_parser("slice", help="Render crisp 3D ASCII layer slices along y, x, or z")
+    p_sl.add_argument("target", help="Template name or path to schematic/circuit")
+    p_sl.add_argument("--axis", default="y", choices=["y", "x", "z"])
+    p_sl.add_argument("--layers", default=None, help="Comma-separated layer indices (e.g. 0,1,2)")
+    p_sl.add_argument("--gt", type=int, default=None)
+    p_sl.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_sl.add_argument("--version", default=None)
+    p_sl.add_argument("--no-state", action="store_true")
+    p_sl.add_argument("--json", dest="as_json", action="store_true")
+
+    p_wf = sub.add_parser("waveform", help="Record a multi-channel digital/analog timing waveform")
+    p_wf.add_argument("target", help="Template name or path to schematic/circuit")
+    p_wf.add_argument("--ticks", type=int, default=20)
+    p_wf.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_wf.add_argument("--ports", default=None, help="Comma-separated port names to include")
+    p_wf.add_argument("--version", default=None)
+    p_wf.add_argument("--world-seed", type=int, default=None)
+    p_wf.add_argument("--out-svg", default=None)
+    p_wf.add_argument("--no-subticks", action="store_true")
+    p_wf.add_argument("--json", dest="as_json", action="store_true")
+
+    p_svg = sub.add_parser("render-svg", help="Render a vector isometric/orthographic SVG or 2x2 contact sheet")
+    p_svg.add_argument("target", help="Template name or path to schematic/circuit")
+    p_svg.add_argument("--out", "--out-svg", dest="out_svg", default=None, help="Output .svg path (prints SVG to stdout if omitted)")
+    p_svg.add_argument("--gt", type=int, default=None)
+    p_svg.add_argument("--actions", default=None)
+    p_svg.add_argument("--rotation", type=int, default=0)
+    p_svg.add_argument("--projection", default="iso", choices=["iso", "top", "front", "side"])
+    p_svg.add_argument("--layer-max-y", type=int, default=None)
+    p_svg.add_argument("--subticks", action="store_true")
+    p_svg.add_argument("--no-qc", action="store_true")
+    p_svg.add_argument("--light-overlay", action="store_true")
+    p_svg.add_argument("--bundle", action="store_true", help="Render a 2x2 multi-angle contact-sheet SVG")
+    p_svg.add_argument("--version", default=None)
+    p_svg.add_argument("--world-seed", type=int, default=None)
+    p_svg.add_argument("--width", type=int, default=720)
+    p_svg.add_argument("--height", type=int, default=460)
+    p_svg.add_argument("--json", dest="as_json", action="store_true")
+
+    p_exp = sub.add_parser("explain", help="Explain in plain English (P0..P5 phases) why a block changed at X Y Z")
+    p_exp.add_argument("target", help="Template name or path to schematic/circuit")
+    p_exp.add_argument("--pos", nargs=3, type=int, required=True, metavar=("X", "Y", "Z"))
+    p_exp.add_argument("--gt", type=int, default=None)
+    p_exp.add_argument("--actions", default=None)
+    p_exp.add_argument("--max-depth", type=int, default=8)
+    p_exp.add_argument("--version", default="java_1_21_4")
+    p_exp.add_argument("--world-seed", type=int, default=None)
+    p_exp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_tr = sub.add_parser("trials", help="Run parallel multi-trial verification or RNG seed sweep")
+    p_tr.add_argument("target", help="Template name or path to schematic/circuit")
+    p_tr.add_argument("--trials", required=True, help="JSON array (or single trial dict with --seeds) or path to JSON file")
+    p_tr.add_argument("--seeds", default=None, help="Optional comma-separated seeds (e.g. 0,1,2,3) for sweep_seeds")
+    p_tr.add_argument("--version", default=None)
+    p_tr.add_argument("--max-threads", type=int, default=16)
+    p_tr.add_argument("--world-seed", type=int, default=None)
+    p_tr.add_argument("--json", dest="as_json", action="store_true")
 
     p_studio = sub.add_parser("studio", help="Launch RSEngineMC 3D Browser Studio (WASM + Time-Travel + JIT)")
     p_studio.add_argument("--host", default="127.0.0.1")
@@ -394,7 +504,8 @@ def main(argv: list[str] | None = None) -> None:
             )
             best = res["best_circuit"]
             if args.as_json:
-                print(json.dumps({k: v for k, v in res.items() if k != "best_circuit"}, indent=2))
+                out_json_obj = res if args.include_circuit else {k: v for k, v in res.items() if k != "best_circuit"}
+                print(json.dumps(out_json_obj, indent=2))
             else:
                 im, bm = res["initial_metrics"], res["best_metrics"]
                 print(f"Verified: {bm['verified']} | Evals: {res['evaluations']} in {res['elapsed_ms']:.1f} ms")
@@ -406,6 +517,8 @@ def main(argv: list[str] | None = None) -> None:
                 export_litematic(best, args.out_litematic)
             if args.out_schem:
                 export_sponge_schem(best, args.out_schem)
+            if args.out_nbt:
+                save_structure_nbt(best, args.out_nbt)
             if args.out_mcfunction:
                 Path(args.out_mcfunction).write_text(export_mcfunction(best), encoding="utf-8")
             if args.out_html:
@@ -414,6 +527,8 @@ def main(argv: list[str] | None = None) -> None:
                     render_html_viewer(best, frames=sim["frames"], optimization=res),
                     encoding="utf-8",
                 )
+            if args.out_svg:
+                Path(args.out_svg).write_text(render_isometric_svg(best), encoding="utf-8")
         elif args.cmd == "world-logic":
             c = load_target(args.target)
             env = None
@@ -529,8 +644,188 @@ def main(argv: list[str] | None = None) -> None:
                 export_litematic(best, args.out_litematic)
             if args.out_schem:
                 export_sponge_schem(best, args.out_schem)
+            if args.out_nbt:
+                save_structure_nbt(best, args.out_nbt)
             if args.out_mcfunction:
                 Path(args.out_mcfunction).write_text(export_mcfunction(best), encoding="utf-8")
+            if args.out_svg:
+                Path(args.out_svg).write_text(render_isometric_svg(best), encoding="utf-8")
+        elif args.cmd == "simulate":
+            c = load_target(args.target)
+            in_map = _parse_kv_inputs(args.input_kv, args.inputs)
+            sched = _parse_json_arg(args.schedule, None)
+            sim = eng.simulate(
+                c,
+                ticks=args.ticks,
+                inputs=in_map,
+                schedule=sched,
+                version=args.version,
+                world_seed=args.world_seed,
+            )
+            fc = sim.get("final_circuit") or c
+            if args.out_nbt:
+                save_structure_nbt(fc, args.out_nbt)
+            if args.out_litematic:
+                export_litematic(fc, args.out_litematic)
+            if args.out_svg:
+                Path(args.out_svg).write_text(render_isometric_svg(fc, gt=args.ticks), encoding="utf-8")
+            if args.as_json:
+                print(json.dumps(sim, indent=2))
+            else:
+                print(
+                    f"Simulated [{c.get('name', args.target)}] {args.ticks} GT "
+                    f"(version={args.version or c.get('version', 'java_1_21')}): "
+                    f"outputs={sim.get('outputs', {})} | events={len(sim.get('events') or [])} "
+                    f"| entities={len(fc.get('entities') or [])}"
+                )
+        elif args.cmd == "diff-versions":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            vers = [v.strip() for v in args.versions.split(",") if v.strip()]
+            acts = _parse_json_arg(args.actions, None)
+            rep = mcp._rs_api.verify.diff_versions(c, versions=vers, ticks=args.ticks, actions=acts, seed=args.seed)
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(rep["summary"])
+                for d in rep["diffs"]:
+                    status = "MATCH" if d["identical"] else f"DIFF@GT{d['first_diff_gt']}"
+                    print(f"  {d['version']:<16} [{status}] {d['explanation']}")
+        elif args.cmd == "slice":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            layers = [int(x.strip()) for x in args.layers.split(",") if x.strip()] if args.layers else None
+            acts = _parse_json_arg(args.actions, None)
+            rep = mcp._rs_api.viz.slice(
+                c,
+                axis=args.axis,
+                layers=layers,
+                gt=args.gt,
+                actions=acts,
+                version=args.version,
+                show_state=not args.no_state,
+            )
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(rep["ascii"])
+        elif args.cmd == "waveform":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            acts = _parse_json_arg(args.actions, None)
+            ports = [p.strip() for p in args.ports.split(",") if p.strip()] if args.ports else None
+            rep = mcp._rs_api.timeline.waveform(
+                c,
+                ticks=args.ticks,
+                actions=acts,
+                ports=ports,
+                include_subticks=not args.no_subticks,
+                svg=bool(args.out_svg),
+                output_path=args.out_svg,
+                version=args.version,
+                world_seed=args.world_seed,
+            )
+            if args.as_json:
+                out_wf = dict(rep)
+                if args.out_svg:
+                    out_wf.pop("svg", None)
+                print(json.dumps(out_wf, indent=2))
+            else:
+                print(rep["ascii"])
+                if rep.get("saved_to"):
+                    print(f"Saved waveform SVG -> {rep['saved_to']}")
+        elif args.cmd == "render-svg":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            acts = _parse_json_arg(args.actions, None)
+            if args.bundle:
+                rep = mcp._rs_api.viz.inspect_bundle(
+                    c,
+                    gt=args.gt,
+                    actions=acts,
+                    light_overlay=args.light_overlay,
+                    attach=False,
+                    version=args.version,
+                    world_seed=args.world_seed,
+                    qc_links=not args.no_qc,
+                    show_subticks=args.subticks,
+                    width=max(args.width, 960),
+                    height=max(args.height, 640),
+                    output_path=args.out_svg,
+                )
+            else:
+                rep = mcp._rs_api.sim.render_svg(
+                    c,
+                    gt=args.gt,
+                    actions=acts,
+                    rotation=args.rotation,
+                    layer_max_y=args.layer_max_y,
+                    show_subticks=args.subticks,
+                    qc_links=not args.no_qc,
+                    output_path=args.out_svg,
+                    version=args.version,
+                    world_seed=args.world_seed,
+                    width=args.width,
+                    height=args.height,
+                    projection=args.projection,
+                    light_overlay=args.light_overlay,
+                )
+            if args.as_json:
+                out_s = dict(rep)
+                if args.out_svg:
+                    out_s.pop("svg", None)
+                print(json.dumps(out_s, indent=2))
+            elif rep.get("saved_to"):
+                print(f"Rendered SVG ({rep['svg_bytes']} bytes) -> {rep['saved_to']}")
+            else:
+                print(rep["svg"])
+        elif args.cmd == "explain":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            acts = _parse_json_arg(args.actions, None)
+            rep = mcp._rs_api.timeline.explain(
+                c,
+                pos=args.pos,
+                gt=args.gt,
+                actions=acts,
+                max_depth=args.max_depth,
+                version=args.version,
+                world_seed=args.world_seed,
+            )
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(rep["explanation"])
+        elif args.cmd == "trials":
+            c = load_target(args.target)
+            trials_obj = _parse_json_arg(args.trials, [])
+            if args.seeds:
+                mcp = RedstoneMcpServer(mode="code", engine=eng)
+                seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+                trial_one = trials_obj[0] if isinstance(trials_obj, list) and trials_obj else trials_obj
+                rep = mcp._rs_api.trials.sweep_seeds(
+                    c,
+                    trial=trial_one,
+                    seeds=seeds,
+                    version=args.version or "java_1_21_4",
+                    max_threads=args.max_threads,
+                )
+            else:
+                trial_list = trials_obj if isinstance(trials_obj, list) else [trials_obj]
+                rep = eng.run_trials(
+                    c,
+                    trials=trial_list,
+                    version=args.version,
+                    max_threads=args.max_threads,
+                    world_seed=args.world_seed,
+                )
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(
+                    f"Trials [{c.get('name', args.target)}]: {rep.get('passed', 0)}/{rep.get('total', 0)} passed "
+                    f"(failed={rep.get('failed', 0)})"
+                )
         elif args.cmd == "jit-bench":
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)

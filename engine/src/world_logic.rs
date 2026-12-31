@@ -858,6 +858,157 @@ fn run_light_bfs(
     }
 }
 
+/// Exact row-major column-bounded sky-light vertical trace + frontier-only 3D BFS.
+/// Uses `col_sky` and `col_dark_dy` (length `size_x * size_z`) to keep the vertical trace
+/// sequential in L1 cache and skip all open-sky regions during the frontier scan.
+#[allow(clippy::too_many_arguments)]
+fn fill_sky_light_and_bfs(
+    sky_light: &mut [u8],
+    opacity: &[u8],
+    buckets: &mut [Vec<LightNode>; 16],
+    col_sky: &mut Vec<u8>,
+    col_dark_dy: &mut Vec<u16>,
+    col_scan_h: &mut Vec<u16>,
+    min_y: i32,
+    light_floor_y: Option<i32>,
+    size_x: usize,
+    size_y: usize,
+    size_z: usize,
+) {
+    let stride_z = size_x;
+    let stride_y = size_x * size_z;
+    col_sky.clear();
+    col_sky.resize(stride_y, 15u8);
+    col_dark_dy.clear();
+    col_dark_dy.resize(stride_y, 0u16);
+
+    let mut any_dark_cell = false;
+    for dy in (0..size_y).rev() {
+        let y = min_y + dy as i32;
+        if let Some(fy) = light_floor_y {
+            if y < fy {
+                any_dark_cell = true;
+                let cut_h = (dy + 1) as u16;
+                for col in 0..stride_y {
+                    if col_dark_dy[col] == 0 {
+                        col_dark_dy[col] = cut_h;
+                    }
+                }
+                break;
+            }
+        }
+        let y_off = dy * stride_y;
+        let op_layer = &opacity[y_off..y_off + stride_y];
+        let sky_layer = &mut sky_light[y_off..y_off + stride_y];
+        let h_mark = (dy + 1) as u16;
+        for col in 0..stride_y {
+            let mut s = col_sky[col];
+            if s == 0 {
+                continue;
+            }
+            let op = op_layer[col];
+            if op == 0 {
+                sky_layer[col] = s;
+            } else if op >= 15 {
+                col_sky[col] = 0;
+                any_dark_cell = true;
+                if col_dark_dy[col] == 0 {
+                    col_dark_dy[col] = h_mark;
+                }
+            } else {
+                s = s.saturating_sub(op);
+                col_sky[col] = s;
+                any_dark_cell = true;
+                if col_dark_dy[col] == 0 {
+                    col_dark_dy[col] = h_mark;
+                }
+                if s > 0 {
+                    sky_layer[col] = s;
+                }
+            }
+        }
+    }
+
+    if !any_dark_cell {
+        return;
+    }
+
+    let max_x = size_x - 1;
+    let max_y = size_y - 1;
+    let max_z = size_z - 1;
+    col_scan_h.clear();
+    col_scan_h.resize(stride_y, 0u16);
+    let mut global_max_h: u16 = 0;
+    for dz in 0..size_z {
+        let z_off = dz * stride_z;
+        for dx in 0..size_x {
+            let col = z_off + dx;
+            let self_d = col_dark_dy[col];
+            let mut h = if self_d > 0 {
+                (self_d + 1).min(size_y as u16)
+            } else {
+                0
+            };
+            if dx > 0 {
+                h = h.max(col_dark_dy[col - 1]);
+            }
+            if dx < max_x {
+                h = h.max(col_dark_dy[col + 1]);
+            }
+            if dz > 0 {
+                h = h.max(col_dark_dy[col - stride_z]);
+            }
+            if dz < max_z {
+                h = h.max(col_dark_dy[col + stride_z]);
+            }
+            col_scan_h[col] = h;
+            if h > global_max_h {
+                global_max_h = h;
+            }
+        }
+    }
+
+    let scan_end_dy = (global_max_h as usize).min(size_y);
+    let mut has_sky_frontier = false;
+    for dy in 0..scan_end_dy {
+        let dy_u16 = dy as u16;
+        let y_off = dy * stride_y;
+        for dz in 0..size_z {
+            let z_off = dz * stride_z;
+            let row_off = y_off + z_off;
+            for dx in 0..size_x {
+                if dy_u16 >= col_scan_h[z_off + dx] {
+                    continue;
+                }
+                let idx = row_off + dx;
+                let s = sky_light[idx];
+                if s <= 1 {
+                    continue;
+                }
+                let need = s - 1;
+                let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                    || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                    || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                    || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                    || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                    || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                if is_frontier {
+                    has_sky_frontier = true;
+                    buckets[s as usize].push(LightNode {
+                        idx: idx as u32,
+                        x: dx as u16,
+                        y: dy_u16,
+                        z: dz as u16,
+                    });
+                }
+            }
+        }
+    }
+    if has_sky_frontier {
+        run_light_bfs(sky_light, opacity, buckets, size_x, size_y, size_z);
+    }
+}
+
 /// Compute exact Mojang block light, sky light, and `WORLD_SURFACE` heightmap
 /// over bounded padded 3D grid `(min_x-2..=max_x+2, min_y..=max_y+3, min_z-2..=max_z+2)`.
 pub fn compute_light_grid(blocks: &BTreeMap<Pos, Block>, env: &WorldEnvironment) -> LightGrid {
@@ -970,79 +1121,24 @@ pub fn compute_light_grid_with_water_opacity(
         run_light_bfs(&mut block_light, &opacity, &mut buckets, size_x, size_y, size_z);
     }
 
-    // Step 3: Sky-light vertical column trace + frontier-only 3D BFS flood
-    // Tracks per-column lowest open-sky `dy` so fully-open sky layers above the roof are skipped!
+    // Step 3: Sky-light vertical column trace + frontier-only 3D BFS flood (row-major L1-friendly!)
     if has_sky_light {
-        let mut any_dark_cell = false;
-        for dz in 0..size_z {
-            for dx in 0..size_x {
-                let mut sky: u8 = 15;
-                for dy in (0..size_y).rev() {
-                    let y = min.y + dy as i32;
-                    if let Some(fy) = env.light_floor_y {
-                        if y < fy {
-                            any_dark_cell = true;
-                            break;
-                        }
-                    }
-                    let idx = dy * stride_y + dz * stride_z + dx;
-                    let op = opacity[idx];
-                    if op >= 15 {
-                        any_dark_cell = true;
-                        break;
-                    }
-                    if op > 0 {
-                        sky = sky.saturating_sub(op);
-                        any_dark_cell = true;
-                    }
-                    if sky == 0 {
-                        any_dark_cell = true;
-                        break;
-                    }
-                    sky_light[idx] = sky;
-                }
-            }
-        }
-        if any_dark_cell {
-            let max_x = size_x - 1;
-            let max_y = size_y - 1;
-            let max_z = size_z - 1;
-            let scan_top_dy = ((bmax.y - min.y + 1) as usize).min(max_y);
-            let mut has_sky_frontier = false;
-            for dy in 0..=scan_top_dy {
-                let y_off = dy * stride_y;
-                for dz in 0..size_z {
-                    let row_off = y_off + dz * stride_z;
-                    for dx in 0..size_x {
-                        let idx = row_off + dx;
-                        let s = sky_light[idx];
-                        if s <= 1 {
-                            continue;
-                        }
-                        let need = s - 1;
-                        let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                            || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                            || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                            || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                            || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                            || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
-                        if is_frontier {
-                            has_sky_frontier = true;
-                            buckets[s as usize].push(LightNode {
-                                idx: idx as u32,
-                                x: dx as u16,
-                                y: dy as u16,
-                                z: dz as u16,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if has_sky_frontier {
-                run_light_bfs(&mut sky_light, &opacity, &mut buckets, size_x, size_y, size_z);
-            }
-        }
+        let mut col_sky = Vec::new();
+        let mut col_dark_dy = Vec::new();
+        let mut col_scan_h = Vec::new();
+        fill_sky_light_and_bfs(
+            &mut sky_light,
+            &opacity,
+            &mut buckets,
+            &mut col_sky,
+            &mut col_dark_dy,
+            &mut col_scan_h,
+            min.y,
+            env.light_floor_y,
+            size_x,
+            size_y,
+            size_z,
+        );
     }
 
     LightGrid {
@@ -1378,7 +1474,7 @@ fn overhead_bottom_offset(block: Option<&Block>) -> Option<f64> {
     }
 }
 
-/// Exact vertical spawn clearance height above the floor at `pos` (in blocks, up to `3.0`).
+/// Exact vertical spawn clearance height above the floor at `pos` (in blocks, up to `4.0`).
 ///
 /// Key Mojang farm values:
 /// - `0.0`: feet voxel `pos` itself is blocked (solid, carpet, button, dust, water, slab, etc.).
@@ -1388,6 +1484,7 @@ fn overhead_bottom_offset(block: Option<&Block>) -> Option<f64> {
 /// - `2.0`: solid ceiling at `pos + 2*Up` (standard 2-high room: Creeper/Zombie/Skeleton/Witch YES; Wither Skeleton/Enderman NO).
 /// - `2.5`: `TopSlab` ceiling at `pos + 2*Up` (Wither Skeleton `2.4` & Slime `2.04` YES; Enderman `2.9` NO).
 /// - `3.0`: clear 3-high space (Enderman `2.9` & all standard hostile mobs fit).
+/// - `4.0`: clear 4-high space (Nether Ghast `4.0` fits when 5×4×5 box is clear).
 pub fn clearance_height_at(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> f64 {
     if !is_non_spawn_blocking_space(blocks.get(&pos)) {
         return 0.0;
@@ -1398,7 +1495,10 @@ pub fn clearance_height_at(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> f64 {
     if let Some(h2) = overhead_bottom_offset(blocks.get(&pos.add(0, 2, 0))) {
         return 2.0 + h2;
     }
-    3.0
+    if let Some(h3) = overhead_bottom_offset(blocks.get(&pos.add(0, 3, 0))) {
+        return 3.0 + h3;
+    }
+    4.0
 }
 
 #[inline]
@@ -1454,7 +1554,7 @@ pub fn spawn_classes_at(
     light: &LightGrid,
     version: MinecraftVersion,
     env: &WorldEnvironment,
-) -> (Vec<String>, f64, bool) {
+) -> (Vec<&'static str>, f64, bool) {
     let Some(below) = blocks.get(&pos.offset(Dir::Down)) else {
         return (Vec::new(), 0.0, true);
     };
@@ -1473,62 +1573,62 @@ pub fn spawn_classes_at(
     let sl = light.spawn_sky_light_at(pos);
     let max_bl = hostile_max_block_light(version);
 
-    let mut classes = Vec::new();
+    let mut classes: Vec<&'static str> = Vec::with_capacity(6);
     match env.dimension {
         Dimension::Overworld => {
             if !magma {
                 if bl <= max_bl && sl <= 7 {
                     if clearance >= 1.7 {
-                        classes.push("creeper".to_string());
+                        classes.push("creeper");
                     }
                     if clearance >= 1.95 {
-                        classes.push("zombie".to_string());
-                        classes.push("witch".to_string());
+                        classes.push("zombie");
+                        classes.push("witch");
                     }
                     if clearance >= 1.99 {
-                        classes.push("skeleton".to_string());
+                        classes.push("skeleton");
                     }
                     if clearance >= 2.9 {
-                        classes.push("enderman".to_string());
+                        classes.push("enderman");
                     }
                     if clearance >= 0.9 && !spider_blocked {
-                        classes.push("spider".to_string());
+                        classes.push("spider");
                     }
                 }
                 // Slime chunk: y < 40 spawns regardless of light level (default Slime height = 2.04)
                 if env.slime_chunk && pos.y < 40 && clearance >= 2.04 && !spider_blocked {
-                    classes.push("slime".to_string());
+                    classes.push("slime");
                 }
             }
         }
         Dimension::Nether => {
             if env.nether_fortress {
                 if bl <= 11 && clearance >= 1.8 {
-                    classes.push("blaze".to_string());
+                    classes.push("blaze");
                 }
                 if bl <= 7 && clearance >= 2.4 {
-                    classes.push("wither_skeleton".to_string());
+                    classes.push("wither_skeleton");
                 }
             }
             if bl <= 11 && clearance >= 1.95 {
-                classes.push("zombified_piglin".to_string());
+                classes.push("zombified_piglin");
             }
             // Exact Mojang rule: Magma Cubes spawn in the Nether at ANY light level!
             if clearance >= 2.04 && !spider_blocked {
-                classes.push("magma_cube".to_string());
+                classes.push("magma_cube");
             }
             if !magma && bl <= 7 {
                 if clearance >= 1.95 {
-                    classes.push("piglin".to_string());
+                    classes.push("piglin");
                 }
                 if clearance >= 2.9 {
-                    classes.push("enderman".to_string());
+                    classes.push("enderman");
                 }
                 // Hoglin (Crimson Forest / Nether, 3x2x3 footprint)
                 if clearance >= 1.4 && !spider_blocked
                     && matches!(below, Block::Custom { id, .. } if matches!(clean_id(id), "crimson_nylium" | "netherrack"))
                 {
-                    classes.push("hoglin".to_string());
+                    classes.push("hoglin");
                 }
             }
             // Ghast (5x4x5 open Nether footprint, any light level!)
@@ -1545,20 +1645,20 @@ pub fn spawn_classes_at(
                     }
                 }
                 if ghast_ok {
-                    classes.push("ghast".to_string());
+                    classes.push("ghast");
                 }
             }
         }
         Dimension::End => {
             if !magma && bl <= max_bl && clearance >= 2.9 {
-                classes.push("enderman".to_string());
+                classes.push("enderman");
             }
         }
     }
 
     // Exact Mojang Wither Rose spawn filter: ONLY Wither Skeletons can spawn inside a Wither Rose!
     if matches!(blocks.get(&pos), Some(Block::Custom { id, .. }) if clean_id(id) == "wither_rose") {
-        classes.retain(|c| c == "wither_skeleton");
+        classes.retain(|&c| c == "wither_skeleton");
     }
 
     (classes, clearance, !spider_blocked)
@@ -1571,21 +1671,21 @@ pub struct SpawnCell {
     pub block_light: u8,
     pub sky_light: u8,
     pub internal_sky_light: u8,
-    pub spawn_classes: Vec<String>,
+    pub spawn_classes: Vec<&'static str>,
     pub clearance_h: f64,
     pub spider_allowed: bool,
     pub zone: SpawnSphereZone,
     pub is_leak: bool,
     pub heightmap_span: i32,
-    pub suggested_fix: String,
+    pub suggested_fix: &'static str,
 }
 
 /// Relative Overworld biome weight fraction of Creepers among eligible classes at a cell.
-fn creeper_weight_share(classes: &[String]) -> f64 {
+fn creeper_weight_share(classes: &[&str]) -> f64 {
     let mut total = 0.0;
     let mut creeper = 0.0;
-    for c in classes {
-        let w = match c.as_str() {
+    for &c in classes {
+        let w = match c {
             "creeper" => {
                 creeper += 100.0;
                 100.0
@@ -1620,6 +1720,7 @@ const MOB_WITHER_SKELETON: u16 = 1 << 8;
 const MOB_ZOMBIFIED_PIGLIN: u16 = 1 << 9;
 const MOB_MAGMA_CUBE: u16 = 1 << 10;
 const MOB_PIGLIN: u16 = 1 << 11;
+const MOB_GHAST: u16 = 1 << 12;
 
 // Packed cell geometry flags (1 byte per padded LightGrid voxel):
 // bits 0..1: overhead offset (0=clear, 1=0.0, 2=0.5 top_slab, 3=0.8125 ceiling_trapdoor)
@@ -1799,6 +1900,9 @@ struct FastSpawnScratch {
     heightmap: Vec<i32>,
     flags: Vec<u8>,
     buckets: [Vec<LightNode>; 16],
+    col_sky: Vec<u8>,
+    col_dark_dy: Vec<u16>,
+    col_scan_h: Vec<u16>,
     surfaces: Vec<(Pos, usize, bool)>,
     water_positions: Vec<Pos>,
 }
@@ -1812,6 +1916,9 @@ impl Default for FastSpawnScratch {
             heightmap: Vec::new(),
             flags: Vec::new(),
             buckets: Default::default(),
+            col_sky: Vec::new(),
+            col_dark_dy: Vec::new(),
+            col_scan_h: Vec::new(),
             surfaces: Vec::new(),
             water_positions: Vec::new(),
         }
@@ -1868,7 +1975,7 @@ fn evaluate_spawns_fast(
 
     let floor_y = env.light_floor_y.unwrap_or(bmin.y);
     let min = Pos::new(bmin.x - 2, bmin.y.min(floor_y), bmin.z - 2);
-    let max = Pos::new(bmax.x + 2, bmax.y + 3, bmax.z + 2);
+    let max = Pos::new(bmax.x + 2, bmax.y + 4, bmax.z + 2);
     let sx = (max.x - min.x + 1) as usize;
     let sy = (max.y - min.y + 1) as usize;
     let sz = (max.z - min.z + 1) as usize;
@@ -1960,6 +2067,9 @@ fn evaluate_spawns_fast(
             heightmap,
             flags,
             buckets,
+            col_sky,
+            col_dark_dy,
+            col_scan_h,
             surfaces,
             water_positions,
         } = &mut *sc;
@@ -1969,75 +2079,19 @@ fn evaluate_spawns_fast(
         }
 
         if has_sky_light {
-            let mut any_dark_cell = false;
-            for dz in 0..sz {
-                for dx in 0..sx {
-                    let mut sky: u8 = 15;
-                    for dy in (0..sy).rev() {
-                        let y = min.y + dy as i32;
-                        if let Some(fy) = env.light_floor_y {
-                            if y < fy {
-                                any_dark_cell = true;
-                                break;
-                            }
-                        }
-                        let idx = dy * stride_y + dz * stride_z + dx;
-                        let op = opacity[idx];
-                        if op >= 15 {
-                            any_dark_cell = true;
-                            break;
-                        }
-                        if op > 0 {
-                            sky = sky.saturating_sub(op);
-                            any_dark_cell = true;
-                        }
-                        if sky == 0 {
-                            any_dark_cell = true;
-                            break;
-                        }
-                        sky_light[idx] = sky;
-                    }
-                }
-            }
-            if any_dark_cell {
-                let max_x = sx - 1;
-                let max_y = sy - 1;
-                let max_z = sz - 1;
-                let scan_top_dy = ((bmax.y - min.y + 1) as usize).min(max_y);
-                let mut has_sky_frontier = false;
-                for dy in 0..=scan_top_dy {
-                    let y_off = dy * stride_y;
-                    for dz in 0..sz {
-                        let row_off = y_off + dz * stride_z;
-                        for dx in 0..sx {
-                            let idx = row_off + dx;
-                            let s = sky_light[idx];
-                            if s <= 1 {
-                                continue;
-                            }
-                            let need = s - 1;
-                            let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                                || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                                || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                                || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                                || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                                || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
-                            if is_frontier {
-                                has_sky_frontier = true;
-                                buckets[s as usize].push(LightNode {
-                                    idx: idx as u32,
-                                    x: dx as u16,
-                                    y: dy as u16,
-                                    z: dz as u16,
-                                });
-                            }
-                        }
-                    }
-                }
-                if has_sky_frontier {
-                    run_light_bfs(sky_light, opacity, buckets, sx, sy, sz);
-                }
-            }
+            fill_sky_light_and_bfs(
+                sky_light,
+                opacity,
+                buckets,
+                col_sky,
+                col_dark_dy,
+                col_scan_h,
+                min.y,
+                env.light_floor_y,
+                sx,
+                sy,
+                sz,
+            );
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
@@ -2067,14 +2121,20 @@ fn evaluate_spawns_fast(
                 } else if dy + 2 < sy {
                     if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
                         2.0 + h2
+                    } else if dy + 3 < sy {
+                        if let Some(h3) = decode_overhead(flags[idx0 + 3 * stride_y]) {
+                            3.0 + h3
+                        } else {
+                            4.0
+                        }
                     } else {
-                        3.0
+                        4.0
                     }
                 } else {
-                    3.0
+                    4.0
                 }
             } else {
-                3.0
+                4.0
             };
 
             let spider_blocked = (flags[idx0 - 1]
@@ -2101,6 +2161,28 @@ fn evaluate_spawns_fast(
                 max_bl,
                 env,
             );
+            if env.dimension == Dimension::Nether && !magma && clearance >= 4.0 && !spider_blocked {
+                let dx_p = (pos.x - min.x) as usize;
+                let dz_p = (pos.z - min.z) as usize;
+                if dx_p >= 2 && dx_p + 2 < sx && dz_p >= 2 && dz_p + 2 < sz && dy + 3 < sy {
+                    let mut ghast_ok = true;
+                    'ghast_f: for gdy in 0..4usize {
+                        let gy_base = idx0 + gdy * stride_y;
+                        for gdz in -2isize..=2 {
+                            let gz_base = (gy_base as isize + gdz * (stride_z as isize)) as usize;
+                            for gdx in -2isize..=2 {
+                                if (flags[(gz_base as isize + gdx) as usize] & CF_NON_BLOCKING) == 0 {
+                                    ghast_ok = false;
+                                    break 'ghast_f;
+                                }
+                            }
+                        }
+                    }
+                    if ghast_ok {
+                        mask |= MOB_GHAST;
+                    }
+                }
+            }
             if (flags[idx0] & CF_WITHER_ROSE) != 0 {
                 mask &= MOB_WITHER_SKELETON;
             }
@@ -2244,16 +2326,13 @@ pub fn scan_spawn_cells(
         let is_leak = on_top_surface || (on_outer_edge && sl >= 12);
 
         let suggested_fix = if is_leak && sl >= 12 {
-            "Place bottom_slab, carpet, button, or torch on exposed roof/surface".to_string()
-        } else if classes.iter().any(|c| c == "slime") {
+            "Place bottom_slab, carpet, button, or torch on exposed roof/surface"
+        } else if classes.iter().any(|&c| c == "slime") {
             "Replace floor with non-spawnable block (bottom_slab, glass, or leaves) to block slimes"
-                .to_string()
         } else if hostile_max_block_light(version) == 0 && bl == 0 {
             "Add light source within 14 blocks (block_light >= 1 blocks 1.18+ spawns) or place carpet/bottom_slab"
-                .to_string()
         } else {
             "Raise block_light >= 8 (or >= 12 for Blazes/Piglins) or place carpet/bottom_slab"
-                .to_string()
         };
 
         out.push(SpawnCell {
@@ -2289,16 +2368,16 @@ pub fn scan_spawn_cells(
                 block_light: light.block_light_at(wpos),
                 sky_light: sl,
                 internal_sky_light: light.internal_sky_light_at(wpos),
-                spawn_classes: vec!["guardian".to_string()],
+                spawn_classes: vec!["guardian"],
                 clearance_h: 2.0,
                 spider_allowed: false,
                 zone: spawn_sphere_zone(wpos, env.player_pos),
                 is_leak: false,
                 heightmap_span,
                 suggested_fix: if open_sky {
-                    "Add solid roof above monument water to avoid 95% sky-access Guardian spawn failure".to_string()
+                    "Add solid roof above monument water to avoid 95% sky-access Guardian spawn failure"
                 } else {
-                    String::new()
+                    ""
                 },
             });
         }
@@ -3306,7 +3385,7 @@ pub fn analyze_world_logic(
             matches!(
                 e.kind,
                 EntityKind::Mob {
-                    mob_type: MobKind::Zombie | MobKind::Skeleton,
+                    mob_type: MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray,
                     ..
                 }
             )
@@ -3315,7 +3394,7 @@ pub fn analyze_world_logic(
             let light = compute_light_grid_with_water_opacity(blocks, env, water_opacity);
             for ent in &circuit.entities {
                 if let EntityKind::Mob { mob_type, .. } = ent.kind {
-                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton) {
+                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
                         let bp = ent.block_pos();
                         undead_burn.push(UndeadBurnCheck {
                             entity_id: ent.id,
@@ -3361,7 +3440,7 @@ pub fn analyze_world_logic(
 
     let floor_y = env.light_floor_y.unwrap_or(bmin.y);
     let min = Pos::new(bmin.x - 2, bmin.y.min(floor_y), bmin.z - 2);
-    let max = Pos::new(bmax.x + 2, bmax.y + 3, bmax.z + 2);
+    let max = Pos::new(bmax.x + 2, bmax.y + 4, bmax.z + 2);
     let sx = (max.x - min.x + 1) as usize;
     let sy = (max.y - min.y + 1) as usize;
     let sz = (max.z - min.z + 1) as usize;
@@ -3373,7 +3452,7 @@ pub fn analyze_world_logic(
         matches!(
             e.kind,
             EntityKind::Mob {
-                mob_type: MobKind::Zombie | MobKind::Skeleton,
+                mob_type: MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray,
                 ..
             }
         )
@@ -3510,6 +3589,9 @@ pub fn analyze_world_logic(
             heightmap,
             flags,
             buckets,
+            col_sky,
+            col_dark_dy,
+            col_scan_h,
             surfaces,
             water_positions,
         } = &mut *sc;
@@ -3519,75 +3601,19 @@ pub fn analyze_world_logic(
         }
 
         if has_sky_light {
-            let mut any_dark_cell = false;
-            for dz in 0..sz {
-                for dx in 0..sx {
-                    let mut sky: u8 = 15;
-                    for dy in (0..sy).rev() {
-                        let y = min.y + dy as i32;
-                        if let Some(fy) = env.light_floor_y {
-                            if y < fy {
-                                any_dark_cell = true;
-                                break;
-                            }
-                        }
-                        let idx = dy * stride_y + dz * stride_z + dx;
-                        let op = opacity[idx];
-                        if op >= 15 {
-                            any_dark_cell = true;
-                            break;
-                        }
-                        if op > 0 {
-                            sky = sky.saturating_sub(op);
-                            any_dark_cell = true;
-                        }
-                        if sky == 0 {
-                            any_dark_cell = true;
-                            break;
-                        }
-                        sky_light[idx] = sky;
-                    }
-                }
-            }
-            if any_dark_cell {
-                let max_x = sx - 1;
-                let max_y = sy - 1;
-                let max_z = sz - 1;
-                let scan_top_dy = ((bmax.y - min.y + 1) as usize).min(max_y);
-                let mut has_sky_frontier = false;
-                for dy in 0..=scan_top_dy {
-                    let y_off = dy * stride_y;
-                    for dz in 0..sz {
-                        let row_off = y_off + dz * stride_z;
-                        for dx in 0..sx {
-                            let idx = row_off + dx;
-                            let s = sky_light[idx];
-                            if s <= 1 {
-                                continue;
-                            }
-                            let need = s - 1;
-                            let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                                || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                                || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                                || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                                || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                                || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
-                            if is_frontier {
-                                has_sky_frontier = true;
-                                buckets[s as usize].push(LightNode {
-                                    idx: idx as u32,
-                                    x: dx as u16,
-                                    y: dy as u16,
-                                    z: dz as u16,
-                                });
-                            }
-                        }
-                    }
-                }
-                if has_sky_frontier {
-                    run_light_bfs(sky_light, opacity, buckets, sx, sy, sz);
-                }
-            }
+            fill_sky_light_and_bfs(
+                sky_light,
+                opacity,
+                buckets,
+                col_sky,
+                col_dark_dy,
+                col_scan_h,
+                min.y,
+                env.light_floor_y,
+                sx,
+                sy,
+                sz,
+            );
         }
 
         // Flat-grid spawn scan — checks light BEFORE spider/clearance on Overworld fast path!
@@ -3616,14 +3642,20 @@ pub fn analyze_world_logic(
                 } else if dy + 2 < sy {
                     if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
                         2.0 + h2
+                    } else if dy + 3 < sy {
+                        if let Some(h3) = decode_overhead(flags[idx0 + 3 * stride_y]) {
+                            3.0 + h3
+                        } else {
+                            4.0
+                        }
                     } else {
-                        3.0
+                        4.0
                     }
                 } else {
-                    3.0
+                    4.0
                 }
             } else {
-                3.0
+                4.0
             };
 
             let spider_blocked = (flags[idx0 - 1]
@@ -3653,6 +3685,28 @@ pub fn analyze_world_logic(
                     has_hoglin = true;
                 }
             }
+            if env.dimension == Dimension::Nether && !magma && clearance >= 4.0 && !spider_blocked {
+                let dx_p = (pos.x - min.x) as usize;
+                let dz_p = (pos.z - min.z) as usize;
+                if dx_p >= 2 && dx_p + 2 < sx && dz_p >= 2 && dz_p + 2 < sz && dy + 3 < sy {
+                    let mut ghast_ok = true;
+                    'ghast_a: for gdy in 0..4usize {
+                        let gy_base = idx0 + gdy * stride_y;
+                        for gdz in -2isize..=2 {
+                            let gz_base = (gy_base as isize + gdz * (stride_z as isize)) as usize;
+                            for gdx in -2isize..=2 {
+                                if (flags[(gz_base as isize + gdx) as usize] & CF_NON_BLOCKING) == 0 {
+                                    ghast_ok = false;
+                                    break 'ghast_a;
+                                }
+                            }
+                        }
+                    }
+                    if ghast_ok {
+                        mask |= MOB_GHAST;
+                    }
+                }
+            }
             if (flags[idx0] & CF_WITHER_ROSE) != 0 {
                 mask &= MOB_WITHER_SKELETON;
                 has_hoglin = false;
@@ -3661,21 +3715,22 @@ pub fn analyze_world_logic(
                 continue;
             }
 
-            let mut classes = Vec::with_capacity(6);
-            if (mask & MOB_CREEPER) != 0 { classes.push("creeper".to_string()); }
-            if (mask & MOB_ZOMBIE) != 0 { classes.push("zombie".to_string()); }
-            if (mask & MOB_WITCH) != 0 { classes.push("witch".to_string()); }
-            if (mask & MOB_SKELETON) != 0 { classes.push("skeleton".to_string()); }
-            if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { classes.push("enderman".to_string()); }
-            if (mask & MOB_SPIDER) != 0 { classes.push("spider".to_string()); }
-            if (mask & MOB_SLIME) != 0 { classes.push("slime".to_string()); }
-            if (mask & MOB_BLAZE) != 0 { classes.push("blaze".to_string()); }
-            if (mask & MOB_WITHER_SKELETON) != 0 { classes.push("wither_skeleton".to_string()); }
-            if (mask & MOB_ZOMBIFIED_PIGLIN) != 0 { classes.push("zombified_piglin".to_string()); }
-            if (mask & MOB_MAGMA_CUBE) != 0 { classes.push("magma_cube".to_string()); }
-            if (mask & MOB_PIGLIN) != 0 { classes.push("piglin".to_string()); }
-            if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { classes.push("enderman".to_string()); }
-            if has_hoglin { classes.push("hoglin".to_string()); }
+            let mut classes: Vec<&'static str> = Vec::with_capacity(6);
+            if (mask & MOB_CREEPER) != 0 { classes.push("creeper"); }
+            if (mask & MOB_ZOMBIE) != 0 { classes.push("zombie"); }
+            if (mask & MOB_WITCH) != 0 { classes.push("witch"); }
+            if (mask & MOB_SKELETON) != 0 { classes.push("skeleton"); }
+            if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { classes.push("enderman"); }
+            if (mask & MOB_SPIDER) != 0 { classes.push("spider"); }
+            if (mask & MOB_SLIME) != 0 { classes.push("slime"); }
+            if (mask & MOB_BLAZE) != 0 { classes.push("blaze"); }
+            if (mask & MOB_WITHER_SKELETON) != 0 { classes.push("wither_skeleton"); }
+            if (mask & MOB_ZOMBIFIED_PIGLIN) != 0 { classes.push("zombified_piglin"); }
+            if (mask & MOB_MAGMA_CUBE) != 0 { classes.push("magma_cube"); }
+            if (mask & MOB_PIGLIN) != 0 { classes.push("piglin"); }
+            if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { classes.push("enderman"); }
+            if has_hoglin { classes.push("hoglin"); }
+            if (mask & MOB_GHAST) != 0 { classes.push("ghast"); }
 
             let isl = sl_raw.saturating_sub(sky_darken);
             let zone = spawn_sphere_zone(pos, env.player_pos);
@@ -3689,16 +3744,13 @@ pub fn analyze_world_logic(
             let is_leak = on_top_surface || (on_outer_edge && sl_raw >= 12);
 
             let suggested_fix = if is_leak && sl_raw >= 12 {
-                "Place bottom_slab, carpet, button, or torch on exposed roof/surface".to_string()
+                "Place bottom_slab, carpet, button, or torch on exposed roof/surface"
             } else if (mask & MOB_SLIME) != 0 {
                 "Replace floor with non-spawnable block (bottom_slab, glass, or leaves) to block slimes"
-                    .to_string()
             } else if max_bl == 0 && bl == 0 {
                 "Add light source within 14 blocks (block_light >= 1 blocks 1.18+ spawns) or place carpet/bottom_slab"
-                    .to_string()
             } else {
                 "Raise block_light >= 8 (or >= 12 for Blazes/Piglins) or place carpet/bottom_slab"
-                    .to_string()
             };
 
             spawn_cells.push(SpawnCell {
@@ -3742,16 +3794,16 @@ pub fn analyze_world_logic(
                     block_light: bl,
                     sky_light: sl,
                     internal_sky_light: isl,
-                    spawn_classes: vec!["guardian".to_string()],
+                    spawn_classes: vec!["guardian"],
                     clearance_h: 2.0,
                     spider_allowed: false,
                     zone: spawn_sphere_zone(wpos, env.player_pos),
                     is_leak: false,
                     heightmap_span,
                     suggested_fix: if open_sky {
-                        "Add solid roof above monument water to avoid 95% sky-access Guardian spawn failure".to_string()
+                        "Add solid roof above monument water to avoid 95% sky-access Guardian spawn failure"
                     } else {
-                        String::new()
+                        ""
                     },
                 });
             }
@@ -3860,7 +3912,7 @@ pub fn analyze_world_logic(
         if has_undead {
             for ent in &circuit.entities {
                 if let EntityKind::Mob { mob_type, .. } = ent.kind {
-                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton) {
+                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
                         let bp = ent.block_pos();
                         undead_burn.push(UndeadBurnCheck {
                             entity_id: ent.id,
@@ -4279,7 +4331,7 @@ pub fn report_to_json_value(report: &WorldLogicReport) -> Json {
                         Json::Arr(
                             c.spawn_classes
                                 .iter()
-                                .map(|s| Json::Str(s.clone()))
+                                .map(|&s| Json::Str(s.to_string()))
                                 .collect(),
                         ),
                     );
@@ -4288,7 +4340,7 @@ pub fn report_to_json_value(report: &WorldLogicReport) -> Json {
                     co.insert("zone", Json::Str(c.zone.as_str().to_string()));
                     co.insert("is_leak", Json::Bool(c.is_leak));
                     co.insert("heightmap_span", Json::Num(c.heightmap_span as f64));
-                    co.insert("suggested_fix", Json::Str(c.suggested_fix.clone()));
+                    co.insert("suggested_fix", Json::Str(c.suggested_fix.to_string()));
                     co
                 })
                 .collect(),
@@ -4665,7 +4717,7 @@ mod tests {
         let (c_116, _, _) =
             spawn_classes_at(&room, check_pos, &grid, MinecraftVersion::Java1_16, &env);
         assert!(
-            c_116.contains(&"zombie".to_string()) && c_116.contains(&"creeper".to_string()),
+            c_116.contains(&"zombie") && c_116.contains(&"creeper"),
             "Java 1.16 allows block_light <= 7, got {:?}",
             c_116
         );
@@ -4690,17 +4742,17 @@ mod tests {
             spawn_classes_at(&room, center, &grid, MinecraftVersion::Java1_21, &env);
         assert!((clearance - 1.8125).abs() < 1e-9);
         assert!(spider_ok);
-        assert!(classes_before.contains(&"creeper".to_string()));
-        assert!(classes_before.contains(&"spider".to_string()));
-        assert!(!classes_before.contains(&"zombie".to_string()));
-        assert!(!classes_before.contains(&"skeleton".to_string()));
+        assert!(classes_before.contains(&"creeper"));
+        assert!(classes_before.contains(&"spider"));
+        assert!(!classes_before.contains(&"zombie"));
+        assert!(!classes_before.contains(&"skeleton"));
 
         // Place white carpet at (2, 1, 2) (diagonal neighbor of center) -> BLOCKS spiders at center!
         room.insert(Pos::new(2, 1, 2), custom_block("white_carpet", &[]));
         let (classes_after, _, spider_ok_after) =
             spawn_classes_at(&room, center, &grid, MinecraftVersion::Java1_21, &env);
         assert!(!spider_ok_after, "Carpet in 3x3 neighborhood must block Spiders!");
-        assert_eq!(classes_after, vec!["creeper".to_string()]);
+        assert_eq!(classes_after, vec!["creeper"]);
 
         // Verify exact parity between fast flat-grid `evaluate_mob_farm` and full `analyze_world_logic`!
         let mut circ = Circuit::new("creeper_parity");
@@ -5002,7 +5054,7 @@ mod tests {
         );
         assert!(c_clear.is_empty(), "Clear noon must not spawn hostile mobs");
         assert!(
-            c_thunder.contains(&"creeper".to_string()) && c_thunder.contains(&"zombie".to_string()),
+            c_thunder.contains(&"creeper") && c_thunder.contains(&"zombie"),
             "Thunderstorm at noon must allow hostile spawns under open sky, got {:?}",
             c_thunder
         );
@@ -5014,7 +5066,7 @@ mod tests {
         };
         let (c_slime, _, _) =
             spawn_classes_at(&pad, Pos::new(2, 1, 2), &g_clear, MinecraftVersion::Java1_21, &slime_env);
-        assert_eq!(c_slime, vec!["slime".to_string()]);
+        assert_eq!(c_slime, vec!["slime"]);
 
         // 3. Nether Fortress: Blaze up to block_light 11, Wither Skeleton up to block_light 7 & clearance >= 2.4
         let mut fort = BTreeMap::new();
@@ -5041,10 +5093,10 @@ mod tests {
             spawn_classes_at(&fort, Pos::new(4, 1, 2), &g_fort, MinecraftVersion::Java1_21, &fort_env);
         let (at_7, _, _) =
             spawn_classes_at(&fort, Pos::new(8, 1, 2), &g_fort, MinecraftVersion::Java1_21, &fort_env);
-        assert!(!at_12.contains(&"blaze".to_string()));
-        assert!(at_11.contains(&"blaze".to_string()));
-        assert!(!at_11.contains(&"wither_skeleton".to_string()));
-        assert!(at_7.contains(&"wither_skeleton".to_string()));
+        assert!(!at_12.contains(&"blaze"));
+        assert!(at_11.contains(&"blaze"));
+        assert!(!at_11.contains(&"wither_skeleton"));
+        assert!(at_7.contains(&"wither_skeleton"));
     }
 
     #[test]

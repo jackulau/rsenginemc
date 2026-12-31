@@ -73,6 +73,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("3x3_spiral_piston_door", "3x3 Seamless Spiral Piston Door (Vertical Double Piston Extender + Java 1-Tick Block Spit + Spiral Timing)"),
         ("shulker_box_unloader_1wide", "1-Wide Tileable Auto Shulker Box Unloader (Dispenser Placement, Hopper Drain, Piston Break & Anti-Nesting Return)"),
         ("calibrated_sculk_freq_decoder", "3-Channel Calibrated Sculk Frequency Decoder (Java 1.20+ Frequencies 10/12/13, Lectern Tuning & Amethyst/Wool Routing)"),
+        ("analog_redcoder_16ch", "16-Channel 1-Hot Analog Redcoder (SS 0..15 -> Exactly 1 of 15 Lamps Lit, 1-Wide Tileable Zero-Crosstalk)"),
+        ("instant_vertical_droppervator", "Java QC + Bottom-to-Top Update-Order Instant Vertical Dropper Elevator (4 Levels in 1 Pulse on Java; Fails on Bedrock)"),
+        ("enderman_xp_farm_endermite", "End-Dimension Enderman XP & Pearl Farm (Endermite Minecart Lure, Open-Trapdoor Chute, 42-Block 1-HP Fall, Double-Carpet Anti-TP Deck)"),
     ]
 }
 
@@ -145,6 +148,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "3x3_spiral_piston_door" => Ok(build_3x3_spiral_piston_door()),
         "shulker_box_unloader_1wide" => Ok(build_shulker_box_unloader_1wide()),
         "calibrated_sculk_freq_decoder" => Ok(build_calibrated_sculk_freq_decoder()),
+        "analog_redcoder_16ch" => Ok(build_analog_redcoder_16ch()),
+        "instant_vertical_droppervator" => Ok(build_instant_vertical_droppervator()),
+        "enderman_xp_farm_endermite" => Ok(build_enderman_xp_farm_endermite()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -3524,5 +3530,466 @@ pub fn build_calibrated_sculk_freq_decoder() -> Circuit {
     c.add_output("CH13_FREQ", Pos::new(7, 1, 6), PortKind::Analog);
     c.add_output("CH12_FREQ", Pos::new(7, 1, 10), PortKind::Analog);
     c.add_output("CH10_LAMP", Pos::new(7, 1, 0), PortKind::Digital);
+    c
+}
+
+/// Template #68: 16-Channel 1-Hot Analog Redcoder (SS 0..15 -> Exactly 1 of 15 Lamps Lit)!
+/// Classic 1-wide tileable dual-line shifted Redcoder:
+/// - Line A (`z=0`, starts at `x=2` with power `s`): detects `s >= k`
+/// - Line B (`z=7`, shifted 1 block West so `x=1` gets `s`, `x=1+k` gets `s - k`): detects `s >= k + 1`
+/// - `Torch(x,1,3) [s < k] -> Repeater(x,1,4, South) -> Solid(x,1,5) <- Repeater(x,1,6, North) [s > k]`
+/// - Output Torches (`y=2, z=5`) compute `!(s < k || s >= k+1) == (s == k)` and weakly power
+///   adjacent Lamps (`y=2, z=6`) with ZERO crosstalk across all 15 channels!
+pub fn build_analog_redcoder_16ch() -> Circuit {
+    let mut c = Circuit::new("analog_redcoder_16ch");
+    fill_floor(&mut c, 0, 0, 16, 7);
+
+    // Analog input Lectern at (0, 1, 0), default signal 7 so Channel 7 glows on load!
+    c.set(
+        Pos::new(0, 1, 0),
+        Block::Container {
+            kind: ContainerKind::Lectern,
+            signal: 7,
+            items: 0,
+        },
+    );
+
+    // Line A feed (z=0): Comparator(1,1,0, East) -> Dust(2..=16, 1, 0)
+    c.set(
+        Pos::new(1, 1, 0),
+        Block::Comparator {
+            facing: Dir::East,
+            mode: ComparatorMode::Compare,
+            output: 7,
+        },
+    );
+    for x in 2..=16 {
+        c.set(Pos::new(x, 1, 0), Block::dust());
+    }
+
+    // Line B feed (x=0 South bus -> Solid(0,1,7) shifted 1 block West so Dust(1,1,7) == s!):
+    c.set(
+        Pos::new(0, 1, 1),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 7,
+        },
+    );
+    c.set(Pos::new(0, 1, 2), Block::solid());
+    c.set(
+        Pos::new(0, 1, 3),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 7,
+        },
+    );
+    c.set(Pos::new(0, 1, 4), Block::solid());
+    c.set(
+        Pos::new(0, 1, 5),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 7,
+        },
+    );
+    c.set(
+        Pos::new(0, 1, 6),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 7,
+        },
+    );
+    c.set(Pos::new(0, 1, 7), Block::solid());
+    for x in 1..=16 {
+        c.set(Pos::new(x, 1, 7), Block::dust());
+    }
+
+    // 15 1-wide zero-crosstalk decoder slices (channels k = 1..=15 at x = 1 + k):
+    for k in 1..=15i32 {
+        let x = 1 + k;
+        c.set(
+            Pos::new(x, 1, 1),
+            Block::Repeater {
+                facing: Dir::South,
+                delay: 1,
+                powered: false,
+                locked: false,
+            },
+        );
+        c.set(Pos::new(x, 1, 2), Block::solid());
+        c.set(
+            Pos::new(x, 1, 3),
+            Block::Torch {
+                attached: Dir::North,
+                lit: true,
+            },
+        );
+        c.set(
+            Pos::new(x, 1, 4),
+            Block::Repeater {
+                facing: Dir::South,
+                delay: 1,
+                powered: false,
+                locked: false,
+            },
+        );
+        c.set(Pos::new(x, 1, 5), Block::solid());
+        c.set(
+            Pos::new(x, 1, 6),
+            Block::Repeater {
+                facing: Dir::North,
+                delay: 1,
+                powered: false,
+                locked: false,
+            },
+        );
+        c.set(
+            Pos::new(x, 2, 5),
+            Block::Torch {
+                attached: Dir::Down,
+                lit: false,
+            },
+        );
+        c.set(Pos::new(x, 2, 6), Block::Lamp { lit: false });
+        c.add_output(format!("Y{}", k), Pos::new(x, 2, 6), PortKind::Digital);
+    }
+
+    c.add_input("A", Pos::new(0, 1, 0), PortKind::Analog);
+    c
+}
+
+/// Template #69: Java QC + Bottom-to-Top Update-Order Instant Vertical Dropper Elevator!
+/// Fires 4 stacked upward-facing Droppers in strictly bottom-to-top FIFO sequence order within
+/// ONE SINGLE game tick (4 GT total latency from bottom Dropper to top Barrel!).
+/// Top Dropper (y=4) is powered exclusively via Java Quasi-Connectivity from Dust(2,5,1) beside Barrel(2,5,2),
+/// so items reach TOP_OUT in 1 pulse on Java 1.21.4 and stall before the Barrel on Bedrock 1.21!
+pub fn build_instant_vertical_droppervator() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("instant_vertical_droppervator");
+    fill_floor(&mut c, 0, 0, 5, 5);
+
+    // 4-high upward Dropper stack at (2, 1..=4, 2) + Barrel at (2, 5, 2)
+    for y in 1..=4 {
+        c.set(
+            Pos::new(2, y, 2),
+            Block::Dropper {
+                facing: Dir::Up,
+                items: 0,
+                triggered: false,
+            },
+        );
+    }
+    let mut d0_inv = Inventory::new(9);
+    d0_inv.set_slot(0, Some(ItemStack::new("diamond", 16)));
+    c.set_inventory(Pos::new(2, 1, 2), d0_inv);
+    c.set(
+        Pos::new(2, 5, 2),
+        Block::Container {
+            kind: ContainerKind::Chest,
+            signal: 0,
+            items: 0,
+        },
+    );
+    c.set_inventory(Pos::new(2, 5, 2), Inventory::new(27));
+
+    // Step 1 (dist 0 -> fires Dropper(2,1,2) FIRST): Lever(0,1,2) attached East to Solid(1,1,2)
+    c.set(Pos::new(1, 1, 2), Block::solid());
+    c.set(
+        Pos::new(0, 1, 2),
+        Block::Lever {
+            attached: Dir::East,
+            powered: false,
+        },
+    );
+
+    // Step 2 (dist 3 -> fires Dropper(2,2,2) SECOND): Solid(1,1,2) -> Dust(1,1,3) -> TopSlab(1,1,4)+Dust(1,2,4) -> TopSlab(2,1,4)+Dust(2,2,4) -> Target(2,2,3)
+    c.set(Pos::new(1, 1, 3), Block::dust());
+    c.set(Pos::new(1, 1, 4), Block::TopSlab);
+    c.set(Pos::new(1, 2, 4), Block::dust());
+    c.set(Pos::new(2, 1, 4), Block::TopSlab);
+    c.set(Pos::new(2, 2, 4), Block::dust());
+    c.set(Pos::new(2, 2, 3), Block::Target { power: 0 });
+
+    // Step 3 (dist 7 -> fires Dropper(2,3,2) THIRD): Dust(2,2,4) -> TopSlab(3,1,4)+Dust(3,2,4) -> TopSlab(4,2,4)+Dust(4,3,4) -> TopSlab(4,2,3)+Dust(4,3,3) -> TopSlab(4,2,2)+Dust(4,3,2) -> Target(3,3,2)
+    c.set(Pos::new(3, 1, 4), Block::TopSlab);
+    c.set(Pos::new(3, 2, 4), Block::dust());
+    c.set(Pos::new(4, 2, 4), Block::TopSlab);
+    c.set(Pos::new(4, 3, 4), Block::dust());
+    c.set(Pos::new(4, 2, 3), Block::TopSlab);
+    c.set(Pos::new(4, 3, 3), Block::dust());
+    c.set(Pos::new(4, 2, 2), Block::TopSlab);
+    c.set(Pos::new(4, 3, 2), Block::dust());
+    c.set(Pos::new(3, 3, 2), Block::Target { power: 0 });
+
+    // Step 4 (dist 12 -> fires Dropper(2,4,2) FOURTH via Java QC ONLY!):
+    // Dust(4,3,2) -> TopSlab(4,3,1)+Dust(4,4,1) -> TopSlab(4,4,0)+Dust(4,5,0) -> TopSlab(3,4,0)+Dust(3,5,0) -> TopSlab(2,4,0)+Dust(2,5,0) -> TopSlab(2,4,1)+Dust(2,5,1)
+    // Keeping (3,4,1) Air ensures Dust(2,5,1) connects ONLY North to Dust(2,5,0), so it points straight South into Barrel(2,5,2) for Java QC!
+    c.set(Pos::new(4, 3, 1), Block::TopSlab);
+    c.set(Pos::new(4, 4, 1), Block::dust());
+    c.set(Pos::new(4, 4, 0), Block::TopSlab);
+    c.set(Pos::new(4, 5, 0), Block::dust());
+    c.set(Pos::new(3, 4, 0), Block::TopSlab);
+    c.set(Pos::new(3, 5, 0), Block::dust());
+    c.set(Pos::new(2, 4, 0), Block::TopSlab);
+    c.set(Pos::new(2, 5, 0), Block::dust());
+    c.set(Pos::new(2, 4, 1), Block::TopSlab);
+    c.set(Pos::new(2, 5, 1), Block::dust());
+
+    // Output Comparator + Indicator Lamp reading Barrel(2,5,2)
+    c.set(Pos::new(3, 4, 2), Block::TopSlab);
+    c.set(
+        Pos::new(3, 5, 2),
+        Block::Comparator {
+            facing: Dir::East,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+    c.set(Pos::new(4, 5, 2), Block::Lamp { lit: false });
+
+    c.add_input("PULSE", Pos::new(0, 1, 2), PortKind::Digital);
+    c.add_output("TOP_OUT", Pos::new(2, 5, 2), PortKind::Analog);
+    c.add_output("HAS_ITEM", Pos::new(4, 5, 2), PortKind::Digital);
+    c
+}
+
+/// Template #70: End-Dimension Enderman XP & Pearl Farm!
+/// Authentic technical-MC Enderman farm:
+/// - `Dimension::End` environment
+/// - Top `9×9` End Stone spawning deck (`y=43`) with open oak trapdoors lining a `3×3` drop shaft
+/// - Named Endermite suspended in a Minecart at `(4, 46, 4)` (64-block Enderman aggro lure!)
+/// - 42-block drop chute leaving 40-HP Endermen at 1 HP in the kill bay (`y=1`)
+/// - Double-carpet (`purple_carpet` at `y=1` & `y=2`) anti-teleport safety floor around the kill bay
+/// - `3×3` Hopper floor feeding a Double Chest + `PEARL_OUT` Comparator, plus optional `AUTO_KILL` Arrow Dispenser!
+pub fn build_enderman_xp_farm_endermite() -> Circuit {
+    use std::collections::BTreeMap;
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, WorldEnvironment};
+
+    let mut c = Circuit::new("enderman_xp_farm_endermite");
+    c.set_environment(WorldEnvironment {
+        dimension: Dimension::End,
+        time_of_day: 6000,
+        ..WorldEnvironment::default()
+    });
+
+    // 1. Kill bay base floor (y=0) & double-carpet anti-teleport perimeter (y=1..2)
+    for x in 0..=8 {
+        for z in 0..=8 {
+            c.set(Pos::new(x, 0, z), Block::custom("end_stone_bricks", BTreeMap::new()));
+            let in_pit = (3..=5).contains(&x) && (3..=5).contains(&z);
+            let in_chest_lane = (4..=5).contains(&x) && z <= 2;
+            let in_dispenser = x <= 2 && z == 4;
+            if !in_pit && !in_chest_lane && !in_dispenser {
+                c.set(Pos::new(x, 1, z), Block::custom("purple_carpet", BTreeMap::new()));
+                c.set(Pos::new(x, 2, z), Block::custom("purple_carpet", BTreeMap::new()));
+            }
+        }
+    }
+
+    // 2. 3x3 Hopper collection floor at y=1 inside pit, routing North into Double Chest at (4,1,1)+(5,1,1)
+    for x in 3..=5 {
+        for z in 3..=5 {
+            let facing = if z > 3 {
+                Dir::North
+            } else if x < 4 {
+                Dir::East
+            } else if x > 4 {
+                Dir::West
+            } else {
+                Dir::North
+            };
+            c.set(
+                Pos::new(x, 1, z),
+                Block::Hopper {
+                    facing,
+                    items: 0,
+                    cooldown: 0,
+                    locked: false,
+                },
+            );
+            c.set_inventory(Pos::new(x, 1, z), Inventory::new(5));
+        }
+    }
+    // Bridge hopper (4,1,2) -> Double Chest (4,1,1) + (5,1,1)
+    c.set(
+        Pos::new(4, 1, 2),
+        Block::Hopper {
+            facing: Dir::North,
+            items: 0,
+            cooldown: 0,
+            locked: false,
+        },
+    );
+    c.set_inventory(Pos::new(4, 1, 2), Inventory::new(5));
+    c.set(
+        Pos::new(4, 1, 1),
+        Block::Container {
+            kind: ContainerKind::Chest,
+            signal: 0,
+            items: 0,
+        },
+    );
+    c.set(
+        Pos::new(5, 1, 1),
+        Block::Container {
+            kind: ContainerKind::Chest,
+            signal: 0,
+            items: 0,
+        },
+    );
+    c.set_inventory(Pos::new(4, 1, 1), Inventory::new(27));
+    c.set_inventory(Pos::new(5, 1, 1), Inventory::new(27));
+    c.set(
+        Pos::new(4, 1, 0),
+        Block::Comparator {
+            facing: Dir::North,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+
+    // Optional AUTO_KILL Water-Flush Dispenser (Endermen dodge arrows in vanilla MC, but water deals instant lethal damage to 1-HP Endermen while double-carpet blocks teleport escapes!)
+    c.set(Pos::new(1, 1, 4), Block::custom("end_stone_bricks", BTreeMap::new()));
+    c.set(
+        Pos::new(2, 2, 4),
+        Block::Dispenser {
+            facing: Dir::East,
+            payload: DispenserPayload::WaterBucket,
+            items: 1,
+            triggered: false,
+        },
+    );
+    let mut disp_inv = Inventory::new(9);
+    disp_inv.set_slot(0, Some(ItemStack::with_max_stack("water_bucket", 1, 1)));
+    c.set_inventory(Pos::new(2, 2, 4), disp_inv);
+    c.set(
+        Pos::new(1, 2, 4),
+        Block::Lever {
+            attached: Dir::Down,
+            powered: false,
+        },
+    );
+
+    // Kill bay viewing rim (y=2 open front, y=3..43 chute walls of purple stained glass)
+    for x in 2..=6 {
+        for z in 2..=6 {
+            let on_wall = x == 2 || x == 6 || z == 2 || z == 6;
+            let corner = (x == 2 || x == 6) && (z == 2 || z == 6);
+            if on_wall && !corner {
+                // Keep y=2..3 open on North (z=2) & West (x=2) kill window; build chute walls y=4..42
+                for y in 4..=42 {
+                    c.set(Pos::new(x, y, z), Block::custom("purple_stained_glass", BTreeMap::new()));
+                }
+                if z != 2 && !(x == 2 && z == 4) {
+                    c.set(Pos::new(x, 2, z), Block::custom("end_stone_bricks", BTreeMap::new()));
+                    c.set(Pos::new(x, 3, z), Block::custom("end_stone_bricks", BTreeMap::new()));
+                } else if z == 2 {
+                    // Transparent glass window at y=2 retains water inside the 3x3 kill pit; TopSlab at y=3 blocks 2.9-tall Endermen!
+                    c.set(Pos::new(x, 2, z), Block::custom("purple_stained_glass", BTreeMap::new()));
+                    c.set(Pos::new(x, 3, z), Block::TopSlab);
+                }
+            }
+        }
+    }
+
+    // 3. Top End-Stone Spawning Platform at y=43 (42 blocks above Hopper top at y=2!)
+    for x in 0..=8 {
+        for z in 0..=8 {
+            let in_hole = (3..=5).contains(&x) && (3..=5).contains(&z);
+            if !in_hole {
+                c.set(Pos::new(x, 43, z), Block::custom("end_stone", BTreeMap::new()));
+            }
+        }
+    }
+    // Open oak trapdoors lining the 3x3 chute edges (mobs walk straight across open trapdoors into the drop!)
+    for &(tx, tz, face) in &[
+        (3, 3, "east"), (3, 4, "east"), (3, 5, "east"),
+        (5, 3, "west"), (5, 4, "west"), (5, 5, "west"),
+        (4, 3, "south"), (4, 5, "north"),
+    ] {
+        let mut p = BTreeMap::new();
+        p.insert("facing".into(), face.into());
+        p.insert("open".into(), "true".into());
+        p.insert("half".into(), "top".into());
+        c.set(Pos::new(tx, 43, tz), Block::custom("oak_trapdoor", p));
+    }
+
+    // 4. Endermite Lure Cage suspended at (4, 46, 4): Iron Bars + Carpet + Rail + Minecart + Endermite!
+    c.set(Pos::new(4, 45, 4), Block::custom("iron_bars", BTreeMap::new()));
+    c.set(
+        Pos::new(4, 46, 4),
+        Block::Rail {
+            kind: RailKind::Normal,
+            axis: RailAxis::EastWest,
+            powered: false,
+        },
+    );
+    // Double carpet cap above lure so Endermen never teleport onto the cage!
+    c.set(Pos::new(4, 47, 4), Block::custom("purple_carpet", BTreeMap::new()));
+    c.set(Pos::new(4, 48, 4), Block::custom("purple_carpet", BTreeMap::new()));
+
+    // Spawn Endermite seated inside Minecart + 2 Endermen on the top End Stone deck!
+    c.add_entity(
+        [4.5, 46.0625, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Normal,
+            inventory: None,
+            fuse: None,
+        },
+    );
+    c.add_entity(
+        [4.5, 46.25, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Endermite,
+            health: 8.0,
+            max_health: 8.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 10,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    c.add_entity(
+        [1.5, 44.0, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Enderman,
+            health: 40.0,
+            max_health: 40.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 2,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    c.add_entity(
+        [7.5, 44.0, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Enderman,
+            health: 40.0,
+            max_health: 40.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 2,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    c.add_input("AUTO_KILL", Pos::new(1, 2, 4), PortKind::Digital);
+    c.add_output("PEARL_OUT", Pos::new(4, 1, 1), PortKind::Analog);
     c
 }

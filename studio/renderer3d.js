@@ -68,6 +68,7 @@ const FULL_OCCLUDER_EXCLUDE = new Set([
   'decorated_pot', 'scaffolding', 'ladder', 'vine', 'tripwire_hook', 'pointed_dripstone',
   'lightning_rod', 'end_rod', 'flower_pot', 'cake', 'amethyst_cluster', 'moving_piston',
   'beacon', 'nether_portal', 'end_portal', 'azalea', 'flowering_azalea', 'big_dripleaf',
+  'item_frame', 'glow_item_frame',
 ]);
 
 function isFullCubeTranslucent(type) {
@@ -185,6 +186,9 @@ function entitySig(ent) {
   }
   if (et === 'item_frame' || et === 'glow_item_frame') {
     return `${et}|${ent.facing || 'north'}|${ent.has_item === false ? 0 : 1}|${ent.item || 'diamond'}|${((ent.rotation | 0) % 8 + 8) % 8}|${ent.glow ? 1 : 0}`;
+  }
+  if (et === 'armor_stand') {
+    return `armor_stand|${Math.round(Number(ent.yaw || 0))}`;
   }
   if (et === 'mob') {
     const hurt = Number(ent.hurt_cooldown || 0) > 5 ? 1 : 0;
@@ -744,6 +748,11 @@ export class RedstoneRenderer3D {
     // Incremental diff-based scene maps
     this._blockMeshes = new Map();
     this._entityMeshes = new Map();
+    this._b36Nodes = new Set();
+    this._tickAlpha = 1.0;
+    this._isPlaying = false;
+    this._lastShadowUpdateMs = 0;
+    this._shadowUpdatePending = false;
     this._posLookup = new Map();
     this._visibleBlocks = new Map();
     this._selfDirty = new Set();
@@ -1017,10 +1026,33 @@ export class RedstoneRenderer3D {
       if (FLY_KEYS.has(e.code)) this.requestRender();
     });
     window.addEventListener('keyup', (e) => this.keysDown.delete(e.code));
-    window.addEventListener('blur', () => this.keysDown.clear());
+    const resetTouchPointers = () => {
+      this._activePointers.clear();
+      this._multiTouch = false;
+      this.pointerDownPos = null;
+    };
+    window.addEventListener('blur', () => {
+      this.keysDown.clear();
+      resetTouchPointers();
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (e.target !== this.canvas) {
+        this._activePointers.delete(e.pointerId);
+        if (this._activePointers.size === 0) {
+          this._multiTouch = false;
+          this.pointerDownPos = null;
+        }
+      }
+    });
+    window.addEventListener('pointercancel', (e) => {
+      this._activePointers.delete(e.pointerId);
+      if (this._activePointers.size === 0) this._multiTouch = false;
+      this.pointerDownPos = null;
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         this.keysDown.clear();
+        resetTouchPointers();
         if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = 0; }
       } else {
         this.requestRender();
@@ -1028,6 +1060,11 @@ export class RedstoneRenderer3D {
     });
 
     this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary && (e.buttons === 0 || this._activePointers.size > 0)) {
+        // A fresh primary pointerdown cannot legitimately coexist with abandoned older pointers
+        this._activePointers.clear();
+        this._multiTouch = false;
+      }
       this._activePointers.add(e.pointerId);
       if (this._activePointers.size > 1) {
         this._multiTouch = true;
@@ -1039,6 +1076,10 @@ export class RedstoneRenderer3D {
       if (e.button === 1) e.preventDefault();
     });
     this.canvas.addEventListener('pointermove', (e) => {
+      if (e.isPrimary && e.buttons === 0 && this._activePointers.size > 0) {
+        this._activePointers.clear();
+        this._multiTouch = false;
+      }
       if (e.pointerType === 'touch') return;
       if (e.buttons !== 0) {
         this._pendingHoverEvent = null;
@@ -2094,6 +2135,73 @@ export class RedstoneRenderer3D {
           ch.material = climbMat;
         }
       }
+    } else if (
+      t === 'moving_piston' &&
+      node.userData?.b36Mover &&
+      (oldB.facing || 'east') === (b.facing || 'east') &&
+      !!oldB.extending === !!b.extending &&
+      (oldB.moved?.type || '') === (b.moved?.type || '') &&
+      (oldB.moved?.facing || '') === (b.moved?.facing || '') &&
+      !!oldB.moved?.sticky === !!b.moved?.sticky
+    ) {
+      const dv = node.userData.b36Dv || DIR_VEC[b.facing || 'east'] || [1, 0, 0];
+      const prevOff = Number(node.userData.b36CurOffset ?? (Number(oldB.progress || 0) / 3.0 - 1.0));
+      const curOff = Number(b.progress || 0) / 3.0 - 1.0;
+      node.userData.b36PrevOffset = prevOff;
+      node.userData.b36CurOffset = curOff;
+      const effOff = prevOff + (curOff - prevOff) * this._tickAlpha;
+      node.userData.b36Mover.position.set(dv[0] * effOff, dv[1] * effOff, dv[2] * effOff);
+    } else if (
+      t === 'lever' &&
+      node.userData?.leverHandlePivot &&
+      (oldB.attached || '') === (b.attached || '') &&
+      (oldB.props?.face || '') === (b.props?.face || '') &&
+      (oldB.props?.facing || '') === (b.props?.facing || '')
+    ) {
+      const isPow = !!b.powered || b.props?.powered === 'true';
+      node.userData.leverHandlePivot.rotation.x = isPow ? Math.PI / 4 : -Math.PI / 4;
+    } else if (
+      (t === 'button' || t.endsWith('_button')) &&
+      node.userData?.buttonMesh &&
+      !!oldB.wood === !!b.wood &&
+      (oldB.attached || '') === (b.attached || '') &&
+      (oldB.props?.face || '') === (b.props?.face || '') &&
+      (oldB.props?.facing || '') === (b.props?.facing || '')
+    ) {
+      const isPow = !!b.powered || b.props?.powered === 'true';
+      node.userData.buttonMesh.scale.y = isPow ? 0.5 : 1.0;
+    } else if (
+      (t === 'trapdoor' || t.endsWith('_trapdoor')) &&
+      node.userData?.trapdoorHinge &&
+      (oldB.facing || oldB.props?.facing || 'north') === (b.facing || b.props?.facing || 'north') &&
+      (oldB.props?.half || 'bottom') === (b.props?.half || 'bottom') &&
+      (oldB.props?._mc_id || '') === (b.props?._mc_id || '') &&
+      !!oldB.waterlogged === !!b.waterlogged &&
+      oldB.props?.waterlogged === b.props?.waterlogged
+    ) {
+      const isOpen = !!b.open || b.props?.open === 'true';
+      const isTop = b.props?.half === 'top';
+      node.userData.trapdoorHinge.rotation.x = isOpen ? (isTop ? -Math.PI / 2 : Math.PI / 2) : 0;
+    } else if (
+      (t === 'iron_door' || t === 'oak_door' || t.endsWith('_door')) &&
+      node.userData?.doorHinge &&
+      (oldB.facing || oldB.props?.facing || 'north') === (b.facing || b.props?.facing || 'north') &&
+      (oldB.props?.half || 'lower') === (b.props?.half || 'lower') &&
+      (oldB.props?.hinge || 'left') === (b.props?.hinge || 'left') &&
+      !!oldB.waterlogged === !!b.waterlogged &&
+      oldB.props?.waterlogged === b.props?.waterlogged
+    ) {
+      const isOpen = !!b.open || b.props?.open === 'true';
+      const isRight = b.props?.hinge === 'right';
+      node.userData.doorHinge.rotation.y = isOpen ? (isRight ? -Math.PI / 2 : Math.PI / 2) : 0;
+    } else if (
+      t === 'hopper' &&
+      node.userData?.hopperLockRing &&
+      (oldB.facing || oldB.props?.facing || 'down') === (b.facing || b.props?.facing || 'down') &&
+      !!oldB.waterlogged === !!b.waterlogged &&
+      oldB.props?.waterlogged === b.props?.waterlogged
+    ) {
+      node.userData.hopperLockRing.visible = !!b.locked;
     } else {
       return false;
     }
@@ -2224,8 +2332,100 @@ export class RedstoneRenderer3D {
     }
   }
 
+  setPlaybackActive(playing) {
+    this._isPlaying = !!playing;
+    if (!this._isPlaying) {
+      if (this._shadowUpdatePending) this._markShadowDirty(true);
+      if (this._tickAlpha < 1.0) this.setTickInterpolation(1.0);
+    }
+  }
+
+  _markShadowDirty(force = false) {
+    const now = performance.now();
+    if (force || !this._isPlaying || now - this._lastShadowUpdateMs >= 40) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this._lastShadowUpdateMs = now;
+      this._shadowUpdatePending = false;
+    } else {
+      this._shadowUpdatePending = true;
+    }
+  }
+
+  /** Smooth 60 FPS sub-tick interpolation for B36 moving pistons, entity positions/yaw, and mob walk limb swings. */
+  setTickInterpolation(alpha) {
+    const a = Math.max(0, Math.min(1, Number(alpha)));
+    this._tickAlpha = a;
+    let moved = false;
+
+    for (const grp of this._b36Nodes) {
+      const ud = grp.userData;
+      if (!ud?.b36Mover || !ud.b36Dv) continue;
+      const prevOff = ud.b36PrevOffset;
+      const curOff = ud.b36CurOffset;
+      if (prevOff === curOff) continue;
+      const off = prevOff + (curOff - prevOff) * a;
+      const dv = ud.b36Dv;
+      ud.b36Mover.position.set(dv[0] * off, dv[1] * off, dv[2] * off);
+      moved = true;
+    }
+
+    for (const entry of this._entityMeshes.values()) {
+      const grp = entry.grp;
+      if (!grp) continue;
+      if (entry.prevPos && entry.curPos && entry.prevPos.distanceToSquared(entry.curPos) > 1e-8) {
+        grp.position.lerpVectors(entry.prevPos, entry.curPos, a);
+        moved = true;
+      }
+      if (entry.prevYaw !== undefined && entry.curYaw !== undefined) {
+        let dYaw = entry.curYaw - entry.prevYaw;
+        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        if (Math.abs(dYaw) > 1e-5) {
+          grp.rotation.y = entry.prevYaw + dYaw * a;
+          moved = true;
+        }
+      }
+      const limbs = grp.userData?.swingLimbs;
+      if (limbs && limbs.length) {
+        const spd = entry.horizSpeed || 0;
+        if (spd > 0.004) {
+          const ph = entry.prevWalkPhase + (entry.walkPhase - entry.prevWalkPhase) * a;
+          const gain = Math.min(1.0, spd * 4.2);
+          const s = Math.sin(ph) * gain;
+          for (let i = 0; i < limbs.length; i++) {
+            const lb = limbs[i];
+            lb.pivot.rotation.x = s * lb.sign * lb.amp;
+          }
+          moved = true;
+        } else if (limbs[0].pivot.rotation.x !== 0) {
+          for (let i = 0; i < limbs.length; i++) {
+            limbs[i].pivot.rotation.x *= 0.65;
+            if (Math.abs(limbs[i].pivot.rotation.x) < 1e-3) limbs[i].pivot.rotation.x = 0;
+          }
+          moved = true;
+        }
+      }
+    }
+
+    if (moved) this.requestRender();
+  }
+
+  _shouldMarkNeighbors(prev, info) {
+    const pOcc = !!(prev && (prev.isOccluder || prev.isFullOpaque));
+    const nOcc = !!(info && (info.isOccluder || info.isFullOpaque));
+    if (pOcc || nOcc) return true;
+    const pt = prev ? prev.type : 'air';
+    const nt = info ? info.b.type : 'air';
+    // moving_piston <-> air never affects neighbor AO, culling, dust connections, fluid corners, or stairs/fences
+    if ((pt === 'moving_piston' || pt === 'air') && (nt === 'moving_piston' || nt === 'air')) {
+      return false;
+    }
+    return true;
+  }
+
   _removeBlockEntry(key, prev) {
     if (prev.node) {
+      this._b36Nodes.delete(prev.node);
       this.worldGroup.remove(prev.node);
       this._disposeObject(prev.node);
       this._markBoundsDirtyIfEdge(prev.x, prev.y, prev.z);
@@ -2258,6 +2458,7 @@ export class RedstoneRenderer3D {
       const hadNode = !!(prev && prev.node);
       if (prev) {
         if (prev.node) {
+          this._b36Nodes.delete(prev.node);
           this.worldGroup.remove(prev.node);
           this._disposeObject(prev.node);
         }
@@ -2294,6 +2495,7 @@ export class RedstoneRenderer3D {
 
       node.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
       node.userData.block = info.b;
+      if (node.userData?.b36Mover) this._b36Nodes.add(node);
       this.worldGroup.add(node);
       this._expandWorldBounds(info.x, info.y, info.z);
 
@@ -2332,6 +2534,7 @@ export class RedstoneRenderer3D {
     const activeEntityIds = this._activeEntityIds;
     activeEntityIds.clear();
     let hasSpinning = false;
+    const a = this._tickAlpha;
 
     for (let i = 0; i < this.lastEntities.length; i++) {
       const ent = this.lastEntities[i];
@@ -2345,31 +2548,59 @@ export class RedstoneRenderer3D {
         const [ex, ey, ez] = ent.pos || [0, 0, 0];
         const ny = ey + entityYOffset(et);
         const grp = prev.grp;
-        if (grp.position.x !== ex || grp.position.y !== ny || grp.position.z !== ez) {
-          grp.position.set(ex, ny, ez);
-          entitiesChanged = true;
+        const dx = ex - prev.curPos.x;
+        const dy = ny - prev.curPos.y;
+        const dz = ez - prev.curPos.z;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq > 12.25) {
+          // Teleport or timeline seek jump: snap without streaking
+          prev.prevPos.set(ex, ny, ez);
+          prev.curPos.set(ex, ny, ez);
+          prev.horizSpeed = 0;
+        } else {
+          prev.prevPos.copy(prev.curPos);
+          prev.curPos.set(ex, ny, ez);
+          const hDist = Math.hypot(dx, dz);
+          prev.horizSpeed = hDist;
+          prev.prevWalkPhase = prev.walkPhase;
+          prev.walkPhase += hDist * 3.8;
         }
-        if (et === 'minecart' || et === 'hopper_minecart' || et === 'chest_minecart' || et === 'tnt_minecart') {
-          const ry = ent.axis === 'north_south' ? Math.PI / 2 : 0;
-          if (grp.rotation.y !== ry) {
-            grp.rotation.y = ry;
+        if (a >= 0.999) {
+          if (grp.position.x !== ex || grp.position.y !== ny || grp.position.z !== ez) {
+            grp.position.set(ex, ny, ez);
             entitiesChanged = true;
           }
+        } else if (distSq > 1e-8) {
+          grp.position.lerpVectors(prev.prevPos, prev.curPos, a);
+          entitiesChanged = true;
+        }
+
+        let targetYaw = null;
+        if (et === 'minecart' || et === 'hopper_minecart' || et === 'chest_minecart' || et === 'tnt_minecart') {
+          targetYaw = ent.axis === 'north_south' ? Math.PI / 2 : 0;
+        } else if (et === 'armor_stand') {
+          targetYaw = -((Number(ent.yaw || 0) * Math.PI) / 180);
         } else if (et === 'mob') {
           const vel = ent.vel || ent.velocity;
           if (Array.isArray(vel) && vel.length >= 3) {
             const vx = Number(vel[0]) || 0;
             const vz = Number(vel[2]) || 0;
             if (vx * vx + vz * vz > 1e-4) {
-              const ry = Math.atan2(vx, vz);
-              if (Math.abs(grp.rotation.y - ry) > 1e-4) {
-                grp.rotation.y = ry;
-                entitiesChanged = true;
-              }
+              targetYaw = Math.atan2(vx, vz);
             }
           }
         }
-        if (grp.userData?.isDroppedItem) hasSpinning = true;
+        if (targetYaw !== null) {
+          prev.prevYaw = prev.curYaw;
+          prev.curYaw = targetYaw;
+          if (Math.abs(grp.rotation.y - targetYaw) > 1e-4) {
+            if (a >= 0.999) grp.rotation.y = targetYaw;
+            entitiesChanged = true;
+          }
+        } else {
+          prev.prevYaw = prev.curYaw;
+        }
+        if (grp.userData?.isDroppedItem || grp.userData?.breezeRings) hasSpinning = true;
       } else {
         if (prev) {
           this.entityGroup.remove(prev.grp);
@@ -2379,8 +2610,19 @@ export class RedstoneRenderer3D {
         const grp = this._buildEntityMesh(ent);
         if (grp) {
           this.entityGroup.add(grp);
-          this._entityMeshes.set(eid, { grp, sig });
-          if (grp.userData?.isDroppedItem) hasSpinning = true;
+          const pos = grp.position.clone();
+          this._entityMeshes.set(eid, {
+            grp,
+            sig,
+            prevPos: pos.clone(),
+            curPos: pos,
+            prevYaw: grp.rotation.y,
+            curYaw: grp.rotation.y,
+            prevWalkPhase: 0,
+            walkPhase: 0,
+            horizSpeed: 0,
+          });
+          if (grp.userData?.isDroppedItem || grp.userData?.breezeRings) hasSpinning = true;
           entitiesChanged = true;
         }
       }
@@ -2410,6 +2652,7 @@ export class RedstoneRenderer3D {
       this._clearGroup(this.worldGroup);
       this._clearGroup(this.labelGroup);
       this._blockMeshes.clear();
+      this._b36Nodes.clear();
       this._resetWorldBounds();
     }
 
@@ -2442,7 +2685,7 @@ export class RedstoneRenderer3D {
       for (const [key, prev] of this._blockMeshes.entries()) {
         if (!visibleBlocks.has(key)) {
           this._removeBlockEntry(key, prev);
-          this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+          if (this._shouldMarkNeighbors(prev, null)) this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
           blocksChanged = true;
           geometryChanged = true;
         }
@@ -2454,14 +2697,14 @@ export class RedstoneRenderer3D {
       const prev = this._blockMeshes.get(key);
       if (!prev) {
         selfDirty.add(key);
-        if (!fullRebuild) this._markNeighborhoodDirty(info.x, info.y, info.z);
+        if (!fullRebuild && this._shouldMarkNeighbors(null, info)) this._markNeighborhoodDirty(info.x, info.y, info.z);
       } else if (
         prev.type !== info.b.type ||
         prev.isOccluder !== info.isOccluder ||
         prev.isFullOpaque !== info.isFullOpaque
       ) {
         selfDirty.add(key);
-        this._markNeighborhoodDirty(info.x, info.y, info.z);
+        if (this._shouldMarkNeighbors(prev, info)) this._markNeighborhoodDirty(info.x, info.y, info.z);
       } else if (prev.sig !== info.sig) {
         if (this._tryPatchBlockInPlace(prev, info)) {
           blocksChanged = true;
@@ -2508,7 +2751,7 @@ export class RedstoneRenderer3D {
 
     if (blocksChanged || entitiesChanged || hasSpinning) {
       if (geometryChanged || entitiesChanged) {
-        this.renderer.shadowMap.needsUpdate = true;
+        this._markShadowDirty(fullRebuild);
       }
       this.requestRender();
     }
@@ -2552,7 +2795,7 @@ export class RedstoneRenderer3D {
       const prev = this._blockMeshes.get(key);
       if (prev) {
         this._removeBlockEntry(key, prev);
-        this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+        if (this._shouldMarkNeighbors(prev, null)) this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
         blocksChanged = true;
         geometryChanged = true;
       }
@@ -2581,7 +2824,7 @@ export class RedstoneRenderer3D {
         const prev = this._blockMeshes.get(key);
         if (prev) {
           this._removeBlockEntry(key, prev);
-          this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+          if (this._shouldMarkNeighbors(prev, null)) this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
           blocksChanged = true;
           geometryChanged = true;
         }
@@ -2592,14 +2835,14 @@ export class RedstoneRenderer3D {
       const prev = this._blockMeshes.get(key);
       if (!prev) {
         selfDirty.add(key);
-        this._markNeighborhoodDirty(info.x, info.y, info.z);
+        if (this._shouldMarkNeighbors(null, info)) this._markNeighborhoodDirty(info.x, info.y, info.z);
       } else if (
         prev.type !== info.b.type ||
         prev.isOccluder !== info.isOccluder ||
         prev.isFullOpaque !== info.isFullOpaque
       ) {
         selfDirty.add(key);
-        this._markNeighborhoodDirty(info.x, info.y, info.z);
+        if (this._shouldMarkNeighbors(prev, info)) this._markNeighborhoodDirty(info.x, info.y, info.z);
       } else if (prev.sig !== info.sig) {
         if (this._tryPatchBlockInPlace(prev, info)) {
           blocksChanged = true;
@@ -2651,7 +2894,7 @@ export class RedstoneRenderer3D {
 
     if (blocksChanged || entitiesChanged || hasSpinning) {
       if (geometryChanged || entitiesChanged) {
-        this.renderer.shadowMap.needsUpdate = true;
+        this._markShadowDirty(false);
       }
       this.requestRender();
     }
@@ -2826,14 +3069,26 @@ export class RedstoneRenderer3D {
         }
       }
 
+      const swingLimbs = [];
+      const addLimb = (mesh, pivotY, sign, amp = 0.52) => {
+        const piv = new THREE.Group();
+        piv.position.set(mesh.position.x, pivotY, mesh.position.z);
+        mesh.position.set(0, mesh.position.y - pivotY, 0);
+        piv.add(mesh);
+        grp.add(piv);
+        swingLimbs.push({ pivot: piv, sign, amp });
+        return piv;
+      };
+
       if (mob === 'sheep') {
         const sheared = !!ent.sheared;
         // 4 legs (official sheep.png hooves + sheep_fur.png upper wool cuffs, seated cleanly into body!)
         for (const lx of [-0.20, 0.20]) {
           for (const lz of [-0.30, 0.30]) {
-            grp.add(this._entityTexBox(0.18, 0.52, 0.18, 'mob_sheep_leg', lx, 0.26, lz, fx));
+            const sign = (lx * lz > 0) ? 1 : -1;
+            const piv = addLimb(this._entityTexBox(0.18, 0.52, 0.18, 'mob_sheep_leg', lx, 0.26, lz, fx), 0.50, sign, 0.48);
             if (!sheared) {
-              grp.add(this._entityTexBox(0.22, 0.24, 0.22, 'mob_sheep_leg_wool', lx, 0.40, lz, fx));
+              piv.add(this._entityTexBox(0.22, 0.24, 0.22, 'mob_sheep_leg_wool', 0, -0.10, 0, fx));
             }
           }
         }
@@ -2858,8 +3113,8 @@ export class RedstoneRenderer3D {
         }
       } else if (mob === 'iron_golem') {
         // Thick weathered iron legs (0..0.96)
-        grp.add(this._entityTexBox(0.34, 0.96, 0.34, 'mob_iron_golem_iron', -0.24, 0.48, 0, fx));
-        grp.add(this._entityTexBox(0.34, 0.96, 0.34, 'mob_iron_golem_iron', 0.24, 0.48, 0, fx));
+        addLimb(this._entityTexBox(0.34, 0.96, 0.34, 'mob_iron_golem_iron', -0.24, 0.48, 0, fx), 0.96, 1, 0.42);
+        addLimb(this._entityTexBox(0.34, 0.96, 0.34, 'mob_iron_golem_iron', 0.24, 0.48, 0, fx), 0.96, -1, 0.42);
         // Waist + vine-wrapped massive chest
         grp.add(this._entityTexBox(0.58, 0.34, 0.42, 'mob_iron_golem_iron', 0, 1.13, 0, fx));
         grp.add(this._entityTexBox(
@@ -2868,8 +3123,8 @@ export class RedstoneRenderer3D {
           0, 1.72, 0, fx,
         ));
         // Long hanging iron arms (seated flush into torso)
-        grp.add(this._entityTexBox(0.28, 1.56, 0.32, 'mob_iron_golem_iron', -0.66, 1.36, 0, fx));
-        grp.add(this._entityTexBox(0.28, 1.56, 0.32, 'mob_iron_golem_iron', 0.66, 1.36, 0, fx));
+        addLimb(this._entityTexBox(0.28, 1.56, 0.32, 'mob_iron_golem_iron', -0.66, 1.36, 0, fx), 2.08, -1, 0.36);
+        addLimb(this._entityTexBox(0.28, 1.56, 0.32, 'mob_iron_golem_iron', 0.66, 1.36, 0, fx), 2.08, 1, 0.36);
         // Iconic Iron Golem head with pixel brow, crimson eyes & villager nose
         grp.add(this._entityTexBox(
           0.48, 0.56, 0.48,
@@ -2878,9 +3133,12 @@ export class RedstoneRenderer3D {
         ));
         grp.add(this._entityTexBox(0.12, 0.22, 0.14, 'mob_iron_golem_iron', 0, 2.28, 0.35, fx));
       } else if (mob === 'chicken') {
-        grp.add(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, -0.09, 0.10, 0, fx));
-        grp.add(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, 0.09, 0.10, 0, fx));
+        addLimb(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, -0.09, 0.10, 0, fx), 0.20, 1, 0.55);
+        addLimb(this._entityBox(0.08, 0.20, 0.08, 0xd8a62a, 0.09, 0.10, 0, fx), 0.20, -1, 0.55);
         grp.add(this._entityTexBox(0.36, 0.32, 0.44, 'mob_chicken_feather', 0, 0.36, 0, fx));
+        // Left and right feathered wings
+        grp.add(this._entityTexBox(0.06, 0.22, 0.32, 'mob_chicken_feather', -0.21, 0.38, -0.02, fx));
+        grp.add(this._entityTexBox(0.06, 0.22, 0.32, 'mob_chicken_feather', 0.21, 0.38, -0.02, fx));
         grp.add(this._entityTexBox(
           0.22, 0.26, 0.22,
           ['mob_chicken_feather', 'mob_chicken_feather', 'mob_chicken_feather', 'mob_chicken_feather', 'mob_chicken_face', 'mob_chicken_feather'],
@@ -2891,7 +3149,7 @@ export class RedstoneRenderer3D {
       } else if (mob === 'creeper') {
         for (const lx of [-0.15, 0.15]) {
           for (const lz of [-0.14, 0.14]) {
-            grp.add(this._entityTexBox(0.20, 0.38, 0.20, 'mob_creeper_skin', lx, 0.19, lz, fx));
+            addLimb(this._entityTexBox(0.20, 0.38, 0.20, 'mob_creeper_skin', lx, 0.19, lz, fx), 0.38, (lx * lz > 0) ? 1 : -1, 0.5);
           }
         }
         grp.add(this._entityTexBox(0.46, 0.84, 0.28, 'mob_creeper_skin', 0, 0.80, 0, fx));
@@ -2901,11 +3159,11 @@ export class RedstoneRenderer3D {
           0, 1.46, 0, fx,
         ));
       } else if (mob === 'enderman') {
-        grp.add(this._entityTexBox(0.14, 1.45, 0.14, 'mob_enderman_body', -0.14, 0.725, 0, fx));
-        grp.add(this._entityTexBox(0.14, 1.45, 0.14, 'mob_enderman_body', 0.14, 0.725, 0, fx));
+        addLimb(this._entityTexBox(0.14, 1.45, 0.14, 'mob_enderman_body', -0.14, 0.725, 0, fx), 1.45, 1, 0.42);
+        addLimb(this._entityTexBox(0.14, 1.45, 0.14, 'mob_enderman_body', 0.14, 0.725, 0, fx), 1.45, -1, 0.42);
         grp.add(this._entityTexBox(0.44, 0.76, 0.24, 'mob_enderman_body', 0, 1.83, 0, fx));
-        grp.add(this._entityTexBox(0.12, 1.35, 0.12, 'mob_enderman_body', -0.28, 1.54, 0, fx));
-        grp.add(this._entityTexBox(0.12, 1.35, 0.12, 'mob_enderman_body', 0.28, 1.54, 0, fx));
+        addLimb(this._entityTexBox(0.12, 1.35, 0.12, 'mob_enderman_body', -0.28, 1.54, 0, fx), 2.18, -1, 0.32);
+        addLimb(this._entityTexBox(0.12, 1.35, 0.12, 'mob_enderman_body', 0.28, 1.54, 0, fx), 2.18, 1, 0.32);
         grp.add(this._entityTexBox(
           0.46, 0.46, 0.46,
           ['mob_enderman_body', 'mob_enderman_body', 'mob_enderman_body', 'mob_enderman_body', 'mob_enderman_face', 'mob_enderman_body'],
@@ -2915,9 +3173,10 @@ export class RedstoneRenderer3D {
         const isCow = mob === 'cow';
         const bodyTex = isCow ? 'mob_cow_hide' : 'mob_pig_skin';
         const faceTex = isCow ? 'mob_cow_face' : 'mob_pig_face';
+        const legH = isCow ? 0.52 : 0.34;
         for (const lx of [-0.20, 0.20]) {
           for (const lz of [-0.30, 0.30]) {
-            grp.add(this._entityTexBox(0.18, isCow ? 0.52 : 0.34, 0.18, bodyTex, lx, isCow ? 0.26 : 0.17, lz, fx));
+            addLimb(this._entityTexBox(0.18, legH, 0.18, bodyTex, lx, legH / 2, lz, fx), legH, (lx * lz > 0) ? 1 : -1, 0.48);
           }
         }
         grp.add(this._entityTexBox(isCow ? 0.70 : 0.58, isCow ? 0.62 : 0.46, isCow ? 1.04 : 0.86, bodyTex, 0, isCow ? 0.82 : 0.56, 0, fx));
@@ -2937,11 +3196,11 @@ export class RedstoneRenderer3D {
           ));
         }
       } else if (mob === 'copper_golem') {
-        grp.add(this._entityTexBox(0.14, 0.28, 0.14, 'mob_copper_golem_body', -0.10, 0.14, 0, fx));
-        grp.add(this._entityTexBox(0.14, 0.28, 0.14, 'mob_copper_golem_body', 0.10, 0.14, 0, fx));
+        addLimb(this._entityTexBox(0.14, 0.28, 0.14, 'mob_copper_golem_body', -0.10, 0.14, 0, fx), 0.28, 1, 0.5);
+        addLimb(this._entityTexBox(0.14, 0.28, 0.14, 'mob_copper_golem_body', 0.10, 0.14, 0, fx), 0.28, -1, 0.5);
         grp.add(this._entityTexBox(0.36, 0.34, 0.24, 'mob_copper_golem_body', 0, 0.44, 0, fx));
-        grp.add(this._entityTexBox(0.12, 0.36, 0.12, 'oxidized_copper', -0.24, 0.44, 0.04, fx));
-        grp.add(this._entityTexBox(0.12, 0.36, 0.12, 'oxidized_copper', 0.24, 0.44, 0.04, fx));
+        addLimb(this._entityTexBox(0.12, 0.36, 0.12, 'oxidized_copper', -0.24, 0.44, 0.04, fx), 0.58, -1, 0.42);
+        addLimb(this._entityTexBox(0.12, 0.36, 0.12, 'oxidized_copper', 0.24, 0.44, 0.04, fx), 0.58, 1, 0.42);
         grp.add(this._entityTexBox(
           0.38, 0.32, 0.34,
           ['mob_copper_golem_body', 'mob_copper_golem_body', 'mob_copper_golem_body', 'mob_copper_golem_body', 'mob_copper_golem_face', 'mob_copper_golem_body'],
@@ -2993,10 +3252,10 @@ export class RedstoneRenderer3D {
           grp.add(this._entityTexBox(0.10, 0.48, 0.10, 'gold_block', rx, ry, rz, gold));
         }
       } else if (mob === 'wither_skeleton') {
-        grp.add(this._entityTexBox(0.16, 0.90, 0.16, 'mob_wither_skeleton_body', -0.15, 0.45, 0, fx));
-        grp.add(this._entityTexBox(0.16, 0.90, 0.16, 'mob_wither_skeleton_body', 0.15, 0.45, 0, fx));
+        addLimb(this._entityTexBox(0.16, 0.90, 0.16, 'mob_wither_skeleton_body', -0.15, 0.45, 0, fx), 0.90, 1, 0.48);
+        addLimb(this._entityTexBox(0.16, 0.90, 0.16, 'mob_wither_skeleton_body', 0.15, 0.45, 0, fx), 0.90, -1, 0.48);
         grp.add(this._entityTexBox(0.54, 0.86, 0.28, 'mob_wither_skeleton_body', 0, 1.33, 0, { ...fx, side: THREE.DoubleSide, cutout: true }));
-        grp.add(this._entityTexBox(0.16, 0.86, 0.16, 'mob_wither_skeleton_body', -0.35, 1.32, 0, fx));
+        addLimb(this._entityTexBox(0.16, 0.86, 0.16, 'mob_wither_skeleton_body', -0.35, 1.32, 0, fx), 1.72, -1, 0.4);
         grp.add(this._entityTexBox(0.16, 0.86, 0.16, 'mob_wither_skeleton_body', 0.35, 1.32, 0.18, fx));
         grp.add(this._entityTexBox(
           0.56, 0.56, 0.56,
@@ -3041,7 +3300,7 @@ export class RedstoneRenderer3D {
       } else if (mob === 'cat') {
         for (const lx of [-0.11, 0.11]) {
           for (const lz of [-0.22, 0.20]) {
-            grp.add(this._entityTexBox(0.09, 0.26, 0.09, 'mob_cat_fur', lx, 0.13, lz, fx));
+            addLimb(this._entityTexBox(0.09, 0.26, 0.09, 'mob_cat_fur', lx, 0.13, lz, fx), 0.26, (lx * lz > 0) ? 1 : -1, 0.5);
           }
         }
         grp.add(this._entityTexBox(0.28, 0.26, 0.58, 'mob_cat_fur', 0, 0.34, 0, fx));
@@ -3086,15 +3345,53 @@ export class RedstoneRenderer3D {
         grp.add(this._entityTexBox(
           0.48, 0.48, 0.48,
           ['mob_breeze_head', 'mob_breeze_head', 'mob_breeze_head', 'mob_breeze_head', 'mob_breeze_face', 'mob_breeze_head'],
-          0, 1.38, 0, { emissive: 0xa5b4fc, emissiveIntensity: 0.18, ...fx },
+          0, 1.38, 0, { emissive: 0xa5b4fc, emissiveIntensity: 0.22, ...fx },
         ));
-        grp.add(this._entityBox(0.56, 0.62, 0.56, 0xc7d2fe, 0, 0.66, 0, { transparent: true, opacity: 0.58, ...fx }));
+        // Central glowing breeze rod + 3 tiered swirling wind rings
+        grp.add(this._entityBox(0.16, 0.86, 0.16, 0x818cf8, 0, 0.72, 0, { emissive: 0x6366f1, emissiveIntensity: 0.35, ...fx }));
+        const breezeRings = [];
+        const ringSpecs = [
+          { y: 0.96, r: 0.42, h: 0.18, op: 0.52, col: 0xe0e7ff },
+          { y: 0.62, r: 0.32, h: 0.18, op: 0.58, col: 0xc7d2fe },
+          { y: 0.28, r: 0.22, h: 0.16, op: 0.64, col: 0xa5b4fc },
+        ];
+        for (const rs of ringSpecs) {
+          const ringGrp = new THREE.Group();
+          ringGrp.position.y = rs.y;
+          const rMat = { transparent: true, opacity: rs.op, depthWrite: false, emissive: 0x818cf8, emissiveIntensity: 0.22, ...fx };
+          const t = 0.07;
+          ringGrp.add(this._entityBox(rs.r * 2, rs.h, t, rs.col, 0, 0, rs.r - t / 2, rMat));
+          ringGrp.add(this._entityBox(rs.r * 2, rs.h, t, rs.col, 0, 0, -rs.r + t / 2, rMat));
+          ringGrp.add(this._entityBox(t, rs.h, rs.r * 2 - t * 2, rs.col, rs.r - t / 2, 0, 0, rMat));
+          ringGrp.add(this._entityBox(t, rs.h, rs.r * 2 - t * 2, rs.col, -rs.r + t / 2, 0, 0, rMat));
+          grp.add(ringGrp);
+          breezeRings.push(ringGrp);
+        }
+        grp.userData.breezeRings = breezeRings;
       } else if (mob === 'guardian') {
         grp.add(this._entityTexBox(
           0.78, 0.78, 0.78,
           ['mob_guardian_body', 'mob_guardian_body', 'mob_guardian_body', 'mob_guardian_body', 'mob_guardian_face', 'mob_guardian_body'],
           0, 0.45, 0, fx,
         ));
+        // 12 authentic Guardian spikes (4 horizontal, 4 upper diagonal, 4 lower diagonal)
+        const spikeDirs = [
+          [1, 0, 1], [-1, 0, 1], [1, 0, -1], [-1, 0, -1],
+          [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
+          [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+        ];
+        const upV = new THREE.Vector3(0, 1, 0);
+        for (const [sx, sy, sz] of spikeDirs) {
+          const dir = new THREE.Vector3(sx, sy, sz).normalize();
+          const sp = this._entityBox(0.09, 0.34, 0.09, 0xd97736, dir.x * 0.48, 0.45 + dir.y * 0.48, dir.z * 0.48, fx);
+          sp.quaternion.setFromUnitVectors(upV, dir);
+          grp.add(sp);
+        }
+        // 3-segment tapering prismarine tail extending toward -Z + broad vertical tail fin
+        grp.add(this._entityTexBox(0.32, 0.32, 0.36, 'mob_guardian_body', 0, 0.45, -0.56, fx));
+        grp.add(this._entityTexBox(0.24, 0.24, 0.32, 'mob_guardian_body', 0, 0.45, -0.88, fx));
+        grp.add(this._entityTexBox(0.16, 0.16, 0.28, 'mob_guardian_body', 0, 0.45, -1.16, fx));
+        grp.add(this._entityBox(0.06, 0.56, 0.34, 0xdd7a32, 0, 0.45, -1.44, fx));
       } else if (mob === 'endermite') {
         grp.add(this._entityTexBox(0.28, 0.18, 0.36, 'mob_endermite_body', 0, 0.10, 0, fx));
         grp.add(this._entityTexBox(0.18, 0.14, 0.20, 'mob_endermite_body', 0, 0.08, -0.24, fx));
@@ -3105,7 +3402,7 @@ export class RedstoneRenderer3D {
       } else if (mob === 'hoglin') {
         for (const lx of [-0.28, 0.28]) {
           for (const lz of [-0.42, 0.42]) {
-            grp.add(this._entityTexBox(0.22, 0.46, 0.22, 'mob_hoglin_body', lx, 0.23, lz, fx));
+            addLimb(this._entityTexBox(0.22, 0.46, 0.22, 'mob_hoglin_body', lx, 0.23, lz, fx), 0.46, (lx * lz > 0) ? 1 : -1, 0.45);
           }
         }
         grp.add(this._entityTexBox(0.86, 0.72, 1.24, 'mob_hoglin_body', 0, 0.80, 0, fx));
@@ -3117,16 +3414,16 @@ export class RedstoneRenderer3D {
         grp.add(this._entityTexBox(0.12, 0.30, 0.12, 'bone_block_side', -0.36, 0.96, 1.06, fx));
         grp.add(this._entityTexBox(0.12, 0.30, 0.12, 'bone_block_side', 0.36, 0.96, 1.06, fx));
       } else if (mob === 'warden') {
-        grp.add(this._entityTexBox(0.38, 1.05, 0.38, 'sculk', -0.26, 0.525, 0, fx));
-        grp.add(this._entityTexBox(0.38, 1.05, 0.38, 'sculk', 0.26, 0.525, 0, fx));
+        addLimb(this._entityTexBox(0.38, 1.05, 0.38, 'sculk', -0.26, 0.525, 0, fx), 1.05, 1, 0.40);
+        addLimb(this._entityTexBox(0.38, 1.05, 0.38, 'sculk', 0.26, 0.525, 0, fx), 1.05, -1, 0.40);
         grp.add(this._entityTexBox(
           0.96, 1.15, 0.58,
           ['sculk', 'sculk', 'sculk', 'sculk', 'mob_warden_body', 'sculk'],
           0, 1.62, 0, fx,
         ));
         // Heavy Warden arms hanging flush beside torso
-        grp.add(this._entityTexBox(0.36, 1.38, 0.36, 'sculk', -0.66, 1.48, 0, fx));
-        grp.add(this._entityTexBox(0.36, 1.38, 0.36, 'sculk', 0.66, 1.48, 0, fx));
+        addLimb(this._entityTexBox(0.36, 1.38, 0.36, 'sculk', -0.66, 1.48, 0, fx), 2.12, -1, 0.34);
+        addLimb(this._entityTexBox(0.36, 1.38, 0.36, 'sculk', 0.66, 1.48, 0, fx), 2.12, 1, 0.34);
         grp.add(this._entityTexBox(
           0.76, 0.72, 0.58,
           ['sculk', 'sculk', 'sculk', 'sculk', 'mob_warden_face', 'sculk'],
@@ -3180,8 +3477,8 @@ export class RedstoneRenderer3D {
         const thin = isSkel ? 0.14 : 0.22;
         const headH = (mob === 'villager' || mob === 'witch') ? 0.56 : 0.48;
         const armX = 0.24 + thin / 2;
-        grp.add(this._entityTexBox(thin, 0.72, thin, legTex, -0.13, 0.36, 0, fx));
-        grp.add(this._entityTexBox(thin, 0.72, thin, legTex, 0.13, 0.36, 0, fx));
+        addLimb(this._entityTexBox(thin, 0.72, thin, legTex, -0.13, 0.36, 0, fx), 0.72, 1, 0.52);
+        addLimb(this._entityTexBox(thin, 0.72, thin, legTex, 0.13, 0.36, 0, fx), 0.72, -1, 0.52);
         grp.add(this._entityTexBox(0.48, 0.72, 0.28, bodyTex, 0, 1.08, 0, isSkel ? { ...fx, side: THREE.DoubleSide, cutout: true } : fx));
         if (mob === 'zombie' || mob === 'drowned' || isSkel) {
           grp.add(this._entityTexBox(thin, thin, 0.68, armTex, -armX, 1.32, 0.26, fx));
@@ -3192,8 +3489,8 @@ export class RedstoneRenderer3D {
           grp.add(this._entityTexBox(0.18, 0.44, 0.20, bodyTex, 0.30, 1.18, 0.04, fx));
           grp.add(this._entityTexBox(0.46, 0.20, 0.22, bodyTex, 0, 1.04, 0.16, fx));
         } else {
-          grp.add(this._entityTexBox(0.20, 0.66, 0.22, armTex, -0.34, 1.10, 0, fx));
-          grp.add(this._entityTexBox(0.20, 0.66, 0.22, armTex, 0.34, 1.10, 0, fx));
+          addLimb(this._entityTexBox(0.20, 0.66, 0.22, armTex, -0.34, 1.10, 0, fx), 1.40, -1, 0.44);
+          addLimb(this._entityTexBox(0.20, 0.66, 0.22, armTex, 0.34, 1.10, 0, fx), 1.40, 1, 0.44);
         }
         grp.add(this._entityTexBox(
           0.48, headH, 0.48,
@@ -3208,6 +3505,7 @@ export class RedstoneRenderer3D {
           grp.add(this._entityBox(0.40, 0.30, 0.40, 0x1d1b24, 0, 2.20, 0, fx));
         }
       }
+      if (swingLimbs.length) grp.userData.swingLimbs = swingLimbs;
       if (fire) {
         // Authentic Minecraft crossed fire_0 flame planes (mob skin stays true green/color!)
         const fireMat = this._makeStdMat('fire_0', 1.0, {
@@ -3252,26 +3550,8 @@ export class RedstoneRenderer3D {
     if (et === 'item_frame' || et === 'glow_item_frame') {
       grp.position.set(ex, ey, ez);
       const isGlow = et === 'glow_item_frame' || !!ent.glow;
-      const fx = isGlow ? { emissive: 0x38bdf8, emissiveIntensity: 0.35 } : {};
-      grp.add(this._entityTexBox(0.75, 0.75, 0.06, 'oak_planks', 0, 0, 0, fx));
-      grp.add(this._entityTexBox(0.62, 0.62, 0.07, 'item_frame_back', 0, 0, 0.01, fx));
-      if (ent.has_item !== false) {
-        const rot = ((ent.rotation | 0) % 8) * (Math.PI / 4);
-        const itemName = String(ent.item || 'diamond').toLowerCase().replace(/^minecraft:/, '');
-        const catIt = getCatalogEntry(itemName);
-        const itemTex = catIt && itemName !== 'redstone' && itemName !== 'bamboo'
-          ? this._catalogSixFaces(itemName, itemName)[0]
-          : `item_${itemName}`;
-        const itemMat = this._makeStdMat(itemTex, 1.0, {
-          cutout: true,
-          side: THREE.DoubleSide,
-          ...fx,
-        });
-        const itemMesh = new THREE.Mesh(this.geoItemFramePlane, itemMat);
-        itemMesh.position.set(0, 0, 0.055);
-        itemMesh.rotation.z = -rot;
-        grp.add(itemMesh);
-      }
+      const frame = this._buildItemFrameAssembly(isGlow, ent.has_item !== false, ent.item || 'diamond', ent.rotation | 0, 1.0);
+      grp.add(frame);
       const f = ent.facing || 'south';
       if (f === 'up') grp.rotation.x = -Math.PI / 2;
       else if (f === 'down') grp.rotation.x = Math.PI / 2;
@@ -3284,16 +3564,17 @@ export class RedstoneRenderer3D {
 
     if (et === 'armor_stand') {
       grp.position.set(ex, ey, ez);
+      grp.rotation.y = -((Number(ent.yaw || 0) * Math.PI) / 180);
       grp.add(this._entityTexBox(0.74, 0.08, 0.74, 'smooth_stone', 0, 0.04, 0));
-      grp.add(this._entityTexBox(0.10, 0.68, 0.10, 'oak_planks', -0.12, 0.42, 0));
-      grp.add(this._entityTexBox(0.10, 0.68, 0.10, 'oak_planks', 0.12, 0.42, 0));
-      grp.add(this._entityTexBox(0.46, 0.12, 0.14, 'oak_planks', 0, 0.80, 0));
-      grp.add(this._entityTexBox(0.10, 0.56, 0.10, 'oak_planks', -0.12, 1.12, 0));
-      grp.add(this._entityTexBox(0.10, 0.56, 0.10, 'oak_planks', 0.12, 1.12, 0));
-      grp.add(this._entityTexBox(0.78, 0.12, 0.14, 'oak_planks', 0, 1.44, 0));
-      grp.add(this._entityTexBox(0.10, 0.62, 0.10, 'oak_planks', -0.34, 1.12, 0));
-      grp.add(this._entityTexBox(0.10, 0.62, 0.10, 'oak_planks', 0.34, 1.12, 0));
-      grp.add(this._entityTexBox(0.14, 0.44, 0.14, 'oak_planks', 0, 1.72, 0));
+      grp.add(this._entityTexBox(0.10, 0.68, 0.10, 'armor_stand_wood', -0.12, 0.42, 0));
+      grp.add(this._entityTexBox(0.10, 0.68, 0.10, 'armor_stand_wood', 0.12, 0.42, 0));
+      grp.add(this._entityTexBox(0.46, 0.12, 0.14, 'armor_stand_wood', 0, 0.80, 0));
+      grp.add(this._entityTexBox(0.10, 0.56, 0.10, 'armor_stand_wood', -0.12, 1.12, 0));
+      grp.add(this._entityTexBox(0.10, 0.56, 0.10, 'armor_stand_wood', 0.12, 1.12, 0));
+      grp.add(this._entityTexBox(0.78, 0.12, 0.14, 'armor_stand_wood', 0, 1.44, 0));
+      grp.add(this._entityTexBox(0.10, 0.62, 0.10, 'armor_stand_wood', -0.34, 1.12, 0));
+      grp.add(this._entityTexBox(0.10, 0.62, 0.10, 'armor_stand_wood', 0.34, 1.12, 0));
+      grp.add(this._entityTexBox(0.14, 0.44, 0.14, 'armor_stand_wood', 0, 1.72, 0));
       return grp;
     }
 
@@ -3331,6 +3612,46 @@ export class RedstoneRenderer3D {
 
     grp.position.set(ex, ey + 0.28, ez);
     grp.add(this._entityBox(0.28, 0.28, 0.28, 0x94a3b8, 0, 0, 0));
+    return grp;
+  }
+
+  _buildItemFrameAssembly(isGlow, hasItem, itemName = 'diamond', rotSteps = 0, opacity = 1.0) {
+    const grp = new THREE.Group();
+    const fx = isGlow ? { emissive: 0x38bdf8, emissiveIntensity: 0.35 } : {};
+    const barTex = 'birch_planks';
+    const barFaces = {
+      up: { tex: barTex, opts: fx }, down: { tex: barTex, opts: fx },
+      north: { tex: barTex, opts: fx }, south: { tex: barTex, opts: fx },
+      east: { tex: barTex, opts: fx }, west: { tex: barTex, opts: fx },
+    };
+    const backTex = isGlow ? 'glow_item_frame_back' : 'item_frame_back';
+    // 4-bar recessed birch outer border [2..14, 2..14, 7.5..8.5] centered around z=0!
+    grp.add(this._makeMcElem([2, 13, 7.5], [14, 14, 8.5], barFaces, opacity));
+    grp.add(this._makeMcElem([2, 2, 7.5], [14, 3, 8.5], barFaces, opacity));
+    grp.add(this._makeMcElem([2, 3, 7.5], [3, 13, 8.5], barFaces, opacity));
+    grp.add(this._makeMcElem([13, 3, 7.5], [14, 13, 8.5], barFaces, opacity));
+    // Recessed leather / map backing [3..13, 3..13, 7.5..8.0]
+    grp.add(this._makeMcElem([3, 3, 7.5], [13, 13, 8.0], {
+      south: { tex: backTex, uv: [3, 3, 13, 13], opts: fx },
+      north: { tex: barTex, uv: [3, 3, 13, 13], opts: fx },
+    }, opacity));
+    if (hasItem) {
+      const rot = (((rotSteps | 0) % 8) + 8) % 8 * (Math.PI / 4);
+      const clean = String(itemName || 'diamond').toLowerCase().replace(/^minecraft:/, '');
+      const catIt = getCatalogEntry(clean);
+      const itemTex = catIt && clean !== 'redstone' && clean !== 'bamboo' && clean !== 'item_frame' && clean !== 'glow_item_frame'
+        ? this._catalogSixFaces(clean, clean)[0]
+        : `item_${clean}`;
+      const itemMat = this._makeStdMat(itemTex, opacity, {
+        cutout: true,
+        side: THREE.DoubleSide,
+        ...fx,
+      });
+      const itemMesh = new THREE.Mesh(this.geoItemFramePlane, itemMat);
+      itemMesh.position.set(0, 0, 0.045);
+      itemMesh.rotation.z = -rot;
+      grp.add(itemMesh);
+    }
     return grp;
   }
 
@@ -3500,6 +3821,10 @@ export class RedstoneRenderer3D {
       const wire = new THREE.LineSegments(this.geoCausalRingEdges, this._b36WireMat);
       mover.add(wire);
       grp.add(mover);
+      grp.userData.b36Mover = mover;
+      grp.userData.b36Dv = dv;
+      grp.userData.b36PrevOffset = offset;
+      grp.userData.b36CurOffset = offset;
       return grp;
     }
 
@@ -3709,7 +4034,7 @@ export class RedstoneRenderer3D {
       return grp;
     }
 
-    // 5. Lever (Floor, Ceiling, Wall — pixel-exact _makeMcElem cobblestone base + wood handle)
+    // 5. Lever (Floor, Ceiling, Wall — pixel-exact _makeMcElem cobblestone base + in-place rotatable handle pivot!)
     if (t === 'lever') {
       const grp = new THREE.Group();
       const pivot = new THREE.Group();
@@ -3724,32 +4049,42 @@ export class RedstoneRenderer3D {
         east: { tex: 'torch_wood' }, west: { tex: 'torch_wood' },
       };
       pivot.add(this._makeMcElem([5, 0, 4], [11, 3, 12], cobbleFaces, opacity));
-      const tiltDeg = (b.powered || b.props?.powered === 'true') ? 45 : -45;
-      pivot.add(this._makeMcElem([7, 1, 7], [9, 11, 9], stickFaces, opacity, { angle: tiltDeg, axis: 'x', origin: [8, 2, 8] }));
+      const handlePivot = new THREE.Group();
+      handlePivot.position.set(0, -0.375, 0);
+      const stickMesh = this._makeMcElem([7, 7, 7], [9, 17, 9], stickFaces, opacity);
+      stickMesh.position.set(0, 0, 0);
+      handlePivot.add(stickMesh);
+      handlePivot.rotation.x = (b.powered || b.props?.powered === 'true') ? Math.PI / 4 : -Math.PI / 4;
+      pivot.add(handlePivot);
 
       const opp = { north: 'south', south: 'north', east: 'west', west: 'east' };
       const att = b.attached || (b.props?.face === 'ceiling' ? 'up' : (b.props?.face === 'wall' ? (opp[b.props?.facing] || 'north') : 'down'));
       this._applyAttachPivot(pivot, att, b.props?.facing || null);
       grp.add(pivot);
+      grp.userData.leverHandlePivot = handlePivot;
       return grp;
     }
 
-    // 6. Button (pixel-exact _makeMcElem!)
+    // 6. Button (pixel-exact _makeMcElem with in-place press scaling!)
     if (t === 'button') {
       const grp = new THREE.Group();
-      const hPx = (b.powered || b.props?.powered === 'true') ? 1 : 2;
       const bTex = b.wood ? 'oak_planks' : 'stone';
-      const mesh = this._makeMcElem([5, 0, 6], [11, hPx, 10], {
+      const btnPivot = new THREE.Group();
+      btnPivot.position.set(0, -0.5, 0);
+      const mesh = this._makeMcElem([5, 8, 6], [11, 10, 10], {
         up: { tex: bTex }, down: { tex: bTex },
         north: { tex: bTex }, south: { tex: bTex },
         east: { tex: bTex }, west: { tex: bTex },
       }, opacity);
+      btnPivot.add(mesh);
+      btnPivot.scale.y = (b.powered || b.props?.powered === 'true') ? 0.5 : 1.0;
       const pivot = new THREE.Group();
-      pivot.add(mesh);
+      pivot.add(btnPivot);
       const opp = { north: 'south', south: 'north', east: 'west', west: 'east' };
       const att = b.attached || (b.props?.face === 'ceiling' ? 'up' : (b.props?.face === 'wall' ? (opp[b.props?.facing] || 'north') : 'down'));
       this._applyAttachPivot(pivot, att, b.props?.facing || null);
       grp.add(pivot);
+      grp.userData.buttonMesh = btnPivot;
       return grp;
     }
 
@@ -3796,11 +4131,11 @@ export class RedstoneRenderer3D {
       else { delete spFaces.up; }
       grp.add(this._makeMcElem(spFrom, spTo, spFaces, opacity));
 
-      if (b.locked) {
-        const ring = new THREE.LineSegments(this.geoHopperLockEdges, this._hopperLockMat);
-        ring.position.y = 0.3125;
-        grp.add(ring);
-      }
+      const ring = new THREE.LineSegments(this.geoHopperLockEdges, this._hopperLockMat);
+      ring.position.y = 0.3125;
+      ring.visible = !!b.locked;
+      grp.add(ring);
+      grp.userData.hopperLockRing = ring;
       return grp;
     }
 
@@ -4039,26 +4374,53 @@ export class RedstoneRenderer3D {
         return grp;
       }
 
-      // 14b. Authentic 14x14x14 3D Chest / Trapped Chest / Ender Chest / Copper Chest with Protruding 3D Latch!
+      // 14b. Authentic Single & Seamless Double 3D Chest / Trapped Chest / Ender Chest / Copper Chest!
       if (ck === 'chest' || ck === 'trapped_chest' || ck === 'ender_chest' || ck === 'copper_chest') {
         const grp = new THREE.Group();
+        const cf = facing || 'south';
         const pfx = ck === 'ender_chest' ? 'ender_chest' : (ck === 'trapped_chest' ? 'trapped_chest' : (ck === 'copper_chest' ? 'copper_chest' : 'chest'));
-        grp.add(this._makeMcElem([1, 0, 1], [15, 14, 15], {
+        let chestType = props.type || 'single';
+        if (ck !== 'ender_chest' && chestType === 'single' && posLookup) {
+          this._usedNeighbor = true;
+          // Local +X (CW from facing) -> 'left' extends to x=16; local -X (CCW) -> 'right' extends to x=0
+          const cwMap = { north: [1, 0], south: [-1, 0], east: [0, 1], west: [0, -1] };
+          const [cdx, cdz] = cwMap[cf] || [-1, 0];
+          const isMatch = (nx, nz) => {
+            const nb = posLookup.get(posKey(nx, by, nz));
+            if (!nb) return false;
+            const nck = nb.type === 'container' ? (nb.kind || 'barrel') : nb.type;
+            if (nck !== ck) return false;
+            return (nb.facing || nb.props?.facing || 'south') === cf;
+          };
+          if (isMatch(bx + cdx, bz + cdz)) chestType = 'left';
+          else if (isMatch(bx - cdx, bz - cdz)) chestType = 'right';
+        }
+        const x0 = chestType === 'right' ? 0 : 1;
+        const x1 = chestType === 'left' ? 16 : 15;
+        const bodyFaces = {
           north: { tex: `${pfx}_front`, uv: [0, 0, 16, 16] },
           south: { tex: `${pfx}_side`, uv: [0, 0, 16, 16] },
           east:  { tex: `${pfx}_side`, uv: [0, 0, 16, 16] },
           west:  { tex: `${pfx}_side`, uv: [0, 0, 16, 16] },
           up:    { tex: `${pfx}_top`, uv: [0, 0, 16, 16] },
           down:  { tex: `${pfx}_bottom`, uv: [0, 0, 16, 16] },
-        }, opacity));
-        grp.add(this._makeMcElem([7, 7, 0], [9, 11, 1], {
+        };
+        if (chestType === 'left') delete bodyFaces.east;
+        if (chestType === 'right') delete bodyFaces.west;
+        grp.add(this._makeMcElem([x0, 0, 1], [x1, 14, 15], bodyFaces, opacity));
+        const lx0 = chestType === 'left' ? 15 : (chestType === 'right' ? 0 : 7);
+        const lx1 = chestType === 'left' ? 16 : (chestType === 'right' ? 1 : 9);
+        const latchFaces = {
           north: { tex: `${pfx}_latch`, uv: [0, 0, 16, 16] },
           east:  { tex: `${pfx}_latch`, uv: [0, 0, 16, 16] },
           west:  { tex: `${pfx}_latch`, uv: [0, 0, 16, 16] },
           up:    { tex: `${pfx}_latch`, uv: [0, 0, 16, 16] },
           down:  { tex: `${pfx}_latch`, uv: [0, 0, 16, 16] },
-        }, opacity));
-        grp.rotation.y = FACING_NORTH_YAW[facing || 'south'] ?? Math.PI;
+        };
+        if (chestType === 'left') delete latchFaces.east;
+        if (chestType === 'right') delete latchFaces.west;
+        grp.add(this._makeMcElem([lx0, 7, 0], [lx1, 11, 1], latchFaces, opacity));
+        grp.rotation.y = FACING_NORTH_YAW[cf] ?? Math.PI;
         return grp;
       }
 
@@ -4277,31 +4639,26 @@ export class RedstoneRenderer3D {
       const texKey = (props._mc_id || (t === 'trapdoor' ? 'oak_trapdoor' : t)).replace(/^waxed_/, '');
       const isOpen = !!b.open || props.open === 'true';
       const isTop = props.half === 'top';
-      let mesh;
-      if (isOpen) {
-        // Open trapdoor stands vertically flush against the back (+Z) face (north-facing opens at south edge)
-        mesh = this._makeMcElem([0, 0, 13], [16, 16, 16], {
-          north: { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
-          south: { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
-          east:  { tex: texKey, uv: [13, 0, 16, 16], opts: { cutout: true } },
-          west:  { tex: texKey, uv: [0, 0, 3, 16], opts: { cutout: true } },
-          up:    { tex: texKey, uv: [0, 13, 16, 16], opts: { cutout: true } },
-          down:  { tex: texKey, uv: [0, 0, 16, 3], opts: { cutout: true } },
-        }, opacity);
-      } else {
-        const y0 = isTop ? 13 : 0;
-        const y1 = isTop ? 16 : 3;
-        mesh = this._makeMcElem([0, y0, 0], [16, y1, 16], {
-          up:    { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
-          down:  { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
-          north: { tex: texKey, uv: [0, 0, 16, 3], opts: { cutout: true } },
-          south: { tex: texKey, uv: [0, 13, 16, 16], opts: { cutout: true } },
-          east:  { tex: texKey, uv: [13, 0, 16, 16], rot: 90, opts: { cutout: true } },
-          west:  { tex: texKey, uv: [0, 0, 3, 16], rot: 270, opts: { cutout: true } },
-        }, opacity);
-      }
-      grp.add(mesh);
+      // Hinge pivot at (y = 1.5px or 14.5px, z = 14.5px): rotating ±90° swings cleanly into [0,0,13]->[16,16,16] in-place!
+      const hinge = new THREE.Group();
+      const hy = isTop ? 0.40625 : -0.40625;
+      hinge.position.set(0, hy, 0.40625);
+      const y0 = isTop ? 13 : 0;
+      const y1 = isTop ? 16 : 3;
+      const mesh = this._makeMcElem([0, y0, 0], [16, y1, 16], {
+        up:    { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
+        down:  { tex: texKey, uv: [0, 0, 16, 16], opts: { cutout: true } },
+        north: { tex: texKey, uv: [0, 0, 16, 3], opts: { cutout: true } },
+        south: { tex: texKey, uv: [0, 13, 16, 16], opts: { cutout: true } },
+        east:  { tex: texKey, uv: [13, 0, 16, 16], rot: 90, opts: { cutout: true } },
+        west:  { tex: texKey, uv: [0, 0, 3, 16], rot: 270, opts: { cutout: true } },
+      }, opacity);
+      mesh.position.set(0, -hy, -0.40625);
+      hinge.add(mesh);
+      hinge.rotation.x = isOpen ? (isTop ? -Math.PI / 2 : Math.PI / 2) : 0;
+      grp.add(hinge);
       grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
+      grp.userData.trapdoorHinge = hinge;
       return grp;
     }
     if (t === 'iron_door' || t === 'oak_door' || t.endsWith('_door')) {
@@ -4313,33 +4670,25 @@ export class RedstoneRenderer3D {
       const isOpen = !!b.open || props.open === 'true';
       const isRight = props.hinge === 'right';
       const co = { cutout: true };
-      let mesh;
-      if (isOpen) {
-        const from = isRight ? [13, 0, 0] : [0, 0, 0];
-        const to = isRight ? [16, 16, 16] : [3, 16, 16];
-        const faceUv = isRight ? [16, 0, 0, 16] : [0, 0, 16, 16];
-        mesh = this._makeMcElem(from, to, {
-          east:  { tex: texKey, uv: faceUv, opts: co },
-          west:  { tex: texKey, uv: faceUv, opts: co },
-          north: { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-          south: { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-          up:    { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-          down:  { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-        }, opacity);
-      } else {
-        // Closed door sits flush on the south edge [0,0,13]->[16,16,16] for facing=north
-        const faceUv = isRight ? [16, 0, 0, 16] : [0, 0, 16, 16];
-        mesh = this._makeMcElem([0, 0, 13], [16, 16, 16], {
-          north: { tex: texKey, uv: faceUv, opts: co },
-          south: { tex: texKey, uv: faceUv, opts: co },
-          east:  { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-          west:  { tex: texKey, uv: [0, 0, 3, 16], opts: co },
-          up:    { tex: texKey, uv: [0, 0, 16, 3], opts: co },
-          down:  { tex: texKey, uv: [0, 13, 16, 16], opts: co },
-        }, opacity);
-      }
-      grp.add(mesh);
+      const faceUv = isRight ? [16, 0, 0, 16] : [0, 0, 16, 16];
+      // Corner hinge pivot at (x = 1.5px or 14.5px, z = 14.5px): swings ±90° in-place without rebuilding geometry!
+      const hinge = new THREE.Group();
+      const hx = isRight ? 0.40625 : -0.40625;
+      hinge.position.set(hx, 0, 0.40625);
+      const mesh = this._makeMcElem([0, 0, 13], [16, 16, 16], {
+        north: { tex: texKey, uv: faceUv, opts: co },
+        south: { tex: texKey, uv: faceUv, opts: co },
+        east:  { tex: texKey, uv: [0, 0, 3, 16], opts: co },
+        west:  { tex: texKey, uv: [0, 0, 3, 16], opts: co },
+        up:    { tex: texKey, uv: [0, 0, 16, 3], opts: co },
+        down:  { tex: texKey, uv: [0, 13, 16, 16], opts: co },
+      }, opacity);
+      mesh.position.set(-hx, 0, -0.40625);
+      hinge.add(mesh);
+      hinge.rotation.y = isOpen ? (isRight ? -Math.PI / 2 : Math.PI / 2) : 0;
+      grp.add(hinge);
       grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
+      grp.userData.doorHinge = hinge;
       return grp;
     }
     if (t === 'oak_fence_gate' || t.endsWith('_fence_gate')) {
@@ -5199,30 +5548,68 @@ export class RedstoneRenderer3D {
     }
     if (shape === 'button') {
       const grp = new THREE.Group();
-      const hPx = (b.powered || props.powered === 'true') ? 1 : 2;
       const bTex = faces[0];
-      const mesh = this._makeMcElem([5, 0, 6], [11, hPx, 10], {
+      const btnPivot = new THREE.Group();
+      btnPivot.position.set(0, -0.5, 0);
+      const mesh = this._makeMcElem([5, 8, 6], [11, 10, 10], {
         up: { tex: bTex }, down: { tex: bTex },
         north: { tex: bTex }, south: { tex: bTex },
         east: { tex: bTex }, west: { tex: bTex },
       }, opacity);
+      btnPivot.add(mesh);
+      btnPivot.scale.y = (b.powered || props.powered === 'true') ? 0.5 : 1.0;
       const pivot = new THREE.Group();
-      pivot.add(mesh);
+      pivot.add(btnPivot);
       const opp = { north: 'south', south: 'north', east: 'west', west: 'east' };
       const att = b.attached || (props.face === 'ceiling' ? 'up' : (props.face === 'wall' ? (opp[props.facing] || 'north') : 'down'));
       this._applyAttachPivot(pivot, att, props.facing || null);
       grp.add(pivot);
+      grp.userData.buttonMesh = btnPivot;
+      return grp;
+    }
+    if (shape === 'item_frame' || blockId === 'item_frame' || blockId === 'glow_item_frame') {
+      const grp = new THREE.Group();
+      const isGlow = blockId === 'glow_item_frame';
+      const hasItem = props.item !== undefined || props.has_item === 'true';
+      const frame = this._buildItemFrameAssembly(isGlow, hasItem, props.item || 'diamond', Number(props.rotation || 0), opacity);
+      frame.position.set(0, 0, -0.46875);
+      grp.add(frame);
+      const f = b.facing || props.facing || 'south';
+      if (f === 'up') grp.rotation.x = -Math.PI / 2;
+      else if (f === 'down') grp.rotation.x = Math.PI / 2;
+      else if (f === 'north') grp.rotation.y = Math.PI;
+      else if (f === 'east') grp.rotation.y = Math.PI / 2;
+      else if (f === 'west') grp.rotation.y = -Math.PI / 2;
+      else grp.rotation.y = 0;
       return grp;
     }
     if (shape === 'enchanting_table') {
-      return this._makeMcElem([0, 0, 0], [16, 12, 16], {
+      const grp = new THREE.Group();
+      grp.add(this._makeMcElem([0, 0, 0], [16, 12, 16], {
         up:    { tex: 'enchanting_table_top', uv: [0, 0, 16, 16] },
         down:  { tex: 'enchanting_table_bottom', uv: [0, 0, 16, 16] },
         north: { tex: 'enchanting_table_side', uv: [0, 4, 16, 16] },
         south: { tex: 'enchanting_table_side', uv: [0, 4, 16, 16] },
         east:  { tex: 'enchanting_table_side', uv: [0, 4, 16, 16] },
         west:  { tex: 'enchanting_table_side', uv: [0, 4, 16, 16] },
-      }, opacity);
+      }, opacity));
+      // Iconic floating open crimson & parchment spellbook hovering above the enchanting table!
+      const bookGrp = new THREE.Group();
+      bookGrp.position.set(0, 0.56, 0);
+      bookGrp.rotation.set(0.32, Math.PI / 4, 0);
+      const coverMat = this._makeColorMat(0x7c1d18, { roughness: 0.82, transparent: opacity < 0.99, opacity });
+      const goldMat = this._makeColorMat(0xe6b834, { roughness: 0.45, transparent: opacity < 0.99, opacity });
+      const pageMat = this._makeColorMat(0xf4ead2, { roughness: 0.9, transparent: opacity < 0.99, opacity });
+      const spine = new THREE.Mesh(this.geoCube, coverMat); spine.scale.set(0.06, 0.04, 0.44);
+      const lCov = new THREE.Mesh(this.geoCube, coverMat); lCov.scale.set(0.28, 0.025, 0.44); lCov.position.set(-0.15, 0.03, 0); lCov.rotation.z = -0.22;
+      const rCov = new THREE.Mesh(this.geoCube, coverMat); rCov.scale.set(0.28, 0.025, 0.44); rCov.position.set(0.15, 0.03, 0); rCov.rotation.z = 0.22;
+      const lTrim = new THREE.Mesh(this.geoCube, goldMat); lTrim.scale.set(0.26, 0.012, 0.42); lTrim.position.set(-0.15, 0.02, 0); lTrim.rotation.z = -0.22;
+      const rTrim = new THREE.Mesh(this.geoCube, goldMat); rTrim.scale.set(0.26, 0.012, 0.42); rTrim.position.set(0.15, 0.02, 0); rTrim.rotation.z = 0.22;
+      const lPg = new THREE.Mesh(this.geoCube, pageMat); lPg.scale.set(0.24, 0.04, 0.38); lPg.position.set(-0.135, 0.055, 0); lPg.rotation.z = -0.22;
+      const rPg = new THREE.Mesh(this.geoCube, pageMat); rPg.scale.set(0.24, 0.04, 0.38); rPg.position.set(0.135, 0.055, 0); rPg.rotation.z = 0.22;
+      bookGrp.add(spine, lCov, rCov, lTrim, rTrim, lPg, rPg);
+      grp.add(bookGrp);
+      return grp;
     }
     if (shape === 'stonecutter') {
       const grp = new THREE.Group();
@@ -5281,8 +5668,9 @@ export class RedstoneRenderer3D {
       return grp;
     }
     if (shape === 'short_cube') {
+      const topTex = (blockId === 'farmland' && Number(props.moisture ?? 0) > 0) ? 'farmland_moist' : faces[2];
       return this._makeMcElem([0, 0, 0], [16, 15, 16], {
-        up:    { tex: faces[2], uv: [0, 0, 16, 16] },
+        up:    { tex: topTex, uv: [0, 0, 16, 16] },
         down:  { tex: faces[3], uv: [0, 0, 16, 16] },
         north: { tex: faces[5], uv: [0, 1, 16, 16] },
         south: { tex: faces[4], uv: [0, 1, 16, 16] },
@@ -5357,7 +5745,8 @@ export class RedstoneRenderer3D {
     }
     if (shape === 'grindstone') {
       const grp = new THREE.Group();
-      grp.add(this._makeMcElem([4, 4, 2], [12, 16, 14], {
+      const inner = new THREE.Group();
+      inner.add(this._makeMcElem([4, 4, 2], [12, 16, 14], {
         up:    { tex: 'grindstone_round', uv: [0, 0, 8, 12] },
         down:  { tex: 'grindstone_round', uv: [0, 0, 8, 12] },
         north: { tex: 'grindstone_round', uv: [0, 0, 8, 12] },
@@ -5365,13 +5754,25 @@ export class RedstoneRenderer3D {
         east:  { tex: 'grindstone_side',  uv: [0, 0, 12, 12] },
         west:  { tex: 'grindstone_side',  uv: [0, 0, 12, 12] },
       }, opacity));
-      const woodMat = this._makeStdMat('dark_oak_planks', opacity);
-      for (const sx of [-0.3125, 0.3125]) {
-        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.125, 0.44, 0.25), woodMat);
-        leg.geometry.userData.disposeGeo = true; leg.position.set(sx, -0.28, 0); leg.castShadow = true;
-        grp.add(leg);
-      }
-      grp.rotation.y = FACING_NORTH_YAW[props.facing || 'north'] ?? 0;
+      const woodFaces = {
+        up: { tex: 'dark_oak_planks' }, down: { tex: 'dark_oak_planks' },
+        north: { tex: 'dark_oak_planks' }, south: { tex: 'dark_oak_planks' },
+        east: { tex: 'dark_oak_planks' }, west: { tex: 'dark_oak_planks' },
+      };
+      const stoneFaces = {
+        up: { tex: 'stone' }, down: { tex: 'stone' },
+        north: { tex: 'stone' }, south: { tex: 'stone' },
+        east: { tex: 'stone' }, west: { tex: 'stone' },
+      };
+      inner.add(this._makeMcElem([2, 0, 6], [4, 7, 10], stoneFaces, opacity));
+      inner.add(this._makeMcElem([12, 0, 6], [14, 7, 10], stoneFaces, opacity));
+      inner.add(this._makeMcElem([2, 7, 6], [4, 12, 10], woodFaces, opacity));
+      inner.add(this._makeMcElem([12, 7, 6], [14, 12, 10], woodFaces, opacity));
+      const face = props.face || 'floor';
+      if (face === 'ceiling') inner.rotation.x = Math.PI;
+      else if (face === 'wall') inner.rotation.x = Math.PI / 2;
+      grp.add(inner);
+      grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
       return grp;
     }
     if (shape === 'bell') {
@@ -5396,28 +5797,40 @@ export class RedstoneRenderer3D {
       };
       grp.add(this._makeMcElem([5, 4.5, 5], [11, 11.5, 11], bellFaces, opacity));
       grp.add(this._makeMcElem([4, 2.5, 4], [12, 4.5, 12], bellFaces, opacity));
-      grp.add(this._makeMcElem([0, 11.5, 7], [16, 13.5, 9], woodFaces, opacity));
-      grp.add(this._makeMcElem([0, 0, 6.5], [2.5, 13.5, 9.5], stoneFaces, opacity));
-      grp.add(this._makeMcElem([13.5, 0, 6.5], [16, 13.5, 9.5], stoneFaces, opacity));
+      const att = props.attachment || 'floor';
+      if (att === 'ceiling') {
+        grp.add(this._makeMcElem([7, 11.5, 7], [9, 16, 9], woodFaces, opacity));
+      } else if (att === 'single_wall') {
+        grp.add(this._makeMcElem([0, 11.5, 7], [13, 13.5, 9], woodFaces, opacity));
+      } else if (att === 'double_wall') {
+        grp.add(this._makeMcElem([0, 11.5, 7], [16, 13.5, 9], woodFaces, opacity));
+      } else {
+        grp.add(this._makeMcElem([0, 11.5, 7], [16, 13.5, 9], woodFaces, opacity));
+        grp.add(this._makeMcElem([0, 0, 6.5], [2.5, 13.5, 9.5], stoneFaces, opacity));
+        grp.add(this._makeMcElem([13.5, 0, 6.5], [16, 13.5, 9.5], stoneFaces, opacity));
+      }
       grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
       return grp;
     }
     if (shape === 'camp') {
       const grp = new THREE.Group();
       const isSoul = blockId.includes('soul');
+      const isLit = props.lit !== 'false' && b.lit !== false;
+      const logTex = isLit ? (isSoul ? 'soul_campfire_log_lit' : 'campfire_log_lit') : 'campfire_log';
+      const emberOpts = isLit ? { emissive: isSoul ? 0x06b6d4 : 0xea580c, emissiveIntensity: 0.28 } : {};
       const xLogFaces = {
-        up:    { tex: 'campfire_log', uv: [0, 0, 16, 4] },
+        up:    { tex: logTex, uv: [0, 0, 16, 4], opts: emberOpts },
         down:  { tex: 'campfire_log', uv: [0, 0, 16, 4] },
-        north: { tex: 'campfire_log', uv: [0, 0, 16, 4] },
-        south: { tex: 'campfire_log', uv: [0, 0, 16, 4] },
+        north: { tex: logTex, uv: [0, 0, 16, 4], opts: emberOpts },
+        south: { tex: logTex, uv: [0, 0, 16, 4], opts: emberOpts },
         east:  { tex: 'campfire_log', uv: [0, 4, 4, 8] },
         west:  { tex: 'campfire_log', uv: [0, 4, 4, 8] },
       };
       const zLogFaces = {
-        up:    { tex: 'campfire_log', uv: [0, 0, 16, 4], rot: 90 },
+        up:    { tex: logTex, uv: [0, 0, 16, 4], rot: 90, opts: emberOpts },
         down:  { tex: 'campfire_log', uv: [0, 0, 16, 4], rot: 90 },
-        east:  { tex: 'campfire_log', uv: [0, 0, 16, 4] },
-        west:  { tex: 'campfire_log', uv: [0, 0, 16, 4] },
+        east:  { tex: logTex, uv: [0, 0, 16, 4], opts: emberOpts },
+        west:  { tex: logTex, uv: [0, 0, 16, 4], opts: emberOpts },
         north: { tex: 'campfire_log', uv: [0, 4, 4, 8] },
         south: { tex: 'campfire_log', uv: [0, 4, 4, 8] },
       };
@@ -5425,87 +5838,228 @@ export class RedstoneRenderer3D {
       grp.add(this._makeMcElem([0, 0, 11], [16, 4, 15], xLogFaces, opacity));
       grp.add(this._makeMcElem([1, 3, 0], [5, 7, 16], zLogFaces, opacity));
       grp.add(this._makeMcElem([11, 3, 0], [15, 7, 16], zLogFaces, opacity));
-      if (props.lit !== 'false') {
+      if (isLit) {
         const fireMat = this._makeStdMat(isSoul ? 'soul_campfire_fire' : 'campfire_fire', opacity, {
           cutout: true, side: THREE.DoubleSide,
           emissive: isSoul ? 0x22d3ee : 0xff7b1c, emissiveIntensity: 0.7,
         });
         for (const ang of [Math.PI / 4, -Math.PI / 4]) {
-          const fg = new THREE.PlaneGeometry(0.75, 0.78); fg.userData.disposeGeo = true;
-          const fm = new THREE.Mesh(fg, fireMat); fm.position.y = 0.08; fm.rotation.y = ang; grp.add(fm);
+          const fm = new THREE.Mesh(this.geoFirePlane, fireMat);
+          fm.scale.set(0.76, 0.78, 1);
+          fm.position.y = 0.08;
+          fm.rotation.y = ang;
+          grp.add(fm);
         }
       }
+      grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
       return grp;
     }
     if (shape === 'sign') {
       const grp = new THREE.Group();
       const isBanner = blockId.endsWith('_banner');
+      const isWall = blockId.includes('wall_');
+      const isHanging = blockId.includes('hanging_sign');
+      const wTex = faces[0] || 'oak_planks';
+      const wFaces = {
+        up: { tex: wTex }, down: { tex: wTex },
+        north: { tex: wTex }, south: { tex: wTex },
+        east: { tex: wTex }, west: { tex: wTex },
+      };
       if (isBanner) {
         const col = blockId.replace(/_wall_banner$/, '').replace(/_banner$/, '');
-        const clothMat = this._makeStdMat(`${col}_wool`, opacity);
-        const pole = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.96, 0.10), this._makeStdMat('oak_planks', opacity));
-        pole.geometry.userData.disposeGeo = true; pole.position.set(0, -0.02, -0.06);
-        const cloth = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.92, 0.06), clothMat);
-        cloth.geometry.userData.disposeGeo = true; cloth.position.set(0, 0.02, 0.04); cloth.castShadow = true;
-        grp.add(pole, cloth);
-      } else if (blockId.includes('wall_')) {
-        const mat = this._makeStdMat(faces[0], opacity);
-        const board = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.44, 0.09), mat);
-        board.geometry.userData.disposeGeo = true; board.position.set(0, 0.0, 0.44); board.castShadow = true;
-        grp.add(board);
+        const cTex = `${col}_wool`;
+        const cFaces = {
+          up: { tex: cTex }, down: { tex: cTex },
+          north: { tex: cTex }, south: { tex: cTex },
+          east: { tex: cTex }, west: { tex: cTex },
+        };
+        const oakFaces = {
+          up: { tex: 'oak_planks' }, down: { tex: 'oak_planks' },
+          north: { tex: 'oak_planks' }, south: { tex: 'oak_planks' },
+          east: { tex: 'oak_planks' }, west: { tex: 'oak_planks' },
+        };
+        if (isWall) {
+          grp.add(this._makeMcElem([1, 12.5, 13.5], [15, 14.5, 15.5], oakFaces, opacity));
+          grp.add(this._makeMcElem([1.5, 0, 14], [14.5, 13.5, 15], cFaces, opacity));
+        } else {
+          grp.add(this._makeMcElem([7.2, 0, 7.2], [8.8, 16, 8.8], oakFaces, opacity));
+          grp.add(this._makeMcElem([1, 14, 7.2], [15, 15.6, 8.8], oakFaces, opacity));
+          grp.add(this._makeMcElem([1.5, 2, 8.8], [14.5, 14.8, 9.8], cFaces, opacity));
+        }
+      } else if (isHanging) {
+        const chainFaces = {
+          up: { tex: 'iron_block' }, down: { tex: 'iron_block' },
+          north: { tex: 'iron_block' }, south: { tex: 'iron_block' },
+          east: { tex: 'iron_block' }, west: { tex: 'iron_block' },
+        };
+        // Suspended wooden board [1..15, 0..10, 7..9]
+        grp.add(this._makeMcElem([1, 0, 7], [15, 10, 9], wFaces, opacity));
+        if (isWall) {
+          // Horizontal wall support bar + twin short chains
+          grp.add(this._makeMcElem([0, 14, 6], [16, 16, 10], wFaces, opacity));
+          grp.add(this._makeMcElem([2.5, 10, 7.4], [3.7, 14, 8.6], chainFaces, opacity));
+          grp.add(this._makeMcElem([12.3, 10, 7.4], [13.5, 14, 8.6], chainFaces, opacity));
+        } else if (props.attached === 'true') {
+          // V-converging chains meeting at ceiling center (8, 16, 8)
+          grp.add(this._makeMcElem([5.2, 10, 7.4], [6.4, 16, 8.6], chainFaces, opacity, { angle: -24, axis: 'z', origin: [8, 16, 8] }));
+          grp.add(this._makeMcElem([9.6, 10, 7.4], [10.8, 16, 8.6], chainFaces, opacity, { angle: 24, axis: 'z', origin: [8, 16, 8] }));
+        } else {
+          // Twin vertical ceiling chains
+          grp.add(this._makeMcElem([2.5, 10, 7.4], [3.7, 16, 8.6], chainFaces, opacity));
+          grp.add(this._makeMcElem([12.3, 10, 7.4], [13.5, 16, 8.6], chainFaces, opacity));
+        }
+      } else if (isWall) {
+        grp.add(this._makeMcElem([1, 4.5, 14], [15, 11.5, 15.8], wFaces, opacity));
       } else {
-        const mat = this._makeStdMat(faces[0], opacity);
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.56, 0.11), mat);
-        post.geometry.userData.disposeGeo = true; post.position.y = -0.22; post.castShadow = true;
-        const board = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.44, 0.09), mat);
-        board.geometry.userData.disposeGeo = true; board.position.y = 0.24; board.castShadow = true;
-        grp.add(post, board);
+        grp.add(this._makeMcElem([7.1, 0, 7.1], [8.9, 9, 8.9], wFaces, opacity));
+        grp.add(this._makeMcElem([1, 9, 7.2], [15, 16, 8.8], wFaces, opacity));
       }
-      grp.rotation.y = FACING_NORTH_YAW[props.facing || 'north'] ?? 0;
+      if (!isWall && props.rotation !== undefined) {
+        const rotSteps = Number(props.rotation) || 0;
+        grp.rotation.y = Math.PI - (rotSteps * Math.PI) / 8;
+      } else {
+        grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
+      }
       return grp;
     }
     if (shape === 'fluid' || blockId === 'bubble_column') {
       this._usedNeighbor = true;
       const isBubble = blockId === 'bubble_column';
       const isLava = blockId === 'lava';
-      const lvl = isBubble ? 0 : Math.max(0, Math.min(8, Number(b.level ?? props.level ?? 0)));
-      const isSameFluidAt = (x, y, z) => {
-        if (!posLookup || y < this.xray.minY || y > this.xray.maxY) return false;
+      const lvl = isBubble ? 0 : Math.max(0, Math.min(15, Number(b.level ?? props.level ?? 0)));
+      const getSameFluidAt = (x, y, z) => {
+        if (!posLookup || y < this.xray.minY || y > this.xray.maxY) return null;
         const nb = posLookup.get(posKey(x, y, z));
-        if (!nb) return false;
-        return isLava
+        if (!nb) return null;
+        const match = isLava
           ? nb.type === 'lava'
           : (nb.type === 'water' || nb.type === 'bubble_column' || nb.waterlogged === true || nb.props?.waterlogged === 'true');
+        return match ? nb : null;
       };
-      const aboveSame = isSameFluidAt(bx, by + 1, bz);
-      const hPx = (isBubble || lvl >= 8 || aboveSame) ? 16 : (lvl === 0 ? 14 : Math.max(2, Math.round(((8 - lvl) / 8) * 14)));
-      const fTex = isLava ? 'lava' : 'water';
-      const fOpts = isLava ? { emissive: 0xff6a00, emissiveIntensity: 0.35 } : {};
-      const fluidFaces = {};
-      if (!aboveSame && !(hPx === 16 && isFullOpaqueAt && isFullOpaqueAt(bx, by + 1, bz))) {
-        fluidFaces.up = { tex: fTex, opts: fOpts };
+      const cellFluidHeight = (nb) => {
+        if (!nb) return 0;
+        if (nb.type === 'bubble_column') return 1.0;
+        if (nb.type !== 'water' && nb.type !== 'lava') return 8 / 9; // waterlogged block
+        const nl = Math.max(0, Math.min(15, Number(nb.level ?? nb.props?.level ?? 0)));
+        if (nl >= 8) return 1.0;
+        return Math.max(1 / 9, (8 - nl) / 9);
+      };
+      const aboveSame = !!getSameFluidAt(bx, by + 1, bz);
+      const isFullCol = isBubble || aboveSame || lvl >= 8;
+
+      // Vanilla Minecraft 4-corner averaged fluid heights (source blocks weighted 10x, 1.0 if fluid above any of the 4 cells!)
+      const cornerHeight = (cx, cz) => {
+        let sum = 0;
+        let weight = 0;
+        for (let dx = -1; dx <= 0; dx++) {
+          for (let dz = -1; dz <= 0; dz++) {
+            const nx = cx + dx;
+            const nz = cz + dz;
+            if (getSameFluidAt(nx, by + 1, nz)) return 1.0;
+            const nb = getSameFluidAt(nx, by, nz);
+            if (nb) {
+              const nh = cellFluidHeight(nb);
+              if (nh >= 0.88) { sum += nh * 10; weight += 10; }
+              else { sum += nh; weight += 1; }
+            } else if (!isSolidAt(nx, by, nz)) {
+              weight += 1;
+            }
+          }
+        }
+        return weight > 0 ? Math.max(0.08, Math.min(1.0, sum / weight)) : cellFluidHeight(b);
+      };
+
+      const hNW = isFullCol ? 1.0 : cornerHeight(bx, bz);
+      const hNE = isFullCol ? 1.0 : cornerHeight(bx + 1, bz);
+      const hSW = isFullCol ? 1.0 : cornerHeight(bx, bz + 1);
+      const hSE = isFullCol ? 1.0 : cornerHeight(bx + 1, bz + 1);
+
+      const positions = [];
+      const normals = [];
+      const uvs = [];
+      const colors = [];
+      const pushQuad = (p0, p1, p2, p3, nx, ny, nz, u0, v0, u1, v1, shade) => {
+        const pts = [p0, p1, p2, p0, p2, p3];
+        const tcs = [[u0, v0], [u1, v0], [u1, v1], [u0, v0], [u1, v1], [u0, v1]];
+        for (let i = 0; i < 6; i++) {
+          positions.push(pts[i][0], pts[i][1], pts[i][2]);
+          normals.push(nx, ny, nz);
+          uvs.push(tcs[i][0], tcs[i][1]);
+          colors.push(shade, shade, shade);
+        }
+      };
+
+      const y0 = -0.5;
+      const yNW = hNW - 0.5, yNE = hNE - 0.5, ySW = hSW - 0.5, ySE = hSE - 0.5;
+
+      // Top sloped quad (CCW looking down from +Y: NW -> SW -> SE -> NE)
+      if (!aboveSame && !(isFullCol && isFullOpaqueAt && isFullOpaqueAt(bx, by + 1, bz))) {
+        const vNW = [-0.5, yNW, -0.5], vNE = [0.5, yNE, -0.5], vSW = [-0.5, ySW, 0.5], vSE = [0.5, ySE, 0.5];
+        // Compute sloped face normal
+        const e1x = 1, e1y = yNE - yNW, e1z = 0;
+        const e2x = 0, e2y = ySW - yNW, e2z = 1;
+        let nnx = e2y * e1z - e2z * e1y;
+        let nny = e2z * e1x - e2x * e1z;
+        let nnz = e2x * e1y - e2y * e1x;
+        const nLen = Math.hypot(nnx, nny, nnz) || 1;
+        nnx /= nLen; nny /= nLen; nnz /= nLen;
+        pushQuad(vNW, vSW, vSE, vNE, nnx, nny, nnz, 0, 0, 1, 1, 1.0);
       }
-      if (!isSameFluidAt(bx, by - 1, bz) && !(isFullOpaqueAt && isFullOpaqueAt(bx, by - 1, bz))) {
-        fluidFaces.down = { tex: fTex, opts: fOpts };
+      // Bottom quad (CCW looking up from -Y)
+      if (!getSameFluidAt(bx, by - 1, bz) && !(isFullOpaqueAt && isFullOpaqueAt(bx, by - 1, bz))) {
+        pushQuad([-0.5, y0, 0.5], [-0.5, y0, -0.5], [0.5, y0, -0.5], [0.5, y0, 0.5], 0, -1, 0, 0, 0, 1, 1, 0.78);
       }
-      if (!isSameFluidAt(bx, by, bz - 1) && !(isFullOpaqueAt && isFullOpaqueAt(bx, by, bz - 1))) {
-        fluidFaces.north = { tex: fTex, opts: fOpts };
+      // Tapered side quads + inter-level step emission whenever selfEdgeY > neighborEdgeY!
+      const sideSpecs = [
+        // [dx, dz, xA, zA, hA, xB, zB, hB, nx, nz, shade] (A -> B in CCW looking from outside)
+        [0, -1,  0.5, -0.5, hNE, -0.5, -0.5, hNW,  0, -1, 0.92], // north (-Z)
+        [0,  1, -0.5,  0.5, hSW,  0.5,  0.5, hSE,  0,  1, 0.92], // south (+Z)
+        [1,  0,  0.5,  0.5, hSE,  0.5, -0.5, hNE,  1,  0, 0.86], // east  (+X)
+        [-1, 0, -0.5, -0.5, hNW, -0.5,  0.5, hSW, -1,  0, 0.86], // west  (-X)
+      ];
+      for (const [sdx, sdz, xA, zA, hA, xB, zB, hB, snx, snz, shade] of sideSpecs) {
+        const nx = bx + sdx;
+        const nz = bz + sdz;
+        if (isFullOpaqueAt && isFullOpaqueAt(nx, by, nz)) continue;
+        const nb = getSameFluidAt(nx, by, nz);
+        let yBot = 0;
+        if (nb) {
+          const nbFull = !!getSameFluidAt(nx, by + 1, nz) || nb.type === 'bubble_column' || Number(nb.level ?? nb.props?.level ?? 0) >= 8;
+          const nbH = nbFull ? 1.0 : cellFluidHeight(nb);
+          const selfMaxH = Math.max(hA, hB);
+          if (selfMaxH <= nbH + 0.005) continue;
+          // Emit only the exposed vertical step above neighbor's fluid surface (closes cracks with zero double-blending!)
+          yBot = Math.min(nbH, Math.min(hA, hB));
+        }
+        const yb = yBot - 0.5;
+        const yTopA = Math.max(yBot, hA) - 0.5;
+        const yTopB = Math.max(yBot, hB) - 0.5;
+        const vTop = 1 - Math.max(hA, hB);
+        const vBot = 1 - yBot;
+        pushQuad([xA, yb, zA], [xB, yb, zB], [xB, yTopB, zB], [xA, yTopA, zA], snx, 0, snz, 0, vBot, 1, vTop, shade);
       }
-      if (!isSameFluidAt(bx, by, bz + 1) && !(isFullOpaqueAt && isFullOpaqueAt(bx, by, bz + 1))) {
-        fluidFaces.south = { tex: fTex, opts: fOpts };
-      }
-      if (!isSameFluidAt(bx + 1, by, bz) && !(isFullOpaqueAt && isFullOpaqueAt(bx + 1, by, bz))) {
-        fluidFaces.east = { tex: fTex, opts: fOpts };
-      }
-      if (!isSameFluidAt(bx - 1, by, bz) && !(isFullOpaqueAt && isFullOpaqueAt(bx - 1, by, bz))) {
-        fluidFaces.west = { tex: fTex, opts: fOpts };
-      }
-      const hasFaces = Object.keys(fluidFaces).length > 0;
+
+      const hasFaces = positions.length > 0;
       if (!hasFaces && !isBubble) return null;
-      const waterMesh = hasFaces
-        ? this._makeMcElem([0, 0, 0], [16, hPx, 16], fluidFaces, isBubble ? Math.min(opacity, 0.72) : opacity, null, { castShadow: false, receiveShadow: false })
-        : null;
-      if (waterMesh && !isLava) waterMesh.renderOrder = 2;
+      let waterMesh = null;
+      if (hasFaces) {
+        const fGeo = new THREE.BufferGeometry();
+        fGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        fGeo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+        fGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+        fGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        fGeo.userData.disposeGeo = true;
+        const fTex = isLava ? 'lava' : 'water';
+        const fMat = this._makeStdMat(fTex, isBubble ? Math.min(opacity, 0.72) : opacity, {
+          vertexColors: true,
+          side: isLava ? THREE.FrontSide : THREE.DoubleSide,
+          ...(isLava ? { emissive: 0xff6a00, emissiveIntensity: 0.35 } : {}),
+        });
+        waterMesh = new THREE.Mesh(fGeo, fMat);
+        waterMesh.castShadow = false;
+        waterMesh.receiveShadow = false;
+        if (!isLava) waterMesh.renderOrder = 2;
+      }
       if (!isBubble) return waterMesh;
       const grp = new THREE.Group();
       if (waterMesh) grp.add(waterMesh);
@@ -5533,15 +6087,16 @@ export class RedstoneRenderer3D {
       const sideTex = `bed_${col}_${isHead ? 'head_side' : 'foot_side'}`;
       const headEndTex = `bed_${col}_head_end`;
       const footEndTex = `bed_${col}_foot_end`;
-      // Raised mattress [0..16, 3..9, 0..16] with authentic head/foot sides, upright footboard & east-side pillow!
-      grp.add(this._makeMcElem([0, 3, 0], [16, 9, 16], {
+      // Raised mattress [0..16, 3..9, 0..16] with inner waist seam face culled to prevent Z-fighting!
+      const bedFaces = {
         up:    { tex: topTex, uv: [0, 0, 16, 16] },
         down:  { tex: 'oak_planks', uv: [0, 0, 16, 16] },
-        north: { tex: isHead ? headEndTex : footEndTex, uv: [0, 0, 16, 16] },
-        south: { tex: isHead ? headEndTex : footEndTex, uv: [0, 0, 16, 16] },
         east:  { tex: sideTex, uv: [16, 0, 0, 16] },
         west:  { tex: sideTex, uv: [0, 0, 16, 16] },
-      }, opacity));
+      };
+      if (isHead) bedFaces.north = { tex: headEndTex, uv: [0, 0, 16, 16] };
+      else bedFaces.south = { tex: footEndTex, uv: [0, 0, 16, 16] };
+      grp.add(this._makeMcElem([0, 3, 0], [16, 9, 16], bedFaces, opacity));
       // Authentic 2 corner oak wooden legs per half (head at north corners, foot at south corners)
       const legFaces = {
         down: { tex: 'oak_planks' }, north: { tex: 'oak_planks' }, south: { tex: 'oak_planks' },
@@ -5872,6 +6427,21 @@ export class RedstoneRenderer3D {
       if (!geo) return null;
     }
     const matOpts = { vertexColors: !isTranslucentBlock, ...(isCutoutBlock ? { cutout: true } : {}) };
+    let cubeFaces = faces;
+    if (blockId === 'respawn_anchor') {
+      const charges = Math.max(0, Math.min(4, Number(props.charges ?? b.signal ?? 0)));
+      const sideT = `respawn_anchor_side${charges}`;
+      const topT = charges > 0 ? 'respawn_anchor_top' : 'respawn_anchor_top_off';
+      cubeFaces = [sideT, sideT, topT, 'respawn_anchor_bottom', sideT, sideT];
+      if (charges > 0) {
+        // Keep dark crying-obsidian sides crisp (avoid flat magenta wash across all 6 faces!)
+        matOpts.emissive = 0x3b1366;
+        matOpts.emissiveIntensity = 0.04 + charges * 0.015;
+      }
+    } else if ((blockId === 'beehive' || blockId === 'bee_nest') && Number(props.honey_level ?? b.signal ?? 0) >= 5) {
+      cubeFaces = [...faces];
+      cubeFaces[5] = `${blockId}_front_honey`;
+    }
     if (blockId === 'glowstone' || blockId === 'sea_lantern' || blockId === 'shroomlight' || blockId === 'jack_o_lantern' || blockId === 'lava' || blockId === 'magma_block' || blockId.includes('froglight')) {
       matOpts.emissive = 0xffddaa;
       matOpts.emissiveIntensity = 0.22;
@@ -5914,7 +6484,7 @@ export class RedstoneRenderer3D {
       }
       return grp;
     }
-    const mats = this._makeSixFaceMats(faces, opacity, matOpts);
+    const mats = this._makeSixFaceMats(cubeFaces, opacity, matOpts);
     const m = new THREE.Mesh(geo, mats);
     m.rotation.set(rotX, rotY, rotZ);
     m.castShadow = !isTranslucentBlock && opacity > 0.4;
@@ -6078,16 +6648,27 @@ export class RedstoneRenderer3D {
 
       const flyMoved = this._applyKeyboardFly(dt);
 
-      // Authentic Minecraft dropped item gentle spin & bob (ONLY for dropped items — never TNT/falling blocks/minecarts!)
+      // Authentic Minecraft dropped item gentle spin & bob + Breeze swirling wind rings
       let spinning = false;
       if (this._hasSpinningEntities) {
         const t = now * 0.0022;
         for (const ch of this.entityGroup.children) {
-          if (!ch.userData || !ch.userData.isDroppedItem) continue;
-          spinning = true;
-          ch.rotation.y = t;
-          if (ch.children[0]) ch.children[0].position.y = Math.sin(t * 1.4) * 0.05;
+          if (ch.userData?.isDroppedItem) {
+            spinning = true;
+            ch.rotation.y = t;
+            if (ch.children[0]) ch.children[0].position.y = Math.sin(t * 1.4) * 0.05;
+          } else if (ch.userData?.breezeRings) {
+            spinning = true;
+            const rings = ch.userData.breezeRings;
+            for (let ri = 0; ri < rings.length; ri++) {
+              rings[ri].rotation.y = t * (ri % 2 === 0 ? 1.8 : -2.3) + ri * 1.1;
+            }
+          }
         }
+      }
+
+      if (this._shadowUpdatePending && now - this._lastShadowUpdateMs >= 40) {
+        this._markShadowDirty(true);
       }
 
       let splineActive = false;

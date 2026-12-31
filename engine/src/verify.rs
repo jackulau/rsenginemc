@@ -3695,43 +3695,73 @@ fn count_hazards_flat16(
     let count = 1usize << n_in;
 
     // 16-lane SIMD timed DAG hazard scan (all 8 transitions of 2-input `xor_bulky` in ONE single batch!)
+    // Stack-tiered to avoid 8 KB stack memset on 1..4 input circuits (`count <= 16` uses only 512 B)!
     if prog.dag_timed_valid && settle_ticks >= (prog.max_dag_delay as u64) + 4 && count <= 256 {
         let mut base_out = [0u8; 16];
         let mut base_state = [0u8; 16];
         prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
-
-        let mut u_outs = [[0u8; 16]; 256];
-        let mut u_states = [[0u8; 16]; 256];
-        let mut in_buf = [(0usize, 0u8); 8];
-        for u in 0..count {
-            for i in 0..n_in {
-                in_buf[i] = (i, ((u >> i) & 1) as u8);
-            }
-            prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut u_outs[u], &mut u_states[u]);
-        }
 
         let mut init_out = [[0u8; 16]; 16];
         let mut init_state = [[0u8; 16]; 16];
         let mut to_in = [[0u8; 16]; 8];
         let mut lane = 0usize;
         let mut total_hz = 0usize;
+        let mut in_buf = [(0usize, 0u8); 8];
 
-        for u in 0..count {
-            for v in 0..count {
-                if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
-                    continue;
+        if count <= 16 {
+            let mut u_outs = [[0u8; 16]; 16];
+            let mut u_states = [[0u8; 16]; 16];
+            for u in 0..count {
+                for i in 0..n_in {
+                    in_buf[i] = (i, ((u >> i) & 1) as u8);
                 }
-                for ni in 0..prog.n {
-                    init_out[ni][lane] = u_outs[u][ni];
-                    init_state[ni][lane] = u_states[u][ni];
+                prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut u_outs[u], &mut u_states[u]);
+            }
+            for u in 0..count {
+                for v in 0..count {
+                    if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                        continue;
+                    }
+                    for ni in 0..prog.n {
+                        init_out[ni][lane] = u_outs[u][ni];
+                        init_state[ni][lane] = u_states[u][ni];
+                    }
+                    for ii in 0..n_in {
+                        to_in[ii][lane] = ((v >> ii) & 1) as u8;
+                    }
+                    lane += 1;
+                    if lane == 16 {
+                        total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, 16, &to_in, settle_ticks);
+                        lane = 0;
+                    }
                 }
-                for ii in 0..n_in {
-                    to_in[ii][lane] = ((v >> ii) & 1) as u8;
+            }
+        } else {
+            let mut u_outs = [[0u8; 16]; 256];
+            let mut u_states = [[0u8; 16]; 256];
+            for u in 0..count {
+                for i in 0..n_in {
+                    in_buf[i] = (i, ((u >> i) & 1) as u8);
                 }
-                lane += 1;
-                if lane == 16 {
-                    total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, 16, &to_in, settle_ticks);
-                    lane = 0;
+                prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut u_outs[u], &mut u_states[u]);
+            }
+            for u in 0..count {
+                for v in 0..count {
+                    if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                        continue;
+                    }
+                    for ni in 0..prog.n {
+                        init_out[ni][lane] = u_outs[u][ni];
+                        init_state[ni][lane] = u_states[u][ni];
+                    }
+                    for ii in 0..n_in {
+                        to_in[ii][lane] = ((v >> ii) & 1) as u8;
+                    }
+                    lane += 1;
+                    if lane == 16 {
+                        total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, 16, &to_in, settle_ticks);
+                        lane = 0;
+                    }
                 }
             }
         }

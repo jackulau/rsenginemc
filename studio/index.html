@@ -130,6 +130,9 @@
     <symbol id="i-wave" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.6 11.2h2.8V4.8h3.2v6.4h3.2V6.4h3.6" />
     </symbol>
+    <symbol id="i-frame" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.4 5.6V2.4h3.2M10.4 2.4h3.2v3.2M13.6 10.4v3.2h-3.2M5.6 13.6H2.4v-3.2" /><circle cx="8" cy="8" r="1.4" />
+    </symbol>
   </defs>
 </svg>
 
@@ -220,6 +223,8 @@
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
       <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
       <button data-mobile="version-cycle"><span>Switch MC version</span><code id="mobileVersionLabel">1.21.4</code></button>
+      <button data-mobile="speed-cycle"><span>Playback speed</span><code id="mobileSpeedLabel">20 tps</code></button>
+      <button data-mobile="step-100"><span>Step +100 GT</span><code>+5s</code></button>
       <button data-mobile="env-cycle"><span>Cycle 3D lighting</span><code id="mobileEnvLabel">Dark</code></button>
       <button data-mobile="light-overlay"><span>3D light &amp; spawns</span><code>L</code></button>
       <button data-mobile="subtick-overlay"><span>3D order &amp; QC/BUD</span><code>O</code></button>
@@ -282,6 +287,14 @@
       <button id="btnRedoBuild" class="sm" disabled title="Redo block edit (Ctrl+Y / Ctrl+Shift+Z)">Redo</button>
     </div>
 
+    <div class="selection-pill" id="selectionPill" hidden role="status" aria-live="polite">
+      <span id="selPillText" class="sel-pill-text mono">Block (0,0,0)</span>
+      <button id="btnSelPillInspect" class="sm" title="Open Block Inspector">Inspect</button>
+      <button id="btnSelPillTrace" class="sm" title="Trace causal links">Trace</button>
+      <button id="btnSelPillPick" class="sm" title="Equip this block on hotbar">Pick</button>
+      <button id="btnSelPillClose" class="ghost icon-only sel-pill-close" aria-label="Dismiss selection bar"><svg class="i i-sm"><use href="#i-x" /></svg></button>
+    </div>
+
     <div class="hotbar" id="hotbar" role="group" aria-label="Block hotbar">
       <div class="hotbar-slots" id="hotbarSlots"></div>
       <button id="btnMoreBlocks" class="hotbar-more" popovertarget="blockMenu" aria-label="All Minecraft blocks" title="Browse all Minecraft blocks (B)">
@@ -316,6 +329,7 @@
         <circle class="compass-disc" cx="52" cy="52" r="51.5" />
         <g id="compassLines"></g>
       </svg>
+      <button class="compass-frame" id="btnViewFrame" aria-label="Frame circuit" title="Frame circuit (F)"><svg class="i"><use href="#i-frame" /></svg></button>
       <button class="compass-iso" id="btnViewIso" aria-label="Isometric view" title="Isometric view"><svg class="i"><use href="#i-cube" /></svg></button>
     </div>
 
@@ -665,7 +679,13 @@
           <button id="btnVerifySat">SAT proof</button>
           <button id="btnVerifyHazards">Hazards</button>
           <button id="btnVerifyTile">Tileable</button>
-          <button id="btnDiffVersions" class="wide primary" title="Simulate 40 GT across Java 1.21.4, Java 26.1 &amp; Bedrock 1.21 without needing a Boolean spec">Diff versions (no spec)</button>
+          <div class="diff-bar wide">
+            <button id="btnDiffVersions" class="grow primary" title="Simulate 40 GT across Minecraft versions without needing a Boolean spec">Diff versions (no spec)</button>
+            <div class="segmented sm" id="diffScopeGroup" role="group" aria-label="Version diff scope">
+              <button data-scope="core" aria-pressed="true" title="Compare Java 1.21.4, Java 26.1 &amp; Bedrock 1.21">3 Core</button>
+              <button data-scope="all" aria-pressed="false" title="Compare all 12 Minecraft eras (Beta 1.7.3 to 26.1 + Bedrock)">All 12</button>
+            </div>
+          </div>
           <button id="btnCrossVersion" class="wide">Compare 12 versions (spec)</button>
         </div>
         <div id="versionDiffBox" hidden></div>

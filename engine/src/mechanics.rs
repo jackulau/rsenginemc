@@ -172,6 +172,7 @@ pub fn is_reactive_target_block(b: &Block) -> bool {
                 || id.ends_with("_leaves")
                 || id == "scaffolding"
                 || id == "bell"
+                || id == "crafter"
         }
         _ => false,
     }
@@ -697,6 +698,10 @@ pub struct DustGraph {
     pub prev_powers: Vec<u8>,
     pub powers: Vec<u8>,
     pub buckets: [Vec<u32>; 16],
+    /// Padded ±2 bounding box around all dust nodes for O(1) surgical `dust_graph_dirty` checks.
+    pub min_pad: Pos,
+    pub max_pad: Pos,
+    pub has_bounds: bool,
     touched_comp_stamp: Vec<u32>,
     touched_comp_list: Vec<u32>,
     touched_stamp_cur: u32,
@@ -710,7 +715,6 @@ fn is_potential_dust_direct_source_dir(b: &Block, dir_from_dust: Dir) -> bool {
         | Block::Lever { .. }
         | Block::Button { .. }
         | Block::PressurePlate { .. }
-        | Block::Tripwire { .. }
         | Block::DaylightDetector { .. }
         | Block::Target { .. } => true,
         Block::SculkSensor { calibrated, facing, .. } => {
@@ -754,6 +758,17 @@ impl DustGraph {
         self.prev_powers.fill(0);
     }
 
+    #[inline(always)]
+    pub fn pos_near_dust(&self, p: Pos) -> bool {
+        self.has_bounds
+            && p.x >= self.min_pad.x
+            && p.x <= self.max_pad.x
+            && p.y >= self.min_pad.y
+            && p.y <= self.max_pad.y
+            && p.z >= self.min_pad.z
+            && p.z <= self.max_pad.z
+    }
+
     pub fn rebuild(&mut self, blocks: &BTreeMap<Pos, Block>, rules: VersionRules) {
         self.positions.clear();
         self.adj_offsets.clear();
@@ -791,8 +806,12 @@ impl DustGraph {
         if n == 0 {
             self.adj_offsets.push(0);
             self.prev_dust_shapes.clear();
+            self.has_bounds = false;
             return;
         }
+        self.min_pad = min_p.add(-2, -2, -2);
+        self.max_pad = max_p.add(2, 2, 2);
+        self.has_bounds = true;
         self.pointing_masks.init_bounds(min_p, max_p);
         self.pos_to_idx.reserve(n);
         for (i, &p) in self.positions.iter().enumerate() {
@@ -1014,7 +1033,7 @@ impl DustGraph {
                     if is_direct {
                         return match c.tag() {
                             FC_RBLOCK => 15,
-                            FC_TORCH | FC_LEVER | FC_BUTTON | FC_TRIPWIRE if c.b0() => 15,
+                            FC_TORCH | FC_LEVER | FC_BUTTON if c.b0() => 15,
                             FC_PLATE | FC_DAYLIGHT | FC_TARGET => c.sig(),
                             FC_SCULK => {
                                 if c.b0() && c.dir().opposite() == dir_arg.opposite() {
@@ -1051,7 +1070,6 @@ impl DustGraph {
                     Block::Lever { powered: true, .. } => 15,
                     Block::Button { powered: true, .. } => 15,
                     Block::PressurePlate { power, .. } => *power,
-                    Block::Tripwire { triggered: true } => 15,
                     Block::SculkSensor {
                         calibrated,
                         facing,
@@ -1188,7 +1206,8 @@ impl DustGraph {
         }
 
         if exp_order {
-            // Mojang 1.21.2+ `ExperimentalRedstoneWireEvaluator`: orientation-relative (front -> left -> right -> back) BFS!
+            // Exact Mojang 1.21.2+ `ExperimentalRedstoneWireEvaluator` / `Orientation.getDirections`:
+            // orientation-relative traversal order: `Back -> Front -> Left -> Right -> Down -> Up`!
             #[inline]
             fn horiz_dir_between(a: Pos, b: Pos) -> u8 {
                 let dx = b.x - a.x;
@@ -1198,21 +1217,25 @@ impl DustGraph {
             #[inline]
             fn exp_rel_rank(front: u8, step_dir: u8, dy: i32) -> u8 {
                 if step_dir >= 4 {
-                    return if dy > 0 { 4 } else { 5 };
+                    return if dy < 0 { 12 } else { 13 };
                 }
                 let f = if front < 4 { front } else { 0 };
+                let back = (f + 2) & 3;
                 let left = (f + 3) & 3;
                 let right = (f + 1) & 3;
-                let rank = if step_dir == f {
+                let rank = if step_dir == back {
                     0
-                } else if step_dir == left {
+                } else if step_dir == f {
                     1
-                } else if step_dir == right {
+                } else if step_dir == left {
                     2
-                } else {
+                } else if step_dir == right {
                     3
+                } else {
+                    4
                 };
-                rank * 3 + if dy == 0 { 0 } else if dy > 0 { 1 } else { 2 }
+                // Vertical sub-order: Down -> Level -> Up
+                rank * 3 + if dy < 0 { 0 } else if dy == 0 { 1 } else { 2 }
             }
             for level in (2..=15).rev() {
                 let mut idx = 0;
@@ -1810,7 +1833,7 @@ pub fn component_power_fast(
             }
             FC_RBLOCK => 15,
             FC_TORCH if nc.b0() => if nc.dir() == d.opposite() { 0 } else { 15 },
-            FC_LEVER | FC_BUTTON | FC_TRIPWIRE if nc.b0() => 15,
+            FC_LEVER | FC_BUTTON if nc.b0() => 15,
             FC_PLATE | FC_DAYLIGHT => nc.sig(),
             FC_SCULK => {
                 if nc.b0() && nc.dir().opposite() == d.opposite() { 0 } else { nc.sig() }
@@ -1889,7 +1912,7 @@ pub fn diode_rear_signal_fast(
         FC_AIR => 0,
         FC_DUST | FC_PLATE | FC_DAYLIGHT => rc.sig(),
         FC_RBLOCK => 15,
-        FC_TORCH | FC_LEVER | FC_BUTTON | FC_TRIPWIRE if rc.b0() => 15,
+        FC_TORCH | FC_LEVER | FC_BUTTON if rc.b0() => 15,
         FC_SCULK => {
             if rc.b0() && rc.dir().opposite() == facing { 0 } else { rc.sig() }
         }
@@ -1945,7 +1968,6 @@ pub fn dust_external_power_v(
             Block::Lever { powered: true, .. } => 15,
             Block::Button { powered: true, .. } => 15,
             Block::PressurePlate { power, .. } => *power,
-            Block::Tripwire { triggered: true } => 15,
             Block::SculkSensor {
                 calibrated,
                 facing,
@@ -2086,7 +2108,6 @@ pub fn power_from_neighbor_to_component_v(
         Block::Lever { powered: true, .. } => 15,
         Block::Button { powered: true, .. } => 15,
         Block::PressurePlate { power, .. } => *power,
-        Block::Tripwire { triggered: true } => 15,
         Block::SculkSensor {
             calibrated,
             facing,
@@ -2242,7 +2263,6 @@ pub fn diode_rear_signal_v(
         Block::Lever { powered: true, .. } => 15,
         Block::Button { powered: true, .. } => 15,
         Block::PressurePlate { power, .. } => *power,
-        Block::Tripwire { triggered: true } => 15,
         Block::SculkSensor {
             calibrated,
             facing: sf,
@@ -2484,23 +2504,6 @@ pub fn comparator_rear_signal_full_v(
     if let Some(analog) = block_analog_with_double_chest(blocks, inventories, rear_pos, rules) {
         return analog;
     }
-    // ItemFrame directly in `rear_pos` (1 block behind Comparator, facing back toward Comparator or wall!)
-    let direct_frame = entities.and_then(|ents| {
-        ents.iter().find_map(|e| match &e.kind {
-            EntityKind::ItemFrame {
-                facing: ff,
-                has_item,
-                rotation,
-                ..
-            } if e.alive && e.block_pos() == rear_pos && (*ff == facing || *ff == rear_dir) => {
-                Some(if *has_item { 1 + (*rotation % 8) } else { 0 })
-            }
-            _ => None,
-        })
-    });
-    if let Some(fs) = direct_frame {
-        return fs;
-    }
 
     let direct = diode_rear_signal_v(blocks, pos, facing, rules);
     if rear_blk.is_conductor_in(rules) {
@@ -2511,18 +2514,30 @@ pub fn comparator_rear_signal_full_v(
         };
         if can_read_through {
             let behind_pos = rear_pos.offset(rear_dir);
+            // Exact Mojang `ComparatorBlock.getItemFrame`: reads ONLY through a solid conductor at
+            // `pos.relative(rear_dir, 2)` facing `rear_dir`, AND requires `frames.len() == 1`!
             let frame_sig = entities.and_then(|ents| {
-                ents.iter().find_map(|e| match &e.kind {
-                    EntityKind::ItemFrame {
+                let mut found: Option<u8> = None;
+                let mut count = 0usize;
+                for e in ents {
+                    if let EntityKind::ItemFrame {
                         facing: ff,
                         has_item,
                         rotation,
                         ..
-                    } if e.alive && e.block_pos() == behind_pos && *ff == rear_dir => {
-                        Some(if *has_item { 1 + (*rotation % 8) } else { 0 })
+                    } = &e.kind
+                    {
+                        if e.alive && e.block_pos() == behind_pos && *ff == rear_dir {
+                            count += 1;
+                            if count == 1 {
+                                found = Some(if *has_item { 1 + (*rotation % 8) } else { 0 });
+                            } else {
+                                return None;
+                            }
+                        }
                     }
-                    _ => None,
-                })
+                }
+                if count == 1 { found } else { None }
             });
             let blk_sig = detector_rail_analog_signal(blocks, entities, behind_pos)
                 .or_else(|| block_analog_with_double_chest(blocks, inventories, behind_pos, rules));
@@ -3380,6 +3395,25 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
     }
 }
 
+/// True if `blk` is a 1.19.3+ Mob Head / Skull placed on top of a Note Block (plays mob sound instead of muting!).
+#[inline]
+pub fn is_mob_head_block(blk: &Block) -> bool {
+    matches!(
+        blk,
+        Block::Custom { id, .. }
+            if matches!(
+                id.as_str(),
+                "zombie_head"
+                    | "skeleton_skull"
+                    | "creeper_head"
+                    | "dragon_head"
+                    | "wither_skeleton_skull"
+                    | "piglin_head"
+                    | "player_head"
+            )
+    )
+}
+
 /// Resolve vanilla Note Block instrument including mob heads on top and Java 26.1 ("Tiny Takeover") Copper Trumpet!
 pub fn note_block_instrument_v(
     blocks: &BTreeMap<Pos, Block>,
@@ -3453,9 +3487,16 @@ pub fn note_block_instrument_v(
                 | Material::SmoothStone
                 | Material::Cobblestone
                 | Material::Deepslate
-                | Material::Bricks,
+                | Material::Bricks
+                | Material::Sandstone
+                | Material::QuartzBlock
+                | Material::Concrete(_)
+                | Material::CryingObsidian
+                | Material::Bedrock
+                | Material::MagmaBlock,
         }
-        | Block::Obsidian => "basedrum",
+        | Block::Obsidian
+        | Block::GlazedTerracotta => "basedrum",
         Block::Custom { id, .. } => match id.as_str() {
             "clay" => "flute",
             "bone_block" => "xylophone",
@@ -3467,6 +3508,23 @@ pub fn note_block_instrument_v(
             "soul_sand" => "cow_bell",
             "hay_block" => "banjo",
             "glowstone" => "pling",
+            "netherrack"
+            | "blackstone"
+            | "end_stone"
+            | "prismarine"
+            | "obsidian"
+            | "crying_obsidian"
+            | "bedrock"
+            | "sandstone"
+            | "red_sandstone"
+            | "quartz_block"
+            | "smooth_quartz"
+            | "nether_bricks"
+            | "stone_bricks"
+            | "deepslate_bricks"
+            | "polished_blackstone"
+            | "magma_block" => "basedrum",
+            _ if id.ends_with("_concrete") || id.ends_with("_terracotta") || id.ends_with("_stone") => "basedrum",
             _ if id.ends_with("_wool") => "guitar",
             _ if id.ends_with("_planks") || id.ends_with("_log") || id.ends_with("_wood") => "bass",
             _ if id.ends_with("_stained_glass") || id == "glass" => "hat",

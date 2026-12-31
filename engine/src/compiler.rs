@@ -7069,7 +7069,8 @@ fn compile_direct_flat16_with_scratch(
                 prog.dag_equal_delay = all_out_eq;
 
                 // Multi-timestamp analytic timed DAG check (`eval_dag_timed_verify_x16` / `eval_dag_timed_hazards_x16`)!
-                if prog.max_dag_delay <= 56 {
+                // Skip when `dag_equal_delay == true` (already solved in 0 ticks by `eval_dag_steady` & 0-ns equal-delay hazard proof)!
+                if !prog.dag_equal_delay && prog.max_dag_delay <= 56 {
                     let mut ntimes = [0u64; 16];
                     let mut timed_ok = true;
                     for k in 0..n_nodes {
@@ -7130,58 +7131,57 @@ fn compile_direct_flat16_with_scratch(
                         }
                     }
                     if timed_ok {
-                        let bucket_of = |i: usize| -> u8 {
-                            match prog.kind[i] {
-                                BK_REPEATER | BK_COMPARATOR => if (prog.flags[i] & 1) != 0 { 0 } else { 1 },
+                        let mut bucket_arr = [4u8; 16];
+                        let mut b_cnt = [0u8; 5];
+                        for k in 0..n_nodes {
+                            let v = prog.topo_order[k] as usize;
+                            let b = match prog.kind[v] {
+                                BK_REPEATER | BK_COMPARATOR => if (prog.flags[v] & 1) != 0 { 0 } else { 1 },
                                 BK_TORCH => 2,
                                 BK_LAMP => 3,
                                 _ => 4,
-                            }
-                        };
+                            };
+                            bucket_arr[v] = b;
+                            b_cnt[b as usize] += 1;
+                        }
                         // Verify Mojang priority-bucket safety: if `u -> v` share a tick, `u` must have strictly higher priority!
                         'edge_chk: for v in 0..n_nodes {
                             if prog.kind[v] == BK_LAMP {
                                 continue;
                             }
-                            let bv = bucket_of(v);
+                            let bv = bucket_arr[v];
                             let mut pm = pred_mask[v];
                             while pm != 0 {
                                 let u = (pm.trailing_zeros() as usize) & 15;
                                 pm &= pm - 1;
-                                if (ntimes[u] & ntimes[v]) != 0 && bucket_of(u) >= bv {
+                                if (ntimes[u] & ntimes[v]) != 0 && bucket_arr[u] >= bv {
                                     timed_ok = false;
                                     break 'edge_chk;
                                 }
                             }
                         }
-                    }
-                    if timed_ok {
-                        // Build priority-bucketed execution order `(bucket, topo_idx)`!
-                        let mut t_ord = [0u8; 16];
-                        let mut pos_out = 0usize;
-                        for target_b in 0u8..=4u8 {
+                        if timed_ok {
+                            // O(N) counting-bucket sort into `(bucket, topo_idx)`!
+                            let mut b_off = [0usize; 5];
+                            let mut acc = 0usize;
+                            for b in 0..5 {
+                                b_off[b] = acc;
+                                acc += b_cnt[b] as usize;
+                            }
+                            let mut t_ord = [0u8; 16];
+                            let mut amask = 0u64;
                             for k in 0..n_nodes {
                                 let v = prog.topo_order[k] as usize;
-                                let b = match prog.kind[v] {
-                                    BK_REPEATER | BK_COMPARATOR => if (prog.flags[v] & 1) != 0 { 0 } else { 1 },
-                                    BK_TORCH => 2,
-                                    BK_LAMP => 3,
-                                    _ => 4,
-                                };
-                                if b == target_b {
-                                    t_ord[pos_out] = v as u8;
-                                    pos_out += 1;
-                                }
+                                let b = bucket_arr[v] as usize;
+                                t_ord[b_off[b]] = v as u8;
+                                b_off[b] += 1;
+                                amask |= ntimes[v];
                             }
+                            prog.node_times = ntimes;
+                            prog.active_times_mask = amask & !1u64;
+                            prog.timed_order = t_ord;
+                            prog.dag_timed_valid = true;
                         }
-                        let mut amask = 0u64;
-                        for v in 0..n_nodes {
-                            amask |= ntimes[v];
-                        }
-                        prog.node_times = ntimes;
-                        prog.active_times_mask = amask & !1u64;
-                        prog.timed_order = t_ord;
-                        prog.dag_timed_valid = true;
                     }
                 }
             }

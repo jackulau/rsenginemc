@@ -171,6 +171,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: false,
+                waterloggable_rails: false,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -212,6 +216,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: false,
+                waterloggable_rails: false,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -253,6 +261,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: false,
+                waterloggable_rails: false,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -294,6 +306,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: false,
+                waterloggable_rails: false,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0,
             },
             MinecraftVersion::Java1_13 => VersionRules {
                 version: self,
@@ -335,6 +351,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: false,
+                waterloggable_rails: false,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -376,6 +396,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: false,
+                has_wallstone_pillar: true, // 1.16+ gapless vertical wallstone pillars!
+                waterloggable_rails: false, // Pre-1.17: water broke rails instead of waterlogging!
+                torch_burnout_recovery_gt: 160,
+                min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
             MinecraftVersion::Java1_18 => VersionRules {
                 version: self,
@@ -417,6 +441,10 @@ impl MinecraftVersion {
                 has_wind_charge: false,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: true, // 1.19+ Chest Boat!
+                has_wallstone_pillar: true,
+                waterloggable_rails: true, // 1.17+ waterloggable rails!
+                torch_burnout_recovery_gt: 160,
+                min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
             MinecraftVersion::Java1_21
             | MinecraftVersion::Java1_21_4
@@ -461,6 +489,10 @@ impl MinecraftVersion {
                 has_wind_charge: true,
                 has_shelf_and_copper_golem: matches!(self, MinecraftVersion::Java26_1),
                 has_chest_boat: true,
+                has_wallstone_pillar: true,
+                waterloggable_rails: true,
+                torch_burnout_recovery_gt: 160,
+                min_world_y: -64,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
@@ -502,6 +534,10 @@ impl MinecraftVersion {
                 has_wind_charge: true,
                 has_shelf_and_copper_golem: false,
                 has_chest_boat: true,
+                has_wallstone_pillar: true,
+                waterloggable_rails: true,
+                torch_burnout_recovery_gt: 80, // Bedrock torch burnout recovers in 80 GT (Java = 160 GT)!
+                min_world_y: -64,
             },
         }
     }
@@ -577,4 +613,12 @@ pub struct VersionRules {
     pub has_shelf_and_copper_golem: bool,
     /// True in Java 1.19+ & Bedrock: Boats with Chests (27 slots, 1.375 wide -> 4-hopper unloader)!
     pub has_chest_boat: bool,
+    /// True in Java 1.16+ & Bedrock: gapless vertical `*_wall` pillar instant 0-GT state propagation.
+    pub has_wallstone_pillar: bool,
+    /// True in Java 1.17+ (1.18+ bucket) & Bedrock: rails can be waterlogged instead of breaking in water.
+    pub waterloggable_rails: bool,
+    /// Torch burnout recovery cooldown in game ticks (160 GT Java, 80 GT Bedrock).
+    pub torch_burnout_recovery_gt: u64,
+    /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).
+    pub min_world_y: i32,
 }

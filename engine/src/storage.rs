@@ -191,8 +191,10 @@ impl Inventory {
                 "decorated_pot" | "jukebox" => Some((1, false)),
                 "chiseled_bookshelf" => Some((6, false)),
                 "brewing_stand" => Some((5, false)),
-                "blast_furnace" | "smoker" => Some((3, false)),
-                "trapped_chest" => Some((27, false)),
+                "blast_furnace" | "smoker" | "furnace" => Some((3, false)),
+                "crafter" | "dropper" | "dispenser" => Some((9, false)),
+                "hopper" => Some((5, false)),
+                "trapped_chest" | "chest" | "barrel" => Some((27, false)),
                 s if s == "shulker_box" || s.ends_with("_shulker_box") => Some((27, true)),
                 _ => None,
             },
@@ -750,6 +752,28 @@ pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
                 props.insert("has_record".into(), "false".into());
                 props.remove("record");
             }
+        }
+        Block::Custom { id, props, .. } if id == "crafter" => {
+            props.insert("signal".into(), inv.comparator_signal(true).to_string());
+        }
+        Block::Custom { id, props, .. }
+            if matches!(
+                id.as_str(),
+                "decorated_pot"
+                    | "brewing_stand"
+                    | "blast_furnace"
+                    | "smoker"
+                    | "furnace"
+                    | "chest"
+                    | "trapped_chest"
+                    | "barrel"
+                    | "hopper"
+                    | "dropper"
+                    | "dispenser"
+                    | "shulker_box"
+            ) || id.ends_with("_shulker_box") =>
+        {
+            props.insert("signal".into(), inv.comparator_signal(false).to_string());
         }
         _ => {}
     }

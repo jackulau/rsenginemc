@@ -61,36 +61,73 @@ DIRECT_MC_BLOCKS = {
 }
 
 
-def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
+def _merge_mc_state(
+    mc_id: str,
+    props: Dict[str, str],
+    extra_props: Any = None,
+    waterlogged: bool = False,
+    allow_waterlogged: bool = False,
+) -> str:
+    merged: Dict[str, str] = {}
+    if isinstance(extra_props, dict):
+        for k, v in extra_props.items():
+            ks = str(k)
+            if ks != "waterlogged":
+                merged[ks] = str(v)
+    for k, v in props.items():
+        merged[str(k)] = str(v)
+    if allow_waterlogged and waterlogged:
+        merged["waterlogged"] = "true"
+    if merged:
+        pairs = ",".join(f"{k}={merged[k]}" for k in sorted(merged.keys()))
+        return f"minecraft:{mc_id}[{pairs}]"
+    return f"minecraft:{mc_id}"
+
+
+def _clean_mc_id(raw: Any, default: str) -> str:
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip().lower()
+        return s.split(":", 1)[1] if ":" in s else s
+    return default
+
+
+def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> str:
     """Convert an rsforge block dict into exact Minecraft Java 1.21 blockstate syntax."""
     t = blk.get("type", "air")
+    extra_props = blk.get("props") if isinstance(blk.get("props"), dict) else None
+    is_wl = (
+        bool(waterlogged)
+        or bool(blk.get("waterlogged"))
+        or (extra_props is not None and str(extra_props.get("waterlogged", "")).lower() == "true")
+    )
     if t == "air":
         return "minecraft:air"
     if t == "solid":
         col = int(blk.get("color", 0))
         return WOOL_COLORS[col % len(WOOL_COLORS)]
     if t in DIRECT_MC_BLOCKS or t.endswith("_wool") or t.endswith("_concrete") or t.endswith("_concrete_powder"):
-        return f"minecraft:{t}"
+        return _merge_mc_state(t, {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=False)
     if t in ("water", "lava"):
         return f"minecraft:{t}[level={int(blk.get('level', 0))}]"
     if t == "bubble_column":
         drag = "false" if blk.get("upward", True) else "true"
         return f"minecraft:bubble_column[drag={drag}]"
     if t in ("oak_pressure_plate", "stone_pressure_plate"):
+        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
         pw = "true" if int(blk.get("power", 0)) > 0 else "false"
-        return f"minecraft:{t}[powered={pw}]"
+        return _merge_mc_state(mc_id, {"powered": pw}, extra_props=extra_props)
     if t in ("light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
         return f"minecraft:{t}[power={int(blk.get('power', 0))}]"
     if t == "tripwire":
         pw = "true" if blk.get("triggered", False) else "false"
-        return f"minecraft:tripwire[powered={pw}]"
+        return _merge_mc_state("tripwire", {"powered": pw}, extra_props=extra_props)
     if t in ("sculk_sensor", "calibrated_sculk_sensor"):
         p = int(blk.get("power", 0))
         phase = "active" if p > 0 else "inactive"
+        p_map = {"power": str(p), "sculk_sensor_phase": phase}
         if t == "calibrated_sculk_sensor":
-            facing = blk.get("facing", "north")
-            return f"minecraft:calibrated_sculk_sensor[facing={facing},power={p},sculk_sensor_phase={phase}]"
-        return f"minecraft:sculk_sensor[power={p},sculk_sensor_phase={phase}]"
+            p_map["facing"] = str(blk.get("facing", "north"))
+        return _merge_mc_state(t, p_map, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     if t == "daylight_detector":
         inv = "true" if blk.get("inverted", False) else "false"
         return f"minecraft:daylight_detector[inverted={inv},power={int(blk.get('power', 0))}]"
@@ -99,18 +136,46 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
         trig = "true" if blk.get("triggered", False) else "false"
         return f"minecraft:dispenser[facing={facing},triggered={trig}]"
     if t in ("iron_door", "oak_door"):
+        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
         op = "true" if blk.get("open", False) else "false"
-        return f"minecraft:{t}[facing=north,half=lower,open={op},powered={op}]"
+        base_p = {"facing": "north", "half": "lower", "open": op, "powered": op}
+        if extra_props:
+            for k in ("facing", "half", "hinge", "powered"):
+                if k in extra_props:
+                    base_p[k] = str(extra_props[k])
+        return _merge_mc_state(mc_id, base_p, extra_props=extra_props)
     if t == "oak_fence_gate":
+        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
         op = "true" if blk.get("open", False) else "false"
-        return f"minecraft:oak_fence_gate[facing=north,open={op},powered={op}]"
-    if t in ("barrel", "chest", "furnace", "lectern", "composter", "cauldron", "crafter", "shulker_box"):
-        blk = dict(blk, kind=t)
+        base_p = {"facing": "north", "open": op, "powered": op}
+        if extra_props:
+            for k in ("facing", "in_wall", "powered"):
+                if k in extra_props:
+                    base_p[k] = str(extra_props[k])
+        return _merge_mc_state(mc_id, base_p, extra_props=extra_props)
+    if t in (
+        "barrel",
+        "chest",
+        "trapped_chest",
+        "copper_chest",
+        "furnace",
+        "blast_furnace",
+        "smoker",
+        "lectern",
+        "composter",
+        "cauldron",
+        "crafter",
+        "shulker_box",
+        "shelf",
+    ):
+        blk = dict(blk, kind=t, _mc_id=blk.get("_mc_id") or t)
         t = "container"
     if t == "glass":
         return "minecraft:glass"
     if t == "top_slab":
-        return "minecraft:smooth_stone_slab[type=top]"
+        mc_id = _clean_mc_id(blk.get("_mc_id"), "smooth_stone_slab")
+        slab_type = str(extra_props.get("type", "top")) if extra_props else "top"
+        return _merge_mc_state(mc_id, {"type": slab_type}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     if t == "glowstone":
         return "minecraft:glowstone"
     if t == "target":
@@ -120,7 +185,8 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
     if t == "obsidian":
         return "minecraft:obsidian"
     if t == "glazed_terracotta":
-        return "minecraft:cyan_glazed_terracotta"
+        mc_id = _clean_mc_id(blk.get("_mc_id"), "cyan_glazed_terracotta")
+        return _merge_mc_state(mc_id, {}, extra_props=extra_props)
     if t == "slime":
         return "minecraft:slime_block"
     if t == "honey":
@@ -167,9 +233,10 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
         lit = "true" if blk.get("lit", False) else "false"
         return f"minecraft:redstone_lamp[lit={lit}]"
     if t == "copper_bulb":
+        mc_id = _clean_mc_id(blk.get("_mc_id"), "copper_bulb")
         lit = "true" if blk.get("lit", False) else "false"
         powered = "true" if blk.get("powered", False) else "false"
-        return f"minecraft:copper_bulb[lit={lit},powered={powered}]"
+        return f"minecraft:{mc_id}[lit={lit},powered={powered}]"
     if t == "lever":
         att = blk.get("attached", "down")
         powered = "true" if blk.get("powered", False) else "false"
@@ -182,21 +249,45 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
     if t == "button":
         att = blk.get("attached", "down")
         powered = "true" if blk.get("powered", False) else "false"
-        mat = "minecraft:oak_button" if blk.get("wood", False) else "minecraft:stone_button"
+        default_mat = "oak_button" if blk.get("wood", False) else "stone_button"
+        mc_id = _clean_mc_id(blk.get("_mc_id"), default_mat)
         if att == "down":
-            return f"{mat}[face=floor,facing=north,powered={powered}]"
+            return f"minecraft:{mc_id}[face=floor,facing=north,powered={powered}]"
         if att == "up":
-            return f"{mat}[face=ceiling,facing=north,powered={powered}]"
+            return f"minecraft:{mc_id}[face=ceiling,facing=north,powered={powered}]"
         facing = OPPOSITE_DIR.get(att, "east")
-        return f"{mat}[face=wall,facing={facing},powered={powered}]"
+        return f"minecraft:{mc_id}[face=wall,facing={facing},powered={powered}]"
     if t == "container":
-        ck = blk.get("kind", "barrel")
+        ck = str(blk.get("kind", "barrel"))
+        raw_mc = blk.get("_mc_id")
         if ck == "lectern":
-            return "minecraft:lectern[facing=north,has_book=true,powered=false]"
-        if ck == "chest":
-            return "minecraft:chest[facing=north,type=single]"
-        if ck == "furnace":
-            return "minecraft:furnace[facing=north,lit=false]"
+            p_map = {
+                "facing": str((extra_props or {}).get("facing", "north")),
+                "has_book": str((extra_props or {}).get("has_book", "true" if int(blk.get("signal", 1)) > 0 else "false")),
+                "powered": str((extra_props or {}).get("powered", "false")),
+            }
+            return _merge_mc_state(_clean_mc_id(raw_mc, "lectern"), p_map, extra_props=extra_props)
+        if ck in ("chest", "trapped_chest") or _clean_mc_id(raw_mc, "") == "trapped_chest":
+            mc_id = _clean_mc_id(raw_mc, "trapped_chest" if ck == "trapped_chest" else "chest")
+            p_map = {
+                "facing": str((extra_props or {}).get("facing", "north")),
+                "type": str((extra_props or {}).get("type", "single")),
+            }
+            return _merge_mc_state(mc_id, p_map, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+        if ck == "copper_chest" or ck.endswith("_copper_chest"):
+            mc_id = _clean_mc_id(raw_mc, ck)
+            p_map = {
+                "facing": str((extra_props or {}).get("facing", "north")),
+                "type": str((extra_props or {}).get("type", "single")),
+            }
+            return _merge_mc_state(mc_id, p_map, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+        if ck in ("furnace", "blast_furnace", "smoker"):
+            mc_id = _clean_mc_id(raw_mc, ck)
+            p_map = {
+                "facing": str((extra_props or {}).get("facing", "north")),
+                "lit": str((extra_props or {}).get("lit", "false")),
+            }
+            return _merge_mc_state(mc_id, p_map, extra_props=extra_props)
         if ck == "composter":
             lvl = min(8, int(blk.get("signal", 0)))
             return f"minecraft:composter[level={lvl}]"
@@ -204,10 +295,26 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
             lvl = min(3, int(blk.get("signal", 0)))
             return "minecraft:cauldron" if lvl == 0 else f"minecraft:water_cauldron[level={lvl}]"
         if ck == "crafter":
-            return "minecraft:crafter[orientation=north_up,triggered=false]"
-        if ck == "shulker_box":
-            return "minecraft:shulker_box[facing=up]"
-        return "minecraft:barrel[facing=up,open=false]"
+            p_map = {
+                "orientation": str((extra_props or {}).get("orientation", "north_up")),
+                "triggered": str((extra_props or {}).get("triggered", "false")),
+            }
+            return _merge_mc_state(_clean_mc_id(raw_mc, "crafter"), p_map, extra_props=extra_props)
+        if ck == "shulker_box" or ck.endswith("_shulker_box"):
+            color = str(blk.get("color") or "").strip().lower()
+            default_id = f"{color}_shulker_box" if color else ck
+            mc_id = _clean_mc_id(raw_mc, default_id)
+            p_map = {"facing": str((extra_props or {}).get("facing", "up"))}
+            return _merge_mc_state(mc_id, p_map, extra_props=extra_props)
+        if ck == "shelf" or ck.endswith("_shelf"):
+            mc_id = _clean_mc_id(raw_mc, "oak_shelf" if ck == "shelf" else ck)
+            p_map = {"facing": str((extra_props or {}).get("facing", "north"))}
+            return _merge_mc_state(mc_id, p_map, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+        p_map = {
+            "facing": str((extra_props or {}).get("facing", "up")),
+            "open": str((extra_props or {}).get("open", "false")),
+        }
+        return _merge_mc_state(_clean_mc_id(raw_mc, "barrel"), p_map, extra_props=extra_props)
     if t == "hopper":
         facing = blk.get("facing", "down")
         enabled = "false" if blk.get("locked", False) else "true"
@@ -219,27 +326,37 @@ def to_minecraft_blockstate(blk: Dict[str, Any]) -> str:
     if t == "note_block":
         note = int(blk.get("note", 0))
         powered = "true" if blk.get("powered", False) else "false"
-        return f"minecraft:note_block[note={note},powered={powered}]"
+        return _merge_mc_state("note_block", {"note": str(note), "powered": powered}, extra_props=extra_props)
     if t == "rail":
         rk = blk.get("kind", "powered")
-        axis = blk.get("axis", "east_west")
+        axis = str(blk.get("axis", "east_west"))
         powered = "true" if blk.get("powered", False) else "false"
-        name = {
-            "powered": "minecraft:powered_rail",
-            "activator": "minecraft:activator_rail",
-            "detector": "minecraft:detector_rail",
-        }.get(rk, "minecraft:powered_rail")
-        return f"{name}[powered={powered},shape={axis}]"
+        if rk == "normal":
+            return _merge_mc_state("rail", {"shape": axis}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+        mc_id = {
+            "powered": "powered_rail",
+            "activator": "activator_rail",
+            "detector": "detector_rail",
+        }.get(rk, "powered_rail")
+        return _merge_mc_state(
+            mc_id,
+            {"powered": powered, "shape": axis},
+            extra_props=extra_props,
+            waterlogged=is_wl,
+            allow_waterlogged=True,
+        )
     if t == "trapdoor":
+        mc_id = _clean_mc_id(blk.get("_mc_id"), "iron_trapdoor")
         op = "true" if blk.get("open", False) else "false"
-        return f"minecraft:iron_trapdoor[facing=north,half=bottom,open={op},powered={op}]"
-    # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props)
+        base_p = {"facing": "north", "half": "bottom", "open": op, "powered": op}
+        if extra_props:
+            for k in ("facing", "half", "powered"):
+                if k in extra_props:
+                    base_p[k] = str(extra_props[k])
+        return _merge_mc_state(mc_id, base_p, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+    # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
     if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
-        props = blk.get("props")
-        if isinstance(props, dict) and props:
-            pairs = ",".join(f"{k}={props[k]}" for k in sorted(props.keys()))
-            return f"minecraft:{t}[{pairs}]"
-        return f"minecraft:{t}"
+        return _merge_mc_state(t, {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     return "minecraft:stone"
 
 
@@ -268,13 +385,18 @@ def export_mcfunction(circuit: Dict[str, Any], origin: Tuple[int, int, int] = (0
     # Pass 2: Attached components (dust, torches, diodes, levers, rails)
     pass2 = [b for b in blocks if b.get("type") in DEPENDENT_TYPES]
 
+    wl_set = {
+        (int(p[0]), int(p[1]), int(p[2]))
+        for p in (circuit.get("waterlogged") or [])
+        if p and len(p) >= 3
+    }
     for grp in (pass1, pass2):
         for b in sorted(grp, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
             x, y, z = b["pos"]
             rx = ox + (x - min_x)
             ry = oy + (y - min_y)
             rz = oz + (z - min_z)
-            state = to_minecraft_blockstate(b)
+            state = to_minecraft_blockstate(b, waterlogged=((int(x), int(y), int(z)) in wl_set))
             lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}")
 
     return "\n".join(lines) + "\n"
@@ -334,6 +456,11 @@ def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
     length = max_z - min_z + 1
 
     pos_map = {(b["pos"][0] - min_x, b["pos"][1] - min_y, b["pos"][2] - min_z): b for b in blocks}
+    wl_rel = {
+        (int(p[0]) - min_x, int(p[1]) - min_y, int(p[2]) - min_z)
+        for p in (circuit.get("waterlogged") or [])
+        if p and len(p) >= 3
+    }
 
     palette: Dict[str, int] = {"minecraft:air": 0}
     block_data = bytearray()
@@ -343,7 +470,7 @@ def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         for z in range(length):
             for x in range(width):
                 blk = pos_map.get((x, y, z))
-                state = to_minecraft_blockstate(blk) if blk else "minecraft:air"
+                state = to_minecraft_blockstate(blk, waterlogged=((x, y, z) in wl_rel)) if blk else "minecraft:air"
                 if state not in palette:
                     palette[state] = len(palette)
                 block_data.extend(_encode_varint(palette[state]))

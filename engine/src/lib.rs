@@ -1679,7 +1679,7 @@ mod tests {
         assert_eq!(rep.creeper_only_cells, 21, "expected 21 creeper-only cells");
         assert_eq!(rep.leak_spawn_cells, 0, "roof bottom slabs must prevent all roof leaks");
         assert!(
-            rep.spawn_cells.iter().all(|c| !c.spawn_classes.iter().any(|s| s == "spider" || s == "generic_hostile")),
+            rep.spawn_cells.iter().all(|c| !c.spawn_classes.iter().any(|&s| s == "spider" || s == "generic_hostile")),
             "trapdoors + carpets must exclude spiders/zombies/skeletons"
         );
         let mut cf_sim = Simulator::from_circuit(&cf);
@@ -2023,9 +2023,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 67 built-in templates instantiate cleanly!
+        // 1. All 70 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 67, "Expected 67 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 70, "Expected 70 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2074,13 +2074,14 @@ mod tests {
         p0.set(Pos::new(1, 1, 0), Block::custom("iron_trapdoor", itd));
         p0.add_input("TD_IN", Pos::new(0, 1, 0), PortKind::Digital);
         p0.add_output("TD_OUT", Pos::new(1, 1, 0), PortKind::Digital);
-        // Direct ItemFrame 1 block behind Comparator (no solid block between!)
+        // Vanilla ItemFrame mounted on West face of Solid(3,1,0), read through solid block by Comparator(4,1,0)!
+        p0.set(Pos::new(3, 1, 0), Block::solid());
         p0.set(Pos::new(4, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
         p0.entities.push(Entity {
             id: 1,
-            pos: [3.5, 1.5, 0.5],
+            pos: [2.5, 1.5, 0.5],
             vel: [0.0, 0.0, 0.0],
-            kind: EntityKind::ItemFrame { facing: Dir::East, has_item: true, rotation: 3, glow: false }, // 1+3=4
+            kind: EntityKind::ItemFrame { facing: Dir::West, has_item: true, rotation: 3, glow: false }, // 1+3=4
             age: 0,
             on_ground: true,
             alive: true,
@@ -2118,7 +2119,7 @@ mod tests {
         assert_eq!(
             psim.blocks.get(&Pos::new(4, 1, 0)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }),
             Some(4),
-            "Direct ItemFrame 1 block behind Comparator must output 1 + rotation!"
+            "ItemFrame mounted on solid block behind Comparator must output 1 + rotation!"
         );
         let tgt_pwr = psim.blocks.get(&Pos::new(6, 1, 2)).and_then(|b| if let Block::Target { power } = b { Some(*power) } else { None }).unwrap_or(0);
         assert!(tgt_pwr > 0, "Arrow must power Target block!");
@@ -2157,7 +2158,7 @@ mod tests {
         nf_env.nether_fortress = true;
         let lg = compute_light_grid(&wr_blocks, &nf_env);
         let (wr_classes, _, _) = spawn_classes_at(&wr_blocks, Pos::new(0, 1, 0), &lg, MinecraftVersion::Java1_21_4, &nf_env);
-        assert_eq!(wr_classes, vec!["wither_skeleton".to_string()], "Wither Rose must allow ONLY Wither Skeletons!");
+        assert_eq!(wr_classes, vec!["wither_skeleton"], "Wither Rose must allow ONLY Wither Skeletons!");
 
         let mut om_open = BTreeMap::new();
         let mut om_roof = BTreeMap::new();
@@ -3392,10 +3393,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 67 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 70 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 67, "Expected 67 built-in templates");
+        assert_eq!(all_templates.len(), 70, "Expected 70 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -3964,7 +3965,7 @@ mod tests {
                     continue;
                 }
                 if let Some(cprog) = compile_direct_flat16(&c, c.version) {
-                    if cprog.dag_timed_valid {
+                    if cprog.dag_timed_valid || cprog.dag_equal_delay {
                         timed_dag_checked += 1;
                         let hz_fast = verify_hazards_count_only(&c, c.version, 24, false);
                         let hz_full = verify_hazards(&c, 24, false).hazard_count;
@@ -4007,6 +4008,522 @@ mod tests {
             assert_eq!(ghz_fast, ghz_full, "Timed DAG 16-lane glitch count must match full verify_hazards!");
             assert!(ghz_fast > 0, "Unbalanced A | !A probe MUST detect static-1 hazard!");
             let _ = saw_nonzero_glitch;
+        }
+    }
+
+    #[test]
+    fn test_wave8_parity_and_3_new_templates() {
+        use crate::library::*;
+        use crate::mechanics::note_block_instrument_v;
+        use crate::physics::{VIB_BLOCK_CHANGE, VIB_DEACTIVATE, VIB_NOTE_BLOCK, VIB_SHEAR};
+        use crate::storage::{Inventory, ItemStack};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{
+            analyze_world_logic, evaluate_mob_farm, Dimension, WorldEnvironment,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Template #68: 16-Channel 1-Hot Redcoder (`analog_redcoder_16ch`) — Exhaustive SS 0..=15 Zero-Crosstalk Check!
+        {
+            let rc = build_analog_redcoder_16ch();
+            let mut rsim = Simulator::from_circuit_version(&rc, MinecraftVersion::Java1_21_4);
+            for s in 0..=15u8 {
+                rsim.set_input("A", s).unwrap();
+                rsim.step_ticks(20);
+                for k in 1..=15u8 {
+                    let pname = format!("Y{}", k);
+                    let got = rsim.read_output(&pname).unwrap();
+                    let expected = if s == k { 1 } else { 0 };
+                    assert_eq!(
+                        got, expected,
+                        "16-Channel Redcoder input A={} expected {}={} (zero crosstalk), got {}",
+                        s, pname, expected, got
+                    );
+                }
+            }
+        }
+
+        // 2. Template #69: Instant Vertical Droppervator (`instant_vertical_droppervator`) — 1-Pulse Java Arrival vs Bedrock QC Stall!
+        {
+            let dv = build_instant_vertical_droppervator();
+            let mut jsim = Simulator::from_circuit_version(&dv, MinecraftVersion::Java1_21_4);
+            jsim.set_input("PULSE", 1).unwrap();
+            jsim.step_ticks(8);
+            let top_java = jsim
+                .inventories
+                .get(&Pos::new(2, 5, 2))
+                .map(|i| i.count_item("diamond"))
+                .unwrap_or(0);
+            assert_eq!(
+                top_java, 1,
+                "Java 1.21.4 Instant Vertical Droppervator must elevate 1 diamond from y=1 to Barrel y=5 in a single pulse! invs={:?} blocks={:?}",
+                (1..=5).map(|y| (y, jsim.inventories.get(&Pos::new(2, y, 2)).map(|i| i.count_item("diamond")))).collect::<Vec<_>>(),
+                (1..=5).map(|y| (y, jsim.blocks.get(&Pos::new(2, y, 2)).cloned())).collect::<Vec<_>>()
+            );
+            assert_eq!(jsim.read_output("HAS_ITEM"), Some(1));
+
+            let mut bsim = Simulator::from_circuit_version(&dv, MinecraftVersion::Bedrock1_21);
+            bsim.set_input("PULSE", 1).unwrap();
+            bsim.step_ticks(12);
+            let top_bed = bsim
+                .inventories
+                .get(&Pos::new(2, 5, 2))
+                .map(|i| i.count_item("diamond"))
+                .unwrap_or(0);
+            assert_eq!(
+                top_bed, 0,
+                "Bedrock 1.21 has NO Java QC, so top Dropper(2,4,2) must NOT elevate diamond into Barrel!"
+            );
+        }
+
+        // 3. Template #70: End-Dimension Enderman XP & Pearl Farm (`enderman_xp_farm_endermite`)!
+        {
+            let ef = build_enderman_xp_farm_endermite();
+            assert_eq!(ef.effective_environment().dimension, Dimension::End);
+            let mut esim = Simulator::from_circuit_version(&ef, MinecraftVersion::Java1_21_4)
+                .with_world_seed(42);
+            esim.step_ticks(90);
+            let landed_1hp = esim.entities.iter().any(|e| {
+                e.alive
+                    && e.pos[1] <= 3.5
+                    && matches!(
+                        e.kind,
+                        EntityKind::Mob {
+                            mob_type: MobKind::Enderman,
+                            health,
+                            ..
+                        } if health <= 2.5
+                    )
+            });
+            assert!(
+                landed_1hp,
+                "Endermen lured by Endermite must drop down the 42-block shaft to <=2.5 HP in kill bay! entities={:?}",
+                esim.entities
+            );
+            // Trigger AUTO_KILL arrow dispenser to kill 1-HP Enderman and collect ender_pearl into Double Chest!
+            esim.set_input("AUTO_KILL", 1).unwrap();
+            esim.step_ticks(40);
+            let pearls: u32 = esim
+                .inventories
+                .get(&Pos::new(4, 1, 1))
+                .map(|i| i.count_item("ender_pearl") as u32)
+                .unwrap_or(0)
+                + esim
+                    .inventories
+                    .get(&Pos::new(5, 1, 1))
+                    .map(|i| i.count_item("ender_pearl") as u32)
+                    .unwrap_or(0)
+                + (3..=5)
+                    .flat_map(|x| (2..=5).map(move |z| Pos::new(x, 1, z)))
+                    .filter_map(|p| esim.inventories.get(&p))
+                    .map(|i| i.count_item("ender_pearl") as u32)
+                    .sum::<u32>();
+            assert!(
+                pearls >= 1,
+                "AUTO_KILL on 1-HP Enderman must drop & collect >=1 ender_pearl into Hopper/Chest chain! b2={:?} b3={:?} b4={:?} has_fl={} entities={:?}",
+                esim.blocks.get(&Pos::new(2, 2, 4)),
+                esim.blocks.get(&Pos::new(3, 2, 4)),
+                esim.blocks.get(&Pos::new(4, 2, 4)),
+                esim.has_fluids,
+                esim.entities
+            );
+        }
+
+        // 4. P0.1 ExperimentalRedstoneWireEvaluator (`Java1_21Exp`): Back -> Front -> Left -> Right -> Down -> Up!
+        //    Power flows East along y=2: Lever(0,2,2) -> Dust(1,2,2) -> Dust(2,2,2) [front = East],
+        //    forking Left (North: Dust(2,2,1)->Dust(3,2,1) atop Piston(3,1,1, South)) and
+        //    Right (South: Dust(2,2,3)->Dust(3,2,3) atop Piston(3,1,3, North)) racing for shared Air cell (3,1,2)!
+        {
+            let mut ec = Circuit::new("exp_wire_left_before_right");
+            for x in 0..=4 {
+                for z in 0..=4 {
+                    ec.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            for &(x, z) in &[(0, 2), (1, 2), (2, 2), (2, 1), (2, 3)] {
+                ec.set(Pos::new(x, 1, z), Block::solid());
+            }
+            ec.set(Pos::new(3, 1, 1), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+            ec.set(Pos::new(3, 1, 3), Block::Piston { facing: Dir::North, sticky: false, extended: false });
+            ec.set(Pos::new(0, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+            ec.set(Pos::new(1, 2, 2), Block::dust());
+            ec.set(Pos::new(2, 2, 2), Block::dust());
+            ec.set(Pos::new(2, 2, 1), Block::dust());
+            ec.set(Pos::new(3, 2, 1), Block::dust());
+            ec.set(Pos::new(2, 2, 3), Block::dust());
+            ec.set(Pos::new(3, 2, 3), Block::dust());
+            ec.add_input("TRIG", Pos::new(0, 2, 2), PortKind::Digital);
+
+            let mut esim = Simulator::from_circuit_version(&ec, MinecraftVersion::Java1_21Exp);
+            esim.set_input("TRIG", 1).unwrap();
+            esim.step_ticks(4);
+            let left_won = matches!(esim.blocks.get(&Pos::new(3, 1, 1)), Some(Block::Piston { extended: true, .. }));
+            let right_won = matches!(esim.blocks.get(&Pos::new(3, 1, 3)), Some(Block::Piston { extended: true, .. }));
+            assert!(
+                left_won && !right_won,
+                "In Java1_21Exp (front=East), Left (North) branch MUST beat Right (South) branch! left={} right={}",
+                left_won, right_won
+            );
+        }
+
+        // 5. P0.2 Tripwire String vs Opposing Tripwire Hooks (1..=40 blocks, 10-GT release, zero power from string)!
+        {
+            let mut tc = Circuit::new("tripwire_line_and_hooks");
+            for x in 0..=6 {
+                tc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            tc.set(Pos::new(1, 1, 0), Block::solid());
+            tc.set(Pos::new(5, 1, 0), Block::solid());
+            let mut hook_e = BTreeMap::new();
+            hook_e.insert("facing".into(), "east".into());
+            tc.set(Pos::new(2, 1, 0), Block::custom("tripwire_hook", hook_e));
+            tc.set(Pos::new(3, 1, 0), Block::Tripwire { triggered: false });
+            let mut hook_w = BTreeMap::new();
+            hook_w.insert("facing".into(), "west".into());
+            tc.set(Pos::new(4, 1, 0), Block::custom("tripwire_hook", hook_w));
+            // Lamp beside string (should NEVER light directly from string!)
+            tc.set(Pos::new(3, 1, 1), Block::Lamp { lit: false });
+            // Lamp beside solid support block behind West hook (MUST light when hooked line triggers!)
+            tc.set(Pos::new(0, 1, 0), Block::Lamp { lit: false });
+            tc.add_output("STR_LAMP", Pos::new(3, 1, 1), PortKind::Digital);
+            tc.add_output("HOOK_LAMP", Pos::new(0, 1, 0), PortKind::Digital);
+            tc.add_entity(
+                [3.5, 1.1, 0.5],
+                [0.0, 0.0, 0.0],
+                EntityKind::Item {
+                    name: "stone".into(),
+                    count: 1,
+                },
+            );
+            let mut tsim = Simulator::from_circuit_version(&tc, MinecraftVersion::Java1_21_4);
+            tsim.step_ticks(2);
+            assert_eq!(tsim.read_output("STR_LAMP"), Some(0), "Tripwire string itself MUST NOT emit direct redstone power!");
+            assert_eq!(tsim.read_output("HOOK_LAMP"), Some(1), "Opposing Tripwire Hook must strongly power its supporting solid block!");
+            // Remove item -> hooks hold 10 GT (still ON at +6 GT), then release (+ 4-GT LampOff delay)!
+            tsim.entities.clear();
+            tsim.step_ticks(6);
+            assert_eq!(tsim.read_output("HOOK_LAMP"), Some(1), "Tripwire Hooks must hold power for 10 GT before releasing!");
+            tsim.step_ticks(12);
+            assert_eq!(tsim.read_output("HOOK_LAMP"), Some(0), "Tripwire Hooks must release after 10 GT (+4 GT LampOff) once string clears!");
+        }
+
+        // 6. P0.3 Auto-Crafter (`Custom("crafter")`) directional orientation + 6-GT `crafting="true"` + chest lid obstruction!
+        {
+            let mut cc = Circuit::new("crafter_orientation_and_lid");
+            for x in 0..=3 {
+                for z in 0..=2 {
+                    cc.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            cc.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+            let mut cprops = BTreeMap::new();
+            cprops.insert("orientation".into(), "north_up".into());
+            cc.set(Pos::new(1, 1, 1), Block::custom("crafter", cprops));
+            let mut cinv = Inventory::new(9);
+            for slot in 0..9 {
+                cinv.set_slot(slot, Some(ItemStack::new("iron_ingot", 1)));
+            }
+            cc.set_inventory(Pos::new(1, 1, 1), cinv);
+            // Output chest NORTH of crafter (1,1,0) & decoy chest EAST of crafter (2,1,1)
+            cc.set(Pos::new(1, 1, 0), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            cc.set_inventory(Pos::new(1, 1, 0), Inventory::new(27));
+            cc.set(Pos::new(2, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            cc.set_inventory(Pos::new(2, 1, 1), Inventory::new(27));
+            cc.add_input("CRAFT", Pos::new(0, 1, 1), PortKind::Digital);
+
+            let mut csim = Simulator::from_circuit_version(&cc, MinecraftVersion::Java1_21_4);
+            csim.set_input("CRAFT", 1).unwrap();
+            csim.step_ticks(5);
+            assert_eq!(
+                csim.inventories.get(&Pos::new(1, 1, 0)).map(|i| i.count_item("iron_block")),
+                Some(1),
+                "North-facing Custom('crafter') must craft iron_block strictly into North Chest!"
+            );
+            assert_eq!(
+                csim.inventories.get(&Pos::new(2, 1, 1)).map(|i| i.total_items()),
+                Some(0),
+                "North-facing Crafter MUST NOT eject into East decoy Chest!"
+            );
+            let is_crafting_anim = matches!(
+                csim.blocks.get(&Pos::new(1, 1, 1)),
+                Some(Block::Custom { props, .. }) if props.get("crafting").map(|s| s.as_str()) == Some("true")
+            );
+            assert!(is_crafting_anim, "Crafter must set crafting='true' for 6 GT after firing!");
+            csim.step_ticks(7);
+            let cleared = matches!(
+                csim.blocks.get(&Pos::new(1, 1, 1)),
+                Some(Block::Custom { props, .. }) if props.get("crafting").map(|s| s.as_str()) == Some("false")
+            );
+            assert!(cleared, "Crafter must reset crafting='false' after 6 GT!");
+        }
+
+        // 7. P0.4 Nether Ghast 4-Block Clearance Spawning + Ceiling Blocking!
+        {
+            let env = WorldEnvironment {
+                dimension: Dimension::Nether,
+                ..WorldEnvironment::default()
+            };
+            let mut gc = Circuit::new("nether_ghast_clearance");
+            gc.set_environment(env.clone());
+            for x in 0..=4 {
+                for z in 0..=4 {
+                    gc.set(Pos::new(x, 0, z), Block::custom("netherrack", BTreeMap::new()));
+                }
+            }
+            let report_open = analyze_world_logic(&gc, MinecraftVersion::Java1_21_4, &env);
+            let center_open = report_open
+                .spawn_cells
+                .iter()
+                .find(|s| s.pos == Pos::new(2, 1, 2))
+                .expect("center netherrack cell must be spawnable");
+            assert!(center_open.clearance_h >= 4.0, "Open Nether pad must report 4.0 clearance!");
+            assert!(
+                center_open.spawn_classes.contains(&"ghast"),
+                "Open Nether cell must allow 'ghast' spawning! got {:?}",
+                center_open.spawn_classes
+            );
+
+            // Fast mob farm evaluator path must also agree!
+            let farm_open = evaluate_mob_farm(&gc.blocks, MinecraftVersion::Java1_21_4, &env);
+            assert!(farm_open.interior_spawn_cells + farm_open.exterior_leak_cells >= 1);
+
+            // Add ceiling at y=4 (leaves only 3 blocks clearance y=1..3 -> Ghast blocked!)
+            gc.set(Pos::new(2, 4, 2), Block::custom("netherrack", BTreeMap::new()));
+            let report_low = analyze_world_logic(&gc, MinecraftVersion::Java1_21_4, &env);
+            let center_low = report_low
+                .spawn_cells
+                .iter()
+                .find(|s| s.pos == Pos::new(2, 1, 2))
+                .expect("3-high cell still spawns piglins/endermen");
+            assert!(
+                !center_low.spawn_classes.contains(&"ghast"),
+                "3-block-high Nether cell MUST block 4-tall Ghast spawning! got {:?}",
+                center_low.spawn_classes
+            );
+        }
+
+        // 8. P0.5 Comparator ItemFrame Read (ONLY through solid conductor, NEVER air, NEVER 2 overlapping frames!)
+        {
+            let mut fc = Circuit::new("item_frame_air_and_overlap");
+            fc.set(Pos::new(0, 0, 0), Block::solid());
+            fc.set(Pos::new(1, 0, 0), Block::solid());
+            fc.set(Pos::new(2, 0, 0), Block::solid());
+            fc.set(
+                Pos::new(2, 1, 0),
+                Block::Comparator {
+                    facing: Dir::East,
+                    mode: ComparatorMode::Compare,
+                    output: 0,
+                },
+            );
+            // Case A: ItemFrame directly in Air at rear_pos (1,1,0) -> MUST read 0!
+            fc.add_entity(
+                [1.5, 1.5, 0.5],
+                [0.0, 0.0, 0.0],
+                EntityKind::ItemFrame {
+                    facing: Dir::West,
+                    has_item: true,
+                    rotation: 4,
+                    glow: false,
+                },
+            );
+            fc.add_output("SS", Pos::new(2, 1, 0), PortKind::Analog);
+            let mut fsim = Simulator::from_circuit_version(&fc, MinecraftVersion::Java1_21_4);
+            fsim.step_ticks(4);
+            assert_eq!(fsim.read_output("SS"), Some(0), "Comparator MUST NOT read ItemFrame floating in Air!");
+
+            // Case B: Solid conductor at (1,1,0) + TWO overlapping ItemFrames at (0,1,0) -> MUST read 0!
+            fc.entities.clear();
+            fc.set(Pos::new(1, 1, 0), Block::solid());
+            fc.add_entity(
+                [0.5, 1.5, 0.5],
+                [0.0, 0.0, 0.0],
+                EntityKind::ItemFrame {
+                    facing: Dir::West,
+                    has_item: true,
+                    rotation: 3,
+                    glow: false,
+                },
+            );
+            fc.add_entity(
+                [0.5, 1.5, 0.5],
+                [0.0, 0.0, 0.0],
+                EntityKind::ItemFrame {
+                    facing: Dir::West,
+                    has_item: true,
+                    rotation: 5,
+                    glow: false,
+                },
+            );
+            let mut fsim2 = Simulator::from_circuit_version(&fc, MinecraftVersion::Java1_21_4);
+            fsim2.step_ticks(4);
+            assert_eq!(fsim2.read_output("SS"), Some(0), "Comparator MUST return 0 when 2 ItemFrames share behind_pos!");
+        }
+
+        // 9. P0.6 Note Block Mob Head Above Still Plays + Basedrum Materials + Vibration Parity (VIB_DEACTIVATE/VIB_BLOCK_CHANGE/VIB_SHEAR)!
+        {
+            let mut nb_map = BTreeMap::new();
+            nb_map.insert(Pos::new(0, 0, 0), Block::custom("sandstone", BTreeMap::new()));
+            nb_map.insert(Pos::new(0, 1, 0), Block::NoteBlock { note: 0, powered: false });
+            assert_eq!(
+                note_block_instrument_v(&nb_map, Pos::new(0, 1, 0), MinecraftVersion::Java1_21_4.rules()),
+                "basedrum"
+            );
+            nb_map.insert(Pos::new(0, 0, 0), Block::custom("quartz_block", BTreeMap::new()));
+            assert_eq!(
+                note_block_instrument_v(&nb_map, Pos::new(0, 1, 0), MinecraftVersion::Java1_21_4.rules()),
+                "basedrum"
+            );
+
+            let mut nc = Circuit::new("noteblock_head_and_vibrations");
+            for x in 0..=4 {
+                nc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            nc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            nc.set(Pos::new(1, 1, 0), Block::NoteBlock { note: 5, powered: false });
+            nc.set(Pos::new(1, 2, 0), Block::custom("zombie_head", BTreeMap::new()));
+            nc.set(Pos::new(4, 1, 0), Block::SculkSensor { power: 0, frequency: 0, calibrated: false, facing: Dir::North, cooldown: 0 });
+            nc.add_input("PLAY", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut nsim = Simulator::from_circuit_version(&nc, MinecraftVersion::Java1_21_4);
+            nsim.set_input("PLAY", 1).unwrap();
+            nsim.step_ticks(5);
+            let freq = match nsim.blocks.get(&Pos::new(4, 1, 0)) {
+                Some(Block::SculkSensor { frequency, .. }) => *frequency,
+                _ => 0,
+            };
+            assert_eq!(
+                freq, VIB_NOTE_BLOCK,
+                "Note Block with zombie_head directly above MUST still play and emit VIB_NOTE_BLOCK (10)!"
+            );
+
+            // Lever OFF emits VIB_DEACTIVATE (9)
+            let mut dc = Circuit::new("lever_deactivate_vib");
+            dc.set(Pos::new(0, 0, 0), Block::solid());
+            dc.set(Pos::new(3, 0, 0), Block::solid());
+            dc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+            dc.set(Pos::new(3, 1, 0), Block::SculkSensor { power: 0, frequency: 0, calibrated: false, facing: Dir::North, cooldown: 0 });
+            dc.add_input("SW", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut dsim = Simulator::from_circuit_version(&dc, MinecraftVersion::Java1_21_4);
+            dsim.set_input("SW", 0).unwrap();
+            dsim.step_ticks(5);
+            let dfreq = match dsim.blocks.get(&Pos::new(3, 1, 0)) {
+                Some(Block::SculkSensor { frequency, .. }) => *frequency,
+                _ => 0,
+            };
+            assert_eq!(dfreq, VIB_DEACTIVATE, "Turning Lever OFF must emit VIB_DEACTIVATE (9)!");
+
+            // Bell ring emits VIB_BLOCK_CHANGE (11)
+            let mut bc = Circuit::new("bell_vib");
+            bc.set(Pos::new(0, 0, 0), Block::solid());
+            bc.set(Pos::new(1, 0, 0), Block::solid());
+            bc.set(Pos::new(4, 0, 0), Block::solid());
+            bc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            bc.set(Pos::new(1, 1, 0), Block::custom("bell", BTreeMap::new()));
+            bc.set(Pos::new(4, 1, 0), Block::SculkSensor { power: 0, frequency: 0, calibrated: false, facing: Dir::North, cooldown: 0 });
+            bc.add_input("RING", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut bsim = Simulator::from_circuit_version(&bc, MinecraftVersion::Java1_21_4);
+            bsim.set_input("RING", 1).unwrap();
+            bsim.step_ticks(5);
+            let bfreq = match bsim.blocks.get(&Pos::new(4, 1, 0)) {
+                Some(Block::SculkSensor { frequency, .. }) => *frequency,
+                _ => 0,
+            };
+            assert_eq!(bfreq, VIB_BLOCK_CHANGE, "Powered Bell must emit VIB_BLOCK_CHANGE (11)!");
+
+            // Beehive shear via Dispenser (shears item in inventory) emits VIB_SHEAR (6)
+            // Use a Calibrated Sculk Sensor tuned to freq 6 via Comparator+Lectern so it ignores Lever VIB_ACTIVATE (10)!
+            let mut sc = Circuit::new("beehive_shear_vib");
+            for x in 0..=7 {
+                sc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            sc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            sc.set(Pos::new(1, 1, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 1, triggered: false });
+            let mut s_inv = Inventory::new(9);
+            s_inv.set_slot(0, Some(ItemStack::new("shears", 1)));
+            sc.set_inventory(Pos::new(1, 1, 0), s_inv);
+            let mut hprops = BTreeMap::new();
+            hprops.insert("honey_level".into(), "5".into());
+            sc.set(Pos::new(2, 1, 0), Block::custom("beehive", hprops));
+            sc.set(Pos::new(5, 1, 0), Block::SculkSensor { power: 0, frequency: 0, calibrated: true, facing: Dir::West, cooldown: 0 });
+            sc.set(Pos::new(6, 1, 0), Block::Comparator { facing: Dir::West, mode: ComparatorMode::Compare, output: VIB_SHEAR });
+            sc.set(Pos::new(7, 1, 0), Block::Container { kind: ContainerKind::Lectern, signal: VIB_SHEAR, items: 0 });
+            sc.add_input("SHEAR", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut ssim = Simulator::from_circuit_version(&sc, MinecraftVersion::Java1_21_4);
+            ssim.set_input("SHEAR", 1).unwrap();
+            ssim.step_ticks(9);
+            let sfreq = match ssim.blocks.get(&Pos::new(5, 1, 0)) {
+                Some(Block::SculkSensor { frequency, .. }) => *frequency,
+                _ => 0,
+            };
+            assert_eq!(sfreq, VIB_SHEAR, "Shearing full Beehive must emit VIB_SHEAR (6)!");
+        }
+
+        // 10. Version Gates (1.16 rail waterlog, 1.13 wallstone, Bedrock 80 GT torch burnout, Copper Golem Statue pose 1..4) + Mob AI (Hoglin->Zoglin, Iron Golem fling)!
+        {
+            assert!(!Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false }.is_waterloggable_in(MinecraftVersion::Java1_16.rules()));
+            assert!(Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false }.is_waterloggable_in(MinecraftVersion::Java1_18.rules()));
+            assert!(!MinecraftVersion::Java1_13.rules().has_wallstone_pillar);
+            assert!(MinecraftVersion::Java1_16.rules().has_wallstone_pillar);
+            assert_eq!(MinecraftVersion::Java1_21_4.rules().torch_burnout_recovery_gt, 160);
+            assert_eq!(MinecraftVersion::Bedrock1_21.rules().torch_burnout_recovery_gt, 80);
+
+            // Copper Golem Statue pose comparator signal (1..=4)
+            let mut cg = Circuit::new("copper_golem_statue_pose");
+            cg.set(Pos::new(0, 0, 0), Block::solid());
+            cg.set(Pos::new(1, 0, 0), Block::solid());
+            let mut p = BTreeMap::new();
+            p.insert("copper_golem_pose".into(), "star".into());
+            cg.set(Pos::new(0, 1, 0), Block::custom("copper_golem_statue", p));
+            cg.set(Pos::new(1, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+            cg.add_output("POSE_SS", Pos::new(1, 1, 0), PortKind::Analog);
+            let mut cgsim = Simulator::from_circuit_version(&cg, MinecraftVersion::Java26_1);
+            cgsim.step_ticks(4);
+            assert_eq!(cgsim.read_output("POSE_SS"), Some(4), "Copper Golem Statue 'star' pose must output Comparator SS=4!");
+
+            // Hoglin in Overworld converts to Zoglin after 300 GT!
+            let mut hc = Circuit::new("hoglin_zoglin_conversion");
+            for x in 0..=4 {
+                for z in 0..=4 {
+                    hc.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            hc.add_entity(
+                [2.5, 1.0, 2.5],
+                [0.0, 0.0, 0.0],
+                EntityKind::Mob {
+                    mob_type: MobKind::Hoglin,
+                    health: 40.0,
+                    max_health: 40.0,
+                    sheared: false,
+                    baby: false,
+                    ai_timer: 1,
+                    fall_distance: 0.0,
+                    hurt_cooldown: 0,
+                    on_fire: 0,
+                },
+            );
+            let mut hsim = Simulator::from_circuit_version(&hc, MinecraftVersion::Java1_21_4);
+            hsim.step_ticks(305);
+            assert!(
+                matches!(hsim.entities.first().map(|e| &e.kind), Some(EntityKind::Mob { mob_type: MobKind::Zoglin, .. })),
+                "Hoglin in Overworld must convert to MobKind::Zoglin after 300 GT!"
+            );
+
+            // Iron Golem attacks nearby Zombie and flings it upward (+0.4 vy)
+            let mut igc = Circuit::new("iron_golem_melee");
+            for x in 0..=6 {
+                for z in 0..=6 {
+                    igc.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            igc.entities.push(Entity::new_mob(1, [3.0, 1.0, 3.0], [0.0, 0.0, 0.0], MobKind::IronGolem));
+            igc.entities.push(Entity::new_mob(2, [4.2, 1.0, 3.0], [0.0, 0.0, 0.0], MobKind::Zombie));
+            let mut igsim = Simulator::from_circuit_version(&igc, MinecraftVersion::Java1_21_4);
+            igsim.step_ticks(25);
+            let z_damaged = igsim.entities.iter().find(|e| e.id == 2).map(|e| {
+                !e.alive || matches!(e.kind, EntityKind::Mob { health, .. } if health < 20.0)
+            }).unwrap_or(true);
+            assert!(z_damaged, "Iron Golem must melee-damage nearby Zombie!");
         }
     }
 }

@@ -2543,6 +2543,382 @@ result = {
         finally:
             srv.engine.close()
 
+    def test_29_wave8_schematics_mcp_cli_and_viz_bundle(self) -> None:
+        import base64
+        import contextlib
+        import io
+        import xml.etree.ElementTree as ET
+        from rsforge import cli as rs_cli
+        from rsforge.mcp_server import LEGACY_TOOLS, _entity_state_sig, _inventory_state_sig
+        from rsforge.schematics import (
+            from_minecraft_blockstate,
+            load_any_schematic,
+            load_litematic,
+            load_structure_nbt,
+            save_litematic,
+            save_structure_nbt,
+        )
+        from rsforge.visualizer import render_isometric_svg
+
+        # 1. Lossless blockstate parsing (distinct containers, rail shapes, props, waterlogged flag)
+        tc = from_minecraft_blockstate("minecraft:trapped_chest", {"facing": "east", "type": "left", "waterlogged": "true"})
+        self.assertIsNotNone(tc)
+        self.assertEqual(tc["kind"], "trapped_chest")
+        self.assertEqual(tc["_mc_id"], "trapped_chest")
+        self.assertEqual(tc["props"], {"facing": "east", "type": "left"})
+        self.assertTrue(tc["waterlogged"])
+
+        bf = from_minecraft_blockstate("minecraft:blast_furnace", {"facing": "south", "lit": "true"})
+        sm = from_minecraft_blockstate("minecraft:smoker", {"facing": "west", "lit": "false"})
+        self.assertEqual(bf["_mc_id"], "blast_furnace")
+        self.assertEqual(sm["_mc_id"], "smoker")
+        self.assertEqual(bf["props"]["lit"], "true")
+
+        rsh = from_minecraft_blockstate("minecraft:red_shulker_box", {"facing": "north"})
+        csh = from_minecraft_blockstate("minecraft:cyan_shulker_box", {"facing": "up"})
+        self.assertEqual(rsh["color"], "red")
+        self.assertEqual(rsh["_mc_id"], "red_shulker_box")
+        self.assertEqual(csh["color"], "cyan")
+        self.assertEqual(csh["_mc_id"], "cyan_shulker_box")
+
+        rail_asc = from_minecraft_blockstate("minecraft:powered_rail", {"shape": "ascending_north", "powered": "true", "waterlogged": "true"})
+        rail_cur = from_minecraft_blockstate("minecraft:rail", {"shape": "south_east"})
+        self.assertEqual(rail_asc["axis"], "ascending_north")
+        self.assertTrue(rail_asc["waterlogged"])
+        self.assertEqual(rail_cur["axis"], "south_east")
+        self.assertEqual(rail_cur["kind"], "normal")
+
+        td_wl = from_minecraft_blockstate("minecraft:oak_trapdoor", {"facing": "west", "half": "top", "open": "true", "waterlogged": "true"})
+        self.assertEqual(td_wl["_mc_id"], "oak_trapdoor")
+        self.assertEqual(td_wl["props"]["half"], "top")
+        self.assertTrue(td_wl["open"])
+        self.assertTrue(td_wl["waterlogged"])
+
+        # 2. Lossless .litematic and vanilla .nbt roundtrip (waterlogged, distinct blocks, inventories, entities)
+        rich_circuit: dict = {
+            "name": "wave8_lossless",
+            "version": "java_1_21_4",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "smooth_stone"},
+                {"pos": [1, 0, 0], "type": "smooth_stone"},
+                {"pos": [2, 0, 0], "type": "smooth_stone"},
+                {"pos": [3, 0, 0], "type": "smooth_stone"},
+                {"pos": [4, 0, 0], "type": "smooth_stone"},
+                {"pos": [0, 1, 0], "type": "container", "kind": "trapped_chest", "_mc_id": "trapped_chest", "signal": 0, "props": {"facing": "east", "type": "single"}},
+                {"pos": [1, 1, 0], "type": "container", "kind": "furnace", "_mc_id": "blast_furnace", "signal": 0, "props": {"facing": "south", "lit": "true"}},
+                {"pos": [2, 1, 0], "type": "container", "kind": "furnace", "_mc_id": "smoker", "signal": 0, "props": {"facing": "west", "lit": "false"}},
+                {"pos": [3, 1, 0], "type": "container", "kind": "shulker_box", "color": "red", "_mc_id": "red_shulker_box", "signal": 0, "props": {"facing": "north"}},
+                {"pos": [4, 1, 0], "type": "trapdoor", "open": True, "_mc_id": "oak_trapdoor", "props": {"facing": "west", "half": "top"}},
+                {"pos": [0, 1, 1], "type": "rail", "kind": "powered", "axis": "ascending_north", "powered": True},
+                {"pos": [1, 1, 1], "type": "rail", "kind": "normal", "axis": "south_east", "powered": False},
+            ],
+            "waterlogged": [[0, 1, 0], [4, 1, 0], [0, 1, 1]],
+            "inventories": [
+                {"pos": [0, 1, 0], "size": 27, "slots": [{"slot": 0, "item": "diamond", "count": 7, "max_stack": 64}]},
+                {"pos": [3, 1, 0], "size": 27, "is_shulker": True, "slots": [{"slot": 2, "item": "emerald", "count": 3, "max_stack": 64}]},
+            ],
+            "entities": [
+                {"type": "hopper_minecart", "pos": [1.5, 1.1, 1.5], "vel": [0.2, 0.0, 0.0], "axis": "east_west", "items": [{"item": "iron_ingot", "count": 5}]},
+                {"type": "item", "pos": [2.5, 2.2, 0.5], "vel": [0.0, -0.04, 0.0], "item": "diamond", "count": 4},
+                {"type": "item_frame", "pos": [3.5, 2.5, 0.5], "vel": [0.0, 0.0, 0.0], "facing": "north", "has_item": True, "rotation": 3, "item": "arrow"},
+                {"type": "armor_stand", "pos": [4.5, 2.0, 0.5], "vel": [0.0, 0.0, 0.0], "rotation": [90.0, 0.0]},
+                {"type": "mob", "mob": "sheep", "pos": [0.5, 2.0, 1.5], "vel": [0.0, 0.0, 0.0], "health": 8.0},
+            ],
+            "inputs": [],
+            "outputs": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            lite_p = Path(td) / "wave8.litematic"
+            nbt_p = Path(td) / "wave8.nbt"
+            save_litematic(rich_circuit, lite_p)
+            save_structure_nbt(rich_circuit, nbt_p)
+
+            for label, reloaded in (
+                ("litematic", load_litematic(lite_p)),
+                ("nbt", load_structure_nbt(nbt_p)),
+                ("auto_nbt", load_any_schematic(nbt_p)),
+            ):
+                bmap = {tuple(b["pos"]): b for b in reloaded["blocks"]}
+                self.assertEqual(bmap[(0, 1, 0)]["kind"], "trapped_chest", label)
+                self.assertEqual(bmap[(1, 1, 0)]["_mc_id"], "blast_furnace", label)
+                self.assertEqual(bmap[(2, 1, 0)]["_mc_id"], "smoker", label)
+                self.assertEqual(bmap[(3, 1, 0)]["color"], "red", label)
+                self.assertEqual(bmap[(4, 1, 0)]["_mc_id"], "oak_trapdoor", label)
+                self.assertEqual(bmap[(4, 1, 0)]["props"]["half"], "top", label)
+                self.assertEqual(bmap[(0, 1, 1)]["axis"], "ascending_north", label)
+                self.assertEqual(bmap[(1, 1, 1)]["axis"], "south_east", label)
+                self.assertEqual(reloaded.get("waterlogged"), [[0, 1, 0], [0, 1, 1], [4, 1, 0]], label)
+                self.assertEqual(len(reloaded.get("inventories", [])), 2, label)
+                self.assertEqual(len(reloaded.get("entities", [])), 5, label)
+                ent_by_t = {e["type"]: e for e in reloaded["entities"]}
+                self.assertEqual(ent_by_t["item"]["item"], "diamond", label)
+                self.assertEqual(ent_by_t["item"]["count"], 4, label)
+                self.assertEqual(ent_by_t["item_frame"]["rotation"], 3, label)
+                self.assertEqual(ent_by_t["hopper_minecart"]["items"][0]["count"], 5, label)
+                self.assertEqual(ent_by_t["mob"]["mob"], "sheep", label)
+                # Ensure reloaded circuit simulates cleanly in Rust engine
+                sim_r = self.engine.simulate(reloaded, ticks=2, version="java_1_21_4")
+                self.assertIn("outputs", sim_r)
+
+        # 3. Visualizer: directional chevrons, B36 styling, ortho projections & light_overlay
+        dir_b = (
+            CircuitBuilder("dir_b36_demo", version="java_1_21_4")
+            .floor(0, 0, 5, 1)
+            .piston(0, 1, 0, facing="east")
+            .observer(1, 1, 0, facing="west")
+            .hopper(2, 1, 0, facing="down")
+            .repeater(3, 1, 0, facing="east", delay=2)
+            .comparator(4, 1, 0, facing="north")
+            .set(5, 1, 0, {"type": "moving_piston", "facing": "east"})
+            .to_dict()
+        )
+        for proj in ("iso", "top", "front", "side"):
+            svg_p = render_isometric_svg(dir_b, projection=proj)
+            ET.fromstring(svg_p)
+            self.assertIn('class="dir', svg_p, proj)
+            self.assertIn('class="b36"', svg_p, proj)
+            self.assertIn(">B36<", svg_p, proj)
+
+        creeper = self.engine.get_template("creeper_trapdoor_farm")
+        wl_rep = self.engine.analyze_world_logic(creeper, version="java_1_21_4")
+        svg_light = render_isometric_svg(creeper, light_overlay=wl_rep)
+        ET.fromstring(svg_light)
+        self.assertIn(">Spawn<", svg_light)
+
+        # 4. Canonical entity & inventory signature helpers
+        self.assertNotEqual(
+            _entity_state_sig([{"type": "minecart", "pos": [1.0, 1.0, 0.5]}]),
+            _entity_state_sig([{"type": "minecart", "pos": [3.5, 1.0, 0.5]}]),
+        )
+        self.assertNotEqual(
+            _inventory_state_sig([{"pos": [0, 1, 0], "slots": [{"slot": 0, "item": "diamond", "count": 2}]}]),
+            _inventory_state_sig([{"pos": [0, 1, 0], "slots": [{"slot": 0, "item": "diamond", "count": 3}]}]),
+        )
+
+        # 5. MCP Wave 8 features: fast binary-search diff_versions, inspect_bundle, error recovery hints, LEGACY annotations, fmt='nbt'
+        srv = RedstoneMcpServer(mode="code", engine=self.engine)
+        try:
+            # 5a. Fast diff_versions: 0 extra seeks when identical, <= ceil(log2(ticks)) when divergent!
+            xor = self.engine.get_template("xor_gate")
+            dv_same = srv._rs_api.verify.diff_versions(xor, versions=["java_1_21_4", "java_26_1"], ticks=40)
+            self.assertTrue(dv_same["all_identical"], dv_same)
+            self.assertEqual(dv_same["rpc_seeks"], 2, dv_same)  # exactly 1 endpoint seek per version!
+
+            tff = self.engine.get_template("sticky_piston_tff")
+            dv_diff = srv._rs_api.verify.diff_versions(
+                tff,
+                versions=["java_1_21_4", "bedrock_1_21"],
+                ticks=40,
+                actions=[
+                    {"gt": 1, "type": "set_input", "port": "PULSE", "value": 1},
+                    {"gt": 3, "type": "set_input", "port": "PULSE", "value": 0},
+                ],
+            )
+            self.assertFalse(dv_diff["all_identical"], dv_diff)
+            self.assertIsNotNone(dv_diff["diffs"][0]["first_diff_gt"])
+            # Endpoint (2 seeks) + binary search on 40 ticks (<= 6 iterations * 2 = 12 seeks) << 80 sequential steps
+            self.assertLessEqual(dv_diff["rpc_seeks"], 16, dv_diff)
+
+            # Entity position divergence with EQUAL entity_count (Minecart Improvements in java_1_21_exp vs java_1_21_4)
+            mc_track = (
+                CircuitBuilder("mc_speed_diff", version="java_1_21_4")
+                .floor(0, 0, 12, 0)
+                .set(0, 1, 0, {"type": "redstone_block"})
+                .minecart("minecart", (1.5, 1.05, 0.5), vel=(0.25, 0.0, 0.0), axis="east_west")
+            )
+            for rx in range(1, 13):
+                mc_track.rail(rx, 1, 0, kind="powered", axis="east_west")
+            dv_ent = srv._rs_api.verify.diff_versions(
+                mc_track.to_dict(),
+                versions=["java_1_21_4", "java_1_21_exp"],
+                ticks=20,
+            )
+            self.assertFalse(dv_ent["all_identical"], dv_ent)
+            self.assertEqual(dv_ent["diffs"][0]["final_entity_count_delta"], 0)
+            self.assertTrue(bool(dv_ent["diffs"][0]["entity_state_deltas"]), dv_ent["diffs"][0])
+
+            # 5b. rs.viz.inspect_bundle (2x2 contact sheet SVG + multi-axis slices + light_overlay) + slice version inheritance
+            srv.circuits["w8_farm"] = creeper
+            srv.circuits["w8_ca"] = self.engine.get_template("copper_age_wind_shelf_sorter")
+            bundle_exec = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "sl_ca = rs.viz.slice('w8_ca', axis='y')\n"
+                                "bun = rs.viz.inspect_bundle('w8_farm', light_overlay=True, attach=True)\n"
+                                "result = {'ca_ver': sl_ca['version'], 'bundle': bun}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(bundle_exec["result"]["isError"], bundle_exec)
+            b_res = bundle_exec["result"]["structuredContent"]["result"]
+            self.assertEqual(b_res["ca_ver"], "java_26_1")  # inherited circuit['version']!
+            self.assertTrue(b_res["bundle"]["image_attached"])
+            self.assertIn("y", b_res["bundle"]["slices"])
+            self.assertIn("x", b_res["bundle"]["slices"])
+            self.assertGreaterEqual(b_res["bundle"]["world_summary"]["creeper_only_cells"], 1)
+            img_blocks = [b for b in bundle_exec["result"]["content"] if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            sheet_svg = base64.b64decode(img_blocks[0]["data"]).decode("utf-8")
+            ET.fromstring(sheet_svg)
+            self.assertEqual(sheet_svg.count("<svg x="), 4)  # 2x2 contact sheet!
+            text_blocks = [b for b in bundle_exec["result"]["content"] if b.get("type") == "text"]
+            self.assertGreaterEqual(len(text_blocks), 2)
+            self.assertIn("=== Y=", text_blocks[1]["text"])
+
+            # 5c. Structured error recovery hints (AttributeError, TypeError, unknown circuit_id)
+            err_attr = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": "x = 1\nrs.verify.diff_vers('w8_farm')"}},
+                }
+            )
+            self.assertTrue(err_attr["result"]["isError"])
+            sc_attr = err_attr["result"]["structuredContent"]
+            self.assertEqual(sc_attr["line"], 2)
+            self.assertIn("verify.diff_versions", sc_attr["suggestions"])
+            self.assertIn("rs.verify.diff_versions", sc_attr["hint"])
+
+            err_type = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": "rs.verify.diff_versions(bad_arg=1)"}},
+                }
+            )
+            self.assertTrue(err_type["result"]["isError"])
+            sc_type = err_type["result"]["structuredContent"]
+            self.assertEqual(sc_type["line"], 1)
+            self.assertIn("diff_versions", sc_type["hint"])
+
+            err_cid = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 204,
+                    "method": "tools/call",
+                    "params": {"name": "execute", "arguments": {"code": "rs.sim.run('xor_gate')"}},
+                }
+            )
+            self.assertTrue(err_cid["result"]["isError"])
+            sc_cid = err_cid["result"]["structuredContent"]
+            self.assertIn("rs.templates.get('xor_gate')", sc_cid["hint"])
+
+            # Legacy tool structured error hint
+            err_leg = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 205,
+                    "method": "tools/call",
+                    "params": {"name": "rs_simulate", "arguments": {"circuit_id": "xor_gate"}},
+                }
+            )
+            self.assertTrue(err_leg["result"]["isError"])
+            self.assertIn("Hint:", err_leg["result"]["content"][0]["text"])
+            self.assertIn("rs.templates.get('xor_gate')", err_leg["result"]["structuredContent"]["hint"])
+
+            # 5d. rs.io.export('nbt')
+            with tempfile.TemporaryDirectory() as td:
+                exp_nbt = srv._rs_api.io.export("w8_farm", "nbt", str(Path(td) / "farm.nbt"))
+                self.assertEqual(exp_nbt["format"], "nbt")
+                self.assertGreater(exp_nbt["bytes"], 100)
+                self.assertEqual(len(load_structure_nbt(exp_nbt["exported"])["blocks"]), len(creeper["blocks"]))
+
+            # 5e. LEGACY_TOOLS MCP annotations & concise descriptions
+            self.assertGreater(len(LEGACY_TOOLS), 25)
+            by_name = {t["name"]: t for t in LEGACY_TOOLS}
+            for t in LEGACY_TOOLS:
+                ann = t.get("annotations")
+                self.assertIsInstance(ann, dict, f"Missing annotations on {t['name']}")
+                for k in ("readOnlyHint", "destructiveHint", "idempotentHint"):
+                    self.assertIsInstance(ann.get(k), bool, f"{t['name']}.annotations.{k}")
+            self.assertTrue(by_name["rs_simulate"]["annotations"]["readOnlyHint"])
+            self.assertTrue(by_name["rs_mc_deploy"]["annotations"]["destructiveHint"])
+            self.assertLess(len(by_name["rs_spawn_entity"]["description"]), 260)
+        finally:
+            srv.close()
+
+        # 6. CLI Wave 8 subcommands: simulate, diff-versions, slice, waveform, render-svg, explain, trials, climb --include-circuit --out-nbt --out-svg
+        def _run_cli(argv: list[str]) -> str:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rs_cli.main(argv)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            sim_nbt = str(Path(td) / "sim.nbt")
+            sim_svg = str(Path(td) / "sim.svg")
+            sim_out = json.loads(
+                _run_cli(["simulate", "xor_gate", "--ticks", "12", "--input", "A=1", "--out-nbt", sim_nbt, "--out-svg", sim_svg, "--json"])
+            )
+            self.assertEqual(sim_out["outputs"]["Y"], 1)
+            self.assertTrue(Path(sim_nbt).exists() and Path(sim_svg).exists())
+
+            dv_cli = json.loads(_run_cli(["diff-versions", "xor_gate", "--versions", "java_1_21_4,java_26_1", "--ticks", "12", "--json"]))
+            self.assertTrue(dv_cli["all_identical"])
+
+            sl_cli = _run_cli(["slice", "xor_gate", "--axis", "y"])
+            self.assertIn("=== Y=", sl_cli)
+
+            wf_svg = str(Path(td) / "wf.svg")
+            wf_cli = json.loads(_run_cli(["waveform", "xor_gate", "--ticks", "10", "--out-svg", wf_svg, "--json"]))
+            self.assertEqual(wf_cli["ticks"], 10)
+            self.assertTrue(Path(wf_svg).exists())
+
+            rsvg_p = str(Path(td) / "bundle.svg")
+            rsvg_cli = json.loads(_run_cli(["render-svg", "xor_gate", "--bundle", "--out-svg", rsvg_p, "--json"]))
+            self.assertTrue(Path(rsvg_p).exists())
+            self.assertGreater(rsvg_cli["svg_bytes"], 500)
+
+            ypos = self.engine.get_template("xor_gate")["outputs"][0]["pos"]
+            exp_cli = json.loads(
+                _run_cli([
+                    "explain", "xor_gate",
+                    "--pos", str(ypos[0]), str(ypos[1]), str(ypos[2]),
+                    "--actions", json.dumps([{"gt": 0, "type": "set_input", "port": "A", "value": 1}]),
+                    "--json",
+                ])
+            )
+            self.assertTrue(exp_cli["changed"])
+
+            tr_cli = json.loads(
+                _run_cli([
+                    "trials", "xor_gate",
+                    "--trials", json.dumps({
+                        "name": "cli_t",
+                        "total_ticks": 16,
+                        "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                        "assertions": [{"at_gt": 16, "type": "output_equals", "port": "Y", "expected": 1}],
+                    }),
+                    "--seeds", "0,1",
+                    "--json",
+                ])
+            )
+            self.assertEqual(tr_cli["total"], 2)
+            self.assertEqual(tr_cli["failed"], 0)
+
+            cl_nbt = str(Path(td) / "climb.nbt")
+            cl_svg = str(Path(td) / "climb.svg")
+            cl_cli = json.loads(
+                _run_cli([
+                    "climb", "xor_gate", "--spec", "Y = A ^ B",
+                    "--steps", "10", "--restarts", "1",
+                    "--json", "--include-circuit",
+                    "--out-nbt", cl_nbt, "--out-svg", cl_svg,
+                ])
+            )
+            self.assertIn("best_circuit", cl_cli)
+            self.assertTrue(Path(cl_nbt).exists() and Path(cl_svg).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -6,7 +6,7 @@ use crate::versions::{MinecraftVersion, VersionRules};
 
 /// 3D integer coordinate in Minecraft coordinate system:
 /// -Z = North, +X = East, +Z = South, -X = West, +Y = Up, -Y = Down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Pos {
     pub x: i32,
     pub y: i32,
@@ -1239,6 +1239,20 @@ impl Block {
         ) || self.is_waterlogged()
     }
 
+    /// Version-aware waterlogging check (1.13+ waterlogging, 1.17+ waterloggable rails!).
+    pub fn is_waterloggable_in(&self, rules: VersionRules) -> bool {
+        if !rules.has_bubble_columns {
+            return false; // Waterlogging introduced in Java 1.13 Update Aquatic!
+        }
+        match self {
+            Block::Rail { .. } => rules.waterloggable_rails,
+            Block::Custom { id, .. } if id == "rail" || id.ends_with("_rail") => {
+                rules.waterloggable_rails
+            }
+            _ => self.is_waterloggable(),
+        }
+    }
+
     pub fn is_waterloggable(&self) -> bool {
         match self {
             Block::Trapdoor { .. }
@@ -2299,7 +2313,7 @@ impl Block {
     }
 
     /// Check if this block exists in the given Minecraft version!
-    pub const fn check_version_support(&self, rules: VersionRules) -> Result<(), &'static str> {
+    pub fn check_version_support(&self, rules: VersionRules) -> Result<(), &'static str> {
         match self {
             Block::Comparator { .. } if !rules.has_comparators => {
                 Err("Comparator requires Java 1.5+ or Bedrock")
@@ -2337,6 +2351,44 @@ impl Block {
             Block::BubbleColumn { .. } if !rules.has_bubble_columns => {
                 Err("Bubble Columns require Java 1.13+ or Bedrock")
             }
+            Block::Custom { id, .. } => match id.as_str() {
+                "crafter" if !rules.has_crafter => Err("Crafter requires Minecraft 1.21+"),
+                s if s.ends_with("copper_bulb") && !rules.has_copper_bulb => {
+                    Err("Copper Bulb requires Minecraft 1.21+")
+                }
+                "copper_golem_statue"
+                | "exposed_copper_golem_statue"
+                | "weathered_copper_golem_statue"
+                | "oxidized_copper_golem_statue"
+                | "waxed_copper_golem_statue"
+                | "waxed_exposed_copper_golem_statue"
+                | "waxed_weathered_copper_golem_statue"
+                | "waxed_oxidized_copper_golem_statue"
+                    if !rules.has_shelf_and_copper_golem =>
+                {
+                    Err("Copper Golem Statue requires Java 1.21.9–26.1")
+                }
+                "sculk_shrieker"
+                | "sculk_catalyst"
+                | "sculk_sensor"
+                | "calibrated_sculk_sensor"
+                | "chiseled_bookshelf"
+                | "decorated_pot"
+                    if !rules.has_sculk =>
+                {
+                    Err("Sculk / 1.19–1.20 block requires Java 1.18+ (1.19+) or Bedrock")
+                }
+                "respawn_anchor" | "target" if !rules.has_target => {
+                    Err("Target / Respawn Anchor requires Java 1.16+ or Bedrock")
+                }
+                "barrel" | "blast_furnace" | "smoker" | "composter" | "lectern" | "bell"
+                | "scaffolding" | "beehive" | "bee_nest"
+                    if !rules.has_bubble_columns =>
+                {
+                    Err("1.14–1.15 block requires Java 1.13+ (1.14+) or Bedrock")
+                }
+                _ => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -2374,11 +2426,18 @@ impl Block {
                             | "brewing_stand"
                             | "blast_furnace"
                             | "smoker"
+                            | "furnace"
+                            | "chest"
                             | "trapped_chest"
+                            | "barrel"
+                            | "hopper"
+                            | "dropper"
+                            | "dispenser"
+                            | "crafter"
                             | "shulker_box"
                     ) || id.ends_with("_shulker_box") =>
                 {
-                    return Some(iv.comparator_signal(false));
+                    return Some(iv.comparator_signal(id == "crafter"));
                 }
                 _ => {}
             }
@@ -2493,15 +2552,24 @@ impl Block {
                         .unwrap_or(0)
                         .min(15),
                 ),
-                "blast_furnace" | "smoker" | "brewing_stand" | "trapped_chest" | "shulker_box" => {
-                    Some(
-                        props
-                            .get("signal")
-                            .and_then(|s| s.parse::<u8>().ok())
-                            .unwrap_or(0)
-                            .min(15),
-                    )
-                }
+                "blast_furnace"
+                | "smoker"
+                | "furnace"
+                | "brewing_stand"
+                | "chest"
+                | "trapped_chest"
+                | "barrel"
+                | "hopper"
+                | "dropper"
+                | "dispenser"
+                | "crafter"
+                | "shulker_box" => Some(
+                    props
+                        .get("signal")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
+                ),
                 s if s.ends_with("_shulker_box") => Some(
                     props
                         .get("signal")
@@ -2509,6 +2577,20 @@ impl Block {
                         .unwrap_or(0)
                         .min(15),
                 ),
+                s if s.ends_with("copper_golem_statue") => {
+                    let pose = props
+                        .get("copper_golem_pose")
+                        .or_else(|| props.get("pose"))
+                        .map(String::as_str)
+                        .unwrap_or("standing");
+                    Some(match pose {
+                        "standing" => 1,
+                        "sitting" => 2,
+                        "running" => 3,
+                        "star" => 4,
+                        _ => 1,
+                    })
+                }
                 "respawn_anchor" => Some(
                     match props.get("charges").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) {
                         0 => 0,
@@ -2828,6 +2910,7 @@ pub enum MobKind {
     Breeze,
     Silverfish,
     Hoglin,
+    Zoglin,
     Drowned,
     Warden,
 }
@@ -2866,6 +2949,7 @@ impl MobKind {
             MobKind::Breeze => "breeze",
             MobKind::Silverfish => "silverfish",
             MobKind::Hoglin => "hoglin",
+            MobKind::Zoglin => "zoglin",
             MobKind::Drowned => "drowned",
             MobKind::Warden => "warden",
         }
@@ -2907,7 +2991,8 @@ impl MobKind {
             "guardian" | "elder_guardian" => Some(MobKind::Guardian),
             "breeze" => Some(MobKind::Breeze),
             "silverfish" => Some(MobKind::Silverfish),
-            "hoglin" | "zoglin" => Some(MobKind::Hoglin),
+            "hoglin" => Some(MobKind::Hoglin),
+            "zoglin" => Some(MobKind::Zoglin),
             "warden" => Some(MobKind::Warden),
             _ => None,
         }
@@ -2932,7 +3017,7 @@ impl MobKind {
             | MobKind::Blaze => 20.0,
             MobKind::Witch => 26.0,
             MobKind::Shulker | MobKind::Guardian | MobKind::Breeze => 30.0,
-            MobKind::Enderman | MobKind::Hoglin => 40.0,
+            MobKind::Enderman | MobKind::Hoglin | MobKind::Zoglin => 40.0,
             MobKind::IronGolem => 100.0,
             MobKind::Warden => 500.0,
         }
@@ -2947,7 +3032,7 @@ impl MobKind {
             MobKind::Warden => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::IronGolem => 0.65,
-            MobKind::Spider | MobKind::Hoglin => 0.7,
+            MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
             _ => 0.3,
@@ -2964,7 +3049,7 @@ impl MobKind {
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
-            MobKind::Cow | MobKind::Hoglin => 1.4,
+            MobKind::Cow | MobKind::Hoglin | MobKind::Zoglin => 1.4,
             MobKind::Creeper => 1.7,
             MobKind::Breeze => 1.77,
             MobKind::Blaze => 1.8,
@@ -3037,6 +3122,7 @@ impl MobKind {
                 (if cooked { "cooked_porkchop" } else { "porkchop" }, 3),
                 ("leather", 1),
             ],
+            MobKind::Zoglin => vec![("rotten_flesh", 2)],
             MobKind::Zombie => vec![("rotten_flesh", 1)],
             MobKind::Drowned => vec![("rotten_flesh", 1), ("copper_ingot", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
@@ -3312,7 +3398,12 @@ impl Entity {
             EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
             EntityKind::ArmorStand => 0.25,
             EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
-            EntityKind::Mob { mob_type, baby, .. } => {
+            EntityKind::Mob { mob_type, baby, max_health, .. } => {
+                if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
+                    // Exact Mojang Slime/MagmaCube bounding box: width = 0.5202 * size (half = 0.2601 * size)!
+                    let sz = if *max_health >= 16.0 { 4.0 } else if *max_health >= 4.0 { 2.0 } else { 1.0 };
+                    return 0.2601 * sz;
+                }
                 let base = mob_type.half_width();
                 if *baby { base * 0.5 } else { base }
             }
@@ -3326,7 +3417,12 @@ impl Entity {
             EntityKind::Minecart { .. } => 0.7,
             EntityKind::Boat { .. } => 0.5625,
             EntityKind::ArmorStand => 1.97,
-            EntityKind::Mob { mob_type, baby, .. } => {
+            EntityKind::Mob { mob_type, baby, max_health, .. } => {
+                if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
+                    // Exact Mojang Slime/MagmaCube bounding box: height = 0.5202 * size!
+                    let sz = if *max_health >= 16.0 { 4.0 } else if *max_health >= 4.0 { 2.0 } else { 1.0 };
+                    return 0.5202 * sz;
+                }
                 let base = mob_type.height();
                 if *baby { base * 0.5 } else { base }
             }

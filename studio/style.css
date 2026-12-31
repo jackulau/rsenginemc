@@ -363,6 +363,47 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 #buildBannerText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .build-banner button.sm { height: 20px; font-size: 10px; flex: none; }
 
+/* Compact 1-line mobile/collapsed-sidebar block selection pill above hotbar */
+.selection-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 68px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(520px, calc(100% - 24px));
+  padding: 4px 5px 4px 9px;
+  background: var(--overlay);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  font: 11px/1.1 var(--sans);
+  color: var(--text);
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.selection-pill[hidden] { display: none; }
+.sel-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text);
+}
+.selection-pill button.sm { height: 22px; padding: 0 7px; font-size: 10px; flex: none; }
+.sel-pill-close { width: 22px; height: 22px; padding: 0; flex: none; }
+
+.diff-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.diff-bar .segmented { flex: none; }
+.diff-bar .segmented button { padding: 0 7px; font-size: 10.5px; }
+
 /* Hotbar */
 .hotbar {
   position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
@@ -417,12 +458,17 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 }
 .axis-btn.neg { background: var(--chrome); color: var(--axis); }
 .axis-btn:hover { background: var(--text); border-color: var(--text); color: var(--bg); }
-.compass-iso {
-  position: absolute; right: -2px; top: -2px; width: 22px; height: 22px; padding: 0;
+.compass-iso,
+.compass-frame {
+  position: absolute; top: -2px; width: 22px; height: 22px; padding: 0;
   background: var(--overlay); color: var(--text-2);
 }
-.compass-iso .i { width: 14px; height: 14px; }
-.compass-iso:hover { color: var(--text); }
+.compass-iso { right: -2px; }
+.compass-frame { left: -2px; }
+.compass-iso .i,
+.compass-frame .i { width: 14px; height: 14px; }
+.compass-iso:hover,
+.compass-frame:hover { color: var(--text); }
 
 .drop-overlay {
   position: absolute; inset: 8px; z-index: 30;
@@ -1099,11 +1145,33 @@ kbd {
   select, input[type="text"], input[type="number"], textarea { font-size: 16px; }
   #templateSelect { font-size: 13px; }
   .hud { top: 8px; left: 8px; right: 8px; max-width: calc(100% - 16px); gap: 5px; }
+  .hud-row { min-width: 0; max-width: 100%; }
+  #hudInputs, #hudOutputs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    max-height: none;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  #hudInputs::-webkit-scrollbar, #hudOutputs::-webkit-scrollbar { display: none; }
+  #hudInputs > *, #hudOutputs > * { flex: 0 0 auto; white-space: nowrap; }
   .hud-chip { font-size: 11px; padding: 3px 7px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .quick-bar { gap: 3px; flex-wrap: wrap; }
+  .quick-bar {
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .quick-bar::-webkit-scrollbar { display: none; }
+  .quick-bar .hud-btn { flex: 0 0 auto; white-space: nowrap; }
   .hud-btn { padding: 4px 8px; font-size: 11px; min-height: 32px; }
   .compass { right: 8px; bottom: 56px; transform: scale(0.72); transform-origin: bottom right; opacity: 0.92; }
   .build-banner { left: 8px; bottom: 58px; transform: none; max-width: calc(100% - 94px); padding: 4px 6px 4px 8px; }
+  .selection-pill { left: 8px; right: 88px; bottom: 58px; transform: none; max-width: none; padding: 4px 4px 4px 8px; }
+  .selection-pill button.sm { height: 26px; padding: 0 6px; }
   .toast { top: auto; left: 8px; right: 88px; bottom: 98px; max-width: none; }
   .hotbar {
     bottom: 8px;

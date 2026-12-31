@@ -1431,7 +1431,8 @@ pub fn tick_entities_full_cached(
                 entities[i].vel[1] *= 0.98;
                 entities[i].vel[2] *= 0.98;
 
-                if entities[i].on_ground || entities[i].pos[1] < -64.0 {
+                let void_y = rules.min_world_y as f64;
+                if entities[i].on_ground || entities[i].pos[1] < void_y {
                     let land_pos = Pos::new(
                         entities[i].pos[0].floor() as i32,
                         entities[i].pos[1].floor() as i32,
@@ -1439,7 +1440,7 @@ pub fn tick_entities_full_cached(
                     );
                     let fb_fall = entity_meta.get(&eid_fb).map(|m| m.fall_distance).unwrap_or(0.0);
                     entities[i].alive = false;
-                    if entities[i].pos[1] >= -64.0 {
+                    if entities[i].pos[1] >= void_y {
                         // Vanilla Falling Anvil & Falling Pointed Dripstone crush damage: 2*(d-1) capped at 40.0!
                         if matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone) && fb_fall > 1.0 {
                             let dmg = (2.0 * (fb_fall - 1.0)).min(40.0);
@@ -1786,7 +1787,17 @@ pub fn tick_entities_full_cached(
                         if let EntityKind::Mob { mob_type, health, hurt_cooldown, .. } = &mut entities[j].kind {
                             // Enderman dodges projectiles; Breeze deflects projectiles back!
                             if *mob_type == MobKind::Enderman {
-                                entities[j].pos[0] += 1.0;
+                                let cand = Pos::new(
+                                    (entities[j].pos[0] + 1.0).floor() as i32,
+                                    entities[j].pos[1].floor() as i32,
+                                    entities[j].pos[2].floor() as i32,
+                                );
+                                if get_block(blocks, cand).is_air()
+                                    && get_block(blocks, cand.add(0, 1, 0)).is_air()
+                                    && get_block(blocks, cand.add(0, 2, 0)).is_air()
+                                {
+                                    entities[j].pos[0] += 1.0;
+                                }
                                 hit_mob = false;
                                 continue;
                             }
@@ -1815,11 +1826,12 @@ pub fn tick_entities_full_cached(
                     entities[i].vel = [0.0, 0.0, 0.0];
                     entities[i].kind = EntityKind::Arrow { stuck: true };
                     note_dirty_opt(&mut dirty_orig, blocks, target_bp);
+                    let hit_bell = matches!(get_block(blocks, target_bp), Block::Custom { id, .. } if id == "bell");
                     if let Some(Block::Target { power }) = blocks.get_mut(&target_bp) {
                         *power = target_bullseye_power([nx, ny, nz], target_bp);
                         changed.push(target_bp);
                     }
-                    vibrations.push((target_bp, VIB_PROJECTILE_LAND));
+                    vibrations.push((target_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                 } else {
                     entities[i].pos = [nx, ny, nz];
                     entities[i].vel[0] *= 0.99;
@@ -1906,7 +1918,17 @@ pub fn tick_entities_full_cached(
                             // Enderman dodges projectiles; Breeze deflects projectiles!
                             if let EntityKind::Mob { mob_type: mk_hit, .. } = entities[j].kind {
                                 if mk_hit == MobKind::Enderman && pkind != ProjectileKind::EnderPearl {
-                                    entities[j].pos[0] += 1.0;
+                                    let cand = Pos::new(
+                                        (entities[j].pos[0] + 1.0).floor() as i32,
+                                        entities[j].pos[1].floor() as i32,
+                                        entities[j].pos[2].floor() as i32,
+                                    );
+                                    if get_block(blocks, cand).is_air()
+                                        && get_block(blocks, cand.add(0, 1, 0)).is_air()
+                                        && get_block(blocks, cand.add(0, 2, 0)).is_air()
+                                    {
+                                        entities[j].pos[0] += 1.0;
+                                    }
                                     continue;
                                 }
                                 if mk_hit == MobKind::Breeze && pkind != ProjectileKind::EnderPearl {
@@ -2004,18 +2026,19 @@ pub fn tick_entities_full_cached(
 
                 if let Some((hit_bp, [hx, hy, hz])) = hit_block_pos {
                     note_dirty_opt(&mut dirty_orig, blocks, hit_bp);
+                    let hit_bell = matches!(get_block(blocks, hit_bp), Block::Custom { id, .. } if id == "bell");
                     if let Some(Block::Target { power }) = blocks.get_mut(&hit_bp) {
                         *power = target_bullseye_power([hx, hy, hz], hit_bp);
                         changed.push(hit_bp);
                     }
                     match pkind {
                         ProjectileKind::Trident => {
-                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                            vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                             entities[i].vel = [0.0, 0.0, 0.0];
                             entities[i].kind = EntityKind::Projectile { kind: pkind, stuck: true };
                         }
                         ProjectileKind::Egg => {
-                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                            vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                             entities[i].alive = false;
                             if entities[i].id % 2 == 1 {
                                 let cid = *next_entity_id;
@@ -2046,7 +2069,7 @@ pub fn tick_entities_full_cached(
                             vibrations.push((hit_bp, VIB_EXPLOSION));
                         }
                         ProjectileKind::Snowball => {
-                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                            vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                             entities[i].alive = false;
                         }
                     }
@@ -2763,12 +2786,26 @@ pub fn tick_entities_full_cached(
                 } else {
                     if mob_type == MobKind::Chicken {
                         entities[i].vel[1] = (entities[i].vel[1] - 0.025).max(-0.12);
+                    } else if mob_type == MobKind::Blaze {
+                        entities[i].vel[1] -= 0.08;
+                        if entities[i].vel[1] < 0.0 {
+                            entities[i].vel[1] *= 0.6;
+                        }
                     } else if matches!(mob_type, MobKind::Allay | MobKind::Bee) {
                         entities[i].vel[1] *= 0.85;
                     } else if mob_type == MobKind::Guardian && in_water_pre {
                         entities[i].vel[1] *= 0.85;
                     } else {
                         entities[i].vel[1] -= 0.08;
+                    }
+                    // Guardian flops out of water on land!
+                    if mob_type == MobKind::Guardian && !in_water_pre && entities[i].on_ground {
+                        entities[i].vel[1] = 0.4;
+                        let h_dir = ((gt.wrapping_add(mob_id as u64 * 13)) & 3) as usize;
+                        const FLOP: [(f64, f64); 4] = [(0.15, 0.0), (-0.15, 0.0), (0.0, 0.15), (0.0, -0.15)];
+                        entities[i].vel[0] += FLOP[h_dir].0;
+                        entities[i].vel[2] += FLOP[h_dir].1;
+                        entities[i].on_ground = false;
                     }
                     if fast_flags.has_fluids && !pre_env_clean {
                         let flow = fluid_flow_vector(blocks, feet_bp);
@@ -2824,11 +2861,38 @@ pub fn tick_entities_full_cached(
                 }
 
                 if mob_type != MobKind::Shulker {
-                    let pre_vy = entities[i].vel[1];
-                    move_entity_with_collisions(&mut entities[i], blocks, fg_cur);
-                    // Slime block bounce resets fall distance immediately!
-                    if pre_vy < -0.18 && entities[i].vel[1] > 0.0 {
-                        fall_distance = 0.0;
+                    // O(1) L1 resting-mob collision short-circuit when stationary on a full non-slime cube!
+                    let resting_fast = was_on_ground
+                        && entities[i].vel[0].abs() < 1e-6
+                        && entities[i].vel[2].abs() < 1e-6
+                        && entities[i].vel[1] <= 0.0
+                        && entities[i].vel[1] >= -0.10
+                        && fg_cur
+                            .and_then(|g| {
+                                let by = (entities[i].pos[1] - 0.05).floor() as i32;
+                                if (entities[i].pos[1] - (by as f64 + 1.0)).abs() < 1e-4 {
+                                    let bpos = Pos::new(
+                                        entities[i].pos[0].floor() as i32,
+                                        by,
+                                        entities[i].pos[2].floor() as i32,
+                                    );
+                                    g.get(bpos).copied()
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|c| c.is_full_cube() && !c.is_slime())
+                            .unwrap_or(false);
+                    if resting_fast {
+                        entities[i].vel[1] = 0.0;
+                        entities[i].on_ground = true;
+                    } else {
+                        let pre_vy = entities[i].vel[1];
+                        move_entity_with_collisions(&mut entities[i], blocks, fg_cur);
+                        // Slime block bounce resets fall distance immediately!
+                        if pre_vy < -0.18 && entities[i].vel[1] > 0.0 {
+                            fall_distance = 0.0;
+                        }
                     }
                 }
 
@@ -2924,20 +2988,92 @@ pub fn tick_entities_full_cached(
                     let hs = get_block(blocks, head_bp).is_suffocating();
                     (iw, hiw, fc, hs)
                 };
+                let mut enderman_hurt_tp = false;
                 if !post_env_clean {
                     let touching_lava = [feet_bp, mid_bp, head_bp]
                         .iter()
                         .any(|&p| matches!(get_block(blocks, p), Block::Fluid { kind: FluidKind::Lava, .. }));
                     if touching_lava && !mob_type.immune_to_fire() {
-                        on_fire = 300;
-                        if hurt_cooldown == 0 {
-                            health -= 4.0;
-                            hurt_cooldown = 10;
+                        if mob_type == MobKind::Witch {
+                            // Vanilla Witch drinks Fire Resistance potion in lava/fire!
+                            on_fire = 0;
+                        } else {
+                            on_fire = 300;
+                            if hurt_cooldown == 0 {
+                                health -= 4.0;
+                                hurt_cooldown = 10;
+                            }
                         }
                     }
                     if matches!(mob_type, MobKind::Blaze | MobKind::SnowGolem | MobKind::Enderman) && in_water && hurt_cooldown == 0 {
                         health -= 1.0;
                         hurt_cooldown = 10;
+                        if mob_type == MobKind::Enderman {
+                            enderman_hurt_tp = true;
+                        }
+                    }
+                }
+                // Enderman rain damage & teleport under Overworld rain/thunder!
+                if mob_type == MobKind::Enderman
+                    && env.dimension == Dimension::Overworld
+                    && matches!(env.weather, Weather::Rain | Weather::Thunder)
+                    && hurt_cooldown == 0
+                {
+                    let my = *max_world_y_cache
+                        .get_or_insert_with(|| blocks.keys().map(|p| p.y).max().unwrap_or(0));
+                    if can_see_sky_fast(blocks, head_bp, my) {
+                        health -= 1.0;
+                        hurt_cooldown = 10;
+                        enderman_hurt_tp = true;
+                    }
+                }
+                if enderman_hurt_tp && health > 0.0 {
+                    // Exact Mojang Enderman random ±32 teleport search (up to 64 attempts; blocked by double carpet / non-air feet / fluids!)
+                    let mut seed = gt.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (mob_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    let is_carpet = |b: &Block| matches!(b, Block::Custom { id, .. } if id == "carpet" || id.ends_with("_carpet"));
+                    for _ in 0..64 {
+                        let r1 = splitmix64(&mut seed);
+                        let r2 = splitmix64(&mut seed);
+                        let rx = feet_bp.x + ((r1 & 63) as i32) - 32;
+                        let rz = feet_bp.z + (((r1 >> 8) & 63) as i32) - 32;
+                        let mut ry = feet_bp.y + (((r2 & 31) as i32) - 16);
+                        let min_y = rules.min_world_y;
+                        // Descend to first motion-blocking block (carpet blocks don't provide a valid Enderman landing!)
+                        let mut steps = 0;
+                        while ry > min_y && steps < 24 {
+                            let below = get_block(blocks, Pos::new(rx, ry - 1, rz));
+                            if below.is_collidable() || is_carpet(below) {
+                                break;
+                            }
+                            ry -= 1;
+                            steps += 1;
+                        }
+                        let cand = Pos::new(rx, ry, rz);
+                        if cand == feet_bp {
+                            continue;
+                        }
+                        let floor = get_block(blocks, cand.offset(Dir::Down));
+                        let floor_ok = floor.is_collidable() && !is_carpet(floor);
+                        let b0 = get_block(blocks, cand);
+                        let b1 = get_block(blocks, cand.add(0, 1, 0));
+                        let b2 = get_block(blocks, cand.add(0, 2, 0));
+                        // Double carpet places carpet in `cand` (fails `is_air`), preventing Enderman teleport!
+                        if floor_ok && b0.is_air() && b1.is_air() && b2.is_air() {
+                            entities[i].pos = [cand.x as f64 + 0.5, cand.y as f64, cand.z as f64 + 0.5];
+                            entities[i].vel = [0.0, 0.0, 0.0];
+                            entities[i].on_ground = true;
+                            vibrations.push((cand, VIB_TELEPORT));
+                            break;
+                        }
+                    }
+                }
+                // Witch self-healing potion (+4 HP every 40 GT when damaged) & fire resistance!
+                if mob_type == MobKind::Witch {
+                    if on_fire > 0 {
+                        on_fire = 0;
+                    }
+                    if health > 0.0 && health < max_health && gt % 40 == 0 {
+                        health = (health + 4.0).min(max_health);
                     }
                 }
                 if mob_type.is_undead_sun_burn()
@@ -3110,12 +3246,16 @@ pub fn tick_entities_full_cached(
                         m.drown_ticks = 0;
                     }
                 }
-                // Piglin Overworld zombification (300 GT -> ZombifiedPiglin) & Hoglin Overworld zombification!
+                // Piglin Overworld zombification (300 GT -> ZombifiedPiglin) & Hoglin Overworld zombification (300 GT -> Zoglin)!
                 if matches!(mob_type, MobKind::Piglin | MobKind::Hoglin) && env.dimension == Dimension::Overworld {
                     let meta = entity_meta.entry(mob_id).or_default();
                     meta.zombify_ticks += 1;
-                    if meta.zombify_ticks >= 300 && mob_type == MobKind::Piglin {
-                        mob_type = MobKind::ZombifiedPiglin;
+                    if meta.zombify_ticks >= 300 {
+                        if mob_type == MobKind::Piglin {
+                            mob_type = MobKind::ZombifiedPiglin;
+                        } else if mob_type == MobKind::Hoglin {
+                            mob_type = MobKind::Zoglin;
+                        }
                         meta.zombify_ticks = 0;
                     }
                 }
@@ -3352,11 +3492,11 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                        // Enderman aggros & rushes toward nearest Endermite within 32 blocks (classic Enderman XP farm!)
+                        // Enderman aggros & rushes toward nearest Endermite within 64 blocks (classic Enderman XP farm!)
                         MobKind::Enderman => {
                             ai_timer = 4;
                             let mut best: Option<[f64; 2]> = None;
-                            let mut best_d2 = 1024.0_f64;
+                            let mut best_d2 = 4096.0_f64;
                             for j in 0..orig_len {
                                 if j != i && entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Endermite, .. }) {
                                     let dx = entities[j].pos[0] - entities[i].pos[0];
@@ -3655,23 +3795,93 @@ pub fn tick_entities_full_cached(
                                 });
                             }
                         }
-                        // Villager Panic Iron Golem Summoning (3+ Villagers + Zombie/Drowned/Witch within 8 + 3+ beds + 0 golems in ±16 -> 600 GT cooldown!)
+                        // Iron Golem melee attack + upward fling (+0.4 vy) against nearby non-Creeper hostile mobs!
+                        MobKind::IronGolem => {
+                            ai_timer = 12;
+                            let mut tgt: Option<usize> = None;
+                            let mut best_d2 = 4.84_f64; // 2.2 blocks reach
+                            for j in 0..orig_len {
+                                if j == i || !entities[j].alive {
+                                    continue;
+                                }
+                                if let EntityKind::Mob { mob_type: mk2, .. } = entities[j].kind {
+                                    if matches!(
+                                        mk2,
+                                        MobKind::Zombie
+                                            | MobKind::Drowned
+                                            | MobKind::Skeleton
+                                            | MobKind::Stray
+                                            | MobKind::WitherSkeleton
+                                            | MobKind::Spider
+                                            | MobKind::Witch
+                                            | MobKind::Slime
+                                            | MobKind::MagmaCube
+                                            | MobKind::Enderman
+                                            | MobKind::Blaze
+                                            | MobKind::Hoglin
+                                            | MobKind::Zoglin
+                                            | MobKind::Silverfish
+                                            | MobKind::Endermite
+                                            | MobKind::Breeze
+                                    ) {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dy = entities[j].pos[1] - entities[i].pos[1];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            tgt = Some(j);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(j) = tgt {
+                                if let EntityKind::Mob { health: ref mut h2, hurt_cooldown: ref mut hc2, .. } = &mut entities[j].kind {
+                                    if *hc2 == 0 {
+                                        *h2 -= 15.0;
+                                        *hc2 = 10;
+                                        entities[j].vel[1] = 0.4;
+                                        entities[j].on_ground = false;
+                                    }
+                                }
+                            }
+                        }
+                        // Villager Panic Iron Golem Summoning (3+ Villagers + visible threat within 8 + 3+ beds + 0 golems in ±16 -> 600 GT cooldown!)
                         // Also supports vanilla gossip summoning (5+ Villagers + 5+ beds without threat)!
                         MobKind::Villager => {
                             let has_threat = (0..orig_len).any(|j| {
-                                j != i
-                                    && entities[j].alive
-                                    && matches!(
-                                        entities[j].kind,
-                                        EntityKind::Mob {
-                                            mob_type: MobKind::Zombie | MobKind::Drowned | MobKind::Witch,
-                                            ..
-                                        }
-                                    )
-                                    && (entities[j].pos[0] - entities[i].pos[0]).powi(2)
-                                        + (entities[j].pos[1] - entities[i].pos[1]).powi(2)
-                                        + (entities[j].pos[2] - entities[i].pos[2]).powi(2)
-                                        <= 64.0
+                                if j == i || !entities[j].alive {
+                                    return false;
+                                }
+                                if !matches!(
+                                    entities[j].kind,
+                                    EntityKind::Mob {
+                                        mob_type: MobKind::Zombie | MobKind::Drowned | MobKind::Witch | MobKind::Zoglin,
+                                        ..
+                                    }
+                                ) {
+                                    return false;
+                                }
+                                let dx = entities[j].pos[0] - entities[i].pos[0];
+                                let dy = entities[j].pos[1] - entities[i].pos[1];
+                                let dz = entities[j].pos[2] - entities[i].pos[2];
+                                if dx * dx + dy * dy + dz * dz > 64.0 {
+                                    return false;
+                                }
+                                // Vanilla line-of-sight eye check (opaque wall between Villager & Threat blocks panic; Glass is transparent!)
+                                let eye0 = [entities[i].pos[0], entities[i].pos[1] + 1.62, entities[i].pos[2]];
+                                let eye1 = [entities[j].pos[0], entities[j].pos[1] + 1.62, entities[j].pos[2]];
+                                for step in 1..8 {
+                                    let f = (step as f64) / 8.0;
+                                    let sx = (eye0[0] + (eye1[0] - eye0[0]) * f).floor() as i32;
+                                    let sy = (eye0[1] + (eye1[1] - eye0[1]) * f).floor() as i32;
+                                    let sz = (eye0[2] + (eye1[2] - eye0[2]) * f).floor() as i32;
+                                    let b = get_block(blocks, Pos::new(sx, sy, sz));
+                                    if b.is_suffocating() {
+                                        return false;
+                                    }
+                                }
+                                true
                             });
                             let villager_cnt = (0..orig_len)
                                 .filter(|&j| {
@@ -3894,9 +4104,10 @@ pub fn tick_entities_full_cached(
                 }
 
                 // Mob death -> Slime/MagmaCube splitting + authentic loot at FEET height (y + 0.2) + XP orb!
-                if health <= 0.0 || entities[i].pos[1] < -64.0 {
+                let void_y = rules.min_world_y as f64;
+                if health <= 0.0 || entities[i].pos[1] < void_y {
                     entities[i].alive = false;
-                    if entities[i].pos[1] >= -64.0 {
+                    if entities[i].pos[1] >= void_y {
                         // Exact vanilla Slime / MagmaCube splitting on death (size 4 -> 2x size 2, size 2 -> 2x size 1)!
                         let split_sz = if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
                             let sz = entity_meta.get(&mob_id).map(|m| m.slime_size).unwrap_or(0);
@@ -4660,6 +4871,8 @@ pub fn tick_random_blocks_cached(
     cached_spawners: &[(Pos, String)],
     cached_candidates: &[Pos],
 ) -> (Vec<Pos>, Vec<(Pos, u8)>) {
+    let mut dummy_lc: Option<crate::world_logic::LightGrid> = None;
+    let mut dummy_dirty = true;
     tick_random_blocks_dirty(
         gt,
         blocks,
@@ -4671,6 +4884,8 @@ pub fn tick_random_blocks_cached(
         cached_cacti,
         cached_spawners,
         cached_candidates,
+        &mut dummy_lc,
+        &mut dummy_dirty,
         None,
     )
 }
@@ -4687,6 +4902,8 @@ pub fn tick_random_blocks_dirty(
     cached_cacti: &[Pos],
     cached_spawners: &[(Pos, String)],
     cached_candidates: &[Pos],
+    light_cache: &mut Option<crate::world_logic::LightGrid>,
+    light_cache_dirty: &mut bool,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> (Vec<Pos>, Vec<(Pos, u8)>) {
     let mut changed = Vec::new();
@@ -4776,13 +4993,13 @@ pub fn tick_random_blocks_dirty(
                         let cand = sp.add(dx, dy, dz);
                         let (classes, _, _) = spawn_classes_at(blocks, cand, &light, version, env);
                         let allowed = match mk {
-                            MobKind::Creeper => classes.iter().any(|c| c == "creeper" || c == "creeper_only"),
-                            MobKind::Spider => classes.iter().any(|c| c == "spider"),
-                            MobKind::Enderman => classes.iter().any(|c| c == "enderman"),
-                            MobKind::Blaze => classes.iter().any(|c| c == "blaze"),
-                            MobKind::WitherSkeleton => classes.iter().any(|c| c == "wither_skeleton"),
-                            MobKind::Slime => classes.iter().any(|c| c == "slime"),
-                            _ => classes.iter().any(|c| c == "generic_hostile" || c == mk.as_str()),
+                            MobKind::Creeper => classes.iter().any(|&c| c == "creeper" || c == "creeper_only"),
+                            MobKind::Spider => classes.iter().any(|&c| c == "spider"),
+                            MobKind::Enderman => classes.iter().any(|&c| c == "enderman"),
+                            MobKind::Blaze => classes.iter().any(|&c| c == "blaze"),
+                            MobKind::WitherSkeleton => classes.iter().any(|&c| c == "wither_skeleton"),
+                            MobKind::Slime => classes.iter().any(|&c| c == "slime"),
+                            _ => classes.iter().any(|&c| c == "generic_hostile" || c == mk.as_str()),
                         };
                         if allowed {
                             let eid = *next_entity_id;
@@ -4807,7 +5024,10 @@ pub fn tick_random_blocks_dirty(
         return (changed, vibrations);
     }
 
-    let mut light_cache: Option<crate::world_logic::LightGrid> = None;
+    if *light_cache_dirty {
+        *light_cache = None;
+        *light_cache_dirty = false;
+    }
     let water_op = version.rules().water_light_opacity;
 
     for &pos in cached_candidates {
@@ -4820,7 +5040,12 @@ pub fn tick_random_blocks_dirty(
             continue;
         }
         let blk = get_block(blocks, pos).clone();
-        apply_random_tick_to_block(pos, blk, blocks, entities, next_entity_id, rng_state, env, water_op, rts, &mut light_cache, &mut changed, &mut vibrations, &mut dirty_orig);
+        let prev_ch = changed.len();
+        apply_random_tick_to_block(pos, blk, blocks, entities, next_entity_id, rng_state, env, water_op, rts, light_cache, &mut changed, &mut vibrations, &mut dirty_orig);
+        if changed.len() != prev_ch {
+            *light_cache = None;
+            *light_cache_dirty = true;
+        }
     }
 
     (changed, vibrations)

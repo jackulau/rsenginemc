@@ -17,6 +17,7 @@ import ast
 import base64
 import collections
 import copy
+import difflib
 import io
 import itertools
 import json
@@ -26,6 +27,7 @@ import statistics
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,10 +38,11 @@ from .bench import run_benchmarks
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem
-from .schematics import export_litematic, load_any_schematic
+from .schematics import export_litematic, load_any_schematic, save_structure_nbt
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
+    render_contact_sheet_svg,
     render_html_viewer,
     render_isometric_svg,
     render_slice_ascii,
@@ -324,13 +327,13 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "sim.render_svg",
         "namespace": "sim",
-        "summary": "Render a compact 2.5D isometric vector SVG snapshot (with optional live GT stepping, sub-tick badges, and live QC vs BUD-potential links).",
-        "signature": "rs.sim.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None, width=720, height=460, show_labels=True, title=None) -> dict",
+        "summary": "Render a compact 2.5D isometric or orthographic ('top'|'front'|'side') SVG snapshot with directional chevrons, sub-tick badges, QC/BUD links, and optional light/spawn overlay.",
+        "signature": "rs.sim.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None, width=720, height=460, show_labels=True, title=None, projection='iso', light_overlay=False) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
             "gt": "Optional target game tick to simulate before rendering.",
             "actions": "Optional timed timeline actions.",
-            "rotation": "Isometric quarter-turn rotation 0..3 (default 0).",
+            "rotation": "Quarter-turn rotation 0..3 (default 0).",
             "layer_max_y": "Optional Y-slice cutoff.",
             "show_subticks": "Overlay numbered P0-P5 sub-tick execution badges (default False).",
             "qc_links": "Overlay bright cyan live QC & muted slate BUD-potential links (default True).",
@@ -341,9 +344,11 @@ API_CATALOG: List[Dict[str, Any]] = [
             "height": "SVG viewport height in px (default 460).",
             "show_labels": "Show component power/delay/port/QC labels (default True).",
             "title": "Optional custom header title.",
+            "projection": "'iso' | 'top' | 'front' | 'side' (default 'iso').",
+            "light_overlay": "Pass True (auto-runs world.analyze) or a world.analyze report dict to overlay spawn/leak cells.",
         },
         "returns": "Dict with svg, svg_bytes, width, height, blocks, gt, saved_to.",
-        "tags": ["svg", "render", "isometric", "visualize", "qc", "bud", "subtick"],
+        "tags": ["svg", "render", "isometric", "ortho", "visualize", "qc", "bud", "subtick", "light"],
         "example": "snap = rs.sim.render_svg(c, gt=2, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], show_subticks=True)",
     },
     {
@@ -371,7 +376,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "viz.slice",
         "namespace": "viz",
         "summary": "Render crisp 2-char compact ASCII slices along 'y', 'x', or 'z' (optionally simulating live state at `gt` with `actions`).",
-        "signature": "rs.viz.slice(circuit, axis='y', layers=None, bounds=None, gt=None, actions=None, version='java_1_21_4', show_state=True) -> dict",
+        "signature": "rs.viz.slice(circuit, axis='y', layers=None, bounds=None, gt=None, actions=None, version=None, show_state=True) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
             "axis": "Slice normal axis: 'y' (horizontal layers), 'x', or 'z' (cross-sections).",
@@ -379,12 +384,30 @@ API_CATALOG: List[Dict[str, Any]] = [
             "bounds": "Optional ((x0,y0,z0), (x1,y1,z1)) or {min, max} filter.",
             "gt": "Optional game tick to simulate before slicing.",
             "actions": "Optional timed timeline actions.",
-            "version": "Minecraft version string (default 'java_1_21_4').",
+            "version": "Optional Minecraft version string (defaults to circuit['version'] or 'java_1_21_4').",
             "show_state": "Include live power/delay/lit/extended tokens (default True).",
         },
         "returns": "Dict with axis, gt, version, bounds, layers, legend, cells, ascii.",
         "tags": ["slice", "ascii", "layer", "cross_section", "inspect", "debug"],
         "example": "sl = rs.viz.slice(c, axis='y', gt=4, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
+    },
+    {
+        "name": "viz.inspect_bundle",
+        "namespace": "viz",
+        "summary": "One-shot visual inspection: renders a 2x2 multi-angle isometric contact-sheet SVG + multi-axis ASCII slices + port/entity summary in a single call.",
+        "signature": "rs.viz.inspect_bundle(circuit, gt=None, actions=None, angles=(0,1,2,3), axes=('y','x'), light_overlay=False, attach=True, version=None, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "gt": "Optional target game tick to simulate before capturing.",
+            "actions": "Optional timed timeline actions.",
+            "angles": "Isometric rotation angles 0..3 for contact sheet (default (0,1,2,3)).",
+            "axes": "Axes to include in ASCII slice bundle (default ('y', 'x')).",
+            "light_overlay": "When True, runs world.analyze and overlays spawn/leak cells on contact sheet.",
+            "attach": "When True (default), attaches contact-sheet SVG as MCP image/svg+xml block without bloating JSON.",
+        },
+        "returns": "Dict with svg_bytes, image_attached (or svg), slices, ascii, ports, entities, bounds, gt, version.",
+        "tags": ["inspect", "bundle", "contact_sheet", "multi_angle", "slice", "svg", "image", "light"],
+        "example": "rs.viz.inspect_bundle('my_farm', light_overlay=True, attach=True)",
     },
     {
         "name": "viz.attach_svg",
@@ -896,11 +919,11 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem, .mcfunction, interactive .html, vector .svg, or .json.",
+        "summary": "Export a circuit to .litematic, .schem, vanilla structure .nbt, .mcfunction, interactive .html, vector .svg, or .json.",
         "signature": "rs.io.export(circuit, fmt: str, output_path: str) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
+        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'nbt'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcfunction", "schem", "html", "svg"],
+        "tags": ["save", "litematic", "nbt", "structure", "mcfunction", "schem", "html", "svg"],
         "example": "rs.io.export('proofed', 'litematic', 'out/proofed.litematic')",
     },
     {
@@ -1701,18 +1724,40 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "height": {"type": "integer", "default": 460},
                 "show_labels": {"type": "boolean", "default": True},
                 "title": {"type": "string"},
+                "projection": {"type": "string", "enum": ["iso", "top", "front", "side"], "default": "iso"},
+                "light_overlay": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rs_inspect_bundle",
+        "description": "One-shot visual inspection: renders a 2x2 multi-angle isometric contact-sheet SVG + multi-axis ASCII slices + port/entity summary.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "gt": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "object"}},
+                "angles": {"type": "array", "items": {"type": "integer"}, "default": [0, 1, 2, 3]},
+                "axes": {"type": "array", "items": {"type": "string"}, "default": ["y", "x"]},
+                "light_overlay": {"type": "boolean", "default": False},
+                "include_svg_text": {"type": "boolean", "default": False},
+                "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
+                "output_path": {"type": "string"},
             },
         },
     },
     {
         "name": "rs_export",
-        "description": "Export a workspace circuit to Minecraft .mcfunction, Litematica .litematic, Sponge Schematic .schem, interactive HTML viewer, vector SVG, or JSON.",
+        "description": "Export a workspace circuit to .mcfunction, .litematic, .schem, vanilla structure .nbt, HTML viewer, vector SVG, or JSON.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "html", "svg", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "nbt", "html", "svg", "json"]},
                 "output_path": {"type": "string"},
             },
         },
@@ -1759,7 +1804,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (33 mobs: sheep/iron_golem/chicken/zombie/drowned/skeleton/stray/wither_skeleton/creeper/spider/cow/pig/villager/witch/piglin/zombified_piglin/enderman/endermite/allay/copper_golem/blaze/slime/magma_cube/shulker/cat/snow_golem/bee/frog/guardian/breeze/silverfish/hoglin/warden, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit.",
+        "description": "Add a Minecraft entity (any of 33 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -1767,7 +1812,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "entity": {
                     "type": "object",
-                    "description": "Entity object with 'type' (e.g. 'ender_pearl', 'wind_charge', 'copper_golem', 'sheep', 'hopper_minecart'), 'pos': [x,y,z], optional 'vel', 'items', 'axis', 'count'.",
+                    "description": "Entity dict with 'type' (e.g. 'ender_pearl', 'wind_charge', 'mob', 'hopper_minecart'), 'pos': [x,y,z], optional 'mob', 'vel', 'items', 'axis', 'count'.",
                 },
             },
         },
@@ -1787,6 +1832,30 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
         },
     },
 ]
+
+_LEGACY_TOOL_ANNOTATIONS: Dict[str, Dict[str, bool]] = {
+    "rs_load_template": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_create_circuit": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_load_schematic": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_export": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_edit_blocks": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_optimize_world_logic": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_hill_climb": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_optimize_tnt_cannon": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_step_subtick": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_spawn_entity": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_mc_deploy": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+}
+for _legacy_tool in LEGACY_TOOLS:
+    _legacy_tool.setdefault(
+        "annotations",
+        dict(
+            _LEGACY_TOOL_ANNOTATIONS.get(
+                _legacy_tool["name"],
+                {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+            )
+        ),
+    )
 
 # Alias preserved for backwards compatibility
 TOOLS: List[Dict[str, Any]] = LEGACY_TOOLS
@@ -1991,11 +2060,46 @@ def _compact_value(
     return val
 
 
-def _has_ascii_view(val: Any) -> bool:
+def _has_ascii_view(val: Any, depth: int = 0) -> bool:
+    if depth > 4:
+        return False
     if isinstance(val, dict):
         if isinstance(val.get("ascii"), str) and "\n" in val["ascii"]:
             return True
+        for v in val.values():
+            if isinstance(v, (dict, list)) and _has_ascii_view(v, depth + 1):
+                return True
+    elif isinstance(val, list):
+        for x in val[:8]:
+            if isinstance(x, (dict, list)) and _has_ascii_view(x, depth + 1):
+                return True
     return False
+
+
+def _extract_unwrapped_ascii(val: Any, depth: int = 0) -> Optional[str]:
+    if depth > 4:
+        return None
+    if isinstance(val, dict):
+        if isinstance(val.get("ascii"), str) and "\n" in val["ascii"]:
+            return val["ascii"]
+        parts: List[str] = []
+        for k, v in val.items():
+            if isinstance(v, (dict, list)):
+                sub = _extract_unwrapped_ascii(v, depth + 1)
+                if sub:
+                    parts.append(f"[{k}]\n{sub}" if depth == 0 else sub)
+        if parts:
+            return "\n\n".join(parts)
+    elif isinstance(val, list):
+        parts = []
+        for x in val[:4]:
+            if isinstance(x, (dict, list)):
+                sub = _extract_unwrapped_ascii(x, depth + 1)
+                if sub:
+                    parts.append(sub)
+        if parts:
+            return "\n\n".join(parts)
+    return None
 
 
 def _truncate_execute_payload(payload: Dict[str, Any], max_output_chars: int) -> Tuple[Dict[str, Any], str]:
@@ -2183,6 +2287,216 @@ def _extract_mcp_image_svgs(val: Any, attachments: List[Dict[str, Any]], depth: 
     return val
 
 
+_NS_CLASS_TO_PREFIX: Dict[str, str] = {
+    "_RsTemplatesNs": "templates.",
+    "_RsVersionsNs": "versions.",
+    "_RsSimNs": "sim.",
+    "_RsVizNs": "viz.",
+    "_RsVerifyNs": "verify.",
+    "_RsTrialsNs": "trials.",
+    "_RsWorldNs": "world.",
+    "_RsOptimizeNs": "optimize.",
+    "_RsTimelineNs": "timeline.",
+    "_RsJitNs": "jit.",
+    "_RsBenchNs": "bench.",
+    "_RsIoNs": "io.",
+    "_RsMcNs": "mc.",
+    "_RsApiRoot": "",
+}
+
+
+def _entity_state_sig(entities: Any) -> List[Tuple[str, str, float, float, float, int]]:
+    """Canonical sortable signature of all live entities (catches stalls/position & item count diffs)."""
+    out: List[Tuple[str, str, float, float, float, int]] = []
+    for e in entities or []:
+        if not isinstance(e, dict):
+            continue
+        etype = str(e.get("type") or "")
+        sub = str(e.get("mob") or e.get("item") or e.get("block") or "")
+        pos = e.get("pos") or [0.0, 0.0, 0.0]
+        px = round(float(pos[0]), 2) if len(pos) > 0 else 0.0
+        py = round(float(pos[1]), 2) if len(pos) > 1 else 0.0
+        pz = round(float(pos[2]), 2) if len(pos) > 2 else 0.0
+        inv_total = 0
+        if "count" in e and e["count"] is not None:
+            try:
+                inv_total += int(e["count"])
+            except Exception:
+                pass
+        if isinstance(e.get("items"), list):
+            for it in e["items"]:
+                if isinstance(it, dict):
+                    inv_total += int(it.get("count", 0))
+        inv_obj = e.get("inventory")
+        if isinstance(inv_obj, dict):
+            if "total_items" in inv_obj and inv_obj["total_items"] is not None:
+                inv_total += int(inv_obj["total_items"])
+            elif isinstance(inv_obj.get("slots"), list):
+                for s in inv_obj["slots"]:
+                    if isinstance(s, dict):
+                        inv_total += int(s.get("count", 0))
+        out.append((etype, sub, px, py, pz, inv_total))
+    out.sort()
+    return out
+
+
+def _inventory_state_sig(inventories: Any) -> Dict[Tuple[int, int, int], List[Tuple[int, str, int]]]:
+    """Canonical coordinate -> sorted non-empty slot tuples map for container inventory diffing."""
+    out: Dict[Tuple[int, int, int], List[Tuple[int, str, int]]] = {}
+    for inv in inventories or []:
+        if not isinstance(inv, dict):
+            continue
+        pos = inv.get("pos")
+        if not pos or len(pos) < 3:
+            continue
+        pt = (int(pos[0]), int(pos[1]), int(pos[2]))
+        slots: List[Tuple[int, str, int]] = []
+        for idx, s in enumerate(inv.get("slots") or []):
+            if not isinstance(s, dict):
+                continue
+            cnt = int(s.get("count", 0))
+            if cnt > 0:
+                slots.append((int(s.get("slot", idx)), str(s.get("item") or ""), cnt))
+        slots.sort()
+        out[pt] = slots
+    return out
+
+
+def _format_recovery_hint(
+    exc: BaseException,
+    code: Optional[str],
+    tb_obj: Any,
+    srv: "RedstoneMcpServer",
+) -> Dict[str, Any]:
+    """Extract failing `<rs-execute>` line + actionable recovery hints & fuzzy catalog suggestions."""
+    line_no: Optional[int] = None
+    src_line: Optional[str] = None
+    if isinstance(exc, SyntaxError) and getattr(exc, "lineno", None):
+        line_no = int(exc.lineno)  # type: ignore[arg-type]
+        if code:
+            lines = code.splitlines()
+            if 1 <= line_no <= len(lines):
+                src_line = lines[line_no - 1].strip()
+    elif tb_obj is not None:
+        frames = traceback.extract_tb(tb_obj)
+        for fr in reversed(frames):
+            if fr.filename == "<rs-execute>":
+                line_no = int(fr.lineno) if fr.lineno is not None else None
+                if code and line_no is not None:
+                    lines = code.splitlines()
+                    if 1 <= line_no <= len(lines):
+                        src_line = lines[line_no - 1].strip()
+                break
+
+    msg = str(exc)
+    hint: Optional[str] = None
+    suggestions: List[str] = []
+    all_catalog_names = sorted(_CATALOG_BY_NAME.keys())
+
+    if isinstance(exc, AttributeError):
+        m = re.search(r"'([^']+)' object has no attribute '([^']+)'", msg)
+        if m:
+            cls_name, missing_attr = m.group(1), m.group(2)
+            ns_prefix = _NS_CLASS_TO_PREFIX.get(cls_name)
+            candidates: List[str] = []
+            if ns_prefix is not None:
+                if ns_prefix:
+                    ns_methods = [n for n in all_catalog_names if n.startswith(ns_prefix)]
+                    short_map = {n[len(ns_prefix) :]: n for n in ns_methods}
+                    close_short = difflib.get_close_matches(missing_attr, list(short_map.keys()), n=4, cutoff=0.35)
+                    candidates.extend(short_map[s] for s in close_short)
+                    # Substring match fallback within namespace
+                    for sm, full in short_map.items():
+                        if missing_attr.lower() in sm.lower() and full not in candidates:
+                            candidates.append(full)
+                else:
+                    # Missing namespace/attr on rs root
+                    ns_list = sorted(NAMESPACE_DOCS.keys())
+                    close_ns = difflib.get_close_matches(missing_attr, ns_list, n=4, cutoff=0.35)
+                    candidates.extend(close_ns)
+            # Also search across the entire catalog by full or method name
+            close_all = difflib.get_close_matches(
+                f"{ns_prefix or ''}{missing_attr}", all_catalog_names, n=5, cutoff=0.45
+            )
+            for c_name in close_all:
+                if c_name not in candidates:
+                    candidates.append(c_name)
+            if not candidates:
+                for full in all_catalog_names:
+                    short = full.split(".")[-1]
+                    if missing_attr.lower() in short.lower() or short.lower() in missing_attr.lower():
+                        candidates.append(full)
+            suggestions = candidates[:5]
+            if suggestions:
+                top = suggestions[0]
+                sig = _CATALOG_BY_NAME[top]["signature"] if top in _CATALOG_BY_NAME else f"rs.{top}"
+                hint = f"Did you mean `rs.{top}`? Signature: {sig}"
+            elif ns_prefix:
+                ns_avail = [n for n in all_catalog_names if n.startswith(ns_prefix)]
+                suggestions = ns_avail[:5]
+                hint = f"Available methods on `rs.{ns_prefix[:-1]}`: {', '.join(ns_avail)}."
+
+    elif isinstance(exc, TypeError):
+        called_method: Optional[str] = None
+        if src_line:
+            mc = re.search(r"\brs\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\s*\(", src_line)
+            if mc:
+                called_method = mc.group(1)
+        if not called_method:
+            mt = re.search(r"([A-Za-z_]\w*)\(\)\s+(?:got|missing|takes)", msg)
+            if mt:
+                m_short = mt.group(1)
+                for cname in all_catalog_names:
+                    if cname.endswith("." + m_short):
+                        called_method = cname
+                        break
+        if called_method:
+            resolved_name = _ALIAS_MAP.get(called_method, called_method)
+            if resolved_name in _CATALOG_BY_NAME:
+                item = _CATALOG_BY_NAME[resolved_name]
+                suggestions = [resolved_name]
+                hint = f"Signature for `rs.{resolved_name}`: {item['signature']}"
+            else:
+                close = difflib.get_close_matches(called_method, all_catalog_names, n=4, cutoff=0.4)
+                if close:
+                    suggestions = close
+                    top = close[0]
+                    hint = f"Check signature for `rs.{top}`: {_CATALOG_BY_NAME[top]['signature']}"
+
+    elif isinstance(exc, (ValueError, KeyError)):
+        mk = re.search(r"Unknown circuit_id '([^']+)'", msg)
+        if mk:
+            missing_cid = mk.group(1)
+            store_keys = sorted(srv.circuits.keys())
+            tpl_names = srv._template_names()
+            if missing_cid in tpl_names:
+                suggestions = [f"rs.templates.get('{missing_cid}')"]
+                hint = (
+                    f"'{missing_cid}' is a built-in template not yet loaded into rs.store "
+                    f"(current store_keys={store_keys}). Load it with "
+                    f"`rs.store['{missing_cid}'] = rs.templates.get('{missing_cid}')` "
+                    f"or pass `rs.templates.get('{missing_cid}')` directly."
+                )
+            else:
+                close_store = difflib.get_close_matches(missing_cid, store_keys, n=3, cutoff=0.4)
+                close_tpls = difflib.get_close_matches(missing_cid, sorted(tpl_names), n=3, cutoff=0.4)
+                suggestions = close_store + [f"template:{t}" for t in close_tpls]
+                hint = f"Unknown circuit_id '{missing_cid}'. Current rs.store keys: {store_keys}."
+                if close_tpls:
+                    hint += f" Similar built-in templates: {close_tpls} (load via rs.templates.get(...))."
+
+    out: Dict[str, Any] = {}
+    if line_no is not None:
+        out["line"] = line_no
+    if src_line:
+        out["source_line"] = src_line
+    if hint:
+        out["hint"] = hint
+    if suggestions:
+        out["suggestions"] = suggestions
+    return out
+
+
 _VERSION_RULE_DESCRIPTIONS: Dict[str, str] = {
     "quasi_connectivity": "Java quasi-connectivity (BUD powering pistons/droppers/dispensers from 1 block above)",
     "qc": "Java quasi-connectivity (BUD powering pistons/droppers/dispensers from 1 block above)",
@@ -2297,8 +2611,11 @@ class _RsSimNs:
         height: int = 460,
         show_labels: bool = True,
         title: Optional[str] = None,
+        projection: str = "iso",
+        light_overlay: Any = False,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
+        eff_ver = version or c.get("version") or "java_1_21_4"
         c_eff = dict(c)
         if version is not None:
             c_eff["version"] = version
@@ -2334,6 +2651,14 @@ class _RsSimNs:
             finally:
                 self._srv.engine.timeline_close(tid)
 
+        overlay_data: Any = None
+        if light_overlay is True:
+            state_for_wl = dict(c_eff)
+            state_for_wl["blocks"] = live_blocks
+            overlay_data = self._srv.engine.analyze_world_logic(state_for_wl, version=eff_ver)
+        elif light_overlay:
+            overlay_data = light_overlay
+
         svg_text = render_isometric_svg(
             c_eff,
             blocks=live_blocks,
@@ -2347,6 +2672,8 @@ class _RsSimNs:
             show_labels=bool(show_labels),
             title=title,
             gt=effective_gt,
+            projection=str(projection or "iso"),
+            light_overlay=overlay_data,
         )
         saved_to: Optional[str] = None
         if output_path:
@@ -2359,6 +2686,7 @@ class _RsSimNs:
             "svg_bytes": len(svg_text.encode("utf-8")),
             "width": int(width),
             "height": int(height),
+            "projection": str(projection or "iso"),
             "blocks": len(live_blocks),
             "gt": effective_gt,
             "saved_to": saved_to,
@@ -2531,11 +2859,12 @@ class _RsVizNs:
         bounds: Optional[Any] = None,
         gt: Optional[int] = None,
         actions: Optional[List[Dict[str, Any]]] = None,
-        version: str = "java_1_21_4",
+        version: Optional[str] = None,
         show_state: bool = True,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(version or c.get("version") or "java_1_21_4")
         live = gt is not None or bool(actions)
         effective_gt: Optional[int] = int(gt) if gt is not None else (0 if actions else None)
         live_outputs: Optional[Dict[str, Any]] = None
@@ -2545,7 +2874,7 @@ class _RsVizNs:
             eff_gt = int(effective_gt or 0)
             tl = self._srv.engine.timeline_open(
                 c,
-                version=version,
+                version=eff_ver,
                 actions=actions or [],
                 world_seed=world_seed,
             )
@@ -2571,7 +2900,7 @@ class _RsVizNs:
             show_state=bool(show_state),
         )
         rep["circuit"] = c.get("name", "circuit")
-        rep["version"] = version if live else str(c.get("version") or version)
+        rep["version"] = eff_ver
         rep["live"] = live
         rep["gt"] = effective_gt
         if live_outputs is not None:
@@ -2594,6 +2923,8 @@ class _RsVizNs:
         height: int = 460,
         show_labels: bool = True,
         title: Optional[str] = None,
+        projection: str = "iso",
+        light_overlay: Any = False,
         attach: bool = False,
     ) -> Dict[str, Any]:
         res = self._srv._rs_api.sim.render_svg(
@@ -2611,6 +2942,8 @@ class _RsVizNs:
             height=height,
             show_labels=show_labels,
             title=title,
+            projection=projection,
+            light_overlay=light_overlay,
         )
         if attach and isinstance(res.get("svg"), str) and res["svg"]:
             self.attach_svg(res["svg"], title=title or f"Isometric GT {res.get('gt', 0)}")
@@ -2621,6 +2954,147 @@ class _RsVizNs:
         return res
 
     isometric = render_svg
+
+    def inspect_bundle(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        angles: Sequence[int] = (0, 1, 2, 3),
+        axes: Sequence[str] = ("y", "x"),
+        light_overlay: Any = False,
+        attach: bool = True,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        qc_links: bool = True,
+        show_subticks: bool = False,
+        width: int = 960,
+        height: int = 640,
+        output_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(version or c.get("version") or "java_1_21_4")
+        c_eff = dict(c)
+        c_eff["version"] = eff_ver
+        live = gt is not None or bool(actions) or bool(show_subticks)
+        effective_gt = int(gt) if gt is not None else 0
+        live_blocks: List[Dict[str, Any]] = list(c_eff.get("blocks") or [])
+        live_entities: List[Dict[str, Any]] = list(c_eff.get("entities") or [])
+        live_outputs: Dict[str, Any] = {}
+        live_subticks: Optional[List[Dict[str, Any]]] = None
+
+        if live:
+            tl = self._srv.engine.timeline_open(
+                c_eff,
+                version=eff_ver,
+                actions=actions or [],
+                world_seed=world_seed,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if effective_gt > 0:
+                    st = self._srv.engine.timeline_seek(tid, effective_gt)
+                else:
+                    st = tl.get("state") or self._srv.engine.timeline_state(tid)
+                live_blocks = list(st.get("blocks") or [])
+                live_entities = list(st.get("entities") or [])
+                live_outputs = dict(st.get("outputs") or {})
+                if show_subticks:
+                    sub_rep = self._srv.engine.timeline_subticks(tid, effective_gt)
+                    live_subticks = list(sub_rep.get("events") or [])
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        state_obj = dict(c_eff)
+        state_obj["blocks"] = live_blocks
+        state_obj["entities"] = live_entities
+
+        world_rep: Any = None
+        if light_overlay is True:
+            world_rep = self._srv.engine.analyze_world_logic(state_obj, version=eff_ver)
+        elif isinstance(light_overlay, dict):
+            world_rep = light_overlay
+
+        svg_text = render_contact_sheet_svg(
+            c_eff,
+            blocks=live_blocks,
+            entities=live_entities,
+            subticks=live_subticks,
+            qc_links=bool(qc_links),
+            angles=tuple(int(a) % 4 for a in angles),
+            light_overlay=world_rep,
+            width=int(width),
+            height=int(height),
+            title=str(c_eff.get("name") or "Circuit"),
+            gt=effective_gt if live else None,
+        )
+        svg_bytes = len(svg_text.encode("utf-8"))
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+
+        slices_out: Dict[str, Dict[str, Any]] = {}
+        ascii_parts: List[str] = []
+        bounds_out: Dict[str, Any] = {"min": [0, 0, 0], "max": [0, 0, 0]}
+        for ax in axes:
+            ax_clean = str(ax).strip().lower()
+            sl = render_slice_ascii(state_obj, axis=ax_clean, show_state=True)
+            bounds_out = sl.get("bounds", bounds_out)
+            slices_out[ax_clean] = {
+                "axis": ax_clean,
+                "layers": sl["layers"],
+                "legend": sl["legend"],
+                "ascii": sl["ascii"],
+            }
+            ascii_parts.append(sl["ascii"])
+
+        entity_summary = [
+            {
+                "type": e.get("type"),
+                "mob": e.get("mob"),
+                "item": e.get("item"),
+                "pos": [round(float(v), 2) for v in (e.get("pos") or [])[:3]],
+            }
+            for e in live_entities[:24]
+            if isinstance(e, dict)
+        ]
+
+        res: Dict[str, Any] = {
+            "circuit": c_eff.get("name", "circuit"),
+            "version": eff_ver,
+            "gt": effective_gt if live else None,
+            "block_count": len(live_blocks),
+            "bounds": bounds_out,
+            "angles": [int(a) % 4 for a in angles],
+            "axes": [str(a).strip().lower() for a in axes],
+            "ports": {
+                "inputs": list(c_eff.get("inputs") or []),
+                "outputs": list(c_eff.get("outputs") or []),
+                "live_outputs": live_outputs,
+            },
+            "entities": entity_summary,
+            "entity_count": len(live_entities),
+            "slices": slices_out,
+            "ascii": "\n\n".join(ascii_parts),
+            "svg_bytes": svg_bytes,
+            "saved_to": saved_to,
+        }
+        if isinstance(world_rep, dict):
+            res["world_summary"] = {
+                "total_spawnable_cells": world_rep.get("total_spawnable_cells"),
+                "leak_spawn_cells": world_rep.get("leak_spawn_cells"),
+                "creeper_only_cells": world_rep.get("creeper_only_cells"),
+                "estimated_spawns_per_hour": world_rep.get("estimated_spawns_per_hour"),
+            }
+        if attach:
+            self.attach_svg(svg_text, title=f"{c_eff.get('name', 'circuit')} Inspect Bundle")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
 
     def waveform(
         self,
@@ -2841,83 +3315,94 @@ class _RsVerifyNs:
         except Exception:
             pass
 
-        runs: Dict[str, Dict[str, Any]] = {}
-        for ver in ver_list:
-            tl = self._srv.engine.timeline_open(
-                c,
-                version=ver,
-                keyframe_interval=max(4, min(16, total_ticks or 4)),
-                bedrock_seed=seed_val,
-                actions=actions or [],
-                world_seed=seed_val,
+        def _snap_from_state(st: Dict[str, Any]) -> Dict[str, Any]:
+            bmap: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+            for b in st.get("blocks") or []:
+                pos = b.get("pos")
+                if pos and len(pos) >= 3:
+                    bmap[(int(pos[0]), int(pos[1]), int(pos[2]))] = _block_state_sig(b) or {}
+            ents = st.get("entities") or []
+            return {
+                "blocks": bmap,
+                "outputs": dict(st.get("outputs") or {}),
+                "entity_count": len(ents),
+                "entity_sig": _entity_state_sig(ents),
+                "inventory_sig": _inventory_state_sig(st.get("inventories") or []),
+            }
+
+        def _snaps_equal(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+            return (
+                a["blocks"] == b["blocks"]
+                and a["outputs"] == b["outputs"]
+                and a["entity_sig"] == b["entity_sig"]
+                and a["inventory_sig"] == b["inventory_sig"]
             )
-            tid = int(tl["timeline_id"])
-            try:
+
+        tids: Dict[str, int] = {}
+        snap_cache: Dict[str, Dict[int, Dict[str, Any]]] = {v: {} for v in ver_list}
+        rpc_seeks = 0
+
+        try:
+            for ver in ver_list:
+                tl = self._srv.engine.timeline_open(
+                    c,
+                    version=ver,
+                    keyframe_interval=max(4, min(16, total_ticks or 4)),
+                    bedrock_seed=seed_val,
+                    actions=actions or [],
+                    world_seed=seed_val,
+                )
+                tid = int(tl["timeline_id"])
+                tids[ver] = tid
                 st0 = tl.get("state") or self._srv.engine.timeline_state(tid)
-                block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-                for b in st0.get("blocks") or []:
-                    pos = b.get("pos")
-                    if pos and len(pos) >= 3:
-                        block_map[(int(pos[0]), int(pos[1]), int(pos[2]))] = _block_state_sig(b) or {}
-                ent_count = len(st0.get("entities") or [])
-                snaps: List[Dict[str, Any]] = [
-                    {
-                        "blocks": dict(block_map),
-                        "outputs": dict(st0.get("outputs") or {}),
-                        "entity_count": ent_count,
-                    }
-                ]
-                for _gt_val in range(1, total_ticks + 1):
-                    delta = self._srv.engine.timeline_step_delta(tid, 1)
-                    for rpos in delta.get("removed_positions") or []:
-                        if rpos and len(rpos) >= 3:
-                            block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
-                    for cb in delta.get("changed_blocks") or []:
-                        cpos = cb.get("pos")
-                        if cpos and len(cpos) >= 3:
-                            block_map[(int(cpos[0]), int(cpos[1]), int(cpos[2]))] = _block_state_sig(cb) or {}
-                    if "entities" in delta and isinstance(delta["entities"], list):
-                        ent_count = len(delta["entities"])
-                    elif "entity_count" in delta and delta["entity_count"] is not None:
-                        ent_count = int(delta["entity_count"])
-                    snaps.append(
-                        {
-                            "blocks": dict(block_map),
-                            "outputs": dict(delta.get("outputs") or {}),
-                            "entity_count": ent_count,
-                        }
-                    )
-                final_st = self._srv.engine.timeline_state(tid)
-                final_ent = len(final_st.get("entities") or [])
-                snaps[-1]["entity_count"] = final_ent
-                runs[ver] = {
-                    "snaps": snaps,
-                    "final_outputs": dict(final_st.get("outputs") or snaps[-1]["outputs"]),
-                    "final_entity_count": final_ent,
-                }
-            finally:
-                self._srv.engine.timeline_close(tid)
+                snap_cache[ver][0] = _snap_from_state(st0)
 
-        base_run = runs[baseline_ver]
-        base_snaps = base_run["snaps"]
-        base_meta = ver_meta.get(baseline_ver, {})
-        meta_ignore = {"version", "id", "name", "display_name", "label", "description", "era", "release_year", "notes"}
+            def _get_snap(ver: str, gt_val: int) -> Dict[str, Any]:
+                nonlocal rpc_seeks
+                cached = snap_cache[ver].get(gt_val)
+                if cached is not None:
+                    return cached
+                rpc_seeks += 1
+                st = self._srv.engine.timeline_seek(tids[ver], gt_val)
+                sn = _snap_from_state(st)
+                snap_cache[ver][gt_val] = sn
+                return sn
 
-        diffs: List[Dict[str, Any]] = []
-        for ver in ver_list[1:]:
-            var_run = runs[ver]
-            var_snaps = var_run["snaps"]
-            first_diff_gt: Optional[int] = None
-            changed_blocks: List[Dict[str, Any]] = []
-            total_changed_blocks = 0
-            output_deltas: Dict[str, Dict[str, Any]] = {}
-            ent_delta_at_first = 0
+            # Step 1: Endpoint check at total_ticks (just 1 seek per version!)
+            base_end = _get_snap(baseline_ver, total_ticks)
+            base_meta = ver_meta.get(baseline_ver, {})
+            meta_ignore = {"version", "id", "name", "display_name", "label", "description", "era", "release_year", "notes"}
 
-            for gt_i in range(total_ticks + 1):
-                bs = base_snaps[gt_i]
-                vs = var_snaps[gt_i]
-                if bs["blocks"] != vs["blocks"] or bs["outputs"] != vs["outputs"] or bs["entity_count"] != vs["entity_count"]:
-                    first_diff_gt = gt_i
+            diffs: List[Dict[str, Any]] = []
+            for ver in ver_list[1:]:
+                var_end = _get_snap(ver, total_ticks)
+                base0 = snap_cache[baseline_ver][0]
+                var0 = snap_cache[ver][0]
+
+                first_diff_gt: Optional[int] = None
+                if not _snaps_equal(base0, var0):
+                    first_diff_gt = 0
+                elif not _snaps_equal(base_end, var_end):
+                    # Binary search on (0, total_ticks] via timeline_seek (<= ceil(log2(ticks)) calls!)
+                    lo, hi = 0, total_ticks
+                    while lo + 1 < hi:
+                        mid = (lo + hi) // 2
+                        if _snaps_equal(_get_snap(baseline_ver, mid), _get_snap(ver, mid)):
+                            lo = mid
+                        else:
+                            hi = mid
+                    first_diff_gt = hi
+
+                changed_blocks: List[Dict[str, Any]] = []
+                total_changed_blocks = 0
+                output_deltas: Dict[str, Dict[str, Any]] = {}
+                ent_delta_at_first = 0
+                entity_state_deltas: Dict[str, Any] = {}
+                inventory_deltas: List[Dict[str, Any]] = []
+
+                if first_diff_gt is not None:
+                    bs = _get_snap(baseline_ver, first_diff_gt)
+                    vs = _get_snap(ver, first_diff_gt)
                     all_coords = sorted(set(bs["blocks"].keys()) | set(vs["blocks"].keys()))
                     for p in all_coords:
                         bb = bs["blocks"].get(p)
@@ -2936,64 +3421,99 @@ class _RsVerifyNs:
                                 "variant": vs["outputs"].get(pk),
                             }
                     ent_delta_at_first = int(vs["entity_count"]) - int(bs["entity_count"])
-                    break
+                    if bs["entity_sig"] != vs["entity_sig"]:
+                        entity_state_deltas = {
+                            "baseline": [list(t) for t in bs["entity_sig"][:16]],
+                            "variant": [list(t) for t in vs["entity_sig"][:16]],
+                        }
+                    if bs["inventory_sig"] != vs["inventory_sig"]:
+                        inv_coords = sorted(set(bs["inventory_sig"].keys()) | set(vs["inventory_sig"].keys()))
+                        for ip in inv_coords:
+                            ib = bs["inventory_sig"].get(ip, [])
+                            iv = vs["inventory_sig"].get(ip, [])
+                            if ib != iv and len(inventory_deltas) < 16:
+                                inventory_deltas.append(
+                                    {
+                                        "pos": [ip[0], ip[1], ip[2]],
+                                        "baseline": [list(s) for s in ib],
+                                        "variant": [list(s) for s in iv],
+                                    }
+                                )
 
-            final_output_deltas: Dict[str, Dict[str, Any]] = {}
-            all_final_ports = sorted(set(base_run["final_outputs"].keys()) | set(var_run["final_outputs"].keys()))
-            for pk in all_final_ports:
-                if base_run["final_outputs"].get(pk) != var_run["final_outputs"].get(pk):
-                    final_output_deltas[pk] = {
-                        "baseline": base_run["final_outputs"].get(pk),
-                        "variant": var_run["final_outputs"].get(pk),
+                final_output_deltas: Dict[str, Dict[str, Any]] = {}
+                all_final_ports = sorted(set(base_end["outputs"].keys()) | set(var_end["outputs"].keys()))
+                for pk in all_final_ports:
+                    if base_end["outputs"].get(pk) != var_end["outputs"].get(pk):
+                        final_output_deltas[pk] = {
+                            "baseline": base_end["outputs"].get(pk),
+                            "variant": var_end["outputs"].get(pk),
+                        }
+                final_ent_delta = int(var_end["entity_count"]) - int(base_end["entity_count"])
+
+                var_meta = ver_meta.get(ver, {})
+                divergent_flags: Dict[str, Dict[str, Any]] = {}
+                rule_notes: List[str] = []
+                for fk in sorted(set(base_meta.keys()) | set(var_meta.keys())):
+                    if fk in meta_ignore:
+                        continue
+                    bv = base_meta.get(fk)
+                    vv = var_meta.get(fk)
+                    if bv != vv:
+                        divergent_flags[fk] = {"baseline": bv, "variant": vv}
+                        desc = _VERSION_RULE_DESCRIPTIONS.get(fk)
+                        if desc:
+                            rule_notes.append(f"{fk} ({bv} -> {vv}): {desc}")
+                        else:
+                            rule_notes.append(f"{fk}: {bv} -> {vv}")
+
+                identical = (
+                    first_diff_gt is None
+                    and not final_output_deltas
+                    and final_ent_delta == 0
+                    and base_end["entity_sig"] == var_end["entity_sig"]
+                    and base_end["inventory_sig"] == var_end["inventory_sig"]
+                )
+                if identical:
+                    expl = f"{ver} matches {baseline_ver} across GT 0..{total_ticks}."
+                else:
+                    parts_e = [f"{ver} diverges from {baseline_ver} starting at GT {first_diff_gt}"]
+                    if total_changed_blocks:
+                        parts_e.append(f"{total_changed_blocks} block(s) differ")
+                    if output_deltas or final_output_deltas:
+                        parts_e.append(f"output deltas={output_deltas or final_output_deltas}")
+                    if entity_state_deltas:
+                        parts_e.append(f"entity state differs (count delta={final_ent_delta:+d})")
+                    elif ent_delta_at_first or final_ent_delta:
+                        parts_e.append(f"entity delta={final_ent_delta:+d}")
+                    if inventory_deltas:
+                        parts_e.append(f"{len(inventory_deltas)} container inventory diff(s)")
+                    if rule_notes:
+                        parts_e.append("differing rule flags: " + "; ".join(rule_notes[:5]))
+                    expl = "; ".join(parts_e) + "."
+
+                diffs.append(
+                    {
+                        "version": ver,
+                        "identical": identical,
+                        "first_diff_gt": first_diff_gt,
+                        "total_changed_blocks": total_changed_blocks,
+                        "changed_blocks": changed_blocks,
+                        "output_deltas": output_deltas,
+                        "final_output_deltas": final_output_deltas,
+                        "entity_count_delta": ent_delta_at_first if first_diff_gt is not None else final_ent_delta,
+                        "final_entity_count_delta": final_ent_delta,
+                        "entity_state_deltas": entity_state_deltas,
+                        "inventory_deltas": inventory_deltas,
+                        "divergent_rule_flags": divergent_flags,
+                        "explanation": expl,
                     }
-            final_ent_delta = int(var_run["final_entity_count"]) - int(base_run["final_entity_count"])
-
-            var_meta = ver_meta.get(ver, {})
-            divergent_flags: Dict[str, Dict[str, Any]] = {}
-            rule_notes: List[str] = []
-            for fk in sorted(set(base_meta.keys()) | set(var_meta.keys())):
-                if fk in meta_ignore:
-                    continue
-                bv = base_meta.get(fk)
-                vv = var_meta.get(fk)
-                if bv != vv:
-                    divergent_flags[fk] = {"baseline": bv, "variant": vv}
-                    desc = _VERSION_RULE_DESCRIPTIONS.get(fk)
-                    if desc:
-                        rule_notes.append(f"{fk} ({bv} -> {vv}): {desc}")
-                    else:
-                        rule_notes.append(f"{fk}: {bv} -> {vv}")
-
-            identical = first_diff_gt is None and not final_output_deltas and final_ent_delta == 0
-            if identical:
-                expl = f"{ver} matches {baseline_ver} across GT 0..{total_ticks}."
-            else:
-                parts_e = [f"{ver} diverges from {baseline_ver} starting at GT {first_diff_gt}"]
-                if total_changed_blocks:
-                    parts_e.append(f"{total_changed_blocks} block(s) differ")
-                if output_deltas or final_output_deltas:
-                    parts_e.append(f"output deltas={output_deltas or final_output_deltas}")
-                if ent_delta_at_first or final_ent_delta:
-                    parts_e.append(f"entity delta={final_ent_delta:+d}")
-                if rule_notes:
-                    parts_e.append("differing rule flags: " + "; ".join(rule_notes[:5]))
-                expl = "; ".join(parts_e) + "."
-
-            diffs.append(
-                {
-                    "version": ver,
-                    "identical": identical,
-                    "first_diff_gt": first_diff_gt,
-                    "total_changed_blocks": total_changed_blocks,
-                    "changed_blocks": changed_blocks,
-                    "output_deltas": output_deltas,
-                    "final_output_deltas": final_output_deltas,
-                    "entity_count_delta": ent_delta_at_first if first_diff_gt is not None else final_ent_delta,
-                    "final_entity_count_delta": final_ent_delta,
-                    "divergent_rule_flags": divergent_flags,
-                    "explanation": expl,
-                }
-            )
+                )
+        finally:
+            for tid in tids.values():
+                try:
+                    self._srv.engine.timeline_close(tid)
+                except Exception:
+                    pass
 
         all_identical = all(d["identical"] for d in diffs)
         divergent_vers = [d["version"] for d in diffs if not d["identical"]]
@@ -3008,9 +3528,10 @@ class _RsVerifyNs:
             "versions": ver_list,
             "ticks": total_ticks,
             "seed": seed_val,
+            "rpc_seeks": rpc_seeks,
             "all_identical": all_identical,
-            "baseline_final_outputs": base_run["final_outputs"],
-            "baseline_final_entity_count": base_run["final_entity_count"],
+            "baseline_final_outputs": base_end["outputs"],
+            "baseline_final_entity_count": base_end["entity_count"],
             "diffs": diffs,
             "summary": summary,
         }
@@ -3759,6 +4280,8 @@ class _RsIoNs:
         height: int = 460,
         show_labels: bool = True,
         title: Optional[str] = None,
+        projection: str = "iso",
+        light_overlay: Any = False,
     ) -> Dict[str, Any]:
         return self._srv._rs_api.sim.render_svg(
             circuit,
@@ -3775,6 +4298,8 @@ class _RsIoNs:
             height=height,
             show_labels=show_labels,
             title=title,
+            projection=projection,
+            light_overlay=light_overlay,
         )
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
@@ -3854,11 +4379,12 @@ class _RsApiRoot:
 # =============================================================================
 
 class RedstoneMcpServer:
-    def __init__(self, mode: str = "code") -> None:
+    def __init__(self, mode: str = "code", engine: Optional[RedstoneEngine] = None) -> None:
         if mode not in ("code", "full"):
             raise ValueError(f"Unsupported MCP mode '{mode}'. Use 'code' or 'full'.")
         self.mode = mode
-        self.engine = RedstoneEngine().start()
+        self._owns_engine = engine is None
+        self.engine = engine if engine is not None else RedstoneEngine().start()
         self.circuits: Dict[str, Dict[str, Any]] = _CircuitStore()
         self._rs_api = _RsApiRoot(self)
         self._lock = threading.Lock()
@@ -3866,6 +4392,7 @@ class RedstoneMcpServer:
         self._exec_svg_attachments: Optional[List[Dict[str, Any]]] = None
         self._exec_handles: Optional[Dict[str, set]] = None
         self._template_count_cache: Optional[int] = None
+        self._template_names_cache: Optional[set] = None
 
     def _track_handle(self, kind: str, hid: int) -> None:
         if self._exec_handles is not None and kind in self._exec_handles:
@@ -3875,13 +4402,20 @@ class RedstoneMcpServer:
         if self._exec_handles is not None and kind in self._exec_handles:
             self._exec_handles[kind].discard(int(hid))
 
+    def _template_names(self) -> set:
+        if self._template_names_cache is None:
+            try:
+                tpls = self.engine.list_templates()
+                self._template_names_cache = {str(t["name"]) for t in tpls if isinstance(t, dict) and "name" in t}
+                self._template_count_cache = len(tpls)
+            except Exception:
+                self._template_names_cache = set()
+        return self._template_names_cache
+
     def _template_count(self) -> int:
         if self._template_count_cache is None:
-            try:
-                self._template_count_cache = len(self.engine.list_templates())
-            except Exception:
-                self._template_count_cache = 0
-        return self._template_count_cache
+            self._template_names()
+        return int(self._template_count_cache or 0)
 
     def _dynamic_summary(self, name: str, summary: str) -> str:
         if name in ("templates", "templates.list"):
@@ -3891,7 +4425,8 @@ class RedstoneMcpServer:
         return summary
 
     def close(self) -> None:
-        self.engine.close()
+        if self._owns_engine:
+            self.engine.close()
 
     def __enter__(self) -> "RedstoneMcpServer":
         return self
@@ -3923,6 +4458,8 @@ class RedstoneMcpServer:
             export_litematic(c, out)
         elif fmt == "schem":
             export_sponge_schem(c, out)
+        elif fmt == "nbt":
+            save_structure_nbt(c, out)
         elif fmt == "html":
             sim = self.engine.simulate(c, ticks=16, record_frames=True)
             html = render_html_viewer(c, frames=sim.get("frames"))
@@ -4151,12 +4688,7 @@ class RedstoneMcpServer:
             jsonable_res = _to_jsonable(res_val)
             _collect_returned_ints(jsonable_res, returned_ints)
             jsonable_res = _extract_mcp_image_svgs(jsonable_res, attached_svgs)
-            if (
-                isinstance(jsonable_res, dict)
-                and isinstance(jsonable_res.get("ascii"), str)
-                and "\n" in jsonable_res["ascii"]
-            ):
-                unwrapped_ascii = jsonable_res["ascii"]
+            unwrapped_ascii = _extract_unwrapped_ascii(jsonable_res)
 
             payload: Dict[str, Any] = {
                 "ok": True,
@@ -4170,9 +4702,11 @@ class RedstoneMcpServer:
                     for a in attached_svgs
                 ]
         except Exception as e:
+            recovery = _format_recovery_hint(e, code, e.__traceback__, self)
             payload = {
                 "ok": False,
                 "error": f"{type(e).__name__}: {e}",
+                **recovery,
                 "result": None,
                 "stdout": stdout_buf.getvalue(),
                 "store_keys": sorted(self.circuits.keys()),
@@ -4657,7 +5191,7 @@ class RedstoneMcpServer:
                 bounds=args.get("bounds"),
                 gt=int(args["gt"]) if args.get("gt") is not None else None,
                 actions=args.get("actions"),
-                version=str(args.get("version") or "java_1_21_4"),
+                version=args.get("version"),
                 show_state=bool(args.get("show_state", True)),
                 world_seed=args.get("world_seed"),
             )
@@ -4743,6 +5277,22 @@ class RedstoneMcpServer:
                 height=int(args.get("height", 460)),
                 show_labels=bool(args.get("show_labels", True)),
                 title=args.get("title"),
+                projection=str(args.get("projection") or "iso"),
+                light_overlay=args.get("light_overlay", False),
+            )
+
+        if name == "rs_inspect_bundle":
+            return self._rs_api.viz.inspect_bundle(
+                self._get(args["circuit_id"]),
+                gt=int(args["gt"]) if args.get("gt") is not None else None,
+                actions=args.get("actions"),
+                angles=args.get("angles") or (0, 1, 2, 3),
+                axes=args.get("axes") or ("y", "x"),
+                light_overlay=bool(args.get("light_overlay", False)),
+                attach=False,
+                version=args.get("version"),
+                world_seed=args.get("world_seed"),
+                output_path=args.get("output_path"),
             )
 
         if name == "rs_export":
@@ -4918,7 +5468,7 @@ class RedstoneMcpServer:
                     }
                 res = self.call_tool(tname, targs)
                 if (
-                    tname in ("rs_render_svg", "rs_timeline_waveform")
+                    tname in ("rs_render_svg", "rs_timeline_waveform", "rs_inspect_bundle")
                     and isinstance(res, dict)
                     and isinstance(res.get("svg"), str)
                     and res["svg"]
@@ -4939,6 +5489,12 @@ class RedstoneMcpServer:
                             "mimeType": "image/svg+xml",
                         },
                     ]
+                    if (
+                        tname == "rs_inspect_bundle"
+                        and isinstance(text_payload.get("ascii"), str)
+                        and "\n" in text_payload["ascii"]
+                    ):
+                        content_blocks.append({"type": "text", "text": text_payload["ascii"]})
                     out_result: Dict[str, Any] = {
                         "content": content_blocks,
                         "structuredContent": text_payload,
@@ -4964,11 +5520,22 @@ class RedstoneMcpServer:
                     out_result["structuredContent"] = res
                 return {"jsonrpc": "2.0", "id": mid, "result": out_result}
             except Exception as e:
+                recovery = _format_recovery_hint(e, None, e.__traceback__, self)
+                err_payload: Dict[str, Any] = {
+                    "ok": False,
+                    "error": f"{type(e).__name__}: {e}",
+                    **recovery,
+                    "store_keys": sorted(self.circuits.keys()),
+                }
+                err_text = f"Error: {e}"
+                if recovery.get("hint"):
+                    err_text += f"\nHint: {recovery['hint']}"
                 return {
                     "jsonrpc": "2.0",
                     "id": mid,
                     "result": {
-                        "content": [{"type": "text", "text": f"Error: {e}"}],
+                        "content": [{"type": "text", "text": err_text}],
+                        "structuredContent": err_payload,
                         "isError": True,
                     },
                 }

@@ -95,6 +95,9 @@ const TEMPLATE_LABELS = {
   '3x3_spiral_piston_door': '3×3 Spiral Piston Door',
   shulker_box_unloader_1wide: '1-Wide Shulker Box Unloader',
   calibrated_sculk_freq_decoder: 'Calibrated Sculk Frequency Decoder',
+  analog_redcoder_16ch: '16-Channel Analog Redcoder',
+  instant_vertical_droppervator: 'Instant Vertical Dropper Elevator',
+  enderman_xp_farm_endermite: 'Enderman XP Farm (Endermite Lure)',
 };
 
 function formatTemplateName(name) {
@@ -310,6 +313,8 @@ const state = {
   blockByPos: new Map(),
   _blocksDirty: false,
   allTemplates: [],
+  allVersions: [],
+  diffScope: 'core',
   tplGalleryCat: 'all',
   tplGalleryQuery: '',
   lastBenchRows: null,
@@ -983,6 +988,7 @@ function stepTimeline(ticks) {
 function stepSubtick() {
   if (state.timelineId === null) return;
   stopPlayback();
+  state.renderer?.setTickInterpolation?.(1.0);
   state.tlState = state.engine.call('timeline_step_subtick', { timeline_id: state.timelineId });
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
@@ -1025,6 +1031,7 @@ function forkTimelineAtCurrentGt() {
 
 function seekTimeline(gt) {
   if (state.timelineId === null) return;
+  state.renderer?.setTickInterpolation?.(1.0);
   state.tlState = state.engine.call('timeline_seek', { timeline_id: state.timelineId, gt: Math.max(0, gt | 0) });
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
@@ -1032,6 +1039,7 @@ function seekTimeline(gt) {
 
 function setPlaying(playing) {
   state.playing = playing;
+  state.renderer?.setPlaybackActive?.(playing);
   $('btnPlay').classList.toggle('playing', playing);
   $('btnPlay').setAttribute('aria-label', playing ? 'Pause' : 'Play');
   const qs = $('btnQuickSim');
@@ -1081,6 +1089,8 @@ function startPlayback(stopAtGt = null) {
       }
     }
     if (state.playing) {
+      const alpha = Math.min(1, Math.max(0, accum / tickMs));
+      state.renderer?.setTickInterpolation?.(alpha);
       state.playRaf = requestAnimationFrame(stepFrame);
     }
   };
@@ -1097,6 +1107,7 @@ function startPlayback(stopAtGt = null) {
   }
   if (state.playing) {
     last = performance.now();
+    state.renderer?.setTickInterpolation?.(0);
     state.playRaf = requestAnimationFrame(stepFrame);
   }
 }
@@ -1104,6 +1115,7 @@ function startPlayback(stopAtGt = null) {
 function stopPlayback() {
   const wasPlaying = state.playing;
   setPlaying(false);
+  state.renderer?.setTickInterpolation?.(1.0);
   if (state.playRaf) {
     cancelAnimationFrame(state.playRaf);
     state.playRaf = 0;
@@ -1120,6 +1132,7 @@ function stopPlayback() {
 const togglePlayback = () => (state.playing ? stopPlayback() : startPlayback());
 const stepBy = (ticks) => {
   stopPlayback();
+  state.renderer?.setTickInterpolation?.(1.0);
   if (ticks < 0) seekTimeline((state.tlState?.gt || 0) + ticks);
   else stepTimeline(ticks);
 };
@@ -1934,12 +1947,50 @@ function toggleWaveformUI() {
   waveform.setOpen(!waveform.open);
 }
 
+// --- Compact Mobile / Collapsed-Sidebar Selection Pill ---
+function hideSelectionPill() {
+  const pill = $('selectionPill');
+  if (pill) pill.hidden = true;
+}
+
+function updateSelectionPill(pos = state.selectedPos) {
+  const pill = $('selectionPill');
+  if (!pill) return;
+  const shouldShow =
+    !!pos &&
+    !isSidebarVisible() &&
+    (state.tool === 'interact' || state.tool === 'causal');
+  if (!shouldShow) {
+    pill.hidden = true;
+    return;
+  }
+  const blk = state.blockByPos.get(posStr(pos));
+  if (!blk) {
+    pill.hidden = true;
+    return;
+  }
+  const label = blk.kind ? getBlockLabel(blk.kind) : getBlockLabel(blk.type);
+  let extra = '';
+  if (blk.type === 'dust') extra = `Pwr ${blk.power | 0}`;
+  else if (blk.type === 'comparator') extra = `Out ${blk.output | 0}`;
+  else if (blk.type === 'repeater') extra = `${blk.powered ? 'ON' : 'OFF'} ${blk.delay || 1}t`;
+  else if (blk.type === 'lever' || blk.type === 'button' || blk.type === 'observer') extra = blk.powered ? 'ON' : 'OFF';
+  else if (blk.type === 'lamp' || blk.type === 'torch' || blk.type === 'copper_bulb') extra = blk.lit ? 'LIT' : 'OFF';
+  else if (blk.type === 'piston' || blk.type === 'sticky_piston') extra = blk.extended ? 'EXT' : 'RET';
+  else if (blk.open !== undefined || blk.props?.open !== undefined) extra = (blk.open || blk.props?.open === 'true') ? 'Open' : 'Closed';
+  else if (typeof blk.signal === 'number') extra = `SS ${blk.signal}`;
+  else if (typeof blk.power === 'number') extra = `Pwr ${blk.power}`;
+  $('selPillText').textContent = extra ? `${label} (${fmtPos(pos)}) · ${extra}` : `${label} (${fmtPos(pos)})`;
+  pill.hidden = false;
+}
+
 // --- Inspector, Storage-Tech & Causal Backtrace ---
 function clearSelection() {
   state.selectedPos = null;
   state._inspectorSig = '';
   state._inspectorDirty = false;
   state.renderer.setSelectedPos(null);
+  hideSelectionPill();
   $('selectedBlockInfo').replaceChildren(
     hint('Click any block to inspect or adjust it. In Interact mode, click levers to flip, repeaters to set delay (1–4t), and comparators to toggle subtract mode.')
   );
@@ -2093,6 +2144,7 @@ function renderBlockQuickActions(blk) {
 function updateInspector(pos, force = false) {
   state.selectedPos = pos;
   waveform.syncPinButton();
+  updateSelectionPill(pos);
   if (!isInspectorVisible()) {
     state._inspectorDirty = true;
     return;
@@ -2478,6 +2530,7 @@ function setTool(tool) {
   setPressed(document.querySelectorAll('.tool-btn'), (btn) => btn.dataset.tool === tool);
   $('viewportWrap').dataset.tool = tool;
   updateBuildBanner();
+  updateSelectionPill();
 }
 
 function selectSlot(index) {
@@ -2618,6 +2671,7 @@ function buildCompass() {
     $('compass').append(a.btn);
   }
   $('btnViewIso').onclick = () => state.renderer?.snapView('iso');
+  if ($('btnViewFrame')) $('btnViewFrame').onclick = () => state.renderer?.frameCircuit(getBlocksArray());
   updateCompass({ x: -0.2597, y: 0.2893, z: 0.0819, w: 0.9177 }); // the renderer's starting camera
 }
 
@@ -3609,12 +3663,25 @@ async function runSeedSweepUI() {
   });
 }
 
-// --- Spec-Free Multi-Version Diff (Java 1.21.4 vs Java 26.1 vs Bedrock 1.21) ---
-const DIFF_VERSIONS = [
+// --- Spec-Free Multi-Version Diff (3 Core or All 12 Minecraft Eras, Blocks + Entities + Inventories) ---
+const DIFF_CORE_VERSIONS = [
   { id: 'java_1_21_4', label: 'Java 1.21.4' },
   { id: 'java_26_1', label: 'Java 26.1' },
   { id: 'bedrock_1_21', label: 'Bedrock 1.21' },
 ];
+
+function getDiffVersionsList(scope = state.diffScope) {
+  if (scope !== 'all') return DIFF_CORE_VERSIONS;
+  const allIds = state.allVersions.length
+    ? state.allVersions.map((v) => v.version)
+    : Object.keys(VERSION_LABELS);
+  const baseId = allIds.includes('java_1_21_4') ? 'java_1_21_4' : allIds[0];
+  const ordered = [baseId, ...allIds.filter((id) => id !== baseId)];
+  return ordered.map((id) => ({
+    id,
+    label: (VERSION_LABELS[id] || id).replace(/^Java\s+/, 'J '),
+  }));
+}
 
 function blockDiffSig(b) {
   if (!b) return 'air';
@@ -3640,6 +3707,28 @@ function blockDiffSig(b) {
     b.moved?.type || '',
     b.props ? Object.entries(b.props).sort(([a], [c]) => a.localeCompare(c)) : null,
   ]);
+}
+
+function entityDiffSig(entities) {
+  if (!entities || !entities.length) return '';
+  return entities.map((e) => {
+    const p = e.pos || [0, 0, 0];
+    const rx = Math.round((Number(p[0]) || 0) * 20);
+    const ry = Math.round((Number(p[1]) || 0) * 20);
+    const rz = Math.round((Number(p[2]) || 0) * 20);
+    return `${e.type || e.kind || ''}|${e.mob || ''}|${e.item || ''}|${e.count || 0}|${rx},${ry},${rz}|${Math.round(e.health ?? 0)}|${e.sheared ? 1 : 0}|${e.baby ? 1 : 0}|${e.inventory?.total_items ?? ''}`;
+  }).sort().join(';');
+}
+
+function inventoryDiffSig(inventories) {
+  if (!inventories || !inventories.length) return '';
+  return inventories.map((iv) => {
+    const slots = (iv.slots || [])
+      .map((s) => `${s.slot}:${s.item}:${s.count}`)
+      .sort()
+      .join(',');
+    return `${(iv.pos || []).join(',')}|${iv.signal ?? ''}|${iv.total_items ?? ''}|${slots}`;
+  }).sort().join(';');
 }
 
 function diffSimulatedBlocks(blocksA, blocksB) {
@@ -3676,10 +3765,12 @@ function findFirstTraceDivergence(traceA, traceB) {
   return null;
 }
 
-async function runVersionDiff(ticks = 40) {
+async function runVersionDiff(ticks = 40, scope = state.diffScope) {
   if (!state.circuit) return null;
   const circuit = state.circuit;
   const seed = getSelectedWorldSeed();
+  const versions = getDiffVersionsList(scope);
+  const baseVerId = versions[0].id;
   const simFor = async (version, nTicks, schedule, withTrace = false) => {
     const payload = { circuit, version, ticks: nTicks, trace: withTrace };
     if (schedule && schedule.length) payload.schedule = schedule;
@@ -3692,22 +3783,25 @@ async function runVersionDiff(ticks = 40) {
 
   const evaluateSchedule = async (schedule) => {
     const runs = {};
-    for (const v of DIFF_VERSIONS) {
+    for (const v of versions) {
       runs[v.id] = await simFor(v.id, ticks, schedule, true);
     }
-    const base = runs[DIFF_VERSIONS[0].id];
+    const base = runs[baseVerId];
+    const baseEntSig = entityDiffSig(base.entities);
+    const baseInvSig = inventoryDiffSig(base.final_circuit?.inventories || base.inventories);
     const results = [];
     let anyDiv = false;
-    for (const v of DIFF_VERSIONS) {
-      if (v.id === DIFF_VERSIONS[0].id) {
-        results.push({ ...v, baseline: true, diverged: false, firstGt: null, coords: [], outputDiff: null });
+    for (const v of versions) {
+      if (v.id === baseVerId) {
+        results.push({ ...v, baseline: true, diverged: false, firstGt: null, coords: [], outputDiff: null, entDiff: false, invDiff: false });
         continue;
       }
       const cur = runs[v.id];
       const traceDiff = findFirstTraceDivergence(base.trace, cur.trace);
       const finalCoords = diffSimulatedBlocks(base.final_circuit?.blocks, cur.final_circuit?.blocks);
-      const entDiff = (base.entities?.length || 0) !== (cur.entities?.length || 0);
-      const diverged = !!traceDiff || finalCoords.length > 0 || entDiff;
+      const entDiff = entityDiffSig(cur.entities) !== baseEntSig;
+      const invDiff = inventoryDiffSig(cur.final_circuit?.inventories || cur.inventories) !== baseInvSig;
+      const diverged = !!traceDiff || finalCoords.length > 0 || entDiff || invDiff;
       if (diverged) anyDiv = true;
       results.push({
         ...v,
@@ -3717,12 +3811,13 @@ async function runVersionDiff(ticks = 40) {
         coords: finalCoords,
         outputDiff: traceDiff,
         entDiff,
+        invDiff,
       });
     }
     return { results, anyDiv, schedule };
   };
 
-  return withBusy('btnDiffVersions', 'Diffing...', async () => {
+  return withBusy('btnDiffVersions', scope === 'all' ? 'Diffing 12...' : 'Diffing...', async () => {
     const t0 = performance.now();
     let evalRes = await evaluateSchedule([]);
     let autoPulseLabel = '';
@@ -3748,13 +3843,14 @@ async function runVersionDiff(ticks = 40) {
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
         const [rb, ro] = await Promise.all([
-          simFor(DIFF_VERSIONS[0].id, mid, evalRes.schedule, false),
+          simFor(baseVerId, mid, evalRes.schedule, false),
           simFor(r.id, mid, evalRes.schedule, false),
         ]);
         const cMid = diffSimulatedBlocks(rb.final_circuit?.blocks, ro.final_circuit?.blocks);
         const outDiffMid = JSON.stringify(rb.outputs || {}) !== JSON.stringify(ro.outputs || {});
-        const entDiffMid = (rb.entities?.length || 0) !== (ro.entities?.length || 0);
-        if (cMid.length > 0 || outDiffMid || entDiffMid) {
+        const entDiffMid = entityDiffSig(rb.entities) !== entityDiffSig(ro.entities);
+        const invDiffMid = inventoryDiffSig(rb.final_circuit?.inventories || rb.inventories) !== inventoryDiffSig(ro.final_circuit?.inventories || ro.inventories);
+        if (cMid.length > 0 || outDiffMid || entDiffMid || invDiffMid) {
           bestGt = mid;
           if (cMid.length > 0) bestCoords = cMid;
           hi = mid - 1;
@@ -3771,24 +3867,28 @@ async function runVersionDiff(ticks = 40) {
     const elapsedMs = performance.now() - t0;
     const allCoords = Array.from(allCoordMap.values());
     state.renderer.setDiffHighlights(allCoords);
+    const nVers = versions.length;
 
     const box = $('versionDiffBox');
     if (box) {
       const cardChildren = [
         h('div', { class: 'vdiff-row' },
           h('span', { class: 'status', 'data-tone': evalRes.anyDiv ? 'fail' : 'pass' },
-            evalRes.anyDiv ? `Diverged @ GT ${globalFirstGt}` : `All 3 versions match (${ticks} GT)`),
+            evalRes.anyDiv ? `Diverged @ GT ${globalFirstGt} (${evalRes.results.filter((r) => r.diverged).length}/${nVers - 1})` : `All ${nVers} versions match (${ticks} GT)`),
           h('span', { class: 'meta mono' }, `${elapsedMs.toFixed(1)} ms`)),
       ];
       if (autoPulseLabel) {
         cardChildren.push(h('div', { class: 'hint' }, `Auto-stimulated${autoPulseLabel}`));
       }
       for (const r of evalRes.results) {
+        const parts = [];
+        if (r.coords.length) parts.push(plural(r.coords.length, 'block'));
+        if (r.outputDiff) parts.push(`${r.outputDiff.port}: ${r.outputDiff.baseVal} vs ${r.outputDiff.otherVal}`);
+        if (r.entDiff) parts.push('entities');
+        if (r.invDiff) parts.push('inventory');
         const detail = r.baseline
           ? 'Baseline'
-          : (r.diverged
-            ? `GT ${r.firstGt}${r.coords.length ? ` · ${plural(r.coords.length, 'block')}` : ''}${r.outputDiff ? ` · ${r.outputDiff.port}: ${r.outputDiff.baseVal} vs ${r.outputDiff.otherVal}` : ''}`
-            : 'Identical');
+          : (r.diverged ? `GT ${r.firstGt}${parts.length ? ` · ${parts.join(' · ')}` : ''}` : 'Identical');
         cardChildren.push(h('div', { class: 'vdiff-row' },
           h('strong', {}, r.label),
           h('span', { class: 'mono', style: r.diverged ? 'color: var(--fail);' : 'color: var(--dim);' }, detail)));
@@ -3842,11 +3942,11 @@ async function runVersionDiff(ticks = 40) {
     }
 
     showVerdict(!evalRes.anyDiv,
-      evalRes.anyDiv ? `Version diff: DIVERGED @ GT ${globalFirstGt}` : `Version diff: IDENTICAL (${ticks} GT)`,
-      ...evalRes.results.map((r) => `${(r.diverged ? 'DIFF' : 'OK  ')}  ${r.label.padEnd(13)} ${r.baseline ? 'baseline' : (r.diverged ? `GT ${r.firstGt} (${plural(r.coords.length, 'block')})` : 'matches')}`));
+      evalRes.anyDiv ? `Version diff (${nVers}): DIVERGED @ GT ${globalFirstGt}` : `Version diff (${nVers}): IDENTICAL (${ticks} GT)`,
+      ...evalRes.results.map((r) => `${(r.diverged ? 'DIFF' : 'OK  ')}  ${r.label.padEnd(16)} ${r.baseline ? 'baseline' : (r.diverged ? `GT ${r.firstGt} (${plural(r.coords.length, 'block')}${r.entDiff ? ', ent' : ''}${r.invDiff ? ', inv' : ''})` : 'matches')}`));
     toast(evalRes.anyDiv
       ? `Version divergence at GT ${globalFirstGt} (${plural(allCoords.length, 'block')} highlighted)`
-      : `Identical across Java 1.21.4, Java 26.1 & Bedrock 1.21 (${ticks} GT)`);
+      : `Identical across all ${nVers} versions (${ticks} GT)`);
     return { ...evalRes, firstGt: globalFirstGt, coords: allCoords };
   });
 }
@@ -4228,7 +4328,10 @@ function setPanelVisible(visible) {
     bd.hidden = !(visible && isOverlay);
   }
   state.renderer?.resize();
-  if (visible) flushVisibleTab();
+  if (visible) {
+    hideSelectionPill();
+    flushVisibleTab();
+  }
 }
 
 // --- UI Theme (Dark / Light CAD Interface) ---
@@ -4253,6 +4356,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'analog_redcoder_16ch', 'instant_vertical_droppervator',
     'flush_2x2_jeb_door', '3x3_spiral_piston_door', 'shulker_box_unloader_1wide', 'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
     'qc_tree_farm_utf', 'slimestone_mbe_flying_machine',
@@ -4271,13 +4375,14 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'enderman_xp_farm_endermite',
     'qc_tree_farm_utf', 'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm',
     'auto_crafter_iron_blocks', 'creeper_trapdoor_farm', 'cactus_auto_farm',
     'beehive_froglight_smelter', 'villager_iron_farm', 'piglin_bartering_farm',
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
-    'shulker_box_unloader_1wide',
+    'instant_vertical_droppervator', 'shulker_box_unloader_1wide',
     'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
     'dropper_item_elevator', 'chest_boat_4hopper_unloader', 'blue_ice_item_highway', 'minecart_station',
     'copper_age_wind_shelf_sorter', 'bedrock_movable_chest', 'portal_chunk_loader_rollercoaster',
@@ -4581,6 +4686,17 @@ function wireTopbar() {
             sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
             sel.dispatchEvent(new Event('change'));
           }
+        } else if (act === 'speed-cycle') {
+          const speeds = [2, 5, 20, 60, 200];
+          const sel = $('playSpeed');
+          const cur = Number(sel?.value || 20);
+          const idx = speeds.indexOf(cur);
+          const next = speeds[(idx + 1) % speeds.length];
+          if (sel) sel.value = String(next);
+          if ($('mobileSpeedLabel')) $('mobileSpeedLabel').textContent = `${next} tps`;
+          toast(`Playback speed: ${next} tps`);
+        } else if (act === 'step-100') {
+          stepBy(100);
         } else if (act === 'env-cycle') {
           const idx = envOrder.indexOf(state.renderer?.envMode || 'dark');
           setEnvMode(envOrder[(idx + 1) % envOrder.length]);
@@ -4774,6 +4890,26 @@ function wireViewport() {
   $('btnRotateBlock').onclick = () => rotatePlaceFacing();
   if ($('btnUndoBuild')) $('btnUndoBuild').onclick = guard(undoBuildEdit);
   if ($('btnRedoBuild')) $('btnRedoBuild').onclick = guard(redoBuildEdit);
+  if ($('btnSelPillInspect')) {
+    $('btnSelPillInspect').onclick = () => {
+      setPanelVisible(true);
+      selectTab($('tabbtn-inspector'));
+      if (state.selectedPos) updateInspector(state.selectedPos, true);
+    };
+  }
+  if ($('btnSelPillTrace')) {
+    $('btnSelPillTrace').onclick = guard(() => {
+      if (state.selectedPos) traceCausalAt(state.selectedPos);
+    });
+  }
+  if ($('btnSelPillPick')) {
+    $('btnSelPillPick').onclick = () => {
+      if (!state.selectedPos) return;
+      const blk = state.blockByPos.get(posStr(state.selectedPos));
+      if (blk) onPickBlock3D(blk);
+    };
+  }
+  if ($('btnSelPillClose')) $('btnSelPillClose').onclick = () => hideSelectionPill();
   buildCompass();
 
   // Files (builds OR Minecraft resource packs .zip/.jar) can be quick-dropped anywhere in the window
@@ -4816,6 +4952,11 @@ function wireTimeline() {
   if ($('btnStepSubtick')) $('btnStepSubtick').onclick = guard(stepSubtick);
   $('btnStep10').onclick = guard(() => stepBy(10));
   if ($('btnStep100')) $('btnStep100').onclick = guard(() => stepBy(100));
+  if ($('playSpeed')) {
+    $('playSpeed').onchange = () => {
+      if ($('mobileSpeedLabel')) $('mobileSpeedLabel').textContent = `${$('playSpeed').value} tps`;
+    };
+  }
   $('btnPlay').onclick = guard(togglePlayback);
   let scrubRaf = 0;
   let pendingScrubGt = null;
@@ -4983,6 +5124,15 @@ function wireInspector() {
   $('btnVerifyHazards').onclick = guard(() => runFormalCheck('hazards'));
   $('btnVerifyTile').onclick = guard(() => runFormalCheck('tile'));
   if ($('btnDiffVersions')) $('btnDiffVersions').onclick = guard(() => runVersionDiff());
+  if ($('diffScopeGroup')) {
+    const scopeBtns = $('diffScopeGroup').querySelectorAll('button');
+    for (const btn of scopeBtns) {
+      btn.onclick = () => {
+        state.diffScope = btn.dataset.scope === 'all' ? 'all' : 'core';
+        setPressed(scopeBtns, (b) => b === btn);
+      };
+    }
+  }
   $('btnCrossVersion').onclick = guard(() => runFormalCheck('cross'));
   if ($('btnToggleLightOverlayCard')) $('btnToggleLightOverlayCard').onclick = guard(toggleLightOverlayUI);
   if ($('btnAnalyzeWorldLogic')) {
@@ -5240,6 +5390,7 @@ async function boot() {
       undoBuildEdit,
       redoBuildEdit,
       updateDynamicUiCounts,
+      updateSelectionPill,
       waveform,
     };
     state.renderer.resize();
@@ -5270,6 +5421,7 @@ async function boot() {
 
     // Populate all 12 Minecraft versions with human-readable labels
     const versions = state.engine.call('list_versions');
+    state.allVersions = versions;
     for (const v of versions) {
       if (v.display_name) VERSION_LABELS[v.version] = v.display_name;
     }
@@ -5285,6 +5437,8 @@ async function boot() {
     updateDynamicUiCounts();
     const featured = [
       'minecraft_piston_door',
+      'analog_redcoder_16ch',
+      'instant_vertical_droppervator',
       'flush_2x2_jeb_door',
       '3x3_spiral_piston_door',
       'shulker_box_unloader_1wide',
@@ -5322,6 +5476,7 @@ async function boot() {
       'portal_chunk_loader_rollercoaster',
     ];
     const farms = [
+      'enderman_xp_farm_endermite',
       'auto_wool_farm',
       'iron_golem_farm_killchamber',
       'villager_iron_farm',
