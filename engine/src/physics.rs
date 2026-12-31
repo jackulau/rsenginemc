@@ -1008,21 +1008,26 @@ pub fn tick_entities_full(
         }
     }
 
-    // Precompute world max Y ONCE for O(H) `can_see_sky_fast` (instead of scanning all blocks per undead mob per tick!)
-    let max_world_y = blocks.keys().map(|p| p.y).max().unwrap_or(0);
+    // Compute world max Y LAZILY only when an undead mob actually checks sunlight (avoids O(B) scan every tick!)
+    let mut max_world_y_cache: Option<i32> = None;
 
-    // Precompute pushable entity occupancy counts per block for vanilla maxEntityCramming (>= 24 Mobs + Minecarts + Boats!)
-    let mut mob_cell_counts: FastMap<Pos, usize> = fast_map();
-    for e in entities.iter() {
-        if e.alive
-            && matches!(
-                e.kind,
-                EntityKind::Mob { .. } | EntityKind::Minecart { .. } | EntityKind::Boat { .. }
-            )
-        {
-            *mob_cell_counts.entry(e.block_pos()).or_insert(0) += 1;
+    // Only allocate entity cramming map when >= 24 entities exist (cramming threshold is > 24!)
+    let mob_cell_counts: Option<FastMap<Pos, usize>> = if entities.len() >= 24 {
+        let mut map = fast_map();
+        for e in entities.iter() {
+            if e.alive
+                && matches!(
+                    e.kind,
+                    EntityKind::Mob { .. } | EntityKind::Minecart { .. } | EntityKind::Boat { .. }
+                )
+            {
+                *map.entry(e.block_pos()).or_insert(0) += 1;
+            }
         }
-    }
+        Some(map)
+    } else {
+        None
+    };
 
     let orig_len = entities.len();
     for i in 0..orig_len {
@@ -2164,9 +2169,12 @@ pub fn tick_entities_full(
                     && env.dimension.has_sky_light()
                     && env.weather == Weather::Clear
                     && sky_darken_for_time(env) < 4
-                    && can_see_sky_fast(blocks, head_bp, max_world_y)
                 {
-                    on_fire = on_fire.max(160);
+                    let my = *max_world_y_cache
+                        .get_or_insert_with(|| blocks.keys().map(|p| p.y).max().unwrap_or(0));
+                    if can_see_sky_fast(blocks, head_bp, my) {
+                        on_fire = on_fire.max(160);
+                    }
                 }
 
                 // Campfire / Soul Campfire / Magma Block / Cactus / Sweet Berry Bush / Wither Rose / Powder Snow hazards
@@ -2266,8 +2274,12 @@ pub fn tick_entities_full(
                 // Vanilla Entity Cramming (> 24 Mobs/Minecarts/Boats in same block -> 6.0 dmg/10 GT)!
                 // Standing inside Ladder / Vine / Scaffolding disables cramming (exact vanilla anti-cramming rule!)
                 if !feet_blk.is_climbable()
-                    && *mob_cell_counts.get(&feet_bp).unwrap_or(&0) > 24
                     && hurt_cooldown == 0
+                    && mob_cell_counts
+                        .as_ref()
+                        .and_then(|m| m.get(&feet_bp).copied())
+                        .unwrap_or(0)
+                        > 24
                 {
                     health -= 6.0;
                     hurt_cooldown = 10;
@@ -3683,10 +3695,10 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Step immediate cactus auto-break + deterministic Minecraft random ticks (Cactus growth, Crops,
-/// Farmland hydration, Sugar Cane, Grass spread, Ice melt, and Monster Spawner spawning)!
+/// Step immediate cactus auto-break + deterministic Minecraft random ticks using pre-cached positions
+/// (eliminates per-tick O(B) full-world BTreeMap scans and Vec allocations!).
 #[allow(clippy::too_many_arguments)]
-pub fn tick_random_blocks(
+pub fn tick_random_blocks_cached(
     gt: u64,
     blocks: &mut BTreeMap<Pos, Block>,
     entities: &mut Vec<Entity>,
@@ -3694,17 +3706,15 @@ pub fn tick_random_blocks(
     rng_state: &mut u64,
     env: &WorldEnvironment,
     version: MinecraftVersion,
+    cached_cacti: &[Pos],
+    cached_spawners: &[(Pos, String)],
+    cached_candidates: &[Pos],
 ) -> (Vec<Pos>, Vec<(Pos, u8)>) {
     let mut changed = Vec::new();
     let mut vibrations = Vec::new();
 
     // 1. Immediate Cactus survival & horizontal-blocker auto-break (every GT; 0 item loss!)
-    let mut cacti: Vec<Pos> = blocks
-        .iter()
-        .filter_map(|(&p, b)| matches!(b, Block::Custom { id, .. } if id == "cactus").then_some(p))
-        .collect();
-    cacti.sort_by_key(|p| p.y);
-    for cp in cacti {
+    for &cp in cached_cacti {
         if !matches!(get_block(blocks, cp), Block::Custom { id, .. } if id == "cactus") {
             continue;
         }
@@ -3753,68 +3763,57 @@ pub fn tick_random_blocks(
     }
 
     // 2. Monster Spawner (`spawner`) deterministic tick (every 40 GT when player within 16 blocks or None)
-    if gt > 0 && gt % 40 == 0 {
-        let spawners: Vec<(Pos, String)> = blocks
-            .iter()
-            .filter_map(|(&p, b)| match b {
-                Block::Custom { id, props, .. } if id == "spawner" => {
-                    let mob = props.get("mob").cloned().unwrap_or_else(|| "creeper".into());
-                    Some((p, mob))
-                }
-                _ => None,
-            })
-            .collect();
-        if !spawners.is_empty() {
-            let light = compute_light_grid_with_water_opacity(blocks, env, version.rules().water_light_opacity);
-            for (sp, mob_name) in spawners {
-                if let Some(pp) = env.player_pos {
-                    let sc = sp.center();
-                    let d2 = (sc[0] - pp[0]).powi(2) + (sc[1] - pp[1]).powi(2) + (sc[2] - pp[2]).powi(2);
-                    if d2 > 16.0 * 16.0 {
-                        continue;
-                    }
-                }
-                let Some(mk) = MobKind::from_str(&mob_name) else {
-                    continue;
-                };
-                let local_mobs = entities
-                    .iter()
-                    .filter(|e| {
-                        e.alive
-                            && matches!(e.kind, EntityKind::Mob { .. })
-                            && (e.pos[0] - (sp.x as f64 + 0.5)).abs() <= 4.5
-                            && (e.pos[1] - (sp.y as f64 + 0.5)).abs() <= 4.5
-                            && (e.pos[2] - (sp.z as f64 + 0.5)).abs() <= 4.5
-                    })
-                    .count();
-                if local_mobs >= 6 {
+    if gt > 0 && gt % 40 == 0 && !cached_spawners.is_empty() {
+        let light = compute_light_grid_with_water_opacity(blocks, env, version.rules().water_light_opacity);
+        for (sp_ref, mob_name) in cached_spawners {
+            let sp = *sp_ref;
+            if let Some(pp) = env.player_pos {
+                let sc = sp.center();
+                let d2 = (sc[0] - pp[0]).powi(2) + (sc[1] - pp[1]).powi(2) + (sc[2] - pp[2]).powi(2);
+                if d2 > 16.0 * 16.0 {
                     continue;
                 }
-                'search: for dy in -1..=1 {
-                    for dx in -4..=4 {
-                        for dz in -4..=4 {
-                            let cand = sp.add(dx, dy, dz);
-                            let (classes, _, _) = spawn_classes_at(blocks, cand, &light, version, env);
-                            let allowed = match mk {
-                                MobKind::Creeper => classes.iter().any(|c| c == "creeper" || c == "creeper_only"),
-                                MobKind::Spider => classes.iter().any(|c| c == "spider"),
-                                MobKind::Enderman => classes.iter().any(|c| c == "enderman"),
-                                MobKind::Blaze => classes.iter().any(|c| c == "blaze"),
-                                MobKind::WitherSkeleton => classes.iter().any(|c| c == "wither_skeleton"),
-                                MobKind::Slime => classes.iter().any(|c| c == "slime"),
-                                _ => classes.iter().any(|c| c == "generic_hostile" || c == mk.as_str()),
-                            };
-                            if allowed {
-                                let eid = *next_entity_id;
-                                *next_entity_id += 1;
-                                entities.push(Entity::new_mob(
-                                    eid,
-                                    [cand.x as f64 + 0.5, cand.y as f64 + 0.02, cand.z as f64 + 0.5],
-                                    [0.0, 0.0, 0.0],
-                                    mk,
-                                ));
-                                break 'search;
-                            }
+            }
+            let Some(mk) = MobKind::from_str(mob_name) else {
+                continue;
+            };
+            let local_mobs = entities
+                .iter()
+                .filter(|e| {
+                    e.alive
+                        && matches!(e.kind, EntityKind::Mob { .. })
+                        && (e.pos[0] - (sp.x as f64 + 0.5)).abs() <= 4.5
+                        && (e.pos[1] - (sp.y as f64 + 0.5)).abs() <= 4.5
+                        && (e.pos[2] - (sp.z as f64 + 0.5)).abs() <= 4.5
+                })
+                .count();
+            if local_mobs >= 6 {
+                continue;
+            }
+            'search: for dy in -1..=1 {
+                for dx in -4..=4 {
+                    for dz in -4..=4 {
+                        let cand = sp.add(dx, dy, dz);
+                        let (classes, _, _) = spawn_classes_at(blocks, cand, &light, version, env);
+                        let allowed = match mk {
+                            MobKind::Creeper => classes.iter().any(|c| c == "creeper" || c == "creeper_only"),
+                            MobKind::Spider => classes.iter().any(|c| c == "spider"),
+                            MobKind::Enderman => classes.iter().any(|c| c == "enderman"),
+                            MobKind::Blaze => classes.iter().any(|c| c == "blaze"),
+                            MobKind::WitherSkeleton => classes.iter().any(|c| c == "wither_skeleton"),
+                            MobKind::Slime => classes.iter().any(|c| c == "slime"),
+                            _ => classes.iter().any(|c| c == "generic_hostile" || c == mk.as_str()),
+                        };
+                        if allowed {
+                            let eid = *next_entity_id;
+                            *next_entity_id += 1;
+                            entities.push(Entity::new_mob(
+                                eid,
+                                [cand.x as f64 + 0.5, cand.y as f64 + 0.02, cand.z as f64 + 0.5],
+                                [0.0, 0.0, 0.0],
+                                mk,
+                            ));
+                            break 'search;
                         }
                     }
                 }
@@ -3824,39 +3823,14 @@ pub fn tick_random_blocks(
 
     // 3. Random-tick engine (`random_tick_speed` per 4096 blocks/GT; default 3, 4096 = every GT)
     let rts = env.random_tick_speed;
-    if rts == 0 {
-        return (changed, vibrations);
-    }
-
-    let candidates: Vec<Pos> = blocks
-        .iter()
-        .filter_map(|(&p, b)| {
-            let is_rt = matches!(
-                b,
-                Block::Solid {
-                    material: Material::Ice | Material::GrassBlock
-                }
-            ) || matches!(
-                b,
-                Block::Custom { id, .. }
-                    if matches!(
-                        id.as_str(),
-                        "cactus" | "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroots"
-                            | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
-                    )
-            );
-            is_rt.then_some(p)
-        })
-        .collect();
-
-    if candidates.is_empty() {
+    if rts == 0 || cached_candidates.is_empty() {
         return (changed, vibrations);
     }
 
     let mut light_cache: Option<crate::world_logic::LightGrid> = None;
     let water_op = version.rules().water_light_opacity;
 
-    for pos in candidates {
+    for &pos in cached_candidates {
         let hit = if rts >= 4096 {
             true
         } else {
@@ -3866,253 +3840,327 @@ pub fn tick_random_blocks(
             continue;
         }
         let blk = get_block(blocks, pos).clone();
-        match blk {
-            Block::Solid {
-                material: Material::Ice,
-            } => {
-                let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
-                if lg.block_light_at(pos) >= 11 {
-                    if env.dimension == Dimension::Nether {
-                        blocks.remove(&pos);
-                    } else {
-                        blocks.insert(
-                            pos,
-                            Block::Fluid {
-                                kind: FluidKind::Water,
-                                level: 0,
-                            },
-                        );
-                    }
-                    changed.push(pos);
-                }
-            }
-            Block::Custom { ref id, .. } if id == "ice" => {
-                let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
-                if lg.block_light_at(pos) >= 11 {
-                    if env.dimension == Dimension::Nether {
-                        blocks.remove(&pos);
-                    } else {
-                        blocks.insert(
-                            pos,
-                            Block::Fluid {
-                                kind: FluidKind::Water,
-                                level: 0,
-                            },
-                        );
-                    }
-                    changed.push(pos);
-                }
-            }
-            ref b if b.is_grass_block() => {
-                let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
-                let above = get_block(blocks, pos.offset(Dir::Up));
-                if crate::world_logic::block_light_opacity(above) >= 15 || above.is_water() {
-                    blocks.insert(pos, Block::solid_mat(Material::Dirt));
-                    changed.push(pos);
-                } else if lg.effective_light_at(pos.offset(Dir::Up)) >= 9 {
-                    for _ in 0..4 {
-                        let r = splitmix64(rng_state);
-                        let dx = ((r % 3) as i32) - 1;
-                        let dy = (((r >> 8) % 5) as i32) - 3;
-                        let dz = (((r >> 16) % 3) as i32) - 1;
-                        let tp = pos.add(dx, dy, dz);
-                        if get_block(blocks, tp).is_dirt() {
-                            let tabove = get_block(blocks, tp.offset(Dir::Up));
-                            if !tabove.is_collidable()
-                                && !tabove.is_water()
-                                && lg.effective_light_at(tp.offset(Dir::Up)) >= 4
-                            {
-                                blocks.insert(tp, Block::solid_mat(Material::GrassBlock));
-                                changed.push(tp);
-                            }
-                        }
-                    }
-                }
-            }
-            // Pointed Dripstone Cauldron Filling (Water 45/256, Lava 15/256) & Mud -> Clay dehydration (45/256)!
-            Block::Custom { ref id, ref props, .. }
-                if id == "pointed_dripstone"
-                    && props.get("vertical_direction").map(String::as_str) == Some("down")
-                    && !matches!(get_block(blocks, pos.offset(Dir::Down)), Block::Custom { id: ref d, .. } if d == "pointed_dripstone") =>
-            {
-                let mut top = pos;
-                for _ in 0..10 {
-                    let up = top.offset(Dir::Up);
-                    if matches!(get_block(blocks, up), Block::Custom { id: ref u, .. } if u == "pointed_dripstone") {
-                        top = up;
-                    } else {
-                        break;
-                    }
-                }
-                let ceiling_pos = top.offset(Dir::Up);
-                let ceiling_blk = get_block(blocks, ceiling_pos).clone();
-                if matches!(ceiling_blk, Block::Custom { ref id, .. } if id == "mud") {
-                    if rts >= 4096 || (splitmix64(rng_state) % 256) < 45 {
-                        blocks.insert(ceiling_pos, Block::custom("clay", BTreeMap::new()));
-                        changed.push(ceiling_pos);
-                    }
-                } else {
-                    let above_ceil = get_block(blocks, ceiling_pos.offset(Dir::Up));
-                    let fluid_above = match above_ceil {
-                        Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. } => Some(FluidKind::Water),
-                        Block::Fluid { kind: FluidKind::Lava, level: 0 } => Some(FluidKind::Lava),
-                        b if b.is_waterlogged() => Some(FluidKind::Water),
-                        _ => None,
-                    };
-                    if let Some(fk) = fluid_above {
-                        let prob = if fk == FluidKind::Water { 45 } else { 15 };
-                        if rts >= 4096 || (splitmix64(rng_state) % 256) < prob {
-                            for dy in 1..=10 {
-                                let cp = pos.add(0, -dy, 0);
-                                let cb = get_block(blocks, cp).clone();
-                                if cb.is_air() {
-                                    continue;
-                                }
-                                match cb {
-                                    Block::Container { kind: ContainerKind::Cauldron, signal, .. } => {
-                                        if fk == FluidKind::Water && signal < 3 {
-                                            blocks.insert(cp, Block::Container { kind: ContainerKind::Cauldron, signal: signal + 1, items: 0 });
-                                            changed.push(cp);
-                                        } else if fk == FluidKind::Lava && signal == 0 {
-                                            blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
-                                            changed.push(cp);
-                                        }
-                                    }
-                                    Block::Custom { id: ref cid, .. } if cid == "cauldron" => {
-                                        if fk == FluidKind::Lava {
-                                            blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
-                                        } else {
-                                            let mut np = BTreeMap::new();
-                                            np.insert("level".into(), "1".into());
-                                            blocks.insert(cp, Block::custom("water_cauldron", np));
-                                        }
-                                        changed.push(cp);
-                                    }
-                                    Block::Custom { id: ref cid, props: ref cprops, .. } if cid == "water_cauldron" && fk == FluidKind::Water => {
-                                        let lvl = cprops.get("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
-                                        if lvl < 3 {
-                                            let mut np = cprops.clone();
-                                            np.insert("level".into(), (lvl + 1).to_string());
-                                            blocks.insert(cp, Block::custom("water_cauldron", np));
-                                            changed.push(cp);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            // Budding Amethyst cluster growth (1/5 chance per face on random tick!)
-            Block::Custom { ref id, .. } if id == "budding_amethyst" => {
-                if rts >= 4096 || (splitmix64(rng_state) % 5) == 0 {
-                    let face_idx = (splitmix64(rng_state) as usize) % Dir::ALL.len();
-                    let dir = Dir::ALL[face_idx];
-                    let gp = pos.offset(dir);
-                    let cur = get_block(blocks, gp).clone();
-                    let next_stage = match cur {
-                        Block::Air => Some("small_amethyst_bud"),
-                        Block::Custom { ref id, .. } if id == "small_amethyst_bud" => Some("medium_amethyst_bud"),
-                        Block::Custom { ref id, .. } if id == "medium_amethyst_bud" => Some("large_amethyst_bud"),
-                        Block::Custom { ref id, .. } if id == "large_amethyst_bud" => Some("amethyst_cluster"),
-                        _ => None,
-                    };
-                    if let Some(stage) = next_stage {
-                        let mut np = BTreeMap::new();
-                        np.insert("facing".into(), dir.as_str().into());
-                        blocks.insert(gp, Block::custom(stage, np));
-                        changed.push(gp);
-                    }
-                }
-            }
-            Block::Custom { ref id, mut props, .. } if id == "cactus" => {
-                if get_block(blocks, pos.offset(Dir::Up)).is_air() {
-                    let mut height = 1;
-                    let mut cur = pos.offset(Dir::Down);
-                    while matches!(get_block(blocks, cur), Block::Custom { id, .. } if id == "cactus") {
-                        height += 1;
-                        cur = cur.offset(Dir::Down);
-                    }
-                    if height < 3 {
-                        let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
-                        if age >= 15 {
-                            props.insert("age".into(), "0".into());
-                            blocks.insert(pos, Block::custom("cactus", props));
-                            let mut np = BTreeMap::new();
-                            np.insert("age".into(), "0".into());
-                            let up = pos.offset(Dir::Up);
-                            blocks.insert(up, Block::custom("cactus", np));
-                            changed.push(up);
-                        } else {
-                            props.insert("age".into(), (age + 1).to_string());
-                            blocks.insert(pos, Block::custom("cactus", props));
-                        }
-                    }
-                }
-            }
-            Block::Custom { ref id, mut props, .. } if id == "sugar_cane" => {
-                if get_block(blocks, pos.offset(Dir::Up)).is_air() {
-                    let mut height = 1;
-                    let mut base = pos;
-                    while matches!(get_block(blocks, base.offset(Dir::Down)), Block::Custom { id, .. } if id == "sugar_cane") {
-                        height += 1;
-                        base = base.offset(Dir::Down);
-                    }
-                    let soil = base.offset(Dir::Down);
-                    let has_water = Dir::HORIZONTAL.iter().any(|&d| get_block(blocks, soil.offset(d)).is_water());
-                    if height < 3 && has_water {
-                        let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
-                        if age >= 15 {
-                            props.insert("age".into(), "0".into());
-                            blocks.insert(pos, Block::custom("sugar_cane", props));
-                            let mut np = BTreeMap::new();
-                            np.insert("age".into(), "0".into());
-                            let up = pos.offset(Dir::Up);
-                            blocks.insert(up, Block::custom("sugar_cane", np));
-                            changed.push(up);
-                        } else {
-                            props.insert("age".into(), (age + 1).to_string());
-                            blocks.insert(pos, Block::custom("sugar_cane", props));
-                        }
-                    }
-                }
-            }
-            Block::Custom { ref id, mut props, .. } if id == "farmland" => {
-                let hydrated = is_farmland_hydrated(blocks, pos);
-                let cur_m: u8 = props.get("moisture").and_then(|s| s.parse().ok()).unwrap_or(0);
-                let next_m = if hydrated { 7 } else { cur_m.saturating_sub(1) };
-                if next_m != cur_m {
-                    props.insert("moisture".into(), next_m.to_string());
-                    blocks.insert(pos, Block::custom("farmland", props));
-                    changed.push(pos);
-                }
-            }
-            Block::Custom { ref id, mut props, .. }
-                if matches!(id.as_str(), "wheat" | "carrots" | "potatoes" | "beetroots") =>
-            {
-                let max_age: u8 = if id == "beetroots" { 3 } else { 7 };
-                let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
-                if age < max_age {
-                    let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
-                    let cc = crop_growth_speed(blocks, pos, lg);
-                    if cc.can_grow && cc.growth_speed > 0.0 {
-                        let denom = ((25.0 / cc.growth_speed).floor() as u64) + 1;
-                        let beet_ok = id != "beetroots" || (splitmix64(rng_state) % 3 != 0);
-                        if beet_ok && (splitmix64(rng_state) % denom) == 0 {
-                            props.insert("age".into(), (age + 1).to_string());
-                            blocks.insert(pos, Block::custom(id.clone(), props));
-                            changed.push(pos);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        apply_random_tick_to_block(pos, blk, blocks, rng_state, env, water_op, rts, &mut light_cache, &mut changed, &mut vibrations);
     }
 
     (changed, vibrations)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_random_tick_to_block(
+    pos: Pos,
+    blk: Block,
+    blocks: &mut BTreeMap<Pos, Block>,
+    rng_state: &mut u64,
+    env: &WorldEnvironment,
+    water_op: u8,
+    rts: u32,
+    light_cache: &mut Option<crate::world_logic::LightGrid>,
+    changed: &mut Vec<Pos>,
+    _vibrations: &mut Vec<(Pos, u8)>,
+) {
+    match blk {
+        Block::Solid {
+            material: Material::Ice,
+        } => {
+            let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+            if lg.block_light_at(pos) >= 11 {
+                if env.dimension == Dimension::Nether {
+                    blocks.remove(&pos);
+                } else {
+                    blocks.insert(pos, Block::Fluid { kind: FluidKind::Water, level: 0 });
+                }
+                changed.push(pos);
+            }
+        }
+        Block::Custom { ref id, .. } if id == "ice" => {
+            let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+            if lg.block_light_at(pos) >= 11 {
+                if env.dimension == Dimension::Nether {
+                    blocks.remove(&pos);
+                } else {
+                    blocks.insert(pos, Block::Fluid { kind: FluidKind::Water, level: 0 });
+                }
+                changed.push(pos);
+            }
+        }
+        ref b if b.is_grass_block() => {
+            let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+            let above = get_block(blocks, pos.offset(Dir::Up));
+            if crate::world_logic::block_light_opacity(above) >= 15 || above.is_water() {
+                blocks.insert(pos, Block::solid_mat(Material::Dirt));
+                changed.push(pos);
+            } else if lg.effective_light_at(pos.offset(Dir::Up)) >= 9 {
+                for _ in 0..4 {
+                    let r = splitmix64(rng_state);
+                    let dx = ((r % 3) as i32) - 1;
+                    let dy = (((r >> 8) % 5) as i32) - 3;
+                    let dz = (((r >> 16) % 3) as i32) - 1;
+                    let tp = pos.add(dx, dy, dz);
+                    if get_block(blocks, tp).is_dirt() {
+                        let tabove = get_block(blocks, tp.offset(Dir::Up));
+                        if !tabove.is_collidable()
+                            && !tabove.is_water()
+                            && lg.effective_light_at(tp.offset(Dir::Up)) >= 4
+                        {
+                            blocks.insert(tp, Block::solid_mat(Material::GrassBlock));
+                            changed.push(tp);
+                        }
+                    }
+                }
+            }
+        }
+        Block::Custom { ref id, ref props, .. }
+            if id == "pointed_dripstone"
+                && props.get("vertical_direction").map(String::as_str) == Some("down")
+                && !matches!(get_block(blocks, pos.offset(Dir::Down)), Block::Custom { id: ref d, .. } if d == "pointed_dripstone") =>
+        {
+            let mut top = pos;
+            for _ in 0..10 {
+                let up = top.offset(Dir::Up);
+                if matches!(get_block(blocks, up), Block::Custom { id: ref u, .. } if u == "pointed_dripstone") {
+                    top = up;
+                } else {
+                    break;
+                }
+            }
+            let ceiling_pos = top.offset(Dir::Up);
+            let ceiling_blk = get_block(blocks, ceiling_pos).clone();
+            if matches!(ceiling_blk, Block::Custom { ref id, .. } if id == "mud") {
+                if rts >= 4096 || (splitmix64(rng_state) % 256) < 45 {
+                    blocks.insert(ceiling_pos, Block::custom("clay", BTreeMap::new()));
+                    changed.push(ceiling_pos);
+                }
+            } else {
+                let above_ceil = get_block(blocks, ceiling_pos.offset(Dir::Up));
+                let fluid_above = match above_ceil {
+                    Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. } => Some(FluidKind::Water),
+                    Block::Fluid { kind: FluidKind::Lava, level: 0 } => Some(FluidKind::Lava),
+                    b if b.is_waterlogged() => Some(FluidKind::Water),
+                    _ => None,
+                };
+                if let Some(fk) = fluid_above {
+                    let prob = if fk == FluidKind::Water { 45 } else { 15 };
+                    if rts >= 4096 || (splitmix64(rng_state) % 256) < prob {
+                        for dy in 1..=10 {
+                            let cp = pos.add(0, -dy, 0);
+                            let cb = get_block(blocks, cp).clone();
+                            if cb.is_air() {
+                                continue;
+                            }
+                            match cb {
+                                Block::Container { kind: ContainerKind::Cauldron, signal, .. } => {
+                                    if fk == FluidKind::Water && signal < 3 {
+                                        blocks.insert(cp, Block::Container { kind: ContainerKind::Cauldron, signal: signal + 1, items: 0 });
+                                        changed.push(cp);
+                                    } else if fk == FluidKind::Lava && signal == 0 {
+                                        blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
+                                        changed.push(cp);
+                                    }
+                                }
+                                Block::Custom { id: ref cid, .. } if cid == "cauldron" => {
+                                    if fk == FluidKind::Lava {
+                                        blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
+                                    } else {
+                                        let mut np = BTreeMap::new();
+                                        np.insert("level".into(), "1".into());
+                                        blocks.insert(cp, Block::custom("water_cauldron", np));
+                                    }
+                                    changed.push(cp);
+                                }
+                                Block::Custom { id: ref cid, props: ref cprops, .. } if cid == "water_cauldron" && fk == FluidKind::Water => {
+                                    let lvl = cprops.get("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                                    if lvl < 3 {
+                                        let mut np = cprops.clone();
+                                        np.insert("level".into(), (lvl + 1).to_string());
+                                        blocks.insert(cp, Block::custom("water_cauldron", np));
+                                        changed.push(cp);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Block::Custom { ref id, .. } if id == "budding_amethyst" => {
+            if rts >= 4096 || (splitmix64(rng_state) % 5) == 0 {
+                let face_idx = (splitmix64(rng_state) as usize) % Dir::ALL.len();
+                let dir = Dir::ALL[face_idx];
+                let gp = pos.offset(dir);
+                let cur = get_block(blocks, gp).clone();
+                let next_stage = match cur {
+                    Block::Air => Some("small_amethyst_bud"),
+                    Block::Custom { ref id, .. } if id == "small_amethyst_bud" => Some("medium_amethyst_bud"),
+                    Block::Custom { ref id, .. } if id == "medium_amethyst_bud" => Some("large_amethyst_bud"),
+                    Block::Custom { ref id, .. } if id == "large_amethyst_bud" => Some("amethyst_cluster"),
+                    _ => None,
+                };
+                if let Some(stage) = next_stage {
+                    let mut np = BTreeMap::new();
+                    np.insert("facing".into(), dir.as_str().into());
+                    blocks.insert(gp, Block::custom(stage, np));
+                    changed.push(gp);
+                }
+            }
+        }
+        Block::Custom { ref id, mut props, .. } if id == "cactus" => {
+            if get_block(blocks, pos.offset(Dir::Up)).is_air() {
+                let mut height = 1;
+                let mut cur = pos.offset(Dir::Down);
+                while matches!(get_block(blocks, cur), Block::Custom { id, .. } if id == "cactus") {
+                    height += 1;
+                    cur = cur.offset(Dir::Down);
+                }
+                if height < 3 {
+                    let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if age >= 15 {
+                        props.insert("age".into(), "0".into());
+                        blocks.insert(pos, Block::custom("cactus", props));
+                        let mut np = BTreeMap::new();
+                        np.insert("age".into(), "0".into());
+                        let up = pos.offset(Dir::Up);
+                        blocks.insert(up, Block::custom("cactus", np));
+                        changed.push(up);
+                    } else {
+                        props.insert("age".into(), (age + 1).to_string());
+                        blocks.insert(pos, Block::custom("cactus", props));
+                    }
+                }
+            }
+        }
+        Block::Custom { ref id, mut props, .. } if id == "sugar_cane" => {
+            if get_block(blocks, pos.offset(Dir::Up)).is_air() {
+                let mut height = 1;
+                let mut base = pos;
+                while matches!(get_block(blocks, base.offset(Dir::Down)), Block::Custom { id, .. } if id == "sugar_cane") {
+                    height += 1;
+                    base = base.offset(Dir::Down);
+                }
+                let soil = base.offset(Dir::Down);
+                let has_water = Dir::HORIZONTAL.iter().any(|&d| get_block(blocks, soil.offset(d)).is_water());
+                if height < 3 && has_water {
+                    let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if age >= 15 {
+                        props.insert("age".into(), "0".into());
+                        blocks.insert(pos, Block::custom("sugar_cane", props));
+                        let mut np = BTreeMap::new();
+                        np.insert("age".into(), "0".into());
+                        let up = pos.offset(Dir::Up);
+                        blocks.insert(up, Block::custom("sugar_cane", np));
+                        changed.push(up);
+                    } else {
+                        props.insert("age".into(), (age + 1).to_string());
+                        blocks.insert(pos, Block::custom("sugar_cane", props));
+                    }
+                }
+            }
+        }
+        Block::Custom { ref id, mut props, .. } if id == "farmland" => {
+            let hydrated = is_farmland_hydrated(blocks, pos);
+            let cur_m: u8 = props.get("moisture").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let next_m = if hydrated { 7 } else { cur_m.saturating_sub(1) };
+            if next_m != cur_m {
+                props.insert("moisture".into(), next_m.to_string());
+                blocks.insert(pos, Block::custom("farmland", props));
+                changed.push(pos);
+            }
+        }
+        Block::Custom { ref id, mut props, .. }
+            if matches!(id.as_str(), "wheat" | "carrots" | "potatoes" | "beetroots") =>
+        {
+            let max_age: u8 = if id == "beetroots" { 3 } else { 7 };
+            let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
+            if age < max_age {
+                let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+                let cc = crop_growth_speed(blocks, pos, lg);
+                if cc.can_grow && cc.growth_speed > 0.0 {
+                    let denom = ((25.0 / cc.growth_speed).floor() as u64) + 1;
+                    let beet_ok = id != "beetroots" || (splitmix64(rng_state) % 3 != 0);
+                    if beet_ok && (splitmix64(rng_state) % denom) == 0 {
+                        props.insert("age".into(), (age + 1).to_string());
+                        blocks.insert(pos, Block::custom(id.clone(), props));
+                        changed.push(pos);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Step immediate cactus auto-break + deterministic Minecraft random ticks (Cactus growth, Crops,
+/// Farmland hydration, Sugar Cane, Grass spread, Ice melt, and Monster Spawner spawning)!
+#[allow(clippy::too_many_arguments)]
+pub fn tick_random_blocks(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    rng_state: &mut u64,
+    env: &WorldEnvironment,
+    version: MinecraftVersion,
+) -> (Vec<Pos>, Vec<(Pos, u8)>) {
+    let mut cacti: Vec<Pos> = blocks
+        .iter()
+        .filter_map(|(&p, b)| matches!(b, Block::Custom { id, .. } if id == "cactus").then_some(p))
+        .collect();
+    cacti.sort_by_key(|p| p.y);
+
+    let spawners: Vec<(Pos, String)> = if gt > 0 && gt % 40 == 0 {
+        blocks
+            .iter()
+            .filter_map(|(&p, b)| match b {
+                Block::Custom { id, props, .. } if id == "spawner" => {
+                    let mob = props.get("mob").cloned().unwrap_or_else(|| "creeper".into());
+                    Some((p, mob))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let candidates: Vec<Pos> = if env.random_tick_speed > 0 {
+        blocks
+            .iter()
+            .filter_map(|(&p, b)| {
+                let is_rt = matches!(
+                    b,
+                    Block::Solid {
+                        material: Material::Ice | Material::GrassBlock
+                    }
+                ) || matches!(
+                    b,
+                    Block::Custom { id, .. }
+                        if matches!(
+                            id.as_str(),
+                            "cactus" | "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroots"
+                                | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
+                        )
+                );
+                is_rt.then_some(p)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    tick_random_blocks_cached(
+        gt,
+        blocks,
+        entities,
+        next_entity_id,
+        rng_state,
+        env,
+        version,
+        &cacti,
+        &spawners,
+        &candidates,
+    )
 }
 
 /// Update entity-driven sensors: PressurePlates, Tripwires, and DetectorRails!

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::compiler::{compile_direct_flat64, DirectFlat64Program, DirectFlat64State};
 use crate::sim::Simulator;
 use crate::timeline::TimelineAction;
 use crate::types::{Circuit, Pos};
@@ -139,6 +140,172 @@ fn apply_trial_action(sim: &mut Simulator, action: &TimelineAction) {
     }
 }
 
+fn trial_is_compiled_eligible(trial: &TrialCase) -> bool {
+    for acts in trial.actions.values() {
+        for a in acts {
+            if !matches!(a, TimelineAction::SetInput { .. }) {
+                return false;
+            }
+        }
+    }
+    for asrt in &trial.assertions {
+        match asrt {
+            TrialAssertion::OutputEquals { .. }
+            | TrialAssertion::OutputNever { .. }
+            | TrialAssertion::NoBurnout { .. }
+            | TrialAssertion::NoWaterFlood { .. }
+            | TrialAssertion::NoItemLoss { .. }
+            | TrialAssertion::QuiescentBy { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn run_single_trial_direct(
+    circuit: &Circuit,
+    prog: &DirectFlat64Program,
+    base_st: &DirectFlat64State,
+    work: &mut DirectFlat64State,
+    trial: &TrialCase,
+) -> Option<TrialOutcome> {
+    work.reset_from(base_st, prog);
+    let mut gt = 0u64;
+
+    if let Some(acts0) = trial.actions.get(&0) {
+        for a in acts0 {
+            if let TimelineAction::SetInput { port, value } = a {
+                if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
+                    work.set_input_idx(prog, ii, *value, gt);
+                }
+            }
+        }
+    }
+
+    let mut fail: Option<(u64, String, String)> = None;
+    let mut has_continuous_never = false;
+    let mut has_no_burnout = false;
+    for asrt in &trial.assertions {
+        match asrt {
+            TrialAssertion::OutputNever { .. } => has_continuous_never = true,
+            TrialAssertion::NoBurnout { .. } => has_no_burnout = true,
+            _ => {}
+        }
+    }
+
+    for t in 1..=trial.total_ticks {
+        if let Some(acts) = trial.actions.get(&t) {
+            for a in acts {
+                if let TimelineAction::SetInput { port, value } = a {
+                    if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
+                        work.set_input_idx(prog, ii, *value, gt);
+                    }
+                }
+            }
+        }
+        gt += 1;
+        work.step_tick(prog, gt);
+        if work.overflow || work.burnout_detected {
+            return None; // Fall back to full voxel Simulator for exact burnout count!
+        }
+
+        if has_continuous_never || has_no_burnout || !trial.assertions.is_empty() {
+            for asrt in &trial.assertions {
+                if fail.is_some() {
+                    break;
+                }
+                match asrt {
+                    TrialAssertion::OutputEquals {
+                        name,
+                        port,
+                        expected,
+                        at_gt,
+                    } if *at_gt == t => {
+                        let got = circuit
+                            .outputs
+                            .iter()
+                            .position(|p| &p.name == port)
+                            .map(|oi| prog.read_output(work, oi))
+                            .unwrap_or(0);
+                        if got != *expected {
+                            fail = Some((
+                                t,
+                                name.clone(),
+                                format!("port {}={} (expected {}) at GT {}", port, got, expected, t),
+                            ));
+                        }
+                    }
+                    TrialAssertion::OutputNever {
+                        name,
+                        port,
+                        forbidden,
+                    } => {
+                        let got = circuit
+                            .outputs
+                            .iter()
+                            .position(|p| &p.name == port)
+                            .map(|oi| prog.read_output(work, oi))
+                            .unwrap_or(0);
+                        if got == *forbidden {
+                            fail = Some((
+                                t,
+                                name.clone(),
+                                format!("port {} hit forbidden value {} at GT {}", port, forbidden, t),
+                            ));
+                        }
+                    }
+                    TrialAssertion::QuiescentBy { name, max_gt } if *max_gt == t => {
+                        if !work.is_quiescent() {
+                            fail = Some((
+                                t,
+                                name.clone(),
+                                format!("circuit still active/oscillating at GT {}", t),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fail.is_some() {
+            break;
+        }
+    }
+
+    let (passed, fail_gt, failed_assertion, detail) = match fail {
+        Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
+        None => (true, None, None, format!("all {} assertions passed", trial.assertions.len())),
+    };
+
+    let mut final_outputs = BTreeMap::new();
+    for (oi, out) in circuit.outputs.iter().enumerate() {
+        final_outputs.insert(out.name.clone(), prog.read_output(work, oi));
+    }
+
+    Some(TrialOutcome {
+        name: trial.name.clone(),
+        seed: trial.seed,
+        passed,
+        fail_gt,
+        failed_assertion,
+        detail,
+        final_outputs,
+        burnout_count: 0,
+        items_lost: 0,
+    })
+}
+
+fn run_single_trial_with_sim(
+    sim: &mut Simulator,
+    base: &Simulator,
+    trial: &TrialCase,
+) -> TrialOutcome {
+    sim.reset_from(base);
+    sim.record_events = true;
+    sim.bedrock_rng_state = trial.seed;
+    run_single_trial_inner(sim, trial)
+}
+
 pub fn run_single_trial(
     circuit: &Circuit,
     version: MinecraftVersion,
@@ -147,10 +314,13 @@ pub fn run_single_trial(
     let mut sim = Simulator::from_circuit_version(circuit, version)
         .with_events(true)
         .with_bedrock_seed(trial.seed);
+    run_single_trial_inner(&mut sim, trial)
+}
 
+fn run_single_trial_inner(sim: &mut Simulator, trial: &TrialCase) -> TrialOutcome {
     if let Some(acts0) = trial.actions.get(&0) {
         for a in acts0 {
-            apply_trial_action(&mut sim, a);
+            apply_trial_action(sim, a);
         }
     }
 
@@ -159,7 +329,7 @@ pub fn run_single_trial(
     for t in 1..=trial.total_ticks {
         if let Some(acts) = trial.actions.get(&t) {
             for a in acts {
-                apply_trial_action(&mut sim, a);
+                apply_trial_action(sim, a);
             }
         }
         sim.step_tick();
@@ -431,6 +601,105 @@ pub fn run_trials_parallel(
         };
     }
 
+    // Fast-path A: Zero-allocation DirectFlat64 compiled trial runner for pure redstone I/O trials!
+    let all_direct_eligible = trials.iter().all(trial_is_compiled_eligible);
+    if all_direct_eligible {
+        if let Some(prog) = compile_direct_flat64(circuit, version) {
+            let base_st = DirectFlat64State::from_program(&prog);
+            if !base_st.burnout_detected && !base_st.overflow {
+                let mut direct_outcomes: Option<Vec<TrialOutcome>> = None;
+                let threads_used;
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let avail = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1);
+                    let workers = if total < 2048 { 1 } else { max_threads.clamp(1, avail).min(total) };
+                    threads_used = workers;
+                    if workers <= 1 {
+                        let mut work = base_st.clone();
+                        let mut out = Vec::with_capacity(total);
+                        let mut ok = true;
+                        for tc in trials {
+                            if let Some(res) = run_single_trial_direct(circuit, &prog, &base_st, &mut work, tc) {
+                                out.push(res);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            direct_outcomes = Some(out);
+                        }
+                    } else {
+                        let chunk_size = (total + workers - 1) / workers;
+                        let prog_ref = &prog;
+                        let base_ref = &base_st;
+                        let parts: Vec<Option<Vec<TrialOutcome>>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(workers);
+                            for chunk in trials.chunks(chunk_size) {
+                                handles.push(s.spawn(move || {
+                                    let mut work = base_ref.clone();
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for tc in chunk {
+                                        let res = run_single_trial_direct(circuit, prog_ref, base_ref, &mut work, tc)?;
+                                        out.push(res);
+                                    }
+                                    Some(out)
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().expect("trial worker panicked")).collect()
+                        });
+                        if parts.iter().all(Option::is_some) {
+                            direct_outcomes = Some(parts.into_iter().flatten().flatten().collect());
+                        }
+                    }
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = max_threads;
+                    threads_used = 1;
+                    let mut work = base_st.clone();
+                    let mut out = Vec::with_capacity(total);
+                    let mut ok = true;
+                    for tc in trials {
+                        if let Some(res) = run_single_trial_direct(circuit, &prog, &base_st, &mut work, tc) {
+                            out.push(res);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        direct_outcomes = Some(out);
+                    }
+                }
+
+                if let Some(outcomes) = direct_outcomes {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    #[cfg(target_arch = "wasm32")]
+                    let elapsed_ms = 0.0;
+                    let passed = outcomes.iter().filter(|o| o.passed).count();
+                    let failed = total - passed;
+                    return TrialSuiteReport {
+                        total,
+                        passed,
+                        failed,
+                        threads_used,
+                        elapsed_ms,
+                        outcomes,
+                    };
+                }
+            }
+        }
+    }
+
+    // Path B: Full Voxel/Physics/Storage Simulator — build ONE baseline Simulator and reuse via `reset_from` per worker!
+    let baseline_sim = Simulator::from_circuit_version(circuit, version).with_events(true);
+
     #[cfg(not(target_arch = "wasm32"))]
     let (outcomes, threads_used) = {
         let avail = std::thread::available_parallelism()
@@ -438,21 +707,24 @@ pub fn run_trials_parallel(
             .unwrap_or(1);
         let workers = max_threads.clamp(1, avail).min(total);
         if workers <= 1 {
+            let mut work_sim = baseline_sim.clone();
             let out: Vec<TrialOutcome> = trials
                 .iter()
-                .map(|tc| run_single_trial(circuit, version, tc))
+                .map(|tc| run_single_trial_with_sim(&mut work_sim, &baseline_sim, tc))
                 .collect();
             (out, 1)
         } else {
             let chunk_size = (total + workers - 1) / workers;
             let mut results: Vec<Vec<TrialOutcome>> = Vec::with_capacity(workers);
+            let base_ref = &baseline_sim;
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
                 for chunk in trials.chunks(chunk_size) {
                     handles.push(s.spawn(move || {
+                        let mut work_sim = base_ref.clone();
                         chunk
                             .iter()
-                            .map(|tc| run_single_trial(circuit, version, tc))
+                            .map(|tc| run_single_trial_with_sim(&mut work_sim, base_ref, tc))
                             .collect::<Vec<_>>()
                     }));
                 }
@@ -467,9 +739,10 @@ pub fn run_trials_parallel(
     #[cfg(target_arch = "wasm32")]
     let (outcomes, threads_used) = {
         let _ = max_threads;
+        let mut work_sim = baseline_sim.clone();
         let out: Vec<TrialOutcome> = trials
             .iter()
-            .map(|tc| run_single_trial(circuit, version, tc))
+            .map(|tc| run_single_trial_with_sim(&mut work_sim, &baseline_sim, tc))
             .collect();
         (out, 1)
     };

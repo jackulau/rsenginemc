@@ -6,24 +6,86 @@ use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 
 /// Compact CSR cached redstone dust topology graph (rebuilt ONLY on block placement/break/piston move!).
-/// Eliminates per-pass BTreeMap & Vec allocations during `recompute_all_dust_v` (6x-12x faster dust propagation!).
+/// Pre-indexes exact external emitter entries `(dust_idx, emitter_pos, dir_arg, is_direct)` and caches
+/// both `pointing_masks` and `prev_powers` so unchanged dust never triggers `BTreeMap::get_mut` and
+/// `recompute()` avoids 6x6 neighbor sweeps over air/floor blocks!
 #[derive(Debug, Clone, Default)]
 pub struct DustGraph {
     pub positions: Vec<Pos>,
     pub adj_offsets: Vec<u32>,
     pub adj_targets: Vec<u32>,
+    pub ext_dust_indices: Vec<u32>,
+    /// Pre-indexed exact emitter queries `(dust_idx, emitter_pos, dir_arg, is_direct)`:
+    /// - `is_direct == true`: `emitter_pos` is directly adjacent to dust in direction `dir_arg` from dust.
+    /// - `is_direct == false`: `emitter_pos` strongly powers a conductor adjacent to dust toward `dir_arg`.
+    pub ext_sources: Vec<(u32, Pos, Dir, bool)>,
+    pub pointing_masks: FastMap<Pos, u8>,
+    pub prev_powers: Vec<u8>,
     pub powers: Vec<u8>,
     pub buckets: [Vec<u32>; 16],
 }
 
+#[inline]
+fn is_potential_dust_direct_source(b: &Block) -> bool {
+    match b {
+        Block::RedstoneBlock
+        | Block::Torch { .. }
+        | Block::Lever { .. }
+        | Block::Button { .. }
+        | Block::PressurePlate { .. }
+        | Block::Tripwire { .. }
+        | Block::SculkSensor { .. }
+        | Block::DaylightDetector { .. }
+        | Block::Repeater { .. }
+        | Block::Comparator { .. }
+        | Block::Observer { .. }
+        | Block::Target { .. } => true,
+        Block::Rail { kind: RailKind::Detector, .. } => true,
+        Block::Custom { id, .. } => matches!(
+            id.as_str(),
+            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_potential_strong_emitter(b: &Block) -> bool {
+    match b {
+        Block::Repeater { .. }
+        | Block::Comparator { .. }
+        | Block::Observer { .. }
+        | Block::Torch { .. }
+        | Block::Lever { .. }
+        | Block::Button { .. }
+        | Block::PressurePlate { .. } => true,
+        Block::Rail { kind: RailKind::Detector, .. } => true,
+        Block::Custom { id, .. } => matches!(
+            id.as_str(),
+            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
+        ),
+        _ => false,
+    }
+}
+
 impl DustGraph {
+    #[inline]
+    pub fn reset_powers(&mut self) {
+        self.prev_powers.fill(0);
+    }
+
     pub fn rebuild(&mut self, blocks: &BTreeMap<Pos, Block>, rules: VersionRules) {
         self.positions.clear();
         self.adj_offsets.clear();
         self.adj_targets.clear();
+        self.ext_dust_indices.clear();
+        self.ext_sources.clear();
+        self.pointing_masks.clear();
+        self.prev_powers.clear();
         for (&p, b) in blocks {
-            if matches!(b, Block::Dust { .. }) {
+            if let Block::Dust { power, .. } = b {
                 self.positions.push(p);
+                self.prev_powers.push(*power);
             }
         }
         let n = self.positions.len();
@@ -45,6 +107,30 @@ impl DustGraph {
                     fwd[src_idx as usize].push(dst_idx as u32);
                 }
             }
+            self.pointing_masks.insert(dst, dust_pointing_mask_v(blocks, dst, rules));
+            // Pre-index exact external emitter positions feeding dust cell `dst_idx`!
+            let mut has_ext = false;
+            for d in Dir::ALL {
+                let npos = dst.offset(d);
+                let nblk = get_block(blocks, npos);
+                if is_potential_dust_direct_source(nblk) {
+                    self.ext_sources.push((dst_idx as u32, npos, d, true));
+                    has_ext = true;
+                }
+                if nblk.is_conductor_in(rules) {
+                    for d2 in Dir::ALL {
+                        let cpos = npos.offset(d2);
+                        let cblk = get_block(blocks, cpos);
+                        if is_potential_strong_emitter(cblk) {
+                            self.ext_sources.push((dst_idx as u32, cpos, d2.opposite(), false));
+                            has_ext = true;
+                        }
+                    }
+                }
+            }
+            if has_ext {
+                self.ext_dust_indices.push(dst_idx as u32);
+            }
         }
         self.adj_offsets.reserve(n + 1);
         let mut offset = 0u32;
@@ -56,7 +142,7 @@ impl DustGraph {
         self.adj_offsets.push(offset);
     }
 
-    pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules, out_changed: &mut Vec<Pos>) {
+    pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, _rules: VersionRules, out_changed: &mut Vec<Pos>) {
         let n = self.positions.len();
         if n == 0 {
             return;
@@ -64,12 +150,85 @@ impl DustGraph {
         for b in &mut self.buckets {
             b.clear();
         }
-        for i in 0..n {
-            let p = self.positions[i];
-            let ext = dust_external_power_v(blocks, p, rules);
-            self.powers[i] = ext;
+        self.powers.fill(0);
+        for &(idx_u32, src_pos, dir_arg, is_direct) in &self.ext_sources {
+            let i = idx_u32 as usize;
+            if self.powers[i] == 15 {
+                continue;
+            }
+            let p = if is_direct {
+                match get_block(blocks, src_pos) {
+                    Block::RedstoneBlock => 15,
+                    Block::Torch { lit: true, .. } => 15,
+                    Block::Lever { powered: true, .. } => 15,
+                    Block::Button { powered: true, .. } => 15,
+                    Block::PressurePlate { power, .. } => *power,
+                    Block::Tripwire { triggered: true } => 15,
+                    Block::SculkSensor {
+                        calibrated,
+                        facing,
+                        power,
+                        ..
+                    } => {
+                        if *calibrated && facing.opposite() == dir_arg.opposite() {
+                            0
+                        } else {
+                            *power
+                        }
+                    }
+                    Block::DaylightDetector { power, .. } => *power,
+                    Block::Custom { id, props, .. }
+                        if id == "lightning_rod"
+                            && props.get("powered").map(String::as_str) == Some("true") =>
+                    {
+                        15
+                    }
+                    Block::Custom { id, props, .. } if id == "trapped_chest" => props
+                        .get("viewers")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
+                    Block::Custom { id, props, .. }
+                        if id == "tripwire_hook"
+                            && props.get("powered").map(String::as_str) == Some("true") =>
+                    {
+                        15
+                    }
+                    Block::Custom { id, props, .. }
+                        if id == "lectern"
+                            && props.get("powered").map(String::as_str) == Some("true") =>
+                    {
+                        15
+                    }
+                    Block::Repeater {
+                        facing,
+                        powered: true,
+                        ..
+                    } if *facing == dir_arg.opposite() => 15,
+                    Block::Comparator { facing, output, .. } if *facing == dir_arg.opposite() => *output,
+                    Block::Observer {
+                        facing,
+                        powered: true,
+                    } if facing.opposite() == dir_arg.opposite() => 15,
+                    Block::Rail {
+                        kind: RailKind::Detector,
+                        powered: true,
+                        ..
+                    } => 15,
+                    Block::Target { power } => *power,
+                    _ => 0,
+                }
+            } else {
+                emitted_strong_power(blocks, src_pos, dir_arg)
+            };
+            if p > self.powers[i] {
+                self.powers[i] = p;
+            }
+        }
+        for &idx_u32 in &self.ext_dust_indices {
+            let ext = self.powers[idx_u32 as usize];
             if ext > 0 {
-                self.buckets[ext as usize].push(i as u32);
+                self.buckets[ext as usize].push(idx_u32);
             }
         }
         for level in (2..=15).rev() {
@@ -93,10 +252,11 @@ impl DustGraph {
             }
         }
         for i in 0..n {
-            let p = self.positions[i];
             let target_p = self.powers[i];
-            if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
-                if *power != target_p {
+            if target_p != self.prev_powers[i] {
+                let p = self.positions[i];
+                self.prev_powers[i] = target_p;
+                if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
                     *power = target_p;
                     out_changed.push(p);
                 }
@@ -337,6 +497,121 @@ pub fn weak_power_of_block_v(
         }
     }
     best
+}
+
+pub fn weak_power_of_block_cached(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    rules: VersionRules,
+    dust_masks: &FastMap<Pos, u8>,
+) -> u8 {
+    if !get_block(blocks, pos).is_conductor_in(rules) {
+        return 0;
+    }
+    let mut best = strong_power_of_block_v(blocks, pos, rules);
+    if best == 15 {
+        return 15;
+    }
+    if let Block::Dust { power, .. } = get_block(blocks, pos.offset(Dir::Up)) {
+        best = best.max(*power);
+    }
+    for d in Dir::HORIZONTAL {
+        let npos = pos.offset(d);
+        if let Block::Dust { power, .. } = get_block(blocks, npos) {
+            if *power > best {
+                let mask = dust_masks
+                    .get(&npos)
+                    .copied()
+                    .unwrap_or_else(|| dust_pointing_mask_v(blocks, npos, rules));
+                if (mask & dir_bit(d.opposite())) != 0 {
+                    best = *power;
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn component_power_cached(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    rules: VersionRules,
+    dust_masks: &FastMap<Pos, u8>,
+) -> u8 {
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        if Some(d) == skip_dir {
+            continue;
+        }
+        let npos = pos.offset(d);
+        let p = match get_block(blocks, npos) {
+            Block::Dust { power, .. } => {
+                if d == Dir::Up {
+                    *power
+                } else if d.is_horizontal() && *power > best {
+                    let mask = dust_masks
+                        .get(&npos)
+                        .copied()
+                        .unwrap_or_else(|| dust_pointing_mask_v(blocks, npos, rules));
+                    if (mask & dir_bit(d.opposite())) != 0 {
+                        *power
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            }
+            Block::Target { power } => (*power).max(weak_power_of_block_cached(blocks, npos, rules, dust_masks)),
+            b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, npos, rules, dust_masks),
+            _ => power_from_neighbor_to_component_v(blocks, pos, d, rules),
+        };
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub fn torch_support_powered_cached(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    attached: Dir,
+    rules: VersionRules,
+    dust_masks: &FastMap<Pos, u8>,
+) -> bool {
+    let support_pos = pos.offset(attached);
+    let support_blk = get_block(blocks, support_pos);
+    match support_blk {
+        Block::RedstoneBlock => true,
+        Block::Target { power } => *power > 0 || weak_power_of_block_cached(blocks, support_pos, rules, dust_masks) > 0,
+        Block::Observer { facing, powered: true } if *facing == attached => true,
+        Block::Piston { facing, .. } if rules.soft_inversion_piston_torch => {
+            component_power_cached(blocks, support_pos, Some(*facing), rules, dust_masks) > 0
+        }
+        b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, support_pos, rules, dust_masks) > 0,
+        _ => false,
+    }
+}
+
+pub fn diode_rear_signal_cached(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    facing: Dir,
+    rules: VersionRules,
+    dust_masks: &FastMap<Pos, u8>,
+) -> u8 {
+    let rear_pos = pos.offset(facing.opposite());
+    match get_block(blocks, rear_pos) {
+        Block::Dust { power, .. } => *power,
+        Block::Target { power } => (*power).max(weak_power_of_block_cached(blocks, rear_pos, rules, dust_masks)),
+        b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, rear_pos, rules, dust_masks),
+        _ => diode_rear_signal_v(blocks, pos, facing, rules),
+    }
 }
 
 pub fn weak_power_of_block(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {

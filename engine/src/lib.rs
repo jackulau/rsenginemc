@@ -1017,6 +1017,121 @@ mod tests {
     }
 
     #[test]
+    fn test_direct_compilers_bit_exact_against_voxel_all_templates_and_versions() {
+        use crate::compiler::{compile_bit64_direct, compile_direct_flat64, BitJitState, DirectFlat64State};
+        use crate::versions::MinecraftVersion as MV;
+
+        let versions = [
+            MV::Java1_21_4,
+            MV::Java1_21,
+            MV::Java1_8,
+            MV::Bedrock1_21,
+        ];
+        let mut bit64_checked = 0usize;
+        let mut flat64_checked = 0usize;
+
+        for (tname, _) in list_templates() {
+            let c = get_template(tname).unwrap();
+            for &ver in &versions {
+                // 1. Differential check `compile_bit64_direct` vs full voxel `Simulator`
+                if let Some(direct) = compile_bit64_direct(&c, ver) {
+                    bit64_checked += 1;
+                    let bp = &direct.prog;
+                    let mut vsim = Simulator::from_circuit_version(&c, ver);
+                    let mut st = BitJitState::from_program(bp);
+                    let mut gt = 0u64;
+                    vsim.step_ticks(20);
+                    st.step_ticks(bp, &mut gt, 20);
+                    if !st.burnout_detected {
+                        for (oi, out) in c.outputs.iter().enumerate() {
+                            assert_eq!(
+                                direct.read_output(&st, oi),
+                                vsim.read_output(&out.name).unwrap_or(0),
+                                "DirectBit64 init mismatch on {} ({:?}) out {}",
+                                tname, ver, out.name
+                            );
+                        }
+                        let trials = (1usize << c.inputs.len().min(4)).min(16);
+                        for pat in 0..trials {
+                            for (ii, inp) in c.inputs.iter().enumerate() {
+                                let val = ((pat >> (ii % 4)) & 1) as u8;
+                                let _ = vsim.set_input(&inp.name, val);
+                                st.set_node_input(bp, direct.input_nodes[ii] as usize, val, gt);
+                            }
+                            vsim.step_ticks(20);
+                            st.step_ticks(bp, &mut gt, 20);
+                            if st.burnout_detected {
+                                break;
+                            }
+                            for (oi, out) in c.outputs.iter().enumerate() {
+                                assert_eq!(
+                                    direct.read_output(&st, oi),
+                                    vsim.read_output(&out.name).unwrap_or(0),
+                                    "DirectBit64 mismatch on {} ({:?}) pat={} out {}",
+                                    tname, ver, pat, out.name
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 2. Differential check `compile_direct_flat64` vs full voxel `Simulator`
+                if let Some(prog) = compile_direct_flat64(&c, ver) {
+                    flat64_checked += 1;
+                    let mut vsim = Simulator::from_circuit_version(&c, ver);
+                    let mut st = DirectFlat64State::from_program(&prog);
+                    let mut gt = 0u64;
+                    vsim.step_ticks(20);
+                    for _ in 0..20 {
+                        gt += 1;
+                        st.step_tick(&prog, gt);
+                    }
+                    if !st.burnout_detected && !st.overflow {
+                        for (oi, out) in c.outputs.iter().enumerate() {
+                            assert_eq!(
+                                prog.read_output(&st, oi),
+                                vsim.read_output(&out.name).unwrap_or(0),
+                                "DirectFlat64 init mismatch on {} ({:?}) out {}",
+                                tname, ver, out.name
+                            );
+                        }
+                        let trials = (1usize << c.inputs.len().min(4)).min(16);
+                        for pat in 0..trials {
+                            for (ii, inp) in c.inputs.iter().enumerate() {
+                                let val = if inp.kind == PortKind::Analog {
+                                    (((pat >> (ii % 4)) & 1) as u8) * 10 + (((pat + ii) % 5) as u8)
+                                } else {
+                                    ((pat >> (ii % 4)) & 1) as u8
+                                };
+                                let _ = vsim.set_input(&inp.name, val);
+                                st.set_input_idx(&prog, ii, val, gt);
+                            }
+                            vsim.step_ticks(20);
+                            for _ in 0..20 {
+                                gt += 1;
+                                st.step_tick(&prog, gt);
+                            }
+                            if st.burnout_detected || st.overflow {
+                                break;
+                            }
+                            for (oi, out) in c.outputs.iter().enumerate() {
+                                assert_eq!(
+                                    prog.read_output(&st, oi),
+                                    vsim.read_output(&out.name).unwrap_or(0),
+                                    "DirectFlat64 mismatch on {} ({:?}) pat={} out {}",
+                                    tname, ver, pat, out.name
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bit64_checked >= 20, "expected >= 20 DirectBit64 template×version checks, got {}", bit64_checked);
+        assert!(flat64_checked >= 40, "expected >= 40 DirectFlat64 template×version checks, got {}", flat64_checked);
+    }
+
+    #[test]
     fn test_parallel_trials_multi_core() {
         use crate::timeline::TimelineAction;
         use crate::trials::{run_trials_parallel, TrialAssertion, TrialCase};

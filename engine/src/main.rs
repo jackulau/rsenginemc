@@ -5,8 +5,12 @@ use rsforge::compiler::verify_and_benchmark_jit;
 use rsforge::library::{get_template, list_templates};
 use rsforge::optimize::*;
 use rsforge::rpc::RpcState;
+use rsforge::sim::Simulator;
+use rsforge::timeline::TimelineAction;
+use rsforge::trials::{run_trials_parallel, TrialAssertion, TrialCase};
 use rsforge::verify::*;
 use rsforge::versions::MinecraftVersion;
+use rsforge::world_logic::analyze_world_logic;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -115,5 +119,91 @@ fn run_benchmark() {
         jrep.jit_tps,
         jrep.speedup_x,
         jrep.bit_exact
+    );
+
+    // Extended native engine benchmarks (zero IPC overhead)
+    let sub = get_template("analog_subtractor").unwrap();
+    let avecs = build_vectors_from_spec(&sub, "Y = sub(A, B)", None).unwrap();
+    let ta = Instant::now();
+    let n_a = 200;
+    for _ in 0..n_a {
+        let rep = verify_truth_table(&sub, &avecs, 16, 0, false);
+        assert!(rep.verified);
+    }
+    let dt_a = ta.elapsed().as_secs_f64();
+    println!(
+        "Analog 16x16=256 verification: {} runs in {:.3}s ({:.2}ms/run, {:.0} vectors/sec)",
+        n_a,
+        dt_a,
+        (dt_a * 1000.0) / n_a as f64,
+        (n_a * avecs.len()) as f64 / dt_a
+    );
+
+    let mut trials = Vec::with_capacity(128);
+    for i in 0..128u64 {
+        let a = (i & 1) as u8;
+        let b = ((i >> 1) & 1) as u8;
+        let mut actions = std::collections::BTreeMap::new();
+        actions.insert(
+            2,
+            vec![
+                TimelineAction::SetInput { port: "A".into(), value: a },
+                TimelineAction::SetInput { port: "B".into(), value: b },
+            ],
+        );
+        trials.push(TrialCase {
+            name: format!("t{}", i),
+            seed: i + 1,
+            total_ticks: 40,
+            actions,
+            assertions: vec![
+                TrialAssertion::NoBurnout { name: "nb".into() },
+                TrialAssertion::OutputEquals { name: "y".into(), port: "Y".into(), expected: a ^ b, at_gt: 24 },
+            ],
+        });
+    }
+    let tr = run_trials_parallel(&xor, MinecraftVersion::Java1_21_4, &trials, 8);
+    assert_eq!(tr.passed, 128);
+    println!(
+        "Parallel Trials (128x xor_gate x 40GT): {:.3}ms ({}/{} passed, {} threads)",
+        tr.elapsed_ms, tr.passed, tr.total, tr.threads_used
+    );
+
+    let sorter = get_template("impulsesv_item_sorter").unwrap();
+    let mut s_sim = Simulator::from_circuit(&sorter);
+    let ts = Instant::now();
+    s_sim.step_ticks(20_000);
+    let dt_s = ts.elapsed().as_secs_f64();
+    println!(
+        "Storage Voxel Sim (impulsesv_item_sorter, 20k GT): {:.0} TPS ({:.2}ms)",
+        20_000.0 / dt_s,
+        dt_s * 1000.0
+    );
+
+    let bee = get_template("beehive_froglight_smelter").unwrap();
+    let mut b_sim = Simulator::from_circuit(&bee);
+    let tb = Instant::now();
+    b_sim.step_ticks(10_000);
+    let dt_b = tb.elapsed().as_secs_f64();
+    println!(
+        "Farm/Mob Physics Sim (beehive_froglight_smelter, 10k GT): {:.0} TPS ({:.2}ms)",
+        10_000.0 / dt_b,
+        dt_b * 1000.0
+    );
+
+    let creeper = get_template("creeper_trapdoor_farm").unwrap();
+    let env = creeper.effective_environment();
+    let tw = Instant::now();
+    let n_w = 500;
+    for _ in 0..n_w {
+        let rep = analyze_world_logic(&creeper, MinecraftVersion::Java1_21_4, &env);
+        assert!(rep.creeper_only_cells > 0);
+    }
+    let dt_w = tw.elapsed().as_secs_f64();
+    println!(
+        "World-Logic Light+Spawn BFS (creeper_379): {} runs in {:.3}s ({:.3}ms/run)",
+        n_w,
+        dt_w,
+        (dt_w * 1000.0) / n_w as f64
     );
 }

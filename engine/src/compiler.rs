@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
+use crate::fast_hash::{fast_map_with_capacity, FastMap};
 use crate::mechanics::*;
 use crate::sim::Simulator;
 use crate::types::*;
@@ -62,6 +63,924 @@ pub enum CompiledPortRead {
     Constant(u8),
 }
 
+const BK_LEVER: u8 = 0;
+const BK_BUTTON: u8 = 1;
+const BK_REDSTONE_BLOCK: u8 = 2;
+const BK_REPEATER: u8 = 3;
+const BK_TORCH: u8 = 4;
+const BK_OBSERVER: u8 = 5;
+const BK_LAMP: u8 = 6;
+const BK_COPPER_BULB: u8 = 7;
+
+/// Synthesized branchless `u64` shift-equation plan for zero-loop bit-parallel evaluation of `rear_mask`.
+/// Unrolls up to 4 positive shifts with zero loops and zero runtime direction branches!
+#[derive(Debug, Clone, Copy)]
+pub struct ShiftBitPlan {
+    pub pos_count: u8,
+    pub neg_count: u8,
+    pub pos_shifts: [(u8, u64); 8],
+    pub neg_shifts: [(u8, u64); 8],
+    pub rep_delay_mask: [u64; 4], // index 0..3 => delay 2, 4, 6, 8 GT
+    pub active_delay_bits: u8,
+    pub fast_d2_ring: bool, // true iff into_diode_mask==0 && active_delay_bits<=1 && !has_any_torch && off_emitter_mask==0
+}
+
+impl ShiftBitPlan {
+    #[inline(always)]
+    pub fn eval(&self, bits: u64) -> u64 {
+        let pc = self.pos_count;
+        let nc = self.neg_count;
+        if nc == 0 {
+            return match pc {
+                0 => 0,
+                1 => (bits << self.pos_shifts[0].0) & self.pos_shifts[0].1,
+                2 => {
+                    ((bits << self.pos_shifts[0].0) & self.pos_shifts[0].1)
+                        | ((bits << self.pos_shifts[1].0) & self.pos_shifts[1].1)
+                }
+                3 => {
+                    ((bits << self.pos_shifts[0].0) & self.pos_shifts[0].1)
+                        | ((bits << self.pos_shifts[1].0) & self.pos_shifts[1].1)
+                        | ((bits << self.pos_shifts[2].0) & self.pos_shifts[2].1)
+                }
+                4 => {
+                    ((bits << self.pos_shifts[0].0) & self.pos_shifts[0].1)
+                        | ((bits << self.pos_shifts[1].0) & self.pos_shifts[1].1)
+                        | ((bits << self.pos_shifts[2].0) & self.pos_shifts[2].1)
+                        | ((bits << self.pos_shifts[3].0) & self.pos_shifts[3].1)
+                }
+                _ => {
+                    let mut acc = 0u64;
+                    let mut k = 0usize;
+                    while k < pc as usize {
+                        acc |= (bits << self.pos_shifts[k].0) & self.pos_shifts[k].1;
+                        k += 1;
+                    }
+                    acc
+                }
+            };
+        }
+        let mut acc = 0u64;
+        let mut k = 0usize;
+        while k < pc as usize {
+            acc |= (bits << self.pos_shifts[k].0) & self.pos_shifts[k].1;
+            k += 1;
+        }
+        let mut j = 0usize;
+        while j < nc as usize {
+            acc |= (bits >> self.neg_shifts[j].0) & self.neg_shifts[j].1;
+            j += 1;
+        }
+        acc
+    }
+}
+
+/// L1-cache-resident `u64` bitmask program for static digital circuits with `<= 64` nodes!
+/// Evaluates rear power, side locking, and neighbor fanout in single-cycle CPU bit ops,
+/// with automatic zero-loop `ShiftBitPlan` SWAR bit-vector execution when eligible.
+#[derive(Debug, Clone)]
+pub struct BitJitProgram {
+    pub n: usize,
+    pub orig_to_bit: [u8; 64],
+    pub init_out_bits: u64,
+    pub init_state_bits: u64,
+    pub kind: [u8; 64],
+    pub delay: [u8; 64],
+    pub into_diode_mask: u64,
+    pub rep_mask: u64,
+    pub torch_mask: u64,
+    pub lamp_mask: u64,
+    pub bulb_mask: u64,
+    pub obs_mask: u64,
+    pub off_emitter_mask: u64,
+    pub reactive_mask: u64,
+    pub rear_mask: [u64; 64],
+    pub lock_mask: [u64; 64],
+    pub out_mask: [u64; 64],
+    pub has_locking: bool,
+    pub has_any_observer: bool,
+    pub has_any_torch: bool,
+    pub has_any_lamp: bool,
+    pub has_any_bulb: bool,
+    pub shift_plan: Option<ShiftBitPlan>,
+}
+
+/// AoS L1-cache-resident runtime state for `BitJitProgram` (all 4 priority bitmasks for tick `s` share 32 bytes,
+/// plus a 96-byte 4-slot register-friendly ring for uniform delay-2 zero-loop circuits!).
+#[derive(Debug, Clone)]
+pub struct BitJitState {
+    pub out_bits: u64,
+    pub state_bits: u64,
+    pub pending_bits: u64,
+    pub pending_obs_on: u64,
+    pub wheel_mask: u64,
+    pub ring_m1: [u64; 4],
+    pub ring_m2: [u64; 4],
+    pub ring_lamp: [u64; 4],
+    pub wheel: [[u64; 4]; 64],
+    pub wheel_obs_on: [u64; 64],
+    pub torch_off_count: [u8; 64],
+    pub burnout_detected: bool,
+}
+
+/// Output port reader for zero-allocation `DirectBit64Circuit` verification & trials.
+#[derive(Debug, Clone, Copy)]
+pub enum DirectOutReader {
+    None,
+    NodeOut(u8),
+    LampLit(u8),
+    OutMask(u64),
+    Constant(u8),
+}
+
+/// Zero-allocation directly compiled static digital circuit (`<= 64` nodes, `<= 16` I/O ports).
+/// Compiled directly from `&Circuit` over a stack-allocated flat 3D voxel grid (zero `BTreeMap::clone`, zero `HashMap`, zero `Vec<JitNode>`!).
+#[derive(Debug, Clone)]
+pub struct DirectBit64Circuit {
+    pub prog: BitJitProgram,
+    pub input_nodes: [u8; 16],
+    pub input_count: usize,
+    pub output_readers: [DirectOutReader; 16],
+    pub output_count: usize,
+}
+
+impl DirectBit64Circuit {
+    #[inline(always)]
+    pub fn read_output(&self, st: &BitJitState, out_idx: usize) -> u8 {
+        match self.output_readers[out_idx & 15] {
+            DirectOutReader::NodeOut(nid) => ((st.out_bits >> (nid & 63)) & 1) as u8,
+            DirectOutReader::LampLit(nid) => ((st.state_bits >> (nid & 63)) & 1) as u8,
+            DirectOutReader::OutMask(m) => u8::from((st.out_bits & m) != 0),
+            DirectOutReader::Constant(c) => c,
+            DirectOutReader::None => 0,
+        }
+    }
+}
+
+impl BitJitState {
+    #[inline]
+    pub fn from_program(bp: &BitJitProgram) -> Self {
+        let mut st = Self {
+            out_bits: bp.init_out_bits,
+            state_bits: bp.init_state_bits,
+            pending_bits: 0,
+            pending_obs_on: 0,
+            wheel_mask: 0,
+            ring_m1: [0u64; 4],
+            ring_m2: [0u64; 4],
+            ring_lamp: [0u64; 4],
+            wheel: [[0u64; 4]; 64],
+            wheel_obs_on: [0u64; 64],
+            torch_off_count: [0u8; 64],
+            burnout_detected: false,
+        };
+        if let Some(ref sp) = bp.shift_plan {
+            if sp.fast_d2_ring {
+                st.propagate_dirty_d2_ring(bp, sp, 0);
+                return st;
+            }
+        }
+        let mut init_on_off_emitters = bp.off_emitter_mask & st.out_bits;
+        while init_on_off_emitters != 0 {
+            let i = (init_on_off_emitters.trailing_zeros() as usize) & 63;
+            let bit = 1u64 << i;
+            init_on_off_emitters &= init_on_off_emitters - 1;
+            st.pending_bits |= bit;
+            let slot = if bp.kind[i] == BK_OBSERVER {
+                2usize
+            } else {
+                (bp.delay[i] as usize) & 63
+            };
+            st.wheel_mask |= 1u64 << slot;
+            st.wheel[slot][3] |= bit;
+        }
+        let init_dirty = bp.reactive_mask;
+        if init_dirty != 0 {
+            st.propagate_dirty(bp, 0, init_dirty, false);
+        }
+        st
+    }
+
+    #[inline(always)]
+    pub fn reset_from(&mut self, src: &BitJitState, bp: &BitJitProgram) {
+        self.out_bits = src.out_bits;
+        self.state_bits = src.state_bits;
+        self.pending_bits = src.pending_bits;
+        self.pending_obs_on = src.pending_obs_on;
+        if let Some(ref sp) = bp.shift_plan {
+            if sp.fast_d2_ring {
+                self.ring_m1 = src.ring_m1;
+                self.ring_m2 = src.ring_m2;
+                self.ring_lamp = src.ring_lamp;
+                self.burnout_detected = src.burnout_detected;
+                return;
+            }
+        }
+        let has_obs = bp.has_any_observer;
+        let mut m = self.wheel_mask;
+        while m != 0 {
+            let s = (m.trailing_zeros() as usize) & 63;
+            m &= m - 1;
+            self.wheel[s] = [0u64; 4];
+            if has_obs {
+                self.wheel_obs_on[s] = 0;
+            }
+        }
+        self.wheel_mask = src.wheel_mask;
+        let mut sm = src.wheel_mask;
+        while sm != 0 {
+            let s = (sm.trailing_zeros() as usize) & 63;
+            sm &= sm - 1;
+            self.wheel[s] = src.wheel[s];
+            if has_obs {
+                self.wheel_obs_on[s] = src.wheel_obs_on[s];
+            }
+        }
+        if bp.has_any_torch {
+            self.torch_off_count = src.torch_off_count;
+        }
+        self.burnout_detected = src.burnout_detected;
+    }
+
+    #[inline(always)]
+    pub fn is_quiescent(&self) -> bool {
+        self.pending_bits == 0 && self.pending_obs_on == 0 && self.wheel_mask == 0
+    }
+
+    #[inline(always)]
+    pub fn propagate_dirty(&mut self, bp: &BitJitProgram, gt: u64, mut dirty: u64, trigger_observers: bool) {
+        dirty &= bp.reactive_mask;
+        let has_lock = bp.has_locking;
+        let has_obs = trigger_observers && bp.has_any_observer;
+        let has_lamp = bp.has_any_lamp;
+        let has_bulb = bp.has_any_bulb;
+        let has_torch = bp.has_any_torch;
+        let rep_mask = bp.rep_mask;
+        let into_diode = bp.into_diode_mask;
+
+        for _ in 0..32 {
+            if dirty == 0 {
+                break;
+            }
+            let mut next_dirty = 0u64;
+
+            // 1. Instantaneous Lamp turn-on & scheduled 4-GT LampOff
+            if has_lamp {
+                let mut m = dirty & bp.lamp_mask;
+                while m != 0 {
+                    let i = (m.trailing_zeros() as usize) & 63;
+                    let bit = 1u64 << i;
+                    m &= m - 1;
+                    let pow = (self.out_bits & bp.rear_mask[i]) != 0;
+                    let lit = (self.state_bits & bit) != 0;
+                    if pow && !lit {
+                        self.state_bits |= bit;
+                        next_dirty |= bp.out_mask[i];
+                    } else if !pow && lit && (self.pending_bits & bit) == 0 {
+                        self.pending_bits |= bit;
+                        let slot = ((gt + 4) as usize) & 63;
+                        self.wheel_mask |= 1u64 << slot;
+                        self.wheel[slot][3] |= bit;
+                    }
+                }
+            }
+
+            // 2. Instantaneous CopperBulb rising-edge toggle
+            if has_bulb {
+                let mut m = dirty & bp.bulb_mask;
+                while m != 0 {
+                    let i = (m.trailing_zeros() as usize) & 63;
+                    let bit = 1u64 << i;
+                    m &= m - 1;
+                    let now_pow = (self.out_bits & bp.rear_mask[i]) != 0;
+                    let prev_pow = (self.state_bits & bit) != 0;
+                    if now_pow != prev_pow {
+                        if now_pow {
+                            self.out_bits ^= bit;
+                            self.state_bits |= bit;
+                        } else {
+                            self.state_bits &= !bit;
+                        }
+                        next_dirty |= bp.out_mask[i];
+                    }
+                }
+            }
+
+            // 3. Repeaters (priorities -3, -2, -1)
+            let mut rm = dirty & rep_mask;
+            if rm != 0 {
+                if has_lock {
+                    while rm != 0 {
+                        let i = (rm.trailing_zeros() as usize) & 63;
+                        let bit = 1u64 << i;
+                        rm &= rm - 1;
+                        if (self.out_bits & bp.lock_mask[i]) != 0 {
+                            self.state_bits |= bit;
+                        } else {
+                            self.state_bits &= !bit;
+                            let want = (self.out_bits & bp.rear_mask[i]) != 0;
+                            let cur = (self.out_bits & bit) != 0;
+                            if want != cur && (self.pending_bits & bit) == 0 {
+                                self.pending_bits |= bit;
+                                let p_idx = if (into_diode & bit) != 0 {
+                                    0usize
+                                } else if !want {
+                                    1usize
+                                } else {
+                                    2usize
+                                };
+                                let slot = ((gt + bp.delay[i] as u64) as usize) & 63;
+                                self.wheel_mask |= 1u64 << slot;
+                                self.wheel[slot][p_idx] |= bit;
+                            }
+                        }
+                    }
+                } else {
+                    while rm != 0 {
+                        let i = (rm.trailing_zeros() as usize) & 63;
+                        let bit = 1u64 << i;
+                        rm &= rm - 1;
+                        let want = (self.out_bits & bp.rear_mask[i]) != 0;
+                        let cur = (self.out_bits & bit) != 0;
+                        if want != cur && (self.pending_bits & bit) == 0 {
+                            self.pending_bits |= bit;
+                            let p_idx = if (into_diode & bit) != 0 {
+                                0usize
+                            } else if !want {
+                                1usize
+                            } else {
+                                2usize
+                            };
+                            let slot = ((gt + bp.delay[i] as u64) as usize) & 63;
+                            self.wheel_mask |= 1u64 << slot;
+                            self.wheel[slot][p_idx] |= bit;
+                        }
+                    }
+                }
+            }
+
+            // 4. Torches (priority 0, 2 GT delay)
+            if has_torch {
+                let mut tm = dirty & bp.torch_mask;
+                while tm != 0 {
+                    let i = (tm.trailing_zeros() as usize) & 63;
+                    let bit = 1u64 << i;
+                    tm &= tm - 1;
+                    let sup_pow = (self.out_bits & bp.rear_mask[i]) != 0;
+                    let lit = (self.out_bits & bit) != 0;
+                    if lit == sup_pow && (self.pending_bits & bit) == 0 {
+                        self.pending_bits |= bit;
+                        let slot = ((gt + 2) as usize) & 63;
+                        self.wheel_mask |= 1u64 << slot;
+                        self.wheel[slot][3] |= bit;
+                    }
+                }
+            }
+
+            // 5. Observers (ObserverOn, 2 GT delay)
+            if has_obs {
+                let om = (dirty & bp.obs_mask) & !self.pending_obs_on;
+                if om != 0 {
+                    self.pending_obs_on |= om;
+                    let slot = ((gt + 2) as usize) & 63;
+                    self.wheel_mask |= 1u64 << slot;
+                    self.wheel_obs_on[slot] |= om;
+                }
+            }
+
+            dirty = next_dirty & bp.reactive_mask;
+        }
+    }
+
+    #[inline(always)]
+    fn propagate_dirty_d2_ring(&mut self, bp: &BitJitProgram, sp: &ShiftBitPlan, gt: u64) {
+        let rear = sp.eval(self.out_bits);
+        let s = (gt as usize) & 3;
+        if bp.has_any_lamp {
+            self.state_bits |= bp.lamp_mask & rear;
+            let l_off = bp.lamp_mask & self.state_bits & !rear & !self.pending_bits;
+            if l_off != 0 {
+                self.pending_bits |= l_off;
+                self.ring_lamp[s] |= l_off; // (gt + 4) & 3 == gt & 3!
+            }
+        }
+        let need = (rear ^ self.out_bits) & bp.rep_mask & !self.pending_bits;
+        if need != 0 {
+            self.pending_bits |= need;
+            let s2 = s ^ 2; // (gt + 2) & 3!
+            self.ring_m1[s2] |= need & !rear;
+            self.ring_m2[s2] |= need & rear;
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_tick_d2_ring(&mut self, bp: &BitJitProgram, sp: &ShiftBitPlan, gt: u64) {
+        let s = (gt as usize) & 3;
+        let m1 = self.ring_m1[s];
+        let m2 = self.ring_m2[s];
+        let lm = self.ring_lamp[s];
+        let all = m1 | m2 | lm;
+        if all == 0 {
+            return;
+        }
+        self.ring_m1[s] = 0;
+        self.ring_m2[s] = 0;
+        self.ring_lamp[s] = 0;
+        self.pending_bits &= !all;
+
+        let rm = m1 | m2;
+        if rm != 0 {
+            let indep = (rm & rm.wrapping_sub(1)) == 0 || (sp.eval(rm) & rm) == 0;
+            if indep {
+                let rear = sp.eval(self.out_bits);
+                let turn_off = m1 & self.out_bits & !rear;
+                let turn_on = m2 & !self.out_bits;
+                self.out_bits = (self.out_bits & !turn_off) | turn_on;
+                let resched = turn_on & !rear & !self.pending_bits;
+                if resched != 0 {
+                    self.pending_bits |= resched;
+                    self.ring_m1[s ^ 2] |= resched;
+                }
+            } else {
+                for mut m in [m1, m2] {
+                    while m != 0 {
+                        let i = (m.trailing_zeros() as usize) & 63;
+                        let bit = 1u64 << i;
+                        m &= m - 1;
+                        let has_in = (self.out_bits & bp.rear_mask[i]) != 0;
+                        let powered = (self.out_bits & bit) != 0;
+                        if powered {
+                            if !has_in {
+                                self.out_bits &= !bit;
+                            }
+                        } else {
+                            self.out_bits |= bit;
+                            if !has_in && (self.pending_bits & bit) == 0 {
+                                self.pending_bits |= bit;
+                                self.ring_m1[s ^ 2] |= bit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rear2 = sp.eval(self.out_bits);
+        if lm != 0 {
+            self.state_bits &= !(lm & !rear2);
+        }
+        if rm != 0 {
+            if bp.has_any_lamp {
+                self.state_bits |= bp.lamp_mask & rear2;
+                let l_off = bp.lamp_mask & self.state_bits & !rear2 & !self.pending_bits;
+                if l_off != 0 {
+                    self.pending_bits |= l_off;
+                    self.ring_lamp[s] |= l_off;
+                }
+            }
+            let need = (rear2 ^ self.out_bits) & bp.rep_mask & !self.pending_bits;
+            if need != 0 {
+                self.pending_bits |= need;
+                let s2 = s ^ 2;
+                self.ring_m1[s2] |= need & !rear2;
+                self.ring_m2[s2] |= need & rear2;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn propagate_dirty_shift(&mut self, bp: &BitJitProgram, sp: &ShiftBitPlan, gt: u64) {
+        let rear = sp.eval(self.out_bits);
+        if bp.has_any_lamp {
+            let l_on = bp.lamp_mask & !self.state_bits & rear;
+            self.state_bits |= l_on;
+            let l_off = bp.lamp_mask & self.state_bits & !rear & !self.pending_bits;
+            if l_off != 0 {
+                self.pending_bits |= l_off;
+                let s4 = ((gt + 4) as usize) & 63;
+                self.wheel_mask |= 1u64 << s4;
+                self.wheel[s4][3] |= l_off;
+            }
+        }
+        let need = (rear ^ self.out_bits) & bp.rep_mask & !self.pending_bits;
+        if need != 0 {
+            self.pending_bits |= need;
+            if sp.active_delay_bits == 1 {
+                let s2 = ((gt + 2) as usize) & 63;
+                self.wheel_mask |= 1u64 << s2;
+                let p0 = need & bp.into_diode_mask;
+                let rem = need & !bp.into_diode_mask;
+                self.wheel[s2][0] |= p0;
+                self.wheel[s2][1] |= rem & !rear;
+                self.wheel[s2][2] |= rem & rear;
+            } else {
+                let mut db = sp.active_delay_bits;
+                while db != 0 {
+                    let d = db.trailing_zeros() as usize;
+                    db &= db - 1;
+                    let dn = need & sp.rep_delay_mask[d & 3];
+                    if dn != 0 {
+                        let s = ((gt + ((d as u64) + 1) * 2) as usize) & 63;
+                        self.wheel_mask |= 1u64 << s;
+                        let p0 = dn & bp.into_diode_mask;
+                        let rem = dn & !bp.into_diode_mask;
+                        self.wheel[s][0] |= p0;
+                        self.wheel[s][1] |= rem & !rear;
+                        self.wheel[s][2] |= rem & rear;
+                    }
+                }
+            }
+        }
+        if bp.has_any_torch {
+            let t_need = !(rear ^ self.out_bits) & bp.torch_mask & !self.pending_bits;
+            if t_need != 0 {
+                self.pending_bits |= t_need;
+                let s2 = ((gt + 2) as usize) & 63;
+                self.wheel_mask |= 1u64 << s2;
+                self.wheel[s2][3] |= t_need;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_node_input(&mut self, bp: &BitJitProgram, node_idx: usize, val: u8, gt: u64) {
+        let i = (bp.orig_to_bit[node_idx & 63] as usize) & 63;
+        let bit = 1u64 << i;
+        let old_on = (self.out_bits & bit) != 0;
+        let new_on = if bp.kind[i] == BK_BUTTON {
+            if val > 0 && !old_on {
+                if (self.pending_bits & bit) == 0 {
+                    self.pending_bits |= bit;
+                    let slot = ((gt + bp.delay[i] as u64) as usize) & 63;
+                    self.wheel_mask |= 1u64 << slot;
+                    self.wheel[slot][3] |= bit;
+                }
+                true
+            } else if val == 0 {
+                false
+            } else {
+                old_on
+            }
+        } else {
+            val > 0
+        };
+        if new_on != old_on {
+            if new_on {
+                self.out_bits |= bit;
+            } else {
+                self.out_bits &= !bit;
+            }
+            if let Some(ref sp) = bp.shift_plan {
+                if sp.fast_d2_ring {
+                    self.propagate_dirty_d2_ring(bp, sp, gt);
+                } else {
+                    self.propagate_dirty_shift(bp, sp, gt);
+                }
+            } else {
+                let dirty = bp.out_mask[i];
+                if dirty != 0 {
+                    self.propagate_dirty(bp, gt, dirty, true);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_tick_shift(&mut self, bp: &BitJitProgram, sp: &ShiftBitPlan, gt: u64) {
+        let slot = (gt as usize) & 63;
+        let slot_bit = 1u64 << slot;
+        if (self.wheel_mask & slot_bit) == 0 {
+            return;
+        }
+        self.wheel_mask &= !slot_bit;
+        let [m0, m1, m2, m3] = self.wheel[slot];
+        self.wheel[slot] = [0u64; 4];
+        self.pending_bits &= !(m0 | m1 | m2 | m3);
+
+        let mut changed = 0u64;
+
+        if (m0 | m1 | m2) != 0 {
+            for mut m in [m0, m1, m2] {
+                if m == 0 {
+                    continue;
+                }
+                if (m & m.wrapping_sub(1)) == 0 || (sp.eval(m) & m) == 0 {
+                    // Proven independent: evaluate ALL repeaters in `m` simultaneously with ZERO loops!
+                    let rear = sp.eval(self.out_bits);
+                    let turn_off = m & self.out_bits & !rear;
+                    let turn_on = m & !self.out_bits;
+                    self.out_bits = (self.out_bits & !turn_off) | turn_on;
+                    changed |= turn_off | turn_on;
+                    let resched = turn_on & !rear & !self.pending_bits;
+                    if resched != 0 {
+                        self.pending_bits |= resched;
+                        if sp.active_delay_bits == 1 {
+                            let s2 = ((gt + 2) as usize) & 63;
+                            self.wheel_mask |= 1u64 << s2;
+                            self.wheel[s2][0] |= resched & bp.into_diode_mask;
+                            self.wheel[s2][1] |= resched & !bp.into_diode_mask;
+                        } else {
+                            let mut db = sp.active_delay_bits;
+                            while db != 0 {
+                                let d = db.trailing_zeros() as usize;
+                                db &= db - 1;
+                                let dr = resched & sp.rep_delay_mask[d & 3];
+                                if dr != 0 {
+                                    let s = ((gt + ((d as u64) + 1) * 2) as usize) & 63;
+                                    self.wheel_mask |= 1u64 << s;
+                                    self.wheel[s][0] |= dr & bp.into_diode_mask;
+                                    self.wheel[s][1] |= dr & !bp.into_diode_mask;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    while m != 0 {
+                        let i = (m.trailing_zeros() as usize) & 63;
+                        let bit = 1u64 << i;
+                        m &= m - 1;
+                        let has_in = (self.out_bits & bp.rear_mask[i]) != 0;
+                        let powered = (self.out_bits & bit) != 0;
+                        if powered {
+                            if !has_in {
+                                self.out_bits &= !bit;
+                                changed |= bit;
+                            }
+                        } else {
+                            self.out_bits |= bit;
+                            if !has_in && (self.pending_bits & bit) == 0 {
+                                self.pending_bits |= bit;
+                                let next_p = usize::from((bp.into_diode_mask & bit) == 0);
+                                let nslot = ((gt + bp.delay[i] as u64) as usize) & 63;
+                                self.wheel_mask |= 1u64 << nslot;
+                                self.wheel[nslot][next_p] |= bit;
+                            }
+                            changed |= bit;
+                        }
+                    }
+                }
+            }
+        }
+
+        if m3 != 0 {
+            if bp.has_any_torch {
+                let mut tm = m3 & bp.torch_mask;
+                while tm != 0 {
+                    let i = (tm.trailing_zeros() as usize) & 63;
+                    let bit = 1u64 << i;
+                    tm &= tm - 1;
+                    let sup_pow = (self.out_bits & bp.rear_mask[i]) != 0;
+                    let lit = (self.out_bits & bit) != 0;
+                    if lit && sup_pow {
+                        self.out_bits &= !bit;
+                        let cnt = self.torch_off_count[i].saturating_add(1);
+                        self.torch_off_count[i] = cnt;
+                        if cnt >= 8 {
+                            self.burnout_detected = true;
+                        }
+                        changed |= bit;
+                    } else if !lit && !sup_pow {
+                        self.out_bits |= bit;
+                        changed |= bit;
+                    }
+                }
+            }
+            if bp.has_any_lamp {
+                let lm = m3 & bp.lamp_mask;
+                if lm != 0 {
+                    let rear = sp.eval(self.out_bits);
+                    self.state_bits &= !(lm & !rear);
+                }
+            }
+            let om = m3 & bp.off_emitter_mask & self.out_bits;
+            if om != 0 {
+                self.out_bits &= !om;
+                changed |= om;
+            }
+        }
+
+        if changed != 0 {
+            self.propagate_dirty_shift(bp, sp, gt);
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_tick(&mut self, bp: &BitJitProgram, gt: u64) {
+        if let Some(ref sp) = bp.shift_plan {
+            if sp.fast_d2_ring {
+                self.step_tick_d2_ring(bp, sp, gt);
+            } else {
+                self.step_tick_shift(bp, sp, gt);
+            }
+            return;
+        }
+        let slot = (gt as usize) & 63;
+        let slot_bit = 1u64 << slot;
+        if (self.wheel_mask & slot_bit) == 0 {
+            return;
+        }
+        self.wheel_mask &= !slot_bit;
+        let [m0, m1, m2, m3] = self.wheel[slot];
+        self.wheel[slot] = [0u64; 4];
+        self.pending_bits &= !(m0 | m1 | m2 | m3);
+
+        let mut dirty = 0u64;
+        let has_lock = bp.has_locking;
+        let into_diode = bp.into_diode_mask;
+
+        // Priorities -3, -2, -1 ONLY contain Repeaters — zero enum dispatch!
+        if (m0 | m1 | m2) != 0 {
+            for mut m in [m0, m1, m2] {
+                while m != 0 {
+                    let i = (m.trailing_zeros() as usize) & 63;
+                    let bit = 1u64 << i;
+                    m &= m - 1;
+                    if has_lock && (self.out_bits & bp.lock_mask[i]) != 0 {
+                        self.state_bits |= bit;
+                        continue;
+                    }
+                    let has_in = (self.out_bits & bp.rear_mask[i]) != 0;
+                    let powered = (self.out_bits & bit) != 0;
+                    if powered {
+                        if !has_in {
+                            self.out_bits &= !bit;
+                            dirty |= bp.out_mask[i];
+                        }
+                    } else {
+                        self.out_bits |= bit;
+                        if !has_in && (self.pending_bits & bit) == 0 {
+                            self.pending_bits |= bit;
+                            let next_p = usize::from((into_diode & bit) == 0);
+                            let nslot = ((gt + bp.delay[i] as u64) as usize) & 63;
+                            self.wheel_mask |= 1u64 << nslot;
+                            self.wheel[nslot][next_p] |= bit;
+                        }
+                        dirty |= bp.out_mask[i];
+                    }
+                }
+            }
+        }
+
+        // Priority 0: Torches, LampOff, ObserverOff / ButtonRelease
+        if m3 != 0 {
+            let mut tm = m3 & bp.torch_mask;
+            while tm != 0 {
+                let i = (tm.trailing_zeros() as usize) & 63;
+                let bit = 1u64 << i;
+                tm &= tm - 1;
+                let sup_pow = (self.out_bits & bp.rear_mask[i]) != 0;
+                let lit = (self.out_bits & bit) != 0;
+                if lit && sup_pow {
+                    self.out_bits &= !bit;
+                    let cnt = self.torch_off_count[i].saturating_add(1);
+                    self.torch_off_count[i] = cnt;
+                    if cnt >= 8 {
+                        self.burnout_detected = true;
+                    }
+                    dirty |= bp.out_mask[i];
+                } else if !lit && !sup_pow {
+                    self.out_bits |= bit;
+                    dirty |= bp.out_mask[i];
+                }
+            }
+            let mut lm = m3 & bp.lamp_mask;
+            while lm != 0 {
+                let i = (lm.trailing_zeros() as usize) & 63;
+                let bit = 1u64 << i;
+                lm &= lm - 1;
+                if (self.state_bits & bit) != 0 && (self.out_bits & bp.rear_mask[i]) == 0 {
+                    self.state_bits &= !bit;
+                    dirty |= bp.out_mask[i];
+                }
+            }
+            let mut om = m3 & bp.off_emitter_mask;
+            while om != 0 {
+                let i = (om.trailing_zeros() as usize) & 63;
+                let bit = 1u64 << i;
+                om &= om - 1;
+                if (self.out_bits & bit) != 0 {
+                    self.out_bits &= !bit;
+                    dirty |= bp.out_mask[i];
+                }
+            }
+        }
+
+        // ObserverOn (priority 0) — completely skipped when circuit has no observers!
+        if bp.has_any_observer {
+            let mut om = self.wheel_obs_on[slot];
+            if om != 0 {
+                // Propagate m0..m3 dirty BEFORE clearing `pending_obs_on` so ObserverOff does not re-queue a same-tick ObserverOn!
+                if dirty != 0 {
+                    self.propagate_dirty(bp, gt, dirty, true);
+                    dirty = 0;
+                }
+                self.wheel_obs_on[slot] = 0;
+                self.pending_obs_on &= !om;
+                let to_turn_on = om & !self.out_bits;
+                if to_turn_on != 0 {
+                    self.out_bits |= to_turn_on;
+                    let to_sched = to_turn_on & !self.pending_bits;
+                    if to_sched != 0 {
+                        self.pending_bits |= to_sched;
+                        let nslot = ((gt + 2) as usize) & 63;
+                        self.wheel_mask |= 1u64 << nslot;
+                        self.wheel[nslot][3] |= to_sched;
+                    }
+                    om = to_turn_on;
+                    while om != 0 {
+                        let i = (om.trailing_zeros() as usize) & 63;
+                        om &= om - 1;
+                        dirty |= bp.out_mask[i];
+                    }
+                }
+            }
+        }
+
+        if dirty != 0 {
+            self.propagate_dirty(bp, gt, dirty, true);
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_ticks(&mut self, bp: &BitJitProgram, gt: &mut u64, mut n: u64) {
+        if let Some(ref sp) = bp.shift_plan {
+            if sp.fast_d2_ring {
+                while n > 0 {
+                    if self.pending_bits == 0 {
+                        *gt += n;
+                        return;
+                    }
+                    *gt += 1;
+                    self.step_tick_d2_ring(bp, sp, *gt);
+                    n -= 1;
+                }
+                return;
+            }
+            while n > 0 {
+                let wm = self.wheel_mask;
+                if wm == 0 {
+                    *gt += n;
+                    return;
+                }
+                let next_slot = ((*gt + 1) as u32) & 63;
+                let skip = wm.rotate_right(next_slot).trailing_zeros() as u64;
+                if skip >= n {
+                    *gt += n;
+                    return;
+                }
+                if skip > 0 {
+                    *gt += skip;
+                    n -= skip;
+                }
+                *gt += 1;
+                self.step_tick_shift(bp, sp, *gt);
+                n -= 1;
+            }
+            return;
+        }
+        while n > 0 {
+            let wm = self.wheel_mask;
+            if wm == 0 {
+                *gt += n;
+                return;
+            }
+            let next_slot = ((*gt + 1) as u32) & 63;
+            let skip = wm.rotate_right(next_slot).trailing_zeros() as u64;
+            if skip >= n {
+                *gt += n;
+                return;
+            }
+            if skip > 0 {
+                *gt += skip;
+                n -= skip;
+            }
+            *gt += 1;
+            self.step_tick(bp, *gt);
+            n -= 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn run_until_settled(&mut self, bp: &BitJitProgram, gt: &mut u64, max_ticks: u64) {
+        if let Some(ref sp) = bp.shift_plan {
+            if sp.fast_d2_ring {
+                let mut t = 0u64;
+                while t < max_ticks && self.pending_bits != 0 {
+                    *gt += 1;
+                    self.step_tick_d2_ring(bp, sp, *gt);
+                    t += 1;
+                }
+                return;
+            }
+        }
+        let mut t = 0u64;
+        while t < max_ticks && self.wheel_mask != 0 {
+            *gt += 1;
+            self.step_tick(bp, *gt);
+            t += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledCircuit {
     pub name: String,
@@ -73,6 +992,7 @@ pub struct CompiledCircuit {
     pub original_blocks: usize,
     pub collapsed_dust_count: usize,
     pub edge_count: usize,
+    pub bit64: Option<BitJitProgram>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,19 +1028,23 @@ struct WheelItem {
     action: u8, // 0=normal eval, 1=observer_on, 2=observer_off, 3=lamp_off, 4=button_release
 }
 
-/// Zero-allocation compiled flat-array redstone runtime (64-slot timing-wheel fast path).
+/// Zero-allocation compiled flat-array redstone runtime (L1-register `u64` BitJit64 fast path + 64-slot timing wheel).
 #[derive(Debug, Clone)]
 pub struct CompiledSim {
     pub program: CompiledCircuit,
     pub gt: u64,
     pub outputs: Vec<u8>,
     pub states: Vec<u8>,
+    pub bit64: Option<BitJitState>,
     wheel: Vec<Vec<WheelItem>>,
+    due_buf: Vec<WheelItem>,
     wheel_mask: u64,
     pending_mask: Vec<u8>, // bitmask of pending actions (1<<action)
     dirty_flag: Vec<u8>,
     dirty_buf: Vec<u32>,
     next_dirty_buf: Vec<u32>,
+    torch_off_counts: Vec<u8>,
+    pub burnout_detected: bool,
     next_seq: u64,
 }
 
@@ -210,7 +1134,7 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
         .count();
 
     let mut nodes: Vec<JitNode> = Vec::new();
-    let mut pos_to_node: HashMap<Pos, u32> = HashMap::new();
+    let mut pos_to_node: FastMap<Pos, u32> = fast_map_with_capacity(circuit.blocks.len().min(256));
 
     for (&pos, blk) in &circuit.blocks {
         let (kind, init_out, init_state) = match blk {
@@ -281,32 +1205,65 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
         });
     }
 
-    // Build zeroed base grid (all active emitters off, keeping geometry intact!)
+    // Build zeroed base grid ONCE + pre-build DustGraph ONCE (zero O(N^2) BTreeMap clones!)
     let mut base_grid = circuit.blocks.clone();
     for n in &nodes {
         match n.kind {
             JitNodeKind::RedstoneBlock => {
-                // Keep a non-conductive placeholder? No, removing RedstoneBlock might change dust bending!
-                // Handle RedstoneBlock separately by keeping a Lever(off) during other probes so dust geometry matches!
+                // Lever(off) preserves exact dust bending & connectivity while emitting 0 power!
                 base_grid.insert(n.pos, Block::Lever { attached: Dir::Down, powered: false });
             }
             _ => set_block_emitter_level(&mut base_grid, n.pos, 0),
         }
     }
-    recompute_all_dust_v(&mut base_grid, rules);
+    let mut dust_graph = DustGraph::default();
+    dust_graph.rebuild(&base_grid, rules);
+    let mut dust_changed: Vec<Pos> = Vec::with_capacity(collapsed_dust_count.max(16));
+    dust_graph.recompute(&mut base_grid, rules, &mut dust_changed);
 
     // Track dust output port probes
-    let mut dust_output_edges: HashMap<Pos, Vec<(u32, u8, bool)>> = HashMap::new();
+    let mut dust_output_edges: FastMap<Pos, Vec<(u32, u8, bool)>> = fast_map_with_capacity(circuit.outputs.len());
     for p in &circuit.outputs {
         if matches!(circuit.blocks.get(&p.pos), Some(Block::Dust { .. })) {
             dust_output_edges.insert(p.pos, Vec::new());
         }
     }
 
-    // Also inspect baseline dust values (in case anything is nonzero, though shouldn't be)
     let mut edge_count = 0usize;
+    let mut cand_seen: Vec<u32> = vec![0; nodes.len()];
+    let mut cand_epoch: u32 = 0;
+    let mut cand_list: Vec<usize> = Vec::with_capacity(32);
+    let mut dust_changed_10: Vec<Pos> = Vec::new();
+    let mut p15_dust_vals: Vec<(Pos, u8)> = Vec::new();
 
-    // Impulse-response probing for each emitter node `u`!
+    // Helper: collect candidate receiver nodes within 2-hop neighborhood of `origin`!
+    #[inline]
+    fn collect_near_nodes(
+        origin: Pos,
+        pos_to_node: &FastMap<Pos, u32>,
+        epoch: u32,
+        seen: &mut [u32],
+        out: &mut Vec<usize>,
+    ) {
+        for dx in -2i32..=2i32 {
+            let rem_x = 2i32 - dx.abs();
+            for dy in -rem_x..=rem_x {
+                let rem_y = rem_x - dy.abs();
+                for dz in -rem_y..=rem_y {
+                    let p = Pos::new(origin.x + dx, origin.y + dy, origin.z + dz);
+                    if let Some(&vid) = pos_to_node.get(&p) {
+                        let vi = vid as usize;
+                        if seen[vi] != epoch {
+                            seen[vi] = epoch;
+                            out.push(vi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // O(N) in-place impulse-response probing for each emitter node `u`!
     for u_idx in 0..nodes.len() {
         let u_pos = nodes[u_idx].pos;
         let u_kind = nodes[u_idx].kind;
@@ -319,22 +1276,90 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
             JitNodeKind::Comparator { .. } | JitNodeKind::Container { .. }
         );
 
-        let mut g15 = base_grid.clone();
-        if matches!(u_kind, JitNodeKind::RedstoneBlock) {
-            g15.insert(u_pos, Block::RedstoneBlock);
+        // 1. Mutate `base_grid` IN PLACE to level 15 & recompute using pre-built DustGraph!
+        let saved_u = if matches!(u_kind, JitNodeKind::RedstoneBlock) {
+            base_grid.insert(u_pos, Block::RedstoneBlock)
         } else {
-            set_block_emitter_level(&mut g15, u_pos, 15);
-        }
-        recompute_all_dust_v(&mut g15, rules);
-
-        let g10 = if is_analog_src {
-            let mut g = base_grid.clone();
-            set_block_emitter_level(&mut g, u_pos, 10);
-            recompute_all_dust_v(&mut g, rules);
-            Some(g)
-        } else {
+            set_block_emitter_level(&mut base_grid, u_pos, 15);
             None
         };
+        dust_changed.clear();
+        dust_graph.recompute(&mut base_grid, rules, &mut dust_changed);
+
+        // Collect ONLY candidate receivers near `u_pos` or near energized dust!
+        cand_epoch = cand_epoch.wrapping_add(1);
+        cand_list.clear();
+        collect_near_nodes(u_pos, &pos_to_node, cand_epoch, &mut cand_seen, &mut cand_list);
+        for &dp in &dust_changed {
+            collect_near_nodes(dp, &pos_to_node, cand_epoch, &mut cand_seen, &mut cand_list);
+        }
+        cand_list.sort_unstable();
+
+        // Probe level-15 response for dust outputs & candidate nodes
+        p15_dust_vals.clear();
+        for &dpos in dust_output_edges.keys() {
+            let p15 = match base_grid.get(&dpos) {
+                Some(Block::Dust { power, .. }) => *power,
+                _ => 0,
+            };
+            if p15 > 0 {
+                p15_dust_vals.push((dpos, p15));
+            }
+        }
+
+        // Capture candidate level-15 responses BEFORE any analog level-10 probe!
+        let mut cand_hits: Vec<(usize, u8, u8, bool, bool)> = Vec::new();
+        for &v_idx in &cand_list {
+            let v_pos = nodes[v_idx].pos;
+            let orig_v = match circuit.blocks.get(&v_pos) {
+                Some(b) => b,
+                None => continue,
+            };
+            match orig_v {
+                Block::Repeater { facing, .. } => {
+                    let r15 = diode_rear_signal_v(&base_grid, v_pos, *facing, rules);
+                    let lk = repeater_is_locked_v(&base_grid, v_pos, *facing, rules);
+                    if r15 > 0 || lk {
+                        cand_hits.push((v_idx, r15, 0, lk, false));
+                    }
+                }
+                Block::Comparator { facing, .. } => {
+                    let r15 = comparator_rear_signal_v(&base_grid, v_pos, *facing, rules);
+                    let s15 = comparator_side_signal_v(&base_grid, v_pos, *facing, rules);
+                    if r15 > 0 || s15 > 0 {
+                        cand_hits.push((v_idx, r15, s15, false, false));
+                    }
+                }
+                Block::Torch { attached, .. } => {
+                    if torch_support_powered_v(&base_grid, v_pos, *attached, rules) {
+                        cand_hits.push((v_idx, 15, 0, false, false));
+                    }
+                }
+                Block::Lamp { .. } | Block::CopperBulb { .. } => {
+                    let p15 = component_power_v(&base_grid, v_pos, None, rules);
+                    if p15 > 0 {
+                        cand_hits.push((v_idx, p15, 0, false, false));
+                    }
+                }
+                Block::Observer { facing, .. } => {
+                    let watched = v_pos.offset(*facing);
+                    let direct_watch = watched == u_pos;
+                    let dust_watched = matches!(base_grid.get(&watched), Some(Block::Dust { power, .. }) if *power > 0);
+                    if direct_watch || dust_watched {
+                        cand_hits.push((v_idx, 15, 0, false, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. If analog source AND anything responded, probe level 10 IN PLACE!
+        let did_probe_10 = is_analog_src && (!cand_hits.is_empty() || !p15_dust_vals.is_empty());
+        if did_probe_10 {
+            set_block_emitter_level(&mut base_grid, u_pos, 10);
+            dust_changed_10.clear();
+            dust_graph.recompute(&mut base_grid, rules, &mut dust_changed_10);
+        }
 
         let classify_edge = |p15: u8, p10_opt: Option<u8>| -> (u8, bool) {
             if let Some(p10) = p10_opt {
@@ -348,28 +1373,23 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
             }
         };
 
-        // Check dust output probes
-        for (&dpos, list) in &mut dust_output_edges {
-            let p15 = match g15.get(&dpos) {
-                Some(Block::Dust { power, .. }) => *power,
-                _ => 0,
-            };
-            if p15 > 0 {
-                let p10 = g10.as_ref().map(|g| match g.get(&dpos) {
+        for &(dpos, p15) in &p15_dust_vals {
+            let p10 = if did_probe_10 {
+                Some(match base_grid.get(&dpos) {
                     Some(Block::Dust { power, .. }) => *power,
                     _ => 0,
-                });
-                let (atten, force_15) = classify_edge(p15, p10);
+                })
+            } else {
+                None
+            };
+            let (atten, force_15) = classify_edge(p15, p10);
+            if let Some(list) = dust_output_edges.get_mut(&dpos) {
                 list.push((u_idx as u32, atten, force_15));
             }
         }
 
-        // Check every receiver node `v`!
-        let mut connected_dsts: Vec<u32> = Vec::new();
-        for v_idx in 0..nodes.len() {
-            if v_idx == u_idx {
-                continue;
-            }
+        let mut connected_dsts: Vec<u32> = Vec::with_capacity(cand_hits.len());
+        for &(v_idx, r15, s15, lk, obs_watch) in &cand_hits {
             let v_pos = nodes[v_idx].pos;
             let orig_v = match circuit.blocks.get(&v_pos) {
                 Some(b) => b,
@@ -379,9 +1399,12 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
 
             match orig_v {
                 Block::Repeater { facing, .. } => {
-                    let r15 = diode_rear_signal_v(&g15, v_pos, *facing, rules);
                     if r15 > 0 {
-                        let r10 = g10.as_ref().map(|g| diode_rear_signal_v(g, v_pos, *facing, rules));
+                        let r10 = if did_probe_10 {
+                            Some(diode_rear_signal_v(&base_grid, v_pos, *facing, rules))
+                        } else {
+                            None
+                        };
                         let (atten, force_15) = classify_edge(r15, r10);
                         nodes[v_idx].rear_edges.push(CompiledEdge {
                             src: u_idx as u32,
@@ -393,7 +1416,7 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
                         edge_count += 1;
                         linked = true;
                     }
-                    if repeater_is_locked_v(&g15, v_pos, *facing, rules) {
+                    if lk {
                         nodes[v_idx].lock_edges.push(CompiledEdge {
                             src: u_idx as u32,
                             dst: v_idx as u32,
@@ -406,12 +1429,13 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
                     }
                 }
                 Block::Comparator { facing, .. } => {
-                    // Check direct rear & through-solid container override!
-                    let r15 = comparator_rear_signal_v(&g15, v_pos, *facing, rules);
                     if r15 > 0 {
-                        let r10 = g10.as_ref().map(|g| comparator_rear_signal_v(g, v_pos, *facing, rules));
+                        let r10 = if did_probe_10 {
+                            Some(comparator_rear_signal_v(&base_grid, v_pos, *facing, rules))
+                        } else {
+                            None
+                        };
                         let (atten, force_15) = classify_edge(r15, r10);
-                        // Detect if `v` has a container behind a solid block and `u` powers that solid block!
                         let rear_pos = v_pos.offset(facing.opposite());
                         let behind_pos = rear_pos.offset(facing.opposite());
                         let has_behind_container = get_block(&circuit.blocks, rear_pos).is_conductor_in(rules)
@@ -436,9 +1460,12 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
                         edge_count += 1;
                         linked = true;
                     }
-                    let s15 = comparator_side_signal_v(&g15, v_pos, *facing, rules);
                     if s15 > 0 {
-                        let s10 = g10.as_ref().map(|g| comparator_side_signal_v(g, v_pos, *facing, rules));
+                        let s10 = if did_probe_10 {
+                            Some(comparator_side_signal_v(&base_grid, v_pos, *facing, rules))
+                        } else {
+                            None
+                        };
                         let (atten, force_15) = classify_edge(s15, s10);
                         nodes[v_idx].side_edges.push(CompiledEdge {
                             src: u_idx as u32,
@@ -451,48 +1478,38 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
                         linked = true;
                     }
                 }
-                Block::Torch { attached, .. } => {
-                    if torch_support_powered_v(&g15, v_pos, *attached, rules) {
-                        nodes[v_idx].rear_edges.push(CompiledEdge {
-                            src: u_idx as u32,
-                            dst: v_idx as u32,
-                            role: EdgeRole::Support,
-                            atten: 0,
-                            force_15: false,
-                        });
-                        edge_count += 1;
-                        linked = true;
-                    }
+                Block::Torch { .. } => {
+                    nodes[v_idx].rear_edges.push(CompiledEdge {
+                        src: u_idx as u32,
+                        dst: v_idx as u32,
+                        role: EdgeRole::Support,
+                        atten: 0,
+                        force_15: false,
+                    });
+                    edge_count += 1;
+                    linked = true;
                 }
                 Block::Lamp { .. } | Block::CopperBulb { .. } => {
-                    let p15 = component_power_v(&g15, v_pos, None, rules);
-                    if p15 > 0 {
-                        nodes[v_idx].rear_edges.push(CompiledEdge {
-                            src: u_idx as u32,
-                            dst: v_idx as u32,
-                            role: EdgeRole::Power,
-                            atten: 15u8.saturating_sub(p15),
-                            force_15: false,
-                        });
-                        edge_count += 1;
-                        linked = true;
-                    }
+                    nodes[v_idx].rear_edges.push(CompiledEdge {
+                        src: u_idx as u32,
+                        dst: v_idx as u32,
+                        role: EdgeRole::Power,
+                        atten: 15u8.saturating_sub(r15),
+                        force_15: false,
+                    });
+                    edge_count += 1;
+                    linked = true;
                 }
-                Block::Observer { facing, .. } => {
-                    let watched = v_pos.offset(*facing);
-                    let direct_watch = watched == u_pos;
-                    let dust_watched = matches!(g15.get(&watched), Some(Block::Dust { power, .. }) if *power > 0);
-                    if direct_watch || dust_watched {
-                        nodes[v_idx].rear_edges.push(CompiledEdge {
-                            src: u_idx as u32,
-                            dst: v_idx as u32,
-                            role: EdgeRole::WatchBlockState,
-                            atten: 0,
-                            force_15: false,
-                        });
-                        edge_count += 1;
-                        linked = true;
-                    }
+                Block::Observer { .. } if obs_watch => {
+                    nodes[v_idx].rear_edges.push(CompiledEdge {
+                        src: u_idx as u32,
+                        dst: v_idx as u32,
+                        role: EdgeRole::WatchBlockState,
+                        atten: 0,
+                        force_15: false,
+                    });
+                    edge_count += 1;
+                    linked = true;
                 }
                 _ => {}
             }
@@ -502,6 +1519,26 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
             }
         }
         nodes[u_idx].out_neighbors = connected_dsts;
+
+        // 3. Restore `base_grid` IN PLACE back to zeroed baseline!
+        if let Some(prev_blk) = saved_u {
+            base_grid.insert(u_pos, prev_blk);
+        } else {
+            set_block_emitter_level(&mut base_grid, u_pos, 0);
+        }
+        for &dp in &dust_changed {
+            if let Some(Block::Dust { power, .. }) = base_grid.get_mut(&dp) {
+                *power = 0;
+            }
+        }
+        if did_probe_10 {
+            for &dp in &dust_changed_10 {
+                if let Some(Block::Dust { power, .. }) = base_grid.get_mut(&dp) {
+                    *power = 0;
+                }
+            }
+        }
+        dust_graph.reset_powers();
     }
 
     // Also link Lamp -> Observer if an Observer directly watches a Lamp!
@@ -552,6 +1589,9 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
         output_ports.push((out.name.clone(), reader, out.kind));
     }
 
+    // Build L1-register BitJit64 program when circuit is pure digital & fits in 64 nodes!
+    let bit64 = build_bit64_program(&nodes, rules);
+
     CompileOutcome {
         compiled: Some(CompiledCircuit {
             name: circuit.name.clone(),
@@ -563,14 +1603,2403 @@ pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileO
             original_blocks: circuit.blocks.len(),
             collapsed_dust_count,
             edge_count,
+            bit64,
         }),
         reason: "compiled static signal graph".into(),
     }
 }
 
+/// Synthesize an optional zero-loop `ShiftBitPlan` for `prog` when eligible
+/// (no locking, no observers, no copper bulbs, <= 8 pos & <= 8 neg edge bit-shifts!).
+fn try_synthesize_shift_plan(prog: &BitJitProgram) -> Option<ShiftBitPlan> {
+    if prog.has_locking || prog.has_any_observer || prog.has_any_bulb {
+        return None;
+    }
+    let mut pos_shifts = [(0u8, 0u64); 8];
+    let mut neg_shifts = [(0u8, 0u64); 8];
+    let mut pos_count = 0usize;
+    let mut neg_count = 0usize;
+    for v in 0..prog.n {
+        let mut rm = prog.rear_mask[v];
+        let vbit = 1u64 << v;
+        while rm != 0 {
+            let u = rm.trailing_zeros() as usize;
+            rm &= rm - 1;
+            let delta = (v as i8) - (u as i8);
+            if delta >= 0 {
+                let d = delta as u8;
+                let mut found = false;
+                for k in 0..pos_count {
+                    if pos_shifts[k].0 == d {
+                        pos_shifts[k].1 |= vbit;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if pos_count >= 8 {
+                        return None;
+                    }
+                    pos_shifts[pos_count] = (d, vbit);
+                    pos_count += 1;
+                }
+            } else {
+                let d = (-delta) as u8;
+                let mut found = false;
+                for k in 0..neg_count {
+                    if neg_shifts[k].0 == d {
+                        neg_shifts[k].1 |= vbit;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if neg_count >= 8 {
+                        return None;
+                    }
+                    neg_shifts[neg_count] = (d, vbit);
+                    neg_count += 1;
+                }
+            }
+        }
+    }
+    let mut rep_delay_mask = [0u64; 4];
+    let mut active_delay_bits = 0u8;
+    let mut rm = prog.rep_mask;
+    while rm != 0 {
+        let i = rm.trailing_zeros() as usize;
+        rm &= rm - 1;
+        let d = match prog.delay[i] {
+            2 => 0,
+            4 => 1,
+            6 => 2,
+            8 => 3,
+            _ => return None,
+        };
+        rep_delay_mask[d] |= 1u64 << i;
+        active_delay_bits |= 1u8 << d;
+    }
+    let fast_d2_ring = prog.into_diode_mask == 0
+        && active_delay_bits <= 1
+        && !prog.has_any_torch
+        && prog.off_emitter_mask == 0;
+    Some(ShiftBitPlan {
+        pos_count: pos_count as u8,
+        neg_count: neg_count as u8,
+        pos_shifts,
+        neg_shifts,
+        rep_delay_mask,
+        active_delay_bits,
+        fast_d2_ring,
+    })
+}
+
+fn build_bit64_program(nodes: &[JitNode], rules: VersionRules) -> Option<BitJitProgram> {
+    let n = nodes.len();
+    if n == 0 || n > 64 {
+        return None;
+    }
+    // Check digital eligibility first
+    for nd in nodes {
+        if matches!(nd.kind, JitNodeKind::Comparator { .. } | JitNodeKind::Container { .. }) {
+            return None;
+        }
+    }
+
+    // DFS chain-numbering permutation (`orig_to_bit`): keeps pipelines & chains at constant delta = +1!
+    let mut orig_to_bit = [0u8; 64];
+    let mut visited = [false; 64];
+    let mut next_bit = 0usize;
+    let mut in_deg = [0u8; 64];
+    for (i, nd) in nodes.iter().enumerate() {
+        in_deg[i] = nd.rear_edges.len().min(255) as u8;
+    }
+    // Seed DFS from in-degree 0 roots first, then any remaining nodes
+    for pass in 0..2 {
+        for start in 0..n {
+            if visited[start] || (pass == 0 && in_deg[start] != 0) {
+                continue;
+            }
+            let mut cur = start;
+            loop {
+                visited[cur] = true;
+                orig_to_bit[cur] = next_bit as u8;
+                next_bit += 1;
+                // Follow an unvisited single-input successor to maximize `delta = +1` chains!
+                let mut next_u = None;
+                for &dst in &nodes[cur].out_neighbors {
+                    let di = dst as usize;
+                    if di < n && !visited[di] && in_deg[di] <= 1 {
+                        next_u = Some(di);
+                        break;
+                    }
+                }
+                if next_u.is_none() {
+                    for &dst in &nodes[cur].out_neighbors {
+                        let di = dst as usize;
+                        if di < n && !visited[di] {
+                            next_u = Some(di);
+                            break;
+                        }
+                    }
+                }
+                match next_u {
+                    Some(nu) => cur = nu,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let mut prog = BitJitProgram {
+        n,
+        orig_to_bit,
+        init_out_bits: 0,
+        init_state_bits: 0,
+        kind: [0; 64],
+        delay: [0; 64],
+        into_diode_mask: 0,
+        rep_mask: 0,
+        torch_mask: 0,
+        lamp_mask: 0,
+        bulb_mask: 0,
+        obs_mask: 0,
+        off_emitter_mask: 0,
+        reactive_mask: 0,
+        rear_mask: [0; 64],
+        lock_mask: [0; 64],
+        out_mask: [0; 64],
+        has_locking: false,
+        has_any_observer: false,
+        has_any_torch: false,
+        has_any_lamp: false,
+        has_any_bulb: false,
+        shift_plan: None,
+    };
+    let mut any_lock = false;
+    for (orig_i, nd) in nodes.iter().enumerate() {
+        let i = orig_to_bit[orig_i] as usize;
+        let bit = 1u64 << i;
+        match nd.kind {
+            JitNodeKind::Lever => {
+                prog.kind[i] = BK_LEVER;
+                if nd.init_out > 0 {
+                    prog.init_out_bits |= bit;
+                }
+            }
+            JitNodeKind::Button { duration_gt } => {
+                prog.kind[i] = BK_BUTTON;
+                prog.delay[i] = duration_gt;
+                prog.off_emitter_mask |= bit;
+                if nd.init_out > 0 {
+                    prog.init_out_bits |= bit;
+                }
+            }
+            JitNodeKind::RedstoneBlock => {
+                prog.kind[i] = BK_REDSTONE_BLOCK;
+                prog.init_out_bits |= bit;
+            }
+            JitNodeKind::Repeater { delay_gt, into_diode } => {
+                prog.kind[i] = BK_REPEATER;
+                prog.delay[i] = delay_gt;
+                prog.rep_mask |= bit;
+                if into_diode {
+                    prog.into_diode_mask |= bit;
+                }
+                if nd.init_out > 0 {
+                    prog.init_out_bits |= bit;
+                }
+                if (nd.init_state & 2) != 0 {
+                    prog.init_state_bits |= bit;
+                }
+            }
+            JitNodeKind::Torch => {
+                prog.kind[i] = BK_TORCH;
+                prog.torch_mask |= bit;
+                if nd.init_out > 0 {
+                    prog.init_out_bits |= bit;
+                }
+            }
+            JitNodeKind::Observer => {
+                prog.kind[i] = BK_OBSERVER;
+                prog.obs_mask |= bit;
+                prog.off_emitter_mask |= bit;
+                if nd.init_out > 0 {
+                    prog.init_out_bits |= bit;
+                }
+            }
+            JitNodeKind::Lamp => {
+                prog.kind[i] = BK_LAMP;
+                prog.lamp_mask |= bit;
+                if (nd.init_state & 1) != 0 {
+                    prog.init_state_bits |= bit;
+                }
+            }
+            JitNodeKind::CopperBulb => {
+                prog.kind[i] = BK_COPPER_BULB;
+                prog.bulb_mask |= bit;
+                if (nd.init_state & 1) != 0 {
+                    prog.init_out_bits |= bit;
+                }
+                if (nd.init_state & 2) != 0 {
+                    prog.init_state_bits |= bit;
+                }
+            }
+            JitNodeKind::Comparator { .. } | JitNodeKind::Container { .. } => {
+                return None;
+            }
+        }
+        let mut rmask = 0u64;
+        for e in &nd.rear_edges {
+            if e.force_15 || e.atten < 15 {
+                let sbit = orig_to_bit[e.src as usize] as usize;
+                rmask |= 1u64 << sbit;
+            }
+        }
+        prog.rear_mask[i] = rmask;
+        let mut lmask = 0u64;
+        for e in &nd.lock_edges {
+            let sbit = orig_to_bit[e.src as usize] as usize;
+            lmask |= 1u64 << sbit;
+        }
+        if lmask != 0 {
+            any_lock = true;
+        }
+        prog.lock_mask[i] = lmask;
+        let mut omask = 0u64;
+        for &dst in &nd.out_neighbors {
+            let dbit = orig_to_bit[dst as usize] as usize;
+            omask |= 1u64 << dbit;
+        }
+        prog.out_mask[i] = omask;
+    }
+    prog.reactive_mask = prog.rep_mask | prog.torch_mask | prog.lamp_mask | prog.bulb_mask | prog.obs_mask;
+    prog.has_locking = rules.repeater_locking && any_lock;
+    prog.has_any_observer = rules.has_observers && prog.obs_mask != 0;
+    prog.has_any_torch = prog.torch_mask != 0;
+    prog.has_any_lamp = prog.lamp_mask != 0;
+    prog.has_any_bulb = prog.bulb_mask != 0;
+    prog.shift_plan = try_synthesize_shift_plan(&prog);
+    Some(prog)
+}
+
+// ============================================================================
+// Zero-Allocation Direct Stack Compiler (`compile_bit64_direct`)
+// ============================================================================
+// Compiles pure static digital circuits (`<= 64` active nodes, `<= 255` dust cells,
+// `<= 16` digital I/O ports) directly into `DirectBit64Circuit` over a stack-allocated
+// flat `u32` 3D voxel grid — ZERO `BTreeMap::clone`, ZERO `HashMap`/SipHash, ZERO `Vec<JitNode>`!
+// Uses exact bit-parallel 14-hop `u64` reachability propagation over the directed dust graph
+// to match `mechanics.rs` 100.000% bit-exact across all 8 Minecraft editions/versions!
+
+const CT_AIR: u32 = 0;
+const CT_STATIC: u32 = 1;
+const CT_DUST: u32 = 2;
+const CT_LEVER: u32 = 3;
+const CT_BUTTON: u32 = 4;
+const CT_RBLOCK: u32 = 5;
+const CT_REPEATER: u32 = 6;
+const CT_TORCH: u32 = 7;
+const CT_OBSERVER: u32 = 8;
+const CT_LAMP: u32 = 9;
+
+const CF_COND: u32 = 1 << 5;
+const CF_CUTS: u32 = 1 << 6;
+const CF_STURDY: u32 = 1 << 7;
+const CF_DOWN_DUST: u32 = 1 << 8;
+const CF_CONNECTS_ALL: u32 = 1 << 9;
+const CF_DOT: u32 = 1 << 10;
+
+#[inline(always)]
+const fn dir_to_code(d: Dir) -> u32 {
+    match d {
+        Dir::North => 0,
+        Dir::East => 1,
+        Dir::South => 2,
+        Dir::West => 3,
+        Dir::Up => 4,
+        Dir::Down => 5,
+    }
+}
+
+#[inline(always)]
+const fn opp_code(d: u32) -> u32 {
+    if d < 4 { d ^ 2 } else { d ^ 1 }
+}
+
+#[inline(always)]
+const fn cell_tag(c: u32) -> u32 {
+    c & 0x1F
+}
+
+#[inline(always)]
+const fn cell_dir(c: u32) -> u32 {
+    (c >> 11) & 7
+}
+
+#[inline(always)]
+const fn cell_dust_mask(c: u32) -> u32 {
+    (c >> 14) & 0xF
+}
+
+#[inline(always)]
+const fn cell_id(c: u32) -> usize {
+    ((c >> 18) & 0xFF) as usize
+}
+
+#[inline(always)]
+const fn cell_connects_to_dust(side_cell: u32, dir_from_dust: u32) -> bool {
+    if (side_cell & CF_CONNECTS_ALL) != 0 {
+        return true;
+    }
+    let tag = cell_tag(side_cell);
+    if tag == CT_REPEATER {
+        let f = cell_dir(side_cell);
+        f == dir_from_dust || f == (dir_from_dust ^ 2)
+    } else if tag == CT_OBSERVER {
+        cell_dir(side_cell) == dir_from_dust
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn direct_strong_mask(grid: &[u32], cidx: usize, deltas: &[isize; 6]) -> u64 {
+    if (grid[cidx] & CF_COND) == 0 {
+        return 0;
+    }
+    let mut m = 0u64;
+    for d in 0..6usize {
+        let ncell = grid[(cidx as isize + deltas[d]) as usize];
+        let tag = cell_tag(ncell);
+        if tag < CT_LEVER || tag == CT_RBLOCK || tag == CT_LAMP {
+            continue;
+        }
+        let toward = opp_code(d as u32);
+        let emits = match tag {
+            CT_REPEATER => cell_dir(ncell) == toward,
+            CT_OBSERVER => opp_code(cell_dir(ncell)) == toward,
+            CT_TORCH => toward == 4, // Dir::Up (torch sits directly below conductor)
+            CT_LEVER | CT_BUTTON => cell_dir(ncell) == toward,
+            _ => false,
+        };
+        if emits {
+            m |= 1u64 << (cell_id(ncell) & 63);
+        }
+    }
+    m
+}
+
+#[inline(always)]
+fn direct_weak_mask(grid: &[u32], reach: &[u64; 256], cidx: usize, deltas: &[isize; 6]) -> u64 {
+    if (grid[cidx] & CF_COND) == 0 {
+        return 0;
+    }
+    let mut m = direct_strong_mask(grid, cidx, deltas);
+    let up_cell = grid[(cidx as isize + deltas[4]) as usize];
+    if cell_tag(up_cell) == CT_DUST {
+        m |= reach[cell_id(up_cell) & 255];
+    }
+    for d in 0..4usize {
+        let ncell = grid[(cidx as isize + deltas[d]) as usize];
+        if cell_tag(ncell) == CT_DUST {
+            let opp_bit = 1u32 << (d ^ 2);
+            if (cell_dust_mask(ncell) & opp_bit) != 0 {
+                m |= reach[cell_id(ncell) & 255];
+            }
+        }
+    }
+    m
+}
+
+#[inline(always)]
+fn direct_component_mask(grid: &[u32], reach: &[u64; 256], idx: usize, deltas: &[isize; 6]) -> u64 {
+    let mut m = 0u64;
+    for d in 0..6usize {
+        let nidx = (idx as isize + deltas[d]) as usize;
+        let ncell = grid[nidx];
+        let tag = cell_tag(ncell);
+        if tag == CT_AIR {
+            continue;
+        }
+        let opp = opp_code(d as u32);
+        match tag {
+            CT_RBLOCK | CT_LEVER | CT_BUTTON => {
+                m |= 1u64 << (cell_id(ncell) & 63);
+            }
+            CT_TORCH => {
+                if cell_dir(ncell) != opp {
+                    m |= 1u64 << (cell_id(ncell) & 63);
+                }
+            }
+            CT_REPEATER => {
+                if cell_dir(ncell) == opp {
+                    m |= 1u64 << (cell_id(ncell) & 63);
+                }
+            }
+            CT_OBSERVER => {
+                if opp_code(cell_dir(ncell)) == opp {
+                    m |= 1u64 << (cell_id(ncell) & 63);
+                }
+            }
+            CT_DUST => {
+                if d == 4 {
+                    m |= reach[cell_id(ncell) & 255];
+                } else if d < 4 && (cell_dust_mask(ncell) & (1u32 << (d ^ 2))) != 0 {
+                    m |= reach[cell_id(ncell) & 255];
+                }
+            }
+            _ => {
+                if (ncell & CF_COND) != 0 {
+                    m |= direct_weak_mask(grid, reach, nidx, deltas);
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Compile a pure static digital circuit directly into `DirectBit64Circuit` with zero heap allocations
+/// (stack `[u32; 1024]` grid for circuits with padded volume <= 1024, tiny `Vec<u32>` up to 8192).
+/// Returns `None` for analog, CopperBulb, >64-node, >255-dust, or dynamic circuits so caller falls back cleanly!
+pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectBit64Circuit> {
+    if !circuit.entities.is_empty()
+        || circuit.blocks.is_empty()
+        || circuit.inputs.len() > 16
+        || circuit.outputs.len() > 16
+    {
+        return None;
+    }
+    for inp in &circuit.inputs {
+        if inp.kind != PortKind::Digital {
+            return None;
+        }
+    }
+    for out in &circuit.outputs {
+        if out.kind != PortKind::Digital {
+            return None;
+        }
+    }
+
+    let rules = version.rules();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut min_z = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut max_z = i32::MIN;
+
+    for (&p, _) in &circuit.blocks {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        min_z = min_z.min(p.z);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+        max_z = max_z.max(p.z);
+    }
+    for p in &circuit.inputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+    for p in &circuit.outputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+
+    // Pad by 1 voxel in all 6 directions so every 1-hop & diagonal neighbor of any block/port is in-bounds!
+    min_x -= 1;
+    min_y -= 1;
+    min_z -= 1;
+    max_x += 1;
+    max_y += 1;
+    max_z += 1;
+
+    let sx = (max_x - min_x + 1) as usize;
+    let sy = (max_y - min_y + 1) as usize;
+    let sz = (max_z - min_z + 1) as usize;
+    let stride_y = sx.checked_mul(sz)?;
+    let vol = stride_y.checked_mul(sy)?;
+    if vol > 8192 {
+        return None;
+    }
+
+    let mut small_grid = [0u32; 256];
+    let mut med_grid: [u32; 1024];
+    let mut heap_grid: Vec<u32>;
+    let grid: &mut [u32] = if vol <= 256 {
+        &mut small_grid[..vol]
+    } else if vol <= 1024 {
+        med_grid = [0u32; 1024];
+        &mut med_grid[..vol]
+    } else {
+        heap_grid = vec![0u32; vol];
+        &mut heap_grid[..vol]
+    };
+
+    let deltas: [isize; 6] = [
+        -(sx as isize),        // 0: North (-Z)
+        1,                     // 1: East (+X)
+        sx as isize,           // 2: South (+Z)
+        -1,                    // 3: West (-X)
+        stride_y as isize,     // 4: Up (+Y)
+        -(stride_y as isize),  // 5: Down (-Y)
+    ];
+
+    let mut orig_to_bit = [0u8; 64];
+    for i in 0..64 {
+        orig_to_bit[i] = i as u8;
+    }
+    let mut prog = BitJitProgram {
+        n: 0,
+        orig_to_bit,
+        init_out_bits: 0,
+        init_state_bits: 0,
+        kind: [0; 64],
+        delay: [0; 64],
+        into_diode_mask: 0,
+        rep_mask: 0,
+        torch_mask: 0,
+        lamp_mask: 0,
+        bulb_mask: 0,
+        obs_mask: 0,
+        off_emitter_mask: 0,
+        reactive_mask: 0,
+        rear_mask: [0; 64],
+        lock_mask: [0; 64],
+        out_mask: [0; 64],
+        has_locking: false,
+        has_any_observer: false,
+        has_any_torch: false,
+        has_any_lamp: false,
+        has_any_bulb: false,
+        shift_plan: None,
+    };
+
+    let mut node_grid_idx = [0usize; 64];
+    let mut dust_grid_idx = [0usize; 256];
+    let mut n_nodes = 0usize;
+    let mut n_dust = 0usize;
+
+    for (&p, blk) in &circuit.blocks {
+        let idx = ((p.y - min_y) as usize) * stride_y
+            + ((p.z - min_z) as usize) * sx
+            + ((p.x - min_x) as usize);
+
+        let mut flags = 0u32;
+        if blk.is_conductor_in(rules) {
+            flags |= CF_COND;
+        }
+        if blk.cuts_dust_in(rules) {
+            flags |= CF_CUTS;
+        }
+        if blk.has_sturdy_top_in(rules) {
+            flags |= CF_STURDY;
+        }
+        if blk.allows_downward_dust_in(rules) {
+            flags |= CF_DOWN_DUST;
+        }
+
+        let cell = match blk {
+            Block::Air => continue,
+            Block::Solid { .. }
+            | Block::Glass
+            | Block::TopSlab
+            | Block::Glowstone
+            | Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::Slime
+            | Block::Honey => CT_STATIC | flags | (0xFF << 18),
+            Block::Target { power: 0 } => CT_STATIC | flags | CF_CONNECTS_ALL | (0xFF << 18),
+            Block::Dust { dot, .. } => {
+                if n_dust >= 255 {
+                    return None;
+                }
+                let did = n_dust;
+                n_dust += 1;
+                dust_grid_idx[did] = idx;
+                let dot_f = if *dot && rules.dust_dot_toggle { CF_DOT } else { 0 };
+                CT_DUST | flags | CF_CONNECTS_ALL | dot_f | ((did as u32) << 18)
+            }
+            Block::Lever { attached, powered } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_LEVER;
+                if *powered {
+                    prog.init_out_bits |= 1u64 << nid;
+                }
+                CT_LEVER | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::Button { attached, wood, powered } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_BUTTON;
+                prog.delay[nid] = if *wood { 30 } else { 20 };
+                prog.off_emitter_mask |= 1u64 << nid;
+                if *powered {
+                    prog.init_out_bits |= 1u64 << nid;
+                }
+                CT_BUTTON | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::RedstoneBlock => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_REDSTONE_BLOCK;
+                prog.init_out_bits |= 1u64 << nid;
+                CT_RBLOCK | flags | CF_CONNECTS_ALL | ((nid as u32) << 18)
+            }
+            Block::Repeater {
+                facing,
+                delay,
+                powered,
+                locked,
+            } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                let bit = 1u64 << nid;
+                prog.kind[nid] = BK_REPEATER;
+                prog.delay[nid] = (*delay).clamp(1, 4) * 2;
+                prog.rep_mask |= bit;
+                if *powered {
+                    prog.init_out_bits |= bit;
+                }
+                if *locked {
+                    prog.init_state_bits |= bit;
+                }
+                CT_REPEATER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
+            }
+            Block::Torch { attached, lit } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                let bit = 1u64 << nid;
+                prog.kind[nid] = BK_TORCH;
+                prog.torch_mask |= bit;
+                if *lit {
+                    prog.init_out_bits |= bit;
+                }
+                CT_TORCH | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::Observer { facing, powered } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                let bit = 1u64 << nid;
+                prog.kind[nid] = BK_OBSERVER;
+                prog.obs_mask |= bit;
+                prog.off_emitter_mask |= bit;
+                if *powered {
+                    prog.init_out_bits |= bit;
+                }
+                CT_OBSERVER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
+            }
+            Block::Lamp { lit } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                let bit = 1u64 << nid;
+                prog.kind[nid] = BK_LAMP;
+                prog.lamp_mask |= bit;
+                if *lit {
+                    prog.init_state_bits |= bit;
+                }
+                CT_LAMP | flags | ((nid as u32) << 18)
+            }
+            _ => return None,
+        };
+        grid[idx] = cell;
+    }
+
+    if n_nodes == 0 {
+        return None;
+    }
+    prog.n = n_nodes;
+
+    // 1. Precompute dust pointing masks + incoming dust neighbor graph + direct external sources (`reach_0`)!
+    let mut dust_in_cnt = [0u8; 256];
+    let mut dust_in_src = [[0u8; 12]; 256];
+    let mut reach = [0u64; 256];
+    let climb_transparent = rules.dust_climb_transparent_bends;
+
+    for d_i in 0..n_dust {
+        let idx = dust_grid_idx[d_i];
+        let cell = grid[idx];
+        let above_cuts = (grid[(idx as isize + deltas[4]) as usize] & CF_CUTS) != 0;
+
+        // Pointing mask (N=1, E=2, S=4, W=8) + incoming dust neighbors
+        let mut pmask = 0u32;
+        let mut in_len = 0usize;
+        for dir in 0..4usize {
+            let side_idx = (idx as isize + deltas[dir]) as usize;
+            let side_cell = grid[side_idx];
+            let side_tag = cell_tag(side_cell);
+
+            if side_tag == CT_DUST {
+                dust_in_src[d_i][in_len] = cell_id(side_cell) as u8;
+                in_len += 1;
+            }
+            let up_cell = grid[(side_idx as isize + deltas[4]) as usize];
+            let up_is_dust = cell_tag(up_cell) == CT_DUST;
+            if !above_cuts && (side_cell & CF_DOWN_DUST) != 0 && up_is_dust {
+                dust_in_src[d_i][in_len] = cell_id(up_cell) as u8;
+                in_len += 1;
+            }
+            let down_cell = grid[(side_idx as isize + deltas[5]) as usize];
+            let down_is_dust = cell_tag(down_cell) == CT_DUST;
+            if (side_cell & CF_CUTS) == 0 && down_is_dust {
+                dust_in_src[d_i][in_len] = cell_id(down_cell) as u8;
+                in_len += 1;
+            }
+
+            let can_climb_up = if climb_transparent {
+                (side_cell & CF_STURDY) != 0
+            } else {
+                (side_cell & CF_COND) != 0
+            };
+            let connected = if !above_cuts && can_climb_up && up_is_dust {
+                true
+            } else if cell_connects_to_dust(side_cell, dir as u32) {
+                true
+            } else {
+                (side_cell & CF_CUTS) == 0 && down_is_dust
+            };
+            if connected {
+                pmask |= 1u32 << dir;
+            }
+        }
+        let final_mask = if pmask == 0 {
+            if (cell & CF_DOT) != 0 { 0 } else { 0b1111 }
+        } else if pmask.count_ones() == 1 {
+            pmask | match pmask {
+                1 => 4,
+                2 => 8,
+                4 => 1,
+                8 => 2,
+                _ => 0,
+            }
+        } else {
+            pmask
+        };
+        grid[idx] = cell | (final_mask << 14);
+        dust_in_cnt[d_i] = in_len as u8;
+
+        // Direct external power sources feeding dust cell `d_i` (distance 0 => power 15)
+        let mut ext = 0u64;
+        for dir in 0..6usize {
+            let nidx = (idx as isize + deltas[dir]) as usize;
+            let ncell = grid[nidx];
+            let ntag = cell_tag(ncell);
+            if ntag == CT_AIR || ntag == CT_DUST {
+                continue;
+            }
+            let opp = opp_code(dir as u32);
+            match ntag {
+                CT_RBLOCK | CT_TORCH | CT_LEVER | CT_BUTTON => {
+                    ext |= 1u64 << (cell_id(ncell) & 63);
+                }
+                CT_REPEATER => {
+                    if cell_dir(ncell) == opp {
+                        ext |= 1u64 << (cell_id(ncell) & 63);
+                    }
+                }
+                CT_OBSERVER => {
+                    if opp_code(cell_dir(ncell)) == opp {
+                        ext |= 1u64 << (cell_id(ncell) & 63);
+                    }
+                }
+                _ => {
+                    if (ncell & CF_COND) != 0 {
+                        ext |= direct_strong_mask(grid, nidx, &deltas);
+                    }
+                }
+            }
+        }
+        reach[d_i] = ext;
+    }
+
+    // 2. Exact 14-hop bit-parallel dust reachability (`15 - 14 = 1 > 0`, stops before length 15!)
+    if n_dust > 1 {
+        let mut next_reach = [0u64; 256];
+        for _hop in 0..14 {
+            let mut any_changed = false;
+            for d_i in 0..n_dust {
+                let cur = reach[d_i];
+                let mut acc = cur;
+                let cnt = dust_in_cnt[d_i] as usize;
+                let srcs = &dust_in_src[d_i];
+                for k in 0..cnt {
+                    acc |= reach[srcs[k] as usize];
+                }
+                next_reach[d_i] = acc;
+                if acc != cur {
+                    any_changed = true;
+                }
+            }
+            if !any_changed {
+                break;
+            }
+            reach[..n_dust].copy_from_slice(&next_reach[..n_dust]);
+        }
+    }
+
+    // 3. Build exact `rear_mask`, `lock_mask`, `into_diode_mask`, and transposed `out_mask`!
+    let mut any_lock = false;
+    for nid in 0..n_nodes {
+        let idx = node_grid_idx[nid];
+        let cell = grid[idx];
+        let tag = cell_tag(cell);
+        match tag {
+            CT_REPEATER => {
+                let f = cell_dir(cell);
+                let fwd_idx = (idx as isize + deltas[f as usize]) as usize;
+                if cell_tag(grid[fwd_idx]) == CT_REPEATER {
+                    prog.into_diode_mask |= 1u64 << nid;
+                }
+                let rear_idx = (idx as isize + deltas[opp_code(f) as usize]) as usize;
+                let rcell = grid[rear_idx];
+                let rtag = cell_tag(rcell);
+                let rmask = match rtag {
+                    CT_DUST => reach[cell_id(rcell) & 255],
+                    CT_RBLOCK | CT_TORCH | CT_LEVER | CT_BUTTON => 1u64 << (cell_id(rcell) & 63),
+                    CT_REPEATER if cell_dir(rcell) == f => 1u64 << (cell_id(rcell) & 63),
+                    CT_OBSERVER if opp_code(cell_dir(rcell)) == f => 1u64 << (cell_id(rcell) & 63),
+                    _ if (rcell & CF_COND) != 0 => direct_weak_mask(grid, &reach, rear_idx, &deltas),
+                    _ => 0,
+                };
+                prog.rear_mask[nid] = rmask;
+
+                if rules.repeater_locking {
+                    let mut lmask = 0u64;
+                    for side_d in [(f + 3) & 3, (f + 1) & 3] {
+                        let sidx = (idx as isize + deltas[side_d as usize]) as usize;
+                        let scell = grid[sidx];
+                        if cell_tag(scell) == CT_REPEATER && cell_dir(scell) == (side_d ^ 2) {
+                            lmask |= 1u64 << (cell_id(scell) & 63);
+                        }
+                    }
+                    if lmask != 0 {
+                        any_lock = true;
+                        prog.lock_mask[nid] = lmask;
+                    }
+                }
+            }
+            CT_TORCH => {
+                let att = cell_dir(cell);
+                let sidx = (idx as isize + deltas[att as usize]) as usize;
+                let scell = grid[sidx];
+                let stag = cell_tag(scell);
+                let rmask = match stag {
+                    CT_RBLOCK => 1u64 << (cell_id(scell) & 63),
+                    CT_OBSERVER if cell_dir(scell) == att => 1u64 << (cell_id(scell) & 63),
+                    _ if (scell & CF_COND) != 0 => direct_weak_mask(grid, &reach, sidx, &deltas),
+                    _ => 0,
+                };
+                prog.rear_mask[nid] = rmask;
+            }
+            CT_LAMP => {
+                prog.rear_mask[nid] = direct_component_mask(grid, &reach, idx, &deltas);
+            }
+            CT_OBSERVER => {
+                let f = cell_dir(cell);
+                let widx = (idx as isize + deltas[f as usize]) as usize;
+                let wcell = grid[widx];
+                let wtag = cell_tag(wcell);
+                let wmask = if wtag == CT_DUST {
+                    reach[cell_id(wcell) & 255]
+                } else if wtag >= CT_LEVER {
+                    1u64 << (cell_id(wcell) & 63)
+                } else {
+                    0
+                };
+                prog.rear_mask[nid] = wmask;
+            }
+            _ => {}
+        }
+    }
+
+    // Transpose `rear_mask` & `lock_mask` into `out_mask`!
+    for v in 0..n_nodes {
+        let vbit = 1u64 << v;
+        let mut rm = prog.rear_mask[v] | prog.lock_mask[v];
+        while rm != 0 {
+            let u = (rm.trailing_zeros() as usize) & 63;
+            rm &= rm - 1;
+            prog.out_mask[u] |= vbit;
+        }
+    }
+
+    prog.reactive_mask = prog.rep_mask | prog.torch_mask | prog.lamp_mask | prog.bulb_mask | prog.obs_mask;
+    prog.has_locking = rules.repeater_locking && any_lock;
+    prog.has_any_observer = rules.has_observers && prog.obs_mask != 0;
+    prog.has_any_torch = prog.torch_mask != 0;
+    prog.has_any_lamp = prog.lamp_mask != 0;
+    prog.has_any_bulb = false;
+    prog.shift_plan = try_synthesize_shift_plan(&prog);
+
+    // 4. Bind input & output ports directly on the flat grid!
+    let mut input_nodes = [0u8; 16];
+    for (ii, inp) in circuit.inputs.iter().enumerate() {
+        let idx = ((inp.pos.y - min_y) as usize) * stride_y
+            + ((inp.pos.z - min_z) as usize) * sx
+            + ((inp.pos.x - min_x) as usize);
+        let c = grid[idx];
+        let tag = cell_tag(c);
+        if tag != CT_LEVER && tag != CT_BUTTON {
+            return None;
+        }
+        input_nodes[ii] = cell_id(c) as u8;
+    }
+
+    let mut output_readers = [DirectOutReader::None; 16];
+    for (oi, out) in circuit.outputs.iter().enumerate() {
+        let idx = ((out.pos.y - min_y) as usize) * stride_y
+            + ((out.pos.z - min_z) as usize) * sx
+            + ((out.pos.x - min_x) as usize);
+        let c = grid[idx];
+        let tag = cell_tag(c);
+        output_readers[oi] = match tag {
+            CT_LAMP => DirectOutReader::LampLit(cell_id(c) as u8),
+            CT_LEVER | CT_BUTTON | CT_RBLOCK | CT_REPEATER | CT_TORCH | CT_OBSERVER => {
+                DirectOutReader::NodeOut(cell_id(c) as u8)
+            }
+            CT_DUST => DirectOutReader::OutMask(reach[cell_id(c) & 255]),
+            _ if (c & CF_COND) != 0 => {
+                DirectOutReader::OutMask(direct_weak_mask(grid, &reach, idx, &deltas))
+            }
+            _ => DirectOutReader::OutMask(direct_component_mask(grid, &reach, idx, &deltas)),
+        };
+    }
+
+    Some(DirectBit64Circuit {
+        prog,
+        input_nodes,
+        input_count: circuit.inputs.len(),
+        output_readers,
+        output_count: circuit.outputs.len(),
+    })
+}
+
+// ============================================================================
+// Zero-Allocation Direct Stack Analog+Digital Compiler (`compile_direct_flat64`)
+// ============================================================================
+// Handles ALL static redstone circuits (`<= 64` nodes, `<= 64` dust cells, `<= 16` I/O,
+// `<= 256` edges) INCLUDING Comparators (Compare & Subtract + through-solid 15 override),
+// Containers, CopperBulbs, Repeaters, Torches, Observers, Lamps, Levers, Buttons, and Dust
+// with ZERO heap allocations and exact L1-resident priority+FIFO Mojang tick ordering!
+
+const CT_COMPARATOR: u32 = 10;
+const CT_CONTAINER: u32 = 11;
+const CT_BULB: u32 = 12;
+
+const BK_COMPARATOR: u8 = 8;
+const BK_CONTAINER: u8 = 9;
+
+#[derive(Debug, Clone, Copy)]
+pub enum FlatOutReader {
+    None,
+    NodeOut(u8, bool),        // (nid, is_analog)
+    NodeLit(u8, bool),        // (nid, is_analog)
+    EdgeSpan(u16, u8, bool),  // (start, len, is_analog)
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectFlat64Program {
+    pub n: usize,
+    pub rules: VersionRules,
+    pub kind: [u8; 64],
+    pub delay: [u8; 64],       // Repeater delay_gt, Button duration_gt, Container max_signal
+    pub flags: [u8; 64],       // bit0 = into_diode, bit1 = comparator subtract
+    pub init_out: [u8; 64],
+    pub init_state: [u8; 64],  // Lamp: bit0=lit; Repeater: bit1=locked; CopperBulb: bit0=lit, bit1=powered
+    pub edges: [(u8, u8); 256], // (src_nid, atten)
+    pub edge_count: usize,
+    pub rear_start: [u16; 64],
+    pub rear_len: [u8; 64],
+    pub side_start: [u16; 64],
+    pub side_len: [u8; 64],
+    pub ov15_start: [u16; 64],
+    pub ov15_len: [u8; 64],
+    pub lock_mask: [u64; 64],
+    pub out_mask: [u64; 64],
+    pub obs_direct_mask: [u64; 64],
+    pub reactive_mask: u64,
+    pub has_locking: bool,
+    pub has_any_observer: bool,
+    pub has_any_torch: bool,
+    pub input_nodes: [u8; 16],
+    pub input_count: usize,
+    pub output_readers: [FlatOutReader; 16],
+    pub output_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectFlat64State {
+    pub out_val: [u8; 64],
+    pub state_val: [u8; 64],
+    pub pending_mask: [u8; 64],
+    pub wheel_mask: u32,
+    pub wheel_len: [u8; 32],
+    pub wheel: [[u16; 8]; 32], // 512B L1-resident wheel! All Mojang redstone delays are <= 30 < 32!
+    pub torch_off_count: [u8; 64],
+    pub burnout_detected: bool,
+    pub overflow: bool,
+}
+
+impl DirectFlat64Program {
+    #[inline(always)]
+    fn eval_span(&self, out_val: &[u8; 64], start: u16, len: u8) -> u8 {
+        let s = start as usize;
+        let e = s + (len as usize);
+        let mut best = 0u8;
+        let mut k = s;
+        while k < e {
+            let (src, atten) = self.edges[k & 255];
+            let v = out_val[(src as usize) & 63].saturating_sub(atten);
+            if v > best {
+                best = v;
+                if best == 15 {
+                    break;
+                }
+            }
+            k += 1;
+        }
+        best
+    }
+
+    #[inline(always)]
+    fn compute_rear(&self, out_val: &[u8; 64], i: usize) -> u8 {
+        self.eval_span(out_val, self.rear_start[i], self.rear_len[i])
+    }
+
+    #[inline(always)]
+    fn compute_comparator_desired(&self, out_val: &[u8; 64], i: usize) -> u8 {
+        let mut rear = self.eval_span(out_val, self.rear_start[i], self.rear_len[i]);
+        let ov_len = self.ov15_len[i];
+        if ov_len > 0 && self.eval_span(out_val, self.ov15_start[i], ov_len) == 15 {
+            rear = 15;
+        }
+        let side = self.eval_span(out_val, self.side_start[i], self.side_len[i]);
+        if (self.flags[i] & 2) != 0 {
+            rear.saturating_sub(side)
+        } else if rear >= side {
+            rear
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn read_output(&self, st: &DirectFlat64State, out_idx: usize) -> u8 {
+        match self.output_readers[out_idx & 15] {
+            FlatOutReader::NodeOut(nid, is_analog) => {
+                let raw = st.out_val[(nid as usize) & 63];
+                if is_analog { raw } else { u8::from(raw > 0) }
+            }
+            FlatOutReader::NodeLit(nid, is_analog) => {
+                let lit = (st.state_val[(nid as usize) & 63] & 1) != 0;
+                if is_analog { if lit { 15 } else { 0 } } else { u8::from(lit) }
+            }
+            FlatOutReader::EdgeSpan(start, len, is_analog) => {
+                let raw = self.eval_span(&st.out_val, start, len);
+                if is_analog { raw } else { u8::from(raw > 0) }
+            }
+            FlatOutReader::None => 0,
+        }
+    }
+}
+
+impl DirectFlat64State {
+    #[inline]
+    pub fn from_program(p: &DirectFlat64Program) -> Self {
+        let mut st = Self {
+            out_val: p.init_out,
+            state_val: p.init_state,
+            pending_mask: [0u8; 64],
+            wheel_mask: 0,
+            wheel_len: [0u8; 32],
+            wheel: [[0u16; 8]; 32],
+            torch_off_count: [0u8; 64],
+            burnout_detected: false,
+            overflow: false,
+        };
+        for i in 0..p.n {
+            if p.kind[i] == BK_OBSERVER && st.out_val[i] > 0 {
+                st.schedule(i as u8, 0, 2, 0, 2);
+            } else if p.kind[i] == BK_BUTTON && st.out_val[i] > 0 {
+                st.schedule(i as u8, 0, p.delay[i] as u64, 0, 4);
+            }
+        }
+        if p.reactive_mask != 0 {
+            st.propagate_dirty(p, 0, p.reactive_mask, false);
+        }
+        st
+    }
+
+    #[inline(always)]
+    pub fn reset_from(&mut self, src: &DirectFlat64State, p: &DirectFlat64Program) {
+        let n = p.n;
+        self.out_val[..n].copy_from_slice(&src.out_val[..n]);
+        self.state_val[..n].copy_from_slice(&src.state_val[..n]);
+        self.pending_mask[..n].copy_from_slice(&src.pending_mask[..n]);
+        let mut m = self.wheel_mask;
+        while m != 0 {
+            let s = (m.trailing_zeros() as usize) & 31;
+            m &= m - 1;
+            self.wheel_len[s] = 0;
+        }
+        self.wheel_mask = src.wheel_mask;
+        let mut sm = src.wheel_mask;
+        while sm != 0 {
+            let s = (sm.trailing_zeros() as usize) & 31;
+            sm &= sm - 1;
+            let l = src.wheel_len[s] as usize;
+            self.wheel_len[s] = l as u8;
+            self.wheel[s][..l].copy_from_slice(&src.wheel[s][..l]);
+        }
+        if p.has_any_torch {
+            self.torch_off_count[..n].copy_from_slice(&src.torch_off_count[..n]);
+        }
+        self.burnout_detected = src.burnout_detected;
+        self.overflow = src.overflow;
+    }
+
+    #[inline(always)]
+    pub fn is_quiescent(&self) -> bool {
+        self.wheel_mask == 0
+    }
+
+    #[inline(always)]
+    fn schedule(&mut self, node: u8, gt: u64, delay_gt: u64, prio: i8, action: u8) {
+        let idx = (node as usize) & 63;
+        let bit = 1u8 << (action & 7);
+        if (self.pending_mask[idx] & bit) != 0 {
+            return;
+        }
+        self.pending_mask[idx] |= bit;
+        let slot = ((gt + delay_gt) as usize) & 31;
+        let len = self.wheel_len[slot] as usize;
+        if len >= 8 {
+            self.overflow = true;
+            return;
+        }
+        self.wheel_mask |= 1u32 << slot;
+        let prio_key = ((prio + 3) as u16) & 7;
+        let packed = (prio_key << 10) | (((action as u16) & 7) << 6) | ((node as u16) & 63);
+        let arr = &mut self.wheel[slot];
+        let mut pos = len;
+        while pos > 0 && (arr[pos - 1] >> 10) > prio_key {
+            arr[pos] = arr[pos - 1];
+            pos -= 1;
+        }
+        arr[pos] = packed;
+        self.wheel_len[slot] = (len + 1) as u8;
+    }
+
+    #[inline(always)]
+    pub fn propagate_dirty(&mut self, p: &DirectFlat64Program, gt: u64, mut dirty: u64, trigger_observers: bool) {
+        dirty &= p.reactive_mask;
+        let rep_lock = p.has_locking;
+        let has_obs = trigger_observers && p.has_any_observer;
+
+        for _ in 0..32 {
+            if dirty == 0 {
+                break;
+            }
+            let mut next_dirty = 0u64;
+            while dirty != 0 {
+                let i = (dirty.trailing_zeros() as usize) & 63;
+                dirty &= dirty - 1;
+                match p.kind[i] {
+                    BK_LAMP => {
+                        let pow = p.compute_rear(&self.out_val, i) > 0;
+                        let lit = (self.state_val[i] & 1) != 0;
+                        if pow && !lit {
+                            self.state_val[i] = 1;
+                            next_dirty |= p.out_mask[i];
+                        } else if !pow && lit {
+                            self.schedule(i as u8, gt, 4, 0, 3);
+                        }
+                    }
+                    BK_COPPER_BULB => {
+                        let now_pow = p.compute_rear(&self.out_val, i) > 0;
+                        let lit = (self.state_val[i] & 1) != 0;
+                        let prev_pow = (self.state_val[i] & 2) != 0;
+                        if now_pow != prev_pow {
+                            let new_lit = if now_pow && !prev_pow { !lit } else { lit };
+                            self.state_val[i] = (new_lit as u8) | ((now_pow as u8) << 1);
+                            self.out_val[i] = if new_lit { 15 } else { 0 };
+                            next_dirty |= p.out_mask[i];
+                        }
+                    }
+                    BK_REPEATER => {
+                        let mut locked = false;
+                        if rep_lock {
+                            let mut lm = p.lock_mask[i];
+                            while lm != 0 {
+                                let s = (lm.trailing_zeros() as usize) & 63;
+                                lm &= lm - 1;
+                                if self.out_val[s] > 0 {
+                                    locked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if locked {
+                            self.state_val[i] |= 2;
+                        } else {
+                            self.state_val[i] &= !2;
+                            let want = p.compute_rear(&self.out_val, i) > 0;
+                            let cur = self.out_val[i] > 0;
+                            if want != cur {
+                                let prio = if (p.flags[i] & 1) != 0 {
+                                    -3
+                                } else if !want {
+                                    -2
+                                } else {
+                                    -1
+                                };
+                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                            }
+                        }
+                    }
+                    BK_COMPARATOR => {
+                        let desired = p.compute_comparator_desired(&self.out_val, i);
+                        let cur = self.out_val[i];
+                        if desired != cur {
+                            let prio = if (p.flags[i] & 1) != 0 {
+                                -3
+                            } else if desired < cur {
+                                -2
+                            } else {
+                                -1
+                            };
+                            self.schedule(i as u8, gt, 2, prio, 0);
+                        }
+                    }
+                    BK_TORCH => {
+                        let sup_pow = p.compute_rear(&self.out_val, i) > 0;
+                        let lit = self.out_val[i] > 0;
+                        if lit == sup_pow {
+                            self.schedule(i as u8, gt, 2, 0, 0);
+                        }
+                    }
+                    BK_OBSERVER => {
+                        if has_obs {
+                            self.schedule(i as u8, gt, 2, 0, 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            dirty = next_dirty & p.reactive_mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_input_idx(&mut self, p: &DirectFlat64Program, port_idx: usize, val: u8, gt: u64) {
+        let i = (p.input_nodes[port_idx & 15] as usize) & 63;
+        let old = self.out_val[i];
+        let new_val = match p.kind[i] {
+            BK_LEVER => if val > 0 { 15 } else { 0 },
+            BK_BUTTON => {
+                if val > 0 && old == 0 {
+                    self.schedule(i as u8, gt, p.delay[i] as u64, 0, 4);
+                    15
+                } else if val == 0 {
+                    0
+                } else {
+                    old
+                }
+            }
+            BK_CONTAINER => val.min(p.delay[i]),
+            BK_COMPARATOR => val.min(15),
+            _ => if val > 0 { 15 } else { 0 },
+        };
+        if new_val != old {
+            self.out_val[i] = new_val;
+            let dirty = p.out_mask[i];
+            if dirty != 0 {
+                self.propagate_dirty(p, gt, dirty, true);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_tick(&mut self, p: &DirectFlat64Program, gt: u64) {
+        let slot = (gt as usize) & 31;
+        let slot_bit = 1u32 << slot;
+        if (self.wheel_mask & slot_bit) == 0 {
+            return;
+        }
+        self.wheel_mask &= !slot_bit;
+        let len = self.wheel_len[slot] as usize;
+        self.wheel_len[slot] = 0;
+        let mut due = [0u16; 8];
+        due[..len].copy_from_slice(&self.wheel[slot][..len]);
+
+        let mut dirty = 0u64;
+        for k in 0..len {
+            let item = due[k];
+            let i = (item & 63) as usize;
+            let action = ((item >> 6) & 7) as u8;
+            if action == 1 && dirty != 0 {
+                self.propagate_dirty(p, gt, dirty, true);
+                dirty = 0;
+            }
+            self.pending_mask[i] &= !(1u8 << action);
+            match action {
+                0 => match p.kind[i] {
+                    BK_REPEATER => {
+                        if p.has_locking {
+                            let mut lm = p.lock_mask[i];
+                            let mut live_locked = false;
+                            while lm != 0 {
+                                let s = (lm.trailing_zeros() as usize) & 63;
+                                lm &= lm - 1;
+                                if self.out_val[s] > 0 {
+                                    live_locked = true;
+                                    break;
+                                }
+                            }
+                            if live_locked {
+                                self.state_val[i] |= 2;
+                                continue;
+                            }
+                        }
+                        let has_in = p.compute_rear(&self.out_val, i) > 0;
+                        let powered = self.out_val[i] > 0;
+                        if powered && !has_in {
+                            self.out_val[i] = 0;
+                            dirty |= p.out_mask[i];
+                        } else if !powered {
+                            self.out_val[i] = 15;
+                            if !has_in {
+                                let prio = if (p.flags[i] & 1) != 0 { -3 } else { -2 };
+                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                            }
+                            dirty |= p.out_mask[i];
+                        }
+                    }
+                    BK_COMPARATOR => {
+                        let desired = p.compute_comparator_desired(&self.out_val, i);
+                        let old = self.out_val[i];
+                        if desired != old {
+                            let bs_changed = (old > 0) != (desired > 0);
+                            self.out_val[i] = desired;
+                            let mut d = p.out_mask[i];
+                            if !bs_changed && p.has_any_observer {
+                                d &= !p.obs_direct_mask[i];
+                            }
+                            dirty |= d;
+                        }
+                    }
+                    BK_TORCH => {
+                        let sup_pow = p.compute_rear(&self.out_val, i) > 0;
+                        let lit = self.out_val[i] > 0;
+                        if lit && sup_pow {
+                            self.out_val[i] = 0;
+                            let cnt = self.torch_off_count[i].saturating_add(1);
+                            self.torch_off_count[i] = cnt;
+                            if cnt >= 8 {
+                                self.burnout_detected = true;
+                            }
+                            dirty |= p.out_mask[i];
+                        } else if !lit && !sup_pow {
+                            self.out_val[i] = 15;
+                            dirty |= p.out_mask[i];
+                        }
+                    }
+                    _ => {}
+                },
+                1 => {
+                    if self.out_val[i] == 0 {
+                        self.out_val[i] = 15;
+                        self.schedule(i as u8, gt, 2, 0, 2);
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                2 => {
+                    if self.out_val[i] > 0 {
+                        self.out_val[i] = 0;
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                3 => {
+                    if (self.state_val[i] & 1) != 0 && p.compute_rear(&self.out_val, i) == 0 {
+                        self.state_val[i] = 0;
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                4 => {
+                    if self.out_val[i] > 0 {
+                        self.out_val[i] = 0;
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dirty != 0 {
+            self.propagate_dirty(p, gt, dirty, true);
+        }
+    }
+
+    #[inline(always)]
+    pub fn run_until_settled(&mut self, p: &DirectFlat64Program, gt: &mut u64, max_ticks: u64) {
+        let mut t = 0u64;
+        while t < max_ticks && self.wheel_mask != 0 && !self.overflow {
+            *gt += 1;
+            self.step_tick(p, *gt);
+            t += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn push_flat_edge(
+    edges: &mut [(u8, u8); 256],
+    edge_count: &mut usize,
+    start: usize,
+    len: &mut u8,
+    src: u8,
+    atten: u8,
+) -> bool {
+    let end = start + (*len as usize);
+    let mut k = start;
+    while k < end {
+        if edges[k].0 == src {
+            if atten < edges[k].1 {
+                edges[k].1 = atten;
+            }
+            return true;
+        }
+        k += 1;
+    }
+    if *edge_count >= 256 || *len >= 255 {
+        return false;
+    }
+    edges[*edge_count] = (src, atten);
+    *edge_count += 1;
+    *len += 1;
+    true
+}
+
+#[inline]
+fn flat_push_strong_edges(
+    grid: &[u32],
+    cidx: usize,
+    deltas: &[isize; 6],
+    edges: &mut [(u8, u8); 256],
+    ec: &mut usize,
+    start: usize,
+    len: &mut u8,
+) -> bool {
+    if (grid[cidx] & CF_COND) == 0 {
+        return true;
+    }
+    for d in 0..6usize {
+        let ncell = grid[(cidx as isize + deltas[d]) as usize];
+        let tag = cell_tag(ncell);
+        let toward = opp_code(d as u32);
+        let emits = match tag {
+            CT_REPEATER | CT_COMPARATOR => cell_dir(ncell) == toward,
+            CT_OBSERVER => opp_code(cell_dir(ncell)) == toward,
+            CT_TORCH => toward == 4,
+            CT_LEVER | CT_BUTTON => cell_dir(ncell) == toward,
+            _ => false,
+        };
+        if emits && !push_flat_edge(edges, ec, start, len, cell_id(ncell) as u8, 0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn flat_push_dust_edges(
+    did: usize,
+    reach: &[u64; 64],
+    atten: &[[u8; 64]; 64],
+    edges: &mut [(u8, u8); 256],
+    ec: &mut usize,
+    start: usize,
+    len: &mut u8,
+) -> bool {
+    let mut m = reach[did & 63];
+    while m != 0 {
+        let u = (m.trailing_zeros() as usize) & 63;
+        m &= m - 1;
+        if !push_flat_edge(edges, ec, start, len, u as u8, atten[did & 63][u]) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn flat_push_weak_edges(
+    grid: &[u32],
+    reach: &[u64; 64],
+    atten: &[[u8; 64]; 64],
+    cidx: usize,
+    deltas: &[isize; 6],
+    edges: &mut [(u8, u8); 256],
+    ec: &mut usize,
+    start: usize,
+    len: &mut u8,
+) -> bool {
+    if (grid[cidx] & CF_COND) == 0 {
+        return true;
+    }
+    if !flat_push_strong_edges(grid, cidx, deltas, edges, ec, start, len) {
+        return false;
+    }
+    let up_cell = grid[(cidx as isize + deltas[4]) as usize];
+    if cell_tag(up_cell) == CT_DUST
+        && !flat_push_dust_edges(cell_id(up_cell), reach, atten, edges, ec, start, len)
+    {
+        return false;
+    }
+    for d in 0..4usize {
+        let ncell = grid[(cidx as isize + deltas[d]) as usize];
+        if cell_tag(ncell) == CT_DUST && (cell_dust_mask(ncell) & (1u32 << (d ^ 2))) != 0 {
+            if !flat_push_dust_edges(cell_id(ncell), reach, atten, edges, ec, start, len) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn flat_push_diode_rear_edges(
+    grid: &[u32],
+    reach: &[u64; 64],
+    atten: &[[u8; 64]; 64],
+    rear_idx: usize,
+    facing: u32,
+    deltas: &[isize; 6],
+    edges: &mut [(u8, u8); 256],
+    ec: &mut usize,
+    start: usize,
+    len: &mut u8,
+) -> bool {
+    let rcell = grid[rear_idx];
+    match cell_tag(rcell) {
+        CT_DUST => flat_push_dust_edges(cell_id(rcell), reach, atten, edges, ec, start, len),
+        CT_RBLOCK | CT_TORCH | CT_LEVER | CT_BUTTON => {
+            push_flat_edge(edges, ec, start, len, cell_id(rcell) as u8, 0)
+        }
+        CT_REPEATER | CT_COMPARATOR if cell_dir(rcell) == facing => {
+            push_flat_edge(edges, ec, start, len, cell_id(rcell) as u8, 0)
+        }
+        CT_OBSERVER if opp_code(cell_dir(rcell)) == facing => {
+            push_flat_edge(edges, ec, start, len, cell_id(rcell) as u8, 0)
+        }
+        _ if (rcell & CF_COND) != 0 => {
+            flat_push_weak_edges(grid, reach, atten, rear_idx, deltas, edges, ec, start, len)
+        }
+        _ => true,
+    }
+}
+
+#[inline]
+fn flat_push_component_edges(
+    grid: &[u32],
+    reach: &[u64; 64],
+    atten: &[[u8; 64]; 64],
+    idx: usize,
+    deltas: &[isize; 6],
+    edges: &mut [(u8, u8); 256],
+    ec: &mut usize,
+    start: usize,
+    len: &mut u8,
+) -> bool {
+    for d in 0..6usize {
+        let nidx = (idx as isize + deltas[d]) as usize;
+        let ncell = grid[nidx];
+        let tag = cell_tag(ncell);
+        if tag == CT_AIR {
+            continue;
+        }
+        let opp = opp_code(d as u32);
+        let ok = match tag {
+            CT_RBLOCK | CT_LEVER | CT_BUTTON => {
+                push_flat_edge(edges, ec, start, len, cell_id(ncell) as u8, 0)
+            }
+            CT_TORCH if cell_dir(ncell) != opp => {
+                push_flat_edge(edges, ec, start, len, cell_id(ncell) as u8, 0)
+            }
+            CT_REPEATER | CT_COMPARATOR if cell_dir(ncell) == opp => {
+                push_flat_edge(edges, ec, start, len, cell_id(ncell) as u8, 0)
+            }
+            CT_OBSERVER if opp_code(cell_dir(ncell)) == opp => {
+                push_flat_edge(edges, ec, start, len, cell_id(ncell) as u8, 0)
+            }
+            CT_DUST => {
+                if d == 4 || (d < 4 && (cell_dust_mask(ncell) & (1u32 << (d ^ 2))) != 0) {
+                    flat_push_dust_edges(cell_id(ncell), reach, atten, edges, ec, start, len)
+                } else {
+                    true
+                }
+            }
+            _ if (ncell & CF_COND) != 0 => {
+                flat_push_weak_edges(grid, reach, atten, nidx, deltas, edges, ec, start, len)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-allocation direct flat-grid compiler for static analog & digital circuits (`<= 64` nodes, `<= 64` dust, `<= 16` I/O)!
+/// Supports Comparators (Compare & Subtract + through-solid 15 override), Containers, CopperBulbs, Repeaters, Torches,
+/// Observers, Lamps, Levers, Buttons, RedstoneBlocks, Targets, and Analog/Digital ports!
+pub fn compile_direct_flat64(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat64Program> {
+    if !circuit.entities.is_empty()
+        || !circuit.inventories.is_empty()
+        || circuit.blocks.is_empty()
+        || circuit.inputs.len() > 16
+        || circuit.outputs.len() > 16
+    {
+        return None;
+    }
+    for inp in &circuit.inputs {
+        if inp.kind == PortKind::BlockState {
+            return None;
+        }
+    }
+    for out in &circuit.outputs {
+        if out.kind == PortKind::BlockState {
+            return None;
+        }
+    }
+
+    let rules = version.rules();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut min_z = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut max_z = i32::MIN;
+
+    for (&p, _) in &circuit.blocks {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        min_z = min_z.min(p.z);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+        max_z = max_z.max(p.z);
+    }
+    for p in &circuit.inputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+    for p in &circuit.outputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+
+    // Pad by 1 in all 6 directions
+    min_x -= 1;
+    min_y -= 1;
+    min_z -= 1;
+    max_x += 1;
+    max_y += 1;
+    max_z += 1;
+
+    let sx = (max_x - min_x + 1) as usize;
+    let sy = (max_y - min_y + 1) as usize;
+    let sz = (max_z - min_z + 1) as usize;
+    let stride_y = sx.checked_mul(sz)?;
+    let vol = stride_y.checked_mul(sy)?;
+    if vol > 4096 {
+        return None;
+    }
+
+    let mut small_grid = [0u32; 256];
+    let mut med_grid: [u32; 1024];
+    let mut heap_grid: Vec<u32>;
+    let grid: &mut [u32] = if vol <= 256 {
+        &mut small_grid[..vol]
+    } else if vol <= 1024 {
+        med_grid = [0u32; 1024];
+        &mut med_grid[..vol]
+    } else {
+        heap_grid = vec![0u32; vol];
+        &mut heap_grid[..vol]
+    };
+
+    let deltas: [isize; 6] = [
+        -(sx as isize),
+        1,
+        sx as isize,
+        -1,
+        stride_y as isize,
+        -(stride_y as isize),
+    ];
+
+    let mut prog = DirectFlat64Program {
+        n: 0,
+        rules,
+        kind: [0; 64],
+        delay: [0; 64],
+        flags: [0; 64],
+        init_out: [0; 64],
+        init_state: [0; 64],
+        edges: [(0, 0); 256],
+        edge_count: 0,
+        rear_start: [0; 64],
+        rear_len: [0; 64],
+        side_start: [0; 64],
+        side_len: [0; 64],
+        ov15_start: [0; 64],
+        ov15_len: [0; 64],
+        lock_mask: [0; 64],
+        out_mask: [0; 64],
+        obs_direct_mask: [0; 64],
+        reactive_mask: 0,
+        has_locking: false,
+        has_any_observer: false,
+        has_any_torch: false,
+        input_nodes: [0; 16],
+        input_count: circuit.inputs.len(),
+        output_readers: [FlatOutReader::None; 16],
+        output_count: circuit.outputs.len(),
+    };
+
+    let mut node_grid_idx = [0usize; 64];
+    let mut dust_grid_idx = [0usize; 64];
+    let mut n_nodes = 0usize;
+    let mut n_dust = 0usize;
+    let mut has_chest = false;
+
+    for (&p, blk) in &circuit.blocks {
+        let idx = ((p.y - min_y) as usize) * stride_y
+            + ((p.z - min_z) as usize) * sx
+            + ((p.x - min_x) as usize);
+
+        let mut flags = 0u32;
+        if blk.is_conductor_in(rules) {
+            flags |= CF_COND;
+        }
+        if blk.cuts_dust_in(rules) {
+            flags |= CF_CUTS;
+        }
+        if blk.has_sturdy_top_in(rules) {
+            flags |= CF_STURDY;
+        }
+        if blk.allows_downward_dust_in(rules) {
+            flags |= CF_DOWN_DUST;
+        }
+
+        let cell = match blk {
+            Block::Air => continue,
+            Block::Solid { .. }
+            | Block::Glass
+            | Block::TopSlab
+            | Block::Glowstone
+            | Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::Slime
+            | Block::Honey => CT_STATIC | flags | (0xFF << 18),
+            Block::Target { power: 0 } => CT_STATIC | flags | CF_CONNECTS_ALL | (0xFF << 18),
+            Block::Dust { dot, .. } => {
+                if n_dust >= 64 {
+                    return None;
+                }
+                let did = n_dust;
+                n_dust += 1;
+                dust_grid_idx[did] = idx;
+                let dot_f = if *dot && rules.dust_dot_toggle { CF_DOT } else { 0 };
+                CT_DUST | flags | CF_CONNECTS_ALL | dot_f | ((did as u32) << 18)
+            }
+            Block::Lever { attached, powered } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_LEVER;
+                prog.init_out[nid] = if *powered { 15 } else { 0 };
+                CT_LEVER | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::Button { attached, wood, powered } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_BUTTON;
+                prog.delay[nid] = if *wood { 30 } else { 20 };
+                prog.init_out[nid] = if *powered { 15 } else { 0 };
+                CT_BUTTON | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::RedstoneBlock => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_REDSTONE_BLOCK;
+                prog.init_out[nid] = 15;
+                CT_RBLOCK | flags | CF_CONNECTS_ALL | ((nid as u32) << 18)
+            }
+            Block::Container { kind, signal, items } => {
+                if *items != 0 {
+                    // Use exact analog_output when items > 0 (e.g. barrel/chest with item counts)
+                    let sig = blk.analog_output().unwrap_or(0);
+                    if matches!(kind, ContainerKind::Chest) { has_chest = true; }
+                    if n_nodes >= 64 { return None; }
+                    let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                    prog.kind[nid] = BK_CONTAINER;
+                    prog.delay[nid] = kind.max_signal();
+                    prog.init_out[nid] = sig;
+                    CT_CONTAINER | flags | ((nid as u32) << 18)
+                } else {
+                    if matches!(kind, ContainerKind::Chest) { has_chest = true; }
+                    if n_nodes >= 64 { return None; }
+                    let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                    prog.kind[nid] = BK_CONTAINER;
+                    prog.delay[nid] = kind.max_signal();
+                    prog.init_out[nid] = (*signal).min(kind.max_signal());
+                    CT_CONTAINER | flags | ((nid as u32) << 18)
+                }
+            }
+            Block::Repeater { facing, delay, powered, locked } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_REPEATER;
+                prog.delay[nid] = (*delay).clamp(1, 4) * 2;
+                prog.init_out[nid] = if *powered { 15 } else { 0 };
+                prog.init_state[nid] = (*locked as u8) << 1;
+                prog.reactive_mask |= 1u64 << nid;
+                CT_REPEATER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
+            }
+            Block::Comparator { facing, mode, output } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_COMPARATOR;
+                prog.flags[nid] = if matches!(mode, ComparatorMode::Subtract) { 2 } else { 0 };
+                prog.init_out[nid] = *output;
+                prog.reactive_mask |= 1u64 << nid;
+                CT_COMPARATOR | flags | CF_CONNECTS_ALL | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
+            }
+            Block::Torch { attached, lit } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_TORCH;
+                prog.init_out[nid] = if *lit { 15 } else { 0 };
+                prog.reactive_mask |= 1u64 << nid;
+                prog.has_any_torch = true;
+                CT_TORCH | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
+            }
+            Block::Observer { facing, powered } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_OBSERVER;
+                prog.init_out[nid] = if *powered { 15 } else { 0 };
+                prog.reactive_mask |= 1u64 << nid;
+                if rules.has_observers {
+                    prog.has_any_observer = true;
+                }
+                CT_OBSERVER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
+            }
+            Block::Lamp { lit } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_LAMP;
+                prog.init_state[nid] = *lit as u8;
+                prog.reactive_mask |= 1u64 << nid;
+                CT_LAMP | flags | ((nid as u32) << 18)
+            }
+            Block::CopperBulb { lit, powered } => {
+                if n_nodes >= 64 { return None; }
+                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                prog.kind[nid] = BK_COPPER_BULB;
+                prog.init_out[nid] = if *lit { 15 } else { 0 };
+                prog.init_state[nid] = (*lit as u8) | ((*powered as u8) << 1);
+                prog.reactive_mask |= 1u64 << nid;
+                CT_BULB | flags | ((nid as u32) << 18)
+            }
+            _ => return None,
+        };
+        grid[idx] = cell;
+    }
+
+    if n_nodes == 0 || has_chest {
+        return None;
+    }
+    prog.n = n_nodes;
+
+    // 1. Dust pointing masks, incoming dust graph, and exact 0-hop external emitters (`frontier`)!
+    let mut dust_in_cnt = [0u8; 64];
+    let mut dust_in_src = [[0u8; 12]; 64];
+    let mut reach = [0u64; 64];
+    let mut frontier = [0u64; 64];
+    let mut atten = [[0u8; 64]; 64];
+    let climb_transparent = rules.dust_climb_transparent_bends;
+
+    for d_i in 0..n_dust {
+        let idx = dust_grid_idx[d_i];
+        let cell = grid[idx];
+        let above_cuts = (grid[(idx as isize + deltas[4]) as usize] & CF_CUTS) != 0;
+
+        let mut pmask = 0u32;
+        let mut in_len = 0usize;
+        for dir in 0..4usize {
+            let side_idx = (idx as isize + deltas[dir]) as usize;
+            let side_cell = grid[side_idx];
+            if cell_tag(side_cell) == CT_DUST {
+                dust_in_src[d_i][in_len] = cell_id(side_cell) as u8;
+                in_len += 1;
+            }
+            let up_cell = grid[(side_idx as isize + deltas[4]) as usize];
+            let up_is_dust = cell_tag(up_cell) == CT_DUST;
+            if !above_cuts && (side_cell & CF_DOWN_DUST) != 0 && up_is_dust {
+                dust_in_src[d_i][in_len] = cell_id(up_cell) as u8;
+                in_len += 1;
+            }
+            let down_cell = grid[(side_idx as isize + deltas[5]) as usize];
+            let down_is_dust = cell_tag(down_cell) == CT_DUST;
+            if (side_cell & CF_CUTS) == 0 && down_is_dust {
+                dust_in_src[d_i][in_len] = cell_id(down_cell) as u8;
+                in_len += 1;
+            }
+
+            let can_climb_up = if climb_transparent {
+                (side_cell & CF_STURDY) != 0
+            } else {
+                (side_cell & CF_COND) != 0
+            };
+            let connected = if !above_cuts && can_climb_up && up_is_dust {
+                true
+            } else if cell_connects_to_dust(side_cell, dir as u32) {
+                true
+            } else {
+                (side_cell & CF_CUTS) == 0 && down_is_dust
+            };
+            if connected {
+                pmask |= 1u32 << dir;
+            }
+        }
+        let final_mask = if pmask == 0 {
+            if (cell & CF_DOT) != 0 { 0 } else { 0b1111 }
+        } else if pmask.count_ones() == 1 {
+            pmask | match pmask { 1 => 4, 2 => 8, 4 => 1, 8 => 2, _ => 0 }
+        } else {
+            pmask
+        };
+        grid[idx] = cell | (final_mask << 14);
+        dust_in_cnt[d_i] = in_len as u8;
+
+        // Direct external emitters feeding dust cell `d_i` (atten = 0)
+        let mut ext = 0u64;
+        for dir in 0..6usize {
+            let nidx = (idx as isize + deltas[dir]) as usize;
+            let ncell = grid[nidx];
+            let ntag = cell_tag(ncell);
+            if ntag == CT_AIR || ntag == CT_DUST {
+                continue;
+            }
+            let opp = opp_code(dir as u32);
+            match ntag {
+                CT_RBLOCK | CT_TORCH | CT_LEVER | CT_BUTTON => {
+                    ext |= 1u64 << (cell_id(ncell) & 63);
+                }
+                CT_REPEATER | CT_COMPARATOR => {
+                    if cell_dir(ncell) == opp {
+                        ext |= 1u64 << (cell_id(ncell) & 63);
+                    }
+                }
+                CT_OBSERVER => {
+                    if opp_code(cell_dir(ncell)) == opp {
+                        ext |= 1u64 << (cell_id(ncell) & 63);
+                    }
+                }
+                _ if (ncell & CF_COND) != 0 => {
+                    // Strong power through conductor
+                    for d2 in 0..6usize {
+                        let c2 = grid[(nidx as isize + deltas[d2]) as usize];
+                        let t2 = cell_tag(c2);
+                        let toward = opp_code(d2 as u32);
+                        let emits = match t2 {
+                            CT_REPEATER | CT_COMPARATOR => cell_dir(c2) == toward,
+                            CT_OBSERVER => opp_code(cell_dir(c2)) == toward,
+                            CT_TORCH => toward == 4,
+                            CT_LEVER | CT_BUTTON => cell_dir(c2) == toward,
+                            _ => false,
+                        };
+                        if emits {
+                            ext |= 1u64 << (cell_id(c2) & 63);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        reach[d_i] = ext;
+        frontier[d_i] = ext;
+        let mut m = ext;
+        while m != 0 {
+            let u = (m.trailing_zeros() as usize) & 63;
+            m &= m - 1;
+            atten[d_i][u] = 0;
+        }
+    }
+
+    // 2. Exact 14-hop bit-parallel shortest-path attenuation BFS!
+    if n_dust > 1 {
+        let mut next_frontier = [0u64; 64];
+        for hop in 1u8..=14u8 {
+            let mut any_new = false;
+            for d_i in 0..n_dust {
+                let mut acc = 0u64;
+                let cnt = dust_in_cnt[d_i] as usize;
+                let srcs = &dust_in_src[d_i];
+                for k in 0..cnt {
+                    acc |= frontier[srcs[k] as usize];
+                }
+                let new_m = acc & !reach[d_i];
+                next_frontier[d_i] = new_m;
+                if new_m != 0 {
+                    reach[d_i] |= new_m;
+                    any_new = true;
+                    let mut m = new_m;
+                    while m != 0 {
+                        let u = (m.trailing_zeros() as usize) & 63;
+                        m &= m - 1;
+                        atten[d_i][u] = hop;
+                    }
+                }
+            }
+            if !any_new {
+                break;
+            }
+            frontier[..n_dust].copy_from_slice(&next_frontier[..n_dust]);
+        }
+    }
+
+    // 3. Build exact rear / side / ov15 / lock edges and transpose into `out_mask`!
+    let mut any_lock = false;
+    for nid in 0..n_nodes {
+        let idx = node_grid_idx[nid];
+        let cell = grid[idx];
+        let tag = cell_tag(cell);
+        match tag {
+            CT_REPEATER => {
+                let f = cell_dir(cell);
+                let fwd_tag = cell_tag(grid[(idx as isize + deltas[f as usize]) as usize]);
+                if fwd_tag == CT_REPEATER || fwd_tag == CT_COMPARATOR {
+                    prog.flags[nid] |= 1;
+                }
+                let rear_idx = (idx as isize + deltas[opp_code(f) as usize]) as usize;
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                if !flat_push_diode_rear_edges(
+                    grid, &reach, &atten, rear_idx, f, &deltas,
+                    &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                ) {
+                    return None;
+                }
+                prog.rear_start[nid] = start as u16;
+                prog.rear_len[nid] = len;
+
+                if rules.repeater_locking {
+                    let mut lmask = 0u64;
+                    for side_d in [(f + 3) & 3, (f + 1) & 3] {
+                        let scell = grid[(idx as isize + deltas[side_d as usize]) as usize];
+                        let stag = cell_tag(scell);
+                        if (stag == CT_REPEATER || stag == CT_COMPARATOR) && cell_dir(scell) == (side_d ^ 2) {
+                            lmask |= 1u64 << (cell_id(scell) & 63);
+                        }
+                    }
+                    if lmask != 0 {
+                        any_lock = true;
+                        prog.lock_mask[nid] = lmask;
+                    }
+                }
+            }
+            CT_COMPARATOR => {
+                let f = cell_dir(cell);
+                let fwd_tag = cell_tag(grid[(idx as isize + deltas[f as usize]) as usize]);
+                if fwd_tag == CT_REPEATER || fwd_tag == CT_COMPARATOR {
+                    prog.flags[nid] |= 1;
+                }
+                let rear_d = opp_code(f) as usize;
+                let rear_idx = (idx as isize + deltas[rear_d]) as usize;
+                let rcell = grid[rear_idx];
+                let rtag = cell_tag(rcell);
+
+                let rstart = prog.edge_count;
+                let mut rlen = 0u8;
+                if rtag == CT_CONTAINER || rtag == CT_BULB {
+                    if !push_flat_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(rcell) as u8, 0) {
+                        return None;
+                    }
+                } else if (rcell & CF_COND) != 0 {
+                    let behind_idx = (rear_idx as isize + deltas[rear_d]) as usize;
+                    let bcell = grid[behind_idx];
+                    let btag = cell_tag(bcell);
+                    if btag == CT_CONTAINER || btag == CT_BULB {
+                        if !push_flat_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(bcell) as u8, 0) {
+                            return None;
+                        }
+                        if rules.comparator_through_solid_override_15 {
+                            let ostart = prog.edge_count;
+                            let mut olen = 0u8;
+                            if !flat_push_weak_edges(
+                                grid, &reach, &atten, rear_idx, &deltas,
+                                &mut prog.edges, &mut prog.edge_count, ostart, &mut olen,
+                            ) {
+                                return None;
+                            }
+                            prog.ov15_start[nid] = ostart as u16;
+                            prog.ov15_len[nid] = olen;
+                        }
+                    } else if !flat_push_weak_edges(
+                        grid, &reach, &atten, rear_idx, &deltas,
+                        &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
+                    ) {
+                        return None;
+                    }
+                } else if !flat_push_diode_rear_edges(
+                    grid, &reach, &atten, rear_idx, f, &deltas,
+                    &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
+                ) {
+                    return None;
+                }
+                prog.rear_start[nid] = rstart as u16;
+                prog.rear_len[nid] = rlen;
+
+                // Side inputs (Dust, Repeater, Comparator, and RedstoneBlock if Java 1.9+)
+                let sstart = prog.edge_count;
+                let mut slen = 0u8;
+                for side_d in [(f + 3) & 3, (f + 1) & 3] {
+                    let scell = grid[(idx as isize + deltas[side_d as usize]) as usize];
+                    let stag = cell_tag(scell);
+                    let ok = match stag {
+                        CT_DUST => flat_push_dust_edges(
+                            cell_id(scell), &reach, &atten,
+                            &mut prog.edges, &mut prog.edge_count, sstart, &mut slen,
+                        ),
+                        CT_RBLOCK if rules.comparator_side_redstone_block => push_flat_edge(
+                            &mut prog.edges, &mut prog.edge_count, sstart, &mut slen, cell_id(scell) as u8, 0,
+                        ),
+                        CT_REPEATER | CT_COMPARATOR if cell_dir(scell) == (side_d ^ 2) => push_flat_edge(
+                            &mut prog.edges, &mut prog.edge_count, sstart, &mut slen, cell_id(scell) as u8, 0,
+                        ),
+                        _ => true,
+                    };
+                    if !ok {
+                        return None;
+                    }
+                }
+                prog.side_start[nid] = sstart as u16;
+                prog.side_len[nid] = slen;
+            }
+            CT_TORCH => {
+                let att = cell_dir(cell);
+                let sidx = (idx as isize + deltas[att as usize]) as usize;
+                let scell = grid[sidx];
+                let stag = cell_tag(scell);
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                let ok = match stag {
+                    CT_RBLOCK => push_flat_edge(&mut prog.edges, &mut prog.edge_count, start, &mut len, cell_id(scell) as u8, 0),
+                    CT_OBSERVER if cell_dir(scell) == att => {
+                        push_flat_edge(&mut prog.edges, &mut prog.edge_count, start, &mut len, cell_id(scell) as u8, 0)
+                    }
+                    _ if (scell & CF_COND) != 0 => flat_push_weak_edges(
+                        grid, &reach, &atten, sidx, &deltas,
+                        &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                    ),
+                    _ => true,
+                };
+                if !ok {
+                    return None;
+                }
+                prog.rear_start[nid] = start as u16;
+                prog.rear_len[nid] = len;
+            }
+            CT_LAMP | CT_BULB => {
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                if !flat_push_component_edges(
+                    grid, &reach, &atten, idx, &deltas,
+                    &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                ) {
+                    return None;
+                }
+                prog.rear_start[nid] = start as u16;
+                prog.rear_len[nid] = len;
+            }
+            CT_OBSERVER => {
+                let f = cell_dir(cell);
+                let widx = (idx as isize + deltas[f as usize]) as usize;
+                let wcell = grid[widx];
+                let wtag = cell_tag(wcell);
+                let vbit = 1u64 << nid;
+                if wtag == CT_DUST {
+                    let mut m = reach[cell_id(wcell) & 63];
+                    while m != 0 {
+                        let u = (m.trailing_zeros() as usize) & 63;
+                        m &= m - 1;
+                        prog.out_mask[u] |= vbit;
+                    }
+                } else if wtag >= CT_LEVER {
+                    let u = cell_id(wcell) & 63;
+                    prog.out_mask[u] |= vbit;
+                    prog.obs_direct_mask[u] |= vbit;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Transpose all rear/side/ov15/lock dependencies into `out_mask[src]`!
+    for v in 0..n_nodes {
+        let vbit = 1u64 << v;
+        for (s, l) in [
+            (prog.rear_start[v] as usize, prog.rear_len[v] as usize),
+            (prog.side_start[v] as usize, prog.side_len[v] as usize),
+            (prog.ov15_start[v] as usize, prog.ov15_len[v] as usize),
+        ] {
+            for k in s..(s + l) {
+                let u = (prog.edges[k].0 as usize) & 63;
+                prog.out_mask[u] |= vbit;
+            }
+        }
+        let mut lm = prog.lock_mask[v];
+        while lm != 0 {
+            let u = (lm.trailing_zeros() as usize) & 63;
+            lm &= lm - 1;
+            prog.out_mask[u] |= vbit;
+        }
+    }
+    prog.has_locking = rules.repeater_locking && any_lock;
+
+    // 4. Bind input & output ports
+    for (ii, inp) in circuit.inputs.iter().enumerate() {
+        let idx = ((inp.pos.y - min_y) as usize) * stride_y
+            + ((inp.pos.z - min_z) as usize) * sx
+            + ((inp.pos.x - min_x) as usize);
+        let c = grid[idx];
+        let tag = cell_tag(c);
+        if !matches!(tag, CT_LEVER | CT_BUTTON | CT_CONTAINER | CT_COMPARATOR) {
+            return None;
+        }
+        prog.input_nodes[ii] = cell_id(c) as u8;
+    }
+
+    for (oi, out) in circuit.outputs.iter().enumerate() {
+        let is_analog = out.kind == PortKind::Analog;
+        let idx = ((out.pos.y - min_y) as usize) * stride_y
+            + ((out.pos.z - min_z) as usize) * sx
+            + ((out.pos.x - min_x) as usize);
+        let c = grid[idx];
+        let tag = cell_tag(c);
+        prog.output_readers[oi] = match tag {
+            CT_LAMP | CT_BULB => FlatOutReader::NodeLit(cell_id(c) as u8, is_analog),
+            CT_LEVER | CT_BUTTON | CT_RBLOCK | CT_REPEATER | CT_COMPARATOR | CT_TORCH
+            | CT_OBSERVER | CT_CONTAINER => FlatOutReader::NodeOut(cell_id(c) as u8, is_analog),
+            CT_DUST => {
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                if !flat_push_dust_edges(
+                    cell_id(c), &reach, &atten,
+                    &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                ) {
+                    return None;
+                }
+                FlatOutReader::EdgeSpan(start as u16, len, is_analog)
+            }
+            _ if (c & CF_COND) != 0 => {
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                if !flat_push_weak_edges(
+                    grid, &reach, &atten, idx, &deltas,
+                    &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                ) {
+                    return None;
+                }
+                FlatOutReader::EdgeSpan(start as u16, len, is_analog)
+            }
+            _ => {
+                let start = prog.edge_count;
+                let mut len = 0u8;
+                if !flat_push_component_edges(
+                    grid, &reach, &atten, idx, &deltas,
+                    &mut prog.edges, &mut prog.edge_count, start, &mut len,
+                ) {
+                    return None;
+                }
+                FlatOutReader::EdgeSpan(start as u16, len, is_analog)
+            }
+        };
+    }
+
+    Some(prog)
+}
+
 impl CompiledSim {
     pub fn from_compiled(program: CompiledCircuit) -> Self {
         let n = program.nodes.len();
+        if let Some(ref bp) = program.bit64 {
+            let st = BitJitState::from_program(bp);
+            return Self {
+                program,
+                gt: 0,
+                outputs: Vec::new(),
+                states: Vec::new(),
+                bit64: Some(st),
+                wheel: Vec::new(),
+                due_buf: Vec::new(),
+                wheel_mask: 0,
+                pending_mask: Vec::new(),
+                dirty_flag: Vec::new(),
+                dirty_buf: Vec::new(),
+                next_dirty_buf: Vec::new(),
+                torch_off_counts: Vec::new(),
+                burnout_detected: false,
+                next_seq: 0,
+            };
+        }
+
         let outputs: Vec<u8> = program.nodes.iter().map(|nd| nd.init_out).collect();
         let states: Vec<u8> = program.nodes.iter().map(|nd| nd.init_state).collect();
         let mut sim = Self {
@@ -578,12 +4007,16 @@ impl CompiledSim {
             gt: 0,
             outputs,
             states,
+            bit64: None,
             wheel: vec![Vec::new(); WHEEL_SIZE],
+            due_buf: Vec::with_capacity(16),
             wheel_mask: 0,
             pending_mask: vec![0; n],
             dirty_flag: vec![0; n],
             dirty_buf: Vec::with_capacity(n.max(16)),
             next_dirty_buf: Vec::with_capacity(n.max(16)),
+            torch_off_counts: vec![0; n],
+            burnout_detected: false,
             next_seq: 0,
         };
         // Initial evaluation wave (matches Simulator::initialize_world)
@@ -602,43 +4035,74 @@ impl CompiledSim {
         sim
     }
 
+    /// Zero-allocation fast state reset from a pre-settled baseline `CompiledSim` (shares identical `program`).
     #[inline]
-    fn schedule(&mut self, node: u32, delay_gt: u64, prio: i8, action: u8) {
-        let bit = 1u8 << action;
-        let idx = node as usize;
-        if (self.pending_mask[idx] & bit) != 0 {
+    pub fn reset_from(&mut self, base: &CompiledSim) {
+        self.gt = base.gt;
+        self.burnout_detected = base.burnout_detected;
+        self.next_seq = base.next_seq;
+        if let (Some(dst), Some(src), Some(bp)) = (
+            self.bit64.as_mut(),
+            base.bit64.as_ref(),
+            self.program.bit64.as_ref(),
+        ) {
+            dst.reset_from(src, bp);
             return;
         }
-        self.pending_mask[idx] |= bit;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let slot = ((self.gt + delay_gt) as usize) & WHEEL_MASK;
-        self.wheel_mask |= 1u64 << slot;
-        self.wheel[slot].push(WheelItem {
-            node,
-            prio,
-            seq,
-            action,
-        });
-    }
-
-    #[inline]
-    fn mark_neighbors_dirty(&mut self, src: u32) {
-        let neigh = &self.program.nodes[src as usize].out_neighbors;
-        for &dst in neigh {
-            let di = dst as usize;
-            if self.dirty_flag[di] == 0 {
-                self.dirty_flag[di] = 1;
-                self.next_dirty_buf.push(dst);
-            }
+        self.outputs.copy_from_slice(&base.outputs);
+        self.states.copy_from_slice(&base.states);
+        self.pending_mask.copy_from_slice(&base.pending_mask);
+        self.torch_off_counts.copy_from_slice(&base.torch_off_counts);
+        let mut m = self.wheel_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.wheel[s].clear();
+        }
+        self.wheel_mask = base.wheel_mask;
+        let mut sm = base.wheel_mask;
+        while sm != 0 {
+            let s = sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            self.wheel[s].extend_from_slice(&base.wheel[s]);
         }
     }
 
-    pub fn set_input(&mut self, name: &str, val: u8) -> Result<(), String> {
-        let Some(&(_, nid, _)) = self.program.input_ports.iter().find(|(n, _, _)| n == name) else {
-            return Err(format!("unknown input port '{}'", name));
+    #[inline]
+    pub fn is_quiescent(&self) -> bool {
+        if let Some(ref b) = self.bit64 {
+            b.is_quiescent()
+        } else {
+            self.wheel_mask == 0
+        }
+    }
+
+    #[inline]
+    pub fn run_until_settled(&mut self, max_ticks: u64) {
+        if let (Some(bp), Some(st)) = (self.program.bit64.as_ref(), self.bit64.as_mut()) {
+            st.run_until_settled(bp, &mut self.gt, max_ticks);
+            if st.burnout_detected {
+                self.burnout_detected = true;
+            }
+            return;
+        }
+        let mut t = 0u64;
+        while t < max_ticks && !self.is_quiescent() {
+            self.step_tick();
+            t += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_input_idx(&mut self, port_idx: usize, val: u8) {
+        let Some(&(_, nid, _)) = self.program.input_ports.get(port_idx) else {
+            return;
         };
         let i = nid as usize;
+        if let (Some(bp), Some(st)) = (self.program.bit64.as_ref(), self.bit64.as_mut()) {
+            st.set_node_input(bp, i, val, self.gt);
+            return;
+        }
         let old = self.outputs[i];
         let new_val = match self.program.nodes[i].kind {
             JitNodeKind::Lever => {
@@ -674,6 +4138,45 @@ impl CompiledSim {
             }
             self.propagate_dirty(true);
         }
+    }
+
+    #[inline]
+    fn schedule(&mut self, node: u32, delay_gt: u64, prio: i8, action: u8) {
+        let bit = 1u8 << action;
+        let idx = node as usize;
+        if (self.pending_mask[idx] & bit) != 0 {
+            return;
+        }
+        self.pending_mask[idx] |= bit;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let slot = ((self.gt + delay_gt) as usize) & WHEEL_MASK;
+        self.wheel_mask |= 1u64 << slot;
+        self.wheel[slot].push(WheelItem {
+            node,
+            prio,
+            seq,
+            action,
+        });
+    }
+
+    #[inline]
+    fn mark_neighbors_dirty(&mut self, src: u32) {
+        let neigh = &self.program.nodes[src as usize].out_neighbors;
+        for &dst in neigh {
+            let di = dst as usize;
+            if self.dirty_flag[di] == 0 {
+                self.dirty_flag[di] = 1;
+                self.next_dirty_buf.push(dst);
+            }
+        }
+    }
+
+    pub fn set_input(&mut self, name: &str, val: u8) -> Result<(), String> {
+        let Some(pidx) = self.program.input_ports.iter().position(|(n, _, _)| n == name) else {
+            return Err(format!("unknown input port '{}'", name));
+        };
+        self.set_input_idx(pidx, val);
         Ok(())
     }
 
@@ -786,7 +4289,13 @@ impl CompiledSim {
                     JitNodeKind::Comparator { subtract, into_diode } => {
                         let desired = self.compute_comparator_desired(i, subtract);
                         if desired != self.outputs[i] {
-                            let prio = if into_diode { -1 } else { 0 };
+                            let prio = if into_diode {
+                                -3
+                            } else if desired < self.outputs[i] {
+                                -2
+                            } else {
+                                -1
+                            };
                             self.schedule(nid, 2, prio, 0);
                         }
                     }
@@ -809,29 +4318,48 @@ impl CompiledSim {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn step_tick(&mut self) {
         self.gt += 1;
+        if let (Some(bp), Some(st)) = (self.program.bit64.as_ref(), self.bit64.as_mut()) {
+            st.step_tick(bp, self.gt);
+            if st.burnout_detected {
+                self.burnout_detected = true;
+            }
+            return;
+        }
         let slot = (self.gt as usize) & WHEEL_MASK;
         let slot_bit = 1u64 << slot;
+
         if (self.wheel_mask & slot_bit) == 0 {
             return;
         }
         self.wheel_mask &= !slot_bit;
-        let mut due = std::mem::take(&mut self.wheel[slot]);
-        if due.len() > 1 {
-            due.sort_unstable_by(|a, b| a.prio.cmp(&b.prio).then_with(|| a.seq.cmp(&b.seq)));
+        self.due_buf.clear();
+        std::mem::swap(&mut self.due_buf, &mut self.wheel[slot]);
+        if self.due_buf.len() > 1 {
+            self.due_buf.sort_unstable_by(|a, b| a.prio.cmp(&b.prio).then_with(|| a.seq.cmp(&b.seq)));
         }
 
         self.dirty_buf.clear();
-        for item in due.iter().copied() {
+        for idx in 0..self.due_buf.len() {
+            let item = self.due_buf[idx];
             let i = item.node as usize;
+            if item.action == 1 && !self.dirty_buf.is_empty() {
+                self.propagate_dirty(true);
+                self.dirty_buf.clear();
+            }
             self.pending_mask[i] &= !(1u8 << item.action);
             match item.action {
                 0 => match self.program.nodes[i].kind {
                     JitNodeKind::Repeater { delay_gt, into_diode } => {
-                        let locked = (self.states[i] & 2) != 0 && self.program.rules.repeater_locking;
+                        let locked = self.program.rules.repeater_locking
+                            && self.program.nodes[i]
+                                .lock_edges
+                                .iter()
+                                .any(|e| self.outputs[e.src as usize] > 0);
                         if locked {
+                            self.states[i] |= 2;
                             continue;
                         }
                         let has_in = self.compute_rear(i) > 0;
@@ -876,6 +4404,10 @@ impl CompiledSim {
                         if lit && sup_pow {
                             self.outputs[i] = 0;
                             self.states[i] = 0;
+                            self.torch_off_counts[i] = self.torch_off_counts[i].saturating_add(1);
+                            if self.torch_off_counts[i] >= 8 {
+                                self.burnout_detected = true;
+                            }
                             self.queue_out_to_dirty(item.node);
                         } else if !lit && !sup_pow {
                             self.outputs[i] = 15;
@@ -920,8 +4452,7 @@ impl CompiledSim {
                 _ => {}
             }
         }
-        due.clear();
-        self.wheel[slot] = due;
+        self.due_buf.clear();
         if !self.dirty_buf.is_empty() {
             self.propagate_dirty(true);
         }
@@ -940,13 +4471,21 @@ impl CompiledSim {
     }
 
     pub fn step_ticks(&mut self, mut n: u64) {
+        if let (Some(bp), Some(st)) = (self.program.bit64.as_ref(), self.bit64.as_mut()) {
+            st.step_ticks(bp, &mut self.gt, n);
+            if st.burnout_detected {
+                self.burnout_detected = true;
+            }
+            return;
+        }
         while n > 0 {
-            if self.wheel_mask == 0 {
+            let wm = self.wheel_mask;
+            if wm == 0 {
                 self.gt += n;
                 return;
             }
             let next_slot = ((self.gt + 1) as u32) & 63;
-            let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
+            let skip = wm.rotate_right(next_slot).trailing_zeros() as u64;
             if skip >= n {
                 self.gt += n;
                 return;
@@ -960,17 +4499,49 @@ impl CompiledSim {
         }
     }
 
-    pub fn read_outputs(&self) -> BTreeMap<String, u8> {
-        let mut map = BTreeMap::new();
-        for (name, reader, kind) in &self.program.output_ports {
-            let raw = match reader {
+    #[inline(always)]
+    pub fn read_output_idx(&self, port_idx: usize) -> u8 {
+        let Some((_, ref reader, kind)) = self.program.output_ports.get(port_idx) else {
+            return 0;
+        };
+        let raw = if let Some(ref b) = self.bit64 {
+            let bp = self.program.bit64.as_ref().unwrap();
+            match reader {
+                CompiledPortRead::NodeOutput(nid) => {
+                    let bi = bp.orig_to_bit[(*nid as usize) & 63] as usize;
+                    if (b.out_bits & (1u64 << bi)) != 0 { 15 } else { 0 }
+                }
+                CompiledPortRead::NodeLitBit(nid) => {
+                    let bi = bp.orig_to_bit[(*nid as usize) & 63] as usize;
+                    let bit = 1u64 << bi;
+                    let lit = if bp.kind[bi] == BK_LAMP {
+                        (b.state_bits & bit) != 0
+                    } else {
+                        (b.out_bits & bit) != 0
+                    };
+                    if lit { 15 } else { 0 }
+                }
+                CompiledPortRead::DustEdges(edges) => {
+                    let mut best = 0u8;
+                    for &(src, atten, f15) in edges {
+                        let bi = bp.orig_to_bit[(src as usize) & 63] as usize;
+                        let on = (b.out_bits & (1u64 << bi)) != 0;
+                        if on {
+                            let v = if f15 { 15 } else { 15u8.saturating_sub(atten) };
+                            if v > best {
+                                best = v;
+                            }
+                        }
+                    }
+                    best
+                }
+                CompiledPortRead::Constant(c) => *c,
+            }
+        } else {
+            match reader {
                 CompiledPortRead::NodeOutput(nid) => self.outputs[*nid as usize],
                 CompiledPortRead::NodeLitBit(nid) => {
-                    if (self.states[*nid as usize] & 1) != 0 {
-                        15
-                    } else {
-                        0
-                    }
+                    if (self.states[*nid as usize] & 1) != 0 { 15 } else { 0 }
                 }
                 CompiledPortRead::DustEdges(edges) => {
                     let mut best = 0u8;
@@ -983,12 +4554,18 @@ impl CompiledSim {
                     best
                 }
                 CompiledPortRead::Constant(c) => *c,
-            };
-            let val = match kind {
-                PortKind::Analog => raw,
-                PortKind::Digital | PortKind::BlockState => if raw > 0 { 1 } else { 0 },
-            };
-            map.insert(name.clone(), val);
+            }
+        };
+        match kind {
+            PortKind::Analog => raw,
+            PortKind::Digital | PortKind::BlockState => if raw > 0 { 1 } else { 0 },
+        }
+    }
+
+    pub fn read_outputs(&self) -> BTreeMap<String, u8> {
+        let mut map = BTreeMap::new();
+        for (idx, (name, _, _)) in self.program.output_ports.iter().enumerate() {
+            map.insert(name.clone(), self.read_output_idx(idx));
         }
         map
     }
@@ -1061,14 +4638,12 @@ pub fn verify_and_benchmark_jit(
         use std::time::Instant;
         let voxel_ticks = ticks.min(2000);
         let mut vsim = Simulator::from_circuit_version(circuit, version);
-        let first_in = circuit.inputs.first().map(|p| p.name.clone());
+        let has_in0 = !circuit.inputs.is_empty();
 
         let t0 = Instant::now();
         for t in 0..voxel_ticks {
-            if let Some(ref nm) = first_in {
-                if t % 8 == 0 {
-                    let _ = vsim.set_input(nm, ((t / 8) % 2) as u8);
-                }
+            if has_in0 && (t & 7) == 0 {
+                vsim.set_input_idx(0, ((t >> 3) & 1) as u8);
             }
             vsim.step_tick();
         }
@@ -1076,13 +4651,57 @@ pub fn verify_and_benchmark_jit(
 
         let mut jsim = CompiledSim::from_compiled(prog);
         let t1 = Instant::now();
-        for t in 0..ticks {
-            if let Some(ref nm) = first_in {
-                if t % 8 == 0 {
-                    let _ = jsim.set_input(nm, ((t / 8) % 2) as u8);
+        if let (Some(bp), Some(st)) = (jsim.program.bit64.as_ref(), jsim.bit64.as_mut()) {
+            let in0_nid = jsim.program.input_ports.first().map(|&(_, nid, _)| nid as usize);
+            let mut gt = jsim.gt;
+            if let Some(ref sp) = bp.shift_plan {
+                if sp.fast_d2_ring {
+                    let in0_bit = in0_nid.map(|nid| bp.orig_to_bit[nid & 63] as usize);
+                    for t in 0..ticks {
+                        if (t & 7) == 0 {
+                            if let Some(bi) = in0_bit {
+                                let bit = 1u64 << bi;
+                                if ((t >> 3) & 1) != 0 {
+                                    st.out_bits |= bit;
+                                } else {
+                                    st.out_bits &= !bit;
+                                }
+                                st.propagate_dirty_d2_ring(bp, sp, gt);
+                            }
+                        }
+                        gt += 1;
+                        st.step_tick_d2_ring(bp, sp, gt);
+                    }
+                } else {
+                    for t in 0..ticks {
+                        if (t & 7) == 0 {
+                            if let Some(nid) = in0_nid {
+                                st.set_node_input(bp, nid, ((t >> 3) & 1) as u8, gt);
+                            }
+                        }
+                        gt += 1;
+                        st.step_tick_shift(bp, sp, gt);
+                    }
+                }
+            } else {
+                for t in 0..ticks {
+                    if (t & 7) == 0 {
+                        if let Some(nid) = in0_nid {
+                            st.set_node_input(bp, nid, ((t >> 3) & 1) as u8, gt);
+                        }
+                    }
+                    gt += 1;
+                    st.step_tick(bp, gt);
                 }
             }
-            jsim.step_tick();
+            jsim.gt = gt;
+        } else {
+            for t in 0..ticks {
+                if has_in0 && (t & 7) == 0 {
+                    jsim.set_input_idx(0, ((t >> 3) & 1) as u8);
+                }
+                jsim.step_tick();
+            }
         }
         let dt_j = t1.elapsed().as_secs_f64().max(1e-9);
         (voxel_ticks as f64 / dt_v, ticks as f64 / dt_j)

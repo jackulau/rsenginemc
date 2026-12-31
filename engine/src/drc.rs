@@ -250,3 +250,104 @@ pub fn run_drc_for_version(circuit: &Circuit, version: MinecraftVersion) -> DrcR
         issues,
     }
 }
+
+/// Zero-allocation fast DRC error count for high-speed verification & hill-climbing
+/// (skips warning checks & `String` formatting; exits early on first error if `fail_fast` is true).
+pub fn run_drc_fast(circuit: &Circuit, version: MinecraftVersion, fail_fast: bool) -> DrcReport {
+    let rules = version.rules();
+    let mut error_count = 0usize;
+
+    for (&pos, blk) in &circuit.blocks {
+        if blk.check_version_support(rules).is_err() {
+            error_count += 1;
+            if fail_fast {
+                break;
+            }
+        }
+        match blk {
+            Block::Dust { .. }
+            | Block::Repeater { .. }
+            | Block::Comparator { .. }
+            | Block::Rail { .. }
+            | Block::PressurePlate { .. } => {
+                if !get_block(&circuit.blocks, pos.offset(Dir::Down)).has_sturdy_top_in(rules) {
+                    error_count += 1;
+                    if fail_fast {
+                        break;
+                    }
+                }
+                if let Block::Repeater { facing, delay, .. } = blk {
+                    if !facing.is_horizontal() || *delay < 1 || *delay > 4 {
+                        error_count += 1;
+                        if fail_fast {
+                            break;
+                        }
+                    }
+                }
+                if let Block::Comparator { facing, .. } = blk {
+                    if !facing.is_horizontal() {
+                        error_count += 1;
+                        if fail_fast {
+                            break;
+                        }
+                    }
+                }
+            }
+            Block::Torch { attached, .. } => {
+                let ok = if *attached == Dir::Up {
+                    false
+                } else {
+                    let sup = get_block(&circuit.blocks, pos.offset(*attached));
+                    if *attached == Dir::Down {
+                        sup.has_sturdy_top_in(rules)
+                    } else {
+                        sup.has_sturdy_face()
+                    }
+                };
+                if !ok {
+                    error_count += 1;
+                    if fail_fast {
+                        break;
+                    }
+                }
+            }
+            Block::Lever { attached, .. } | Block::Button { attached, .. } => {
+                let sup = get_block(&circuit.blocks, pos.offset(*attached));
+                let ok = if *attached == Dir::Down {
+                    sup.has_sturdy_top()
+                } else {
+                    sup.has_sturdy_face()
+                };
+                if !ok {
+                    error_count += 1;
+                    if fail_fast {
+                        break;
+                    }
+                }
+            }
+            Block::Piston { facing, extended: true, .. } => {
+                if !matches!(get_block(&circuit.blocks, pos.offset(*facing)), Block::PistonHead { .. }) {
+                    error_count += 1;
+                    if fail_fast {
+                        break;
+                    }
+                }
+            }
+            Block::Hopper { facing: Dir::Up, .. } => {
+                error_count += 1;
+                if fail_fast {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    DrcReport {
+        valid: error_count == 0,
+        version,
+        error_count,
+        warning_count: 0,
+        issues: Vec::new(),
+    }
+}

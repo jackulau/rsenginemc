@@ -241,12 +241,25 @@ pub struct Simulator {
     pub has_random_tickables: bool,
     pub has_furnaces: bool,
     pub has_wallstone: bool,
-    /// Cached CSR dust topology graph + dirty-flagged LightGrid + reusable zero-alloc propagation scratchpad!
+    pub has_observers: bool,
+    pub has_qc_blocks: bool,
+    /// Cached CSR dust topology graph + dirty-flagged LightGrid + cached Hopper/Furnace/Random-tickable positions + reusable zero-alloc scratchpads!
     pub dust_graph: DustGraph,
     pub dust_graph_dirty: bool,
+    pub cached_hoppers: Vec<Pos>,
+    pub cached_furnaces: Vec<(Pos, bool, bool)>,
+    pub cached_cacti: Vec<Pos>,
+    pub cached_spawners: Vec<(Pos, String)>,
+    pub cached_random_tickables: Vec<Pos>,
+    pub be_cache_dirty: bool,
+    pub rt_cache_dirty: bool,
     pub light_cache: Option<LightGrid>,
     pub light_cache_dirty: bool,
     pub scratch: PowerScratch,
+    due_buf: Vec<ScheduledTick>,
+    newly_changed_buf: Vec<Pos>,
+    dust_changed_buf: Vec<Pos>,
+    pending_vibs_buf: Vec<(Pos, u8)>,
 }
 
 impl Simulator {
@@ -319,11 +332,24 @@ impl Simulator {
             has_random_tickables: false,
             has_furnaces: false,
             has_wallstone: false,
+            has_observers: false,
+            has_qc_blocks: false,
             dust_graph: DustGraph::default(),
             dust_graph_dirty: true,
+            cached_hoppers: Vec::new(),
+            cached_furnaces: Vec::new(),
+            cached_cacti: Vec::new(),
+            cached_spawners: Vec::new(),
+            cached_random_tickables: Vec::new(),
+            be_cache_dirty: true,
+            rt_cache_dirty: true,
             light_cache: None,
             light_cache_dirty: true,
             scratch: PowerScratch::with_bounds_padded(b, 3),
+            due_buf: Vec::with_capacity(16),
+            newly_changed_buf: Vec::with_capacity(32),
+            dust_changed_buf: Vec::with_capacity(32),
+            pending_vibs_buf: Vec::new(),
         };
         sim.refresh_presence_flags();
         // Synchronize cached block signals/counts from any slot-accurate inventories!
@@ -335,6 +361,98 @@ impl Simulator {
         sim.initialize_world();
         sim.refresh_loaded_chunks();
         sim
+    }
+
+    /// Zero-allocation fast reset from a pre-settled baseline `Simulator` (reuses heap allocations across vectors/trials!).
+    pub fn reset_from(&mut self, base: &Simulator) {
+        self.gt = base.gt;
+        self.world_time = base.world_time;
+        self.blocks.clone_from(&base.blocks);
+        if !self.inventories.is_empty() || !base.inventories.is_empty() {
+            self.inventories.clone_from(&base.inventories);
+        }
+        if !self.entities.is_empty() || !base.entities.is_empty() {
+            self.entities.clone_from(&base.entities);
+        }
+        self.next_entity_id = base.next_entity_id;
+        self.tick_queue.clear();
+        if !base.tick_queue.is_empty() {
+            self.tick_queue.extend(base.tick_queue.iter().cloned());
+        }
+        self.pending_ticks.clear();
+        if !base.pending_ticks.is_empty() {
+            self.pending_ticks.extend(base.pending_ticks.iter().copied());
+        }
+        if !self.pending_tick_causes.is_empty() || !base.pending_tick_causes.is_empty() {
+            self.pending_tick_causes.clone_from(&base.pending_tick_causes);
+        }
+        self.block_events.clear();
+        if !base.block_events.is_empty() {
+            self.block_events.extend(base.block_events.iter().copied());
+        }
+        self.pending_block_events.clear();
+        if !base.pending_block_events.is_empty() {
+            self.pending_block_events.extend(base.pending_block_events.iter().copied());
+        }
+        if !self.pending_be_causes.is_empty() || !base.pending_be_causes.is_empty() {
+            self.pending_be_causes.clone_from(&base.pending_be_causes);
+        }
+        self.next_seq = base.next_seq;
+        if !self.torch_toggles.is_empty() || !base.torch_toggles.is_empty() {
+            self.torch_toggles.clone_from(&base.torch_toggles);
+        }
+        self.burned_out_torches.clear();
+        if !base.burned_out_torches.is_empty() {
+            self.burned_out_torches.extend(base.burned_out_torches.iter().copied());
+        }
+        self.crafter_powered.clear();
+        if !base.crafter_powered.is_empty() {
+            self.crafter_powered.extend(base.crafter_powered.iter().copied());
+        }
+        self.door_powered.clear();
+        if !base.door_powered.is_empty() {
+            self.door_powered.extend(base.door_powered.iter().copied());
+        }
+        if !self.moving_owners.is_empty() || !base.moving_owners.is_empty() {
+            self.moving_owners.clone_from(&base.moving_owners);
+        }
+        if !self.moving_inventories.is_empty() || !base.moving_inventories.is_empty() {
+            self.moving_inventories.clone_from(&base.moving_inventories);
+        }
+        if !self.furnace_state.is_empty() || !base.furnace_state.is_empty() {
+            self.furnace_state.clone_from(&base.furnace_state);
+        }
+        self.shrieker_warnings = base.shrieker_warnings;
+        self.events.clear();
+        self.explosions.clear();
+        self.water_floods.clear();
+        self.pearl_teleports.clear();
+        if !self.loaded_chunks.is_empty() || !base.loaded_chunks.is_empty() {
+            self.loaded_chunks.clone_from(&base.loaded_chunks);
+        }
+        if !self.chunk_tickets.is_empty() || !base.chunk_tickets.is_empty() {
+            self.chunk_tickets.clone_from(&base.chunk_tickets);
+        }
+        if !self.entity_meta.is_empty() || !base.entity_meta.is_empty() {
+            self.entity_meta.clone_from(&base.entity_meta);
+        }
+        self.trace.clear();
+        self.current_subtick = base.current_subtick;
+        self.burnout_count = base.burnout_count;
+        self.piston_blocked_count = base.piston_blocked_count;
+        self.items_lost = base.items_lost;
+        self.bedrock_rng_state = base.bedrock_rng_state;
+        self.world_rng_state = base.world_rng_state;
+        self.has_moving_pistons = base.has_moving_pistons;
+        if self.dust_graph_dirty || base.dust_graph_dirty {
+            self.dust_graph = base.dust_graph.clone();
+            self.dust_graph_dirty = base.dust_graph_dirty;
+        } else {
+            self.dust_graph.prev_powers.copy_from_slice(&base.dust_graph.prev_powers);
+        }
+        self.be_cache_dirty = base.be_cache_dirty;
+        self.rt_cache_dirty = base.rt_cache_dirty;
+        self.light_cache_dirty = true;
     }
 
     pub fn with_events(mut self, enabled: bool) -> Self {
@@ -398,9 +516,13 @@ impl Simulator {
         let mut random_tickables = false;
         let mut furnaces = false;
         let mut wallstone = false;
+        let mut observers = false;
+        let mut qc_blocks = false;
         for b in self.blocks.values() {
             match b {
                 Block::Falling { .. } => falling = true,
+                Block::Observer { .. } => observers = true,
+                Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => qc_blocks = true,
                 Block::Fluid { .. } | Block::BubbleColumn { .. } => fluids = true,
                 Block::Custom { id, props, .. } => {
                     if props.get("waterlogged").map(String::as_str) == Some("true") {
@@ -459,13 +581,19 @@ impl Simulator {
         self.has_random_tickables = random_tickables;
         self.has_furnaces = furnaces;
         self.has_wallstone = wallstone;
+        self.has_observers = observers;
+        self.has_qc_blocks = qc_blocks;
     }
 
     #[inline]
     fn note_block_inserted(&mut self, b: &Block) {
         self.light_cache_dirty = true;
+        self.be_cache_dirty = true;
+        self.rt_cache_dirty = true;
         match b {
             Block::Falling { .. } => self.has_falling = true,
+            Block::Observer { .. } => self.has_observers = true,
+            Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => self.has_qc_blocks = true,
             Block::Fluid { .. } | Block::BubbleColumn { .. } => self.has_fluids = true,
             Block::Custom { id, props, .. } => {
                 if props.get("waterlogged").map(String::as_str) == Some("true") {
@@ -1169,7 +1297,8 @@ impl Simulator {
         self.current_subtick = 0;
 
         // === PHASE 1: SCHEDULED TILE TICKS ===
-        let mut due_now: Vec<ScheduledTick> = Vec::new();
+        let mut due_now = std::mem::take(&mut self.due_buf);
+        due_now.clear();
         while let Some(top) = self.tick_queue.peek() {
             if top.trigger_gt <= self.gt {
                 due_now.push(self.tick_queue.pop().unwrap());
@@ -1177,11 +1306,14 @@ impl Simulator {
                 break;
             }
         }
-        for tick in due_now {
+        for i in 0..due_now.len() {
+            let tick = due_now[i].clone();
             self.pending_ticks.remove(&(tick.pos, tick.kind));
             let cause = self.pending_tick_causes.remove(&(tick.pos, tick.kind));
             self.execute_tile_tick(tick, cause);
         }
+        due_now.clear();
+        self.due_buf = due_now;
 
         // === PHASE 2: BLOCK EVENTS (PISTONS) ===
         let mut guard = 0usize;
@@ -1271,7 +1403,37 @@ impl Simulator {
         }
 
         if self.has_random_tickables {
-            let (rt_ch, rt_vibs) = tick_random_blocks(
+            if self.rt_cache_dirty || self.dust_graph_dirty {
+                self.cached_cacti.clear();
+                self.cached_spawners.clear();
+                self.cached_random_tickables.clear();
+                for (&p, b) in &self.blocks {
+                    match b {
+                        Block::Solid {
+                            material: Material::Ice | Material::GrassBlock,
+                        } => self.cached_random_tickables.push(p),
+                        Block::Custom { id, props, .. } => {
+                            if id == "cactus" {
+                                self.cached_cacti.push(p);
+                                self.cached_random_tickables.push(p);
+                            } else if id == "spawner" {
+                                let mob = props.get("mob").cloned().unwrap_or_else(|| "creeper".into());
+                                self.cached_spawners.push((p, mob));
+                            } else if matches!(
+                                id.as_str(),
+                                "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroots"
+                                    | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
+                            ) {
+                                self.cached_random_tickables.push(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.cached_cacti.sort_by_key(|p| p.y);
+                self.rt_cache_dirty = false;
+            }
+            let (rt_ch, rt_vibs) = tick_random_blocks_cached(
                 self.gt,
                 &mut self.blocks,
                 &mut self.entities,
@@ -1279,7 +1441,13 @@ impl Simulator {
                 &mut self.world_rng_state,
                 &self.environment,
                 self.version,
+                &self.cached_cacti,
+                &self.cached_spawners,
+                &self.cached_random_tickables,
             );
+            if !rt_ch.is_empty() {
+                self.rt_cache_dirty = true;
+            }
             for &cp in &rt_ch {
                 if let Some(b) = self.blocks.get(&cp) {
                     if b.is_fluid() {
@@ -1373,7 +1541,22 @@ impl Simulator {
                 self.explosions.push(ex);
             }
         }
-        self.refresh_loaded_chunks();
+        if !self.chunk_tickets.is_empty()
+            || !self.loaded_chunks.is_empty()
+            || (self.rules.ender_pearl_loads_chunks
+                && self.entities.iter().any(|e| {
+                    e.alive
+                        && matches!(
+                            e.kind,
+                            EntityKind::Projectile {
+                                kind: ProjectileKind::EnderPearl,
+                                ..
+                            }
+                        )
+                }))
+        {
+            self.refresh_loaded_chunks();
+        }
 
         if self.has_entity_sensors {
             let s_ch = update_entity_sensors(&mut self.blocks, &self.entities);
@@ -1388,6 +1571,8 @@ impl Simulator {
         if !changed.is_empty() {
             self.dust_graph_dirty = true;
             self.light_cache_dirty = true;
+            self.be_cache_dirty = true;
+            self.rt_cache_dirty = true;
             self.propagate_instant(&changed, true);
         }
         for (vp, freq) in vibs {
@@ -1412,7 +1597,13 @@ impl Simulator {
                 if locked && self.rules.repeater_locking {
                     return;
                 }
-                let has_input = diode_rear_signal_v(&self.blocks, pos, facing, self.rules) > 0;
+                let has_input = diode_rear_signal_cached(
+                    &self.blocks,
+                    pos,
+                    facing,
+                    self.rules,
+                    &self.dust_graph.pointing_masks,
+                ) > 0;
                 if powered && !has_input {
                     if let Some(Block::Repeater { powered: p, .. }) = self.blocks.get_mut(&pos) {
                         *p = false;
@@ -1472,7 +1663,13 @@ impl Simulator {
                 let Some(Block::Torch { attached, lit }) = self.blocks.get(&pos).cloned() else {
                     return;
                 };
-                let sup_pow = torch_support_powered_v(&self.blocks, pos, attached, self.rules);
+                let sup_pow = torch_support_powered_cached(
+                    &self.blocks,
+                    pos,
+                    attached,
+                    self.rules,
+                    &self.dust_graph.pointing_masks,
+                );
                 if lit && sup_pow {
                     let hist = self.torch_toggles.entry(pos).or_default();
                     while let Some(&old_gt) = hist.front() {
@@ -1546,7 +1743,7 @@ impl Simulator {
             }
             TickKind::LampOff => {
                 if let Some(Block::Lamp { lit: true }) = self.blocks.get(&pos) {
-                    if component_power_v(&self.blocks, pos, None, self.rules) == 0 {
+                    if component_power_cached(&self.blocks, pos, None, self.rules, &self.dust_graph.pointing_masks) == 0 {
                         if let Some(Block::Lamp { lit }) = self.blocks.get_mut(&pos) {
                             *lit = false;
                         }
@@ -2086,7 +2283,22 @@ impl Simulator {
                                 alive: true,
                             });
                             if pk == ProjectileKind::EnderPearl {
-                                self.refresh_loaded_chunks();
+                                if !self.chunk_tickets.is_empty()
+            || !self.loaded_chunks.is_empty()
+            || (self.rules.ender_pearl_loads_chunks
+                && self.entities.iter().any(|e| {
+                    e.alive
+                        && matches!(
+                            e.kind,
+                            EntityKind::Projectile {
+                                kind: ProjectileKind::EnderPearl,
+                                ..
+                            }
+                        )
+                }))
+        {
+            self.refresh_loaded_chunks();
+        }
                             }
                             consume_one = true;
                         }
@@ -3192,23 +3404,47 @@ impl Simulator {
             self.has_moving_pistons = still_moving;
         }
 
-        let hopper_positions: Vec<Pos> = if self.has_hoppers {
-            self.blocks
-                .iter()
-                .filter_map(|(&p, b)| matches!(b, Block::Hopper { .. }).then_some(p))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if self.be_cache_dirty || self.dust_graph_dirty {
+            self.cached_hoppers.clear();
+            self.cached_furnaces.clear();
+            if self.has_hoppers || self.has_furnaces {
+                for (&p, b) in &self.blocks {
+                    match b {
+                        Block::Hopper { .. } => self.cached_hoppers.push(p),
+                        Block::Container { kind: ContainerKind::Furnace, .. } => self.cached_furnaces.push((p, false, false)),
+                        Block::Custom { id, .. } if id == "blast_furnace" => self.cached_furnaces.push((p, true, false)),
+                        Block::Custom { id, .. } if id == "smoker" => self.cached_furnaces.push((p, false, true)),
+                        _ => {}
+                    }
+                }
+            }
+            self.be_cache_dirty = false;
+        }
 
         let mut inv_changed = Vec::new();
-        for hpos in hopper_positions {
-            let Some(Block::Hopper {
+        let any_cart_inv = self.entities.iter().any(|e| {
+            e.alive
+                && matches!(
+                    e.kind,
+                    EntityKind::Minecart {
+                        variant: MinecartKind::Chest | MinecartKind::Hopper,
+                        inventory: Some(_),
+                        ..
+                    } | EntityKind::Boat {
+                        inventory: Some(_),
+                        ..
+                    }
+                )
+        });
+        let n_hop = self.cached_hoppers.len();
+        for hi_idx in 0..n_hop {
+            let hpos = self.cached_hoppers[hi_idx];
+            let Some(&Block::Hopper {
                 facing,
                 items,
                 cooldown,
                 locked,
-            }) = self.blocks.get(&hpos).cloned()
+            }) = self.blocks.get(&hpos)
             else {
                 continue;
             };
@@ -3227,8 +3463,8 @@ impl Simulator {
 
             let dst = hpos.offset(facing);
             let above = hpos.offset(Dir::Up);
-            let cart_at_dst = self.entities.iter().any(|e| entity_container_intersects_block(e, dst));
-            let cart_above = self.entities.iter().any(|e| entity_container_intersects_block(e, above));
+            let cart_at_dst = any_cart_inv && self.entities.iter().any(|e| entity_container_intersects_block(e, dst));
+            let cart_above = any_cart_inv && self.entities.iter().any(|e| entity_container_intersects_block(e, above));
             let typed_mode = self.inventories.contains_key(&hpos)
                 || self.inventories.contains_key(&dst)
                 || self.inventories.contains_key(&above)
@@ -3726,18 +3962,10 @@ impl Simulator {
         }
 
         // Phase 3c: Furnace (200 GT), Blast Furnace (100 GT ores), Smoker (100 GT food) smelting ticks!
-        if self.has_furnaces {
-            let furnaces: Vec<(Pos, bool, bool)> = self
-                .blocks
-                .iter()
-                .filter_map(|(&p, b)| match b {
-                    Block::Container { kind: ContainerKind::Furnace, .. } => Some((p, false, false)),
-                    Block::Custom { id, .. } if id == "blast_furnace" => Some((p, true, false)),
-                    Block::Custom { id, .. } if id == "smoker" => Some((p, false, true)),
-                    _ => None,
-                })
-                .collect();
-            for (fpos, is_blast, is_smoker) in furnaces {
+        if self.has_furnaces && !self.cached_furnaces.is_empty() {
+            let n_furn = self.cached_furnaces.len();
+            for fi in 0..n_furn {
+                let (fpos, is_blast, is_smoker) = self.cached_furnaces[fi];
                 let Some(inv) = self.inventories.get_mut(&fpos) else {
                     continue;
                 };
@@ -3860,9 +4088,13 @@ impl Simulator {
         trigger_observers: bool,
         initial_blockstate_changed: bool,
     ) {
-        let mut newly_changed: Vec<Pos> = initial_changed.to_vec();
-        let mut pending_vibs: Vec<(Pos, u8)> = Vec::new();
-        let mut dust_changed: Vec<Pos> = Vec::new();
+        let mut newly_changed = std::mem::take(&mut self.newly_changed_buf);
+        newly_changed.clear();
+        newly_changed.extend_from_slice(initial_changed);
+        let mut pending_vibs = std::mem::take(&mut self.pending_vibs_buf);
+        pending_vibs.clear();
+        let mut dust_changed = std::mem::take(&mut self.dust_changed_buf);
+        dust_changed.clear();
 
         for pass in 0..64 {
             let allow_bud_qc = trigger_observers || pass > 0;
@@ -3905,7 +4137,7 @@ impl Simulator {
                 break;
             }
 
-            if trigger_observers && self.rules.has_observers {
+            if self.has_observers && trigger_observers && self.rules.has_observers {
                 let obs_start = if pass == 0 && !initial_blockstate_changed {
                     initial_len
                 } else {
@@ -4001,7 +4233,7 @@ impl Simulator {
                     let n1_is_cond = n1_blk.is_conductor_in(self.rules)
                         || (self.rules.soft_inversion_piston_torch
                             && matches!(n1_blk, Block::Piston { .. }));
-                    if n1_is_cond || c_is_wire_or_src {
+                    if n1_is_cond {
                         for d2 in Dir::ALL {
                             let n2 = n1.offset(d2);
                             if let Some(n2b) = self.blocks.get(&n2) {
@@ -4010,6 +4242,17 @@ impl Simulator {
                                     if self.record_trace {
                                         self.scratch.cause_map.entry(n2).or_insert(cpos);
                                     }
+                                }
+                            }
+                        }
+                    } else if self.has_qc_blocks && c_is_wire_or_src {
+                        // Only QC blocks (Piston/Dropper/Dispenser) directly below non-conductor `n1` can react at distance 2!
+                        let n2 = n1.offset(Dir::Down);
+                        if let Some(n2b) = self.blocks.get(&n2) {
+                            if matches!(n2b, Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. }) {
+                                self.scratch.mark_target(n2);
+                                if self.record_trace {
+                                    self.scratch.cause_map.entry(n2).or_insert(cpos);
                                 }
                             }
                         }
@@ -4055,7 +4298,7 @@ impl Simulator {
                         }
                     }
                     Block::Lamp { lit } => {
-                        let pow = component_power_v(&self.blocks, tpos, None, self.rules) > 0;
+                        let pow = component_power_cached(&self.blocks, tpos, None, self.rules, &self.dust_graph.pointing_masks) > 0;
                         if pow && !lit {
                             if let Some(Block::Lamp { lit: l }) = self.blocks.get_mut(&tpos) {
                                 *l = true;
@@ -4282,7 +4525,13 @@ impl Simulator {
                             newly_changed.push(tpos);
                         }
                         if !now_locked {
-                            let want = diode_rear_signal_v(&self.blocks, tpos, facing, self.rules) > 0;
+                            let want = diode_rear_signal_cached(
+                                &self.blocks,
+                                tpos,
+                                facing,
+                                self.rules,
+                                &self.dust_graph.pointing_masks,
+                            ) > 0;
                             if want != powered {
                                 let into_diode =
                                     get_block(&self.blocks, tpos.offset(facing)).is_diode();
@@ -4348,8 +4597,13 @@ impl Simulator {
                     }
                     Block::Torch { attached, lit } => {
                         if !self.burned_out_torches.contains(&tpos) {
-                            let sup_pow =
-                                torch_support_powered_v(&self.blocks, tpos, attached, self.rules);
+                            let sup_pow = torch_support_powered_cached(
+                                &self.blocks,
+                                tpos,
+                                attached,
+                                self.rules,
+                                &self.dust_graph.pointing_masks,
+                            );
                             if lit == sup_pow {
                                 self.schedule_tick_caused(tpos, TickKind::Torch, 2, 0, cause_opt);
                             }
@@ -4421,9 +4675,17 @@ impl Simulator {
             self.scratch.sorted_targets = sorted_targets;
         }
 
-        for (vp, freq) in pending_vibs {
+        newly_changed.clear();
+        dust_changed.clear();
+        self.newly_changed_buf = newly_changed;
+        self.dust_changed_buf = dust_changed;
+
+        for i in 0..pending_vibs.len() {
+            let (vp, freq) = pending_vibs[i];
             self.emit_vibration(vp, freq);
         }
+        pending_vibs.clear();
+        self.pending_vibs_buf = pending_vibs;
     }
 
     /// Execute a vanilla Java 1.21+ Mace Smash attack from `attacker_id` onto `target_id`!

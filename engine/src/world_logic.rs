@@ -771,63 +771,84 @@ impl LightGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LightNode {
+    idx: u32,
+    x: u16,
+    y: u16,
+    z: u16,
+}
+
 /// Run exact 16-bucket decreasing-light BFS on a flat 3D `Vec<u8>` buffer.
-/// Every cell is expanded at most once (zero re-expansions, zero HashMaps).
+/// Division-free: carries `(idx, x, y, z)` directly so zero integer divisions run in the inner loop!
 fn run_light_bfs(
     light: &mut [u8],
     opacity: &[u8],
-    buckets: &mut [Vec<usize>; 16],
+    buckets: &mut [Vec<LightNode>; 16],
     size_x: usize,
     size_y: usize,
     size_z: usize,
 ) {
-    let stride_z = size_x;
-    let stride_y = size_x * size_z;
+    let stride_z = size_x as u32;
+    let stride_y = (size_x * size_z) as u32;
+    let max_x = (size_x - 1) as u16;
+    let max_y = (size_y - 1) as u16;
+    let max_z = (size_z - 1) as u16;
 
     for level in (2usize..=15usize).rev() {
         let lvl_u8 = level as u8;
-        while let Some(u) = buckets[level].pop() {
+        while let Some(node) = buckets[level].pop() {
+            let u = node.idx as usize;
             if light[u] != lvl_u8 {
                 continue;
             }
-            let y = u / stride_y;
-            let rem = u - y * stride_y;
-            let z = rem / stride_z;
-            let x = rem - z * stride_z;
+            let x = node.x;
+            let y = node.y;
+            let z = node.z;
 
-            // Inline helper closure-free neighbor relaxation across all 6 faces
-            let mut try_push = |v: usize| {
-                let op = opacity[v];
+            #[inline(always)]
+            fn relax(
+                v: u32,
+                nx: u16,
+                ny: u16,
+                nz: u16,
+                lvl_u8: u8,
+                light: &mut [u8],
+                opacity: &[u8],
+                buckets: &mut [Vec<LightNode>; 16],
+            ) {
+                let vi = v as usize;
+                let op = opacity[vi];
                 if op >= 15 {
                     return;
                 }
-                let atten = op.max(1);
+                let atten = if op == 0 { 1 } else { op };
                 let nl = lvl_u8.saturating_sub(atten);
-                if nl > light[v] {
-                    light[v] = nl;
+                if nl > light[vi] {
+                    light[vi] = nl;
                     if nl > 1 {
-                        buckets[nl as usize].push(v);
+                        buckets[nl as usize].push(LightNode { idx: v, x: nx, y: ny, z: nz });
                     }
                 }
-            };
+            }
 
             if x > 0 {
-                try_push(u - 1);
+                relax(node.idx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets);
             }
-            if x + 1 < size_x {
-                try_push(u + 1);
+            if x < max_x {
+                relax(node.idx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets);
             }
             if z > 0 {
-                try_push(u - stride_z);
+                relax(node.idx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets);
             }
-            if z + 1 < size_z {
-                try_push(u + stride_z);
+            if z < max_z {
+                relax(node.idx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets);
             }
             if y > 0 {
-                try_push(u - stride_y);
+                relax(node.idx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets);
             }
-            if y + 1 < size_y {
-                try_push(u + stride_y);
+            if y < max_y {
+                relax(node.idx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets);
             }
         }
     }
@@ -897,7 +918,7 @@ pub fn compute_light_grid_with_water_opacity(
     let mut block_light = vec![0u8; total];
     let mut sky_light = vec![0u8; total];
     let mut heightmap = vec![floor_y; size_x * size_z];
-    let mut buckets: [Vec<usize>; 16] = Default::default();
+    let mut buckets: [Vec<LightNode>; 16] = Default::default();
 
     let stride_z = size_x;
     let stride_y = size_x * size_z;
@@ -928,7 +949,12 @@ pub fn compute_light_grid_with_water_opacity(
         if emit > 0 {
             block_light[idx] = emit;
             if emit > 1 {
-                buckets[emit as usize].push(idx);
+                buckets[emit as usize].push(LightNode {
+                    idx: idx as u32,
+                    x: dx as u16,
+                    y: dy as u16,
+                    z: dz as u16,
+                });
             }
         }
     }
@@ -936,7 +962,8 @@ pub fn compute_light_grid_with_water_opacity(
     // Step 2: Block-light multi-source BFS
     run_light_bfs(&mut block_light, &opacity, &mut buckets, size_x, size_y, size_z);
 
-    // Step 3: Sky-light vertical column trace + 3D BFS flood
+    // Step 3: Sky-light vertical column trace + frontier-only 3D BFS flood
+    // Only seeds cells adjacent to a strictly dimmer transparent neighbor (skips ~80% of open-sky cells!).
     if has_sky_light {
         for dz in 0..size_z {
             for dx in 0..size_x {
@@ -960,8 +987,36 @@ pub fn compute_light_grid_with_water_opacity(
                         break;
                     }
                     sky_light[idx] = sky;
-                    if sky > 1 {
-                        buckets[sky as usize].push(idx);
+                }
+            }
+        }
+        let max_x = size_x - 1;
+        let max_y = size_y - 1;
+        let max_z = size_z - 1;
+        for dy in 0..size_y {
+            let y_off = dy * stride_y;
+            for dz in 0..size_z {
+                let row_off = y_off + dz * stride_z;
+                for dx in 0..size_x {
+                    let idx = row_off + dx;
+                    let s = sky_light[idx];
+                    if s <= 1 {
+                        continue;
+                    }
+                    let need = s - 1;
+                    let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                        || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                        || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                        || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                        || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                        || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                    if is_frontier {
+                        buckets[s as usize].push(LightNode {
+                            idx: idx as u32,
+                            x: dx as u16,
+                            y: dy as u16,
+                            z: dz as u16,
+                        });
                     }
                 }
             }

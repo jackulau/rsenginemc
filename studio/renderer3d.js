@@ -17,6 +17,11 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createBlockTextures, REDSTONE_POWER_RGB, getCatalogEntry } from './textures.js';
 
+// Zero-allocation packed 53-bit integer key for 3D voxel coordinates in [-2048, 2047]
+function posKey(x, y, z) {
+  return (y + 2048) * 16777216 + (z + 2048) * 4096 + (x + 2048);
+}
+
 const DIR_VEC = {
   east: [1, 0, 0],
   west: [-1, 0, 0],
@@ -1176,7 +1181,7 @@ export class RedstoneRenderer3D {
   }
 
   setDiffHighlights(posList) {
-    this.diffHighlightSet = new Set((posList || []).map((p) => `${p[0]},${p[1]},${p[2]}`));
+    this.diffHighlightSet = new Set((posList || []).map((p) => posKey(p[0], p[1], p[2])));
     // Sync diff highlight overlays in-place on existing block entries without rebuilding geometry
     for (const [key, entry] of this._blockMeshes.entries()) {
       const want = this.diffHighlightSet.has(key);
@@ -1484,10 +1489,18 @@ export class RedstoneRenderer3D {
       this.pickableMeshes = [];
     }
 
-    const posLookup = new Map();
+    if (!this._posLookup) {
+      this._posLookup = new Map();
+      this._visibleBlocks = new Map();
+      this._selfDirty = new Set();
+      this._neighborDirty = new Set();
+      this._toRebuild = new Set();
+    }
+    const posLookup = this._posLookup;
+    posLookup.clear();
     for (let i = 0; i < this.lastBlocks.length; i++) {
       const b = this.lastBlocks[i];
-      posLookup.set(`${b.pos[0]},${b.pos[1]},${b.pos[2]}`, b);
+      posLookup.set(posKey(b.pos[0], b.pos[1], b.pos[2]), b);
     }
 
     const isOccluderBlock = (nb) => {
@@ -1510,26 +1523,27 @@ export class RedstoneRenderer3D {
 
     const isSolidAt = (x, y, z) => {
       if (y < this.xray.minY || y > this.xray.maxY) return false;
-      const nb = posLookup.get(`${x},${y},${z}`);
+      const nb = posLookup.get(posKey(x, y, z));
       if (!isOccluderBlock(nb)) return false;
       return this._categoryOpacity(nb.type) > 0.7;
     };
 
     const isFullOpaqueAt = (x, y, z) => {
       if (y < this.xray.minY || y > this.xray.maxY) return false;
-      const nb = posLookup.get(`${x},${y},${z}`);
+      const nb = posLookup.get(posKey(x, y, z));
       if (!isOccluderBlock(nb)) return false;
       return this._categoryOpacity(nb.type) >= 0.99;
     };
 
-    const visibleBlocks = new Map();
+    const visibleBlocks = this._visibleBlocks;
+    visibleBlocks.clear();
     for (let i = 0; i < this.lastBlocks.length; i++) {
       const b = this.lastBlocks[i];
       const [x, y, z] = b.pos;
       if (y < this.xray.minY || y > this.xray.maxY) continue;
       const op = this._categoryOpacity(b.type);
       if (op <= 0.01) continue;
-      const key = `${x},${y},${z}`;
+      const key = posKey(x, y, z);
       const occBase = isOccluderBlock(b);
       visibleBlocks.set(key, {
         b,
@@ -1543,14 +1557,16 @@ export class RedstoneRenderer3D {
       });
     }
 
-    const selfDirty = new Set();
-    const neighborDirty = new Set();
+    const selfDirty = this._selfDirty;
+    const neighborDirty = this._neighborDirty;
+    selfDirty.clear();
+    neighborDirty.clear();
     const markNeighborhoodDirty = (x, y, z) => {
       for (let dx = -1; dx <= 1; dx++) {
         for (let dy = -1; dy <= 1; dy++) {
           for (let dz = -1; dz <= 1; dz++) {
             if (dx === 0 && dy === 0 && dz === 0) continue;
-            neighborDirty.add(`${x + dx},${y + dy},${z + dz}`);
+            neighborDirty.add(posKey(x + dx, y + dy, z + dz));
           }
         }
       }
@@ -1607,7 +1623,9 @@ export class RedstoneRenderer3D {
     }
 
     // 3. Rebuild only dirty blocks + neighbor-dependent blocks adjacent to structural/occluder changes
-    const toRebuild = new Set(selfDirty);
+    const toRebuild = this._toRebuild;
+    toRebuild.clear();
+    for (const key of selfDirty) toRebuild.add(key);
     for (const key of neighborDirty) {
       if (toRebuild.has(key)) continue;
       const prev = this._blockMeshes.get(key);
@@ -1672,7 +1690,9 @@ export class RedstoneRenderer3D {
 
     // 4. Incremental Entity Updates (update position/rotation in-place when visual signature matches!)
     let entitiesChanged = false;
-    const activeEntityIds = new Set();
+    if (!this._activeEntityIds) this._activeEntityIds = new Set();
+    const activeEntityIds = this._activeEntityIds;
+    activeEntityIds.clear();
     let hasSpinning = false;
 
     for (let i = 0; i < this.lastEntities.length; i++) {
@@ -2394,9 +2414,9 @@ export class RedstoneRenderer3D {
 
       for (const d of dirs) {
         const nx = bx + d.dx, nz = bz + d.dz;
-        const same = posLookup.get(`${nx},${by},${nz}`);
-        const up = !aboveOpaque ? posLookup.get(`${nx},${by + 1},${nz}`) : null;
-        const down = !isSolidAt(nx, by, nz) ? posLookup.get(`${nx},${by - 1},${nz}`) : null;
+        const same = posLookup.get(posKey(nx, by, nz));
+        const up = !aboveOpaque ? posLookup.get(posKey(nx, by + 1, nz)) : null;
+        const down = !isSolidAt(nx, by, nz) ? posLookup.get(posKey(nx, by - 1, nz)) : null;
 
         const connSame = same && DUST_CONNECTORS.has(same.type);
         const connUp = up && up.type === 'dust' && isSolidAt(nx, by, nz);
@@ -3338,7 +3358,7 @@ export class RedstoneRenderer3D {
       const post = new THREE.Mesh(postGeo, mat); post.castShadow = true; post.receiveShadow = true;
       grp.add(post);
       const connects = (nx, ny, nz) => {
-        const nb = posLookup.get(`${nx},${ny},${nz}`);
+        const nb = posLookup.get(posKey(nx, ny, nz));
         if (!nb) return false;
         const ncat = getCatalogEntry(nb.type);
         return ncat?.shape === 'fence' || ncat?.shape === 'gate' || nb.type === 'oak_fence_gate' || isSolidAt(nx, ny, nz);
@@ -3366,7 +3386,7 @@ export class RedstoneRenderer3D {
         if (props[dirName] === 'none') return null;
         if (props[dirName] === 'tall') return 'tall';
         if (props[dirName] === 'low') return 'low';
-        const nb = posLookup.get(`${bx + dx},${by},${bz + dz}`);
+        const nb = posLookup.get(posKey(bx + dx, by, bz + dz));
         if (nb && (getCatalogEntry(nb.type)?.shape === 'wall' || getCatalogEntry(nb.type)?.shape === 'gate' || nb.type === 'oak_fence_gate' || isSolidAt(bx + dx, by, bz + dz))) {
           return 'low';
         }
@@ -3376,7 +3396,7 @@ export class RedstoneRenderer3D {
       const connW = wallConnects('west', -1, 0);
       const connS = wallConnects('south', 0, 1);
       const connN = wallConnects('north', 0, -1);
-      const aboveNb = posLookup.get(`${bx},${by + 1},${bz}`);
+      const aboveNb = posLookup.get(posKey(bx, by + 1, bz));
       const straightEW = !!connE && !!connW && !connN && !connS;
       const straightNS = !!connN && !!connS && !connE && !connW;
       const hidePost = props.up === 'false' || (props.up !== 'true' && (straightEW || straightNS) && !aboveNb);
@@ -3419,7 +3439,7 @@ export class RedstoneRenderer3D {
       const postGeo = new THREE.BoxGeometry(0.125, 1, 0.125); postGeo.userData.disposeGeo = true;
       grp.add(new THREE.Mesh(postGeo, mat));
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const nb = posLookup.get(`${bx + dx},${by},${bz + dz}`);
+        const nb = posLookup.get(posKey(bx + dx, by, bz + dz));
         if (nb && (getCatalogEntry(nb.type)?.shape === 'pane' || isSolidAt(bx + dx, by, bz + dz))) {
           const pg = new THREE.BoxGeometry(dx ? 0.5 : 0.125, 1, dz ? 0.5 : 0.125); pg.userData.disposeGeo = true;
           const pm = new THREE.Mesh(pg, mat);
@@ -4113,7 +4133,7 @@ export class RedstoneRenderer3D {
       this._usedNeighbor = true;
       const isSameGlassAt = (x, y, z) => {
         if (y < this.xray.minY || y > this.xray.maxY) return false;
-        const nb = posLookup.get(`${x},${y},${z}`);
+        const nb = posLookup.get(posKey(x, y, z));
         return !!nb && nb.type === blockId;
       };
       geo = buildAoCubeGeometry(bx, by, bz, () => false, rotY, rotZ, rotX, isSameGlassAt);

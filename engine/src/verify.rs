@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use crate::drc::{run_drc_for_version, DrcReport};
+use crate::compiler::{
+    compile_bit64_direct, compile_circuit, compile_direct_flat64, BitJitState, CompiledPortRead,
+    CompiledSim, DirectFlat64Program, DirectFlat64State,
+};
+use crate::drc::{run_drc_fast, run_drc_for_version, DrcReport};
 use crate::mechanics::*;
 use crate::physics::ExplosionRecord;
 use crate::sim::Simulator;
@@ -580,9 +584,551 @@ pub fn verify_truth_table_version_ex(
     )
 }
 
-/// High-performance truth-table verifier with zero-alloc indexed ports, optional Move-to-Front
-/// killer-vector ordering (`order`) for fail-fast hill-climbing, and native multicore parallelization
-/// on large vector suites (`>= 16` vectors)!
+/// Returns true iff `circuit` is strictly static redstone eligible for the 100% bit-exact compiled JIT verifier fast-path.
+#[inline]
+fn is_compiled_verify_eligible(circuit: &Circuit) -> bool {
+    if !circuit.entities.is_empty() {
+        return false;
+    }
+    for out in &circuit.outputs {
+        if out.kind == PortKind::BlockState {
+            return false;
+        }
+    }
+    for blk in circuit.blocks.values() {
+        match blk {
+            Block::Air
+            | Block::Solid { .. }
+            | Block::Glass
+            | Block::TopSlab
+            | Block::Glowstone
+            | Block::RedstoneBlock
+            | Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::Slime
+            | Block::Honey
+            | Block::Dust { .. }
+            | Block::Torch { .. }
+            | Block::Repeater { .. }
+            | Block::Comparator { .. }
+            | Block::Observer { .. }
+            | Block::Lamp { .. }
+            | Block::CopperBulb { .. }
+            | Block::Lever { .. }
+            | Block::Button { .. }
+            | Block::Container { .. } => {}
+            Block::Target { power: 0 } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Zero-allocation direct-stack `BitJit64` verifier fast-path (`compile_bit64_direct`).
+/// Evaluates static digital circuits (`<= 64` nodes, `<= 16` I/O) with ZERO heap allocations!
+/// Automatically returns `None` on burnout/oscillation or unsupported blocks so voxel fallback is 100% exact.
+#[allow(clippy::too_many_arguments)]
+fn try_verify_direct_bit64(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    settle_ticks: u64,
+    require_drc: bool,
+    fail_fast: bool,
+    drc: &DrcReport,
+    mut killer_order: Option<&mut Vec<usize>>,
+) -> Option<TruthTableReport> {
+    let direct = compile_bit64_direct(circuit, version)?;
+    let bp = &direct.prog;
+    let mut base_st = BitJitState::from_program(bp);
+    let mut base_gt = 0u64;
+    base_st.run_until_settled(bp, &mut base_gt, settle_ticks);
+    if base_st.burnout_detected || !base_st.is_quiescent() {
+        return None;
+    }
+
+    let n_in = direct.input_count;
+    let n_out = direct.output_count;
+    let mut work = base_st.clone();
+    let mut passed = 0usize;
+    let mut total_abs_err = 0.0f64;
+    let mut total_outputs = 0usize;
+    let mut worst_latency_gt = 0u64;
+    let mut latency_sum = 0u64;
+    let mut val_masks = [0u16; 16];
+    let mut bit_matches = 0usize;
+    let mut failed_slot: Option<usize> = None;
+    let len = vectors.len();
+
+    // Stack-cached expected `(Option<usize>, u8)` per vector (max 16 outputs -> ZERO heap allocs!)
+    let mut exp_buf = [(None::<usize>, 0u8); 16];
+
+    for slot in 0..len {
+        let v_idx = match killer_order.as_deref() {
+            Some(ord) if ord.len() == len => ord[slot],
+            _ => slot,
+        };
+        let vec = &vectors[v_idx];
+        let mut exp_len = 0usize;
+        for (k, &exp_v) in &vec.expected {
+            if exp_len >= 16 {
+                return None;
+            }
+            let oi = circuit.outputs.iter().position(|p| &p.name == k);
+            exp_buf[exp_len] = (oi, exp_v);
+            exp_len += 1;
+        }
+        let exp_slice = &exp_buf[..exp_len];
+
+        work.reset_from(&base_st, bp);
+        let mut gt = base_gt;
+        for ii in 0..n_in {
+            if let Some(&val) = vec.inputs.get(&circuit.inputs[ii].name) {
+                work.set_node_input(bp, direct.input_nodes[ii] as usize, val, gt);
+            }
+        }
+
+        #[inline(always)]
+        fn check_direct_match(
+            direct: &crate::compiler::DirectBit64Circuit,
+            st: &BitJitState,
+            exp_slice: &[(Option<usize>, u8)],
+        ) -> bool {
+            for &(oi, exp) in exp_slice {
+                let act = oi.map(|idx| direct.read_output(st, idx)).unwrap_or(0);
+                if act != exp {
+                    return false;
+                }
+            }
+            true
+        }
+
+        let mut last_mismatch: Option<u64> = if check_direct_match(&direct, &work, exp_slice) {
+            None
+        } else {
+            Some(0)
+        };
+        for t in 1..=settle_ticks {
+            gt += 1;
+            work.step_tick(bp, gt);
+            if !check_direct_match(&direct, &work, exp_slice) {
+                last_mismatch = Some(t);
+            }
+            if work.is_quiescent() && t >= 2 {
+                break;
+            }
+        }
+        if work.burnout_detected || !work.is_quiescent() {
+            return None;
+        }
+
+        let mut all_match = true;
+        for &(oi, exp) in exp_slice {
+            let act = oi.map(|idx| direct.read_output(&work, idx)).unwrap_or(0);
+            if let Some(idx) = oi {
+                val_masks[idx] |= 1u16 << act.min(15);
+            }
+            if act == exp {
+                bit_matches += 1;
+            } else {
+                all_match = false;
+            }
+            total_abs_err += (act as f64 - exp as f64).abs();
+            total_outputs += 1;
+        }
+        if all_match {
+            passed += 1;
+            let lat = match last_mismatch {
+                None => 0,
+                Some(m) => (m + 1).min(gt - base_gt),
+            };
+            worst_latency_gt = worst_latency_gt.max(lat);
+            latency_sum += lat;
+        } else if fail_fast {
+            failed_slot = Some(slot);
+            break;
+        }
+    }
+
+    if let (Some(slot), Some(ord)) = (failed_slot, killer_order.as_deref_mut()) {
+        if slot > 0 && slot < ord.len() {
+            let killer = ord.remove(slot);
+            ord.insert(0, killer);
+        }
+    }
+
+    let total = len;
+    let accuracy = if total == 0 { 1.0 } else { passed as f64 / total as f64 };
+    let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
+    let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+    let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
+    let verified = passed == total && total > 0 && (!require_drc || drc.valid);
+
+    Some(TruthTableReport {
+        verified,
+        passed,
+        total,
+        accuracy,
+        analog_mae,
+        sensitivity_score,
+        worst_latency_gt,
+        avg_latency_gt,
+        unsettled_count: 0,
+        burnout_count: 0,
+        drc: drc.clone(),
+        counterexamples: Vec::new(),
+    })
+}
+
+/// Zero-allocation direct-stack analog+digital `DirectFlat64` verifier fast-path (`compile_direct_flat64`).
+/// Accelerates Comparator, Container, CopperBulb, and Analog 0..15 circuits (`xor_gate`, `xor_bulky`, `half_adder`,
+/// `analog_subtractor`, `analog_comparator`) with ZERO heap allocations and exact Mojang priority+FIFO timing!
+#[allow(clippy::too_many_arguments)]
+fn try_verify_direct_flat64(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    settle_ticks: u64,
+    require_drc: bool,
+    fail_fast: bool,
+    drc: &DrcReport,
+    mut killer_order: Option<&mut Vec<usize>>,
+) -> Option<TruthTableReport> {
+    let prog = compile_direct_flat64(circuit, version)?;
+    let mut base_st = DirectFlat64State::from_program(&prog);
+    let mut base_gt = 0u64;
+    base_st.run_until_settled(&prog, &mut base_gt, settle_ticks);
+    if base_st.burnout_detected || base_st.overflow || !base_st.is_quiescent() {
+        return None;
+    }
+
+    let n_in = prog.input_count;
+    let n_out = prog.output_count;
+    let mut work = base_st.clone();
+    let mut passed = 0usize;
+    let mut total_abs_err = 0.0f64;
+    let mut total_outputs = 0usize;
+    let mut worst_latency_gt = 0u64;
+    let mut latency_sum = 0u64;
+    let mut val_masks = [0u16; 16];
+    let mut bit_matches = 0usize;
+    let mut failed_slot: Option<usize> = None;
+    let len = vectors.len();
+
+    let mut exp_buf = [(None::<usize>, 0u8); 16];
+
+    #[inline(always)]
+    fn check_flat_match(
+        prog: &DirectFlat64Program,
+        st: &DirectFlat64State,
+        exp_slice: &[(Option<usize>, u8)],
+    ) -> bool {
+        for &(oi, exp) in exp_slice {
+            let act = oi.map(|idx| prog.read_output(st, idx)).unwrap_or(0);
+            if act != exp {
+                return false;
+            }
+        }
+        true
+    }
+
+    for slot in 0..len {
+        let v_idx = match killer_order.as_deref() {
+            Some(ord) if ord.len() == len => ord[slot],
+            _ => slot,
+        };
+        let vec = &vectors[v_idx];
+        let mut exp_len = 0usize;
+        for (k, &exp_v) in &vec.expected {
+            if exp_len >= 16 {
+                return None;
+            }
+            let oi = circuit.outputs.iter().position(|p| &p.name == k);
+            exp_buf[exp_len] = (oi, exp_v);
+            exp_len += 1;
+        }
+        let exp_slice = &exp_buf[..exp_len];
+
+        work.reset_from(&base_st, &prog);
+        let mut gt = base_gt;
+        for ii in 0..n_in {
+            if let Some(&val) = vec.inputs.get(&circuit.inputs[ii].name) {
+                work.set_input_idx(&prog, ii, val, gt);
+            }
+        }
+
+        let mut last_mismatch: Option<u64> = if check_flat_match(&prog, &work, exp_slice) {
+            None
+        } else {
+            Some(0)
+        };
+        for t in 1..=settle_ticks {
+            gt += 1;
+            work.step_tick(&prog, gt);
+            if !check_flat_match(&prog, &work, exp_slice) {
+                last_mismatch = Some(t);
+            }
+            if work.is_quiescent() && t >= 2 {
+                break;
+            }
+        }
+        if work.burnout_detected || work.overflow || !work.is_quiescent() {
+            return None;
+        }
+
+        let mut all_match = true;
+        for &(oi, exp) in exp_slice {
+            let act = oi.map(|idx| prog.read_output(&work, idx)).unwrap_or(0);
+            if let Some(idx) = oi {
+                val_masks[idx] |= 1u16 << act.min(15);
+            }
+            if act == exp {
+                bit_matches += 1;
+            } else {
+                all_match = false;
+            }
+            total_abs_err += (act as f64 - exp as f64).abs();
+            total_outputs += 1;
+        }
+        if all_match {
+            passed += 1;
+            let lat = match last_mismatch {
+                None => 0,
+                Some(m) => (m + 1).min(gt - base_gt),
+            };
+            worst_latency_gt = worst_latency_gt.max(lat);
+            latency_sum += lat;
+        } else if fail_fast {
+            failed_slot = Some(slot);
+            break;
+        }
+    }
+
+    if let (Some(slot), Some(ord)) = (failed_slot, killer_order.as_deref_mut()) {
+        if slot > 0 && slot < ord.len() {
+            let killer = ord.remove(slot);
+            ord.insert(0, killer);
+        }
+    }
+
+    let total = len;
+    let accuracy = if total == 0 { 1.0 } else { passed as f64 / total as f64 };
+    let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
+    let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+    let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
+    let verified = passed == total && total > 0 && (!require_drc || drc.valid);
+
+    Some(TruthTableReport {
+        verified,
+        passed,
+        total,
+        accuracy,
+        analog_mae,
+        sensitivity_score,
+        worst_latency_gt,
+        avg_latency_gt,
+        unsettled_count: 0,
+        burnout_count: 0,
+        drc: drc.clone(),
+        counterexamples: Vec::new(),
+    })
+}
+
+/// Bit-exact compiled JIT fast-path for `verify_truth_table_ordered` when `max_counterexamples == 0`.
+/// Falls back cleanly (`None`) if any vector triggers torch burnout or oscillation so voxel semantics remain 100% exact!
+#[allow(clippy::too_many_arguments)]
+fn try_verify_truth_table_compiled(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    vectors: &[TestVector],
+    settle_ticks: u64,
+    require_drc: bool,
+    fail_fast: bool,
+    drc: &DrcReport,
+    mut killer_order: Option<&mut Vec<usize>>,
+) -> Option<TruthTableReport> {
+    if let Some(rep) = try_verify_direct_bit64(
+        circuit,
+        version,
+        vectors,
+        settle_ticks,
+        require_drc,
+        fail_fast,
+        drc,
+        killer_order.as_deref_mut(),
+    ) {
+        return Some(rep);
+    }
+    if let Some(rep) = try_verify_direct_flat64(
+        circuit,
+        version,
+        vectors,
+        settle_ticks,
+        require_drc,
+        fail_fast,
+        drc,
+        killer_order.as_deref_mut(),
+    ) {
+        return Some(rep);
+    }
+    if !is_compiled_verify_eligible(circuit) {
+        return None;
+    }
+    let prog = compile_circuit(circuit, version).compiled?;
+    if prog.input_ports.len() != circuit.inputs.len() {
+        return None;
+    }
+    for (_, reader, _) in &prog.output_ports {
+        if matches!(reader, CompiledPortRead::Constant(_)) {
+            return None;
+        }
+    }
+
+    let mut base_jit = CompiledSim::from_compiled(prog);
+    base_jit.run_until_settled(settle_ticks);
+    if base_jit.burnout_detected || !base_jit.is_quiescent() {
+        return None;
+    }
+    let baseline_gt = base_jit.gt;
+    let n_out = base_jit.program.output_ports.len();
+
+    let indexed_vecs: Vec<(Vec<(usize, u8)>, Vec<(Option<usize>, u8)>)> = vectors
+        .iter()
+        .map(|v| {
+            let in_idx: Vec<(usize, u8)> = v
+                .inputs
+                .iter()
+                .filter_map(|(k, &val)| {
+                    base_jit
+                        .program
+                        .input_ports
+                        .iter()
+                        .position(|(nm, _, _)| nm == k)
+                        .map(|idx| (idx, val))
+                })
+                .collect();
+            let exp_idx: Vec<(Option<usize>, u8)> = v
+                .expected
+                .iter()
+                .map(|(k, &val)| {
+                    let idx = base_jit
+                        .program
+                        .output_ports
+                        .iter()
+                        .position(|(nm, _, _)| nm == k);
+                    (idx, val)
+                })
+                .collect();
+            (in_idx, exp_idx)
+        })
+        .collect();
+
+    #[inline(always)]
+    fn check_jit_match(sim: &CompiledSim, exp_idx: &[(Option<usize>, u8)]) -> bool {
+        for &(oi, exp) in exp_idx {
+            let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
+            if act != exp {
+                return false;
+            }
+        }
+        true
+    }
+
+    let mut work = base_jit.clone();
+    let mut passed = 0usize;
+    let mut total_abs_err = 0.0f64;
+    let mut total_outputs = 0usize;
+    let mut worst_latency_gt = 0u64;
+    let mut latency_sum = 0u64;
+    let mut val_masks = vec![0u16; n_out];
+    let mut bit_matches = 0usize;
+    let mut failed_slot: Option<usize> = None;
+    let len = vectors.len();
+
+    for slot in 0..len {
+        let v_idx = match killer_order.as_deref() {
+            Some(ord) if ord.len() == len => ord[slot],
+            _ => slot,
+        };
+        let (ref in_idx, ref exp_idx) = indexed_vecs[v_idx];
+        work.reset_from(&base_jit);
+        for &(ii, v) in in_idx {
+            work.set_input_idx(ii, v);
+        }
+        let mut last_mismatch: Option<u64> = if check_jit_match(&work, exp_idx) {
+            None
+        } else {
+            Some(0)
+        };
+        for t in 1..=settle_ticks {
+            work.step_tick();
+            if !check_jit_match(&work, exp_idx) {
+                last_mismatch = Some(t);
+            }
+            if work.is_quiescent() && t >= 2 {
+                break;
+            }
+        }
+        if work.burnout_detected || !work.is_quiescent() {
+            return None; // Hand oscillating/burnout circuits to full voxel Simulator for exact counts!
+        }
+        for &(oi, exp) in exp_idx {
+            let act = oi.map(|idx| work.read_output_idx(idx)).unwrap_or(0);
+            if let Some(idx) = oi {
+                val_masks[idx] |= 1u16 << act.min(15);
+            }
+            if act == exp {
+                bit_matches += 1;
+            }
+            total_abs_err += (act as f64 - exp as f64).abs();
+            total_outputs += 1;
+        }
+        if check_jit_match(&work, exp_idx) {
+            passed += 1;
+            let lat = match last_mismatch {
+                None => 0,
+                Some(m) => (m + 1).min(work.gt - baseline_gt),
+            };
+            worst_latency_gt = worst_latency_gt.max(lat);
+            latency_sum += lat;
+        } else if fail_fast {
+            failed_slot = Some(slot);
+            break;
+        }
+    }
+
+    if let (Some(slot), Some(ord)) = (failed_slot, killer_order.as_deref_mut()) {
+        if slot > 0 && slot < ord.len() {
+            let killer = ord.remove(slot);
+            ord.insert(0, killer);
+        }
+    }
+
+    let total = len;
+    let accuracy = if total == 0 { 1.0 } else { passed as f64 / total as f64 };
+    let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
+    let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+    let sensitivity_score = compute_sensitivity_from_masks(&val_masks, bit_matches, total_outputs);
+    let verified = passed == total && total > 0 && (!require_drc || drc.valid);
+
+    Some(TruthTableReport {
+        verified,
+        passed,
+        total,
+        accuracy,
+        analog_mae,
+        sensitivity_score,
+        worst_latency_gt,
+        avg_latency_gt,
+        unsettled_count: 0,
+        burnout_count: 0,
+        drc: drc.clone(),
+        counterexamples: Vec::new(),
+    })
+}
+
+/// High-performance truth-table verifier with L1-register `BitJit64` compiled fast-path,
+/// zero-alloc `Simulator::reset_from` reuse, Move-to-Front killer-vector ordering, and multicore parallelization!
 #[allow(clippy::too_many_arguments)]
 pub fn verify_truth_table_ordered(
     circuit: &Circuit,
@@ -595,7 +1141,21 @@ pub fn verify_truth_table_ordered(
     fail_fast: bool,
     mut killer_order: Option<&mut Vec<usize>>,
 ) -> TruthTableReport {
-    let drc = run_drc_for_version(circuit, version);
+    let drc = if max_counterexamples == 0 {
+        if require_drc {
+            run_drc_fast(circuit, version, fail_fast)
+        } else {
+            DrcReport {
+                valid: true,
+                version,
+                error_count: 0,
+                warning_count: 0,
+                issues: Vec::new(),
+            }
+        }
+    } else {
+        run_drc_for_version(circuit, version)
+    };
     if fail_fast && require_drc && !drc.valid {
         return TruthTableReport {
             verified: false,
@@ -611,6 +1171,21 @@ pub fn verify_truth_table_ordered(
             drc,
             counterexamples: Vec::new(),
         };
+    }
+
+    if max_counterexamples == 0 && bedrock_seed == 0 {
+        if let Some(fast_report) = try_verify_truth_table_compiled(
+            circuit,
+            version,
+            vectors,
+            settle_ticks,
+            require_drc,
+            fail_fast,
+            &drc,
+            killer_order.as_deref_mut(),
+        ) {
+            return fast_report;
+        }
     }
 
     // Settle baseline Simulator ONCE and clone per input vector!
@@ -690,9 +1265,12 @@ pub fn verify_truth_table_ordered(
                             let mut cex = Vec::new();
                             let mut val_masks = vec![0u16; n_out];
                             let mut bit_matches = 0usize;
+                            let mut sim = base.clone();
                             for (local_i, vec) in vecs.iter().enumerate() {
                                 let (ref in_idx, ref exp_idx) = idxs[local_i];
-                                let mut sim = base.clone();
+                                if local_i > 0 {
+                                    sim.reset_from(base);
+                                }
                                 for &(ii, val) in in_idx {
                                     sim.set_input_idx(ii, val);
                                 }
@@ -828,6 +1406,7 @@ pub fn verify_truth_table_ordered(
     // Determine vector traversal order (Move-to-Front killer-vector ordering in fail_fast mode!)
     let mut failed_slot: Option<usize> = None;
     let len = vectors.len();
+    let mut sim = baseline_sim.clone();
     for slot in 0..len {
         let v_idx = match killer_order.as_deref() {
             Some(ord) if ord.len() == len => ord[slot],
@@ -835,7 +1414,9 @@ pub fn verify_truth_table_ordered(
         };
         let vec = &vectors[v_idx];
         let (ref in_idx, ref exp_idx) = indexed_vecs[v_idx];
-        let mut sim = baseline_sim.clone();
+        if slot > 0 {
+            sim.reset_from(&baseline_sim);
+        }
 
         for &(ii, v) in in_idx {
             sim.set_input_idx(ii, v);
@@ -2359,13 +2940,317 @@ pub fn verify_hazards(
         m
     };
 
-    let mut base_sim = Simulator::from_circuit(circuit);
-    base_sim.run_until_settled(settle_ticks);
     let n_in = circuit.inputs.len();
     let n_out = circuit.outputs.len();
 
+    // Ultra-fast zero-alloc DirectBit64Circuit hazard scan!
+    if let Some(direct) = compile_bit64_direct(circuit, circuit.version) {
+        let bp = &direct.prog;
+        let mut base_st = BitJitState::from_program(bp);
+        let mut base_gt = 0u64;
+        base_st.run_until_settled(bp, &mut base_gt, settle_ticks);
+        if !base_st.burnout_detected && base_st.is_quiescent() {
+            let mut from_st = base_st.clone();
+            let mut work_st = base_st.clone();
+            let mut ok_exact = true;
+            let mut fast_hazards = Vec::new();
+            let mut fast_tested = 0usize;
+            let max_wave = (settle_ticks as usize).min(64) + 1;
+            let mut stack_waves = [[0u8; 65]; 16];
+            let mut wave_lens = [0usize; 16];
+
+            if settle_ticks <= 64 {
+                'du_loop: for u in 0..count {
+                    from_st.reset_from(&base_st, bp);
+                    let mut u_gt = base_gt;
+                    for i in 0..n_in {
+                        from_st.set_node_input(bp, direct.input_nodes[i] as usize, ((u >> i) & 1) as u8, u_gt);
+                    }
+                    from_st.run_until_settled(bp, &mut u_gt, settle_ticks);
+                    if from_st.burnout_detected || !from_st.is_quiescent() {
+                        ok_exact = false;
+                        break 'du_loop;
+                    }
+                    for v in 0..count {
+                        if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                            continue;
+                        }
+                        fast_tested += 1;
+                        work_st.reset_from(&from_st, bp);
+                        let mut gt = u_gt;
+                        for oi in 0..n_out {
+                            stack_waves[oi][0] = direct.read_output(&work_st, oi);
+                            wave_lens[oi] = 1;
+                        }
+                        for i in 0..n_in {
+                            work_st.set_node_input(bp, direct.input_nodes[i] as usize, ((v >> i) & 1) as u8, gt);
+                        }
+                        for _t in 1..=settle_ticks {
+                            gt += 1;
+                            work_st.step_tick(bp, gt);
+                            for oi in 0..n_out {
+                                let wl = wave_lens[oi];
+                                if wl < max_wave {
+                                    stack_waves[oi][wl] = direct.read_output(&work_st, oi);
+                                    wave_lens[oi] = wl + 1;
+                                }
+                            }
+                            if work_st.is_quiescent() {
+                                break;
+                            }
+                        }
+                        if work_st.burnout_detected || !work_st.is_quiescent() {
+                            ok_exact = false;
+                            break 'du_loop;
+                        }
+                        for oi in 0..n_out {
+                            let wf = &stack_waves[oi][..wave_lens[oi]];
+                            let mut changes = 0usize;
+                            for w in wf.windows(2) {
+                                if w[0] != w[1] {
+                                    changes += 1;
+                                }
+                            }
+                            let start_v = wf[0];
+                            let end_v = wf[wf.len() - 1];
+                            let is_hazard = if start_v == end_v { changes > 0 } else { changes > 1 };
+                            if is_hazard {
+                                let kind = if start_v == 0 && end_v == 0 {
+                                    "static_0"
+                                } else if start_v != 0 && end_v != 0 {
+                                    "static_1"
+                                } else {
+                                    "dynamic"
+                                };
+                                fast_hazards.push(HazardEvent {
+                                    from_inputs: to_map(u),
+                                    to_inputs: to_map(v),
+                                    output_port: circuit.outputs[oi].name.clone(),
+                                    hazard_kind: kind.into(),
+                                    transitions: changes,
+                                    waveform: wf.to_vec(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if ok_exact {
+                    return HazardReport {
+                        glitch_free: fast_hazards.is_empty(),
+                        transitions_tested: fast_tested,
+                        hazard_count: fast_hazards.len(),
+                        hazards: fast_hazards,
+                    };
+                }
+            }
+        }
+    }
+
+    // Ultra-fast zero-alloc DirectFlat64 hazard scan (handles Comparator/Analog/CopperBulb circuits like xor_bulky!)
+    if settle_ticks <= 64 {
+        if let Some(prog) = compile_direct_flat64(circuit, circuit.version) {
+            let mut base_st = DirectFlat64State::from_program(&prog);
+            let mut base_gt = 0u64;
+            base_st.run_until_settled(&prog, &mut base_gt, settle_ticks);
+            if !base_st.burnout_detected && !base_st.overflow && base_st.is_quiescent() {
+                let mut from_st = base_st.clone();
+                let mut work_st = base_st.clone();
+                let mut ok_exact = true;
+                let mut fast_hazards = Vec::new();
+                let mut fast_tested = 0usize;
+                let max_wave = (settle_ticks as usize).min(64) + 1;
+                let mut stack_waves = [[0u8; 65]; 16];
+                let mut wave_lens = [0usize; 16];
+
+                'fu_loop: for u in 0..count {
+                    from_st.reset_from(&base_st, &prog);
+                    let mut u_gt = base_gt;
+                    for i in 0..n_in {
+                        from_st.set_input_idx(&prog, i, ((u >> i) & 1) as u8, u_gt);
+                    }
+                    from_st.run_until_settled(&prog, &mut u_gt, settle_ticks);
+                    if from_st.burnout_detected || from_st.overflow || !from_st.is_quiescent() {
+                        ok_exact = false;
+                        break 'fu_loop;
+                    }
+                    for v in 0..count {
+                        if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                            continue;
+                        }
+                        fast_tested += 1;
+                        work_st.reset_from(&from_st, &prog);
+                        let mut gt = u_gt;
+                        for oi in 0..n_out {
+                            stack_waves[oi][0] = prog.read_output(&work_st, oi);
+                            wave_lens[oi] = 1;
+                        }
+                        for i in 0..n_in {
+                            work_st.set_input_idx(&prog, i, ((v >> i) & 1) as u8, gt);
+                        }
+                        for _t in 1..=settle_ticks {
+                            gt += 1;
+                            work_st.step_tick(&prog, gt);
+                            for oi in 0..n_out {
+                                let wl = wave_lens[oi];
+                                if wl < max_wave {
+                                    stack_waves[oi][wl] = prog.read_output(&work_st, oi);
+                                    wave_lens[oi] = wl + 1;
+                                }
+                            }
+                            if work_st.is_quiescent() {
+                                break;
+                            }
+                        }
+                        if work_st.burnout_detected || work_st.overflow || !work_st.is_quiescent() {
+                            ok_exact = false;
+                            break 'fu_loop;
+                        }
+                        for oi in 0..n_out {
+                            let wf = &stack_waves[oi][..wave_lens[oi]];
+                            let mut changes = 0usize;
+                            for w in wf.windows(2) {
+                                if w[0] != w[1] {
+                                    changes += 1;
+                                }
+                            }
+                            let start_v = wf[0];
+                            let end_v = wf[wf.len() - 1];
+                            let is_hazard = if start_v == end_v { changes > 0 } else { changes > 1 };
+                            if is_hazard {
+                                let kind = if start_v == 0 && end_v == 0 {
+                                    "static_0"
+                                } else if start_v != 0 && end_v != 0 {
+                                    "static_1"
+                                } else {
+                                    "dynamic"
+                                };
+                                fast_hazards.push(HazardEvent {
+                                    from_inputs: to_map(u),
+                                    to_inputs: to_map(v),
+                                    output_port: circuit.outputs[oi].name.clone(),
+                                    hazard_kind: kind.into(),
+                                    transitions: changes,
+                                    waveform: wf.to_vec(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if ok_exact {
+                    return HazardReport {
+                        glitch_free: fast_hazards.is_empty(),
+                        transitions_tested: fast_tested,
+                        hazard_count: fast_hazards.len(),
+                        hazards: fast_hazards,
+                    };
+                }
+            }
+        }
+    }
+
+    // Fast-path: L1-register BitJit64 / CompiledSim hazard scan (50x-100x faster glitch_free hill-climbing!)
+    if is_compiled_verify_eligible(circuit) {
+        if let Some(prog) = compile_circuit(circuit, circuit.version).compiled {
+            if prog.input_ports.len() == n_in && prog.output_ports.len() == n_out {
+                let mut base_jit = CompiledSim::from_compiled(prog);
+                base_jit.run_until_settled(settle_ticks);
+                if !base_jit.burnout_detected && base_jit.is_quiescent() {
+                    let mut from_jit = base_jit.clone();
+                    let mut work_jit = base_jit.clone();
+                    let mut ok_exact = true;
+                    let mut fast_hazards = Vec::new();
+                    let mut fast_tested = 0usize;
+                    let mut waves: Vec<Vec<u8>> = (0..n_out)
+                        .map(|_| Vec::with_capacity((settle_ticks as usize).min(32) + 1))
+                        .collect();
+
+                    'u_loop: for u in 0..count {
+                        from_jit.reset_from(&base_jit);
+                        for i in 0..n_in {
+                            from_jit.set_input_idx(i, ((u >> i) & 1) as u8);
+                        }
+                        from_jit.run_until_settled(settle_ticks);
+                        if from_jit.burnout_detected || !from_jit.is_quiescent() {
+                            ok_exact = false;
+                            break 'u_loop;
+                        }
+                        for v in 0..count {
+                            if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                                continue;
+                            }
+                            fast_tested += 1;
+                            work_jit.reset_from(&from_jit);
+                            for oi in 0..n_out {
+                                waves[oi].clear();
+                                waves[oi].push(work_jit.read_output_idx(oi));
+                            }
+                            for i in 0..n_in {
+                                work_jit.set_input_idx(i, ((v >> i) & 1) as u8);
+                            }
+                            for _t in 1..=settle_ticks {
+                                work_jit.step_tick();
+                                for oi in 0..n_out {
+                                    waves[oi].push(work_jit.read_output_idx(oi));
+                                }
+                                if work_jit.is_quiescent() {
+                                    break;
+                                }
+                            }
+                            if work_jit.burnout_detected || !work_jit.is_quiescent() {
+                                ok_exact = false;
+                                break 'u_loop;
+                            }
+                            for oi in 0..n_out {
+                                let wf = &waves[oi];
+                                let mut changes = 0usize;
+                                for w in wf.windows(2) {
+                                    if w[0] != w[1] {
+                                        changes += 1;
+                                    }
+                                }
+                                let start_v = *wf.first().unwrap_or(&0);
+                                let end_v = *wf.last().unwrap_or(&0);
+                                let is_hazard = if start_v == end_v { changes > 0 } else { changes > 1 };
+                                if is_hazard {
+                                    let kind = if start_v == 0 && end_v == 0 {
+                                        "static_0"
+                                    } else if start_v != 0 && end_v != 0 {
+                                        "static_1"
+                                    } else {
+                                        "dynamic"
+                                    };
+                                    fast_hazards.push(HazardEvent {
+                                        from_inputs: to_map(u),
+                                        to_inputs: to_map(v),
+                                        output_port: circuit.outputs[oi].name.clone(),
+                                        hazard_kind: kind.into(),
+                                        transitions: changes,
+                                        waveform: wf.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if ok_exact {
+                        return HazardReport {
+                            glitch_free: fast_hazards.is_empty(),
+                            transitions_tested: fast_tested,
+                            hazard_count: fast_hazards.len(),
+                            hazards: fast_hazards,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let mut base_sim = Simulator::from_circuit(circuit);
+    base_sim.run_until_settled(settle_ticks);
+    let mut from_sim = base_sim.clone();
+    let mut sim = base_sim.clone();
+
     for u in 0..count {
-        let mut from_sim = base_sim.clone();
+        from_sim.reset_from(&base_sim);
         for i in 0..n_in {
             from_sim.set_input_idx(i, ((u >> i) & 1) as u8);
         }
@@ -2379,7 +3264,7 @@ pub fn verify_hazards(
                 continue;
             }
             transitions_tested += 1;
-            let mut sim = from_sim.clone();
+            sim.reset_from(&from_sim);
             let mut waves: Vec<Vec<u8>> = (0..n_out)
                 .map(|oi| {
                     let mut w = Vec::with_capacity((settle_ticks as usize).min(32) + 1);

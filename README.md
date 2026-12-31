@@ -10,7 +10,7 @@
   <a href="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/Core-Rust%20%2B%20WASM%20(Zero%20Deps)-orange" alt="Rust and WebAssembly core, zero dependencies" /></a>
   <a href="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml"><img src="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <a href="#rsenginemc-studio"><img src="https://img.shields.io/badge/Versions-12%20Eras%20(Beta%201.7.3%E2%80%9326.1)-brightgreen" alt="12 Minecraft versions from Beta 1.7.3 to Java 26.1 plus Bedrock 1.21" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-20.8M%2B%20Native%20%7C%20103M%2B%20WASM%20TPS-blueviolet" alt="Compiled JIT throughput" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-166M%2B%20Native%20%7C%20500M%2B%20WASM%20TPS-blueviolet" alt="Compiled JIT throughput" /></a>
   <a href="#mcp-server-for-ai-agents"><img src="https://img.shields.io/badge/MCP%20Server-Code%20Mode%20%2B%2030%20Legacy%20Tools-blue" alt="Code-Mode MCP server for AI agents" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
 </p>
@@ -148,19 +148,20 @@ The verification reel runs through six live acts:
 
 ## Benchmarks
 
-Measured on Windows 11 (32 CPU cores, `rustc --release`, `node v24.20.0`, `Python 3.14`) after hot-path optimization (cached CSR `DustGraph`, flat radix-BFS LightGrid, `FastMap`/`FastSet`, UCB1 bandit operators, Move-to-Front killer vectors, multi-core hill-climb restarts):
+Measured on Windows 11 (32 CPU cores, `rustc --release`, `node v24.20.0`, `Python 3.14`) with L1-cache-resident `ShiftBitPlan` zero-loop SWAR JIT (`BitJit64` + 96-byte delay-2 ring), zero-allocation direct flat-grid compiler (`DirectBit64` + `DirectFlat64` with 14-hop bit-parallel attenuation BFS), pre-indexed `DustGraph` + cached pointing masks, division-free frontier-seeded radix-BFS `LightGrid`, `FastMap`/`FastSet`, UCB1 bandit operators, and Move-to-Front killer vectors:
 
 | Benchmark | Workload | Measured Result |
 | :--- | :--- | :--- |
-| **Native Compiled Redstone JIT** (`rsforge bench`) | `cpu_pipeline_32` (39 nodes, 36 dust collapsed, active switching) | **20.84M TPS** (`1,609×` vs **`13,208 TPS`** optimized voxel sim — up from `6,558 TPS` (**2.0×**), **Bit-Exact**) |
-| **WebAssembly Compiled JIT** (`node studio/test_wasm.mjs`) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (50K–250K GT bursts) | **93M–103.8M TPS** (`514 KB` gzipped zero-dep WASM) |
-| **Formal Hill-Climb Compaction** (`rsforge bench`) | `xor_bulky` → SAT-verified compact XOR (`471` evals / `1,000` steps 2r) | **46.7 ms** (was `157.7 ms`, **3.38× faster**) / **68.3 ms** (1000s/2r, was `281.5 ms`, **4.12× faster**) — `180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks |
-| **Exhaustive Verification Throughput** (`rsforge bench`) | 2,000 full 4-vector XOR truth-table + DRC verifications | **6,521 full verifications / sec** (`0.307 s`, was `2,960/s`, **2.20× faster**) |
-| **256-Case Analog Verification** (`examples/benchmarks.py`) | Exhaustive `16 × 16 = 256` comparator subtractor verification | **1.5 ms** (`256 / 256` PASS) |
-| **Multi-Core Parallel Logic Trials** (`run_trials`, 32 threads) | 128 parallel `xor_gate` trials × 40 GT | **128 / 128 PASS in 6.2 ms** (`824,238` effective voxel TPS, **23.8× faster**) |
-| **Multi-Core Storage-Tech Trials** (`run_trials`, 32 threads) | 64 parallel `impulsesv_item_sorter` trials × 80 GT | **64 / 64 PASS in 3.9 ms** (`1.30M` effective physics TPS, **61× faster**) |
-| **3D Light BFS & Mob-Spawning Analysis** (`analyze_world_logic`) | `creeper_trapdoor_farm` (379 blocks, full 3D block+sky BFS + heightmap `LC`) | **3.81 ms avg** (`21` creeper-only cells, `0` leaks) |
-| **Deterministic Time-Travel Seek** (`timeline_seek`) | Random backward/forward seeks across 200 GT (incl. full JSON-RPC snapshot) | **0.24 ms avg** (`4,000+` seeks/sec) |
+| **Native Compiled Redstone JIT** (`rsforge bench`) | `cpu_pipeline_32` (39 nodes, 36 dust collapsed, active switching) | **165.95M TPS** (**8.2×** over prior JIT; **13,006×** vs original `12.8K TPS` voxel; **`1,871×`** vs **`88.7K TPS`** optimized voxel, **Bit-Exact**) |
+| **Voxel `Simulator` Hot-Path** (`rsforge bench`) | `cpu_pipeline_32` (active toggle every 8 GT, full 3D voxel sim) | **88,669 TPS** (up from `12,759 TPS` — **6.95× faster**, zero per-tick allocs) |
+| **WebAssembly Compiled JIT** (Chromium + `test_wasm.mjs`) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (50K GT burst) | **500.00M TPS** in Chromium (`0.10 ms` / 50K GT; zero-dep WASM) |
+| **Exhaustive Verification Throughput** (`rsforge bench`) | 2,000 full 4-vector XOR truth-table + DRC verifications | **310,198 full verifications / sec** (`6 ms` total, was `6,786/s` — **45.7× faster**) |
+| **Analog `16 × 16 = 256` Verification** (`rsforge bench`) | Exhaustive 256-vector 0..15 comparator subtractor verification | **9.56M vectors / sec** (`0.027 ms / run`, **~71× faster** native) |
+| **Formal Hill-Climb Compaction** (`rsforge bench` / Python) | `xor_bulky` → SAT-verified compact XOR (`471` evals, `500s/2r`) | **7.6 ms** native (was `44.3 ms` — **5.8× faster**) · `glitch_free` **15.9 ms** Python (was `131.1 ms` — **8.25× faster**) · `180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks |
+| **Parallel Logic Trials** (`run_trials`, `rsforge bench`) | 128 `xor_gate` trials × 40 GT (`DirectFlat64` fast-path) | **128 / 128 PASS in 0.158 ms** (was `5.43 ms` — **34.4× faster**) |
+| **Storage-Tech Voxel Sim** (`rsforge bench`) | `impulsesv_item_sorter` (20,000 GT, hoppers + typed inventories) | **7.56M TPS** (`2.64 ms`, up from `4.30M TPS` — **1.76× faster**) |
+| **Farm & Mob Physics Sim** (`rsforge bench`) | `beehive_froglight_smelter` (10,000 GT, 3 mobs + 3 hoppers + furnace) | **319.5K TPS** (`31.3 ms`, up from `212.9K TPS` — **1.50× faster**) |
+| **3D Light BFS & Mob-Spawning** (`rsforge bench`) | `creeper_trapdoor_farm` (379 blocks, full 3D block+sky BFS + heightmap `LC`) | **0.154 ms / run** (`6,490` full 3D analyses/sec, `21` creeper-only cells, `0` leaks) |
 
 ---
 
@@ -173,7 +174,7 @@ Every redstone and mechanical rule in the Rust core (`engine/src/`) has been dif
 | **Multi-version & Bedrock quirk matrix**<br />`examples/multi_version_quirk_suite.py` | Java `1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, and Windows Bedrock Dedicated Server (`bedrock_1_21`) | **367 / 367**<br />100% |
 | **Vanilla 1.21.4 quirk torture suite**<br />`examples/vanilla_quirk_suite.py` | Official Mojang `server-1.21.4.jar`: conductivity, strong/weak power, diodes, climb-bending, QC/BUD, comparators, pistons, observers, copper bulbs | **101 / 101**<br />100% |
 | **Randomized 3D differential fuzzer**<br />`examples/differential_fuzzer.py` | 210 randomized multi-layer 3D static, dynamic, and chaos circuits vs. live Mojang 1.21.4 | **210 / 210**<br />13,754 voxels, 0 mismatches |
-| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, radix-BFS light & spawning, 12 eras, 33 living mobs, 50 templates, Wallstone/Leafstone/Scaffolding, Dripstone/Basalt, Beehive/Froglight/BlastFurnace, Double Chest/Composter, Sculk Resonance/Warden, Mace/Wind Charge/24-cart cramming, Ender Pearl & Nether Portal chunk loaders, Waterlogging, Time-Travel/Branching/Causal, Compiled JIT, Parallel Trials, Storage-Tech, Build-to-Code, SAT, FSM, LTL-B, tileability, hill-climbing, TNT cannon, 1,090 custom blocks | **40 / 40** pass (`0.20 s`) |
+| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, radix-BFS light & spawning, 12 eras, 33 living mobs, 50 templates, Wallstone/Leafstone/Scaffolding, Dripstone/Basalt, Beehive/Froglight/BlastFurnace, Double Chest/Composter, Sculk Resonance/Warden, Mace/Wind Charge/24-cart cramming, Ender Pearl & Nether Portal chunk loaders, Waterlogging, Time-Travel/Branching/Causal, Compiled JIT + DirectBit64/DirectFlat64 50-template × 4-version bit-exactness differential suite, Parallel Trials, Storage-Tech, Build-to-Code, SAT, FSM, LTL-B, tileability, hill-climbing, TNT cannon, 1,090 custom blocks | **41 / 41** pass (`0.04 s`) |
 | **WebAssembly + Browser `.litematic`/`.schem` suite**<br />`node studio/test_wasm.mjs` | WASM Time-Travel, Branching, Causal, JIT (`105.3M TPS`), Storage-Tech Trials, all flagship Farms, World-Logic Light/Spawning & SpawnProof optimizer, Ender Pearl chunk loader, 26.1 Wind/Shelf sorter, Mace/Wind/Cramming trap, Wallstone/Leafstone, Dripstone/Basalt, Beehive/Froglight/Smelter, SAT, Hill-Climb, 1,090 blocks, live JS execution of Build-to-Code output, `.litematic`/`.schem`/`.nbt`/`.mcfunction`/merge round-trips | **11 / 11** pass |
 | **Python SDK, `.litematic`, Studio, Code-Mode MCP, World-Logic & headed-guard suite**<br />`python -m unittest discover -s python/tests` | DSL (all 33 mobs, Shelf, Copper Chest, Wind Charge, Ender Pearl, environment), `.litematic`/`.schem` I/O, Studio HTTP/WASM bridge, Build-to-Code across templates, Code-Mode MCP (`search`/`describe`/`execute` + `rs.store` + MCP resources + loopback HTTP `/mcp` + legacy `rs_*` compat), World-Logic & 12-era tests, MuJoCo CartPole, headed verification enforcement | **21 / 21** pass (`2.36 s`) |
 
@@ -406,7 +407,7 @@ rsenginemc/
 │       ├── physics.rs        # Gravity/Anvil/Dripstone, fluids/waterlogging, TNT/stacked carts, 23 mobs, Mace, Wind Charges, Cramming, Pearls, Portals
 │       ├── sim.rs            # Exact 4-phase game-tick engine, 300-GT/Pearl Chunk Tickets, 8-GT Hoppers, 4-Hopper Chest Boat, Phase 0–5 logger
 │       ├── timeline.rs       # Sparse-keyframe Time-Travel, Git-style timeline branching & Causal Backtrace
-│       ├── compiler.rs       # Compiled static signal-graph JIT (64-slot u64 bitmask wheel, 20.8M+ native / 103M+ WASM TPS)
+│       ├── compiler.rs       # Zero-alloc DirectBit64/DirectFlat64 compilers + L1 ShiftBitPlan SWAR JIT (166M+ native / 500M+ WASM TPS)
 │       ├── decompile.rs      # Live Build-to-Code decompiler (Plain English, Python, JS, Verilog HDL & Build DSL)
 │       ├── trials.rs         # Multi-core `std::thread::scope` parallel trial runner with exact failure ticks
 │       ├── drc.rs            # Version-aware design rule checker
