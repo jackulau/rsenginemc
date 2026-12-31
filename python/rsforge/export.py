@@ -7,9 +7,11 @@ import io
 import json
 import re
 import struct
+import tempfile
+import zipfile
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlencode, urlparse
 
 OPPOSITE_DIR = {
@@ -531,6 +533,8 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
             waterlogged=False,
             allow_waterlogged=False,
         )
+    if t == "mob_spawner":
+        return _merge_mc_state("spawner", {}, extra_props=extra_props, waterlogged=False, allow_waterlogged=False)
     # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
     if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
         mc_id = _clean_mc_id(_get_mc_id(blk), t)
@@ -901,6 +905,49 @@ def _split_fill_box(
     return out
 
 
+def split_mcfunction(
+    text: str,
+    max_commands_per_file: int = 60000,
+) -> List[str]:
+    """Split a `.mcfunction` script into parts of at most `max_commands_per_file` commands each.
+
+    Keeps each part safely under Minecraft's `maxCommandChainLength=65536` limit while preserving
+    leading header comments on part 0 and tagging each chunk with `# Part i/N`.
+    """
+    cap = int(max_commands_per_file)
+    if cap <= 0:
+        raise ValueError(f"max_commands_per_file must be > 0, got {max_commands_per_file}")
+    header_comments: List[str] = []
+    cmd_lines: List[str] = []
+    seen_cmd = False
+    for raw_ln in str(text or "").splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            if not seen_cmd:
+                header_comments.append(raw_ln)
+            continue
+        seen_cmd = True
+        cmd_lines.append(raw_ln)
+
+    if len(cmd_lines) <= cap:
+        out_lines = list(header_comments) + list(cmd_lines)
+        return [("\n".join(out_lines) + "\n") if out_lines else "# Empty mcfunction\n"]
+
+    parts: List[str] = []
+    total_parts = (len(cmd_lines) + cap - 1) // cap
+    for idx in range(total_parts):
+        chunk = cmd_lines[idx * cap : (idx + 1) * cap]
+        part_lines: List[str] = []
+        if idx == 0 and header_comments:
+            part_lines.extend(header_comments)
+        part_lines.append(f"# Part {idx + 1}/{total_parts} ({len(chunk)} commands)")
+        part_lines.extend(chunk)
+        parts.append("\n".join(part_lines) + "\n")
+    return parts
+
+
 def export_mcfunction(
     circuit: Dict[str, Any],
     origin: Tuple[int, int, int] = (0, 0, 0),
@@ -910,7 +957,8 @@ def export_mcfunction(
     absolute: bool = False,
     positioned_origin: Optional[Tuple[int, int, int]] = None,
     clear_area: bool = True,
-) -> str:
+    max_commands_per_file: Optional[int] = None,
+) -> Union[str, List[str]]:
     """Export circuit as Minecraft Java 1.21.4 .mcfunction commands (structural blocks placed first!).
 
     When `include_nbt=True`, appends BlockEntity SNBT (`{Items:[...]}`, Lectern `Book`/`Page`,
@@ -926,7 +974,10 @@ def export_mcfunction(
     """
     blocks = circuit.get("blocks", [])
     if not blocks:
-        return f"# RSEngineMC empty circuit '{circuit.get('name', 'unnamed')}'\n"
+        empty_txt = f"# RSEngineMC empty circuit '{circuit.get('name', 'unnamed')}'\n"
+        if max_commands_per_file is not None:
+            return split_mcfunction(empty_txt, max_commands_per_file=int(max_commands_per_file))
+        return empty_txt
 
     xs = [int(b["pos"][0]) for b in blocks]
     ys = [int(b["pos"][1]) for b in blocks]
@@ -1080,7 +1131,159 @@ def export_mcfunction(
             snbt_ent = f" {_nbt_to_snbt(ent_body)}" if ent_body else ""
             lines.append(f"{cmd_prefix}summon {mc_ent_id} {_cf(ex)} {_cf(ey)} {_cf(ez)}{snbt_ent}")
 
-    return "\n".join(lines) + "\n"
+    full_text = "\n".join(lines) + "\n"
+    if max_commands_per_file is not None:
+        return split_mcfunction(full_text, max_commands_per_file=int(max_commands_per_file))
+    return full_text
+
+
+def _sanitize_datapack_id(raw: Any, fallback: str) -> str:
+    s = re.sub(r"[^a-z0-9_.-]+", "_", str(raw or "").strip().lower()).strip("_.-")
+    return s or fallback
+
+
+def export_datapack(
+    circuit: Any,
+    out_zip_path: str | Path,
+    namespace: str = "rsforge",
+    origin: Tuple[int, int, int] = (0, 0, 0),
+    include_nbt: bool = True,
+    compress_fill: bool = True,
+    clear_area: bool = True,
+    max_commands_per_file: int = 60000,
+    structure_name: Optional[str] = None,
+) -> Path:
+    """Build a drop-in Minecraft Java 1.21.4 Datapack `.zip` (pure stdlib `zipfile`).
+
+    Contents:
+      - `pack.mcmeta` (`pack_format: 61` for Minecraft Java 1.21.4)
+      - `data/<ns>/function/build.mcfunction` (auto-splitting into `part_00.mcfunction`,
+        `part_01.mcfunction`, ... whenever commands exceed `max_commands_per_file=60000`
+        to stay safely under vanilla `maxCommandChainLength=65536`)
+      - `data/<ns>/function/clear.mcfunction` (chunked <= 32,768 air-clear `/fill` commands)
+      - `data/<ns>/function/reset_inputs.mcfunction` (resets all circuit input ports to 0/OFF)
+      - `data/<ns>/structure/<name>.nbt` (lossless Java 1.21.4 Structure `.nbt`)
+    """
+    from .schematics import save_structure_nbt
+
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    ns = _sanitize_datapack_id(namespace, "rsforge")
+    raw_name = structure_name if structure_name is not None else c_dict.get("name", "circuit")
+    struct_name = _sanitize_datapack_id(raw_name, "circuit")
+    ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+    cap = int(max_commands_per_file)
+    if cap <= 0:
+        raise ValueError(f"max_commands_per_file must be > 0, got {max_commands_per_file}")
+
+    blocks = list(c_dict.get("blocks") or [])
+    if blocks:
+        xs = [int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        ys = [int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        zs = [int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        min_z, max_z = min(zs), max(zs)
+    else:
+        min_x = max_x = min_y = max_y = min_z = max_z = 0
+
+    full_build_mcf = export_mcfunction(
+        c_dict,
+        origin=(ox, oy, oz),
+        include_nbt=bool(include_nbt),
+        compress_fill=bool(compress_fill),
+        clear_area=bool(clear_area),
+    )
+    assert isinstance(full_build_mcf, str)
+    parts = split_mcfunction(full_build_mcf, max_commands_per_file=cap)
+
+    # Clear area script
+    clear_lines: List[str] = [
+        f"# RSEngineMC Datapack clear script for '{c_dict.get('name', struct_name)}'",
+        f"# Clears {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} volume at ~{ox} ~{oy} ~{oz}",
+    ]
+    if blocks:
+        for (cx0, cy0, cz0), (cx1, cy1, cz1) in _split_fill_box(
+            ox, oy, oz, ox + max_x - min_x, oy + max_y - min_y, oz + max_z - min_z
+        ):
+            clear_lines.append(f"fill ~{cx0} ~{cy0} ~{cz0} ~{cx1} ~{cy1} ~{cz1} minecraft:air")
+    clear_mcf = "\n".join(clear_lines) + "\n"
+
+    # Reset inputs script
+    pos_to_blk = {
+        (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])): b
+        for b in blocks
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3
+    }
+    reset_lines: List[str] = [
+        f"# RSEngineMC Datapack input reset for '{c_dict.get('name', struct_name)}'",
+    ]
+    in_ports = [p for p in (c_dict.get("inputs") or []) if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3]
+    if not in_ports:
+        reset_lines.append("# No input ports defined in circuit")
+    else:
+        for p in in_ports:
+            px, py, pz = int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2])
+            rx, ry, rz = ox + (px - min_x), oy + (py - min_y), oz + (pz - min_z)
+            orig_blk = pos_to_blk.get((px, py, pz))
+            if orig_blk is not None:
+                off_blk = dict(orig_blk)
+                if isinstance(off_blk.get("props"), dict):
+                    off_blk["props"] = dict(off_blk["props"])
+                bt = str(off_blk.get("type") or "").lower()
+                if bt in ("lever", "button"):
+                    off_blk["powered"] = False
+                elif bt == "dust":
+                    off_blk["power"] = 0
+                elif bt == "container" and str(off_blk.get("kind") or "").lower() == "lectern":
+                    off_blk["signal"] = 0
+                    off_blk.pop("page", None)
+                elif bt == "container" and str(off_blk.get("kind") or "").lower() == "composter":
+                    off_blk["signal"] = 0
+                state = to_minecraft_blockstate(off_blk)
+                reset_lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}")
+            else:
+                reset_lines.append(
+                    f"setblock ~{rx} ~{ry} ~{rz} minecraft:lever[face=floor,facing=north,powered=false]"
+                )
+    reset_mcf = "\n".join(reset_lines) + "\n"
+
+    # Build Structure .nbt bytes via stdlib temp file
+    with tempfile.TemporaryDirectory() as _td:
+        nbt_tmp = Path(_td) / f"{struct_name}.nbt"
+        save_structure_nbt(c_dict, nbt_tmp)
+        nbt_bytes = nbt_tmp.read_bytes()
+
+    pack_mcmeta = json.dumps(
+        {
+            "pack": {
+                "pack_format": 61,
+                "description": f"RSEngineMC Datapack: {c_dict.get('name', struct_name)} ({len(blocks)} blocks)",
+            }
+        },
+        indent=2,
+    ) + "\n"
+
+    out_path = Path(out_zip_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pack.mcmeta", pack_mcmeta.encode("utf-8"))
+        if len(parts) == 1:
+            zf.writestr(f"data/{ns}/function/build.mcfunction", parts[0].encode("utf-8"))
+        else:
+            dispatch_lines = [
+                f"# RSEngineMC auto-split build dispatcher for '{c_dict.get('name', struct_name)}'",
+                f"# Split into {len(parts)} parts (<= {cap} commands/file, safely under maxCommandChainLength=65536)",
+            ]
+            for idx, part_txt in enumerate(parts):
+                part_stem = f"part_{idx:02d}"
+                zf.writestr(f"data/{ns}/function/{part_stem}.mcfunction", part_txt.encode("utf-8"))
+                dispatch_lines.append(f"function {ns}:{part_stem}")
+            zf.writestr(f"data/{ns}/function/build.mcfunction", ("\n".join(dispatch_lines) + "\n").encode("utf-8"))
+        zf.writestr(f"data/{ns}/function/clear.mcfunction", clear_mcf.encode("utf-8"))
+        zf.writestr(f"data/{ns}/function/reset_inputs.mcfunction", reset_mcf.encode("utf-8"))
+        zf.writestr(f"data/{ns}/structure/{struct_name}.nbt", nbt_bytes)
+
+    return out_path
 
 
 # --- Pure-Python Sponge Schematic v2 & v3 (.schem) Gzipped NBT Writer ---
@@ -1550,10 +1753,22 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
             encoding="utf-8",
         )
         return out
+    if fmt_low in ("datapack", "zip"):
+        return export_datapack(
+            c_dict,
+            out,
+            namespace=str(kwargs.get("namespace", "rsforge")),
+            origin=tuple(kwargs.get("origin", (0, 0, 0))),
+            include_nbt=bool(kwargs.get("include_nbt", True)),
+            compress_fill=bool(kwargs.get("compress_fill", True)),
+            clear_area=bool(kwargs.get("clear_area", True)),
+            max_commands_per_file=int(kwargs.get("max_commands_per_file", 60000)),
+            structure_name=kwargs.get("structure_name"),
+        )
     if fmt_low == "json":
         out.write_text(json.dumps(c_dict, indent=2), encoding="utf-8")
         return out
     raise ValueError(
         f"Unsupported export format '{fmt}'. Expected one of: litematic, schem, schem_v2, schem_v3, "
-        "mcstructure, nbt, mcfunction, svg, html, report, html_report, json."
+        "mcstructure, nbt, mcfunction, datapack, zip, svg, html, report, html_report, json."
     )

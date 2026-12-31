@@ -1287,6 +1287,48 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.arrow_on_fire {
             o.insert("arrow_on_fire", Json::Bool(true));
         }
+        if let Some(sk) = m.arrow_shooter_kind {
+            o.insert("arrow_shooter_kind", Json::Str(sk.as_str().into()));
+        }
+        if let Some(ref ae) = m.arrow_effect {
+            o.insert("arrow_effect", Json::Str(ae.clone()));
+        }
+        if let Some(ak) = m.last_attacker_kind {
+            o.insert("last_attacker_kind", Json::Str(ak.as_str().into()));
+        }
+        if m.slowness_ticks > 0 {
+            o.insert("slowness_ticks", Json::Num(m.slowness_ticks as f64));
+        }
+        if m.poison_ticks > 0 {
+            o.insert("poison_ticks", Json::Num(m.poison_ticks as f64));
+        }
+        if m.frost_walker_level > 0 {
+            o.insert("frost_walker_level", Json::Num(m.frost_walker_level as f64));
+        }
+        if m.silverfish_call_ticks > 0 {
+            o.insert("silverfish_call_ticks", Json::Num(m.silverfish_call_ticks as f64));
+        }
+        if m.gold_armor_pieces > 0 {
+            o.insert("gold_armor_pieces", Json::Num(m.gold_armor_pieces as f64));
+        }
+        if m.piglin_angry_ticks > 0 {
+            o.insert("piglin_angry_ticks", Json::Num(m.piglin_angry_ticks as f64));
+        }
+        if m.armadillo_rolled {
+            o.insert("armadillo_rolled", Json::Bool(true));
+        }
+        if m.armadillo_unroll_timer > 0 {
+            o.insert("armadillo_unroll_timer", Json::Num(m.armadillo_unroll_timer as f64));
+        }
+        if m.scute_shed_timer > 0 {
+            o.insert("scute_shed_timer", Json::Num(m.scute_shed_timer as f64));
+        }
+        if m.fireball_reflected {
+            o.insert("fireball_reflected", Json::Bool(true));
+        }
+        if let Some(fs) = m.fireball_source_id {
+            o.insert("fireball_source_id", Json::Num(fs as f64));
+        }
     }
     o
 }
@@ -1507,6 +1549,54 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.arrow_on_fire = true;
         any = true;
     }
+    if let Some(sk) = j.get("arrow_shooter_kind").and_then(Json::as_str).and_then(MobKind::from_str) {
+        m.arrow_shooter_kind = Some(sk);
+        any = true;
+    }
+    if let Some(ae) = j.get("arrow_effect").and_then(Json::as_str) {
+        let clean = ae.strip_prefix("minecraft:").unwrap_or(ae).to_ascii_lowercase();
+        if !clean.is_empty() { m.arrow_effect = Some(clean); any = true; }
+    }
+    if let Some(ak) = j.get("last_attacker_kind").and_then(Json::as_str).and_then(MobKind::from_str) {
+        m.last_attacker_kind = Some(ak);
+        any = true;
+    }
+    if let Some(st) = j.get("slowness_ticks").and_then(Json::as_u64) {
+        if st > 0 { m.slowness_ticks = st.min(65535) as u16; any = true; }
+    }
+    if let Some(pt) = j.get("poison_ticks").and_then(Json::as_u64) {
+        if pt > 0 { m.poison_ticks = pt.min(65535) as u16; any = true; }
+    }
+    if let Some(fw) = j.get("frost_walker_level").and_then(Json::as_u64) {
+        if fw > 0 { m.frost_walker_level = fw.min(2) as u8; any = true; }
+    }
+    if let Some(sc) = j.get("silverfish_call_ticks").and_then(Json::as_u64) {
+        if sc > 0 { m.silverfish_call_ticks = sc.min(255) as u8; any = true; }
+    }
+    if let Some(gp) = j.get("gold_armor_pieces").and_then(Json::as_u64) {
+        if gp > 0 { m.gold_armor_pieces = gp.min(4) as u8; any = true; }
+    }
+    if let Some(pa) = j.get("piglin_angry_ticks").and_then(Json::as_u64) {
+        if pa > 0 { m.piglin_angry_ticks = pa.min(65535) as u16; any = true; }
+    }
+    if j.get("armadillo_rolled").and_then(Json::as_bool).unwrap_or(false) {
+        m.armadillo_rolled = true;
+        any = true;
+    }
+    if let Some(au) = j.get("armadillo_unroll_timer").and_then(Json::as_u64) {
+        if au > 0 { m.armadillo_unroll_timer = au.min(255) as u8; any = true; }
+    }
+    if let Some(ss) = j.get("scute_shed_timer").and_then(Json::as_u64) {
+        if ss > 0 { m.scute_shed_timer = ss.min(65535) as u16; any = true; }
+    }
+    if j.get("fireball_reflected").and_then(Json::as_bool).unwrap_or(false) {
+        m.fireball_reflected = true;
+        any = true;
+    }
+    if let Some(fs) = j.get("fireball_source_id").and_then(Json::as_u64) {
+        m.fireball_source_id = Some(fs as u32);
+        any = true;
+    }
     if any { Some(m) } else { None }
 }
 
@@ -1613,7 +1703,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },

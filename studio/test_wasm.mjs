@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-16: 94 Templates (#65-#94),
+  // 18. Wave 7-17: 97 Templates (#65-#97),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 94, `Expected 94 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 97, `Expected 97 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1122,7 +1122,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 94, `Expected 94 templates in Wave 16 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 97, `Expected 97 templates in Wave 17 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1317,6 +1317,85 @@ async function main() {
     assert.equal(st94.outputs?.TRIPWIRE_TRIPPED, 1, 'WASM #94 TRIPWIRE_TRIPPED must latch to 1');
     eng.call('timeline_close', { timeline_id: tl94.timeline_id });
     console.log('[PASS] Suite 27: Wave 16 (94 Templates, Melon/Moss/Campfire, End Portal/Villager Curing/Dragon Respawn, Powder Snow/Snow Melt/Honey/Bed/Flaming Arrow/Tripwire Disarm + 5 RPCs) verified in WASM!');
+  }
+
+  // 28. Wave 17: 97 Templates (#95 Spawner/Disc/Silverfish, #96 Frost Walker/Dripstone/Copper/Jukebox, #97 Nether/Piglin/Armadillo/Ghast/Phantom) + 5 Wave 17 RPCs in WASM!
+  {
+    assert.equal(tpls.length, 97, `Expected 97 templates in Wave 17 WASM, got ${tpls.length}`);
+
+    // #95 Spawner Cage, Skeleton Music Disc Drop, Charged Creeper Head Parity & Silverfish Swarm
+    const spLab = eng.call('get_template', { name: 'spawner_disc_silverfish_arena' });
+    const tl95 = eng.call('timeline_open', { circuit: spLab, version: 'java_1_21_4' });
+    const spRes = eng.call('timeline_set_spawner_mob', { timeline_id: tl95.timeline_id, pos: [2, 2, 2], mob: 'zombie', delay: 2 });
+    assert.equal(spRes.ok, true, 'WASM #95 timeline_set_spawner_mob must succeed');
+    assert.equal(spRes.mob, 'zombie', `WASM #95 spawner mob must be zombie, got ${spRes.mob}`);
+    eng.call('timeline_edit_at', { timeline_id: tl95.timeline_id, gt: 0, action: { type: 'set_input', port: 'POKE_SILVERFISH', value: 1 } });
+    const st95 = eng.call('timeline_step', { timeline_id: tl95.timeline_id, ticks: 32 });
+    assert.ok((st95.outputs?.DISC_COLLECTED ?? 0) >= 1, `WASM #95 Skeleton-killed Creeper must drop music disc into Barrel (DISC_COLLECTED>=1), got ${st95.outputs?.DISC_COLLECTED}`);
+    assert.equal(st95.outputs?.SWARM_TRIGGERED, 1, 'WASM #95 Damaged Silverfish must shatter infested stone (SWARM_TRIGGERED=1)');
+    eng.call('timeline_close', { timeline_id: tl95.timeline_id });
+
+    // #96 Frost Walker Frosted-Ice Melt, Dripstone Growth + Mud->Clay, Copper Oxidation/Scrape, Jukebox Song Timer & Lock
+    const fdcLab = eng.call('get_template', { name: 'frost_dripstone_copper_jukebox_lab' });
+    const tl96 = eng.call('timeline_open', { circuit: fdcLab, version: 'java_1_21_4' });
+    eng.call('timeline_step', { timeline_id: tl96.timeline_id, ticks: 1 });
+    eng.call('timeline_edit_at', { timeline_id: tl96.timeline_id, gt: 1, action: { type: 'set_input', port: 'MAKE_MUD', value: 1 } });
+    const st96a = eng.call('timeline_step', { timeline_id: tl96.timeline_id, ticks: 11 });
+    assert.equal(st96a.outputs?.DRIPSTONE_GREW, 1, 'WASM #96 Dripstone stalactite must grow (DRIPSTONE_GREW=1)');
+    assert.equal(st96a.outputs?.MUD_CLAY_UPDATED, 1, 'WASM #96 Water bottle must convert dirt->mud->clay (MUD_CLAY_UPDATED=1)');
+    assert.equal(st96a.outputs?.JUKEBOX_PLAYING, 1, 'WASM #96 Playing Jukebox must power lamp (JUKEBOX_PLAYING=1)');
+    assert.equal(st96a.outputs?.DISC_SIGNAL, 1, 'WASM #96 music_disc_13 must output comparator 1');
+    const sc1 = eng.call('timeline_scrape_copper', { timeline_id: tl96.timeline_id, pos: [12, 1, 7] });
+    assert.equal(sc1.ok, true, 'WASM #96 timeline_scrape_copper unwax must succeed');
+    assert.equal(sc1.action, 'unwaxed', `WASM #96 1st scrape must unwax, got ${sc1.action}`);
+    const sc2 = eng.call('timeline_scrape_copper', { timeline_id: tl96.timeline_id, pos: [12, 1, 7] });
+    assert.equal(sc2.action, 'scraped', `WASM #96 2nd scrape must step oxidation down, got ${sc2.action}`);
+    const st96b = eng.call('timeline_step', { timeline_id: tl96.timeline_id, ticks: 54 });
+    assert.equal(st96b.outputs?.JUKEBOX_PLAYING, 0, 'WASM #96 Jukebox lamp must turn OFF when song ends');
+    assert.equal(st96b.outputs?.DISC_SIGNAL, 0, 'WASM #96 Hopper must extract disc after song ends');
+    const st96c = eng.call('timeline_step', { timeline_id: tl96.timeline_id, ticks: 174 });
+    assert.equal(st96c.outputs?.FROST_MELTED, 1, 'WASM #96 Sunlit frosted_ice must melt back to Water (FROST_MELTED=1)');
+    eng.call('timeline_close', { timeline_id: tl96.timeline_id });
+
+    // #97 Nether Hoglin Repel, Piglin vs PiglinBrute, Armadillo Roll-Up & Brush Parity, Ghast Fireball Reflect, Phantom Cat-Flee
+    const npLab = eng.call('get_template', { name: 'nether_piglin_armadillo_ghast_arena' });
+    const tl97j = eng.call('timeline_open', { circuit: npLab, version: 'java_1_21_4' });
+    const tl97b = eng.call('timeline_open', { circuit: npLab, version: 'bedrock_1_21' });
+    const st97_0 = eng.call('timeline_state', { timeline_id: tl97j.timeline_id });
+    const st97b_0 = eng.call('timeline_state', { timeline_id: tl97b.timeline_id });
+    const pig = (st97_0.entities || []).find(e => e.mob === 'piglin');
+    const armCalm = (st97_0.entities || []).find(e => e.mob === 'armadillo' && e.pos[0] < 8.5);
+    const armCalmBed = (st97b_0.entities || []).find(e => e.mob === 'armadillo' && e.pos[0] < 8.5);
+    assert.ok(pig && armCalm && armCalmBed, 'WASM #97 must contain Piglin and calm Armadillo');
+    const eqGold = eng.call('timeline_equip_mob', { timeline_id: tl97j.timeline_id, entity_id: pig.id, item: 'golden_boots' });
+    assert.equal(eqGold.ok, true, 'WASM #97 timeline_equip_mob golden_boots must succeed');
+    assert.equal(eqGold.gold_armor_pieces, 1, `WASM #97 gold_armor_pieces must be 1, got ${eqGold.gold_armor_pieces}`);
+    const prov = eng.call('timeline_interact_piglin_trigger', { timeline_id: tl97j.timeline_id, pos: [2, 1, 6], action: 'open_container' });
+    assert.equal(prov.ok, true, 'WASM #97 timeline_interact_piglin_trigger must succeed');
+    assert.ok((prov.angered_ids || []).includes(pig.id), 'WASM #97 container provocation must anger gold-booted Piglin');
+    const brJ = eng.call('timeline_brush_armadillo', { timeline_id: tl97j.timeline_id, entity_id: armCalm.id, brush_durability: 64 });
+    const brB = eng.call('timeline_brush_armadillo', { timeline_id: tl97b.timeline_id, entity_id: armCalmBed.id, brush_durability: 64 });
+    assert.equal(brJ.durability_cost, 16, `WASM #97 Java brush cost must be 16, got ${brJ.durability_cost}`);
+    assert.equal(brB.durability_cost, 13, `WASM #97 Bedrock brush cost must be 13, got ${brB.durability_cost}`);
+    const st97a = eng.call('timeline_step', { timeline_id: tl97j.timeline_id, ticks: 30 });
+    assert.equal(st97a.outputs?.HOGLIN_REPELLED, 1, 'WASM #97 Hoglin must flee uncharged respawn_anchor (HOGLIN_REPELLED=1)');
+    assert.ok((st97a.outputs?.SCUTE_COLLECTED ?? 0) >= 1, 'WASM #97 Brushed scute must enter Barrel');
+    assert.equal(st97a.outputs?.PHANTOM_FLED, 1, 'WASM #97 Phantom must flee Cat through Tripwire (PHANTOM_FLED=1)');
+    let fb = (st97a.entities || []).find(e => e.projectile === 'large_fireball' || e.type === 'large_fireball');
+    for (let k = 0; k < 60 && !fb; k++) {
+      const s = eng.call('timeline_step', { timeline_id: tl97j.timeline_id, ticks: 1 });
+      fb = (s.entities || []).find(e => e.projectile === 'large_fireball' || e.type === 'large_fireball');
+    }
+    assert.ok(fb, 'WASM #97 Ghast must fire a LargeFireball');
+    const refRes = eng.call('timeline_reflect_fireball', { timeline_id: tl97j.timeline_id, entity_id: fb.id });
+    assert.equal(refRes.ok, true, 'WASM #97 timeline_reflect_fireball must succeed');
+    assert.equal(refRes.reflected, true, 'WASM #97 fireball must be marked reflected');
+    const st97b = eng.call('timeline_step', { timeline_id: tl97j.timeline_id, ticks: 30 });
+    const ghastAlive = (st97b.entities || []).some(e => e.mob === 'ghast');
+    assert.equal(ghastAlive, false, 'WASM #97 Reflected LargeFireball must kill Ghast');
+    eng.call('timeline_close', { timeline_id: tl97j.timeline_id });
+    eng.call('timeline_close', { timeline_id: tl97b.timeline_id });
+    console.log('[PASS] Suite 28: Wave 17 (97 Templates, Spawner/Disc/Silverfish, Frost Walker/Dripstone/Copper/Jukebox, Nether/Piglin/Armadillo/Ghast/Phantom + 5 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

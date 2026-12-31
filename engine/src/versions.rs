@@ -188,6 +188,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: true, // Pre-1.14 Java: TNT explosions decayed drops by 1/power!
                 villager_cure_discount_stacks: false,
                 min_world_y: 0,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -246,6 +248,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: true,
                 villager_cure_discount_stacks: false,
                 min_world_y: 0,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -304,6 +308,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: true,
                 villager_cure_discount_stacks: false,
                 min_world_y: 0,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -362,6 +368,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: true,
                 villager_cure_discount_stacks: false,
                 min_world_y: 0,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_13 => VersionRules {
                 version: self,
@@ -420,6 +428,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: true, // Java 1.13 pre-1.14 TNT drop decay!
                 villager_cure_discount_stacks: true,
                 min_world_y: 0,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -478,6 +488,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: false, // Java 1.14+: TNT drops 100% of destroyed blocks!
                 villager_cure_discount_stacks: true, // Pre-1.20.2 MC-181190: up to 5 stacked curing discounts!
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_18 => VersionRules {
                 version: self,
@@ -536,6 +548,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: false,
                 villager_cure_discount_stacks: true, // Pre-1.20.2 (1.18–1.20.1) MC-181190: stacked curing discounts!
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Java1_21
             | MinecraftVersion::Java1_21_4
@@ -597,6 +611,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: false,
                 villager_cure_discount_stacks: false, // Java 1.20.2+ (MC-181190 fix): curing discount capped at 1 cure!
                 min_world_y: -64,
+                charged_creeper_multi_head: false,
+                brush_armadillo_durability: 16,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
@@ -655,6 +671,8 @@ impl MinecraftVersion {
                 tnt_explosion_drop_decay: false, // Bedrock 1.21+: TNT drops 100% of destroyed blocks!
                 villager_cure_discount_stacks: false,
                 min_world_y: -64,
+                charged_creeper_multi_head: true,  // Bedrock 1.21+: single Charged Creeper drops heads for ALL killed eligible mobs!
+                brush_armadillo_durability: 13,    // Bedrock 1.21+: Brushing Armadillo costs 13 durability (Java = 16)!
             },
         }
     }
@@ -764,4 +782,8 @@ pub struct VersionRules {
     pub villager_cure_discount_stacks: bool,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).
     pub min_world_y: i32,
+    /// True on Bedrock 1.21+ (a single Charged Creeper blast drops heads for ALL killed eligible mobs); FALSE on Java (at most 1 head per Charged Creeper).
+    pub charged_creeper_multi_head: bool,
+    /// Brush durability consumed per Armadillo scute (`16` Java 1.20.5+, `13` Bedrock 1.21+).
+    pub brush_armadillo_durability: u8,
 }

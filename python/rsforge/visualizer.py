@@ -1320,6 +1320,7 @@ def render_isometric_svg(
     world_report: Optional[Dict[str, Any]] = None,
     id_prefix: str = "",
     group_by_y: bool = False,
+    chunk_grid: bool = False,
 ) -> str:
     """Render a compact, zero-dependency 2.5D isometric or orthographic ('top'|'front'|'side') vector SVG."""
     w = max(200, int(width))
@@ -1984,6 +1985,69 @@ def render_isometric_svg(
             parts.append("<g>" + "".join(label_elems) + "</g>")
     if overlay_elems:
         parts.append("<g>" + "".join(overlay_elems) + "</g>")
+    if chunk_grid:
+        raw_we_off = circuit.get("we_offset")
+        if isinstance(raw_we_off, (list, tuple)) and len(raw_we_off) >= 3:
+            cg_ox, cg_oz = int(raw_we_off[0]), int(raw_we_off[2])
+        else:
+            cg_ox = cg_oz = 0
+        min_cx_g = (min_x + cg_ox) // 16
+        max_cx_g = (max_x + cg_ox) // 16
+        min_cz_g = (min_z + cg_oz) // 16
+        max_cz_g = (max_z + cg_oz) // 16
+        x_borders = [
+            float(16 * k - cg_ox) - 0.5
+            for k in range(min_cx_g, max_cx_g + 2)
+            if (min_x - 0.5) <= (float(16 * k - cg_ox) - 0.5) <= (max_x + 0.5)
+        ]
+        z_borders = [
+            float(16 * k - cg_oz) - 0.5
+            for k in range(min_cz_g, max_cz_g + 2)
+            if (min_z - 0.5) <= (float(16 * k - cg_oz) - 0.5) <= (max_z + 0.5)
+        ]
+        if not x_borders and not z_borders:
+            x_borders = [float(min_x) - 0.5, float(max_x) + 0.5]
+            z_borders = [float(min_z) - 0.5, float(max_z) + 0.5]
+        cg_elems: List[str] = []
+        if proj in ("iso", "top"):
+            y_base = float(min_y)
+            for lx_b in x_borders:
+                p0 = _project_point(lx_b, y_base, float(min_z) - 0.5, 0.0)
+                p1 = _project_point(lx_b, y_base, float(max_z) + 0.5, 0.0)
+                cg_elems.append(
+                    f'<line x1="{_fmt_num(p0[0])}" y1="{_fmt_num(p0[1])}" '
+                    f'x2="{_fmt_num(p1[0])}" y2="{_fmt_num(p1[1])}"/>'
+                )
+            for lz_b in z_borders:
+                p0 = _project_point(float(min_x) - 0.5, y_base, lz_b, 0.0)
+                p1 = _project_point(float(max_x) + 0.5, y_base, lz_b, 0.0)
+                cg_elems.append(
+                    f'<line x1="{_fmt_num(p0[0])}" y1="{_fmt_num(p0[1])}" '
+                    f'x2="{_fmt_num(p1[0])}" y2="{_fmt_num(p1[1])}"/>'
+                )
+        elif proj == "front":
+            for lx_b in x_borders:
+                p0 = _project_point(lx_b, float(min_y) - 0.5, float(min_z), 0.0)
+                p1 = _project_point(lx_b, float(max_y) + 0.5, float(min_z), 0.0)
+                cg_elems.append(
+                    f'<line x1="{_fmt_num(p0[0])}" y1="{_fmt_num(p0[1])}" '
+                    f'x2="{_fmt_num(p1[0])}" y2="{_fmt_num(p1[1])}"/>'
+                )
+        else:  # side
+            for lz_b in z_borders:
+                p0 = _project_point(float(min_x), float(min_y) - 0.5, lz_b, 0.0)
+                p1 = _project_point(float(min_x), float(max_y) + 0.5, lz_b, 0.0)
+                cg_elems.append(
+                    f'<line x1="{_fmt_num(p0[0])}" y1="{_fmt_num(p0[1])}" '
+                    f'x2="{_fmt_num(p1[0])}" y2="{_fmt_num(p1[1])}"/>'
+                )
+        if cg_elems:
+            parts.append(
+                '<g class="chunk-grid" stroke="#38bdf8" stroke-opacity="0.58" '
+                'stroke-width="1.2" stroke-dasharray="4 3" fill="none">'
+                + "".join(cg_elems)
+                + "</g>"
+            )
     if beacon_conduit_elems:
         parts.append('<g class="beacons-conduits">' + "".join(beacon_conduit_elems) + "</g>")
     if qc_bud_elems:
@@ -2318,6 +2382,7 @@ def render_contact_sheet_svg(
     show_labels: bool = True,
     title: Optional[str] = None,
     gt: Optional[int] = None,
+    chunk_grid: bool = False,
 ) -> str:
     """Compose a multi-angle (default 2x2) contact-sheet SVG combining multiple isometric or ortho views."""
     views: List[Tuple[str, int, str]] = []
@@ -2376,6 +2441,7 @@ def render_contact_sheet_svg(
             power_heatmap=power_heatmap,
             world_report=world_report,
             id_prefix=f"p{idx}_",
+            chunk_grid=chunk_grid,
         )
         inner = panel_svg.replace(
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
@@ -2415,6 +2481,7 @@ def render_six_view_svg(
     show_labels: bool = True,
     title: Optional[str] = None,
     gt: Optional[int] = None,
+    chunk_grid: bool = False,
 ) -> str:
     """Compose a crisp 3x2 orthographic + isometric 6-view verification sheet SVG.
 
@@ -2464,6 +2531,8 @@ def render_six_view_svg(
         meta_parts.append("LIGHT OVERLAY")
     if subticks:
         meta_parts.append(f"SUBTICKS ({len(subticks)})")
+    if chunk_grid:
+        meta_parts.append("CHUNK GRID")
     meta_line = " | ".join(meta_parts)
 
     parts = [
@@ -2501,6 +2570,7 @@ def render_six_view_svg(
             power_heatmap=power_heatmap,
             world_report=world_report,
             id_prefix=f"sv{idx}_",
+            chunk_grid=chunk_grid,
         )
         inner = panel_svg.replace(
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
@@ -3209,6 +3279,10 @@ _SCHEM_ACTIVE_TYPES: Set[str] = {
     "barrel",
     "lectern",
     "composter",
+    "crafter",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "end_portal_frame",
     "cauldron",
     "water_cauldron",
     "lava_cauldron",
@@ -3621,7 +3695,7 @@ def render_wiring_schematic_svg(
                 "</g>"
             )
             need_coord = True
-        elif btype in ("lamp", "copper_bulb"):
+        elif btype == "lamp":
             lit = bool(blk.get("lit"))
             fill_l = "#fde047" if lit else "#3f2e1d"
             stroke_l = "#fef08a" if lit else "#a16207"
@@ -3632,6 +3706,122 @@ def render_wiring_schematic_svg(
                 f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(r_l)}" fill="{fill_l}" stroke="{stroke_l}" stroke-width="1.8"/>'
                 f'<line x1="{_fmt_num(sx - d)}" y1="{_fmt_num(sy - d)}" x2="{_fmt_num(sx + d)}" y2="{_fmt_num(sy + d)}" stroke="#0f172a" stroke-width="1.2"/>'
                 f'<line x1="{_fmt_num(sx + d)}" y1="{_fmt_num(sy - d)}" x2="{_fmt_num(sx - d)}" y2="{_fmt_num(sy + d)}" stroke="#0f172a" stroke-width="1.2"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "copper_bulb" or btype.endswith("_copper_bulb"):
+            lit = bool(blk.get("lit"))
+            pw_cb = bool(blk.get("powered"))
+            r_cb = sym_r * 0.84
+            k_oct = r_cb * 0.45
+            oct_pts = (
+                f"{_fmt_num(sx - k_oct)},{_fmt_num(sy - r_cb)} {_fmt_num(sx + k_oct)},{_fmt_num(sy - r_cb)} "
+                f"{_fmt_num(sx + r_cb)},{_fmt_num(sy - k_oct)} {_fmt_num(sx + r_cb)},{_fmt_num(sy + k_oct)} "
+                f"{_fmt_num(sx + k_oct)},{_fmt_num(sy + r_cb)} {_fmt_num(sx - k_oct)},{_fmt_num(sy + r_cb)} "
+                f"{_fmt_num(sx - r_cb)},{_fmt_num(sy + k_oct)} {_fmt_num(sx - r_cb)},{_fmt_num(sy - k_oct)}"
+            )
+            fill_cb = "#f59e0b" if lit else "#7c2d12"
+            stroke_cb = "#fde68a" if lit else "#ea580c"
+            core_cb = "#fef9c3" if lit else "#431407"
+            dot_pw = (
+                f'<circle cx="{_fmt_num(sx + r_cb * 0.55)}" cy="{_fmt_num(sy - r_cb * 0.55)}" r="2.3" fill="#ff3b30"/>'
+                if pw_cb
+                else ""
+            )
+            symbol_elems.append(
+                f'<g class="sym-copper-bulb">'
+                f'<polygon points="{oct_pts}" fill="{fill_cb}" stroke="{stroke_cb}" stroke-width="1.6"/>'
+                f'<polygon points="{_fmt_num(sx)},{_fmt_num(sy - r_cb * 0.52)} {_fmt_num(sx + r_cb * 0.52)},{_fmt_num(sy)} '
+                f'{_fmt_num(sx)},{_fmt_num(sy + r_cb * 0.52)} {_fmt_num(sx - r_cb * 0.52)},{_fmt_num(sy)}" fill="{core_cb}"/>'
+                f"{dot_pw}"
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">TFF</text>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype in ("sculk_sensor", "calibrated_sculk_sensor"):
+            r_sc = sym_r * 0.80
+            wave_c = "#2dd4bf" if active else "#5eead4"
+            body_c = "#0f766e" if active else "#134e4a"
+            cal_cryst = (
+                f'<polygon points="{_fmt_num(sx)},{_fmt_num(sy - r_sc * 1.15)} '
+                f'{_fmt_num(sx + r_sc * 0.35)},{_fmt_num(sy - r_sc * 0.55)} '
+                f'{_fmt_num(sx - r_sc * 0.35)},{_fmt_num(sy - r_sc * 0.55)}" fill="#c084fc" stroke="#f3e8ff" stroke-width="0.9"/>'
+                if btype == "calibrated_sculk_sensor"
+                else ""
+            )
+            symbol_elems.append(
+                f'<g class="sym-sculk-sensor">'
+                f'<rect x="{_fmt_num(sx - r_sc)}" y="{_fmt_num(sy - r_sc * 0.45)}" width="{_fmt_num(r_sc * 2)}" height="{_fmt_num(r_sc * 0.9)}" rx="2.5" '
+                f'fill="{body_c}" stroke="{wave_c}" stroke-width="1.4"/>'
+                f'<path d="M{_fmt_num(sx - r_sc * 0.55)} {_fmt_num(sy - r_sc * 0.6)} Q{_fmt_num(sx)} {_fmt_num(sy - r_sc * 1.05)} {_fmt_num(sx + r_sc * 0.55)} {_fmt_num(sy - r_sc * 0.6)}" '
+                f'fill="none" stroke="{wave_c}" stroke-width="1.4" stroke-linecap="round"/>'
+                f'<path d="M{_fmt_num(sx - r_sc * 0.85)} {_fmt_num(sy - r_sc * 0.82)} Q{_fmt_num(sx)} {_fmt_num(sy - r_sc * 1.4)} {_fmt_num(sx + r_sc * 0.85)} {_fmt_num(sy - r_sc * 0.82)}" '
+                f'fill="none" stroke="{wave_c}" stroke-width="1.1" stroke-opacity="0.7" stroke-linecap="round"/>'
+                f"{cal_cryst}"
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="2.6" fill="{wave_c}"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "crafter" or (btype == "container" and str(blk.get("kind") or "").lower() == "crafter"):
+            r_cr = sym_r * 0.86
+            step_g = (r_cr * 1.6) / 3.0
+            x0_g = sx - r_cr * 0.8
+            y0_g = sy - r_cr * 0.8
+            grid_cells: List[str] = []
+            locked_raw = blk.get("locked_slots") or []
+            locked_set = set(locked_raw) if isinstance(locked_raw, (list, tuple, set)) else set()
+            for gi in range(3):
+                for gj in range(3):
+                    slot_i = gi * 3 + gj
+                    cfill = "#475569" if slot_i in locked_set else "#0f172a"
+                    grid_cells.append(
+                        f'<rect x="{_fmt_num(x0_g + gj * step_g + 0.6)}" y="{_fmt_num(y0_g + gi * step_g + 0.6)}" '
+                        f'width="{_fmt_num(step_g - 1.2)}" height="{_fmt_num(step_g - 1.2)}" fill="{cfill}" stroke="#94a3b8" stroke-width="0.6"/>'
+                    )
+            trig_cr = str((blk.get("props") or {}).get("triggered", "")).lower() == "true" or active
+            symbol_elems.append(
+                f'<g class="sym-crafter">'
+                f'<rect x="{_fmt_num(sx - r_cr)}" y="{_fmt_num(sy - r_cr)}" width="{_fmt_num(r_cr * 2)}" height="{_fmt_num(r_cr * 2)}" rx="2.5" '
+                f'fill="#334155" stroke="{"#f43f5e" if trig_cr else "#cbd5e1"}" stroke-width="1.5"/>'
+                f'{"".join(grid_cells)}'
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">CRF</text>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "lectern" or (btype == "container" and str(blk.get("kind") or "").lower() == "lectern"):
+            r_lc = sym_r * 0.84
+            sig_lc = int(blk.get("signal", ss) or 0)
+            has_bk = sig_lc > 0 or blk.get("page") is not None or str((blk.get("props") or {}).get("has_book", "")).lower() == "true"
+            page_c = "#fde68a" if has_bk else "#64748b"
+            symbol_elems.append(
+                f'<g class="sym-lectern">'
+                f'<rect x="{_fmt_num(sx - r_lc * 0.9)}" y="{_fmt_num(sy - r_lc * 0.65)}" width="{_fmt_num(r_lc * 1.8)}" height="{_fmt_num(r_lc * 1.35)}" rx="2" '
+                f'fill="#78350f" stroke="#d97706" stroke-width="1.4"/>'
+                f'<polygon points="{_fmt_num(sx - r_lc * 0.72)},{_fmt_num(sy - r_lc * 0.42)} {_fmt_num(sx)},{_fmt_num(sy - r_lc * 0.22)} '
+                f'{_fmt_num(sx)},{_fmt_num(sy + r_lc * 0.46)} {_fmt_num(sx - r_lc * 0.72)},{_fmt_num(sy + r_lc * 0.26)}" fill="{page_c}" stroke="#451a03" stroke-width="0.8"/>'
+                f'<polygon points="{_fmt_num(sx + r_lc * 0.72)},{_fmt_num(sy - r_lc * 0.42)} {_fmt_num(sx)},{_fmt_num(sy - r_lc * 0.22)} '
+                f'{_fmt_num(sx)},{_fmt_num(sy + r_lc * 0.46)} {_fmt_num(sx + r_lc * 0.72)},{_fmt_num(sy + r_lc * 0.26)}" fill="{page_c}" stroke="#451a03" stroke-width="0.8"/>'
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">LEC{sig_lc if sig_lc > 0 else ""}</text>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "end_portal_frame":
+            r_ep = sym_r * 0.84
+            has_eye = str((blk.get("props") or {}).get("eye", "")).lower() == "true" or bool(blk.get("eye"))
+            eye_el = (
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(r_ep * 0.42)}" fill="#10b981" stroke="#a7f3d0" stroke-width="1.2"/>'
+                f'<ellipse cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" rx="{_fmt_num(r_ep * 0.14)}" ry="{_fmt_num(r_ep * 0.30)}" fill="#022c22"/>'
+                if has_eye
+                else f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(r_ep * 0.38)}" fill="#0f172a" stroke="#14b8a6" stroke-width="1"/>'
+            )
+            symbol_elems.append(
+                f'<g class="sym-end-portal-frame">'
+                f'<rect x="{_fmt_num(sx - r_ep)}" y="{_fmt_num(sy - r_ep)}" width="{_fmt_num(r_ep * 2)}" height="{_fmt_num(r_ep * 2)}" rx="2.5" '
+                f'fill="#d6d3a1" stroke="#115e59" stroke-width="2"/>'
+                f'<rect x="{_fmt_num(sx - r_ep * 0.65)}" y="{_fmt_num(sy - r_ep * 0.65)}" width="{_fmt_num(r_ep * 1.3)}" height="{_fmt_num(r_ep * 1.3)}" rx="1.5" '
+                f'fill="#115e59"/>'
+                f"{eye_el}"
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">EPF{"*" if has_eye else ""}</text>'
                 "</g>"
             )
             need_coord = True
@@ -4363,7 +4553,11 @@ def render_html_report(
     bookmarks: Optional[List[Dict[str, Any]]] = None,
     delay_matrix: Optional[Dict[str, Any]] = None,
     include_delay_matrix: bool = False,
+    delay_matrix_max_inputs: int = 6,
     trace_events: Optional[Any] = None,
+    include_footprint: bool = True,
+    world_seed: int = 0,
+    chunk_grid: bool = False,
 ) -> str:
     """Render a standalone, 100% offline, self-contained flat-CAD HTML engineering report.
 
@@ -4374,12 +4568,21 @@ def render_html_report(
          + Interactive Offline Y-Layer Slicer (`<input type="range">` toggling embedded `<g data-layer-y="...">` SVG groups)
       3. 2D EDA Redstone Wiring Schematic SVG (`render_wiring_schematic_svg`)
       4. Survival BOM & Y-Layer Breakdown Table (`circuit_bom`, Total/By-Layer tabs, inline Copy CSV) + Entity Roster
-      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg` with optional `bookmarks`) + P0-P5 Sub-Tick Phase Summary SVG
+      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg` with optional `bookmarks`) + offline Download .vcd button + P0-P5 Sub-Tick Phase Summary SVG
       6. 12-Version Compatibility & DRC/Lint Matrix + optional World-Logic & Beacon/Conduit summary
       7. Optional A/B Schematic & BOM Diff (`circuit_b` -> `render_diff_svg` + `diff_bom` + copyable `.mcfunction` patch)
-      8. Optional Truth-Table & Propagation-Delay Matrix (`delay_matrix` or `include_delay_matrix=True` for `<= 4` inputs)
+      8. Optional Truth-Table & Propagation-Delay Matrix (`delay_matrix` or `include_delay_matrix=True` for `<= delay_matrix_max_inputs`, default 6)
+      9. Chunk Footprint & Redstone Netlist (`include_footprint=True`: chunk span, boundary crossings, slime-chunk status, net/dead-wire table)
     """
-    from .dsl import circuit_bom, diff_bom, diff_mcfunction_patch, measure_propagation_matrix
+    from .dsl import (
+        analyze_redstone_nets,
+        circuit_bom,
+        circuit_footprint,
+        diff_bom,
+        diff_mcfunction_patch,
+        export_vcd,
+        measure_propagation_matrix,
+    )
 
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
     eff_ver = str(version or c_dict.get("version") or "java_1_21_4")
@@ -4425,6 +4628,7 @@ def render_html_report(
         width=1140,
         height=700,
         title=report_title,
+        chunk_grid=bool(chunk_grid),
     )
     six_view_heatmap_svg: Optional[str] = None
     if power_heatmap:
@@ -4435,6 +4639,7 @@ def render_html_report(
             width=1140,
             height=700,
             title=f"{report_title} (Power Heatmap)",
+            chunk_grid=bool(chunk_grid),
         )
     wiring_svg = render_wiring_schematic_svg(
         c_render,
@@ -4713,7 +4918,12 @@ def render_html_report(
 
     waveform_section_html = ""
     standalone_phase_section_html = ""
+    waveform_vcd_json = '""'
+    vcd_filename = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in report_title.lower()).strip("_") or "waveform"
+    vcd_filename_json = json.dumps(f"{vcd_filename}.vcd").replace("</", "<\\/")
     if wf_svg is not None and wf_data is not None:
+        vcd_text = export_vcd(wf_data)
+        waveform_vcd_json = json.dumps(vcd_text).replace("</", "<\\/")
         trans = wf_data.get("transitions") or []
         trans_rows: List[str] = []
         for tr in trans[:16]:
@@ -4735,7 +4945,10 @@ def render_html_report(
         waveform_section_html = (
             '<section class="cad-section page-break" id="sec-waveform">'
             '<div class="sec-hdr"><h2>05 // LOGIC-ANALYZER TIMING WAVEFORM</h2>'
-            f'<span class="sec-meta">GT 0..{int(wf_data["ticks"])} | {len(wf_data["channels"])} channels</span></div>'
+            '<div class="toolbar-row no-print" style="margin:0;gap:10px">'
+            f'<span class="sec-meta">GT 0..{int(wf_data["ticks"])} | {len(wf_data["channels"])} channels</span>'
+            '<button type="button" id="btn-download-vcd" class="no-print">Download .vcd</button>'
+            "</div></div>"
             f'{_embed_svg_scoped(wf_svg, "svg-waveform")}'
             f"{phase_summary_block_html}"
             f"{trans_table}"
@@ -4750,13 +4963,14 @@ def render_html_report(
             "</section>"
         )
 
+    dm_cap = max(1, int(delay_matrix_max_inputs))
     dm_rep: Optional[Dict[str, Any]] = delay_matrix if isinstance(delay_matrix, dict) else None
-    if dm_rep is None and include_delay_matrix and engine is not None and 0 < len(in_ports) <= 4:
+    if dm_rep is None and include_delay_matrix and engine is not None and 0 < len(in_ports) <= dm_cap:
         try:
             dm_rep = measure_propagation_matrix(
                 engine,
                 c_render,
-                max_inputs=4,
+                max_inputs=dm_cap,
                 settle_ticks=max(24, int(ticks)),
                 version=eff_ver,
             )
@@ -4828,6 +5042,130 @@ def render_html_report(
             "</div>"
             '<table class="cad-table compact mono"><thead><tr>'
             f'{"".join(hdr_cells)}</tr></thead><tbody>{"".join(dm_rows_html)}</tbody></table>'
+            "</section>"
+        )
+
+    footprint_section_html = ""
+    if include_footprint:
+        fp_rep = circuit_footprint(c_dict, world_seed=int(world_seed), version=eff_ver)
+        net_rep = analyze_redstone_nets(c_dict)
+        net_stats = net_rep.get("stats") or {}
+        fp_crossings = list(fp_rep.get("boundary_crossings") or [])
+        fp_chunks = list(fp_rep.get("chunks") or [])
+        fp_slime_cnt = len(fp_rep.get("slime_chunks") or [])
+        dead_cnt = int(net_stats.get("dead_wire_count", 0))
+
+        cross_badge = (
+            '<span class="badge badge-ok">NONE</span>'
+            if not fp_crossings
+            else f'<span class="badge badge-warn">{len(fp_crossings)} BORDER</span>'
+        )
+        dead_badge = (
+            '<span class="badge badge-ok">CLEAN</span>'
+            if dead_cnt == 0
+            else f'<span class="badge badge-fail">{dead_cnt} DEAD WIRE</span>'
+        )
+
+        chunk_rows_html: List[str] = []
+        for ch_d in fp_chunks[:32]:
+            sl_b = (
+                '<span class="badge badge-ok">SLIME CHUNK</span>'
+                if ch_d.get("slime_chunk")
+                else '<span class="muted">Normal</span>'
+            )
+            chunk_rows_html.append(
+                "<tr>"
+                f'<td class="mono">({int(ch_d["cx"])}, {int(ch_d["cz"])})</td>'
+                f'<td class="num">{int(ch_d["block_count"])}</td>'
+                f"<td>{sl_b}</td>"
+                "</tr>"
+            )
+        if not chunk_rows_html:
+            chunk_rows_html.append('<tr><td colspan="3" class="muted">No chunks touched.</td></tr>')
+
+        crossing_block_html = ""
+        if fp_crossings:
+            cr_items = "".join(
+                f'<li><span class="badge badge-warn">{html.escape(str(cr.get("category", "border")).upper())}</span> '
+                f'<span class="mono">{html.escape(str(cr.get("warning", "")))}</span></li>'
+                for cr in fp_crossings[:32]
+            )
+            crossing_block_html = (
+                f'<div class="sub-block"><div class="sub-title">Chunk-Boundary Crossings ({len(fp_crossings)})</div>'
+                f'<ul class="findings-list">{cr_items}</ul></div>'
+            )
+        else:
+            crossing_block_html = (
+                '<div class="sub-block"><div class="sub-title">Chunk-Boundary Crossings</div>'
+                '<p class="muted">Zero sensitive redstone/piston/hopper/rail chunk-boundary crossings detected.</p></div>'
+            )
+
+        net_rows_html: List[str] = []
+        for nd in (net_rep.get("nets") or [])[:48]:
+            drvs = ", ".join(
+                (f"{d['port']}:{d['type']}" if d.get("port") else f"{d['type']}@{tuple(d['pos'])}")
+                for d in (nd.get("drivers") or [])[:3]
+            ) or "none"
+            snks = ", ".join(
+                (f"{s['port']}:{s['type']}" if s.get("port") else f"{s['type']}@{tuple(s['pos'])}")
+                for s in (nd.get("sinks") or [])[:3]
+            ) or "none"
+            if nd.get("dead_wire"):
+                nst = '<span class="badge badge-fail">DEAD_WIRE</span>'
+            elif nd.get("undriven"):
+                nst = '<span class="badge badge-warn">UNDRIVEN</span>'
+            else:
+                nst = '<span class="badge badge-ok">OK</span>'
+            net_rows_html.append(
+                "<tr>"
+                f'<td class="mono">{html.escape(str(nd["net_id"]))}</td>'
+                f'<td class="mono">{html.escape(str(nd["kind"]))}</td>'
+                f'<td class="mono">{html.escape(drvs)}</td>'
+                f'<td class="num">{int(nd.get("wire_length", 0))}</td>'
+                f'<td class="num">{int(nd.get("max_signal", 0))}..{int(nd.get("min_signal", 0))}</td>'
+                f'<td class="mono">{html.escape(snks)}</td>'
+                f'<td class="num">{int(nd.get("fanout", 0))}</td>'
+                f"<td>{nst}</td>"
+                "</tr>"
+            )
+        if not net_rows_html:
+            net_rows_html.append('<tr><td colspan="8" class="muted">No redstone nets detected.</td></tr>')
+
+        dead_warn_html = ""
+        if net_rep.get("dead_wire_warnings"):
+            dw_lis = "".join(
+                f'<li><span class="badge badge-fail">DEAD_WIRE</span> '
+                f'<span class="mono">{html.escape(str(dw.get("message", "")))}</span></li>'
+                for dw in net_rep["dead_wire_warnings"]
+            )
+            dead_warn_html = (
+                f'<div class="sub-block"><div class="sub-title">Dead-Wire Warnings ({len(net_rep["dead_wire_warnings"])})</div>'
+                f'<ul class="findings-list">{dw_lis}</ul></div>'
+            )
+
+        footprint_section_html = (
+            '<section class="cad-section page-break" id="sec-footprint">'
+            '<div class="sec-hdr"><h2>09 // CHUNK FOOTPRINT &amp; REDSTONE NETLIST</h2>'
+            f'<span class="sec-meta">Span: {html.escape(str(fp_rep["chunk_span_str"]))} chunks | Seed: {int(world_seed)} | '
+            f'{int(net_stats.get("net_count", 0))} redstone net(s)</span></div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi"><div class="kpi-k">Chunk Span</div><div class="kpi-v">{html.escape(str(fp_rep["chunk_span_str"]))}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Touched Chunks</div><div class="kpi-v">{len(fp_chunks)}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Boundary Crossings</div><div class="kpi-v">{cross_badge}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Slime Chunks</div><div class="kpi-v">{fp_slime_cnt} / {len(fp_chunks)}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Redstone Nets</div><div class="kpi-v">{int(net_stats.get("net_count", 0))}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Wire Reach Status</div><div class="kpi-v">{dead_badge}</div></div>'
+            "</div>"
+            '<div class="sub-block"><div class="sub-title">Touched 16x16 Chunks &amp; Slime-Chunk Membership</div>'
+            '<table class="cad-table compact"><thead><tr><th>Chunk (CX, CZ)</th><th class="num">Blocks</th><th>Slime Status</th></tr></thead>'
+            f'<tbody>{"".join(chunk_rows_html)}</tbody></table></div>'
+            f"{crossing_block_html}"
+            '<div class="sub-block"><div class="sub-title">Redstone Electrical Netlist</div>'
+            '<table class="cad-table compact"><thead><tr>'
+            '<th>Net</th><th>Kind</th><th>Drivers</th><th class="num">Wire Len</th>'
+            '<th class="num">SS Range</th><th>Sinks</th><th class="num">Fanout</th><th>Status</th>'
+            f'</tr></thead><tbody>{"".join(net_rows_html)}</tbody></table></div>'
+            f"{dead_warn_html}"
             "</section>"
         )
 
@@ -5410,6 +5748,7 @@ def render_html_report(
   {compat_section_html}
   {diff_section_html}
   {delay_matrix_section_html}
+  {footprint_section_html}
 
   <footer class="report-footer">
     RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}
@@ -5417,6 +5756,8 @@ def render_html_report(
 </div>
 <script type="application/json" id="bom-csv-data">{bom_csv_json}</script>
 <script type="application/json" id="diff-patch-data">{diff_patch_json}</script>
+<script type="application/json" id="waveform-vcd-data">{waveform_vcd_json}</script>
+<script type="application/json" id="waveform-vcd-filename">{vcd_filename_json}</script>
 <script>
 (function() {{
   var root = document.documentElement;
@@ -5523,6 +5864,24 @@ def render_html_report(
   }}
   wireCopyButton("btn-copy-csv", "bom-csv-data", "Copy CSV", "Copied CSV");
   wireCopyButton("btn-copy-patch", "diff-patch-data", "Copy Patch", "Copied Patch");
+  var vcdBtn = document.getElementById("btn-download-vcd");
+  var vcdEl = document.getElementById("waveform-vcd-data");
+  var vcdFnEl = document.getElementById("waveform-vcd-filename");
+  if (vcdBtn && vcdEl) {{
+    vcdBtn.addEventListener("click", function() {{
+      var vcdTxt = JSON.parse(vcdEl.textContent || '""');
+      var vcdName = vcdFnEl ? JSON.parse(vcdFnEl.textContent || '"waveform.vcd"') : "waveform.vcd";
+      var blob = new Blob([vcdTxt], {{type: "text/plain;charset=utf-8"}});
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = vcdName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function() {{ URL.revokeObjectURL(url); }}, 1000);
+    }});
+  }}
   var ySlider = document.getElementById("y-slicer-range");
   var yMode = document.getElementById("y-slicer-mode");
   var yLabel = document.getElementById("y-slicer-label");

@@ -462,11 +462,17 @@ impl RpcState {
                 Ok(o)
             })(),
             "timeline_equip_mob" => (|| -> Result<Json, String> {
-                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let fw_lvl = params.get("frost_walker_level").and_then(Json::as_u64).map(|v| v.min(2) as u8);
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
-                let (helmet, helmet_durability, armor, boots, leather_armor_pieces) = tl.sim.equip_mob(eid, item)?;
+                let (helmet, helmet_durability, armor, boots, leather_armor_pieces, gold_armor_pieces, frost_walker_level) =
+                    tl.sim.equip_mob_ex(eid, item, fw_lvl)?;
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert(
@@ -486,6 +492,123 @@ impl RpcState {
                     },
                 );
                 o.insert("leather_armor_pieces", Json::Num(leather_armor_pieces as f64));
+                o.insert("gold_armor_pieces", Json::Num(gold_armor_pieces as f64));
+                o.insert("frost_walker_level", Json::Num(frost_walker_level as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_set_spawner_mob" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let mob = params.get("mob").and_then(Json::as_str).ok_or("missing 'mob'")?;
+                let delay = params.get("delay").and_then(Json::as_u64).map(|v| v.min(u16::MAX as u64) as u16);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (canonical, dly) = tl.sim.set_spawner_mob(pos, mob, delay)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("pos", pos_to_json(pos));
+                o.insert("mob", Json::Str(canonical));
+                o.insert("delay", Json::Num(dly as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_scrape_copper" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (action, old_block, new_block, stage, waxed) = tl.sim.scrape_copper(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("old_block", Json::Str(old_block));
+                o.insert("new_block", Json::Str(new_block));
+                o.insert("stage", Json::Num(stage as f64));
+                o.insert("waxed", Json::Bool(waxed));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_brush_armadillo" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let brush_dur = params.get("brush_durability").and_then(Json::as_u64).unwrap_or(64).min(u16::MAX as u64) as u16;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (dropped, cost, rem, item_eid, rolled) = tl.sim.brush_armadillo(eid, brush_dur)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("dropped_scute", Json::Bool(dropped));
+                o.insert("durability_cost", Json::Num(cost as f64));
+                o.insert("remaining_durability", Json::Num(rem as f64));
+                o.insert(
+                    "item_entity_id",
+                    match item_eid {
+                        Some(id) => Json::Num(id as f64),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("armadillo_rolled", Json::Bool(rolled));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_reflect_fireball" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let dir = params.get("dir").and_then(Json::as_arr).and_then(|a| {
+                    if a.len() >= 3 {
+                        Some([
+                            a[0].as_f64().unwrap_or(0.0),
+                            a[1].as_f64().unwrap_or(0.0),
+                            a[2].as_f64().unwrap_or(0.0),
+                        ])
+                    } else {
+                        None
+                    }
+                });
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (vel, reflected) = tl.sim.reflect_fireball(eid, dir)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("reflected", Json::Bool(reflected));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("vel", vec3_to_json(vel));
+                o.insert("fireball_reflected", Json::Bool(true));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_piglin_trigger" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let action = params.get("action").and_then(Json::as_str).unwrap_or("open_container");
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let angered = tl.sim.trigger_piglin_provocation(pos, action)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("angered_count", Json::Num(angered.len() as f64));
+                o.insert(
+                    "angered_ids",
+                    Json::Arr(angered.into_iter().map(|id| Json::Num(id as f64)).collect()),
+                );
+                o.insert("bypassed_gold_armor", Json::Bool(true));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),

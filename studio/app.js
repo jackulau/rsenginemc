@@ -122,6 +122,9 @@ const TEMPLATE_LABELS = {
   auto_melon_moss_campfire_farm: 'Auto Melon/Pumpkin, 7×5×7 Moss & 4-Slot Campfire Farm',
   end_portal_stronghold_trading_hall: 'Stronghold 12-Eye End Portal, Exit Shrine & Trading Hall',
   frost_honey_flaming_tripwire_lab: 'Snow Layers, Honey Slide, Flame-Arrow TNT-Cart & Tripwire Lab',
+  spawner_disc_silverfish_arena: 'Mob Spawner, Skeleton Disc, Silverfish Infest & Cat Lab',
+  frost_dripstone_copper_jukebox_lab: 'Frost Walker, Dripstone Cauldron, Copper Scrape & Jukebox Lab',
+  nether_piglin_armadillo_ghast_arena: 'Piglin Gold Aggro, Armadillo Scute & Ghast Fireball Lab',
 };
 
 function formatTemplateName(name) {
@@ -283,6 +286,36 @@ function formatPortLabel(name) {
       HOOK_PULSE: 'Tripwire Hook Pulse',
       HONEY_SLIDE: 'Honey Slide Detected',
       SNOW_FREEZE: 'Powder Snow Freeze',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'spawner_disc_silverfish_arena') {
+    const scoped = {
+      SPAWN_CYCLE: 'Spawner Cycle',
+      FIRE_DISC: 'Skeleton Disc Shot',
+      INFEST_TRIG: 'Silverfish Infest',
+      CAT_LURE: 'Cat Creeper Repel',
+      DISC_OUT: 'Music Disc Hopper',
+      SPAWNER_ACTIVE: 'Spawner Active',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'frost_dripstone_copper_jukebox_lab') {
+    const scoped = {
+      WALK_FROST: 'Frost Walker Step',
+      DRIP_CAULDRON: 'Dripstone Fill',
+      SCRAPE_COPPER: 'Axe Scrape Copper',
+      PLAY_DISC: 'Jukebox Disc Play',
+      CAULDRON_SS: 'Cauldron Signal',
+      JUKEBOX_SS: 'Jukebox Signal',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'nether_piglin_armadillo_ghast_arena') {
+    const scoped = {
+      OPEN_CHEST: 'Piglin Chest Trigger',
+      BRUSH_SCUTE: 'Brush Armadillo Scute',
+      REFLECT_BALL: 'Reflect Ghast Fireball',
+      PIGLIN_AGGRO: 'Piglin Aggro State',
+      SCUTE_OUT: 'Armadillo Scute Drop',
+      FIREBALL_HIT: 'Reflected Fireball Hit',
     };
     if (scoped[name]) return scoped[name];
   }
@@ -555,7 +588,10 @@ const state = {
   chunkBordersVisible: false,
   layerGuide: { active: false, y: 0, minY: 0, maxY: 0, ghostPrev: true },
   bomScope: 'total',
+  bomLayerY: 'all',
   bomHighlightKey: null,
+  tickDiffPin: null,
+  redstoneNetActive: false,
   measure: { a: null, b: null },
   region: { a: null, b: null, clipboard: null },
   diffBaseline: null,
@@ -1356,6 +1392,9 @@ function openFresh(circuit, { templateId = null, bookmarks = null, viewpoints = 
   state.cameraViewpoints = normalizeCameraViewpoints(viewpoints || circuit?.camera_viewpoints || []);
   state.activeCameraPreset = null;
   state.lastDelayMatrix = null;
+  state.bomLayerY = 'all';
+  clearTickDiff(true);
+  clearRedstoneNet(true);
   // Auto-select specialized version rules when opening 26.1 Copper Age or Bedrock templates
   if (circuit?.version && (circuit.version === 'java_26_1' || circuit.version === 'bedrock_1_21')) {
     const verSel = $('versionSelect');
@@ -1472,6 +1511,8 @@ function renderTimelineState(frameCam = false) {
   if (frameCam) state.renderer.frameCircuit(blocks);
   _syncTimelineUi(st, blocks.length, entities);
   if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
+  if (state.tickDiffPin) refreshTickDiffOverlay();
+  updateChunkFootprintUi();
   refreshSimProfilerUi(false);
 }
 
@@ -1489,6 +1530,7 @@ function renderTimelineDelta(delta) {
   );
   _syncTimelineUi(st, state.blockByPos.size, entities);
   if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
+  if (state.tickDiffPin) refreshTickDiffOverlay();
   refreshSimProfilerUi(false);
 }
 
@@ -3321,7 +3363,8 @@ function renderBlockQuickActions(blk) {
   }
   if (
     bMcId === 'lightning_rod' || bMcId.endsWith('_lightning_rod') ||
-    bMcId.includes('copper')
+    bMcId.includes('copper') || bMcId.startsWith('waxed_') ||
+    bMcId.includes('exposed_') || bMcId.includes('weathered_') || bMcId.includes('oxidized_')
   ) {
     triggerBtns.push(h('button', {
       type: 'button',
@@ -3329,6 +3372,40 @@ function renderBlockQuickActions(blk) {
       title: 'Strike lightning onto this block (redirected to nearby Lightning Rods, de-oxidizes unwaxed copper)',
       onclick: guard(() => callTimelineTriggerRpc('timeline_strike_lightning', { pos: blk.pos }, `Struck lightning at (${fmtPos(blk.pos)})`)),
     }, icon('bolt', 'i i-sm'), 'Strike Lightning'));
+    if (bMcId.includes('copper') || bMcId.startsWith('waxed_') || bMcId.includes('exposed_') || bMcId.includes('weathered_') || bMcId.includes('oxidized_')) {
+      triggerBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Right-click with Axe: strip wax or scrape one oxidation stage (Wave 17 RPC)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_scrape_copper', { pos: blk.pos }, `Scraped copper at (${fmtPos(blk.pos)})`)),
+      }, 'Axe Scrape'));
+    }
+  }
+  if (bMcId === 'spawner' || bMcId === 'trial_spawner') {
+    const spMobs = ['silverfish', 'zombie', 'skeleton', 'creeper', 'blaze'];
+    const curMob = String(blk.spawn_mob || blk.block_entity?.spawn_mob || 'zombie').toLowerCase();
+    const nextMob = spMobs[(spMobs.indexOf(curMob) + 1) % spMobs.length];
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: `Set Spawner mob to ${nextMob} (delay 20 GT)`,
+      onclick: guard(() => callTimelineTriggerRpc('timeline_set_spawner_mob', { pos: blk.pos, mob: nextMob, delay: 20 }, `Set spawner at (${fmtPos(blk.pos)}) to ${nextMob}`)),
+    }, `Set Mob: ${nextMob}`));
+  }
+  if (
+    bMcId === 'chest' || bMcId === 'trapped_chest' || bMcId === 'barrel' || bMcId === 'ender_chest' ||
+    bMcId === 'shulker_box' || bMcId.endsWith('_shulker_box') ||
+    bMcId === 'gold_ore' || bMcId === 'deepslate_gold_ore' || bMcId === 'nether_gold_ore' ||
+    bMcId === 'gold_block' || bMcId === 'gilded_blackstone' || bMcId === 'raw_gold_block'
+  ) {
+    const isGoldBlock = bMcId.includes('gold') || bMcId === 'gilded_blackstone';
+    const act = isGoldBlock ? 'mine_gold' : 'open_container';
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: isGoldBlock ? 'Mine gold near Piglins (triggers Piglin aggro even with gold armor!)' : 'Open container near Piglins (triggers Piglin aggro!)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_interact_piglin_trigger', { pos: blk.pos, action: act }, `Piglin trigger (${act}) at (${fmtPos(blk.pos)})`)),
+    }, isGoldBlock ? 'Mine Gold (Piglin)' : 'Open (Piglin)'));
   }
   if (bMcId === 'redstone_ore' || bMcId === 'deepslate_redstone_ore') {
     triggerBtns.push(h('button', {
@@ -4088,6 +4165,9 @@ function renderEntitiesList(entities, force = false) {
       if (e.glowing || e.glowing_ticks > 0) badges.push(h('span', { class: 'ent-badge glow' }, 'GLOW'));
       if (e.cure_ticks > 0) badges.push(h('span', { class: 'ent-badge cure' }, `CURE ${e.cure_ticks}`));
       if (e.warden_anger > 0) badges.push(h('span', { class: 'ent-badge anger' }, `ANGER ${e.warden_anger}`));
+      if (e.armadillo_rolled) badges.push(h('span', { class: 'ent-badge crack' }, 'ROLLED'));
+      if (Number(e.frost_walker_level || 0) > 0) badges.push(h('span', { class: 'ent-badge cure' }, `FW ${e.frost_walker_level}`));
+      if (Number(e.gold_armor_pieces || 0) > 0) badges.push(h('span', { class: 'ent-badge hp-warn' }, `GOLD ${e.gold_armor_pieces}`));
       if (mobName === 'iron_golem') {
         const crack = String(e.crackiness || '').toLowerCase()
           || (hpRatio < 0.25 ? 'high' : (hpRatio < 0.5 ? 'medium' : (hpRatio < 0.75 ? 'low' : '')));
@@ -4115,8 +4195,9 @@ function renderEntitiesList(entities, force = false) {
     } else if (entKind === 'item') {
       label = `${e.count || 1}x ${(e.item || 'item').replace(/_/g, ' ')}`;
       meta = `(${posTxt})`;
-    } else if (e.projectile || ['wind_charge', 'ender_pearl', 'trident', 'arrow', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'wither_skull', 'fishing_bobber'].includes(entKind)) {
+    } else if (e.projectile || ['wind_charge', 'ender_pearl', 'trident', 'arrow', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'wither_skull', 'fishing_bobber', 'large_fireball', 'fireball'].includes(entKind)) {
       label = (e.projectile || entKind).replace(/_/g, ' ');
+      if (e.fireball_reflected || e.reflected) badges.push(h('span', { class: 'ent-badge hp' }, 'REFLECTED'));
       const pTag = e.potion || e.effect ? `${e.potion || e.effect} · ` : '';
       meta = `${pTag}${e.stuck ? 'stuck · ' : ''}(${posTxt})`;
     } else {
@@ -4213,6 +4294,13 @@ function renderEntitiesList(entities, force = false) {
         title: 'Repair Iron Golem with Iron Ingot (+25 HP)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_repair_iron_golem', { entity_id: e.id }, `Repaired Iron Golem #${e.id} (+25 HP)`)),
       }, 'Repair +25'));
+    } else if (mobName === 'armadillo') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Brush Armadillo to drop Armadillo Scute (-16 brush durability)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_brush_armadillo', { entity_id: e.id, brush_durability: 64 }, `Brushed Armadillo #${e.id} for Scute`)),
+      }, 'Brush Scute'));
     }
     if (entKind === 'fishing_bobber') {
       actBtns.push(h('button', {
@@ -4221,6 +4309,19 @@ function renderEntitiesList(entities, force = false) {
         title: 'Reel in this Fishing Bobber (pulls hooked entity / triggers release)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_reel_fishing_bobber', { entity_id: e.id }, `Reeled Fishing Bobber #${e.id}`)),
       }, 'Reel'));
+    }
+    if (entKind === 'large_fireball' || entKind === 'fireball' || e.projectile === 'large_fireball') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Punch / deflect Large Fireball back along reverse direction (Ghast return-to-sender!)',
+        onclick: guard(() => {
+          const v = Array.isArray(e.vel) && e.vel.length >= 3 ? e.vel : [1, 0, 0];
+          const sp = Math.hypot(v[0], v[1], v[2]);
+          const dir = sp > 1e-4 ? [-v[0] / sp, -v[1] / sp, -v[2] / sp] : [0, 0, -1];
+          callTimelineTriggerRpc('timeline_reflect_fireball', { entity_id: e.id, dir }, `Reflected Fireball #${e.id}`);
+        }),
+      }, 'Reflect'));
     }
     if (entKind === 'mob' || mobName) {
       actBtns.push(h('button', {
@@ -4231,30 +4332,56 @@ function renderEntitiesList(entities, force = false) {
       }, 'Damage'));
       if (HELMET_MOBS.has(mobName)) {
         const nextHelmet = e.helmet === 'carved_pumpkin' ? 'iron_helmet' : (e.helmet ? '' : 'carved_pumpkin');
-        actBtns.push(h('button', {
-          type: 'button',
-          class: 'sm',
-          title: nextHelmet ? `Equip ${nextHelmet} on ${label} #${e.id} (prevents undead sunlight burn)` : `Remove helmet from ${label} #${e.id}`,
-          onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
-            entity_id: e.id,
-            slot: 'head',
-            helmet: nextHelmet || null,
-            item: nextHelmet || 'none',
-          }, nextHelmet ? `Equipped ${nextHelmet} on ${label} #${e.id}` : `Removed helmet on ${label} #${e.id}`)),
-        }, e.helmet ? 'Swap Helm' : 'Equip Helmet'));
+        actBtns.push(
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            title: nextHelmet ? `Equip ${nextHelmet} on ${label} #${e.id} (prevents undead sunlight burn)` : `Remove helmet from ${label} #${e.id}`,
+            onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+              entity_id: e.id,
+              slot: 'head',
+              helmet: nextHelmet || null,
+              item: nextHelmet || 'none',
+            }, nextHelmet ? `Equipped ${nextHelmet} on ${label} #${e.id}` : `Removed helmet on ${label} #${e.id}`)),
+          }, e.helmet ? 'Swap Helm' : 'Equip Helmet'),
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            title: `Equip golden_helmet on ${label} #${e.id} (pacifies neutral Piglins)`,
+            onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+              entity_id: e.id,
+              slot: 'head',
+              helmet: 'golden_helmet',
+              item: 'golden_helmet',
+            }, `Equipped golden_helmet on ${label} #${e.id}`)),
+          }, 'Gold Helm'),
+        );
       }
       if (HELMET_MOBS.has(mobName) || mobName === 'villager') {
         const hasBoots = !!e.boots;
-        actBtns.push(h('button', {
-          type: 'button',
-          class: 'sm',
-          title: hasBoots ? `Remove boots from ${label} #${e.id}` : `Equip leather_boots on ${label} #${e.id} (prevents powder snow freeze & sinking)`,
-          onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
-            entity_id: e.id,
-            slot: 'feet',
-            item: hasBoots ? 'none_boots' : 'leather_boots',
-          }, hasBoots ? `Removed boots on ${label} #${e.id}` : `Equipped leather_boots on ${label} #${e.id}`)),
-        }, hasBoots ? 'Remove Boots' : 'Equip Boots'));
+        actBtns.push(
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            title: hasBoots ? `Remove boots from ${label} #${e.id}` : `Equip leather_boots on ${label} #${e.id} (prevents powder snow freeze & sinking)`,
+            onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+              entity_id: e.id,
+              slot: 'feet',
+              item: hasBoots ? 'none_boots' : 'leather_boots',
+            }, hasBoots ? `Removed boots on ${label} #${e.id}` : `Equipped leather_boots on ${label} #${e.id}`)),
+          }, hasBoots ? 'Remove Boots' : 'Equip Boots'),
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            title: `Equip Frost Walker II diamond_boots on ${label} #${e.id} (freezes nearby water into frosted_ice)`,
+            onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+              entity_id: e.id,
+              slot: 'feet',
+              item: 'diamond_boots',
+              frost_walker_level: 2,
+            }, `Equipped Frost Walker II boots on ${label} #${e.id}`)),
+          }, 'Frost Walker II'),
+        );
       }
       const nextImm = !(e.fire_immune || e.immune);
       actBtns.push(h('button', {
@@ -4997,13 +5124,416 @@ function regionCrop() {
   toast(`Cropped build (removed ${plural(changes.length, 'outer block')})`);
 }
 
+// --- Wave 17 UX Superpowers: 3D Redstone Net Tracer, Live Tick-Delta 3D Ghost Diff & Chunk Footprint Nudge ---
+const NET_RELAY_TYPES = new Set(['repeater', 'comparator', 'torch', 'redstone_torch', 'observer']);
+const NET_SINK_TYPES = new Set([
+  'lamp', 'redstone_lamp', 'copper_bulb', 'exposed_copper_bulb', 'weathered_copper_bulb', 'oxidized_copper_bulb',
+  'waxed_copper_bulb', 'waxed_exposed_copper_bulb', 'waxed_weathered_copper_bulb', 'waxed_oxidized_copper_bulb',
+  'piston', 'sticky_piston', 'dispenser', 'dropper', 'hopper', 'note_block', 'tnt', 'command_block',
+  'iron_door', 'oak_door', 'oak_fence_gate', 'trapdoor', 'powered_rail', 'activator_rail', 'crafter', 'bell',
+]);
+
+function isNetSinkBlock(b) {
+  if (!b) return false;
+  const t = String(b.type || '').toLowerCase();
+  return NET_SINK_TYPES.has(t) || t.endsWith('_door') || t.endsWith('_trapdoor') || t.endsWith('_fence_gate');
+}
+
+function clearRedstoneNet(silent = false) {
+  state.redstoneNetActive = false;
+  state.renderer?.setRedstoneNetOverlay([]);
+  const box = $('redstoneNetSummary');
+  if (box) {
+    box.hidden = true;
+    box.replaceChildren();
+  }
+  if (!silent) toast('Cleared redstone net trace');
+}
+
+function traceRedstoneNet(originPos = null) {
+  let startPos = originPos || state.selectedPos;
+  if (!startPos || !state.blockByPos.has(posStr(startPos))) {
+    // Fallback: prefer first redstone dust block, then any source/relay block
+    let fallbackSrc = null;
+    for (const blk of state.blockByPos.values()) {
+      if (!blk) continue;
+      if (blk.type === 'dust' || blk.type === 'redstone_wire') {
+        startPos = blk.pos;
+        break;
+      }
+      if (!fallbackSrc && (blk.type === 'lever' || blk.type === 'repeater' || blk.type === 'comparator' || blk.type === 'torch')) {
+        fallbackSrc = blk.pos;
+      }
+    }
+    if (!startPos && fallbackSrc) startPos = fallbackSrc;
+  }
+  if (!startPos) {
+    toast('Select a redstone block to trace its signal net.');
+    return null;
+  }
+  const startKey = posStr(startPos);
+  const startBlk = state.blockByPos.get(startKey);
+  if (!startBlk) return null;
+
+  const isDust = (b) => b && (b.type === 'dust' || b.type === 'redstone_wire');
+  const isSolidOpaqueForWire = (b) => b && b.type !== 'air' && b.type !== 'dust' && b.type !== 'glass' && !b.type.includes('slab') && !b.type.includes('glass');
+
+  const visitedDist = new Map();
+  const queue = [];
+  const cells = [];
+  const sinks = [];
+  const sinkSet = new Set();
+  const relays = [];
+  const relaySet = new Set();
+  let deadWireCount = 0;
+  let wireCount = 0;
+  let minPower = 15;
+
+  const seedDust = (pos, dist) => {
+    const k = posStr(pos);
+    if (visitedDist.has(k) && visitedDist.get(k) <= dist) return;
+    visitedDist.set(k, dist);
+    queue.push({ pos, dist });
+  };
+
+  cells.push({ pos: [...startPos], role: 'origin', power: 15 });
+  if (isDust(startBlk)) {
+    seedDust(startPos, 0);
+  } else {
+    // Seed adjacent dust blocks (and 1-hop through strongly-powered solid blocks!) from source/relay
+    for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]) {
+      const np = [startPos[0] + dx, startPos[1] + dy, startPos[2] + dz];
+      const nb = state.blockByPos.get(posStr(np));
+      if (isDust(nb)) {
+        seedDust(np, 0);
+      } else if (isNetSinkBlock(nb) && !sinkSet.has(posStr(np))) {
+        sinkSet.add(posStr(np));
+        sinks.push({ pos: np, type: nb.type });
+        cells.push({ pos: np, role: 'sink' });
+      } else if (isSolidOpaqueForWire(nb)) {
+        for (const [dx2, dy2, dz2] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]) {
+          const np2 = [np[0] + dx2, np[1] + dy2, np[2] + dz2];
+          if (samePos(np2, startPos)) continue;
+          const nb2 = state.blockByPos.get(posStr(np2));
+          if (isDust(nb2)) seedDust(np2, 0);
+          else if (nb2 && NET_RELAY_TYPES.has(nb2.type) && !relaySet.has(posStr(np2))) {
+            relaySet.add(posStr(np2));
+            relays.push({ pos: np2, type: nb2.type, dist: 1 });
+            cells.push({ pos: np2, role: 'relay' });
+          } else if (isNetSinkBlock(nb2) && !sinkSet.has(posStr(np2))) {
+            sinkSet.add(posStr(np2));
+            sinks.push({ pos: np2, type: nb2.type });
+            cells.push({ pos: np2, role: 'sink' });
+          }
+        }
+      }
+    }
+  }
+
+  const dirs4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  let head = 0;
+  while (head < queue.length && visitedDist.size < 512) {
+    const { pos, dist } = queue[head++];
+    const [x, y, z] = pos;
+    const pwr = Math.max(0, 15 - dist);
+    if (dist > 0 || !samePos(pos, startPos)) {
+      wireCount++;
+      if (dist > 15) {
+        deadWireCount++;
+        cells.push({ pos: [x, y, z], role: 'dead', power: 0 });
+      } else {
+        if (pwr < minPower) minPower = pwr;
+        cells.push({ pos: [x, y, z], role: 'wire', power: pwr });
+      }
+    } else {
+      wireCount++;
+    }
+
+    const aboveBlk = state.blockByPos.get(posStr([x, y + 1, z]));
+    const blockedUp = isSolidOpaqueForWire(aboveBlk);
+
+    for (const [dx, dz] of dirs4) {
+      const nx = x + dx, nz = z + dz;
+      const flatKey = `${nx},${y},${nz}`;
+      const flatBlk = state.blockByPos.get(flatKey);
+      if (isDust(flatBlk)) {
+        seedDust([nx, y, nz], dist + 1);
+      } else if (flatBlk && NET_RELAY_TYPES.has(flatBlk.type)) {
+        if (!relaySet.has(flatKey)) {
+          relaySet.add(flatKey);
+          relays.push({ pos: [nx, y, nz], type: flatBlk.type, dist: dist + 1 });
+          cells.push({ pos: [nx, y, nz], role: 'relay' });
+        }
+      } else if (isNetSinkBlock(flatBlk)) {
+        if (!sinkSet.has(flatKey)) {
+          sinkSet.add(flatKey);
+          sinks.push({ pos: [nx, y, nz], type: flatBlk.type, dist: dist + 1 });
+          cells.push({ pos: [nx, y, nz], role: 'sink' });
+        }
+      }
+      // Step up 1 block (unless ceiling above current dust blocks it)
+      if (!blockedUp) {
+        const upKey = `${nx},${y + 1},${nz}`;
+        if (isDust(state.blockByPos.get(upKey))) seedDust([nx, y + 1, nz], dist + 1);
+      }
+      // Step down 1 block (unless opaque block at neighbor level blocks connection)
+      if (!isSolidOpaqueForWire(flatBlk)) {
+        const dnKey = `${nx},${y - 1},${nz}`;
+        if (isDust(state.blockByPos.get(dnKey))) seedDust([nx, y - 1, nz], dist + 1);
+      }
+    }
+    // Check block directly beneath wire for downstream sinks
+    const belowKey = `${x},${y - 1},${z}`;
+    const belowBlk = state.blockByPos.get(belowKey);
+    if (isNetSinkBlock(belowBlk) && !sinkSet.has(belowKey)) {
+      sinkSet.add(belowKey);
+      sinks.push({ pos: [x, y - 1, z], type: belowBlk.type, dist });
+      cells.push({ pos: [x, y - 1, z], role: 'sink' });
+    }
+  }
+
+  state.redstoneNetActive = true;
+  state.renderer?.setRedstoneNetOverlay(cells);
+
+  const result = {
+    origin: [...startPos],
+    originType: startBlk.type,
+    wireCount,
+    minPower: wireCount > 0 ? minPower : 0,
+    deadWireCount,
+    relays,
+    sinks,
+    cellCount: cells.length,
+  };
+
+  const box = $('redstoneNetSummary');
+  if (box) {
+    box.hidden = false;
+    box.replaceChildren(
+      h('div', { class: 'net-trace-head' },
+        h('span', { class: 'mono' }, `Signal Net @ (${fmtPos(startPos)})`),
+        h('button', { type: 'button', class: 'sm', onclick: () => clearRedstoneNet() }, 'Clear')),
+      h('div', { class: 'net-trace-stats mono' },
+        h('span', {}, `${wireCount} wire`),
+        h('span', {}, `SS 15→${result.minPower}`),
+        h('span', {}, `${relays.length} relay${relays.length === 1 ? '' : 's'}`),
+        h('span', {}, `${sinks.length} sink${sinks.length === 1 ? '' : 's'}`)),
+      deadWireCount > 0
+        ? h('div', { class: 'net-trace-warn mono' }, `Dead wire warning: ${deadWireCount} segment${deadWireCount === 1 ? '' : 's'} beyond 15-block reach!`)
+        : null,
+      sinks.length
+        ? h('div', { class: 'hint mono' }, `Sinks: ${sinks.slice(0, 6).map((s) => `${getBlockLabel(s.type)} (${fmtPos(s.pos)})`).join(', ')}${sinks.length > 6 ? ' ...' : ''}`)
+        : null,
+    );
+  }
+  toast(`Traced net: ${wireCount} wire, ${sinks.length} sink${sinks.length === 1 ? '' : 's'}${deadWireCount ? ` (${deadWireCount} dead >15!)` : ''}`);
+  return result;
+}
+
+function blockDiffFingerprint(b) {
+  if (!b) return '';
+  const p = b.props ? Object.entries(b.props).sort((a, c) => a[0].localeCompare(c[0])).map(([k, v]) => `${k}=${v}`).join(',') : '';
+  return `${b.type}|${b.kind || ''}|${b.power ?? ''}|${b.powered ? 1 : 0}|${b.signal ?? ''}|${b.open ? 1 : 0}|${b.extended ? 1 : 0}|${b.lit ? 1 : 0}|${b.facing || ''}|${b.age ?? ''}|${b.hatch ?? ''}|${b.eye ? 1 : 0}|${b.delay ?? ''}|${b.mode || ''}|${b.output ?? ''}|${p}`;
+}
+
+function refreshTickDiffOverlay() {
+  const pin = state.tickDiffPin;
+  if (!pin || !state.renderer) return null;
+  const added = [];
+  const removed = [];
+  const modified = [];
+  const cur = state.blockByPos;
+  const base = pin.blocks;
+
+  for (const [k, blk] of cur.entries()) {
+    if (!blk || blk.type === 'air') continue;
+    const prev = base.get(k);
+    if (!prev || prev.type === 'air') {
+      added.push({ pos: [...blk.pos], after: blk, block: blk });
+    } else if (blockDiffFingerprint(prev) !== blockDiffFingerprint(blk)) {
+      modified.push({ pos: [...blk.pos], before: prev, after: blk, next: blk });
+    }
+  }
+  for (const [k, prev] of base.entries()) {
+    if (!prev || prev.type === 'air') continue;
+    const blk = cur.get(k);
+    if (!blk || blk.type === 'air') {
+      removed.push({ pos: [...prev.pos], before: prev, block: prev });
+    }
+  }
+
+  state.renderer.setSchematicDiffOverlay({ added, removed, modified });
+  const btn = $('btnPinTickDiff');
+  if (btn) {
+    const lbl = btn.querySelector('.lbl');
+    const total = added.length + removed.length + modified.length;
+    if (lbl) lbl.textContent = total ? `vs GT ${pin.gt} (${total})` : `Diff vs GT ${pin.gt}`;
+    btn.title = `Tick-Delta Diff vs GT ${pin.gt}: +${added.length} added, -${removed.length} removed, ~${modified.length} changed (click to unpin)`;
+  }
+  return { pinnedGt: pin.gt, currentGt: state.tlState?.gt ?? 0, added: added.length, removed: removed.length, modified: modified.length };
+}
+
+function pinTickDiff() {
+  const gt = state.tlState?.gt ?? 0;
+  const snap = new Map();
+  for (const [k, b] of state.blockByPos.entries()) {
+    if (b && b.type !== 'air') snap.set(k, structuredClone(b));
+  }
+  state.tickDiffPin = { gt, blocks: snap };
+  const btn = $('btnPinTickDiff');
+  if (btn) {
+    btn.setAttribute('aria-pressed', 'true');
+    const lbl = btn.querySelector('.lbl');
+    if (lbl) lbl.textContent = `Diff vs GT ${gt}`;
+  }
+  const summary = refreshTickDiffOverlay();
+  toast(`Pinned GT ${gt} for live 3D tick-delta ghost diff`);
+  return summary;
+}
+
+function clearTickDiff(silent = false) {
+  const wasActive = !!state.tickDiffPin;
+  state.tickDiffPin = null;
+  const btn = $('btnPinTickDiff');
+  if (btn) {
+    btn.setAttribute('aria-pressed', 'false');
+    const lbl = btn.querySelector('.lbl');
+    if (lbl) lbl.textContent = 'Pin GT';
+    btn.title = 'Pin current GT and highlight blocks added, removed, or changed at any other tick in 3D';
+  }
+  if (wasActive) {
+    if (state.schematicDiff && state.abCompare?.overlayVisible) {
+      state.renderer?.setSchematicDiffOverlay({ ...state.schematicDiff, filter: state.diffFilter });
+    } else {
+      state.renderer?.setSchematicDiffOverlay({});
+    }
+    if (!silent) toast('Cleared GT tick-delta diff');
+  }
+}
+
+function getChunkFootprint() {
+  const blocks = getBlocksArray();
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.type === 'air' || !b.pos) continue;
+    const [x, , z] = b.pos;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) {
+    return { minX: 0, maxX: 0, minZ: 0, maxZ: 0, minCx: 0, maxCx: 0, minCz: 0, maxCz: 0, spanX: 0, spanZ: 0, spanLabel: '0x0', xCrossings: 0, zCrossings: 0, totalCrossings: 0, offsetToOrigin: [0, 0] };
+  }
+  const minCx = Math.floor(minX / 16), maxCx = Math.floor(maxX / 16);
+  const minCz = Math.floor(minZ / 16), maxCz = Math.floor(maxZ / 16);
+  const spanX = maxCx - minCx + 1;
+  const spanZ = maxCz - minCz + 1;
+  let xCrossings = 0;
+  let zCrossings = 0;
+  for (const [k, b] of state.blockByPos.entries()) {
+    if (!b || b.type === 'air') continue;
+    const [x, y, z] = b.pos;
+    if (((x % 16) + 16) % 16 === 15 && state.blockByPos.has(`${x + 1},${y},${z}`)) xCrossings++;
+    if (((z % 16) + 16) % 16 === 15 && state.blockByPos.has(`${x},${y},${z + 1}`)) zCrossings++;
+  }
+  return {
+    minX, maxX, minZ, maxZ,
+    minCx, maxCx, minCz, maxCz,
+    spanX, spanZ,
+    spanLabel: `${spanX}x${spanZ}`,
+    xCrossings, zCrossings,
+    totalCrossings: xCrossings + zCrossings,
+    offsetToOrigin: [-minX, -minZ],
+  };
+}
+
+function updateChunkFootprintUi() {
+  const el = $('chunkFootprintSummary');
+  if (!el) return;
+  const fp = getChunkFootprint();
+  el.textContent = `Span ${fp.spanX}×${fp.spanZ} · ${fp.totalCrossings} crossing${fp.totalCrossings === 1 ? '' : 's'} (X:${fp.xCrossings} Z:${fp.zCrossings})`;
+  el.title = `Chunks X[${fp.minCx}..${fp.maxCx}] Z[${fp.minCz}..${fp.maxCz}] · Bounds X[${fp.minX}..${fp.maxX}] Z[${fp.minZ}..${fp.maxZ}]`;
+}
+
+function nudgeBuildFootprint(dx, dz, label = null) {
+  dx = Math.trunc(Number(dx) || 0);
+  dz = Math.trunc(Number(dz) || 0);
+  if (!dx && !dz) return getChunkFootprint();
+  const live = getCurrentLiveCircuit();
+  if (!live) return null;
+  const shiftEnt = (e) => {
+    const out = { ...e, pos: [e.pos[0] + dx, e.pos[1], e.pos[2] + dz] };
+    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) {
+      out.beam_target = [e.beam_target[0] + dx, e.beam_target[1], e.beam_target[2] + dz];
+    }
+    if (Array.isArray(e.passengers) && e.passengers.length) {
+      out.passengers = e.passengers.map(shiftEnt);
+    }
+    return out;
+  };
+  const nextCirc = {
+    ...structuredClone(live),
+    blocks: (live.blocks || []).map((b) => ({ ...structuredClone(b), pos: [b.pos[0] + dx, b.pos[1], b.pos[2] + dz] })),
+    inputs: (live.inputs || []).map((p) => ({ ...structuredClone(p), pos: [p.pos[0] + dx, p.pos[1], p.pos[2] + dz] })),
+    outputs: (live.outputs || []).map((p) => ({ ...structuredClone(p), pos: [p.pos[0] + dx, p.pos[1], p.pos[2] + dz] })),
+  };
+  if (Array.isArray(live.inventories)) {
+    nextCirc.inventories = live.inventories.map((iv) => ({ ...structuredClone(iv), pos: [iv.pos[0] + dx, iv.pos[1], iv.pos[2] + dz] }));
+  }
+  if (Array.isArray(live.entities)) {
+    nextCirc.entities = live.entities.map(shiftEnt);
+  }
+  if (Array.isArray(live.pending_block_ticks)) {
+    nextCirc.pending_block_ticks = live.pending_block_ticks.map((t) => ({ ...structuredClone(t), pos: [t.pos[0] + dx, t.pos[1], t.pos[2] + dz] }));
+  }
+  if (Array.isArray(live.pending_fluid_ticks)) {
+    nextCirc.pending_fluid_ticks = live.pending_fluid_ticks.map((t) => ({ ...structuredClone(t), pos: [t.pos[0] + dx, t.pos[1], t.pos[2] + dz] }));
+  }
+  if (Array.isArray(live.waterlogged)) {
+    nextCirc.waterlogged = live.waterlogged.map((p) => (Array.isArray(p) ? [p[0] + dx, p[1], p[2] + dz] : structuredClone(p)));
+  }
+  openCircuit(nextCirc, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  const fp = getChunkFootprint();
+  updateChunkFootprintUi();
+  updateSlimeChunkOracleUI();
+  toast(label || `Shifted build by (${dx >= 0 ? '+' : ''}${dx}, ${dz >= 0 ? '+' : ''}${dz}) -> ${fp.spanLabel}, ${fp.totalCrossings} crossings`);
+  return fp;
+}
+
+function snapToChunkOrigin() {
+  const fp = getChunkFootprint();
+  const [dx, dz] = fp.offsetToOrigin;
+  if (dx === 0 && dz === 0) {
+    toast(`Already snapped to chunk (0,0) · ${fp.spanLabel} (${fp.totalCrossings} crossings)`);
+    return fp;
+  }
+  return nudgeBuildFootprint(dx, dz, `Snapped build to Chunk (0,0) (${dx >= 0 ? '+' : ''}${dx}, ${dz >= 0 ? '+' : ''}${dz})`);
+}
+
 // --- Layer-by-Layer Survival Build Guide & Material List (BOM) ---
-function formatMinecraftStacks(count) {
+function bomStackSizeForBlock(key) {
+  const s = String(key || '').toLowerCase().replace(/^minecraft:/, '');
+  if (!s) return 64;
+  if (
+    s === 'shulker_box' || s.endsWith('_shulker_box') || s.endsWith('_bed') || s === 'cake' ||
+    s === 'saddle' || s.includes('minecart') || s.endsWith('_boat') || s.includes('potion')
+  ) return 1;
+  if (
+    s.endsWith('_sign') || s.endsWith('_wall_sign') || s.endsWith('_hanging_sign') ||
+    s.endsWith('_banner') || s.endsWith('_wall_banner') || s === 'armor_stand' ||
+    s === 'ender_pearl' || s === 'snowball' || s === 'egg' || s === 'honey_bottle' || s.endsWith('_bucket')
+  ) return 16;
+  return 64;
+}
+
+function formatMinecraftStacks(count, stackSize = 64) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
-  if (n < 64) return String(n);
-  const stacks = Math.floor(n / 64);
-  const rem = n % 64;
-  return rem > 0 ? `${stacks}×64 + ${rem}` : `${stacks}×64`;
+  const ms = (stackSize === 1 || stackSize === 16) ? stackSize : 64;
+  if (ms === 1) return `${n} (×1)`;
+  if (n < ms) return ms === 16 ? `${n} (/16)` : String(n);
+  const stacks = Math.floor(n / ms);
+  const rem = n % ms;
+  return rem > 0 ? `${stacks}×${ms} + ${rem}` : `${stacks}×${ms}`;
 }
 
 function syncLayerGuideUi() {
@@ -5095,17 +5625,21 @@ function getBomBlockKey(b) {
 
 function computeBomEntries() {
   const blocks = getBlocksArray();
-  const filterLayer = state.bomScope === 'layer' && state.layerGuide.active;
+  const explicitY = state.bomLayerY !== 'all' && Number.isFinite(Number(state.bomLayerY)) ? Number(state.bomLayerY) : null;
+  const filterLayer = explicitY !== null || (state.bomScope === 'layer' && state.layerGuide.active);
+  const targetY = explicitY !== null ? explicitY : state.layerGuide.y;
   const counts = new Map();
+  const uniqueYs = new Set();
   let totalBlocks = 0;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (!b || b.type === 'air' || b.type === 'piston_head' || b.type === 'moving_piston') continue;
-    if (filterLayer && b.pos[1] !== state.layerGuide.y) continue;
+    uniqueYs.add(b.pos[1]);
+    if (filterLayer && b.pos[1] !== targetY) continue;
     const key = getBomBlockKey(b);
     let rec = counts.get(key);
     if (!rec) {
-      rec = { key, label: getBlockLabel(key), count: 0, positions: [] };
+      rec = { key, label: getBlockLabel(key), stackSize: bomStackSizeForBlock(key), count: 0, positions: [] };
       counts.set(key, rec);
     }
     rec.count++;
@@ -5114,17 +5648,33 @@ function computeBomEntries() {
   }
   const list = Array.from(counts.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   let totalStacks = 0;
-  for (const item of list) totalStacks += Math.ceil(item.count / 64);
+  for (const item of list) totalStacks += Math.ceil(item.count / item.stackSize);
   const shulkers = Math.ceil(totalStacks / 27);
-  return { list, totalBlocks, totalStacks, shulkers, filterLayer };
+  const yLayers = Array.from(uniqueYs).sort((a, b) => a - b);
+  return { list, totalBlocks, totalStacks, shulkers, filterLayer, targetY, yLayers };
 }
 
 function renderMaterialListBom() {
   const listEl = $('bomList');
   const sumEl = $('bomSummary');
   if (!listEl || !sumEl) return;
-  const { list, totalBlocks, totalStacks, shulkers, filterLayer } = computeBomEntries();
-  const scopeTxt = filterLayer ? `Layer Y=${state.layerGuide.y}` : 'Total';
+  const { list, totalBlocks, totalStacks, shulkers, filterLayer, targetY, yLayers } = computeBomEntries();
+  const ySel = $('bomLayerFilter');
+  if (ySel) {
+    const sig = yLayers.join(',');
+    if (ySel.dataset.ysig !== sig) {
+      ySel.dataset.ysig = sig;
+      ySel.replaceChildren(
+        h('option', { value: 'all' }, 'All Y'),
+        ...yLayers.map((y) => h('option', { value: String(y) }, `Y=${y}`)),
+      );
+      if (state.bomLayerY !== 'all' && !yLayers.includes(Number(state.bomLayerY))) {
+        state.bomLayerY = 'all';
+      }
+      ySel.value = String(state.bomLayerY);
+    }
+  }
+  const scopeTxt = filterLayer ? `Layer Y=${targetY}` : 'Total';
   sumEl.textContent = `${scopeTxt}: ${totalBlocks.toLocaleString()} blocks · ${totalStacks} stack${totalStacks === 1 ? '' : 's'} · ${shulkers} shulker${shulkers === 1 ? '' : 's'}`;
   if (!list.length) {
     listEl.replaceChildren(hint('No blocks in this slice.'));
@@ -5141,7 +5691,7 @@ function renderMaterialListBom() {
     return h('button', {
       class: 'bom-row',
       'aria-pressed': String(active),
-      title: `Click to highlight all ${item.count} ${item.label} blocks in 3D`,
+      title: `Click to highlight all ${item.count} ${item.label} blocks in 3D (stack size ${item.stackSize})`,
       onclick: () => {
         if (state.bomHighlightKey === item.key) {
           state.bomHighlightKey = null;
@@ -5155,21 +5705,21 @@ function renderMaterialListBom() {
       },
     },
       h('span', { class: 'bom-name' }, item.label),
-      h('span', { class: 'bom-qty mono' }, formatMinecraftStacks(item.count)));
+      h('span', { class: 'bom-qty mono' }, formatMinecraftStacks(item.count, item.stackSize)));
   }));
 }
 
 async function copyBomMarkdown() {
-  const { list, totalBlocks, totalStacks, shulkers, filterLayer } = computeBomEntries();
+  const { list, totalBlocks, totalStacks, shulkers, filterLayer, targetY } = computeBomEntries();
   if (!list.length) return toast('No blocks to copy.');
-  const title = `${formatTemplateName(state.circuit?.name)} — ${filterLayer ? `Layer Y=${state.layerGuide.y}` : 'Full Build'} BOM`;
+  const title = `${formatTemplateName(state.circuit?.name)} — ${filterLayer ? `Layer Y=${targetY}` : 'Full Build'} BOM`;
   const md = [
     `### ${title}`,
     `Total: **${totalBlocks.toLocaleString()} blocks** (${totalStacks} stacks, ${shulkers} shulker box${shulkers === 1 ? '' : 'es'})`,
     '',
-    '| Material | Count | Stacks |',
-    '|---|---:|---:|',
-    ...list.map((r) => `| ${r.label} | ${r.count} | ${formatMinecraftStacks(r.count)} |`),
+    '| Material | Count | Stack Size | Stacks |',
+    '|---|---:|---:|---:|',
+    ...list.map((r) => `| ${r.label} | ${r.count} | ${r.stackSize} | ${formatMinecraftStacks(r.count, r.stackSize)} |`),
   ].join('\n');
   try {
     await navigator.clipboard.writeText(md);
@@ -6309,6 +6859,33 @@ function generatePresetTrials() {
     trials = [
       {
         name: 'frost_honey_flaming_tripwire_cycle',
+        total_ticks: 80,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
+  } else if (cname === 'spawner_disc_silverfish_arena') {
+    trials = [
+      {
+        name: 'spawner_disc_silverfish_cycle',
+        total_ticks: 80,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
+  } else if (cname === 'frost_dripstone_copper_jukebox_lab') {
+    trials = [
+      {
+        name: 'frost_dripstone_copper_jukebox_cycle',
+        total_ticks: 80,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
+  } else if (cname === 'nether_piglin_armadillo_ghast_arena') {
+    trials = [
+      {
+        name: 'nether_piglin_armadillo_ghast_cycle',
         total_ticks: 80,
         actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
         assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
@@ -8401,6 +8978,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
@@ -8417,6 +8995,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
@@ -8433,6 +9012,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall',
     'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
@@ -9156,7 +9736,16 @@ function wireTimeline() {
     renderTimelineState(false);
   });
   if ($('btnForkBranch')) $('btnForkBranch').onclick = guard(forkTimelineAtCurrentGt);
-  $('btnClearCausal').onclick = guard(() => showCausalEdges([]));
+  if ($('btnPinTickDiff')) {
+    $('btnPinTickDiff').onclick = guard(() => {
+      if (state.tickDiffPin) clearTickDiff();
+      else pinTickDiff();
+    });
+  }
+  $('btnClearCausal').onclick = guard(() => {
+    showCausalEdges([]);
+    clearRedstoneNet(true);
+  });
   const bmPop = $('bookmarkPopover');
   if (bmPop) {
     bmPop.addEventListener('beforetoggle', (e) => {
@@ -9243,6 +9832,12 @@ function wireInspector() {
   if ($('btnPinWave')) {
     $('btnPinWave').onclick = () => waveform.togglePin(state.selectedPos);
   }
+  if ($('btnTraceNet')) {
+    $('btnTraceNet').onclick = guard(() => {
+      if (state.redstoneNetActive && !state.selectedPos) clearRedstoneNet();
+      else traceRedstoneNet(state.selectedPos);
+    });
+  }
   $('btnTraceSelected').onclick = guard(() => {
     if (!state.selectedPos) return toast('Select a block first.');
     traceCausalAt(state.selectedPos);
@@ -9263,7 +9858,7 @@ function wireInspector() {
   const AGEABLE_MOBS = new Set([
     'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
     'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
-    'piglin', 'zombified_piglin', 'drowned', 'husk',
+    'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo',
   ]);
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
@@ -9328,7 +9923,7 @@ function wireInspector() {
       let vel = [0, 0, 0];
       const look = state.renderer?.getHorizontalLookFacing() || 'east';
       const fwdDir = { east: [1, 0, 0], west: [-1, 0, 0], south: [0, 0, 1], north: [0, 0, -1] }[look] || [1, 0, 0];
-      if (et === 'wind_charge' || et === 'wither_skull') {
+      if (et === 'wind_charge' || et === 'wither_skull' || et === 'large_fireball') {
         vel = [fwdDir[0] * 0.8, 0, fwdDir[2] * 0.8];
         spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.4, targetPos[2] + 0.5];
       } else if (et === 'arrow' || et === 'trident') {
@@ -9648,10 +10243,29 @@ function wireCamera() {
     for (const btn of scopeBtns) {
       btn.onclick = () => {
         state.bomScope = btn.dataset.scope === 'layer' ? 'layer' : 'total';
+        if (state.bomScope === 'total') {
+          state.bomLayerY = 'all';
+          if ($('bomLayerFilter')) $('bomLayerFilter').value = 'all';
+        }
         setPressed(scopeBtns, (b) => b === btn);
         renderMaterialListBom();
       };
     }
+  }
+  if ($('bomLayerFilter')) {
+    $('bomLayerFilter').onchange = (e) => {
+      state.bomLayerY = e.target.value || 'all';
+      renderMaterialListBom();
+    };
+  }
+  if ($('btnSnapChunkOrigin')) {
+    $('btnSnapChunkOrigin').onclick = guard(() => snapToChunkOrigin());
+  }
+  for (const nb of document.querySelectorAll('[data-chunk-nudge]')) {
+    nb.onclick = guard(() => {
+      const [dx, dz] = String(nb.dataset.chunkNudge || '0,0').split(',').map(Number);
+      nudgeBuildFootprint(dx, dz);
+    });
   }
   if ($('btnCopyBomMd')) $('btnCopyBomMd').onclick = () => copyBomMarkdown();
 
@@ -9995,6 +10609,13 @@ async function boot() {
       saveCameraViewpoint,
       jumpCameraViewpoint,
       buildShareUrl,
+      traceRedstoneNet,
+      clearRedstoneNet,
+      pinTickDiff,
+      clearTickDiff,
+      getChunkFootprint,
+      snapToChunkOrigin,
+      nudgeBuildFootprint,
     };
     state.renderer.resize();
 
@@ -10083,6 +10704,9 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'spawner_disc_silverfish_arena',
+      'frost_dripstone_copper_jukebox_lab',
+      'nether_piglin_armadillo_ghast_arena',
       'auto_melon_moss_campfire_farm',
       'end_portal_stronghold_trading_hall',
       'frost_honey_flaming_tripwire_lab',
@@ -11705,16 +12329,110 @@ function exportAbDiffPatchMcfunction() {
     `# Origin: (${minX}, ${minY}, ${minZ}) | +${added.length} added, -${removed.length} removed, ~${modified.length} modified`,
   ];
 
-  // 1. Remove deleted blocks first (top-down so dependent blocks don't drop items)
+  // Helper: greedy 3D box compression emitting /fill for multi-block boxes and setblock for singletons
+  const emitCompressedBlocks = (entries) => {
+    const byState = new Map();
+    for (const e of entries) {
+      const [x, y, z] = e.pos;
+      const st = e.state;
+      if (!byState.has(st)) byState.set(st, new Map());
+      byState.get(st).set(`${x},${y},${z}`, [x, y, z]);
+    }
+    const outLines = [];
+    for (const [st, coordMap] of byState.entries()) {
+      const consumed = new Set();
+      const sorted = Array.from(coordMap.values()).sort((a, b) => (a[1] - b[1]) || (a[2] - b[2]) || (a[0] - b[0]));
+      for (const [x0, y0, z0] of sorted) {
+        const k0 = `${x0},${y0},${z0}`;
+        if (consumed.has(k0)) continue;
+        let x1 = x0;
+        while (coordMap.has(`${x1 + 1},${y0},${z0}`) && !consumed.has(`${x1 + 1},${y0},${z0}`)) x1++;
+        let z1 = z0;
+        while (true) {
+          let ok = true;
+          for (let x = x0; x <= x1; x++) {
+            const k = `${x},${y0},${z1 + 1}`;
+            if (!coordMap.has(k) || consumed.has(k)) { ok = false; break; }
+          }
+          if (!ok) break;
+          z1++;
+        }
+        let y1 = y0;
+        while (true) {
+          let ok = true;
+          for (let z = z0; z <= z1 && ok; z++) {
+            for (let x = x0; x <= x1; x++) {
+              const k = `${x},${y1 + 1},${z}`;
+              if (!coordMap.has(k) || consumed.has(k)) { ok = false; break; }
+            }
+          }
+          if (!ok) break;
+          y1++;
+        }
+        for (let y = y0; y <= y1; y++) {
+          for (let z = z0; z <= z1; z++) {
+            for (let x = x0; x <= x1; x++) consumed.add(`${x},${y},${z}`);
+          }
+        }
+        if (x0 === x1 && y0 === y1 && z0 === z1) {
+          outLines.push(`setblock ${relPos([x0, y0, z0])} ${st} replace`);
+        } else {
+          outLines.push(`fill ${relPos([x0, y0, z0])} ${relPos([x1, y1, z1])} ${st} replace`);
+        }
+      }
+    }
+    return outLines;
+  };
+
+  // Helper: build BlockEntity SNBT payload for diff-patched containers, signs, campfires, furnaces, spawners, etc.
+  const invBMap = new Map();
+  for (const iv of (state.abCompare.circuitB?.inventories || state.tlState?.inventories || [])) {
+    if (iv?.pos) invBMap.set(iv.pos.join(','), iv);
+  }
+  const formatPatchBeSnbt = (blk, inv) => {
+    const parts = [];
+    const be = blk?.block_entity;
+    const slots = inv?.slots?.length ? inv.slots : (Array.isArray(be?.items) ? be.items : null);
+    if (slots && slots.length) {
+      const itemsStr = slots.map((s, idx) => {
+        const sid = String(s.item || s.id || 'stone');
+        const full = sid.includes(':') ? sid : `minecraft:${sid}`;
+        return `{Slot:${Number(s.slot ?? idx)}b,id:${JSON.stringify(full)},count:${Math.max(1, Number(s.count || 1))}}`;
+      }).join(',');
+      parts.push(`Items:[${itemsStr}]`);
+    }
+    if (be?.front_text?.messages) {
+      const msgs = be.front_text.messages.slice(0, 4).map((m) => JSON.stringify(String(m || ''))).join(',');
+      parts.push(`front_text:{messages:[${msgs}],color:${JSON.stringify(String(be.front_text.color || 'black'))},has_glowing_text:${be.front_text.has_glowing_text ? '1b' : '0b'}}`);
+    }
+    if (be?.command !== undefined) {
+      parts.push(`Command:${JSON.stringify(String(be.command || ''))},auto:${be.auto ? '1b' : '0b'}`);
+    }
+    if (be?.burn_time !== undefined) parts.push(`BurnTime:${Math.trunc(Number(be.burn_time) || 0)}s`);
+    if (be?.cook_time !== undefined) parts.push(`CookTime:${Math.trunc(Number(be.cook_time) || 0)}s`);
+    if (be?.cook_time_total !== undefined) parts.push(`CookTimeTotal:${Math.trunc(Number(be.cook_time_total) || 200)}s`);
+    if (Array.isArray(be?.cooking_times) && be.cooking_times.length) {
+      parts.push(`CookingTimes:[I;${be.cooking_times.map((n) => Math.trunc(Number(n) || 0)).join(',')}]`);
+    }
+    if (be?.spawn_mob || blk?.spawn_mob) {
+      const sm = String(be?.spawn_mob || blk.spawn_mob);
+      parts.push(`SpawnData:{entity:{id:${JSON.stringify(sm.includes(':') ? sm : `minecraft:${sm}`)}}}`);
+      if (be?.delay !== undefined) parts.push(`Delay:${Math.trunc(Number(be.delay) || 20)}s`);
+    }
+    if (be?.record_item) {
+      const ri = String(be.record_item);
+      parts.push(`RecordItem:{id:${JSON.stringify(ri.includes(':') ? ri : `minecraft:${ri}`)},count:1}`);
+    }
+    return parts.length ? `{${parts.join(',')}}` : '';
+  };
+
+  // 1. Remove deleted blocks first (compressed via /fill where contiguous)
   if (removed.length) {
     lines.push('', `# Removed blocks (${removed.length})`);
-    const remSorted = removed.slice().sort((a, b) => (b.pos[1] - a.pos[1]) || (a.pos[0] - b.pos[0]) || (a.pos[2] - b.pos[2]));
-    for (let i = 0; i < remSorted.length; i++) {
-      lines.push(`setblock ${relPos(remSorted[i].pos)} minecraft:air replace`);
-    }
+    lines.push(...emitCompressedBlocks(removed.map((r) => ({ pos: r.pos, state: 'minecraft:air' }))));
   }
 
-  // 2. Place solid added & modified blocks first, then dependent blocks second
+  // 2. Place solid added & modified blocks first (compressed via /fill), then dependent blocks second
   const upserts = [
     ...added.map((it) => ({ pos: it.pos, block: it.block, tag: 'added' })),
     ...modified.map((it) => ({ pos: it.pos, block: it.next, tag: 'modified' })),
@@ -11724,10 +12442,7 @@ function exportAbDiffPatchMcfunction() {
 
   if (solidUpserts.length) {
     lines.push('', `# Added & modified structural blocks (${solidUpserts.length})`);
-    for (let i = 0; i < solidUpserts.length; i++) {
-      const u = solidUpserts[i];
-      lines.push(`setblock ${relPos(u.pos)} ${toMinecraftBlockstate(u.block)} replace`);
-    }
+    lines.push(...emitCompressedBlocks(solidUpserts.map((u) => ({ pos: u.pos, state: toMinecraftBlockstate(u.block) }))));
   }
   if (depUpserts.length) {
     lines.push('', `# Added & modified redstone & attached blocks (${depUpserts.length})`);
@@ -11736,11 +12451,19 @@ function exportAbDiffPatchMcfunction() {
       lines.push(`setblock ${relPos(u.pos)} ${toMinecraftBlockstate(u.block)} replace`);
     }
   }
+  const beMergeLines = [];
+  for (const u of upserts) {
+    const snbt = formatPatchBeSnbt(u.block, invBMap.get(u.pos.join(',')));
+    if (snbt) beMergeLines.push(`data merge block ${relPos(u.pos)} ${snbt}`);
+  }
+  if (beMergeLines.length) {
+    lines.push('', `# BlockEntity data merges (${beMergeLines.length})`, ...beMergeLines);
+  }
 
   const text = `${lines.join('\n')}\n`;
   const fname = `${fileBase(state.circuit?.name || 'circuit')}_ab_patch.mcfunction`;
   downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fname);
-  toast(`Exported ${fname} (${plural(total, 'setblock')})`);
+  toast(`Exported ${fname} (${plural(total, 'block')} compressed)`);
   return text;
 }
 
@@ -11801,9 +12524,11 @@ async function buildOfflineHtmlReport(opts = {}) {
   const dimW = hasBlocks ? (maxX - minX + 1) : 0;
   const dimH = hasBlocks ? (maxY - minY + 1) : 0;
   const dimL = hasBlocks ? (maxZ - minZ + 1) : 0;
-  const bomList = Array.from(bomCounts.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  const bomList = Array.from(bomCounts.values())
+    .map((item) => ({ ...item, stackSize: bomStackSizeForBlock(item.key) }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   let totalStacks = 0;
-  for (const item of bomList) totalStacks += Math.ceil(item.count / 64);
+  for (const item of bomList) totalStacks += Math.ceil(item.count / item.stackSize);
   const shulkers = Math.ceil(totalStacks / 27);
   const layers = Array.from(layerMap.values()).sort((a, b) => a.y - b.y);
   const maxLayerCount = layers.reduce((m, l) => Math.max(m, l.count), 1);
@@ -11823,7 +12548,7 @@ async function buildOfflineHtmlReport(opts = {}) {
 
   const inputs = Array.isArray(circ.inputs) ? circ.inputs : [];
   const outputs = Array.isArray(circ.outputs) ? circ.outputs : [];
-  const bomRowsHtml = bomList.map((item) => `<tr><td>${escHtml(item.label)}</td><td class="num">${item.count.toLocaleString()}</td><td class="num">${escHtml(formatMinecraftStacks(item.count))}</td></tr>`).join('');
+  const bomRowsHtml = bomList.map((item) => `<tr><td>${escHtml(item.label)}</td><td class="num">${item.count.toLocaleString()}</td><td class="num">${escHtml(formatMinecraftStacks(item.count, item.stackSize))}</td></tr>`).join('');
   const layerRowsHtml = layers.map((ly) => {
     const topTypes = Array.from(ly.byType.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([lbl, c]) => `${lbl} (${c})`).join(', ');
     const pct = Math.round((ly.count / maxLayerCount) * 100);
@@ -11855,7 +12580,7 @@ async function buildOfflineHtmlReport(opts = {}) {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>${escHtml(title)} — RSEngineMC Engineering Report</title>
 <style>
-  :root { --bg:#0d1015; --card:#141922; --line:#263042; --text:#e8edf5; --muted:#9aa5b8; --accent:#e85d3f; --blue:#38bdf8; --green:#4ade80; }
+  :root { --bg:#0d1015; --card:#141922; --line:#263042; --text:#e8edf5; --muted:#9aa5b8; --accent:#38bdf8; --accent-strong:#0284c7; --blue:#38bdf8; --green:#4ade80; }
   * { box-sizing:border-box; }
   body { margin:0; padding:24px; background:var(--bg); color:var(--text); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
   .wrap { max-width:980px; margin:0 auto; display:grid; gap:16px; }
@@ -11881,7 +12606,7 @@ async function buildOfflineHtmlReport(opts = {}) {
   .badge.out { background:rgba(74,222,128,0.16); color:var(--green); border:1px solid rgba(74,222,128,0.4); }
   footer { color:var(--muted); font-size:11px; text-align:center; padding-top:8px; }
   @media print {
-    :root { --bg:#ffffff; --card:#ffffff; --line:#d4dae3; --text:#111827; --muted:#4b5563; }
+    :root { --bg:#ffffff; --card:#ffffff; --line:#d4dae3; --text:#111827; --muted:#4b5563; --accent:#0284c7; }
     body { padding:0; background:#fff; color:#111; }
     .card, .kpi { box-shadow:none; }
     .preview { background:#f3f4f6; }
@@ -12010,6 +12735,10 @@ function buildCommandPaletteCatalog() {
   add('sim:bmPin', 'Sim', 'Timeline Bookmark: Pin / Toggle Current GT', 'Mark current game tick on ruler & waveform', 'K', () => pinOrToggleBookmark());
   add('sim:bmPrev', 'Sim', 'Timeline Bookmark: Previous Bookmark', 'Seek to previous pinned GT', '[', () => jumpBookmark(-1));
   add('sim:bmNext', 'Sim', 'Timeline Bookmark: Next Bookmark', 'Seek to next pinned GT', ']', () => jumpBookmark(1));
+  add('sim:pinTickDiff', 'Diff', 'Live Tick-Delta Ghost Diff: Pin Current GT', 'Highlight blocks changed since pinned GT in 3D', '', () => pinTickDiff());
+  add('sim:clearTickDiff', 'Diff', 'Live Tick-Delta Ghost Diff: Clear Pin', 'Remove live GT tick-delta ghost overlay', '', () => clearTickDiff());
+  add('inspect:traceNet', 'Inspect', 'Trace Signal Net (3D Redstone BFS)', 'Highlight wire SS 15-0, dead wire >15 & downstream sinks', '', () => traceRedstoneNet(state.selectedPos));
+  add('world:snapChunk', 'World', 'Chunk Alignment: Snap Build to Chunk (0,0)', 'Minimize chunk-boundary crossings', '', () => snapToChunkOrigin());
 
   // Tools
   add('tool:interact', 'Tool', 'Interact Tool', 'Inspect blocks & flip levers/buttons', 'I', () => setTool('interact'));
@@ -12088,11 +12817,20 @@ function buildCommandPaletteCatalog() {
   add('ab:snapshot', 'Diff', 'A/B Diff: Snapshot Build A', 'Record current build as A/B baseline', '', () => snapshotDiffBaseline());
   add('ab:swap', 'Diff', 'A/B Diff: Swap A and B', 'Invert diff baseline direction', '', () => swapAbCompare());
   add('ab:patch', 'Diff', 'A/B Diff: Export Patch (.mcfunction)', 'Minimal setblock diff patch', '', () => exportAbDiffPatchMcfunction());
+  const tabScrollTargets = {
+    verify: { btnId: 'tabbtn-ai', scrollSel: '#verifyOutput' },
+    world: { btnId: 'tabbtn-ai', scrollSel: '#worldLogicSummary' },
+  };
   for (const [tabId, tabLabel] of [['inspector', 'Inspector'], ['trials', 'Trials & Testbench'], ['verify', 'Formal Verifier'], ['ai', 'AI & Diff'], ['world', 'World Logic & Light'], ['video', 'Camera, X-Ray & BOM'], ['code', 'Build-to-Code']]) {
     add(`tab:${tabId}`, 'Panel', `Open Tab: ${tabLabel}`, 'Switch right sidebar tab', '', () => {
       setPanelVisible(true);
-      const btn = $(`tabbtn-${tabId}`);
+      const mapped = tabScrollTargets[tabId];
+      const btn = $(mapped ? mapped.btnId : `tabbtn-${tabId}`);
       if (btn) selectTab(btn);
+      if (mapped?.scrollSel) {
+        const target = document.querySelector(mapped.scrollSel)?.closest('.card') || document.querySelector(mapped.scrollSel);
+        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     });
   }
 
@@ -12148,7 +12886,7 @@ function buildCommandPaletteCatalog() {
         state.version = p.mcVersion;
         syncVersionUi();
       }
-      openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [] });
+      openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [], viewpoints: p.viewpoints || [] });
       toast(`Loaded project "${p.name}"`);
     });
   }

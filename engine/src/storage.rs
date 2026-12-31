@@ -1622,6 +1622,7 @@ pub fn insert_one_worldly(
             });
             if let Block::Custom { props, .. } = dst_blk {
                 props.insert("has_record".into(), "true".into());
+                props.insert("playing".into(), "true".into());
                 props.insert("record".into(), disc_name);
             }
             return (true, true);
@@ -1641,4 +1642,31 @@ pub fn insert_one_worldly(
         sync_block_from_inventory(dst_blk, dst_inv);
     }
     (ok, false)
+}
+
+/// Exact Mojang Java 1.21.4 Jukebox song durations in game ticks (`seconds * 20`) for all 19 vanilla Music Discs.
+pub fn jukebox_song_duration_gt(item: &str) -> u32 {
+    let clean = normalize_item_cow(item);
+    match clean.as_ref() {
+        "music_disc_13" => 3560,
+        "music_disc_cat" => 3700,
+        "music_disc_blocks" => 6900,
+        "music_disc_chirp" => 3700,
+        "music_disc_far" => 3480,
+        "music_disc_mall" => 3940,
+        "music_disc_mellohi" => 1920,
+        "music_disc_stal" => 3000,
+        "music_disc_strad" => 3760,
+        "music_disc_ward" => 5020,
+        "music_disc_11" => 1420,
+        "music_disc_wait" => 4760,
+        "music_disc_otherside" => 3900,
+        "music_disc_5" => 3560,
+        "music_disc_pigstep" => 2980,
+        "music_disc_relic" => 4360,
+        "music_disc_creator" => 3520,
+        "music_disc_creator_music_box" => 1460,
+        "music_disc_precipice" => 5980,
+        _ => 3560,
+    }
 }

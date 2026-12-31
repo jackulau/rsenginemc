@@ -33,6 +33,7 @@ import time
 import traceback
 import uuid
 import xml.etree.ElementTree as _ET
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -42,13 +43,17 @@ from .bench import run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
     CircuitBuilder,
+    align_to_chunk,
+    analyze_redstone_nets,
     apply_mcfunction_patch,
     auto_ports,
     circuit_bom,
+    circuit_footprint,
     compose_circuits,
     crop_circuit,
     diff_bom,
     diff_mcfunction_patch,
+    export_vcd,
     find_blocks,
     find_slime_seeds,
     is_slime_chunk,
@@ -62,7 +67,7 @@ from .dsl import (
     tile_circuit,
     transform_circuit_dict,
 )
-from .export import decode_studio_url, export_html_report, export_mcfunction, export_sponge_schem, studio_url
+from .export import decode_studio_url, export_datapack, export_html_report, export_mcfunction, export_sponge_schem, studio_url
 from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_mcstructure, save_structure_nbt
 from .visualizer import (
     PHASE_META,
@@ -575,6 +580,47 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "rs.circuit.normalize_origin('shifted', target=[0, 0, 0], save_as='normalized')",
     },
     {
+        "name": "circuit.analyze_nets",
+        "namespace": "circuit",
+        "summary": "Pure-Python BFS redstone electrical netlist analyzer extracting drivers, wire segments, dust reach (15->0), dead-wire warnings (>15 without repeater), sinks, fanout stats, Graphviz DOT & Markdown table.",
+        "signature": "rs.circuit.analyze_nets(circuit_id) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+        },
+        "returns": "Dict with circuit, nets, dead_wire_warnings, warnings, stats, dot, markdown.",
+        "tags": ["nets", "netlist", "dead_wire", "fanout", "graphviz", "dot", "bfs", "eda"],
+        "example": "rs.circuit.analyze_nets(rs.templates.get('xor_gate'))",
+    },
+    {
+        "name": "circuit.footprint",
+        "namespace": "circuit",
+        "summary": "Analyze 16x16 chunk footprint, touched chunks, chunk span, slime-chunk membership, and sensitive redstone/piston/hopper/rail chunk-boundary crossings.",
+        "signature": "rs.circuit.footprint(circuit_id, world_seed=0, version=None) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "world_seed": "64-bit world seed for slime-chunk check (default 0).",
+            "version": "Optional Minecraft version string (default circuit version or 'java_1_21_4').",
+        },
+        "returns": "Dict with touched_chunks, chunks, slime_chunks, chunk_span, boundary_crossings, crossing_count, fits_single_chunk, in_single_chunk.",
+        "tags": ["chunk", "footprint", "slime_chunk", "boundary", "border", "alignment"],
+        "example": "rs.circuit.footprint('my_build', world_seed=12345)",
+    },
+    {
+        "name": "circuit.align_to_chunk",
+        "namespace": "circuit",
+        "summary": "Align a circuit flush with a target 16x16 chunk corner (`mode='we_offset'` or `'translate'`) so builds <= 16x16 fit inside one chunk with zero boundary crossings.",
+        "signature": "rs.circuit.align_to_chunk(circuit_id, target_chunk=(0, 0), mode='we_offset', save_as=None) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "target_chunk": "Target `[cx, cz]` chunk coordinate (default `[0, 0]`).",
+            "mode": "'we_offset' (preserve local coords, update we_offset) or 'translate' (shift coords directly).",
+            "save_as": "Optional rs.store key to persist the aligned circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, target_chunk, mode, we_offset, footprint.",
+        "tags": ["chunk", "align", "we_offset", "translate", "footprint", "transform"],
+        "example": "rs.circuit.align_to_chunk('straddling', target_chunk=[0, 0], mode='we_offset', save_as='aligned')",
+    },
+    {
         "name": "circuit.rotate",
         "namespace": "circuit",
         "summary": "Rotate a circuit clockwise around +Y by `degrees` (0, 90, 180, or 270), updating coords, facings, props, ports, inventories & entities.",
@@ -1058,17 +1104,20 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "verify.delay_matrix",
         "namespace": "verify",
-        "summary": "Exhaustively simulate all 2^N input vectors to measure truth table, exact per-vector settle latency (GT), critical path, min latency, and combinational hazards.",
-        "signature": "rs.verify.delay_matrix(circuit_id, settle_ticks=32, version=None, max_inputs=6) -> dict",
+        "summary": "Exhaustively simulate input vectors to measure truth table, settle latency (GT), critical path, combinational hazards, optional Hamming-1 transition delays (`t_PLH`/`t_PHL`), analog sweeps, and custom vectors.",
+        "signature": "rs.verify.delay_matrix(circuit_id, settle_ticks=32, version=None, max_inputs=6, transition_matrix=False, analog_levels=None, custom_vectors=None) -> dict",
         "params": {
             "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
             "settle_ticks": "Simulation settle window in game ticks (default 32).",
             "version": "Optional Minecraft version string.",
             "max_inputs": "Maximum allowed input ports (default 6 -> 64 vectors).",
+            "transition_matrix": "When True, measure single-bit Hamming-1 rising/falling delays (`t_PLH`, `t_PHL`, transition hazards).",
+            "analog_levels": "Optional sequence of signal strengths (e.g. `[0, 5, 10, 15]`) swept for analog inputs.",
+            "custom_vectors": "Optional explicit list of `{port: val}` input dicts to simulate.",
         },
-        "returns": "Dict with critical_path_gt, min_latency_gt, total_vectors, glitch_vectors, hazard_free, vectors, markdown.",
-        "tags": ["delay", "latency", "critical_path", "truth_table", "hazards", "timing", "matrix"],
-        "example": "rs.verify.delay_matrix(rs.templates.get('xor_gate'), settle_ticks=24)",
+        "returns": "Dict with critical_path_gt, min_latency_gt, total_vectors, glitch_vectors, hazard_free, vectors, markdown, and optional transition_matrix/t_PLH/t_PHL.",
+        "tags": ["delay", "latency", "critical_path", "truth_table", "hazards", "timing", "matrix", "transitions", "tplh", "tphl"],
+        "example": "rs.verify.delay_matrix(rs.templates.get('xor_gate'), settle_ticks=24, transition_matrix=True)",
     },
     {
         "name": "verify.trials",
@@ -1681,16 +1730,17 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.equip_mob",
         "namespace": "timeline",
-        "summary": "Equip an armor/helmet item (e.g. `iron_helmet`, `carved_pumpkin`) onto a living mob on an open timeline.",
-        "signature": "rs.timeline.equip_mob(timeline_id: int, entity_id: int, item: str) -> dict",
+        "summary": "Equip an armor/helmet/boots item (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots` with optional `frost_walker_level`) onto a living mob on an open timeline.",
+        "signature": "rs.timeline.equip_mob(timeline_id: int, entity_id: int, item: str, frost_walker_level=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Entity ID of the target mob.",
-            "item": "Minecraft item ID (e.g. `'iron_helmet'`, `'golden_helmet'`, `'carved_pumpkin'`).",
+            "item": "Minecraft item ID (e.g. `'iron_helmet'`, `'golden_helmet'`, `'diamond_boots'`, `'carved_pumpkin'`).",
+            "frost_walker_level": "Optional Frost Walker enchantment level (e.g. 1 or 2) when equipping boots.",
         },
-        "returns": "Dict with equipped helmet/durability and updated TimelineState.",
-        "tags": ["mob", "equip", "helmet", "armor", "sunlight", "timeline"],
-        "example": "rs.timeline.equip_mob(tid, 1, 'iron_helmet')",
+        "returns": "Dict with equipped armor/durability and updated TimelineState.",
+        "tags": ["mob", "equip", "helmet", "boots", "frost_walker", "armor", "sunlight", "timeline"],
+        "example": "rs.timeline.equip_mob(tid, 1, 'diamond_boots', frost_walker_level=2)",
     },
     {
         "name": "timeline.set_mob_immunity",
@@ -1790,6 +1840,95 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with effective price, trade_uses, locked status, and updated TimelineState.",
         "tags": ["villager", "trade", "trading_hall", "restock", "discount", "timeline"],
         "example": "rs.timeline.villager_trade(tid, vid, base_price=32, price_multiplier=0.2, execute=True)",
+    },
+    {
+        "name": "timeline.set_spawner_mob",
+        "namespace": "timeline",
+        "summary": "Configure a Monster Spawner at `pos` with target `mob` and optional spawn `delay` ticks on an open timeline.",
+        "signature": "rs.timeline.set_spawner_mob(timeline_id: int, pos, mob: str, delay=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Spawner voxel `[x, y, z]`.",
+            "mob": "Target mob ID (e.g. `'zombie'`, `'skeleton'`, `'blaze'`).",
+            "delay": "Optional initial spawn delay in game ticks.",
+        },
+        "returns": "Dict with spawner configuration and updated TimelineState.",
+        "tags": ["spawner", "mob_spawner", "farm", "timeline"],
+        "example": "rs.timeline.set_spawner_mob(tid, [2, 1, 2], 'blaze', delay=20)",
+    },
+    {
+        "name": "timeline.scrape_copper",
+        "namespace": "timeline",
+        "summary": "Axe-scrape wax or one oxidation stage off a Copper block / Copper Bulb / Copper Chest at `pos` on an open timeline.",
+        "signature": "rs.timeline.scrape_copper(timeline_id: int, pos) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Copper block voxel `[x, y, z]`.",
+        },
+        "returns": "Dict with scraped block state and updated TimelineState.",
+        "tags": ["copper", "scrape", "wax", "oxidation", "copper_bulb", "timeline"],
+        "example": "rs.timeline.scrape_copper(tid, [3, 1, 2])",
+    },
+    {
+        "name": "timeline.brush_armadillo",
+        "namespace": "timeline",
+        "summary": "Brush an Armadillo entity on an open timeline to drop an Armadillo Scute and consume brush durability.",
+        "signature": "rs.timeline.brush_armadillo(timeline_id: int, entity_id: int, brush_durability=64) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target Armadillo entity id.",
+            "brush_durability": "Remaining brush durability (default 64).",
+        },
+        "returns": "Dict with dropped scute, remaining brush durability, and updated TimelineState.",
+        "tags": ["armadillo", "brush", "scute", "farm", "timeline"],
+        "example": "rs.timeline.brush_armadillo(tid, aid, brush_durability=64)",
+    },
+    {
+        "name": "timeline.reflect_fireball",
+        "namespace": "timeline",
+        "summary": "Deflect/reflect a Ghast Large Fireball projectile along optional 3D direction vector `dir` on an open timeline.",
+        "signature": "rs.timeline.reflect_fireball(timeline_id: int, entity_id: int, dir=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target Large Fireball entity id.",
+            "dir": "Optional `[dx, dy, dz]` reflection direction vector.",
+        },
+        "returns": "Dict with reflected fireball velocity/state and updated TimelineState.",
+        "tags": ["ghast", "fireball", "reflect", "projectile", "timeline"],
+        "example": "rs.timeline.reflect_fireball(tid, fbid, dir=[1.0, 0.0, 0.0])",
+    },
+    {
+        "name": "timeline.interact_piglin_trigger",
+        "namespace": "timeline",
+        "summary": "Trigger Piglin aggro (e.g. `open_container`, `break_gold`) at `pos` on an open timeline.",
+        "signature": "rs.timeline.interact_piglin_trigger(timeline_id: int, pos, action='open_container') -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Interaction voxel `[x, y, z]`.",
+            "action": "Trigger action (`'open_container'`, `'break_gold'`, etc.).",
+        },
+        "returns": "Dict with angered Piglin/Brute entities and updated TimelineState.",
+        "tags": ["piglin", "piglin_brute", "aggro", "gold", "nether", "timeline"],
+        "example": "rs.timeline.interact_piglin_trigger(tid, [4, 1, 2], action='open_container')",
+    },
+    {
+        "name": "timeline.export_vcd",
+        "namespace": "timeline",
+        "summary": "Export a digital/analog redstone waveform (or record one from a circuit) to IEEE 1364 `.vcd` (Value Change Dump) readable by GTKWave and Surfer.",
+        "signature": "rs.timeline.export_vcd(waveform_or_circuit, output_path=None, timescale='50ms', ticks=20, actions=None, ports=None, version=None, world_seed=None) -> dict",
+        "params": {
+            "waveform_or_circuit": "Waveform dict from `rs.timeline.waveform(...)` OR a circuit/template/store key to record first.",
+            "output_path": "Optional destination `.vcd` file path.",
+            "timescale": "IEEE 1364 timescale string (default `'50ms'` = 1 Minecraft game tick).",
+            "ticks": "Game ticks to record when given a circuit (default 20).",
+            "actions": "Optional timed actions when given a circuit.",
+            "ports": "Optional port filter when given a circuit.",
+            "version": "Optional Minecraft version profile.",
+            "world_seed": "Optional world seed.",
+        },
+        "returns": "Dict with vcd, saved_to, bytes, timescale, channels.",
+        "tags": ["vcd", "waveform", "gtkwave", "surfer", "ieee1364", "export", "timing"],
+        "example": "rs.timeline.export_vcd(wf, output_path='out/xor.vcd')",
     },
     # jit
     {
@@ -1957,6 +2096,25 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with circuit, saved_to_store, patch_path, block_count, entity_count, inventory_count, bounds, origin.",
         "tags": ["patch", "apply", "file", "mcfunction", "io", "closed_loop"],
         "example": "rs.io.apply_patch_file('base', 'out/fix.mcfunction', origin=[0, 0, 0], save_as='patched')",
+    },
+    {
+        "name": "io.export_datapack",
+        "namespace": "io",
+        "summary": "Build a drop-in Minecraft Java 1.21.4 Datapack `.zip` (`pack_format: 61`, `build.mcfunction` with auto-split at 60k cmds, `clear.mcfunction`, `reset_inputs.mcfunction`, and Structure `.nbt`).",
+        "signature": "rs.io.export_datapack(circuit, output_path: str, namespace='rsforge', origin=(0, 0, 0), include_nbt=True, compress_fill=True, clear_area=True, max_commands_per_file=60000) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "output_path": "Destination `.zip` path.",
+            "namespace": "Datapack namespace (default `'rsforge'`).",
+            "origin": "Relative `[ox, oy, oz]` origin offset (default `[0, 0, 0]`).",
+            "include_nbt": "Include BlockEntity SNBT & entity summons (default True).",
+            "compress_fill": "Greedy 3D `/fill` compression (default True).",
+            "clear_area": "Emit initial air-clearing `/fill` (default True).",
+            "max_commands_per_file": "Auto-split into `part_00.mcfunction`, ... above this limit (default 60000).",
+        },
+        "returns": "Dict with exported, format, namespace, pack_format, bytes, files.",
+        "tags": ["datapack", "zip", "export", "mcfunction", "nbt", "minecraft"],
+        "example": "rs.io.export_datapack('my_build', 'out/my_pack.zip', namespace='rsforge')",
     },
     {
         "name": "io.export_html_report",
@@ -4871,6 +5029,46 @@ class _RsCircuitNs:
             "bounds": b_summary,
         }
 
+    def analyze_nets(self, circuit_id: Any) -> Dict[str, Any]:
+        """Run pure-Python BFS redstone netlist analysis (drivers, dust reach 15->0, dead-wire warnings, sinks, DOT & Markdown)."""
+        c = self._srv._resolve_circuit(circuit_id)
+        return analyze_redstone_nets(c)
+
+    def footprint(
+        self,
+        circuit_id: Any,
+        world_seed: int = 0,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Analyze 16x16 chunk footprint, slime-chunk membership, and sensitive chunk-boundary crossings."""
+        c = self._srv._resolve_circuit(circuit_id)
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
+        return circuit_footprint(c, world_seed=int(world_seed), version=eff_ver)
+
+    def align_to_chunk(
+        self,
+        circuit_id: Any,
+        target_chunk: Sequence[int] = (0, 0),
+        mode: str = "we_offset",
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Align a circuit flush with `target_chunk=(cx, cz)` via `mode='we_offset'` or `'translate'`."""
+        c = self._srv._resolve_circuit(circuit_id)
+        tc = (int(target_chunk[0]), int(target_chunk[1]))
+        aligned = align_to_chunk(c, target_chunk=tc, mode=str(mode))
+        if save_as:
+            aligned["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = aligned
+        fp = circuit_footprint(aligned, version=str(aligned.get("version") or "java_1_21_4"))
+        return {
+            "circuit": aligned,
+            "saved_as": str(save_as) if save_as else None,
+            "target_chunk": [tc[0], tc[1]],
+            "mode": str(mode),
+            "we_offset": aligned.get("we_offset"),
+            "footprint": fp,
+        }
+
     def _bounds_summary(self, circuit_dict: Dict[str, Any]) -> Tuple[int, Dict[str, List[int]]]:
         blocks = circuit_dict.get("blocks") or []
         if blocks:
@@ -5913,7 +6111,11 @@ class _RsVizNs:
         bookmarks: Optional[List[Dict[str, Any]]] = None,
         delay_matrix: Optional[Dict[str, Any]] = None,
         include_delay_matrix: bool = False,
+        delay_matrix_max_inputs: int = 6,
         trace_events: Optional[Any] = None,
+        include_footprint: bool = True,
+        world_seed: int = 0,
+        chunk_grid: bool = False,
     ) -> Dict[str, Any]:
         """Generate a standalone self-contained offline flat-CAD HTML engineering report."""
         c = self._srv._resolve_circuit(circuit)
@@ -5934,7 +6136,11 @@ class _RsVizNs:
             bookmarks=bookmarks,
             delay_matrix=delay_matrix,
             include_delay_matrix=bool(include_delay_matrix),
+            delay_matrix_max_inputs=int(delay_matrix_max_inputs),
             trace_events=trace_events,
+            include_footprint=bool(include_footprint),
+            world_seed=int(world_seed),
+            chunk_grid=bool(chunk_grid),
         )
         saved_to: Optional[str] = None
         if output_path:
@@ -6485,8 +6691,11 @@ class _RsVerifyNs:
         settle_ticks: int = 32,
         version: Optional[str] = None,
         max_inputs: int = 6,
+        transition_matrix: bool = False,
+        analog_levels: Optional[Sequence[int]] = None,
+        custom_vectors: Optional[Sequence[Dict[str, int]]] = None,
     ) -> Dict[str, Any]:
-        """Exhaustively simulate all 2^N input vectors to measure truth table, critical-path GT latency, and hazards."""
+        """Exhaustively simulate input vectors to measure truth table, critical-path GT latency, hazards, and optional Hamming-1 transition delays."""
         eff_ver = _validate_version_id(version)
         c = self._srv._resolve_circuit(circuit_id)
         return self._srv.engine.propagation_matrix(
@@ -6494,6 +6703,9 @@ class _RsVerifyNs:
             max_inputs=int(max_inputs),
             settle_ticks=int(settle_ticks),
             version=eff_ver,
+            transition_matrix=bool(transition_matrix),
+            analog_levels=analog_levels,
+            custom_vectors=custom_vectors,
         )
 
 
@@ -7519,8 +7731,19 @@ class _RsTimelineNs:
     def repair_iron_golem(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_repair_iron_golem(int(timeline_id), int(entity_id))
 
-    def equip_mob(self, timeline_id: int, entity_id: int, item: str) -> Dict[str, Any]:
-        return self._srv.engine.timeline_equip_mob(int(timeline_id), int(entity_id), item=str(item))
+    def equip_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        item: str,
+        frost_walker_level: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_equip_mob(
+            int(timeline_id),
+            int(entity_id),
+            item=str(item),
+            frost_walker_level=int(frost_walker_level) if frost_walker_level is not None else None,
+        )
 
     def set_mob_immunity(
         self,
@@ -7586,6 +7809,92 @@ class _RsTimelineNs:
             price_multiplier=float(price_multiplier),
             execute=bool(execute),
         )
+
+    def set_spawner_mob(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        mob: str,
+        delay: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_set_spawner_mob(
+            int(timeline_id),
+            pos,
+            mob=str(mob),
+            delay=int(delay) if delay is not None else None,
+        )
+
+    def scrape_copper(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_scrape_copper(int(timeline_id), pos)
+
+    def brush_armadillo(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        brush_durability: int = 64,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_brush_armadillo(
+            int(timeline_id),
+            int(entity_id),
+            brush_durability=int(brush_durability),
+        )
+
+    def reflect_fireball(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        dir: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_reflect_fireball(int(timeline_id), int(entity_id), dir=dir)
+
+    def interact_piglin_trigger(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        action: str = "open_container",
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_piglin_trigger(
+            int(timeline_id),
+            pos,
+            action=str(action),
+        )
+
+    def export_vcd(
+        self,
+        waveform_or_circuit: Any,
+        output_path: Optional[str] = None,
+        timescale: str = "50ms",
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        ports: Optional[Sequence[str]] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Export a waveform dict (or record one from a circuit) to IEEE 1364 `.vcd` (GTKWave / Surfer)."""
+        if isinstance(waveform_or_circuit, dict) and isinstance(waveform_or_circuit.get("channels"), dict):
+            wf = waveform_or_circuit
+        else:
+            wf = self.waveform(
+                waveform_or_circuit,
+                ticks=int(ticks),
+                actions=actions,
+                ports=ports,
+                version=version,
+                world_seed=world_seed,
+            )
+        vcd_text = export_vcd(wf, output_path=output_path, timescale=str(timescale))
+        saved_to = str(Path(output_path).resolve()) if output_path else None
+        return {
+            "vcd": vcd_text,
+            "saved_to": saved_to,
+            "bytes": len(vcd_text.encode("utf-8")),
+            "timescale": str(timescale),
+            "channels": list((wf.get("channels") or {}).keys()),
+        }
 
     def causal_backtrace(
         self,
@@ -8164,6 +8473,43 @@ class _RsIoNs:
     def decode_studio_url(self, url: str) -> Dict[str, Any]:
         """Decode an RSEngineMC Studio permalink back to its circuit/template payload."""
         return decode_studio_url(url)
+
+    def export_datapack(
+        self,
+        circuit: Any,
+        output_path: str,
+        namespace: str = "rsforge",
+        origin: Sequence[int] = (0, 0, 0),
+        include_nbt: bool = True,
+        compress_fill: bool = True,
+        clear_area: bool = True,
+        max_commands_per_file: int = 60000,
+        structure_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export a drop-in Minecraft Java 1.21.4 Datapack `.zip` (`pack_format: 61`, functions + Structure `.nbt`)."""
+        c = self._srv._resolve_circuit(circuit)
+        out_p = export_datapack(
+            c,
+            output_path,
+            namespace=str(namespace),
+            origin=(int(origin[0]), int(origin[1]), int(origin[2])),
+            include_nbt=bool(include_nbt),
+            compress_fill=bool(compress_fill),
+            clear_area=bool(clear_area),
+            max_commands_per_file=int(max_commands_per_file),
+            structure_name=structure_name,
+        )
+        with zipfile.ZipFile(out_p, "r") as zf:
+            files = sorted(zf.namelist())
+        return {
+            "exported": str(out_p.resolve()),
+            "format": "datapack",
+            "namespace": str(namespace),
+            "pack_format": 61,
+            "bytes": out_p.stat().st_size,
+            "files": files,
+            "circuit": str(c.get("name") or "circuit"),
+        }
 
     def export_html_report(
         self,

@@ -1079,7 +1079,57 @@ function extractInventory(te, blk) {
     return null;
   }
 
-  // 6. Standard Container / Brewing Stand / Chiseled Bookshelf / Shulker Box Inventories
+  // 5e. Campfire / Soul Campfire BlockEntity (`Items`, `CookingTimes`, `CookingTotalTimes`)
+  if (mcId === 'campfire' || mcId === 'soul_campfire') {
+    const rawItems = Array.isArray(te.Items) ? te.Items : [];
+    const items = [];
+    const cookingSlots = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const it = rawItems[i];
+      if (!it || typeof it !== 'object') continue;
+      const slot = Number(it.Slot ?? it.slot ?? i);
+      const id = stripNs(String(it.id || it.item || ''));
+      const count = Number(it.count ?? it.Count ?? 1);
+      if (id && count > 0) {
+        items.push({ slot, item: id, count });
+        cookingSlots[slot] = id;
+      }
+    }
+    const cookingTimes = Array.isArray(te.CookingTimes) ? te.CookingTimes.map((v) => Number(v) | 0) : [];
+    const cookingTotalTimes = Array.isArray(te.CookingTotalTimes) ? te.CookingTotalTimes.map((v) => Number(v) | 0) : [];
+    if (items.length || cookingTimes.length || cookingTotalTimes.length) {
+      blk.block_entity = {
+        id: 'campfire',
+        ...(items.length ? { items } : {}),
+        ...(cookingTimes.length ? { cooking_times: cookingTimes } : {}),
+        ...(cookingTotalTimes.length ? { cooking_total_times: cookingTotalTimes } : {}),
+      };
+      if (cookingSlots.some(Boolean)) {
+        blk.cooking_slots = cookingSlots.map((s) => s || '');
+      }
+    }
+    return null;
+  }
+
+  // 5f. Monster Spawner & Trial Spawner BlockEntity (`SpawnData`, `Delay`)
+  if (mcId === 'spawner' || mcId === 'trial_spawner') {
+    const sd = te.SpawnData || te.spawn_data || null;
+    const rawMobId = sd?.entity?.id || sd?.id || te.EntityId || te.EntityIdentifier || '';
+    const spawnMob = rawMobId ? stripNs(String(rawMobId)).toLowerCase() : '';
+    const delay = te.Delay !== undefined ? Number(te.Delay) : (te.delay !== undefined ? Number(te.delay) : undefined);
+    if (spawnMob || delay !== undefined) {
+      blk.block_entity = {
+        id: mcId === 'trial_spawner' ? 'trial_spawner' : 'mob_spawner',
+        ...(spawnMob ? { spawn_mob: spawnMob, spawn_data: { entity: { id: `minecraft:${spawnMob}` } } } : {}),
+        ...(delay !== undefined ? { delay } : {}),
+      };
+      if (spawnMob) blk.spawn_mob = spawnMob;
+      if (delay !== undefined) blk.delay = delay;
+    }
+    return null;
+  }
+
+  // 6. Standard Container / Brewing Stand / Furnace / Chiseled Bookshelf / Shulker Box Inventories
   const nSlots = defaultSlotsForBlock(blk);
   const items = Array.isArray(te.Items) ? te.Items : [];
   const slots = [];
@@ -1115,6 +1165,29 @@ function extractInventory(te, blk) {
     const inv = { size: 5, is_shulker: false, slots };
     if (brewTime) inv.brew_time = brewTime;
     if (fuel) inv.fuel = fuel;
+    return inv;
+  }
+
+  // Furnace / Blast Furnace / Smoker BE metadata (`BurnTime`, `CookTime`, `CookTimeTotal`)
+  const isFurnace = mcId === 'furnace' || mcId === 'blast_furnace' || mcId === 'smoker' || blk.kind === 'furnace' || blk.kind === 'blast_furnace' || blk.kind === 'smoker';
+  if (isFurnace) {
+    const burnTime = te.BurnTime !== undefined ? Number(te.BurnTime) : (te.lit_time_remaining !== undefined ? Number(te.lit_time_remaining) : undefined);
+    const cookTime = te.CookTime !== undefined ? Number(te.CookTime) : (te.cooking_time_spent !== undefined ? Number(te.cooking_time_spent) : undefined);
+    const cookTimeTotal = te.CookTimeTotal !== undefined ? Number(te.CookTimeTotal) : (te.cooking_total_time !== undefined ? Number(te.cooking_total_time) : undefined);
+    if (burnTime !== undefined || cookTime !== undefined || cookTimeTotal !== undefined) {
+      blk.block_entity = {
+        ...(blk.block_entity || {}),
+        id: (mcId === 'blast_furnace' || mcId === 'smoker') ? mcId : 'furnace',
+        ...(burnTime !== undefined ? { burn_time: burnTime } : {}),
+        ...(cookTime !== undefined ? { cook_time: cookTime } : {}),
+        ...(cookTimeTotal !== undefined ? { cook_time_total: cookTimeTotal } : {}),
+      };
+    }
+    if (total === 0) return null;
+    const inv = { size: 3, is_shulker: false, slots };
+    if (burnTime !== undefined) inv.burn_time = burnTime;
+    if (cookTime !== undefined) inv.cook_time = cookTime;
+    if (cookTimeTotal !== undefined) inv.cook_time_total = cookTimeTotal;
     return inv;
   }
 
@@ -1167,6 +1240,9 @@ function blockEntityIdForBlock(blk) {
     if (mcId === 'beacon') return 'minecraft:beacon';
     if (mcId === 'command_block' || mcId === 'repeating_command_block' || mcId === 'chain_command_block') return 'minecraft:command_block';
     if (mcId === 'bee_nest' || mcId === 'beehive') return 'minecraft:beehive';
+    if (mcId === 'campfire' || mcId === 'soul_campfire') return 'minecraft:campfire';
+    if (mcId === 'spawner') return 'minecraft:mob_spawner';
+    if (mcId === 'trial_spawner') return 'minecraft:trial_spawner';
     if (['chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'barrel', 'hopper', 'dropper', 'dispenser', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(mcId)) {
       return `minecraft:${mcId}`;
     }
@@ -1179,6 +1255,9 @@ function blockEntityIdForBlock(blk) {
     if (blk.type === 'beacon') return 'minecraft:beacon';
     if (blk.type === 'command_block' || blk.type === 'repeating_command_block' || blk.type === 'chain_command_block') return 'minecraft:command_block';
     if (blk.type === 'bee_nest' || blk.type === 'beehive') return 'minecraft:beehive';
+    if (blk.type === 'campfire' || blk.type === 'soul_campfire') return 'minecraft:campfire';
+    if (blk.type === 'spawner') return 'minecraft:mob_spawner';
+    if (blk.type === 'trial_spawner') return 'minecraft:trial_spawner';
     if (['hopper', 'dropper', 'dispenser', 'barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(blk.type)) {
       return `minecraft:${blk.type}`;
     }
@@ -1339,6 +1418,52 @@ function buildBlockEntityPayload(blk, inv) {
     return { teId: 'minecraft:command_block', fields };
   }
 
+  // 5e. Campfire / Soul Campfire (`Items`, `CookingTimes`, `CookingTotalTimes`)
+  if (mcId === 'campfire' || mcId === 'soul_campfire') {
+    const rawSlots = Array.isArray(be?.items)
+      ? be.items
+      : (Array.isArray(be?.Items)
+        ? be.Items.map((it, idx) => ({ slot: it.Slot ?? it.slot ?? idx, item: stripNs(String(it.id || it.item || '')), count: Number(it.count ?? it.Count ?? 1) }))
+        : (Array.isArray(blk?.cooking_slots)
+          ? blk.cooking_slots.map((s, idx) => (s ? { slot: idx, item: typeof s === 'string' ? stripNs(s) : stripNs(String(s.item || s.id || '')), count: 1 } : null)).filter(Boolean)
+          : (inv?.slots || [])));
+    const ct = Array.isArray(be?.cooking_times) ? be.cooking_times : (Array.isArray(be?.CookingTimes) ? be.CookingTimes : null);
+    const ctt = Array.isArray(be?.cooking_total_times) ? be.cooking_total_times : (Array.isArray(be?.CookingTotalTimes) ? be.CookingTotalTimes : null);
+    if (!rawSlots.length && !ct && !ctt) return null;
+    if (rawSlots.length) fields.Items = tList(TAG_COMPOUND, buildItemsNbtList(rawSlots));
+    if (ct) fields.CookingTimes = tIntArr(ct.map((n) => Math.trunc(Number(n) || 0)));
+    if (ctt) fields.CookingTotalTimes = tIntArr(ctt.map((n) => Math.trunc(Number(n) || 0)));
+    return { teId: 'minecraft:campfire', fields };
+  }
+
+  // 5f. Spawner & Trial Spawner (`SpawnData`, `Delay`)
+  if (mcId === 'spawner' || mcId === 'trial_spawner') {
+    const spawnMob = be?.spawn_mob || be?.mob || stripNs(String(be?.spawn_data?.entity?.id || be?.SpawnData?.entity?.id || blk?.spawn_mob || ''));
+    const delay = be?.delay ?? be?.Delay ?? blk?.delay;
+    if (!spawnMob && delay === undefined) return null;
+    if (spawnMob) {
+      const fullId = spawnMob.includes(':') ? spawnMob : `minecraft:${spawnMob}`;
+      fields.SpawnData = { entity: { id: tStr(fullId) } };
+    }
+    if (delay !== undefined) fields.Delay = tShort(Math.trunc(Number(delay) || 0));
+    return { teId: mcId === 'trial_spawner' ? 'minecraft:trial_spawner' : 'minecraft:mob_spawner', fields };
+  }
+
+  // 5g. Furnace / Blast Furnace / Smoker (even when empty if BurnTime/CookTime/CookTimeTotal set!)
+  const isFurnaceBlock = mcId === 'furnace' || mcId === 'blast_furnace' || mcId === 'smoker' || blk?.kind === 'furnace' || blk?.kind === 'blast_furnace' || blk?.kind === 'smoker';
+  if (isFurnaceBlock) {
+    const burnTime = be?.burn_time ?? inv?.burn_time ?? be?.BurnTime;
+    const cookTime = be?.cook_time ?? inv?.cook_time ?? be?.CookTime;
+    const cookTimeTotal = be?.cook_time_total ?? inv?.cook_time_total ?? be?.CookTimeTotal;
+    const hasItems = !!(inv?.slots?.length);
+    if (!hasItems && burnTime === undefined && cookTime === undefined && cookTimeTotal === undefined) return null;
+    if (hasItems) fields.Items = tList(TAG_COMPOUND, buildItemsNbtList(inv.slots));
+    if (burnTime !== undefined) fields.BurnTime = tShort(Math.trunc(Number(burnTime) || 0));
+    if (cookTime !== undefined) fields.CookTime = tShort(Math.trunc(Number(cookTime) || 0));
+    if (cookTimeTotal !== undefined) fields.CookTimeTotal = tShort(Math.trunc(Number(cookTimeTotal) || 0));
+    return { teId, fields };
+  }
+
   if (!inv && be && Array.isArray(be.Items) && be.Items.length) {
     const slots = be.Items.map((it, idx) => ({
       slot: it.Slot ?? it.slot ?? idx,
@@ -1397,7 +1522,10 @@ function collectBlockEntities(circuit, posMap, minX, minY, minZ) {
   for (const [k, blk] of posMap.entries()) {
     if (seen.has(k)) continue;
     const isLectern = blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern');
-    const needsBe = !!blk.block_entity || (isLectern && ((blk.signal | 0) > 0 || blk.props?.has_book === 'true'));
+    const needsBe = !!blk.block_entity
+      || (isLectern && ((blk.signal | 0) > 0 || blk.props?.has_book === 'true'))
+      || (Array.isArray(blk.cooking_slots) && blk.cooking_slots.some(Boolean))
+      || !!blk.spawn_mob;
     if (needsBe) {
       const built = buildBlockEntityPayload(blk, null);
       if (built) {
@@ -1473,6 +1601,9 @@ function shiftEntityPos(e, dx, dy, dz) {
     ...e,
     pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz],
   };
+  if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) {
+    out.beam_target = [e.beam_target[0] + dx, e.beam_target[1] + dy, e.beam_target[2] + dz];
+  }
   if (Array.isArray(e.passengers) && e.passengers.length) {
     out.passengers = e.passengers.map((p) => shiftEntityPos(p, dx, dy, dz));
   }
@@ -1523,12 +1654,39 @@ function entityToNbtData(ent, minX, minY, minZ) {
     if (oxVal !== undefined) {
       data.oxidation = typeof oxVal === 'number' ? tInt(oxVal) : tStr(String(oxVal));
     }
-    if (ent.size !== undefined) data.Size = tInt(Number(ent.size));
+    const szVal = ent.slime_size !== undefined ? ent.slime_size : ent.size;
+    if (szVal !== undefined) data.Size = tInt(Number(szVal));
+    if (ent.variant !== undefined && ent.variant !== '') {
+      data.variant = typeof ent.variant === 'number' ? tInt(ent.variant) : tStr(String(ent.variant));
+    }
+    if (ent.cured_count !== undefined && Number(ent.cured_count) > 0) {
+      data.cured_count = tInt(Number(ent.cured_count));
+    }
+    if (ent.armadillo_rolled) {
+      data.state = tStr('scared');
+      data.armadillo_rolled = tByte(1);
+    }
+    if (ent.gold_armor_pieces !== undefined) {
+      data.gold_armor_pieces = tInt(Number(ent.gold_armor_pieces));
+    }
+    if (Number(ent.frost_walker_level || 0) > 0) {
+      data.frost_walker_level = tInt(Number(ent.frost_walker_level));
+    }
     if (Array.isArray(ent.armor_items) && ent.armor_items.length) {
       const padded = [0, 1, 2, 3].map((i) => buildEquipmentItemNbt(ent.armor_items[i]));
+      if (ent.boots && !padded[0].id) padded[0] = buildEquipmentItemNbt({ item: ent.boots, count: 1 });
+      if (ent.helmet && !padded[3].id) padded[3] = buildEquipmentItemNbt({ item: ent.helmet, count: 1 });
+      if (Number(ent.frost_walker_level || 0) > 0 && padded[0].id) {
+        padded[0].components = { 'minecraft:enchantments': { levels: { 'minecraft:frost_walker': tInt(Number(ent.frost_walker_level)) } } };
+      }
       data.ArmorItems = tList(TAG_COMPOUND, padded);
-    } else if (ent.helmet) {
-      data.ArmorItems = tList(TAG_COMPOUND, [{}, {}, {}, buildEquipmentItemNbt({ item: ent.helmet, count: 1 })]);
+    } else if (ent.helmet || ent.boots) {
+      const bSlot = ent.boots ? buildEquipmentItemNbt({ item: ent.boots, count: 1 }) : {};
+      if (Number(ent.frost_walker_level || 0) > 0 && bSlot.id) {
+        bSlot.components = { 'minecraft:enchantments': { levels: { 'minecraft:frost_walker': tInt(Number(ent.frost_walker_level)) } } };
+      }
+      const hSlot = ent.helmet ? buildEquipmentItemNbt({ item: ent.helmet, count: 1 }) : {};
+      data.ArmorItems = tList(TAG_COMPOUND, [bSlot, {}, {}, hSlot]);
     }
     if (Array.isArray(ent.hand_items) && ent.hand_items.length) {
       const padded = [0, 1].map((i) => buildEquipmentItemNbt(ent.hand_items[i]));
@@ -1619,7 +1777,8 @@ function entityToNbtData(ent, minX, minY, minZ) {
     et === 'projectile' || et === 'arrow' || et === 'trident' || et === 'egg' ||
     et === 'snowball' || et === 'ender_pearl' || et === 'wind_charge' ||
     et === 'splash_potion' || et === 'lingering_potion' || et === 'experience_bottle' ||
-    et === 'firework_rocket' || et === 'fishing_bobber' || et === 'wither_skull'
+    et === 'firework_rocket' || et === 'fishing_bobber' || et === 'wither_skull' ||
+    et === 'large_fireball' || et === 'fireball'
   ) {
     const pKind = et === 'projectile' ? String(ent.projectile || 'snowball').toLowerCase() : et;
     if (pKind === 'splash_potion' || pKind === 'lingering_potion') {
@@ -1640,8 +1799,15 @@ function entityToNbtData(ent, minX, minY, minZ) {
     } else if (pKind === 'wither_skull') {
       mcId = 'minecraft:wither_skull';
       if (ent.dangerous || ent.charged || ent.wither_skull_charged) data.dangerous = tByte(1);
+    } else if (pKind === 'large_fireball' || pKind === 'fireball') {
+      mcId = 'minecraft:fireball';
+      data.ExplosionPower = tByte(Number(ent.explosion_power ?? 1));
+      if (ent.fireball_reflected || ent.reflected) data.fireball_reflected = tByte(1);
     } else {
       mcId = `minecraft:${pKind}`;
+    }
+    if (ent.arrow_on_fire || ent.flaming || Number(ent.on_fire || 0) > 0) {
+      data.Fire = tShort(Number(ent.on_fire || 100));
     }
   }
 
@@ -1670,6 +1836,7 @@ const KNOWN_NON_MOB_ENTITY_IDS = new Set([
   'boat', 'chest_boat', 'item_frame', 'glow_item_frame', 'armor_stand', 'experience_orb', 'xp_orb', 'end_crystal', 'ender_crystal',
   'arrow', 'trident', 'egg', 'snowball', 'ender_pearl', 'wind_charge',
   'potion', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'fishing_bobber', 'wither_skull',
+  'large_fireball', 'fireball',
 ]);
 
 function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fallbackPos = null) {
@@ -1782,11 +1949,19 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
       ent.dangerous = true;
       ent.wither_skull_charged = true;
     }
+  } else if (id === 'large_fireball' || id === 'fireball') {
+    ent = { ...base, type: 'large_fireball', projectile: 'large_fireball' };
+    if (nbt.ExplosionPower !== undefined) ent.explosion_power = Number(nbt.ExplosionPower);
+    if (Number(nbt.fireball_reflected || 0) !== 0) ent.fireball_reflected = true;
   } else if (
     id === 'arrow' || id === 'trident' || id === 'egg' || id === 'snowball' ||
     id === 'ender_pearl' || id === 'wind_charge' || id === 'experience_bottle' || id === 'fishing_bobber'
   ) {
     ent = { ...base, type: id, projectile: id };
+    if (Number(nbt.Fire || 0) > 0) {
+      ent.on_fire = Number(nbt.Fire);
+      if (id === 'arrow') ent.arrow_on_fire = true;
+    }
   } else if (!KNOWN_NON_MOB_ENTITY_IDS.has(id)) {
     ent = { ...base, type: 'mob', mob: id };
     if (nbt.Health !== undefined) ent.health = Number(nbt.Health);
@@ -1798,6 +1973,15 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
       if (String(nbt.Type).toLowerCase() === 'brown') ent.mooshroom_brown = true;
       ent.variant_type = typeof nbt.Type === 'number' ? Number(nbt.Type) : stripNs(String(nbt.Type));
     }
+    const rawVar = nbt.variant ?? nbt.Variant;
+    if (rawVar !== undefined && rawVar !== '') {
+      ent.variant = typeof rawVar === 'number' ? Number(rawVar) : stripNs(String(rawVar));
+    }
+    if (nbt.cured_count !== undefined) ent.cured_count = Number(nbt.cured_count);
+    if (Number(nbt.armadillo_rolled || 0) !== 0 || (id === 'armadillo' && (nbt.state === 'scared' || nbt.state === 'rolling' || nbt.state === 'unrolling'))) {
+      ent.armadillo_rolled = true;
+    }
+    if (nbt.gold_armor_pieces !== undefined) ent.gold_armor_pieces = Number(nbt.gold_armor_pieces);
     if (nbt.Color !== undefined) {
       ent.color = normalizeDyeColorName(nbt.Color, 'white');
     }
@@ -1810,12 +1994,31 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     if (rawOx !== undefined) {
       ent.oxidation = typeof rawOx === 'number' ? Number(rawOx) : stripNs(String(rawOx)).toLowerCase();
     }
-    if (nbt.Size !== undefined) ent.size = Number(nbt.Size);
+    if (nbt.Size !== undefined) {
+      ent.size = Number(nbt.Size);
+      ent.slime_size = Number(nbt.Size);
+    }
     const armor = extractEquipmentList(nbt.ArmorItems, 4);
     if (armor) {
       ent.armor_items = armor;
+      if (armor[0]?.item) ent.boots = armor[0].item;
       if (armor[3]?.item) ent.helmet = armor[3].item;
     }
+    let fwLvl = nbt.frost_walker_level !== undefined ? Number(nbt.frost_walker_level) : 0;
+    if (!fwLvl && Array.isArray(nbt.ArmorItems) && nbt.ArmorItems[0]) {
+      const b0 = nbt.ArmorItems[0];
+      const encs = b0?.components?.['minecraft:enchantments'];
+      const lvls = encs?.levels || encs;
+      if (lvls && typeof lvls === 'object') {
+        const v = lvls['minecraft:frost_walker'] ?? lvls.frost_walker;
+        if (v !== undefined) fwLvl = Number(v) || 0;
+      }
+      if (!fwLvl && Array.isArray(b0?.tag?.Enchantments)) {
+        const fe = b0.tag.Enchantments.find((e) => stripNs(String(e?.id || '')) === 'frost_walker');
+        if (fe) fwLvl = Number(fe.lvl || 1);
+      }
+    }
+    if (fwLvl > 0) ent.frost_walker_level = fwLvl;
     const hands = extractEquipmentList(nbt.HandItems, 2);
     if (hands) {
       ent.hand_items = hands;
@@ -1935,6 +2138,7 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
   const entities = [];
   const pendingBlockTicks = [];
   const pendingFluidTicks = [];
+  let firstRegionPos = null;
 
   for (const reg of Object.values(regions)) {
     if (!reg || typeof reg !== 'object') continue;
@@ -1949,6 +2153,7 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
     const ox = px + (sx < 0 ? sx + 1 : 0);
     const oy = py + (sy < 0 ? sy + 1 : 0);
     const oz = pz + (sz < 0 ? sz + 1 : 0);
+    if (!firstRegionPos) firstRegionPos = [ox, oy, oz];
 
     const palette = reg.BlockStatePalette || [];
     if (!palette.length) continue;
@@ -2042,10 +2247,13 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
   if (normEnts.length) out.entities = normEnts;
   if (normBlockTicks.length) out.pending_block_ticks = normBlockTicks;
   if (normFluidTicks.length) out.pending_fluid_ticks = normFluidTicks;
+  if (firstRegionPos && (firstRegionPos[0] !== 0 || firstRegionPos[1] !== 0 || firstRegionPos[2] !== 0)) {
+    out.we_offset = firstRegionPos;
+  }
   return out;
 }
 
-export async function exportLitematicBytes(circuit) {
+export async function exportLitematicBytes(circuit, { weOffset = null } = {}) {
   const blocks = circuit.blocks || [];
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
@@ -2138,6 +2346,7 @@ export async function exportLitematicBytes(circuit) {
 
   const now = BigInt(Date.now());
   const cname = String(circuit.name || 'rsenginemc_circuit');
+  const litematicPos = resolveSchemOffset(circuit, weOffset, [0, 0, 0]);
   const root = {
     MinecraftDataVersion: tInt(4189),
     Version: tInt(7),
@@ -2155,7 +2364,7 @@ export async function exportLitematicBytes(circuit) {
     },
     Regions: {
       [cname]: {
-        Position: { x: tInt(0), y: tInt(0), z: tInt(0) },
+        Position: { x: tInt(litematicPos[0]), y: tInt(litematicPos[1]), z: tInt(litematicPos[2]) },
         Size: { x: tInt(sx), y: tInt(sy), z: tInt(sz) },
         BlockStatePalette: tList(TAG_COMPOUND, palEntries),
         BlockStates: tLongArr(packed),
@@ -3166,7 +3375,7 @@ function parseSnbt(input) {
     if (!tok) return null;
     if (tok === 'true') return 1;
     if (tok === 'false') return 0;
-    const numM = /^(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)[bBsSlLfFdD]?$/.exec(tok);
+    const numM = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[bBsSlLfFdD]?$/.exec(tok);
     if (numM) return Number(numM[1]);
     return tok;
   };
@@ -3460,6 +3669,166 @@ export function parseMcfunctionText(text, fallbackName = 'imported_fn') {
       continue;
     }
 
+    if (verbLow === 'kill') {
+      let selTok;
+      [selTok, idx] = mcfuncReadToken(line, idx);
+      const sel = String(selTok || '@e').trim();
+      if (sel.startsWith('@e')) {
+        const argM = /^@e\[([^\]]*)\]$/.exec(sel);
+        if (!argM) {
+          entities.length = 0;
+        } else {
+          const filters = [];
+          for (const part of argM[1].split(',')) {
+            const eq = part.indexOf('=');
+            if (eq < 0) continue;
+            const fk = part.slice(0, eq).trim().toLowerCase();
+            const fv = part.slice(eq + 1).trim();
+            filters.push([fk, fv]);
+          }
+          const box = { x: execOx, y: execOy, z: execOz, dx: null, dy: null, dz: null };
+          for (const [fk, fv] of filters) {
+            if (fk === 'x' || fk === 'y' || fk === 'z' || fk === 'dx' || fk === 'dy' || fk === 'dz') {
+              const nv = parseFloat(fv);
+              if (Number.isFinite(nv)) box[fk] = nv;
+            }
+          }
+          const matchesSelector = (ent) => {
+            const entId = ent.type === 'mob' ? String(ent.mob || '') : String(ent.type || '');
+            const [px, py, pz] = ent.pos || [0, 0, 0];
+            for (const [fk, fv] of filters) {
+              if (fk === 'type') {
+                const neg = fv.startsWith('!');
+                const want = stripNs(neg ? fv.slice(1) : fv).toLowerCase();
+                const hit = entId.toLowerCase() === want;
+                if (neg ? hit : !hit) return false;
+              } else if (fk === 'name') {
+                const neg = fv.startsWith('!');
+                const want = (neg ? fv.slice(1) : fv).replace(/^["']|["']$/g, '');
+                const hit = String(ent.custom_name || '') === want;
+                if (neg ? hit : !hit) return false;
+              } else if (fk === 'distance') {
+                const dist = Math.hypot(px - box.x, py - box.y, pz - box.z);
+                if (fv.includes('..')) {
+                  const [loS, hiS] = fv.split('..');
+                  if (loS && dist < parseFloat(loS)) return false;
+                  if (hiS && dist > parseFloat(hiS)) return false;
+                } else {
+                  const target = parseFloat(fv);
+                  if (Number.isFinite(target) && Math.abs(dist - target) > 0.5) return false;
+                }
+              }
+            }
+            if (box.dx !== null || box.dy !== null || box.dz !== null) {
+              const x0 = Math.min(box.x, box.x + (box.dx ?? 0)), x1 = Math.max(box.x, box.x + (box.dx ?? 0)) + 1;
+              const y0 = Math.min(box.y, box.y + (box.dy ?? 0)), y1 = Math.max(box.y, box.y + (box.dy ?? 0)) + 1;
+              const z0 = Math.min(box.z, box.z + (box.dz ?? 0)), z1 = Math.max(box.z, box.z + (box.dz ?? 0)) + 1;
+              if (px < x0 || px > x1 || py < y0 || py > y1 || pz < z0 || pz > z1) return false;
+            }
+            return true;
+          };
+          for (let ei = entities.length - 1; ei >= 0; ei--) {
+            if (matchesSelector(entities[ei])) entities.splice(ei, 1);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (verbLow === 'clone') {
+      let tx1, ty1, tz1, tx2, ty2, tz2, tdx, tdy, tdz;
+      [tx1, idx] = mcfuncReadToken(line, idx);
+      [ty1, idx] = mcfuncReadToken(line, idx);
+      [tz1, idx] = mcfuncReadToken(line, idx);
+      [tx2, idx] = mcfuncReadToken(line, idx);
+      [ty2, idx] = mcfuncReadToken(line, idx);
+      [tz2, idx] = mcfuncReadToken(line, idx);
+      [tdx, idx] = mcfuncReadToken(line, idx);
+      [tdy, idx] = mcfuncReadToken(line, idx);
+      [tdz, idx] = mcfuncReadToken(line, idx);
+      if (!tx1 || !ty1 || !tz1 || !tx2 || !ty2 || !tz2 || !tdx || !tdy || !tdz) continue;
+      const [axv, axRel] = mcfuncParseCoord(tx1);
+      const [ayv, ayRel] = mcfuncParseCoord(ty1);
+      const [azv, azRel] = mcfuncParseCoord(tz1);
+      const [bxv, bxRel] = mcfuncParseCoord(tx2);
+      const [byv, byRel] = mcfuncParseCoord(ty2);
+      const [bzv, bzRel] = mcfuncParseCoord(tz2);
+      const [dxv, dxRel] = mcfuncParseCoord(tdx);
+      const [dyv, dyRel] = mcfuncParseCoord(tdy);
+      const [dzv, dzRel] = mcfuncParseCoord(tdz);
+      const ax = Math.floor(axRel ? execOx + axv : axv);
+      const ay = Math.floor(ayRel ? execOy + ayv : ayv);
+      const az = Math.floor(azRel ? execOz + azv : azv);
+      const bx = Math.floor(bxRel ? execOx + bxv : bxv);
+      const by = Math.floor(byRel ? execOy + byv : byv);
+      const bz = Math.floor(bzRel ? execOz + bzv : bzv);
+      const destX = Math.floor(dxRel ? execOx + dxv : dxv);
+      const destY = Math.floor(dyRel ? execOy + dyv : dyv);
+      const destZ = Math.floor(dzRel ? execOz + dzv : dzv);
+      const minX = Math.min(ax, bx), maxX = Math.max(ax, bx);
+      const minY = Math.min(ay, by), maxY = Math.max(ay, by);
+      const minZ = Math.min(az, bz), maxZ = Math.max(az, bz);
+      const vol = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+      if (vol > 200000) continue;
+
+      let maskModeTok, cloneModeTok;
+      [maskModeTok, idx] = mcfuncReadToken(line, idx);
+      const maskMode = (maskModeTok || 'replace').toLowerCase();
+      let filterId = null;
+      let filterProps = {};
+      if (maskMode === 'filtered') {
+        const fSpec = mcfuncReadBlockSpec(line, idx);
+        idx = fSpec.nextIdx;
+        filterId = fSpec.name;
+        filterProps = fSpec.props;
+      }
+      [cloneModeTok, idx] = mcfuncReadToken(line, idx);
+      const cloneMode = (cloneModeTok || 'normal').toLowerCase();
+
+      const snapshot = [];
+      for (let fy = minY; fy <= maxY; fy++) {
+        for (let fz = minZ; fz <= maxZ; fz++) {
+          for (let fx = minX; fx <= maxX; fx++) {
+            const sKey = `${fx},${fy},${fz}`;
+            const sBlk = blockMap.get(sKey) || null;
+            const sInv = invMap.get(sKey) || null;
+            if (maskMode === 'masked' && !sBlk) continue;
+            if (maskMode === 'filtered' && !mcfuncBlockMatchesFilter(sBlk, filterId, filterProps)) continue;
+            snapshot.push({
+              ox: fx - minX, oy: fy - minY, oz: fz - minZ,
+              sKey,
+              blk: sBlk ? structuredClone(sBlk) : null,
+              inv: sInv ? structuredClone(sInv) : null,
+            });
+          }
+        }
+      }
+      if (cloneMode === 'move') {
+        for (const item of snapshot) {
+          blockMap.delete(item.sKey);
+          invMap.delete(item.sKey);
+        }
+      }
+      for (const item of snapshot) {
+        const nx = destX + item.ox, ny = destY + item.oy, nz = destZ + item.oz;
+        const dKey = `${nx},${ny},${nz}`;
+        if (item.blk) {
+          item.blk.pos = [nx, ny, nz];
+          blockMap.set(dKey, item.blk);
+          if (item.inv) {
+            item.inv.pos = [nx, ny, nz];
+            invMap.set(dKey, item.inv);
+          } else {
+            invMap.delete(dKey);
+          }
+        } else {
+          blockMap.delete(dKey);
+          invMap.delete(dKey);
+        }
+      }
+      continue;
+    }
+
     if (verbLow === 'fill') {
       let tx1, ty1, tz1, tx2, ty2, tz2;
       [tx1, idx] = mcfuncReadToken(line, idx);
@@ -3633,10 +4002,25 @@ export function mergeCircuits(baseCircuit, incomingCircuit, gap = 2) {
   ];
   const entities = [
     ...(baseCircuit?.entities || []).map((e) => structuredClone(e)),
-    ...(incomingCircuit?.entities || []).map((e) => ({
-      ...structuredClone(e),
-      pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz],
+    ...(incomingCircuit?.entities || []).map((e) => shiftEntityPos(structuredClone(e), dx, dy, dz)),
+  ];
+  const pendingBlockTicks = [
+    ...(baseCircuit?.pending_block_ticks || []).map((t) => structuredClone(t)),
+    ...(incomingCircuit?.pending_block_ticks || []).map((t) => ({
+      ...structuredClone(t),
+      pos: Array.isArray(t.pos) ? [t.pos[0] + dx, t.pos[1] + dy, t.pos[2] + dz] : t.pos,
     })),
+  ];
+  const pendingFluidTicks = [
+    ...(baseCircuit?.pending_fluid_ticks || []).map((t) => structuredClone(t)),
+    ...(incomingCircuit?.pending_fluid_ticks || []).map((t) => ({
+      ...structuredClone(t),
+      pos: Array.isArray(t.pos) ? [t.pos[0] + dx, t.pos[1] + dy, t.pos[2] + dz] : t.pos,
+    })),
+  ];
+  const waterlogged = [
+    ...(Array.isArray(baseCircuit?.waterlogged) ? baseCircuit.waterlogged.map((p) => (Array.isArray(p) ? [...p] : structuredClone(p))) : []),
+    ...(Array.isArray(incomingCircuit?.waterlogged) ? incomingCircuit.waterlogged.map((p) => (Array.isArray(p) ? [p[0] + dx, p[1] + dy, p[2] + dz] : structuredClone(p))) : []),
   ];
   const merged = {
     name: `${baseCircuit?.name || 'build'}_plus_${incomingCircuit?.name || 'import'}`,
@@ -3646,6 +4030,9 @@ export function mergeCircuits(baseCircuit, incomingCircuit, gap = 2) {
   };
   if (inventories.length) merged.inventories = inventories;
   if (entities.length) merged.entities = entities;
+  if (pendingBlockTicks.length) merged.pending_block_ticks = pendingBlockTicks;
+  if (pendingFluidTicks.length) merged.pending_fluid_ticks = pendingFluidTicks;
+  if (waterlogged.length) merged.waterlogged = waterlogged;
   return merged;
 }
 
@@ -3929,7 +4316,7 @@ export async function parseMcstructure(rawBytes, fallbackName = 'imported') {
   const oz = Number(origin[2]) || 0;
   const entities = [];
   for (const rawEnt of structure.entities || []) {
-    const ent = extractEntityFromNbt(rawEnt, ox, oy, oz);
+    const ent = extractEntityFromNbt(rawEnt, -ox, -oy, -oz);
     if (ent) entities.push(ent);
   }
 
@@ -3964,6 +4351,11 @@ const BEDROCK_BLOCK_ENTITY_ID_MAP = {
   jukebox: 'Jukebox',
   beacon: 'Beacon',
   command_block: 'CommandBlock',
+  campfire: 'Campfire',
+  soul_campfire: 'Campfire',
+  spawner: 'MobSpawner',
+  mob_spawner: 'MobSpawner',
+  trial_spawner: 'TrialSpawner',
 };
 
 function javaTeIdToBedrockId(teId) {
@@ -4109,7 +4501,7 @@ export async function parseAnySchematicFile(filename, arrayBuffer) {
   // Sniff
   const textHead = utf8Dec.decode(u8.subarray(0, 64)).trim();
   if (textHead.startsWith('{')) return JSON.parse(utf8Dec.decode(u8));
-  if (/^(#|\/?execute\b|\/?setblock\b|\/?fill\b|\/?summon\b|\/?data\s+merge\b)/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
+  if (/^(#|\/?execute\b|\/?setblock\b|\/?fill\b|\/?summon\b|\/?data\s+merge\b|\/?clone\b|\/?kill\b)/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
   if (u8.length >= 4 && u8[0] === TAG_COMPOUND && u8[1] === 0 && u8[2] === 0) {
     try {
       const { root: leRoot } = await readNbtLe(u8);

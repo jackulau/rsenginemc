@@ -18,8 +18,8 @@ use crate::mechanics::*;
 use crate::physics::*;
 use crate::storage::{
     brew_recipe_v, campfire_cook_recipe, can_insert_worldly, composter_fill_percent,
-    default_max_stack, fuel_burn_ticks_in, insert_one_worldly, smelt_recipe,
-    sync_block_from_inventory, sync_brewing_stand_bottle_props, Inventory, ItemStack,
+    default_max_stack, fuel_burn_ticks_in, insert_one_worldly, jukebox_song_duration_gt,
+    smelt_recipe, sync_block_from_inventory, sync_brewing_stand_bottle_props, Inventory, ItemStack,
 };
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
@@ -57,6 +57,7 @@ pub enum TickKind {
     SculkCatalystReset = 21,
     BigDripleafTilt = 22,
     FireTick = 23,
+    FrostedIceMelt = 24,
 }
 
 #[inline]
@@ -448,10 +449,168 @@ pub struct TrialSpawnerRuntime {
     pub ominous: bool,
 }
 
+/// Wave 17 Perf P0: Inline 24-byte B36 entry caching `progress` & `extending` to skip copy+sort on non-arrival ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovingEntry {
+    pub pos: Pos,
+    pub owner: Pos,
+    pub progress: u8,
+    pub extending: bool,
+}
+
+/// Wave 17 Perf P0/P6: Zero-hash cache-line-resident `Pos -> V` table for small live BE maps (1–12 entries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmallPosMap<V>(pub Vec<(Pos, V)>);
+
+impl<V> Default for SmallPosMap<V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<V> SmallPosMap<V> {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline(always)]
+    pub fn get(&self, pos: &Pos) -> Option<&V> {
+        for (p, v) in &self.0 {
+            if p == pos {
+                return Some(v);
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    pub fn get_mut(&mut self, pos: &Pos) -> Option<&mut V> {
+        for (p, v) in &mut self.0 {
+            if p == pos {
+                return Some(v);
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    pub fn insert(&mut self, pos: Pos, val: V) -> Option<V> {
+        for (p, v) in &mut self.0 {
+            if *p == pos {
+                return Some(std::mem::replace(v, val));
+            }
+        }
+        self.0.push((pos, val));
+        None
+    }
+    #[inline(always)]
+    pub fn remove(&mut self, pos: &Pos) -> Option<V> {
+        if let Some(idx) = self.0.iter().position(|(p, _)| p == pos) {
+            Some(self.0.swap_remove(idx).1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Wave 17 Perf P0: Zero-hash small `Pos` set for transient moving Crafter state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmallPosSet(pub Vec<Pos>);
+
+impl SmallPosSet {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline(always)]
+    pub fn insert(&mut self, pos: Pos) -> bool {
+        if self.0.contains(&pos) {
+            false
+        } else {
+            self.0.push(pos);
+            true
+        }
+    }
+    #[inline(always)]
+    pub fn remove(&mut self, pos: &Pos) -> bool {
+        if let Some(idx) = self.0.iter().position(|p| p == pos) {
+            self.0.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+fn is_slippery_block(b: &Block) -> bool {
+    match b {
+        Block::Slime | Block::Solid { material: Material::Ice } => true,
+        Block::Custom { id, .. } => matches!(
+            id.as_str(),
+            "ice" | "packed_ice" | "blue_ice" | "frosted_ice" | "slime_block"
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_simple_random_tickable(b: &Block) -> bool {
+    match b {
+        Block::Solid {
+            material: Material::Ice | Material::GrassBlock,
+        }
+        | Block::Container {
+            kind: ContainerKind::Cauldron | ContainerKind::CopperChest,
+            ..
+        }
+        | Block::CopperBulb { .. } => true,
+        Block::Leaves { persistent: false, distance, .. } => *distance >= 7,
+        Block::Custom { id, props, .. } => {
+            if id == "cactus" || id == "spawner" {
+                false
+            } else {
+                matches!(
+                    id.as_str(),
+                    "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroots"
+                        | "melon_stem" | "pumpkin_stem" | "snow" | "bamboo_sapling" | "bamboo"
+                        | "nether_wart" | "cave_vines" | "twisting_vines" | "weeping_vines" | "vine"
+                        | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
+                        | "nether_portal" | "azalea" | "flowering_azalea" | "kelp" | "chorus_flower"
+                        | "cauldron" | "water_cauldron" | "powder_snow_cauldron"
+                        | "turtle_egg" | "sweet_berry_bush"
+                ) || (matches!(id.as_str(), "redstone_ore" | "deepslate_redstone_ore")
+                    && props.get("lit").map(String::as_str) == Some("true"))
+                    || id.ends_with("_sapling")
+                    || b.is_decaying_leaf()
+                    || (!id.starts_with("waxed_")
+                        && !id.starts_with("oxidized_")
+                        && (id.contains("copper") || id == "lightning_rod" || id.ends_with("_lightning_rod")))
+            }
+        }
+        _ => false,
+    }
+}
+
 const EPM_ITEM: u8 = 1 << 0;
 const EPM_CONTAINER_ENT: u8 = 1 << 1;
 const EPM_ENDER_PEARL: u8 = 1 << 2;
 const EPM_END_CRYSTAL: u8 = 1 << 3;
+const EPM_MOB: u8 = 1 << 4;
 
 #[inline]
 fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
@@ -462,6 +621,7 @@ fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
         }
         match e.kind {
             EntityKind::Item { .. } => m |= EPM_ITEM,
+            EntityKind::Mob { .. } => m |= EPM_MOB,
             EntityKind::Minecart {
                 variant: MinecartKind::Chest | MinecartKind::Hopper,
                 inventory: Some(_),
@@ -476,19 +636,35 @@ fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
     m
 }
 
-/// Wave 16 Perf P2: Thread-local buffer pool recycling `fast_grid`, `pending_tick_bits`, `PowerScratch`,
-/// and hot `Vec` scratchpads across short-lived `Simulator::from_circuit_version` instances!
+/// Wave 17 Perf P1: Full thread-local buffer pool recycling `fast_grid`, `pending_tick_bits`, `PowerScratch`,
+/// `tick_wheel`, `dust_graph`, and ALL hot `Vec` scratchpads across short-lived `Simulator::from_circuit_version` instances!
 struct RecycledSimBufs {
     fast_grid: DenseGrid3D<FastCell>,
     pending_tick_bits: DenseGrid3D<u32>,
     scratch: PowerScratch,
+    tick_wheel: [Vec<ScheduledTick>; 32],
+    dust_graph: DustGraph,
     due_buf: Vec<ScheduledTick>,
     newly_changed_buf: Vec<Pos>,
     dust_changed_buf: Vec<Pos>,
     rail_changed_buf: Vec<Pos>,
+    pending_vibs_buf: Vec<(Pos, u8)>,
+    moving_positions_buf: Vec<Pos>,
+    moving_entries: Vec<MovingEntry>,
     piston_changed_buf: Vec<Pos>,
+    piston_moved_buf: Vec<(Pos, Block)>,
+    piston_moved_inv_buf: Vec<(Pos, Inventory)>,
+    piston_moved_be_buf: Vec<(Pos, Option<(u16, u16)>, Option<(Option<&'static str>, bool)>, Option<(u8, u16)>, bool)>,
+    leaf_ch_buf: Vec<Pos>,
     be_changed_buf: Vec<Pos>,
+    be_inv_changed_buf: Vec<Pos>,
     phys_changed_buf: Vec<Pos>,
+    phys_vibs_buf: Vec<(Pos, u8)>,
+    cached_powered_rails: Vec<CachedPoweredRail>,
+    cached_hoppers: Vec<CachedHopper>,
+    cached_furnaces: Vec<CachedFurnace>,
+    cached_random_tickables: Vec<Pos>,
+    dep_check_buf: Vec<Pos>,
 }
 
 thread_local! {
@@ -533,7 +709,8 @@ pub struct Simulator {
     pub pending_tick_bits: DenseGrid3D<u32>,
     pub pending_tick_causes: FastMap<(Pos, TickKind), Pos>,
     pub block_events: VecDeque<BlockEvent>,
-    pub pending_block_events: FastSet<BlockEvent>,
+    /// Wave 17 Perf P0: lazily allocated overflow dedup set only when `block_events.len() > 16` (0 heap allocs for normal circuits!).
+    pub pending_block_events_overflow: Option<FastSet<BlockEvent>>,
     pub pending_be_causes: FastMap<BlockEvent, Pos>,
     /// Tracks pistons currently completing their 2-GT (Java) / 3-GT (Bedrock) retraction cooldown so they cannot re-extend or be pushed mid-retraction!
     /// Wave 16 Perf P0: inline small `Vec` avoids `FastMap` hashing & allocation on every flying-machine stroke!
@@ -544,21 +721,27 @@ pub struct Simulator {
     pub crafter_powered: FastSet<Pos>,
     /// Tracks redstone power edge state of Trapdoors/Doors/FenceGates so Wind Charge toggles aren't reverted on the same tick!
     pub door_powered: FastSet<Pos>,
-    pub moving_entries: Vec<(Pos, Pos)>,
+    pub moving_entries: Vec<MovingEntry>,
     /// Preserves container inventories in-flight inside B36 MovingPistons (Bedrock & Carpet movableBlockEntities!).
-    pub moving_inventories: FastMap<Pos, Inventory>,
+    pub moving_inventories: SmallPosMap<Inventory>,
     /// Preserves active Furnace / BlastFurnace / Smoker `(burn_remaining_gt, cook_progress_gt)` in-flight inside B36!
-    pub moving_furnace_state: FastMap<Pos, (u16, u16)>,
+    pub moving_furnace_state: SmallPosMap<(u16, u16)>,
+    /// Wave 17 Perf P6: preserves Furnace `(cached_out, recipe_dirty)` across B36 moves!
+    pub moving_furnace_recipe: SmallPosMap<(Option<&'static str>, bool)>,
     /// Preserves active Brewing Stand `(fuel_charges, brew_ticks_left)` in-flight inside B36!
-    pub moving_brewing_state: FastMap<Pos, (u8, u16)>,
+    pub moving_brewing_state: SmallPosMap<(u8, u16)>,
     /// Preserves Crafter rising-edge power latch in-flight inside B36!
-    pub moving_crafter_powered: FastSet<Pos>,
+    pub moving_crafter_powered: SmallPosSet,
     /// Phase 3 Furnace / BlastFurnace / Smoker state `(burn_remaining_gt, cook_progress_gt)`.
-    pub furnace_state: FastMap<Pos, (u16, u16)>,
+    pub furnace_state: SmallPosMap<(u16, u16)>,
     /// Phase 3d Brewing Stand state `(fuel_charges, brew_ticks_left)`.
     pub brewing_state: FastMap<Pos, (u8, u16)>,
     /// Wave 16 Phase 3e: Campfire 4 cooking slots `[Option<(raw_item, cook_gt)> ; 4]` (600 GT cook; -2/GT unlit cooldown).
     pub campfire_state: FastMap<Pos, [Option<(String, u16)>; 4]>,
+    /// Wave 17 Gap #1: Per-spawner `BaseSpawner` countdown delay (`20` initial, `200..=799` after wave; freezes when player > 16 blk).
+    pub spawner_delay: FastMap<Pos, u16>,
+    /// Wave 17 Gap #7: Active Jukebox `ticks_left` countdown (while > 0: `playing="true"`, weak power 15, Hopper extraction locked!).
+    pub jukebox_state: FastMap<Pos, u32>,
     /// Wave 16: Recorded End Portal entity transfers `(portal_pos, entity_kind)`.
     pub end_portal_transfers: Vec<(Pos, String)>,
     /// Wave 16: Active End Exit Portal 4-crystal Dragon respawn countdown (200 GT -> 0).
@@ -647,6 +830,7 @@ pub struct Simulator {
     pub has_pale_garden_blocks: bool,
     pub has_vaults: bool,
     pub has_dependents: bool,
+    pub has_slippery_blocks: bool,
     /// Cached CSR dust topology graph + L1-resident `FastCell` mirror + dirty-flagged LightGrid + cached positions + reusable scratchpads!
     pub dust_graph: DustGraph,
     pub dust_graph_dirty: bool,
@@ -688,6 +872,7 @@ pub struct Simulator {
     pub hopper_bbox: Option<(Pos, Pos)>,
     pub rail_bbox: Option<(Pos, Pos)>,
     pub comparator_bbox: Option<(Pos, Pos)>,
+    pub dependent_bbox: Option<(Pos, Pos)>,
     pub light_cache: Option<LightGrid>,
     pub light_cache_dirty: bool,
     pub scratch: PowerScratch,
@@ -701,13 +886,14 @@ pub struct Simulator {
     piston_changed_buf: Vec<Pos>,
     piston_moved_buf: Vec<(Pos, Block)>,
     piston_moved_inv_buf: Vec<(Pos, Inventory)>,
-    piston_moved_be_buf: Vec<(Pos, Option<(u16, u16)>, Option<(u8, u16)>, bool)>,
+    piston_moved_be_buf: Vec<(Pos, Option<(u16, u16)>, Option<(Option<&'static str>, bool)>, Option<(u8, u16)>, bool)>,
     leaf_ch_buf: Vec<Pos>,
     phys_changed_buf: Vec<Pos>,
     phys_vibs_buf: Vec<(Pos, u8)>,
     phys_extra_buf: PhysicsStepExtra,
     be_changed_buf: Vec<Pos>,
     be_inv_changed_buf: Vec<Pos>,
+    dep_check_buf: Vec<Pos>,
 }
 
 impl Drop for Simulator {
@@ -717,20 +903,53 @@ impl Drop for Simulator {
             let ptb = std::mem::replace(&mut self.pending_tick_bits, DenseGrid3D::empty());
             let mut scratch = std::mem::take(&mut self.scratch);
             scratch.clear_targets();
+            scratch.clear_targets_idx();
+            let mut tick_wheel = std::mem::replace(&mut self.tick_wheel, std::array::from_fn(|_| Vec::new()));
+            for slot in &mut tick_wheel {
+                if slot.capacity() > 4096 {
+                    *slot = Vec::new();
+                } else {
+                    slot.clear();
+                }
+            }
+            let mut dust_graph = std::mem::take(&mut self.dust_graph);
+            dust_graph.clear_retaining_capacity();
+            let take_vec = |v: &mut Vec<Pos>| {
+                let mut out = std::mem::take(v);
+                if out.capacity() > 4096 { out = Vec::new(); } else { out.clear(); }
+                out
+            };
             let mut due_buf = std::mem::take(&mut self.due_buf);
-            due_buf.clear();
-            let mut newly_changed_buf = std::mem::take(&mut self.newly_changed_buf);
-            newly_changed_buf.clear();
-            let mut dust_changed_buf = std::mem::take(&mut self.dust_changed_buf);
-            dust_changed_buf.clear();
-            let mut rail_changed_buf = std::mem::take(&mut self.rail_changed_buf);
-            rail_changed_buf.clear();
-            let mut piston_changed_buf = std::mem::take(&mut self.piston_changed_buf);
-            piston_changed_buf.clear();
-            let mut be_changed_buf = std::mem::take(&mut self.be_changed_buf);
-            be_changed_buf.clear();
-            let mut phys_changed_buf = std::mem::take(&mut self.phys_changed_buf);
-            phys_changed_buf.clear();
+            if due_buf.capacity() > 4096 { due_buf = Vec::new(); } else { due_buf.clear(); }
+            let newly_changed_buf = take_vec(&mut self.newly_changed_buf);
+            let dust_changed_buf = take_vec(&mut self.dust_changed_buf);
+            let rail_changed_buf = take_vec(&mut self.rail_changed_buf);
+            let mut pending_vibs_buf = std::mem::take(&mut self.pending_vibs_buf);
+            pending_vibs_buf.clear();
+            let moving_positions_buf = take_vec(&mut self.moving_positions_buf);
+            let mut moving_entries = std::mem::take(&mut self.moving_entries);
+            moving_entries.clear();
+            let piston_changed_buf = take_vec(&mut self.piston_changed_buf);
+            let mut piston_moved_buf = std::mem::take(&mut self.piston_moved_buf);
+            piston_moved_buf.clear();
+            let mut piston_moved_inv_buf = std::mem::take(&mut self.piston_moved_inv_buf);
+            piston_moved_inv_buf.clear();
+            let mut piston_moved_be_buf = std::mem::take(&mut self.piston_moved_be_buf);
+            piston_moved_be_buf.clear();
+            let leaf_ch_buf = take_vec(&mut self.leaf_ch_buf);
+            let be_changed_buf = take_vec(&mut self.be_changed_buf);
+            let be_inv_changed_buf = take_vec(&mut self.be_inv_changed_buf);
+            let phys_changed_buf = take_vec(&mut self.phys_changed_buf);
+            let mut phys_vibs_buf = std::mem::take(&mut self.phys_vibs_buf);
+            phys_vibs_buf.clear();
+            let mut cached_powered_rails = std::mem::take(&mut self.cached_powered_rails);
+            cached_powered_rails.clear();
+            let mut cached_hoppers = std::mem::take(&mut self.cached_hoppers);
+            cached_hoppers.clear();
+            let mut cached_furnaces = std::mem::take(&mut self.cached_furnaces);
+            cached_furnaces.clear();
+            let cached_random_tickables = take_vec(&mut self.cached_random_tickables);
+            let dep_check_buf = take_vec(&mut self.dep_check_buf);
             let _ = SIM_BUF_POOL.try_with(|pool| {
                 let mut v = pool.borrow_mut();
                 if v.len() < 4 {
@@ -738,13 +957,29 @@ impl Drop for Simulator {
                         fast_grid: fg,
                         pending_tick_bits: ptb,
                         scratch,
+                        tick_wheel,
+                        dust_graph,
                         due_buf,
                         newly_changed_buf,
                         dust_changed_buf,
                         rail_changed_buf,
+                        pending_vibs_buf,
+                        moving_positions_buf,
+                        moving_entries,
                         piston_changed_buf,
+                        piston_moved_buf,
+                        piston_moved_inv_buf,
+                        piston_moved_be_buf,
+                        leaf_ch_buf,
                         be_changed_buf,
+                        be_inv_changed_buf,
                         phys_changed_buf,
+                        phys_vibs_buf,
+                        cached_powered_rails,
+                        cached_hoppers,
+                        cached_furnaces,
+                        cached_random_tickables,
+                        dep_check_buf,
                     });
                 }
             });
@@ -770,44 +1005,38 @@ impl Simulator {
         );
         let max_eid = circuit.entities.iter().map(|e| e.id).max().unwrap_or(0);
         let recycled = SIM_BUF_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten();
-        let (
-            r_fast_grid,
-            r_pending_bits,
-            r_scratch,
-            r_due_buf,
-            r_newly_buf,
-            r_dust_buf,
-            r_rail_buf,
-            r_piston_buf,
-            r_be_buf,
-            r_phys_buf,
-        ) = if let Some(mut rb) = recycled {
+        let rb = if let Some(mut rb) = recycled {
             rb.scratch.reset_bounds(Bounds::new(b.min.add(-2, -2, -2), b.max.add(2, 2, 2)));
-            (
-                rb.fast_grid,
-                rb.pending_tick_bits,
-                rb.scratch,
-                rb.due_buf,
-                rb.newly_changed_buf,
-                rb.dust_changed_buf,
-                rb.rail_changed_buf,
-                rb.piston_changed_buf,
-                rb.be_changed_buf,
-                rb.phys_changed_buf,
-            )
+            rb
         } else {
-            (
-                DenseGrid3D::empty(),
-                DenseGrid3D::empty(),
-                PowerScratch::with_dirty_bounds_padded(b, 2),
-                Vec::with_capacity(16),
-                Vec::with_capacity(32),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
+            RecycledSimBufs {
+                fast_grid: DenseGrid3D::empty(),
+                pending_tick_bits: DenseGrid3D::empty(),
+                scratch: PowerScratch::with_dirty_bounds_padded(b, 2),
+                tick_wheel: std::array::from_fn(|_| Vec::new()),
+                dust_graph: DustGraph::default(),
+                due_buf: Vec::with_capacity(16),
+                newly_changed_buf: Vec::with_capacity(32),
+                dust_changed_buf: Vec::new(),
+                rail_changed_buf: Vec::new(),
+                pending_vibs_buf: Vec::new(),
+                moving_positions_buf: Vec::new(),
+                moving_entries: Vec::new(),
+                piston_changed_buf: Vec::new(),
+                piston_moved_buf: Vec::new(),
+                piston_moved_inv_buf: Vec::new(),
+                piston_moved_be_buf: Vec::new(),
+                leaf_ch_buf: Vec::new(),
+                be_changed_buf: Vec::new(),
+                be_inv_changed_buf: Vec::new(),
+                phys_changed_buf: Vec::new(),
+                phys_vibs_buf: Vec::new(),
+                cached_powered_rails: Vec::new(),
+                cached_hoppers: Vec::new(),
+                cached_furnaces: Vec::new(),
+                cached_random_tickables: Vec::new(),
+                dep_check_buf: Vec::new(),
+            }
         };
         let mut sim = Self {
             gt: 0,
@@ -824,14 +1053,14 @@ impl Simulator {
             inputs: circuit.inputs.clone(),
             outputs: circuit.outputs.clone(),
             tick_queue: BinaryHeap::new(),
-            tick_wheel: std::array::from_fn(|_| Vec::new()),
+            tick_wheel: rb.tick_wheel,
             tick_wheel_max_due: [0; 32],
             tick_wheel_mask: 0,
             pending_ticks: fast_set(),
-            pending_tick_bits: r_pending_bits,
+            pending_tick_bits: rb.pending_tick_bits,
             pending_tick_causes: fast_map(),
             block_events: VecDeque::new(),
-            pending_block_events: fast_set(),
+            pending_block_events_overflow: None,
             pending_be_causes: fast_map(),
             retracting_pistons: Vec::new(),
             next_seq: 0,
@@ -839,14 +1068,17 @@ impl Simulator {
             burned_out_torches: fast_set(),
             crafter_powered: fast_set(),
             door_powered: fast_set(),
-            moving_entries: Vec::new(),
-            moving_inventories: fast_map(),
-            moving_furnace_state: fast_map(),
-            moving_brewing_state: fast_map(),
-            moving_crafter_powered: fast_set(),
-            furnace_state: fast_map(),
+            moving_entries: rb.moving_entries,
+            moving_inventories: SmallPosMap::new(),
+            moving_furnace_state: SmallPosMap::new(),
+            moving_furnace_recipe: SmallPosMap::new(),
+            moving_brewing_state: SmallPosMap::new(),
+            moving_crafter_powered: SmallPosSet::new(),
+            furnace_state: SmallPosMap::new(),
             brewing_state: fast_map(),
             campfire_state: fast_map(),
+            spawner_delay: fast_map(),
+            jukebox_state: fast_map(),
             end_portal_transfers: Vec::new(),
             dragon_respawn_timer: 0,
             dragon_respawns: 0,
@@ -924,12 +1156,13 @@ impl Simulator {
             has_pale_garden_blocks: false,
             has_vaults: false,
             has_dependents: false,
-            dust_graph: DustGraph::default(),
+            has_slippery_blocks: false,
+            dust_graph: rb.dust_graph,
             dust_graph_dirty: true,
             dust_positions_dirty: true,
             rail_cache_dirty: true,
             physics_cache_dirty: true,
-            fast_grid: r_fast_grid,
+            fast_grid: rb.fast_grid,
             fast_grid_valid: false,
             defer_block_sync: false,
             dirty_sync_indices: Vec::new(),
@@ -937,18 +1170,18 @@ impl Simulator {
             rail_direct_mask_valid: false,
             track_dirty: false,
             dirty_orig: fast_map(),
-            cached_powered_rails: Vec::new(),
+            cached_powered_rails: rb.cached_powered_rails,
             cached_t_junction_rails: Vec::new(),
             cached_flowers: Vec::new(),
             cached_beehives: Vec::new(),
             cached_turtle_eggs: Vec::new(),
             cached_entity_sensors: Vec::new(),
-            cached_hoppers: Vec::new(),
-            cached_furnaces: Vec::new(),
+            cached_hoppers: rb.cached_hoppers,
+            cached_furnaces: rb.cached_furnaces,
             cached_brewing_stands: Vec::new(),
             cached_cacti: Vec::new(),
             cached_spawners: Vec::new(),
-            cached_random_tickables: Vec::new(),
+            cached_random_tickables: rb.cached_random_tickables,
             be_cache_dirty: true,
             rt_cache_dirty: true,
             hoppers_need_wake: true,
@@ -963,26 +1196,28 @@ impl Simulator {
             hopper_bbox: None,
             rail_bbox: None,
             comparator_bbox: None,
+            dependent_bbox: None,
             light_cache: None,
             light_cache_dirty: true,
-            scratch: r_scratch,
-            due_buf: r_due_buf,
-            newly_changed_buf: r_newly_buf,
-            dust_changed_buf: r_dust_buf,
-            rail_changed_buf: r_rail_buf,
-            pending_vibs_buf: Vec::new(),
-            moving_positions_buf: Vec::new(),
+            scratch: rb.scratch,
+            due_buf: rb.due_buf,
+            newly_changed_buf: rb.newly_changed_buf,
+            dust_changed_buf: rb.dust_changed_buf,
+            rail_changed_buf: rb.rail_changed_buf,
+            pending_vibs_buf: rb.pending_vibs_buf,
+            moving_positions_buf: rb.moving_positions_buf,
             hoppers_eligible_suck_buf: Vec::new(),
-            piston_changed_buf: r_piston_buf,
-            piston_moved_buf: Vec::new(),
-            piston_moved_inv_buf: Vec::new(),
-            piston_moved_be_buf: Vec::new(),
-            leaf_ch_buf: Vec::new(),
-            phys_changed_buf: r_phys_buf,
-            phys_vibs_buf: Vec::new(),
+            piston_changed_buf: rb.piston_changed_buf,
+            piston_moved_buf: rb.piston_moved_buf,
+            piston_moved_inv_buf: rb.piston_moved_inv_buf,
+            piston_moved_be_buf: rb.piston_moved_be_buf,
+            leaf_ch_buf: rb.leaf_ch_buf,
+            phys_changed_buf: rb.phys_changed_buf,
+            phys_vibs_buf: rb.phys_vibs_buf,
             phys_extra_buf: PhysicsStepExtra::default(),
-            be_changed_buf: r_be_buf,
-            be_inv_changed_buf: Vec::new(),
+            be_changed_buf: rb.be_changed_buf,
+            be_inv_changed_buf: rb.be_inv_changed_buf,
+            dep_check_buf: rb.dep_check_buf,
         };
         sim.entity_meta_flags = recompute_entity_meta_flags(&sim.entity_meta);
         // Synchronize cached block signals/counts from any slot-accurate inventories BEFORE single-pass init!
@@ -1057,10 +1292,7 @@ impl Simulator {
         if !base.block_events.is_empty() {
             self.block_events.extend(base.block_events.iter().copied());
         }
-        self.pending_block_events.clear();
-        if !base.pending_block_events.is_empty() {
-            self.pending_block_events.extend(base.pending_block_events.iter().copied());
-        }
+        self.pending_block_events_overflow = base.pending_block_events_overflow.clone();
         if !self.pending_be_causes.is_empty() || !base.pending_be_causes.is_empty() {
             self.pending_be_causes.clone_from(&base.pending_be_causes);
         }
@@ -1087,26 +1319,34 @@ impl Simulator {
             self.moving_entries.clone_from(&base.moving_entries);
         }
         if !self.moving_inventories.is_empty() || !base.moving_inventories.is_empty() {
-            self.moving_inventories.clone_from(&base.moving_inventories);
+            self.moving_inventories.0.clone_from(&base.moving_inventories.0);
         }
         if !self.moving_furnace_state.is_empty() || !base.moving_furnace_state.is_empty() {
-            self.moving_furnace_state.clone_from(&base.moving_furnace_state);
+            self.moving_furnace_state.0.clone_from(&base.moving_furnace_state.0);
+        }
+        if !self.moving_furnace_recipe.is_empty() || !base.moving_furnace_recipe.is_empty() {
+            self.moving_furnace_recipe.0.clone_from(&base.moving_furnace_recipe.0);
         }
         if !self.moving_brewing_state.is_empty() || !base.moving_brewing_state.is_empty() {
-            self.moving_brewing_state.clone_from(&base.moving_brewing_state);
+            self.moving_brewing_state.0.clone_from(&base.moving_brewing_state.0);
         }
-        self.moving_crafter_powered.clear();
-        if !base.moving_crafter_powered.is_empty() {
-            self.moving_crafter_powered.extend(base.moving_crafter_powered.iter().copied());
+        if !self.moving_crafter_powered.is_empty() || !base.moving_crafter_powered.is_empty() {
+            self.moving_crafter_powered.0.clone_from(&base.moving_crafter_powered.0);
         }
         if !self.furnace_state.is_empty() || !base.furnace_state.is_empty() {
-            self.furnace_state.clone_from(&base.furnace_state);
+            self.furnace_state.0.clone_from(&base.furnace_state.0);
         }
         if !self.brewing_state.is_empty() || !base.brewing_state.is_empty() {
             self.brewing_state.clone_from(&base.brewing_state);
         }
         if !self.campfire_state.is_empty() || !base.campfire_state.is_empty() {
             self.campfire_state.clone_from(&base.campfire_state);
+        }
+        if !self.spawner_delay.is_empty() || !base.spawner_delay.is_empty() {
+            self.spawner_delay.clone_from(&base.spawner_delay);
+        }
+        if !self.jukebox_state.is_empty() || !base.jukebox_state.is_empty() {
+            self.jukebox_state.clone_from(&base.jukebox_state);
         }
         self.end_portal_transfers.clear();
         self.dragon_respawn_timer = base.dragon_respawn_timer;
@@ -1180,6 +1420,7 @@ impl Simulator {
         self.has_pale_garden_blocks = base.has_pale_garden_blocks;
         self.has_vaults = base.has_vaults;
         self.has_dependents = base.has_dependents;
+        self.has_slippery_blocks = base.has_slippery_blocks;
         if self.fast_grid_valid
             && base.fast_grid_valid
             && self.fast_grid.same_bounds_as(&base.fast_grid)
@@ -1222,6 +1463,7 @@ impl Simulator {
         self.hopper_bbox = base.hopper_bbox;
         self.rail_bbox = base.rail_bbox;
         self.comparator_bbox = base.comparator_bbox;
+        self.dependent_bbox = base.dependent_bbox;
         self.has_redstone_ore = base.has_redstone_ore;
         self.light_cache_dirty = true;
     }
@@ -1258,7 +1500,7 @@ impl Simulator {
             pending_tick_bits: DenseGrid3D::empty(),
             pending_tick_causes: if self.pending_tick_causes.is_empty() { fast_map() } else { self.pending_tick_causes.clone() },
             block_events: if self.block_events.is_empty() { VecDeque::new() } else { self.block_events.clone() },
-            pending_block_events: if self.pending_block_events.is_empty() { fast_set() } else { self.pending_block_events.clone() },
+            pending_block_events_overflow: self.pending_block_events_overflow.clone(),
             pending_be_causes: if self.pending_be_causes.is_empty() { fast_map() } else { self.pending_be_causes.clone() },
             retracting_pistons: if self.retracting_pistons.is_empty() { Vec::new() } else { self.retracting_pistons.clone() },
             next_seq: self.next_seq,
@@ -1267,13 +1509,16 @@ impl Simulator {
             crafter_powered: if self.crafter_powered.is_empty() { fast_set() } else { self.crafter_powered.clone() },
             door_powered: if self.door_powered.is_empty() { fast_set() } else { self.door_powered.clone() },
             moving_entries: if self.moving_entries.is_empty() { Vec::new() } else { self.moving_entries.clone() },
-            moving_inventories: if self.moving_inventories.is_empty() { fast_map() } else { self.moving_inventories.clone() },
-            moving_furnace_state: if self.moving_furnace_state.is_empty() { fast_map() } else { self.moving_furnace_state.clone() },
-            moving_brewing_state: if self.moving_brewing_state.is_empty() { fast_map() } else { self.moving_brewing_state.clone() },
-            moving_crafter_powered: if self.moving_crafter_powered.is_empty() { fast_set() } else { self.moving_crafter_powered.clone() },
-            furnace_state: if self.furnace_state.is_empty() { fast_map() } else { self.furnace_state.clone() },
+            moving_inventories: if self.moving_inventories.is_empty() { SmallPosMap::new() } else { self.moving_inventories.clone() },
+            moving_furnace_state: if self.moving_furnace_state.is_empty() { SmallPosMap::new() } else { self.moving_furnace_state.clone() },
+            moving_furnace_recipe: if self.moving_furnace_recipe.is_empty() { SmallPosMap::new() } else { self.moving_furnace_recipe.clone() },
+            moving_brewing_state: if self.moving_brewing_state.is_empty() { SmallPosMap::new() } else { self.moving_brewing_state.clone() },
+            moving_crafter_powered: if self.moving_crafter_powered.is_empty() { SmallPosSet::new() } else { self.moving_crafter_powered.clone() },
+            furnace_state: if self.furnace_state.is_empty() { SmallPosMap::new() } else { self.furnace_state.clone() },
             brewing_state: if self.brewing_state.is_empty() { fast_map() } else { self.brewing_state.clone() },
             campfire_state: if self.campfire_state.is_empty() { fast_map() } else { self.campfire_state.clone() },
+            spawner_delay: if self.spawner_delay.is_empty() { fast_map() } else { self.spawner_delay.clone() },
+            jukebox_state: if self.jukebox_state.is_empty() { fast_map() } else { self.jukebox_state.clone() },
             end_portal_transfers: if self.end_portal_transfers.is_empty() { Vec::new() } else { self.end_portal_transfers.clone() },
             dragon_respawn_timer: self.dragon_respawn_timer,
             dragon_respawns: self.dragon_respawns,
@@ -1341,6 +1586,7 @@ impl Simulator {
             has_pale_garden_blocks: self.has_pale_garden_blocks,
             has_vaults: self.has_vaults,
             has_dependents: self.has_dependents,
+            has_slippery_blocks: self.has_slippery_blocks,
             dust_graph: DustGraph::default(),
             dust_graph_dirty: true,
             dust_positions_dirty: true,
@@ -1380,6 +1626,7 @@ impl Simulator {
             hopper_bbox: None,
             rail_bbox: None,
             comparator_bbox: self.comparator_bbox,
+            dependent_bbox: self.dependent_bbox,
             light_cache: None,
             light_cache_dirty: true,
             scratch: PowerScratch::default(),
@@ -1400,6 +1647,7 @@ impl Simulator {
             phys_extra_buf: PhysicsStepExtra::default(),
             be_changed_buf: Vec::new(),
             be_inv_changed_buf: Vec::new(),
+            dep_check_buf: Vec::new(),
         }
     }
 
@@ -1462,12 +1710,17 @@ impl Simulator {
 
     #[inline(always)]
     fn has_phase3_work(&self) -> bool {
-        if !self.has_phase3_static() && self.retracting_pistons.is_empty() && self.campfire_state.is_empty() {
+        if !self.has_phase3_static()
+            && self.retracting_pistons.is_empty()
+            && self.campfire_state.is_empty()
+            && self.jukebox_state.is_empty()
+        {
             return false;
         }
         self.has_moving_pistons
             || !self.retracting_pistons.is_empty()
             || !self.campfire_state.is_empty()
+            || !self.jukebox_state.is_empty()
             || (self.has_hoppers
                 && (!self.all_hoppers_sleeping
                     || self.hoppers_need_wake
@@ -1679,23 +1932,81 @@ impl Simulator {
     }
 
     #[inline(always)]
-    fn insert_moving_owner(&mut self, mpos: Pos, owner: Pos) {
+    fn note_dependent_bbox(&mut self, pos: Pos) {
+        let pmin = pos.add(-1, -1, -1);
+        let pmax = pos.add(1, 1, 1);
+        self.dependent_bbox = Some(match self.dependent_bbox {
+            Some((mn, mx)) => (
+                Pos::new(mn.x.min(pmin.x), mn.y.min(pmin.y), mn.z.min(pmin.z)),
+                Pos::new(mx.x.max(pmax.x), mx.y.max(pmax.y), mx.z.max(pmax.z)),
+            ),
+            None => (pmin, pmax),
+        });
+    }
+
+    #[inline(always)]
+    fn rt_cache_insert(&mut self, pos: Pos) {
+        if !self.rt_cache_dirty {
+            if let Err(idx) = self.cached_random_tickables.binary_search(&pos) {
+                self.cached_random_tickables.insert(idx, pos);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn rt_cache_remove(&mut self, pos: Pos) {
+        if !self.rt_cache_dirty {
+            if let Ok(idx) = self.cached_random_tickables.binary_search(&pos) {
+                self.cached_random_tickables.remove(idx);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn insert_moving_entry(&mut self, mpos: Pos, owner: Pos, extending: bool) {
         for entry in &mut self.moving_entries {
-            if entry.0 == mpos {
-                entry.1 = owner;
+            if entry.pos == mpos {
+                entry.owner = owner;
+                entry.progress = 0;
+                entry.extending = extending;
                 return;
             }
         }
-        self.moving_entries.push((mpos, owner));
+        self.moving_entries.push(MovingEntry {
+            pos: mpos,
+            owner,
+            progress: 0,
+            extending,
+        });
     }
 
     #[inline(always)]
     fn take_moving_owner(&mut self, mpos: Pos) -> Option<Pos> {
-        if let Some(idx) = self.moving_entries.iter().position(|&(p, _)| p == mpos) {
-            Some(self.moving_entries.swap_remove(idx).1)
+        if let Some(idx) = self.moving_entries.iter().position(|e| e.pos == mpos) {
+            Some(self.moving_entries.swap_remove(idx).owner)
         } else {
             None
         }
+    }
+
+    /// Wave 17 Gap #7: Start Jukebox song timer (`song_ticks` override or vanilla `jukebox_song_duration_gt`).
+    #[inline]
+    fn start_jukebox_if_needed(&mut self, pos: Pos, item: &str) {
+        let is_juke = matches!(self.blocks.get(&pos), Some(Block::Custom { id, .. }) if id == "jukebox");
+        if !is_juke {
+            return;
+        }
+        let custom_dur = match self.blocks.get(&pos) {
+            Some(Block::Custom { props, .. }) => props.get("song_ticks").and_then(|s| s.parse::<u32>().ok()),
+            _ => None,
+        };
+        let dur = custom_dur.unwrap_or_else(|| jukebox_song_duration_gt(item)).max(1);
+        if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&pos) {
+            props.insert("has_record".into(), "true".into());
+            props.insert("playing".into(), "true".into());
+        }
+        self.jukebox_state.insert(pos, dur);
+        self.sync_fast_cell_at(pos);
     }
 
     #[inline(always)]
@@ -1789,7 +2100,7 @@ impl Simulator {
     }
 
     #[inline]
-    pub(crate) fn set_moving_piston_sync(&mut self, pos: Pos, blk: Block) {
+    pub(crate) fn set_moving_piston_sync_inplace(&mut self, pos: Pos, blk: Block, already_placeholder: bool) {
         self.note_dirty_before(pos);
         let new_cell = FastCell(FC_MOVING_PISTON as u64);
         let old_cell_opt = if self.fast_grid_valid {
@@ -1797,7 +2108,16 @@ impl Simulator {
         } else {
             None
         };
-        let old = self.blocks.insert(pos, blk);
+        let old = if already_placeholder {
+            if let Some(slot) = self.blocks.get_mut(&pos) {
+                *slot = blk;
+                None
+            } else {
+                self.blocks.insert(pos, blk)
+            }
+        } else {
+            self.blocks.insert(pos, blk)
+        };
         if self.has_dust {
             if matches!(old.as_ref(), Some(Block::Dust { .. })) {
                 self.dust_graph_dirty = true;
@@ -1831,6 +2151,15 @@ impl Simulator {
         let new_cell = FastCell::from_block(&blk, self.rules);
         if new_cell.is_dependent() {
             self.has_dependents = true;
+            self.note_dependent_bbox(pos);
+        }
+        if is_slippery_block(&blk) {
+            self.has_slippery_blocks = true;
+        }
+        let new_is_simple_rt = is_simple_random_tickable(&blk);
+        let new_is_special_rt = matches!(&blk, Block::Custom { id, .. } if id == "cactus" || id == "spawner");
+        if new_is_simple_rt || new_is_special_rt {
+            self.has_random_tickables = true;
         }
         let old_cell_opt = if self.fast_grid_valid {
             self.fast_grid.get(pos).copied()
@@ -1862,6 +2191,20 @@ impl Simulator {
             }
         }
         let old = self.blocks.insert(pos, blk);
+        let old_is_simple_rt = old.as_ref().map_or(false, is_simple_random_tickable);
+        let old_is_special_rt = matches!(old.as_ref(), Some(Block::Custom { id, .. }) if id == "cactus" || id == "spawner");
+        if new_is_special_rt || old_is_special_rt {
+            self.rt_cache_dirty = true;
+            if old_is_special_rt && !new_is_special_rt {
+                self.spawner_delay.remove(&pos);
+            }
+        } else if !self.rt_cache_dirty {
+            if new_is_simple_rt && !old_is_simple_rt {
+                self.rt_cache_insert(pos);
+            } else if !new_is_simple_rt && old_is_simple_rt {
+                self.rt_cache_remove(pos);
+            }
+        }
         let old_is_dust = matches!(old.as_ref(), Some(Block::Dust { .. }));
         let old_cell = old_cell_opt.unwrap_or_else(|| {
             old.as_ref()
@@ -1964,9 +2307,34 @@ impl Simulator {
 
     #[inline]
     pub(crate) fn remove_block_sync(&mut self, pos: Pos) -> Option<Block> {
+        self.remove_block_sync_opt(pos, false)
+    }
+
+    /// Wave 17 Perf P0: when `keep_placeholder == true`, replaces `self.blocks[pos]` in-place with `Block::Air`
+    /// so a subsequent `set_moving_piston_sync_inplace(pos, ..., true)` overwrites the same `BTreeMap` slot with zero rebalance!
+    #[inline]
+    pub(crate) fn remove_block_sync_opt(&mut self, pos: Pos, keep_placeholder: bool) -> Option<Block> {
         self.note_dirty_before(pos);
-        let old = self.blocks.remove(&pos);
+        let old = if keep_placeholder {
+            self.blocks
+                .get_mut(&pos)
+                .map(|slot| std::mem::replace(slot, Block::Air))
+        } else {
+            self.blocks.remove(&pos)
+        };
         if let Some(ref ob) = old {
+            if !self.rt_cache_dirty {
+                if is_simple_random_tickable(ob) {
+                    self.rt_cache_remove(pos);
+                } else if matches!(ob, Block::Custom { id, .. } if id == "cactus" || id == "spawner") {
+                    self.rt_cache_dirty = true;
+                }
+            }
+            if matches!(ob, Block::Custom { id, .. } if id == "spawner") {
+                self.spawner_delay.remove(&pos);
+            } else if matches!(ob, Block::Custom { id, .. } if id == "jukebox") {
+                self.jukebox_state.remove(&pos);
+            }
             let old_cell = if self.fast_grid_valid {
                 self.fast_grid.get(pos).copied().unwrap_or_else(|| FastCell::from_block(ob, self.rules))
             } else {
@@ -2118,8 +2486,18 @@ impl Simulator {
             Block::Observer { .. } => self.has_observers = true,
             Block::Comparator { .. } => self.has_comparators = true,
             Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => self.has_qc_blocks = true,
-            Block::Container { kind: ContainerKind::Chest | ContainerKind::CopperChest, .. } => {
+            Block::CopperBulb { .. } => {
+                self.has_random_tickables = true;
+            }
+            Block::Container { kind: ContainerKind::Chest, .. } => {
                 self.has_chests = true;
+                if self.has_hoppers {
+                    self.be_cache_dirty = true;
+                }
+            }
+            Block::Container { kind: ContainerKind::CopperChest, .. } => {
+                self.has_chests = true;
+                self.has_random_tickables = true;
                 if self.has_hoppers {
                     self.be_cache_dirty = true;
                 }
@@ -2134,7 +2512,6 @@ impl Simulator {
             }
             Block::Container { kind: ContainerKind::Cauldron, .. } => {
                 self.has_random_tickables = true;
-                self.rt_cache_dirty = true;
                 if self.has_hoppers {
                     self.be_cache_dirty = true;
                 }
@@ -2145,9 +2522,9 @@ impl Simulator {
                 }
             }
             Block::Fluid { .. } | Block::BubbleColumn { .. } => self.has_fluids = true,
+            Block::Slime => self.has_slippery_blocks = true,
             Block::Leaves { persistent: false, distance, .. } if *distance >= 7 => {
                 self.has_random_tickables = true;
-                self.rt_cache_dirty = true;
             }
             Block::Custom { id, props, .. } => {
                 if self.has_hoppers && is_be_or_container_block(b) {
@@ -2260,7 +2637,7 @@ impl Simulator {
                 material: Material::Ice,
             } => {
                 self.has_random_tickables = true;
-                self.rt_cache_dirty = true;
+                self.has_slippery_blocks = true;
             }
             Block::PressurePlate { .. }
             | Block::Tripwire { .. }
@@ -2360,6 +2737,9 @@ impl Simulator {
         let mut pale_garden_blocks = false;
         let mut vaults = false;
         let mut dependents = false;
+        let mut slippery = false;
+        let mut dmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+        let mut dmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
         let mut hopper_positions: Vec<(Pos, Dir)> = Vec::new();
         let mut cmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
         let mut cmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
@@ -2384,15 +2764,27 @@ impl Simulator {
         }
 
         let mut init_specials: Vec<(Pos, TickKind, u64)> = Vec::new();
-        let mut all_positions: Vec<Pos> = Vec::with_capacity(self.blocks.len().min(64));
+        let mut all_positions = std::mem::take(&mut self.piston_changed_buf);
+        all_positions.clear();
         let mut hook_positions: Vec<Pos> = Vec::new();
         let mut rmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
         let mut rmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+        let mut init_frosted_ice: Vec<Pos> = Vec::new();
+        let mut init_jukeboxes: Vec<(Pos, u32)> = Vec::new();
 
         for (&p, blk) in &self.blocks {
             let fc = FastCell::from_block(blk, self.rules);
             if fc.is_dependent() {
                 dependents = true;
+                dmin.x = dmin.x.min(p.x);
+                dmin.y = dmin.y.min(p.y);
+                dmin.z = dmin.z.min(p.z);
+                dmax.x = dmax.x.max(p.x);
+                dmax.y = dmax.y.max(p.y);
+                dmax.z = dmax.z.max(p.z);
+            }
+            if is_slippery_block(blk) {
+                slippery = true;
             }
             if self.fast_grid_valid {
                 self.fast_grid.set_if_in_bounds(p, fc);
@@ -2442,7 +2834,16 @@ impl Simulator {
                     cmax.z = cmax.z.max(p.z);
                 }
                 Block::Piston { .. } | Block::Dropper { .. } | Block::Dispenser { .. } => qc_blocks = true,
-                Block::Container { kind: ContainerKind::Chest | ContainerKind::CopperChest, .. } => chests = true,
+                Block::CopperBulb { .. } => {
+                    random_tickables = true;
+                    self.cached_random_tickables.push(p);
+                }
+                Block::Container { kind: ContainerKind::Chest, .. } => chests = true,
+                Block::Container { kind: ContainerKind::CopperChest, .. } => {
+                    chests = true;
+                    random_tickables = true;
+                    self.cached_random_tickables.push(p);
+                }
                 Block::Container { kind: ContainerKind::Furnace, .. } => {
                     furnaces = true;
                     self.cached_furnaces.push(CachedFurnace {
@@ -2596,6 +2997,27 @@ impl Simulator {
                             let mob = props.get("mob").cloned().unwrap_or_else(|| "creeper".into());
                             self.cached_spawners.push((p, mob));
                         }
+                        "frosted_ice" => {
+                            init_frosted_ice.push(p);
+                        }
+                        "jukebox" => {
+                            if props.get("has_record").map(String::as_str) == Some("true")
+                                && props.get("playing").map(String::as_str) != Some("false")
+                            {
+                                let disc = self
+                                    .inventories
+                                    .get(&p)
+                                    .and_then(|inv| inv.slots.first().and_then(|s| s.as_ref()))
+                                    .map(|s| s.item.as_str())
+                                    .unwrap_or("music_disc_13");
+                                let dur = props
+                                    .get("song_ticks")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .unwrap_or_else(|| jukebox_song_duration_gt(disc))
+                                    .max(1);
+                                init_jukeboxes.push((p, dur));
+                            }
+                        }
                         "wheat" | "carrots" | "potatoes" | "beetroots"
                         | "melon_stem" | "pumpkin_stem" | "snow" | "bamboo_sapling"
                         | "nether_wart" | "cave_vines" | "twisting_vines" | "weeping_vines" | "vine"
@@ -2686,6 +3108,19 @@ impl Simulator {
         self.has_pale_garden_blocks = pale_garden_blocks;
         self.has_vaults = vaults;
         self.has_dependents = dependents;
+        self.has_slippery_blocks = slippery;
+        self.dependent_bbox = if dependents {
+            Some((dmin.add(-1, -1, -1), dmax.add(1, 1, 1)))
+        } else {
+            None
+        };
+        for (jp, jdur) in init_jukeboxes {
+            self.jukebox_state.insert(jp, jdur);
+        }
+        for fp in init_frosted_ice {
+            let dly = 20 + (splitmix64(&mut self.world_rng_state) % 21);
+            init_specials.push((fp, TickKind::FrostedIceMelt, dly));
+        }
         self.rail_direct_mask = 0;
         self.rail_direct_mask_valid = false;
 
@@ -2843,6 +3278,8 @@ impl Simulator {
         if !all_positions.is_empty() {
             self.propagate_instant_internal(&all_positions, false, false, true);
         }
+        all_positions.clear();
+        self.piston_changed_buf = all_positions;
         if !hook_positions.is_empty() {
             let mut hook_ch = Vec::new();
             for hp in hook_positions {
@@ -3404,7 +3841,11 @@ impl Simulator {
                     if let EntityKind::Mob { mob_type, .. } = e.kind {
                         if matches!(
                             mob_type,
-                            MobKind::Zombie | MobKind::Skeleton | MobKind::Creeper | MobKind::Piglin
+                            MobKind::Zombie
+                                | MobKind::Skeleton
+                                | MobKind::WitherSkeleton
+                                | MobKind::Creeper
+                                | MobKind::Piglin
                         ) {
                             return Some((e.id, mob_type, e.pos));
                         }
@@ -3480,6 +3921,7 @@ impl Simulator {
                     let head = match mk {
                         MobKind::Zombie => "zombie_head",
                         MobKind::Skeleton => "skeleton_skull",
+                        MobKind::WitherSkeleton => "wither_skeleton_skull",
                         MobKind::Creeper => "creeper_head",
                         MobKind::Piglin => "piglin_head",
                         _ => continue,
@@ -3498,8 +3940,10 @@ impl Simulator {
                         on_ground: false,
                         alive: true,
                     });
-                    // Vanilla Mojang: a single charged creeper blast drops at most 1 mob head!
-                    break;
+                    // Java Edition: a single charged creeper blast drops at most 1 mob head; Bedrock drops heads for ALL killed eligible mobs!
+                    if !self.rules.charged_creeper_multi_head {
+                        break;
+                    }
                 }
             }
         }
@@ -4207,6 +4651,7 @@ impl Simulator {
         if self.has_moving_pistons
             || !self.sensor_hold_until.is_empty()
             || !self.cached_spawners.is_empty()
+            || !self.jukebox_state.is_empty()
         {
             return false;
         }
@@ -4303,7 +4748,20 @@ impl Simulator {
     }
 
     fn queue_block_event_caused(&mut self, ev: BlockEvent, cause: Option<Pos>) {
-        if self.pending_block_events.insert(ev) {
+        let dup = if let Some(ref mut set) = self.pending_block_events_overflow {
+            !set.insert(ev)
+        } else if self.block_events.len() <= 16 {
+            self.block_events.iter().any(|&x| x == ev)
+        } else {
+            let mut set = fast_set();
+            for &existing in &self.block_events {
+                set.insert(existing);
+            }
+            let is_dup = !set.insert(ev);
+            self.pending_block_events_overflow = Some(set);
+            is_dup
+        };
+        if !dup {
             if self.record_trace {
                 if let Some(c) = cause {
                     self.pending_be_causes.insert(ev, c);
@@ -4322,7 +4780,8 @@ impl Simulator {
         }
         // Vanilla Java 1.19+ Allay rising-edge Note Block binding (16-block Euclidean radius, wool-occluded, 600-GT timer!)
         // Runs BEFORE `!self.has_sculk_sensors` so Allay sorters work without any Sculk Sensor in the build!
-        if freq == VIB_NOTE_BLOCK && !self.entities.is_empty() {
+        let has_mobs = (self.entity_presence_mask & EPM_MOB) != 0;
+        if freq == VIB_NOTE_BLOCK && has_mobs {
             let src_c = src.center();
             for e in &self.entities {
                 if !e.alive || !matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Allay, .. }) {
@@ -4339,7 +4798,7 @@ impl Simulator {
             }
         }
         // Vanilla Java 1.19+ Warden vibration hearing (16-block radius, exact 3D DDA wool-occluded: +35 anger, +10 projectile; anger>=80 locks target!)
-        if !self.entities.is_empty() {
+        if has_mobs {
             let src_c = src.center();
             let mut warden_updates: Vec<(u32, [f64; 3])> = Vec::new();
             for e in &self.entities {
@@ -4775,14 +5234,21 @@ impl Simulator {
             self.inventories.remove(&pos);
             self.furnace_state.remove(&pos);
             self.campfire_state.remove(&pos);
+            self.spawner_delay.remove(&pos);
+            self.jukebox_state.remove(&pos);
             self.crafter_powered.remove(&pos);
             self.light_cache_dirty = true;
         } else {
             if !blk.is_waterloggable_in(self.rules) {
                 self.waterlogged.remove(&pos);
             }
+            let placed_frosted = matches!(&blk, Block::Custom { id, .. } if id == "frosted_ice");
             self.note_block_inserted(&blk);
             self.set_block_sync(pos, blk);
+            if placed_frosted {
+                let dly = 20 + (splitmix64(&mut self.world_rng_state) % 21);
+                self.schedule_tick(pos, TickKind::FrostedIceMelt, dly, 0);
+            }
         }
         self.dust_graph_dirty = true;
         trace_sim!(self, 0, pos, "edit", detail, vec![]);
@@ -4872,6 +5338,10 @@ impl Simulator {
             if let (Some(bmut), Some(inv)) = (self.blocks.get_mut(&pos), self.inventories.get(&pos)) {
                 sync_block_from_inventory(bmut, inv);
             }
+            let is_jukebox = matches!(self.blocks.get(&pos), Some(Block::Custom { id, .. }) if id == "jukebox");
+            if is_jukebox {
+                self.start_jukebox_if_needed(pos, item);
+            }
             self.sync_fast_cell_at(pos);
             self.hoppers_need_wake = true;
             self.all_hoppers_sleeping = false;
@@ -4887,7 +5357,7 @@ impl Simulator {
                 format!("+{}x {}", inserted, item),
                 vec![],
             );
-            self.propagate_instant_ex(&[pos], true, false);
+            self.propagate_instant_ex(&[pos], true, is_jukebox);
         }
         inserted
     }
@@ -4928,6 +5398,7 @@ impl Simulator {
         };
         let ent_epm = match entity.kind {
             EntityKind::Item { .. } => EPM_ITEM,
+            EntityKind::Mob { .. } => EPM_MOB,
             EntityKind::Minecart {
                 variant: MinecartKind::Chest | MinecartKind::Hopper,
                 inventory: Some(_),
@@ -5296,6 +5767,17 @@ impl Simulator {
                     i += 1;
                     continue;
                 }
+                if matches!(tick.kind, TickKind::ObserverOn | TickKind::ObserverOff)
+                    && !self.record_trace
+                    && !self.record_events
+                    && self.fast_grid_valid
+                {
+                    let turn_on = tick.kind == TickKind::ObserverOn;
+                    self.clear_pending_tick(tick.pos, tick.kind);
+                    self.execute_observer_tick_fast(tick.pos, turn_on);
+                    i += 1;
+                    continue;
+                }
                 self.clear_pending_tick(tick.pos, tick.kind);
                 let cause = if self.record_trace {
                     self.pending_tick_causes.remove(&(tick.pos, tick.kind))
@@ -5322,7 +5804,12 @@ impl Simulator {
                 } else {
                     self.block_events.pop_front().unwrap()
                 };
-                self.pending_block_events.remove(&ev);
+                if let Some(ref mut set) = self.pending_block_events_overflow {
+                    set.remove(&ev);
+                    if self.block_events.is_empty() {
+                        self.pending_block_events_overflow = None;
+                    }
+                }
                 let cause = if self.record_trace {
                     self.pending_be_causes.remove(&ev)
                 } else {
@@ -5449,6 +5936,7 @@ impl Simulator {
                             SubTickStage::BlockEvents
                         } else if self.has_moving_pistons
                             || !self.retracting_pistons.is_empty()
+                            || !self.jukebox_state.is_empty()
                             || self.has_hoppers
                             || self.has_furnaces
                             || self.has_brewing_stands
@@ -5475,7 +5963,12 @@ impl Simulator {
                     } else {
                         self.block_events.pop_front().unwrap()
                     };
-                    self.pending_block_events.remove(&ev);
+                    if let Some(ref mut set) = self.pending_block_events_overflow {
+                        set.remove(&ev);
+                        if self.block_events.is_empty() {
+                            self.pending_block_events_overflow = None;
+                        }
+                    }
                     let cause = self.pending_be_causes.remove(&ev);
                     let (epos, elbl) = match ev {
                         BlockEvent::PistonExtend(p) => (p, format!("PistonExtend ({},{},{})", p.x, p.y, p.z)),
@@ -5487,6 +5980,7 @@ impl Simulator {
                     if rem == 0 || self.subtick_be_guard >= 256 {
                         self.subtick_stage = if self.has_moving_pistons
                             || !self.retracting_pistons.is_empty()
+                            || !self.jukebox_state.is_empty()
                             || self.has_hoppers
                             || self.has_furnaces
                             || self.has_brewing_stands
@@ -5500,6 +5994,7 @@ impl Simulator {
                 } else {
                     self.subtick_stage = if self.has_moving_pistons
                         || !self.retracting_pistons.is_empty()
+                        || !self.jukebox_state.is_empty()
                         || self.has_hoppers
                         || self.has_furnaces
                         || self.has_brewing_stands
@@ -5929,9 +6424,10 @@ impl Simulator {
                             material: Material::Ice | Material::GrassBlock,
                         }
                         | Block::Container {
-                            kind: ContainerKind::Cauldron,
+                            kind: ContainerKind::Cauldron | ContainerKind::CopperChest,
                             ..
-                        } => self.cached_random_tickables.push(p),
+                        }
+                        | Block::CopperBulb { .. } => self.cached_random_tickables.push(p),
                         Block::Leaves { persistent: false, distance, .. } if *distance >= 7 => {
                             self.cached_random_tickables.push(p);
                         }
@@ -5968,12 +6464,34 @@ impl Simulator {
                 self.cached_cacti.sort_by_key(|p| p.y);
                 self.rt_cache_dirty = false;
             }
+            // Wave 17 Gap #1: Authentic per-GT BaseSpawner countdown (16-blk freeze, 9x9x9 same-type 6-mob cap, 4 mid-air attempts)
+            if !self.cached_spawners.is_empty() {
+                if self.light_cache_dirty {
+                    self.light_cache = None;
+                    self.light_cache_dirty = false;
+                }
+                let ent_before_sp = self.entities.len();
+                let spawned_sp = step_monster_spawners(
+                    &self.blocks,
+                    &mut self.entities,
+                    &mut self.next_entity_id,
+                    &mut self.world_rng_state,
+                    &self.environment,
+                    self.version,
+                    &self.cached_spawners,
+                    &mut self.spawner_delay,
+                    &mut self.light_cache,
+                    &mut vibs,
+                );
+                if spawned_sp || self.entities.len() != ent_before_sp {
+                    self.entity_presence_mask = compute_entity_presence_mask(&self.entities);
+                }
+            }
             // Wave 16 Perf P3: exact RNG-preserving inline random-tick fast-skip when <= 64 candidates roll 0 hits!
             let rts = self.environment.random_tick_speed;
             let n_rt = self.cached_random_tickables.len();
             let mut skip_rt = false;
             if self.cached_cacti.is_empty()
-                && self.cached_spawners.is_empty()
                 && !self.rt_cache_dirty
                 && n_rt <= 64
                 && rts > 0
@@ -6004,7 +6522,7 @@ impl Simulator {
                     &self.environment,
                     self.version,
                     &self.cached_cacti,
-                    &self.cached_spawners,
+                    &[],
                     &self.cached_random_tickables,
                     &self.waterlogged,
                     &mut self.light_cache,
@@ -6057,6 +6575,7 @@ impl Simulator {
                 has_sculk_catalyst: self.has_sculk_catalysts,
                 has_big_dripleaf: self.has_big_dripleaves,
                 has_redstone_ore: self.has_redstone_ore,
+                has_slippery_blocks: self.has_slippery_blocks,
             };
             let caches = PhysicsCaches {
                 flowers: &self.cached_flowers,
@@ -6156,6 +6675,15 @@ impl Simulator {
                 self.light_cache_dirty = true;
                 for cp in phys_extra.campfires_lit.drain(..) {
                     self.sync_fast_cell_at(cp);
+                }
+            }
+            if !phys_extra.frosted_ice_places.is_empty() {
+                self.has_slippery_blocks = true;
+                self.light_cache_dirty = true;
+                for fp in phys_extra.frosted_ice_places.drain(..) {
+                    self.sync_fast_cell_at(fp);
+                    let dly = 60 + (splitmix64(&mut self.world_rng_state) % 61);
+                    self.schedule_tick(fp, TickKind::FrostedIceMelt, dly, 0);
                 }
             }
             self.phys_extra_buf = phys_extra;
@@ -6341,7 +6869,8 @@ impl Simulator {
                         if matches!(
                             b,
                             Block::Solid { material: Material::Ice | Material::GrassBlock }
-                                | Block::Container { kind: ContainerKind::Cauldron, .. }
+                                | Block::Container { kind: ContainerKind::Cauldron | ContainerKind::CopperChest, .. }
+                                | Block::CopperBulb { .. }
                         ) || b.is_decaying_leaf()
                             || matches!(
                             b,
@@ -6410,6 +6939,116 @@ impl Simulator {
         changed.clear();
         self.phys_changed_buf = changed;
         self.phys_vibs_buf = vibs;
+    }
+
+    /// Wave 17 Perf P5: Dedicated fast path for `TickKind::ObserverOn` / `TickKind::ObserverOff` when
+    /// tracing & events are off and `fast_grid_valid == true`.
+    /// When no dust/rail/comparator/wallstone/tripwire-hook is active and every affected reactive neighbor
+    /// of `pos` and `back` is strictly `FC_PISTON`, bypasses `propagate_instant_internal` entirely with 100% bit-exactness!
+    #[inline]
+    fn execute_observer_tick_fast(&mut self, pos: Pos, turn_on: bool) {
+        let Some(idx) = self.fast_grid.index_of(pos) else {
+            return;
+        };
+        let c = self.fast_grid.get_idx_copy(idx);
+        if c.tag() != FC_OBSERVER || c.b0() == turn_on {
+            return;
+        }
+        let obs_facing = c.dir();
+        if self.defer_block_sync && !self.track_dirty {
+            self.write_fast_cell_deferred(pos, c.with_b0(turn_on));
+        } else {
+            self.note_dirty_before(pos);
+            if let Some(Block::Observer { powered, .. }) = self.blocks.get_mut(&pos) {
+                *powered = turn_on;
+            }
+            *self.fast_grid.get_idx_mut(idx) = c.with_b0(turn_on);
+        }
+        if turn_on {
+            self.schedule_tick(pos, TickKind::ObserverOff, 2, 0);
+        }
+        if !self.has_dust
+            && !self.has_powered_rails
+            && !self.has_wallstone
+            && !self.has_tripwire_hooks
+            && !self.has_comparators
+            && !self.rules.experimental_wire_order
+            && !self.rules.soft_inversion_piston_torch
+        {
+            let back_dir = obs_facing.opposite();
+            let mut pistons: [(Pos, Dir, bool); 12] = [(Pos::new(0, 0, 0), Dir::North, false); 12];
+            let mut p_len = 0usize;
+            let mut watch_obs: [Pos; 6] = [Pos::new(0, 0, 0); 6];
+            let mut w_len = 0usize;
+            let mut all_pistons_only = true;
+            let check_obs = self.has_observers && self.rules.has_observers;
+            'scan: for d1 in Dir::UPDATE_ORDER {
+                let n1 = pos.offset(d1);
+                let nc = self.fast_grid.get(n1).copied().unwrap_or(FastCell::AIR);
+                if check_obs && nc.tag() == FC_OBSERVER && !nc.b0() && n1.offset(nc.dir()) == pos {
+                    watch_obs[w_len] = n1;
+                    w_len += 1;
+                }
+                if nc.is_reactive() {
+                    if nc.tag() == FC_PISTON {
+                        if !pistons[..p_len].iter().any(|&(p, _, _)| p == n1) {
+                            if p_len < 12 {
+                                pistons[p_len] = (n1, nc.dir(), nc.b1());
+                                p_len += 1;
+                            } else {
+                                all_pistons_only = false;
+                                break 'scan;
+                            }
+                        }
+                    } else {
+                        all_pistons_only = false;
+                        break 'scan;
+                    }
+                }
+                if d1 == back_dir {
+                    for d2 in Dir::UPDATE_ORDER {
+                        let n2 = n1.offset(d2);
+                        let n2c = self.fast_grid.get(n2).copied().unwrap_or(FastCell::AIR);
+                        if n2c.is_reactive() {
+                            if n2c.tag() == FC_PISTON {
+                                if !pistons[..p_len].iter().any(|&(p, _, _)| p == n2) {
+                                    if p_len < 12 {
+                                        pistons[p_len] = (n2, n2c.dir(), n2c.b1());
+                                        p_len += 1;
+                                    } else {
+                                        all_pistons_only = false;
+                                        break 'scan;
+                                    }
+                                }
+                            } else {
+                                all_pistons_only = false;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            if all_pistons_only {
+                for &opos in &watch_obs[..w_len] {
+                    self.schedule_tick(opos, TickKind::ObserverOn, 2, 0);
+                }
+                for &(tpos, pf, pext) in &pistons[..p_len] {
+                    let want = is_powered_with_qc_fast(
+                        self.fast_view(),
+                        tpos,
+                        Some(pf),
+                        &self.dust_graph.pointing_masks,
+                    );
+                    if want && !pext {
+                        self.queue_block_event_caused(BlockEvent::PistonExtend(tpos), None);
+                    } else if !want && pext {
+                        self.queue_block_event_caused(BlockEvent::PistonRetract(tpos), None);
+                    }
+                }
+                return;
+            }
+        }
+        self.propagate_instant(&[pos], true);
     }
 
     /// Slim inline hot-path for `TickKind::Repeater` when trace recording is disabled.
@@ -6856,12 +7495,16 @@ impl Simulator {
                             if can_dst {
                                 self.note_dirty_before(dst);
                                 let st_val = held_stack.as_ref().unwrap().clone();
+                                let st_item_name = st_val.item.clone();
                                 // Exact Mojang Java: Dropper inserting into an empty Hopper does NOT set hopper cooldown = 8!
                                 let (ok, bs_ch) = match (self.blocks.get_mut(&dst), self.inventories.get_mut(&dst)) {
                                     (Some(bmut), Some(dst_inv)) => insert_one_worldly(bmut, dst_inv, facing, st_val),
                                     _ => (false, false),
                                 };
                                 if ok {
+                                    if matches!(self.blocks.get(&dst), Some(Block::Custom { id, .. }) if id == "jukebox") {
+                                        self.start_jukebox_if_needed(dst, &st_item_name);
+                                    }
                                     if bs_ch {
                                         dropper_bs_changed = true;
                                         self.sync_fast_cell_at(dst);
@@ -7251,6 +7894,27 @@ impl Simulator {
                                 trace_detail = "filled water_bottle".into();
                             }
                         }
+                        "water_bottle" | "potion" => {
+                            // Wave 17 Gap #7: Java 1.19+ / Bedrock Dispenser water_bottle -> dirt/coarse_dirt/rooted_dirt -> mud + glass_bottle!
+                            let is_mud_soil = match get_block(&self.blocks, dst) {
+                                Block::Solid { material: Material::Dirt } => true,
+                                Block::Custom { id, .. }
+                                    if matches!(id.as_str(), "dirt" | "coarse_dirt" | "rooted_dirt") =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if is_mud_soil {
+                                self.set_block_sync(dst, Block::custom("mud", BTreeMap::new()));
+                                self.has_random_tickables = true;
+                                self.rt_cache_dirty = true;
+                                replace_with = Some("glass_bottle");
+                                changed.push(dst);
+                                trace_detail = "converted dirt to mud".into();
+                                self.emit_vibration(dst, VIB_BLOCK_CHANGE);
+                            }
+                        }
                         "bone_meal" => {
                             // Grow Bamboo, Sugar Cane, Wheat/Crops, or Dirt -> Grass!
                             let target_blk = get_block(&self.blocks, dst).clone();
@@ -7270,12 +7934,11 @@ impl Simulator {
                                     ) {
                                         let inc_rt = !self.rt_cache_dirty;
                                         if inc_rt {
-                                            if let Some(idx) = self.cached_random_tickables.iter().position(|&p| p == dst) {
-                                                self.cached_random_tickables.swap_remove(idx);
-                                            }
+                                            self.rt_cache_remove(dst);
                                         }
                                         for &tp in &tree_ch {
                                             let mut is_leaf = false;
+                                            let mut do_rt_insert = false;
                                             let old_c = if self.fast_grid_valid {
                                                 self.fast_grid.get(tp).copied().unwrap_or(FastCell::AIR)
                                             } else {
@@ -7289,9 +7952,7 @@ impl Simulator {
                                                     is_leaf = true;
                                                     if b.is_decaying_leaf() {
                                                         self.has_random_tickables = true;
-                                                        if inc_rt && !self.cached_random_tickables.contains(&tp) {
-                                                            self.cached_random_tickables.push(tp);
-                                                        }
+                                                        do_rt_insert = inc_rt;
                                                     }
                                                 }
                                                 if self.fast_grid_valid {
@@ -7306,6 +7967,9 @@ impl Simulator {
                                                 }
                                             } else {
                                                 self.sync_fast_cell_at(tp);
+                                            }
+                                            if do_rt_insert {
+                                                self.rt_cache_insert(tp);
                                             }
                                             if !is_leaf && self.has_dust {
                                                 if self.fast_grid_valid {
@@ -8327,6 +8991,18 @@ impl Simulator {
                                         meta.helmet = Some(s.to_string());
                                         meta.helmet_durability = helmet_default_durability(s);
                                     }
+                                    if s.starts_with("golden_") {
+                                        meta.gold_armor_pieces = meta.gold_armor_pieces.saturating_add(1).min(4);
+                                        self.entity_meta_flags |= EM_HAS_STATUS;
+                                    }
+                                    if s.starts_with("leather_") {
+                                        meta.leather_armor_pieces = meta.leather_armor_pieces.saturating_add(1).min(4);
+                                        self.entity_meta_flags |= EM_HAS_STATUS;
+                                    }
+                                    if s.ends_with("_boots") {
+                                        meta.boots = Some(s.to_string());
+                                        self.entity_meta_flags |= EM_HAS_STATUS;
+                                    }
                                     consume_one = true;
                                     trace_detail = format!("equipped {} on entity {}", s, eid);
                                 }
@@ -9240,6 +9916,118 @@ impl Simulator {
                     self.emit_vibration(pos, VIB_BLOCK_CHANGE);
                 }
             }
+            TickKind::FrostedIceMelt => {
+                // Wave 17 Gap #3: Exact Mojang `FrostedIceBlock.tick` (4-stage age 0..=3, light >= 11 - age, neighbor < 2 cascade!)
+                let cur_age = match self.blocks.get(&pos) {
+                    Some(Block::Custom { id, props, .. }) if id == "frosted_ice" => {
+                        props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0)
+                    }
+                    _ => return,
+                };
+                if self.light_cache_dirty || self.light_cache.is_none() {
+                    self.light_cache = Some(compute_light_grid_with_water_opacity(
+                        &self.blocks,
+                        &self.environment,
+                        self.rules.water_light_opacity,
+                    ));
+                    self.light_cache_dirty = false;
+                }
+                let sky_darken: u8 = if self.environment.dimension != Dimension::Overworld {
+                    15
+                } else {
+                    let t = self.environment.time_of_day % 24_000;
+                    if t >= 13_000 && t <= 23_000 {
+                        11
+                    } else if matches!(self.environment.weather, Weather::Thunder) {
+                        5
+                    } else if matches!(self.environment.weather, Weather::Rain) {
+                        3
+                    } else {
+                        0
+                    }
+                };
+                let eff_light: u8 = self
+                    .light_cache
+                    .as_ref()
+                    .map(|lg| {
+                        let sl = lg.sky_light_at(pos).saturating_sub(sky_darken);
+                        let bl = lg.block_light_at(pos);
+                        sl.max(bl)
+                    })
+                    .unwrap_or(0);
+                let count_ice_neighbors = |blocks: &BTreeMap<Pos, Block>, p: Pos| -> u8 {
+                    let mut cnt = 0u8;
+                    for d in Dir::ALL {
+                        if matches!(blocks.get(&p.offset(d)), Some(Block::Custom { id, .. }) if id == "frosted_ice") {
+                            cnt += 1;
+                        }
+                    }
+                    cnt
+                };
+                let n_ice = count_ice_neighbors(&self.blocks, pos);
+                let rng_roll = splitmix64(&mut self.world_rng_state);
+                let threshold = 11u8.saturating_sub(cur_age);
+                let mut ch = Vec::new();
+                if (rng_roll % 3 == 0 || n_ice < 4) && eff_light >= threshold {
+                    if cur_age < 3 {
+                        let next_age = cur_age + 1;
+                        self.note_dirty_before(pos);
+                        if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&pos) {
+                            props.insert("age".into(), next_age.to_string());
+                        }
+                        self.sync_fast_cell_at(pos);
+                        ch.push(pos);
+                        let dly = 20 + (splitmix64(&mut self.world_rng_state) % 21);
+                        self.schedule_tick(pos, TickKind::FrostedIceMelt, dly, 0);
+                    } else {
+                        // Age 3 -> melt into Water (or Air in Nether) + cascade to frosted_ice neighbors with < 2 frosted_ice neighbors!
+                        if self.environment.dimension == Dimension::Nether {
+                            self.remove_block_sync(pos);
+                        } else {
+                            self.set_block_sync(pos, Block::Fluid { kind: FluidKind::Water, level: 0 });
+                            self.has_fluids = true;
+                        }
+                        self.light_cache_dirty = true;
+                        ch.push(pos);
+                        for d in Dir::ALL {
+                            let np = pos.offset(d);
+                            let n_age_opt = match self.blocks.get(&np) {
+                                Some(Block::Custom { id, props, .. }) if id == "frosted_ice" => {
+                                    Some(props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0))
+                                }
+                                _ => None,
+                            };
+                            if let Some(na) = n_age_opt {
+                                if count_ice_neighbors(&self.blocks, np) < 2 {
+                                    if na < 3 {
+                                        self.note_dirty_before(np);
+                                        if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&np) {
+                                            props.insert("age".into(), (na + 1).to_string());
+                                        }
+                                        self.sync_fast_cell_at(np);
+                                        ch.push(np);
+                                    } else {
+                                        if self.environment.dimension == Dimension::Nether {
+                                            self.remove_block_sync(np);
+                                        } else {
+                                            self.set_block_sync(np, Block::Fluid { kind: FluidKind::Water, level: 0 });
+                                            self.has_fluids = true;
+                                        }
+                                        ch.push(np);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !ch.is_empty() {
+                        trace_sim!(self, 1, pos, "frosted_ice", format!("age={} light={}", cur_age, eff_light), causes);
+                        self.propagate_instant(&ch, true);
+                    }
+                } else {
+                    let dly = 20 + (splitmix64(&mut self.world_rng_state) % 21);
+                    self.schedule_tick(pos, TickKind::FrostedIceMelt, dly, 0);
+                }
+            }
             _ => {}
         }
     }
@@ -9343,11 +10131,7 @@ impl Simulator {
         }
         if best >= 7 && !is_persistent && cur < 7 {
             self.has_random_tickables = true;
-            if !self.rt_cache_dirty {
-                if !self.cached_random_tickables.contains(&pos) {
-                    self.cached_random_tickables.push(pos);
-                }
-            }
+            self.rt_cache_insert(pos);
         }
         true
     }
@@ -9360,13 +10144,17 @@ impl Simulator {
         };
         match ev {
             BlockEvent::PistonExtend(pos) => {
-                let Some(Block::Piston {
-                    facing,
-                    sticky,
-                    extended,
-                }) = self.blocks.get(&pos).cloned()
-                else {
-                    return;
+                let (facing, sticky, extended) = if self.fast_grid_valid {
+                    let c = self.fast_grid.get(pos).copied().unwrap_or(FastCell::AIR);
+                    if c.tag() != FC_PISTON {
+                        return;
+                    }
+                    (c.dir(), c.b0(), c.b1())
+                } else {
+                    match self.blocks.get(&pos) {
+                        Some(&Block::Piston { facing, sticky, extended }) => (facing, sticky, extended),
+                        _ => return,
+                    }
                 };
                 if extended || self.is_piston_retracting(pos) {
                     return;
@@ -9583,8 +10371,8 @@ impl Simulator {
                 }
 
                 // Slime block launch impulse + Honey top-riding + Piston entity pushing + Java TNT Duping + Trident Killer!
-                // Zero-allocation stack `[Pos; 12]` buffers!
                 let (fdx, fdy, fdz) = facing.delta();
+                let track_ent = !self.entities.is_empty();
                 let mut slime_destinations = [Pos::new(0, 0, 0); 12];
                 let mut slime_len = 0usize;
                 let mut honey_sources = [Pos::new(0, 0, 0); 12];
@@ -9600,14 +10388,46 @@ impl Simulator {
                 let mut det_len = 0usize;
                 let mut has_slime_or_honey = false;
 
+                // Wave 17 Perf P0: compute 12-bit overlap masks so interior moved cells overwrite in-place in BTreeMap (0 node split/merge)!
+                let to_move_slice = structure.to_move();
+                let n_move = to_move_slice.len().min(12);
+                let mut overwritten_src_mask: u16 = 0;
+                let mut dst_was_src_mask: u16 = 0;
+                let mut head_was_src = false;
+                for i in 0..n_move {
+                    let sp = to_move_slice[i];
+                    if sp == head_pos {
+                        overwritten_src_mask |= 1u16 << i;
+                        head_was_src = true;
+                    }
+                    let dp = sp.offset(facing);
+                    for j in 0..n_move {
+                        if to_move_slice[j] == dp {
+                            overwritten_src_mask |= 1u16 << j;
+                            dst_was_src_mask |= 1u16 << i;
+                        }
+                    }
+                }
+
                 let mut moved_pairs = std::mem::take(&mut self.piston_moved_buf);
                 moved_pairs.clear();
                 let mut moved_invs = std::mem::take(&mut self.piston_moved_inv_buf);
                 moved_invs.clear();
                 let mut moved_bes = std::mem::take(&mut self.piston_moved_be_buf);
                 moved_bes.clear();
-                for &mpos in structure.to_move() {
-                    if let Some(mut blk) = self.remove_block_sync(mpos) {
+                let mut pair_dst_was_src_mask: u16 = 0;
+                for (mi, &mpos) in to_move_slice.iter().enumerate() {
+                    // Wave 17 Perf P6: snapshot cached Furnace recipe BEFORE remove_block_sync strips cached_furnaces!
+                    let frecipe = if self.has_furnaces && !self.cached_furnaces.is_empty() {
+                        self.cached_furnaces
+                            .iter()
+                            .find(|f| f.pos == mpos)
+                            .map(|f| (f.cached_out, f.recipe_dirty))
+                    } else {
+                        None
+                    };
+                    let keep_ph = mi < 12 && (overwritten_src_mask & (1u16 << mi)) != 0;
+                    if let Some(mut blk) = self.remove_block_sync_opt(mpos, keep_ph) {
                         if self.has_zero_tick_plants {
                             self.handle_zero_tick_plant_soil_shift(mpos, &mut changed);
                         }
@@ -9623,18 +10443,18 @@ impl Simulator {
                         let fstate = if !self.furnace_state.is_empty() { self.furnace_state.remove(&mpos) } else { None };
                         let bstate = if !self.brewing_state.is_empty() { self.brewing_state.remove(&mpos) } else { None };
                         let cpow = !self.crafter_powered.is_empty() && self.crafter_powered.remove(&mpos);
-                        if fstate.is_some() || bstate.is_some() || cpow {
-                            moved_bes.push((mpos, fstate, bstate, cpow));
+                        if fstate.is_some() || frecipe.is_some() || bstate.is_some() || cpow {
+                            moved_bes.push((mpos, fstate, frecipe, bstate, cpow));
                         }
                         if blk.is_slime_sticky() {
                             has_slime_or_honey = true;
-                            if slime_len < 12 {
+                            if track_ent && slime_len < 12 {
                                 slime_destinations[slime_len] = mpos.offset(facing);
                                 slime_len += 1;
                             }
                         } else if blk.is_honey_sticky() {
                             has_slime_or_honey = true;
-                            if honey_len < 12 {
+                            if track_ent && honey_len < 12 {
                                 honey_sources[honey_len] = mpos;
                                 honey_len += 1;
                             }
@@ -9644,7 +10464,7 @@ impl Simulator {
                                 tnt_len += 1;
                             }
                         } else if let Block::Rail { kind, powered, .. } = blk {
-                            if rail_len < 12 {
+                            if track_ent && rail_len < 12 {
                                 rail_sources[rail_len] = mpos;
                                 rail_len += 1;
                             }
@@ -9662,9 +10482,13 @@ impl Simulator {
                                 props.insert("waterlogged".into(), "false".into());
                             }
                         }
-                        if pushed_len < 13 {
+                        if track_ent && pushed_len < 13 {
                             pushed_cells[pushed_len] = mpos.offset(facing);
                             pushed_len += 1;
+                        }
+                        let pidx = moved_pairs.len();
+                        if mi < 12 && pidx < 16 && (dst_was_src_mask & (1u16 << mi)) != 0 {
+                            pair_dst_was_src_mask |= 1u16 << pidx;
                         }
                         moved_pairs.push((mpos, blk));
                         changed.push(mpos);
@@ -9955,9 +10779,10 @@ impl Simulator {
                 }
 
                 let moved_count = moved_pairs.len();
-                for (src_pos, blk) in moved_pairs.drain(..) {
+                for (pidx, (src_pos, blk)) in moved_pairs.drain(..).enumerate() {
                     let dst_pos = src_pos.offset(facing);
-                    self.set_moving_piston_sync(
+                    let was_src = pidx < 16 && (pair_dst_was_src_mask & (1u16 << pidx)) != 0;
+                    self.set_moving_piston_sync_inplace(
                         dst_pos,
                         Block::MovingPiston {
                             moved: MovedBlock::from_block(blk),
@@ -9965,17 +10790,21 @@ impl Simulator {
                             extending: true,
                             progress: 0,
                         },
+                        was_src,
                     );
-                    self.insert_moving_owner(dst_pos, pos);
+                    self.insert_moving_entry(dst_pos, pos, true);
                     changed.push(dst_pos);
                 }
                 for (src_pos, iv) in moved_invs.drain(..) {
                     self.moving_inventories.insert(src_pos.offset(facing), iv);
                 }
-                for (src_pos, fstate_opt, bstate_opt, cpow) in moved_bes.drain(..) {
+                for (src_pos, fstate_opt, frecipe_opt, bstate_opt, cpow) in moved_bes.drain(..) {
                     let dst_pos = src_pos.offset(facing);
                     if let Some(fs) = fstate_opt {
                         self.moving_furnace_state.insert(dst_pos, fs);
+                    }
+                    if let Some(fr) = frecipe_opt {
+                        self.moving_furnace_recipe.insert(dst_pos, fr);
                     }
                     if let Some(bs) = bstate_opt {
                         self.moving_brewing_state.insert(dst_pos, bs);
@@ -9989,7 +10818,7 @@ impl Simulator {
                 self.piston_moved_be_buf = moved_bes;
 
                 self.set_piston_extended_fast(pos, true);
-                self.set_moving_piston_sync(
+                self.set_moving_piston_sync_inplace(
                     head_pos,
                     Block::MovingPiston {
                         moved: MovedBlock::PistonHead { facing, sticky },
@@ -9997,8 +10826,9 @@ impl Simulator {
                         extending: true,
                         progress: 0,
                     },
+                    head_was_src,
                 );
-                self.insert_moving_owner(head_pos, pos);
+                self.insert_moving_entry(head_pos, pos, true);
                 self.has_moving_pistons = true;
 
                 if self.record_events {
@@ -10022,13 +10852,17 @@ impl Simulator {
                 self.emit_vibration(pos, VIB_PISTON);
             }
             BlockEvent::PistonRetract(pos) => {
-                let Some(Block::Piston {
-                    facing,
-                    sticky,
-                    extended,
-                }) = self.blocks.get(&pos).cloned()
-                else {
-                    return;
+                let (facing, sticky, extended) = if self.fast_grid_valid {
+                    let c = self.fast_grid.get(pos).copied().unwrap_or(FastCell::AIR);
+                    if c.tag() != FC_PISTON {
+                        return;
+                    }
+                    (c.dir(), c.b0(), c.b1())
+                } else {
+                    match self.blocks.get(&pos) {
+                        Some(&Block::Piston { facing, sticky, extended }) => (facing, sticky, extended),
+                        _ => return,
+                    }
                 };
                 if !extended {
                     return;
@@ -10049,13 +10883,17 @@ impl Simulator {
                 changed.push(pos);
                 changed.push(head_pos);
 
-                let head_moving_progress = match self.blocks.get(&head_pos) {
-                    Some(Block::MovingPiston {
-                        extending: true,
-                        progress,
-                        ..
-                    }) => Some(*progress),
-                    _ => None,
+                let head_moving_progress = if self.has_moving_pistons {
+                    if let Some(me) = self.moving_entries.iter().find(|e| e.pos == head_pos) {
+                        if me.extending { Some(me.progress) } else { None }
+                    } else {
+                        match self.blocks.get(&head_pos) {
+                            Some(Block::MovingPiston { extending: true, progress, .. }) => Some(*progress),
+                            _ => None,
+                        }
+                    }
+                } else {
+                    None
                 };
                 let head_is_moving = head_moving_progress.is_some();
 
@@ -10064,9 +10902,9 @@ impl Simulator {
                 if head_is_moving && self.rules.sticky_piston_spit {
                     let mut owned = [Pos::new(0, 0, 0); 12];
                     let mut owned_len = 0usize;
-                    for &(mpos, owner) in &self.moving_entries {
-                        if owner == pos && mpos != head_pos && owned_len < 12 {
-                            owned[owned_len] = mpos;
+                    for e in &self.moving_entries {
+                        if e.owner == pos && e.pos != head_pos && owned_len < 12 {
+                            owned[owned_len] = e.pos;
                             owned_len += 1;
                         }
                     }
@@ -10120,9 +10958,9 @@ impl Simulator {
                 if head_is_moving && !self.rules.sticky_piston_spit {
                     let mut owned = [Pos::new(0, 0, 0); 12];
                     let mut owned_len = 0usize;
-                    for &(mpos, owner) in &self.moving_entries {
-                        if owner == pos && mpos != head_pos && owned_len < 12 {
-                            owned[owned_len] = mpos;
+                    for e in &self.moving_entries {
+                        if e.owner == pos && e.pos != head_pos && owned_len < 12 {
+                            owned[owned_len] = e.pos;
                             owned_len += 1;
                         }
                     }
@@ -10244,6 +11082,15 @@ impl Simulator {
 
     fn try_sticky_pull(&mut self, pos: Pos, facing: Dir, changed: &mut Vec<Pos>) -> usize {
         let pull_origin = pos.offset_n(facing, 2);
+        if self.fast_grid_valid {
+            let fc = self.fast_grid.get(pull_origin).copied().unwrap_or(FastCell::AIR);
+            if matches!(fc.tag(), FC_AIR | FC_MOVING_PISTON) {
+                return 0;
+            }
+            if fc.tag() != FC_FALLBACK && !fc.is_pullable() {
+                return 0;
+            }
+        }
         let pull_blk = get_block(&self.blocks, pull_origin);
         if !pull_blk.is_pullable_in(self.rules) {
             return 0;
@@ -10391,6 +11238,20 @@ impl Simulator {
         }
         let pull_dir = facing.opposite();
         let (pdx, pdy, pdz) = pull_dir.delta();
+        let track_ent = !self.entities.is_empty();
+        let to_move_slice = structure.to_move();
+        let n_move = to_move_slice.len().min(12);
+        let mut overwritten_src_mask: u16 = 0;
+        let mut dst_was_src_mask: u16 = 0;
+        for i in 0..n_move {
+            let dp = to_move_slice[i].offset(pull_dir);
+            for j in 0..n_move {
+                if to_move_slice[j] == dp {
+                    overwritten_src_mask |= 1u16 << j;
+                    dst_was_src_mask |= 1u16 << i;
+                }
+            }
+        }
         let mut pulled_pairs = std::mem::take(&mut self.piston_moved_buf);
         pulled_pairs.clear();
         let mut pulled_invs = std::mem::take(&mut self.piston_moved_inv_buf);
@@ -10410,8 +11271,18 @@ impl Simulator {
         let mut pull_has_slime_or_honey = false;
         let mut pull_cells = [Pos::new(0, 0, 0); 12];
         let mut pull_cells_len = 0usize;
-        for &mpos in structure.to_move() {
-            if let Some(mut blk) = self.remove_block_sync(mpos) {
+        let mut pair_dst_was_src_mask: u16 = 0;
+        for (mi, &mpos) in to_move_slice.iter().enumerate() {
+            let frecipe = if self.has_furnaces && !self.cached_furnaces.is_empty() {
+                self.cached_furnaces
+                    .iter()
+                    .find(|f| f.pos == mpos)
+                    .map(|f| (f.cached_out, f.recipe_dirty))
+            } else {
+                None
+            };
+            let keep_ph = mi < 12 && (overwritten_src_mask & (1u16 << mi)) != 0;
+            if let Some(mut blk) = self.remove_block_sync_opt(mpos, keep_ph) {
                 if self.has_zero_tick_plants {
                     self.handle_zero_tick_plant_soil_shift(mpos, changed);
                 }
@@ -10427,18 +11298,18 @@ impl Simulator {
                 let fstate = if !self.furnace_state.is_empty() { self.furnace_state.remove(&mpos) } else { None };
                 let bstate = if !self.brewing_state.is_empty() { self.brewing_state.remove(&mpos) } else { None };
                 let cpow = !self.crafter_powered.is_empty() && self.crafter_powered.remove(&mpos);
-                if fstate.is_some() || bstate.is_some() || cpow {
-                    pulled_bes.push((mpos, fstate, bstate, cpow));
+                if fstate.is_some() || frecipe.is_some() || bstate.is_some() || cpow {
+                    pulled_bes.push((mpos, fstate, frecipe, bstate, cpow));
                 }
                 if blk.is_slime_sticky() {
                     pull_has_slime_or_honey = true;
-                    if pull_slime_len < 12 {
+                    if track_ent && pull_slime_len < 12 {
                         pull_slime_dsts[pull_slime_len] = mpos.offset(pull_dir);
                         pull_slime_len += 1;
                     }
                 } else if blk.is_honey_sticky() {
                     pull_has_slime_or_honey = true;
-                    if pull_honey_len < 12 {
+                    if track_ent && pull_honey_len < 12 {
                         pull_honey_srcs[pull_honey_len] = mpos;
                         pull_honey_len += 1;
                     }
@@ -10448,7 +11319,7 @@ impl Simulator {
                         pull_tnt_len += 1;
                     }
                 } else if let Block::Rail { kind, powered, .. } = blk {
-                    if pull_rail_len < 12 {
+                    if track_ent && pull_rail_len < 12 {
                         pull_rail_srcs[pull_rail_len] = mpos;
                         pull_rail_len += 1;
                     }
@@ -10465,9 +11336,13 @@ impl Simulator {
                         props.insert("waterlogged".into(), "false".into());
                     }
                 }
-                if pull_cells_len < 12 {
+                if track_ent && pull_cells_len < 12 {
                     pull_cells[pull_cells_len] = mpos.offset(pull_dir);
                     pull_cells_len += 1;
+                }
+                let pidx = pulled_pairs.len();
+                if mi < 12 && pidx < 16 && (dst_was_src_mask & (1u16 << mi)) != 0 {
+                    pair_dst_was_src_mask |= 1u16 << pidx;
                 }
                 pulled_pairs.push((mpos, blk));
                 changed.push(mpos);
@@ -10708,28 +11583,33 @@ impl Simulator {
             }
         }
         let pulled_count = pulled_pairs.len();
-        for (src_pos, blk) in pulled_pairs.drain(..) {
-            let dst_pos = src_pos.offset(facing.opposite());
-            self.set_moving_piston_sync(
+        for (pidx, (src_pos, blk)) in pulled_pairs.drain(..).enumerate() {
+            let dst_pos = src_pos.offset(pull_dir);
+            let was_src = pidx < 16 && (pair_dst_was_src_mask & (1u16 << pidx)) != 0;
+            self.set_moving_piston_sync_inplace(
                 dst_pos,
                 Block::MovingPiston {
                     moved: MovedBlock::from_block(blk),
-                    facing: facing.opposite(),
+                    facing: pull_dir,
                     extending: false,
                     progress: 0,
                 },
+                was_src,
             );
-            self.insert_moving_owner(dst_pos, pos);
+            self.insert_moving_entry(dst_pos, pos, false);
             self.has_moving_pistons = true;
             changed.push(dst_pos);
         }
         for (src_pos, iv) in pulled_invs.drain(..) {
-            self.moving_inventories.insert(src_pos.offset(facing.opposite()), iv);
+            self.moving_inventories.insert(src_pos.offset(pull_dir), iv);
         }
-        for (src_pos, fstate_opt, bstate_opt, cpow) in pulled_bes.drain(..) {
-            let dst_pos = src_pos.offset(facing.opposite());
+        for (src_pos, fstate_opt, frecipe_opt, bstate_opt, cpow) in pulled_bes.drain(..) {
+            let dst_pos = src_pos.offset(pull_dir);
             if let Some(fs) = fstate_opt {
                 self.moving_furnace_state.insert(dst_pos, fs);
+            }
+            if let Some(fr) = frecipe_opt {
+                self.moving_furnace_recipe.insert(dst_pos, fr);
             }
             if let Some(bs) = bstate_opt {
                 self.moving_brewing_state.insert(dst_pos, bs);
@@ -10763,6 +11643,7 @@ impl Simulator {
         if moved.is_air() {
             if !self.moving_inventories.is_empty() { self.moving_inventories.remove(&mpos); }
             if !self.moving_furnace_state.is_empty() { self.moving_furnace_state.remove(&mpos); }
+            if !self.moving_furnace_recipe.is_empty() { self.moving_furnace_recipe.remove(&mpos); }
             if !self.moving_brewing_state.is_empty() { self.moving_brewing_state.remove(&mpos); }
             if !self.moving_crafter_powered.is_empty() { self.moving_crafter_powered.remove(&mpos); }
         } else {
@@ -10787,8 +11668,17 @@ impl Simulator {
             }
             if let Some((bl, sm)) = new_furn {
                 self.has_furnaces = true;
-                if !self.be_cache_dirty && !self.cached_furnaces.iter().any(|f| f.pos == mpos) {
-                    self.cached_furnaces.push(CachedFurnace { pos: mpos, is_blast: bl, is_smoker: sm, recipe_dirty: true, cached_out: None });
+                let (saved_out, saved_dirty) = self
+                    .moving_furnace_recipe
+                    .remove(&mpos)
+                    .unwrap_or((None, true));
+                if !self.be_cache_dirty {
+                    if let Some(existing) = self.cached_furnaces.iter_mut().find(|f| f.pos == mpos) {
+                        existing.cached_out = saved_out;
+                        existing.recipe_dirty = saved_dirty;
+                    } else {
+                        self.cached_furnaces.push(CachedFurnace { pos: mpos, is_blast: bl, is_smoker: sm, recipe_dirty: saved_dirty, cached_out: saved_out });
+                    }
                 }
                 self.furnaces_need_wake = true;
                 self.all_furnaces_sleeping = false;
@@ -10848,6 +11738,7 @@ impl Simulator {
         if !self.has_moving_pistons
             && self.retracting_pistons.is_empty()
             && self.campfire_state.is_empty()
+            && self.jukebox_state.is_empty()
             && !self.has_hoppers
             && !self.has_furnaces
             && !self.has_brewing_stands
@@ -10871,200 +11762,306 @@ impl Simulator {
         }
 
         if self.has_moving_pistons {
-            let mut moving_positions = std::mem::take(&mut self.moving_positions_buf);
-            moving_positions.clear();
             if !self.moving_entries.is_empty() {
-                for &(p, _) in &self.moving_entries {
-                    moving_positions.push(p);
+                // Wave 17 Perf P0: O(k) progress advance on non-finishing ticks (ZERO copy, ZERO sort, ZERO take_moving_owner)!
+                let mut any_finishing = false;
+                let mut still_moving = false;
+                for me in &mut self.moving_entries {
+                    me.progress += 1;
+                    if me.progress >= finish_threshold {
+                        any_finishing = true;
+                    } else {
+                        still_moving = true;
+                    }
                 }
-                if moving_positions.len() > 1 {
-                    moving_positions.sort_unstable();
+                if !any_finishing {
+                    let track = self.track_dirty;
+                    for i in 0..self.moving_entries.len() {
+                        let mpos = self.moving_entries[i].pos;
+                        let prog = self.moving_entries[i].progress;
+                        if track {
+                            self.note_dirty_before(mpos);
+                        }
+                        if let Some(Block::MovingPiston { progress, .. }) = self.blocks.get_mut(&mpos) {
+                            *progress = prog;
+                        }
+                    }
+                    self.has_moving_pistons = still_moving;
+                } else {
+                    // Split finishing entries out, update non-finishing progress in-place, sort ONLY finishing entries by Pos!
+                    let mut finishing: [(Pos, Pos); 16] = [(Pos::new(0, 0, 0), Pos::new(0, 0, 0)); 16];
+                    let mut fin_len = 0usize;
+                    let mut fin_overflow: Vec<(Pos, Pos)> = Vec::new();
+                    let mut keep_i = 0usize;
+                    while keep_i < self.moving_entries.len() {
+                        if self.moving_entries[keep_i].progress >= finish_threshold {
+                            let me = self.moving_entries.swap_remove(keep_i);
+                            if fin_len < 16 {
+                                finishing[fin_len] = (me.pos, me.owner);
+                                fin_len += 1;
+                            } else {
+                                fin_overflow.push((me.pos, me.owner));
+                            }
+                        } else {
+                            let mpos = self.moving_entries[keep_i].pos;
+                            let prog = self.moving_entries[keep_i].progress;
+                            if self.track_dirty {
+                                self.note_dirty_before(mpos);
+                            }
+                            if let Some(Block::MovingPiston { progress, .. }) = self.blocks.get_mut(&mpos) {
+                                *progress = prog;
+                            }
+                            keep_i += 1;
+                        }
+                    }
+                    let fin_iter_slice: Vec<(Pos, Pos)> = if fin_overflow.is_empty() {
+                        if fin_len > 1 {
+                            finishing[..fin_len].sort_unstable_by_key(|&(p, _)| p);
+                        }
+                        Vec::new()
+                    } else {
+                        let mut all = Vec::with_capacity(fin_len + fin_overflow.len());
+                        all.extend_from_slice(&finishing[..fin_len]);
+                        all.extend(fin_overflow);
+                        all.sort_unstable_by_key(|&(p, _)| p);
+                        all
+                    };
+                    let slice_ref: &[(Pos, Pos)] = if fin_iter_slice.is_empty() {
+                        &finishing[..fin_len]
+                    } else {
+                        &fin_iter_slice[..]
+                    };
+                    for &(mpos, owner_pos) in slice_ref {
+                        self.note_dirty_before(mpos);
+                        let mut removed_air = false;
+                        let mut obs_pulse = false;
+                        let mut aname = String::new();
+                        let mut sync_cell: Option<FastCell> = None;
+                        let mut new_furn: Option<(bool, bool)> = None;
+                        let mut new_brew = false;
+                        let mut needs_rail_phys = false;
+                        let mut needs_be_rebuild = false;
+                        let mut needs_dust = false;
+                        let mut new_simple_rt = false;
+                        let mut new_special_rt = false;
+                        let mut new_slippery = false;
+                        let mut materialized = false;
+                        if let Some(entry) = self.blocks.get_mut(&mpos) {
+                            if matches!(entry, Block::MovingPiston { .. }) {
+                                let prev = std::mem::replace(entry, Block::Air);
+                                if let Block::MovingPiston { moved, .. } = prev {
+                                    let mut moved = moved.into_block();
+                                    if let Block::Observer { powered, .. } = &mut moved {
+                                        if *powered {
+                                            *powered = false;
+                                        } else {
+                                            obs_pulse = true;
+                                        }
+                                    }
+                                    if self.record_trace {
+                                        aname = moved.kind_name();
+                                    }
+                                    if moved.is_air() {
+                                        removed_air = true;
+                                    } else {
+                                        materialized = true;
+                                        if matches!(&moved, Block::Container { .. } | Block::Custom { .. }) {
+                                            new_furn = furnace_kind_flags(&moved);
+                                            new_brew = is_brewing_stand_block(&moved);
+                                        }
+                                        needs_rail_phys = matches!(
+                                            &moved,
+                                            Block::Rail { .. } | Block::PressurePlate { .. } | Block::Tripwire { .. }
+                                        ) || matches!(&moved, Block::Custom { id, .. } if id == "beehive" || id == "bee_nest" || id == "turtle_egg");
+                                        needs_be_rebuild = matches!(&moved, Block::Hopper { .. })
+                                            || (self.has_hoppers && is_be_or_container_block(&moved));
+                                        needs_dust = matches!(&moved, Block::Dust { .. });
+                                        new_simple_rt = is_simple_random_tickable(&moved);
+                                        new_special_rt = matches!(&moved, Block::Custom { id, .. } if id == "cactus" || id == "spawner");
+                                        new_slippery = is_slippery_block(&moved);
+                                        if self.fast_grid_valid {
+                                            sync_cell = Some(FastCell::from_block(&moved, self.rules));
+                                        }
+                                        *entry = moved;
+                                    }
+                                }
+                            }
+                        }
+                        if !removed_air && !materialized {
+                            continue;
+                        }
+                        let owner = Some(owner_pos);
+                        let old_cell = if self.fast_grid_valid {
+                            self.fast_grid.get(mpos).copied().unwrap_or(FastCell::AIR)
+                        } else {
+                            FastCell::AIR
+                        };
+                        let mut arrived_cell = FastCell::AIR;
+                        let (arrived_name, schedule_obs_pulse) = {
+                            if removed_air {
+                                self.blocks.remove(&mpos);
+                                if self.fast_grid_valid {
+                                    self.fast_grid.set_if_in_bounds(mpos, FastCell::AIR);
+                                }
+                                if !self.moving_inventories.is_empty() { self.moving_inventories.remove(&mpos); }
+                                if !self.moving_furnace_state.is_empty() { self.moving_furnace_state.remove(&mpos); }
+                                if !self.moving_furnace_recipe.is_empty() { self.moving_furnace_recipe.remove(&mpos); }
+                                if !self.moving_brewing_state.is_empty() { self.moving_brewing_state.remove(&mpos); }
+                                if !self.moving_crafter_powered.is_empty() { self.moving_crafter_powered.remove(&mpos); }
+                            } else {
+                                self.light_cache_dirty = true;
+                                if new_slippery {
+                                    self.has_slippery_blocks = true;
+                                }
+                                if new_special_rt {
+                                    self.has_random_tickables = true;
+                                    self.rt_cache_dirty = true;
+                                } else if new_simple_rt {
+                                    self.has_random_tickables = true;
+                                    self.rt_cache_insert(mpos);
+                                }
+                                if needs_rail_phys {
+                                    self.rail_cache_dirty = true;
+                                    self.physics_cache_dirty = true;
+                                }
+                                if needs_be_rebuild {
+                                    self.be_cache_dirty = true;
+                                }
+                                if let Some((bl, sm)) = new_furn {
+                                    self.has_furnaces = true;
+                                    let (saved_out, saved_dirty) = self
+                                        .moving_furnace_recipe
+                                        .remove(&mpos)
+                                        .unwrap_or((None, true));
+                                    if !self.be_cache_dirty {
+                                        if let Some(existing) = self.cached_furnaces.iter_mut().find(|f| f.pos == mpos) {
+                                            existing.cached_out = saved_out;
+                                            existing.recipe_dirty = saved_dirty;
+                                        } else {
+                                            self.cached_furnaces.push(CachedFurnace { pos: mpos, is_blast: bl, is_smoker: sm, recipe_dirty: saved_dirty, cached_out: saved_out });
+                                        }
+                                    }
+                                    self.furnaces_need_wake = true;
+                                    self.all_furnaces_sleeping = false;
+                                }
+                                if new_brew {
+                                    self.has_brewing_stands = true;
+                                    if !self.be_cache_dirty && !self.cached_brewing_stands.contains(&mpos) {
+                                        self.cached_brewing_stands.push(mpos);
+                                    }
+                                    self.brewing_need_wake = true;
+                                    self.all_brewing_sleeping = false;
+                                }
+                                if needs_dust {
+                                    self.has_dust = true;
+                                    self.dust_graph_dirty = true;
+                                    self.dust_positions_dirty = true;
+                                }
+                                if self.has_hoppers {
+                                    self.wake_hoppers_if_near(mpos);
+                                }
+                                if let Some(c) = sync_cell {
+                                    arrived_cell = c;
+                                    if c.is_dependent() {
+                                        self.has_dependents = true;
+                                        self.note_dependent_bbox(mpos);
+                                    }
+                                    if !self.fast_grid.set_if_in_bounds(mpos, c) {
+                                        self.fast_grid_valid = false;
+                                        self.dust_graph_dirty = true;
+                                        self.dust_positions_dirty = true;
+                                    }
+                                }
+                                if !self.moving_inventories.is_empty() {
+                                    if let Some(iv) = self.moving_inventories.remove(&mpos) {
+                                        self.inventories.insert(mpos, iv);
+                                    }
+                                }
+                                if !self.moving_furnace_state.is_empty() {
+                                    if let Some(fs) = self.moving_furnace_state.remove(&mpos) {
+                                        self.furnace_state.insert(mpos, fs);
+                                    }
+                                }
+                                if !self.moving_brewing_state.is_empty() {
+                                    if let Some(bs) = self.moving_brewing_state.remove(&mpos) {
+                                        self.brewing_state.insert(mpos, bs);
+                                    }
+                                }
+                                if !self.moving_crafter_powered.is_empty() && self.moving_crafter_powered.remove(&mpos) {
+                                    self.crafter_powered.insert(mpos);
+                                }
+                                if self.has_sponges {
+                                    self.try_dry_wet_sponge_nether(mpos, &mut changed);
+                                    self.try_absorb_sponge(mpos, &mut changed);
+                                }
+                                if self.has_campfires {
+                                    self.sync_campfire_signal_fire(mpos, &mut changed);
+                                }
+                            }
+                            (aname, obs_pulse)
+                        };
+                        if self.has_dust && !needs_dust {
+                            if self.fast_grid_valid {
+                                self.mark_dust_dirty_exact(mpos, old_cell, arrived_cell);
+                            } else {
+                                self.mark_dust_dirty_if_near(mpos);
+                            }
+                        }
+                        if schedule_obs_pulse {
+                            self.schedule_tick_caused(mpos, TickKind::ObserverOn, 2, 0, owner);
+                        }
+                        if self.record_trace {
+                            trace_sim!(self, 
+                                3,
+                                mpos,
+                                "piston_arrive",
+                                format!("{} arrived", arrived_name),
+                                owner.into_iter().collect(),
+                            );
+                        }
+                        changed.push(mpos);
+                    }
+                    self.has_moving_pistons = !self.moving_entries.is_empty();
                 }
             } else {
+                // Fallback for circuits loaded with pre-existing MovingPiston blocks in `blocks` (not via PistonExtend/Retract)
+                let mut moving_positions = std::mem::take(&mut self.moving_positions_buf);
+                moving_positions.clear();
                 moving_positions.extend(
                     self.blocks
                         .iter()
                         .filter_map(|(&p, b)| matches!(b, Block::MovingPiston { .. }).then_some(p)),
                 );
-            }
-
-            let mut still_moving = false;
-            for &mpos in &moving_positions {
-                self.note_dirty_before(mpos);
-                // Fused single `BTreeMap::get_mut` for progress tick + in-place B36 arrival (halves B36 lookups!)
-                let mut removed_air = false;
-                let mut obs_pulse = false;
-                let mut aname = String::new();
-                let mut sync_cell: Option<FastCell> = None;
-                let mut new_furn: Option<(bool, bool)> = None;
-                let mut new_brew = false;
-                let mut needs_rail_phys = false;
-                let mut needs_be_rebuild = false;
-                let mut needs_dust = false;
-                let mut materialized = false;
-                let mut finished = false;
-                if let Some(entry) = self.blocks.get_mut(&mpos) {
-                    if let Block::MovingPiston { progress, .. } = entry {
-                        *progress += 1;
-                        if *progress < finish_threshold {
-                            still_moving = true;
+                let mut still_moving = false;
+                for &mpos in &moving_positions {
+                    self.note_dirty_before(mpos);
+                    let mut finished_blk: Option<Block> = None;
+                    if let Some(entry) = self.blocks.get_mut(&mpos) {
+                        if let Block::MovingPiston { progress, .. } = entry {
+                            *progress += 1;
+                            if *progress < finish_threshold {
+                                still_moving = true;
+                            } else {
+                                let prev = std::mem::replace(entry, Block::Air);
+                                if let Block::MovingPiston { moved, .. } = prev {
+                                    finished_blk = Some(moved.into_block());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(blk) = finished_blk {
+                        if blk.is_air() {
+                            self.remove_block_sync(mpos);
+                            changed.push(mpos);
                         } else {
-                            finished = true;
-                            let prev = std::mem::replace(entry, Block::Air);
-                            if let Block::MovingPiston { moved, .. } = prev {
-                                let mut moved = moved.into_block();
-                                if let Block::Observer { powered, .. } = &mut moved {
-                                    if *powered {
-                                        *powered = false;
-                                    } else {
-                                        obs_pulse = true;
-                                    }
-                                }
-                                if self.record_trace {
-                                    aname = moved.kind_name();
-                                }
-                                if moved.is_air() {
-                                    removed_air = true;
-                                } else {
-                                    materialized = true;
-                                    if matches!(&moved, Block::Container { .. } | Block::Custom { .. }) {
-                                        new_furn = furnace_kind_flags(&moved);
-                                        new_brew = is_brewing_stand_block(&moved);
-                                    }
-                                    needs_rail_phys = matches!(
-                                        &moved,
-                                        Block::Rail { .. } | Block::PressurePlate { .. } | Block::Tripwire { .. }
-                                    ) || matches!(&moved, Block::Custom { id, .. } if id == "beehive" || id == "bee_nest" || id == "turtle_egg");
-                                    needs_be_rebuild = matches!(&moved, Block::Hopper { .. })
-                                        || (self.has_hoppers && is_be_or_container_block(&moved));
-                                    needs_dust = matches!(&moved, Block::Dust { .. });
-                                    if self.fast_grid_valid {
-                                        sync_cell = Some(FastCell::from_block(&moved, self.rules));
-                                    }
-                                    *entry = moved;
-                                }
-                            }
+                            self.materialize_moved_block(mpos, blk, None, &mut changed);
                         }
                     }
                 }
-                if !finished {
-                    continue;
-                }
-                let owner = self.take_moving_owner(mpos);
-                let old_cell = if self.fast_grid_valid {
-                    self.fast_grid.get(mpos).copied().unwrap_or(FastCell::AIR)
-                } else {
-                    FastCell::AIR
-                };
-                let mut arrived_cell = FastCell::AIR;
-                let (arrived_name, schedule_obs_pulse) = {
-                    if removed_air {
-                        self.blocks.remove(&mpos);
-                        if self.fast_grid_valid {
-                            self.fast_grid.set_if_in_bounds(mpos, FastCell::AIR);
-                        }
-                        if !self.moving_inventories.is_empty() { self.moving_inventories.remove(&mpos); }
-                        if !self.moving_furnace_state.is_empty() { self.moving_furnace_state.remove(&mpos); }
-                        if !self.moving_brewing_state.is_empty() { self.moving_brewing_state.remove(&mpos); }
-                        if !self.moving_crafter_powered.is_empty() { self.moving_crafter_powered.remove(&mpos); }
-                    } else if materialized {
-                        self.light_cache_dirty = true;
-                        if needs_rail_phys {
-                            self.rail_cache_dirty = true;
-                            self.physics_cache_dirty = true;
-                        }
-                        if needs_be_rebuild {
-                            self.be_cache_dirty = true;
-                        }
-                        if let Some((bl, sm)) = new_furn {
-                            self.has_furnaces = true;
-                            if !self.be_cache_dirty && !self.cached_furnaces.iter().any(|f| f.pos == mpos) {
-                                self.cached_furnaces.push(CachedFurnace { pos: mpos, is_blast: bl, is_smoker: sm, recipe_dirty: true, cached_out: None });
-                            }
-                            self.furnaces_need_wake = true;
-                            self.all_furnaces_sleeping = false;
-                        }
-                        if new_brew {
-                            self.has_brewing_stands = true;
-                            if !self.be_cache_dirty && !self.cached_brewing_stands.contains(&mpos) {
-                                self.cached_brewing_stands.push(mpos);
-                            }
-                            self.brewing_need_wake = true;
-                            self.all_brewing_sleeping = false;
-                        }
-                        if needs_dust {
-                            self.has_dust = true;
-                            self.dust_graph_dirty = true;
-                            self.dust_positions_dirty = true;
-                        }
-                        if self.has_hoppers {
-                            self.wake_hoppers_if_near(mpos);
-                        }
-                        if let Some(c) = sync_cell {
-                            arrived_cell = c;
-                            if c.is_dependent() {
-                                self.has_dependents = true;
-                            }
-                            if !self.fast_grid.set_if_in_bounds(mpos, c) {
-                                self.fast_grid_valid = false;
-                                self.dust_graph_dirty = true;
-                                self.dust_positions_dirty = true;
-                            }
-                        }
-                        if !self.moving_inventories.is_empty() {
-                            if let Some(iv) = self.moving_inventories.remove(&mpos) {
-                                self.inventories.insert(mpos, iv);
-                            }
-                        }
-                        if !self.moving_furnace_state.is_empty() {
-                            if let Some(fs) = self.moving_furnace_state.remove(&mpos) {
-                                self.furnace_state.insert(mpos, fs);
-                            }
-                        }
-                        if !self.moving_brewing_state.is_empty() {
-                            if let Some(bs) = self.moving_brewing_state.remove(&mpos) {
-                                self.brewing_state.insert(mpos, bs);
-                            }
-                        }
-                        if !self.moving_crafter_powered.is_empty() && self.moving_crafter_powered.remove(&mpos) {
-                            self.crafter_powered.insert(mpos);
-                        }
-                        if self.has_sponges {
-                            self.try_dry_wet_sponge_nether(mpos, &mut changed);
-                            self.try_absorb_sponge(mpos, &mut changed);
-                        }
-                        if self.has_campfires {
-                            self.sync_campfire_signal_fire(mpos, &mut changed);
-                        }
-                    } else {
-                        continue;
-                    }
-                    (aname, obs_pulse)
-                };
-                if self.has_dust && !needs_dust {
-                    if self.fast_grid_valid {
-                        self.mark_dust_dirty_exact(mpos, old_cell, arrived_cell);
-                    } else {
-                        self.mark_dust_dirty_if_near(mpos);
-                    }
-                }
-                if schedule_obs_pulse {
-                    self.schedule_tick_caused(mpos, TickKind::ObserverOn, 2, 0, owner);
-                }
-                if self.record_trace {
-                    trace_sim!(self, 
-                        3,
-                        mpos,
-                        "piston_arrive",
-                        format!("{} arrived", arrived_name),
-                        owner.into_iter().collect(),
-                    );
-                }
-                changed.push(mpos);
+                moving_positions.clear();
+                self.moving_positions_buf = moving_positions;
+                self.has_moving_pistons = still_moving;
             }
-            moving_positions.clear();
-            self.moving_positions_buf = moving_positions;
-            self.has_moving_pistons = still_moving;
         }
 
         if self.be_cache_dirty {
@@ -11276,6 +12273,9 @@ impl Simulator {
                             sync_block_from_inventory(sb, hi);
                         }
                         if dst_bs_changed {
+                            if matches!(self.blocks.get(&dst), Some(Block::Custom { id, .. }) if id == "jukebox") {
+                                self.start_jukebox_if_needed(dst, &pick.item);
+                            }
                             self.sync_fast_cell_at(dst);
                             changed.push(dst);
                         }
@@ -11450,7 +12450,9 @@ impl Simulator {
                 // 2. PULL 1 item from container directly ABOVE `hpos` (ZERO Block::Custom clone!)
                 let mut pulled = false;
                 let above_chest_blocked = h.above_is_chest && is_chest_blocked(&self.blocks, above, self.rules);
-                if !above_chest_blocked && h.above_slots > 0 && self.inventories.contains_key(&above) {
+                let above_jukebox_playing = h.above_is_jukebox
+                    && self.jukebox_state.get(&above).copied().unwrap_or(0) > 0;
+                if !above_chest_blocked && !above_jukebox_playing && h.above_slots > 0 && self.inventories.contains_key(&above) {
                     if !self.inventories.contains_key(&hpos) {
                         self.inventories.insert(hpos, Inventory::new(5));
                     }
@@ -12179,6 +13181,45 @@ impl Simulator {
             }
         }
 
+        // Phase 3f (Wave 17 Gap #7): Jukebox real song-duration countdown (`ticks_left -> 0`: playing=false, power 15->0, unlock Hopper!)
+        if !self.jukebox_state.is_empty() {
+            let mut finished_jukes: Vec<Pos> = Vec::new();
+            for (&jpos, rem) in &mut self.jukebox_state {
+                let exists_playing = matches!(
+                    self.blocks.get(&jpos),
+                    Some(Block::Custom { id, props, .. })
+                        if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true")
+                );
+                if !exists_playing {
+                    finished_jukes.push(jpos);
+                    continue;
+                }
+                if *rem > 0 {
+                    *rem -= 1;
+                }
+                if *rem == 0 {
+                    finished_jukes.push(jpos);
+                }
+            }
+            for jpos in finished_jukes {
+                self.jukebox_state.remove(&jpos);
+                if let Some(Block::Custom { id, props: _, .. }) = self.blocks.get_mut(&jpos) {
+                    if id == "jukebox" {
+                        self.note_dirty_before(jpos);
+                        if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&jpos) {
+                            props.insert("playing".into(), "false".into());
+                        }
+                        self.sync_fast_cell_at(jpos);
+                        changed.push(jpos);
+                        if self.has_hoppers {
+                            self.wake_hoppers_if_near(jpos);
+                        }
+                        trace_sim!(self, 3, jpos, "jukebox", "song finished (playing=false)", vec![]);
+                    }
+                }
+            }
+        }
+
         if !changed.is_empty() {
             self.pop_unsupported_dependents(&mut changed);
             self.propagate_instant(&changed, true);
@@ -12199,8 +13240,21 @@ impl Simulator {
         if !self.has_dependents {
             return;
         }
-        let mut stack_check = [Pos::new(0, 0, 0); 128];
-        let mut n_stack = 0usize;
+        // Wave 17 Perf P1: O(k) bounding-box guard skips 95%+ of piston strokes when flying machine is away from stationary levers/torches!
+        if let Some((dmin, dmax)) = self.dependent_bbox {
+            if !changed.iter().any(|p| {
+                p.x >= dmin.x
+                    && p.x <= dmax.x
+                    && p.y >= dmin.y
+                    && p.y <= dmax.y
+                    && p.z >= dmin.z
+                    && p.z <= dmax.z
+            }) {
+                return;
+            }
+        }
+        let mut check_buf = std::mem::take(&mut self.dep_check_buf);
+        check_buf.clear();
         let mut heap_check: Option<FastSet<Pos>> = None;
         let fg_valid = self.fast_grid_valid;
         if fg_valid {
@@ -12208,13 +13262,12 @@ impl Simulator {
                 let mut add_dep_pos = |p: Pos| {
                     if let Some(ref mut set) = heap_check {
                         set.insert(p);
-                    } else if !stack_check[..n_stack].contains(&p) {
-                        if n_stack < 128 {
-                            stack_check[n_stack] = p;
-                            n_stack += 1;
+                    } else if !check_buf.contains(&p) {
+                        if check_buf.len() < 128 {
+                            check_buf.push(p);
                         } else {
                             let mut set = fast_set();
-                            for &ep in &stack_check[..n_stack] {
+                            for &ep in &check_buf {
                                 set.insert(ep);
                             }
                             set.insert(p);
@@ -12245,15 +13298,15 @@ impl Simulator {
                     }
                 }
             }
-            if n_stack == 0 && heap_check.is_none() {
+            if check_buf.is_empty() && heap_check.is_none() {
+                self.dep_check_buf = check_buf;
                 return;
             }
         } else if changed.len() <= 16 {
             for &cpos in changed.iter() {
                 let mut add_u = |p: Pos| {
-                    if n_stack < 128 && !stack_check[..n_stack].contains(&p) {
-                        stack_check[n_stack] = p;
-                        n_stack += 1;
+                    if check_buf.len() < 128 && !check_buf.contains(&p) {
+                        check_buf.push(p);
                     }
                 };
                 add_u(cpos);
@@ -12310,12 +13363,14 @@ impl Simulator {
                 }
             }
         } else {
-            for &pos in &stack_check[..n_stack] {
+            for &pos in &check_buf {
                 if check_one(pos, &self.fast_grid, fg_valid, &self.blocks, self.rules) {
                     popped.push(pos);
                 }
             }
         }
+        check_buf.clear();
+        self.dep_check_buf = check_buf;
         if !popped.is_empty() && self.has_dust {
             self.dust_graph_dirty = true;
         }
@@ -12586,15 +13641,20 @@ impl Simulator {
                 }
             }
 
-            self.scratch.clear_targets();
+            self.scratch.clear_targets_idx();
             if self.record_trace {
                 self.scratch.cause_map.clear();
             }
-            let view = FastBlockView::new_with_dust(&self.fast_grid, &self.blocks, self.fast_grid_valid, self.has_dust, self.rules);
+            let fg_v = self.fast_grid_valid;
+            let view = FastBlockView::new_with_dust(&self.fast_grid, &self.blocks, fg_v, self.has_dust, self.rules);
             for &cpos in &newly_changed {
-                let c_cell = view.cell(cpos);
+                let c_idx_opt = if fg_v { self.fast_grid.index_of(cpos) } else { None };
+                let c_cell = match c_idx_opt {
+                    Some(ci) => self.fast_grid.get_idx_copy(ci),
+                    None => view.cell(cpos),
+                };
                 if c_cell.is_reactive() {
-                    self.scratch.mark_target(cpos);
+                    self.scratch.mark_target_idx(cpos, c_idx_opt.map_or(u32::MAX, |i| i as u32));
                     if self.record_trace {
                         self.scratch.cause_map.entry(cpos).or_insert(cpos);
                     }
@@ -12632,7 +13692,7 @@ impl Simulator {
                         && matches!(get_block(&self.blocks, cpos), Block::Custom { id, .. } if id == "tripwire_hook"));
                 let c_is_air = c_tag == FC_AIR;
 
-                if self.fast_grid_valid {
+                if fg_v {
                     if let Some((cidx, deltas)) = self.fast_grid.interior_idx(cpos, 2) {
                         const UPDATE_DIR_IDX: [(Dir, usize); 6] = [
                             (Dir::West, 3),
@@ -12648,7 +13708,7 @@ impl Simulator {
                             let n1_cell = cells[n1_idx];
                             if n1_cell.is_reactive() {
                                 let n1 = cpos.offset(d1);
-                                self.scratch.mark_target(n1);
+                                self.scratch.mark_target_idx(n1, n1_idx as u32);
                                 if self.record_trace {
                                     self.scratch.cause_map.entry(n1).or_insert(cpos);
                                 }
@@ -12665,10 +13725,11 @@ impl Simulator {
                             if cascade_through_cond || diode_obs_out == Some(d1) {
                                 let n1 = cpos.offset(d1);
                                 for &(d2, ui2) in &UPDATE_DIR_IDX {
-                                    let n2_cell = cells[(n1_idx as isize + deltas[ui2]) as usize];
+                                    let n2_idx = (n1_idx as isize + deltas[ui2]) as usize;
+                                    let n2_cell = cells[n2_idx];
                                     if n2_cell.is_reactive() {
                                         let n2 = n1.offset(d2);
-                                        self.scratch.mark_target(n2);
+                                        self.scratch.mark_target_idx(n2, n2_idx as u32);
                                         if self.record_trace {
                                             self.scratch.cause_map.entry(n2).or_insert(cpos);
                                         }
@@ -12677,9 +13738,10 @@ impl Simulator {
                             } else if cascade_through_air && self.has_qc_blocks {
                                 let n1 = cpos.offset(d1);
                                 for &(d2, ui2) in &UPDATE_DIR_IDX {
-                                    if cells[(n1_idx as isize + deltas[ui2]) as usize].is_qc_block() {
+                                    let n2_idx = (n1_idx as isize + deltas[ui2]) as usize;
+                                    if cells[n2_idx].is_qc_block() {
                                         let n2 = n1.offset(d2);
-                                        self.scratch.mark_target(n2);
+                                        self.scratch.mark_target_idx(n2, n2_idx as u32);
                                         if self.record_trace {
                                             self.scratch.cause_map.entry(n2).or_insert(cpos);
                                         }
@@ -12688,7 +13750,8 @@ impl Simulator {
                             } else if n1_is_cond && (self.pos_near_comparators(cpos) || c_is_air) {
                                 let n1 = cpos.offset(d1);
                                 for &(d2, ui2) in &UPDATE_DIR_IDX {
-                                    let n2_cell = cells[(n1_idx as isize + deltas[ui2]) as usize];
+                                    let n2_idx = (n1_idx as isize + deltas[ui2]) as usize;
+                                    let n2_cell = cells[n2_idx];
                                     let should_mark = if n2_cell.tag() == FC_COMPARATOR {
                                         true
                                     } else if c_is_air {
@@ -12698,7 +13761,7 @@ impl Simulator {
                                     };
                                     if should_mark {
                                         let n2 = n1.offset(d2);
-                                        self.scratch.mark_target(n2);
+                                        self.scratch.mark_target_idx(n2, n2_idx as u32);
                                         if self.record_trace {
                                             self.scratch.cause_map.entry(n2).or_insert(cpos);
                                         }
@@ -12709,9 +13772,10 @@ impl Simulator {
                             {
                                 let n1 = cpos.offset(d1);
                                 for &(d2, ui2) in &UPDATE_DIR_IDX {
-                                    if cells[(n1_idx as isize + deltas[ui2]) as usize].tag() == FC_TORCH {
+                                    let n2_idx = (n1_idx as isize + deltas[ui2]) as usize;
+                                    if cells[n2_idx].tag() == FC_TORCH {
                                         let n2 = n1.offset(d2);
-                                        self.scratch.mark_target(n2);
+                                        self.scratch.mark_target_idx(n2, n2_idx as u32);
                                         if self.record_trace {
                                             self.scratch.cause_map.entry(n2).or_insert(cpos);
                                         }
@@ -12725,9 +13789,13 @@ impl Simulator {
 
                 for d1 in Dir::UPDATE_ORDER {
                     let n1 = cpos.offset(d1);
-                    let n1_cell = view.cell(n1);
+                    let n1_idx = if fg_v { self.fast_grid.index_of(n1) } else { None };
+                    let n1_cell = match n1_idx {
+                        Some(i) => self.fast_grid.get_idx_copy(i),
+                        None => view.cell(n1),
+                    };
                     if n1_cell.is_reactive() {
-                        self.scratch.mark_target(n1);
+                        self.scratch.mark_target_idx(n1, n1_idx.map_or(u32::MAX, |i| i as u32));
                         if self.record_trace {
                             self.scratch.cause_map.entry(n1).or_insert(cpos);
                         }
@@ -12744,9 +13812,13 @@ impl Simulator {
                     if cascade_through_cond || diode_obs_out == Some(d1) {
                         for d2 in Dir::UPDATE_ORDER {
                             let n2 = n1.offset(d2);
-                            let n2_cell = view.cell(n2);
+                            let n2_idx = if fg_v { self.fast_grid.index_of(n2) } else { None };
+                            let n2_cell = match n2_idx {
+                                Some(i) => self.fast_grid.get_idx_copy(i),
+                                None => view.cell(n2),
+                            };
                             if n2_cell.is_reactive() {
-                                self.scratch.mark_target(n2);
+                                self.scratch.mark_target_idx(n2, n2_idx.map_or(u32::MAX, |i| i as u32));
                                 if self.record_trace {
                                     self.scratch.cause_map.entry(n2).or_insert(cpos);
                                 }
@@ -12756,8 +13828,13 @@ impl Simulator {
                         // Redstone Dust sends Manhattan distance-2 neighbor updates across Air to ALL 6 neighbors of n1!
                         for d2 in Dir::UPDATE_ORDER {
                             let n2 = n1.offset(d2);
-                            if view.cell(n2).is_qc_block() {
-                                self.scratch.mark_target(n2);
+                            let n2_idx = if fg_v { self.fast_grid.index_of(n2) } else { None };
+                            let n2_cell = match n2_idx {
+                                Some(i) => self.fast_grid.get_idx_copy(i),
+                                None => view.cell(n2),
+                            };
+                            if n2_cell.is_qc_block() {
+                                self.scratch.mark_target_idx(n2, n2_idx.map_or(u32::MAX, |i| i as u32));
                                 if self.record_trace {
                                     self.scratch.cause_map.entry(n2).or_insert(cpos);
                                 }
@@ -12768,7 +13845,11 @@ impl Simulator {
                         // When a block was removed (`c_is_air`), also notify non-QC reactive blocks around `n1` without breaking BUDs!
                         for d2 in Dir::UPDATE_ORDER {
                             let n2 = n1.offset(d2);
-                            let n2_cell = view.cell(n2);
+                            let n2_idx = if fg_v { self.fast_grid.index_of(n2) } else { None };
+                            let n2_cell = match n2_idx {
+                                Some(i) => self.fast_grid.get_idx_copy(i),
+                                None => view.cell(n2),
+                            };
                             let should_mark = if n2_cell.tag() == FC_COMPARATOR {
                                 true
                             } else if c_is_air {
@@ -12777,7 +13858,7 @@ impl Simulator {
                                 false
                             };
                             if should_mark {
-                                self.scratch.mark_target(n2);
+                                self.scratch.mark_target_idx(n2, n2_idx.map_or(u32::MAX, |i| i as u32));
                                 if self.record_trace {
                                     self.scratch.cause_map.entry(n2).or_insert(cpos);
                                 }
@@ -12789,8 +13870,13 @@ impl Simulator {
                         // Bedrock soft-inversion: Torches attached to a Piston whose power changed!
                         for d2 in Dir::UPDATE_ORDER {
                             let n2 = n1.offset(d2);
-                            if view.cell(n2).tag() == FC_TORCH {
-                                self.scratch.mark_target(n2);
+                            let n2_idx = if fg_v { self.fast_grid.index_of(n2) } else { None };
+                            let n2_cell = match n2_idx {
+                                Some(i) => self.fast_grid.get_idx_copy(i),
+                                None => view.cell(n2),
+                            };
+                            if n2_cell.tag() == FC_TORCH {
+                                self.scratch.mark_target_idx(n2, n2_idx.map_or(u32::MAX, |i| i as u32));
                                 if self.record_trace {
                                     self.scratch.cause_map.entry(n2).or_insert(cpos);
                                 }
@@ -12810,7 +13896,7 @@ impl Simulator {
                 None
             };
             newly_changed.clear();
-            let mut sorted_targets = std::mem::take(&mut self.scratch.sorted_targets);
+            let mut sorted_targets_idx = std::mem::take(&mut self.scratch.sorted_targets_idx);
             if let Some(orig) = exp_origin {
                 // Exact Mojang Java 1.21.2+ `ExperimentalRedstoneWireEvaluator` / `Orientation.getDirections`:
                 // rotationally symmetric orientation-relative order:
@@ -12823,7 +13909,7 @@ impl Simulator {
                     _ => (0, -1),
                 };
                 let (rx, rz) = (-fz, fx); // Right unit vector in XZ plane (Left = -Right)
-                sorted_targets.sort_unstable_by_key(|&p| {
+                sorted_targets_idx.sort_unstable_by_key(|&(p, _)| {
                     let dist = p.manhattan(orig);
                     let dx = p.x - orig.x;
                     let dy = p.y - orig.y;
@@ -12877,9 +13963,13 @@ impl Simulator {
                 Other,
             }
 
-            for &tpos in &sorted_targets {
+            for &(tpos, tidx) in &sorted_targets_idx {
                 let snap = if self.fast_grid_valid {
-                    let c = self.fast_grid.get(tpos).copied().unwrap_or(FastCell::AIR);
+                    let c = if tidx != u32::MAX {
+                        self.fast_grid.get_idx_copy(tidx as usize)
+                    } else {
+                        self.fast_grid.get(tpos).copied().unwrap_or(FastCell::AIR)
+                    };
                     match c.tag() {
                         FC_AIR => continue,
                         FC_TNT => ReactiveSnap::Tnt,
@@ -13636,7 +14726,7 @@ impl Simulator {
                     ReactiveSnap::Other => {}
                 }
             }
-            self.scratch.sorted_targets = sorted_targets;
+            self.scratch.sorted_targets_idx = sorted_targets_idx;
             if newly_changed.is_empty() && !self.dust_graph_dirty && !self.rail_cache_dirty {
                 break;
             }
@@ -14978,6 +16068,18 @@ impl Simulator {
     /// Equip a helmet / boots / carved_pumpkin / head / skull / armor piece onto a Mob or ArmorStand.
     /// Returns `(helmet, helmet_durability, armor, boots, leather_armor_pieces)`.
     pub fn equip_mob(&mut self, entity_id: u32, item: &str) -> Result<(Option<String>, u16, f32, Option<String>, u8), String> {
+        let (h, hd, a, b, l, _, _) = self.equip_mob_ex(entity_id, item, None)?;
+        Ok((h, hd, a, b, l))
+    }
+
+    /// Wave 17 Extended `equip_mob`: supports `frost_walker_level` (`0|1|2`, or `"frost_walker_1_boots"`/`"frost_walker_2_boots"`),
+    /// tracks `gold_armor_pieces`, and returns `(helmet, helmet_durability, armor, boots, leather_armor_pieces, gold_armor_pieces, frost_walker_level)`.
+    pub fn equip_mob_ex(
+        &mut self,
+        entity_id: u32,
+        item: &str,
+        frost_walker_level: Option<u8>,
+    ) -> Result<(Option<String>, u16, f32, Option<String>, u8, u8, u8), String> {
         let exists = self.entities.iter().any(|e| {
             e.alive
                 && e.id == entity_id
@@ -15018,8 +16120,27 @@ impl Simulator {
             meta.boots = Some(s.to_string());
             self.entity_meta_flags |= EM_HAS_STATUS;
         }
+        let inferred_fw = if let Some(lvl) = frost_walker_level {
+            Some(lvl.min(2))
+        } else if s.contains("frost_walker_2") {
+            Some(2)
+        } else if s.contains("frost_walker_1") || s.contains("frost_walker") {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(fw) = inferred_fw {
+            meta.frost_walker_level = fw;
+            if fw > 0 {
+                self.entity_meta_flags |= EM_HAS_STATUS;
+            }
+        }
         if s.starts_with("leather_") {
             meta.leather_armor_pieces = meta.leather_armor_pieces.saturating_add(1).min(4);
+            self.entity_meta_flags |= EM_HAS_STATUS;
+        }
+        if s.starts_with("golden_") {
+            meta.gold_armor_pieces = meta.gold_armor_pieces.saturating_add(1).min(4);
             self.entity_meta_flags |= EM_HAS_STATUS;
         }
         let m_out = (
@@ -15028,8 +16149,263 @@ impl Simulator {
             meta.armor,
             meta.boots.clone(),
             meta.leather_armor_pieces,
+            meta.gold_armor_pieces,
+            meta.frost_walker_level,
         );
         Ok(m_out)
+    }
+
+    /// Wave 17 Gap #1: Apply a Spawn Egg to a `spawner` block at `pos`, updating `props["mob"]`,
+    /// resetting `spawner_delay[pos]` to `delay.unwrap_or(20)`, and syncing `cached_spawners`.
+    pub fn set_spawner_mob(&mut self, pos: Pos, mob: &str, delay: Option<u16>) -> Result<(String, u16), String> {
+        let is_spawner = matches!(self.blocks.get(&pos), Some(Block::Custom { id, .. }) if id == "spawner");
+        if !is_spawner {
+            return Err(format!("No spawner block at {}", pos));
+        }
+        let clean = mob
+            .strip_prefix("minecraft:")
+            .unwrap_or(mob)
+            .strip_suffix("_spawn_egg")
+            .unwrap_or(mob.strip_prefix("minecraft:").unwrap_or(mob))
+            .to_ascii_lowercase();
+        let Some(mk) = MobKind::from_str(&clean) else {
+            return Err(format!("Unknown mob kind '{}'", mob));
+        };
+        let canonical = mk.as_str().to_string();
+        let dly = delay.unwrap_or(20);
+        self.note_dirty_before(pos);
+        if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&pos) {
+            props.insert("mob".into(), canonical.clone());
+            props.insert("delay".into(), dly.to_string());
+        }
+        self.spawner_delay.insert(pos, dly);
+        self.has_random_tickables = true;
+        if let Some(entry) = self.cached_spawners.iter_mut().find(|(p, _)| *p == pos) {
+            entry.1 = canonical.clone();
+        } else {
+            self.cached_spawners.push((pos, canonical.clone()));
+        }
+        self.sync_fast_cell_at(pos);
+        self.propagate_instant(&[pos], true);
+        self.emit_vibration(pos, VIB_BLOCK_CHANGE);
+        Ok((canonical, dly))
+    }
+
+    /// Wave 17 Gap #6: Axe right-click on any copper block (incl. native `Block::CopperBulb` & `ContainerKind::CopperChest`):
+    /// strips `waxed_` first; if unwaxed and `stage > 0`, decrements oxidation 1 stage, fires Observers & `VIB_BLOCK_CHANGE`!
+    pub fn scrape_copper(&mut self, pos: Pos) -> Result<(&'static str, String, String, u8, bool), String> {
+        let Some(cur_blk) = self.blocks.get(&pos).cloned() else {
+            return Err(format!("No block at {}", pos));
+        };
+        let old_name = match &cur_blk {
+            Block::CopperBulb { .. } => "copper_bulb".to_string(),
+            Block::Container { kind: ContainerKind::CopperChest, .. } => "copper_chest".to_string(),
+            Block::Custom { id, .. } => id.clone(),
+            _ => return Err(format!("Block at {} is not a copper block", pos)),
+        };
+        let is_copper = matches!(
+            cur_blk,
+            Block::CopperBulb { .. }
+                | Block::Container { kind: ContainerKind::CopperChest, .. }
+        ) || matches!(&cur_blk, Block::Custom { id, .. } if id.contains("copper") || id == "lightning_rod" || id.ends_with("_lightning_rod"));
+        if !is_copper {
+            return Err(format!("Block '{}' at {} is not a copper block", old_name, pos));
+        }
+        let stage_of = |name: &str| -> u8 {
+            let u = name.strip_prefix("waxed_").unwrap_or(name);
+            if u.starts_with("oxidized_") {
+                3
+            } else if u.starts_with("weathered_") {
+                2
+            } else if u.starts_with("exposed_") {
+                1
+            } else {
+                0
+            }
+        };
+        if let Block::Custom { ref id, ref props, .. } = cur_blk {
+            if let Some(unwaxed_id) = id.strip_prefix("waxed_") {
+                let new_blk = if unwaxed_id == "copper_bulb" {
+                    Block::CopperBulb {
+                        lit: props.get("lit").map(String::as_str) == Some("true"),
+                        powered: props.get("powered").map(String::as_str) == Some("true"),
+                    }
+                } else {
+                    Block::custom(unwaxed_id.to_string(), props.clone())
+                };
+                let new_name = unwaxed_id.to_string();
+                let st = stage_of(&new_name);
+                self.set_block_sync(pos, new_blk);
+                self.has_random_tickables = true;
+                self.light_cache_dirty = true;
+                self.propagate_instant(&[pos], true);
+                self.emit_vibration(pos, VIB_BLOCK_CHANGE);
+                return Ok(("unwaxed", old_name, new_name, st, false));
+            }
+            if let Some(mut scraped) = Self::deoxidize_copper_block(&cur_blk, false) {
+                let new_name = match &scraped {
+                    Block::Custom { id: nid, .. } => nid.clone(),
+                    _ => old_name.clone(),
+                };
+                if new_name == "copper_bulb" {
+                    scraped = Block::CopperBulb {
+                        lit: props.get("lit").map(String::as_str) == Some("true"),
+                        powered: props.get("powered").map(String::as_str) == Some("true"),
+                    };
+                }
+                let st = stage_of(&new_name);
+                self.set_block_sync(pos, scraped);
+                self.has_random_tickables = true;
+                self.light_cache_dirty = true;
+                self.propagate_instant(&[pos], true);
+                self.emit_vibration(pos, VIB_BLOCK_CHANGE);
+                return Ok(("scraped", old_name, new_name, st, false));
+            }
+        }
+        Ok(("noop", old_name.clone(), old_name, 0, false))
+    }
+
+    /// Wave 17 Gap #9: Brush an adult `Armadillo` to immediately drop `1x armadillo_scute`,
+    /// deducting `16` brush durability on Java vs `13` on Bedrock (`rules.brush_armadillo_durability`).
+    pub fn brush_armadillo(
+        &mut self,
+        entity_id: u32,
+        brush_durability: u16,
+    ) -> Result<(bool, u8, u16, Option<u32>, bool), String> {
+        let Some(ent) = self.entities.iter().find(|e| e.alive && e.id == entity_id) else {
+            return Err(format!("No alive entity with id {}", entity_id));
+        };
+        let (epos, baby) = match ent.kind {
+            EntityKind::Mob { mob_type: MobKind::Armadillo, baby, .. } => (ent.pos, baby),
+            _ => return Err(format!("Entity {} is not an Armadillo", entity_id)),
+        };
+        if baby {
+            return Err("Baby Armadillo cannot be brushed for scutes".into());
+        }
+        let rolled = self.entity_meta.get(&entity_id).map(|m| m.armadillo_rolled).unwrap_or(false);
+        let cost = self.rules.brush_armadillo_durability;
+        let remaining = brush_durability.saturating_sub(cost as u16);
+        let iid = self.next_entity_id;
+        self.next_entity_id += 1;
+        self.entities.push(Entity {
+            id: iid,
+            pos: [epos[0], epos[1] + 0.35, epos[2]],
+            vel: [0.0, 0.12, 0.0],
+            kind: EntityKind::Item {
+                name: "armadillo_scute".into(),
+                count: 1,
+            },
+            age: 0,
+            on_ground: false,
+            alive: true,
+        });
+        self.entity_presence_mask |= EPM_ITEM;
+        let bp = Pos::new(epos[0].floor() as i32, epos[1].floor() as i32, epos[2].floor() as i32);
+        self.emit_vibration(bp, VIB_SHEAR);
+        Ok((true, cost, remaining, Some(iid), rolled))
+    }
+
+    /// Wave 17 Gap #10: Reflect an alive `ProjectileKind::LargeFireball` along normalized `dir`
+    /// (default: aim toward `fireball_source_id` Ghast or exact `-vel` at `0.6 blk/GT`) and set `fireball_reflected = true`.
+    pub fn reflect_fireball(&mut self, entity_id: u32, dir: Option<[f64; 3]>) -> Result<([f64; 3], bool), String> {
+        let Some(fi) = self.entities.iter().position(|e| {
+            e.alive
+                && e.id == entity_id
+                && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. })
+        }) else {
+            return Err(format!("No alive LargeFireball entity with id {}", entity_id));
+        };
+        let fpos = self.entities[fi].pos;
+        let cur_vel = self.entities[fi].vel;
+        let src_id = self.entity_meta.get(&entity_id).and_then(|m| m.fireball_source_id);
+        let raw_dir = if let Some(d) = dir {
+            d
+        } else if let Some(sid) = src_id {
+            if let Some(src_ent) = self.entities.iter().find(|e| e.alive && e.id == sid) {
+                [
+                    src_ent.pos[0] - fpos[0],
+                    (src_ent.pos[1] + 2.0) - fpos[1],
+                    src_ent.pos[2] - fpos[2],
+                ]
+            } else {
+                [-cur_vel[0], -cur_vel[1], -cur_vel[2]]
+            }
+        } else {
+            [-cur_vel[0], -cur_vel[1], -cur_vel[2]]
+        };
+        let len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+        let new_vel = if len > 1e-6 {
+            [raw_dir[0] / len * 0.6, raw_dir[1] / len * 0.6, raw_dir[2] / len * 0.6]
+        } else {
+            [0.6, 0.0, 0.0]
+        };
+        self.entities[fi].vel = new_vel;
+        self.entity_meta.entry(entity_id).or_default().fireball_reflected = true;
+        self.entity_meta_flags |= EM_HAS_STATUS;
+        Ok((new_vel, true))
+    }
+
+    /// Wave 17 Gap #8: Trigger Mojang `PiglinAi.angerNearbyPiglins` for `"open_container"` or `"mine_gold"` at `pos`!
+    /// Sets `piglin_angry_ticks = 600` on ALL adult `Piglin`s within 16 blocks regardless of `gold_armor_pieces`.
+    pub fn trigger_piglin_provocation(&mut self, pos: Pos, action: &str) -> Result<Vec<u32>, String> {
+        let blk = get_block(&self.blocks, pos);
+        let valid = match action {
+            "open_container" => matches!(
+                blk,
+                Block::Container {
+                    kind: ContainerKind::Chest
+                        | ContainerKind::CopperChest
+                        | ContainerKind::Barrel
+                        | ContainerKind::ShulkerBox,
+                    ..
+                }
+            ) || matches!(
+                blk,
+                Block::Custom { id, .. }
+                    if matches!(
+                        id.as_str(),
+                        "chest" | "trapped_chest" | "barrel" | "shulker_box" | "ender_chest" | "copper_chest"
+                    ) || id.ends_with("_shulker_box")
+                        || id.ends_with("_copper_chest")
+            ),
+            "mine_gold" => matches!(
+                blk,
+                Block::Custom { id, .. }
+                    if matches!(
+                        id.as_str(),
+                        "gold_ore"
+                            | "deepslate_gold_ore"
+                            | "nether_gold_ore"
+                            | "gilded_blackstone"
+                            | "gold_block"
+                            | "raw_gold_block"
+                    )
+            ),
+            _ => return Err(format!("Unknown piglin trigger action '{}' (expected 'open_container' or 'mine_gold')", action)),
+        };
+        if !valid {
+            return Err(format!("Block at {} is not valid for piglin trigger '{}'", pos, action));
+        }
+        let pc = pos.center();
+        let mut angered = Vec::new();
+        for e in &self.entities {
+            if !e.alive {
+                continue;
+            }
+            if let EntityKind::Mob { mob_type: MobKind::Piglin, baby: false, .. } = e.kind {
+                let dx = e.pos[0] - pc[0];
+                let dy = e.pos[1] - pc[1];
+                let dz = e.pos[2] - pc[2];
+                if dx * dx + dy * dy + dz * dz <= 256.0 {
+                    angered.push(e.id);
+                }
+            }
+        }
+        for &pid in &angered {
+            self.entity_meta.entry(pid).or_default().piglin_angry_ticks = 600;
+            self.entity_meta_flags |= EM_HAS_STATUS;
+        }
+        Ok(angered)
     }
 
     /// Wave 16 Gap 2: Compute vanilla Campfire smoke plume height (`0` unlit, `10` normal, `24` hay_block `signal_fire`).
@@ -15391,13 +16767,30 @@ impl Simulator {
         } else {
             0.0
         };
-        let dmg = amount.max(0.0);
+        let mut dmg = amount.max(0.0);
+        if mob_type == MobKind::Armadillo
+            && self.entity_meta.get(&entity_id).map(|m| m.armadillo_rolled).unwrap_or(false)
+        {
+            dmg = armadillo_shell_damage(dmg);
+        }
         let mut died = false;
         if let EntityKind::Mob { health, hurt_cooldown, .. } = &mut self.entities[idx].kind {
             *health -= dmg;
             *hurt_cooldown = 10;
             if *health <= 0.0 {
                 died = true;
+            }
+        }
+        if !died {
+            if mob_type == MobKind::Armadillo && amount > 0.0 {
+                let meta = self.entity_meta.entry(entity_id).or_default();
+                meta.armadillo_rolled = true;
+                meta.armadillo_unroll_timer = 80;
+                self.entity_meta_flags |= EM_HAS_STATUS;
+            } else if mob_type == MobKind::Silverfish && amount > 0.0 {
+                let meta = self.entity_meta.entry(entity_id).or_default();
+                meta.silverfish_call_ticks = 20;
+                self.entity_meta_flags |= EM_HAS_STATUS;
             }
         }
         if died {

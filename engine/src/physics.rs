@@ -7,7 +7,7 @@ use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 use crate::world_logic::{
     compute_light_grid_with_water_opacity, crop_growth_speed, is_farmland_hydrated,
-    is_spawnable_surface, sky_darken_for_time, spawn_classes_at, Dimension, Weather,
+    is_spawnable_surface, sky_darken_for_time, Dimension, Weather,
     WorldEnvironment,
 };
 
@@ -58,6 +58,7 @@ pub const VIB_PISTON: u8 = 10; // piston extend (block_activate)
 pub const VIB_BLOCK_CHANGE: u8 = 11; // lectern, composter, cauldron, chiseled bookshelf, bell
 pub const VIB_BLOCK_DESTROY: u8 = 12; // block_destroy, fluid_pickup
 pub const VIB_BLOCK_PLACE: u8 = 13; // block_place, fluid_place
+pub const VIB_ENTITY_PLACE: u8 = 13; // entity_place (spawner, armor stand, boat, minecart)
 pub const VIB_TELEPORT: u8 = 14; // teleport (ender pearl, chorus fruit, enderman)
 pub const VIB_EXPLOSION: u8 = 15;
 
@@ -1526,7 +1527,16 @@ pub fn execute_explosion_ex(
                     }
                 }
                 if let Some(ref b) = removed_blk {
-                    if let Some(drop_name) = b.blast_drop_item() {
+                    if is_infested_block(b) {
+                        let sid = *next_entity_id;
+                        *next_entity_id += 1;
+                        entities.push(Entity::new_mob(
+                            sid,
+                            [p.x as f64 + 0.5, p.y as f64 + 0.05, p.z as f64 + 0.5],
+                            [0.0, 0.1, 0.0],
+                            MobKind::Silverfish,
+                        ));
+                    } else if let Some(drop_name) = b.blast_drop_item() {
                         let should_drop = !cur_opts.drop_decay || (splitmix64(rng_state) % decay_mod) == 0;
                         if should_drop {
                             let did = *next_entity_id;
@@ -1670,6 +1680,152 @@ pub const EM_HAS_PASSENGER: u8 = 1 << 1;
 pub const EM_HAS_PORTAL_CD: u8 = 1 << 2;
 
 #[inline]
+pub fn is_infested_block(blk: &Block) -> bool {
+    matches!(
+        blk,
+        Block::Custom { id, .. }
+            if matches!(
+                id.as_str(),
+                "infested_stone"
+                    | "infested_cobblestone"
+                    | "infested_stone_bricks"
+                    | "infested_mossy_stone_bricks"
+                    | "infested_cracked_stone_bricks"
+                    | "infested_chiseled_stone_bricks"
+                    | "infested_deepslate"
+            )
+    )
+}
+
+#[inline]
+pub fn uninfested_to_infested(blk: &Block) -> Option<&'static str> {
+    match blk {
+        Block::Solid { material: Material::Stone } => Some("infested_stone"),
+        Block::Solid { material: Material::Cobblestone } => Some("infested_cobblestone"),
+        Block::Solid { material: Material::Deepslate } => Some("infested_deepslate"),
+        Block::Custom { id, .. } => match id.as_str() {
+            "stone" => Some("infested_stone"),
+            "cobblestone" => Some("infested_cobblestone"),
+            "stone_bricks" => Some("infested_stone_bricks"),
+            "mossy_stone_bricks" => Some("infested_mossy_stone_bricks"),
+            "cracked_stone_bricks" => Some("infested_cracked_stone_bricks"),
+            "chiseled_stone_bricks" => Some("infested_chiseled_stone_bricks"),
+            "deepslate" => Some("infested_deepslate"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn armadillo_shell_damage(dmg: f32) -> f32 {
+    ((dmg - 1.0).max(0.0)) * 0.5
+}
+
+#[inline]
+pub const fn is_undead_mob(mk: MobKind) -> bool {
+    matches!(
+        mk,
+        MobKind::Zombie
+            | MobKind::ZombieVillager
+            | MobKind::Drowned
+            | MobKind::Skeleton
+            | MobKind::Stray
+            | MobKind::Bogged
+            | MobKind::WitherSkeleton
+            | MobKind::ZombifiedPiglin
+            | MobKind::Zoglin
+            | MobKind::Phantom
+    )
+}
+
+/// Exact vanilla `PointedDripstoneBlock` vertical column `thickness` sync (`tip`, `tip_merge`, `frustum`, `middle`, `base`).
+pub fn recompute_dripstone_thickness_column(
+    blocks: &mut BTreeMap<Pos, Block>,
+    anchor: Pos,
+    changed: &mut Vec<Pos>,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+) {
+    let mut y_lo = anchor.y;
+    for _ in 0..16 {
+        let p = Pos::new(anchor.x, y_lo - 1, anchor.z);
+        if matches!(get_block(blocks, p), Block::Custom { id, .. } if id == "pointed_dripstone") {
+            y_lo -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut y_hi = anchor.y;
+    for _ in 0..16 {
+        let p = Pos::new(anchor.x, y_hi + 1, anchor.z);
+        if matches!(get_block(blocks, p), Block::Custom { id, .. } if id == "pointed_dripstone") {
+            y_hi += 1;
+        } else {
+            break;
+        }
+    }
+    for y in y_lo..=y_hi {
+        let p = Pos::new(anchor.x, y, anchor.z);
+        let dir_is_down = match get_block(blocks, p) {
+            Block::Custom { id, props, .. } if id == "pointed_dripstone" => {
+                props.get("vertical_direction").map(String::as_str) == Some("down")
+            }
+            _ => continue,
+        };
+        let tip_step: i32 = if dir_is_down { -1 } else { 1 };
+        let base_step: i32 = -tip_step;
+        let ahead_p = Pos::new(anchor.x, y + tip_step, anchor.z);
+        let ahead_state = match get_block(blocks, ahead_p) {
+            Block::Custom { id, props, .. } if id == "pointed_dripstone" => {
+                Some(props.get("vertical_direction").map(String::as_str) == Some("down"))
+            }
+            _ => None,
+        };
+        let new_thick: &'static str = match ahead_state {
+            Some(ahead_down) if ahead_down != dir_is_down => "tip_merge",
+            None => "tip",
+            Some(_) => {
+                // Check if 1 step ahead is itself a free `tip` (no same-direction dripstone 2 steps ahead)
+                let ahead2_p = Pos::new(anchor.x, y + tip_step * 2, anchor.z);
+                let ahead2_same = match get_block(blocks, ahead2_p) {
+                    Block::Custom { id, props, .. } if id == "pointed_dripstone" => {
+                        (props.get("vertical_direction").map(String::as_str) == Some("down")) == dir_is_down
+                    }
+                    _ => false,
+                };
+                if !ahead2_same {
+                    "frustum"
+                } else {
+                    let behind_p = Pos::new(anchor.x, y + base_step, anchor.z);
+                    let behind_same = match get_block(blocks, behind_p) {
+                        Block::Custom { id, props, .. } if id == "pointed_dripstone" => {
+                            (props.get("vertical_direction").map(String::as_str) == Some("down")) == dir_is_down
+                        }
+                        _ => false,
+                    };
+                    if !behind_same {
+                        "base"
+                    } else {
+                        "middle"
+                    }
+                }
+            }
+        };
+        let cur_thick = match get_block(blocks, p) {
+            Block::Custom { props, .. } => props.get("thickness").map(String::as_str).unwrap_or(""),
+            _ => "",
+        };
+        if cur_thick != new_thick {
+            note_dirty_opt(dirty_orig, blocks, p);
+            if let Some(Block::Custom { props, .. }) = blocks.get_mut(&p) {
+                props.insert("thickness".into(), new_thick.into());
+            }
+            changed.push(p);
+        }
+    }
+}
+
+#[inline]
 pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
     let mut f = 0u8;
     for m in meta.values() {
@@ -1688,6 +1844,16 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
             || m.boots.is_some()
             || m.leather_armor_pieces > 0
             || m.arrow_on_fire
+            || m.slowness_ticks > 0
+            || m.poison_ticks > 0
+            || m.frost_walker_level > 0
+            || m.silverfish_call_ticks > 0
+            || m.gold_armor_pieces > 0
+            || m.piglin_angry_ticks > 0
+            || m.armadillo_rolled
+            || m.scute_shed_timer > 0
+            || m.fireball_reflected
+            || m.arrow_shooter_kind.is_some()
         {
             f |= EM_HAS_STATUS;
         }
@@ -1854,6 +2020,7 @@ pub struct WorldFastFlags {
     pub has_sculk_catalyst: bool,
     pub has_big_dripleaf: bool,
     pub has_redstone_ore: bool,
+    pub has_slippery_blocks: bool,
 }
 
 impl Default for WorldFastFlags {
@@ -1868,6 +2035,7 @@ impl Default for WorldFastFlags {
             has_sculk_catalyst: true,
             has_big_dripleaf: true,
             has_redstone_ore: true,
+            has_slippery_blocks: true,
         }
     }
 }
@@ -1895,6 +2063,8 @@ pub struct PhysicsStepExtra {
     pub end_portal_transfers: Vec<(Pos, String)>,
     /// Wave 16: Positions of campfires newly ignited by flaming arrows!
     pub campfires_lit: Vec<Pos>,
+    /// Wave 17: Positions where Frost Walker boots froze Water -> `frosted_ice` (need `TickKind::FrostedIceMelt`).
+    pub frosted_ice_places: Vec<Pos>,
     /// Wave 15 Perf P3: true iff any entity died or spawned (lets `Simulator` skip `compute_entity_presence_mask`!).
     pub entities_changed: bool,
 }
@@ -1913,6 +2083,7 @@ impl PhysicsStepExtra {
         self.fire_ticks.clear();
         self.end_portal_transfers.clear();
         self.campfires_lit.clear();
+        self.frosted_ice_places.clear();
         self.entities_changed = false;
     }
 }
@@ -2426,13 +2597,30 @@ pub fn tick_entities_full_cached(
                     _ => false,
                 };
                 // Lava, Lava Cauldron, Fire, Soul Fire (non-netherite), or Cactus destroys items!
-                let cur_blk_item = get_block(blocks, cur_bp);
-                let in_lava = !is_fireproof_item
-                    && ((fast_flags.has_fluids
+                // Wave 17 Perf P6: L1 FastGrid bypass avoids BTreeMap::get when cur_bp is Air/Static(non-hazard)/Hopper/Leaves/Piston!
+                let fg_item_cur = if changed.is_empty() { fg_opt } else { None };
+                let cur_cell = fg_item_cur.map(|fg| fg.get(cur_bp).copied().unwrap_or(FastCell::AIR));
+                let cur_safe_fast = cur_cell.map_or(false, |c| {
+                    (c.0 & (crate::mechanics::FC_BIT_LAVA | crate::mechanics::FC_BIT_HAZARD)) == 0
+                        && matches!(
+                            c.tag(),
+                            crate::mechanics::FC_AIR
+                                | crate::mechanics::FC_STATIC
+                                | crate::mechanics::FC_HOPPER
+                                | crate::mechanics::FC_PISTON
+                                | crate::mechanics::FC_LEAVES
+                        )
+                });
+                let in_lava = if is_fireproof_item || cur_safe_fast {
+                    false
+                } else {
+                    let cur_blk_item = get_block(blocks, cur_bp);
+                    (fast_flags.has_fluids
                         && matches!(cur_blk_item, Block::Fluid { kind: FluidKind::Lava, .. }))
-                        || matches!(cur_blk_item, Block::Custom { id, .. } if matches!(id.as_str(), "lava_cauldron" | "fire" | "soul_fire")));
+                        || matches!(cur_blk_item, Block::Custom { id, .. } if matches!(id.as_str(), "lava_cauldron" | "fire" | "soul_fire"))
+                };
                 let hit_cactus = fast_flags.has_cactus
-                    && (matches!(get_block(blocks, cur_bp), Block::Custom { id, .. } if id == "cactus")
+                    && ((!cur_safe_fast && matches!(get_block(blocks, cur_bp), Block::Custom { id, .. } if id == "cactus"))
                         || Dir::HORIZONTAL.iter().any(|&d| {
                             let np = cur_bp.offset(d);
                             if matches!(get_block(blocks, np), Block::Custom { id, .. } if id == "cactus") {
@@ -2677,13 +2865,17 @@ pub fn tick_entities_full_cached(
                     }
 
                     move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
-                    let ground_bp = Pos::new(
-                        entities[i].pos[0].floor() as i32,
-                        (entities[i].pos[1] - 0.05).floor() as i32,
-                        entities[i].pos[2].floor() as i32,
-                    );
                     let slip = if entities[i].on_ground {
-                        get_block(blocks, ground_bp).slipperiness() as f64 * 0.91
+                        if !fast_flags.has_slippery_blocks {
+                            0.6_f64 * 0.91
+                        } else {
+                            let ground_bp = Pos::new(
+                                entities[i].pos[0].floor() as i32,
+                                (entities[i].pos[1] - 0.05).floor() as i32,
+                                entities[i].pos[2].floor() as i32,
+                            );
+                            get_block(blocks, ground_bp).slipperiness() as f64 * 0.91
+                        }
                     } else {
                         0.98
                     };
@@ -2763,6 +2955,37 @@ pub fn tick_entities_full_cached(
                                     hit_mob = true;
                                     break 'asweep;
                                 }
+                                // Wave 17: Arrow intercepting a Ghast LargeFireball reflects it back ("Return to Sender")!
+                                if matches!(
+                                    entities[j].kind,
+                                    EntityKind::Projectile {
+                                        kind: ProjectileKind::LargeFireball,
+                                        ..
+                                    }
+                                ) {
+                                    let fb_id = entities[j].id;
+                                    let src_opt = entity_meta.get(&fb_id).and_then(|m| m.fireball_source_id);
+                                    let mut rvel = if speed > 1e-4 {
+                                        [(ivx / speed) * 0.6, (ivy / speed) * 0.6, (ivz / speed) * 0.6]
+                                    } else {
+                                        [-entities[j].vel[0], -entities[j].vel[1], -entities[j].vel[2]]
+                                    };
+                                    if let Some(src_id) = src_opt {
+                                        if let Some(gh) = entities.iter().find(|e| e.alive && e.id == src_id) {
+                                            let dx = gh.pos[0] - epos[0];
+                                            let dy = (gh.pos[1] + 2.0) - (epos[1] + 0.5);
+                                            let dz = gh.pos[2] - epos[2];
+                                            let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                                            rvel = [(dx / d) * 0.6, (dy / d) * 0.6, (dz / d) * 0.6];
+                                        }
+                                    }
+                                    entities[j].vel = rvel;
+                                    entity_meta.entry(fb_id).or_default().fireball_reflected = true;
+                                    *meta_flags |= EM_HAS_STATUS;
+                                    entities[i].alive = false;
+                                    hit_mob = true;
+                                    break 'asweep;
+                                }
                                 if let EntityKind::EndCrystal { beam_target, .. } = entities[j].kind {
                                     entities[j].alive = false;
                                     entities[i].alive = false;
@@ -2835,9 +3058,47 @@ pub fn tick_entities_full_cached(
                                         break 'asweep;
                                     }
                                     if *hurt_cooldown == 0 {
-                                        *health -= 4.0;
+                                        let (shooter_k, eff_opt) = if (*meta_flags & EM_HAS_STATUS) != 0 {
+                                            entity_meta
+                                                .get(&arrow_eid)
+                                                .map(|m| (m.arrow_shooter_kind, m.arrow_effect.clone()))
+                                                .unwrap_or((None, None))
+                                        } else {
+                                            (None, None)
+                                        };
+                                        let raw_dmg = if *mob_type == MobKind::Armadillo
+                                            && entity_meta.get(&target_eid).map(|m| m.armadillo_rolled).unwrap_or(false)
+                                        {
+                                            armadillo_shell_damage(4.0)
+                                        } else {
+                                            4.0
+                                        };
+                                        *health -= raw_dmg;
                                         *hurt_cooldown = 10;
                                         external_damaged_mobs.push(target_eid);
+                                        if let Some(sk) = shooter_k {
+                                            entity_meta.entry(target_eid).or_default().last_attacker_kind = Some(sk);
+                                        }
+                                        if let Some(eff) = eff_opt {
+                                            let tm = entity_meta.entry(target_eid).or_default();
+                                            if eff == "slowness" {
+                                                tm.slowness_ticks = tm.slowness_ticks.max(600);
+                                                *meta_flags |= EM_HAS_STATUS;
+                                            } else if eff == "poison" {
+                                                tm.poison_ticks = tm.poison_ticks.max(80);
+                                                *meta_flags |= EM_HAS_STATUS;
+                                            }
+                                        }
+                                        if *mob_type == MobKind::Silverfish && *health > 0.0 {
+                                            entity_meta.entry(target_eid).or_default().silverfish_call_ticks = 20;
+                                            *meta_flags |= EM_HAS_STATUS;
+                                        }
+                                        if *mob_type == MobKind::Armadillo && *health > 0.0 {
+                                            let tm = entity_meta.entry(target_eid).or_default();
+                                            tm.armadillo_rolled = true;
+                                            tm.armadillo_unroll_timer = 80;
+                                            *meta_flags |= EM_HAS_STATUS;
+                                        }
                                     }
                                     if arrow_on_fire && !mob_type.immune_to_fire() {
                                         *mob_on_fire = (*mob_on_fire).max(100);
@@ -3159,7 +3420,10 @@ pub fn tick_entities_full_cached(
                     entities[i].vel[1] -= 0.07;
                 } else if !matches!(
                     pkind,
-                    ProjectileKind::WindCharge | ProjectileKind::SmallFireball | ProjectileKind::WitherSkull
+                    ProjectileKind::WindCharge
+                        | ProjectileKind::SmallFireball
+                        | ProjectileKind::LargeFireball
+                        | ProjectileKind::WitherSkull
                 ) {
                     entities[i].vel[1] -= 0.03;
                 }
@@ -3202,9 +3466,86 @@ pub fn tick_entities_full_cached(
                                 hit_mob = true;
                                 break 'sweep;
                             }
+                            // Wave 17: Projectile (Snowball/Egg/Trident/WindCharge) reflecting a Ghast LargeFireball!
+                            if pkind != ProjectileKind::LargeFireball
+                                && matches!(
+                                    entities[j].kind,
+                                    EntityKind::Projectile {
+                                        kind: ProjectileKind::LargeFireball,
+                                        ..
+                                    }
+                                )
+                            {
+                                let fb_id = entities[j].id;
+                                let src_opt = entity_meta.get(&fb_id).and_then(|m| m.fireball_source_id);
+                                let mut rvel = if speed > 1e-4 {
+                                    [(ivx / speed) * 0.6, (ivy / speed) * 0.6, (ivz / speed) * 0.6]
+                                } else {
+                                    [-entities[j].vel[0], -entities[j].vel[1], -entities[j].vel[2]]
+                                };
+                                if let Some(src_id) = src_opt {
+                                    if let Some(gh) = entities.iter().find(|e| e.alive && e.id == src_id) {
+                                        let dx = gh.pos[0] - epos[0];
+                                        let dy = (gh.pos[1] + 2.0) - (epos[1] + 0.5);
+                                        let dz = gh.pos[2] - epos[2];
+                                        let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                                        rvel = [(dx / d) * 0.6, (dy / d) * 0.6, (dz / d) * 0.6];
+                                    }
+                                }
+                                entities[j].vel = rvel;
+                                entity_meta.entry(fb_id).or_default().fireball_reflected = true;
+                                *meta_flags |= EM_HAS_STATUS;
+                                if pkind != ProjectileKind::Trident {
+                                    entities[i].alive = false;
+                                }
+                                hit_mob = true;
+                                break 'sweep;
+                            }
                             let is_mob = matches!(entities[j].kind, EntityKind::Mob { .. });
                             if !is_mob {
                                 continue;
+                            }
+                            if pkind == ProjectileKind::LargeFireball {
+                                let (reflected, src_opt) = entity_meta
+                                    .get(&entities[i].id)
+                                    .map(|m| (m.fireball_reflected, m.fireball_source_id))
+                                    .unwrap_or((false, None));
+                                if !reflected && src_opt == Some(entities[j].id) {
+                                    continue;
+                                }
+                                let target_eid = entities[j].id;
+                                if let EntityKind::Mob { mob_type: mk_fb, health, hurt_cooldown, on_fire, .. } = &mut entities[j].kind {
+                                    if *mk_fb == MobKind::Ghast && reflected {
+                                        // Exact Mojang "Return to Sender": reflected LargeFireball deals 1000.0 instant-kill!
+                                        *health -= 1000.0;
+                                        *hurt_cooldown = 10;
+                                        external_damaged_mobs.push(target_eid);
+                                        entities[i].alive = false;
+                                        hit_mob = true;
+                                        break 'sweep;
+                                    } else {
+                                        if *hurt_cooldown == 0 {
+                                            *health -= 6.0;
+                                            *hurt_cooldown = 10;
+                                            external_damaged_mobs.push(target_eid);
+                                        }
+                                        if !mk_fb.immune_to_fire() {
+                                            *on_fire = (*on_fire).max(100);
+                                        }
+                                    }
+                                }
+                                entities[i].alive = false;
+                                explode_events.push((
+                                    [sx, sy, sz],
+                                    1.0,
+                                    ExplosionOpts {
+                                        causes_fire: true,
+                                        drop_decay: true,
+                                        is_wither_blue: false,
+                                    },
+                                ));
+                                hit_mob = true;
+                                break 'sweep;
                             }
                             // Enderman dodges projectiles; Breeze deflects projectiles!
                             if let EntityKind::Mob { mob_type: mk_hit, .. } = entities[j].kind {
@@ -3629,6 +3970,19 @@ pub fn tick_entities_full_cached(
                             vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                             entities[i].alive = false;
                         }
+                        ProjectileKind::LargeFireball => {
+                            entities[i].alive = false;
+                            explode_events.push((
+                                [hx, hy, hz],
+                                1.0,
+                                ExplosionOpts {
+                                    causes_fire: true,
+                                    drop_decay: true,
+                                    is_wither_blue: false,
+                                },
+                            ));
+                            vibrations.push((hit_bp, VIB_EXPLOSION));
+                        }
                         ProjectileKind::WitherSkull => {
                             let is_charged = entity_meta
                                 .get(&entities[i].id)
@@ -3943,6 +4297,10 @@ pub fn tick_entities_full_cached(
                         let brew = matches!(above_ref, Block::Custom { id, .. } if id == "brewing_stand");
                         let shelf = matches!(above_ref, Block::Custom { id, .. } if id == "chiseled_bookshelf");
                         let juke = matches!(above_ref, Block::Custom { id, .. } if id == "jukebox");
+                        let juke_playing = matches!(
+                            above_ref,
+                            Block::Custom { id, props, .. } if id == "jukebox" && crate::mechanics::jukebox_is_playing(props)
+                        );
                         let comp = matches!(
                             above_ref,
                             Block::Container { kind: ContainerKind::Composter, signal: 8, .. }
@@ -3950,7 +4308,7 @@ pub fn tick_entities_full_cached(
                             above_ref,
                             Block::Custom { id, props, .. } if id == "composter" && props.get("level").map(String::as_str) == Some("8")
                         );
-                        let has_cont = comp || Inventory::slot_spec_for_block(above_ref).is_some();
+                        let has_cont = comp || (!juke_playing && Inventory::slot_spec_for_block(above_ref).is_some());
                         (solid, has_cont, furn, brew, shelf, juke, comp)
                     };
                     let (before, rest) = entities.split_at_mut(i);
@@ -4679,7 +5037,10 @@ pub fn tick_entities_full_cached(
                         if entities[i].vel[1] < 0.0 {
                             entities[i].vel[1] *= 0.6;
                         }
-                    } else if matches!(mob_type, MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Vex) {
+                    } else if matches!(
+                        mob_type,
+                        MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Vex | MobKind::Ghast | MobKind::Phantom
+                    ) {
                         entities[i].vel[1] *= 0.85;
                     } else if matches!(mob_type, MobKind::Guardian | MobKind::ElderGuardian | MobKind::Turtle) && in_water_pre {
                         entities[i].vel[1] *= 0.85;
@@ -4783,7 +5144,10 @@ pub fn tick_entities_full_cached(
                     entities[i].pos[2] += entities[i].vel[2];
                 } else if mob_type != MobKind::Shulker {
                     // O(1) L1 resting-mob / hovering-flier collision short-circuit!
-                    let hovering_fast = matches!(mob_type, MobKind::Allay | MobKind::Bee | MobKind::Wither)
+                    let hovering_fast = matches!(
+                        mob_type,
+                        MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Ghast | MobKind::Phantom
+                    )
                         && pre_env_clean
                         && entities[i].vel[0].abs() < 1e-6
                         && entities[i].vel[1].abs() < 1e-6
@@ -5007,11 +5371,73 @@ pub fn tick_entities_full_cached(
                     fall_distance = 0.0;
                 }
 
-                // Friction
-                let drag = if entities[i].on_ground { 0.65 } else { 0.91 };
+                // Friction (with Slowness horizontal damping!)
+                let slow_mult = if (*meta_flags & EM_HAS_STATUS) != 0
+                    && entity_meta.get(&mob_id).map(|m| m.slowness_ticks > 0).unwrap_or(false)
+                {
+                    0.85
+                } else {
+                    1.0
+                };
+                let drag = (if entities[i].on_ground { 0.65 } else { 0.91 }) * slow_mult;
                 entities[i].vel[0] *= drag;
                 entities[i].vel[1] *= 0.98;
                 entities[i].vel[2] *= drag;
+
+                // Wave 17 Gap #3: Authentic `LivingEntity.onChangedBlock` — Frost Walker freezes still Water sources
+                // at `y = feet_bp.y - 1` into `frosted_ice[age="0"]` on initial placement (`age <= 1`) or block-cell change!
+                let fw_changed_block = entities[i].age <= 1
+                    || feet_bp.x != prev_x.floor() as i32
+                    || feet_bp.z != prev_z.floor() as i32;
+                if entities[i].on_ground && fw_changed_block && (*meta_flags & EM_HAS_STATUS) != 0 {
+                    let fw_lvl = entity_meta.get(&mob_id).map(|m| m.frost_walker_level).unwrap_or(0);
+                    if fw_lvl > 0 {
+                        let rad = (2 + fw_lvl as i32).min(16);
+                        let fy = feet_bp.y - 1;
+                        for dz in -rad..=rad {
+                            for dx in -rad..=rad {
+                                if dx * dx + dz * dz > rad * rad {
+                                    continue;
+                                }
+                                let wp = Pos::new(feet_bp.x + dx, fy, feet_bp.z + dz);
+                                if !matches!(
+                                    get_block(blocks, wp),
+                                    Block::Fluid {
+                                        kind: FluidKind::Water,
+                                        level: 0
+                                    }
+                                ) || !get_block(blocks, wp.offset(Dir::Up)).is_air()
+                                {
+                                    continue;
+                                }
+                                let blocked_by_ent = (0..orig_len).any(|k| {
+                                    if !entities[k].alive {
+                                        return false;
+                                    }
+                                    let ep = entities[k].pos;
+                                    let ehw = entities[k].half_width();
+                                    let eh = entities[k].height();
+                                    ep[0] + ehw > wp.x as f64
+                                        && ep[0] - ehw < (wp.x + 1) as f64
+                                        && ep[2] + ehw > wp.z as f64
+                                        && ep[2] - ehw < (wp.z + 1) as f64
+                                        && ep[1] + eh > wp.y as f64
+                                        && ep[1] < (wp.y + 1) as f64
+                                });
+                                if !blocked_by_ent {
+                                    note_dirty_opt(&mut dirty_orig, blocks, wp);
+                                    let mut fp = BTreeMap::new();
+                                    fp.insert("age".into(), "0".into());
+                                    blocks.insert(wp, Block::custom("frosted_ice", fp));
+                                    changed.push(wp);
+                                    if let Some(ex) = extra.as_deref_mut() {
+                                        ex.frosted_ice_places.push(wp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Hazards: Lava Blade, Water, Campfire, Magma, Cactus, Berry, Wither Rose, Powder Snow, Cramming, Suffocation!
                 let health_before_hazards = health;
@@ -5472,9 +5898,9 @@ pub fn tick_entities_full_cached(
                         m.drown_ticks = 0;
                     }
                 }
-                // Piglin/Hoglin Overworld & End zombification (300 GT -> ZombifiedPiglin/Zoglin; respects `is_immune_to_zombification`!)
+                // Piglin/PiglinBrute/Hoglin Overworld & End zombification (300 GT -> ZombifiedPiglin/Zoglin; respects `is_immune_to_zombification`!)
                 if rules.has_respawn_anchor
-                    && matches!(mob_type, MobKind::Piglin | MobKind::Hoglin)
+                    && matches!(mob_type, MobKind::Piglin | MobKind::PiglinBrute | MobKind::Hoglin)
                     && env.dimension != Dimension::Nether
                 {
                     let immune = entity_meta.get(&mob_id).map(|m| m.is_immune_to_zombification).unwrap_or(false);
@@ -5482,13 +5908,130 @@ pub fn tick_entities_full_cached(
                         let meta = entity_meta.entry(mob_id).or_default();
                         meta.zombify_ticks += 1;
                         if meta.zombify_ticks >= 300 {
-                            if mob_type == MobKind::Piglin {
+                            if matches!(mob_type, MobKind::Piglin | MobKind::PiglinBrute) {
                                 mob_type = MobKind::ZombifiedPiglin;
                             } else if mob_type == MobKind::Hoglin {
                                 mob_type = MobKind::Zoglin;
                             }
                             meta.zombify_ticks = 0;
                         }
+                    }
+                }
+                // Wave 17: Silverfish `SilverfishWakeUpFriendsGoal` trigger on surviving non-fatal damage + 21x11x21 cascade!
+                if mob_type == MobKind::Silverfish
+                    && health > 0.0
+                    && (health < health_before_hazards || external_damaged_mobs.contains(&mob_id))
+                {
+                    entity_meta.entry(mob_id).or_default().silverfish_call_ticks = 20;
+                    *meta_flags |= EM_HAS_STATUS;
+                }
+                if mob_type == MobKind::Silverfish && health > 0.0 && (*meta_flags & EM_HAS_STATUS) != 0 {
+                    let calling = if let Some(m) = entity_meta.get_mut(&mob_id) {
+                        if m.silverfish_call_ticks > 0 {
+                            m.silverfish_call_ticks -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if calling {
+                        let infested_hits: Vec<Pos> = blocks
+                            .iter()
+                            .filter_map(|(&bp, b)| {
+                                if is_infested_block(b)
+                                    && (bp.x - feet_bp.x).abs() <= 10
+                                    && (bp.y - feet_bp.y).abs() <= 5
+                                    && (bp.z - feet_bp.z).abs() <= 10
+                                {
+                                    Some(bp)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        for bp in infested_hits {
+                            note_dirty_opt(&mut dirty_orig, blocks, bp);
+                            blocks.remove(&bp);
+                            changed.push(bp);
+                            vibrations.push((bp, VIB_BLOCK_DESTROY));
+                            let sid = *next_entity_id;
+                            *next_entity_id += 1;
+                            newly_spawned.push(Entity::new_mob(
+                                sid,
+                                [bp.x as f64 + 0.5, bp.y as f64 + 0.05, bp.z as f64 + 0.5],
+                                [0.0, 0.12, 0.0],
+                                MobKind::Silverfish,
+                            ));
+                        }
+                    }
+                }
+                // Wave 17: Armadillo passive scute shedding (`6000..=10800 GT`, accelerated at `rts >= 4096`) & unroll countdown!
+                if mob_type == MobKind::Armadillo && health > 0.0 {
+                    let mut threat_near = false;
+                    for j in 0..orig_len {
+                        if j != i && entities[j].alive {
+                            if let EntityKind::Mob { mob_type: mk2, .. } = entities[j].kind {
+                                if is_undead_mob(mk2)
+                                    && (entities[j].pos[0] - entities[i].pos[0]).abs() <= 7.0
+                                    && (entities[j].pos[2] - entities[i].pos[2]).abs() <= 7.0
+                                    && (entities[j].pos[1] - entities[i].pos[1]).abs() <= 2.0
+                                {
+                                    threat_near = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let took_hit = health < health_before_hazards || external_damaged_mobs.contains(&mob_id);
+                    let mut drop_scute = false;
+                    {
+                        let m = entity_meta.entry(mob_id).or_default();
+                        if threat_near || took_hit {
+                            m.armadillo_rolled = true;
+                            m.armadillo_unroll_timer = 80;
+                            *meta_flags |= EM_HAS_STATUS;
+                        } else if m.armadillo_rolled {
+                            if m.armadillo_unroll_timer > 0 {
+                                m.armadillo_unroll_timer -= 1;
+                            }
+                            if m.armadillo_unroll_timer == 0 {
+                                m.armadillo_rolled = false;
+                            }
+                        }
+                        if m.armadillo_rolled {
+                            entities[i].vel[0] = 0.0;
+                            entities[i].vel[2] = 0.0;
+                        } else if !baby {
+                            if m.scute_shed_timer == 0 {
+                                m.scute_shed_timer = (6000 + (splitmix64(&mut phys_rng) % 4801)) as u16;
+                                *meta_flags |= EM_HAS_STATUS;
+                            }
+                            let step_shed: u16 = if env.random_tick_speed >= 4096 { 240 } else { 1 };
+                            if m.scute_shed_timer <= step_shed {
+                                drop_scute = true;
+                                m.scute_shed_timer = (6000 + (splitmix64(&mut phys_rng) % 4801)) as u16;
+                            } else {
+                                m.scute_shed_timer -= step_shed;
+                            }
+                        }
+                    }
+                    if drop_scute {
+                        let sid = *next_entity_id;
+                        *next_entity_id += 1;
+                        newly_spawned.push(Entity {
+                            id: sid,
+                            pos: [entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]],
+                            vel: [0.0, 0.1, 0.0],
+                            kind: EntityKind::Item {
+                                name: "armadillo_scute".into(),
+                                count: 1,
+                            },
+                            age: 0,
+                            on_ground: false,
+                            alive: true,
+                        });
                     }
                 }
                 // 1.21 Trial Chamber status timers (`infested`, `oozing`, `weaving`, `wind_charged`, `dismount_cooldown`)
@@ -5786,13 +6329,13 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                        // Hoglin flees warped_fungus within 8 blocks (classic Nether Hoglin porkchop farm!)
+                        // Hoglin flees warped_fungus, respawn_anchor (charged OR uncharged), & nether_portal within 8 blocks (NOT potted_warped_fungus)!
                         MobKind::Hoglin => {
                             ai_timer = 4;
                             let mut flee: Option<[f64; 2]> = None;
                             let mut best_d2 = 64.0_f64;
                             for (&fp, fb) in blocks.iter() {
-                                if matches!(fb, Block::Custom { id, .. } if id == "warped_fungus") {
+                                if matches!(fb, Block::Custom { id, .. } if matches!(id.as_str(), "warped_fungus" | "respawn_anchor" | "nether_portal")) {
                                     let dx = entities[i].pos[0] - (fp.x as f64 + 0.5);
                                     let dz = entities[i].pos[2] - (fp.z as f64 + 0.5);
                                     let d2 = dx * dx + dz * dz;
@@ -6208,24 +6751,103 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                             if !fled_wolf {
-                                let mut best_dir: Option<[f64; 2]> = None;
-                                let mut best_d2 = 256.0_f64;
-                                for j in 0..orig_len {
-                                    if j != i && entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. }) {
-                                        let dx = entities[j].pos[0] - entities[i].pos[0];
-                                        let dz = entities[j].pos[2] - entities[i].pos[2];
-                                        let d2 = dx * dx + dz * dz;
-                                        if d2 < best_d2 {
-                                            best_d2 = d2;
-                                            best_dir = Some([dx, dz]);
+                                // Wave 17 Gap #2: Skeleton / Stray / Bogged ranged bow AI (15-block 3D LOS, enables Music Disc farms!)
+                                let mut fired_bow = false;
+                                if matches!(mob_type, MobKind::Skeleton | MobKind::Stray | MobKind::Bogged) {
+                                    let eye_s = [entities[i].pos[0], entities[i].pos[1] + 1.25, entities[i].pos[2]];
+                                    let mut best_shot: Option<([f64; 3], f64)> = None;
+                                    for j in 0..orig_len {
+                                        if j != i
+                                            && entities[j].alive
+                                            && matches!(
+                                                entities[j].kind,
+                                                EntityKind::Mob {
+                                                    mob_type: MobKind::IronGolem | MobKind::SnowGolem,
+                                                    ..
+                                                }
+                                            )
+                                        {
+                                            let tpos = [entities[j].pos[0], entities[j].pos[1] + 1.15, entities[j].pos[2]];
+                                            let dx = tpos[0] - eye_s[0];
+                                            let dy = tpos[1] - eye_s[1];
+                                            let dz = tpos[2] - eye_s[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 <= 225.0
+                                                && d2 > 0.25
+                                                && best_shot.map_or(true, |(_, bd)| d2 < bd)
+                                                && has_blast_los(blocks, eye_s, tpos)
+                                            {
+                                                best_shot = Some(([dx, dy, dz], d2));
+                                            }
                                         }
                                     }
+                                    if best_shot.is_none() {
+                                        if let Some(pp) = env.player_pos {
+                                            let tpos = [pp[0], pp[1] + 1.15, pp[2]];
+                                            let dx = tpos[0] - eye_s[0];
+                                            let dy = tpos[1] - eye_s[1];
+                                            let dz = tpos[2] - eye_s[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 <= 225.0 && d2 > 0.25 && has_blast_los(blocks, eye_s, tpos) {
+                                                best_shot = Some(([dx, dy, dz], d2));
+                                            }
+                                        }
+                                    }
+                                    if let Some(([dx, dy, dz], d2)) = best_shot {
+                                        let d = d2.sqrt().max(0.1);
+                                        let aid = *next_entity_id;
+                                        *next_entity_id += 1;
+                                        newly_spawned.push(Entity {
+                                            id: aid,
+                                            pos: [
+                                                eye_s[0] + (dx / d) * 0.45,
+                                                eye_s[1],
+                                                eye_s[2] + (dz / d) * 0.45,
+                                            ],
+                                            vel: [(dx / d) * 1.1, (dy / d) * 1.1 + 0.03, (dz / d) * 1.1],
+                                            kind: EntityKind::Arrow { stuck: false },
+                                            age: 0,
+                                            on_ground: false,
+                                            alive: true,
+                                        });
+                                        let am = entity_meta.entry(aid).or_default();
+                                        am.arrow_shooter_kind = Some(mob_type);
+                                        if mob_type == MobKind::Stray {
+                                            am.arrow_effect = Some("slowness".into());
+                                        } else if mob_type == MobKind::Bogged {
+                                            am.arrow_effect = Some("poison".into());
+                                        }
+                                        *meta_flags |= EM_HAS_STATUS;
+                                        ai_timer = if mob_type == MobKind::Bogged {
+                                            if env.is_hard() { 50 } else { 70 }
+                                        } else if env.is_hard() {
+                                            20
+                                        } else {
+                                            40
+                                        };
+                                        fired_bow = true;
+                                    }
                                 }
-                                if let Some([dx, dz]) = best_dir {
-                                    let d = (dx * dx + dz * dz).sqrt();
-                                    if d > 0.5 {
-                                        entities[i].vel[0] += (dx / d) * 0.12;
-                                        entities[i].vel[2] += (dz / d) * 0.12;
+                                if !fired_bow {
+                                    let mut best_dir: Option<[f64; 2]> = None;
+                                    let mut best_d2 = 256.0_f64;
+                                    for j in 0..orig_len {
+                                        if j != i && entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. }) {
+                                            let dx = entities[j].pos[0] - entities[i].pos[0];
+                                            let dz = entities[j].pos[2] - entities[i].pos[2];
+                                            let d2 = dx * dx + dz * dz;
+                                            if d2 < best_d2 {
+                                                best_d2 = d2;
+                                                best_dir = Some([dx, dz]);
+                                            }
+                                        }
+                                    }
+                                    if let Some([dx, dz]) = best_dir {
+                                        let d = (dx * dx + dz * dz).sqrt();
+                                        if d > 0.5 {
+                                            entities[i].vel[0] += (dx / d) * 0.12;
+                                            entities[i].vel[2] += (dz / d) * 0.12;
+                                        }
                                     }
                                 }
                             }
@@ -6796,8 +7418,176 @@ pub fn tick_entities_full_cached(
                                         let d = (dx * dx + dz * dz).sqrt().max(0.1);
                                         entities[i].vel[0] += (dx / d) * 0.12;
                                         entities[i].vel[2] += (dz / d) * 0.12;
+                                    } else {
+                                        // Wave 17 Gap #8: Piglin gold-armor neutrality & provoked aggro!
+                                        let angry = entity_meta.get(&mob_id).map(|m| m.piglin_angry_ticks > 0).unwrap_or(false);
+                                        if let Some(pp) = env.player_pos {
+                                            let dx = pp[0] - entities[i].pos[0];
+                                            let dy = pp[1] - entities[i].pos[1];
+                                            let dz = pp[2] - entities[i].pos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 <= 256.0 {
+                                                if !env.player_gold_armor && !angry {
+                                                    entity_meta.entry(mob_id).or_default().piglin_angry_ticks = 600;
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                }
+                                                if angry || !env.player_gold_armor {
+                                                    let d = (dx * dx + dz * dz).sqrt().max(0.1);
+                                                    if d > 0.6 {
+                                                        entities[i].vel[0] += (dx / d) * 0.14;
+                                                        entities[i].vel[2] += (dz / d) * 0.14;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        // Wave 17 Gap #8: PiglinBrute (50 HP, ignores soul blocks, gold armor & bartering; attacks nearby foes!)
+                        MobKind::PiglinBrute => {
+                            ai_timer = 4;
+                            let mut best_foe: Option<(usize, f64)> = None;
+                            for j in 0..orig_len {
+                                if j != i && entities[j].alive {
+                                    if matches!(
+                                        entities[j].kind,
+                                        EntityKind::Mob {
+                                            mob_type: MobKind::IronGolem | MobKind::Villager | MobKind::WitherSkeleton,
+                                            ..
+                                        }
+                                    ) {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dy = entities[j].pos[1] - entities[i].pos[1];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 <= 256.0 && best_foe.map_or(true, |(_, bd)| d2 < bd) {
+                                            best_foe = Some((j, d2));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((j, d2)) = best_foe {
+                                if d2 <= 4.0 {
+                                    let dmg = if env.is_hard() { 13.0 } else { 7.0 };
+                                    if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                        if *thc == 0 {
+                                            *th -= dmg;
+                                            *thc = 10;
+                                            external_damaged_mobs.push(entities[j].id);
+                                        }
+                                    }
+                                } else {
+                                    let dx = entities[j].pos[0] - entities[i].pos[0];
+                                    let dz = entities[j].pos[2] - entities[i].pos[2];
+                                    let d = (dx * dx + dz * dz).sqrt().max(0.1);
+                                    entities[i].vel[0] += (dx / d) * 0.16;
+                                    entities[i].vel[2] += (dz / d) * 0.16;
+                                }
+                            }
+                        }
+                        // Wave 17 Gap #4: Silverfish Stone Burrowing (`SilverfishMergeWithStoneGoal`)!
+                        MobKind::Silverfish => {
+                            ai_timer = 20;
+                            let calling = entity_meta.get(&mob_id).map(|m| m.silverfish_call_ticks > 0).unwrap_or(false);
+                            if hurt_cooldown == 0
+                                && !calling
+                                && (env.random_tick_speed >= 4096 || (splitmix64(&mut phys_rng) % 10) == 0)
+                            {
+                                let dirs = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Down];
+                                let start_idx = (splitmix64(&mut phys_rng) as usize) % dirs.len();
+                                for off in 0..dirs.len() {
+                                    let tp = feet_bp.offset(dirs[(start_idx + off) % dirs.len()]);
+                                    if let Some(inf_id) = uninfested_to_infested(get_block(blocks, tp)) {
+                                        note_dirty_opt(&mut dirty_orig, blocks, tp);
+                                        blocks.insert(tp, Block::custom(inf_id, BTreeMap::new()));
+                                        changed.push(tp);
+                                        vibrations.push((tp, VIB_BLOCK_CHANGE));
+                                        entities[i].alive = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Wave 17 Gap #10: Ghast 4x4 flying LargeFireball launcher (every 60 GT, 64-block range)!
+                        MobKind::Ghast => {
+                            ai_timer = 60;
+                            let eye_g = [entities[i].pos[0], entities[i].pos[1] + 2.0, entities[i].pos[2]];
+                            let mut tgt: Option<[f64; 3]> = None;
+                            let mut best_d2 = 4096.0_f64;
+                            for j in 0..orig_len {
+                                if j != i && entities[j].alive {
+                                    if matches!(entities[j].kind, EntityKind::Mob { mob_type: mk2, .. } if mk2 != MobKind::Ghast) {
+                                        let tp = [entities[j].pos[0], entities[j].pos[1] + 1.0, entities[j].pos[2]];
+                                        let dx = tp[0] - eye_g[0];
+                                        let dy = tp[1] - eye_g[1];
+                                        let dz = tp[2] - eye_g[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 < best_d2 && d2 > 4.0 && has_blast_los(blocks, eye_g, tp) {
+                                            best_d2 = d2;
+                                            tgt = Some([dx, dy, dz]);
+                                        }
+                                    }
+                                }
+                            }
+                            if tgt.is_none() {
+                                if let Some(pp) = env.player_pos {
+                                    let tp = [pp[0], pp[1] + 1.0, pp[2]];
+                                    let dx = tp[0] - eye_g[0];
+                                    let dy = tp[1] - eye_g[1];
+                                    let dz = tp[2] - eye_g[2];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if d2 <= 4096.0 && d2 > 4.0 && has_blast_los(blocks, eye_g, tp) {
+                                        tgt = Some([dx, dy, dz]);
+                                    }
+                                }
+                            }
+                            if let Some([dx, dy, dz]) = tgt {
+                                let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                                let fid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(Entity {
+                                    id: fid,
+                                    pos: [
+                                        eye_g[0] + (dx / d) * 2.4,
+                                        eye_g[1] + (dy / d) * 0.5,
+                                        eye_g[2] + (dz / d) * 2.4,
+                                    ],
+                                    vel: [(dx / d) * 0.5, (dy / d) * 0.5, (dz / d) * 0.5],
+                                    kind: EntityKind::Projectile {
+                                        kind: ProjectileKind::LargeFireball,
+                                        stuck: false,
+                                    },
+                                    age: 0,
+                                    on_ground: false,
+                                    alive: true,
+                                });
+                                entity_meta.entry(fid).or_default().fireball_source_id = Some(mob_id);
+                            }
+                        }
+                        // Wave 17 Gap #10: Phantom 16-block Cat-flee (distinct from Creeper's 6-block Cat-flee)!
+                        MobKind::Phantom => {
+                            ai_timer = 3;
+                            let mut flee: Option<[f64; 2]> = None;
+                            let mut best_d2 = 256.0_f64;
+                            for j in 0..orig_len {
+                                if j != i
+                                    && entities[j].alive
+                                    && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Cat, .. })
+                                {
+                                    let dx = entities[i].pos[0] - entities[j].pos[0];
+                                    let dz = entities[i].pos[2] - entities[j].pos[2];
+                                    let d2 = dx * dx + dz * dz;
+                                    if d2 < best_d2 && d2 > 1e-6 {
+                                        best_d2 = d2;
+                                        flee = Some([dx, dz]);
+                                    }
+                                }
+                            }
+                            if let Some([rx, rz]) = flee {
+                                let d = (rx * rx + rz * rz).sqrt();
+                                entities[i].vel[0] += (rx / d) * 0.22;
+                                entities[i].vel[2] += (rz / d) * 0.22;
                             }
                         }
                         // Vanilla 1.17+ Shulker: teleport when < 50% HP or support removed, AND clone when damaged with < 5 nearby Shulkers in ±8!
@@ -7073,6 +7863,14 @@ pub fn tick_entities_full_cached(
                         if meta.weakness_ticks > 0 { meta.weakness_ticks -= 1; }
                         if meta.glowing_ticks > 0 { meta.glowing_ticks -= 1; }
                         if meta.warden_sonic_cd > 0 { meta.warden_sonic_cd -= 1; }
+                        if meta.slowness_ticks > 0 { meta.slowness_ticks -= 1; }
+                        if meta.piglin_angry_ticks > 0 { meta.piglin_angry_ticks -= 1; }
+                        if meta.poison_ticks > 0 {
+                            meta.poison_ticks -= 1;
+                            if meta.poison_ticks % 25 == 0 && health > 1.0 && !is_undead_mob(mob_type) {
+                                health = (health - 1.0).max(1.0);
+                            }
+                        }
                     }
                 }
                 if mob_type == MobKind::Wither {
@@ -7455,6 +8253,45 @@ pub fn tick_entities_full_cached(
                                     on_ground: false,
                                     alive: true,
                                 });
+                            }
+                            // Wave 17 Gap #2: Skeleton / Stray / Bogged kills Creeper -> drops 1 of the 12 vanilla Music Discs!
+                            if mob_type == MobKind::Creeper {
+                                let killed_by_skel = entity_meta
+                                    .get(&mob_id)
+                                    .and_then(|m| m.last_attacker_kind)
+                                    .map(|k| matches!(k, MobKind::Skeleton | MobKind::Stray | MobKind::Bogged))
+                                    .unwrap_or(false);
+                                if killed_by_skel {
+                                    const SKEL_DISCS: [&str; 12] = [
+                                        "music_disc_13",
+                                        "music_disc_cat",
+                                        "music_disc_blocks",
+                                        "music_disc_chirp",
+                                        "music_disc_far",
+                                        "music_disc_mall",
+                                        "music_disc_mellohi",
+                                        "music_disc_stal",
+                                        "music_disc_strad",
+                                        "music_disc_ward",
+                                        "music_disc_11",
+                                        "music_disc_wait",
+                                    ];
+                                    let disc = SKEL_DISCS[((splitmix64(&mut phys_rng) as usize) + mob_id as usize) % SKEL_DISCS.len()];
+                                    let did = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    newly_spawned.push(Entity {
+                                        id: did,
+                                        pos: drop_pos,
+                                        vel: [0.0, 0.06, 0.0],
+                                        kind: EntityKind::Item {
+                                            name: disc.into(),
+                                            count: 1,
+                                        },
+                                        age: 0,
+                                        on_ground: false,
+                                        alive: true,
+                                    });
+                                }
                             }
                             let xp = mob_type.xp_value_sized(split_sz);
                             if xp > 0 {
@@ -8650,6 +9487,171 @@ pub fn tick_random_blocks_cached(
     )
 }
 
+/// Exact vanilla Monster Spawner (`BaseSpawner`) mid-air spawn validity & per-mob light check.
+/// Does NOT require a solid floor beneath `cand` for hostile/air mobs (supports mid-air Dungeon & Blaze drop farms!).
+fn spawner_can_spawn_at(
+    blocks: &BTreeMap<Pos, Block>,
+    cand: Pos,
+    mk: MobKind,
+    light: &crate::world_logic::LightGrid,
+    version: MinecraftVersion,
+    env: &WorldEnvironment,
+) -> bool {
+    let rules = version.rules();
+    // 1. Mob hitbox collision check (mid-air allowed; zero solid/fluid intersection!)
+    let hw = mk.half_width();
+    let h = mk.height();
+    let cx = cand.x as f64 + 0.5;
+    let cy = cand.y as f64;
+    let cz = cand.z as f64 + 0.5;
+    let x0 = (cx - hw + 1e-4).floor() as i32;
+    let x1 = (cx + hw - 1e-4).floor() as i32;
+    let y0 = cy.floor() as i32;
+    let y1 = (cy + h - 1e-4).floor() as i32;
+    let z0 = (cz - hw + 1e-4).floor() as i32;
+    let z1 = (cz + hw - 1e-4).floor() as i32;
+    for by in y0..=y1 {
+        for bz in z0..=z1 {
+            for bx in x0..=x1 {
+                let b = get_block(blocks, Pos::new(bx, by, bz));
+                if b.is_collidable() || matches!(b, Block::Fluid { .. } | Block::BubbleColumn { .. }) {
+                    return false;
+                }
+            }
+        }
+    }
+    // 2. Per-mob light & environment rules (exact Mojang 1.18+ / pre-1.18 / Bedrock!)
+    let bl = light.block_light_at(cand);
+    let sl = light.spawn_sky_light_at(cand);
+    match mk {
+        MobKind::Blaze | MobKind::Silverfish => bl <= 11,
+        MobKind::MagmaCube | MobKind::Ghast => true,
+        MobKind::Slime => cand.y < 40 && env.is_slime_chunk_at(cand, version),
+        MobKind::Pig | MobKind::Cow | MobKind::Sheep | MobKind::Chicken => {
+            get_block(blocks, cand.offset(Dir::Down)).is_grass_block() && light.effective_light_at(cand) >= 9
+        }
+        _ => bl <= rules.hostile_spawn_block_light_limit && sl <= 7,
+    }
+}
+
+/// Wave 17 Gap #1: Authentic per-tick Monster Spawner (`BaseSpawner`) engine:
+/// - Per-spawner `delay` countdown (freezes when player > 16 blocks away, resets to `200..=799 GT`)
+/// - Same-mob-type (`mob_type == mk`) 6-mob cap inside 9×9×9 box
+/// - Up to 4 mid-air collision-checked spawn attempts in 9×3×9 volume with per-mob light rules!
+#[allow(clippy::too_many_arguments)]
+pub fn step_monster_spawners(
+    blocks: &BTreeMap<Pos, Block>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    rng_state: &mut u64,
+    env: &WorldEnvironment,
+    version: MinecraftVersion,
+    cached_spawners: &[(Pos, String)],
+    spawner_delays: &mut FastMap<Pos, u16>,
+    light_cache: &mut Option<crate::world_logic::LightGrid>,
+    vibrations: &mut Vec<(Pos, u8)>,
+) -> bool {
+    if cached_spawners.is_empty() || env.is_peaceful() {
+        return false;
+    }
+    let water_op = version.rules().water_light_opacity;
+    let mut spawned_any = false;
+    for (sp_ref, mob_name) in cached_spawners {
+        let sp = *sp_ref;
+        if let Some(pp) = env.player_pos {
+            let sc = sp.center();
+            let d2 = (sc[0] - pp[0]).powi(2) + (sc[1] - pp[1]).powi(2) + (sc[2] - pp[2]).powi(2);
+            if d2 > 256.0 {
+                continue; // Player > 16 blocks away: delay freezes without resetting!
+            }
+        }
+        let (init_delay, min_delay, max_delay) = match blocks.get(&sp) {
+            Some(Block::Custom { props, .. }) => {
+                let d0 = props.get("delay").and_then(|s| s.parse::<u16>().ok()).unwrap_or(20);
+                let mn = props.get("min_delay").and_then(|s| s.parse::<u16>().ok()).unwrap_or(200);
+                let mx = props.get("max_delay").and_then(|s| s.parse::<u16>().ok()).unwrap_or(799).max(mn);
+                (d0, mn, mx)
+            }
+            _ => continue,
+        };
+        let delay = spawner_delays.entry(sp).or_insert(init_delay);
+        if *delay > 0 {
+            *delay -= 1;
+            if *delay > 0 {
+                continue;
+            }
+        }
+        let span = (max_delay - min_delay) as u64 + 1;
+        *delay = min_delay + ((splitmix64(rng_state) % span) as u16);
+
+        let Some(mk) = MobKind::from_str(mob_name) else {
+            continue;
+        };
+        // Exact Mojang 9×9×9 same-mob-type cap (`maxNearbyEntities = 6`):
+        let mut same_type_nearby = entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && matches!(e.kind, EntityKind::Mob { mob_type, .. } if mob_type == mk)
+                    && (e.pos[0] - (sp.x as f64 + 0.5)).abs() <= 4.5
+                    && (e.pos[1] - (sp.y as f64 + 0.5)).abs() <= 4.5
+                    && (e.pos[2] - (sp.z as f64 + 0.5)).abs() <= 4.5
+            })
+            .count();
+        if same_type_nearby >= 6 {
+            continue;
+        }
+        let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+        let mut valid_cells: Vec<Pos> = Vec::new();
+        for dy in -1..=1 {
+            for dx in -4..=4 {
+                for dz in -4..=4 {
+                    let cand = sp.add(dx, dy, dz);
+                    if cand != sp && spawner_can_spawn_at(blocks, cand, mk, lg, version, env) {
+                        valid_cells.push(cand);
+                    }
+                }
+            }
+        }
+        if valid_cells.is_empty() {
+            continue;
+        }
+        // Up to `spawnCount = 4` independent attempts per wave (using random 9×3×9 draws;
+        // ensures wave spawns >= 1 when valid mid-air cells exist, up to 4 and capped at 6 nearby!)
+        let mut wave_spawned = 0usize;
+        for attempt in 0..4usize {
+            if same_type_nearby >= 6 {
+                break;
+            }
+            let r = splitmix64(rng_state);
+            let dx = ((r % 9) as i32) - 4;
+            let dy = (((r >> 8) % 3) as i32) - 1;
+            let dz = (((r >> 16) % 9) as i32) - 4;
+            let mut chosen = sp.add(dx, dy, dz);
+            if !valid_cells.contains(&chosen) {
+                if attempt == 0 && wave_spawned == 0 {
+                    chosen = valid_cells[(splitmix64(rng_state) as usize) % valid_cells.len()];
+                } else {
+                    continue;
+                }
+            }
+            let eid = *next_entity_id;
+            *next_entity_id += 1;
+            entities.push(Entity::new_mob(
+                eid,
+                [chosen.x as f64 + 0.5, chosen.y as f64 + 0.02, chosen.z as f64 + 0.5],
+                [0.0, 0.0, 0.0],
+                mk,
+            ));
+            vibrations.push((chosen, VIB_ENTITY_PLACE));
+            same_type_nearby += 1;
+            wave_spawned += 1;
+            spawned_any = true;
+        }
+    }
+    spawned_any
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tick_random_blocks_dirty(
     gt: u64,
@@ -8720,63 +9722,24 @@ pub fn tick_random_blocks_dirty(
         }
     }
 
-    // 2. Monster Spawner (`spawner`) deterministic tick (every 40 GT when player within 16 blocks or None)
+    // 2. Monster Spawner (`spawner`) legacy standalone fallback (Simulator calls `step_monster_spawners` every GT!)
     if gt > 0 && gt % 40 == 0 && !cached_spawners.is_empty() {
-        let light = compute_light_grid_with_water_opacity(blocks, env, version.rules().water_light_opacity);
-        for (sp_ref, mob_name) in cached_spawners {
-            let sp = *sp_ref;
-            if let Some(pp) = env.player_pos {
-                let sc = sp.center();
-                let d2 = (sc[0] - pp[0]).powi(2) + (sc[1] - pp[1]).powi(2) + (sc[2] - pp[2]).powi(2);
-                if d2 > 16.0 * 16.0 {
-                    continue;
-                }
-            }
-            let Some(mk) = MobKind::from_str(mob_name) else {
-                continue;
-            };
-            let local_mobs = entities
-                .iter()
-                .filter(|e| {
-                    e.alive
-                        && matches!(e.kind, EntityKind::Mob { .. })
-                        && (e.pos[0] - (sp.x as f64 + 0.5)).abs() <= 4.5
-                        && (e.pos[1] - (sp.y as f64 + 0.5)).abs() <= 4.5
-                        && (e.pos[2] - (sp.z as f64 + 0.5)).abs() <= 4.5
-                })
-                .count();
-            if local_mobs >= 6 {
-                continue;
-            }
-            'search: for dy in -1..=1 {
-                for dx in -4..=4 {
-                    for dz in -4..=4 {
-                        let cand = sp.add(dx, dy, dz);
-                        let (classes, _, _) = spawn_classes_at(blocks, cand, &light, version, env);
-                        let allowed = match mk {
-                            MobKind::Creeper => classes.iter().any(|&c| c == "creeper" || c == "creeper_only"),
-                            MobKind::Spider => classes.iter().any(|&c| c == "spider"),
-                            MobKind::Enderman => classes.iter().any(|&c| c == "enderman"),
-                            MobKind::Blaze => classes.iter().any(|&c| c == "blaze"),
-                            MobKind::WitherSkeleton => classes.iter().any(|&c| c == "wither_skeleton"),
-                            MobKind::Slime => classes.iter().any(|&c| c == "slime"),
-                            _ => classes.iter().any(|&c| c == "generic_hostile" || c == mk.as_str()),
-                        };
-                        if allowed {
-                            let eid = *next_entity_id;
-                            *next_entity_id += 1;
-                            entities.push(Entity::new_mob(
-                                eid,
-                                [cand.x as f64 + 0.5, cand.y as f64 + 0.02, cand.z as f64 + 0.5],
-                                [0.0, 0.0, 0.0],
-                                mk,
-                            ));
-                            break 'search;
-                        }
-                    }
-                }
-            }
+        let mut temp_delays: FastMap<Pos, u16> = fast_map();
+        for (sp, _) in cached_spawners {
+            temp_delays.insert(*sp, 0);
         }
+        let _ = step_monster_spawners(
+            blocks,
+            entities,
+            next_entity_id,
+            rng_state,
+            env,
+            version,
+            cached_spawners,
+            &mut temp_delays,
+            light_cache,
+            &mut vibrations,
+        );
     }
 
     // 3. Random-tick engine (`random_tick_speed` per 4096 blocks/GT; default 3, 4096 = every GT)
@@ -8975,9 +9938,68 @@ fn apply_random_tick_to_block(
                                         changed.push(cp);
                                     }
                                 }
-        _ => {}
+                                _ => {}
                             }
                             break;
+                        }
+                    }
+                    // Wave 17 Gap #5: Pointed Dripstone stalactite & stalagmite growth (Water + `dripstone_block` ceiling, 64/5625 per RT)!
+                    let ceil_is_dripstone_blk = matches!(ceiling_blk, Block::Custom { ref id, .. } if id == "dripstone_block");
+                    if fk == FluidKind::Water
+                        && ceil_is_dripstone_blk
+                        && (rts >= 4096 || (splitmix64(rng_state) % 5625) < 64)
+                    {
+                        let stal_len = (top.y - pos.y + 1) as usize;
+                        let down_pos = pos.offset(Dir::Down);
+                        let can_grow_stal = stal_len < 7 && get_block(blocks, down_pos).is_air();
+                        let mut stalagmite_pos: Option<Pos> = None;
+                        for dy in 1..=10 {
+                            let cp = pos.add(0, -dy, 0);
+                            let cb = get_block(blocks, cp);
+                            if cb.is_air() {
+                                continue;
+                            }
+                            if matches!(cb, Block::Custom { ref id, ref props, .. } if id == "pointed_dripstone" && props.get("vertical_direction").map(String::as_str) == Some("up")) {
+                                let mut sg_len = 1usize;
+                                let mut cur = cp.offset(Dir::Down);
+                                while matches!(get_block(blocks, cur), Block::Custom { ref id, ref props, .. } if id == "pointed_dripstone" && props.get("vertical_direction").map(String::as_str) == Some("up")) {
+                                    sg_len += 1;
+                                    cur = cur.offset(Dir::Down);
+                                }
+                                let up_sg = cp.offset(Dir::Up);
+                                if sg_len < 7 && up_sg.y < pos.y && get_block(blocks, up_sg).is_air() {
+                                    stalagmite_pos = Some(up_sg);
+                                }
+                            } else if cb.has_sturdy_top() {
+                                let up_sg = cp.offset(Dir::Up);
+                                if up_sg.y < pos.y && get_block(blocks, up_sg).is_air() {
+                                    stalagmite_pos = Some(up_sg);
+                                }
+                            }
+                            break;
+                        }
+                        let grow_stal = match (can_grow_stal, stalagmite_pos.is_some()) {
+                            (true, true) => (splitmix64(rng_state) & 1) == 0,
+                            (true, false) => true,
+                            (false, true) => false,
+                            (false, false) => false,
+                        };
+                        if grow_stal && can_grow_stal {
+                            note_dirty_opt(dirty_orig, blocks, down_pos);
+                            let mut np = BTreeMap::new();
+                            np.insert("vertical_direction".into(), "down".into());
+                            np.insert("thickness".into(), "tip".into());
+                            blocks.insert(down_pos, Block::custom("pointed_dripstone", np));
+                            changed.push(down_pos);
+                            recompute_dripstone_thickness_column(blocks, down_pos, changed, dirty_orig);
+                        } else if let Some(sgp) = stalagmite_pos {
+                            note_dirty_opt(dirty_orig, blocks, sgp);
+                            let mut np = BTreeMap::new();
+                            np.insert("vertical_direction".into(), "up".into());
+                            np.insert("thickness".into(), "tip".into());
+                            blocks.insert(sgp, Block::custom("pointed_dripstone", np));
+                            changed.push(sgp);
+                            recompute_dripstone_thickness_column(blocks, sgp, changed, dirty_orig);
                         }
                     }
                 }
@@ -9113,44 +10135,77 @@ fn apply_random_tick_to_block(
                 }
             }
         }
-        Block::Custom { ref id, ref props, .. }
-            if !id.starts_with("waxed_")
-                && !id.starts_with("oxidized_")
-                && (id == "copper_block"
-                    || id.contains("copper_bulb")
-                    || id.contains("cut_copper")
-                    || id.contains("copper_grate")
-                    || id.contains("copper_door")
-                    || id.contains("copper_trapdoor")
-                    || id.contains("chiseled_copper")
-                    || id == "copper_chest"
-                    || id.ends_with("_copper_chest")
-                    || id == "lightning_rod"
-                    || id.ends_with("_lightning_rod")
-                    || id == "copper_golem_statue"
-                    || id.ends_with("_copper_golem_statue")
-                    || id == "exposed_copper"
-                    || id == "weathered_copper") =>
-        {
-            // Exact vanilla unwaxed Copper oxidation progression (`57/1000` per random tick!)
-            if rts >= 4096 || (splitmix64(rng_state) % 1000) < 57 {
-                let next_id: Option<String> = if id == "copper_block" {
-                    Some("exposed_copper".into())
-                } else if id == "exposed_copper" {
-                    Some("weathered_copper".into())
-                } else if id == "weathered_copper" {
-                    Some("oxidized_copper".into())
-                } else if let Some(rest) = id.strip_prefix("weathered_") {
-                    Some(format!("oxidized_{}", rest))
-                } else if let Some(rest) = id.strip_prefix("exposed_") {
-                    Some(format!("weathered_{}", rest))
+        // Wave 17 Gap #6: Authentic `ChangeOverTimeBlock` 4-block Manhattan copper oxidation (including native `Block::CopperBulb`!)
+        ref b if matches!(crate::world_logic::unwaxed_copper_stage(b), Some(st) if st < 3) => {
+            let self_stage = crate::world_logic::unwaxed_copper_stage(b).unwrap_or(0);
+            // Scan all unwaxed copper blocks within Manhattan distance <= 4 (excluding self):
+            // ANY neighbor with `other_stage < self_stage` strictly HALTS oxidation (0% even at rts >= 4096)!
+            let mut lower = 0u32;
+            let mut same = 0u32;
+            let mut higher = 0u32;
+            for (&np, nb) in blocks.iter() {
+                if np == pos {
+                    continue;
+                }
+                let md = (np.x - pos.x).abs() + (np.y - pos.y).abs() + (np.z - pos.z).abs();
+                if md > 4 {
+                    continue;
+                }
+                if let Some(ost) = crate::world_logic::unwaxed_copper_stage(nb) {
+                    if ost < self_stage {
+                        lower += 1;
+                        break;
+                    } else if ost == self_stage {
+                        same += 1;
+                    } else {
+                        higher += 1;
+                    }
+                }
+            }
+            if lower == 0 {
+                let c = (higher + 1) as f64 / (higher + same + 1) as f64;
+                let m = if self_stage == 0 { 0.75 } else { 1.0 };
+                let p = m * c * c;
+                let base_hit = rts >= 4096 || (splitmix64(rng_state) % 1125) < 64;
+                let stage_hit = if rts >= 4096 && same == 0 {
+                    true
                 } else {
-                    Some(format!("exposed_{}", id))
+                    (((splitmix64(rng_state) & 0xFFFF) as f64) / 65536.0) < p
                 };
-                if let Some(nid) = next_id {
-                    note_dirty_opt(dirty_orig, blocks, pos);
-                    blocks.insert(pos, Block::custom(nid, props.clone()));
-                    changed.push(pos);
+                if base_hit && stage_hit {
+                    let next_blk: Option<Block> = match b {
+                        Block::CopperBulb { lit, powered } => {
+                            let mut np = BTreeMap::new();
+                            np.insert("lit".into(), if *lit { "true" } else { "false" }.into());
+                            np.insert("powered".into(), if *powered { "true" } else { "false" }.into());
+                            Some(Block::custom("exposed_copper_bulb", np))
+                        }
+                        Block::Container { kind: ContainerKind::CopperChest, .. } => {
+                            Some(Block::custom("exposed_copper_chest", BTreeMap::new()))
+                        }
+                        Block::Custom { id, props, .. } => {
+                            let nid: Option<String> = if id == "copper_block" {
+                                Some("exposed_copper".into())
+                            } else if id == "exposed_copper" {
+                                Some("weathered_copper".into())
+                            } else if id == "weathered_copper" {
+                                Some("oxidized_copper".into())
+                            } else if let Some(rest) = id.strip_prefix("weathered_") {
+                                Some(format!("oxidized_{}", rest))
+                            } else if let Some(rest) = id.strip_prefix("exposed_") {
+                                Some(format!("weathered_{}", rest))
+                            } else {
+                                Some(format!("exposed_{}", id))
+                            };
+                            nid.map(|s| Block::custom(s, props.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(nb) = next_blk {
+                        note_dirty_opt(dirty_orig, blocks, pos);
+                        blocks.insert(pos, nb);
+                        changed.push(pos);
+                    }
                 }
             }
         }
@@ -9959,7 +11014,11 @@ pub fn tick_random_blocks(
                     b,
                     Block::Solid {
                         material: Material::Ice | Material::GrassBlock
-                    }
+                    } | Block::CopperBulb { .. }
+                        | Block::Container {
+                            kind: ContainerKind::CopperChest,
+                            ..
+                        }
                 ) || b.is_decaying_leaf()
                     || matches!(
                         b,

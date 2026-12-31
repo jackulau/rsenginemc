@@ -4471,12 +4471,167 @@ function drawTextureToCanvas(kind, ctx) {
         px(ctx, 6, 11, '#cffafe', 4, 4);
         return true;
       }
+      if (kind === 'chorus_flower') {
+        fillGrain(ctx, [138, 108, 146], 10, hashStr(kind));
+        px(ctx, 2, 2, '#f5eff8', 12, 12);
+        px(ctx, 4, 4, '#d8c4e4', 8, 8);
+        px(ctx, 6, 6, '#925ca8', 4, 4);
+        return false;
+      }
       if (kind === 'chorus_flower_dead') {
         fillGrain(ctx, [86, 62, 90], 10, hashStr(kind));
         px(ctx, 2, 2, '#443248', 12, 12);
         px(ctx, 4, 4, '#2d2030', 8, 8);
         px(ctx, 6, 6, '#5c4662', 4, 4);
         return false;
+      }
+      const frostM = /^frosted_ice_([0-3])$/.exec(kind);
+      if (frostM) {
+        const age = Number(frostM[1]) || 0;
+        fillGrain(ctx, [142, 186, 245], 12, 510 + age);
+        px(ctx, 2, 2, '#cfe7ff', 5, 2);
+        if (age >= 1) { px(ctx, 5, 4, '#476894', 1, 5); px(ctx, 6, 8, '#476894', 4, 1); }
+        if (age >= 2) { px(ctx, 10, 2, '#34517a', 1, 7); px(ctx, 2, 11, '#34517a', 6, 1); }
+        if (age >= 3) { px(ctx, 1, 6, '#233b5c', 14, 1); px(ctx, 8, 1, '#233b5c', 1, 14); }
+        return true;
+      }
+      const suspM = /^suspicious_(sand|gravel)_([0-3])$/.exec(kind);
+      if (suspM) {
+        const isGravel = suspM[1] === 'gravel';
+        const d = Number(suspM[2]) || 0;
+        fillGrain(ctx, isGravel ? [132, 127, 125] : [219, 207, 163], isGravel ? 18 : 11, 520 + d + (isGravel ? 10 : 0));
+        const cr = isGravel ? '#4a4644' : '#8b7b52';
+        for (let ci = 0; ci <= d; ci++) {
+          px(ctx, 3 + ci * 3, 2 + ci * 3, cr, 3, 1);
+          px(ctx, 4 + ci * 2, 5 + ci * 2, cr, 1, 3);
+        }
+        return false;
+      }
+      if (kind === 'pink_petals') {
+        ctx.clearRect(0, 0, 16, 16);
+        for (const [cx, cy] of [[3, 3], [10, 2], [4, 10], [11, 11]]) {
+          px(ctx, cx, cy, '#f9a8d4', 4, 4);
+          px(ctx, cx + 1, cy + 1, '#f472b6', 2, 2);
+          px(ctx, cx + 1, cy + 1, '#fde047', 1, 1);
+        }
+        return true;
+      }
+      if (kind === 'pink_petals_stem') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 7, 12, '#4d7c3f', 2, 4);
+        px(ctx, 6, 13, '#65a30d', 1, 2);
+        return true;
+      }
+      if (kind === 'spore_blossom') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 3, 3, '#c026d3', 10, 10);
+        px(ctx, 5, 5, '#e879f9', 6, 6);
+        px(ctx, 6, 6, '#bef264', 4, 4);
+        return true;
+      }
+      if (kind === 'spore_blossom_base') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 2, 2, '#3f6212', 12, 12);
+        px(ctx, 4, 4, '#65a30d', 8, 8);
+        return true;
+      }
+      const snifferM = /^sniffer_egg_(not|slightly|very)_cracked_(top|bottom|north|south|east|west)$/.exec(kind);
+      if (snifferM) {
+        const [, stage, face] = snifferM;
+        fillGrain(ctx, [168, 70, 56], 11, hashStr(kind));
+        if (face !== 'top' && face !== 'bottom') {
+          px(ctx, 0, 5, '#3b9b88', 16, 5);
+          px(ctx, 2, 6, '#52b8a4', 4, 3); px(ctx, 10, 6, '#52b8a4', 4, 3);
+        } else {
+          px(ctx, 4, 4, '#3b9b88', 8, 8);
+        }
+        if (stage !== 'not') {
+          px(ctx, 6, 3, '#2d1c18', 1, 6); px(ctx, 7, 8, '#2d1c18', 3, 1);
+          if (stage === 'very') {
+            px(ctx, 10, 5, '#2d1c18', 1, 8); px(ctx, 3, 10, '#2d1c18', 5, 1);
+          }
+        }
+        return false;
+      }
+      const dripM = /^pointed_dripstone_(up|down)_(tip_merge|tip|frustum|middle|base)$/.exec(kind);
+      if (dripM) {
+        const isUp = dripM[1] === 'up';
+        const th = dripM[2];
+        ctx.clearRect(0, 0, 16, 16);
+        const wTop = th === 'base' ? 14 : (th === 'middle' ? 11 : (th === 'frustum' ? 8 : (th === 'tip_merge' ? 6 : 2)));
+        const wBot = th === 'base' ? 11 : (th === 'middle' ? 8 : (th === 'frustum' ? 5 : (th === 'tip_merge' ? 6 : 7)));
+        for (let y = 0; y < 16; y++) {
+          const frac = isUp ? (1 - y / 15) : (y / 15);
+          const w = Math.max(2, Math.round(wTop + (wBot - wTop) * frac));
+          const x0 = Math.floor((16 - w) / 2);
+          px(ctx, x0, y, y % 3 === 0 ? '#786256' : '#8b7365', w, 1);
+          if (w >= 4) px(ctx, x0 + 1, y, '#a08778', Math.max(1, w - 3), 1);
+        }
+        return true;
+      }
+      if (kind === 'cave_vines' || kind === 'cave_vines_lit' || kind === 'cave_vines_plant' || kind === 'cave_vines_plant_lit') {
+        const lit = kind.endsWith('_lit');
+        const isTip = !kind.includes('_plant');
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 7, 0, '#3f6e2d', 2, isTip ? 14 : 16);
+        px(ctx, 4, 2, '#558b38', 3, 4); px(ctx, 9, 5, '#558b38', 3, 4);
+        px(ctx, 5, 9, '#487a30', 3, 4);
+        if (lit) {
+          px(ctx, 5, 4, '#f59e0b', 3, 3); px(ctx, 6, 5, '#fef08a', 1, 1);
+          px(ctx, 9, 9, '#f59e0b', 3, 3); px(ctx, 10, 10, '#fef08a', 1, 1);
+        }
+        return true;
+      }
+      const catFbM = /^mob_cat_(tabby|black|red|siamese|british_shorthair|calico|persian|ragdoll|white|jellie|all_black)_(face|fur)$/.exec(kind);
+      if (catFbM) {
+        const [, vName, part] = catFbM;
+        const pal = {
+          tabby: [[210, 152, 86], '#9c6228', '#22c55e'],
+          black: [[42, 42, 48], '#e5e7eb', '#facc15'],
+          red: [[224, 126, 48], '#9a3412', '#22c55e'],
+          siamese: [[226, 212, 188], '#574234', '#38bdf8'],
+          british_shorthair: [[148, 154, 164], '#64748b', '#eab308'],
+          calico: [[242, 238, 232], '#c2622a', '#22c55e'],
+          persian: [[232, 206, 174], '#c29b72', '#38bdf8'],
+          ragdoll: [[238, 234, 228], '#a89f96', '#60a5fa'],
+          white: [[242, 244, 248], '#cbd5e1', '#38bdf8'],
+          jellie: [[124, 130, 140], '#f1f5f9', '#22c55e'],
+          all_black: [[24, 24, 28], '#111116', '#f97316'],
+        }[vName] || [[210, 152, 86], '#9c6228', '#22c55e'];
+        fillGrain(ctx, pal[0], 9, hashStr(kind));
+        if (part === 'fur') {
+          for (const y of [2, 7, 12]) px(ctx, 0, y, pal[1], 16, 2);
+        } else {
+          px(ctx, 5, 0, pal[1], 6, 3);
+          px(ctx, 2, 5, pal[2], 4, 3); px(ctx, 4, 5, '#111827', 1, 3);
+          px(ctx, 10, 5, pal[2], 4, 3); px(ctx, 11, 5, '#111827', 1, 3);
+          px(ctx, 4, 9, vName === 'all_black' ? '#27272a' : '#f8f0e4', 8, 5);
+          px(ctx, 7, 9, '#ec4899', 2, 2);
+        }
+        return false;
+      }
+      if (kind.startsWith('mob_armadillo_')) {
+        fillGrain(ctx, [174, 132, 116], 10, hashStr(kind));
+        if (kind.includes('shell') || kind.includes('rolled')) {
+          for (const y of [2, 6, 10, 14]) px(ctx, 0, y, '#85584b', 16, 2);
+          if (kind === 'mob_armadillo_rolled_front') {
+            px(ctx, 2, 7, '#3f2822', 12, 4);
+            px(ctx, 4, 8, '#18181b', 2, 2); px(ctx, 10, 8, '#18181b', 2, 2);
+          }
+        } else if (kind === 'mob_armadillo_face') {
+          px(ctx, 3, 5, '#18181b', 3, 3); px(ctx, 10, 5, '#18181b', 3, 3);
+          px(ctx, 5, 10, '#d6a492', 6, 4);
+        }
+        return false;
+      }
+      if (kind === 'item_fire_charge') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 3, 3, '#7c2d12', 10, 10);
+        px(ctx, 4, 4, '#ea580c', 8, 8);
+        px(ctx, 5, 5, '#f97316', 6, 6);
+        px(ctx, 6, 6, '#facc15', 4, 4);
+        px(ctx, 7, 7, '#fef9c3', 2, 2);
+        return true;
       }
       if (kind === 'turtle_egg_slightly_cracked' || kind === 'turtle_egg_very_cracked') {
         fillGrain(ctx, [224, 222, 192], 8, hashStr(kind));
@@ -5178,6 +5333,14 @@ const OFFICIAL_TEX_SPEC = {
   mob_wolf_face: { path: 'entity/wolf/wolf', crop: [4, 4, 6, 6], sheet: [64, 32] },
   mob_wolf_fur: { path: 'entity/wolf/wolf', crop: [24, 20, 6, 9], sheet: [64, 32] },
   mob_wolf_mane: { path: 'entity/wolf/wolf', crop: [28, 7, 8, 6], sheet: [64, 32] },
+  mob_armadillo_face: { path: 'entity/armadillo', crop: [45, 17, 3, 5], sheet: [64, 64] },
+  mob_armadillo_head_side: { path: 'entity/armadillo', crop: [43, 17, 2, 5], sheet: [64, 64] },
+  mob_armadillo_shell_top: { path: 'entity/armadillo', crop: [12, 40, 8, 12], sheet: [64, 64] },
+  mob_armadillo_shell_side: { path: 'entity/armadillo', crop: [0, 52, 12, 8], sheet: [64, 64] },
+  mob_armadillo_rolled_top: { path: 'entity/armadillo', crop: [10, 0, 10, 10], sheet: [64, 64] },
+  mob_armadillo_rolled_front: { path: 'entity/armadillo', crop: [10, 10, 10, 10], sheet: [64, 64] },
+  mob_armadillo_rolled_side: { path: 'entity/armadillo', crop: [0, 10, 10, 10], sheet: [64, 64] },
+  mob_armadillo_leg: { path: 'entity/armadillo', crop: [44, 33, 2, 3], sheet: [64, 64] },
   enchanting_book_cover: { path: 'entity/enchanting_table_book', crop: [1, 1, 6, 10], sheet: [64, 32] },
   enchanting_book_spine: { path: 'entity/enchanting_table_book', crop: [12, 1, 2, 10], sheet: [64, 32] },
   enchanting_book_page: { path: 'entity/enchanting_table_book', crop: [1, 11, 5, 8], sheet: [64, 32] },
@@ -5238,6 +5401,15 @@ function resolveOfficialSpec(kind) {
       path: `entity/axolotl/axolotl_${vName}`,
       crop: part === 'face' ? [5, 6, 8, 5] : [10, 11, 8, 10],
       sheet: [64, 64],
+    };
+  }
+  const catSpecM = /^mob_cat_(tabby|black|red|siamese|british_shorthair|calico|persian|ragdoll|white|jellie|all_black)_(face|fur)$/.exec(kind);
+  if (catSpecM) {
+    const [, vName, part] = catSpecM;
+    return {
+      path: `entity/cat/${vName}`,
+      crop: part === 'face' ? [5, 5, 5, 4] : [26, 6, 6, 16],
+      sheet: [64, 32],
     };
   }
   if (kind.startsWith('chiseled_bookshelf_slots_')) {
@@ -5402,8 +5574,9 @@ function resolveOfficialSpec(kind) {
       kind.includes('scaffolding') || kind.includes('coral_fan') || kind.includes('coral_wall_fan') || kind.includes('dripleaf') ||
       kind.includes('tendril') || kind.includes('amethyst_cluster') || kind.includes('amethyst_bud') || kind.includes('sculk_sensor_amethyst') || kind.includes('vine') || kind.includes('lichen') ||
       kind.includes('frogspawn') || kind.includes('resin_clump') || kind.includes('brewing_stand') ||
-      kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal' ||
+      kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind.startsWith('frosted_ice') || kind === 'nether_portal' ||
       kind === 'wither_rose' || kind.includes('pointed_dripstone') || kind.includes('sweet_berry_bush') ||
+      kind === 'pink_petals' || kind === 'pink_petals_stem' || kind === 'spore_blossom' || kind === 'spore_blossom_base' ||
       kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots') ||
       kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom' ||
       kind.includes('pale_hanging_moss') || kind.includes('eyeblossom') ||

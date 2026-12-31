@@ -3499,6 +3499,10 @@ pub enum MobKind {
     Fox,
     Wolf,
     ElderGuardian,
+    PiglinBrute,
+    Armadillo,
+    Ghast,
+    Phantom,
 }
 
 impl MobKind {
@@ -3552,6 +3556,10 @@ impl MobKind {
             MobKind::Fox => "fox",
             MobKind::Wolf => "wolf",
             MobKind::ElderGuardian => "elder_guardian",
+            MobKind::PiglinBrute => "piglin_brute",
+            MobKind::Armadillo => "armadillo",
+            MobKind::Ghast => "ghast",
+            MobKind::Phantom => "phantom",
         }
     }
 
@@ -3575,7 +3583,8 @@ impl MobKind {
             "pig" => Some(MobKind::Pig),
             "villager" => Some(MobKind::Villager),
             "witch" => Some(MobKind::Witch),
-            "piglin" | "piglin_brute" => Some(MobKind::Piglin),
+            "piglin" => Some(MobKind::Piglin),
+            "piglin_brute" => Some(MobKind::PiglinBrute),
             "zombified_piglin" | "zombie_pigman" => Some(MobKind::ZombifiedPiglin),
             "enderman" => Some(MobKind::Enderman),
             "allay" => Some(MobKind::Allay),
@@ -3604,7 +3613,10 @@ impl MobKind {
             "vindicator" => Some(MobKind::Vindicator),
             "evoker" => Some(MobKind::Evoker),
             "ravager" => Some(MobKind::Ravager),
-            "vex" | "phantom" => Some(MobKind::Vex),
+            "vex" => Some(MobKind::Vex),
+            "phantom" => Some(MobKind::Phantom),
+            "armadillo" => Some(MobKind::Armadillo),
+            "ghast" => Some(MobKind::Ghast),
             "turtle" => Some(MobKind::Turtle),
             "fox" => Some(MobKind::Fox),
             "wolf" => Some(MobKind::Wolf),
@@ -3616,8 +3628,8 @@ impl MobKind {
         match self {
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
-            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox => 10.0,
-            MobKind::CopperGolem => 12.0,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast => 10.0,
+            MobKind::CopperGolem | MobKind::Armadillo => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
             MobKind::Vex => 14.0,
@@ -3631,11 +3643,13 @@ impl MobKind {
             | MobKind::Creeper
             | MobKind::Villager
             | MobKind::Allay
-            | MobKind::Blaze => 20.0,
+            | MobKind::Blaze
+            | MobKind::Phantom => 20.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
             MobKind::Shulker | MobKind::Guardian | MobKind::Breeze | MobKind::Turtle => 30.0,
             MobKind::Enderman | MobKind::Hoglin | MobKind::Zoglin => 40.0,
+            MobKind::PiglinBrute => 50.0,
             MobKind::ElderGuardian => 80.0,
             MobKind::IronGolem | MobKind::Ravager => 100.0,
             MobKind::Wither => 300.0,
@@ -3647,13 +3661,14 @@ impl MobKind {
         match self {
             MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex => 0.2,
             MobKind::CopperGolem | MobKind::Frog => 0.25,
-            MobKind::SnowGolem | MobKind::Bee => 0.35,
+            MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo => 0.35,
             MobKind::Guardian => 0.425,
             MobKind::ElderGuardian => 0.99875,
             MobKind::Turtle => 0.6,
             MobKind::Fox | MobKind::Wolf => 0.3,
-            MobKind::Warden | MobKind::Creaking | MobKind::Wither => 0.45,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom => 0.45,
             MobKind::Shulker => 0.5,
+            MobKind::Ghast => 2.0,
             MobKind::IronGolem => 0.7,
             MobKind::Ravager => 0.975,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
@@ -3667,8 +3682,9 @@ impl MobKind {
         match self {
             MobKind::Endermite | MobKind::Silverfish => 0.3,
             MobKind::Turtle => 0.4,
-            MobKind::Frog => 0.5,
+            MobKind::Frog | MobKind::Phantom => 0.5,
             MobKind::Allay | MobKind::Bee => 0.6,
+            MobKind::Armadillo => 0.65,
             MobKind::Chicken | MobKind::Cat | MobKind::Fox => 0.7,
             MobKind::Vex => 0.8,
             MobKind::Guardian | MobKind::Wolf => 0.85,
@@ -3687,6 +3703,7 @@ impl MobKind {
             | MobKind::Villager
             | MobKind::Witch
             | MobKind::Piglin
+            | MobKind::PiglinBrute
             | MobKind::ZombifiedPiglin
             | MobKind::Pillager
             | MobKind::Vindicator
@@ -3697,6 +3714,7 @@ impl MobKind {
             MobKind::IronGolem | MobKind::Creaking => 2.7,
             MobKind::Enderman | MobKind::Warden => 2.9,
             MobKind::Wither => 3.5,
+            MobKind::Ghast => 4.0,
         }
     }
 
@@ -3722,6 +3740,8 @@ impl MobKind {
                 | MobKind::Breeze
                 | MobKind::Wither
                 | MobKind::Vex
+                | MobKind::Ghast
+                | MobKind::Phantom
         )
     }
 
@@ -3734,6 +3754,7 @@ impl MobKind {
                 | MobKind::MagmaCube
                 | MobKind::Warden
                 | MobKind::Wither
+                | MobKind::Ghast
         )
     }
 
@@ -3805,7 +3826,13 @@ impl MobKind {
     pub const fn is_undead_sun_burn(self) -> bool {
         matches!(
             self,
-            MobKind::Zombie | MobKind::ZombieVillager | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray | MobKind::Bogged
+            MobKind::Zombie
+                | MobKind::ZombieVillager
+                | MobKind::Drowned
+                | MobKind::Skeleton
+                | MobKind::Stray
+                | MobKind::Bogged
+                | MobKind::Phantom
         )
     }
 
@@ -3870,6 +3897,8 @@ impl MobKind {
             MobKind::Vindicator => vec![("emerald", 1)],
             MobKind::Evoker => vec![("totem_of_undying", 1), ("emerald", 1)],
             MobKind::Ravager => vec![("saddle", 1)],
+            MobKind::Ghast => vec![("ghast_tear", 1), ("gunpowder", 2)],
+            MobKind::Phantom => vec![("phantom_membrane", 1)],
             MobKind::Villager
             | MobKind::Allay
             | MobKind::Bee
@@ -3879,7 +3908,9 @@ impl MobKind {
             | MobKind::Wolf
             | MobKind::Silverfish
             | MobKind::Creaking
-            | MobKind::Vex => vec![],
+            | MobKind::Vex
+            | MobKind::PiglinBrute
+            | MobKind::Armadillo => vec![],
         }
     }
 
@@ -3901,10 +3932,11 @@ impl MobKind {
             | MobKind::Frog
             | MobKind::Turtle
             | MobKind::Fox
-            | MobKind::Wolf => 2,
+            | MobKind::Wolf
+            | MobKind::Armadillo => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
-            MobKind::Ravager => 20,
+            MobKind::Ravager | MobKind::PiglinBrute => 20,
             MobKind::Wither => 50,
             _ => 5,
         }
@@ -3920,6 +3952,7 @@ pub enum ProjectileKind {
     EnderPearl,
     WindCharge,
     SmallFireball,
+    LargeFireball,
     WitherSkull,
     FireworkRocket,
     ExperienceBottle,
@@ -3937,6 +3970,7 @@ impl ProjectileKind {
             ProjectileKind::EnderPearl => "ender_pearl",
             ProjectileKind::WindCharge => "wind_charge",
             ProjectileKind::SmallFireball => "small_fireball",
+            ProjectileKind::LargeFireball => "large_fireball",
             ProjectileKind::WitherSkull => "wither_skull",
             ProjectileKind::FireworkRocket => "firework_rocket",
             ProjectileKind::ExperienceBottle => "experience_bottle",
@@ -3956,6 +3990,7 @@ impl ProjectileKind {
             "ender_pearl" => Some(ProjectileKind::EnderPearl),
             "wind_charge" => Some(ProjectileKind::WindCharge),
             "small_fireball" | "fire_charge" => Some(ProjectileKind::SmallFireball),
+            "large_fireball" | "fireball" | "ghast_fireball" => Some(ProjectileKind::LargeFireball),
             "wither_skull" => Some(ProjectileKind::WitherSkull),
             "firework_rocket" | "firework" => Some(ProjectileKind::FireworkRocket),
             "experience_bottle" | "thrown_exp_bottle" | "xp_bottle" => Some(ProjectileKind::ExperienceBottle),
@@ -4132,6 +4167,26 @@ pub struct EntityMeta {
     pub leather_armor_pieces: u8,
     /// Wave 16: Flaming Arrow state (ignited passing through Lava/Fire; extinguishes in Water).
     pub arrow_on_fire: bool,
+    /// Wave 17: Skeleton/Stray/Bogged bow shooter tracking, arrow status effects & last attacker for Music Disc drops.
+    pub arrow_shooter_kind: Option<MobKind>,
+    pub arrow_effect: Option<String>,
+    pub last_attacker_kind: Option<MobKind>,
+    pub slowness_ticks: u16,
+    pub poison_ticks: u16,
+    /// Wave 17: Frost Walker enchantment level (`0`, `1`, `2`) for temporary `frosted_ice` water freezing.
+    pub frost_walker_level: u8,
+    /// Wave 17: Silverfish `SilverfishWakeUpFriendsGoal` 20-GT call-for-help countdown (`21x11x21` infested-block cascade).
+    pub silverfish_call_ticks: u8,
+    /// Wave 17: Piglin gold-armor neutrality piece count (`>= 1` neutral) & provocation/aggro timer (`600 GT`).
+    pub gold_armor_pieces: u8,
+    pub piglin_angry_ticks: u16,
+    /// Wave 17: Armadillo undead-threat roll-up state, 80-GT unroll countdown & passive scute shedding timer (`6000..=10800 GT`).
+    pub armadillo_rolled: bool,
+    pub armadillo_unroll_timer: u8,
+    pub scute_shed_timer: u16,
+    /// Wave 17: Ghast `LargeFireball` reflection state ("Return to Sender" 1000-dmg instant Ghast kill) & source Ghast ID.
+    pub fireball_reflected: bool,
+    pub fireball_source_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4261,6 +4316,7 @@ impl Entity {
             EntityKind::EndCrystal { .. } => 1.0, // Exact vanilla 2.0x2.0 End Crystal hitbox!
             EntityKind::ArmorStand => 0.25,
             EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
+            EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. } => 0.5, // Vanilla 1.0x1.0 Ghast fireball!
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
                 if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
                     // Exact Mojang Slime/MagmaCube bounding box: width = 0.5202 * size (half = 0.2601 * size)!
@@ -4285,6 +4341,7 @@ impl Entity {
             EntityKind::Boat { .. } => 0.5625,
             EntityKind::EndCrystal { .. } => 2.0,
             EntityKind::ArmorStand => 1.97,
+            EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. } => 1.0, // Vanilla 1.0x1.0 Ghast fireball!
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
                 if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
                     // Exact Mojang Slime/MagmaCube bounding box: height = 0.5202 * size!

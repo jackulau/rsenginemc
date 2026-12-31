@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 94, "Expected 94 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 97, "Expected 97 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 94, "Expected 94 built-in templates");
+        assert_eq!(all_templates.len(), 97, "Expected 97 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6045,7 +6045,7 @@ mod tests {
 
         // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 94, "Expected 94 templates in Wave 16, got {}", tpls.len());
+        assert_eq!(tpls.len(), 97, "Expected 97 templates in Wave 17, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6250,8 +6250,8 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
-        // 0. Total template count == 94!
-        assert_eq!(list_templates().len(), 94, "Expected 94 templates in Wave 16");
+        // 0. Total template count == 97!
+        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6528,8 +6528,8 @@ mod tests {
         use crate::library::{get_template, list_templates};
         use crate::versions::MinecraftVersion;
 
-        // 0. Total template count == 94!
-        assert_eq!(list_templates().len(), 94, "Expected 94 templates in Wave 16");
+        // 0. Total template count == 97!
+        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
 
         // 1. Template #92 (`auto_melon_moss_campfire_farm`):
         //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
@@ -6746,6 +6746,258 @@ mod tests {
                 assert_eq!(s_batch.read_outputs(), s_single.read_outputs(), "P0/P5 outputs parity mismatch on {}", tpl_name);
                 assert_eq!(s_batch.entities.len(), s_single.entities.len(), "P0/P5 entities len mismatch on {}", tpl_name);
             }
+            sim.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave17_spawner_disc_frost_dripstone_copper_jukebox_nether_armadillo_ghast() {
+        use crate::library::{get_template, list_templates};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{Dimension, WorldEnvironment};
+
+        // 0. Total template count == 97!
+        assert_eq!(list_templates().len(), 97, "Expected 97 templates in Wave 17");
+
+        // 1. Template #95 (`spawner_disc_silverfish_arena`):
+        //    Mid-Air Spawner (ignores 6 Chickens same-type cap, light-disable switch, Spawn Egg RPC),
+        //    Skeleton-Kills-Creeper Music Disc Farm, Charged Creeper Wither-Skull (Java 1 vs Bedrock Multi),
+        //    & Silverfish 21x11x21 Infested-Stone Cascade!
+        {
+            let lab = get_template("spawner_disc_silverfish_arena").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.step_ticks(25);
+            let zombies_spawned = sim
+                .entities
+                .iter()
+                .filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. }) && e.pos[0] < 4.5 && e.pos[2] < 4.5)
+                .count();
+            assert!(zombies_spawned >= 1 && zombies_spawned <= 4, "Mid-air spawner must spawn 1..=4 Zombies despite 6 Chickens & glass floor! got {}", zombies_spawned);
+            assert_eq!(sim.read_output("SPAWNER_ACTIVE"), Some(1), "Spawner spawn must trigger Sculk -> SPAWNER_ACTIVE=1!");
+
+            // Light-disable switch: turning on Lamp at gt=0 blocks Overworld Zombie spawns (block_light > 0 in Java 1.21.4)
+            let mut sim_lit = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim_lit.set_input("LIGHT_DISABLE", 1).unwrap();
+            sim_lit.step_ticks(60);
+            let lit_zombies = sim_lit
+                .entities
+                .iter()
+                .filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. }) && e.pos[0] < 4.5 && e.pos[2] < 4.5)
+                .count();
+            assert_eq!(lit_zombies, 0, "Lit Lamp inside spawner room must disable Zombie spawning in Java 1.21.4! got {}", lit_zombies);
+
+            // Spawn Egg RPC `set_spawner_mob`: switch to blaze (block_light <= 11 allowed even with torch!)
+            let (bmob, bdly) = sim_lit.set_spawner_mob(Pos::new(2, 2, 2), "blaze_spawn_egg", Some(10)).unwrap();
+            assert_eq!(bmob, "blaze");
+            assert_eq!(bdly, 10);
+
+            // Skeleton-Kills-Creeper Music Disc Farm!
+            sim.step_ticks(35);
+            let disc_sig = sim.read_output("DISC_COLLECTED").unwrap_or(0);
+            let has_disc = sim
+                .inventories
+                .get(&Pos::new(8, 1, 3))
+                .map(|inv| inv.slots.iter().flatten().any(|st| st.item.starts_with("music_disc_")))
+                .unwrap_or(false)
+                || sim
+                    .inventories
+                    .get(&Pos::new(8, 1, 2))
+                    .map(|inv| inv.slots.iter().flatten().any(|st| st.item.starts_with("music_disc_")))
+                    .unwrap_or(false)
+                || sim
+                    .entities
+                    .iter()
+                    .any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name.starts_with("music_disc_")));
+            assert!(has_disc && disc_sig >= 1, "Skeleton arrow killing Creeper must drop Music Disc into Barrel! disc_sig={} barrel={:?}", disc_sig, sim.inventories.get(&Pos::new(8, 1, 3)));
+
+            // Charged Creeper Wither-Skull Parity: Java drops 1 head, Bedrock drops BOTH heads (wither_skeleton_skull + zombie_head)!
+            let mut sim_java = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut sim_bed = Simulator::from_circuit_version(&lab, MinecraftVersion::Bedrock1_21);
+            let cc_j = sim_java.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creeper, .. }) && e.pos[2] > 5.0).unwrap().id;
+            let cc_b = sim_bed.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creeper, .. }) && e.pos[2] > 5.0).unwrap().id;
+            assert!(sim_java.detonate_creeper(cc_j));
+            assert!(sim_bed.detonate_creeper(cc_b));
+            let java_heads: Vec<String> = sim_java.entities.iter().filter_map(|e| match &e.kind {
+                EntityKind::Item { name, .. } if e.alive && (name.ends_with("_head") || name.ends_with("_skull")) => Some(name.clone()),
+                _ => None,
+            }).collect();
+            let bed_heads: Vec<String> = sim_bed.entities.iter().filter_map(|e| match &e.kind {
+                EntityKind::Item { name, .. } if e.alive && (name.ends_with("_head") || name.ends_with("_skull")) => Some(name.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(java_heads.len(), 1, "Java Charged Creeper must drop exactly 1 mob head! got {:?}", java_heads);
+            assert!(bed_heads.contains(&"wither_skeleton_skull".to_string()) && bed_heads.contains(&"zombie_head".to_string()), "Bedrock Charged Creeper must drop BOTH wither_skeleton_skull & zombie_head! got {:?}", bed_heads);
+
+            // Silverfish 21x11x21 Infested-Stone Swarm Cascade!
+            let mut sim_sf = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim_sf.set_input("POKE_SILVERFISH", 1).unwrap();
+            sim_sf.step_ticks(30);
+            let remaining_infested = sim_sf.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "infested_stone_bricks")).count();
+            let sf_cnt = sim_sf.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Silverfish, .. })).count();
+            assert_eq!(remaining_infested, 0, "Damaged Silverfish must shatter all 4 infested_stone_bricks in 21x11x21 box! remaining={}", remaining_infested);
+            assert!(sf_cnt >= 5, "Shattered infested blocks must spawn >= 5 alive Silverfish! got {}", sf_cnt);
+            assert_eq!(sim_sf.read_output("SWARM_TRIGGERED"), Some(1), "Observer watching shattered infested block must latch SWARM_TRIGGERED=1!");
+            sim_sf.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #96 (`frost_dripstone_copper_jukebox_lab`):
+        //    Frost Walker Frosted-Ice Sunlit Melt vs Dark Box Preservation,
+        //    Pointed Dripstone Growth + Thickness Topology, Water-Bottle -> Mud -> Clay Loop,
+        //    Copper 4-Block Manhattan Inhibition + Native CopperBulb Oxidation + Axe Scrape/Unwax,
+        //    Jukebox Real Song-Duration Timer & Hopper Extraction Lock!
+        {
+            let lab = get_template("frost_dripstone_copper_jukebox_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            sim.step_tick(); // gt=1: Frost Walker freezes pond; Copper 4-block inhibition halts (10,1,1) while isolated (11,1,7) oxidizes!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(2, 1, 3)), Some(Block::Custom { id, .. }) if id == "frosted_ice"),
+                "Frost Walker boots must freeze still Water at (2,1,3) into frosted_ice! got {:?}",
+                sim.blocks.get(&Pos::new(2, 1, 3))
+            );
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(10, 1, 1)), Some(Block::Custom { id, .. }) if id == "exposed_copper"),
+                "Packed exposed_copper next to stage-0 copper_block must HALT at 0% on GT 1 (lower > 0)! got {:?}",
+                sim.blocks.get(&Pos::new(10, 1, 1))
+            );
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(11, 1, 7)), Some(Block::Custom { id, .. }) if id == "exposed_copper_bulb"),
+                "Isolated native Block::CopperBulb at (11,1,7) must oxidize immediately on GT 1! got {:?}",
+                sim.blocks.get(&Pos::new(11, 1, 7))
+            );
+
+            // Trigger MAKE_MUD at gt=1 (Dispenser water_bottle -> dirt -> mud -> glass_bottle; dripstone dehydrates mud -> clay!)
+            sim.set_input("MAKE_MUD", 1).unwrap();
+            sim.step_ticks(11); // gt=12
+
+            // Dripstone growth + thickness sync!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(6, 3, 2)), Some(Block::Custom { id, .. }) if id == "pointed_dripstone"),
+                "Dripstone stalactite must grow into (6,3,2)! got {:?}",
+                sim.blocks.get(&Pos::new(6, 3, 2))
+            );
+            assert_eq!(sim.read_output("DRIPSTONE_GREW"), Some(1), "Growing dripstone must trigger Observer -> DRIPSTONE_GREW=1!");
+
+            // Water-bottle -> mud -> clay!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(7, 3, 6)), Some(Block::Custom { id, .. }) if id == "clay" || id == "mud"),
+                "Water-bottle dispenser must convert dirt -> mud (and dripstone -> clay)! got {:?}",
+                sim.blocks.get(&Pos::new(7, 3, 6))
+            );
+            assert_eq!(sim.read_output("MUD_CLAY_UPDATED"), Some(1), "Mud/Clay transition must latch MUD_CLAY_UPDATED=1!");
+
+            // Isolated native Block::CopperBulb reaches full oxidation!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(11, 1, 7)), Some(Block::Custom { id, .. }) if id == "oxidized_copper_bulb"),
+                "Isolated native Block::CopperBulb at (11,1,7) must reach oxidized_copper_bulb! got {:?}",
+                sim.blocks.get(&Pos::new(11, 1, 7))
+            );
+            // Axe scrape / unwax RPC: waxed_oxidized_copper -> oxidized_copper -> weathered_copper!
+            let (a1, _, n1, st1, w1) = sim.scrape_copper(Pos::new(12, 1, 7)).unwrap();
+            assert_eq!((a1, n1.as_str(), st1, w1), ("unwaxed", "oxidized_copper", 3, false));
+            let (a2, _, n2, st2, w2) = sim.scrape_copper(Pos::new(12, 1, 7)).unwrap();
+            assert_eq!((a2, n2.as_str(), st2, w2), ("scraped", "weathered_copper", 2, false));
+
+            // Jukebox playing at gt=12 (pushed at gt=8, song_ticks=40): Lamp ON, Comparator=1, Barrel=0 (Hopper locked!)
+            assert_eq!(sim.read_output("JUKEBOX_PLAYING"), Some(1), "Playing Jukebox must emit weak power 15 -> Lamp ON!");
+            assert_eq!(sim.read_output("DISC_SIGNAL"), Some(1), "music_disc_13 in Jukebox must read Comparator 1!");
+            assert_eq!(sim.inventories.get(&Pos::new(14, 1, 2)).map(|i| i.total_items()).unwrap_or(0), 0, "Hopper beneath playing Jukebox must stay locked!");
+
+            // Step to gt=66 (song finished at gt=48 -> playing=false -> Hopper extracts disc into Barrel!)
+            sim.step_ticks(54);
+            assert_eq!(sim.read_output("JUKEBOX_PLAYING"), Some(0), "Finished Jukebox must turn Lamp OFF!");
+            assert_eq!(sim.read_output("DISC_SIGNAL"), Some(0), "Extracted Jukebox must drop Comparator to 0!");
+            assert_eq!(sim.inventories.get(&Pos::new(14, 1, 2)).map(|i| i.total_items()).unwrap_or(0), 1, "Barrel must hold extracted music_disc_13 after song ends!");
+
+            // Step to gt=240: sunlit frosted_ice melts back to Water while dark-box frosted_ice at (1,1,6) stays preserved!
+            sim.step_ticks(174);
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(2, 1, 3)), Some(Block::Fluid { kind: FluidKind::Water, .. })),
+                "Sunlit frosted_ice at (2,1,3) must melt back to Water! got {:?}",
+                sim.blocks.get(&Pos::new(2, 1, 3))
+            );
+            assert_eq!(sim.read_output("FROST_MELTED"), Some(1), "Sunlit frosted_ice melt must latch FROST_MELTED=1!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(1, 1, 6)), Some(Block::Custom { id, props, .. }) if id == "frosted_ice" && props.get("age").map(String::as_str) == Some("0")),
+                "Dark-box frosted_ice at (1,1,6) must remain preserved at age=0! got {:?}",
+                sim.blocks.get(&Pos::new(1, 1, 6))
+            );
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #97 (`nether_piglin_armadillo_ghast_arena`):
+        //    Hoglin Respawn Anchor Repel, Piglin vs PiglinBrute + Container Aggro,
+        //    Armadillo Undead Roll-Up Shell Armor + Brush Durability Parity (16 Java vs 13 Bedrock),
+        //    Ghast LargeFireball Reflection 1000-Dmg Kill & Blast Threshold, Phantom 16-Block Cat-Flee & Sunburn!
+        {
+            let lab = get_template("nether_piglin_armadillo_ghast_arena").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut sim_bed = Simulator::from_circuit_version(&lab, MinecraftVersion::Bedrock1_21);
+
+            let pig_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Piglin, .. })).unwrap().id;
+            let brute_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::PiglinBrute, .. })).unwrap().id;
+            let brute_x0 = sim.entities.iter().find(|e| e.id == brute_id).unwrap().pos[0];
+            let arm_calm_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Armadillo, .. }) && e.pos[0] < 8.5).unwrap().id;
+            let arm_roll_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Armadillo, .. }) && e.pos[0] > 8.5).unwrap().id;
+            let arm_calm_bed = sim_bed.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Armadillo, .. }) && e.pos[0] < 8.5).unwrap().id;
+
+            // Equip golden_boots on Piglin & test container provocation bypasses gold armor!
+            let (_, _, _, _, _, gcnt, _) = sim.equip_mob_ex(pig_id, "golden_boots", None).unwrap();
+            assert_eq!(gcnt, 1);
+            let angered = sim.trigger_piglin_provocation(Pos::new(2, 1, 6), "open_container").unwrap();
+            assert!(angered.contains(&pig_id), "Opening chest near Piglin must anger it even with golden_boots!");
+            assert_eq!(sim.entity_meta.get(&pig_id).map(|m| m.piglin_angry_ticks).unwrap_or(0), 600);
+
+            // Step 5 GT: Stall B Armadillo rolls up due to Zombie within 7 blocks; verify exact (dmg-1)/2 shell formula!
+            sim.step_ticks(5);
+            assert!(sim.entity_meta.get(&arm_roll_id).map(|m| m.armadillo_rolled).unwrap_or(false), "Armadillo within 7 blk of Zombie must roll up!");
+            let (d1, _, _) = sim.damage_mob_ex(arm_roll_id, 1.0);
+            assert!((d1 - 0.0).abs() < 1e-4, "Rolled Armadillo must reduce 1.0 damage to 0.0! got {}", d1);
+            let (d5, _, _) = sim.damage_mob_ex(arm_roll_id, 5.0);
+            assert!((d5 - 2.0).abs() < 1e-4, "Rolled Armadillo must reduce 5.0 damage to 2.0 ((5-1)/2)! got {}", d5);
+
+            // Brush Armadillo parity: 16 durability Java vs 13 Bedrock!
+            let (dr_j, cost_j, rem_j, _, _) = sim.brush_armadillo(arm_calm_id, 64).unwrap();
+            let (dr_b, cost_b, rem_b, _, _) = sim_bed.brush_armadillo(arm_calm_bed, 64).unwrap();
+            assert!(dr_j && cost_j == 16 && rem_j == 48, "Java brush_armadillo must cost 16 durability! got cost={} rem={}", cost_j, rem_j);
+            assert!(dr_b && cost_b == 13 && rem_b == 51, "Bedrock brush_armadillo must cost 13 durability! got cost={} rem={}", cost_b, rem_b);
+
+            // Step 25 GT: Hoglin flees uncharged respawn_anchor onto PressurePlate; Phantom flees Cat through Tripwire;
+            // Scute enters Barrel; PiglinBrute ignores soul_lantern!
+            sim.step_ticks(25);
+            assert_eq!(sim.read_output("HOGLIN_REPELLED"), Some(1), "Hoglin must flee uncharged respawn_anchor onto PressurePlate!");
+            assert!(sim.read_output("SCUTE_COLLECTED").unwrap_or(0) >= 1, "Brushed armadillo_scute must enter Barrel -> SCUTE_COLLECTED >= 1!");
+            assert_eq!(sim.read_output("PHANTOM_FLED"), Some(1), "Phantom must flee Cat (16-blk) through Tripwire -> PHANTOM_FLED=1!");
+            let brute_x1 = sim.entities.iter().find(|e| e.id == brute_id).unwrap().pos[0];
+            assert!((brute_x1 - brute_x0).abs() < 0.3, "PiglinBrute must ignore soul_lantern! x0={} x1={}", brute_x0, brute_x1);
+
+            // Ghast LargeFireball reflection ("Return to Sender" 1000-dmg kill + ghast_tear drop)!
+            let mut fb_id = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. })).map(|e| e.id);
+            for _ in 0..60 {
+                if fb_id.is_some() { break; }
+                sim.step_tick();
+                fb_id = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::LargeFireball, .. })).map(|e| e.id);
+            }
+            let fid = fb_id.expect("Ghast must fire a LargeFireball!");
+            let (_, refl) = sim.reflect_fireball(fid, None).unwrap();
+            assert!(refl);
+            sim.step_ticks(30);
+            let ghast_alive = sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Ghast, .. }));
+            assert!(!ghast_alive, "Reflected LargeFireball must instant-kill Ghast (1000 dmg)!");
+            let has_tear = sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "ghast_tear"));
+            assert!(has_tear, "Killed Ghast must drop ghast_tear!");
+
+            // Phantom Overworld Noon Sunburn check!
+            let mut over_lab = lab.clone();
+            over_lab.set_environment(WorldEnvironment {
+                time_of_day: 6000,
+                dimension: Dimension::Overworld,
+                ..WorldEnvironment::default()
+            });
+            let mut sim_sun = Simulator::from_circuit_version(&over_lab, MinecraftVersion::Java1_21_4);
+            sim_sun.step_ticks(5);
+            let ph_burning = sim_sun.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Phantom, on_fire, .. } if on_fire > 0));
+            assert!(ph_burning, "Un-aliased Phantom must burn in Overworld daylight!");
             sim.assert_fast_grid_in_sync();
         }
     }

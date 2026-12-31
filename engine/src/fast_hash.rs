@@ -948,6 +948,8 @@ pub struct PowerScratch {
     pub dust_positions: Vec<Pos>,
     /// Reusable buffer for deduplicated, deterministically sorted update targets.
     pub sorted_targets: Vec<Pos>,
+    /// Wave 17 Perf P5: Cached `(Pos, flat_fast_grid_idx)` pairs for zero-lookup fast-grid evaluation!
+    pub sorted_targets_idx: Vec<(Pos, u32)>,
     /// Reusable log of positions inserted into `visited_bits` (enables O(K) sparse clearing).
     pub visited_vec: Vec<Pos>,
     /// O(1) bounded dirty/target membership bitset.
@@ -1003,6 +1005,7 @@ impl PowerScratch {
             next_dirty_vec: Vec::new(),
             dust_positions: Vec::new(),
             sorted_targets: Vec::new(),
+            sorted_targets_idx: Vec::new(),
             visited_vec: Vec::new(),
             dirty_bits: PosBitSet::empty(),
             visited_bits: PosBitSet::empty(),
@@ -1025,6 +1028,7 @@ impl PowerScratch {
             next_dirty_vec: Vec::new(),
             dust_positions: Vec::new(),
             sorted_targets: Vec::new(),
+            sorted_targets_idx: Vec::new(),
             visited_vec: Vec::new(),
             dirty_bits: PosBitSet::from_bounds(bounds),
             visited_bits: PosBitSet::from_bounds(bounds),
@@ -1048,6 +1052,7 @@ impl PowerScratch {
             next_dirty_vec: Vec::new(),
             dust_positions: Vec::new(),
             sorted_targets: Vec::new(),
+            sorted_targets_idx: Vec::new(),
             visited_vec: Vec::new(),
             dirty_bits: PosBitSet::empty(),
             visited_bits: PosBitSet::empty(),
@@ -1094,7 +1099,57 @@ impl PowerScratch {
         self.next_dirty_vec.clear();
         self.visited_vec.clear();
         self.sorted_targets.clear();
+        self.sorted_targets_idx.clear();
         self.using_dirty_bits = false;
+    }
+
+    /// Mark `pos` as dirty/targeted with its cached flat `fast_grid` cell index (`u32::MAX` if OOB).
+    /// Eliminates redundant 3D bounds/stride recomputation during target evaluation!
+    #[inline]
+    pub fn mark_target_idx(&mut self, pos: Pos, flat_idx: u32) -> bool {
+        if !self.using_dirty_bits {
+            if self.sorted_targets_idx.iter().any(|&(p, _)| p == pos) {
+                return false;
+            }
+            if self.sorted_targets_idx.len() < 8 {
+                self.sorted_targets_idx.push((pos, flat_idx));
+                return true;
+            }
+            self.using_dirty_bits = true;
+            if self.dirty_bits.bit_capacity() == 0 {
+                if let Some(b) = self.dirty_bounds {
+                    self.dirty_bits = PosBitSet::from_bounds(b);
+                }
+            }
+            for &(existing, _) in &self.sorted_targets_idx {
+                if self.dirty_bits.try_insert(existing).is_none() {
+                    self.dirty_overflow.insert(existing);
+                }
+            }
+        }
+        let inserted = match self.dirty_bits.try_insert(pos) {
+            Some(is_new) => is_new,
+            None => self.dirty_overflow.insert(pos),
+        };
+        if inserted {
+            self.sorted_targets_idx.push((pos, flat_idx));
+        }
+        inserted
+    }
+
+    /// O(K) reset of `sorted_targets_idx`, `dirty_bits`, and `dirty_overflow` without freeing capacity.
+    #[inline]
+    pub fn clear_targets_idx(&mut self) {
+        if self.using_dirty_bits {
+            for &(p, _) in &self.sorted_targets_idx {
+                let _ = self.dirty_bits.remove(p);
+            }
+            if !self.dirty_overflow.is_empty() {
+                self.dirty_overflow.clear();
+            }
+            self.using_dirty_bits = false;
+        }
+        self.sorted_targets_idx.clear();
     }
 
     /// Mark `pos` as dirty/targeted. Returns `true` and pushes to `sorted_targets` if newly seen.
@@ -1142,6 +1197,7 @@ impl PowerScratch {
             self.using_dirty_bits = false;
         }
         self.sorted_targets.clear();
+        self.sorted_targets_idx.clear();
     }
 
     /// Mark `pos` as visited during BFS/traversal. Returns `true` if newly visited.

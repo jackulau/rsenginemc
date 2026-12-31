@@ -109,6 +109,9 @@
     <symbol id="i-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2" /><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8" />
     </symbol>
+    <symbol id="i-diff" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.2 3.2v5.2M2.6 5.8h5.2M8.4 11.4h5.2" />
+    </symbol>
     <symbol id="i-lightbulb" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M5.8 11.4c0-1.1-.8-1.9-1.4-2.8a4.2 4.2 0 1 1 7.2 0c-.6.9-1.4 1.7-1.4 2.8H5.8zM6.2 13.6h3.6" />
     </symbol>
@@ -556,6 +559,7 @@
       </label>
 
       <button id="btnForkBranch" class="ghost" hidden aria-label="Fork timeline branch" title="Fork a new Git-style timeline branch from the current tick"><svg class="i"><use href="#i-branch" /></svg><span class="lbl">Fork</span></button>
+      <button id="btnPinTickDiff" class="ghost" aria-pressed="false" aria-label="Pin GT for 3D tick-delta ghost diff" title="Pin current GT and highlight blocks added, removed, or changed at any other tick in 3D"><svg class="i"><use href="#i-diff" /></svg><span class="lbl">Pin GT</span></button>
       <button id="btnClearCausal" class="ghost" aria-label="Clear traces" title="Clear trace lines from the viewport"><svg class="i"><use href="#i-x" /></svg><span class="lbl">Clear traces</span></button>
       <button id="btnBookmarks" class="ghost" popovertarget="bookmarkPopover" aria-label="Timeline bookmarks" title="Timeline tick bookmarks (K to pin, [ / ] to jump)"><svg class="i"><use href="#i-bookmark" /></svg><span class="lbl">Mark</span><span id="bmBadge" class="bp-badge mono" hidden>0</span></button>
       <div id="bookmarkPopover" class="menu bookmark-popover" popover aria-label="Timeline tick bookmarks">
@@ -635,11 +639,13 @@
           <h2>Block</h2>
           <div class="row compact">
             <button id="btnPinWave" class="sm" aria-pressed="false" title="Pin or unpin selected block to Logic Analyzer waveform">Pin</button>
+            <button id="btnTraceNet" class="sm" title="Trace connected redstone signal net (SS 15-0, dead wire >15, downstream sinks) in 3D">Trace Net</button>
             <button id="btnTraceSelected" class="sm" title="Trace what caused this block to change"><svg class="i i-sm"><use href="#i-trace" /></svg><span>Trace cause</span></button>
           </div>
         </div>
         <div id="selectedBlockInfo"><p class="hint">Click any block to inspect or adjust it. In Interact mode, click levers to flip, repeaters to set delay (1–4t), and comparators to toggle subtract mode.</p></div>
         <div id="blockQuickActions" class="block-actions" hidden></div>
+        <div id="redstoneNetSummary" class="net-trace-box" hidden></div>
       </section>
 
       <section class="card" id="inventoryCard" hidden>
@@ -897,10 +903,12 @@
               <option value="entity:vindicator">Vindicator</option>
               <option value="entity:ravager">Ravager</option>
               <option value="entity:vex">Vex</option>
+              <option value="entity:armadillo">Armadillo</option>
             </optgroup>
             <optgroup label="Projectiles &amp; Technical">
               <option value="entity:end_crystal">End Crystal</option>
               <option value="entity:arrow">Arrow</option>
+              <option value="entity:large_fireball">Large Fireball</option>
               <option value="entity:splash_potion">Splash Potion</option>
               <option value="entity:lingering_potion">Lingering Potion</option>
               <option value="entity:experience_bottle">Experience Bottle</option>
@@ -1192,6 +1200,22 @@
           <label class="check"><input type="checkbox" id="envOceanMonument" /><span>Ocean Monument</span></label>
         </div>
         <label class="check"><input type="checkbox" id="chkChunkBorders" /><span>Show 16×16 chunk borders</span></label>
+        <div id="chunkFootprintHud" class="chunk-fp-box">
+          <div class="row between">
+            <span id="chunkFootprintSummary" class="mono">Chunk span: 1×1 · 0 crossings</span>
+            <button type="button" id="btnSnapChunkOrigin" class="sm" title="Shift entire build so min X,Z aligns to chunk origin (0, 0)">Snap (0,0)</button>
+          </div>
+          <div class="chunk-nudge-grid" role="group" aria-label="Nudge build chunk alignment">
+            <button type="button" class="sm mono" data-chunk-nudge="-16,0" title="Nudge entire build -16 X (-1 chunk)">-16X</button>
+            <button type="button" class="sm mono" data-chunk-nudge="-1,0" title="Nudge entire build -1 X">-1X</button>
+            <button type="button" class="sm mono" data-chunk-nudge="1,0" title="Nudge entire build +1 X">+1X</button>
+            <button type="button" class="sm mono" data-chunk-nudge="16,0" title="Nudge entire build +16 X (+1 chunk)">+16X</button>
+            <button type="button" class="sm mono" data-chunk-nudge="0,-16" title="Nudge entire build -16 Z (-1 chunk)">-16Z</button>
+            <button type="button" class="sm mono" data-chunk-nudge="0,-1" title="Nudge entire build -1 Z">-1Z</button>
+            <button type="button" class="sm mono" data-chunk-nudge="0,1" title="Nudge entire build +1 Z">+1Z</button>
+            <button type="button" class="sm mono" data-chunk-nudge="0,16" title="Nudge entire build +16 Z (+1 chunk)">+16Z</button>
+          </div>
+        </div>
         <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
@@ -1302,6 +1326,9 @@
         <div class="card-title">
           <h2>Material list (BOM)</h2>
           <div class="row compact">
+            <select id="bomLayerFilter" class="mono bom-y-select" aria-label="Filter material list by Y layer" title="Filter BOM by specific Y layer">
+              <option value="all">All Y</option>
+            </select>
             <div class="segmented sm" id="bomScopeGroup" role="group" aria-label="Material list scope">
               <button data-scope="layer" aria-pressed="false">Layer</button>
               <button data-scope="total" aria-pressed="true">Total</button>

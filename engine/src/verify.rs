@@ -1184,13 +1184,10 @@ fn try_verify_direct_flat16_prog(
 
     // Fast-path 1: Mathematically exact 0-tick analytic verification for equal-delay acyclic DAGs!
     if prog.dag_valid && prog.dag_equal_delay && settle_ticks >= (prog.max_dag_delay as u64) + 4 {
-        let mut base_out = [0u8; 16];
-        let mut base_state = [0u8; 16];
-        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
-        let mut base_port = [0u8; 8];
-        for oi in 0..n_out {
-            base_port[oi] = prog.read_output_from_arrays(&base_out, &base_state, oi);
-        }
+        prog.ensure_base_steady();
+        let base_out = prog.base_out;
+        let base_state = prog.base_state;
+        let base_port = prog.base_port;
 
         // Fast-path 1a: 16-lane SIMD batch verification (SSE2 + WASM simd128) for >= 16-vector equal-delay DAGs (e.g. analog_verify 256 vectors)!
         if len >= 16 && n_in > 0 && n_out > 0 && !fail_fast {
@@ -1469,9 +1466,9 @@ fn try_verify_direct_flat16_prog(
     // Fast-path 2: In `fail_fast` hill-climbing mode, reject broken acyclic DAG candidates in ~15ns
     // BEFORE constructing `DirectFlat16State`, settling `base_st`, or stepping a single game tick!
     if prog.dag_valid && fail_fast {
-        let mut base_out = [0u8; 16];
-        let mut base_state = [0u8; 16];
-        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+        prog.ensure_base_steady();
+        let base_out = prog.base_out;
+        let base_state = prog.base_state;
         let mut cur_out = base_out;
         let mut cur_state = base_state;
 
@@ -1535,9 +1532,9 @@ fn try_verify_direct_flat16_prog(
     // Accelerates unequal-delay acyclic circuits (`analog_subtractor`, `analog_compare`, `xor_bulky`) 5x-20x
     // with 100% bit-exact latency & output values!
     if prog.ensure_dag_timed() && settle_ticks >= (prog.max_dag_delay as u64) + 4 && n_in > 0 && n_out > 0 {
-        let mut base_out = [0u8; 16];
-        let mut base_state = [0u8; 16];
-        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+        prog.ensure_base_steady();
+        let base_out = prog.base_out;
+        let base_state = prog.base_state;
 
         let mut passed = 0usize;
         let mut total_abs_err_u32 = 0u32;
@@ -1576,11 +1573,21 @@ fn try_verify_direct_flat16_prog(
             if fast_2in_1out {
                 let mut direct_ok = true;
                 for l in 0..blen {
+                    #[cfg(target_arch = "x86_64")]
+                    if base_slot + l + 2 < len {
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                (&vectors[base_slot + l + 2] as *const TestVector) as *const i8,
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
+                        let mut it = v.inputs.iter();
                         if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
-                            v.inputs.first_key_value(),
-                            v.inputs.last_key_value(),
+                            it.next(),
+                            it.next(),
                             v.expected.first_key_value(),
                         ) {
                             if k0.len() == 1
@@ -1697,6 +1704,45 @@ fn try_verify_direct_flat16_prog(
                         miss &= miss - 1;
                         total_abs_err_u32 += act[l].abs_diff(exp[l]) as u32;
                     }
+                }
+            } else if blen <= 4 {
+                let (final_outs4, lats4) = prog.eval_dag_timed_verify_x4(
+                    &base_out,
+                    &base_state,
+                    blen,
+                    &in_lanes,
+                    &exp_lanes,
+                    settle_ticks,
+                );
+                let mut lane_match_mask: u8 = ((1u16 << blen) - 1) as u8;
+                for oi in 0..n_out {
+                    let act = &final_outs4[oi];
+                    let exp = &exp_lanes[oi];
+                    let mut omask = val_masks[oi];
+                    for l in 0..blen {
+                        let a = act[l];
+                        let e = exp[l];
+                        omask |= 1u16 << a.min(15);
+                        if a == e {
+                            bit_matches += 1;
+                        } else {
+                            lane_match_mask &= !(1u8 << l);
+                        }
+                        total_abs_err_u32 += a.abs_diff(e) as u32;
+                    }
+                    val_masks[oi] = omask;
+                    total_outputs += blen;
+                }
+                let mut m = lane_match_mask;
+                passed += m.count_ones() as usize;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let lat = lats4[l] as u64;
+                    if lat > worst_latency_gt {
+                        worst_latency_gt = lat;
+                    }
+                    latency_sum += lat;
                 }
             } else {
             let (final_outs, lats) = prog.eval_dag_timed_verify_x16(
@@ -4127,11 +4173,54 @@ fn count_hazards_flat16_with_base(
         let (base_out, base_state) = if let Some((bo, bs)) = precomputed_base {
             (*bo, *bs)
         } else {
-            let mut bo = [0u8; 16];
-            let mut bs = [0u8; 16];
-            prog.eval_dag_steady(&[], &mut bo, &mut bs);
-            (bo, bs)
+            prog.ensure_base_steady();
+            (prog.base_out, prog.base_state)
         };
+
+        // Compact 4-base / 8-lane path for 1..=2 input circuits (single-bit transitions <= 8):
+        // ~500 B stack vs 1.4 KB for x16, single `eval_dag_steady_x4` instead of 4 scalar evals!
+        if count <= 4 && !all_pairs {
+            let mut from_in4 = [[0u8; 4]; 8];
+            for u in 0..count {
+                for i in 0..n_in {
+                    from_in4[i][u] = ((u >> i) & 1) as u8;
+                }
+            }
+            let mut u_out4 = [[0u8; 4]; 16];
+            let mut u_state4 = [[0u8; 4]; 16];
+            prog.eval_dag_steady_x4(&base_out, &base_state, &from_in4, &mut u_out4, &mut u_state4);
+
+            let mut init_out8 = [[0u8; 8]; 16];
+            let mut init_state8 = [[0u8; 8]; 16];
+            let mut to_in8 = [[0u8; 8]; 8];
+            let mut lane = 0usize;
+            let has_lamps = prog.dag_has_lamps;
+            for u in 0..count {
+                for bit in 0..n_in {
+                    let v = u ^ (1usize << bit);
+                    if has_lamps {
+                        for ni in 0..prog.n {
+                            init_out8[ni][lane] = u_out4[ni][u];
+                            init_state8[ni][lane] = u_state4[ni][u];
+                        }
+                    } else {
+                        for ni in 0..prog.n {
+                            init_out8[ni][lane] = u_out4[ni][u];
+                        }
+                    }
+                    for ii in 0..n_in {
+                        to_in8[ii][lane] = ((v >> ii) & 1) as u8;
+                    }
+                    lane += 1;
+                }
+            }
+            let hz = if lane > 0 {
+                prog.eval_dag_timed_hazards_x8(&init_out8, &init_state8, lane, &to_in8, settle_ticks)
+            } else {
+                0
+            };
+            return Some(hz);
+        }
 
         let mut init_out = [[0u8; 16]; 16];
         let mut init_state = [[0u8; 16]; 16];

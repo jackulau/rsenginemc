@@ -5,16 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
+    align_to_chunk,
+    analyze_redstone_nets,
     apply_mcfunction_patch,
     circuit_bom,
+    circuit_footprint,
     crop_circuit,
     diff_bom,
     diff_mcfunction_patch,
+    export_vcd,
     find_blocks,
     mirror_circuit,
     normalize_origin,
@@ -22,7 +27,14 @@ from .dsl import (
     rotate_circuit,
     translate_circuit,
 )
-from .export import DEFAULT_STUDIO_URL, export_html_report, export_mcfunction, export_sponge_schem, studio_url
+from .export import (
+    DEFAULT_STUDIO_URL,
+    export_datapack,
+    export_html_report,
+    export_mcfunction,
+    export_sponge_schem,
+    studio_url,
+)
 from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_xml, main as mcp_main
 from .schematics import (
     export_litematic,
@@ -303,6 +315,8 @@ def main(argv: list[str] | None = None) -> None:
     p_wf.add_argument("--version", default=None)
     p_wf.add_argument("--world-seed", type=int, default=None)
     p_wf.add_argument("--out-svg", default=None)
+    p_wf.add_argument("--out-vcd", default=None, help="Optional destination IEEE 1364 .vcd waveform file (GTKWave / Surfer)")
+    p_wf.add_argument("--timescale", default="50ms", help="VCD timescale (default '50ms' = 1 GT)")
     p_wf.add_argument("--no-subticks", action="store_true")
     p_wf.add_argument("--json", dest="as_json", action="store_true")
 
@@ -400,7 +414,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_export = sub.add_parser(
         "export",
-        help="Export a template or schematic to .litematic, .schem (v2/v3), .mcstructure, .nbt, .mcfunction, .svg, .html, report, or .json",
+        help="Export a template or schematic to .litematic, .schem (v2/v3), .mcstructure, .nbt, .mcfunction, .zip (datapack), .svg, .html, report, or .json",
     )
     p_export.add_argument("target", help="Template name or path to schematic/circuit")
     p_export.add_argument("-o", "--out", required=True, help="Output file path")
@@ -408,10 +422,11 @@ def main(argv: list[str] | None = None) -> None:
         "--format",
         dest="fmt",
         default=None,
-        choices=["litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "mcfunction", "svg", "html", "report", "html_report", "json"],
+        choices=["litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "mcfunction", "datapack", "zip", "svg", "html", "report", "html_report", "json"],
     )
     p_export.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version (2 or 3, default 3)")
-    p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction export")
+    p_export.add_argument("--namespace", default="rsforge", help="Datapack namespace when exporting .zip datapack (default rsforge)")
+    p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction or datapack export")
     p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
     p_export.add_argument("--compress-fill", action="store_true", help="Enable 3D RLE fill compression for .mcfunction export")
     p_export.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
@@ -434,6 +449,41 @@ def main(argv: list[str] | None = None) -> None:
     p_mcf.add_argument("--positioned-origin", default=None, metavar="X,Y,Z", help="Prefix commands with `execute positioned X Y Z run `")
     p_mcf.add_argument("--no-clear", action="store_true", help="Skip initial air-clearing `/fill` lines")
     p_mcf.add_argument("--json", dest="as_json", action="store_true")
+
+    p_dp = sub.add_parser(
+        "export-datapack",
+        help="Export a drop-in Minecraft Java 1.21.4 Datapack .zip (pack_format=61, build/clear/reset_inputs functions + Structure .nbt)",
+    )
+    p_dp.add_argument("target", help="Template name or path to schematic/circuit")
+    p_dp.add_argument("-o", "--out", required=True, help="Output .zip datapack path")
+    p_dp.add_argument("--namespace", default="rsforge", help="Datapack namespace (default rsforge)")
+    p_dp.add_argument("--origin", default="0,0,0", help="Relative origin offset X,Y,Z (default 0,0,0)")
+    p_dp.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands")
+    p_dp.add_argument("--no-compress-fill", action="store_true", help="Disable 3D greedy /fill compression")
+    p_dp.add_argument("--no-clear", action="store_true", help="Skip air-clearing /fill lines in build.mcfunction")
+    p_dp.add_argument("--max-commands", type=int, default=60000, help="Auto-split threshold per function file (default 60000)")
+    p_dp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_nets = sub.add_parser(
+        "nets",
+        help="Analyze electrically connected redstone nets (drivers, dust reach 15->0, dead-wire warnings, sinks, fanout, Graphviz DOT)",
+    )
+    p_nets.add_argument("target", help="Template name or path to schematic/circuit")
+    p_nets.add_argument("--dot", default=None, help="Optional destination path for Graphviz .dot graph")
+    p_nets.add_argument("--markdown", action="store_true", help="Print GitHub-flavored Markdown netlist table")
+    p_nets.add_argument("--json", dest="as_json", action="store_true")
+
+    p_fp = sub.add_parser(
+        "footprint",
+        help="Analyze 16x16 chunk footprint, slime-chunk membership, chunk-boundary crossings, and optional 1-call chunk alignment",
+    )
+    p_fp.add_argument("target", help="Template name or path to schematic/circuit")
+    p_fp.add_argument("--seed", type=int, default=0, help="64-bit world seed for slime-chunk check (default 0)")
+    p_fp.add_argument("--version", default=None, help="Minecraft version profile for slime-chunk algorithm")
+    p_fp.add_argument("--align-out", default=None, help="Align build flush into target chunk and write to this path (.litematic/.schem/.nbt/.mcstructure/.json/.mcfunction)")
+    p_fp.add_argument("--target-chunk", default="0,0", metavar="CX,CZ", help="Target chunk coordinate for --align-out (default 0,0)")
+    p_fp.add_argument("--align-mode", default="we_offset", choices=["we_offset", "translate"], help="Alignment mode for --align-out (default we_offset)")
+    p_fp.add_argument("--json", dest="as_json", action="store_true")
 
     p_find = sub.add_parser(
         "find",
@@ -509,12 +559,14 @@ def main(argv: list[str] | None = None) -> None:
 
     p_dm = sub.add_parser(
         "delay-matrix",
-        help="Exhaustively simulate all 2^N input vectors to measure truth table, critical-path GT latency, and hazards",
+        help="Exhaustively simulate input vectors to measure truth table, critical-path GT latency, hazards, and optional Hamming-1 transition delays",
     )
     p_dm.add_argument("target", help="Template name or path to schematic/circuit")
     p_dm.add_argument("--settle", type=int, default=32, help="Settle window in game ticks (default 32)")
     p_dm.add_argument("--max-inputs", type=int, default=6, help="Maximum input ports allowed (default 6)")
     p_dm.add_argument("--version", default=None, help="Target Minecraft version profile")
+    p_dm.add_argument("--transitions", action="store_true", help="Measure single-bit Hamming-1 rising/falling edge delays (t_PLH / t_PHL / edge hazards)")
+    p_dm.add_argument("--analog-levels", default=None, metavar="L0,L1,...", help="Comma-separated signal strengths (e.g. 0,5,10,15) for analog inputs")
     p_dm.add_argument("--markdown", action="store_true", help="Print GitHub-flavored Markdown truth/delay table")
     p_dm.add_argument("--json", dest="as_json", action="store_true")
 
@@ -569,7 +621,7 @@ def main(argv: list[str] | None = None) -> None:
     p_rep.add_argument("--compare", default=None, help="Optional second circuit/template for Section 07 A/B Schematic & BOM Diff")
     p_rep.add_argument("--heatmap", action="store_true", help="Include offline 6-View Power Heatmap (SS 0..15) tab")
     p_rep.add_argument("--bookmarks", default=None, help="Waveform bookmarks JSON array or path (e.g. '[{\"gt\":4,\"label\":\"Edge\"}]')")
-    p_rep.add_argument("--delay-matrix", dest="delay_matrix", action="store_true", help="Include Section 08 Truth-Table & Propagation-Delay Matrix (for <= 4 inputs)")
+    p_rep.add_argument("--delay-matrix", dest="delay_matrix", action="store_true", help="Include Section 08 Truth-Table & Propagation-Delay Matrix (for <= 6 inputs)")
     p_rep.add_argument("--json", dest="as_json", action="store_true")
 
     p_tdir = sub.add_parser(
@@ -1080,6 +1132,11 @@ def main(argv: list[str] | None = None) -> None:
                 version=args.version,
                 world_seed=args.world_seed,
             )
+            if args.out_vcd:
+                vcd_p = Path(args.out_vcd)
+                vcd_txt = export_vcd(rep, output_path=vcd_p, timescale=str(args.timescale))
+                rep["saved_vcd"] = str(vcd_p.resolve())
+                rep["vcd_bytes"] = len(vcd_txt.encode("utf-8"))
             if args.as_json:
                 out_wf = dict(rep)
                 if args.out_svg:
@@ -1089,6 +1146,8 @@ def main(argv: list[str] | None = None) -> None:
                 print(rep["ascii"])
                 if rep.get("saved_to"):
                     print(f"Saved waveform SVG -> {rep['saved_to']}")
+                if rep.get("saved_vcd"):
+                    print(f"Saved waveform VCD ({rep['vcd_bytes']} bytes) -> {rep['saved_vcd']}")
         elif args.cmd == "render-svg":
             c = load_target(args.target)
             mcp = RedstoneMcpServer(mode="code", engine=eng)
@@ -1287,6 +1346,7 @@ def main(argv: list[str] | None = None) -> None:
                     ".mcstructure": "mcstructure",
                     ".nbt": "nbt",
                     ".mcfunction": "mcfunction",
+                    ".zip": "datapack",
                     ".svg": "svg",
                     ".html": "html",
                     ".json": "json",
@@ -1321,6 +1381,18 @@ def main(argv: list[str] | None = None) -> None:
                     encoding="utf-8",
                 )
                 fmt_out = "mcfunction"
+            elif fmt_req in ("datapack", "zip"):
+                ox, oy, oz = _parse_xyz_arg(args.origin)
+                export_datapack(
+                    c,
+                    out_p,
+                    namespace=str(args.namespace),
+                    origin=(ox, oy, oz),
+                    include_nbt=not bool(args.no_nbt),
+                    compress_fill=bool(args.compress_fill) or True,
+                    clear_area=not bool(args.no_clear),
+                )
+                fmt_out = "datapack"
             elif fmt_req == "svg":
                 out_p.write_text(render_isometric_svg(c), encoding="utf-8")
                 fmt_out = "svg"
@@ -1400,6 +1472,125 @@ def main(argv: list[str] | None = None) -> None:
                 )
             else:
                 print(mcf_text, end="")
+        elif args.cmd == "export-datapack":
+            c = load_target(args.target)
+            ox, oy, oz = _parse_xyz_arg(args.origin)
+            out_p = export_datapack(
+                c,
+                args.out,
+                namespace=str(args.namespace),
+                origin=(ox, oy, oz),
+                include_nbt=not bool(args.no_nbt),
+                compress_fill=not bool(args.no_compress_fill),
+                clear_area=not bool(args.no_clear),
+                max_commands_per_file=int(args.max_commands),
+            )
+            with zipfile.ZipFile(out_p, "r") as zf:
+                dp_files = sorted(zf.namelist())
+            rep_dp = {
+                "target": str(args.target),
+                "output": str(out_p.resolve()),
+                "format": "datapack",
+                "namespace": str(args.namespace),
+                "pack_format": 61,
+                "origin": [ox, oy, oz],
+                "blocks": len(c.get("blocks") or []),
+                "bytes": out_p.stat().st_size,
+                "files": dp_files,
+            }
+            if args.as_json:
+                print(json.dumps(rep_dp, indent=2))
+            else:
+                print(
+                    f"Exported Minecraft 1.21.4 Datapack -> {out_p} "
+                    f"(ns={args.namespace}, {len(dp_files)} files, {rep_dp['bytes']} bytes)"
+                )
+        elif args.cmd == "nets":
+            c = load_target(args.target)
+            rep_nets = analyze_redstone_nets(c)
+            saved_dot = None
+            if args.dot:
+                dp = Path(args.dot)
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                dp.write_text(rep_nets["dot"], encoding="utf-8")
+                saved_dot = str(dp.resolve())
+                rep_nets["saved_dot"] = saved_dot
+            if args.as_json:
+                print(json.dumps(rep_nets, indent=2))
+            elif args.markdown:
+                print(rep_nets["markdown"], end="")
+            else:
+                st = rep_nets["stats"]
+                print(
+                    f"Redstone Nets [{rep_nets['circuit']}] | nets={st['net_count']} "
+                    f"(wire={st['wire_net_count']}, direct={st['direct_net_count']}) | "
+                    f"dust={st['total_dust']} max_len={st['max_wire_length']} "
+                    f"max_fanout={st['max_fanout']} dead_wires={st['dead_wire_count']}"
+                )
+                for n in rep_nets["nets"]:
+                    st_lbl = "DEAD_WIRE" if n["dead_wire"] else ("UNDRIVEN" if n["undriven"] else "OK")
+                    print(
+                        f"  {n['net_id']:<8} {n['kind']:<6} len={n['wire_length']:>2} "
+                        f"ss={n['max_signal']:>2}..{n['min_signal']:<2} "
+                        f"drivers={len(n['drivers'])} sinks={len(n['sinks'])} [{st_lbl}]"
+                    )
+                for dw in rep_nets["dead_wire_warnings"]:
+                    print(f"  WARN: {dw['message']}")
+                if saved_dot:
+                    print(f"Saved Graphviz DOT -> {saved_dot}")
+        elif args.cmd == "footprint":
+            c = load_target(args.target)
+            eff_ver = str(args.version or c.get("version") or "java_1_21_4")
+            rep_fp = circuit_footprint(c, world_seed=int(args.seed), version=eff_ver)
+            if args.align_out:
+                tc_parts = [p.strip() for p in str(args.target_chunk).replace(" ", ",").split(",") if p.strip()]
+                if len(tc_parts) != 2:
+                    raise ValueError(f"Invalid --target-chunk {args.target_chunk!r}; expected CX,CZ")
+                tc = (int(tc_parts[0]), int(tc_parts[1]))
+                aligned_c = align_to_chunk(c, target_chunk=tc, mode=str(args.align_mode))
+                out_a = Path(args.align_out)
+                out_a.parent.mkdir(parents=True, exist_ok=True)
+                aext = out_a.suffix.lower()
+                if aext == ".litematic":
+                    export_litematic(aligned_c, out_a)
+                    afmt = "litematic"
+                elif aext == ".schem":
+                    export_sponge_schem(aligned_c, out_a, version=3)
+                    afmt = "schem_v3"
+                elif aext == ".mcstructure":
+                    save_mcstructure(aligned_c, out_a)
+                    afmt = "mcstructure"
+                elif aext == ".nbt":
+                    save_structure_nbt(aligned_c, out_a)
+                    afmt = "structure_nbt"
+                elif aext == ".mcfunction":
+                    out_a.write_text(export_mcfunction(aligned_c, include_nbt=True), encoding="utf-8")
+                    afmt = "mcfunction"
+                else:
+                    out_a.write_text(json.dumps(aligned_c, indent=2), encoding="utf-8")
+                    afmt = "json"
+                rep_fp["aligned_output"] = str(out_a.resolve())
+                rep_fp["aligned_format"] = afmt
+                rep_fp["aligned_mode"] = str(args.align_mode)
+                rep_fp["aligned_target_chunk"] = [tc[0], tc[1]]
+                rep_fp["aligned_we_offset"] = aligned_c.get("we_offset")
+                rep_fp["aligned_footprint"] = circuit_footprint(aligned_c, world_seed=int(args.seed), version=eff_ver)
+            if args.as_json:
+                print(json.dumps(rep_fp, indent=2))
+            else:
+                print(
+                    f"Chunk Footprint [{rep_fp['circuit']}] | span={rep_fp['chunk_span_str']} "
+                    f"chunks={len(rep_fp['chunks'])} slime={len(rep_fp['slime_chunks'])} "
+                    f"crossings={rep_fp['crossing_count']} fits_1chunk={rep_fp['fits_single_chunk']}"
+                )
+                for cr in rep_fp["boundary_crossings"][:32]:
+                    print(f"  BORDER: {cr['warning']}")
+                if rep_fp.get("aligned_output"):
+                    afp = rep_fp["aligned_footprint"]
+                    print(
+                        f"Aligned -> {rep_fp['aligned_output']} ({rep_fp['aligned_format']}, "
+                        f"span={afp['chunk_span_str']}, crossings={afp['crossing_count']})"
+                    )
         elif args.cmd == "find":
             c = load_target(args.target)
             kind_arg = None
@@ -1777,11 +1968,16 @@ def main(argv: list[str] | None = None) -> None:
                 )
         elif args.cmd == "delay-matrix":
             c = load_target(args.target)
+            an_lvls = None
+            if args.analog_levels:
+                an_lvls = [int(x.strip()) for x in str(args.analog_levels).split(",") if x.strip()]
             rep_dm = eng.propagation_matrix(
                 c,
                 max_inputs=int(args.max_inputs),
                 settle_ticks=int(args.settle),
                 version=args.version,
+                transition_matrix=bool(args.transitions),
+                analog_levels=an_lvls,
             )
             if args.as_json:
                 print(json.dumps(rep_dm, indent=2))
@@ -1790,10 +1986,14 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 in_ns = rep_dm["input_names"]
                 out_ns = rep_dm["output_names"]
+                extra_tm = ""
+                if rep_dm.get("transition_matrix"):
+                    tm = rep_dm["transition_matrix"]
+                    extra_tm = f" t_PLH={tm['t_PLH']} GT t_PHL={tm['t_PHL']} GT tr_hazards={tm['transition_hazard_count']}"
                 print(
                     f"Delay Matrix [{rep_dm['circuit']}] ({rep_dm['version']}) | "
                     f"vectors={rep_dm['total_vectors']} critical_path={rep_dm['critical_path_gt']} GT "
-                    f"min_latency={rep_dm['min_latency_gt']} GT glitches={rep_dm['glitch_vectors']}"
+                    f"min_latency={rep_dm['min_latency_gt']} GT glitches={rep_dm['glitch_vectors']}{extra_tm}"
                 )
                 hdr = "  " + "  ".join(f"{n:>4}" for n in in_ns) + "  |  " + "  ".join(f"{n:>4}" for n in out_ns) + "  | Settle  Status"
                 print(hdr)

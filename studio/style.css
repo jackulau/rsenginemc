@@ -1547,6 +1547,18 @@ kbd {
   .region-bar { left: 8px; right: 8px; bottom: 58px; transform: none; max-width: none; padding: 4px 5px 4px 8px; }
   .selection-pill { left: 8px; right: 88px; bottom: 58px; transform: none; max-width: none; padding: 4px 4px 4px 8px; }
   .selection-pill button.sm { height: 26px; padding: 0 6px; }
+  .viewport-wrap:has(.build-banner:not([hidden])) .selection-pill,
+  .viewport-wrap:has(.region-bar:not([hidden])) .selection-pill { bottom: 96px; right: 8px; }
+  .viewport-wrap:has(.slice-hud:not([hidden])) .build-banner,
+  .viewport-wrap:has(.slice-hud:not([hidden])) .region-bar,
+  .viewport-wrap:has(.slice-hud:not([hidden])) .selection-pill { bottom: 134px; right: 8px; max-width: calc(100% - 16px); }
+  .viewport-wrap:has(.build-banner:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.region-bar:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.selection-pill:not([hidden])) .draft-banner { bottom: 98px; }
+  .viewport-wrap:has(.slice-hud:not([hidden])) .draft-banner { bottom: 136px; }
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.selection-pill:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.build-banner:not([hidden])) .draft-banner,
+  .viewport-wrap:has(.slice-hud:not([hidden])):has(.region-bar:not([hidden])) .draft-banner { bottom: 176px; }
   .toast { top: auto; left: 8px; right: 88px; bottom: 100px; max-width: none; }
   .measure-chip { left: 8px; right: 88px; bottom: 96px; transform: none; max-width: none; }
   .layer-guide-pill { top: auto; right: 8px; left: 8px; bottom: 96px; max-width: calc(100% - 16px); }
@@ -2754,6 +2766,10 @@ kbd {
   font: 11px/1.3 var(--mono);
   color: var(--text-2);
 }
+.delay-matrix-box {
+  overflow-x: auto;
+  max-width: 100%;
+}
 .delay-matrix-wrap {
   max-height: 240px;
   overflow: auto;
@@ -2786,7 +2802,7 @@ kbd {
 }
 .delay-matrix-table tbody tr { cursor: pointer; }
 .delay-matrix-table tbody tr:hover { background: var(--chrome); }
-.delay-matrix-table tbody tr.is-active { background: rgba(232, 93, 63, 0.16); }
+.delay-matrix-table tbody tr.is-active { background: rgba(56, 189, 248, 0.16); }
 .delay-matrix-table td.dm-num,
 .delay-matrix-table th.dm-num { text-align: right; }
 .dm-haz-ok { color: var(--pass); }
@@ -2822,7 +2838,8 @@ kbd {
 }
 
 .we-offset-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: center;
   gap: 4px;
   padding: 6px 8px;
@@ -2832,18 +2849,77 @@ kbd {
   color: var(--text-2);
 }
 .we-offset-bar .we-lbl {
+  grid-column: 1 / -1;
   font: 600 10px/1 var(--mono);
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  flex: none;
 }
 .we-offset-bar input.num {
-  width: 44px;
-  min-width: 40px;
-  height: 22px;
-  padding: 0 3px;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
   font: 11px/1 var(--mono);
   text-align: center;
+}
+@media (max-width: 560px) {
+  .we-offset-bar input.num {
+    font-size: 16px;
+    height: 30px;
+  }
+}
+
+/* Wave 17 Flat-CAD UX Superpowers: Signal Net Tracer, Tick-Delta Diff, Chunk Footprint HUD, Y-Layer BOM */
+.net-trace-box,
+.chunk-fp-box {
+  margin-top: 6px;
+  padding: 7px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.net-trace-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+}
+.net-trace-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-2);
+}
+.net-trace-warn {
+  color: var(--fail);
+  font-weight: 600;
+}
+.chunk-nudge-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.chunk-nudge-grid button.sm {
+  padding: 0 4px;
+  font-size: 10.5px;
+  text-align: center;
+}
+.bom-y-select {
+  height: 24px;
+  font-size: 10.5px;
+  padding: 0 5px;
+  min-width: 58px;
+  max-width: 78px;
+}
+#btnPinTickDiff[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .region-export-wrap {

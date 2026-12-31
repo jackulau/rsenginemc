@@ -100,6 +100,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("auto_melon_moss_campfire_farm", "Observer+Piston Melon Harvester (Stem Fruiting & Detach), 7x5x7 Moss Block Bonemeal & Water-Flush Converter, Signal-Fire Hay-Bale Campfire Kitchen & Bamboo/Nether-Wart Growth Lab"),
         ("end_portal_stronghold_trading_hall", "Stronghold 12-Frame End Portal (Comparator 0->15 & Entity Transfer), Cured Villager Trading Hall (1.19 Stack vs 1.21 Cap & Work-Hours Restock) & 4-Crystal End Exit Portal Dragon Respawn Ritual"),
         ("frost_honey_flaming_tripwire_lab", "Powder Snow Leather-Boots vs Freeze Trap, Light-12 Snow Layer Melt (Java vs Bedrock), Honey Wall-Slide & Red Bed 0.66x Bounce, Flaming Arrow Lava/Fire Ignition & Tripwire Shears Disarm Lab"),
+        ("spawner_disc_silverfish_arena", "Authentic Monster Spawner (Mid-Air Spawn, 6-Mob Same-Type Cap & Light-Disable), Skeleton-Kills-Creeper Music Disc Farm, Charged Creeper Wither-Skull (Java 1 vs Bedrock Multi) & Silverfish 21x11x21 Infested-Stone Swarm Lab"),
+        ("frost_dripstone_copper_jukebox_lab", "Frost Walker Frosted-Ice Sunlit Melt vs Dark Preservation, Pointed Dripstone Stalactite/Stalagmite Growth, Water-Bottle Mud->Clay Loop, 4-Block Manhattan Copper Oxidation & Jukebox Song-Timer Hopper Lock Lab"),
+        ("nether_piglin_armadillo_ghast_arena", "Hoglin Respawn-Anchor Repellent, Piglin Gold-Armor/Container Aggro vs Piglin Brute, Armadillo Scute Farm & Undead Roll-Up Shell Armor, Ghast LargeFireball Reflection & Phantom 16-Block Cat-Flee Arena"),
     ]
 }
 
@@ -199,6 +202,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "auto_melon_moss_campfire_farm" => Ok(build_auto_melon_moss_campfire_farm()),
         "end_portal_stronghold_trading_hall" => Ok(build_end_portal_stronghold_trading_hall()),
         "frost_honey_flaming_tripwire_lab" => Ok(build_frost_honey_flaming_tripwire_lab()),
+        "spawner_disc_silverfish_arena" => Ok(build_spawner_disc_silverfish_arena()),
+        "frost_dripstone_copper_jukebox_lab" => Ok(build_frost_dripstone_copper_jukebox_lab()),
+        "nether_piglin_armadillo_ghast_arena" => Ok(build_nether_piglin_armadillo_ghast_arena()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -7466,5 +7472,540 @@ pub fn build_frost_honey_flaming_tripwire_lab() -> Circuit {
     c.add_output("SNOW_MELTED", Pos::new(5, 1, 5), PortKind::Digital);
     c.add_output("CAMPFIRE_LIT", Pos::new(15, 2, 6), PortKind::Digital);
     c.add_output("TRIPWIRE_TRIPPED", Pos::new(11, 2, 7), PortKind::Digital);
+    c
+}
+
+/// Template #95: Authentic Monster Spawner (Mid-Air Spawn, 6-Mob Same-Type Cap & Light-Disable),
+/// Skeleton-Kills-Creeper Music Disc Farm + Charged Creeper Wither-Skull Bay (Java 1 vs Bedrock Multi),
+/// & Silverfish 21x11x21 Infested-Stone Swarm Cascade + Stone Burrowing Lab!
+pub fn build_spawner_disc_silverfish_arena() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("spawner_disc_silverfish_arena");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 18000, // Midnight
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([3.5, 2.0, 3.5]),
+        random_tick_speed: 3,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "stone_bricks"
+            } else if x <= 10 {
+                "deepslate_bricks"
+            } else {
+                "cobblestone"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Authentic Monster Spawner (Mid-Air Spawn, 6-Mob Same-Type Cap, Light-Disable) ===
+    for y in 1..=4 {
+        for x in 0..=4 {
+            for z in 0..=4 {
+                let border = x == 0 || x == 4 || z == 0 || z == 4;
+                if border {
+                    if x == 2 && y == 4 && z == 4 {
+                        c.set(Pos::new(x, y, z), Block::Lamp { lit: false });
+                    } else {
+                        c.set(Pos::new(x, y, z), Block::custom("stone_bricks", BTreeMap::new()));
+                    }
+                }
+            }
+        }
+    }
+    // Continuous roof at y=5 resting on perimeter walls
+    for x in 0..=4 {
+        for z in 0..=4 {
+            c.set(Pos::new(x, 5, z), Block::custom("stone_bricks", BTreeMap::new()));
+        }
+    }
+    // Interior Glass floor at y=1 (proves natural floor spawning impossible -> ONLY mid-air spawner works!)
+    for x in 1..=3 {
+        for z in 1..=3 {
+            if x == 2 && z == 2 {
+                c.set(Pos::new(2, 1, 2), Block::custom("stone_bricks", BTreeMap::new()));
+            } else {
+                c.set(Pos::new(x, 1, z), Block::Glass);
+            }
+        }
+    }
+    let mut sp_props = BTreeMap::new();
+    sp_props.insert("mob".into(), "zombie".into());
+    sp_props.insert("delay".into(), "20".into());
+    c.set(Pos::new(2, 2, 2), Block::custom("spawner", sp_props));
+
+    // Light switch column at (2, 1..=3, 5) + Lever LIGHT_DISABLE at (2, 4, 5)
+    for y in 1..=3 {
+        c.set(Pos::new(2, y, 5), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(2, 4, 5), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Spawn detector outside East wall
+    c.set(Pos::new(5, 1, 2), Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 });
+    c.set(Pos::new(5, 1, 1), Block::CopperBulb { lit: false, powered: false });
+
+    // Same-Mob-Type Cap Proof Pen (x=1..=3, z=6..=7) holding 6 Chickens inside the 9x9x9 spawner cap box!
+    for y in 1..=2 {
+        for z in 6..=7 {
+            c.set(Pos::new(0, y, z), Block::Glass);
+            c.set(Pos::new(4, y, z), Block::Glass);
+        }
+        c.set(Pos::new(1, y, 5), Block::Glass);
+        c.set(Pos::new(3, y, 5), Block::Glass);
+        for x in 1..=3 {
+            c.set(Pos::new(x, y, 7), Block::Glass);
+        }
+    }
+    for &(cx, cz) in &[
+        (1.4, 6.4), (2.0, 6.4), (2.6, 6.4), (3.2, 6.4), (3.6, 6.4), (2.4, 6.2),
+    ] {
+        c.add_entity([cx, 1.05, cz], [0.0, 0.0, 0.0], EntityKind::Mob {
+            mob_type: MobKind::Chicken, health: 4.0, max_health: 4.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+        });
+    }
+
+    // === Zone 2 (x=6..=10): Skeleton-Kills-Creeper Music Disc Farm + Charged Creeper Wither-Skull Bay ===
+    for x in [6, 7, 9, 10] {
+        c.set(Pos::new(x, 1, 2), Block::custom("deepslate_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(8, 1, 2), Block::Hopper { facing: Dir::South, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(8, 1, 2), Inventory::new(5));
+    c.set(Pos::new(8, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(8, 1, 3), Inventory::new(27));
+    c.set(Pos::new(8, 1, 4), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+
+    for y in 1..=3 {
+        for z in 1..=3 {
+            c.set(Pos::new(6, y, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+            c.set(Pos::new(10, y, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        }
+    }
+    for x in 7..=9 {
+        c.set(Pos::new(x, 1, 1), Block::custom("deepslate_bricks", BTreeMap::new()));
+        for y in 2..=3 {
+            c.set(Pos::new(x, y, 1), Block::Glass);
+            c.set(Pos::new(x, y, 3), Block::Glass);
+        }
+    }
+    c.set(Pos::new(7, 1, 3), Block::custom("deepslate_bricks", BTreeMap::new()));
+    c.set(Pos::new(9, 1, 3), Block::custom("deepslate_bricks", BTreeMap::new()));
+
+    // Skeleton -> Creeper (4 HP) -> IronGolem bait on y=2 deck
+    let sk_id = c.add_entity([7.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Skeleton, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut sk_meta = EntityMeta::default();
+    sk_meta.helmet = Some("carved_pumpkin".into());
+    sk_meta.helmet_durability = u16::MAX;
+    c.set_entity_meta(sk_id, sk_meta);
+    c.add_entity([8.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Creeper, health: 4.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([9.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::IronGolem, health: 100.0, max_health: 100.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Charged Creeper Wither-Skull Pen (x=6..=10, z=5..=7)
+    for y in 1..=2 {
+        for z in 5..=7 {
+            c.set(Pos::new(6, y, z), Block::Obsidian);
+            c.set(Pos::new(10, y, z), Block::Obsidian);
+        }
+        for x in 7..=9 {
+            c.set(Pos::new(x, y, 5), Block::Obsidian);
+            c.set(Pos::new(x, y, 7), Block::Obsidian);
+        }
+    }
+    let cc_id = c.add_entity([7.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Creeper, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut cc_meta = EntityMeta::default();
+    cc_meta.charged = true;
+    c.set_entity_meta(cc_id, cc_meta);
+    c.add_entity([8.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::WitherSkeleton, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([9.2, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Silverfish 21x11x21 Infested-Stone Cascade & Burrowing Lab ===
+    for y in 1..=2 {
+        for z in 1..=5 {
+            c.set(Pos::new(11, y, z), Block::Glass);
+        }
+        for z in 2..=5 {
+            c.set(Pos::new(15, y, z), Block::Glass);
+        }
+        for x in 12..=14 {
+            c.set(Pos::new(x, y, 5), Block::Glass);
+        }
+        c.set(Pos::new(12, y, 1), Block::Glass);
+        c.set(Pos::new(14, y, 1), Block::Glass);
+    }
+    // Trigger Dispenser (13,2,1) facing South on smooth_stone (13,1,1) + Silverfish on smooth_stone + bottom smooth_stone_slab pedestal (13,1..2,3) at y=2.52 so arrow (y=2.50..2.55) hits its 0.3-tall body!
+    c.set(Pos::new(13, 1, 1), Block::Solid { material: Material::SmoothStone });
+    c.set(Pos::new(13, 2, 1), Block::Dispenser { facing: Dir::South, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut sf_inv = Inventory::new(9);
+    sf_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(13, 2, 1), sf_inv);
+    c.set(Pos::new(13, 3, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(13, 1, 3), Block::Solid { material: Material::SmoothStone });
+    let mut slab_p = BTreeMap::new();
+    slab_p.insert("type".into(), "bottom".into());
+    c.set(Pos::new(13, 2, 3), Block::custom("smooth_stone_slab", slab_p));
+    for &(ix, iz) in &[(12, 2), (14, 2), (12, 4), (14, 4)] {
+        c.set(Pos::new(ix, 1, iz), Block::custom("infested_stone_bricks", BTreeMap::new()));
+    }
+    // Observer at (14,1,1) facing South watches infested_stone_bricks at (14,1,2) and outputs North to CopperBulb at (14,1,0)!
+    c.set(Pos::new(14, 1, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(14, 1, 0), Block::CopperBulb { lit: false, powered: false });
+    c.add_entity([13.5, 2.52, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Silverfish, health: 8.0, max_health: 8.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Quiet burrow bay (x=12..=14, z=6..=7)
+    c.set(Pos::new(12, 1, 6), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(14, 1, 6), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(13, 1, 7), Block::Glass);
+    c.add_entity([13.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Silverfish, health: 8.0, max_health: 8.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    c.add_input("LIGHT_DISABLE", Pos::new(2, 4, 5), PortKind::Digital);
+    c.add_input("POKE_SILVERFISH", Pos::new(13, 3, 1), PortKind::Digital);
+    c.add_output("SPAWNER_ACTIVE", Pos::new(5, 1, 1), PortKind::Digital);
+    c.add_output("DISC_COLLECTED", Pos::new(8, 1, 4), PortKind::Analog);
+    c.add_output("SWARM_TRIGGERED", Pos::new(14, 1, 0), PortKind::Digital);
+    c
+}
+
+/// Template #96: Frost Walker Frosted-Ice Sunlit Melt vs Dark Box Preservation,
+/// Pointed Dripstone Stalactite/Stalagmite Growth + Automated Water-Bottle->Mud->Clay Loop,
+/// Copper Oxidation 4-Block Manhattan Spacing & Scrape Bay, and Jukebox Song-Timer Hopper Lock!
+pub fn build_frost_dripstone_copper_jukebox_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("frost_dripstone_copper_jukebox_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000, // Noon
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 4096,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 4 {
+                Block::Solid { material: Material::PackedIce }
+            } else if x <= 9 {
+                Block::custom("dripstone_block", BTreeMap::new())
+            } else if x <= 12 {
+                Block::Solid { material: Material::SmoothStone }
+            } else {
+                Block::Solid { material: Material::OakPlanks }
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=0..=4): Frost Walker Frosted-Ice Sunlit Melt vs Dark Box Preservation ===
+    for x in 0..=4 {
+        c.set(Pos::new(x, 1, 0), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    for z in 1..=3 {
+        c.set(Pos::new(0, 1, z), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(4, 1, z), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    for x in [0, 1, 2, 4] {
+        c.set(Pos::new(x, 1, 4), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(3, 1, 4), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(3, 1, 5), Block::CopperBulb { lit: false, powered: false });
+    for x in 1..=3 {
+        for z in 1..=3 {
+            c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        }
+    }
+    let fw_z = c.add_entity([0.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut fw_meta = EntityMeta::default();
+    fw_meta.helmet = Some("carved_pumpkin".into());
+    fw_meta.helmet_durability = u16::MAX;
+    fw_meta.boots = Some("diamond_boots".into());
+    fw_meta.frost_walker_level = 2;
+    fw_meta.armor = 3.0;
+    c.set_entity_meta(fw_z, fw_meta);
+
+    // Dark Preservation Control at (1, 1, 6) enclosed by stone_bricks + tinted_glass cap (1, 2, 6)
+    let mut fi_p = BTreeMap::new();
+    fi_p.insert("age".into(), "0".into());
+    c.set(Pos::new(1, 1, 6), Block::custom("frosted_ice", fi_p));
+    for y in 1..=2 {
+        for z in 5..=7 {
+            c.set(Pos::new(0, y, z), Block::custom("stone_bricks", BTreeMap::new()));
+            c.set(Pos::new(2, y, z), Block::custom("stone_bricks", BTreeMap::new()));
+        }
+        c.set(Pos::new(1, y, 5), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(1, y, 7), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(1, 2, 6), Block::custom("tinted_glass", BTreeMap::new()));
+
+    // === Zone 2 (x=5..=9): Pointed Dripstone Growth + Automated water_bottle->mud->clay Loop ===
+    for y in 1..=6 {
+        c.set(Pos::new(5, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(6, y, 1), Block::Glass);
+        c.set(Pos::new(6, y, 3), Block::Glass);
+        if y == 3 {
+            c.set(Pos::new(7, 3, 2), Block::Observer { facing: Dir::West, powered: false });
+        } else {
+            c.set(Pos::new(7, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+        }
+    }
+    c.set(Pos::new(6, 5, 2), Block::custom("dripstone_block", BTreeMap::new()));
+    c.set(Pos::new(6, 6, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(6, 1, 2), Block::custom("dripstone_block", BTreeMap::new()));
+    let mut stal_p = BTreeMap::new();
+    stal_p.insert("vertical_direction".into(), "down".into());
+    stal_p.insert("thickness".into(), "tip".into());
+    c.set(Pos::new(6, 4, 2), Block::custom("pointed_dripstone", stal_p.clone()));
+    for y in 1..=2 {
+        c.set(Pos::new(8, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(8, 3, 2), Block::CopperBulb { lit: false, powered: false });
+
+    // Automated water_bottle -> mud -> clay Rig (x=6..=9, z=5..=7)
+    for y in 1..=2 {
+        c.set(Pos::new(6, y, 6), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(8, y, 6), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(9, y, 6), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(6, 3, 6), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut wb_inv = Inventory::new(9);
+    wb_inv.set_slot(0, Some(ItemStack::with_max_stack("water_bottle", 4, 1)));
+    c.set_inventory(Pos::new(6, 3, 6), wb_inv);
+    c.set(Pos::new(6, 4, 6), Block::Lever { attached: Dir::Down, powered: false });
+    for y in 1..=3 {
+        c.set(Pos::new(7, y, 5), Block::Glass);
+        c.set(Pos::new(7, y, 7), Block::Glass);
+    }
+    c.set(Pos::new(7, 3, 6), Block::Solid { material: Material::Dirt });
+    c.set(Pos::new(7, 2, 6), Block::custom("pointed_dripstone", stal_p));
+    c.set(Pos::new(8, 3, 6), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(9, 3, 6), Block::CopperBulb { lit: false, powered: false });
+
+    // === Zone 3 (x=10..=12): Copper Oxidation 4-Block Manhattan Spacing & Scrape Bay ===
+    c.set(Pos::new(10, 1, 1), Block::custom("exposed_copper", BTreeMap::new()));
+    c.set(Pos::new(10, 1, 2), Block::custom("copper_block", BTreeMap::new()));
+    c.set(Pos::new(11, 1, 1), Block::custom("copper_block", BTreeMap::new()));
+    // Optimal spacing control (Manhattan = 6 > 4 from packed group): native Block::CopperBulb!
+    c.set(Pos::new(11, 1, 7), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(12, 1, 7), Block::custom("waxed_oxidized_copper", BTreeMap::new()));
+
+    // === Zone 4 (x=13..=15): Jukebox Song-Duration Timer & Hopper Auto-Loop ===
+    c.set(Pos::new(14, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(14, 1, 2), Inventory::new(27));
+    c.set(Pos::new(14, 2, 2), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(14, 2, 2), Inventory::new(5));
+    let mut juke_p = BTreeMap::new();
+    juke_p.insert("has_record".into(), "false".into());
+    juke_p.insert("playing".into(), "false".into());
+    juke_p.insert("song_ticks".into(), "40".into());
+    c.set(Pos::new(14, 3, 2), Block::custom("jukebox", juke_p));
+    c.set_inventory(Pos::new(14, 3, 2), Inventory::new(1));
+    c.set(Pos::new(14, 4, 2), Block::Hopper { facing: Dir::Down, items: 1, cooldown: 7, locked: false });
+    let mut disc_inv = Inventory::new(5);
+    disc_inv.set_slot(0, Some(ItemStack::with_max_stack("music_disc_13", 1, 1)));
+    c.set_inventory(Pos::new(14, 4, 2), disc_inv);
+    for y in 1..=2 {
+        c.set(Pos::new(15, y, 2), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(14, y, 3), Block::Solid { material: Material::OakPlanks });
+    }
+    c.set(Pos::new(15, 3, 2), Block::Lamp { lit: false });
+    c.set(Pos::new(14, 3, 3), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+
+    c.add_input("MAKE_MUD", Pos::new(6, 4, 6), PortKind::Digital);
+    c.add_output("FROST_MELTED", Pos::new(3, 1, 5), PortKind::Digital);
+    c.add_output("DRIPSTONE_GREW", Pos::new(8, 3, 2), PortKind::Digital);
+    c.add_output("MUD_CLAY_UPDATED", Pos::new(9, 3, 6), PortKind::Digital);
+    c.add_output("JUKEBOX_PLAYING", Pos::new(15, 3, 2), PortKind::Digital);
+    c.add_output("DISC_SIGNAL", Pos::new(14, 3, 3), PortKind::Analog);
+    c
+}
+
+/// Template #97: Hoglin Full Repellent Set (`respawn_anchor`), Piglin Gold-Armor/Container Aggro vs `PiglinBrute`,
+/// Armadillo Scute Farm & Undead-Threat Roll-Up Shell Armor, Ghast `LargeFireball` Reflection & Phantom 16-Block Cat-Flee Arena!
+pub fn build_nether_piglin_armadillo_ghast_arena() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("nether_piglin_armadillo_ghast_arena");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Nether,
+        random_tick_speed: 4096,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "crimson_nylium"
+            } else if x <= 10 {
+                "terracotta"
+            } else {
+                "polished_blackstone_bricks"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Hoglin Repellent 2-Wide Corridor (width 1.4 needs 2-wide lane z=1..=2!) + Piglin vs PiglinBrute Stalls ===
+    for y in 1..=2 {
+        for x in 0..=5 {
+            c.set(Pos::new(x, y, 0), Block::Glass);
+            c.set(Pos::new(x, y, 3), Block::Glass);
+        }
+        for z in 1..=2 {
+            c.set(Pos::new(0, y, z), Block::custom("crimson_nylium", BTreeMap::new()));
+            c.set(Pos::new(6, y, z), Block::Glass);
+        }
+    }
+    let mut anc_p = BTreeMap::new();
+    anc_p.insert("charges".into(), "0".into());
+    c.set(Pos::new(1, 1, 2), Block::custom("respawn_anchor", anc_p));
+    c.set(Pos::new(5, 1, 1), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(5, 1, 2), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.add_entity([3.0, 1.05, 2.15], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Hoglin, health: 40.0, max_health: 40.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Piglin vs PiglinBrute Stalls (x=0..=5, z=4..=7)
+    for y in 1..=2 {
+        for z in 4..=7 {
+            c.set(Pos::new(0, y, z), Block::Glass);
+            c.set(Pos::new(3, y, z), Block::Glass);
+            c.set(Pos::new(6, y, z), Block::Glass);
+        }
+        for x in 1..=5 {
+            c.set(Pos::new(x, y, 4), Block::Glass);
+            c.set(Pos::new(x, y, 7), Block::Glass);
+        }
+    }
+    c.set(Pos::new(1, 1, 6), Block::custom("soul_lantern", BTreeMap::new()));
+    c.set(Pos::new(2, 1, 6), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 6), Inventory::new(27));
+    c.add_entity([1.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Piglin, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(4, 1, 6), Block::custom("soul_lantern", BTreeMap::new()));
+    c.add_entity([4.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::PiglinBrute, health: 50.0, max_health: 50.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 2 (x=6..=10): Armadillo Scute Farm & Undead-Threat Roll-Up Lab ===
+    c.set(Pos::new(7, 1, 2), Block::Hopper { facing: Dir::North, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(7, 1, 2), Inventory::new(5));
+    c.set(Pos::new(7, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 1, 1), Inventory::new(27));
+    c.set(Pos::new(7, 1, 0), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 0 });
+    for y in 1..=2 {
+        for z in 1..=3 {
+            c.set(Pos::new(6, y, z), Block::Glass);
+            c.set(Pos::new(8, y, z), Block::Glass);
+        }
+        c.set(Pos::new(7, y, 3), Block::Glass);
+    }
+    c.set(Pos::new(7, 2, 1), Block::Glass);
+    c.add_entity([7.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Armadillo, health: 12.0, max_health: 12.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Undead Roll-Up Stall (x=8..=10, z=1..=6)
+    for y in 1..=2 {
+        for z in 4..=6 {
+            c.set(Pos::new(8, y, z), Block::Glass);
+        }
+        for z in 1..=6 {
+            c.set(Pos::new(10, y, z), Block::Glass);
+        }
+        c.set(Pos::new(9, y, 1), Block::Glass);
+        c.set(Pos::new(9, y, 4), Block::Glass);
+        c.set(Pos::new(9, y, 6), Block::Glass);
+    }
+    c.add_entity([9.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Armadillo, health: 12.0, max_health: 12.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([9.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Ghast LargeFireball Reflection Range & Phantom 16-Block Cat-Flee Corridor ===
+    for y in 1..=2 {
+        c.set(Pos::new(11, y, 2), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+        c.set(Pos::new(11, y, 1), Block::custom("netherrack", BTreeMap::new()));
+        c.set(Pos::new(11, y, 3), Block::Solid { material: Material::Cobblestone });
+    }
+    c.set(Pos::new(11, 3, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut sb_inv = Inventory::new(9);
+    sb_inv.set_slot(0, Some(ItemStack::with_max_stack("snowball", 4, 16)));
+    c.set_inventory(Pos::new(11, 3, 2), sb_inv);
+    c.set(Pos::new(11, 4, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([14.0, 2.5, 2.0], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Ghast, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 5, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Phantom 16-Block Cat-Flee Corridor (x=11..=15, z=5..=7)
+    for y in 1..=2 {
+        for x in 12..=14 {
+            c.set(Pos::new(x, y, 5), Block::Glass);
+            c.set(Pos::new(x, y, 7), Block::Glass);
+        }
+    }
+    c.set(Pos::new(11, 1, 6), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 6), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 2, 6), Block::CopperBulb { lit: false, powered: false });
+    let mut hk_e = BTreeMap::new();
+    hk_e.insert("facing".into(), "east".into());
+    hk_e.insert("attached".into(), "true".into());
+    hk_e.insert("powered".into(), "false".into());
+    c.set(Pos::new(12, 1, 6), Block::custom("tripwire_hook", hk_e));
+    c.set(Pos::new(13, 1, 6), Block::Tripwire { triggered: false });
+    let mut hk_w = BTreeMap::new();
+    hk_w.insert("facing".into(), "west".into());
+    hk_w.insert("attached".into(), "true".into());
+    hk_w.insert("powered".into(), "false".into());
+    c.set(Pos::new(14, 1, 6), Block::custom("tripwire_hook", hk_w));
+    c.add_entity([11.5, 2.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Cat, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([12.3, 1.15, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Phantom, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    c.add_input("REFLECT_SHOT", Pos::new(11, 4, 2), PortKind::Digital);
+    c.add_output("HOGLIN_REPELLED", Pos::new(5, 1, 2), PortKind::Digital);
+    c.add_output("SCUTE_COLLECTED", Pos::new(7, 1, 0), PortKind::Analog);
+    c.add_output("PHANTOM_FLED", Pos::new(15, 2, 6), PortKind::Digital);
     c
 }

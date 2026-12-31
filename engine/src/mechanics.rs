@@ -1134,7 +1134,57 @@ fn is_potential_strong_emitter_toward(b: &Block, toward: Dir) -> bool {
     }
 }
 
+/// True when a Jukebox holds a record AND is actively playing (`playing != "false"`).
+/// Backward compatible with tests/circuits that set `has_record="true"` without an explicit `playing` key.
+#[inline]
+pub fn jukebox_is_playing(props: &BTreeMap<String, String>) -> bool {
+    if props.get("has_record").map(String::as_str) != Some("true") {
+        return false;
+    }
+    props.get("playing").map(String::as_str) != Some("false")
+}
+
 impl DustGraph {
+    /// Reset all transient and topological state while preserving allocated heap buffers for `SIM_BUF_POOL`.
+    pub fn clear_retaining_capacity(&mut self) {
+        self.positions.clear();
+        self.adj_offsets.clear();
+        self.adj_targets.clear();
+        self.ext_dust_indices.clear();
+        self.ext_sources.clear();
+        self.num_comps = 0;
+        self.comp_dust_offsets.clear();
+        self.comp_dust_nodes.clear();
+        self.comp_ext_offsets.clear();
+        self.comp_ext_sources.clear();
+        self.emitter_comp_ranges.clear();
+        self.emitter_comp_ids.clear();
+        self.pointing_masks.clear();
+        self.prev_dust_shapes.clear();
+        self.last_shape_changed.clear();
+        self.dust_orient.clear();
+        self.pos_to_idx.clear();
+        self.prev_powers.clear();
+        self.powers.clear();
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.has_bounds = false;
+        self.touched_comp_stamp.clear();
+        self.touched_comp_list.clear();
+        self.touched_stamp_cur = 0;
+        self.tmp_fwd_edges.clear();
+        self.tmp_undir_edges.clear();
+        self.tmp_counts.clear();
+        self.tmp_cursors.clear();
+        self.tmp_undir_offsets.clear();
+        self.tmp_undir_targets.clear();
+        self.tmp_node_comp.clear();
+        self.tmp_stack.clear();
+        self.tmp_em_pairs.clear();
+        self.tmp_new_shapes.clear();
+    }
+
     #[inline]
     pub fn reset_powers(&mut self) {
         self.prev_powers.fill(0);
@@ -1782,8 +1832,7 @@ impl DustGraph {
                         15
                     }
                     Block::Custom { id, props, .. }
-                        if id == "jukebox"
-                            && props.get("has_record").map(String::as_str) == Some("true") =>
+                        if id == "jukebox" && jukebox_is_playing(props) =>
                     {
                         15
                     }
@@ -2887,7 +2936,7 @@ pub fn dust_external_power_v(
             Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
             Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
-            Block::Custom { id, props, .. } if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") => 15,
+            Block::Custom { id, props, .. } if id == "jukebox" && jukebox_is_playing(props) => 15,
             Block::Repeater {
                 facing,
                 powered: true,
@@ -3030,7 +3079,7 @@ pub fn power_from_neighbor_to_component_v(
         Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => 15,
         Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
-        Block::Custom { id, props, .. } if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "jukebox" && jukebox_is_playing(props) => 15,
         Block::Repeater {
             facing,
             powered: true,
@@ -3139,7 +3188,7 @@ pub fn torch_support_powered_v(
     match support_blk {
         Block::RedstoneBlock => true,
         Block::Custom { id, props, .. }
-            if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") =>
+            if id == "jukebox" && jukebox_is_playing(props) =>
         {
             true
         }
@@ -3214,7 +3263,7 @@ pub fn diode_rear_signal_v(
         } => 15,
         Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, rear_pos, rules)),
         Block::Custom { id, props, .. }
-            if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") =>
+            if id == "jukebox" && jukebox_is_playing(props) =>
         {
             15
         }

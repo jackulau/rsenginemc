@@ -563,8 +563,11 @@ class RedstoneEngine:
         max_inputs: int = 6,
         settle_ticks: int = 32,
         version: Optional[str] = None,
+        transition_matrix: bool = False,
+        analog_levels: Optional[Sequence[int]] = None,
+        custom_vectors: Optional[Sequence[Dict[str, int]]] = None,
     ) -> Dict[str, Any]:
-        """Exhaustively simulate all `2^N` input combinations, returning truth table, critical-path GT latency, and hazards."""
+        """Exhaustively simulate input combinations, returning truth table, critical-path GT latency, hazards, and optional Hamming-1 transition delays."""
         from .dsl import measure_propagation_matrix
 
         return measure_propagation_matrix(
@@ -573,7 +576,21 @@ class RedstoneEngine:
             max_inputs=int(max_inputs),
             settle_ticks=int(settle_ticks),
             version=version,
+            transition_matrix=bool(transition_matrix),
+            analog_levels=analog_levels,
+            custom_vectors=custom_vectors,
         )
+
+    def export_vcd(
+        self,
+        waveform: Dict[str, Any],
+        output_path: Optional[Union[str, Path]] = None,
+        timescale: str = "50ms",
+    ) -> str:
+        """Export a digital/analog redstone waveform dict to IEEE 1364 `.vcd` (GTKWave / Surfer)."""
+        from .dsl import export_vcd as _export_vcd
+
+        return _export_vcd(waveform, output_path=output_path, timescale=timescale)
 
     def verify_tileable(
         self,
@@ -979,16 +996,17 @@ class RedstoneEngine:
         timeline_id: int,
         entity_id: int,
         item: str,
+        frost_walker_level: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Equip an item/helmet (e.g. `iron_helmet`, `carved_pumpkin`) onto a living mob on an open timeline."""
-        return self.call(
-            "timeline_equip_mob",
-            {
-                "timeline_id": int(timeline_id),
-                "entity_id": int(entity_id),
-                "item": str(item),
-            },
-        )
+        """Equip an item/armor (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots` with optional `frost_walker_level`) onto a living mob on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+            "item": str(item),
+        }
+        if frost_walker_level is not None:
+            params["frost_walker_level"] = int(frost_walker_level)
+        return self.call("timeline_equip_mob", params)
 
     def timeline_set_mob_immunity(
         self,
@@ -1101,6 +1119,84 @@ class RedstoneEngine:
                 "base_price": int(base_price),
                 "price_multiplier": float(price_multiplier),
                 "execute": bool(execute),
+            },
+        )
+
+    def timeline_set_spawner_mob(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        mob: str,
+        delay: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Configure a Monster Spawner at `pos` with target `mob` and optional spawn `delay` ticks on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            "mob": str(mob),
+        }
+        if delay is not None:
+            params["delay"] = int(delay)
+        return self.call("timeline_set_spawner_mob", params)
+
+    def timeline_scrape_copper(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        """Axe-scrape wax or one oxidation stage off a Copper block / Copper Bulb / Copper Chest at `pos` on an open timeline."""
+        return self.call(
+            "timeline_scrape_copper",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_brush_armadillo(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        brush_durability: int = 64,
+    ) -> Dict[str, Any]:
+        """Brush an Armadillo entity to drop an Armadillo Scute and consume brush durability on an open timeline."""
+        return self.call(
+            "timeline_brush_armadillo",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "brush_durability": int(brush_durability),
+            },
+        )
+
+    def timeline_reflect_fireball(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        dir: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        """Deflect/reflect a Ghast Large Fireball projectile along optional 3D direction vector `dir` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+        }
+        if dir is not None:
+            params["dir"] = [float(dir[0]), float(dir[1]), float(dir[2])]
+        return self.call("timeline_reflect_fireball", params)
+
+    def timeline_interact_piglin_trigger(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        action: str = "open_container",
+    ) -> Dict[str, Any]:
+        """Trigger Piglin aggro (e.g. `open_container`, `break_gold`) near `pos` on an open timeline."""
+        return self.call(
+            "timeline_interact_piglin_trigger",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "action": str(action),
             },
         )
 

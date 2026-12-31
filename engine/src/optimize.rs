@@ -671,6 +671,51 @@ fn repair_minor_support_local(
 }
 
 /// In-place undo-logged adaptive mutation eliminating `Circuit::clone()` on rejected hill-climb steps!
+const PC_PROTECTED: u8 = 1 << 0;
+const PC_TWEAKABLE: u8 = 1 << 1;
+const PC_DUST: u8 = 1 << 2;
+const PC_ROUTE_NODE: u8 = 1 << 3;
+const PC_REPEATER: u8 = 1 << 4;
+
+fn rebuild_pos_cache(
+    circuit: &Circuit,
+    protected: &FastSet<Pos>,
+    cache: &mut Vec<(Pos, u8)>,
+) -> Option<Bounds> {
+    cache.clear();
+    let mut bmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+    let mut bmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+    for (&p, b) in &circuit.blocks {
+        bmin.x = bmin.x.min(p.x);
+        bmin.y = bmin.y.min(p.y);
+        bmin.z = bmin.z.min(p.z);
+        bmax.x = bmax.x.max(p.x);
+        bmax.y = bmax.y.max(p.y);
+        bmax.z = bmax.z.max(p.z);
+        let mut tag = 0u8;
+        if protected.contains(&p) {
+            tag |= PC_PROTECTED;
+        }
+        match b {
+            Block::Repeater { .. } => tag |= PC_TWEAKABLE | PC_ROUTE_NODE | PC_REPEATER,
+            Block::Dust { .. } => tag |= PC_TWEAKABLE | PC_DUST | PC_ROUTE_NODE,
+            Block::Torch { .. } => tag |= PC_TWEAKABLE | PC_ROUTE_NODE,
+            Block::Comparator { .. }
+            | Block::Solid { .. }
+            | Block::Glass
+            | Block::TopSlab
+            | Block::Target { .. } => tag |= PC_TWEAKABLE,
+            _ => {}
+        }
+        cache.push((p, tag));
+    }
+    if cache.is_empty() {
+        None
+    } else {
+        Some(Bounds::new(bmin, bmax))
+    }
+}
+
 fn mutate_circuit_inplace(
     circuit: &mut Circuit,
     protected: &FastSet<Pos>,
@@ -682,6 +727,7 @@ fn mutate_circuit_inplace(
     op_wins: &mut [u32; 9],
     undo: &mut Vec<(Pos, Option<Block>)>,
     scratch: &mut Vec<Pos>,
+    pos_cache: Option<(&[(Pos, u8)], Option<Bounds>)>,
 ) -> usize {
     let op = if verified_mode {
         let total_t: f64 = op_tries.iter().map(|&t| t as f64).sum::<f64>().max(9.0);
@@ -726,9 +772,17 @@ fn mutate_circuit_inplace(
     match op {
         0 => {
             // remove_random
-            for &p in circuit.blocks.keys() {
-                if !protected.contains(&p) {
-                    scratch.push(p);
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & PC_PROTECTED) == 0 {
+                        scratch.push(p);
+                    }
+                }
+            } else {
+                for &p in circuit.blocks.keys() {
+                    if !protected.contains(&p) {
+                        scratch.push(p);
+                    }
                 }
             }
             if !scratch.is_empty() {
@@ -738,22 +792,30 @@ fn mutate_circuit_inplace(
         }
         1 => {
             // tweak_existing
-            for (&p, b) in &circuit.blocks {
-                if protected.contains(&p) {
-                    continue;
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & (PC_PROTECTED | PC_TWEAKABLE)) == PC_TWEAKABLE {
+                        scratch.push(p);
+                    }
                 }
-                if matches!(
-                    b,
-                    Block::Repeater { .. }
-                        | Block::Comparator { .. }
-                        | Block::Torch { .. }
-                        | Block::Dust { .. }
-                        | Block::Solid { .. }
-                        | Block::Glass
-                        | Block::TopSlab
-                        | Block::Target { .. }
-                ) {
-                    scratch.push(p);
+            } else {
+                for (&p, b) in &circuit.blocks {
+                    if protected.contains(&p) {
+                        continue;
+                    }
+                    if matches!(
+                        b,
+                        Block::Repeater { .. }
+                            | Block::Comparator { .. }
+                            | Block::Torch { .. }
+                            | Block::Dust { .. }
+                            | Block::Solid { .. }
+                            | Block::Glass
+                            | Block::TopSlab
+                            | Block::Target { .. }
+                    ) {
+                        scratch.push(p);
+                    }
                 }
             }
             if !scratch.is_empty() {
@@ -814,9 +876,17 @@ fn mutate_circuit_inplace(
         }
         2 => {
             // swap_block_kind
-            for &p in circuit.blocks.keys() {
-                if !protected.contains(&p) {
-                    scratch.push(p);
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & PC_PROTECTED) == 0 {
+                        scratch.push(p);
+                    }
+                }
+            } else {
+                for &p in circuit.blocks.keys() {
+                    if !protected.contains(&p) {
+                        scratch.push(p);
+                    }
                 }
             }
             if !scratch.is_empty() {
@@ -844,17 +914,36 @@ fn mutate_circuit_inplace(
         }
         3 => {
             // shrink_edge_block
-            if let Some(cur_b) = circuit.bounds() {
-                for &p in circuit.blocks.keys() {
-                    if !protected.contains(&p)
-                        && (p.x == cur_b.min.x
-                            || p.x == cur_b.max.x
-                            || p.y == cur_b.min.y
-                            || p.y == cur_b.max.y
-                            || p.z == cur_b.min.z
-                            || p.z == cur_b.max.z)
-                    {
-                        scratch.push(p);
+            let cur_b_opt = match pos_cache {
+                Some((_, b)) => b,
+                None => circuit.bounds(),
+            };
+            if let Some(cur_b) = cur_b_opt {
+                if let Some((pc, _)) = pos_cache {
+                    for &(p, tag) in pc {
+                        if (tag & PC_PROTECTED) == 0
+                            && (p.x == cur_b.min.x
+                                || p.x == cur_b.max.x
+                                || p.y == cur_b.min.y
+                                || p.y == cur_b.max.y
+                                || p.z == cur_b.min.z
+                                || p.z == cur_b.max.z)
+                        {
+                            scratch.push(p);
+                        }
+                    }
+                } else {
+                    for &p in circuit.blocks.keys() {
+                        if !protected.contains(&p)
+                            && (p.x == cur_b.min.x
+                                || p.x == cur_b.max.x
+                                || p.y == cur_b.min.y
+                                || p.y == cur_b.max.y
+                                || p.z == cur_b.min.z
+                                || p.z == cur_b.max.z)
+                        {
+                            scratch.push(p);
+                        }
                     }
                 }
                 if !scratch.is_empty() {
@@ -890,9 +979,17 @@ fn mutate_circuit_inplace(
         }
         4 if verified_mode => {
             // shortcut_wire_bend
-            for (&p, b) in &circuit.blocks {
-                if matches!(b, Block::Dust { .. }) && !protected.contains(&p) {
-                    scratch.push(p);
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & (PC_PROTECTED | PC_DUST)) == PC_DUST {
+                        scratch.push(p);
+                    }
+                }
+            } else {
+                for (&p, b) in &circuit.blocks {
+                    if matches!(b, Block::Dust { .. }) && !protected.contains(&p) {
+                        scratch.push(p);
+                    }
                 }
             }
             if !scratch.is_empty() {
@@ -935,9 +1032,17 @@ fn mutate_circuit_inplace(
             for p in circuit.inputs.iter().chain(circuit.outputs.iter()) {
                 scratch.push(p.pos);
             }
-            for (&p, b) in &circuit.blocks {
-                if matches!(b, Block::Dust { .. } | Block::Torch { .. } | Block::Repeater { .. }) {
-                    scratch.push(p);
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & PC_ROUTE_NODE) != 0 {
+                        scratch.push(p);
+                    }
+                }
+            } else {
+                for (&p, b) in &circuit.blocks {
+                    if matches!(b, Block::Dust { .. } | Block::Torch { .. } | Block::Repeater { .. }) {
+                        scratch.push(p);
+                    }
                 }
             }
             if scratch.len() >= 2 {
@@ -976,7 +1081,11 @@ fn mutate_circuit_inplace(
         }
         5 => {
             // compact_boundary_slice
-            if let Some(bb) = circuit.bounds() {
+            let bb_opt = match pos_cache {
+                Some((_, b)) => b,
+                None => circuit.bounds(),
+            };
+            if let Some(bb) = bb_opt {
                 let faces = [
                     (0, bb.min.x, (1, 0, 0)),
                     (0, bb.max.x, (-1, 0, 0)),
@@ -985,14 +1094,27 @@ fn mutate_circuit_inplace(
                 ];
                 let (axis, coord, (dx, dy, dz)) = faces[rng.gen_range(faces.len())];
                 let mut ok = true;
-                for &p in circuit.blocks.keys() {
-                    let on_face = if axis == 0 { p.x == coord } else { p.z == coord };
-                    if on_face {
-                        if protected.contains(&p) {
-                            ok = false;
-                            break;
+                if let Some((pc, _)) = pos_cache {
+                    for &(p, tag) in pc {
+                        let on_face = if axis == 0 { p.x == coord } else { p.z == coord };
+                        if on_face {
+                            if (tag & PC_PROTECTED) != 0 {
+                                ok = false;
+                                break;
+                            }
+                            scratch.push(p);
                         }
-                        scratch.push(p);
+                    }
+                } else {
+                    for &p in circuit.blocks.keys() {
+                        let on_face = if axis == 0 { p.x == coord } else { p.z == coord };
+                        if on_face {
+                            if protected.contains(&p) {
+                                ok = false;
+                                break;
+                            }
+                            scratch.push(p);
+                        }
                     }
                 }
                 if ok && !scratch.is_empty() {
@@ -1026,9 +1148,17 @@ fn mutate_circuit_inplace(
         }
         6 => {
             // tighten_repeater
-            for (&p, b) in &circuit.blocks {
-                if matches!(b, Block::Repeater { .. }) && !protected.contains(&p) {
-                    scratch.push(p);
+            if let Some((pc, _)) = pos_cache {
+                for &(p, tag) in pc {
+                    if (tag & (PC_PROTECTED | PC_REPEATER)) == PC_REPEATER {
+                        scratch.push(p);
+                    }
+                }
+            } else {
+                for (&p, b) in &circuit.blocks {
+                    if matches!(b, Block::Repeater { .. }) && !protected.contains(&p) {
+                        scratch.push(p);
+                    }
                 }
             }
             if !scratch.is_empty() {
@@ -2002,7 +2132,7 @@ fn prune_and_simplify_with_eval(
         };
         for ci in 0..candidates.len() {
             let pos = candidates[ci].0;
-            // Fast O(1) DRC pre-filter: skip removing blocks directly supporting a top-mounted component!
+            // Fast O(1) DRC pre-filter: skip removing blocks directly supporting a top- or wall-mounted component!
             if cfg.enforce_drc {
                 let above = best.get(pos.offset(Dir::Up));
                 if matches!(
@@ -2015,7 +2145,12 @@ fn prune_and_simplify_with_eval(
                         | Block::Button { attached: Dir::Down, .. }
                         | Block::Rail { .. }
                         | Block::PressurePlate { .. }
-                ) {
+                ) || Dir::HORIZONTAL.iter().any(|&d| match best.get(pos.offset(d)) {
+                    Block::Torch { attached, .. }
+                    | Block::Lever { attached, .. }
+                    | Block::Button { attached, .. } => *attached == d.opposite(),
+                    _ => false,
+                }) {
                     failed_prune.insert(pos);
                     continue;
                 }
@@ -2266,6 +2401,8 @@ pub fn optimize_circuit(
         let mut undo: Vec<(Pos, Option<Block>)> = Vec::with_capacity(32);
         let mut scratch: Vec<Pos> = Vec::with_capacity(current.blocks.len().max(32));
         let mut touched_buf: Vec<Pos> = Vec::with_capacity(32);
+        let mut pos_cache: Vec<(Pos, u8)> = Vec::with_capacity(current.blocks.len().max(32));
+        let mut pos_bounds = rebuild_pos_cache(&current, &protected_set, &mut pos_cache);
         let single_ver_arr = [current.version];
         let check_vers: &[MinecraftVersion] = if cfg.target_versions.is_empty() {
             &single_ver_arr
@@ -2289,6 +2426,7 @@ pub fn optimize_circuit(
                 &mut op_wins,
                 &mut undo,
                 &mut scratch,
+                Some((&pos_cache, pos_bounds)),
             );
             if stale_steps > 40 && r_rng.chance(0.35) {
                 let _ = mutate_circuit_inplace(
@@ -2302,6 +2440,7 @@ pub fn optimize_circuit(
                     &mut op_wins,
                     &mut undo,
                     &mut scratch,
+                    None,
                 );
             }
 
@@ -2398,6 +2537,7 @@ pub fn optimize_circuit(
                 cur_hash = next_hash;
                 cur_eval = cand_eval;
                 r_accepted += 1;
+                pos_bounds = rebuild_pos_cache(&current, &protected_set, &mut pos_cache);
                 if delta > 1e-6 {
                     stale_steps = 0;
                     op_wins[op] = op_wins[op].saturating_add(1);

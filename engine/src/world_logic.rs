@@ -108,6 +108,8 @@ pub struct WorldEnvironment {
     /// Vanilla game difficulty (`"peaceful"`, `"easy"`, `"normal"`, `"hard"`; default `"normal"`).
     /// Controls Villager zombification rate (`0%` Easy / `50%` Normal / `100%` Hard) & Warden damage (`10` vs `15` HP)!
     pub difficulty: String,
+    /// Wave 17: True when the simulated player wears at least 1 piece of golden armor (keeps adult Piglins neutral).
+    pub player_gold_armor: bool,
 }
 
 impl WorldEnvironment {
@@ -142,6 +144,7 @@ impl Default for WorldEnvironment {
             world_seed: None,
             snowy: false,
             difficulty: "normal".to_string(),
+            player_gold_armor: false,
         }
     }
 }
@@ -862,48 +865,36 @@ impl LightGrid {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LightNode(u64);
-
-impl LightNode {
-    #[inline(always)]
-    fn pack(idx: u32, x: u16, y: u16, z: u16) -> Self {
-        Self((idx as u64) | ((x as u64) << 32) | ((y as u64) << 42) | ((z as u64) << 52))
-    }
-    #[inline(always)]
-    fn idx(self) -> u32 {
-        self.0 as u32
-    }
-    #[inline(always)]
-    fn x(self) -> u16 {
-        ((self.0 >> 32) & 0x3FF) as u16
-    }
-    #[inline(always)]
-    fn y(self) -> u16 {
-        ((self.0 >> 42) & 0x3FF) as u16
-    }
-    #[inline(always)]
-    fn z(self) -> u16 {
-        ((self.0 >> 52) & 0xFFF) as u16
+/// Stamp the 1-voxel outer sentinel shell (`opacity = 15`) on a padded `(gx, gy, gz)` grid
+/// so `run_light_bfs_padded` needs ZERO coordinate unpacking and ZERO bounds branches.
+#[inline]
+fn stamp_opacity_border(opacity: &mut [u8], gx: usize, gy: usize, gz: usize) {
+    let stride_y = gx * gz;
+    let total = gy * stride_y;
+    opacity[..stride_y].fill(15);
+    opacity[total - stride_y..total].fill(15);
+    for ly in 1..(gy - 1) {
+        let y_off = ly * stride_y;
+        opacity[y_off..y_off + gx].fill(15);
+        let south_off = y_off + (gz - 1) * gx;
+        opacity[south_off..south_off + gx].fill(15);
+        for lz in 1..(gz - 1) {
+            let row = y_off + lz * gx;
+            opacity[row] = 15;
+            opacity[row + gx - 1] = 15;
+        }
     }
 }
 
-/// Run exact 16-bucket decreasing-light BFS on a flat 3D `Vec<u8>` buffer.
-/// Division-free: packs `(idx, x, y, z)` in a single 8-byte `u64` (1.5x denser L1 cache buckets)!
-fn run_light_bfs(
+/// Run exact 16-bucket decreasing-light BFS on a 1-voxel sentinel-padded flat 3D `Vec<u8>` buffer.
+/// Stores compact 4-byte `u32` flat indices (2x denser L1 buckets) with ZERO bounds checks or bit unpacking!
+fn run_light_bfs_padded(
     light: &mut [u8],
     opacity: &[u8],
-    buckets: &mut [Vec<LightNode>; 16],
-    size_x: usize,
-    size_y: usize,
-    size_z: usize,
+    buckets: &mut [Vec<u32>; 16],
+    stride_z: usize,
+    stride_y: usize,
 ) {
-    let stride_z = size_x as u32;
-    let stride_y = (size_x * size_z) as u32;
-    let max_x = (size_x - 1) as u16;
-    let max_y = (size_y - 1) as u16;
-    let max_z = (size_z - 1) as u16;
-
     let mut active_mask: u16 = 0;
     for lvl in 2usize..=15usize {
         if !buckets[lvl].is_empty() {
@@ -914,29 +905,21 @@ fn run_light_bfs(
         let level = (15 - active_mask.leading_zeros()) as usize;
         active_mask &= !(1u16 << level);
         let lvl_u8 = level as u8;
-        while let Some(node) = buckets[level].pop() {
-            let nidx = node.idx();
-            let u = nidx as usize;
+        while let Some(u_u32) = buckets[level].pop() {
+            let u = u_u32 as usize;
             if light[u] != lvl_u8 {
                 continue;
             }
-            let x = node.x();
-            let y = node.y();
-            let z = node.z();
 
             #[inline(always)]
             fn relax(
-                v: u32,
-                nx: u16,
-                ny: u16,
-                nz: u16,
+                vi: usize,
                 lvl_u8: u8,
                 light: &mut [u8],
                 opacity: &[u8],
-                buckets: &mut [Vec<LightNode>; 16],
+                buckets: &mut [Vec<u32>; 16],
                 active_mask: &mut u16,
             ) {
-                let vi = v as usize;
                 let op = opacity[vi];
                 if op >= 15 {
                     return;
@@ -946,218 +929,158 @@ fn run_light_bfs(
                 if nl > light[vi] {
                     light[vi] = nl;
                     if nl > 1 {
-                        buckets[nl as usize].push(LightNode::pack(v, nx, ny, nz));
+                        buckets[nl as usize].push(vi as u32);
                         *active_mask |= 1u16 << nl;
                     }
                 }
             }
 
-            if x > 0 && x < max_x && z > 0 && z < max_z && y > 0 && y < max_y {
-                relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-                relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-                relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-            } else {
-                if x > 0 {
-                    relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-                if x < max_x {
-                    relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-                if z > 0 {
-                    relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-                if z < max_z {
-                    relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-                if y > 0 {
-                    relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-                if y < max_y {
-                    relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
-                }
-            }
+            relax(u - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u - stride_z, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u + stride_z, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u - stride_y, lvl_u8, light, opacity, buckets, &mut active_mask);
+            relax(u + stride_y, lvl_u8, light, opacity, buckets, &mut active_mask);
         }
     }
 }
 
-/// Exact row-major column-bounded sky-light vertical trace + frontier-only 3D BFS.
-/// Uses `col_sky` and `col_dark_dy` (length `size_x * size_z`) to keep the vertical trace
-/// sequential in L1 cache and skip all open-sky regions during the frontier scan.
+/// Exact sentinel-padded vertical sky-light trace + target-driven direct-relax frontier + 3D BFS.
+/// Skips all open-sky layers above `max_dark_ly` and relaxes only dark transparent cells (`sky < 14 && op < 15`),
+/// bypassing the entire `buckets[15]` wave with 100% mathematical bit-exactness!
 #[allow(clippy::too_many_arguments)]
-fn fill_sky_light_and_bfs(
+fn fill_sky_light_and_bfs_padded(
     sky_light: &mut [u8],
     opacity: &[u8],
-    buckets: &mut [Vec<LightNode>; 16],
+    buckets: &mut [Vec<u32>; 16],
     col_sky: &mut Vec<u8>,
-    col_dark_dy: &mut Vec<u16>,
-    dark_cols: &mut Vec<(u32, u16, u16, u16)>,
     min_y: i32,
     light_floor_y: Option<i32>,
-    size_x: usize,
-    size_y: usize,
-    size_z: usize,
+    sx: usize,
+    sy: usize,
+    sz: usize,
 ) {
-    let stride_z = size_x;
-    let stride_y = size_x * size_z;
-    col_sky.clear();
-    col_sky.resize(stride_y, 15u8);
-    col_dark_dy.clear();
-    col_dark_dy.resize(stride_y, 0u16);
+    let gx = sx + 2;
+    let gz = sz + 2;
+    let stride_y_g = gx * gz;
+    let cols = sx * sz;
+    if col_sky.len() == cols {
+        col_sky.fill(15u8);
+    } else {
+        col_sky.clear();
+        col_sky.resize(cols, 15u8);
+    }
 
-    let mut any_dark_cell = false;
-    for dy in (0..size_y).rev() {
-        let y = min_y + dy as i32;
+    let mut max_dark_ly = 0usize;
+    for ly in (1..=sy).rev() {
+        let y = min_y + (ly - 1) as i32;
         if let Some(fy) = light_floor_y {
             if y < fy {
-                any_dark_cell = true;
-                let cut_h = (dy + 1) as u16;
-                sky_light[..(dy + 1) * stride_y].fill(0);
-                for col in 0..stride_y {
-                    if col_dark_dy[col] == 0 {
-                        col_dark_dy[col] = cut_h;
-                    }
+                if ly > max_dark_ly {
+                    max_dark_ly = ly;
                 }
+                sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
                 break;
             }
         }
-        let y_off = dy * stride_y;
-        let op_layer = &opacity[y_off..y_off + stride_y];
-        let sky_layer = &mut sky_light[y_off..y_off + stride_y];
-        let h_mark = (dy + 1) as u16;
-        for col in 0..stride_y {
-            let mut s = col_sky[col];
-            if s == 0 {
-                sky_layer[col] = 0;
-                continue;
-            }
-            let op = op_layer[col];
-            if op == 0 {
-                sky_layer[col] = s;
-            } else if op >= 15 {
-                col_sky[col] = 0;
-                sky_layer[col] = 0;
-                any_dark_cell = true;
-                if col_dark_dy[col] == 0 {
-                    col_dark_dy[col] = h_mark;
+        let y_off = ly * stride_y_g;
+        for dz in 0..sz {
+            let row_off = y_off + (dz + 1) * gx + 1;
+            let col_off = dz * sx;
+            let op_row = &opacity[row_off..row_off + sx];
+            let sky_row = &mut sky_light[row_off..row_off + sx];
+            let cs_row = &mut col_sky[col_off..col_off + sx];
+            for dx in 0..sx {
+                let mut s = cs_row[dx];
+                if s == 0 {
+                    sky_row[dx] = 0;
+                    continue;
                 }
-            } else {
-                s = s.saturating_sub(op);
-                col_sky[col] = s;
-                sky_layer[col] = s;
-                any_dark_cell = true;
-                if col_dark_dy[col] == 0 {
-                    col_dark_dy[col] = h_mark;
+                let op = op_row[dx];
+                if op == 0 {
+                    sky_row[dx] = s;
+                } else if op >= 15 {
+                    cs_row[dx] = 0;
+                    sky_row[dx] = 0;
+                    if ly > max_dark_ly {
+                        max_dark_ly = ly;
+                    }
+                } else {
+                    s = s.saturating_sub(op);
+                    cs_row[dx] = s;
+                    sky_row[dx] = s;
+                    if ly > max_dark_ly {
+                        max_dark_ly = ly;
+                    }
                 }
             }
         }
     }
 
-    if !any_dark_cell {
+    if max_dark_ly == 0 {
         return;
     }
 
-    let max_x = size_x - 1;
-    let max_z = size_z - 1;
-    dark_cols.clear();
-    for dz in 0..size_z {
-        let z_off = dz * stride_z;
-        for dx in 0..size_x {
-            let col = z_off + dx;
-            let self_d = col_dark_dy[col];
-            let mut h = if self_d > 0 {
-                (self_d + 1).min(size_y as u16)
-            } else {
-                0
-            };
-            if dx > 0 {
-                h = h.max(col_dark_dy[col - 1]);
-            }
-            if dx < max_x {
-                h = h.max(col_dark_dy[col + 1]);
-            }
-            if dz > 0 {
-                h = h.max(col_dark_dy[col - stride_z]);
-            }
-            if dz < max_z {
-                h = h.max(col_dark_dy[col + stride_z]);
-            }
-            if h > 0 {
-                dark_cols.push((col as u32, dx as u16, dz as u16, h));
-            }
-        }
-    }
-
-    let total_voxels = size_y * stride_y;
-    assert!(sky_light.len() >= total_voxels && opacity.len() >= total_voxels);
-    let mut has_sky_frontier = false;
-    let interior_ok = size_x >= 3 && size_z >= 3 && size_y >= 2;
-    for &(col_u32, dx_u16, dz_u16, h) in dark_cols.iter() {
-        let col = col_u32 as usize;
-        let dx = dx_u16 as usize;
-        let dz = dz_u16 as usize;
-        let lim = (h as usize).min(size_y);
-        let is_xz_interior = interior_ok && dx > 0 && dx < max_x && dz > 0 && dz < max_z;
-        if is_xz_interior {
-            let mut idx = col;
-            // dy = 0 (no idx - stride_y)
-            let s0 = sky_light[idx];
-            if s0 > 1 {
-                let need = s0 - 1;
-                if (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
-                    || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
-                    || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
-                    || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
-                {
-                    has_sky_frontier = true;
-                    buckets[s0 as usize].push(LightNode::pack(idx as u32, dx_u16, 0, dz_u16));
-                }
-            }
-            for dy in 1..lim {
-                idx += stride_y;
-                if idx + stride_z >= total_voxels || idx < stride_y {
-                    break;
-                }
-                let s = sky_light[idx];
-                if s <= 1 {
+    // Target-driven direct-relax pass over layers 1..=max_dark_ly (pure L1 sequential scan!):
+    // Every non-vertical sky propagation loses >= 1, so only cells with `sky < 14 && opacity < 15`
+    // can ever improve. Relaxing them directly from their 6 neighbors skips all exterior `sky=15` cells
+    // and eliminates the entire `buckets[15]` BFS wave!
+    let mut has_bfs_work = false;
+    for ly in 1..=max_dark_ly {
+        let y_off = ly * stride_y_g;
+        for lz in 1..=sz {
+            let row_start = y_off + lz * gx + 1;
+            let row_end = row_start + sx;
+            for idx in row_start..row_end {
+                let cur = sky_light[idx];
+                if cur >= 14 {
                     continue;
                 }
-                let need = s - 1;
-                if (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
-                    || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
-                    || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
-                    || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
-                    || (sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15)
-                {
-                    has_sky_frontier = true;
-                    buckets[s as usize].push(LightNode::pack(idx as u32, dx_u16, dy as u16, dz_u16));
+                let op = opacity[idx];
+                if op >= 15 {
+                    continue;
                 }
-            }
-        } else {
-            let mut idx = col;
-            for dy in 0..lim {
-                let s = sky_light[idx];
-                if s > 1 {
-                    let need = s - 1;
-                    let is_frontier = (dx > 0 && sky_light[idx - 1] < need && opacity[idx - 1] < 15)
-                        || (dx < max_x && sky_light[idx + 1] < need && opacity[idx + 1] < 15)
-                        || (dz > 0 && sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
-                        || (dz < max_z && sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
-                        || (dy > 0 && sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
-                    if is_frontier {
-                        has_sky_frontier = true;
-                        buckets[s as usize].push(LightNode::pack(idx as u32, dx_u16, dy as u16, dz_u16));
+                let best = sky_light[idx - 1]
+                    .max(sky_light[idx + 1])
+                    .max(sky_light[idx - gx])
+                    .max(sky_light[idx + gx])
+                    .max(sky_light[idx - stride_y_g])
+                    .max(sky_light[idx + stride_y_g]);
+                let atten = if op == 0 { 1 } else { op };
+                if best > atten {
+                    let nl = best - atten;
+                    if nl > cur {
+                        sky_light[idx] = nl;
+                        if nl > 1 {
+                            buckets[nl as usize].push(idx as u32);
+                            has_bfs_work = true;
+                        }
                     }
                 }
-                idx += stride_y;
             }
         }
     }
-    if has_sky_frontier {
-        run_light_bfs(sky_light, opacity, buckets, size_x, size_y, size_z);
+    if has_bfs_work {
+        run_light_bfs_padded(sky_light, opacity, buckets, gx, stride_y_g);
     }
+}
+
+/// Extract unpadded `(sx, sy, sz)` slice from a 1-voxel sentinel-padded `(sx+2, sy+2, sz+2)` buffer.
+fn unpad_grid_u8(src: &[u8], sx: usize, sy: usize, sz: usize) -> Vec<u8> {
+    let gx = sx + 2;
+    let gz = sz + 2;
+    let stride_y_g = gx * gz;
+    let mut out = vec![0u8; sx * sy * sz];
+    let mut dst_off = 0usize;
+    for ly in 1..=sy {
+        let y_off = ly * stride_y_g;
+        for lz in 1..=sz {
+            let row = y_off + lz * gx + 1;
+            out[dst_off..dst_off + sx].copy_from_slice(&src[row..row + sx]);
+            dst_off += sx;
+        }
+    }
+    out
 }
 
 /// Compute exact Mojang block light, sky light, and `WORLD_SURFACE` heightmap
@@ -1218,16 +1141,18 @@ pub fn compute_light_grid_with_water_opacity(
     let size_x = (max.x - min.x + 1) as usize;
     let size_y = (max.y - min.y + 1) as usize;
     let size_z = (max.z - min.z + 1) as usize;
-    let total = size_x * size_y * size_z;
+    let gx = size_x + 2;
+    let gy = size_y + 2;
+    let gz = size_z + 2;
+    let stride_y_g = gx * gz;
+    let total_g = gy * stride_y_g;
 
-    let mut opacity = vec![0u8; total];
-    let mut block_light = vec![0u8; total];
-    let mut sky_light = vec![0u8; total];
+    let mut opacity_g = vec![0u8; total_g];
+    stamp_opacity_border(&mut opacity_g, gx, gy, gz);
+    let mut block_light_g = vec![0u8; total_g];
+    let mut sky_light_g = vec![0u8; total_g];
     let mut heightmap = vec![floor_y; size_x * size_z];
-    let mut buckets: [Vec<LightNode>; 16] = Default::default();
-
-    let stride_z = size_x;
-    let stride_y = size_x * size_z;
+    let mut buckets: [Vec<u32>; 16] = Default::default();
     let mut has_block_emitters = false;
 
     // Step 1: Populate opacity, heightmap, and initial block-light emitters
@@ -1238,13 +1163,13 @@ pub fn compute_light_grid_with_water_opacity(
         let dx = (p.x - min.x) as usize;
         let dy = (p.y - min.y) as usize;
         let dz = (p.z - min.z) as usize;
-        let idx = dy * stride_y + dz * stride_z + dx;
+        let idx = (dy + 1) * stride_y_g + (dz + 1) * gx + (dx + 1);
 
         let mut op = block_light_opacity(blk);
         if water_opacity > 1 && blk.is_water() && op < water_opacity {
             op = water_opacity;
         }
-        opacity[idx] = op;
+        opacity_g[idx] = op;
 
         let col = dz * size_x + dx;
         let top_y = p.y + 1;
@@ -1254,31 +1179,27 @@ pub fn compute_light_grid_with_water_opacity(
 
         let emit = block_light_emission(blk);
         if emit > 0 {
-            block_light[idx] = emit;
+            block_light_g[idx] = emit;
             if emit > 1 {
                 has_block_emitters = true;
-                buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
+                buckets[emit as usize].push(idx as u32);
             }
         }
     }
 
     // Step 2: Block-light multi-source BFS (skipped completely when no emitters exist!)
     if has_block_emitters {
-        run_light_bfs(&mut block_light, &opacity, &mut buckets, size_x, size_y, size_z);
+        run_light_bfs_padded(&mut block_light_g, &opacity_g, &mut buckets, gx, stride_y_g);
     }
 
-    // Step 3: Sky-light vertical column trace + frontier-only 3D BFS flood (row-major L1-friendly!)
+    // Step 3: Sky-light vertical column trace + target-driven direct-relax + 3D BFS flood
     if has_sky_light {
         let mut col_sky = Vec::new();
-        let mut col_dark_dy = Vec::new();
-        let mut dark_cols = Vec::new();
-        fill_sky_light_and_bfs(
-            &mut sky_light,
-            &opacity,
+        fill_sky_light_and_bfs_padded(
+            &mut sky_light_g,
+            &opacity_g,
             &mut buckets,
             &mut col_sky,
-            &mut col_dark_dy,
-            &mut dark_cols,
             min.y,
             env.light_floor_y,
             size_x,
@@ -1286,6 +1207,14 @@ pub fn compute_light_grid_with_water_opacity(
             size_z,
         );
     }
+
+    let block_light = unpad_grid_u8(&block_light_g, size_x, size_y, size_z);
+    let sky_light = if has_sky_light {
+        unpad_grid_u8(&sky_light_g, size_x, size_y, size_z)
+    } else {
+        vec![0u8; size_x * size_y * size_z]
+    };
+    let opacity = unpad_grid_u8(&opacity_g, size_x, size_y, size_z);
 
     LightGrid {
         min,
@@ -2021,10 +1950,10 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                     let mut op = 0u8;
                     let mut is_bottom = false;
                     for (k, v) in props {
-                        if k == "waterlogged" {
-                            if v == "true" { op = 1; }
-                        } else if k == "half" && v == "bottom" {
-                            is_bottom = true;
+                        match k.as_bytes().first() {
+                            Some(&b'w') if k == "waterlogged" && v == "true" => op = 1,
+                            Some(&b'h') if k == "half" && v == "bottom" => is_bottom = true,
+                            _ => {}
                         }
                     }
                     let oh = if open || is_bottom { 1u8 } else { 3u8 };
@@ -2223,15 +2152,15 @@ struct FastSpawnScratch {
     opacity: Vec<u8>,
     block_light: Vec<u8>,
     sky_light: Vec<u8>,
+    sky_dims: (usize, usize, usize),
     heightmap: Vec<i32>,
     flags: Vec<u8>,
-    buckets: [Vec<LightNode>; 16],
+    buckets: [Vec<u32>; 16],
     col_sky: Vec<u8>,
-    col_dark_dy: Vec<u16>,
-    dark_cols: Vec<(u32, u16, u16, u16)>,
-    surfaces: Vec<(Pos, usize, bool)>,
+    surfaces: Vec<(Pos, u32)>,
+    emitters: Vec<(Pos, u8)>,
     water_positions: Vec<Pos>,
-    raw_blocks: Vec<(Pos, u8, u8, u8)>,
+    raw_blocks: Vec<(Pos, u8, u8)>,
 }
 
 impl Default for FastSpawnScratch {
@@ -2240,13 +2169,13 @@ impl Default for FastSpawnScratch {
             opacity: Vec::new(),
             block_light: Vec::new(),
             sky_light: Vec::new(),
+            sky_dims: (0, 0, 0),
             heightmap: Vec::new(),
             flags: Vec::new(),
             buckets: Default::default(),
             col_sky: Vec::new(),
-            col_dark_dy: Vec::new(),
-            dark_cols: Vec::new(),
             surfaces: Vec::new(),
+            emitters: Vec::new(),
             water_positions: Vec::new(),
             raw_blocks: Vec::new(),
         }
@@ -2309,27 +2238,48 @@ fn evaluate_spawns_fast(
     let sx = (max.x - min.x + 1) as usize;
     let sy = (max.y - min.y + 1) as usize;
     let sz = (max.z - min.z + 1) as usize;
-    let total = sx * sy * sz;
-    let stride_z = sx;
-    let stride_y = sx * sz;
+    let gx = sx + 2;
+    let gy = sy + 2;
+    let gz = sz + 2;
+    let stride_z = gx;
+    let stride_y = gx * gz;
+    let total = gy * stride_y;
     let volume = ((bmax.x - bmin.x + 1) as u64)
         * ((bmax.y - bmin.y + 1) as u64)
         * ((bmax.z - bmin.z + 1) as u64);
 
     FAST_SPAWN_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
-        sc.opacity.clear();
-        sc.opacity.resize(total, 0);
-        sc.block_light.clear();
-        sc.block_light.resize(total, 0);
-        if sc.sky_light.len() != total {
+        if sc.opacity.len() == total {
+            sc.opacity.fill(0);
+        } else {
+            sc.opacity.clear();
+            sc.opacity.resize(total, 0);
+        }
+        stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+        if sc.block_light.len() == total {
+            sc.block_light.fill(0);
+        } else {
+            sc.block_light.clear();
+            sc.block_light.resize(total, 0);
+        }
+        if sc.sky_dims != (gx, gy, gz) {
             sc.sky_light.clear();
             sc.sky_light.resize(total, 0);
+            sc.sky_dims = (gx, gy, gz);
         }
-        sc.heightmap.clear();
-        sc.heightmap.resize(sx * sz, floor_y);
-        sc.flags.clear();
-        sc.flags.resize(total, CF_AIR_DEFAULT);
+        if sc.heightmap.len() == sx * sz {
+            sc.heightmap.fill(floor_y);
+        } else {
+            sc.heightmap.clear();
+            sc.heightmap.resize(sx * sz, floor_y);
+        }
+        if sc.flags.len() == total {
+            sc.flags.fill(CF_AIR_DEFAULT);
+        } else {
+            sc.flags.clear();
+            sc.flags.resize(total, CF_AIR_DEFAULT);
+        }
         for b in &mut sc.buckets {
             b.clear();
         }
@@ -2348,7 +2298,7 @@ fn evaluate_spawns_fast(
             let dx = (p.x - min.x) as usize;
             let dy = (p.y - min.y) as usize;
             let dz = (p.z - min.z) as usize;
-            let idx = dy * stride_y + dz * stride_z + dx;
+            let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
 
             let (op, emit, cf) = classify_world_logic_block(blk, water_opacity);
             sc.opacity[idx] = op;
@@ -2363,7 +2313,7 @@ fn evaluate_spawns_fast(
                 sc.block_light[idx] = emit;
                 if emit > 1 {
                     has_block_emitters = true;
-                    sc.buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
+                    sc.buckets[emit as usize].push(idx as u32);
                 }
             }
             if emit >= 7 {
@@ -2375,7 +2325,8 @@ fn evaluate_spawns_fast(
 
             sc.flags[idx] = cf;
             if (cf & CF_SPAWN_SURF) != 0 {
-                sc.surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
+                let packed = (idx as u32) | (if (cf & CF_MAGMA_SURF) != 0 { 1u32 << 31 } else { 0 });
+                sc.surfaces.push((p, packed));
             }
             if want_ocean && blk.is_water() {
                 sc.water_positions.push(p);
@@ -2390,25 +2341,21 @@ fn evaluate_spawns_fast(
             flags,
             buckets,
             col_sky,
-            col_dark_dy,
-            dark_cols,
             surfaces,
             water_positions,
             ..
         } = &mut *sc;
 
         if has_block_emitters {
-            run_light_bfs(block_light, opacity, buckets, sx, sy, sz);
+            run_light_bfs_padded(block_light, opacity, buckets, gx, stride_y);
         }
 
         if has_sky_light {
-            fill_sky_light_and_bfs(
+            fill_sky_light_and_bfs_padded(
                 sky_light,
                 opacity,
                 buckets,
                 col_sky,
-                col_dark_dy,
-                dark_cols,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -2427,7 +2374,9 @@ fn evaluate_spawns_fast(
         let mut raw_total = 0.0;
         let mut raw_creeper = 0.0;
 
-        for &(surf_pos, surf_idx, magma) in surfaces.iter() {
+        for &(surf_pos, packed_idx) in surfaces.iter() {
+            let surf_idx = (packed_idx & 0x7FFF_FFFF) as usize;
+            let magma = (packed_idx & 0x8000_0000) != 0;
             let pos = surf_pos.offset(Dir::Up);
             let dy = (pos.y - min.y) as usize;
             if dy >= sy {
@@ -3550,7 +3499,7 @@ pub fn detect_fluid_generators(
 
 /// Copper oxidation stage (`0`=unaffected, `1`=exposed, `2`=weathered, `3`=oxidized).
 /// Returns `None` for non-copper or waxed copper blocks.
-fn unwaxed_copper_stage(block: &Block) -> Option<u8> {
+pub fn unwaxed_copper_stage(block: &Block) -> Option<u8> {
     match block {
         Block::CopperBulb { .. } => Some(0),
         Block::Custom { id, .. } => {
@@ -4045,9 +3994,9 @@ pub fn analyze_world_logic(
     ) = FAST_SPAWN_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         sc.raw_blocks.clear();
+        sc.emitters.clear();
         sc.water_positions.clear();
         let mut presence_bits = 0u16;
-        let mut any_block_emit = false;
         for (&p, blk) in blocks {
             if blk.is_air() {
                 continue;
@@ -4060,10 +4009,10 @@ pub fn analyze_world_logic(
             bmax.z = bmax.z.max(p.z);
             let (op, emit, cf, pb) = classify_world_logic_block_ex(blk, water_opacity);
             if emit > 0 {
-                any_block_emit = true;
+                sc.emitters.push((p, emit));
             }
             presence_bits |= pb;
-            sc.raw_blocks.push((p, op, emit, cf));
+            sc.raw_blocks.push((p, op, cf));
             if want_ocean && blk.is_water() {
                 sc.water_positions.push(p);
             }
@@ -4071,6 +4020,7 @@ pub fn analyze_world_logic(
         if sc.raw_blocks.is_empty() {
             return (Vec::new(), 0, 0, 0, 0i64, 0.0, 0.0, 0.0, 0.0, 0u16, None, false);
         }
+        let any_block_emit = !sc.emitters.is_empty();
 
         let floor_y = env.light_floor_y.unwrap_or(bmin.y);
         let pad_xz = if env.dimension == Dimension::Nether { 2 } else { 1 };
@@ -4080,9 +4030,12 @@ pub fn analyze_world_logic(
         let sx = (max.x - min.x + 1) as usize;
         let sy = (max.y - min.y + 1) as usize;
         let sz = (max.z - min.z + 1) as usize;
-        let total = sx * sy * sz;
-        let stride_z = sx;
-        let stride_y = sx * sz;
+        let gx = sx + 2;
+        let gy = sy + 2;
+        let gz = sz + 2;
+        let stride_z = gx;
+        let stride_y = gx * gz;
+        let total = gy * stride_y;
 
         if sc.opacity.len() == total {
             sc.opacity.fill(0);
@@ -4090,6 +4043,7 @@ pub fn analyze_world_logic(
             sc.opacity.clear();
             sc.opacity.resize(total, 0);
         }
+        stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
         if any_block_emit {
             if sc.block_light.len() == total {
                 sc.block_light.fill(0);
@@ -4098,10 +4052,10 @@ pub fn analyze_world_logic(
                 sc.block_light.resize(total, 0);
             }
         }
-        if has_sky_light {
-            if sc.sky_light.len() != total {
-                sc.sky_light.resize(total, 0);
-            }
+        if has_sky_light && sc.sky_dims != (gx, gy, gz) {
+            sc.sky_light.clear();
+            sc.sky_light.resize(total, 0);
+            sc.sky_dims = (gx, gy, gz);
         }
         if sc.heightmap.len() == sx * sz {
             sc.heightmap.fill(floor_y);
@@ -4128,19 +4082,18 @@ pub fn analyze_world_logic(
             flags,
             buckets,
             col_sky,
-            col_dark_dy,
-            dark_cols,
             surfaces,
+            emitters,
             water_positions,
             raw_blocks,
+            ..
         } = &mut *sc;
 
-        let mut has_block_emitters = false;
-        for &(p, op, emit, cf) in raw_blocks.iter() {
+        for &(p, op, cf) in raw_blocks.iter() {
             let dx = (p.x - min.x) as usize;
             let dy = (p.y - min.y) as usize;
             let dz = (p.z - min.z) as usize;
-            let idx = dy * stride_y + dz * stride_z + dx;
+            let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
 
             opacity[idx] = op;
             let col = dz * sx + dx;
@@ -4148,31 +4101,37 @@ pub fn analyze_world_logic(
             if top_y > heightmap[col] {
                 heightmap[col] = top_y;
             }
-            if emit > 0 {
+            flags[idx] = cf;
+            if (cf & CF_SPAWN_SURF) != 0 {
+                let packed = (idx as u32) | (if (cf & CF_MAGMA_SURF) != 0 { 1u32 << 31 } else { 0 });
+                surfaces.push((p, packed));
+            }
+        }
+
+        if any_block_emit {
+            let mut has_block_emitters = false;
+            for &(p, emit) in emitters.iter() {
+                let dx = (p.x - min.x) as usize;
+                let dy = (p.y - min.y) as usize;
+                let dz = (p.z - min.z) as usize;
+                let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
                 block_light[idx] = emit;
                 if emit > 1 {
                     has_block_emitters = true;
-                    buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
+                    buckets[emit as usize].push(idx as u32);
                 }
             }
-            flags[idx] = cf;
-            if (cf & CF_SPAWN_SURF) != 0 {
-                surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
+            if has_block_emitters {
+                run_light_bfs_padded(block_light, opacity, buckets, gx, stride_y);
             }
-        }
-
-        if has_block_emitters {
-            run_light_bfs(block_light, opacity, buckets, sx, sy, sz);
         }
 
         if has_sky_light {
-            fill_sky_light_and_bfs(
+            fill_sky_light_and_bfs_padded(
                 sky_light,
                 opacity,
                 buckets,
                 col_sky,
-                col_dark_dy,
-                dark_cols,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -4182,7 +4141,7 @@ pub fn analyze_world_logic(
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
-        let mut spawn_cells = Vec::with_capacity(surfaces.len().min(32));
+        let mut spawn_cells = Vec::with_capacity(surfaces.len().min(24));
         let mut leak_spawn_cells = 0usize;
         let mut creeper_only_cells = 0usize;
         let mut spider_allowed_cells = 0usize;
@@ -4193,7 +4152,9 @@ pub fn analyze_world_logic(
         let mut raw_creeper_int = 0.0f64;
         let is_overworld_std =
             env.dimension == Dimension::Overworld && !env.slime_chunk && env.world_seed.is_none();
-        for &(surf_pos, surf_idx, magma) in surfaces.iter() {
+        for &(surf_pos, packed_idx) in surfaces.iter() {
+            let surf_idx = (packed_idx & 0x7FFF_FFFF) as usize;
+            let magma = (packed_idx & 0x8000_0000) != 0;
             let pos = surf_pos.offset(Dir::Up);
             let dy = (pos.y - min.y) as usize;
             if dy >= sy {
@@ -4458,7 +4419,7 @@ pub fn analyze_world_logic(
                 let dx = (wpos.x - min.x) as usize;
                 let dy = (wpos.y - min.y) as usize;
                 let dz = (wpos.z - min.z) as usize;
-                let widx = dy * stride_y + dz * stride_z + dx;
+                let widx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
                 let bl = if any_block_emit { block_light[widx] } else { 0 };
                 let sl = sky_light[widx];
                 let isl = sl.saturating_sub(sky_darken);
@@ -4502,15 +4463,24 @@ pub fn analyze_world_logic(
 
         let need_light_grid = (presence_bits & (PB_DAYLIGHT | PB_CROPS | PB_PLANTS | PB_GRASS | PB_ICE)) != 0 || has_undead;
         let opt_light = if need_light_grid {
+            let unpadded_total = sx * sy * sz;
             Some(LightGrid {
                 min,
                 max,
                 size_x: sx,
                 size_y: sy,
                 size_z: sz,
-                block_light: if any_block_emit { block_light.clone() } else { vec![0; total] },
-                sky_light: sky_light.clone(),
-                opacity: opacity.clone(),
+                block_light: if any_block_emit {
+                    unpad_grid_u8(block_light, sx, sy, sz)
+                } else {
+                    vec![0; unpadded_total]
+                },
+                sky_light: if has_sky_light {
+                    unpad_grid_u8(sky_light, sx, sy, sz)
+                } else {
+                    vec![0; unpadded_total]
+                },
+                opacity: unpad_grid_u8(opacity, sx, sy, sz),
                 heightmap: heightmap.clone(),
                 floor_y,
                 sky_darken,
@@ -5020,6 +4990,9 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
             env.difficulty = d;
         }
     }
+    if let Some(pga) = j.get("player_gold_armor").and_then(Json::as_bool) {
+        env.player_gold_armor = pga;
+    }
     env
 }
 
@@ -5060,6 +5033,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if env.difficulty != "normal" {
         o.insert("difficulty", Json::Str(env.difficulty.clone()));
+    }
+    if env.player_gold_armor {
+        o.insert("player_gold_armor", Json::Bool(true));
     }
     o
 }

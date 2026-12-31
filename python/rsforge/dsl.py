@@ -6,7 +6,9 @@ import fnmatch
 import itertools
 import math
 import re
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Any
+from collections import deque
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Any, Union
 
 Pos = Tuple[int, int, int]
 
@@ -2494,8 +2496,11 @@ class CircuitBuilder:
         signal_fire: bool = False,
         facing: str = "north",
         waterlogged: bool = False,
+        items: Optional[Sequence[Any]] = None,
+        cooking_times: Optional[Sequence[int]] = None,
+        cooking_total_times: Optional[Sequence[int]] = None,
     ) -> "CircuitBuilder":
-        """Place a Campfire or Soul Campfire (`lit`, `signal_fire`, `facing`, `waterlogged`)."""
+        """Place a Campfire or Soul Campfire (`lit`, `signal_fire`, `facing`, `waterlogged`, optional `items`/`cooking_times`)."""
         fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
         btype = "soul_campfire" if soul else "campfire"
         blk: Dict[str, Any] = {
@@ -2508,7 +2513,41 @@ class CircuitBuilder:
         }
         if waterlogged:
             blk["waterlogged"] = True
-        return self.set(x, y, z, blk)
+        if cooking_times is not None:
+            blk["cooking_times"] = [int(v) for v in list(cooking_times)[:4]]
+            while len(blk["cooking_times"]) < 4:
+                blk["cooking_times"].append(0)
+        if cooking_total_times is not None:
+            blk["cooking_total_times"] = [int(v) for v in list(cooking_total_times)[:4]]
+            while len(blk["cooking_total_times"]) < 4:
+                blk["cooking_total_times"].append(600)
+        self.set(x, y, z, blk)
+        if items is not None:
+            slots_norm: List[Dict[str, Any]] = []
+            for s_idx, it in enumerate(list(items)[:4]):
+                if it is None:
+                    continue
+                if isinstance(it, str):
+                    slots_norm.append({"slot": s_idx, "item": it, "count": 1, "max_stack": 64})
+                elif isinstance(it, (tuple, list)) and len(it) >= 2:
+                    slots_norm.append({"slot": s_idx, "item": str(it[0]), "count": max(1, int(it[1])), "max_stack": 64})
+                elif isinstance(it, dict) and it.get("item"):
+                    slots_norm.append(
+                        {
+                            "slot": int(it.get("slot", s_idx)),
+                            "item": str(it["item"]),
+                            "count": max(1, int(it.get("count", 1))),
+                            "max_stack": int(it.get("max_stack", 64)),
+                        }
+                    )
+            if slots_norm:
+                self._inventories[(int(x), int(y), int(z))] = {
+                    "pos": [int(x), int(y), int(z)],
+                    "size": 4,
+                    "is_shulker": False,
+                    "slots": slots_norm,
+                }
+        return self
 
     def end_portal_frame(
         self,
@@ -2650,6 +2689,167 @@ class CircuitBuilder:
                 },
             },
         )
+
+    # --- Wave 17 Blocks & Entities ---
+
+    def frosted_ice(self, x: int, y: int, z: int, *, age: int = 0) -> "CircuitBuilder":
+        """Place Frosted Ice (`age=0..3`, created by Frost Walker boots)."""
+        a_val = max(0, min(3, int(age)))
+        return self.set(x, y, z, {"type": "frosted_ice", "props": {"age": str(a_val)}})
+
+    def infested_stone(self, x: int, y: int, z: int, *, variant: str = "stone") -> "CircuitBuilder":
+        """Place Infested Stone (or `cobblestone`, `stone_bricks`, `deepslate`, etc.)."""
+        v = str(variant or "stone").strip().lower()
+        btype = v if v.startswith("infested_") else f"infested_{v}"
+        return self.block(x, y, z, btype)
+
+    def spawner(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        mob: str = "zombie",
+        delay: int = 20,
+        spawn_data: Optional[Dict[str, Any]] = None,
+        spawn_count: Optional[int] = None,
+        spawn_range: Optional[int] = None,
+        min_spawn_delay: Optional[int] = None,
+        max_spawn_delay: Optional[int] = None,
+        max_nearby_entities: Optional[int] = None,
+        required_player_range: Optional[int] = None,
+    ) -> "CircuitBuilder":
+        """Place a Monster Spawner (`mob`, `delay`, optional `spawn_data` & spawner rates)."""
+        mob_s = str(mob or "zombie").strip().lower()
+        if ":" in mob_s:
+            mob_short = mob_s.split(":", 1)[1]
+            mob_full = mob_s
+        else:
+            mob_short = mob_s
+            mob_full = f"minecraft:{mob_s}"
+        blk: Dict[str, Any] = {
+            "type": "spawner",
+            "spawn_mob": mob_short,
+            "spawn_data": dict(spawn_data) if isinstance(spawn_data, dict) else {"entity": {"id": mob_full}},
+            "delay": int(delay),
+        }
+        for k, v in (
+            ("spawn_count", spawn_count),
+            ("spawn_range", spawn_range),
+            ("min_spawn_delay", min_spawn_delay),
+            ("max_spawn_delay", max_spawn_delay),
+            ("max_nearby_entities", max_nearby_entities),
+            ("required_player_range", required_player_range),
+        ):
+            if v is not None:
+                blk[k] = int(v)
+        return self.set(x, y, z, blk)
+
+    def jukebox(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        record: Optional[str] = None,
+        ticks_since_song_started: Optional[int] = None,
+    ) -> "CircuitBuilder":
+        """Place a Jukebox block (with optional music disc `record` & `ticks_since_song_started`)."""
+        has_rec = bool(record and str(record).strip())
+        props: Dict[str, str] = {"has_record": "true" if has_rec else "false"}
+        blk: Dict[str, Any] = {"type": "jukebox", "props": props}
+        if has_rec:
+            rec_id = str(record).strip().lower()
+            if ":" in rec_id:
+                rec_id = rec_id.split(":", 1)[1]
+            if not rec_id.startswith("music_disc_"):
+                rec_id = f"music_disc_{rec_id}"
+            props["record"] = rec_id
+            blk["record_item"] = {"item": rec_id, "count": 1, "max_stack": 1}
+        if ticks_since_song_started is not None:
+            blk["ticks_since_song_started"] = max(0, int(ticks_since_song_started))
+        return self.set(x, y, z, blk)
+
+    def suspicious_sand(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        dusted: int = 0,
+        gravel: bool = False,
+    ) -> "CircuitBuilder":
+        """Place Suspicious Sand (or Suspicious Gravel when `gravel=True`, `dusted=0..3`)."""
+        d_val = max(0, min(3, int(dusted)))
+        btype = "suspicious_gravel" if gravel else "suspicious_sand"
+        return self.set(x, y, z, {"type": btype, "props": {"dusted": str(d_val)}})
+
+    def pink_petals(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        flower_amount: int = 1,
+        facing: str = "north",
+    ) -> "CircuitBuilder":
+        """Place Pink Petals (`flower_amount=1..4`, `facing`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        fa = max(1, min(4, int(flower_amount)))
+        return self.set(
+            x,
+            y,
+            z,
+            {"type": "pink_petals", "props": {"facing": fac, "flower_amount": str(fa)}},
+        )
+
+    def spore_blossom(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place a hanging Spore Blossom block."""
+        return self.block(x, y, z, "spore_blossom")
+
+    def armadillo(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        rolled: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Add an Armadillo mob (set `rolled=True` for rolled-up defensive shell state)."""
+        extra = dict(props)
+        if rolled:
+            extra["armadillo_rolled"] = True
+        return self.mob("armadillo", pos, vel=vel, **extra)
+
+    def phantom(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        size: int = 0,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Add a Phantom mob (`size >= 0`)."""
+        extra = dict(props)
+        if int(size) > 0:
+            extra["size"] = int(size)
+        return self.mob("phantom", pos, vel=vel, **extra)
+
+    def large_fireball(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        explosion_power: int = 1,
+        reflected: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Ghast Large Fireball projectile (`explosion_power`, `reflected=True|False`)."""
+        extra = dict(props)
+        extra["explosion_power"] = int(explosion_power)
+        if reflected:
+            extra["fireball_reflected"] = True
+        return self.add_entity("large_fireball", pos, vel=vel, **extra)
 
     def replace_blocks(
         self,
@@ -4433,6 +4633,102 @@ def apply_mcfunction_patch(
                         kept_entities.append(e_item)
                 entities = kept_entities
 
+        elif verb_low == "clone":
+            tx1, idx = _mcfunc_read_token(line, idx)
+            ty1, idx = _mcfunc_read_token(line, idx)
+            tz1, idx = _mcfunc_read_token(line, idx)
+            tx2, idx = _mcfunc_read_token(line, idx)
+            ty2, idx = _mcfunc_read_token(line, idx)
+            tz2, idx = _mcfunc_read_token(line, idx)
+            tdx, idx = _mcfunc_read_token(line, idx)
+            tdy, idx = _mcfunc_read_token(line, idx)
+            tdz, idx = _mcfunc_read_token(line, idx)
+            if not (tx1 and ty1 and tz1 and tx2 and ty2 and tz2 and tdx and tdy and tdz):
+                continue
+            axv, ax_rel = _mcfunc_parse_coord(tx1, as_float=True)
+            ayv, ay_rel = _mcfunc_parse_coord(ty1, as_float=True)
+            azv, az_rel = _mcfunc_parse_coord(tz1, as_float=True)
+            bxv, bx_rel = _mcfunc_parse_coord(tx2, as_float=True)
+            byv, by_rel = _mcfunc_parse_coord(ty2, as_float=True)
+            bzv, bz_rel = _mcfunc_parse_coord(tz2, as_float=True)
+            dxv, dx_rel = _mcfunc_parse_coord(tdx, as_float=True)
+            dyv, dy_rel = _mcfunc_parse_coord(tdy, as_float=True)
+            dzv, dz_rel = _mcfunc_parse_coord(tdz, as_float=True)
+            ax = int(math.floor((exec_ox + float(axv)) if ax_rel else float(axv))) - ox
+            ay = int(math.floor((exec_oy + float(ayv)) if ay_rel else float(ayv))) - oy
+            az = int(math.floor((exec_oz + float(azv)) if az_rel else float(azv))) - oz
+            bx = int(math.floor((exec_ox + float(bxv)) if bx_rel else float(bxv))) - ox
+            by = int(math.floor((exec_oy + float(byv)) if by_rel else float(byv))) - oy
+            bz = int(math.floor((exec_oz + float(bzv)) if bz_rel else float(bzv))) - oz
+            dst_x = int(math.floor((exec_ox + float(dxv)) if dx_rel else float(dxv))) - ox
+            dst_y = int(math.floor((exec_oy + float(dyv)) if dy_rel else float(dyv))) - oy
+            dst_z = int(math.floor((exec_oz + float(dzv)) if dz_rel else float(dzv))) - oz
+            sx0, sx1 = min(ax, bx), max(ax, bx)
+            sy0, sy1 = min(ay, by), max(ay, by)
+            sz0, sz1 = min(az, bz), max(az, bz)
+            vol = (sx1 - sx0 + 1) * (sy1 - sy0 + 1) * (sz1 - sz0 + 1)
+            if vol > _MCFUNC_MAX_FILL_VOLUME:
+                raise ValueError(
+                    f"clone volume {vol} exceeds safety limit of {_MCFUNC_MAX_FILL_VOLUME} blocks: {line!r}"
+                )
+            mask_tok, idx = _mcfunc_read_token(line, idx)
+            mask_mode = mask_tok.lower() if mask_tok else "replace"
+            filter_id_c: Optional[str] = None
+            filter_props_c: Dict[str, str] = {}
+            if mask_mode == "filtered":
+                idx_after = _mcfunc_skip_ws(line, idx)
+                if idx_after < len(line):
+                    filter_id_c, filter_props_c, _, idx = _mcfunc_parse_block_spec(line, idx_after)
+            clone_mode_tok, idx = _mcfunc_read_token(line, idx)
+            clone_mode = clone_mode_tok.lower() if clone_mode_tok else "normal"
+
+            snapshot = []
+            for sy in range(sy0, sy1 + 1):
+                for sz in range(sz0, sz1 + 1):
+                    for sx in range(sx0, sx1 + 1):
+                        src_p = (sx, sy, sz)
+                        dst_p = (dst_x + (sx - sx0), dst_y + (sy - sy0), dst_z + (sz - sz0))
+                        src_b = block_map.get(src_p)
+                        src_iv = inv_map.get(src_p)
+                        src_wl = src_p in wl_set
+                        snapshot.append(
+                            (
+                                src_p,
+                                dst_p,
+                                copy.deepcopy(src_b) if src_b is not None else None,
+                                copy.deepcopy(src_iv) if src_iv is not None else None,
+                                src_wl,
+                            )
+                        )
+            if clone_mode == "move":
+                for src_p, _dst_p, b_copy, _iv_copy, _src_wl in snapshot:
+                    if mask_mode == "masked" and b_copy is None:
+                        continue
+                    if mask_mode == "filtered" and filter_id_c is not None:
+                        if not _mcfunc_block_matches_filter(b_copy, filter_id_c, filter_props_c):
+                            continue
+                    _place(src_p, None, None)
+            for _src_p, dst_p, b_copy, iv_copy, src_wl in snapshot:
+                if mask_mode == "masked" and b_copy is None:
+                    continue
+                if mask_mode == "filtered" and filter_id_c is not None:
+                    if not _mcfunc_block_matches_filter(b_copy, filter_id_c, filter_props_c):
+                        continue
+                if b_copy is None:
+                    _place(dst_p, None, None)
+                else:
+                    b_copy["pos"] = [dst_p[0], dst_p[1], dst_p[2]]
+                    block_map[dst_p] = b_copy
+                    if src_wl:
+                        wl_set.add(dst_p)
+                    else:
+                        wl_set.discard(dst_p)
+                    if iv_copy is not None:
+                        iv_copy["pos"] = [dst_p[0], dst_p[1], dst_p[2]]
+                        inv_map[dst_p] = iv_copy
+                    else:
+                        inv_map.pop(dst_p, None)
+
     base["blocks"] = [
         blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))
     ]
@@ -4831,9 +5127,18 @@ def measure_propagation_matrix(
     max_inputs: int = 6,
     settle_ticks: int = 32,
     version: Optional[str] = None,
+    transition_matrix: bool = False,
+    analog_levels: Optional[Sequence[int]] = None,
+    custom_vectors: Optional[Sequence[Dict[str, int]]] = None,
 ) -> Dict[str, Any]:
-    """Exhaustively simulate all `2^N` input combinations on `circuit`, measuring steady-state truth table,
-    exact per-vector propagation settle latency (`settle_gt`), critical path, and combinational hazards/glitches.
+    """Exhaustively simulate input combinations on `circuit`, measuring steady-state truth table,
+    exact per-vector propagation settle latency (`settle_gt`), critical path, and combinational hazards.
+
+    Wave 17 extensions:
+      - `transition_matrix=True`: measures true single-bit rising/falling edge delays (`t_PLH`, `t_PHL`,
+        max rising/falling settle GT, transition hazard count) across all adjacent Hamming-1 input pairs.
+      - `analog_levels`: sequence of signal strengths (e.g. `(0, 5, 10, 15)`) swept for `analog` inputs.
+      - `custom_vectors`: explicit list of `{port: val}` input dicts to simulate instead of full cartesian sweep.
     """
     c = _coerce_circuit_dict(circuit)
     in_ports = [p for p in (c.get("inputs") or []) if isinstance(p, dict) and p.get("name")]
@@ -4841,7 +5146,7 @@ def measure_propagation_matrix(
 
     n_in = len(in_ports)
     max_in = max(0, int(max_inputs))
-    if n_in > max_in:
+    if custom_vectors is None and n_in > max_in:
         raise ValueError(
             f"Circuit '{c.get('name', 'circuit')}' has {n_in} input ports, exceeding max_inputs={max_in}."
         )
@@ -4851,14 +5156,38 @@ def measure_propagation_matrix(
     out_names = [str(p["name"]) for p in out_ports]
     eff_ver = str(version or c.get("version") or "java_1_21_4")
 
-    vectors: List[Dict[str, Any]] = []
-    for bits in itertools.product((0, 1), repeat=n_in):
-        in_map: Dict[str, int] = {}
-        for p, bit in zip(in_ports, bits):
-            pname = str(p["name"])
-            hi_v = 15 if str(p.get("kind") or "").lower() == "analog" else 1
-            in_map[pname] = hi_v if bit else 0
+    norm_analog: Optional[Tuple[int, ...]] = None
+    if analog_levels is not None:
+        al_list = [max(0, min(15, int(v))) for v in analog_levels]
+        if not al_list:
+            raise ValueError("analog_levels must be a non-empty sequence of integers (0..15).")
+        norm_analog = tuple(al_list)
 
+    input_vectors_to_run: List[Dict[str, int]] = []
+    if custom_vectors is not None:
+        for raw_vec in custom_vectors:
+            if not isinstance(raw_vec, dict):
+                raise ValueError(f"Each custom_vectors entry must be a dict, got {type(raw_vec).__name__}")
+            in_map: Dict[str, int] = {pname: int(raw_vec.get(pname, 0)) for pname in in_names}
+            for k, v in raw_vec.items():
+                sk = str(k)
+                if sk not in in_map:
+                    in_map[sk] = int(v)
+                    in_names.append(sk)
+            input_vectors_to_run.append(in_map)
+    else:
+        domains: List[Tuple[int, ...]] = []
+        for p in in_ports:
+            is_an = str(p.get("kind") or "").lower() == "analog"
+            if is_an:
+                domains.append(norm_analog if norm_analog is not None else (0, 15))
+            else:
+                domains.append((0, 1))
+        for vals in itertools.product(*domains):
+            input_vectors_to_run.append({str(p["name"]): int(val) for p, val in zip(in_ports, vals)})
+
+    vectors: List[Dict[str, Any]] = []
+    for in_map in input_vectors_to_run:
         sim = engine.simulate(
             c,
             ticks=settle_t,
@@ -4941,6 +5270,159 @@ def measure_propagation_matrix(
     min_latency_gt = min(pos_settles) if pos_settles else 0
     glitch_vectors = sum(1 for v in vectors if v["hazards"])
 
+    # Optional Wave 17 single-bit Hamming-1 transition matrix (t_PLH / t_PHL / edge hazards)
+    tm_payload: Optional[Dict[str, Any]] = None
+    if transition_matrix:
+        trans_rows: List[Dict[str, Any]] = []
+        per_out_tplh: Dict[str, int] = {o: 0 for o in out_names}
+        per_out_tphl: Dict[str, int] = {o: 0 for o in out_names}
+        max_rising = 0
+        max_falling = 0
+        tr_haz_vectors = 0
+        tr_haz_events = 0
+
+        # Deduplicate vector input tuples preserving order
+        uniq_vecs: List[Dict[str, int]] = []
+        seen_keys: Set[Tuple[int, ...]] = set()
+        for vm in input_vectors_to_run:
+            key = tuple(int(vm.get(k, 0)) for k in in_names)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                uniq_vecs.append(vm)
+
+        flip_tick = max(2, settle_t)
+        total_tr_ticks = flip_tick + settle_t
+
+        for va in uniq_vecs:
+            for vb in uniq_vecs:
+                diff_ports = [k for k in in_names if int(va.get(k, 0)) != int(vb.get(k, 0))]
+                if len(diff_ports) != 1:
+                    continue
+                ch_p = diff_ports[0]
+                v_from = int(va.get(ch_p, 0))
+                v_to = int(vb.get(ch_p, 0))
+                sim_tr = engine.simulate(
+                    c,
+                    ticks=total_tr_ticks,
+                    inputs=va,
+                    schedule=[{"tick": flip_tick, "port": ch_p, "value": v_to}],
+                    record_frames=True,
+                    version=version,
+                )
+                tr_frames = sim_tr.get("frames") or []
+                base_idx = max(0, min(len(tr_frames) - 1, flip_tick - 1)) if tr_frames else 0
+                post_frames = tr_frames[base_idx:] if tr_frames else []
+                before_outs: Dict[str, int] = {}
+                after_outs: Dict[str, int] = {}
+                if post_frames:
+                    raw_b = post_frames[0].get("outputs") or {}
+                    raw_a = post_frames[-1].get("outputs") or {}
+                    for k, v in raw_b.items():
+                        before_outs[str(k)] = int(v)
+                    for k, v in raw_a.items():
+                        after_outs[str(k)] = int(v)
+                else:
+                    raw_a = sim_tr.get("outputs") or {}
+                    for k, v in raw_a.items():
+                        before_outs[str(k)] = int(v)
+                        after_outs[str(k)] = int(v)
+                eval_outs_tr = list(out_names) if out_names else sorted(set(before_outs.keys()) | set(after_outs.keys()))
+                for oname in eval_outs_tr:
+                    before_outs.setdefault(oname, 0)
+                    after_outs.setdefault(oname, 0)
+
+                per_out_edge_settle: Dict[str, int] = {}
+                per_out_edge_kind: Dict[str, str] = {}
+                edge_hazards: List[Dict[str, Any]] = []
+                edge_settle_max = 0
+
+                for oname in eval_outs_tr:
+                    if post_frames:
+                        series = [int((f.get("outputs") or {}).get(oname, 0)) for f in post_frames]
+                    else:
+                        series = [after_outs[oname]]
+                    v0, vf = series[0], series[-1]
+                    last_diff_i = -1
+                    for idx_s in range(len(series) - 1, -1, -1):
+                        if series[idx_s] != vf:
+                            last_diff_i = idx_s
+                            break
+                    e_gt = (last_diff_i + 1) if (last_diff_i >= 0 and last_diff_i + 1 < len(series)) else 0
+                    per_out_edge_settle[oname] = e_gt
+                    if e_gt > edge_settle_max:
+                        edge_settle_max = e_gt
+
+                    if vf > v0:
+                        ekind = "rising"
+                        if e_gt > max_rising:
+                            max_rising = e_gt
+                        if e_gt > per_out_tplh.get(oname, 0):
+                            per_out_tplh[oname] = e_gt
+                    elif vf < v0:
+                        ekind = "falling"
+                        if e_gt > max_falling:
+                            max_falling = e_gt
+                        if e_gt > per_out_tphl.get(oname, 0):
+                            per_out_tphl[oname] = e_gt
+                    else:
+                        ekind = "steady"
+                    per_out_edge_kind[oname] = ekind
+
+                    changes: List[Dict[str, int]] = []
+                    for idx_s in range(1, len(series)):
+                        if series[idx_s] != series[idx_s - 1]:
+                            changes.append({"delta_gt": idx_s, "from": series[idx_s - 1], "to": series[idx_s]})
+                    if len(changes) >= 2:
+                        if v0 == 0 and vf == 0:
+                            h_k = "static_0"
+                        elif v0 > 0 and vf > 0:
+                            h_k = "static_1"
+                        else:
+                            h_k = "dynamic"
+                        edge_hazards.append(
+                            {
+                                "port": oname,
+                                "kind": h_k,
+                                "transition_count": len(changes),
+                                "transitions": changes,
+                            }
+                        )
+
+                if edge_hazards:
+                    tr_haz_vectors += 1
+                    tr_haz_events += len(edge_hazards)
+
+                trans_rows.append(
+                    {
+                        "from_inputs": dict(va),
+                        "to_inputs": dict(vb),
+                        "changed_port": ch_p,
+                        "input_edge": "rising" if v_to > v_from else "falling",
+                        "from_val": v_from,
+                        "to_val": v_to,
+                        "from_outputs": before_outs,
+                        "to_outputs": after_outs,
+                        "settle_gt": edge_settle_max,
+                        "per_output_settle_gt": per_out_edge_settle,
+                        "per_output_edge": per_out_edge_kind,
+                        "hazards": edge_hazards,
+                    }
+                )
+
+        tm_payload = {
+            "total_transitions": len(trans_rows),
+            "t_PLH": max_rising,
+            "t_PHL": max_falling,
+            "max_rising_settle_gt": max_rising,
+            "max_falling_settle_gt": max_falling,
+            "per_output_t_PLH": per_out_tplh,
+            "per_output_t_PHL": per_out_tphl,
+            "transition_hazard_count": tr_haz_vectors,
+            "total_transition_hazards": tr_haz_events,
+            "hazard_free": tr_haz_vectors == 0,
+            "transitions": trans_rows,
+        }
+
     # Build clean ASCII/GitHub-flavored Markdown table (zero emojis)
     cname = str(c.get("name") or "circuit")
     cols = in_names + out_names + ["Settle (GT)", "Hazards"]
@@ -4962,7 +5444,36 @@ def measure_propagation_matrix(
         row_cells.append("CLEAN" if not vec["hazards"] else f"GLITCH({len(vec['hazards'])})")
         md_lines.append("| " + " | ".join(row_cells) + " |")
 
-    return {
+    if tm_payload is not None:
+        md_lines.extend(
+            [
+                "",
+                "#### Single-Bit Transition Delays (Hamming-1)",
+                "",
+                (
+                    f"**Transitions:** {tm_payload['total_transitions']} | "
+                    f"**t_PLH (Rising):** {tm_payload['t_PLH']} GT | "
+                    f"**t_PHL (Falling):** {tm_payload['t_PHL']} GT | "
+                    f"**Transition Hazards:** {tm_payload['transition_hazard_count']}"
+                ),
+                "",
+                "| Transition | Input Edge | Output Change | Settle (GT) | Hazards |",
+                "| --- | --- | --- | ---: | --- |",
+            ]
+        )
+        for tr in tm_payload["transitions"]:
+            fr_s = ",".join(f"{k}={tr['from_inputs'].get(k, 0)}" for k in in_names)
+            to_s = ",".join(f"{k}={tr['to_inputs'].get(k, 0)}" for k in in_names)
+            out_s = ", ".join(
+                f"{o}:{tr['from_outputs'].get(o, 0)}->{tr['to_outputs'].get(o, 0)}"
+                for o in out_names
+            ) or "--"
+            hz_s = "CLEAN" if not tr["hazards"] else f"HAZARD({len(tr['hazards'])})"
+            md_lines.append(
+                f"| `{fr_s}` -> `{to_s}` | {tr['changed_port']} ({tr['input_edge']}) | {out_s} | {tr['settle_gt']} | {hz_s} |"
+            )
+
+    res: Dict[str, Any] = {
         "circuit": cname,
         "version": eff_ver,
         "input_names": in_names,
@@ -4976,3 +5487,1122 @@ def measure_propagation_matrix(
         "vectors": vectors,
         "markdown": "\n".join(md_lines) + "\n",
     }
+    if norm_analog is not None:
+        res["analog_levels"] = list(norm_analog)
+    if custom_vectors is not None:
+        res["custom_vectors"] = True
+    if tm_payload is not None:
+        res["transition_matrix"] = tm_payload
+        res["t_PLH"] = tm_payload["t_PLH"]
+        res["t_PHL"] = tm_payload["t_PHL"]
+        res["max_rising_settle_gt"] = tm_payload["max_rising_settle_gt"]
+        res["max_falling_settle_gt"] = tm_payload["max_falling_settle_gt"]
+        res["transition_hazard_count"] = tm_payload["transition_hazard_count"]
+        res["transitions"] = tm_payload["transitions"]
+    return res
+
+
+# --- Wave 17: Static Redstone Netlist Analyzer, Chunk Footprint/Alignment & IEEE 1364 VCD Exporter ---
+
+_DIR6_DELTA: Dict[str, Pos] = {
+    "north": (0, 0, -1),
+    "south": (0, 0, 1),
+    "east": (1, 0, 0),
+    "west": (-1, 0, 0),
+    "up": (0, 1, 0),
+    "down": (0, -1, 0),
+}
+_OPP_DIR6: Dict[str, str] = {
+    "north": "south",
+    "south": "north",
+    "east": "west",
+    "west": "east",
+    "up": "down",
+    "down": "up",
+}
+_SIDE_DIRS_4: Dict[str, Tuple[str, str]] = {
+    "north": ("east", "west"),
+    "south": ("east", "west"),
+    "east": ("north", "south"),
+    "west": ("north", "south"),
+}
+
+_NET_TRANSPARENT_TYPES: Set[str] = {
+    "air",
+    "glass",
+    "tinted_glass",
+    "top_slab",
+    "slab",
+    "glowstone",
+    "ice",
+    "packed_ice",
+    "blue_ice",
+    "frosted_ice",
+    "sea_lantern",
+    "hopper",
+    "piston",
+    "sticky_piston",
+    "piston_head",
+    "chest",
+    "trapped_chest",
+    "ender_chest",
+    "shulker_box",
+    "dust",
+    "torch",
+    "repeater",
+    "comparator",
+    "lever",
+    "button",
+    "rail",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "daylight_detector",
+    "tripwire",
+    "tripwire_hook",
+    "oak_pressure_plate",
+    "stone_pressure_plate",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+    "water",
+    "lava",
+    "bubble_column",
+    "campfire",
+    "soul_campfire",
+    "spawner",
+    "mob_spawner",
+    "end_portal_frame",
+    "beacon",
+    "conduit",
+    "redstone_block",
+    "trapdoor",
+    "iron_door",
+    "oak_door",
+    "oak_fence_gate",
+    "snow",
+    "pointed_dripstone",
+    "amethyst_cluster",
+    "pink_petals",
+    "spore_blossom",
+    "lectern",
+    "composter",
+    "cauldron",
+    "water_cauldron",
+    "lava_cauldron",
+    "powder_snow_cauldron",
+    "brewing_stand",
+    "bell",
+    "lightning_rod",
+    "scaffolding",
+}
+
+_NET_DRIVER_TYPES: Set[str] = {
+    "lever",
+    "button",
+    "redstone_block",
+    "torch",
+    "observer",
+    "repeater",
+    "comparator",
+    "daylight_detector",
+    "target",
+    "tripwire_hook",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "oak_pressure_plate",
+    "stone_pressure_plate",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+    "lightning_rod",
+    "trapped_chest",
+    "lectern",
+}
+
+_NET_SINK_TYPES: Set[str] = {
+    "lamp",
+    "copper_bulb",
+    "piston",
+    "sticky_piston",
+    "dropper",
+    "dispenser",
+    "hopper",
+    "note_block",
+    "iron_door",
+    "oak_door",
+    "trapdoor",
+    "oak_fence_gate",
+    "tnt",
+    "crafter",
+    "command_block",
+    "repeating_command_block",
+    "chain_command_block",
+    "bell",
+    "repeater",
+    "comparator",
+    "torch",
+    "observer",
+}
+
+
+def _net_is_opaque_solid(blk: Optional[Dict[str, Any]]) -> bool:
+    if blk is None:
+        return False
+    bt = str(blk.get("type") or "").strip().lower()
+    if not bt or bt in _NET_TRANSPARENT_TYPES:
+        return False
+    if bt.endswith(
+        (
+            "_slab",
+            "_stairs",
+            "_fence",
+            "_wall",
+            "_glass",
+            "_pane",
+            "_carpet",
+            "_leaves",
+            "_sign",
+            "_banner",
+            "_button",
+            "_pressure_plate",
+            "_trapdoor",
+            "_door",
+            "_fence_gate",
+            "_shulker_box",
+            "_rail",
+            "_bed",
+        )
+    ):
+        return False
+    return True
+
+
+def _net_block_kind(blk: Dict[str, Any]) -> str:
+    bt = str(blk.get("type") or "").strip().lower()
+    if bt == "container":
+        return str(blk.get("kind") or "barrel").strip().lower()
+    return bt
+
+
+def _net_is_driver(blk: Dict[str, Any]) -> bool:
+    bt = _net_block_kind(blk)
+    if bt in _NET_DRIVER_TYPES:
+        return True
+    if bt == "rail" and str(blk.get("kind") or "").lower() == "detector":
+        return True
+    if bt.endswith(("_button", "_pressure_plate", "_lightning_rod")):
+        return True
+    return False
+
+
+def _net_is_sink(blk: Dict[str, Any]) -> bool:
+    bt = _net_block_kind(blk)
+    if bt in _NET_SINK_TYPES:
+        return True
+    if bt == "rail" and str(blk.get("kind") or "powered").lower() in ("powered", "activator"):
+        return True
+    if bt.endswith(("_door", "_trapdoor", "_fence_gate", "_copper_bulb", "_command_block")):
+        return True
+    return False
+
+
+def _net_driver_output_targets(pos: Pos, blk: Dict[str, Any], pos_map: Dict[Pos, Dict[str, Any]]) -> Tuple[Set[Pos], Set[Pos], int]:
+    """Return `(direct_powered_positions, strong_solid_positions, initial_ss)` for a redstone driver."""
+    px, py, pz = pos
+    bt = _net_block_kind(blk)
+    direct: Set[Pos] = set()
+    strong_solids: Set[Pos] = set()
+    init_ss = 15
+
+    if bt in ("repeater", "comparator"):
+        fac = str(blk.get("facing") or "east").lower()
+        dx, dy, dz = _DIR6_DELTA.get(fac, (1, 0, 0))
+        tpos = (px + dx, py + dy, pz + dz)
+        direct.add(tpos)
+        if _net_is_opaque_solid(pos_map.get(tpos)):
+            strong_solids.add(tpos)
+        if bt == "comparator" and blk.get("output") is not None and int(blk["output"]) > 0:
+            init_ss = max(1, min(15, int(blk["output"])))
+    elif bt == "observer":
+        fac = str(blk.get("facing") or "west").lower()
+        out_dir = _OPP_DIR6.get(fac, "east")
+        dx, dy, dz = _DIR6_DELTA.get(out_dir, (1, 0, 0))
+        tpos = (px + dx, py + dy, pz + dz)
+        direct.add(tpos)
+        if _net_is_opaque_solid(pos_map.get(tpos)):
+            strong_solids.add(tpos)
+    elif bt == "torch":
+        att = str(blk.get("attached") or "down").lower()
+        att_d = _DIR6_DELTA.get(att, (0, -1, 0))
+        att_pos = (px + att_d[0], py + att_d[1], pz + att_d[2])
+        for dvec in _DIR6_DELTA.values():
+            np = (px + dvec[0], py + dvec[1], pz + dvec[2])
+            if np != att_pos:
+                direct.add(np)
+        up_pos = (px, py + 1, pz)
+        if _net_is_opaque_solid(pos_map.get(up_pos)):
+            strong_solids.add(up_pos)
+    elif bt in ("lever", "button") or bt.endswith("_button"):
+        att = str(blk.get("attached") or "down").lower()
+        att_d = _DIR6_DELTA.get(att, (0, -1, 0))
+        att_pos = (px + att_d[0], py + att_d[1], pz + att_d[2])
+        for dvec in _DIR6_DELTA.values():
+            direct.add((px + dvec[0], py + dvec[1], pz + dvec[2]))
+        if _net_is_opaque_solid(pos_map.get(att_pos)):
+            strong_solids.add(att_pos)
+    elif bt in ("oak_pressure_plate", "stone_pressure_plate", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate") or bt.endswith("_pressure_plate"):
+        for dvec in _DIR6_DELTA.values():
+            direct.add((px + dvec[0], py + dvec[1], pz + dvec[2]))
+        down_p = (px, py - 1, pz)
+        if _net_is_opaque_solid(pos_map.get(down_p)):
+            strong_solids.add(down_p)
+    else:
+        for dvec in _DIR6_DELTA.values():
+            direct.add((px + dvec[0], py + dvec[1], pz + dvec[2]))
+        if bt == "lectern":
+            sig_l = int(blk.get("signal", 0) or 0)
+            if sig_l > 0:
+                init_ss = max(1, min(15, sig_l))
+        elif bt == "daylight_detector" and blk.get("power") is not None and int(blk["power"]) > 0:
+            init_ss = max(1, min(15, int(blk["power"])))
+
+    # Strongly powered solid blocks transmit power to all 6 neighbors
+    expanded = set(direct)
+    for sp in strong_solids:
+        sx, sy, sz = sp
+        for dvec in _DIR6_DELTA.values():
+            np = (sx + dvec[0], sy + dvec[1], sz + dvec[2])
+            if np != pos:
+                expanded.add(np)
+    return expanded, strong_solids, init_ss
+
+
+def _net_accepts_input_from(sink_pos: Pos, sink_blk: Dict[str, Any], src_pos: Pos) -> bool:
+    """Check directional input legality for repeaters, comparators, observers, and torches."""
+    bt = _net_block_kind(sink_blk)
+    sx, sy, sz = sink_pos
+    if bt == "repeater":
+        fac = str(sink_blk.get("facing") or "east").lower()
+        rear_d = _DIR6_DELTA.get(_OPP_DIR6.get(fac, "west"), (-1, 0, 0))
+        rear_p = (sx + rear_d[0], sy + rear_d[1], sz + rear_d[2])
+        if src_pos == rear_p:
+            return True
+        # Side lock only from repeater/comparator
+        return False
+    if bt == "comparator":
+        fac = str(sink_blk.get("facing") or "east").lower()
+        rear_d = _DIR6_DELTA.get(_OPP_DIR6.get(fac, "west"), (-1, 0, 0))
+        allowed = {(sx + rear_d[0], sy + rear_d[1], sz + rear_d[2])}
+        for sdir in _SIDE_DIRS_4.get(fac, ("north", "south")):
+            sd = _DIR6_DELTA[sdir]
+            allowed.add((sx + sd[0], sy + sd[1], sz + sd[2]))
+        return src_pos in allowed
+    if bt == "observer":
+        fac = str(sink_blk.get("facing") or "west").lower()
+        fd = _DIR6_DELTA.get(fac, (-1, 0, 0))
+        return src_pos == (sx + fd[0], sy + fd[1], sz + fd[2])
+    if bt == "torch":
+        att = str(sink_blk.get("attached") or "down").lower()
+        ad = _DIR6_DELTA.get(att, (0, -1, 0))
+        return src_pos == (sx + ad[0], sy + ad[1], sz + ad[2])
+    return True
+
+
+def analyze_redstone_nets(circuit: Any) -> Dict[str, Any]:
+    """Pure-Python BFS over `circuit['blocks']` extracting electrically connected redstone nets.
+
+    Returns drivers, wire segments, dust signal reach (`15 -> 0`), dead-wire warnings where dust
+    wire length exceeds 15 blocks without a repeater, downstream sinks, fanout stats, Graphviz
+    `dot` string, and a GitHub-flavored `markdown` summary table.
+    """
+    c = _coerce_circuit_dict(circuit)
+    cname = str(c.get("name") or "circuit")
+    pos_map: Dict[Pos, Dict[str, Any]] = {}
+    for b in c.get("blocks") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pt = (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))
+            pos_map[pt] = b
+
+    in_port_by_pos: Dict[Pos, str] = {}
+    for p in c.get("inputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            in_port_by_pos[(int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))] = str(p.get("name") or "IN")
+    out_port_by_pos: Dict[Pos, str] = {}
+    for p in c.get("outputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            out_port_by_pos[(int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))] = str(p.get("name") or "OUT")
+
+    dust_positions: Set[Pos] = {p for p, b in pos_map.items() if str(b.get("type") or "").lower() == "dust"}
+
+    def _dust_neighbors(dp: Pos) -> List[Pos]:
+        x, y, z = dp
+        nbrs: List[Pos] = []
+        above_solid = _net_is_opaque_solid(pos_map.get((x, y + 1, z)))
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, nz = x + dx, z + dz
+            if (nx, y, nz) in dust_positions:
+                nbrs.append((nx, y, nz))
+            if not above_solid and (nx, y + 1, nz) in dust_positions:
+                nbrs.append((nx, y + 1, nz))
+            if (nx, y - 1, nz) in dust_positions and not _net_is_opaque_solid(pos_map.get((nx, y, nz))):
+                nbrs.append((nx, y - 1, nz))
+        return nbrs
+
+    # 1. Partition all dust into connected wire components
+    visited_dust: Set[Pos] = set()
+    dust_components: List[Set[Pos]] = []
+    pos_to_comp: Dict[Pos, int] = {}
+    for dp in sorted(dust_positions, key=lambda p: (p[0], p[1], p[2])):
+        if dp in visited_dust:
+            continue
+        comp: Set[Pos] = set()
+        q: deque[Pos] = deque([dp])
+        visited_dust.add(dp)
+        while q:
+            cur = q.popleft()
+            comp.add(cur)
+            for nb in _dust_neighbors(cur):
+                if nb not in visited_dust:
+                    visited_dust.add(nb)
+                    q.append(nb)
+        cid = len(dust_components)
+        for p in comp:
+            pos_to_comp[p] = cid
+        dust_components.append(comp)
+
+    # Precompute all drivers and their output targets
+    driver_positions = sorted(
+        [p for p, b in pos_map.items() if _net_is_driver(b) or p in in_port_by_pos],
+        key=lambda p: (p[0], p[1], p[2]),
+    )
+    driver_info: Dict[Pos, Tuple[Set[Pos], Set[Pos], int]] = {}
+    for dp in driver_positions:
+        driver_info[dp] = _net_driver_output_targets(dp, pos_map[dp], pos_map)
+
+    nets: List[Dict[str, Any]] = []
+    dead_wire_warnings: List[Dict[str, Any]] = []
+    direct_pairs_covered: Set[Tuple[Pos, Pos]] = set()
+
+    def _node_desc(p: Pos, role: str) -> Dict[str, Any]:
+        blk = pos_map.get(p, {})
+        d: Dict[str, Any] = {"pos": [p[0], p[1], p[2]], "type": _net_block_kind(blk)}
+        if role == "driver" and p in in_port_by_pos:
+            d["port"] = in_port_by_pos[p]
+        if role == "sink" and p in out_port_by_pos:
+            d["port"] = out_port_by_pos[p]
+        return d
+
+    # 2. Analyze each dust wire net
+    for cid, comp in enumerate(dust_components):
+        net_id = f"net_{len(nets)}"
+        net_drivers: List[Pos] = []
+        seed_ss: Dict[Pos, int] = {}
+        for dpos in driver_positions:
+            targets, _strong, init_ss = driver_info[dpos]
+            hit_dust = targets & comp
+            if hit_dust:
+                net_drivers.append(dpos)
+                for hd in hit_dust:
+                    if init_ss > seed_ss.get(hd, -1):
+                        seed_ss[hd] = init_ss
+
+        # Multi-source BFS for signal strength decay (15 -> 0) and hop distance
+        reach_ss: Dict[Pos, int] = {}
+        hop_dist: Dict[Pos, int] = {}
+        undriven = len(net_drivers) == 0
+
+        if not undriven:
+            # Propagate maximum signal strength across dust (15 -> 14 -> ... -> 0)
+            # and minimum hop distance from any driver entry
+            dq: deque[Pos] = deque()
+            for sp in sorted(seed_ss.keys()):
+                reach_ss[sp] = seed_ss[sp]
+                hop_dist[sp] = 0
+                dq.append(sp)
+            while dq:
+                cur = dq.popleft()
+                cur_ss = reach_ss[cur]
+                cur_d = hop_dist[cur]
+                for nb in _dust_neighbors(cur):
+                    next_ss = max(0, cur_ss - 1)
+                    next_d = cur_d + 1
+                    improved = False
+                    if nb not in reach_ss or next_ss > reach_ss[nb]:
+                        reach_ss[nb] = next_ss
+                        improved = True
+                    if nb not in hop_dist or next_d < hop_dist[nb]:
+                        hop_dist[nb] = next_d
+                        improved = True
+                    if improved:
+                        dq.append(nb)
+            max_wire_length = (max(hop_dist.values()) + 1) if hop_dist else len(comp)
+            dead_positions = sorted([p for p in comp if reach_ss.get(p, 0) <= 0])
+            min_signal = min(reach_ss.values()) if reach_ss else 0
+            max_signal = max(reach_ss.values()) if reach_ss else 0
+        else:
+            # Undriven dust component: run 2-pass BFS to estimate longest dust run
+            start_p = min(comp)
+            for _pass in range(2):
+                dist_u: Dict[Pos, int] = {start_p: 0}
+                uq: deque[Pos] = deque([start_p])
+                while uq:
+                    cur = uq.popleft()
+                    for nb in _dust_neighbors(cur):
+                        if nb not in dist_u:
+                            dist_u[nb] = dist_u[cur] + 1
+                            uq.append(nb)
+                start_p = max(dist_u.keys(), key=lambda p: (dist_u[p], p))
+            hop_dist = dist_u
+            reach_ss = {p: 0 for p in comp}
+            max_wire_length = (max(hop_dist.values()) + 1) if hop_dist else len(comp)
+            dead_positions = sorted([p for p, d in hop_dist.items() if d >= 15])
+            min_signal = 0
+            max_signal = 0
+
+        # Downstream sinks reachable from this dust component (directly or via weakly-powered solid block)
+        net_sinks_set: Set[Pos] = set()
+        driver_set = set(net_drivers)
+        for dp in comp:
+            dx0, dy0, dz0 = dp
+            powered_sources: List[Tuple[Pos, bool]] = [(dp, True)]
+            # Solid block directly below dust or horizontally adjacent can weakly power adjacent sinks
+            for dvec in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+                sp = (dx0 + dvec[0], dy0 + dvec[1], dz0 + dvec[2])
+                if _net_is_opaque_solid(pos_map.get(sp)):
+                    powered_sources.append((sp, False))
+            for src_p, is_direct in powered_sources:
+                sx, sy, sz = src_p
+                # If solid block itself is a sink (e.g. lamp, copper_bulb, dropper, dispenser, note_block, crafter, tnt)
+                src_blk = pos_map.get(src_p)
+                if not is_direct and src_blk is not None and (_net_is_sink(src_blk) or src_p in out_port_by_pos):
+                    if src_p not in driver_set and _net_accepts_input_from(src_p, src_blk, dp):
+                        net_sinks_set.add(src_p)
+                for dvec in _DIR6_DELTA.values():
+                    np = (sx + dvec[0], sy + dvec[1], sz + dvec[2])
+                    if np in comp or np == dp:
+                        continue
+                    nblk = pos_map.get(np)
+                    if nblk is None:
+                        continue
+                    if not (_net_is_sink(nblk) or np in out_port_by_pos):
+                        continue
+                    if np in driver_set and _net_block_kind(nblk) not in ("repeater", "comparator", "torch", "observer"):
+                        continue
+                    if _net_accepts_input_from(np, nblk, src_p):
+                        net_sinks_set.add(np)
+
+        net_sinks = sorted(net_sinks_set, key=lambda p: (p[0], p[1], p[2]))
+        has_dead_wire = len(dead_positions) > 0 or max_wire_length > 15
+        if has_dead_wire:
+            dead_wire_warnings.append(
+                {
+                    "net_id": net_id,
+                    "kind": "dead_wire",
+                    "wire_length": max_wire_length,
+                    "dust_count": len(comp),
+                    "dead_count": len(dead_positions),
+                    "dead_positions": [[p[0], p[1], p[2]] for p in dead_positions[:32]],
+                    "undriven": undriven,
+                    "message": (
+                        f"{net_id}: redstone wire reaches {max_wire_length} blocks (>15) without a repeater "
+                        f"({len(dead_positions)} unpowered dust block(s))."
+                    ),
+                }
+            )
+
+        nets.append(
+            {
+                "net_id": net_id,
+                "kind": "wire",
+                "drivers": [_node_desc(p, "driver") for p in net_drivers],
+                "sinks": [_node_desc(p, "sink") for p in net_sinks],
+                "wire_positions": [[p[0], p[1], p[2]] for p in sorted(comp)],
+                "dust_count": len(comp),
+                "wire_length": max_wire_length,
+                "max_signal": max_signal,
+                "min_signal": min_signal,
+                "reach": {f"{p[0]},{p[1]},{p[2]}": reach_ss.get(p, 0) for p in sorted(comp)},
+                "dead_wire": has_dead_wire,
+                "dead_positions": [[p[0], p[1], p[2]] for p in dead_positions],
+                "undriven": undriven,
+                "fanout": len(net_sinks),
+            }
+        )
+
+    # 3. Direct point-to-point nets (driver -> sink without intervening dust)
+    for dpos in driver_positions:
+        targets, strong_solids, init_ss = driver_info[dpos]
+        direct_sinks: List[Pos] = []
+        for tpos in sorted(targets, key=lambda p: (p[0], p[1], p[2])):
+            if tpos in dust_positions or tpos == dpos:
+                continue
+            tblk = pos_map.get(tpos)
+            if tblk is None:
+                continue
+            if not (_net_is_sink(tblk) or tpos in out_port_by_pos):
+                continue
+            # Check legality either directly from dpos or through a strongly powered solid block
+            legal = False
+            if abs(tpos[0] - dpos[0]) + abs(tpos[1] - dpos[1]) + abs(tpos[2] - dpos[2]) == 1:
+                legal = _net_accepts_input_from(tpos, tblk, dpos)
+            if not legal:
+                for sp in strong_solids:
+                    if sp == tpos:
+                        legal = True
+                        break
+                    if abs(tpos[0] - sp[0]) + abs(tpos[1] - sp[1]) + abs(tpos[2] - sp[2]) == 1:
+                        if _net_accepts_input_from(tpos, tblk, sp):
+                            legal = True
+                            break
+            if legal and (dpos, tpos) not in direct_pairs_covered:
+                direct_pairs_covered.add((dpos, tpos))
+                direct_sinks.append(tpos)
+        if direct_sinks:
+            net_id = f"net_{len(nets)}"
+            nets.append(
+                {
+                    "net_id": net_id,
+                    "kind": "direct",
+                    "drivers": [_node_desc(dpos, "driver")],
+                    "sinks": [_node_desc(sp, "sink") for sp in direct_sinks],
+                    "wire_positions": [],
+                    "dust_count": 0,
+                    "wire_length": 0,
+                    "max_signal": init_ss,
+                    "min_signal": init_ss,
+                    "reach": {},
+                    "dead_wire": False,
+                    "dead_positions": [],
+                    "undriven": False,
+                    "fanout": len(direct_sinks),
+                }
+            )
+
+    wire_nets = [n for n in nets if n["kind"] == "wire"]
+    direct_nets = [n for n in nets if n["kind"] == "direct"]
+    fanouts = [int(n["fanout"]) for n in nets]
+    stats = {
+        "net_count": len(nets),
+        "wire_net_count": len(wire_nets),
+        "direct_net_count": len(direct_nets),
+        "total_drivers": len(driver_positions),
+        "total_sinks": len({tuple(s["pos"]) for n in nets for s in n["sinks"]}),
+        "total_dust": len(dust_positions),
+        "max_wire_length": max((int(n["wire_length"]) for n in nets), default=0),
+        "max_fanout": max(fanouts, default=0),
+        "avg_fanout": round(sum(fanouts) / float(len(fanouts)), 2) if fanouts else 0.0,
+        "dead_wire_count": len(dead_wire_warnings),
+    }
+
+    # Graphviz DOT export (zero external URLs, zero emojis)
+    dot_lines: List[str] = [
+        f'digraph "{cname.replace(chr(34), "")}_nets" {{',
+        "  rankdir=LR;",
+        '  node [fontname="monospace", fontsize=10];',
+    ]
+    declared_nodes: Set[str] = set()
+
+    def _dot_id(prefix: str, pos_l: Sequence[int]) -> str:
+        return f"{prefix}_{int(pos_l[0])}_{int(pos_l[1])}_{int(pos_l[2])}".replace("-", "m")
+
+    for n in nets:
+        nid = n["net_id"]
+        fill_c = "#dc2626" if n["dead_wire"] else ("#f59e0b" if n["undriven"] else "#2563eb")
+        n_lbl = (
+            f"{nid}\\nwire={n['wire_length']} ss={n['max_signal']}..{n['min_signal']}"
+            if n["kind"] == "wire"
+            else f"{nid}\\ndirect"
+        )
+        dot_lines.append(
+            f'  {nid} [shape=box, style=filled, fillcolor="{fill_c}", fontcolor="#ffffff", label="{n_lbl}"];'
+        )
+        for drv in n["drivers"]:
+            did = _dot_id("drv", drv["pos"])
+            if did not in declared_nodes:
+                declared_nodes.add(did)
+                plbl = f"{drv['port']}\\n" if drv.get("port") else ""
+                dot_lines.append(
+                    f'  {did} [shape=ellipse, style=filled, fillcolor="#059669", fontcolor="#ffffff", '
+                    f'label="{plbl}{drv["type"]} ({drv["pos"][0]},{drv["pos"][1]},{drv["pos"][2]})"];'
+                )
+            dot_lines.append(f"  {did} -> {nid};")
+        for snk in n["sinks"]:
+            sid = _dot_id("snk", snk["pos"])
+            if sid not in declared_nodes:
+                declared_nodes.add(sid)
+                plbl = f"{snk['port']}\\n" if snk.get("port") else ""
+                dot_lines.append(
+                    f'  {sid} [shape=box, style=filled, fillcolor="#d97706", fontcolor="#ffffff", '
+                    f'label="{plbl}{snk["type"]} ({snk["pos"][0]},{snk["pos"][1]},{snk["pos"][2]})"];'
+                )
+            dot_lines.append(f"  {nid} -> {sid};")
+    dot_lines.append("}")
+    dot_str = "\n".join(dot_lines) + "\n"
+
+    # Markdown summary table (zero emojis)
+    md_lines: List[str] = [
+        f"### Redstone Electrical Netlist - `{cname}`",
+        "",
+        (
+            f"**Nets:** {stats['net_count']} ({stats['wire_net_count']} wire, {stats['direct_net_count']} direct) | "
+            f"**Dust:** {stats['total_dust']} | **Max Wire Len:** {stats['max_wire_length']} | "
+            f"**Max Fanout:** {stats['max_fanout']} | **Dead Wires:** {stats['dead_wire_count']}"
+        ),
+        "",
+        "| Net | Kind | Drivers | Wire Len | SS Range | Sinks | Fanout | Status |",
+        "| --- | --- | --- | ---: | ---: | --- | ---: | --- |",
+    ]
+    for n in nets:
+        drv_s = ", ".join(
+            (f"{d['port']}:{d['type']}" if d.get("port") else f"{d['type']}@{tuple(d['pos'])}")
+            for d in n["drivers"][:3]
+        ) or "none"
+        if len(n["drivers"]) > 3:
+            drv_s += f" (+{len(n['drivers']) - 3})"
+        snk_s = ", ".join(
+            (f"{s['port']}:{s['type']}" if s.get("port") else f"{s['type']}@{tuple(s['pos'])}")
+            for s in n["sinks"][:3]
+        ) or "none"
+        if len(n["sinks"]) > 3:
+            snk_s += f" (+{len(n['sinks']) - 3})"
+        st_s = "DEAD_WIRE" if n["dead_wire"] else ("UNDRIVEN" if n["undriven"] else "OK")
+        md_lines.append(
+            f"| {n['net_id']} | {n['kind']} | {drv_s} | {n['wire_length']} | "
+            f"{n['max_signal']}..{n['min_signal']} | {snk_s} | {n['fanout']} | {st_s} |"
+        )
+    if not nets:
+        md_lines.append("| -- | -- | none | 0 | 0..0 | none | 0 | EMPTY |")
+    if dead_wire_warnings:
+        md_lines.extend(["", "#### Dead-Wire Warnings", ""])
+        for w in dead_wire_warnings:
+            md_lines.append(f"- `{w['net_id']}`: {w['message']}")
+
+    return {
+        "circuit": cname,
+        "nets": nets,
+        "dead_wire_warnings": dead_wire_warnings,
+        "warnings": list(dead_wire_warnings),
+        "stats": stats,
+        "dot": dot_str,
+        "markdown": "\n".join(md_lines) + "\n",
+    }
+
+
+_FP_PISTON_TYPES: Set[str] = {"piston", "sticky_piston", "piston_head", "moving_piston", "slime", "honey"}
+_FP_HOPPER_TYPES: Set[str] = {
+    "hopper",
+    "dropper",
+    "dispenser",
+    "container",
+    "chest",
+    "trapped_chest",
+    "barrel",
+    "crafter",
+    "shulker_box",
+}
+_FP_RAIL_TYPES: Set[str] = {"rail", "powered_rail", "detector_rail", "activator_rail"}
+_FP_REDSTONE_TYPES: Set[str] = {
+    "dust",
+    "repeater",
+    "comparator",
+    "torch",
+    "observer",
+    "lamp",
+    "copper_bulb",
+    "lever",
+    "button",
+    "target",
+    "redstone_block",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "daylight_detector",
+    "tripwire",
+    "tripwire_hook",
+    "note_block",
+    "lectern",
+    "oak_pressure_plate",
+    "stone_pressure_plate",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+}
+
+
+def _footprint_category(blk: Dict[str, Any]) -> Optional[str]:
+    bt = str(blk.get("type") or "").strip().lower()
+    if bt in _FP_PISTON_TYPES:
+        return "piston"
+    if bt in _FP_HOPPER_TYPES or bt.endswith("_shulker_box"):
+        return "hopper"
+    if bt in _FP_RAIL_TYPES or bt.endswith("_rail"):
+        return "rail"
+    if bt in _FP_REDSTONE_TYPES or bt.endswith(("_button", "_pressure_plate", "_copper_bulb")):
+        return "redstone"
+    return None
+
+
+def circuit_footprint(
+    circuit: Any,
+    world_seed: int = 0,
+    version: str = "java_1_21_4",
+) -> Dict[str, Any]:
+    """Analyze 16x16 chunk footprint, slime-chunk membership, and chunk-boundary crossings for a circuit.
+
+    Accounts for `circuit["we_offset"]` (`world_pos = local_pos + we_offset`) so builds aligned via
+    `align_to_chunk(..., mode="we_offset")` or `mode="translate"` report exact world chunk placement.
+    """
+    c = _coerce_circuit_dict(circuit)
+    cname = str(c.get("name") or "circuit")
+    eff_ver = str(version or c.get("version") or "java_1_21_4")
+    seed_i = int(world_seed)
+
+    raw_off = c.get("we_offset")
+    if isinstance(raw_off, (list, tuple)) and len(raw_off) >= 3:
+        ox, oy, oz = int(raw_off[0]), int(raw_off[1]), int(raw_off[2])
+    else:
+        ox = oy = oz = 0
+
+    blocks = [b for b in (c.get("blocks") or []) if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3]
+    if not blocks:
+        return {
+            "circuit": cname,
+            "version": eff_ver,
+            "world_seed": seed_i,
+            "we_offset": [ox, oy, oz],
+            "block_count": 0,
+            "local_bounds": {"min": [0, 0, 0], "max": [0, 0, 0], "size": [0, 0, 0]},
+            "world_bounds": {"min": [ox, oy, oz], "max": [ox, oy, oz], "size": [0, 0, 0]},
+            "touched_chunks": [],
+            "chunks": [],
+            "slime_chunks": [],
+            "chunk_bounds": {"min_cx": 0, "max_cx": 0, "min_cz": 0, "max_cz": 0},
+            "chunk_span": [0, 0],
+            "cx_span": 0,
+            "cz_span": 0,
+            "chunk_span_str": "0x0",
+            "fits_single_chunk": True,
+            "in_single_chunk": True,
+            "boundary_crossings": [],
+            "crossing_count": 0,
+            "has_boundary_crossings": False,
+        }
+
+    world_pos_map: Dict[Pos, Dict[str, Any]] = {}
+    chunk_counts: Dict[Tuple[int, int], int] = {}
+    lxs: List[int] = []
+    lys: List[int] = []
+    lzs: List[int] = []
+
+    for b in blocks:
+        bx, by, bz = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
+        lxs.append(bx)
+        lys.append(by)
+        lzs.append(bz)
+        wx, wy, wz = bx + ox, by + oy, bz + oz
+        world_pos_map[(wx, wy, wz)] = b
+        ch = (wx // 16, wz // 16)
+        chunk_counts[ch] = chunk_counts.get(ch, 0) + 1
+
+    min_lx, max_lx = min(lxs), max(lxs)
+    min_ly, max_ly = min(lys), max(lys)
+    min_lz, max_lz = min(lzs), max(lzs)
+    sx = max_lx - min_lx + 1
+    sy = max_ly - min_ly + 1
+    sz = max_lz - min_lz + 1
+
+    sorted_chunks = sorted(chunk_counts.keys())
+    min_cx = min(ch[0] for ch in sorted_chunks)
+    max_cx = max(ch[0] for ch in sorted_chunks)
+    min_cz = min(ch[1] for ch in sorted_chunks)
+    max_cz = max(ch[1] for ch in sorted_chunks)
+    cx_span = max_cx - min_cx + 1
+    cz_span = max_cz - min_cz + 1
+
+    chunks_list: List[Dict[str, Any]] = []
+    slime_chunks: List[List[int]] = []
+    for cx, cz in sorted_chunks:
+        is_sl = is_slime_chunk(cx, cz, seed=seed_i, version=eff_ver)
+        if is_sl:
+            slime_chunks.append([cx, cz])
+        chunks_list.append(
+            {
+                "cx": cx,
+                "cz": cz,
+                "block_count": chunk_counts[(cx, cz)],
+                "slime_chunk": is_sl,
+            }
+        )
+
+    # Detect sensitive redstone/piston/hopper/rail crossings across x%16==15 -> 0 or z%16==15 -> 0
+    boundary_crossings: List[Dict[str, Any]] = []
+    seen_pairs: Set[Tuple[Pos, Pos]] = set()
+    for wpos in sorted(world_pos_map.keys()):
+        wx, wy, wz = wpos
+        blk = world_pos_map[wpos]
+        cat_a = _footprint_category(blk)
+        c_a = (wx // 16, wz // 16)
+
+        # Check +X (wx%16==15 -> wx+1 % 16==0) and +Z (wz%16==15 -> wz+1 % 16==0) neighbors
+        for axis, dvec in (("x", (1, 0, 0)), ("z", (0, 0, 1))):
+            npos = (wx + dvec[0], wy + dvec[1], wz + dvec[2])
+            c_b = (npos[0] // 16, npos[2] // 16)
+            if c_a == c_b:
+                continue
+            nblk = world_pos_map.get(npos)
+            if nblk is None:
+                continue
+            cat_b = _footprint_category(nblk)
+            if cat_a is None and cat_b is None:
+                continue
+            pair = (wpos, npos)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            eff_cat = cat_a or cat_b or "redstone"
+            for pri in ("piston", "hopper", "rail", "redstone"):
+                if cat_a == pri or cat_b == pri:
+                    eff_cat = pri
+                    break
+            t_a = _net_block_kind(blk)
+            t_b = _net_block_kind(nblk)
+            boundary_crossings.append(
+                {
+                    "axis": axis,
+                    "from_pos": [wx, wy, wz],
+                    "to_pos": [npos[0], npos[1], npos[2]],
+                    "from_chunk": [c_a[0], c_a[1]],
+                    "to_chunk": [c_b[0], c_b[1]],
+                    "from_type": t_a,
+                    "to_type": t_b,
+                    "category": eff_cat,
+                    "warning": (
+                        f"{eff_cat} crossing {axis.upper()} chunk border {c_a}->{c_b}: "
+                        f"{t_a}@({wx},{wy},{wz}) <-> {t_b}@({npos[0]},{npos[1]},{npos[2]})"
+                    ),
+                }
+            )
+
+        # Also flag directional pistons/hoppers/droppers/dispensers/observers pointing directly across a border into air
+        bt = _net_block_kind(blk)
+        if bt in ("piston", "sticky_piston", "hopper", "dropper", "dispenser", "observer", "repeater", "comparator"):
+            fac = str(blk.get("facing") or ("down" if bt == "hopper" else "east")).lower()
+            out_dir = _OPP_DIR6.get(fac, "east") if bt == "observer" else fac
+            if out_dir in ("east", "west", "north", "south"):
+                dx, dy, dz = _DIR6_DELTA[out_dir]
+                tpos = (wx + dx, wy + dy, wz + dz)
+                c_t = (tpos[0] // 16, tpos[2] // 16)
+                if c_t != c_a and tpos not in world_pos_map:
+                    pair = (wpos, tpos) if wpos < tpos else (tpos, wpos)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        eff_cat = _footprint_category(blk) or "redstone"
+                        ax = "x" if dx != 0 else "z"
+                        boundary_crossings.append(
+                            {
+                                "axis": ax,
+                                "from_pos": [wx, wy, wz],
+                                "to_pos": [tpos[0], tpos[1], tpos[2]],
+                                "from_chunk": [c_a[0], c_a[1]],
+                                "to_chunk": [c_t[0], c_t[1]],
+                                "from_type": bt,
+                                "to_type": "air",
+                                "category": eff_cat,
+                                "warning": (
+                                    f"{eff_cat} facing {out_dir} across {ax.upper()} chunk border {c_a}->{c_t}: "
+                                    f"{bt}@({wx},{wy},{wz}) -> ({tpos[0]},{tpos[1]},{tpos[2]})"
+                                ),
+                            }
+                        )
+
+    return {
+        "circuit": cname,
+        "version": eff_ver,
+        "world_seed": seed_i,
+        "we_offset": [ox, oy, oz],
+        "block_count": len(blocks),
+        "local_bounds": {"min": [min_lx, min_ly, min_lz], "max": [max_lx, max_ly, max_lz], "size": [sx, sy, sz]},
+        "world_bounds": {
+            "min": [min_lx + ox, min_ly + oy, min_lz + oz],
+            "max": [max_lx + ox, max_ly + oy, max_lz + oz],
+            "size": [sx, sy, sz],
+        },
+        "touched_chunks": [[cx, cz] for cx, cz in sorted_chunks],
+        "chunks": chunks_list,
+        "slime_chunks": slime_chunks,
+        "chunk_bounds": {"min_cx": min_cx, "max_cx": max_cx, "min_cz": min_cz, "max_cz": max_cz},
+        "chunk_span": [cx_span, cz_span],
+        "cx_span": cx_span,
+        "cz_span": cz_span,
+        "chunk_span_str": f"{cx_span}x{cz_span}",
+        "fits_single_chunk": (sx <= 16 and sz <= 16),
+        "in_single_chunk": (cx_span == 1 and cz_span == 1),
+        "boundary_crossings": boundary_crossings,
+        "crossing_count": len(boundary_crossings),
+        "has_boundary_crossings": len(boundary_crossings) > 0,
+    }
+
+
+def align_to_chunk(
+    circuit: Any,
+    target_chunk: Tuple[int, int] = (0, 0),
+    mode: str = "we_offset",
+) -> Dict[str, Any]:
+    """Align a circuit flush with the `(target_chunk[0]*16, target_chunk[1]*16)` chunk corner so builds
+    <= 16x16 fit cleanly inside a single chunk with zero border straddling.
+
+    Modes:
+      - `"we_offset"` (default): preserves local coordinates and sets `we_offset` so `min_pos + we_offset` lands at chunk origin.
+      - `"translate"`: translates all blocks, ports, inventories, waterlogged, pending ticks & entities to the chunk origin and clears X/Z `we_offset`.
+    """
+    m = str(mode or "we_offset").strip().lower()
+    if m not in ("we_offset", "translate"):
+        raise ValueError(f"Invalid align_to_chunk mode '{mode}'. Expected 'we_offset' or 'translate'.")
+    tcx, tcz = int(target_chunk[0]), int(target_chunk[1])
+    c = _coerce_circuit_dict(circuit)
+    blocks = [b for b in (c.get("blocks") or []) if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3]
+    if not blocks:
+        out = copy.deepcopy(c)
+        if m == "we_offset":
+            out["we_offset"] = [tcx * 16, 0, tcz * 16]
+        return out
+
+    min_x = min(int(b["pos"][0]) for b in blocks)
+    min_z = min(int(b["pos"][2]) for b in blocks)
+    raw_off = c.get("we_offset")
+    cur_oy = int(raw_off[1]) if isinstance(raw_off, (list, tuple)) and len(raw_off) >= 3 else 0
+
+    if m == "we_offset":
+        out = copy.deepcopy(c)
+        out["we_offset"] = [tcx * 16 - min_x, cur_oy, tcz * 16 - min_z]
+        return out
+
+    dx = tcx * 16 - min_x
+    dz = tcz * 16 - min_z
+    out = translate_circuit(c, dx, 0, dz)
+    if cur_oy != 0:
+        out["we_offset"] = [0, cur_oy, 0]
+    else:
+        out.pop("we_offset", None)
+    return out
+
+
+def _vcd_identifier(index: int) -> str:
+    """Encode non-negative integer into compact IEEE 1364 VCD printable ASCII identifier (`!`..`~`)."""
+    alphabet = 94  # ord('~') - ord('!') + 1
+    chars: List[str] = []
+    n = int(index)
+    while True:
+        chars.append(chr(33 + (n % alphabet)))
+        n //= alphabet
+        if n == 0:
+            break
+        n -= 1
+    return "".join(reversed(chars))
+
+
+def export_vcd(
+    waveform: Dict[str, Any],
+    output_path: Optional[Union[str, Path]] = None,
+    timescale: str = "50ms",
+) -> str:
+    """Stdlib-only IEEE 1364 `.vcd` (Value Change Dump) exporter for GTKWave / Surfer.
+
+    Converts `timeline.waveform` digital (`1`-bit) and analog (`4`-bit SS `0..15`) channels into valid
+    IEEE 1364 VCD text. Writes UTF-8 file when `output_path` is provided and returns the VCD string.
+    """
+    if not isinstance(waveform, dict):
+        raise TypeError(f"export_vcd expects a waveform dict, got {type(waveform).__name__}")
+
+    raw_channels = waveform.get("channels")
+    if isinstance(raw_channels, dict):
+        channels: Dict[str, List[int]] = {
+            str(k): [int(v) for v in vals]
+            for k, vals in raw_channels.items()
+            if isinstance(vals, (list, tuple))
+        }
+    else:
+        channels = {
+            str(k): [int(v) for v in vals]
+            for k, vals in waveform.items()
+            if isinstance(vals, (list, tuple)) and all(isinstance(x, (int, float)) for x in vals)
+        }
+
+    explicit_analog: Set[str] = set()
+    raw_an = waveform.get("analog_channels")
+    if isinstance(raw_an, (list, tuple, set)):
+        explicit_analog = {str(k) for k in raw_an}
+
+    gt_range = waveform.get("gt_range")
+    gt_start = int(gt_range[0]) if isinstance(gt_range, (list, tuple)) and len(gt_range) >= 1 else 0
+    raw_mod = str(waveform.get("circuit") or waveform.get("name") or "rsforge_circuit")
+    mod_name = re.sub(r"[^A-Za-z0-9_]+", "_", raw_mod).strip("_") or "rsforge_circuit"
+
+    chan_names = list(channels.keys())
+    chan_meta: List[Tuple[str, str, int, List[int]]] = []
+    max_len = 0
+    for idx, cname in enumerate(chan_names):
+        vals = channels[cname]
+        if len(vals) > max_len:
+            max_len = len(vals)
+        is_analog = (cname in explicit_analog) or any(v < 0 or v > 1 for v in vals)
+        if is_analog:
+            peak = max((abs(v) for v in vals), default=0)
+            width = max(4, peak.bit_length())
+        else:
+            width = 1
+        safe_sig = re.sub(r"\s+", "_", cname).strip() or f"sig_{idx}"
+        vid = _vcd_identifier(idx)
+        chan_meta.append((safe_sig, vid, width, vals))
+
+    def _fmt_val(val: int, width: int, vid: str) -> str:
+        if width == 1:
+            return f"{1 if val != 0 else 0}{vid}"
+        clamped = val & ((1 << width) - 1)
+        return f"b{format(clamped, f'0{width}b')} {vid}"
+
+    lines: List[str] = [
+        "$date",
+        "  RSEngineMC Deterministic VCD Export",
+        "$end",
+        "$version",
+        "  RSEngineMC VCD Exporter 1.0",
+        "$end",
+        f"$timescale {str(timescale or '50ms').strip()} $end",
+        f"$scope module {mod_name} $end",
+    ]
+    for safe_sig, vid, width, _vals in chan_meta:
+        lines.append(f"$var wire {width} {vid} {safe_sig} $end")
+    lines.extend(["$upscope $end", "$enddefinitions $end"])
+
+    if max_len > 0 and chan_meta:
+        lines.append(f"#{gt_start}")
+        lines.append("$dumpvars")
+        prev_vals: List[int] = []
+        for _safe_sig, vid, width, vals in chan_meta:
+            v0 = vals[0] if vals else 0
+            prev_vals.append(v0)
+            lines.append(_fmt_val(v0, width, vid))
+        lines.append("$end")
+
+        last_emitted_t = gt_start
+        for step in range(1, max_len):
+            step_changes: List[str] = []
+            for ci, (_safe_sig, vid, width, vals) in enumerate(chan_meta):
+                cur_v = vals[step] if step < len(vals) else prev_vals[ci]
+                if cur_v != prev_vals[ci]:
+                    prev_vals[ci] = cur_v
+                    step_changes.append(_fmt_val(cur_v, width, vid))
+            if step_changes:
+                t_val = gt_start + step
+                lines.append(f"#{t_val}")
+                lines.extend(step_changes)
+                last_emitted_t = t_val
+        end_t = gt_start + max_len - 1
+        if end_t > last_emitted_t:
+            lines.append(f"#{end_t}")
+    else:
+        lines.extend([f"#{gt_start}", "$dumpvars", "$end"])
+
+    vcd_text = "\n".join(lines) + "\n"
+    if output_path is not None:
+        p_out = Path(output_path)
+        p_out.parent.mkdir(parents=True, exist_ok=True)
+        p_out.write_text(vcd_text, encoding="utf-8")
+    return vcd_text

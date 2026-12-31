@@ -8211,6 +8211,755 @@ result = {
             self.assertNotIn("https://", rep16_html.lower())
             self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep16_html))
 
+    def test_38_wave17_nets_footprint_datapack_vcd_and_rpcs(self):
+        """Test #38: Wave 17 Campfire/Spawner BE round-trip, Wave 16-17 entity metadata & mobs/large_fireball,
+        parse_mcfunction clone/kill/we_offset, Minecraft 1.21.4 Datapack .zip + auto-split,
+        analyze_redstone_nets dead-wire BFS, circuit_footprint & align_to_chunk, transition_matrix/analog/custom
+        propagation matrix, IEEE 1364 .vcd exporter, chunk_grid + 5 EDA symbols + HTML Section 09 & Download .vcd,
+        MCP Code-Mode (3 tools), 5 Wave 17 RPCs (stub + live auto-check), and CLI subprocess E2E."""
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+        import xml.etree.ElementTree as ET
+        import zipfile as _zipfile
+
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneEngine,
+            RedstoneMcpServer,
+            align_to_chunk,
+            analyze_redstone_nets,
+            apply_mcfunction_patch,
+            circuit_footprint,
+            export_datapack,
+            export_mcfunction,
+            export_sponge_schem,
+            export_vcd,
+            is_slime_chunk,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            measure_propagation_matrix,
+            parse_mcfunction,
+            render_html_report,
+            render_isometric_svg,
+            render_six_view_svg,
+            render_wiring_schematic_svg,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            split_mcfunction,
+        )
+        from rsforge.mcp_server import _CATALOG_BY_NAME
+        from rsforge.schematics import read_nbt_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ------------------------------------------------------------------
+            # 1. Lossless Campfire & Spawner BlockEntity Round-Trip across ALL 5 Formats
+            # ------------------------------------------------------------------
+            be_c = (
+                CircuitBuilder("w17_campfire_spawner_be")
+                .floor(0, 0, 5, 2, y=0)
+                .campfire(
+                    1, 1, 1,
+                    soul=False,
+                    lit=True,
+                    signal_fire=True,
+                    facing="south",
+                    items=[("beef", 1), ("chicken", 1)],
+                    cooking_times=[120, 300, 0, 0],
+                    cooking_total_times=[600, 600, 600, 600],
+                )
+                .campfire(
+                    2, 1, 1,
+                    soul=True,
+                    lit=True,
+                    facing="east",
+                    items=[("salmon", 1)],
+                    cooking_times=[45, 0, 0, 0],
+                    cooking_total_times=[600, 600, 600, 600],
+                )
+                .spawner(
+                    4, 1, 1,
+                    mob="blaze",
+                    delay=45,
+                    spawn_count=4,
+                    spawn_range=4,
+                )
+                .to_dict()
+            )
+            p_be_lite = td_p / "w17_be.litematic"
+            p_be_v2 = td_p / "w17_be_v2.schem"
+            p_be_v3 = td_p / "w17_be_v3.schem"
+            p_be_nbt = td_p / "w17_be.nbt"
+            p_be_mcf = td_p / "w17_be.mcfunction"
+            save_litematic(be_c, p_be_lite)
+            export_sponge_schem(be_c, p_be_v2, version=2)
+            export_sponge_schem(be_c, p_be_v3, version=3)
+            save_structure_nbt(be_c, p_be_nbt)
+            p_be_mcf.write_text(export_mcfunction(be_c, include_nbt=True), encoding="utf-8")
+
+            # Inspect raw Litematic TileEntities for exact CookingTimes / CookingTotalTimes / SpawnData / Delay
+            _, raw_be_lite = read_nbt_bytes(p_be_lite.read_bytes())
+            raw_tes = raw_be_lite["Regions"]["w17_campfire_spawner_be"]["TileEntities"]
+            te_by_pos = {(int(t["x"]), int(t["y"]), int(t["z"])): t for t in raw_tes}
+            self.assertEqual(te_by_pos[(1, 1, 1)]["id"], "minecraft:campfire")
+            self.assertEqual(te_by_pos[(1, 1, 1)]["CookingTimes"], [120, 300, 0, 0])
+            self.assertEqual(te_by_pos[(1, 1, 1)]["CookingTotalTimes"], [600, 600, 600, 600])
+            self.assertEqual(te_by_pos[(4, 1, 1)]["id"], "minecraft:mob_spawner")
+            self.assertEqual(te_by_pos[(4, 1, 1)]["SpawnData"]["entity"]["id"], "minecraft:blaze")
+            self.assertEqual(te_by_pos[(4, 1, 1)]["Delay"], 45)
+
+            for fmt_lbl, rel_be in (
+                ("litematic", load_litematic(p_be_lite)),
+                ("schem_v2", load_schem(p_be_v2)),
+                ("schem_v3", load_schem(p_be_v3)),
+                ("structure_nbt", load_structure_nbt(p_be_nbt)),
+                ("mcfunction", load_mcfunction(p_be_mcf)),
+            ):
+                bm = {tuple(b["pos"]): b for b in rel_be["blocks"]}
+                im = {tuple(iv["pos"]): iv for iv in (rel_be.get("inventories") or [])}
+                cf1 = bm[(1, 1, 1)]
+                self.assertEqual(cf1["type"], "campfire", fmt_lbl)
+                self.assertEqual(cf1.get("cooking_times"), [120, 300, 0, 0], fmt_lbl)
+                self.assertEqual(cf1.get("cooking_total_times"), [600, 600, 600, 600], fmt_lbl)
+                self.assertEqual([s["item"] for s in im[(1, 1, 1)]["slots"]], ["beef", "chicken"], fmt_lbl)
+
+                cf2 = bm[(2, 1, 1)]
+                self.assertEqual(cf2["type"], "soul_campfire", fmt_lbl)
+                self.assertEqual(cf2.get("cooking_times"), [45, 0, 0, 0], fmt_lbl)
+                self.assertEqual([s["item"] for s in im[(2, 1, 1)]["slots"]], ["salmon"], fmt_lbl)
+
+                sp = bm[(4, 1, 1)]
+                self.assertEqual(sp["type"], "spawner", fmt_lbl)
+                self.assertEqual(sp.get("spawn_mob"), "blaze", fmt_lbl)
+                self.assertEqual(sp.get("spawn_data", {}).get("entity", {}).get("id"), "minecraft:blaze", fmt_lbl)
+                self.assertEqual(sp.get("delay"), 45, fmt_lbl)
+
+            # ------------------------------------------------------------------
+            # 2. Wave 16-17 Entity Metadata, Mobs, large_fireball & Wave 17 DSL Helpers
+            # ------------------------------------------------------------------
+            w17_ent_c = (
+                CircuitBuilder("w17_entities_and_dsl")
+                .floor(0, 0, 7, 3, y=0)
+                .frosted_ice(0, 1, 0, age=2)
+                .infested_stone(1, 1, 0, variant="stone_bricks")
+                .pointed_dripstone(2, 1, 0, vertical_direction="down", thickness="tip")
+                .spawner(3, 1, 0, mob="skeleton", delay=30)
+                .jukebox(4, 1, 0, record="cat", ticks_since_song_started=120)
+                .suspicious_sand(5, 1, 0, dusted=2)
+                .pink_petals(6, 1, 0, flower_amount=3, facing="east")
+                .spore_blossom(7, 1, 0)
+                .mob("zombie", (0.5, 1.0, 2.5), boots="diamond_boots", frost_walker_level=2)
+                .villager((1.5, 1.0, 2.5), villager_profession="librarian", cured_count=3)
+                .add_entity("arrow", (2.5, 2.0, 2.5), vel=(0.5, 0.0, 0.0), arrow_on_fire=True)
+                .wolf((3.5, 1.0, 2.5), variant="snowy")
+                .axolotl((4.5, 1.0, 2.5), variant="blue")
+                .mob("cat", (5.5, 1.0, 2.5), variant="calico")
+                .fox((6.5, 1.0, 2.5), variant="snow")
+                .frog((7.5, 1.0, 2.5), variant="warm")
+                .mob("slime", (0.5, 1.0, 3.5), slime_size=4)
+                .piglin_brute((1.5, 1.0, 3.5), gold_armor_pieces=2)
+                .armadillo((2.5, 1.0, 3.5), rolled=True)
+                .ghast((3.5, 3.0, 3.5))
+                .phantom((4.5, 3.0, 3.5), size=2)
+                .large_fireball((5.5, 2.0, 3.5), vel=(0.8, 0.0, 0.0), explosion_power=2, reflected=True)
+                .to_dict()
+            )
+            w17_bm = {tuple(b["pos"]): b for b in w17_ent_c["blocks"]}
+            self.assertEqual(w17_bm[(0, 1, 0)]["type"], "frosted_ice")
+            self.assertEqual(w17_bm[(0, 1, 0)]["props"]["age"], "2")
+            self.assertEqual(w17_bm[(1, 1, 0)]["type"], "infested_stone_bricks")
+            self.assertEqual(w17_bm[(4, 1, 0)]["type"], "jukebox")
+            self.assertEqual(w17_bm[(4, 1, 0)]["record_item"]["item"], "music_disc_cat")
+            self.assertEqual(w17_bm[(5, 1, 0)]["type"], "suspicious_sand")
+            self.assertEqual(w17_bm[(6, 1, 0)]["type"], "pink_petals")
+            self.assertEqual(w17_bm[(7, 1, 0)]["type"], "spore_blossom")
+
+            p_we_lite = td_p / "w17_e.litematic"
+            p_we_v3 = td_p / "w17_e.schem"
+            p_we_nbt = td_p / "w17_e.nbt"
+            p_we_mcs = td_p / "w17_e.mcstructure"
+            p_we_mcf = td_p / "w17_e.mcfunction"
+            save_litematic(w17_ent_c, p_we_lite)
+            export_sponge_schem(w17_ent_c, p_we_v3, version=3)
+            save_structure_nbt(w17_ent_c, p_we_nbt)
+            save_mcstructure(w17_ent_c, p_we_mcs)
+            p_we_mcf.write_text(export_mcfunction(w17_ent_c, include_nbt=True), encoding="utf-8")
+
+            for fmt_lbl, rel_e in (
+                ("litematic", load_litematic(p_we_lite)),
+                ("schem_v3", load_schem(p_we_v3)),
+                ("structure_nbt", load_structure_nbt(p_we_nbt)),
+                ("mcstructure", load_mcstructure(p_we_mcs)),
+                ("mcfunction", load_mcfunction(p_we_mcf)),
+            ):
+                mobs_m = {e["mob"]: e for e in (rel_e.get("entities") or []) if e.get("type") == "mob"}
+                arrows_m = [e for e in (rel_e.get("entities") or []) if e.get("type") == "arrow"]
+                fbs_m = [e for e in (rel_e.get("entities") or []) if e.get("type") == "large_fireball"]
+                self.assertEqual(mobs_m["zombie"].get("boots"), "diamond_boots", fmt_lbl)
+                self.assertEqual(mobs_m["zombie"].get("frost_walker_level"), 2, fmt_lbl)
+                self.assertEqual(mobs_m["villager"].get("cured_count"), 3, fmt_lbl)
+                self.assertTrue(arrows_m and arrows_m[0].get("arrow_on_fire"), fmt_lbl)
+                self.assertEqual(mobs_m["wolf"].get("variant"), "snowy", fmt_lbl)
+                self.assertEqual(mobs_m["axolotl"].get("variant"), "blue", fmt_lbl)
+                self.assertEqual(mobs_m["cat"].get("variant"), "calico", fmt_lbl)
+                self.assertEqual(mobs_m["fox"].get("variant"), "snow", fmt_lbl)
+                self.assertEqual(mobs_m["frog"].get("variant"), "warm", fmt_lbl)
+                self.assertEqual(mobs_m["slime"].get("slime_size"), 4, fmt_lbl)
+                self.assertEqual(mobs_m["piglin_brute"].get("gold_armor_pieces"), 2, fmt_lbl)
+                self.assertTrue(mobs_m["armadillo"].get("armadillo_rolled"), fmt_lbl)
+                self.assertIn("ghast", mobs_m, fmt_lbl)
+                self.assertEqual(mobs_m["phantom"].get("size"), 2, fmt_lbl)
+                self.assertEqual(len(fbs_m), 1, fmt_lbl)
+                self.assertTrue(fbs_m[0].get("fireball_reflected"), fmt_lbl)
+                self.assertEqual(fbs_m[0].get("explosion_power"), 2, fmt_lbl)
+
+            # ------------------------------------------------------------------
+            # 3. `parse_mcfunction` / `load_mcfunction`: `clone`, `kill @e[...]`, & `we_offset`
+            # ------------------------------------------------------------------
+            mcf_ck = "\n".join(
+                [
+                    "setblock 10 64 -5 minecraft:stone",
+                    "setblock 11 64 -5 minecraft:gold_block",
+                    "setblock 10 65 -5 minecraft:redstone_lamp[lit=false]",
+                    # clone replace -> copies (10..11, 64..65, -5) to (13, 64, -5)
+                    "clone 10 64 -5 11 65 -5 13 64 -5 replace",
+                    # place marker at (14, 65, -5) then clone masked (source (11,65,-5) is air -> marker preserved!)
+                    "setblock 14 65 -5 minecraft:diamond_block",
+                    "clone 10 64 -5 11 65 -5 13 64 -5 masked",
+                    # clone filtered minecraft:gold_block -> copies ONLY gold_block into (16, 64, -5)
+                    "clone 10 64 -5 11 65 -5 16 64 -5 filtered minecraft:gold_block",
+                    # summon two mobs, kill only the fox via selector
+                    "summon minecraft:fox 10.5 65.0 -4.5 {}",
+                    "summon minecraft:wolf 11.5 65.0 -4.5 {}",
+                    "kill @e[type=minecraft:fox,x=10.5,y=65.0,z=-4.5,distance=..1.0]",
+                ]
+            )
+            parsed_ck = parse_mcfunction(mcf_ck, name="ck_test")
+            self.assertEqual(parsed_ck.get("we_offset"), [10, 64, -5])
+            ck_bm = {tuple(b["pos"]): b["type"] for b in parsed_ck["blocks"]}
+            self.assertEqual(ck_bm[(0, 0, 0)], "stone")
+            self.assertEqual(ck_bm[(3, 0, 0)], "stone")
+            self.assertEqual(ck_bm[(4, 0, 0)], "gold_block")
+            self.assertEqual(ck_bm[(3, 1, 0)], "lamp")
+            self.assertEqual(ck_bm[(4, 1, 0)], "diamond_block")  # preserved by masked clone!
+            self.assertNotIn((6, 0, 0), ck_bm)  # stone filtered out
+            self.assertEqual(ck_bm[(7, 0, 0)], "gold_block")  # gold_block matched filter!
+            self.assertEqual([e.get("mob") for e in (parsed_ck.get("entities") or [])], ["wolf"])
+
+            p_ck_mcf = td_p / "w17_ck.mcfunction"
+            p_ck_mcf.write_text(mcf_ck, encoding="utf-8")
+            loaded_ck = load_mcfunction(p_ck_mcf)
+            self.assertEqual(loaded_ck.get("we_offset"), [10, 64, -5])
+            self.assertEqual(len(loaded_ck["blocks"]), len(parsed_ck["blocks"]))
+
+            # Verify apply_mcfunction_patch clone parity too
+            patch_base = CircuitBuilder("p_clone").block(0, 0, 0, "stone").block(1, 0, 0, "gold_block").to_dict()
+            patched_cl = apply_mcfunction_patch(patch_base, "clone ~0 ~0 ~0 ~1 ~0 ~0 ~4 ~0 ~0 filtered minecraft:gold_block")
+            pcl_bm = {tuple(b["pos"]): b["type"] for b in patched_cl["blocks"]}
+            self.assertEqual(pcl_bm[(5, 0, 0)], "gold_block")
+            self.assertNotIn((4, 0, 0), pcl_bm)
+
+            # ------------------------------------------------------------------
+            # 4. Minecraft 1.21.4 Datapack `.zip` (`export_datapack`) & `max_commands_per_file` Split
+            # ------------------------------------------------------------------
+            xor_c = self.engine.get_template("xor_gate")
+            dp_zip = td_p / "xor_datapack.zip"
+            export_datapack(xor_c, dp_zip, namespace="rsforge", origin=(0, 0, 0), include_nbt=True, compress_fill=True, clear_area=True)
+            self.assertTrue(dp_zip.exists())
+            with _zipfile.ZipFile(dp_zip, "r") as zf:
+                znames = set(zf.namelist())
+                self.assertIn("pack.mcmeta", znames)
+                self.assertIn("data/rsforge/function/build.mcfunction", znames)
+                self.assertIn("data/rsforge/function/clear.mcfunction", znames)
+                self.assertIn("data/rsforge/function/reset_inputs.mcfunction", znames)
+                self.assertIn("data/rsforge/structure/xor_gate.nbt", znames)
+                meta_j = json.loads(zf.read("pack.mcmeta").decode("utf-8"))
+                self.assertEqual(meta_j["pack"]["pack_format"], 61)
+                reset_txt = zf.read("data/rsforge/function/reset_inputs.mcfunction").decode("utf-8")
+                self.assertIn("powered=false", reset_txt)
+                clear_txt = zf.read("data/rsforge/function/clear.mcfunction").decode("utf-8")
+                self.assertIn("minecraft:air", clear_txt)
+                # Re-import both structure .nbt and build.mcfunction from the ZIP!
+                nbt_extracted = td_p / "extracted_xor.nbt"
+                nbt_extracted.write_bytes(zf.read("data/rsforge/structure/xor_gate.nbt"))
+                reimp_nbt = load_structure_nbt(nbt_extracted)
+                self.assertEqual(len(reimp_nbt["blocks"]), len(xor_c["blocks"]))
+                build_txt = zf.read("data/rsforge/function/build.mcfunction").decode("utf-8")
+                reimp_mcf = parse_mcfunction(build_txt)
+                self.assertEqual(len(reimp_mcf["blocks"]), len(xor_c["blocks"]))
+
+            # Auto-split test: force small max_commands_per_file=5
+            dp_split_zip = td_p / "xor_split_datapack.zip"
+            export_datapack(xor_c, dp_split_zip, namespace="bigbuild", compress_fill=False, max_commands_per_file=5)
+            with _zipfile.ZipFile(dp_split_zip, "r") as zf:
+                znames_s = sorted(zf.namelist())
+                part_files = [n for n in znames_s if n.startswith("data/bigbuild/function/part_")]
+                self.assertGreaterEqual(len(part_files), 2)
+                self.assertIn("data/bigbuild/function/part_00.mcfunction", part_files)
+                self.assertIn("data/bigbuild/function/part_01.mcfunction", part_files)
+                dispatch_txt = zf.read("data/bigbuild/function/build.mcfunction").decode("utf-8")
+                self.assertIn("function bigbuild:part_00", dispatch_txt)
+                self.assertIn("function bigbuild:part_01", dispatch_txt)
+                for pf_name in part_files:
+                    p_cmds = [ln for ln in zf.read(pf_name).decode("utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                    self.assertLessEqual(len(p_cmds), 5)
+
+            mcf_parts = export_mcfunction(xor_c, max_commands_per_file=5)
+            self.assertIsInstance(mcf_parts, list)
+            self.assertGreaterEqual(len(mcf_parts), 2)
+            self.assertEqual(len(split_mcfunction(export_mcfunction(xor_c), max_commands_per_file=5)), len(mcf_parts))
+
+            # ------------------------------------------------------------------
+            # 5. `analyze_redstone_nets`: Healthy Wire + Dead-Wire (>15) + Repeater Fix
+            # ------------------------------------------------------------------
+            net_c = (
+                CircuitBuilder("w17_net_test")
+                .floor(0, 0, 20, 3, y=0)
+                # Healthy net (z=0): lever -> 5 dust -> lamp
+                .input_lever("OK_IN", 0, 1, 0)
+                .wire_line((1, 1, 0), (5, 1, 0))
+                .output_lamp("OK_OUT", 6, 1, 0)
+                # Dead wire net (z=3): lever -> 18 dust -> lamp (last 3 dust unpowered!)
+                .input_lever("LONG_IN", 0, 1, 3)
+                .wire_line((1, 1, 3), (18, 1, 3))
+                .output_lamp("LONG_OUT", 19, 1, 3)
+                .to_dict()
+            )
+            net_rep = analyze_redstone_nets(net_c)
+            self.assertEqual(net_rep["stats"]["dead_wire_count"], 1)
+            self.assertEqual(len(net_rep["dead_wire_warnings"]), 1)
+            dw0 = net_rep["dead_wire_warnings"][0]
+            self.assertEqual(dw0["wire_length"], 18)
+            self.assertEqual(dw0["dead_count"], 3)
+            self.assertEqual(dw0["dead_positions"], [[16, 1, 3], [17, 1, 3], [18, 1, 3]])
+            wire_nets = [n for n in net_rep["nets"] if n["kind"] == "wire"]
+            ok_net = [n for n in wire_nets if not n["dead_wire"]][0]
+            self.assertEqual(ok_net["wire_length"], 5)
+            self.assertEqual(ok_net["min_signal"], 11)
+            self.assertGreaterEqual(ok_net["fanout"], 1)
+            self.assertIn("digraph ", net_rep["dot"])
+            self.assertIn("->", net_rep["dot"])
+            self.assertIn("DEAD_WIRE", net_rep["markdown"])
+
+            # Inserting a repeater mid-wire clears all dead-wire warnings
+            fixed_net_c = (
+                CircuitBuilder("w17_net_fixed")
+                .floor(0, 0, 20, 0, y=0)
+                .input_lever("IN", 0, 1, 0)
+                .wire_line((1, 1, 0), (10, 1, 0))
+                .repeater(11, 1, 0, facing="east", delay=1)
+                .wire_line((12, 1, 0), (18, 1, 0))
+                .output_lamp("OUT", 19, 1, 0)
+                .to_dict()
+            )
+            fixed_rep = analyze_redstone_nets(fixed_net_c)
+            self.assertEqual(fixed_rep["stats"]["dead_wire_count"], 0)
+            self.assertEqual(fixed_rep["stats"]["wire_net_count"], 2)
+
+            # ------------------------------------------------------------------
+            # 6. `circuit_footprint` & `align_to_chunk` (`we_offset` & `translate`)
+            # ------------------------------------------------------------------
+            straddle_c = (
+                CircuitBuilder("w17_chunk_straddle")
+                .floor(14, 14, 17, 17, y=0)
+                .dust(15, 1, 14)
+                .dust(16, 1, 14)
+                .sticky_piston(15, 1, 15, facing="east")
+                .solid(16, 1, 15)
+                .hopper(15, 1, 16, facing="east")
+                .hopper(16, 1, 16, facing="south")
+                .rail(14, 1, 15, kind="powered", axis="north_south")
+                .rail(14, 1, 16, kind="powered", axis="north_south")
+                .to_dict()
+            )
+            fp = circuit_footprint(straddle_c, world_seed=12345, version="java_1_21_4")
+            self.assertEqual(fp["chunk_span"], [2, 2])
+            self.assertEqual(fp["chunk_span_str"], "2x2")
+            self.assertEqual(len(fp["chunks"]), 4)
+            self.assertTrue(fp["fits_single_chunk"])
+            self.assertFalse(fp["in_single_chunk"])
+            self.assertTrue(fp["has_boundary_crossings"])
+            cats_found = {cr["category"] for cr in fp["boundary_crossings"]}
+            self.assertTrue({"redstone", "piston", "hopper", "rail"}.issubset(cats_found), cats_found)
+            for ch_item in fp["chunks"]:
+                self.assertEqual(
+                    ch_item["slime_chunk"],
+                    is_slime_chunk(ch_item["cx"], ch_item["cz"], seed=12345, version="java_1_21_4"),
+                )
+
+            aligned_we = align_to_chunk(straddle_c, target_chunk=(0, 0), mode="we_offset")
+            fp_we = circuit_footprint(aligned_we, world_seed=12345)
+            self.assertEqual(fp_we["chunk_span"], [1, 1])
+            self.assertTrue(fp_we["in_single_chunk"])
+            self.assertEqual(fp_we["crossing_count"], 0)
+            self.assertEqual(fp_we["touched_chunks"], [[0, 0]])
+
+            aligned_tr = align_to_chunk(straddle_c, target_chunk=(2, -1), mode="translate")
+            fp_tr = circuit_footprint(aligned_tr, world_seed=12345)
+            self.assertEqual(fp_tr["chunk_span"], [1, 1])
+            self.assertTrue(fp_tr["in_single_chunk"])
+            self.assertEqual(fp_tr["crossing_count"], 0)
+            self.assertEqual(fp_tr["touched_chunks"], [[2, -1]])
+
+            # ------------------------------------------------------------------
+            # 7. `measure_propagation_matrix`: `transition_matrix`, `analog_levels`, `custom_vectors`
+            # ------------------------------------------------------------------
+            dm_tr = measure_propagation_matrix(self.engine, xor_c, settle_ticks=24, transition_matrix=True)
+            self.assertIn("transition_matrix", dm_tr)
+            tm = dm_tr["transition_matrix"]
+            self.assertEqual(tm["total_transitions"], 8)
+            self.assertEqual(tm["t_PLH"], 6)
+            self.assertGreater(tm["t_PHL"], 0)
+            self.assertEqual(dm_tr["t_PLH"], tm["t_PLH"])
+            self.assertEqual(dm_tr["t_PHL"], tm["t_PHL"])
+            self.assertIn("Single-Bit Transition Delays", dm_tr["markdown"])
+
+            dm_cust = measure_propagation_matrix(
+                self.engine,
+                xor_c,
+                settle_ticks=24,
+                custom_vectors=[{"A": 0, "B": 1}, {"A": 1, "B": 1}],
+            )
+            self.assertEqual(dm_cust["total_vectors"], 2)
+            self.assertEqual([v["outputs"]["Y"] for v in dm_cust["vectors"]], [1, 0])
+
+            an_c = (
+                CircuitBuilder("w17_analog_pass")
+                .floor(0, 0, 4, 0, y=0)
+                .input_analog("IN", 0, 1, 0)
+                .comparator(1, 1, 0, facing="east", mode="compare")
+                .dust(2, 1, 0)
+                .output_port("OUT", 2, 1, 0, kind="analog")
+                .to_dict()
+            )
+            dm_an = measure_propagation_matrix(self.engine, an_c, settle_ticks=12, analog_levels=(0, 5, 10, 15))
+            self.assertEqual(dm_an["total_vectors"], 4)
+            self.assertEqual([v["inputs"]["IN"] for v in dm_an["vectors"]], [0, 5, 10, 15])
+            self.assertEqual([v["outputs"]["OUT"] for v in dm_an["vectors"]], [0, 5, 10, 15])
+
+            # ------------------------------------------------------------------
+            # 8. IEEE 1364 `.vcd` Exporter (`export_vcd` & `engine.export_vcd`)
+            # ------------------------------------------------------------------
+            sample_wf = {
+                "circuit": "w17_vcd_demo",
+                "ticks": 6,
+                "gt_range": [0, 6],
+                "channels": {
+                    "CLK": [0, 1, 1, 0, 0, 1, 1],
+                    "SS": [0, 0, 5, 10, 15, 15, 0],
+                },
+                "analog_channels": ["SS"],
+            }
+            p_vcd = td_p / "w17_demo.vcd"
+            vcd_txt = self.engine.export_vcd(sample_wf, output_path=p_vcd, timescale="50ms")
+            self.assertTrue(p_vcd.exists())
+            self.assertEqual(p_vcd.read_text(encoding="utf-8"), vcd_txt)
+            self.assertIn("$timescale 50ms $end", vcd_txt)
+            self.assertIn("$scope module w17_vcd_demo $end", vcd_txt)
+            self.assertIn("$var wire 1 ! CLK $end", vcd_txt)
+            self.assertIn('$var wire 4 " SS $end', vcd_txt)
+            self.assertIn("$enddefinitions $end", vcd_txt)
+            self.assertIn("$dumpvars", vcd_txt)
+            self.assertIn('#2\nb0101 "', vcd_txt)
+            self.assertIn('#4\nb1111 "', vcd_txt)
+
+            # ------------------------------------------------------------------
+            # 9. Visualizer: `chunk_grid`, 5 Dedicated EDA Symbols, HTML Section 09 + Download `.vcd`
+            # ------------------------------------------------------------------
+            iso_cg = render_isometric_svg(straddle_c, chunk_grid=True)
+            ET.fromstring(iso_cg)
+            self.assertIn('class="chunk-grid"', iso_cg)
+            self.assertIn('stroke-dasharray="4 3"', iso_cg)
+
+            sv_cg = render_six_view_svg(straddle_c, chunk_grid=True)
+            ET.fromstring(sv_cg)
+            self.assertIn('class="chunk-grid"', sv_cg)
+            self.assertIn("CHUNK GRID", sv_cg)
+
+            eda_c = (
+                CircuitBuilder("w17_eda_syms")
+                .floor(0, 0, 6, 1, y=0)
+                .copper_bulb(0, 1, 0, lit=True)
+                .block(1, 1, 0, "sculk_sensor")
+                .crafter(2, 1, 0, locked_slots=[0, 4])
+                .lectern(3, 1, 0, signal=9)
+                .end_portal_frame(4, 1, 0, facing="north", eye=True)
+                .dust(5, 1, 0)
+                .to_dict()
+            )
+            ws_svg = render_wiring_schematic_svg(eda_c)
+            ET.fromstring(ws_svg)
+            for sym_cls in (
+                'class="sym-copper-bulb"',
+                'class="sym-sculk-sensor"',
+                'class="sym-crafter"',
+                'class="sym-lectern"',
+                'class="sym-end-portal-frame"',
+            ):
+                self.assertIn(sym_cls, ws_svg, f"Missing EDA symbol {sym_cls}")
+
+            rep_w17 = render_html_report(
+                xor_c,
+                engine=self.engine,
+                include_delay_matrix=True,
+                include_footprint=True,
+                ticks=12,
+                versions="none",
+            )
+            self.assertNotIn("http://", rep_w17.lower())
+            self.assertNotIn("https://", rep_w17.lower())
+            self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep_w17))
+            self.assertIn("09 // CHUNK FOOTPRINT &amp; REDSTONE NETLIST", rep_w17)
+            self.assertIn('id="sec-footprint"', rep_w17)
+            self.assertIn('id="btn-download-vcd"', rep_w17)
+            self.assertIn("Download .vcd", rep_w17)
+            self.assertIn('id="waveform-vcd-data"', rep_w17)
+            self.assertIn("$timescale 50ms $end", rep_w17)
+
+            # ------------------------------------------------------------------
+            # 10. MCP Code-Mode (3 tools), 5 Wave 17 RPCs (stub + live auto-check) & CLI E2E
+            # ------------------------------------------------------------------
+            for cat_k in (
+                "circuit.analyze_nets",
+                "circuit.footprint",
+                "circuit.align_to_chunk",
+                "io.export_datapack",
+                "timeline.export_vcd",
+                "timeline.set_spawner_mob",
+                "timeline.scrape_copper",
+                "timeline.brush_armadillo",
+                "timeline.reflect_fireball",
+                "timeline.interact_piglin_trigger",
+            ):
+                self.assertIn(cat_k, _CATALOG_BY_NAME)
+
+            mcp = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                tlist17 = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+                self.assertEqual([t["name"] for t in tlist17["result"]["tools"]], ["search", "describe", "execute"])
+                mcp.circuits["w17_net"] = net_c
+                mcp.circuits["w17_straddle"] = straddle_c
+                mcp.circuits["w17_xor"] = xor_c
+
+                exec_res = mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": (
+                                    "n = rs.circuit.analyze_nets('w17_net')\n"
+                                    "fp = rs.circuit.footprint('w17_straddle', world_seed=12345)\n"
+                                    "result = {'dead': n['stats']['dead_wire_count'], 'span': fp['chunk_span']}\n"
+                                )
+                            },
+                        },
+                    }
+                )
+                self.assertFalse(exec_res["result"].get("isError"), exec_res)
+                exec_payload = json.loads(exec_res["result"]["content"][0]["text"])
+                self.assertEqual(exec_payload["result"], {"dead": 1, "span": [2, 2]})
+
+                mnets = mcp._rs_api.circuit.analyze_nets("w17_net")
+                self.assertEqual(mnets["stats"]["dead_wire_count"], 1)
+
+                mfp = mcp._rs_api.circuit.footprint("w17_straddle", world_seed=12345)
+                self.assertEqual(mfp["chunk_span"], [2, 2])
+
+                malign = mcp._rs_api.circuit.align_to_chunk("w17_straddle", target_chunk=[0, 0], mode="we_offset", save_as="w17_aligned")
+                self.assertEqual(malign["saved_as"], "w17_aligned")
+                self.assertEqual(malign["footprint"]["crossing_count"], 0)
+
+                p_mcp_dp = td_p / "mcp_pack.zip"
+                mdp = mcp._rs_api.io.export_datapack("w17_xor", str(p_mcp_dp), namespace="mcpns")
+                self.assertEqual(mdp["pack_format"], 61)
+                self.assertIn("data/mcpns/function/build.mcfunction", mdp["files"])
+
+                p_mcp_vcd = td_p / "mcp_xor.vcd"
+                mvcd = mcp._rs_api.timeline.export_vcd(
+                    "w17_xor",
+                    output_path=str(p_mcp_vcd),
+                    ticks=10,
+                    actions=[{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+                )
+                self.assertTrue(p_mcp_vcd.exists())
+                self.assertIn("$timescale 50ms $end", mvcd["vcd"])
+
+                mdm = mcp._rs_api.verify.delay_matrix("w17_xor", settle_ticks=24, transition_matrix=True)
+                self.assertEqual(mdm["transition_matrix"]["t_PLH"], 6)
+            finally:
+                mcp.close()
+
+            # Stub verification for all 5 Wave 17 RPCs + extended timeline_equip_mob(frost_walker_level=2)
+            rec17: List[Tuple[str, Any]] = []
+            stub17 = RedstoneEngine()
+
+            def _stub17_call(method: str, params: Any = None):
+                rec17.append((method, params))
+                return {"ok": True}
+
+            stub17.call = _stub17_call  # type: ignore[method-assign]
+            stub17.timeline_set_spawner_mob(9, (2, 1, 3), "blaze", delay=25)
+            stub17.timeline_scrape_copper(9, (3, 1, 2))
+            stub17.timeline_brush_armadillo(9, 14, brush_durability=60)
+            stub17.timeline_reflect_fireball(9, 22, dir=(1.0, 0.0, -0.5))
+            stub17.timeline_interact_piglin_trigger(9, (4, 1, 1), action="break_gold")
+            stub17.timeline_equip_mob(9, 11, "diamond_boots", frost_walker_level=2)
+            self.assertEqual(
+                rec17,
+                [
+                    ("timeline_set_spawner_mob", {"timeline_id": 9, "pos": [2, 1, 3], "mob": "blaze", "delay": 25}),
+                    ("timeline_scrape_copper", {"timeline_id": 9, "pos": [3, 1, 2]}),
+                    ("timeline_brush_armadillo", {"timeline_id": 9, "entity_id": 14, "brush_durability": 60}),
+                    ("timeline_reflect_fireball", {"timeline_id": 9, "entity_id": 22, "dir": [1.0, 0.0, -0.5]}),
+                    ("timeline_interact_piglin_trigger", {"timeline_id": 9, "pos": [4, 1, 1], "action": "break_gold"}),
+                    (
+                        "timeline_equip_mob",
+                        {"timeline_id": 9, "entity_id": 11, "item": "diamond_boots", "frost_walker_level": 2},
+                    ),
+                ],
+            )
+
+            # Live Wave 17 Rust binary auto-check (templates >= 97 + 5 Wave 17 RPCs) guarded cleanly until Rust rebuild
+            tpl_names17 = [t["name"] for t in self.engine.list_templates()]
+            if len(tpl_names17) >= 97:
+                for idx_t in range(94, len(tpl_names17)):
+                    tpl_17 = self.engine.get_template(tpl_names17[idx_t])
+                    self.assertGreater(len(tpl_17.get("blocks") or []), 0)
+                live17_c = (
+                    CircuitBuilder("w17_live_rpc")
+                    .floor(0, 0, 6, 3, y=0)
+                    .spawner(1, 1, 1, mob="zombie", delay=20)
+                    .block(2, 1, 1, "oxidized_copper")
+                    .chest(4, 1, 1)
+                    .armadillo((3.5, 1.0, 2.5))
+                    .piglin((4.5, 1.0, 2.5))
+                    .large_fireball((5.5, 2.0, 2.5), vel=(-0.5, 0.0, 0.0))
+                    .to_dict()
+                )
+                tl17 = self.engine.timeline_open(live17_c, version="java_1_21_4")
+                tid17 = int(tl17["timeline_id"])
+                try:
+                    self.assertIsInstance(self.engine.timeline_set_spawner_mob(tid17, (1, 1, 1), "blaze", delay=10), dict)
+                    self.assertIsInstance(self.engine.timeline_scrape_copper(tid17, (2, 1, 1)), dict)
+                    self.assertIsInstance(self.engine.timeline_interact_piglin_trigger(tid17, (4, 1, 1), action="open_container"), dict)
+                    ents17 = (tl17.get("state") or {}).get("entities") or []
+                    arms17 = [e for e in ents17 if e.get("mob") == "armadillo" and "id" in e]
+                    if arms17:
+                        self.assertIsInstance(
+                            self.engine.timeline_brush_armadillo(tid17, int(arms17[0]["id"]), brush_durability=64),
+                            dict,
+                        )
+                    fbs17 = [e for e in ents17 if e.get("type") in ("large_fireball", "fireball") and "id" in e]
+                    if fbs17:
+                        self.assertIsInstance(
+                            self.engine.timeline_reflect_fireball(tid17, int(fbs17[0]["id"]), dir=(1.0, 0.0, 0.0)),
+                            dict,
+                        )
+                finally:
+                    self.engine.timeline_close(tid17)
+
+            # CLI subprocess E2E checks
+            env_cli = dict(_os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            p_cli_net_j = td_p / "cli_net.json"
+            p_cli_str_j = td_p / "cli_straddle.json"
+            p_cli_dot = td_p / "cli_nets.dot"
+            p_cli_aligned = td_p / "cli_aligned.litematic"
+            p_cli_dp = td_p / "cli_pack.zip"
+            p_cli_dp_auto = td_p / "cli_auto_pack.zip"
+            p_cli_vcd = td_p / "cli_xor.vcd"
+            p_cli_an_j = td_p / "cli_an.json"
+            p_cli_net_j.write_text(json.dumps(net_c), encoding="utf-8")
+            p_cli_str_j.write_text(json.dumps(straddle_c), encoding="utf-8")
+            p_cli_an_j.write_text(json.dumps(an_c), encoding="utf-8")
+
+            # 1) `nets <target> --dot out.dot --json`
+            res_n = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "nets", str(p_cli_net_j), "--dot", str(p_cli_dot), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            nj = json.loads(res_n.stdout)
+            self.assertEqual(nj["stats"]["dead_wire_count"], 1)
+            self.assertTrue(p_cli_dot.exists())
+            self.assertIn("digraph ", p_cli_dot.read_text(encoding="utf-8"))
+
+            # 2) `footprint <target> --seed 12345 --align-out aligned.litematic --json`
+            res_fp = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "footprint", str(p_cli_str_j),
+                    "--seed", "12345", "--align-out", str(p_cli_aligned), "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            fpj = json.loads(res_fp.stdout)
+            self.assertEqual(fpj["chunk_span"], [2, 2])
+            self.assertEqual(fpj["aligned_footprint"]["crossing_count"], 0)
+            self.assertTrue(p_cli_aligned.exists())
+
+            # 3) `export-datapack` AND `export -o *.zip`
+            res_dp = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "export-datapack", "xor_gate",
+                    "-o", str(p_cli_dp), "--namespace", "clins", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            dpj = json.loads(res_dp.stdout)
+            self.assertEqual(dpj["pack_format"], 61)
+            self.assertIn("data/clins/function/build.mcfunction", dpj["files"])
+
+            res_dpa = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "export", "xor_gate", "-o", str(p_cli_dp_auto), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            dpaj = json.loads(res_dpa.stdout)
+            self.assertEqual(dpaj["format"], "datapack")
+            self.assertTrue(p_cli_dp_auto.exists())
+
+            # 4) `waveform xor_gate --out-vcd out.vcd`
+            res_wf = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "waveform", "xor_gate",
+                    "--ticks", "12", "--out-vcd", str(p_cli_vcd), "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            wfj = json.loads(res_wf.stdout)
+            self.assertTrue(p_cli_vcd.exists())
+            self.assertGreater(wfj["vcd_bytes"], 50)
+            self.assertIn("$timescale 50ms $end", p_cli_vcd.read_text(encoding="utf-8"))
+
+            # 5) `delay-matrix --transitions` AND `--analog-levels`
+            res_dmt = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "delay-matrix", "xor_gate",
+                    "--settle", "24", "--transitions", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            dmtj = json.loads(res_dmt.stdout)
+            self.assertEqual(dmtj["transition_matrix"]["total_transitions"], 8)
+            self.assertEqual(dmtj["transition_matrix"]["t_PLH"], 6)
+
+            res_dma = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "delay-matrix", str(p_cli_an_j),
+                    "--settle", "12", "--analog-levels", "0,5,10,15", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            dmaj = json.loads(res_dma.stdout)
+            self.assertEqual(dmaj["total_vectors"], 4)
+            self.assertEqual([v["outputs"]["OUT"] for v in dmaj["vectors"]], [0, 5, 10, 15])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
