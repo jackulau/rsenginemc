@@ -19,18 +19,33 @@ import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import mujoco
-import numpy as np
+try:
+    import mujoco  # type: ignore[import-not-found]
+except ImportError:
+    mujoco = None  # type: ignore[assignment]
+
+try:
+    import numpy as np  # type: ignore[import-not-found]
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
+
+
+def _require_mujoco() -> None:
+    if mujoco is None or np is None:
+        raise ImportError(
+            "Optional dependencies 'mujoco' and 'numpy' are required for MuJoCo physics simulation/rendering. "
+            "Install via `pip install mujoco numpy` (XML export via export_mujoco_mjcf works without them)."
+        )
 
 
 # ============================================================================
 # Pure-Python PNG Encoder (zero Pillow dependency)
 # ============================================================================
 
-def encode_rgb_png(rgb: np.ndarray) -> bytes:
+def encode_rgb_png(rgb: Any) -> bytes:
     """Encode an HxWx3 uint8 numpy RGB array to PNG bytes using stdlib zlib."""
     h, w, _ = rgb.shape
     raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
@@ -59,6 +74,7 @@ def render_mjcf_png(
     out_path: Optional[str | Path] = None,
 ) -> bytes:
     """Load MJCF XML in MuJoCo, optionally step physics, and render an RGB PNG via MuJoCo OpenGL."""
+    _require_mujoco()
     model = mujoco.MjModel.from_xml_string(mjcf_xml)
     data = mujoco.MjData(model)
     if qpos is not None:

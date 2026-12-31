@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
   <title>RSEngineMC Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237cc4fa' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9zM2.6 4.9L8 8l5.4-3.1M8 8v6.2'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
@@ -109,6 +109,21 @@
     <symbol id="i-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2" /><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8" />
     </symbol>
+    <symbol id="i-lightbulb" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.8 11.4c0-1.1-.8-1.9-1.4-2.8a4.2 4.2 0 1 1 7.2 0c-.6.9-1.4 1.7-1.4 2.8H5.8zM6.2 13.6h3.6" />
+    </symbol>
+    <symbol id="i-gauge" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.6 11.8a5.8 5.8 0 1 1 10.8 0" /><path d="M8 9.2l3.1-3.1" /><circle cx="8" cy="9.6" r="1.1" fill="currentColor" />
+    </symbol>
+    <symbol id="i-contrast" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="5.6" /><path d="M8 2.4v11.2a5.6 5.6 0 0 0 0-11.2z" fill="currentColor" />
+    </symbol>
+    <symbol id="i-help" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="5.8" /><path d="M6.2 6.2a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.4-1.8 2.5" /><circle cx="8" cy="11.6" r="0.6" fill="currentColor" />
+    </symbol>
+    <symbol id="i-more" viewBox="0 0 16 16" fill="currentColor" stroke="none">
+      <circle cx="3.5" cy="8" r="1.3" /><circle cx="8" cy="8" r="1.3" /><circle cx="12.5" cy="8" r="1.3" />
+    </symbol>
   </defs>
 </svg>
 
@@ -125,21 +140,25 @@
     <div class="sep"></div>
 
     <select id="templateSelect" class="topbar-select" title="Circuit template" aria-label="Circuit template"></select>
-    <select id="versionSelect" class="topbar-select" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
+    <button id="btnTemplates" class="ghost icon-only" aria-label="Browse all 56 templates" title="Browse all 56 templates (Ctrl+K)">
+      <svg class="i"><use href="#i-search" /></svg>
+    </button>
+    <select id="versionSelect" class="topbar-select desktop-only" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
 
-    <button id="btnOpenFile" class="ghost" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcfunction, .json) or load a texture pack">
+    <button id="btnOpenFile" class="ghost desktop-only" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcfunction, .json) or load a texture pack">
       <svg class="i"><use href="#i-open" /></svg><span>Import</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
     </button>
     <div id="importMenu" class="menu" popover aria-label="Import options">
       <button data-import="open"><span>Open build</span><code>.litematic .schem .nbt</code></button>
       <button data-import="merge"><span>Merge / paste build</span><code>+ current world</code></button>
       <button data-import="pack"><span>Load texture pack</span><code>.zip / .jar</code></button>
+      <button data-import="paste"><span>Paste JSON / .mcfunction</span><code>clipboard</code></button>
     </div>
-    <input type="file" id="fileInput" accept=".litematic,.schem,.schematic,.nbt,.mcfunction,.json" hidden />
-    <input type="file" id="mergeFileInput" accept=".litematic,.schem,.schematic,.nbt,.mcfunction,.json" hidden />
-    <input type="file" id="packFileInput" accept=".zip,.jar" hidden />
+    <input type="file" id="fileInput" hidden />
+    <input type="file" id="mergeFileInput" hidden />
+    <input type="file" id="packFileInput" hidden />
 
-    <button id="btnExport" class="ghost" popovertarget="exportMenu" title="Export the circuit at the current tick">
+    <button id="btnExport" class="ghost desktop-only" popovertarget="exportMenu" title="Export the circuit at the current tick">
       <svg class="i"><use href="#i-export" /></svg><span>Export</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
     </button>
     <div id="exportMenu" class="menu" popover aria-label="Export format">
@@ -153,26 +172,51 @@
     <div class="sep"></div>
 
     <div class="segmented" id="toolGroup" role="group" aria-label="Tool">
-      <button class="tool-btn" data-tool="interact" aria-pressed="true" aria-label="Interact" title="Flip levers, cycle repeater delay, toggle comparator mode, inspect blocks (Esc)"><svg class="i"><use href="#i-interact" /></svg><span class="lbl">Interact</span></button>
-      <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
-      <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
-      <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
+      <button class="tool-btn" data-tool="interact" aria-pressed="true" aria-label="Interact" title="Flip levers, cycle repeater delay, toggle comparator mode, inspect blocks (I / Esc)"><svg class="i"><use href="#i-interact" /></svg><span class="lbl">Interact</span></button>
+      <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it (T)"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
+      <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (P or 1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
+      <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it (X)"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
     </div>
 
-    <div class="segmented" id="envGroup" role="group" aria-label="Lighting">
+    <div class="segmented desktop-only" id="envGroup" role="group" aria-label="Lighting">
       <button class="env-btn" data-env="dark" aria-pressed="true" aria-label="Dark lighting" title="Dark"><svg class="i"><use href="#i-moon" /></svg></button>
       <button class="env-btn" data-env="daylight" aria-pressed="false" aria-label="Daylight lighting" title="Daylight"><svg class="i"><use href="#i-sun" /></svg></button>
       <button class="env-btn" data-env="minecraft" aria-pressed="false" aria-label="Minecraft world" title="Minecraft World"><svg class="i"><use href="#i-cube" /></svg></button>
       <button class="env-btn" data-env="studio" aria-pressed="false" aria-label="Studio lighting" title="Studio"><svg class="i"><use href="#i-studio" /></svg></button>
     </div>
 
-    <button id="btnLightOverlay" class="ghost icon-only" aria-pressed="false" aria-label="Light and spawning overlay" title="Toggle 3D light &amp; mob-spawning overlay">
-      <svg class="i"><use href="#i-grid" /></svg>
+    <button id="btnLightOverlay" class="ghost icon-only desktop-only" aria-pressed="false" aria-label="Light and spawning overlay" title="Toggle 3D light &amp; mob-spawning overlay (L)">
+      <svg class="i"><use href="#i-lightbulb" /></svg>
     </button>
 
     <div class="spacer"></div>
 
-    <span id="backendBadge" class="status mono" hidden></span>
+    <span id="backendBadge" class="status mono desktop-only" hidden></span>
+    <button id="btnBenchModal" class="ghost icon-only desktop-only" aria-label="In-browser benchmarks" title="Run live WebAssembly benchmark suite">
+      <svg class="i"><use href="#i-gauge" /></svg>
+    </button>
+    <button id="btnThemeToggle" class="ghost icon-only desktop-only" aria-pressed="false" aria-label="Toggle light or dark interface" title="Toggle Light / Dark UI theme">
+      <svg class="i"><use href="#i-contrast" /></svg>
+    </button>
+    <button id="btnShortcuts" class="ghost icon-only desktop-only" aria-label="Keyboard shortcuts" title="Keyboard &amp; touch shortcuts (?)">
+      <svg class="i"><use href="#i-help" /></svg>
+    </button>
+    <button id="btnMobileMore" class="ghost icon-only mobile-only" popovertarget="mobileMoreMenu" aria-label="More actions" title="More options">
+      <svg class="i"><use href="#i-more" /></svg>
+    </button>
+    <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
+      <button data-mobile="templates"><span>Template gallery (56)</span><code>Ctrl+K</code></button>
+      <button data-mobile="import"><span>Import / Quick drop</span><code>files</code></button>
+      <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
+      <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
+      <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
+      <button data-mobile="version-cycle"><span>Switch MC version</span><code id="mobileVersionLabel">1.21.4</code></button>
+      <button data-mobile="env-cycle"><span>Cycle 3D lighting</span><code id="mobileEnvLabel">Dark</code></button>
+      <button data-mobile="light-overlay"><span>3D light &amp; spawns</span><code>L</code></button>
+      <button data-mobile="bench"><span>Live WASM benchmarks</span><code>TPS</code></button>
+      <button data-mobile="theme"><span>Toggle Light / Dark UI</span><code>Theme</code></button>
+      <button data-mobile="shortcuts"><span>Shortcuts &amp; gestures</span><code>?</code></button>
+    </div>
     <button id="btnTogglePanel" class="ghost icon-only" aria-pressed="true" aria-controls="sidebar" aria-label="Inspector panel" title="Show or hide the inspector panel">
       <svg class="i"><use href="#i-panel" /></svg>
     </button>
@@ -306,6 +350,7 @@
   </section>
 
   <!-- INSPECTOR SIDEBAR -->
+  <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
   <aside class="sidebar" id="sidebar" aria-label="Inspector">
     <nav class="tab-bar" role="tablist" aria-label="Inspector sections">
       <button class="tab-btn" role="tab" id="tabbtn-inspector" data-tab="inspector" aria-controls="tab-inspector" aria-selected="true">Inspect</button>
@@ -314,6 +359,7 @@
       <button class="tab-btn" role="tab" id="tabbtn-trials" data-tab="trials" aria-controls="tab-trials" aria-selected="false" tabindex="-1">Trials</button>
       <button class="tab-btn" role="tab" id="tabbtn-ai" data-tab="ai" aria-controls="tab-ai" aria-selected="false" tabindex="-1">Verify</button>
       <button class="tab-btn" role="tab" id="tabbtn-video" data-tab="video" aria-controls="tab-video" aria-selected="false" tabindex="-1">Camera</button>
+      <button id="btnCloseSidebar" class="ghost icon-only mobile-only sidebar-close" aria-label="Close inspector" title="Close inspector"><svg class="i"><use href="#i-x" /></svg></button>
     </nav>
 
     <!-- INSPECT -->
@@ -690,6 +736,112 @@
     </div>
   </aside>
 </div>
+
+<!-- SEARCHABLE 56-TEMPLATE GALLERY MODAL (Ctrl+K) -->
+<dialog id="templateGalleryModal" class="modal modal-wide" aria-label="Circuit template gallery">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Template gallery</h2>
+      <span id="tplGalleryCount" class="meta mono">56 templates</span>
+    </div>
+    <button id="btnCloseTplGallery" class="ghost icon-only" aria-label="Close template gallery"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="bb-search-wrap">
+      <svg class="i i-sm"><use href="#i-search" /></svg>
+      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 56 builds (e.g. creeper, pearl, tnt, sorter, xor, 26.1)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
+    </div>
+    <div class="bb-cats" id="tplGalleryCats" role="tablist" aria-label="Template categories">
+      <button data-cat="all" aria-selected="true">All</button>
+      <button data-cat="featured" aria-selected="false">Featured</button>
+      <button data-cat="world" aria-selected="false">World Logic &amp; 26.1</button>
+      <button data-cat="farms" aria-selected="false">Farms &amp; Mobs</button>
+      <button data-cat="storage" aria-selected="false">Storage &amp; Transport</button>
+      <button data-cat="logic" aria-selected="false">Logic &amp; CPU</button>
+    </div>
+    <div id="tplGalleryGrid" class="tpl-grid"></div>
+  </div>
+</dialog>
+
+<!-- LIVE IN-BROWSER WASM BENCHMARK SUITE MODAL -->
+<dialog id="benchModal" class="modal modal-wide" aria-label="In-browser WebAssembly benchmark suite">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Live WebAssembly benchmarks</h2>
+      <span id="benchStatus" class="status mono">Ready</span>
+    </div>
+    <button id="btnCloseBenchModal" class="ghost icon-only" aria-label="Close benchmarks"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body">
+    <p class="hint">Runs honest active-switching simulations directly in your browser's WebAssembly engine (input toggled every 2 GT, zero quiescent skipping) and compares against vanilla Minecraft (20 TPS).</p>
+    <div class="row">
+      <button id="btnRunBenchSuite" class="primary">Run full browser suite</button>
+      <button id="btnCopyBenchMd" disabled><svg class="i i-sm"><use href="#i-copy" /></svg><span>Copy Markdown</span></button>
+    </div>
+    <div class="bench-table-wrap">
+      <table class="bench-table">
+        <thead>
+          <tr><th>Benchmark</th><th>Throughput</th><th>vs Vanilla 20 TPS</th><th>Elapsed</th></tr>
+        </thead>
+        <tbody id="benchResultsBody">
+          <tr><td colspan="4" class="dim">Click "Run full browser suite" to measure JIT, Voxel, Formal Verifier &amp; World Logic performance in this browser.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</dialog>
+
+<!-- QUICK DROP & MOBILE IMPORT MODAL -->
+<dialog id="quickDropModal" class="modal" aria-label="Import or paste Minecraft build">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Import build or resource pack</h2>
+    </div>
+    <button id="btnCloseQuickDrop" class="ghost icon-only" aria-label="Close import modal"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="row equal">
+      <button id="btnDropOpenFile" class="primary"><svg class="i i-sm"><use href="#i-open" /></svg><span>Open file</span></button>
+      <button id="btnDropMergeFile"><span>Merge file</span></button>
+      <button id="btnDropLoadPack"><span>Texture pack</span></button>
+    </div>
+    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcfunction</code>, <code>.json</code>, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
+    <label class="stack">
+      <span class="hint">Or paste RSEngineMC JSON or <code>.mcfunction</code> commands directly:</span>
+      <textarea id="quickPasteInput" class="mono" rows="6" placeholder="setblock 0 0 0 minecraft:smooth_stone&#10;setblock 0 1 0 minecraft:redstone_wire" spellcheck="false"></textarea>
+    </label>
+    <div class="row between">
+      <span class="hint">Auto-detects JSON vs .mcfunction</span>
+      <button id="btnQuickPasteLoad" class="primary">Load pasted build</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- KEYBOARD & TOUCH SHORTCUTS MODAL (?) -->
+<dialog id="shortcutsModal" class="modal" aria-label="Keyboard and touch shortcuts">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Shortcuts &amp; gestures</h2>
+    </div>
+    <button id="btnCloseShortcuts" class="ghost icon-only" aria-label="Close shortcuts"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="shortcut-grid">
+      <div class="sc-row"><span>Play / Pause simulation</span><kbd>Space</kbd></div>
+      <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
+      <div class="sc-row"><span>Browse all 56 templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span>Open 1,090-block creative browser</span><kbd>B</kbd></div>
+      <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
+      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd></span></div>
+      <div class="sc-row"><span>Rotate placement direction</span><kbd>R</kbd></div>
+      <div class="sc-row"><span>Frame circuit in camera</span><kbd>F</kbd></div>
+      <div class="sc-row"><span>Toggle 3D light &amp; spawn overlay</span><kbd>L</kbd></div>
+      <div class="sc-row"><span>Fly camera / vertical</span><span><kbd>WASD</kbd> <kbd>Q</kbd> <kbd>E</kbd></span></div>
+      <div class="sc-row"><span>Pick block from viewport</span><kbd>Middle Click</kbd></div>
+      <div class="sc-row"><span>Mobile: Orbit / Pinch zoom &amp; pan</span><kbd>1 / 2 Fingers</kbd></div>
+    </div>
+  </div>
+</dialog>
 
 <script type="module" src="./app.js"></script>
 </body>

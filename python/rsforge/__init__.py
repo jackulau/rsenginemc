@@ -1,7 +1,9 @@
 """RedstoneForge: Minecraft Java 1.21+ Redstone Simulation, Formal Verification & Hill-Climbing SDK."""
 
-from .client import RedstoneEngine
+from .bench import compare_reports, format_bench_table, run_benchmarks
+from .client import RedstoneEngine, RedstoneEngineError
 from .dsl import CircuitBuilder
+from .mcp_server import RedstoneMcpServer
 from .export import export_mcfunction, export_sponge_schem, to_minecraft_blockstate
 from .schematics import (
     export_litematic,
@@ -36,7 +38,12 @@ from .visualizer import render_html_viewer
 
 __all__ = [
     "RedstoneEngine",
+    "RedstoneEngineError",
+    "RedstoneMcpServer",
     "CircuitBuilder",
+    "run_benchmarks",
+    "compare_reports",
+    "format_bench_table",
     "export_mcfunction",
     "export_sponge_schem",
     "export_litematic",

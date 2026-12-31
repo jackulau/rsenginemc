@@ -419,7 +419,18 @@ pub fn emitted_strong_power(blocks: &BTreeMap<Pos, Block>, src: Pos, toward: Dir
             powered: true,
             ..
         } if toward == Dir::Down => 15,
-        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. }
+            if id == "lightning_rod"
+                && props.get("powered").map(String::as_str) == Some("true") =>
+        {
+            // Exact vanilla: Lightning Rod strongly powers ONLY the block it is attached to (`facing.opposite()`, default Down)!
+            let attached_dir = props
+                .get("facing")
+                .and_then(|s| Dir::from_str(s))
+                .map(Dir::opposite)
+                .unwrap_or(Dir::Down);
+            if attached_dir == toward { 15 } else { 0 }
+        }
         Block::Custom { id, props, .. }
             if id == "trapped_chest" && toward == Dir::Down =>
         {
@@ -1028,7 +1039,7 @@ pub fn detector_rail_analog_signal(
     Some(0)
 }
 
-/// Find a paired adjacent Chest/TrappedChest half (Double Chest 54-slot partner).
+/// Find a paired adjacent Chest / TrappedChest / CopperChest half (Double Chest 54-slot partner).
 pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<Pos> {
     let cur = get_block(blocks, pos);
     let is_regular = matches!(
@@ -1038,8 +1049,15 @@ pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<P
             ..
         }
     );
+    let is_copper = matches!(
+        cur,
+        Block::Container {
+            kind: ContainerKind::CopperChest,
+            ..
+        }
+    );
     let is_trapped = matches!(cur, Block::Custom { id, .. } if id == "trapped_chest");
-    if !is_regular && !is_trapped {
+    if !is_regular && !is_copper && !is_trapped {
         return None;
     }
     for d in Dir::HORIZONTAL {
@@ -1050,6 +1068,17 @@ pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<P
                 nb,
                 Block::Container {
                     kind: ContainerKind::Chest,
+                    ..
+                }
+            )
+        {
+            return Some(np);
+        }
+        if is_copper
+            && matches!(
+                nb,
+                Block::Container {
+                    kind: ContainerKind::CopperChest,
                     ..
                 }
             )
@@ -1576,12 +1605,24 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
     }
 }
 
-/// Resolve vanilla Note Block instrument including Java 26.1 ("Tiny Takeover") Copper Trumpet!
+/// Resolve vanilla Note Block instrument including mob heads on top and Java 26.1 ("Tiny Takeover") Copper Trumpet!
 pub fn note_block_instrument_v(
     blocks: &BTreeMap<Pos, Block>,
     pos: Pos,
     rules: VersionRules,
 ) -> &'static str {
+    // Vanilla 1.19.3+: Mob head placed directly ON TOP of a Note Block overrides the instrument!
+    if let Block::Custom { id, .. } = get_block(blocks, pos.offset(Dir::Up)) {
+        match id.as_str() {
+            "zombie_head" => return "zombie",
+            "skeleton_skull" => return "skeleton",
+            "creeper_head" => return "creeper",
+            "dragon_head" => return "ender_dragon",
+            "wither_skeleton_skull" => return "wither_skeleton",
+            "piglin_head" => return "piglin",
+            _ => {}
+        }
+    }
     let below = get_block(blocks, pos.offset(Dir::Down));
     if rules.has_shelf_and_copper_golem {
         let cname = below.kind_name();
@@ -1617,8 +1658,9 @@ pub fn note_block_instrument_v(
         Block::Solid {
             material: Material::GoldBlock,
         } => "bell",
+        // Exact vanilla: Packed Ice plays `chime`, while Blue Ice plays `harp`!
         Block::Solid {
-            material: Material::PackedIce | Material::BlueIce,
+            material: Material::PackedIce,
         } => "chime",
         Block::Solid {
             material: Material::Wool(_),
@@ -1639,6 +1681,22 @@ pub fn note_block_instrument_v(
                 | Material::Bricks,
         }
         | Block::Obsidian => "basedrum",
+        Block::Custom { id, .. } => match id.as_str() {
+            "clay" => "flute",
+            "bone_block" => "xylophone",
+            "emerald_block" => "bit",
+            "pumpkin" => "didgeridoo",
+            "packed_ice" => "chime",
+            "gold_block" => "bell",
+            "iron_block" => "iron_xylophone",
+            "soul_sand" => "cow_bell",
+            "hay_block" => "banjo",
+            "glowstone" => "pling",
+            _ if id.ends_with("_wool") => "guitar",
+            _ if id.ends_with("_planks") || id.ends_with("_log") || id.ends_with("_wood") => "bass",
+            _ if id.ends_with("_stained_glass") || id == "glass" => "hat",
+            _ => "harp",
+        },
         _ => "harp",
     }
 }

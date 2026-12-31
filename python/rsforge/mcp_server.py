@@ -14,21 +14,36 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import io
+import itertools
 import json
 import math
+import re
 import statistics
 import sys
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
+from .bench import run_benchmarks
 from .client import RedstoneEngine
 from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem
 from .schematics import export_litematic, load_any_schematic
 from .visualizer import render_html_viewer
+
+
+_SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024
+
+
+class _ResourceNotFoundError(Exception):
+    """Raised when a requested MCP resource URI does not exist (-32002)."""
 
 
 # =============================================================================
@@ -40,9 +55,15 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "search",
         "description": (
             "Progressive discovery across RSEngineMC namespaces "
-            "(templates, versions, sim, verify, world, optimize, timeline, jit, io, mc, store, dsl). "
+            "(templates, versions, sim, verify, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
             "Returns matching methods with concise 1-line summaries."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -52,7 +73,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
                 },
                 "namespace": {
                     "type": "string",
-                    "description": "Optional namespace filter (e.g. 'world', 'verify', 'sim', 'optimize', 'templates', 'dsl').",
+                    "description": "Optional namespace filter (e.g. 'world', 'verify', 'sim', 'optimize', 'bench', 'templates', 'dsl').",
                 },
             },
         },
@@ -61,15 +82,21 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "describe",
         "description": (
             "Return exact typed signature, parameter docs, return structure, and a concise Python snippet "
-            "for any method or namespace (e.g. 'world.analyze', 'optimize.hill_climb', 'world', 'dsl')."
+            "for any method or namespace (e.g. 'world.analyze', 'optimize.hill_climb', 'bench.run', 'world', 'dsl')."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "required": ["name"],
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Method name (e.g. 'world.analyze') or namespace name (e.g. 'world', 'dsl', 'store').",
+                    "description": "Method name (e.g. 'world.analyze') or namespace name (e.g. 'world', 'bench', 'dsl', 'store').",
                 },
             },
         },
@@ -78,9 +105,16 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "execute",
         "description": (
             "Run a sandboxed Python pipeline inside the persistent MCP server with pre-bound `rs` API, "
-            "`Circuit` (= CircuitBuilder), persistent `rs.store` dict, `json`, `math`, and `statistics`. "
+            "`Circuit` / `CircuitBuilder`, persistent `rs.store` dict, `json`, `math`, `statistics`, "
+            "`collections`, `itertools`, `re`, and `perf_counter`. "
             "Returns compact JSON `{ok, result, stdout, store_keys}` safely truncated to `max_output_chars`."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "required": ["code"],
@@ -106,7 +140,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
 
 NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
     "templates": {
-        "summary": "Built-in catalog of 50 verified Minecraft redstone, storage-tech, farm, contraption, and Copper-Age templates.",
+        "summary": "Built-in catalog of 56 verified Minecraft redstone, storage-tech, farm, contraption, and Copper-Age templates.",
         "example": "tpls = rs.templates.list()\nc = rs.templates.get('creeper_trapdoor_farm')",
     },
     "versions": {
@@ -114,11 +148,11 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "vers = rs.versions.list()\n[v['version'] for v in vers]",
     },
     "sim": {
-        "summary": "3D tick-exact Minecraft redstone + physics simulation, static DRC, and ASCII layer rendering.",
+        "summary": "3D tick-exact Minecraft redstone + physics simulation, stateful sessions, static DRC, and ASCII layer rendering.",
         "example": "out = rs.sim.run(c, ticks=40, inputs={'A': 1}, version='java_1_21_4')",
     },
     "verify": {
-        "summary": "Formal verification: Truth Table, DPLL SAT miter, Hazards, Tileability, 12-Version Matrix, Parallel Trials, FSM, Temporal, Physics.",
+        "summary": "Formal verification: Truth Table, DPLL SAT miter, Hazards, Tileability, 12-Version Matrix, Bedrock Determinism, Parallel Trials, FSM, Temporal, Physics.",
         "example": "rs.verify.cross_version(c, 'Y = A ^ B')",
     },
     "world": {
@@ -126,16 +160,20 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "rep = rs.world.analyze(c)\nopt = rs.world.optimize(c, objective='spawn_proof')",
     },
     "optimize": {
-        "summary": "Formal proof-preserving circuit hill-climbing/compaction and 3D TNT cannon ballistic optimization.",
+        "summary": "Formal proof-preserving circuit hill-climbing/compaction and 3D TNT cannon ballistic optimization (alias: rs.opt).",
         "example": "opt = rs.optimize.hill_climb(c, 'Y = A ^ B', objective='balanced', steps=400)",
     },
     "timeline": {
-        "summary": "Deterministic time-travel simulation and sub-tick causal dependency backtracing.",
+        "summary": "Deterministic time-travel simulation, branching, delta stepping, and sub-tick causal dependency backtracing.",
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20)",
     },
     "jit": {
-        "summary": "Flat signal-graph compiled redstone JIT verification and native TPS benchmarking.",
-        "example": "rs.jit.benchmark(rs.templates.get('cpu_pipeline_32'), ticks=50000)",
+        "summary": "Flat signal-graph compiled redstone JIT stepping, active-toggle benchmarking, and native TPS profiling.",
+        "example": "rs.jit.bench_active(rs.templates.get('cpu_pipeline_32'), ticks=1000000)",
+    },
+    "bench": {
+        "summary": "Unified single-call RSEngineMC benchmark suite across JIT, Formal Verify, Hill-Climb, Parallel Trials, Physics, and World Logic.",
+        "example": "rs.bench.run(suite='native', quick=True)",
     },
     "io": {
         "summary": "Load schematics (.litematic/.schem/.nbt/.json), export builds, and decompile 3D builds to code.",
@@ -150,7 +188,7 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "rs.store['farm'] = rs.templates.get('creeper_trapdoor_farm')\nrs.world.analyze('farm')",
     },
     "dsl": {
-        "summary": "Fluent 3D voxel, entity & environment builder bound as `Circuit` (= CircuitBuilder).",
+        "summary": "Fluent 3D voxel, entity & environment builder bound as `Circuit` / `CircuitBuilder`.",
         "example": (
             "b = Circuit('room', version='java_1_21_4').set_environment(time_of_day=18000)\n"
             "b.fill_box((0,0,0), (4,0,4), 'stone').fill_box((0,4,0), (4,4,4), 'stone')\n"
@@ -164,7 +202,7 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "templates.list",
         "namespace": "templates",
-        "summary": "List all 50 built-in verified redstone, storage-tech, farm, and world-logic templates.",
+        "summary": "List all 56 built-in verified redstone, storage-tech, farm, contraption, and world-logic templates.",
         "signature": "rs.templates.list() -> list[dict]",
         "params": {},
         "returns": "List of {'name': str, 'description': str}.",
@@ -216,7 +254,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "summary": "Run static Design Rule Check (floating blocks, support rules, version feature availability).",
         "signature": "rs.sim.drc(circuit, version=None) -> dict",
         "params": {"circuit": "Circuit dict, CircuitBuilder, or store key.", "version": "Optional version rules."},
-        "returns": "Dict with valid: bool, errors: int, warnings: int, issues: list.",
+        "returns": "Dict with valid: bool, error_count: int, warning_count: int, issues: list.",
         "tags": ["lint", "rules", "validate"],
         "example": "rs.sim.drc(c, version='java_26_1')",
     },
@@ -230,17 +268,48 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["render", "visualize", "layout"],
         "example": "print(rs.sim.ascii(c)['ascii'])",
     },
+    {
+        "name": "sim.open",
+        "namespace": "sim",
+        "summary": "Open a persistent interactive simulator session for step-by-step stepping.",
+        "signature": "rs.sim.open(circuit, version=None, world_time=None, environment=None) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "version": "Optional version string."},
+        "returns": "Dict with session_id, gt, outputs.",
+        "tags": ["session", "step", "interactive"],
+        "example": "s = rs.sim.open(c); out = rs.sim.step(s['session_id'], ticks=10); rs.sim.close(s['session_id'])",
+    },
+    {
+        "name": "sim.step",
+        "namespace": "sim",
+        "summary": "Advance a stateful simulator session by N game ticks with optional live input overrides.",
+        "signature": "rs.sim.step(session_id: int, ticks=1, inputs=None) -> dict",
+        "params": {"session_id": "Session id from rs.sim.open.", "ticks": "Ticks to advance.", "inputs": "Optional input map."},
+        "returns": "Dict with gt, outputs, entities, trace.",
+        "tags": ["session", "step", "tick"],
+        "example": "rs.sim.step(sid, ticks=4, inputs={'A': 1})",
+    },
+    {
+        "name": "sim.close",
+        "namespace": "sim",
+        "summary": "Close a stateful simulator session and free engine memory.",
+        "signature": "rs.sim.close(session_id: int) -> dict",
+        "params": {"session_id": "Session id from rs.sim.open."},
+        "returns": "Dict with closed: bool.",
+        "tags": ["session", "cleanup"],
+        "example": "rs.sim.close(sid)",
+    },
     # verify
     {
         "name": "verify.truth_table",
         "namespace": "verify",
         "summary": "Exhaustively verify a Boolean or 0..15 Analog spec against the 3D simulator.",
-        "signature": "rs.verify.truth_table(circuit, spec, version=None, settle_ticks=24, require_drc=True) -> dict",
+        "signature": "rs.verify.truth_table(circuit, spec, version=None, settle_ticks=None, require_drc=True, vectors=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
             "spec": "Spec expression, e.g. 'Y = A ^ B', 'S = A ^ B; C = A & B', 'Y = sub(A, B)'.",
             "version": "Optional Minecraft version string.",
-            "settle_ticks": "Ticks to settle per test vector (default 24).",
+            "settle_ticks": "Optional settle ticks per vector (default None = engine auto).",
+            "vectors": "Optional explicit list of test vector dicts.",
         },
         "returns": "Dict with verified: bool, accuracy: float, worst_latency_gt: int, counterexamples: list.",
         "tags": ["proof", "boolean", "analog", "spec"],
@@ -250,8 +319,8 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "verify.sat",
         "namespace": "verify",
         "summary": "Formally prove Boolean equivalence over all 2^N inputs via netlist extraction + DPLL SAT miter.",
-        "signature": "rs.verify.sat(circuit, spec, settle_ticks=24) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "spec": "Boolean spec string."},
+        "signature": "rs.verify.sat(circuit, spec, version=None, settle_ticks=None) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "spec": "Boolean spec string.", "version": "Optional version string."},
         "returns": "Dict with status ('proven_equivalent' | ...), verified: bool, cnf_vars, cnf_clauses, counterexample.",
         "tags": ["formal", "sat", "miter", "equivalence"],
         "example": "rs.verify.sat(c, 'Y = A ^ B')",
@@ -260,11 +329,21 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "verify.hazards",
         "namespace": "verify",
         "summary": "Exhaustively test input transitions for static-0, static-1, and dynamic output glitches.",
-        "signature": "rs.verify.hazards(circuit, settle_ticks=24, all_pairs=False) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "settle_ticks": "Settle ticks.", "all_pairs": "Test multi-bit transitions."},
+        "signature": "rs.verify.hazards(circuit, version=None, settle_ticks=None, all_pairs=False) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "version": "Optional version.", "settle_ticks": "Optional settle ticks.", "all_pairs": "Test multi-bit transitions."},
         "returns": "Dict with glitch_free: bool, transitions_tested: int, hazard_count: int, hazards: list.",
         "tags": ["glitch", "timing", "waveform"],
         "example": "rs.verify.hazards(c)",
+    },
+    {
+        "name": "verify.bedrock_determinism",
+        "namespace": "verify",
+        "summary": "Test a Bedrock Edition circuit across randomized simultaneous piston update orders to prove race-freedom.",
+        "signature": "rs.verify.bedrock_determinism(circuit, spec, trials=16, settle_ticks=None) -> dict",
+        "params": {"circuit": "Circuit dict/builder/store key.", "spec": "Boolean/analog spec.", "trials": "Randomized order trials (default 16)."},
+        "returns": "Dict with deterministic: bool, trials: int, failures: list.",
+        "tags": ["bedrock", "race", "determinism", "pistons"],
+        "example": "rs.verify.bedrock_determinism(rs.templates.get('xor_gate'), 'Y = A ^ B')",
     },
     {
         "name": "verify.tileable",
@@ -404,6 +483,96 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["debug", "subtick", "backtrace", "why"],
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
+    {
+        "name": "timeline.open",
+        "namespace": "timeline",
+        "summary": "Open a stateful time-travel timeline session supporting branching, seek, and delta stepping.",
+        "signature": "rs.timeline.open(circuit, version=None, keyframe_interval=10, actions=None) -> dict",
+        "params": {"circuit": "Circuit.", "version": "Optional version.", "keyframe_interval": "Keyframe interval GT.", "actions": "Optional initial actions."},
+        "returns": "Dict with timeline_id, gt, branch_id, outputs.",
+        "tags": ["time_travel", "branch", "session"],
+        "example": "tl = rs.timeline.open(c); tid = tl['timeline_id']; rs.timeline.step(tid, 10); rs.timeline.close(tid)",
+    },
+    {
+        "name": "timeline.step",
+        "namespace": "timeline",
+        "summary": "Step an open timeline session forward by N ticks (returns full snapshot).",
+        "signature": "rs.timeline.step(timeline_id: int, ticks=1) -> dict",
+        "params": {"timeline_id": "Timeline id.", "ticks": "Ticks to step."},
+        "returns": "TimelineState snapshot.",
+        "tags": ["time_travel", "step"],
+        "example": "rs.timeline.step(tid, 20)",
+    },
+    {
+        "name": "timeline.step_delta",
+        "namespace": "timeline",
+        "summary": "Step an open timeline forward and return only changed/removed blocks (ultra-low bandwidth).",
+        "signature": "rs.timeline.step_delta(timeline_id: int, ticks=1) -> dict",
+        "params": {"timeline_id": "Timeline id.", "ticks": "Ticks to step."},
+        "returns": "Dict with gt, outputs, changed_blocks, removed_positions, entities.",
+        "tags": ["time_travel", "delta", "fast"],
+        "example": "rs.timeline.step_delta(tid, 4)",
+    },
+    {
+        "name": "timeline.seek",
+        "namespace": "timeline",
+        "summary": "Jump an open timeline deterministically to any past or future game tick.",
+        "signature": "rs.timeline.seek(timeline_id: int, gt: int) -> dict",
+        "params": {"timeline_id": "Timeline id.", "gt": "Target game tick."},
+        "returns": "TimelineState snapshot at gt.",
+        "tags": ["time_travel", "rewind", "seek"],
+        "example": "rs.timeline.seek(tid, 0)",
+    },
+    {
+        "name": "timeline.edit_at",
+        "namespace": "timeline",
+        "summary": "Inject an action at tick `gt` (auto-forks a new timeline branch if editing the past).",
+        "signature": "rs.timeline.edit_at(timeline_id: int, gt: int, action: dict) -> dict",
+        "params": {"timeline_id": "Timeline id.", "gt": "Tick.", "action": "Action dict."},
+        "returns": "Updated TimelineState (with new branch_id if forked).",
+        "tags": ["time_travel", "branch", "fork"],
+        "example": "rs.timeline.edit_at(tid, 0, {'type': 'set_input', 'port': 'A', 'value': 1})",
+    },
+    {
+        "name": "timeline.switch_branch",
+        "namespace": "timeline",
+        "summary": "Switch between forked timeline branches at an optional target tick.",
+        "signature": "rs.timeline.switch_branch(timeline_id: int, branch_id: int, gt=None) -> dict",
+        "params": {"timeline_id": "Timeline id.", "branch_id": "Branch index.", "gt": "Optional target tick."},
+        "returns": "TimelineState on selected branch.",
+        "tags": ["time_travel", "branch"],
+        "example": "rs.timeline.switch_branch(tid, 0, gt=20)",
+    },
+    {
+        "name": "timeline.state",
+        "namespace": "timeline",
+        "summary": "Fetch current state snapshot of an open timeline.",
+        "signature": "rs.timeline.state(timeline_id: int) -> dict",
+        "params": {"timeline_id": "Timeline id."},
+        "returns": "TimelineState snapshot.",
+        "tags": ["time_travel", "inspect"],
+        "example": "rs.timeline.state(tid)",
+    },
+    {
+        "name": "timeline.subticks",
+        "namespace": "timeline",
+        "summary": "List sub-tick execution phase events recorded at tick `gt`.",
+        "signature": "rs.timeline.subticks(timeline_id: int, gt: int) -> dict",
+        "params": {"timeline_id": "Timeline id.", "gt": "Game tick."},
+        "returns": "Dict with gt and subtick events.",
+        "tags": ["subtick", "debug", "phases"],
+        "example": "rs.timeline.subticks(tid, 4)",
+    },
+    {
+        "name": "timeline.close",
+        "namespace": "timeline",
+        "summary": "Close an open timeline session and free memory.",
+        "signature": "rs.timeline.close(timeline_id: int) -> dict",
+        "params": {"timeline_id": "Timeline id."},
+        "returns": "Dict with closed: bool.",
+        "tags": ["time_travel", "cleanup"],
+        "example": "rs.timeline.close(tid)",
+    },
     # jit
     {
         "name": "jit.benchmark",
@@ -414,6 +583,71 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with compiled, bit_exact, voxel_tps, jit_tps, speedup_x, node_count, edge_count.",
         "tags": ["speed", "compiler", "tps"],
         "example": "rs.jit.benchmark(rs.templates.get('cpu_pipeline_32'), ticks=50000)",
+    },
+    {
+        "name": "jit.bench_active",
+        "namespace": "jit",
+        "summary": "Benchmark active-toggling compiled JIT throughput (input toggled every 2 GT, zero quiescent skipping).",
+        "signature": "rs.jit.bench_active(circuit, ticks=1000000, version=None) -> dict",
+        "params": {"circuit": "Circuit.", "ticks": "Active ticks (default 1,000,000).", "version": "Optional version."},
+        "returns": "Dict with compiled, bit_exact, jit_tps, elapsed_ms, checksum, node_count, collapsed_dust.",
+        "tags": ["speed", "benchmark", "active", "tps"],
+        "example": "rs.jit.bench_active(rs.templates.get('cpu_pipeline_32'), ticks=500000)",
+    },
+    {
+        "name": "jit.compile",
+        "namespace": "jit",
+        "summary": "Compile a static circuit into a persistent JIT session handle for turbo stepping.",
+        "signature": "rs.jit.compile(circuit, version=None) -> dict",
+        "params": {"circuit": "Circuit.", "version": "Optional version."},
+        "returns": "Dict with jit_id, compiled, node_count, edge_count, collapsed_dust.",
+        "tags": ["compiler", "session"],
+        "example": "j = rs.jit.compile(c); rs.jit.step(j['jit_id'], 1000, inputs={'A': 1}); rs.jit.close(j['jit_id'])",
+    },
+    {
+        "name": "jit.step",
+        "namespace": "jit",
+        "summary": "Advance a compiled JIT session by N ticks with optional inputs.",
+        "signature": "rs.jit.step(jit_id: int, ticks=1, inputs=None) -> dict",
+        "params": {"jit_id": "JIT id.", "ticks": "Ticks to step.", "inputs": "Optional input map."},
+        "returns": "Dict with gt, outputs.",
+        "tags": ["compiler", "step", "turbo"],
+        "example": "rs.jit.step(jid, 50000, inputs={'A': 1})",
+    },
+    {
+        "name": "jit.set_input",
+        "namespace": "jit",
+        "summary": "Set a single input port on an open JIT session.",
+        "signature": "rs.jit.set_input(jit_id: int, port: str, value: int) -> dict",
+        "params": {"jit_id": "JIT id.", "port": "Input port name.", "value": "Signal strength 0..15."},
+        "returns": "Updated JIT state.",
+        "tags": ["compiler", "input"],
+        "example": "rs.jit.set_input(jid, 'A', 1)",
+    },
+    {
+        "name": "jit.close",
+        "namespace": "jit",
+        "summary": "Close a compiled JIT session and free memory.",
+        "signature": "rs.jit.close(jit_id: int) -> dict",
+        "params": {"jit_id": "JIT id."},
+        "returns": "Dict with closed: bool.",
+        "tags": ["compiler", "cleanup"],
+        "example": "rs.jit.close(jid)",
+    },
+    # bench
+    {
+        "name": "bench.run",
+        "namespace": "bench",
+        "summary": "Run the unified RSEngineMC benchmark suite (JIT, Verify, Hill-Climb, Trials, Physics, World Logic) and return structured metrics.",
+        "signature": "rs.bench.run(suite='native', quick=True, filter=None) -> dict",
+        "params": {
+            "suite": "'all' | 'native' | 'jit' | 'verify' | 'optimize' | 'trials' | 'physics' | 'world'.",
+            "quick": "Use fast iteration counts (default True).",
+            "filter": "Optional substring filter across benchmark names.",
+        },
+        "returns": "Structured report dict with engine, version, platform, total_elapsed_ms, and metrics list (name, category, value, unit, elapsed_ms, detail).",
+        "tags": ["benchmark", "performance", "tps", "speedup", "profiling"],
+        "example": "rep = rs.bench.run(suite='native', quick=True)\n[(m['name'], m['value'], m['unit']) for m in rep['metrics']]",
     },
     # io
     {
@@ -524,8 +758,45 @@ MCP_RESOURCES: List[Dict[str, Any]] = [
     {
         "uri": "rsenginemc://mechanics/entities",
         "name": "Supported Minecraft Entities, Mobs & Copper-Age Blocks",
-        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 18 Mobs, Shelf, Copper Chest, and Crafter.",
+        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 33 Mobs, Shelf, Copper Chest, and Crafter.",
         "mimeType": "application/json",
+    },
+]
+
+MCP_RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "uriTemplate": "rsenginemc://templates/{name}",
+        "name": "Built-in Minecraft Circuit Template",
+        "description": "Fetch any of the 56 built-in verified Minecraft redstone, farm, storage-tech, or contraption templates as JSON.",
+        "mimeType": "application/json",
+    },
+]
+
+MCP_PROMPTS: List[Dict[str, Any]] = [
+    {
+        "name": "audit_farm",
+        "description": "Analyze a Minecraft mob farm or crop farm for lighting leaks, heightmap LC rates, entity physics, and 1-click spawn-proofing.",
+        "arguments": [
+            {"name": "template", "description": "Built-in template name or store key (default: creeper_trapdoor_farm).", "required": False},
+            {"name": "version", "description": "Target Minecraft version (default: java_1_21_4).", "required": False},
+        ],
+    },
+    {
+        "name": "optimize_circuit",
+        "description": "Formally verify, hill-climb compact, cross-version check across all 12 Minecraft eras, and export a circuit.",
+        "arguments": [
+            {"name": "template", "description": "Template name or store key (default: xor_bulky).", "required": False},
+            {"name": "spec", "description": "Boolean or analog specification (default: Y = A ^ B).", "required": False},
+            {"name": "objective", "description": "balanced | volume | latency | glitch_free (default: balanced).", "required": False},
+        ],
+    },
+    {
+        "name": "run_benchmarks",
+        "description": "Run RSEngineMC's unified native performance benchmark suite and summarize throughput vs vanilla 20 TPS.",
+        "arguments": [
+            {"name": "suite", "description": "all | native | jit | verify | optimize | trials | physics | world (default: native).", "required": False},
+            {"name": "quick", "description": "true for fast sweep, false for full precision (default: true).", "required": False},
+        ],
     },
 ]
 
@@ -604,7 +875,8 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
             "mechanics": "3D water flow transport, Blue Ice 0.989 slipperiness, item merging, TNT blast raycasting & cannon momentum, Sand/Gravel/Concrete Powder -0.04/GT gravity.",
         },
     },
-    "mobs_18": [
+    "mob_count": 33,
+    "mobs_33": [
         {"mob": "sheep", "hp": 8, "height": 1.3, "notes": "Grazes Grass Block -> regrows wool; sheared by Dispenser shears."},
         {"mob": "chicken", "hp": 4, "height": 0.7, "notes": "Fall-damage immune; drops chicken + feather."},
         {"mob": "cow", "hp": 10, "height": 1.4, "notes": "Drops beef (cooked if on fire) + leather."},
@@ -1119,6 +1391,28 @@ _FORBIDDEN_ATTRS = frozenset(
         "f_builtins",
         "f_back",
         "tb_frame",
+        "format",
+        "format_map",
+    }
+)
+
+_FORBIDDEN_NAMES = frozenset(
+    {
+        "__import__",
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "__builtins__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+        "format",
     }
 )
 
@@ -1127,18 +1421,21 @@ def _validate_sandbox_ast(tree: ast.AST) -> None:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise PermissionError(
-                "Imports are disabled inside sandboxed execute(); `rs`, `Circuit`, `json`, `math`, and `statistics` are already pre-bound."
+                "Imports are disabled inside sandboxed execute(); `rs`, `Circuit`, `json`, `math`, `statistics`, `collections`, `itertools`, `re`, and `perf_counter` are pre-bound."
             )
         if isinstance(node, ast.Attribute):
             if node.attr in _FORBIDDEN_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__")):
                 raise PermissionError(f"Access to attribute '{node.attr}' is blocked in sandboxed execute().")
-        if isinstance(node, ast.Name) and node.id in {"__import__", "eval", "exec", "compile", "open", "__builtins__"}:
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
             raise PermissionError(f"Builtin '{node.id}' is disabled in sandboxed execute(); use rs.io.load/rs.io.export for file I/O.")
 
 
 def _make_safe_builtins(stdout_buf: io.StringIO) -> Dict[str, Any]:
     def _safe_print(*args: Any, sep: str = " ", end: str = "\n", **_kw: Any) -> None:
         stdout_buf.write(sep.join(str(a) for a in args) + end)
+
+    def _safe_type(obj: Any) -> Any:
+        return type(obj)
 
     return {
         "abs": abs,
@@ -1157,7 +1454,6 @@ def _make_safe_builtins(stdout_buf: io.StringIO) -> Dict[str, Any]:
         "enumerate": enumerate,
         "filter": filter,
         "float": float,
-        "format": format,
         "frozenset": frozenset,
         "hasattr": hasattr,
         "hash": hash,
@@ -1187,7 +1483,7 @@ def _make_safe_builtins(stdout_buf: io.StringIO) -> Dict[str, Any]:
         "str": str,
         "sum": sum,
         "tuple": tuple,
-        "type": type,
+        "type": _safe_type,
         "zip": zip,
         "Exception": Exception,
         "ValueError": ValueError,
@@ -1337,6 +1633,34 @@ class _RsSimNs:
     def ascii(self, circuit: Any) -> Dict[str, Any]:
         return self._srv.engine.render_ascii(self._srv._resolve_circuit(circuit))
 
+    def open(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        world_time: Optional[int] = None,
+        environment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.open_session(
+            self._srv._resolve_circuit(circuit),
+            version=version,
+            world_time=world_time,
+            environment=environment,
+        )
+
+    def step(
+        self,
+        session_id: int,
+        ticks: int = 1,
+        inputs: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.step_session(int(session_id), ticks=int(ticks), inputs=inputs)
+
+    def close(self, session_id: int) -> Dict[str, Any]:
+        return self._srv.engine.close_session(int(session_id))
+
+    def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
+        return self._srv._rs_api.io.decompile(circuit, version=version, lang=lang)
+
 
 class _RsVerifyNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -1347,28 +1671,44 @@ class _RsVerifyNs:
         circuit: Any,
         spec: str,
         version: Optional[str] = None,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
         require_drc: bool = True,
+        vectors: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.verify_truth_table(
             self._srv._resolve_circuit(circuit),
             spec=spec,
             version=version,
-            settle_ticks=int(settle_ticks),
+            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
             require_drc=bool(require_drc),
+            vectors=vectors,
         )
 
-    def sat(self, circuit: Any, spec: str, settle_ticks: int = 24) -> Dict[str, Any]:
+    def sat(
+        self,
+        circuit: Any,
+        spec: str,
+        version: Optional[str] = None,
+        settle_ticks: Optional[int] = None,
+    ) -> Dict[str, Any]:
         return self._srv.engine.verify_symbolic_sat(
             self._srv._resolve_circuit(circuit),
             spec=spec,
-            settle_ticks=int(settle_ticks),
+            version=version,
+            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
 
-    def hazards(self, circuit: Any, settle_ticks: int = 24, all_pairs: bool = False) -> Dict[str, Any]:
+    def hazards(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        settle_ticks: Optional[int] = None,
+        all_pairs: bool = False,
+    ) -> Dict[str, Any]:
         return self._srv.engine.verify_hazards(
             self._srv._resolve_circuit(circuit),
-            settle_ticks=int(settle_ticks),
+            version=version,
+            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
             all_pairs=bool(all_pairs),
         )
 
@@ -1377,12 +1717,14 @@ class _RsVerifyNs:
         circuit: Any,
         stride: Tuple[int, int, int] = (0, 0, 1),
         settle_ticks: int = 20,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
         st = (int(stride[0]), int(stride[1]), int(stride[2]))
         return self._srv.engine.verify_tileable(
             self._srv._resolve_circuit(circuit),
             stride=st,
             settle_ticks=int(settle_ticks),
+            version=version,
         )
 
     def cross_version(
@@ -1415,11 +1757,18 @@ class _RsVerifyNs:
             max_threads=int(max_threads),
         )
 
-    def fsm(self, circuit: Any, fsm: Dict[str, Any], max_states: int = 256) -> Dict[str, Any]:
+    def fsm(
+        self,
+        circuit: Any,
+        fsm: Dict[str, Any],
+        max_states: int = 256,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
         return self._srv.engine.verify_fsm(
             self._srv._resolve_circuit(circuit),
             fsm=fsm,
             max_states=int(max_states),
+            version=version,
         )
 
     def temporal(
@@ -1428,12 +1777,14 @@ class _RsVerifyNs:
         schedule: List[Dict[str, Any]],
         total_ticks: int,
         properties: List[Dict[str, Any]],
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.verify_temporal(
             self._srv._resolve_circuit(circuit),
             schedule=schedule,
             total_ticks=int(total_ticks),
             properties=properties,
+            version=version,
         )
 
     def physics(
@@ -1442,12 +1793,14 @@ class _RsVerifyNs:
         assertions: List[Dict[str, Any]],
         schedule: Optional[List[Dict[str, Any]]] = None,
         total_ticks: int = 120,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.verify_physics(
             self._srv._resolve_circuit(circuit),
             assertions=assertions,
             schedule=schedule,
             total_ticks=int(total_ticks),
+            version=version,
         )
 
     def bedrock_determinism(
@@ -1455,14 +1808,16 @@ class _RsVerifyNs:
         circuit: Any,
         spec: str,
         trials: int = 16,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.verify_bedrock_determinism(
             self._srv._resolve_circuit(circuit),
             spec=spec,
             trials=int(trials),
-            settle_ticks=int(settle_ticks),
+            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
+
+    bedrock = bedrock_determinism
 
 
 class _RsWorldNs:
@@ -1516,6 +1871,9 @@ class _RsOptimizeNs:
         versions: Optional[Sequence[str]] = None,
         version: Optional[str] = None,
         tile_stride: Optional[Tuple[int, int, int]] = None,
+        editable_bounds: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
+        vectors: Optional[List[Dict[str, Any]]] = None,
+        settle_ticks: Optional[int] = None,
     ) -> Dict[str, Any]:
         ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
         return self._srv.engine.hill_climb(
@@ -1529,6 +1887,9 @@ class _RsOptimizeNs:
             versions=versions,
             version=version,
             tile_stride=ts,
+            editable_bounds=editable_bounds,
+            vectors=vectors,
+            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
 
     def tnt_cannon(
@@ -1562,10 +1923,122 @@ class _RsJitNs:
             ticks=int(ticks),
         )
 
+    def bench_active(self, circuit_or_jit_id: Any, ticks: int = 1000000, version: Optional[str] = None) -> Dict[str, Any]:
+        if isinstance(circuit_or_jit_id, int) and not isinstance(circuit_or_jit_id, bool):
+            t0 = time.perf_counter()
+            res = self._srv.engine.jit_bench_active(circuit_or_jit_id, ticks=int(ticks))
+            dt = max(1e-9, time.perf_counter() - t0)
+            return {**res, "elapsed_ms": dt * 1000.0, "jit_tps": float(ticks) / dt}
+        c = self._srv._resolve_circuit(circuit_or_jit_id)
+        comp = self._srv.engine.jit_compile(c, version=version)
+        if not comp.get("compiled"):
+            return comp
+        jid = int(comp["jit_id"])
+        try:
+            t0 = time.perf_counter()
+            res = self._srv.engine.jit_bench_active(jid, ticks=int(ticks))
+            dt = max(1e-9, time.perf_counter() - t0)
+            return {
+                "compiled": True,
+                "node_count": comp["node_count"],
+                "edge_count": comp["edge_count"],
+                "collapsed_dust": comp["collapsed_dust"],
+                "ticks": int(ticks),
+                "elapsed_ms": dt * 1000.0,
+                "jit_tps": float(ticks) / dt,
+                "checksum": res.get("checksum"),
+                "outputs": res.get("outputs"),
+            }
+        finally:
+            self._srv.engine.jit_close(jid)
+
+    def compile(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
+        return self._srv.engine.jit_compile(self._srv._resolve_circuit(circuit), version=version)
+
+    def set_input(self, jit_id: int, port: str, value: int) -> Dict[str, Any]:
+        return self._srv.engine.jit_set_input(int(jit_id), str(port), int(value))
+
+    def step(
+        self,
+        jit_id: int,
+        ticks: int = 1,
+        inputs: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.jit_step(int(jit_id), ticks=int(ticks), inputs=inputs)
+
+    def close(self, jit_id: int) -> Dict[str, Any]:
+        return self._srv.engine.jit_close(int(jit_id))
+
+
+class _RsBenchNs:
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def run(
+        self,
+        suite: str = "native",
+        quick: bool = True,
+        filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return run_benchmarks(
+            self._srv.engine,
+            suite=str(suite),
+            quick=bool(quick),
+            filter=filter,
+            include_wasm=(str(suite).strip().lower() in ("all", "wasm")),
+        )
+
 
 class _RsTimelineNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
+
+    def open(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        keyframe_interval: int = 10,
+        actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_open(
+            self._srv._resolve_circuit(circuit),
+            version=version,
+            keyframe_interval=int(keyframe_interval),
+            actions=actions,
+        )
+
+    def step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
+        return self._srv.engine.timeline_step(int(timeline_id), ticks=int(ticks))
+
+    def step_delta(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
+        return self._srv.engine.timeline_step_delta(int(timeline_id), ticks=int(ticks))
+
+    def seek(self, timeline_id: int, gt: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_seek(int(timeline_id), int(gt))
+
+    def edit_at(self, timeline_id: int, gt: int, action: Dict[str, Any]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_edit_at(int(timeline_id), int(gt), action)
+
+    def switch_branch(
+        self,
+        timeline_id: int,
+        branch_id: int,
+        gt: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_switch_branch(
+            int(timeline_id),
+            int(branch_id),
+            gt=int(gt) if gt is not None else None,
+        )
+
+    def state(self, timeline_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_state(int(timeline_id))
+
+    def subticks(self, timeline_id: int, gt: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_subticks(int(timeline_id), int(gt))
+
+    def close(self, timeline_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_close(int(timeline_id))
 
     def causal_backtrace(
         self,
@@ -1641,22 +2114,30 @@ class _RsMcNs:
         c = self._srv._resolve_circuit(circuit)
         return self._srv._run_mc_verify_ground_truth(c, spec=spec, **kwargs)
 
+    verify = verify_ground_truth
+
 
 class _RsApiRoot:
     """Ergonomic pre-bound `rs` object exposed inside Code-Mode `execute()`."""
 
     def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
         self.templates = _RsTemplatesNs(srv)
         self.versions = _RsVersionsNs(srv)
         self.sim = _RsSimNs(srv)
         self.verify = _RsVerifyNs(srv)
         self.world = _RsWorldNs(srv)
         self.optimize = _RsOptimizeNs(srv)
+        self.opt = self.optimize
         self.timeline = _RsTimelineNs(srv)
         self.jit = _RsJitNs(srv)
+        self.bench = _RsBenchNs(srv)
         self.io = _RsIoNs(srv)
         self.mc = _RsMcNs(srv)
         self.store = srv.circuits
+
+    def ping(self) -> Dict[str, Any]:
+        return self._srv.engine.ping()
 
 
 # =============================================================================
@@ -1672,6 +2153,16 @@ class RedstoneMcpServer:
         self.circuits: Dict[str, Dict[str, Any]] = _CircuitStore()
         self._rs_api = _RsApiRoot(self)
         self._lock = threading.Lock()
+        self._log_level = "info"
+
+    def close(self) -> None:
+        self.engine.close()
+
+    def __enter__(self) -> "RedstoneMcpServer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def _get(self, cid: str) -> Dict[str, Any]:
         if cid not in self.circuits:
@@ -1873,9 +2364,14 @@ class RedstoneMcpServer:
                 "__builtins__": _make_safe_builtins(stdout_buf),
                 "rs": self._rs_api,
                 "Circuit": CircuitBuilder,
+                "CircuitBuilder": CircuitBuilder,
                 "json": json,
                 "math": math,
                 "statistics": statistics,
+                "collections": collections,
+                "itertools": itertools,
+                "re": re,
+                "perf_counter": time.perf_counter,
             }
             exec(compiled, exec_globals, exec_globals)
 
@@ -1902,10 +2398,57 @@ class RedstoneMcpServer:
             }
         return _truncate_execute_payload(payload, max_output_chars=max_output_chars)
 
-    # --- MCP Resources ---
+    # --- MCP Resources & Prompts ---
 
     def list_resources(self) -> List[Dict[str, Any]]:
         return list(MCP_RESOURCES)
+
+    def list_resource_templates(self) -> List[Dict[str, Any]]:
+        return list(MCP_RESOURCE_TEMPLATES)
+
+    def list_prompts(self) -> List[Dict[str, Any]]:
+        return list(MCP_PROMPTS)
+
+    def get_prompt(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        args = arguments or {}
+        if name == "audit_farm":
+            tpl = str(args.get("template") or "creeper_trapdoor_farm")
+            ver = str(args.get("version") or "java_1_21_4")
+            text = (
+                f"Use RSEngineMC Code Mode `execute` to load `{tpl}` into `rs.store`, run "
+                f"`rs.world.analyze('{tpl}', version='{ver}')` and check for roof spawn leaks, "
+                f"heightmap LC spawn rates, and mob/item flow. If any leaks exist, run "
+                f"`rs.world.optimize('{tpl}', objective='mob_farm', version='{ver}')` and summarize."
+            )
+            return {
+                "description": f"Audit Minecraft farm '{tpl}' on {ver}",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "optimize_circuit":
+            tpl = str(args.get("template") or "xor_bulky")
+            spec = str(args.get("spec") or "Y = A ^ B")
+            obj = str(args.get("objective") or "balanced")
+            text = (
+                f"Use RSEngineMC Code Mode `execute` to load `{tpl}`, compact it with "
+                f"`rs.optimize.hill_climb(c, '{spec}', objective='{obj}', steps=600)`, prove SAT "
+                f"equivalence via `rs.verify.sat`, and run `rs.verify.cross_version` across all 12 eras."
+            )
+            return {
+                "description": f"Compact and formally verify '{tpl}' against '{spec}'",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "run_benchmarks":
+            suite = str(args.get("suite") or "native")
+            quick = str(args.get("quick", "true")).lower() != "false"
+            text = (
+                f"Run `rs.bench.run(suite='{suite}', quick={quick})` inside `execute` and present "
+                f"a clean Markdown table comparing RSEngineMC rates to vanilla 20 TPS."
+            )
+            return {
+                "description": f"Run RSEngineMC '{suite}' benchmark suite",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        raise ValueError(f"Unknown prompt: {name}")
 
     def read_resource(self, uri: str) -> Dict[str, Any]:
         if uri == "rsenginemc://guide/code-mode":
@@ -1931,7 +2474,24 @@ class RedstoneMcpServer:
                     }
                 ]
             }
-        raise ValueError(f"Unknown resource URI: {uri}")
+        if uri.startswith("rsenginemc://templates/"):
+            tpl_name = uri[len("rsenginemc://templates/") :].strip("/")
+            if not tpl_name:
+                raise _ResourceNotFoundError(f"Missing template name in URI: {uri}")
+            try:
+                tpl = self.engine.get_template(tpl_name)
+            except Exception as e:
+                raise _ResourceNotFoundError(f"Unknown template '{tpl_name}': {e}") from e
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(tpl, indent=2),
+                    }
+                ]
+            }
+        raise _ResourceNotFoundError(f"Unknown resource URI: {uri}")
 
     # --- Unified Tool Dispatcher (Code Mode + ALL Legacy rs_* tools) ---
 
@@ -2262,33 +2822,74 @@ class RedstoneMcpServer:
             return self._handle_jsonrpc_unlocked(msg)
 
     def _handle_jsonrpc_unlocked(self, msg: Dict[str, Any]) -> Dict[str, Any] | None:
+        is_notification = "id" not in msg
         mid = msg.get("id")
-        method = msg.get("method", "")
+        method = str(msg.get("method", ""))
         params = msg.get("params") or {}
 
+        # Notifications carry no id and must never receive a response
+        if is_notification or method.startswith("notifications/"):
+            return None
+
         if method == "initialize":
+            req_proto = str(params.get("protocolVersion", ""))
+            negotiated = req_proto if req_proto in _SUPPORTED_PROTOCOL_VERSIONS else _SUPPORTED_PROTOCOL_VERSIONS[1]
             return {
                 "jsonrpc": "2.0",
                 "id": mid,
                 "result": {
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "redstoneforge", "version": "0.4.0"},
-                    "capabilities": {"tools": {}, "resources": {}},
+                    "protocolVersion": negotiated,
+                    "serverInfo": {"name": "redstoneforge", "version": "0.5.0"},
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {},
+                        "logging": {},
+                    },
+                    "instructions": (
+                        "RSEngineMC Code Mode exposes 3 tools: `search` (discover namespaces), "
+                        "`describe` (typed signatures + examples), and `execute` (sandboxed Python "
+                        "pipelines with pre-bound `rs`, `Circuit`, `rs.store`, and `rs.bench.run`). "
+                        "Compose multi-step build/simulate/verify/optimize/export pipelines in a single execute() call."
+                    ),
                 },
             }
-        if method == "notifications/initialized":
-            return None
         if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
+        if method == "logging/setLevel":
+            self._log_level = str(params.get("level", "info"))
             return {"jsonrpc": "2.0", "id": mid, "result": {}}
         if method == "tools/list":
             listed = CODE_MODE_TOOLS if self.mode == "code" else LEGACY_TOOLS
             return {"jsonrpc": "2.0", "id": mid, "result": {"tools": listed}}
         if method == "resources/list":
             return {"jsonrpc": "2.0", "id": mid, "result": {"resources": self.list_resources()}}
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"resourceTemplates": self.list_resource_templates()}}
         if method == "resources/read":
             uri = str(params.get("uri", ""))
             try:
                 res = self.read_resource(uri)
+                return {"jsonrpc": "2.0", "id": mid, "result": res}
+            except _ResourceNotFoundError as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32002, "message": str(e), "data": {"uri": uri}},
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": str(e)},
+                }
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"prompts": self.list_prompts()}}
+        if method == "prompts/get":
+            pname = str(params.get("name", ""))
+            pargs = params.get("arguments") or {}
+            try:
+                res = self.get_prompt(pname, pargs)
                 return {"jsonrpc": "2.0", "id": mid, "result": res}
             except Exception as e:
                 return {
@@ -2310,18 +2911,18 @@ class RedstoneMcpServer:
                         "id": mid,
                         "result": {
                             "content": [{"type": "text", "text": compact_text}],
+                            "structuredContent": payload,
                             "isError": not bool(payload.get("ok", False)),
                         },
                     }
                 res = self.call_tool(tname, targs)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": mid,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False,
-                    },
+                out_result: Dict[str, Any] = {
+                    "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                    "isError": False,
                 }
+                if isinstance(res, dict):
+                    out_result["structuredContent"] = res
+                return {"jsonrpc": "2.0", "id": mid, "result": out_result}
             except Exception as e:
                 return {
                     "jsonrpc": "2.0",
@@ -2338,23 +2939,56 @@ class RedstoneMcpServer:
         }
 
     def run_stdio(self) -> None:
+        proto_out = sys.stdout
+        sys.stdout = sys.stderr
         try:
             for line in sys.stdin:
                 line = line.strip()
                 if not line:
                     continue
-                msg = json.loads(line)
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as e:
+                    err = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {e}"},
+                    }
+                    proto_out.write(json.dumps(err) + "\n")
+                    proto_out.flush()
+                    continue
+                if not isinstance(msg, dict):
+                    err = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+                    }
+                    proto_out.write(json.dumps(err) + "\n")
+                    proto_out.flush()
+                    continue
                 resp = self.handle_jsonrpc(msg)
                 if resp is not None:
-                    sys.stdout.write(json.dumps(resp) + "\n")
-                    sys.stdout.flush()
+                    proto_out.write(json.dumps(resp) + "\n")
+                    proto_out.flush()
         finally:
+            sys.stdout = proto_out
             self.engine.close()
 
 
 # =============================================================================
-# 7. LOOPBACK STREAMABLE HTTP MCP SERVER (POST /mcp + GET /health)
+# 7. LOOPBACK STREAMABLE HTTP MCP SERVER (POST /mcp + DELETE /mcp + GET /health)
 # =============================================================================
+
+def _is_loopback_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    try:
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and host in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
+
 
 def start_http_server(
     host: str = "127.0.0.1",
@@ -2363,41 +2997,87 @@ def start_http_server(
 ) -> Tuple[ThreadingHTTPServer, RedstoneMcpServer]:
     """Create and bind a loopback Streamable HTTP MCP server returning `(httpd, mcp_server)`."""
     mcp = RedstoneMcpServer(mode=mode)
+    session_id = str(uuid.uuid4())
 
     class _McpHttpHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
 
-        def _send_json(self, status: int, body: Any) -> None:
+        def _check_origin(self) -> bool:
+            origin = self.headers.get("Origin", "")
+            if origin and not _is_loopback_origin(origin):
+                self._send_json(403, {"ok": False, "error": "Forbidden Origin; only loopback origins are allowed"})
+                return False
+            return True
+
+        def _send_json(self, status: int, body: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
             raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.split("?", 1)[0] == "/health":
+            if not self._check_origin():
+                return
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "server": "redstoneforge",
-                        "version": "0.4.0",
+                        "version": "0.5.0",
                         "mode": mcp.mode,
-                        "protocol": "2024-11-05",
+                        "protocol": _SUPPORTED_PROTOCOL_VERSIONS[1],
                         "store_count": len(mcp.circuits),
                     },
                 )
                 return
+            if path == "/mcp":
+                self._send_json(
+                    405,
+                    {"ok": False, "error": "SSE GET stream not used; POST JSON-RPC 2.0 to /mcp"},
+                    extra_headers={"Allow": "POST, DELETE"},
+                )
+                return
             self._send_json(404, {"ok": False, "error": "Not found; use GET /health or POST /mcp"})
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._check_origin():
+                return
+            if self.path.split("?", 1)[0] != "/mcp":
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_origin():
+                return
             if self.path.split("?", 1)[0] != "/mcp":
                 self._send_json(404, {"ok": False, "error": "Not found; POST JSON-RPC 2.0 to /mcp"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}},
+                )
+                return
+            if length < 0 or length > _MAX_HTTP_BODY_BYTES:
+                self._send_json(
+                    413,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request payload too large"}},
+                )
+                return
+            try:
                 raw = self.rfile.read(length).decode("utf-8")
                 payload = json.loads(raw)
             except Exception as e:
@@ -2407,6 +3087,7 @@ def start_http_server(
                 )
                 return
 
+            sess_hdr = {"Mcp-Session-Id": session_id}
             if isinstance(payload, list):
                 out = []
                 for item in payload:
@@ -2416,10 +3097,11 @@ def start_http_server(
                             out.append(r)
                 if not out:
                     self.send_response(202)
+                    self.send_header("Mcp-Session-Id", session_id)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                self._send_json(200, out)
+                self._send_json(200, out, extra_headers=sess_hdr)
                 return
 
             if not isinstance(payload, dict):
@@ -2432,10 +3114,11 @@ def start_http_server(
             resp = mcp.handle_jsonrpc(payload)
             if resp is None:
                 self.send_response(202)
+                self.send_header("Mcp-Session-Id", session_id)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self._send_json(200, resp)
+            self._send_json(200, resp, extra_headers=sess_hdr)
 
     httpd = ThreadingHTTPServer((host, int(port)), _McpHttpHandler)
     return httpd, mcp

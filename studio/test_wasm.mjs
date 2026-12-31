@@ -29,7 +29,7 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 50, `Expected >=50 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 56, `Expected >=56 templates, got ${tpls.length}`);
   const versions = eng.call('list_versions');
   assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
@@ -68,19 +68,30 @@ async function main() {
   eng.call('timeline_close', { timeline_id: tid });
   console.log(`[PASS] Time-Travel + Git Branching + Causal Backtrace (${trace.edges.length} edges) in WASM`);
 
-  // 3. Compiled Redstone JIT inside WASM
+  // 2b. Delta-stepping timeline RPC (`timeline_step_delta`)
+  const tlDelta = eng.call('timeline_open', { circuit: xor, keyframe_interval: 4 });
+  eng.call('timeline_edit_at', { timeline_id: tlDelta.timeline_id, gt: 0, action: { type: 'set_input', port: 'A', value: 1 } });
+  const dStep = eng.call('timeline_step_delta', { timeline_id: tlDelta.timeline_id, ticks: 20 });
+  assert.equal(dStep.gt, 20);
+  assert.equal(dStep.outputs.Y, 1);
+  assert.ok(Array.isArray(dStep.changed_blocks) && Array.isArray(dStep.removed_positions));
+  eng.call('timeline_close', { timeline_id: tlDelta.timeline_id });
+
+  // 3. Compiled Redstone JIT (honest active-toggle benchmark with hrtime.bigint, zero timer clamp!)
   const pipe = eng.call('get_template', { name: 'cpu_pipeline_32' });
   const jComp = eng.call('jit_compile', { circuit: pipe });
   assert.equal(jComp.compiled, true);
   assert.ok(jComp.node_count > 10 && jComp.collapsed_dust > 20);
-  const t0 = performance.now();
-  const jStep = eng.call('jit_step', { jit_id: jComp.jit_id, inputs: { A: 1 }, ticks: 50000 });
-  const elapsedMs = Math.max(0.1, performance.now() - t0);
-  const wasmJitTps = 50000 / (elapsedMs / 1000);
-  assert.equal(jStep.gt, 50000);
+  const activeTicks = 500_000;
+  const t0Ns = process.hrtime.bigint();
+  const jAct = eng.call('jit_bench_active', { jit_id: jComp.jit_id, ticks: activeTicks });
+  const elapsedSec = Math.max(1e-9, Number(process.hrtime.bigint() - t0Ns) / 1e9);
+  const wasmJitTps = activeTicks / elapsedSec;
+  assert.equal(jAct.ticks, activeTicks);
+  const jStep = eng.call('jit_step', { jit_id: jComp.jit_id, inputs: { A: 1, B: 0 }, ticks: 200 });
   assert.equal(jStep.outputs.OR_OUT, 1);
   eng.call('jit_close', { jit_id: jComp.jit_id });
-  console.log(`[PASS] WASM Compiled JIT on cpu_pipeline_32: ${(wasmJitTps / 1e6).toFixed(2)}M TPS (${jComp.collapsed_dust} dust collapsed)`);
+  console.log(`[PASS] WASM Active-Toggle Compiled JIT on cpu_pipeline_32: ${(wasmJitTps / 1e6).toFixed(2)}M TPS (${(elapsedSec * 1000).toFixed(2)} ms for ${activeTicks.toLocaleString()} GT, ${jComp.collapsed_dust} dust collapsed)`);
 
   // 4. Storage-Tech ImpulseSV Item Sorter + Automated Trials in WASM
   const sorter = eng.call('get_template', { name: 'impulsesv_item_sorter' });
@@ -490,6 +501,22 @@ async function main() {
     assert.equal(tr.failed, 0, `${tname} WASM trial failed: ${JSON.stringify(tr)}`);
   }
   console.log(`[PASS] Suite 10+11: World-Logic, SpawnProof (${spOpt.blocks_changed} blk), Pearl Loader, 26.1 Shelf Sorter, Mace Trap, Wallstone/Leafstone, Dripstone/Basalt & Beehive/Froglight/Smelter verified in WASM!`);
+
+  // 12. Phase 1 New Flagship Templates (#51-#56) load & simulate cleanly in WASM!
+  for (const newName of [
+    'flying_machine_2way',
+    'java_tnt_duper',
+    'chest_boat_4hopper_unloader',
+    'villager_iron_farm',
+    'piglin_bartering_farm',
+    'portal_chunk_loader_rollercoaster',
+  ]) {
+    const nc = eng.call('get_template', { name: newName });
+    assert.ok(nc.blocks.length > 4, `${newName} must have blocks`);
+    const simOut = eng.call('simulate', { circuit: nc, ticks: 24 });
+    assert.equal(simOut.gt, 24);
+  }
+  console.log('[PASS] Suite 12: All 6 new technical templates (2-Way Flying Machine, Java TNT Duper, Chest Boat Unloader, Villager Iron Farm, Piglin Bartering, Portal Chunk Loader) verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

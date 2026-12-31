@@ -56,6 +56,12 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("instant_wallstone_leafstone", "0-GT Instant Vertical Wallstone + 1-GT Leafstone & Scaffolding Observer Wires"),
         ("dripstone_lava_basalt_farm", "Dripstone Lava Cauldron Filling + Mud-to-Clay Dehydrator + Soul Soil/Blue Ice Basalt Generator"),
         ("beehive_froglight_smelter", "Auto Beehive Honey Harvester + Frog/MagmaCube Froglight Farm + Blast Furnace 2x Smelter"),
+        ("flying_machine_2way", "2-Way Slime + Observer + Sticky Piston Flying Machine (reverses cleanly at Obsidian stops!)"),
+        ("java_tnt_duper", "Java Edition Coral Fan + Detector Rail + Slime + Piston TNT Duper (disabled on Bedrock!)"),
+        ("chest_boat_4hopper_unloader", "36,000 items/hr 4-Hopper Chest Boat Unloader + Honey 0.875 Edge Item Alignment"),
+        ("villager_iron_farm", "Villager Panic Iron Golem Farm (3 Villagers + Beds + Zombie Threat + Kill Chamber)"),
+        ("piglin_bartering_farm", "Automated Piglin 120-GT Gold Ingot Bartering Station with Hopper Loot Collection"),
+        ("portal_chunk_loader_rollercoaster", "Nether Portal 300-GT 3x3 Chunk Loader + Java 1.21.2+ Experimental High-Speed Minecart"),
     ]
 }
 
@@ -111,6 +117,12 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "instant_wallstone_leafstone" => Ok(build_instant_wallstone_leafstone()),
         "dripstone_lava_basalt_farm" => Ok(build_dripstone_lava_basalt_farm()),
         "beehive_froglight_smelter" => Ok(build_beehive_froglight_smelter()),
+        "flying_machine_2way" => Ok(build_flying_machine_2way()),
+        "java_tnt_duper" => Ok(build_java_tnt_duper()),
+        "chest_boat_4hopper_unloader" => Ok(build_chest_boat_4hopper_unloader()),
+        "villager_iron_farm" => Ok(build_villager_iron_farm()),
+        "piglin_bartering_farm" => Ok(build_piglin_bartering_farm()),
+        "portal_chunk_loader_rollercoaster" => Ok(build_portal_chunk_loader_rollercoaster()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -2063,6 +2075,15 @@ pub fn build_instant_wallstone_leafstone() -> Circuit {
     c.set(Pos::new(7, 1, 4), Block::Observer { facing: Dir::West, powered: false });
     c.set(Pos::new(8, 1, 4), Block::CopperBulb { lit: false, powered: false });
 
+    // 3. 1-GT Scaffolding Distance Wire at z=2 (x=4..=6): sturdy support at (4,0,2) gives distance=0 -> 1 -> 2!
+    for (idx, x) in (4..=6).enumerate() {
+        let mut sp = BTreeMap::new();
+        sp.insert("distance".into(), idx.to_string());
+        sp.insert("bottom".into(), if idx > 0 { "true" } else { "false" }.into());
+        c.set(Pos::new(x, 2, 2), Block::custom("scaffolding", sp));
+    }
+    c.set(Pos::new(4, 1, 2), brick());
+
     c.add_input("WALL_TRIG", Pos::new(0, 6, 1), PortKind::Digital);
     c.add_input("LEAF_TRIG", Pos::new(0, 1, 4), PortKind::Digital);
     c.add_output("WALL_OUT", Pos::new(2, 0, 1), PortKind::Digital);
@@ -2129,12 +2150,14 @@ pub fn build_beehive_froglight_smelter() -> Circuit {
     fill_floor(&mut c, 0, 0, 8, 5);
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
 
-    // 1. Auto Beehive Harvester (z=1): Beehive (honey_level=5) at (2,2,1), Dispenser with Shears at (1,2,1),
-    //    Hopper at (2,1,1) -> Barrel at (3,1,1), Comparator reading hive at (2,2,0), Poppy flower + live Bee!
+    // 1. Auto Beehive Harvester (z=1..2): Beehive (honey_level=5, facing=south) at (2,2,1), Dispenser with Shears at (1,2,1),
+    //    Hopper at (2,1,2) catching front-ejected honeycomb -> Hopper at (2,1,1) -> Barrel at (3,1,1), Comparator at (2,2,0), Poppy + live Bee!
     let mut hive_p = BTreeMap::new();
     hive_p.insert("honey_level".into(), "5".into());
     hive_p.insert("facing".into(), "south".into());
     c.set(Pos::new(2, 2, 1), Block::custom("beehive", hive_p));
+    c.set(Pos::new(2, 1, 2), Block::Hopper { facing: Dir::North, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 2), Inventory::new(5));
     c.set(Pos::new(2, 1, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
     c.set_inventory(Pos::new(2, 1, 1), Inventory::new(5));
     c.set(Pos::new(3, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
@@ -2151,11 +2174,9 @@ pub fn build_beehive_froglight_smelter() -> Circuit {
     c.set(Pos::new(3, 1, 2), Block::solid_mat(Material::GrassBlock));
     c.set(Pos::new(3, 2, 2), Block::custom("poppy", BTreeMap::new()));
 
-    // 2. Frog + Tiny Magma Cube Froglight Pen (x=5..7, z=1..3): Hopper at (6,1,2) -> Barrel at (7,1,2)
+    // 2. Fully-enclosed Frog + Tiny Magma Cube Froglight Pen (x=5..7, z=1..3): Hopper at (6,1,2) -> Barrel at (7,1,2)
     for &(x, z) in &[(5, 1), (6, 1), (7, 1), (5, 2), (5, 3), (6, 3), (7, 3), (7, 2)] {
-        if !(x == 7 && z == 2) {
-            c.set(Pos::new(x, 2, z), Block::Glass);
-        }
+        c.set(Pos::new(x, 2, z), Block::Glass);
     }
     c.set(Pos::new(6, 1, 2), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
     c.set_inventory(Pos::new(6, 1, 2), Inventory::new(5));
@@ -2188,5 +2209,190 @@ pub fn build_beehive_froglight_smelter() -> Circuit {
     c.add_output("HONEY_BARREL", Pos::new(3, 1, 1), PortKind::Analog);
     c.add_output("FROGLIGHT_SS", Pos::new(7, 1, 2), PortKind::Analog);
     c.add_output("SMELT_SS", Pos::new(2, 1, 4), PortKind::Analog);
+    c
+}
+
+/// 2-Way Slime + Observer + Sticky Piston Flying Machine (reverses cleanly at Obsidian stops!).
+pub fn build_flying_machine_2way() -> Circuit {
+    let mut c = Circuit::new("flying_machine_2way");
+    fill_floor(&mut c, 0, 0, 12, 2);
+    // Obsidian end stops
+    c.set(Pos::new(0, 2, 1), Block::Obsidian);
+    c.set(Pos::new(12, 2, 1), Block::Obsidian);
+    // Launch NoteBlock + Lever at west stop
+    c.set(Pos::new(1, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 2, 1), Block::NoteBlock { powered: false, note: 0 });
+    // Classic 4-block 2-way engine at y=2..3, x=2..5, z=1
+    c.set(Pos::new(2, 2, 1), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(3, 2, 1), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(4, 2, 1), Block::Slime);
+    c.set(Pos::new(5, 2, 1), Block::Slime);
+    c.set(Pos::new(4, 3, 1), Block::Piston { facing: Dir::West, sticky: true, extended: false });
+    c.set(Pos::new(5, 3, 1), Block::Observer { facing: Dir::East, powered: false });
+    // Honey riding pad on top so mobs/items travel cleanly with the machine!
+    c.set(Pos::new(4, 2, 2), Block::Honey);
+    c.add_input("LAUNCH", Pos::new(1, 1, 1), PortKind::Digital);
+    c.add_output("ENGINE_OBS", Pos::new(2, 2, 1), PortKind::Digital);
+    c
+}
+
+/// Java Edition Coral Fan + Detector Rail + Slime + Sticky Piston TNT Duper (disabled on Bedrock!).
+pub fn build_java_tnt_duper() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("java_tnt_duper");
+    fill_floor(&mut c, 0, 0, 6, 4);
+    c.set(Pos::new(0, 4, 2), Block::solid());
+    c.set(Pos::new(0, 5, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 5, 2), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    // Slime L-assembly holding Detector Rail + Minecart + Dead Tube Coral Fan + TNT!
+    c.set(Pos::new(2, 5, 2), Block::Slime);
+    c.set(Pos::new(3, 5, 2), Block::Slime);
+    c.set(Pos::new(3, 4, 2), Block::Slime);
+    c.set(Pos::new(2, 6, 2), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+    let mut fan_p = BTreeMap::new();
+    fan_p.insert("facing".into(), "west".into());
+    fan_p.insert("waterlogged".into(), "false".into());
+    c.set(Pos::new(2, 4, 2), Block::custom("dead_tube_coral_wall_fan", fan_p));
+    c.set(Pos::new(2, 4, 1), Block::Tnt);
+    c.set(Pos::new(3, 4, 1), Block::Slime);
+    c.entities.push(Entity::new_minecart(1, [2.5, 6.0625, 2.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+    c.add_input("PULSE", Pos::new(0, 5, 2), PortKind::Digital);
+    c.add_output("RAIL_DET", Pos::new(2, 6, 2), PortKind::Digital);
+    c
+}
+
+/// 36,000 items/hr 4-Hopper Chest Boat Unloader + Honey 0.875 Edge Item Alignment.
+pub fn build_chest_boat_4hopper_unloader() -> Circuit {
+    use crate::storage::Inventory;
+    let mut c = Circuit::new("chest_boat_4hopper_unloader");
+    fill_floor(&mut c, 0, 0, 5, 4);
+    for hx in 1..=2 {
+        for hz in 1..=2 {
+            c.set(Pos::new(hx, 1, hz), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            c.set_inventory(Pos::new(hx, 1, hz), Inventory::new(5));
+            c.set(Pos::new(hx, 0, hz), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+            c.set_inventory(Pos::new(hx, 0, hz), Inventory::new(27));
+        }
+    }
+    let mut boat = Entity::new_chest_boat(1, [2.0, 2.0, 2.0], [0.0, 0.0, 0.0], "oak");
+    if let EntityKind::Boat { inventory: Some(ref mut inv), .. } = boat.kind {
+        inv.insert_many("diamond", 64, 64);
+    }
+    c.entities.push(boat);
+    // Adjacent Blue Ice + Honey 0.875 edge aligner demo
+    c.set(Pos::new(4, 0, 1), Block::solid_mat(Material::BlueIce));
+    c.set(Pos::new(4, 1, 2), Block::Honey);
+    c.add_output("BARREL_NW", Pos::new(1, 0, 1), PortKind::Analog);
+    c.add_output("BARREL_SE", Pos::new(2, 0, 2), PortKind::Analog);
+    c
+}
+
+/// Villager Panic Iron Golem Farm (3 Villagers + 3 Beds + Zombie Threat + Spawn Platform).
+pub fn build_villager_iron_farm() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("villager_iron_farm");
+    fill_floor(&mut c, 0, 0, 8, 6);
+    // 3 Villager Beds at x=1..3, z=1
+    for x in 1..=3 {
+        let mut head = BTreeMap::new();
+        head.insert("part".into(), "head".into());
+        head.insert("facing".into(), "north".into());
+        c.set(Pos::new(x, 1, 1), Block::custom("red_bed", head));
+    }
+    // Glass pod separating Villagers & Zombie
+    for x in 0..=4 {
+        c.set(Pos::new(x, 1, 3), Block::Glass);
+        c.set(Pos::new(x, 2, 3), Block::Glass);
+    }
+    // Elevated Golem Spawn Platform at y=4, x=5..8, z=1..5
+    for x in 5..=8 {
+        for z in 1..=5 {
+            c.set(Pos::new(x, 4, z), Block::solid());
+        }
+    }
+    c.entities.push(Entity::new_mob(1, [1.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
+    c.entities.push(Entity::new_mob(2, [2.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
+    c.entities.push(Entity::new_mob(3, [3.5, 1.05, 2.2], [0.0, 0.0, 0.0], MobKind::Villager));
+    c.entities.push(Entity::new_mob(4, [2.5, 1.05, 4.5], [0.0, 0.0, 0.0], MobKind::Zombie));
+    c
+}
+
+/// Automated Piglin 120-GT Gold Ingot Bartering Station with Hopper Loot Collection.
+pub fn build_piglin_bartering_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    let mut c = Circuit::new("piglin_bartering_farm");
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Nether,
+        ..WorldEnvironment::default()
+    });
+    fill_floor(&mut c, 0, 0, 5, 4);
+    for &(x, z) in &[(1, 1), (2, 1), (3, 1), (1, 2), (3, 2), (1, 3), (2, 3), (3, 3)] {
+        c.set(Pos::new(x, 2, z), Block::Glass);
+    }
+    c.set(Pos::new(2, 1, 2), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 2), Inventory::new(5));
+    c.set(Pos::new(3, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(3, 1, 2), Inventory::new(27));
+    c.set(Pos::new(0, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 3, 2), Block::Dropper { facing: Dir::East, items: 4, triggered: false });
+    let mut dinv = Inventory::new(9);
+    dinv.set_slot(0, Some(ItemStack::new("gold_ingot", 4)));
+    c.set_inventory(Pos::new(1, 3, 2), dinv);
+    c.entities.push(Entity::new_mob(1, [2.5, 2.02, 2.5], [0.0, 0.0, 0.0], MobKind::Piglin));
+    c.entities.push(Entity {
+        id: 2,
+        pos: [2.5, 2.1, 2.5],
+        vel: [0.0, 0.0, 0.0],
+        kind: EntityKind::Item { name: "gold_ingot".into(), count: 1 },
+        age: 0,
+        on_ground: true,
+        alive: true,
+    });
+    c.add_input("DROP_GOLD", Pos::new(0, 2, 2), PortKind::Digital);
+    c.add_output("LOOT_BARREL", Pos::new(3, 1, 2), PortKind::Analog);
+    c
+}
+
+/// Nether Portal 300-GT 3x3 Chunk Loader + Java 1.21.2+ Experimental High-Speed Minecart Rollercoaster.
+pub fn build_portal_chunk_loader_rollercoaster() -> Circuit {
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("portal_chunk_loader_rollercoaster");
+    c.version = MinecraftVersion::Java1_21Exp;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        minecart_max_speed: Some(48.0),
+        ..WorldEnvironment::default()
+    });
+    fill_floor(&mut c, 0, 0, 10, 4);
+    // Obsidian Nether Portal Frame at x=8, z=1..4, y=1..5
+    for z in 1..=4 {
+        c.set(Pos::new(8, 1, z), Block::Obsidian);
+        c.set(Pos::new(8, 5, z), Block::Obsidian);
+    }
+    for y in 2..=4 {
+        c.set(Pos::new(8, y, 1), Block::Obsidian);
+        c.set(Pos::new(8, y, 4), Block::Obsidian);
+        c.set(Pos::new(8, y, 2), Block::custom("nether_portal", BTreeMap::new()));
+        c.set(Pos::new(8, y, 3), Block::custom("nether_portal", BTreeMap::new()));
+    }
+    // Powered high-speed rail track launching Minecart through the portal!
+    c.set(Pos::new(0, 1, 2), Block::solid());
+    c.set(Pos::new(1, 0, 1), Block::Lever { attached: Dir::Down, powered: true });
+    for x in 1..=7 {
+        let rk = if x == 6 { RailKind::Detector } else { RailKind::Powered };
+        c.set(Pos::new(x, 1, 2), Block::Rail { kind: rk, axis: RailAxis::EastWest, powered: x < 6 });
+        if x < 6 {
+            c.set(Pos::new(x, 0, 2), Block::RedstoneBlock);
+        }
+    }
+    c.entities.push(Entity::new_minecart(1, [1.5, 1.0625, 2.5], [0.4, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+    c.add_input("BOOST", Pos::new(1, 0, 1), PortKind::Digital);
+    c.add_output("PORTAL_DET", Pos::new(6, 1, 2), PortKind::Digital);
     c
 }

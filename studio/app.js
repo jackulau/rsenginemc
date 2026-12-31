@@ -18,6 +18,7 @@ import {
 } from './textures.js';
 import {
   parseAnySchematicFile,
+  parseMcfunctionText,
   exportLitematicBytes,
   exportSchemBytes,
   exportStructureNbtBytes,
@@ -77,6 +78,12 @@ const TEMPLATE_LABELS = {
   instant_wallstone_leafstone: '0-GT Wallstone & 1-GT Leafstone Wires',
   dripstone_lava_basalt_farm: 'Dripstone Lava Cauldron & Basalt Gen',
   beehive_froglight_smelter: 'Beehive, Froglight & Blast Furnace Farm',
+  flying_machine_2way: '2-Way Slimestone Flying Machine',
+  java_tnt_duper: 'Java Coral-Rail TNT Duper',
+  chest_boat_4hopper_unloader: '4-Hopper Chest Boat Super-Unloader',
+  villager_iron_farm: 'Villager Gossip Iron Golem Farm',
+  piglin_bartering_farm: 'Nether Piglin Gold Bartering Farm',
+  portal_chunk_loader_rollercoaster: 'Portal Chunk Loader & Minecart Boost',
 };
 
 function formatTemplateName(name) {
@@ -259,6 +266,11 @@ const state = {
   version: 'java_1_21_4',
   timelineId: null,
   tlState: null,
+  blockByPos: new Map(),
+  allTemplates: [],
+  tplGalleryCat: 'all',
+  tplGalleryQuery: '',
+  lastBenchRows: null,
   jitId: null,
   tool: 'interact',
   placeFacing: 'east',
@@ -333,7 +345,47 @@ const icon = (name, cls = 'i') => svg('svg', { class: cls, 'aria-hidden': 'true'
 const hint = (text) => h('p', { class: 'hint' }, text);
 const kvRow = (key, val) => h('div', {}, h('dt', {}, key), h('dd', {}, val));
 const samePos = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+const posStr = (pos) => `${pos[0]},${pos[1]},${pos[2]}`;
 const fmtPos = (pos) => pos.join(', ');
+
+function rebuildBlockIndex(blocks) {
+  state.blockByPos.clear();
+  if (!blocks) return;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b?.pos) state.blockByPos.set(posStr(b.pos), b);
+  }
+}
+
+function applyDeltaState(delta) {
+  if (!state.tlState || !delta) return;
+  const changed = delta.changed_blocks || [];
+  const removed = delta.removed_positions || [];
+  if (changed.length || removed.length) {
+    for (let i = 0; i < removed.length; i++) {
+      state.blockByPos.delete(posStr(removed[i]));
+    }
+    for (let i = 0; i < changed.length; i++) {
+      const b = changed[i];
+      if (b?.pos) state.blockByPos.set(posStr(b.pos), b);
+    }
+    state.tlState.blocks = Array.from(state.blockByPos.values());
+  }
+  state.tlState.gt = delta.gt;
+  state.tlState.max_gt = delta.max_gt;
+  state.tlState.active_branch = delta.active_branch;
+  state.tlState.keyframe_count = delta.keyframe_count;
+  state.tlState.version = delta.version;
+  state.tlState.quiescent = delta.quiescent;
+  state.tlState.burnout_count = delta.burnout_count;
+  state.tlState.items_lost = delta.items_lost;
+  state.tlState.pending_ticks = delta.pending_ticks;
+  state.tlState.outputs = delta.outputs;
+  state.tlState.entities = delta.entities;
+  state.tlState.inventories = delta.inventories;
+  state.tlState.branches = delta.branches;
+  state.tlState.edit_ticks = delta.edit_ticks;
+}
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const fileBase = (name) => (name || 'rsenginemc_circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
 
@@ -483,6 +535,7 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   const opened = state.engine.call('timeline_open', params);
   state.timelineId = opened.timeline_id;
   state.tlState = opened.state;
+  rebuildBlockIndex(state.tlState?.blocks);
   ruler.reset();
 
   // Update Y-slice range sliders (keep "All" unbounded so newly built blocks above flat floors never clip)
@@ -590,7 +643,7 @@ function renderPorts() {
     return portDef?.kind === 'analog' || name.endsWith('_SS');
   };
   const readInput = (p) => {
-    const blk = (state.tlState.blocks || []).find((b) => samePos(b.pos, p.pos));
+    const blk = state.blockByPos.get(posStr(p.pos)) || (state.tlState.blocks || []).find((b) => samePos(b.pos, p.pos));
     const on = !!blk && (!!blk.powered || (blk.signal | 0) > 0);
     return { on, value: isAnalogIn(p) ? (blk?.signal ?? 0) : (on ? 1 : 0) };
   };
@@ -648,8 +701,7 @@ function renderBranches() {
 
 function refreshSubticks(gt, force = false) {
   if (state.timelineId === null) return;
-  const now = performance.now();
-  if (state.playing && !force && (now - state._lastSubtickDomMs) < 250) {
+  if (state.playing && !force) {
     const pending = state.tlState?.pending_ticks ?? 0;
     const lightText = pending > 0 ? `${pending} queued` : `GT ${gt}`;
     if (state._lastSubtickSummary !== lightText) {
@@ -659,7 +711,7 @@ function refreshSubticks(gt, force = false) {
     state._subtickDirty = true;
     return;
   }
-  state._lastSubtickDomMs = now;
+  state._lastSubtickDomMs = performance.now();
   state._subtickDirty = false;
   const evs = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt }).events || [];
   ruler.record(gt, evs.length);
@@ -715,6 +767,7 @@ function applyTimelineAction(action, gt = null) {
     action,
   });
   state.tlState = res.state;
+  rebuildBlockIndex(state.tlState?.blocks);
   ruler.reset();
   if (res.branch_id !== prevBranch) toast(`Edited GT ${targetGt} in the past. Now on branch #${res.branch_id}.`);
   renderTimelineState(false);
@@ -730,13 +783,23 @@ function applyTimelineAction(action, gt = null) {
 
 function stepTimeline(ticks) {
   if (state.timelineId === null) return;
+  if (state.tlState && state.blockByPos.size > 0) {
+    try {
+      const delta = state.engine.call('timeline_step_delta', { timeline_id: state.timelineId, ticks });
+      applyDeltaState(delta);
+      renderTimelineState(false);
+      return;
+    } catch {}
+  }
   state.tlState = state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks });
+  rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
 }
 
 function seekTimeline(gt) {
   if (state.timelineId === null) return;
   state.tlState = state.engine.call('timeline_seek', { timeline_id: state.timelineId, gt: Math.max(0, gt | 0) });
+  rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
 }
 
@@ -1164,7 +1227,7 @@ function updateInspector(pos, force = false) {
     state._inspectorDirty = true;
     return;
   }
-  const blk = (state.tlState?.blocks || []).find((b) => samePos(b.pos, pos));
+  const blk = state.blockByPos.get(posStr(pos)) || (state.tlState?.blocks || []).find((b) => samePos(b.pos, pos));
   const isStorage = isStorageContainer(blk);
   const inv = isStorage ? (state.tlState?.inventories || []).find((iv) => samePos(iv.pos, pos)) : null;
   const sig = JSON.stringify([pos, blk || null, inv || null]);
@@ -1817,16 +1880,17 @@ async function compileAndBenchJit() {
     state.jitId = comp.jit_id;
     for (const id of Object.keys(JIT_STEP_BUTTONS)) $(id).disabled = false;
 
-    // wasm32 has no usable Instant::now, so time both engines from JS
+    // Honest active-toggling benchmark (input flipped every 2 GT, zero quiescent skipping)
+    const vTicks = 2_000;
     const vStart = performance.now();
-    await state.engine.callAsync('simulate', { circuit: state.circuit, version: state.version, ticks: 500 });
-    const vMs = Math.max(0.1, performance.now() - vStart);
-    const voxelTps = 500 / (vMs / 1000);
+    await state.engine.callAsync('voxel_bench_active', { circuit: state.circuit, version: state.version, ticks: vTicks });
+    const vMs = Math.max(0.05, performance.now() - vStart);
+    const voxelTps = vTicks / (vMs / 1000);
 
-    const jTicks = 100_000;
+    const jTicks = 500_000;
     const jStart = performance.now();
-    const jStep = state.engine.call('jit_step', { jit_id: state.jitId, ticks: jTicks });
-    const jMs = Math.max(0.1, performance.now() - jStart);
+    const jAct = state.engine.call('jit_bench_active', { jit_id: state.jitId, ticks: jTicks });
+    const jMs = Math.max(0.05, performance.now() - jStart);
     const jitTps = jTicks / (jMs / 1000);
     const speedup = jitTps / Math.max(1, voxelTps);
 
@@ -1840,12 +1904,13 @@ async function compileAndBenchJit() {
     setStatus('jitBadge', bench.bit_exact ? 'Bit-exact' : 'Mismatch', bench.bit_exact ? 'pass' : 'fail');
     $('jitDetail').textContent = `${comp.node_count} nodes, ${comp.edge_count} edges, ${bench.checks_passed}/${bench.checks_total} checks passed`;
     $('jitLog').textContent =
-      `Compiled ${state.circuit.name}\n` +
-      `Voxel      ${formatTps(voxelTps)}\n` +
-      `JIT        ${formatTps(jitTps)} (${speedup.toFixed(1)}x)\n` +
+      `Compiled ${state.circuit.name} (active switching, zero idle skip)\n` +
+      `Voxel      ${formatTps(voxelTps)} (${vTicks.toLocaleString()} GT in ${vMs.toFixed(1)} ms)\n` +
+      `JIT        ${formatTps(jitTps)} (${jTicks.toLocaleString()} GT in ${jMs.toFixed(1)} ms)\n` +
+      `Speedup    ${speedup.toFixed(1)}x vs Voxel | ${(jitTps / 20).toLocaleString(undefined, { maximumFractionDigits: 0 })}x vs Vanilla 20 TPS\n` +
       `Bit-exact  ${bench.bit_exact} (${bench.checks_passed}/${bench.checks_total})\n` +
-      `JIT GT     ${jStep.gt}\n` +
-      `Outputs    ${JSON.stringify(jStep.outputs)}`;
+      `JIT GT     ${jAct.gt.toLocaleString()}\n` +
+      `Outputs    ${JSON.stringify(jAct.outputs)}`;
   } catch (err) {
     $('jitLog').textContent = `JIT error: ${err.message}`;
   }
@@ -2756,22 +2821,343 @@ function setPanelVisible(visible) {
   shell.classList.toggle('panel-hidden', !visible);
   shell.classList.toggle('panel-collapsed', !visible);
   $('btnTogglePanel').setAttribute('aria-pressed', String(visible));
+  const bd = $('sidebarBackdrop');
+  if (bd) {
+    const isOverlay = window.matchMedia('(max-width: 900px)').matches;
+    bd.hidden = !(visible && isOverlay);
+  }
   state.renderer?.resize();
   if (visible) flushVisibleTab();
+}
+
+// --- UI Theme (Dark / Light CAD Interface) ---
+function applyUiTheme(theme, persist = true) {
+  const isLight = theme === 'light';
+  document.documentElement.dataset.theme = isLight ? 'light' : 'dark';
+  const btn = $('btnThemeToggle');
+  if (btn) btn.setAttribute('aria-pressed', String(isLight));
+  if (persist) {
+    try { localStorage.setItem('rsenginemc_theme', isLight ? 'light' : 'dark'); } catch {}
+  }
+}
+
+function toggleUiTheme() {
+  const cur = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  const next = cur === 'light' ? 'dark' : 'light';
+  applyUiTheme(next, true);
+  toast(`Interface theme: ${next === 'light' ? 'Light' : 'Dark'}`);
+}
+
+// --- Searchable 56-Template Gallery Modal (Ctrl+K) ---
+const GALLERY_CATS = {
+  featured: new Set([
+    'minecraft_piston_door', 'xor_gate', 'impulsesv_item_sorter', 'shulker_loader_slice',
+    'cpu_pipeline_32', 'xor_bulky', 'copper_bulb_tff', 'sticky_piston_tff', 'tnt_cannon',
+    'flying_machine_2way', 'java_tnt_duper',
+  ]),
+  world: new Set([
+    'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber', 'copper_age_wind_shelf_sorter',
+    'mace_wind_cramming_trap', 'instant_wallstone_leafstone', 'dripstone_lava_basalt_farm',
+    'beehive_froglight_smelter', 'cobblestone_generator', 'daylight_sensor_lamp', 'cactus_auto_farm',
+    'portal_chunk_loader_rollercoaster', 'cobble_generator', 'concrete_hardener', 'daylight_lamp',
+  ]),
+  farms: new Set([
+    'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm', 'auto_crafter_iron_blocks',
+    'creeper_trapdoor_farm', 'cactus_auto_farm', 'beehive_froglight_smelter', 'villager_iron_farm',
+    'piglin_bartering_farm', 'dripstone_lava_basalt_farm',
+  ]),
+  storage: new Set([
+    'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
+    'dropper_item_elevator', 'chest_boat_4hopper_unloader', 'blue_ice_item_highway', 'minecart_station',
+    'copper_age_wind_shelf_sorter', 'bedrock_movable_chest', 'portal_chunk_loader_rollercoaster',
+  ]),
+};
+
+function classifyTemplate(name) {
+  if (GALLERY_CATS.world.has(name)) return 'World Logic';
+  if (GALLERY_CATS.farms.has(name)) return 'Farms';
+  if (GALLERY_CATS.storage.has(name)) return 'Storage';
+  if (GALLERY_CATS.featured.has(name)) return 'Featured';
+  return 'Logic';
+}
+
+function renderTemplateGallery() {
+  const grid = $('tplGalleryGrid');
+  if (!grid) return;
+  const q = state.tplGalleryQuery.trim().toLowerCase();
+  const cat = state.tplGalleryCat;
+  const all = [
+    ...state.allTemplates,
+    { name: '__blank__', description: 'Start from an empty 7×7 smooth stone platform and build freely.' },
+  ];
+  const filtered = all.filter((t) => {
+    if (cat === 'featured' && !GALLERY_CATS.featured.has(t.name)) return false;
+    if (cat === 'world' && !GALLERY_CATS.world.has(t.name)) return false;
+    if (cat === 'farms' && !GALLERY_CATS.farms.has(t.name)) return false;
+    if (cat === 'storage' && !GALLERY_CATS.storage.has(t.name)) return false;
+    if (cat === 'logic' && (GALLERY_CATS.world.has(t.name) || GALLERY_CATS.farms.has(t.name) || GALLERY_CATS.storage.has(t.name))) return false;
+    if (!q) return true;
+    const lbl = formatTemplateName(t.name).toLowerCase();
+    return lbl.includes(q) || t.name.toLowerCase().includes(q) || (t.description || '').toLowerCase().includes(q);
+  });
+  $('tplGalleryCount').textContent = `${filtered.length} / ${state.allTemplates.length} templates`;
+  if (!filtered.length) {
+    grid.replaceChildren(h('div', { class: 'bb-empty' }, `No templates match "${state.tplGalleryQuery}".`));
+    return;
+  }
+  const curName = state.circuit?.name;
+  grid.replaceChildren(...filtered.map((t) => h('button', {
+    class: `tpl-card${t.name === curName ? ' active' : ''}`,
+    onclick: guard(() => {
+      $('templateGalleryModal').close();
+      $('templateSelect').value = t.name;
+      $('templateSelect').dispatchEvent(new Event('change'));
+    }),
+  },
+  h('span', { class: 'tpl-card-cat' }, t.name === '__blank__' ? 'Blank' : classifyTemplate(t.name)),
+  h('span', { class: 'tpl-card-name' }, formatTemplateName(t.name)),
+  h('span', { class: 'tpl-card-desc' }, t.description || t.name))));
+}
+
+function openTemplateGallery() {
+  const dlg = $('templateGalleryModal');
+  if (!dlg) return;
+  renderTemplateGallery();
+  if (!dlg.open) dlg.showModal();
+  if (!window.matchMedia('(pointer: coarse)').matches) {
+    setTimeout(() => $('tplGallerySearch')?.focus(), 20);
+  }
+}
+
+// --- 1-Click Live In-Browser WebAssembly Benchmark Suite ---
+async function runBrowserBenchSuite() {
+  if (!state.engine) return [];
+  const tbody = $('benchResultsBody');
+  const copyBtn = $('btnCopyBenchMd');
+  setStatus('benchStatus', 'Running...', 'warn');
+  if (copyBtn) copyBtn.disabled = true;
+  tbody.replaceChildren(h('tr', {}, h('td', { colspan: '4', class: 'dim' }, 'Running active-switching WebAssembly benchmarks...')));
+
+  const rows = [];
+  const yieldPaint = () => new Promise((r) => setTimeout(r, 16));
+  const addRow = (name, rateText, vsVanilla, elapsedMs, highlight = false) => {
+    rows.push({ name, rateText, vsVanilla, elapsedMs });
+    if (rows.length === 1) tbody.replaceChildren();
+    tbody.appendChild(h('tr', {},
+      h('td', {}, name),
+      h('td', { class: highlight ? 'val-hi' : '' }, rateText),
+      h('td', { class: highlight ? 'val-hi' : '' }, vsVanilla),
+      h('td', { class: 'dim' }, `${elapsedMs.toFixed(2)} ms`)));
+  };
+
+  try {
+    // 1. Active-toggling Compiled JIT on cpu_pipeline_32 (500K GT)
+    await yieldPaint();
+    const pipe = state.engine.call('get_template', { name: 'cpu_pipeline_32' });
+    const jc = state.engine.call('jit_compile', { circuit: pipe, version: 'java_1_21' });
+    const jTicks = 500_000;
+    const t0 = performance.now();
+    state.engine.call('jit_bench_active', { jit_id: jc.jit_id, ticks: jTicks });
+    const jMs = Math.max(0.05, performance.now() - t0);
+    state.engine.call('jit_close', { jit_id: jc.jit_id });
+    const jTps = jTicks / (jMs / 1000);
+    addRow('WASM JIT (cpu_pipeline_32, active)', formatTps(jTps), `${Math.round(jTps / 20).toLocaleString()}x`, jMs, true);
+
+    // 2. Active-toggling Voxel Simulator on cpu_pipeline_32 (2K GT)
+    await yieldPaint();
+    const vTicks = 2_000;
+    const t1 = performance.now();
+    state.engine.call('voxel_bench_active', { circuit: pipe, version: 'java_1_21', ticks: vTicks });
+    const vMs = Math.max(0.05, performance.now() - t1);
+    const vTps = vTicks / (vMs / 1000);
+    addRow('WASM Voxel (cpu_pipeline_32, active)', formatTps(vTps), `${Math.round(vTps / 20).toLocaleString()}x`, vMs, false);
+
+    // 3. Formal Truth-Table Verification (xor_gate x 100)
+    await yieldPaint();
+    const xor = state.engine.call('get_template', { name: 'xor_gate' });
+    const t2 = performance.now();
+    for (let i = 0; i < 100; i++) state.engine.call('verify_truth_table', { circuit: xor, spec: 'Y = A ^ B', require_drc: false });
+    const xMs = Math.max(0.05, performance.now() - t2);
+    const xRate = 100 / (xMs / 1000);
+    addRow('Formal Verify (xor_gate, 4 vec)', `${Math.round(xRate).toLocaleString()} runs/s`, 'Bit-exact DAG', xMs, true);
+
+    // 4. Analog 16x16=256 Verification (analog_subtractor x 25)
+    await yieldPaint();
+    const sub = state.engine.call('get_template', { name: 'analog_subtractor' });
+    const t3 = performance.now();
+    for (let i = 0; i < 25; i++) state.engine.call('verify_truth_table', { circuit: sub, spec: 'Y = sub(A, B)', require_drc: false });
+    const aMs = Math.max(0.05, performance.now() - t3);
+    const aVecRate = (25 * 256) / (aMs / 1000);
+    addRow('Analog 256-Vec Verify (subtractor)', `${(aVecRate / 1e3).toFixed(1)}K vec/s`, `${(aMs / 25).toFixed(2)} ms/run`, aMs, false);
+
+    // 5. World-Logic Light & Spawn Analysis (creeper_trapdoor_farm x 20)
+    await yieldPaint();
+    const creeper = state.engine.call('get_template', { name: 'creeper_trapdoor_farm' });
+    const t4 = performance.now();
+    for (let i = 0; i < 20; i++) state.engine.call('analyze_world_logic', { circuit: creeper, version: 'java_1_21_4' });
+    const wMs = Math.max(0.05, performance.now() - t4);
+    const wRate = 20 / (wMs / 1000);
+    addRow('World Logic Light+Spawn (379 blk)', `${Math.round(wRate).toLocaleString()} scans/s`, `${(wMs / 20).toFixed(2)} ms/scan`, wMs, false);
+
+    state.lastBenchRows = rows;
+    setStatus('benchStatus', `Done (${rows.length} checks)`, 'pass');
+    if (copyBtn) copyBtn.disabled = false;
+  } catch (err) {
+    setStatus('benchStatus', 'Error', 'fail');
+    tbody.replaceChildren(h('tr', {}, h('td', { colspan: '4', class: 'dim' }, `Error: ${err.message}`)));
+  }
+  return rows;
+}
+
+function openBenchModal() {
+  const dlg = $('benchModal');
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function openQuickDropModal() {
+  const dlg = $('quickDropModal');
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function openShortcutsModal() {
+  const dlg = $('shortcutsModal');
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function wireModalBackdropClose(dlg) {
+  if (!dlg) return;
+  dlg.addEventListener('click', (e) => {
+    if (e.target === dlg) dlg.close();
+  });
+}
+
+function loadPastedBuildText(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return toast('Paste RSEngineMC JSON or .mcfunction commands first.');
+  let parsed;
+  if (text.startsWith('{')) {
+    parsed = JSON.parse(text);
+    if (!parsed || !Array.isArray(parsed.blocks)) throw new Error('JSON must contain a "blocks" array.');
+  } else {
+    parsed = parseMcfunctionText(text, 'pasted_build');
+    if (!parsed.blocks.length) throw new Error('No setblock/fill commands found.');
+  }
+  openFresh(parsed);
+  $('quickDropModal')?.close();
+  toast(`Loaded pasted build (${plural(parsed.blocks.length, 'block')})`);
 }
 
 function wireTopbar() {
   for (const btn of document.querySelectorAll('.tool-btn')) btn.onclick = () => setTool(btn.dataset.tool);
   const envButtons = document.querySelectorAll('.env-btn');
+  const envOrder = ['dark', 'daylight', 'minecraft', 'studio'];
+  const setEnvMode = (env) => {
+    state.renderer?.setEnvironment(env);
+    setPressed(envButtons, (b) => b.dataset.env === env);
+    const lbl = $('mobileEnvLabel');
+    if (lbl) lbl.textContent = env[0].toUpperCase() + env.slice(1);
+  };
   for (const btn of envButtons) {
-    btn.onclick = () => {
-      state.renderer?.setEnvironment(btn.dataset.env);
-      setPressed(envButtons, (b) => b === btn);
-    };
+    btn.onclick = () => setEnvMode(btn.dataset.env);
   }
   const lightBtn = $('btnLightOverlay');
   if (lightBtn) lightBtn.onclick = guard(toggleLightOverlayUI);
   $('btnTogglePanel').onclick = () => setPanelVisible(!isSidebarVisible());
+  if ($('btnCloseSidebar')) $('btnCloseSidebar').onclick = () => setPanelVisible(false);
+  if ($('sidebarBackdrop')) $('sidebarBackdrop').onclick = () => setPanelVisible(false);
+
+  if ($('btnTemplates')) $('btnTemplates').onclick = () => openTemplateGallery();
+  if ($('btnBenchModal')) $('btnBenchModal').onclick = () => openBenchModal();
+  if ($('btnThemeToggle')) $('btnThemeToggle').onclick = () => toggleUiTheme();
+  if ($('btnShortcuts')) $('btnShortcuts').onclick = () => openShortcutsModal();
+
+  // Mobile overflow menu ("...") keeping topbar 100% overflow-free on small phones
+  const mobileMore = $('mobileMoreMenu');
+  if (mobileMore) {
+    mobileMore.addEventListener('beforetoggle', (e) => {
+      if (e.newState !== 'open') return;
+      const r = $('btnMobileMore').getBoundingClientRect();
+      mobileMore.style.top = `${r.bottom + 6}px`;
+      mobileMore.style.left = `${Math.max(8, Math.min(r.right - 216, window.innerWidth - 224))}px`;
+    });
+    for (const btn of mobileMore.querySelectorAll('button')) {
+      btn.onclick = guard(async () => {
+        mobileMore.hidePopover();
+        const act = btn.dataset.mobile;
+        if (act === 'templates') openTemplateGallery();
+        else if (act === 'import') openQuickDropModal();
+        else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
+        else if (act === 'export-schem') await exportCurrentCircuit('schem');
+        else if (act === 'export-json') await exportCurrentCircuit('json');
+        else if (act === 'version-cycle') {
+          const sel = $('versionSelect');
+          if (sel && sel.options.length) {
+            sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+            sel.dispatchEvent(new Event('change'));
+          }
+        } else if (act === 'env-cycle') {
+          const idx = envOrder.indexOf(state.renderer?.envMode || 'dark');
+          setEnvMode(envOrder[(idx + 1) % envOrder.length]);
+        } else if (act === 'light-overlay') await toggleLightOverlayUI();
+        else if (act === 'bench') openBenchModal();
+        else if (act === 'theme') toggleUiTheme();
+        else if (act === 'shortcuts') openShortcutsModal();
+      });
+    }
+  }
+
+  // Wire all 4 modals cleanly
+  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal']) {
+    wireModalBackdropClose($(id));
+  }
+  if ($('btnCloseTplGallery')) $('btnCloseTplGallery').onclick = () => $('templateGalleryModal').close();
+  if ($('tplGallerySearch')) {
+    let tgTimer = 0;
+    $('tplGallerySearch').oninput = (e) => {
+      state.tplGalleryQuery = e.target.value || '';
+      clearTimeout(tgTimer);
+      tgTimer = setTimeout(renderTemplateGallery, 50);
+    };
+  }
+  if ($('tplGalleryCats')) {
+    for (const btn of $('tplGalleryCats').querySelectorAll('button')) {
+      btn.onclick = () => {
+        state.tplGalleryCat = btn.dataset.cat;
+        for (const b of $('tplGalleryCats').querySelectorAll('button')) {
+          b.setAttribute('aria-selected', String(b === btn));
+        }
+        renderTemplateGallery();
+      };
+    }
+  }
+
+  if ($('btnCloseBenchModal')) $('btnCloseBenchModal').onclick = () => $('benchModal').close();
+  if ($('btnRunBenchSuite')) $('btnRunBenchSuite').onclick = guard(() => withBusy('btnRunBenchSuite', 'Benchmarking...', runBrowserBenchSuite));
+  if ($('btnCopyBenchMd')) {
+    $('btnCopyBenchMd').onclick = async () => {
+      const rows = state.lastBenchRows;
+      if (!rows?.length) return;
+      const md = [
+        '| Benchmark | Throughput | vs Vanilla 20 TPS | Elapsed |',
+        '|---|---|---|---|',
+        ...rows.map((r) => `| ${r.name} | ${r.rateText} | ${r.vsVanilla} | ${r.elapsedMs.toFixed(2)} ms |`),
+      ].join('\n');
+      try {
+        await navigator.clipboard.writeText(md);
+        toast('Copied benchmark Markdown table');
+      } catch {
+        toast('Clipboard unavailable in this context');
+      }
+    };
+  }
+
+  if ($('btnCloseQuickDrop')) $('btnCloseQuickDrop').onclick = () => $('quickDropModal').close();
+  if ($('btnDropOpenFile')) $('btnDropOpenFile').onclick = () => { $('quickDropModal').close(); $('fileInput').click(); };
+  if ($('btnDropMergeFile')) $('btnDropMergeFile').onclick = () => { $('quickDropModal').close(); $('mergeFileInput').click(); };
+  if ($('btnDropLoadPack')) $('btnDropLoadPack').onclick = () => { $('quickDropModal').close(); $('packFileInput').click(); };
+  if ($('btnQuickPasteLoad')) $('btnQuickPasteLoad').onclick = guard(() => loadPastedBuildText($('quickPasteInput').value));
+
+  if ($('btnCloseShortcuts')) $('btnCloseShortcuts').onclick = () => $('shortcutsModal').close();
 
   $('templateSelect').onchange = guard(() => {
     const val = $('templateSelect').value;
@@ -2788,6 +3174,8 @@ function wireTopbar() {
   });
   $('versionSelect').onchange = guard(() => {
     state.version = $('versionSelect').value;
+    const ml = $('mobileVersionLabel');
+    if (ml) ml.textContent = (VERSION_LABELS[state.version] || state.version).replace(/^Java\s+/, '');
     if (state.circuit) openCircuit(state.circuit, { resetCamera: false });
     toast(`Using ${VERSION_LABELS[state.version] || state.version} rules`);
   });
@@ -2804,6 +3192,7 @@ function wireTopbar() {
       if (btn.dataset.import === 'open') $('fileInput').click();
       else if (btn.dataset.import === 'merge') $('mergeFileInput').click();
       else if (btn.dataset.import === 'pack') $('packFileInput').click();
+      else if (btn.dataset.import === 'paste') openQuickDropModal();
     };
   }
   $('fileInput').onchange = guard(async (e) => {
@@ -2839,7 +3228,7 @@ function wireViewport() {
   renderHotbar();
 
   // Quick-Drop + Instant Sim/Test HUD actions
-  $('btnQuickDrop').onclick = () => $('fileInput').click();
+  $('btnQuickDrop').onclick = () => openQuickDropModal();
   $('btnQuickSim').onclick = guard(togglePlayback);
   $('btnQuickTest').onclick = guard(async () => {
     setPanelVisible(true);
@@ -2851,7 +3240,7 @@ function wireViewport() {
     selectTab($('tabbtn-code'));
   });
 
-  // 1,087-Block Searchable Creative Browser
+  // 1,090-Block Searchable Creative Browser
   $('blockMenu').addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'open') return;
     const r = $('btnMoreBlocks').getBoundingClientRect();
@@ -2859,7 +3248,9 @@ function wireViewport() {
     $('blockMenu').style.bottom = `${window.innerHeight - r.top + 8}px`;
     $('blockMenu').style.left = `${Math.max(12, Math.min(r.right - w, window.innerWidth - w - 12))}px`;
     renderBlockBrowser(true);
-    setTimeout(() => $('blockSearchInput')?.focus(), 20);
+    if (!window.matchMedia('(pointer: coarse)').matches) {
+      setTimeout(() => $('blockSearchInput')?.focus(), 20);
+    }
   });
   let searchTimer = 0;
   $('blockSearchInput').oninput = (e) => {
@@ -2947,6 +3338,7 @@ function wireTimeline() {
       timeline_id: state.timelineId,
       branch_id: Number(e.target.value),
     });
+    rebuildBlockIndex(state.tlState?.blocks);
     ruler.reset();
     renderTimelineState(false);
   });
@@ -3189,19 +3581,28 @@ function wireKeyboard() {
 
   window.addEventListener('keydown', (e) => {
     usedPointer = false;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openTemplateGallery();
+      return;
+    }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
     const el = document.activeElement;
     const inField = !!el?.matches('textarea, select, input[type="text"], input[type="number"]');
+    const openDialog = document.querySelector('dialog[open]');
 
     if (e.key === 'Escape') {
-      if (document.querySelector(':popover-open')) return; // the browser closes it
+      if (openDialog || document.querySelector(':popover-open')) return; // the browser closes it
       if (inField) el.blur();
       else setTool('interact');
       return;
     }
-    if (inField) return;
+    if (inField || openDialog) return;
 
-    if (e.code === 'Space') {
+    if (e.key === '?') {
+      e.preventDefault();
+      openShortcutsModal();
+    } else if (e.code === 'Space') {
       if (el?.matches('button, input[type="checkbox"]')) return; // keyboard focus: Space presses the control
       e.preventDefault();
       e.stopPropagation();
@@ -3210,6 +3611,24 @@ function wireKeyboard() {
       if (el?.matches('input[type="range"], [role="tab"]')) return; // these use the arrows themselves
       e.preventDefault();
       step(e.code === 'ArrowLeft' ? -1 : 1);
+    } else if (e.code === 'KeyI') {
+      e.preventDefault();
+      setTool('interact');
+    } else if (e.code === 'KeyT') {
+      e.preventDefault();
+      setTool('causal');
+    } else if (e.code === 'KeyP') {
+      e.preventDefault();
+      setTool('place');
+    } else if (e.code === 'KeyX') {
+      e.preventDefault();
+      setTool('erase');
+    } else if (e.code === 'KeyF') {
+      e.preventDefault();
+      state.renderer?.frameCircuit(state.tlState?.blocks || []);
+    } else if (e.code === 'KeyL') {
+      e.preventDefault();
+      guard(toggleLightOverlayUI)();
     } else if (e.code === 'KeyR' && state.tool === 'place') {
       e.preventDefault();
       rotatePlaceFacing();
@@ -3233,6 +3652,10 @@ function wireKeyboard() {
 }
 
 function wireUI() {
+  try {
+    const savedTheme = localStorage.getItem('rsenginemc_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') applyUiTheme(savedTheme, false);
+  } catch {}
   wireTopbar();
   wireViewport();
   wireTimeline();
@@ -3254,7 +3677,16 @@ async function boot() {
         if (state.tool === 'place' && !state.manualFacing) updateBuildBanner();
       },
     });
-    window.__rsStudio = { state, traceCausalAt };
+    window.__rsStudio = {
+      state,
+      traceCausalAt,
+      openTemplateGallery,
+      openBenchModal,
+      runBrowserBenchSuite,
+      openQuickDropModal,
+      openShortcutsModal,
+      toggleUiTheme,
+    };
     state.renderer.resize();
 
     // Load full 1,087-block Minecraft catalog + compile rsforge.wasm in parallel!
@@ -3292,6 +3724,7 @@ async function boot() {
 
     // Populate templates with clean readable Minecraft names (Featured + World Logic & Latest 26.1 + Farms & Entities + Create)
     const tpls = state.engine.call('list_templates');
+    state.allTemplates = tpls;
     const worldLogic26 = [
       'creeper_trapdoor_farm',
       'ender_pearl_stasis_chamber',
@@ -3303,9 +3736,33 @@ async function boot() {
       'cobblestone_generator',
       'daylight_sensor_lamp',
       'cactus_auto_farm',
+      'portal_chunk_loader_rollercoaster',
     ];
-    const farms = ['auto_wool_farm', 'iron_golem_farm_killchamber', 'minecart_unloader_station', 'bonemeal_bamboo_farm', 'dropper_item_elevator', 'auto_crafter_iron_blocks'];
-    const featured = ['minecraft_piston_door', 'xor_gate', 'impulsesv_item_sorter', 'shulker_loader_slice', 'cpu_pipeline_32', 'xor_bulky', 'unstackable_sorter', 'copper_bulb_tff', 'sticky_piston_tff', 'tnt_cannon'];
+    const farms = [
+      'auto_wool_farm',
+      'iron_golem_farm_killchamber',
+      'villager_iron_farm',
+      'piglin_bartering_farm',
+      'minecart_unloader_station',
+      'chest_boat_4hopper_unloader',
+      'bonemeal_bamboo_farm',
+      'dropper_item_elevator',
+      'auto_crafter_iron_blocks',
+    ];
+    const featured = [
+      'minecraft_piston_door',
+      'xor_gate',
+      'impulsesv_item_sorter',
+      'shulker_loader_slice',
+      'cpu_pipeline_32',
+      'xor_bulky',
+      'unstackable_sorter',
+      'copper_bulb_tff',
+      'sticky_piston_tff',
+      'tnt_cannon',
+      'flying_machine_2way',
+      'java_tnt_duper',
+    ];
     const worldLogicList = worldLogic26.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const farmList = farms.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const featuredList = featured.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);

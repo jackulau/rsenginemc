@@ -3366,6 +3366,18 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
 const iconCache = new Map();
 const itemIconCache = new Map();
 const miniTexCache = new Map();
+const miniTexIconDeps = new Map(); // miniTexKind -> Set<hotbarKind>
+const miniTexItemDeps = new Map(); // miniTexKind -> Set<itemKey>
+let _activeHotbarRenderKey = null;
+let _activeItemRenderKey = null;
+
+mcAssetState.sourceListeners.add(() => {
+  iconCache.clear();
+  itemIconCache.clear();
+  miniTexCache.clear();
+  miniTexIconDeps.clear();
+  miniTexItemDeps.clear();
+});
 
 let _itemScratchCanvas = null;
 let _itemScratchCtx = null;
@@ -3447,6 +3459,16 @@ function drawIsoSlab(ctx, topTex, sideTex) {
 }
 
 function makeMiniTex(kind) {
+  if (_activeHotbarRenderKey) {
+    let set = miniTexIconDeps.get(kind);
+    if (!set) { set = new Set(); miniTexIconDeps.set(kind, set); }
+    set.add(_activeHotbarRenderKey);
+  }
+  if (_activeItemRenderKey) {
+    let set = miniTexItemDeps.get(kind);
+    if (!set) { set = new Set(); miniTexItemDeps.set(kind, set); }
+    set.add(_activeItemRenderKey);
+  }
   if (miniTexCache.has(kind)) return miniTexCache.get(kind);
   const c = document.createElement('canvas');
   c.width = 16;
@@ -3454,8 +3476,10 @@ function makeMiniTex(kind) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingEnabled = false;
   const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, null, () => {
-    iconCache.clear();
-    itemIconCache.clear();
+    const hDeps = miniTexIconDeps.get(kind);
+    if (hDeps) { for (const k of hDeps) iconCache.delete(k); }
+    const iDeps = miniTexItemDeps.get(kind);
+    if (iDeps) { for (const k of iDeps) itemIconCache.delete(k); }
   });
   if (!appliedSync) {
     drawTextureToCanvas(kind, ctx);
@@ -3483,16 +3507,21 @@ export function renderItemIcon(itemName) {
   if (itemIconCache.has(key)) return itemIconCache.get(key);
 
   const { canvas, ctx } = getItemScratch();
-
-  if (key.includes('shulker') || key.includes('cobble') || key.includes('stone')) {
-    const { canvas: tmp, ctx: tctx } = getItemIsoScratch();
-    const texKey = key.includes('shulker') ? 'shulker_box' : (key.includes('cobble') ? 'cobblestone' : 'smooth_stone');
-    const topKey = key.includes('shulker') ? 'shulker_top' : texKey;
-    drawIsoCube(tctx, makeMiniTex(topKey), makeMiniTex(texKey), makeMiniTex(texKey));
-    ctx.drawImage(tmp, 0, 0, 32, 32);
-  } else {
-    const sprite = makeMiniTex(`item_${key}`);
-    ctx.drawImage(sprite, 0, 0, 32, 32);
+  const prevItemKey = _activeItemRenderKey;
+  _activeItemRenderKey = key;
+  try {
+    if (key.includes('shulker') || key.includes('cobble') || key.includes('stone')) {
+      const { canvas: tmp, ctx: tctx } = getItemIsoScratch();
+      const texKey = key.includes('shulker') ? 'shulker_box' : (key.includes('cobble') ? 'cobblestone' : 'smooth_stone');
+      const topKey = key.includes('shulker') ? 'shulker_top' : texKey;
+      drawIsoCube(tctx, makeMiniTex(topKey), makeMiniTex(texKey), makeMiniTex(texKey));
+      ctx.drawImage(tmp, 0, 0, 32, 32);
+    } else {
+      const sprite = makeMiniTex(`item_${key}`);
+      ctx.drawImage(sprite, 0, 0, 32, 32);
+    }
+  } finally {
+    _activeItemRenderKey = prevItemKey;
   }
 
   const url = canvas.toDataURL('image/png');
@@ -3506,100 +3535,104 @@ export function renderItemIcon(itemName) {
 export function renderHotbarIcon(kind) {
   if (iconCache.has(kind)) return iconCache.get(kind);
   const { canvas, ctx } = getHotbarScratch();
+  const prevHotbarKey = _activeHotbarRenderKey;
+  _activeHotbarRenderKey = kind;
+  try {
+    const catEntry = mcAssetState.catalogById.get(kind);
 
-  const catEntry = mcAssetState.catalogById.get(kind);
-
-  if (kind === 'dust' || kind === 'redstone_wire') {
-    ctx.drawImage(makeMiniTex('item_redstone'), 0, 0, 48, 48);
-  } else if (kind === 'torch' || kind === 'redstone_torch') {
-    const t = makeMiniTex('redstone_torch');
-    if (hasOfficialAssets()) {
-      ctx.drawImage(t, 0, 0, 48, 48);
-    } else {
+    if (kind === 'dust' || kind === 'redstone_wire') {
+      ctx.drawImage(makeMiniTex('item_redstone'), 0, 0, 48, 48);
+    } else if (kind === 'torch' || kind === 'redstone_torch') {
+      const t = makeMiniTex('redstone_torch');
+      if (hasOfficialAssets()) {
+        ctx.drawImage(t, 0, 0, 48, 48);
+      } else {
+        const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+        p(7, 6, 2, 8, '#7a5229'); p(8, 6, 1, 8, '#5c3c1c');
+        p(6, 3, 4, 4, '#c81610'); p(7, 4, 2, 2, '#ff7a6b');
+      }
+    } else if (kind === 'lever') {
+      if (hasOfficialAssets()) {
+        ctx.drawImage(makeMiniTex('lever'), 0, 0, 48, 48);
+      } else {
+        const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
+        p(5, 11, 6, 3, '#78787c'); p(6, 11, 4, 1, '#9c9ca0');
+        p(7, 4, 2, 8, '#8a5f32'); p(7, 4, 2, 2, '#b07b42');
+      }
+    } else if (kind === 'button' || kind.endsWith('_button')) {
+      const [top] = resolveCatalogFaceKeys(kind === 'button' ? 'stone' : kind);
+      const t = makeMiniTex(top);
+      ctx.drawImage(t, 0, 0, 16, 16, 10, 17, 28, 14);
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(10, 17, 28, 14);
+    } else if (kind === 'repeater' || kind === 'comparator') {
+      const top = makeMiniTex(kind === 'repeater' ? 'repeater_top_on' : 'comparator_top_on');
+      const side = makeMiniTex('diode_side');
+      ctx.save();
+      const s = 1.08;
+      ctx.save(); ctx.transform(s, 0.5 * s, -s, 0.5 * s, 24, 17); ctx.drawImage(top, 0, 0, 16, 16); ctx.restore();
+      ctx.save(); ctx.transform(s, 0.5 * s, 0, 0.25 * s, 24 - 16 * s, 17 + 8 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+      ctx.save(); ctx.transform(s, -0.5 * s, 0, 0.25 * s, 24, 17 + 16 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
+      const drawPeg = (x, y, lit) => {
+        ctx.fillStyle = '#6c4924'; ctx.fillRect(x, y, 4, 9);
+        ctx.fillStyle = lit ? '#d91a12' : '#52120f'; ctx.fillRect(x - 1, y - 3, 6, 4);
+        if (lit) { ctx.fillStyle = '#ff9688'; ctx.fillRect(x + 1, y - 2, 2, 2); }
+      };
+      if (kind === 'repeater') { drawPeg(16, 20, true); drawPeg(28, 14, true); }
+      else { drawPeg(15, 22, true); drawPeg(22, 25, true); drawPeg(29, 16, true); }
+      ctx.restore();
+    } else if (kind === 'piston') {
+      drawIsoCube(ctx, makeMiniTex('piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
+    } else if (kind === 'sticky_piston') {
+      drawIsoCube(ctx, makeMiniTex('sticky_piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
+    } else if (kind === 'observer') {
+      drawIsoCube(ctx, makeMiniTex('observer_top_icon'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
+    } else if (kind === 'lamp' || kind === 'redstone_lamp') {
+      drawIsoCube(ctx, makeMiniTex('lamp_on'), makeMiniTex('lamp_on'), makeMiniTex('lamp_on'));
+    } else if (kind === 'copper_bulb') {
+      drawIsoCube(ctx, makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'));
+    } else if (kind === 'barrel') {
+      drawIsoCube(ctx, makeMiniTex('barrel_top'), makeMiniTex('barrel'), makeMiniTex('barrel'));
+    } else if (kind === 'chest' || kind === 'trapped_chest') {
+      const pfx = kind === 'trapped_chest' ? 'trapped_chest' : 'chest';
+      drawIsoCube(ctx, makeMiniTex(`${pfx}_top`), makeMiniTex(kind === 'chest' ? 'chest' : `${pfx}_front`), makeMiniTex(`${pfx}_side`));
+    } else if (kind === 'copper_chest') {
+      drawIsoCube(ctx, makeMiniTex('copper_chest_top'), makeMiniTex('copper_chest_front'), makeMiniTex('copper_chest_side'));
+    } else if (kind === 'shelf') {
+      drawIsoCube(ctx, makeMiniTex('shelf_top'), makeMiniTex('shelf_front'), makeMiniTex('shelf_side'));
+    } else if (kind === 'ender_chest') {
+      drawIsoCube(ctx, makeMiniTex('ender_chest_top'), makeMiniTex('ender_chest'), makeMiniTex('ender_chest_side'));
+    } else if (kind === 'shulker_box') {
+      drawIsoCube(ctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_side'), makeMiniTex('shulker_side'));
+    } else if (kind.endsWith('_shulker_box')) {
+      const col = kind.slice(0, -'_shulker_box'.length);
+      drawIsoCube(ctx, makeMiniTex(`shulker_${col}_top`), makeMiniTex(`shulker_${col}_side`), makeMiniTex(`shulker_${col}_side`));
+    } else if (kind === 'chiseled_bookshelf') {
+      drawIsoCube(ctx, makeMiniTex('chiseled_bookshelf_top'), makeMiniTex('chiseled_bookshelf_occupied'), makeMiniTex('chiseled_bookshelf_side'));
+    } else if (kind === 'lectern') {
       const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-      p(7, 6, 2, 8, '#7a5229'); p(8, 6, 1, 8, '#5c3c1c');
-      p(6, 3, 4, 4, '#c81610'); p(7, 4, 2, 2, '#ff7a6b');
-    }
-  } else if (kind === 'lever') {
-    if (hasOfficialAssets()) {
-      ctx.drawImage(makeMiniTex('lever'), 0, 0, 48, 48);
-    } else {
+      p(2, 12, 12, 2, '#9a7442'); p(2, 14, 12, 1, '#684b26');
+      p(5, 6, 6, 6, '#876335'); p(5, 6, 2, 6, '#6e4f28');
+      p(2, 3, 12, 3, '#b89056'); p(3, 2, 10, 2, '#cca468');
+      p(4, 2, 8, 2, '#96281c'); p(5, 2, 6, 1, '#f0e6d2');
+    } else if (kind === 'hopper') {
       const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-      p(5, 11, 6, 3, '#78787c'); p(6, 11, 4, 1, '#9c9ca0');
-      p(7, 4, 2, 8, '#8a5f32'); p(7, 4, 2, 2, '#b07b42');
+      p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');
+      p(4, 7, 8, 3, '#4c4e56'); p(6, 10, 4, 3, '#404248'); p(2, 3, 12, 1, '#787b84');
+    } else if (kind === 'top_slab' || catEntry?.shape === 'slab') {
+      const [top, side] = resolveCatalogFaceKeys(kind === 'top_slab' ? 'smooth_stone' : kind);
+      drawIsoSlab(ctx, makeMiniTex(top), makeMiniTex(side));
+    } else if (catEntry && ['cross', 'torch', 'lantern', 'chain', 'rod', 'rail', 'pane', 'door', 'candle', 'pot'].includes(catEntry.shape)) {
+      const [texKey] = resolveCatalogFaceKeys(kind);
+      ctx.drawImage(makeMiniTex(texKey), 4, 4, 40, 40);
+    } else if (catEntry) {
+      const [topK, leftK, rightK] = resolveCatalogFaceKeys(kind);
+      drawIsoCube(ctx, makeMiniTex(topK), makeMiniTex(leftK), makeMiniTex(rightK));
+    } else {
+      const tex = makeMiniTex(kind);
+      drawIsoCube(ctx, tex, tex, tex);
     }
-  } else if (kind === 'button' || kind.endsWith('_button')) {
-    const [top] = resolveCatalogFaceKeys(kind === 'button' ? 'stone' : kind);
-    const t = makeMiniTex(top);
-    ctx.drawImage(t, 0, 0, 16, 16, 10, 17, 28, 14);
-    ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(10, 17, 28, 14);
-  } else if (kind === 'repeater' || kind === 'comparator') {
-    const top = makeMiniTex(kind === 'repeater' ? 'repeater_top_on' : 'comparator_top_on');
-    const side = makeMiniTex('diode_side');
-    ctx.save();
-    const s = 1.08;
-    ctx.save(); ctx.transform(s, 0.5 * s, -s, 0.5 * s, 24, 17); ctx.drawImage(top, 0, 0, 16, 16); ctx.restore();
-    ctx.save(); ctx.transform(s, 0.5 * s, 0, 0.25 * s, 24 - 16 * s, 17 + 8 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
-    ctx.save(); ctx.transform(s, -0.5 * s, 0, 0.25 * s, 24, 17 + 16 * s); ctx.drawImage(side, 0, 0, 16, 16); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 0, 16, 16); ctx.restore();
-    const drawPeg = (x, y, lit) => {
-      ctx.fillStyle = '#6c4924'; ctx.fillRect(x, y, 4, 9);
-      ctx.fillStyle = lit ? '#d91a12' : '#52120f'; ctx.fillRect(x - 1, y - 3, 6, 4);
-      if (lit) { ctx.fillStyle = '#ff9688'; ctx.fillRect(x + 1, y - 2, 2, 2); }
-    };
-    if (kind === 'repeater') { drawPeg(16, 20, true); drawPeg(28, 14, true); }
-    else { drawPeg(15, 22, true); drawPeg(22, 25, true); drawPeg(29, 16, true); }
-    ctx.restore();
-  } else if (kind === 'piston') {
-    drawIsoCube(ctx, makeMiniTex('piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
-  } else if (kind === 'sticky_piston') {
-    drawIsoCube(ctx, makeMiniTex('sticky_piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
-  } else if (kind === 'observer') {
-    drawIsoCube(ctx, makeMiniTex('observer_top_icon'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
-  } else if (kind === 'lamp' || kind === 'redstone_lamp') {
-    drawIsoCube(ctx, makeMiniTex('lamp_on'), makeMiniTex('lamp_on'), makeMiniTex('lamp_on'));
-  } else if (kind === 'copper_bulb') {
-    drawIsoCube(ctx, makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'), makeMiniTex('copper_bulb_on'));
-  } else if (kind === 'barrel') {
-    drawIsoCube(ctx, makeMiniTex('barrel_top'), makeMiniTex('barrel'), makeMiniTex('barrel'));
-  } else if (kind === 'chest' || kind === 'trapped_chest') {
-    const pfx = kind === 'trapped_chest' ? 'trapped_chest' : 'chest';
-    drawIsoCube(ctx, makeMiniTex(`${pfx}_top`), makeMiniTex(kind === 'chest' ? 'chest' : `${pfx}_front`), makeMiniTex(`${pfx}_side`));
-  } else if (kind === 'copper_chest') {
-    drawIsoCube(ctx, makeMiniTex('copper_chest_top'), makeMiniTex('copper_chest_front'), makeMiniTex('copper_chest_side'));
-  } else if (kind === 'shelf') {
-    drawIsoCube(ctx, makeMiniTex('shelf_top'), makeMiniTex('shelf_front'), makeMiniTex('shelf_side'));
-  } else if (kind === 'ender_chest') {
-    drawIsoCube(ctx, makeMiniTex('ender_chest_top'), makeMiniTex('ender_chest'), makeMiniTex('ender_chest_side'));
-  } else if (kind === 'shulker_box') {
-    drawIsoCube(ctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_side'), makeMiniTex('shulker_side'));
-  } else if (kind.endsWith('_shulker_box')) {
-    const col = kind.slice(0, -'_shulker_box'.length);
-    drawIsoCube(ctx, makeMiniTex(`shulker_${col}_top`), makeMiniTex(`shulker_${col}_side`), makeMiniTex(`shulker_${col}_side`));
-  } else if (kind === 'chiseled_bookshelf') {
-    drawIsoCube(ctx, makeMiniTex('chiseled_bookshelf_top'), makeMiniTex('chiseled_bookshelf_occupied'), makeMiniTex('chiseled_bookshelf_side'));
-  } else if (kind === 'lectern') {
-    // Crisp miniature oak lectern silhouette with slanted desk & book
-    const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-    p(2, 12, 12, 2, '#9a7442'); p(2, 14, 12, 1, '#684b26');
-    p(5, 6, 6, 6, '#876335'); p(5, 6, 2, 6, '#6e4f28');
-    p(2, 3, 12, 3, '#b89056'); p(3, 2, 10, 2, '#cca468');
-    p(4, 2, 8, 2, '#96281c'); p(5, 2, 6, 1, '#f0e6d2');
-  } else if (kind === 'hopper') {
-    const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
-    p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');
-    p(4, 7, 8, 3, '#4c4e56'); p(6, 10, 4, 3, '#404248'); p(2, 3, 12, 1, '#787b84');
-  } else if (kind === 'top_slab' || catEntry?.shape === 'slab') {
-    const [top, side] = resolveCatalogFaceKeys(kind === 'top_slab' ? 'smooth_stone' : kind);
-    drawIsoSlab(ctx, makeMiniTex(top), makeMiniTex(side));
-  } else if (catEntry && ['cross', 'torch', 'lantern', 'chain', 'rod', 'rail', 'pane', 'door', 'candle', 'pot'].includes(catEntry.shape)) {
-    const [texKey] = resolveCatalogFaceKeys(kind);
-    ctx.drawImage(makeMiniTex(texKey), 4, 4, 40, 40);
-  } else if (catEntry) {
-    const [topK, leftK, rightK] = resolveCatalogFaceKeys(kind);
-    drawIsoCube(ctx, makeMiniTex(topK), makeMiniTex(leftK), makeMiniTex(rightK));
-  } else {
-    const tex = makeMiniTex(kind);
-    drawIsoCube(ctx, tex, tex, tex);
+  } finally {
+    _activeHotbarRenderKey = prevHotbarKey;
   }
 
   const url = canvas.toDataURL('image/png');

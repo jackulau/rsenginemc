@@ -152,6 +152,43 @@ impl Timeline {
         }
     }
 
+    #[inline]
+    fn sync_active_branch_max_gt(&mut self) {
+        if let Some(br) = self.branches.get_mut(self.active_branch) {
+            br.max_gt = self.max_gt;
+        }
+    }
+
+    fn store_keyframe(&mut self, gt: u64, sim: &Simulator) {
+        if self.keyframes.contains_key(&gt) {
+            return;
+        }
+        let mut kf = sim.clone();
+        kf.record_trace = false;
+        kf.trace.clear();
+        // Prevent O(T^2) memory growth by stripping historical event logs from cached keyframes!
+        kf.events.clear();
+        self.keyframes.insert(gt, kf);
+        // Cap cached keyframes at <= 128 by thinning older intermediate keyframes (always keep 0 and most recent 32)
+        if self.keyframes.len() > 128 {
+            let keys: Vec<u64> = self.keyframes.keys().copied().collect();
+            let protect_after = keys.len().saturating_sub(32);
+            let mut removed = 0usize;
+            for (idx, &k) in keys.iter().enumerate() {
+                if k == 0 || idx >= protect_after {
+                    continue;
+                }
+                if idx % 2 == 1 {
+                    self.keyframes.remove(&k);
+                    removed += 1;
+                    if self.keyframes.len() <= 96 || removed >= 32 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Advance `n` game ticks from `current_gt`, replaying any scheduled actions at each tick
     /// and caching sparse keyframes every `keyframe_interval` ticks.
     pub fn step(&mut self, n: u64) {
@@ -169,13 +206,59 @@ impl Timeline {
             if self.current_gt % self.keyframe_interval == 0
                 && !self.keyframes.contains_key(&self.current_gt)
             {
-                let mut kf = self.sim.clone();
-                kf.record_trace = false;
-                kf.trace.clear();
-                self.keyframes.insert(self.current_gt, kf);
+                let gt = self.current_gt;
+                let sim_snap = self.sim.clone();
+                self.store_keyframe(gt, &sim_snap);
             }
         }
-        self.sync_active_branch_meta();
+        // Keep active sim event log bounded during very long interactive playback sessions
+        if self.sim.events.len() > 4096 {
+            let excess = self.sim.events.len() - 2048;
+            self.sim.events.drain(0..excess);
+        }
+        self.sync_active_branch_max_gt();
+    }
+
+    /// Advance `n` game ticks and return ONLY the modified blocks `(changed_blocks, removed_positions)`
+    /// so Studio WebGL playback avoids full-scene JSON serialization on every frame!
+    pub fn step_delta(&mut self, n: u64) -> (Vec<(Pos, Block)>, Vec<Pos>) {
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let has_future_act = self
+            .input_log
+            .range((self.current_gt + 1)..=(self.current_gt + n))
+            .next()
+            .is_some();
+        if !has_future_act
+            && self.sim.is_quiescent()
+            && !self.sim.has_fluids
+            && !self.sim.has_falling
+            && !self.sim.has_hoppers
+            && !self.sim.has_furnaces
+            && !self.sim.has_random_tickables
+            && !self.sim.has_daylight_detectors
+            && self.sim.entities.is_empty()
+            && self.sim.chunk_tickets.is_empty()
+        {
+            self.step(n);
+            return (Vec::new(), Vec::new());
+        }
+        let prev_blocks = self.sim.blocks.clone();
+        self.step(n);
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        for (&pos, blk) in &self.sim.blocks {
+            if prev_blocks.get(&pos) != Some(blk) {
+                changed.push((pos, blk.clone()));
+            }
+        }
+        for &pos in prev_blocks.keys() {
+            if !self.sim.blocks.contains_key(&pos) {
+                removed.push(pos);
+            }
+        }
+        (changed, removed)
     }
 
     /// Deterministically jump backward or forward to `target_gt` with zero drift!
@@ -215,10 +298,7 @@ impl Timeline {
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                let mut kf = sim.clone();
-                kf.record_trace = false;
-                kf.trace.clear();
-                self.keyframes.insert(cur, kf);
+                self.store_keyframe(cur, &sim);
             }
         }
         self.sim = sim;
@@ -226,7 +306,7 @@ impl Timeline {
         if target_gt > self.max_gt {
             self.max_gt = target_gt;
         }
-        self.sync_active_branch_meta();
+        self.sync_active_branch_max_gt();
     }
 
     /// Inject an input/block edit at `target_gt`.
@@ -273,10 +353,9 @@ impl Timeline {
         Self::apply_action(&mut self.sim, &action);
         // Update keyframe if we happened to land on a keyframe boundary
         if target_gt > 0 && target_gt % self.keyframe_interval == 0 {
-            let mut kf = self.sim.clone();
-            kf.record_trace = false;
-            kf.trace.clear();
-            self.keyframes.insert(target_gt, kf);
+            self.keyframes.remove(&target_gt);
+            let sim_snap = self.sim.clone();
+            self.store_keyframe(target_gt, &sim_snap);
         }
         self.sync_active_branch_meta();
         self.active_branch
@@ -329,10 +408,7 @@ impl Timeline {
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                let mut kf = sim.clone();
-                kf.record_trace = false;
-                kf.trace.clear();
-                self.keyframes.insert(cur, kf);
+                self.store_keyframe(cur, &sim);
             }
         }
         self.sim = sim;

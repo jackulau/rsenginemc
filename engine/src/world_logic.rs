@@ -922,6 +922,7 @@ pub fn compute_light_grid_with_water_opacity(
 
     let stride_z = size_x;
     let stride_y = size_x * size_z;
+    let mut has_block_emitters = false;
 
     // Step 1: Populate opacity, heightmap, and initial block-light emitters
     for (&p, blk) in blocks {
@@ -949,6 +950,7 @@ pub fn compute_light_grid_with_water_opacity(
         if emit > 0 {
             block_light[idx] = emit;
             if emit > 1 {
+                has_block_emitters = true;
                 buckets[emit as usize].push(LightNode {
                     idx: idx as u32,
                     x: dx as u16,
@@ -959,12 +961,15 @@ pub fn compute_light_grid_with_water_opacity(
         }
     }
 
-    // Step 2: Block-light multi-source BFS
-    run_light_bfs(&mut block_light, &opacity, &mut buckets, size_x, size_y, size_z);
+    // Step 2: Block-light multi-source BFS (skipped completely when no emitters exist!)
+    if has_block_emitters {
+        run_light_bfs(&mut block_light, &opacity, &mut buckets, size_x, size_y, size_z);
+    }
 
     // Step 3: Sky-light vertical column trace + frontier-only 3D BFS flood
-    // Only seeds cells adjacent to a strictly dimmer transparent neighbor (skips ~80% of open-sky cells!).
+    // Tracks per-column lowest open-sky `dy` so fully-open sky layers above the roof are skipped!
     if has_sky_light {
+        let mut any_dark_cell = false;
         for dz in 0..size_z {
             for dx in 0..size_x {
                 let mut sky: u8 = 15;
@@ -972,57 +977,68 @@ pub fn compute_light_grid_with_water_opacity(
                     let y = min.y + dy as i32;
                     if let Some(fy) = env.light_floor_y {
                         if y < fy {
+                            any_dark_cell = true;
                             break;
                         }
                     }
                     let idx = dy * stride_y + dz * stride_z + dx;
                     let op = opacity[idx];
                     if op >= 15 {
+                        any_dark_cell = true;
                         break;
                     }
                     if op > 0 {
                         sky = sky.saturating_sub(op);
+                        any_dark_cell = true;
                     }
                     if sky == 0 {
+                        any_dark_cell = true;
                         break;
                     }
                     sky_light[idx] = sky;
                 }
             }
         }
-        let max_x = size_x - 1;
-        let max_y = size_y - 1;
-        let max_z = size_z - 1;
-        for dy in 0..size_y {
-            let y_off = dy * stride_y;
-            for dz in 0..size_z {
-                let row_off = y_off + dz * stride_z;
-                for dx in 0..size_x {
-                    let idx = row_off + dx;
-                    let s = sky_light[idx];
-                    if s <= 1 {
-                        continue;
-                    }
-                    let need = s - 1;
-                    let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                        || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                        || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                        || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                        || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                        || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
-                    if is_frontier {
-                        buckets[s as usize].push(LightNode {
-                            idx: idx as u32,
-                            x: dx as u16,
-                            y: dy as u16,
-                            z: dz as u16,
-                        });
+        if any_dark_cell {
+            let max_x = size_x - 1;
+            let max_y = size_y - 1;
+            let max_z = size_z - 1;
+            let scan_top_dy = ((bmax.y - min.y + 1) as usize).min(max_y);
+            let mut has_sky_frontier = false;
+            for dy in 0..=scan_top_dy {
+                let y_off = dy * stride_y;
+                for dz in 0..size_z {
+                    let row_off = y_off + dz * stride_z;
+                    for dx in 0..size_x {
+                        let idx = row_off + dx;
+                        let s = sky_light[idx];
+                        if s <= 1 {
+                            continue;
+                        }
+                        let need = s - 1;
+                        let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                            || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                            || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                            || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                            || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                            || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                        if is_frontier {
+                            has_sky_frontier = true;
+                            buckets[s as usize].push(LightNode {
+                                idx: idx as u32,
+                                x: dx as u16,
+                                y: dy as u16,
+                                z: dz as u16,
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        run_light_bfs(&mut sky_light, &opacity, &mut buckets, size_x, size_y, size_z);
+            if has_sky_frontier {
+                run_light_bfs(&mut sky_light, &opacity, &mut buckets, size_x, size_y, size_z);
+            }
+        }
     }
 
     LightGrid {
@@ -1160,8 +1176,10 @@ pub fn is_spawnable_surface(block: &Block) -> bool {
         | Block::NoteBlock { .. }
         | Block::Tnt => true,
 
-        Block::Lamp { lit } => !*lit,
-        Block::CopperBulb { lit, .. } => !*lit,
+        // Exact Mojang rule: lit Redstone Lamps & Copper Bulbs are STILL full spawnable surfaces
+        // (Slimes / Magma Cubes ignore light; light-sensitive hostiles are excluded by block_light > 0!)
+        Block::Lamp { .. } => true,
+        Block::CopperBulb { .. } => true,
 
         Block::Container { kind, .. } => matches!(
             kind,
@@ -1270,9 +1288,7 @@ pub fn is_spawnable_surface(block: &Block) -> bool {
             {
                 return false;
             }
-            (*flags & MC_FLAG_STURDY_TOP) != 0
-                && (*flags & MC_FLAG_TRANSPARENT) == 0
-                && block_light_emission(block) < 14
+            (*flags & MC_FLAG_STURDY_TOP) != 0 && (*flags & MC_FLAG_TRANSPARENT) == 0
         }
     }
 }
@@ -1503,6 +1519,29 @@ pub fn spawn_classes_at(
                 }
                 if clearance >= 2.9 {
                     classes.push("enderman".to_string());
+                }
+                // Hoglin (Crimson Forest / Nether, 3x2x3 footprint)
+                if clearance >= 1.4 && !spider_blocked
+                    && matches!(below, Block::Custom { id, .. } if matches!(clean_id(id), "crimson_nylium" | "netherrack"))
+                {
+                    classes.push("hoglin".to_string());
+                }
+            }
+            // Ghast (5x4x5 open Nether footprint, any light level!)
+            if !magma && clearance >= 4.0 && !spider_blocked {
+                let mut ghast_ok = true;
+                'ghast: for dy in 0..4 {
+                    for dx in -2..=2 {
+                        for dz in -2..=2 {
+                            if !is_non_spawn_blocking_space(blocks.get(&pos.add(dx, dy, dz))) {
+                                ghast_ok = false;
+                                break 'ghast;
+                            }
+                        }
+                    }
+                }
+                if ghast_ok {
+                    classes.push("ghast".to_string());
                 }
             }
         }

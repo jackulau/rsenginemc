@@ -142,6 +142,13 @@ impl RpcState {
                 tl.step(ticks);
                 Ok(timeline_state_to_json(tl))
             })(),
+            "timeline_step_delta" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(1);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (changed_blocks, removed_positions) = tl.step_delta(ticks);
+                Ok(timeline_delta_to_json(tl, &changed_blocks, &removed_positions))
+            })(),
             "timeline_seek" => (|| -> Result<Json, String> {
                 let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
                 let gt = params.get("gt").and_then(Json::as_u64).ok_or("missing gt")?;
@@ -262,6 +269,40 @@ impl RpcState {
                 o.insert("outputs", map_u8_to_json(&jsim.read_outputs()));
                 Ok(o)
             })(),
+            "jit_bench_active" => (|| -> Result<Json, String> {
+                let jid = params.get("jit_id").and_then(Json::as_u64).ok_or("missing jit_id")?;
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(200_000);
+                let jsim = self.jit_sessions.get_mut(&jid).ok_or("unknown jit_id")?;
+                let checksum = jsim.bench_active_toggle(ticks);
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(jsim.gt as f64));
+                o.insert("ticks", Json::Num(ticks as f64));
+                o.insert("checksum", Json::Num((checksum & 0x001F_FFFF_FFFF_FFFF) as f64));
+                o.insert("outputs", map_u8_to_json(&jsim.read_outputs()));
+                Ok(o)
+            })(),
+            "voxel_bench_active" => (|| -> Result<Json, String> {
+                let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+                let ver = params
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .and_then(MinecraftVersion::from_str)
+                    .unwrap_or(c.version);
+                let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(2_000);
+                let mut vsim = Simulator::from_circuit_version(&c, ver);
+                let has_in0 = !c.inputs.is_empty();
+                for t in 0..ticks {
+                    if has_in0 && (t & 7) == 0 {
+                        vsim.set_input_idx(0, ((t >> 3) & 1) as u8);
+                    }
+                    vsim.step_tick();
+                }
+                let mut o = Json::obj();
+                o.insert("gt", Json::Num(vsim.gt as f64));
+                o.insert("ticks", Json::Num(ticks as f64));
+                o.insert("outputs", map_u8_to_json(&vsim.read_outputs()));
+                Ok(o)
+            })(),
             "jit_close" => (|| -> Result<Json, String> {
                 let jid = params.get("jit_id").and_then(Json::as_u64).ok_or("missing jit_id")?;
                 self.jit_sessions.remove(&jid);
@@ -348,13 +389,17 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                 "features",
                 Json::Arr(vec![
                     Json::Str("time_travel".into()),
+                    Json::Str("delta_timeline".into()),
                     Json::Str("causal_backtrace".into()),
                     Json::Str("compiled_jit".into()),
+                    Json::Str("direct_flat16_dag".into()),
                     Json::Str("parallel_trials".into()),
                     Json::Str("storage_tech".into()),
                     Json::Str("farm_entities".into()),
+                    Json::Str("world_logic".into()),
                     Json::Str("auto_crafter".into()),
                     Json::Str("build_to_code".into()),
+                    Json::Str("bench".into()),
                     Json::Str("wasm".into()),
                 ]),
             );
@@ -684,8 +729,16 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             o.insert("total_trials", Json::Num(total as f64));
             Ok(o)
         }
+        "bench" => {
+            let quick = params.get("quick").and_then(Json::as_bool).unwrap_or(false);
+            let filter = params.get("filter").and_then(Json::as_str);
+            Ok(run_native_bench_json(quick, filter))
+        }
         "verify_physics" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let schedule = parse_schedule(params.get("schedule"))?;
             let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(120);
             let assertions = parse_physics_assertions(params.get("assertions"))?;
@@ -753,7 +806,10 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             Ok(o)
         }
         "verify_symbolic_sat" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let spec = params.get("spec").and_then(Json::as_str).ok_or("missing 'spec'")?;
             let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
             let rep = verify_symbolic_sat(&c, spec, settle_ticks);
@@ -785,7 +841,10 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             Ok(o)
         }
         "verify_fsm" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let fsm_j = params.get("fsm").ok_or("missing 'fsm'")?;
             let fsm = parse_fsm_spec(fsm_j)?;
             let max_states = params.get("max_states").and_then(Json::as_u64).unwrap_or(256) as usize;
@@ -809,7 +868,10 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             Ok(o)
         }
         "verify_temporal" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let schedule = parse_schedule(params.get("schedule"))?;
             let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(60);
             let props = parse_temporal_props(params.get("properties"))?;
@@ -839,7 +901,10 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             Ok(o)
         }
         "verify_hazards" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let settle_ticks = params.get("settle_ticks").and_then(Json::as_u64).unwrap_or_else(|| default_settle_ticks(&c));
             let all_pairs = params.get("all_pairs").and_then(Json::as_bool).unwrap_or(false);
             let rep = verify_hazards(&c, settle_ticks, all_pairs);
@@ -872,7 +937,10 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             Ok(o)
         }
         "verify_tileable" => {
-            let c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            let mut c = circuit_from_json(params.get("circuit").ok_or("missing 'circuit'")?)?;
+            if let Some(v) = params.get("version").and_then(Json::as_str).and_then(MinecraftVersion::from_str) {
+                c.version = v;
+            }
             let stride = match params.get("stride").and_then(Json::as_arr) {
                 Some(a) if a.len() == 3 => (
                     a[0].as_i64().unwrap_or(0) as i32,
@@ -1022,6 +1090,385 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
         }
         other => Err(format!("unknown method '{}'", other)),
     }
+}
+
+fn timeline_delta_to_json(
+    tl: &Timeline,
+    changed_blocks: &[(Pos, Block)],
+    removed_positions: &[Pos],
+) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(tl.current_gt as f64));
+    o.insert("max_gt", Json::Num(tl.max_gt as f64));
+    o.insert("active_branch", Json::Num(tl.active_branch as f64));
+    o.insert("keyframe_count", Json::Num(tl.keyframes.len() as f64));
+    o.insert("version", Json::Str(tl.version.as_str().into()));
+    o.insert("quiescent", Json::Bool(tl.sim.is_quiescent()));
+    o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
+    o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
+    o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
+    o.insert("delta", Json::Bool(true));
+
+    let mut ch = Vec::with_capacity(changed_blocks.len());
+    for (pos, blk) in changed_blocks {
+        let mut b = block_to_json(blk);
+        b.insert("pos", pos_to_json(*pos));
+        ch.push(b);
+    }
+    o.insert("changed_blocks", Json::Arr(ch));
+    o.insert(
+        "removed_positions",
+        Json::Arr(removed_positions.iter().map(|&p| pos_to_json(p)).collect()),
+    );
+    o.insert(
+        "entities",
+        Json::Arr(tl.sim.entities.iter().map(entity_to_json).collect()),
+    );
+    let invs: Vec<Json> = tl
+        .sim
+        .inventories
+        .iter()
+        .map(|(&pos, inv)| {
+            let mut io = inventory_to_json(inv);
+            io.insert("pos", pos_to_json(pos));
+            io
+        })
+        .collect();
+    o.insert("inventories", Json::Arr(invs));
+    o.insert(
+        "branches",
+        Json::Arr(
+            tl.branches
+                .iter()
+                .map(|b| {
+                    let mut bo = Json::obj();
+                    bo.insert("id", Json::Num(b.id as f64));
+                    bo.insert("name", Json::Str(b.name.clone()));
+                    bo.insert("forked_from", Json::Num(b.forked_from_branch as f64));
+                    bo.insert("forked_at_gt", Json::Num(b.forked_at_gt as f64));
+                    bo.insert("max_gt", Json::Num(b.max_gt as f64));
+                    bo
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "edit_ticks",
+        Json::Arr(tl.input_log.keys().map(|&k| Json::Num(k as f64)).collect()),
+    );
+    o
+}
+
+/// Shared structured benchmark suite used identically by `rsforge bench`, JSON-RPC `bench`,
+/// Python SDK `rsforge.bench`, and MCP `rs.bench.run`!
+pub fn run_native_bench_json(quick: bool, filter: Option<&str>) -> Json {
+    let matches_filter = |name: &str| -> bool {
+        match filter {
+            None | Some("") => true,
+            Some(pat) => name.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()),
+        }
+    };
+    let mut metrics = Vec::<Json>::new();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = || std::time::Instant::now();
+
+    let push_metric = |metrics: &mut Vec<Json>,
+                       name: &str,
+                       category: &str,
+                       value: f64,
+                       unit: &str,
+                       elapsed_ms: f64,
+                       detail: String| {
+        let mut m = Json::obj();
+        m.insert("name", Json::Str(name.into()));
+        m.insert("category", Json::Str(category.into()));
+        m.insert("value", Json::Num(value));
+        m.insert("unit", Json::Str(unit.into()));
+        m.insert("elapsed_ms", Json::Num(elapsed_ms));
+        m.insert("detail", Json::Str(detail));
+        metrics.push(m);
+    };
+
+    // 1. Exhaustive XOR truth-table verification
+    if matches_filter("xor_verify") {
+        let xor = get_template("xor_gate").unwrap();
+        let vecs = build_vectors_from_spec(&xor, "Y = A ^ B", None).unwrap();
+        let n_runs = if quick { 500 } else { 5_000 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..n_runs {
+            let rep = verify_truth_table(&xor, &vecs, 20, 0, false);
+            assert!(rep.verified);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let rate = n_runs as f64 / dt;
+        push_metric(
+            &mut metrics,
+            "xor_verify",
+            "verify",
+            rate,
+            "verifications/sec",
+            dt * 1000.0,
+            format!("{} runs (4 vectors each)", n_runs),
+        );
+    }
+
+    // 2. Analog 16x16=256 verification (equal-delay DAG)
+    if matches_filter("analog_verify") {
+        let sub = get_template("analog_subtractor").unwrap();
+        let avecs = build_vectors_from_spec(&sub, "Y = sub(A, B)", None).unwrap();
+        let n_a = if quick { 200 } else { 2_000 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..n_a {
+            let rep = verify_truth_table(&sub, &avecs, 16, 0, false);
+            assert!(rep.verified);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let vec_rate = (n_a * avecs.len()) as f64 / dt;
+        push_metric(
+            &mut metrics,
+            "analog_verify",
+            "verify",
+            vec_rate,
+            "vectors/sec",
+            dt * 1000.0,
+            format!("{} runs x 256 vectors ({:.4}ms/run)", n_a, (dt * 1000.0) / n_a as f64),
+        );
+    }
+
+    // 3. Hill-climb xor_bulky (Balanced, 500 steps, 2 restarts)
+    if matches_filter("hill_climb_xor_bulky") {
+        let bulky = get_template("xor_bulky").unwrap();
+        let vecs = build_vectors_from_spec(&bulky, "Y = A ^ B", None).unwrap();
+        let steps = if quick { 200 } else { 500 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        let opt = optimize_circuit(
+            &bulky,
+            &vecs,
+            &OptimizeConfig {
+                steps,
+                restarts: 2,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(target_arch = "wasm32")]
+        let dt_ms = 0.0;
+        push_metric(
+            &mut metrics,
+            "hill_climb_xor_bulky",
+            "optimize",
+            dt_ms,
+            "ms",
+            dt_ms,
+            format!(
+                "{} evals | vol {}->{} | lat {}->{} GT | blocks {}->{}",
+                opt.evaluations,
+                opt.initial_metrics.volume,
+                opt.best_metrics.volume,
+                opt.initial_metrics.worst_latency_gt,
+                opt.best_metrics.worst_latency_gt,
+                opt.initial_metrics.block_count,
+                opt.best_metrics.block_count
+            ),
+        );
+    }
+
+    // 4. Hill-climb GlitchFree compaction (xor_bulky, Objective::GlitchFree)
+    if matches_filter("hill_climb_glitch_free") {
+        let bulky = get_template("xor_bulky").unwrap();
+        let vecs = build_vectors_from_spec(&bulky, "Y = A ^ B", None).unwrap();
+        let steps = if quick { 150 } else { 300 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        let opt = optimize_circuit(
+            &bulky,
+            &vecs,
+            &OptimizeConfig {
+                objective: Objective::GlitchFree,
+                steps,
+                restarts: 2,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(target_arch = "wasm32")]
+        let dt_ms = 0.0;
+        push_metric(
+            &mut metrics,
+            "hill_climb_glitch_free",
+            "optimize",
+            dt_ms,
+            "ms",
+            dt_ms,
+            format!(
+                "{} evals | hazards {}->{} | vol {}->{}",
+                opt.evaluations,
+                opt.initial_metrics.hazard_count,
+                opt.best_metrics.hazard_count,
+                opt.initial_metrics.volume,
+                opt.best_metrics.volume
+            ),
+        );
+    }
+
+    // 5. Compiled Redstone JIT active-switching benchmark (cpu_pipeline_32)
+    if matches_filter("jit_cpu_pipeline_32") {
+        let pipe = get_template("cpu_pipeline_32").unwrap();
+        let ticks = if quick { 200_000 } else { 2_000_000 };
+        let jrep = verify_and_benchmark_jit(&pipe, MinecraftVersion::Java1_21, ticks);
+        push_metric(
+            &mut metrics,
+            "jit_cpu_pipeline_32",
+            "jit",
+            jrep.jit_tps,
+            "TPS",
+            if jrep.jit_tps > 0.0 { (ticks as f64 / jrep.jit_tps) * 1000.0 } else { 0.0 },
+            format!(
+                "Voxel={:.0} TPS | Speedup={:.1}x | vs Vanilla 20 TPS={:.0}x | BitExact={} | {} nodes, {} dust collapsed",
+                jrep.voxel_tps,
+                jrep.speedup_x,
+                jrep.jit_tps / 20.0,
+                jrep.bit_exact,
+                jrep.node_count,
+                jrep.collapsed_dust
+            ),
+        );
+    }
+
+    // 6. Parallel Trials (128x xor_gate x 40 GT)
+    if matches_filter("parallel_trials_128") {
+        let xor = get_template("xor_gate").unwrap();
+        let mut trials = Vec::with_capacity(128);
+        for i in 0..128u64 {
+            let a = (i & 1) as u8;
+            let b = ((i >> 1) & 1) as u8;
+            let mut actions = BTreeMap::new();
+            actions.insert(
+                2,
+                vec![
+                    TimelineAction::SetInput { port: "A".into(), value: a },
+                    TimelineAction::SetInput { port: "B".into(), value: b },
+                ],
+            );
+            trials.push(TrialCase {
+                name: format!("t{}", i),
+                seed: i + 1,
+                total_ticks: 40,
+                actions,
+                assertions: vec![
+                    TrialAssertion::NoBurnout { name: "nb".into() },
+                    TrialAssertion::OutputEquals { name: "y".into(), port: "Y".into(), expected: a ^ b, at_gt: 24 },
+                ],
+            });
+        }
+        let tr = run_trials_parallel(&xor, MinecraftVersion::Java1_21_4, &trials, 8);
+        assert_eq!(tr.passed, 128);
+        push_metric(
+            &mut metrics,
+            "parallel_trials_128",
+            "trials",
+            tr.elapsed_ms,
+            "ms",
+            tr.elapsed_ms,
+            format!("{}/{} passed ({} threads)", tr.passed, tr.total, tr.threads_used),
+        );
+    }
+
+    // 7. Storage Tech Voxel Sim (impulsesv_item_sorter)
+    if matches_filter("storage_voxel_sim") {
+        let sorter = get_template("impulsesv_item_sorter").unwrap();
+        let ticks = if quick { 5_000 } else { 20_000 };
+        let mut s_sim = Simulator::from_circuit(&sorter);
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        s_sim.step_ticks(ticks);
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        push_metric(
+            &mut metrics,
+            "storage_voxel_sim",
+            "physics",
+            ticks as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("impulsesv_item_sorter ({} GT)", ticks),
+        );
+    }
+
+    // 8. Farm & Mob Physics Voxel Sim (beehive_froglight_smelter)
+    if matches_filter("farm_mob_physics_sim") {
+        let bee = get_template("beehive_froglight_smelter").unwrap();
+        let ticks = if quick { 2_500 } else { 10_000 };
+        let mut b_sim = Simulator::from_circuit(&bee);
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        b_sim.step_ticks(ticks);
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        push_metric(
+            &mut metrics,
+            "farm_mob_physics_sim",
+            "physics",
+            ticks as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("beehive_froglight_smelter ({} GT)", ticks),
+        );
+    }
+
+    // 9. World-Logic 3D Light + Spawn BFS (creeper_trapdoor_farm)
+    if matches_filter("world_logic_creeper_379") {
+        let creeper = get_template("creeper_trapdoor_farm").unwrap();
+        let env = creeper.effective_environment();
+        let n_w = if quick { 100 } else { 500 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..n_w {
+            let rep = crate::world_logic::analyze_world_logic(&creeper, MinecraftVersion::Java1_21_4, &env);
+            assert!(rep.creeper_only_cells > 0);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let ms_per_run = (dt * 1000.0) / n_w as f64;
+        push_metric(
+            &mut metrics,
+            "world_logic_creeper_379",
+            "world",
+            ms_per_run,
+            "ms/run",
+            dt * 1000.0,
+            format!("{} runs ({:.0} scans/sec)", n_w, n_w as f64 / dt),
+        );
+    }
+
+    let mut root = Json::obj();
+    root.insert("engine", Json::Str("rsforge".into()));
+    root.insert("version", Json::Str("0.3.0".into()));
+    root.insert("quick", Json::Bool(quick));
+    if let Some(f) = filter {
+        root.insert("filter", Json::Str(f.into()));
+    }
+    root.insert("metrics", Json::Arr(metrics));
+    root
 }
 
 fn timeline_state_to_json(tl: &Timeline) -> Json {

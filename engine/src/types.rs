@@ -766,7 +766,13 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
             | "enchanting_table"
             | "beacon"
             | "ender_chest"
-            | "budding_amethyst"
+            | "obsidian"
+            | "bedrock"
+            | "crying_obsidian"
+            | "sculk_sensor"
+            | "calibrated_sculk_sensor"
+            | "piston_head"
+            | "moving_piston"
             | "sculk_shrieker"
             | "sculk_catalyst"
     ) {
@@ -1698,22 +1704,26 @@ impl Block {
             Block::Custom { id, flags, .. } => {
                 if (*flags & MC_FLAG_IMMOVABLE) != 0 {
                     false
-                } else if matches!(
-                    id.as_str(),
-                    "jukebox"
-                        | "chiseled_bookshelf"
-                        | "decorated_pot"
-                        | "beehive"
-                        | "bee_nest"
-                        | "brewing_stand"
-                        | "blast_furnace"
-                        | "smoker"
-                        | "trapped_chest"
-                        | "campfire"
-                        | "soul_campfire"
-                        | "suspicious_sand"
-                        | "suspicious_gravel"
-                ) {
+                } else if id.ends_with("_sign")
+                    || id.ends_with("_banner")
+                    || matches!(
+                        id.as_str(),
+                        "jukebox"
+                            | "chiseled_bookshelf"
+                            | "decorated_pot"
+                            | "beehive"
+                            | "bee_nest"
+                            | "brewing_stand"
+                            | "blast_furnace"
+                            | "smoker"
+                            | "trapped_chest"
+                            | "campfire"
+                            | "soul_campfire"
+                            | "suspicious_sand"
+                            | "suspicious_gravel"
+                            | "lectern"
+                    )
+                {
                     rules.movable_tile_entities
                 } else {
                     true
@@ -1768,10 +1778,18 @@ impl Block {
             | Block::Door { .. } => true,
             Block::Custom { id, flags, .. } => {
                 (*flags & MC_FLAG_WATER_BREAK) != 0
+                    || id.ends_with("_leaves")
                     || id.ends_with("_bed")
                     || id.ends_with("_amethyst_bud")
                     || id.ends_with("_candle_cake")
+                    || id.ends_with("_shulker_box")
+                    || id.ends_with("_head")
+                    || id.ends_with("_skull")
+                    || id.ends_with("_door")
+                    || id.ends_with("_button")
+                    || id.ends_with("_pressure_plate")
                     || id.starts_with("potted_")
+                    || (rules.trapdoor_breaks_when_pushed && id.ends_with("_trapdoor"))
                     || matches!(
                         id.as_str(),
                         "bamboo"
@@ -1782,6 +1800,7 @@ impl Block {
                             | "jack_o_lantern"
                             | "pointed_dripstone"
                             | "amethyst_cluster"
+                            | "budding_amethyst"
                             | "cake"
                             | "bell"
                             | "lantern"
@@ -1791,6 +1810,12 @@ impl Block {
                             | "turtle_egg"
                             | "dragon_egg"
                             | "tripwire_hook"
+                            | "lever"
+                            | "redstone_torch"
+                            | "redstone_wall_torch"
+                            | "repeater"
+                            | "comparator"
+                            | "shulker_box"
                     )
             }
             _ => false,
@@ -2224,6 +2249,22 @@ impl Block {
                         .unwrap_or(0)
                         .min(15),
                 ),
+                "lectern" => {
+                    if let Some(sig) = props.get("signal").and_then(|s| s.parse::<u8>().ok()) {
+                        return Some(sig.min(15));
+                    }
+                    if props.get("has_book").map(String::as_str) == Some("false") {
+                        return Some(0);
+                    }
+                    let page = props.get("page").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let pages = props.get("pages").and_then(|s| s.parse::<u32>().ok()).unwrap_or(15).max(1);
+                    if pages <= 1 {
+                        Some(if props.get("has_book").map(String::as_str) == Some("true") { 15 } else { 0 })
+                    } else {
+                        let frac = (page.min(pages - 1) as f64) / ((pages - 1) as f64);
+                        Some((1 + (frac * 14.0).floor() as u8).min(15))
+                    }
+                }
                 s if s.ends_with("copper_bulb") => {
                     Some(if props.get("lit").map(String::as_str) == Some("true") {
                         15
@@ -2956,7 +2997,7 @@ impl Entity {
 
     pub fn half_width(&self) -> f64 {
         match &self.kind {
-            EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.35,
+            EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.49, // Exact vanilla 0.98x0.98x0.98 hitbox!
             EntityKind::Minecart { .. } => 0.42,
             EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
             EntityKind::ArmorStand => 0.25,

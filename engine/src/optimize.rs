@@ -226,6 +226,46 @@ fn evaluate_candidate_mode(
     evaluate_candidate_ordered(circuit, vectors, cfg, require_verified, None)
 }
 
+/// Compute `(volume, block_count, component_count, resource_cost)` in ONE single pass over `circuit.blocks`!
+#[inline]
+fn fast_circuit_metrics(circuit: &Circuit) -> (u64, usize, usize, u32) {
+    if circuit.blocks.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut min_z = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut max_z = i32::MIN;
+    let mut block_count = 0usize;
+    let mut component_count = 0usize;
+    let mut resource_cost = 0u32;
+    for (&p, b) in &circuit.blocks {
+        if b.is_air() {
+            continue;
+        }
+        block_count += 1;
+        if !matches!(b, Block::Air | Block::Solid { .. } | Block::Custom { .. }) {
+            component_count += 1;
+        }
+        resource_cost += b.resource_cost();
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        min_z = min_z.min(p.z);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+        max_z = max_z.max(p.z);
+    }
+    if block_count == 0 {
+        return (0, 0, 0, 0);
+    }
+    let vol = ((max_x - min_x + 1) as u64)
+        * ((max_y - min_y + 1) as u64)
+        * ((max_z - min_z + 1) as u64);
+    (vol, block_count, component_count, resource_cost)
+}
+
 fn evaluate_candidate_ordered(
     circuit: &Circuit,
     vectors: &[TestVector],
@@ -233,10 +273,11 @@ fn evaluate_candidate_ordered(
     require_verified: bool,
     mut killer_order: Option<&mut Vec<usize>>,
 ) -> EvalMetrics {
-    let versions: Vec<MinecraftVersion> = if cfg.target_versions.is_empty() {
-        vec![circuit.version]
+    let single_ver = [circuit.version];
+    let versions: &[MinecraftVersion] = if cfg.target_versions.is_empty() {
+        &single_ver
     } else {
-        cfg.target_versions.clone()
+        &cfg.target_versions
     };
 
     let mut all_verified = true;
@@ -282,10 +323,26 @@ fn evaluate_candidate_ordered(
     let mean_sens = sum_sens / n_v;
     let mean_avg_lat = avg_lat / n_v;
     let drc_errors = max_drc_errs;
-    let volume = circuit.volume();
-    let block_count = circuit.block_count();
-    let component_count = circuit.component_count();
-    let resource_cost = circuit.resource_cost();
+
+    // Fast exit for rejected candidates in `require_verified` mode (skip circuit metric scan!)
+    if require_verified && !all_verified {
+        return EvalMetrics {
+            score: -5000.0,
+            verified: false,
+            accuracy: mean_acc,
+            analog_mae: mean_mae,
+            drc_errors,
+            volume: 0,
+            block_count: 0,
+            component_count: 0,
+            resource_cost: 0,
+            worst_latency_gt: max_lat,
+            hazard_count: 0,
+            tileable: if cfg.tile_stride.is_some() { Some(false) } else { None },
+        };
+    }
+
+    let (volume, block_count, component_count, resource_cost) = fast_circuit_metrics(circuit);
 
     let mut tileable = None;
     let mut tile_ok = true;
@@ -302,8 +359,7 @@ fn evaluate_candidate_ordered(
 
     let mut hazard_count = 0usize;
     if all_verified && cfg.objective == Objective::GlitchFree {
-        let hz = verify_hazards(circuit, cfg.settle_ticks, false);
-        hazard_count = hz.hazard_count;
+        hazard_count = verify_hazards_count_only(circuit, circuit.version, cfg.settle_ticks, false);
     }
 
     let fully_verified = all_verified && tile_ok;
@@ -466,6 +522,582 @@ fn resolve_editable_bounds(circuit: &Circuit, explicit: Option<Bounds>) -> Bound
         max.z = max.z.max(p.pos.z);
     }
     Bounds::new(min, max)
+}
+
+/// Precompute protected positions (all ports + direct support blocks) ONCE per optimization run!
+fn build_protected_set(circuit: &Circuit) -> FastSet<Pos> {
+    let mut set = fast_set();
+    for p in circuit.inputs.iter().chain(circuit.outputs.iter()) {
+        set.insert(p.pos);
+        set.insert(p.pos.offset(Dir::Down));
+        if let Block::Lever { attached, .. } | Block::Button { attached, .. } = circuit.get(p.pos) {
+            set.insert(p.pos.offset(*attached));
+        }
+    }
+    set
+}
+
+#[inline(always)]
+fn undo_set(circuit: &mut Circuit, undo: &mut Vec<(Pos, Option<Block>)>, pos: Pos, blk: Block) {
+    let prev = circuit.blocks.get(&pos).cloned();
+    undo.push((pos, prev));
+    circuit.set(pos, blk);
+}
+
+#[inline(always)]
+fn undo_rollback(circuit: &mut Circuit, undo: &mut Vec<(Pos, Option<Block>)>) {
+    while let Some((pos, prev)) = undo.pop() {
+        match prev {
+            Some(b) => {
+                circuit.blocks.insert(pos, b);
+            }
+            None => {
+                circuit.blocks.remove(&pos);
+            }
+        }
+    }
+}
+
+/// Fast local support repair checking ONLY the positions touched in `undo` and their 6 neighbors (O(1)!).
+fn repair_minor_support_local(
+    circuit: &mut Circuit,
+    protected: &FastSet<Pos>,
+    bounds: Bounds,
+    undo: &mut Vec<(Pos, Option<Block>)>,
+) {
+    let orig_len = undo.len();
+    let mut check_buf: Vec<Pos> = Vec::with_capacity(orig_len * 7);
+    for idx in 0..orig_len {
+        let p = undo[idx].0;
+        check_buf.push(p);
+        for d in Dir::ALL {
+            check_buf.push(p.offset(d));
+        }
+    }
+    for pos in check_buf {
+        let needs_fix = match circuit.get(pos) {
+            Block::Dust { .. }
+            | Block::Repeater { .. }
+            | Block::Comparator { .. }
+            | Block::Rail { .. }
+            | Block::PressurePlate { .. } => !circuit.get(pos.offset(Dir::Down)).has_sturdy_top(),
+            Block::Torch { attached, .. } => {
+                let sup = pos.offset(*attached);
+                if *attached == Dir::Down {
+                    !circuit.get(sup).has_sturdy_top()
+                } else {
+                    !circuit.get(sup).has_sturdy_face()
+                }
+            }
+            _ => false,
+        };
+        if needs_fix {
+            if protected.contains(&pos) {
+                let below = pos.offset(Dir::Down);
+                if bounds.contains(below) {
+                    undo_set(circuit, undo, below, Block::solid());
+                }
+            } else {
+                undo_set(circuit, undo, pos, Block::Air);
+            }
+        }
+    }
+}
+
+/// In-place undo-logged adaptive mutation eliminating `Circuit::clone()` on rejected hill-climb steps!
+fn mutate_circuit_inplace(
+    circuit: &mut Circuit,
+    protected: &FastSet<Pos>,
+    bounds: Bounds,
+    cfg: &OptimizeConfig,
+    rng: &mut Rng,
+    verified_mode: bool,
+    op_tries: &mut [u32; 9],
+    op_wins: &mut [u32; 9],
+    undo: &mut Vec<(Pos, Option<Block>)>,
+    scratch: &mut Vec<Pos>,
+) -> usize {
+    let op = if verified_mode {
+        let total_t: f64 = op_tries.iter().map(|&t| t as f64).sum::<f64>().max(9.0);
+        let priors = [1.4, 1.3, 1.1, 1.3, 1.5, 1.5, 1.2, 0.7, 0.5];
+        if rng.chance(0.30) {
+            let mut best_op = 0usize;
+            let mut best_val = -1.0f64;
+            for i in 0..9 {
+                let t = op_tries[i].max(1) as f64;
+                let w = op_wins[i] as f64;
+                let ucb = (w / t) + 0.35 * (total_t.ln() / t).sqrt() + priors[i] * 0.15;
+                if ucb > best_val {
+                    best_val = ucb;
+                    best_op = i;
+                }
+            }
+            best_op
+        } else {
+            let roll = rng.gen_range(100);
+            if roll < 22 { 0 }
+            else if roll < 36 { 1 }
+            else if roll < 48 { 2 }
+            else if roll < 62 { 3 }
+            else if roll < 75 { 4 }
+            else if roll < 86 { 5 }
+            else if roll < 94 { 6 }
+            else if roll < 98 { 7 }
+            else { 8 }
+        }
+    } else {
+        let roll = rng.gen_range(100);
+        if roll < 28 { 7 }
+        else if roll < 44 { 4 }
+        else if roll < 58 { 8 }
+        else if roll < 74 { 1 }
+        else if roll < 88 { 0 }
+        else { 2 }
+    };
+    op_tries[op] = op_tries[op].saturating_add(1);
+
+    scratch.clear();
+    match op {
+        0 => {
+            // remove_random
+            for &p in circuit.blocks.keys() {
+                if !protected.contains(&p) {
+                    scratch.push(p);
+                }
+            }
+            if !scratch.is_empty() {
+                let target = scratch[rng.gen_range(scratch.len())];
+                undo_set(circuit, undo, target, Block::Air);
+            }
+        }
+        1 => {
+            // tweak_existing
+            for (&p, b) in &circuit.blocks {
+                if protected.contains(&p) {
+                    continue;
+                }
+                if matches!(
+                    b,
+                    Block::Repeater { .. }
+                        | Block::Comparator { .. }
+                        | Block::Torch { .. }
+                        | Block::Dust { .. }
+                        | Block::Solid { .. }
+                        | Block::Glass
+                        | Block::TopSlab
+                        | Block::Target { .. }
+                ) {
+                    scratch.push(p);
+                }
+            }
+            if !scratch.is_empty() {
+                let pos = scratch[rng.gen_range(scratch.len())];
+                let new_blk = match circuit.get(pos).clone() {
+                    Block::Repeater { facing, delay, powered, locked } => {
+                        if rng.chance(0.55) {
+                            Block::Repeater {
+                                facing: if rng.chance(0.5) { facing.rotate_cw() } else { facing.rotate_ccw() },
+                                delay,
+                                powered,
+                                locked,
+                            }
+                        } else {
+                            Block::Repeater { facing, delay: ((delay as usize % 4) + 1) as u8, powered, locked }
+                        }
+                    }
+                    Block::Comparator { facing, mode, output } => {
+                        if rng.chance(0.5) {
+                            Block::Comparator { facing: facing.rotate_cw(), mode, output }
+                        } else {
+                            Block::Comparator {
+                                facing,
+                                mode: match mode {
+                                    ComparatorMode::Compare => ComparatorMode::Subtract,
+                                    ComparatorMode::Subtract => ComparatorMode::Compare,
+                                },
+                                output,
+                            }
+                        }
+                    }
+                    Block::Torch { attached, lit } => {
+                        let dirs = [Dir::Down, Dir::North, Dir::East, Dir::South, Dir::West];
+                        let next_att = dirs[rng.gen_range(dirs.len())];
+                        if next_att != attached {
+                            let sup = pos.offset(next_att);
+                            let ok = if next_att == Dir::Down {
+                                circuit.get(sup).has_sturdy_top()
+                            } else {
+                                circuit.get(sup).has_sturdy_face()
+                            };
+                            if ok { Block::Torch { attached: next_att, lit } } else { Block::Torch { attached, lit } }
+                        } else {
+                            Block::Torch { attached, lit }
+                        }
+                    }
+                    Block::Dust { power, dot } => Block::Dust { power, dot: !dot },
+                    Block::Solid { .. } => match rng.gen_range(3) {
+                        0 => Block::Target { power: 0 },
+                        1 => Block::Glass,
+                        _ => Block::TopSlab,
+                    },
+                    Block::Target { .. } | Block::Glass | Block::TopSlab => Block::solid(),
+                    other => other,
+                };
+                undo_set(circuit, undo, pos, new_blk);
+            }
+        }
+        2 => {
+            // swap_block_kind
+            for &p in circuit.blocks.keys() {
+                if !protected.contains(&p) {
+                    scratch.push(p);
+                }
+            }
+            if !scratch.is_empty() {
+                let pos = scratch[rng.gen_range(scratch.len())];
+                let hdir = Dir::HORIZONTAL[rng.gen_range(4)];
+                let below_ok = circuit.get(pos.offset(Dir::Down)).has_sturdy_top();
+                let replacement = if below_ok {
+                    match rng.gen_range(if cfg.allow_analog { 6 } else { 5 }) {
+                        0 => Block::dust(),
+                        1 => Block::solid(),
+                        2 => Block::Repeater { facing: hdir, delay: 1, powered: false, locked: false },
+                        3 => Block::Torch { attached: Dir::Down, lit: true },
+                        4 => Block::Target { power: 0 },
+                        _ => Block::Comparator { facing: hdir, mode: ComparatorMode::Subtract, output: 0 },
+                    }
+                } else {
+                    match rng.gen_range(3) {
+                        0 => Block::solid(),
+                        1 => Block::Glass,
+                        _ => Block::Air,
+                    }
+                };
+                undo_set(circuit, undo, pos, replacement);
+            }
+        }
+        3 => {
+            // shrink_edge_block
+            if let Some(cur_b) = circuit.bounds() {
+                for &p in circuit.blocks.keys() {
+                    if !protected.contains(&p)
+                        && (p.x == cur_b.min.x
+                            || p.x == cur_b.max.x
+                            || p.y == cur_b.min.y
+                            || p.y == cur_b.max.y
+                            || p.z == cur_b.min.z
+                            || p.z == cur_b.max.z)
+                    {
+                        scratch.push(p);
+                    }
+                }
+                if !scratch.is_empty() {
+                    let p = scratch[rng.gen_range(scratch.len())];
+                    if rng.chance(0.65) {
+                        undo_set(circuit, undo, p, Block::Air);
+                    } else {
+                        let mut axes = [(0i32, 0i32, 0i32); 3];
+                        let mut n_ax = 0usize;
+                        if p.x == cur_b.min.x && cur_b.min.x < cur_b.max.x { axes[n_ax] = (1, 0, 0); n_ax += 1; }
+                        else if p.x == cur_b.max.x && cur_b.min.x < cur_b.max.x { axes[n_ax] = (-1, 0, 0); n_ax += 1; }
+                        if p.z == cur_b.min.z && cur_b.min.z < cur_b.max.z { axes[n_ax] = (0, 0, 1); n_ax += 1; }
+                        else if p.z == cur_b.max.z && cur_b.min.z < cur_b.max.z { axes[n_ax] = (0, 0, -1); n_ax += 1; }
+                        if p.y == cur_b.max.y && cur_b.max.y > cur_b.min.y + 1 { axes[n_ax] = (0, -1, 0); n_ax += 1; }
+                        if n_ax > 0 {
+                            let (dx, dy, dz) = axes[rng.gen_range(n_ax)];
+                            let dst = p.add(dx, dy, dz);
+                            if dst != p && bounds.contains(dst) && !protected.contains(&dst) && circuit.get(dst).is_air() {
+                                let blk = circuit.get(p).clone();
+                                if blk.support_dir() == Some(Dir::Down) {
+                                    let below = dst.offset(Dir::Down);
+                                    if circuit.get(below).is_air() && bounds.contains(below) && !protected.contains(&below) {
+                                        undo_set(circuit, undo, below, Block::solid());
+                                    }
+                                }
+                                undo_set(circuit, undo, p, Block::Air);
+                                undo_set(circuit, undo, dst, blk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        4 if verified_mode => {
+            // shortcut_wire_bend
+            for (&p, b) in &circuit.blocks {
+                if matches!(b, Block::Dust { .. }) && !protected.contains(&p) {
+                    scratch.push(p);
+                }
+            }
+            if !scratch.is_empty() {
+                let start = rng.gen_range(scratch.len());
+                let pairs = [
+                    (Dir::North, Dir::East),
+                    (Dir::North, Dir::West),
+                    (Dir::South, Dir::East),
+                    (Dir::South, Dir::West),
+                ];
+                'bend: for off in 0..scratch.len().min(16) {
+                    let corner = scratch[(start + off) % scratch.len()];
+                    for (d1, d2) in pairs {
+                        let p1 = corner.offset(d1);
+                        let p2 = corner.offset(d2);
+                        if matches!(circuit.get(p1), Block::Dust { .. }) && matches!(circuit.get(p2), Block::Dust { .. }) {
+                            let diag = p1.offset(d2);
+                            if bounds.contains(diag) && circuit.get(diag).is_air() && !protected.contains(&diag) {
+                                let diag_below = diag.offset(Dir::Down);
+                                if !circuit.get(diag_below).has_sturdy_top() && !protected.contains(&diag_below) {
+                                    undo_set(circuit, undo, diag_below, Block::solid());
+                                }
+                                if circuit.get(diag_below).has_sturdy_top() {
+                                    undo_set(circuit, undo, diag, Block::dust());
+                                    undo_set(circuit, undo, corner, Block::Air);
+                                    let c_below = corner.offset(Dir::Down);
+                                    if matches!(circuit.get(c_below), Block::Solid { .. }) && !protected.contains(&c_below) {
+                                        undo_set(circuit, undo, c_below, Block::Air);
+                                    }
+                                    break 'bend;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        4 => {
+            // route_wire_segment
+            for p in circuit.inputs.iter().chain(circuit.outputs.iter()) {
+                scratch.push(p.pos);
+            }
+            for (&p, b) in &circuit.blocks {
+                if matches!(b, Block::Dust { .. } | Block::Torch { .. } | Block::Repeater { .. }) {
+                    scratch.push(p);
+                }
+            }
+            if scratch.len() >= 2 {
+                let a = scratch[rng.gen_range(scratch.len())];
+                let b = scratch[rng.gen_range(scratch.len())];
+                if a != b {
+                    let mut cur = a;
+                    let steps = (a.manhattan(b) as usize).clamp(1, 5);
+                    for _ in 0..steps {
+                        let dx = b.x - cur.x;
+                        let dz = b.z - cur.z;
+                        cur = if dx.abs() >= dz.abs() && dx != 0 {
+                            Pos::new(cur.x + dx.signum(), cur.y, cur.z)
+                        } else if dz != 0 {
+                            Pos::new(cur.x, cur.y, cur.z + dz.signum())
+                        } else {
+                            break;
+                        };
+                        if !bounds.contains(cur) || protected.contains(&cur) {
+                            continue;
+                        }
+                        let below = cur.offset(Dir::Down);
+                        if !circuit.get(below).has_sturdy_top() {
+                            if bounds.contains(below) && !protected.contains(&below) {
+                                undo_set(circuit, undo, below, Block::solid());
+                            } else {
+                                continue;
+                            }
+                        }
+                        if circuit.get(cur).is_air() {
+                            undo_set(circuit, undo, cur, Block::dust());
+                        }
+                    }
+                }
+            }
+        }
+        5 => {
+            // compact_boundary_slice
+            if let Some(bb) = circuit.bounds() {
+                let faces = [
+                    (0, bb.min.x, (1, 0, 0)),
+                    (0, bb.max.x, (-1, 0, 0)),
+                    (2, bb.min.z, (0, 0, 1)),
+                    (2, bb.max.z, (0, 0, -1)),
+                ];
+                let (axis, coord, (dx, dy, dz)) = faces[rng.gen_range(faces.len())];
+                let mut ok = true;
+                for &p in circuit.blocks.keys() {
+                    let on_face = if axis == 0 { p.x == coord } else { p.z == coord };
+                    if on_face {
+                        if protected.contains(&p) {
+                            ok = false;
+                            break;
+                        }
+                        scratch.push(p);
+                    }
+                }
+                if ok && !scratch.is_empty() {
+                    for &p in scratch.iter() {
+                        let dst = p.add(dx, dy, dz);
+                        if protected.contains(&dst) {
+                            ok = false;
+                            break;
+                        }
+                        let blk = circuit.get(p);
+                        let existing = circuit.get(dst);
+                        if !existing.is_air() && !matches!((blk, existing), (Block::Solid { .. }, Block::Solid { .. })) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let moved: Vec<(Pos, Block)> = scratch.iter().map(|&p| (p, circuit.get(p).clone())).collect();
+                        for (p, _) in &moved {
+                            undo_set(circuit, undo, *p, Block::Air);
+                        }
+                        for (p, blk) in moved {
+                            let dst = p.add(dx, dy, dz);
+                            if circuit.get(dst).is_air() {
+                                undo_set(circuit, undo, dst, blk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        6 => {
+            // tighten_repeater
+            for (&p, b) in &circuit.blocks {
+                if matches!(b, Block::Repeater { .. }) && !protected.contains(&p) {
+                    scratch.push(p);
+                }
+            }
+            if !scratch.is_empty() {
+                let pos = scratch[rng.gen_range(scratch.len())];
+                if let Block::Repeater { facing, delay, powered, locked } = *circuit.get(pos) {
+                    if delay > 1 && rng.chance(0.65) {
+                        undo_set(circuit, undo, pos, Block::Repeater { facing, delay: delay - 1, powered, locked });
+                    } else {
+                        undo_set(circuit, undo, pos, Block::dust());
+                    }
+                }
+            }
+        }
+        7 => {
+            // place_supported
+            let mut pick = None;
+            for _ in 0..16 {
+                let p = Pos::new(
+                    rng.gen_i32(bounds.min.x, bounds.max.x),
+                    rng.gen_i32(bounds.min.y, bounds.max.y),
+                    rng.gen_i32(bounds.min.z, bounds.max.z),
+                );
+                if !protected.contains(&p) {
+                    pick = Some(p);
+                    break;
+                }
+            }
+            if let Some(pos) = pick {
+                let hdir = Dir::HORIZONTAL[rng.gen_range(4)];
+                let choice = rng.gen_range(100);
+                let blk = if choice < 34 {
+                    Block::Dust { power: 0, dot: false }
+                } else if choice < 52 {
+                    Block::solid()
+                } else if choice < 66 {
+                    let attach = if rng.chance(0.5) { Dir::Down } else { hdir };
+                    Block::Torch { attached: attach, lit: true }
+                } else if choice < 80 {
+                    Block::Repeater { facing: hdir, delay: (rng.gen_range(2) + 1) as u8, powered: false, locked: false }
+                } else if choice < 90 && cfg.allow_analog {
+                    Block::Comparator {
+                        facing: hdir,
+                        mode: if rng.chance(0.5) { ComparatorMode::Compare } else { ComparatorMode::Subtract },
+                        output: 0,
+                    }
+                } else if choice < 95 {
+                    Block::Target { power: 0 }
+                } else if rng.chance(0.5) {
+                    Block::Glass
+                } else {
+                    Block::TopSlab
+                };
+                let mut ok = true;
+                match &blk {
+                    Block::Dust { .. } | Block::Repeater { .. } | Block::Comparator { .. } => {
+                        let below = pos.offset(Dir::Down);
+                        if !get_block(&circuit.blocks, below).has_sturdy_top() {
+                            if bounds.contains(below) && !protected.contains(&below) {
+                                undo_set(circuit, undo, below, Block::solid());
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    Block::Torch { attached, .. } => {
+                        let sup = pos.offset(*attached);
+                        let sup_ok = if *attached == Dir::Down {
+                            get_block(&circuit.blocks, sup).has_sturdy_top()
+                        } else {
+                            get_block(&circuit.blocks, sup).has_sturdy_face()
+                        };
+                        if !sup_ok {
+                            if bounds.contains(sup) && !protected.contains(&sup) {
+                                undo_set(circuit, undo, sup, Block::solid());
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if ok {
+                    undo_set(circuit, undo, pos, blk);
+                }
+            }
+        }
+        _ => {
+            // insert_motif
+            let mut pick = None;
+            for _ in 0..16 {
+                let p = Pos::new(
+                    rng.gen_i32(bounds.min.x, bounds.max.x),
+                    rng.gen_i32(bounds.min.y, bounds.max.y),
+                    rng.gen_i32(bounds.min.z, bounds.max.z),
+                );
+                if !protected.contains(&p) {
+                    pick = Some(p);
+                    break;
+                }
+            }
+            if let Some(pos) = pick {
+                let dir = Dir::HORIZONTAL[rng.gen_range(4)];
+                let tpos = pos.offset(dir);
+                let back = pos.offset(dir.opposite());
+                if bounds.contains(tpos) && !protected.contains(&tpos) {
+                    undo_set(circuit, undo, pos, Block::solid());
+                    undo_set(circuit, undo, tpos, Block::Torch { attached: dir.opposite(), lit: true });
+                    if rng.chance(0.55)
+                        && bounds.contains(back)
+                        && !protected.contains(&back)
+                        && circuit.get(back).is_air()
+                    {
+                        let below = back.offset(Dir::Down);
+                        if circuit.get(below).has_sturdy_top() || (bounds.contains(below) && !protected.contains(&below)) {
+                            if !circuit.get(below).has_sturdy_top() {
+                                undo_set(circuit, undo, below, Block::solid());
+                            }
+                            undo_set(circuit, undo, back, Block::dust());
+                        }
+                    }
+                } else {
+                    let up = pos.offset(Dir::Up);
+                    if bounds.contains(up) && !protected.contains(&up) {
+                        undo_set(circuit, undo, pos, Block::solid());
+                        undo_set(circuit, undo, up, Block::Torch { attached: Dir::Down, lit: true });
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg.enforce_drc && !undo.is_empty() {
+        repair_minor_support_local(circuit, protected, bounds, undo);
+    }
+    op
 }
 
 /// Protect ports AND the structural support directly beneath any port!
@@ -1446,6 +2078,8 @@ pub fn optimize_circuit(
     let steps_per_restart = (cfg.steps / total_restarts).max(1);
     let global_step = steps_per_restart * total_restarts;
 
+    let protected_set = build_protected_set(initial);
+
     let run_one_restart = |restart: usize, start_circuit: Circuit, start_eval: EvalMetrics| {
         let mut r_rng = Rng::new(cfg.seed ^ ((restart as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let mut current = start_circuit.clone();
@@ -1462,36 +2096,50 @@ pub fn optimize_circuit(
         let mut op_tries = [1u32; 9];
         let mut op_wins = [0u32; 9];
         let mut killer_order: Vec<usize> = (0..vectors.len()).collect();
+        let mut undo: Vec<(Pos, Option<Block>)> = Vec::with_capacity(32);
+        let mut scratch: Vec<Pos> = Vec::with_capacity(current.blocks.len().max(32));
 
         for local_step in 0..steps_per_restart {
             let step_num = restart * steps_per_restart + local_step + 1;
             let progress = local_step as f64 / steps_per_restart as f64;
             let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
 
-            let (mut cand, op) = mutate_circuit_adaptive(
-                &current,
+            undo.clear();
+            let op = mutate_circuit_inplace(
+                &mut current,
+                &protected_set,
                 bounds,
                 cfg,
                 &mut r_rng,
                 cur_eval.verified,
                 &mut op_tries,
                 &mut op_wins,
+                &mut undo,
+                &mut scratch,
             );
             if stale_steps > 40 && r_rng.chance(0.35) {
-                let (c2, _) = mutate_circuit_adaptive(
-                    &cand,
+                let _ = mutate_circuit_inplace(
+                    &mut current,
+                    &protected_set,
                     bounds,
                     cfg,
                     &mut r_rng,
                     cur_eval.verified,
                     &mut op_tries,
                     &mut op_wins,
+                    &mut undo,
+                    &mut scratch,
                 );
-                cand = c2;
             }
 
-            let h = circuit_hash(&cand);
+            if undo.is_empty() {
+                stale_steps += 1;
+                continue;
+            }
+
+            let h = circuit_hash(&current);
             if !visited.insert(h) {
+                undo_rollback(&mut current, &mut undo);
                 stale_steps += 1;
                 continue;
             }
@@ -1499,7 +2147,7 @@ pub fn optimize_circuit(
             let strict_verified = cur_eval.verified
                 && matches!(cfg.strategy, SearchStrategy::HillClimb | SearchStrategy::Hybrid);
             let cand_eval = evaluate_candidate_ordered(
-                &cand,
+                &current,
                 vectors,
                 cfg,
                 strict_verified,
@@ -1537,7 +2185,7 @@ pub fn optimize_circuit(
             };
 
             if accept {
-                current = cand;
+                undo.clear();
                 cur_eval = cand_eval;
                 r_accepted += 1;
                 if delta > 1e-6 {
@@ -1565,6 +2213,7 @@ pub fn optimize_circuit(
                     update_pareto(&mut r_pareto, &current, &cur_eval);
                 }
             } else {
+                undo_rollback(&mut current, &mut undo);
                 stale_steps += 1;
             }
         }

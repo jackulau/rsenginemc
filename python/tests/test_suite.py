@@ -38,7 +38,7 @@ class TestRedstoneForge(unittest.TestCase):
         info = self.engine.ping()
         self.assertEqual(info["engine"], "rsforge")
         templates = self.engine.list_templates()
-        self.assertGreaterEqual(len(templates), 50)
+        self.assertGreaterEqual(len(templates), 56)
 
     def test_02_dsl_builder_and_formal_sat(self) -> None:
         # Build a custom 2-input NOR gate using fluent Python DSL!
@@ -1055,6 +1055,211 @@ result = {
             httpd.shutdown()
             httpd.server_close()
             hm.engine.close()
+
+    def test_22_mcp_compliance_sandbox_hardening_benchmarks_and_56_templates(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from rsforge.bench import compare_reports, format_bench_table, run_benchmarks
+        from rsforge.mcp_server import start_http_server
+
+        # 1. Verify all 6 new Phase-1 templates load & decompile cleanly
+        new_tpls = [
+            "flying_machine_2way",
+            "java_tnt_duper",
+            "chest_boat_4hopper_unloader",
+            "villager_iron_farm",
+            "piglin_bartering_farm",
+            "portal_chunk_loader_rollercoaster",
+        ]
+        for tname in new_tpls:
+            c = self.engine.get_template(tname)
+            self.assertGreater(len(c["blocks"]), 4, tname)
+            sim = self.engine.simulate(c, ticks=20)
+            self.assertEqual(sim["gt"], 20)
+
+        # 2. timeline_step_delta & jit_bench_active RPCs
+        xor = self.engine.get_template("xor_gate")
+        tl = self.engine.timeline_open(xor, keyframe_interval=4)
+        tid = int(tl["timeline_id"])
+        try:
+            self.engine.timeline_edit_at(tid, 0, {"type": "set_input", "port": "A", "value": 1})
+            d1 = self.engine.timeline_step_delta(tid, 20)
+            self.assertEqual(d1["gt"], 20)
+            self.assertEqual(d1["outputs"]["Y"], 1)
+            self.assertIsInstance(d1["changed_blocks"], list)
+            self.assertIsInstance(d1["removed_positions"], list)
+        finally:
+            self.engine.timeline_close(tid)
+
+        pipe = self.engine.get_template("cpu_pipeline_32")
+        comp = self.engine.jit_compile(pipe)
+        self.assertTrue(comp["compiled"], comp)
+        jid = int(comp["jit_id"])
+        try:
+            act = self.engine.jit_bench_active(jid, ticks=100_000)
+            self.assertEqual(act["ticks"], 100_000)
+            self.assertGreaterEqual(act["gt"], 100_000)
+        finally:
+            self.engine.jit_close(jid)
+
+        # 3. Unified benchmark runner + regression comparator + table formatter
+        rep1 = run_benchmarks(self.engine, suite="native", quick=True, filter="jit", include_wasm=False)
+        self.assertGreaterEqual(len(rep1["metrics"]), 1)
+        table = format_bench_table(rep1)
+        self.assertIn("cpu_pipeline_32", table)
+        cmp_rows = compare_reports(rep1, rep1)
+        self.assertGreaterEqual(len(cmp_rows), 1)
+        self.assertEqual(cmp_rows[0]["speedup_x"], 1.0)
+
+        # 4. MCP Spec Compliance + Sandbox Hardening + Prompts + Resource Templates + rs.bench.run
+        with RedstoneMcpServer(mode="code") as srv:
+            # Protocol negotiation & instructions
+            init = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"},
+                }
+            )
+            self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+            self.assertIn("instructions", init["result"])
+            self.assertIn("prompts", init["result"]["capabilities"])
+            self.assertIn("logging", init["result"]["capabilities"])
+
+            # Notifications (no id) must return None silently
+            self.assertIsNone(srv.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            self.assertIsNone(srv.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}))
+
+            # Tool annotations on Code-Mode tools
+            tlist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            by_name = {t["name"]: t for t in tlist["result"]["tools"]}
+            self.assertTrue(by_name["search"]["annotations"]["readOnlyHint"])
+            self.assertTrue(by_name["describe"]["annotations"]["idempotentHint"])
+            self.assertFalse(by_name["execute"]["annotations"]["readOnlyHint"])
+
+            # Prompts list + get
+            plist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}})
+            pnames = [p["name"] for p in plist["result"]["prompts"]]
+            self.assertIn("audit_farm", pnames)
+            self.assertIn("run_benchmarks", pnames)
+            pget = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "prompts/get",
+                    "params": {"name": "audit_farm", "arguments": {"template": "creeper_trapdoor_farm"}},
+                }
+            )
+            self.assertIn("creeper_trapdoor_farm", pget["result"]["messages"][0]["content"]["text"])
+
+            # Resource templates + dynamic template URI + -32002 on unknown URI
+            rtlist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 5, "method": "resources/templates/list", "params": {}})
+            self.assertEqual(rtlist["result"]["resourceTemplates"][0]["uriTemplate"], "rsenginemc://templates/{name}")
+            tpl_res = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "resources/read",
+                    "params": {"uri": "rsenginemc://templates/xor_gate"},
+                }
+            )
+            tpl_json = json.loads(tpl_res["result"]["contents"][0]["text"])
+            self.assertEqual(tpl_json["name"], "xor_gate")
+            missing_res = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "resources/read",
+                    "params": {"uri": "rsenginemc://does/not/exist"},
+                }
+            )
+            self.assertEqual(missing_res["error"]["code"], -32002)
+
+            # structuredContent + safe utilities (f-string, collections, re, perf_counter) + rs.bench.run
+            exec_ok = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "t0 = perf_counter()\n"
+                                "cnt = collections.Counter(['a', 'a', 'b'])\n"
+                                "b = rs.bench.run(suite='native', quick=True, filter='jit')\n"
+                                "result = {'a': cnt['a'], 'fmt': f'{1.25:.2f}', 'bench_n': len(b['metrics']), 'dt': perf_counter() - t0}"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(exec_ok["result"]["isError"], exec_ok)
+            self.assertIn("structuredContent", exec_ok["result"])
+            sc = exec_ok["result"]["structuredContent"]
+            self.assertEqual(sc["result"]["a"], 2)
+            self.assertEqual(sc["result"]["fmt"], "1.25")
+            self.assertGreaterEqual(sc["result"]["bench_n"], 1)
+
+            # Sandbox blocks .format(), format(), getattr(), and 3-arg type()
+            for bad_code in (
+                "'{0.__class__}'.format(1)",
+                "format(1, 'd')",
+                "getattr(rs, '__class__')",
+                "type('Evil', (object,), {})",
+            ):
+                bad = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {"name": "execute", "arguments": {"code": bad_code}},
+                    }
+                )
+                self.assertTrue(bad["result"]["isError"], f"Sandbox should block: {bad_code}")
+
+        # 5. Streamable HTTP MCP security & session headers (Origin 403, GET /mcp 405, DELETE /mcp 204, Mcp-Session-Id)
+        httpd, hm = start_http_server(host="127.0.0.1", port=0, mode="code")
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            # Non-loopback Origin rejected with 403
+            evil_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(evil_req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            # GET /mcp returns 405
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/mcp", timeout=3)
+            self.assertEqual(ctx2.exception.code, 405)
+            ctx2.exception.close()
+
+            # POST /mcp returns Mcp-Session-Id
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:8080"},
+            )
+            with urllib.request.urlopen(ok_req, timeout=3) as r:
+                self.assertTrue(r.headers.get("Mcp-Session-Id"))
+
+            # DELETE /mcp returns 204
+            del_req = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", method="DELETE")
+            with urllib.request.urlopen(del_req, timeout=3) as r:
+                self.assertEqual(r.status, 204)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            hm.close()
 
 
 if __name__ == "__main__":

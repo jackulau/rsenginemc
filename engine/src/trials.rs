@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::compiler::{compile_direct_flat64, DirectFlat64Program, DirectFlat64State};
+use crate::compiler::{
+    compile_direct_flat16, compile_direct_flat64, DirectFlat16Program, DirectFlat16State,
+    DirectFlat64Program, DirectFlat64State,
+};
 use crate::sim::Simulator;
 use crate::timeline::TimelineAction;
 use crate::types::{Circuit, Pos};
@@ -160,6 +163,177 @@ fn trial_is_compiled_eligible(trial: &TrialCase) -> bool {
         }
     }
     true
+}
+
+fn run_single_trial_direct16(
+    circuit: &Circuit,
+    prog: &DirectFlat16Program,
+    base_st: &DirectFlat16State,
+    work: &mut DirectFlat16State,
+    trial: &TrialCase,
+) -> Option<TrialOutcome> {
+    work.reset_from(base_st, prog);
+    let mut gt = 0u64;
+
+    // Pre-index assertions to avoid per-tick port name scans
+    enum FastAsrt {
+        OutEq { idx: usize, oi: Option<usize>, expected: u8, at_gt: u64 },
+        OutNever { idx: usize, oi: Option<usize>, forbidden: u8 },
+        Quiescent { idx: usize, max_gt: u64 },
+    }
+    let mut fast_asrt: Vec<FastAsrt> = Vec::with_capacity(trial.assertions.len());
+    let mut has_never = false;
+    for (idx, a) in trial.assertions.iter().enumerate() {
+        match a {
+            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => {
+                let oi = circuit.outputs.iter().position(|p| &p.name == port);
+                fast_asrt.push(FastAsrt::OutEq { idx, oi, expected: *expected, at_gt: *at_gt });
+            }
+            TrialAssertion::OutputNever { port, forbidden, .. } => {
+                has_never = true;
+                let oi = circuit.outputs.iter().position(|p| &p.name == port);
+                fast_asrt.push(FastAsrt::OutNever { idx, oi, forbidden: *forbidden });
+            }
+            TrialAssertion::QuiescentBy { max_gt, .. } => {
+                fast_asrt.push(FastAsrt::Quiescent { idx, max_gt: *max_gt });
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(acts0) = trial.actions.get(&0) {
+        for a in acts0 {
+            if let TimelineAction::SetInput { port, value } = a {
+                if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
+                    work.set_input_idx(prog, ii, *value, gt);
+                }
+            }
+        }
+    }
+
+    let mut fail: Option<(u64, String, String)> = None;
+    let total_ticks = trial.total_ticks;
+    let mut t = 1u64;
+
+    // Check continuous OutputNever once at t=0? No, original checks inside `for t in 1..=total_ticks` AFTER step_tick.
+    while t <= total_ticks {
+        if let Some(acts) = trial.actions.get(&t) {
+            for a in acts {
+                if let TimelineAction::SetInput { port, value } = a {
+                    if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == port) {
+                        work.set_input_idx(prog, ii, *value, gt);
+                    }
+                }
+            }
+        }
+
+        // Wheel-skip empty ticks when no action, no exact-tick assertion, and outputs won't change!
+        let skip = work.next_event_skip(gt);
+        if skip > 0 {
+            // Find earliest future tick with an action or exact-tick assertion
+            let mut next_stop = total_ticks + 1;
+            if let Some((&ak, _)) = trial.actions.range((t + 1)..).next() {
+                if ak < next_stop {
+                    next_stop = ak;
+                }
+            }
+            for fa in &fast_asrt {
+                match *fa {
+                    FastAsrt::OutEq { at_gt, .. } if at_gt >= t && at_gt < next_stop => next_stop = at_gt,
+                    FastAsrt::Quiescent { max_gt, .. } if max_gt >= t && max_gt < next_stop => next_stop = max_gt,
+                    _ => {}
+                }
+            }
+            if has_never {
+                // Check continuous OutputNever once before jumping across quiescent ticks
+                for fa in &fast_asrt {
+                    if let FastAsrt::OutNever { idx, oi, forbidden } = *fa {
+                        let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                        if got == forbidden {
+                            if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx] {
+                                fail = Some((t, name.clone(), format!("port {} hit forbidden value {} at GT {}", port, forbidden, t)));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if fail.is_some() {
+                    break;
+                }
+            }
+            let max_jump = next_stop.saturating_sub(t);
+            let jump = skip.min(max_jump);
+            if jump > 0 {
+                gt += jump;
+                t += jump;
+                continue;
+            }
+        }
+
+        gt += 1;
+        work.step_tick(prog, gt);
+        if work.overflow || work.burnout_detected {
+            return None;
+        }
+
+        for fa in &fast_asrt {
+            if fail.is_some() {
+                break;
+            }
+            match *fa {
+                FastAsrt::OutEq { idx, oi, expected, at_gt } if at_gt == t => {
+                    let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                    if got != expected {
+                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx] {
+                            fail = Some((t, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, t)));
+                        }
+                    }
+                }
+                FastAsrt::OutNever { idx, oi, forbidden } => {
+                    let got = oi.map(|o| prog.read_output(work, o)).unwrap_or(0);
+                    if got == forbidden {
+                        if let TrialAssertion::OutputNever { name, port, .. } = &trial.assertions[idx] {
+                            fail = Some((t, name.clone(), format!("port {} hit forbidden value {} at GT {}", port, forbidden, t)));
+                        }
+                    }
+                }
+                FastAsrt::Quiescent { idx, max_gt } if max_gt == t => {
+                    if !work.is_quiescent() {
+                        if let TrialAssertion::QuiescentBy { name, .. } = &trial.assertions[idx] {
+                            fail = Some((t, name.clone(), format!("circuit still active/oscillating at GT {}", t)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if fail.is_some() {
+            break;
+        }
+        t += 1;
+    }
+
+    let (passed, fail_gt, failed_assertion, detail) = match fail {
+        Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
+        None => (true, None, None, format!("all {} assertions passed", trial.assertions.len())),
+    };
+
+    let mut final_outputs = BTreeMap::new();
+    for (oi, out) in circuit.outputs.iter().enumerate() {
+        final_outputs.insert(out.name.clone(), prog.read_output(work, oi));
+    }
+
+    Some(TrialOutcome {
+        name: trial.name.clone(),
+        seed: trial.seed,
+        passed,
+        fail_gt,
+        failed_assertion,
+        detail,
+        final_outputs,
+        burnout_count: 0,
+        items_lost: 0,
+    })
 }
 
 fn run_single_trial_direct(
@@ -601,8 +775,103 @@ pub fn run_trials_parallel(
         };
     }
 
-    // Fast-path A: Zero-allocation DirectFlat64 compiled trial runner for pure redstone I/O trials!
+    // Fast-path A0: Ultra-compact DirectFlat16 with wheel-skipping!
     let all_direct_eligible = trials.iter().all(trial_is_compiled_eligible);
+    if all_direct_eligible {
+        if let Some(prog16) = compile_direct_flat16(circuit, version) {
+            let base_st = DirectFlat16State::from_program(&prog16);
+            if !base_st.burnout_detected && !base_st.overflow {
+                let mut direct_outcomes: Option<Vec<TrialOutcome>> = None;
+                let threads_used;
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let avail = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1);
+                    let workers = if total < 2048 { 1 } else { max_threads.clamp(1, avail).min(total) };
+                    threads_used = workers;
+                    if workers <= 1 {
+                        let mut work = base_st.clone();
+                        let mut out = Vec::with_capacity(total);
+                        let mut ok = true;
+                        for tc in trials {
+                            if let Some(res) = run_single_trial_direct16(circuit, &prog16, &base_st, &mut work, tc) {
+                                out.push(res);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            direct_outcomes = Some(out);
+                        }
+                    } else {
+                        let chunk_size = (total + workers - 1) / workers;
+                        let prog_ref = &prog16;
+                        let base_ref = &base_st;
+                        let parts: Vec<Option<Vec<TrialOutcome>>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(workers);
+                            for chunk in trials.chunks(chunk_size) {
+                                handles.push(s.spawn(move || {
+                                    let mut work = base_ref.clone();
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for tc in chunk {
+                                        let res = run_single_trial_direct16(circuit, prog_ref, base_ref, &mut work, tc)?;
+                                        out.push(res);
+                                    }
+                                    Some(out)
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().expect("trial worker panicked")).collect()
+                        });
+                        if parts.iter().all(Option::is_some) {
+                            direct_outcomes = Some(parts.into_iter().flatten().flatten().collect());
+                        }
+                    }
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = max_threads;
+                    threads_used = 1;
+                    let mut work = base_st.clone();
+                    let mut out = Vec::with_capacity(total);
+                    let mut ok = true;
+                    for tc in trials {
+                        if let Some(res) = run_single_trial_direct16(circuit, &prog16, &base_st, &mut work, tc) {
+                            out.push(res);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        direct_outcomes = Some(out);
+                    }
+                }
+
+                if let Some(outcomes) = direct_outcomes {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    #[cfg(target_arch = "wasm32")]
+                    let elapsed_ms = 0.0;
+                    let passed = outcomes.iter().filter(|o| o.passed).count();
+                    let failed = total - passed;
+                    return TrialSuiteReport {
+                        total,
+                        passed,
+                        failed,
+                        threads_used,
+                        elapsed_ms,
+                        outcomes,
+                    };
+                }
+            }
+        }
+    }
+
+    // Fast-path A: Zero-allocation DirectFlat64 compiled trial runner for pure redstone I/O trials!
     if all_direct_eligible {
         if let Some(prog) = compile_direct_flat64(circuit, version) {
             let base_st = DirectFlat64State::from_program(&prog);

@@ -142,7 +142,7 @@ impl Json {
         }
     }
 
-    fn write_to(&self, out: &mut String) {
+    pub fn write_to(&self, out: &mut String) {
         use std::fmt::Write as _;
         match self {
             Json::Null => out.push_str("null"),

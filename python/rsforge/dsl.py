@@ -49,10 +49,12 @@ class CircuitBuilder:
         player_pos: Optional[Tuple[float, float, float]] = None,
         slime_chunk: bool = False,
         nether_fortress: bool = False,
+        ocean_monument: bool = False,
         light_floor_y: Optional[int] = None,
         random_tick_speed: int = 3,
+        minecart_max_speed: Optional[float] = None,
     ) -> "CircuitBuilder":
-        """Configure world environment (time, weather, dimension, player sphere, biome flags, randomTickSpeed)."""
+        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed)."""
         tod = int(time_of_day) % 24000
         self.world_time = tod
         env: Dict[str, Any] = {
@@ -61,12 +63,15 @@ class CircuitBuilder:
             "dimension": str(dimension),
             "slime_chunk": bool(slime_chunk),
             "nether_fortress": bool(nether_fortress),
+            "ocean_monument": bool(ocean_monument),
             "random_tick_speed": int(random_tick_speed),
         }
         if player_pos is not None:
             env["player_pos"] = [float(player_pos[0]), float(player_pos[1]), float(player_pos[2])]
         if light_floor_y is not None:
             env["light_floor_y"] = int(light_floor_y)
+        if minecart_max_speed is not None:
+            env["minecart_max_speed"] = float(minecart_max_speed)
         self._environment = env
         return self
 

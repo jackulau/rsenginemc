@@ -129,8 +129,12 @@ function serializeProps(props) {
   return out;
 }
 
+function quantizeOpacity(op) {
+  return Math.round(Math.max(0, Math.min(1, op)) * 20) * 50;
+}
+
 function blockSig(b, op) {
-  return `${b.type}|${b.kind ?? ''}|${b.power ?? ''}|${b.powered ? 1 : 0}|${b.lit === undefined ? '' : (b.lit ? 1 : 0)}|${b.delay ?? ''}|${b.locked ? 1 : 0}|${b.mode ?? ''}|${b.output ?? ''}|${b.facing ?? ''}|${b.attached ?? ''}|${b.extended ? 1 : 0}|${b.sticky ? 1 : 0}|${b.open ? 1 : 0}|${b.signal ?? ''}|${b.color ?? ''}|${b.axis ?? ''}|${b.level ?? ''}|${b.triggered ? 1 : 0}|${b.occupied_slots ?? ''}|${b.wood ? 1 : 0}|${b.inverted ? 1 : 0}|${Math.round(op * 1000)}|${serializeProps(b.props)}`;
+  return `${b.type}|${b.kind ?? ''}|${b.power ?? ''}|${b.powered ? 1 : 0}|${b.lit === undefined ? '' : (b.lit ? 1 : 0)}|${b.delay ?? ''}|${b.locked ? 1 : 0}|${b.mode ?? ''}|${b.output ?? ''}|${b.facing ?? ''}|${b.attached ?? ''}|${b.extended ? 1 : 0}|${b.sticky ? 1 : 0}|${b.open ? 1 : 0}|${b.signal ?? ''}|${b.color ?? ''}|${b.axis ?? ''}|${b.level ?? ''}|${b.triggered ? 1 : 0}|${b.occupied_slots ?? ''}|${b.wood ? 1 : 0}|${b.inverted ? 1 : 0}|${quantizeOpacity(op)}|${serializeProps(b.props)}`;
 }
 
 function entityYOffset(et) {
@@ -276,6 +280,9 @@ function buildAoCubeGeometry(bx, by, bz, isSolidAt, localRotY = 0, localRotZ = 0
     groups.push({ start: vertCursor, count: 6, materialIndex: f.matIdx });
     vertCursor += 6;
   }
+
+  // All 6 faces occluded by opaque neighbors -> skip buried GPU mesh allocation completely!
+  if (vertCursor === 0) return null;
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -490,14 +497,15 @@ export class RedstoneRenderer3D {
     this.camera = new THREE.PerspectiveCamera(44, w / h, 0.1, 450);
     this.camera.position.set(10, 9, 12);
 
+    const isCoarsePointer = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)')?.matches;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
+      antialias: !isCoarsePointer || (window.devicePixelRatio || 1) <= 1.5,
       alpha: true,
       preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.5 : 2));
     this.renderer.setSize(w, h, false);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -521,7 +529,8 @@ export class RedstoneRenderer3D {
     this.sunLight = new THREE.DirectionalLight(0xfff7e8, 1.18);
     this.sunLight.position.set(22, 36, 18);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    const shadowRes = isCoarsePointer ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.sunLight.shadow.camera.near = 2;
     this.sunLight.shadow.camera.far = 120;
     this.sunLight.shadow.camera.left = -28;
@@ -720,6 +729,8 @@ export class RedstoneRenderer3D {
     this.keysDown = new Set();
     this.raycaster = new THREE.Raycaster();
     this.pointerDownPos = null;
+    this._activePointers = new Set();
+    this._multiTouch = false;
 
     // Pre-allocated scratch math & rAF hover throttling state
     this._mouseVec2 = new THREE.Vector2();
@@ -792,6 +803,7 @@ export class RedstoneRenderer3D {
 
   requestRender() {
     this._needsRender = true;
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (!this._rafId && this._loop) {
       this._lastNow = performance.now();
       this._rafId = requestAnimationFrame(this._loop);
@@ -938,18 +950,36 @@ export class RedstoneRenderer3D {
       this._resizeObserver.observe(target);
     }
     window.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      if (document.querySelector(':popover-open, dialog[open]')) return;
       this.keysDown.add(e.code);
       if (FLY_KEYS.has(e.code)) this.requestRender();
     });
     window.addEventListener('keyup', (e) => this.keysDown.delete(e.code));
     window.addEventListener('blur', () => this.keysDown.clear());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.keysDown.clear();
+        if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = 0; }
+      } else {
+        this.requestRender();
+      }
+    });
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
+      this._activePointers.add(e.pointerId);
+      if (this._activePointers.size > 1) {
+        this._multiTouch = true;
+        this.pointerDownPos = null;
+        return;
+      }
+      this._multiTouch = false;
+      this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button, pointerType: e.pointerType };
       if (e.button === 1) e.preventDefault();
     });
     this.canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
       if (e.buttons !== 0) {
         this._pendingHoverEvent = null;
         if (this.hoverBox.visible || this.ghostGroup.visible) {
@@ -977,13 +1007,25 @@ export class RedstoneRenderer3D {
         this.requestRender();
       }
     });
+    this.canvas.addEventListener('pointercancel', (e) => {
+      this._activePointers.delete(e.pointerId);
+      if (this._activePointers.size === 0) this._multiTouch = false;
+      this.pointerDownPos = null;
+    });
     this.canvas.addEventListener('pointerup', (e) => {
-      if (!this.pointerDownPos) return;
+      this._activePointers.delete(e.pointerId);
+      const wasMulti = this._multiTouch;
+      if (this._activePointers.size === 0) this._multiTouch = false;
+      if (wasMulti || !this.pointerDownPos) {
+        this.pointerDownPos = null;
+        return;
+      }
       const dx = e.clientX - this.pointerDownPos.x;
       const dy = e.clientY - this.pointerDownPos.y;
       const btn = this.pointerDownPos.button;
+      const slop = (this.pointerDownPos.pointerType === 'touch' || e.pointerType === 'touch') ? 12 : 6;
       this.pointerDownPos = null;
-      if (Math.hypot(dx, dy) > 6) return;
+      if (Math.hypot(dx, dy) > slop) return;
       if (btn === 0) this._handleClick(e);
       else if (btn === 1) this._handlePickBlock(e);
     });
@@ -1274,7 +1316,8 @@ export class RedstoneRenderer3D {
   }
 
   _makeStdMat(texKey, opacity = 1.0, { emissive = 0x000000, emissiveIntensity = 0, vertexColors = false, side = THREE.FrontSide, cutout = false } = {}) {
-    const opKey = Math.round(opacity * 1000);
+    const opKey = quantizeOpacity(opacity);
+    const qOpacity = opKey / 1000;
     const emHex = typeof emissive === 'number' ? emissive : (emissive?.getHex ? emissive.getHex() : 0);
     const emIntKey = Math.round(emissiveIntensity * 1000);
     const cacheKey = `${texKey}|${opKey}|${emHex}|${emIntKey}|${vertexColors ? 1 : 0}|${side}|${cutout ? 1 : 0}`;
@@ -1287,15 +1330,15 @@ export class RedstoneRenderer3D {
       texKey === 'honey' || texKey === 'honey_block_side' || texKey === 'ice' || texKey === 'frosted_ice' ||
       texKey.includes('stained_glass') || texKey === 'tinted_glass';
     const isCutout = cutout || (!isTranslucent && entry.transparent);
-    const trans = isTranslucent || isCutout || opacity < 0.99;
+    const trans = isTranslucent || isCutout || qOpacity < 0.99;
     const mat = new THREE.MeshStandardMaterial({
       map: entry.tex,
       roughness: 0.84,
       metalness: 0.04,
       transparent: trans,
       alphaTest: isCutout ? 0.35 : 0,
-      opacity,
-      depthWrite: !isTranslucent && (isCutout || !trans || opacity > 0.88),
+      opacity: qOpacity,
+      depthWrite: !isTranslucent && (isCutout || !trans || qOpacity > 0.88),
       emissive,
       emissiveIntensity,
       vertexColors,
@@ -1308,7 +1351,8 @@ export class RedstoneRenderer3D {
 
   _makeDustMat(texKey, power, opacity) {
     const p = Math.max(0, Math.min(15, power | 0));
-    const opKey = Math.round(opacity * 1000);
+    const opKey = quantizeOpacity(opacity);
+    const qOpacity = opKey / 1000;
     const cacheKey = `${texKey}|${p}|${opKey}`;
     const cached = this._dustMatCache.get(cacheKey);
     if (cached) return cached;
@@ -1325,7 +1369,7 @@ export class RedstoneRenderer3D {
       roughness: 0.9,
       transparent: true,
       alphaTest: 0.15,
-      opacity,
+      opacity: qOpacity,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
@@ -1341,10 +1385,11 @@ export class RedstoneRenderer3D {
     const emissive = opts.emissive ?? 0x000000;
     const emHex = typeof emissive === 'number' ? emissive : (emissive?.getHex ? emissive.getHex() : 0);
     const emissiveIntensity = opts.emissiveIntensity ?? 0;
-    const opacity = opts.opacity ?? 1.0;
+    const opKey = quantizeOpacity(opts.opacity ?? 1.0);
+    const opacity = opKey / 1000;
     const transparent = opts.transparent !== undefined ? !!opts.transparent : opacity < 0.99;
     const depthWrite = opts.depthWrite !== undefined ? opts.depthWrite : true;
-    const key = `${colorHex}|${Math.round(roughness * 100)}|${Math.round(metalness * 100)}|${emHex}|${Math.round(emissiveIntensity * 100)}|${transparent ? 1 : 0}|${Math.round(opacity * 1000)}|${depthWrite ? 1 : 0}`;
+    const key = `${colorHex}|${Math.round(roughness * 100)}|${Math.round(metalness * 100)}|${emHex}|${Math.round(emissiveIntensity * 100)}|${transparent ? 1 : 0}|${opKey}|${depthWrite ? 1 : 0}`;
     const cached = this._colorMatCache.get(key);
     if (cached) return cached;
 
@@ -1465,6 +1510,80 @@ export class RedstoneRenderer3D {
     return null;
   }
 
+  /** Fast zero-rebuild in-place material swap for hot redstone power/lit toggles during 60fps simulation. */
+  _tryPatchBlockInPlace(prev, info) {
+    const node = prev.node;
+    if (!node) return false;
+    const b = info.b;
+    const oldB = node.userData?.block;
+    if (!oldB || oldB.type !== b.type) return false;
+    const op = info.op;
+    const t = b.type;
+
+    if (t === 'lamp') {
+      const lit = !!b.lit;
+      node.material = this._makeStdMat(lit ? 'lamp_on' : 'lamp_off', op, {
+        emissive: lit ? 0xffb347 : 0,
+        emissiveIntensity: lit ? 0.48 : 0,
+        vertexColors: true,
+      });
+    } else if (t === 'copper_bulb') {
+      const lit = !!b.lit;
+      node.material = this._makeStdMat(lit ? 'copper_bulb_on' : 'copper_bulb_off', op, {
+        emissive: lit ? 0xff9e33 : 0,
+        emissiveIntensity: lit ? 0.52 : 0,
+        vertexColors: true,
+      });
+    } else if (t === 'observer' && (oldB.facing || 'west') === (b.facing || 'west') && Array.isArray(node.material)) {
+      node.material[1] = this._makeStdMat(b.powered ? 'observer_back_on' : 'observer_back_off', op, {
+        emissive: b.powered ? 0xff2218 : 0,
+        emissiveIntensity: b.powered ? 0.45 : 0,
+        vertexColors: true,
+      });
+    } else if (t === 'torch' && (oldB.attached || 'down') === (b.attached || 'down')) {
+      const lit = b.lit !== false;
+      const tipMat = this._makeStdMat(lit ? 'torch_head_on' : 'torch_head_off', op, {
+        emissive: lit ? 0xd91810 : 0x000000,
+        emissiveIntensity: lit ? 0.55 : 0,
+      });
+      let patched = false;
+      node.traverse((ch) => {
+        if (ch.userData?.isTorchTip) { ch.material = tipMat; patched = true; }
+      });
+      if (!patched) return false;
+    } else if (t === 'dust') {
+      const power = b.power | 0;
+      const dotMat = this._makeDustMat('redstone_dust_dot', power, op);
+      const armMat = this._makeDustMat('redstone_dust_arm', power, op);
+      let climbMat = null;
+      for (let i = 0; i < node.children.length; i++) {
+        const ch = node.children[i];
+        const part = ch.userData?.dustPart;
+        if (part === 'dot') ch.material = dotMat;
+        else if (part === 'arm') ch.material = armMat;
+        else if (part === 'line') {
+          if (!climbMat) climbMat = this._makeDustMat('redstone_dust_line', power, op);
+          ch.material = climbMat;
+        }
+      }
+    } else {
+      return false;
+    }
+
+    prev.sig = info.sig;
+    node.userData.block = b;
+    if (prev.labelSprite) {
+      this.labelGroup.remove(prev.labelSprite);
+      prev.labelSprite = null;
+    }
+    const nextLbl = this._buildBlockLabelSprite(b, info.x, info.y, info.z);
+    if (nextLbl) {
+      this.labelGroup.add(nextLbl);
+      prev.labelSprite = nextLbl;
+    }
+    return true;
+  }
+
   updateScene(blocks, entities = []) {
     this.lastBlocks = blocks || [];
     this.lastEntities = entities || [];
@@ -1578,8 +1697,10 @@ export class RedstoneRenderer3D {
     if (!fullRebuild) {
       for (const [key, prev] of this._blockMeshes.entries()) {
         if (!visibleBlocks.has(key)) {
-          this.worldGroup.remove(prev.node);
-          this._disposeObject(prev.node);
+          if (prev.node) {
+            this.worldGroup.remove(prev.node);
+            this._disposeObject(prev.node);
+          }
           if (prev.labelSprite) this.labelGroup.remove(prev.labelSprite);
           if (prev.diffLine) this.labelGroup.remove(prev.diffLine);
           this._blockMeshes.delete(key);
@@ -1603,10 +1724,14 @@ export class RedstoneRenderer3D {
         selfDirty.add(key);
         markNeighborhoodDirty(info.x, info.y, info.z);
       } else if (prev.sig !== info.sig) {
-        selfDirty.add(key);
+        if (this._tryPatchBlockInPlace(prev, info)) {
+          blocksChanged = true;
+        } else {
+          selfDirty.add(key);
+        }
       } else {
         // Unchanged visual state: refresh userData.block pointer so inspector/clicks see fresh tick state
-        prev.node.userData.block = info.b;
+        if (prev.node) prev.node.userData.block = info.b;
         const wantDiff = this.diffHighlightSet.has(key);
         if (wantDiff && !prev.diffLine) {
           const hl = new THREE.LineSegments(this.geoDiffEdges, this._diffLineMat);
@@ -1639,8 +1764,10 @@ export class RedstoneRenderer3D {
       if (!info) continue;
       const prev = this._blockMeshes.get(key);
       if (prev) {
-        this.worldGroup.remove(prev.node);
-        this._disposeObject(prev.node);
+        if (prev.node) {
+          this.worldGroup.remove(prev.node);
+          this._disposeObject(prev.node);
+        }
         if (prev.labelSprite) this.labelGroup.remove(prev.labelSprite);
         if (prev.diffLine) this.labelGroup.remove(prev.diffLine);
         this._blockMeshes.delete(key);
@@ -1649,7 +1776,26 @@ export class RedstoneRenderer3D {
       this._usedNeighbor = false;
       const node = this._buildBlockMesh(info.b, posLookup, isSolidAt, info.op, isFullOpaqueAt);
       const neighborDependent = this._usedNeighbor;
-      if (!node) continue;
+      if (!node) {
+        // Keep lightweight tombstone for buried cubes so removing a neighbor uncovers them immediately
+        if (neighborDependent) {
+          this._blockMeshes.set(key, {
+            node: null,
+            sig: info.sig,
+            type: info.b.type,
+            isOccluder: info.isOccluder,
+            isFullOpaque: info.isFullOpaque,
+            neighborDependent: true,
+            labelSprite: null,
+            diffLine: null,
+            x: info.x,
+            y: info.y,
+            z: info.z,
+          });
+        }
+        blocksChanged = true;
+        continue;
+      }
 
       node.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
       node.userData.block = info.b;
@@ -1684,7 +1830,7 @@ export class RedstoneRenderer3D {
     if (blocksChanged) {
       this.pickableMeshes = [];
       for (const entry of this._blockMeshes.values()) {
-        this.pickableMeshes.push(entry.node);
+        if (entry.node) this.pickableMeshes.push(entry.node);
       }
     }
 
@@ -2295,10 +2441,15 @@ export class RedstoneRenderer3D {
       grp.add(this._entityTexBox(0.62, 0.62, 0.07, 'item_frame_back', 0, 0, 0.01, fx));
       if (ent.has_item !== false) {
         const rot = ((ent.rotation | 0) % 8) * (Math.PI / 4);
-        const sp = new THREE.Sprite(this._makeItemSpriteMat('item_diamond'));
+        let mat = this._makeItemSpriteMat('item_diamond');
+        if (rot !== 0) {
+          mat = mat.clone();
+          mat.rotation = -rot;
+          mat.userData.shared = false;
+        }
+        const sp = new THREE.Sprite(mat);
         sp.scale.set(0.42, 0.42, 1);
         sp.position.set(0, 0, 0.06);
-        sp.material.rotation = -rot;
         grp.add(sp);
       }
       grp.rotation.y = FACING_NORTH_YAW[ent.facing || 'north'] ?? 0;
@@ -2370,6 +2521,7 @@ export class RedstoneRenderer3D {
         emissiveIntensity: lit ? 0.55 : 0,
       })
     );
+    tip.userData.isTorchTip = true;
     if (isDiode) {
       peg.position.y = 0.09;
       tip.position.y = 0.22;
@@ -2397,6 +2549,7 @@ export class RedstoneRenderer3D {
       const power = b.power | 0;
 
       const dotMesh = new THREE.Mesh(this.geoDustPlane, this._makeDustMat('redstone_dust_dot', power, opacity));
+      dotMesh.userData.dustPart = 'dot';
       dotMesh.position.y = -0.486;
       dotMesh.receiveShadow = true;
       grp.add(dotMesh);
@@ -2425,6 +2578,7 @@ export class RedstoneRenderer3D {
         if (connSame || connUp || connDown) {
           connected++;
           const arm = new THREE.Mesh(this.geoDustPlane, armMat);
+          arm.userData.dustPart = 'arm';
           arm.position.y = -0.485;
           arm.rotation.y = d.yaw;
           arm.receiveShadow = true;
@@ -2433,6 +2587,7 @@ export class RedstoneRenderer3D {
           if (connUp) {
             if (!climbMat) climbMat = this._makeDustMat('redstone_dust_line', power, opacity);
             const climb = new THREE.Mesh(this.geoDustClimbPlane, climbMat);
+            climb.userData.dustPart = 'line';
             climb.position.set(d.dx * 0.486, 0.0, d.dz * 0.486);
             if (d.dx === 1) climb.rotation.y = -Math.PI / 2;
             else if (d.dx === -1) climb.rotation.y = Math.PI / 2;
@@ -2445,6 +2600,7 @@ export class RedstoneRenderer3D {
       if (connected === 0) {
         for (const d of dirs) {
           const arm = new THREE.Mesh(this.geoDustPlane, armMat);
+          arm.userData.dustPart = 'arm';
           arm.position.y = -0.485;
           arm.rotation.y = d.yaw;
           grp.add(arm);
@@ -2688,6 +2844,7 @@ export class RedstoneRenderer3D {
       const faceTex = t === 'sticky_piston' ? 'sticky_piston_face' : 'piston_face';
       const faceMat = this._makeStdMat(faceTex, opacity, { vertexColors: true });
       const geo = buildAo(rotY, rotZ);
+      if (!geo) return null;
       const mesh = new THREE.Mesh(geo, [faceMat, backMat, sideMat, sideMat, sideMat, sideFlipMat]);
       mesh.rotation.y = rotY;
       mesh.rotation.z = rotZ;
@@ -2746,6 +2903,7 @@ export class RedstoneRenderer3D {
       const topMat = this._makeStdMat('observer_top', opacity, { vertexColors: true });
       const sideMat = this._makeStdMat('observer_side', opacity, { vertexColors: true });
       const geo = buildAo(rotY, rotZ);
+      if (!geo) return null;
       const mesh = new THREE.Mesh(geo, [faceMat, backMat, topMat, topMat, sideMat, sideMat]);
       mesh.rotation.y = rotY;
       mesh.rotation.z = rotZ;
@@ -2764,6 +2922,7 @@ export class RedstoneRenderer3D {
       const topMat = this._makeStdMat('furnace_top', opacity, { vertexColors: true });
       const sideMat = isVert ? topMat : this._makeStdMat('furnace_side', opacity, { vertexColors: true });
       const geo = buildAo(rotY, rotZ);
+      if (!geo) return null;
       const mesh = new THREE.Mesh(geo, [frontMat, sideMat, topMat, topMat, sideMat, sideMat]);
       mesh.rotation.y = rotY;
       mesh.rotation.z = rotZ;
@@ -2786,6 +2945,7 @@ export class RedstoneRenderer3D {
     if (t === 'lamp') {
       const lit = !!b.lit;
       const geo = buildAo();
+      if (!geo) return null;
       const mat = this._makeStdMat(lit ? 'lamp_on' : 'lamp_off', opacity, {
         emissive: lit ? 0xffb347 : 0,
         emissiveIntensity: lit ? 0.48 : 0,
@@ -2798,6 +2958,7 @@ export class RedstoneRenderer3D {
     if (t === 'copper_bulb') {
       const lit = !!b.lit;
       const geo = buildAo();
+      if (!geo) return null;
       const mat = this._makeStdMat(lit ? 'copper_bulb_on' : 'copper_bulb_off', opacity, {
         emissive: lit ? 0xff9e33 : 0,
         emissiveIntensity: lit ? 0.52 : 0,
@@ -2926,6 +3087,7 @@ export class RedstoneRenderer3D {
         else if (sf === 'south') rotX = Math.PI / 2;
         else if (sf === 'north') rotX = -Math.PI / 2;
         const geo = buildAo(rotY, rotZ, rotX);
+        if (!geo) return null;
         const side = this._makeStdMat(`${pfx}_side`, opacity, { vertexColors: true });
         const top = this._makeStdMat(`${pfx}_top`, opacity, { vertexColors: true });
         const bot = this._makeStdMat(`${pfx}_bottom`, opacity, { vertexColors: true });
@@ -3018,6 +3180,7 @@ export class RedstoneRenderer3D {
         else if (bf === 'south') rotX = Math.PI / 2;
         else if (bf === 'north') rotX = -Math.PI / 2;
         const geo = buildAo(rotY, rotZ, rotX);
+        if (!geo) return null;
         const side = this._makeStdMat('barrel', opacity, { vertexColors: true });
         const top = this._makeStdMat(props.open === 'true' ? 'barrel_top_open' : 'barrel_top', opacity, { vertexColors: true });
         const bot = this._makeStdMat('barrel_bottom', opacity, { vertexColors: true });
@@ -3031,6 +3194,7 @@ export class RedstoneRenderer3D {
       if (ck === 'crafter') {
         const rotY = FACING_NORTH_YAW[facing || 'north'] ?? 0;
         const geo = buildAo(rotY, 0, 0);
+        if (!geo) return null;
         const mats = this._makeSixFaceMats([
           'crafter_east', 'crafter_west',
           (b.triggered || props.triggered === 'true') ? 'crafter_top_triggered' : 'crafter_top',
@@ -3045,6 +3209,7 @@ export class RedstoneRenderer3D {
       // 14h. Multi-Face Furnace / Blast Furnace / Smoker (Front on -Z rotated by facing + lit emissive ONLY on front!)
       const rotY = FACING_NORTH_YAW[facing || 'north'] ?? 0;
       const geo = buildAo(rotY, 0, 0);
+      if (!geo) return null;
       const isLit = b.lit || props.lit === 'true';
       const prefix = (ck === 'blast_furnace' || ck === 'smoker') ? ck : 'furnace';
       const frontKey = isLit ? `${prefix}_front_on` : `${prefix}_front`;
@@ -3083,6 +3248,7 @@ export class RedstoneRenderer3D {
         ? 'chiseled_bookshelf_empty'
         : (bits === '111111' ? 'chiseled_bookshelf_occupied' : `chiseled_bookshelf_slots_${bits}`);
       const geo = buildAo(rotY, 0, 0);
+      if (!geo) return null;
       const mats = this._makeSixFaceMats(
         ['chiseled_bookshelf_side', 'chiseled_bookshelf_side', 'chiseled_bookshelf_top', 'chiseled_bookshelf_top', 'chiseled_bookshelf_side', frontKey],
         opacity,
@@ -3276,6 +3442,7 @@ export class RedstoneRenderer3D {
     }
     if (t === 'target') {
       const geo = buildAo();
+      if (!geo) return null;
       const side = this._makeStdMat('target_side', opacity, { vertexColors: true });
       const top = this._makeStdMat('target_top', opacity, { vertexColors: true });
       const m = new THREE.Mesh(geo, [side, side, top, top, side, side]);
@@ -3284,6 +3451,7 @@ export class RedstoneRenderer3D {
     }
     if (t === 'tnt') {
       const geo = buildAo();
+      if (!geo) return null;
       const side = this._makeStdMat('tnt_side', opacity, { vertexColors: true });
       const top = this._makeStdMat('tnt_top', opacity, { vertexColors: true });
       const bot = this._makeStdMat('tnt_bottom', opacity, { vertexColors: true });
@@ -3318,6 +3486,7 @@ export class RedstoneRenderer3D {
     if (shape === 'slab') {
       if (props.type === 'double') {
         const geo = buildAo();
+        if (!geo) return null;
         const m = new THREE.Mesh(geo, this._makeSixFaceMats(faces, opacity, { vertexColors: true }));
         m.castShadow = true; m.receiveShadow = true;
         return m;
@@ -4137,9 +4306,11 @@ export class RedstoneRenderer3D {
         return !!nb && nb.type === blockId;
       };
       geo = buildAoCubeGeometry(bx, by, bz, () => false, rotY, rotZ, rotX, isSameGlassAt);
+      if (!geo) return null;
       geo.userData.disposeGeo = true;
     } else {
       geo = isTrans ? this.geoCube : buildAo(rotY, rotZ, rotX);
+      if (!geo) return null;
     }
     const matOpts = { vertexColors: !isTrans };
     if (blockId === 'glowstone' || blockId === 'sea_lantern' || blockId === 'shroomlight' || blockId === 'jack_o_lantern' || blockId === 'lava' || blockId === 'magma_block' || blockId.includes('froglight')) {
@@ -4367,14 +4538,15 @@ export class RedstoneRenderer3D {
         }
       }
 
-      // Stop scheduling rAF completely when idle; restarts immediately on requestRender()
+      // Stop scheduling rAF completely when idle or backgrounded; restarts immediately on requestRender()
       const keepRunning =
-        this._needsRender ||
-        controlsMoved ||
-        flyMoved ||
-        this._hasFlyKeyDown() ||
-        spinning ||
-        this.splineAnim !== null;
+        !(typeof document !== 'undefined' && document.hidden) &&
+        (this._needsRender ||
+          controlsMoved ||
+          flyMoved ||
+          this._hasFlyKeyDown() ||
+          spinning ||
+          this.splineAnim !== null);
 
       if (keepRunning) {
         this._needsRender = true;

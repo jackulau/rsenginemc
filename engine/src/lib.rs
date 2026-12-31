@@ -2006,9 +2006,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 50 built-in templates instantiate cleanly!
+        // 1. All 56 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 50, "Expected 50 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 56, "Expected 56 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2189,5 +2189,246 @@ mod tests {
             msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
         }
         assert!(msim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. })), "4th Sculk Shrieker warning must summon a Warden!");
+    }
+
+    #[test]
+    fn test_phase1_complete_minecraft_mechanics_and_56_templates() {
+        use crate::library::*;
+        use crate::mechanics::note_block_instrument_v;
+        use crate::physics::VIB_NOTE_BLOCK;
+        use crate::rpc::RpcState;
+        use crate::storage::{Inventory, ItemStack};
+        use crate::timeline::Timeline;
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        // 1. Sculk exact floor(dist) GT travel delay + wool source silencing!
+        let mut sc = Circuit::new("sculk_travel_delay");
+        for x in 0..=8 {
+            sc.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        sc.set(Pos::new(6, 1, 0), Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 });
+        sc.set(Pos::new(2, 0, 2), Block::solid_mat(Material::Wool(0)));
+        let mut ssim = Simulator::from_circuit(&sc);
+        // Source on wool must be silenced completely!
+        ssim.emit_vibration(Pos::new(2, 1, 2), VIB_NOTE_BLOCK);
+        ssim.step_ticks(8);
+        assert_eq!(ssim.blocks.get(&Pos::new(6, 1, 0)), Some(&Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, cooldown: 0 }));
+        // Source 5 blocks away from sensor at (6,1,0) -> arrives after 5 GT (still 0 at GT+3, active at GT+5)!
+        ssim.emit_vibration(Pos::new(1, 1, 0), VIB_NOTE_BLOCK);
+        ssim.step_ticks(3);
+        assert!(matches!(ssim.blocks.get(&Pos::new(6, 1, 0)), Some(Block::SculkSensor { power: 0, .. })), "Sculk vibration 5 blocks away must NOT arrive after 3 GT");
+        ssim.step_ticks(2);
+        assert!(matches!(ssim.blocks.get(&Pos::new(6, 1, 0)), Some(Block::SculkSensor { power, .. }) if *power > 0), "Sculk vibration 5 blocks away must arrive at 5 GT!");
+
+        // 2. Java TNT Duper works on Java 1.21.4 and does NOT dupe on Bedrock 1.21!
+        let duper = get_template("java_tnt_duper").unwrap();
+        let mut jsim = Simulator::from_circuit_version(&duper, MinecraftVersion::Java1_21_4);
+        jsim.set_input("PULSE", 1).unwrap();
+        jsim.step_ticks(4);
+        let j_primed = jsim.entities.iter().filter(|e| matches!(e.kind, EntityKind::PrimedTnt { .. })).count();
+        assert!(j_primed >= 1, "Java TNT duper must spawn PrimedTnt while keeping TNT block intact!");
+        let mut bsim = Simulator::from_circuit_version(&duper, MinecraftVersion::Bedrock1_21);
+        bsim.set_input("PULSE", 1).unwrap();
+        bsim.step_ticks(4);
+        let b_primed = bsim.entities.iter().filter(|e| matches!(e.kind, EntityKind::PrimedTnt { .. })).count();
+        assert_eq!(b_primed, 0, "Bedrock Edition must NOT Java-TNT-dupe!");
+
+        // 3. Piston rules: leaves & budding_amethyst break when pushed; waterlogged stripped on move!
+        let mut pr = Circuit::new("piston_edge_rules");
+        for x in 0..=8 {
+            pr.set(Pos::new(x, 0, 0), Block::solid());
+            pr.set(Pos::new(x, 0, 2), Block::solid());
+            pr.set(Pos::new(x, 0, 4), Block::solid());
+        }
+        pr.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        pr.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        pr.set(Pos::new(2, 1, 0), Block::custom("budding_amethyst", BTreeMap::new()));
+        pr.add_input("P1", Pos::new(0, 1, 0), PortKind::Digital);
+        pr.set(Pos::new(0, 1, 2), Block::Lever { attached: Dir::Down, powered: false });
+        pr.set(Pos::new(1, 1, 2), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        let mut wl_props = BTreeMap::new();
+        wl_props.insert("waterlogged".into(), "true".into());
+        pr.set(Pos::new(2, 1, 2), Block::custom("oak_stairs", wl_props));
+        pr.add_input("P2", Pos::new(0, 1, 2), PortKind::Digital);
+        let mut psim = Simulator::from_circuit(&pr);
+        psim.set_input("P1", 1).unwrap();
+        psim.set_input("P2", 1).unwrap();
+        psim.step_ticks(6);
+        assert!(psim.blocks.get(&Pos::new(3, 1, 0)).is_none(), "budding_amethyst must break when pushed by piston!");
+        let moved_stairs = psim.blocks.get(&Pos::new(3, 1, 2));
+        assert!(
+            matches!(moved_stairs, Some(Block::Custom { id, props, .. }) if id == "oak_stairs" && props.get("waterlogged").map(String::as_str) == Some("false")),
+            "Moving waterlogged stairs with piston must strip waterlogged=true -> false!"
+        );
+
+        // 4. Dispenser flint_and_steel Obsidian Nether Portal ignition + Lightning copper de-oxidation + NoteBlock mob heads!
+        let mut disp_c = Circuit::new("portal_and_copper");
+        for x in 1..=4 {
+            disp_c.set(Pos::new(x, 0, 2), Block::Obsidian);
+            disp_c.set(Pos::new(x, 4, 2), Block::Obsidian);
+        }
+        for y in 1..=3 {
+            disp_c.set(Pos::new(1, y, 2), Block::Obsidian);
+            disp_c.set(Pos::new(4, y, 2), Block::Obsidian);
+        }
+        disp_c.set(Pos::new(2, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        disp_c.set(Pos::new(2, 1, 1), Block::Dispenser { facing: Dir::South, payload: DispenserPayload::Items, items: 1, triggered: false });
+        let mut fs_inv = Inventory::new(9);
+        fs_inv.set_slot(0, Some(ItemStack::new("flint_and_steel", 1)));
+        disp_c.set_inventory(Pos::new(2, 1, 1), fs_inv);
+        disp_c.add_input("IGNITE", Pos::new(2, 1, 0), PortKind::Digital);
+        disp_c.set(Pos::new(6, 1, 0), Block::custom("oxidized_copper", BTreeMap::new()));
+        // Note block with skeleton_skull on top & blue_ice underneath (blue_ice -> harp, mob head -> skeleton!)
+        disp_c.set(Pos::new(8, 0, 0), Block::solid_mat(Material::BlueIce));
+        disp_c.set(Pos::new(8, 1, 0), Block::NoteBlock { note: 0, powered: false });
+        disp_c.set(Pos::new(8, 2, 0), Block::custom("skeleton_skull", BTreeMap::new()));
+        let mut dsim = Simulator::from_circuit(&disp_c);
+        assert_eq!(note_block_instrument_v(&dsim.blocks, Pos::new(8, 1, 0), MinecraftVersion::Java1_21_4.rules()), "skeleton");
+        dsim.blocks.remove(&Pos::new(8, 2, 0));
+        assert_eq!(note_block_instrument_v(&dsim.blocks, Pos::new(8, 1, 0), MinecraftVersion::Java1_21_4.rules()), "harp");
+        dsim.set_input("IGNITE", 1).unwrap();
+        dsim.step_ticks(8);
+        assert_eq!(dsim.blocks.get(&Pos::new(2, 1, 2)).map(|b| b.kind_name()), Some("nether_portal".to_string()), "Dispenser flint_and_steel must ignite Obsidian Nether Portal frame!");
+        dsim.strike_lightning(Pos::new(6, 1, 0));
+        assert_eq!(dsim.blocks.get(&Pos::new(6, 1, 0)).map(|b| b.kind_name()), Some("copper_block".to_string()), "Lightning must de-oxidize unwaxed copper!");
+
+        // 5. All 6 new flagship templates simulate cleanly!
+        for tname in [
+            "flying_machine_2way",
+            "java_tnt_duper",
+            "chest_boat_4hopper_unloader",
+            "villager_iron_farm",
+            "piglin_bartering_farm",
+            "portal_chunk_loader_rollercoaster",
+        ] {
+            let tpl = get_template(tname).unwrap();
+            let mut ts = Simulator::from_circuit(&tpl);
+            ts.step_ticks(20);
+        }
+
+        // 6. Timeline step_delta + keyframe event stripping (zero O(T^2) leak!) + bench RPC!
+        let xor = get_template("xor_gate").unwrap();
+        let mut tl = Timeline::new(xor, MinecraftVersion::Java1_21_4, 8);
+        let (_ch0, _rm0) = tl.step_delta(16);
+        assert!(tl.keyframes.get(&16).map(|kf| kf.events.is_empty()).unwrap_or(false), "Cached keyframes must clear event log to prevent O(T^2) leak!");
+        let mut rpc = RpcState::new();
+        let resp = rpc.handle_line(r#"{"id":1,"method":"bench","params":{"quick":true,"filter":"xor_verify"}}"#);
+        assert_eq!(resp.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let metrics = resp.get("result").and_then(|r| r.get("metrics")).and_then(|m| m.as_arr()).unwrap();
+        assert_eq!(metrics.len(), 1);
+    }
+
+    #[test]
+    fn test_direct_flat16_and_dag_bit_exact_all_56_templates_and_versions() {
+        use crate::compiler::{compile_direct_flat16, DirectFlat16State};
+        use crate::library::{get_template, list_templates};
+        use crate::verify::{verify_hazards, verify_hazards_count_only, verify_truth_table_ordered};
+        use crate::versions::MinecraftVersion;
+
+        let versions = [
+            MinecraftVersion::Java1_21_4,
+            MinecraftVersion::Java1_21Exp,
+            MinecraftVersion::Java1_11,
+            MinecraftVersion::Bedrock1_21,
+        ];
+        let mut flat16_checked = 0usize;
+        let mut dag_eq_checked = 0usize;
+
+        for (name, _) in list_templates() {
+            let c = get_template(&name).unwrap();
+            if c.inputs.is_empty() || c.outputs.is_empty() || c.inputs.len() > 4 {
+                continue;
+            }
+            for &ver in &versions {
+                let Some(prog) = compile_direct_flat16(&c, ver) else {
+                    continue;
+                };
+                flat16_checked += 1;
+                if prog.dag_valid && prog.dag_equal_delay {
+                    dag_eq_checked += 1;
+                }
+
+                // Compare DirectFlat16 state transitions tick-by-tick against full voxel Simulator!
+                let mut vsim = Simulator::from_circuit_version(&c, ver);
+                vsim.run_until_settled(24);
+                let mut f16 = DirectFlat16State::from_program(&prog);
+                let mut fgt = 0u64;
+                f16.run_until_settled(&prog, &mut fgt, 24);
+                if f16.overflow || f16.burnout_detected || !f16.is_quiescent() || !vsim.is_quiescent() {
+                    continue;
+                }
+
+                let n_in = c.inputs.len();
+                let mut vecs = Vec::new();
+                let patterns = 1usize << n_in;
+                for pat in 0..patterns {
+                    let mut in_map = std::collections::BTreeMap::new();
+                    let mut v_copy = vsim.clone();
+                    let mut f_copy = f16.clone();
+                    let mut cgt = fgt;
+                    for (ii, inp) in c.inputs.iter().enumerate() {
+                        let val = if inp.kind == PortKind::Analog {
+                            if ((pat >> ii) & 1) != 0 { 11 } else { 3 }
+                        } else {
+                            ((pat >> ii) & 1) as u8
+                        };
+                        in_map.insert(inp.name.clone(), val);
+                        v_copy.set_input_idx(ii, val);
+                        f_copy.set_input_idx(&prog, ii, val, cgt);
+                    }
+                    v_copy.run_until_settled(24);
+                    f_copy.run_until_settled(&prog, &mut cgt, 24);
+                    if !v_copy.is_quiescent() || !f_copy.is_quiescent() || f_copy.burnout_detected || f_copy.overflow {
+                        continue;
+                    }
+                    let v_outs = v_copy.read_outputs();
+                    for (oi, out) in c.outputs.iter().enumerate() {
+                        let got = prog.read_output(&f_copy, oi);
+                        let exp = v_outs.get(&out.name).copied().unwrap_or(0);
+                        assert_eq!(
+                            got, exp,
+                            "DirectFlat16 mismatch on '{}' ({}) pat={:#b} out='{}': got {} vs voxel {}",
+                            name, ver.as_str(), pat, out.name, got, exp
+                        );
+                    }
+                    vecs.push(TestVector {
+                        inputs: in_map,
+                        expected: v_outs,
+                    });
+                }
+
+                if !vecs.is_empty() {
+                    // Compare full verify_truth_table_ordered (DirectFlat16/DAG fast-path, max_cex=0)
+                    // against full voxel Simulator (max_cex=1 bypasses compiled fast-path)!
+                    let fast_rep = verify_truth_table_ordered(&c, ver, &vecs, 24, 0, false, 0, false, None);
+                    let voxel_rep = verify_truth_table_ordered(&c, ver, &vecs, 24, 1, false, 0, false, None);
+                    assert_eq!(
+                        (fast_rep.verified, fast_rep.passed, fast_rep.worst_latency_gt),
+                        (voxel_rep.verified, voxel_rep.passed, voxel_rep.worst_latency_gt),
+                        "DirectFlat16/DAG report mismatch vs voxel on '{}' ({})!",
+                        name, ver.as_str()
+                    );
+                    assert!(
+                        (fast_rep.avg_latency_gt - voxel_rep.avg_latency_gt).abs() < 1e-6,
+                        "avg_latency_gt mismatch on '{}' ({}): fast={} vs voxel={}",
+                        name, ver.as_str(), fast_rep.avg_latency_gt, voxel_rep.avg_latency_gt
+                    );
+
+                    // Also check verify_hazards_count_only == verify_hazards.hazard_count on circuit's own version!
+                    if ver == c.version {
+                        let hz_cnt = verify_hazards_count_only(&c, ver, 24, false);
+                        let hz_full = verify_hazards(&c, 24, false);
+                        assert_eq!(
+                            hz_cnt, hz_full.hazard_count,
+                            "verify_hazards_count_only mismatch on '{}' ({})!",
+                            name, ver.as_str()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(flat16_checked >= 40, "Expected >= 40 DirectFlat16 template-version compilations, got {}", flat16_checked);
+        assert!(dag_eq_checked >= 15, "Expected >= 15 equal-delay DAG proofs, got {}", dag_eq_checked);
     }
 }

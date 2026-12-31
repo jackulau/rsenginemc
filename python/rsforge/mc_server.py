@@ -232,9 +232,9 @@ def wait_for_headed_client(
     if launch_client:
         launched = launch_minecraft_launcher()
         if launched:
-            print(f"[HEADED] Opened Minecraft Launcher: {launched}", flush=True)
+            print(f"[HEADED] Opened Minecraft Launcher: {launched}", file=sys.stderr, flush=True)
         else:
-            print("[HEADED] No local Minecraft Launcher detected — join from a machine with Minecraft Java installed.", flush=True)
+            print("[HEADED] No local Minecraft Launcher detected — join from a machine with Minecraft Java installed.", file=sys.stderr, flush=True)
 
     def _find_match() -> Optional[str]:
         online = list_online_players(rcon, exclude=exclude)
@@ -260,6 +260,7 @@ def wait_for_headed_client(
     if timeout_s > 0:
         print(
             f"[HEADED] Waiting up to {timeout_s:.0f}s for {target_desc} to join Multiplayer -> Direct Connection -> {addr_str} ...",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -268,7 +269,7 @@ def wait_for_headed_client(
         time.sleep(min(poll_s, max(0.05, deadline - time.time())))
         matched = _find_match()
         if matched:
-            print(f"[HEADED] Connected to headed Minecraft client: {matched}", flush=True)
+            print(f"[HEADED] Connected to headed Minecraft client: {matched}", file=sys.stderr, flush=True)
             return matched
 
     raise HeadedVerificationRequiredError(

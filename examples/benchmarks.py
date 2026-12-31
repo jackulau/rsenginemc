@@ -1,88 +1,45 @@
-"""Benchmark suite measuring RedstoneForge verification throughput and hill-climbing convergence."""
+"""Unified benchmark runner entry point (delegates to `rsforge.bench`)."""
 
 from __future__ import annotations
+
+import argparse
+import json
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from rsforge import CircuitBuilder, RedstoneEngine
+from rsforge.bench import format_bench_table, run_benchmarks
 
 
 def main() -> None:
-    with RedstoneEngine() as eng:
-        print("=" * 72)
-        print("RedstoneForge Benchmark Suite")
-        print("=" * 72)
+    p = argparse.ArgumentParser(description="RSEngineMC Unified Benchmark Suite")
+    p.add_argument("--suite", default="all", choices=["all", "native", "jit", "verify", "optimize", "trials", "physics", "world", "wasm"])
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--filter", default=None)
+    p.add_argument("--synth", action="store_true", default=True)
+    p.add_argument("--no-wasm", action="store_true")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    p.add_argument("--markdown", action="store_true")
+    p.add_argument("--save", default=None)
+    p.add_argument("--compare", default=None)
+    args = p.parse_args()
 
-        # 1. Compaction benchmarks across multiple objectives on xor_bulky
-        bulky = eng.get_template("xor_bulky")
-        for obj in ("balanced", "volume", "latency", "glitch_free"):
-            res = eng.hill_climb(
-                bulky,
-                spec="Y = A ^ B",
-                objective=obj,
-                strategy="hybrid",
-                steps=600,
-                restarts=2,
-                seed=42,
-            )
-            im, bm = res["initial_metrics"], res["best_metrics"]
-            print(
-                f"[compact:{obj:<11}] verified={bm['verified']} | "
-                f"vol {im['volume']:>3}->{bm['volume']:<3} | "
-                f"lat {im['worst_latency_gt']:>2}->{bm['worst_latency_gt']:<2} GT | "
-                f"blocks {im['block_count']:>2}->{bm['block_count']:<2} | "
-                f"evals={res['evaluations']:>4} ({res['elapsed_ms']:.1f} ms)"
-            )
-
-        # 2. From-scratch synthesis benchmarks
-        print("-" * 72)
-        synth_tasks = [
-            ("NOT (Y = !A)", "Y = !A", 1, ((0, 0, 0), (4, 2, 0)), 800),
-            ("OR (Y = A | B)", "Y = A | B", 2, ((0, 0, 0), (3, 2, 2)), 1000),
-            ("NOR (Y = !(A | B))", "Y = !(A | B)", 2, ((0, 0, 0), (5, 2, 2)), 2500),
-        ]
-        for label, spec, n_in, bounds, steps in synth_tasks:
-            b = CircuitBuilder(label)
-            mx, my, mz = bounds[1]
-            b.floor(0, 0, mx, mz)
-            if n_in == 1:
-                b.input_lever("A", 0, 1, 0)
-                b.output_lamp("Y", mx, 1, 0)
-            else:
-                b.input_lever("A", 0, 1, 0)
-                b.input_lever("B", 0, 1, mz)
-                b.output_lamp("Y", mx, 1, mz // 2)
-            res = eng.hill_climb(
-                b.build(),
-                spec=spec,
-                objective="volume",
-                strategy="hybrid",
-                steps=steps,
-                restarts=4,
-                seed=77,
-                editable_bounds=bounds,
-                allow_analog=False,
-            )
-            bm = res["best_metrics"]
-            print(
-                f"[synth:{label:<18}] verified={str(bm['verified']):<5} | acc={bm['accuracy']*100:5.1f}% | "
-                f"vol={bm['volume']:<3} | lat={bm['worst_latency_gt']} GT | "
-                f"evals={res['evaluations']:>4} ({res['elapsed_ms']:.1f} ms)"
-            )
-
-        # 3. Exhaustive 256-case analog verification speed
-        sub = eng.get_template("analog_subtractor")
-        t0 = time.perf_counter()
-        rep = eng.verify_truth_table(sub, spec="Y = sub(A, B)")
-        dt_ms = (time.perf_counter() - t0) * 1000
-        print("-" * 72)
-        print(
-            f"[analog 16x16=256] verified={rep['verified']} ({rep['passed']}/{rep['total']}) in {dt_ms:.1f} ms"
-        )
+    rep = run_benchmarks(
+        suite=args.suite,
+        quick=args.quick,
+        filter=args.filter,
+        include_wasm=not args.no_wasm,
+        include_synth=args.synth,
+    )
+    if args.save:
+        Path(args.save).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    baseline = json.loads(Path(args.compare).read_text(encoding="utf-8")) if args.compare else None
+    if args.as_json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(format_bench_table(rep, baseline=baseline, markdown=args.markdown))
 
 
 if __name__ == "__main__":

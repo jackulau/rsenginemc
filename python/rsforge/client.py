@@ -1,15 +1,23 @@
 """Python RPC Client wrapping the compiled Rust `rsforge` redstone engine."""
 
 from __future__ import annotations
+from collections import deque
 import json
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def default_binary_path() -> Path:
+    env_bin = os.environ.get("RSFORGE_BIN")
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.exists():
+            return p
     here = Path(__file__).resolve()
     root = here.parents[2]
     exe = "rsforge.exe" if os.name == "nt" else "rsforge"
@@ -20,7 +28,16 @@ def default_binary_path() -> Path:
     for c in candidates:
         if c.exists():
             return c
+    found = shutil.which("rsforge")
+    if found:
+        return Path(found)
     return candidates[0]
+
+
+def _coerce_circuit(circuit: Any) -> Dict[str, Any]:
+    if hasattr(circuit, "to_dict") and callable(circuit.to_dict):
+        return circuit.to_dict()
+    return circuit
 
 
 class RedstoneEngineError(RuntimeError):
@@ -28,20 +45,35 @@ class RedstoneEngineError(RuntimeError):
 
 
 class RedstoneEngine:
-    """Persistent stdio JSON-RPC client to the high-speed Rust `rsforge` core."""
+    """Thread-safe persistent stdio JSON-RPC client to the high-speed Rust `rsforge` core."""
 
     def __init__(self, binary_path: Optional[str | Path] = None):
         self.binary_path = Path(binary_path) if binary_path else default_binary_path()
         self._proc: Optional[subprocess.Popen[str]] = None
         self._req_id = 0
+        self._lock = threading.Lock()
+        self._stderr_tail: deque[str] = deque(maxlen=64)
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        try:
+            for line in pipe:
+                self._stderr_tail.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
 
     def start(self) -> "RedstoneEngine":
+        with self._lock:
+            return self._start_unlocked()
+
+    def _start_unlocked(self) -> "RedstoneEngine":
         if self._proc is not None and self._proc.poll() is None:
             return self
         if not self.binary_path.exists():
             raise FileNotFoundError(
-                f"rsforge binary not found at {self.binary_path}. Build it via `cargo build --release` in engine/."
+                f"rsforge binary not found at {self.binary_path}. Build it via `cargo build --release` in engine/ or set RSFORGE_BIN."
             )
+        self._stderr_tail.clear()
         self._proc = subprocess.Popen(
             [str(self.binary_path), "serve"],
             stdin=subprocess.PIPE,
@@ -51,21 +83,26 @@ class RedstoneEngine:
             encoding="utf-8",
             bufsize=1,
         )
+        if self._proc.stderr is not None:
+            t = threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,), daemon=True)
+            t.start()
+            self._stderr_thread = t
         return self
 
     def close(self) -> None:
-        if self._proc is not None:
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.close()
-                if self._proc.stdout:
-                    self._proc.stdout.close()
-                if self._proc.stderr:
-                    self._proc.stderr.close()
-                self._proc.wait(timeout=3)
-            except Exception:
-                self._proc.kill()
-            self._proc = None
+        with self._lock:
+            if self._proc is not None:
+                try:
+                    if self._proc.stdin:
+                        self._proc.stdin.close()
+                    if self._proc.stdout:
+                        self._proc.stdout.close()
+                    if self._proc.stderr:
+                        self._proc.stderr.close()
+                    self._proc.wait(timeout=3)
+                except Exception:
+                    self._proc.kill()
+                self._proc = None
 
     def __enter__(self) -> "RedstoneEngine":
         return self.start()
@@ -74,21 +111,25 @@ class RedstoneEngine:
         self.close()
 
     def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        if self._proc is None or self._proc.poll() is not None:
-            self.start()
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-        self._req_id += 1
-        req = {"id": self._req_id, "method": method, "params": params or {}}
-        self._proc.stdin.write(json.dumps(req) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            err = self._proc.stderr.read() if self._proc.stderr else ""
-            raise RedstoneEngineError(f"rsforge process exited unexpectedly: {err}")
-        resp = json.loads(line)
-        if not resp.get("ok"):
-            raise RedstoneEngineError(resp.get("error", "unknown engine error"))
-        return resp["result"]
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start_unlocked()
+            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            self._req_id += 1
+            payload = dict(params) if params else {}
+            if "circuit" in payload:
+                payload["circuit"] = _coerce_circuit(payload["circuit"])
+            req = {"id": self._req_id, "method": method, "params": payload}
+            self._proc.stdin.write(json.dumps(req) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+            if not line:
+                err = "\n".join(self._stderr_tail)
+                raise RedstoneEngineError(f"rsforge process exited unexpectedly: {err}")
+            resp = json.loads(line)
+            if not resp.get("ok"):
+                raise RedstoneEngineError(resp.get("error", "unknown engine error"))
+            return resp["result"]
 
     # --- High-level Typed API ---
 
@@ -216,12 +257,12 @@ class RedstoneEngine:
         circuit: Dict[str, Any],
         spec: str,
         trials: int = 16,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_bedrock_determinism",
-            {"circuit": circuit, "spec": spec, "trials": int(trials), "settle_ticks": int(settle_ticks)},
-        )
+        params: Dict[str, Any] = {"circuit": circuit, "spec": spec, "trials": int(trials)}
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
+        return self.call("verify_bedrock_determinism", params)
 
     def verify_physics(
         self,
@@ -229,16 +270,17 @@ class RedstoneEngine:
         assertions: List[Dict[str, Any]],
         schedule: Optional[List[Dict[str, Any]]] = None,
         total_ticks: int = 120,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_physics",
-            {
-                "circuit": circuit,
-                "schedule": schedule or [],
-                "total_ticks": int(total_ticks),
-                "assertions": assertions,
-            },
-        )
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "schedule": schedule or [],
+            "total_ticks": int(total_ticks),
+            "assertions": assertions,
+        }
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_physics", params)
 
     def optimize_tnt_cannon(
         self,
@@ -265,23 +307,27 @@ class RedstoneEngine:
         self,
         circuit: Dict[str, Any],
         spec: str,
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_symbolic_sat",
-            {"circuit": circuit, "spec": spec, "settle_ticks": int(settle_ticks)},
-        )
+        params: Dict[str, Any] = {"circuit": circuit, "spec": spec}
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_symbolic_sat", params)
 
     def verify_fsm(
         self,
         circuit: Dict[str, Any],
         fsm: Dict[str, Any],
         max_states: int = 256,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_fsm",
-            {"circuit": circuit, "fsm": fsm, "max_states": int(max_states)},
-        )
+        params: Dict[str, Any] = {"circuit": circuit, "fsm": fsm, "max_states": int(max_states)}
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_fsm", params)
 
     def verify_temporal(
         self,
@@ -289,46 +335,50 @@ class RedstoneEngine:
         schedule: List[Dict[str, Any]],
         total_ticks: int,
         properties: List[Dict[str, Any]],
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_temporal",
-            {
-                "circuit": circuit,
-                "schedule": schedule,
-                "total_ticks": int(total_ticks),
-                "properties": properties,
-            },
-        )
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "schedule": schedule,
+            "total_ticks": int(total_ticks),
+            "properties": properties,
+        }
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_temporal", params)
 
     def verify_hazards(
         self,
         circuit: Dict[str, Any],
-        settle_ticks: int = 24,
+        settle_ticks: Optional[int] = None,
         all_pairs: bool = False,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_hazards",
-            {
-                "circuit": circuit,
-                "settle_ticks": int(settle_ticks),
-                "all_pairs": bool(all_pairs),
-            },
-        )
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "all_pairs": bool(all_pairs),
+        }
+        if settle_ticks is not None:
+            params["settle_ticks"] = int(settle_ticks)
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_hazards", params)
 
     def verify_tileable(
         self,
         circuit: Dict[str, Any],
         stride: Tuple[int, int, int] = (0, 0, 1),
         settle_ticks: int = 20,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.call(
-            "verify_tileable",
-            {
-                "circuit": circuit,
-                "stride": list(stride),
-                "settle_ticks": int(settle_ticks),
-            },
-        )
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "stride": list(stride),
+            "settle_ticks": int(settle_ticks),
+        }
+        if version is not None:
+            params["version"] = version
+        return self.call("verify_tileable", params)
 
     def hill_climb(
         self,
@@ -399,6 +449,9 @@ class RedstoneEngine:
 
     def timeline_step(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
         return self.call("timeline_step", {"timeline_id": int(timeline_id), "ticks": int(ticks)})
+
+    def timeline_step_delta(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
+        return self.call("timeline_step_delta", {"timeline_id": int(timeline_id), "ticks": int(ticks)})
 
     def timeline_seek(self, timeline_id: int, gt: int) -> Dict[str, Any]:
         return self.call("timeline_seek", {"timeline_id": int(timeline_id), "gt": int(gt)})
@@ -476,6 +529,24 @@ class RedstoneEngine:
         if version is not None:
             params["version"] = version
         return self.call("jit_benchmark", params)
+
+    def jit_bench_active(self, jit_id: int, ticks: int = 200000) -> Dict[str, Any]:
+        return self.call("jit_bench_active", {"jit_id": int(jit_id), "ticks": int(ticks)})
+
+    def voxel_bench_active(
+        self, circuit: Dict[str, Any], version: Optional[str] = None, ticks: int = 2000
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"circuit": circuit, "ticks": int(ticks)}
+        if version is not None:
+            params["version"] = version
+        return self.call("voxel_bench_active", params)
+
+    def bench(self, quick: bool = False, filter: Optional[str] = None) -> Dict[str, Any]:
+        """Run the standardized native Rust benchmark suite inside the engine and return structured JSON metrics."""
+        params: Dict[str, Any] = {"quick": bool(quick)}
+        if filter:
+            params["filter"] = str(filter)
+        return self.call("bench", params)
 
     # --- Multi-Core Parallel Trials ---
 

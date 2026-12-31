@@ -13,6 +13,8 @@ export class WasmEngine {
     this.wasmUrl = wasmUrl;
     this.exports = instance.exports;
     this.reqId = 1;
+    this._inPtr = 0;
+    this._inCap = 0;
     this.nativeBridge = null;
     this._workerPool = [];
     this._workerQueue = [];
@@ -215,26 +217,33 @@ export class WasmEngine {
     return null;
   }
 
+  _ensureInputBuffer(len) {
+    const need = Math.max(256, len);
+    if (this._inPtr && this._inCap >= need) return this._inPtr;
+    if (this._inPtr && this._inCap > 0) {
+      try { this.exports.dealloc(this._inPtr, this._inCap); } catch {}
+    }
+    const nextCap = Math.max(need, this._inCap ? this._inCap * 2 : 4096);
+    this._inPtr = this.exports.alloc(nextCap);
+    this._inCap = nextCap;
+    return this._inPtr;
+  }
+
   call(method, params = {}) {
     const req = JSON.stringify({ id: this.reqId++, method, params });
     const reqBytes = encoder.encode(req);
-    const allocLen = Math.max(1, reqBytes.length);
-    const ptr = this.exports.alloc(allocLen);
-    try {
-      const mem = new Uint8Array(this.exports.memory.buffer, ptr, reqBytes.length);
-      mem.set(reqBytes);
-      const outPtr = this.exports.rpc_call(ptr, reqBytes.length);
-      const outLen = this.exports.rpc_result_len();
-      const outView = new Uint8Array(this.exports.memory.buffer, outPtr, outLen);
-      const respText = decoder.decode(outView);
-      const resp = JSON.parse(respText);
-      if (!resp.ok) {
-        throw new Error(resp.error || `WASM RPC '${method}' failed`);
-      }
-      return resp.result;
-    } finally {
-      this.exports.dealloc(ptr, allocLen);
+    const ptr = this._ensureInputBuffer(reqBytes.length);
+    const mem = new Uint8Array(this.exports.memory.buffer, ptr, reqBytes.length);
+    mem.set(reqBytes);
+    const outPtr = this.exports.rpc_call(ptr, reqBytes.length);
+    const outLen = this.exports.rpc_result_len();
+    const outView = new Uint8Array(this.exports.memory.buffer, outPtr, outLen);
+    const respText = decoder.decode(outView);
+    const resp = JSON.parse(respText);
+    if (!resp.ok) {
+      throw new Error(resp.error || `WASM RPC '${method}' failed`);
     }
+    return resp.result;
   }
 
   /**
