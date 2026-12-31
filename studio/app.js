@@ -91,6 +91,7 @@ const TEMPLATE_LABELS = {
   double_piston_extender: 'Flush Double Piston Extender (ABBA)',
   instant_repeater_wire: '3-Stage 0-GT Instant Piston Repeater Wire',
   piston_feed_tape: '4-State Rotating Piston Feed Tape Ring',
+  flush_2x2_jeb_door: 'Flush 2×2 Jeb Piston Door',
 };
 
 function formatTemplateName(name) {
@@ -167,6 +168,21 @@ function formatPortLabel(name) {
     SLIME_EAST: 'Slime East Dock',
     HONEY_STAYED_UNGLUED: 'Honey Unstuck',
     GLAZED_STAYED: 'Glazed Non-Stick',
+    CLOSE: 'Close Door',
+    DOOR_BL: 'Door Bottom-Left',
+    DOOR_BR: 'Door Bottom-Right',
+    DOOR_TL: 'Door Top-Left',
+    DOOR_TR: 'Door Top-Right',
+    EXTEND: 'Extend',
+    HOME: 'Home',
+    EXTENDED: 'Extended',
+    TRIG: 'Trigger',
+    INSTANT_OUT: 'Instant Out',
+    STEP: 'Step Tape',
+    POS_NW: 'Pos NW',
+    POS_N: 'Pos N',
+    POS_E: 'Pos E',
+    POS_S: 'Pos S',
   };
   return map[name] || name;
 }

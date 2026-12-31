@@ -192,8 +192,10 @@ impl Timeline {
         }
         kf.record_trace = false;
         kf.trace.clear();
-        // Prevent O(T^2) memory growth by stripping historical event logs from cached keyframes!
+        // Prevent O(T^2) memory growth by stripping historical event logs and transient dirty tracking from cached keyframes!
         kf.events.clear();
+        kf.track_dirty = false;
+        kf.dirty_orig.clear();
         self.keyframes.insert(gt, kf);
         // Cap cached keyframes at <= 128 by thinning older intermediate keyframes (always keep 0 and most recent 32)
         if self.keyframes.len() > 128 {
@@ -301,20 +303,49 @@ impl Timeline {
             self.step(n);
             return (Vec::new(), Vec::new());
         }
-        let prev_blocks = self.sim.blocks.clone();
+        let prev_wl = if self.sim.waterlogged.is_empty() {
+            None
+        } else {
+            Some(self.sim.waterlogged.clone())
+        };
+        self.sim.dirty_orig.clear();
+        self.sim.track_dirty = true;
         self.step(n);
+        self.sim.track_dirty = false;
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        for (&pos, blk) in &self.sim.blocks {
-            if prev_blocks.get(&pos) != Some(blk) {
-                changed.push((pos, blk.clone()));
+        let mut emitted_changed = crate::fast_hash::fast_set();
+        for (pos, orig) in self.sim.dirty_orig.drain() {
+            match (orig, self.sim.blocks.get(&pos)) {
+                (Some(old_b), Some(new_b)) => {
+                    if &old_b != new_b {
+                        emitted_changed.insert(pos);
+                        changed.push((pos, new_b.clone()));
+                    }
+                }
+                (None, Some(new_b)) => {
+                    emitted_changed.insert(pos);
+                    changed.push((pos, new_b.clone()));
+                }
+                (Some(_), None) => {
+                    removed.push(pos);
+                }
+                (None, None) => {}
             }
         }
-        for &pos in prev_blocks.keys() {
-            if !self.sim.blocks.contains_key(&pos) {
-                removed.push(pos);
+        if prev_wl.is_some() || !self.sim.waterlogged.is_empty() {
+            let empty_wl = std::collections::BTreeSet::new();
+            let before = prev_wl.as_ref().unwrap_or(&empty_wl);
+            for &pos in before.symmetric_difference(&self.sim.waterlogged) {
+                if !emitted_changed.contains(&pos) {
+                    if let Some(blk) = self.sim.blocks.get(&pos) {
+                        changed.push((pos, blk.clone()));
+                    }
+                }
             }
         }
+        changed.sort_unstable_by_key(|(p, _)| *p);
+        removed.sort_unstable();
         (changed, removed)
     }
 

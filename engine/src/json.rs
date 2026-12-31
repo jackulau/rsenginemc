@@ -1316,9 +1316,18 @@ pub fn circuit_to_json(c: &Circuit) -> Json {
     for (&pos, blk) in &c.blocks {
         let mut entry = block_to_json(blk);
         entry.insert("pos", pos_to_json(pos));
+        if !c.waterlogged.is_empty() && c.waterlogged.contains(&pos) && !blk.is_waterlogged() {
+            entry.insert("waterlogged", Json::Bool(true));
+        }
         blocks.push(entry);
     }
     o.insert("blocks", Json::Arr(blocks));
+    if !c.waterlogged.is_empty() {
+        o.insert(
+            "waterlogged",
+            Json::Arr(c.waterlogged.iter().map(|&p| pos_to_json(p)).collect()),
+        );
+    }
     if !c.entities.is_empty() {
         o.insert(
             "entities",
@@ -1378,7 +1387,19 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
             let pos_j = item.get("pos").ok_or("block entry missing 'pos'")?;
             let pos = pos_from_json(pos_j)?;
             let blk = block_from_json(item)?;
+            let wl = item.get("waterlogged").and_then(Json::as_bool).unwrap_or(false)
+                && blk.is_waterloggable()
+                && !blk.is_waterlogged();
             c.set(pos, blk);
+            if wl {
+                c.waterlog(pos);
+            }
+        }
+    }
+    if let Some(arr) = j.get("waterlogged").and_then(Json::as_arr) {
+        for item in arr {
+            let pos = pos_from_json(item)?;
+            c.waterlog(pos);
         }
     }
     if let Some(arr) = j.get("entities").and_then(Json::as_arr) {

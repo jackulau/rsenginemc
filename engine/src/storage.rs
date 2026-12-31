@@ -827,3 +827,208 @@ pub fn composter_fill_percent(item: &str) -> Option<u8> {
         _ => None,
     }
 }
+
+/// True if `item` can be inserted into a Chiseled Bookshelf (`minecraft:bookshelf_books` tag).
+#[inline]
+pub fn is_bookshelf_book(item: &str) -> bool {
+    let clean = normalize_item_name(item);
+    matches!(
+        clean.as_str(),
+        "book" | "writable_book" | "written_book" | "enchanted_book" | "knowledge_book"
+    )
+}
+
+/// True if `item` is a potion/bottle accepted by Brewing Stand bottom slots `0..3`.
+#[inline]
+pub fn is_brewing_bottle(item: &str) -> bool {
+    let clean = normalize_item_name(item);
+    matches!(
+        clean.as_str(),
+        "glass_bottle" | "potion" | "splash_potion" | "lingering_potion"
+    )
+}
+
+/// Exact vanilla `WorldlyContainer.canPlaceItemThroughFace` check shared by BOTH Hoppers & Droppers!
+/// `push_dir` is the travel direction of the item INTO `dst_blk` (`Dir::Down` = entering top face,
+/// `Dir::Up` = entering bottom face, horizontal = entering side face).
+pub fn can_insert_worldly(
+    dst_blk: &Block,
+    dst_inv: &Inventory,
+    push_dir: crate::types::Dir,
+    st: &ItemStack,
+) -> bool {
+    use crate::types::{ContainerKind, Dir};
+    let clean = normalize_item_name(&st.item);
+    let is_shulker = matches!(
+        dst_blk,
+        Block::Container { kind: ContainerKind::ShulkerBox, .. }
+    ) || matches!(
+        dst_blk,
+        Block::Custom { id, .. } if id == "shulker_box" || id.ends_with("_shulker_box")
+    );
+    if is_shulker && (clean == "shulker_box" || clean.ends_with("_shulker_box")) {
+        return false;
+    }
+    let is_furnace = matches!(
+        dst_blk,
+        Block::Container { kind: ContainerKind::Furnace, .. }
+    ) || matches!(
+        dst_blk,
+        Block::Custom { id, .. } if id == "blast_furnace" || id == "smoker"
+    );
+    if is_furnace {
+        if push_dir == Dir::Up {
+            return false; // Cannot insert into a Furnace from below!
+        }
+        let slot_idx = if push_dir == Dir::Down { 0usize } else { 1usize };
+        if slot_idx == 1 && fuel_burn_ticks(&clean) == 0 {
+            return false;
+        }
+        return dst_inv
+            .slots
+            .get(slot_idx)
+            .map(|slot| match slot {
+                None => true,
+                Some(cur) => cur.item == clean && cur.count < cur.max_stack.min(st.max_stack.clamp(1, 64)),
+            })
+            .unwrap_or(false);
+    }
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "brewing_stand") {
+        if push_dir == Dir::Up {
+            return false;
+        }
+        if push_dir == Dir::Down {
+            // Top face -> slot 3 (brewing ingredient)
+            return dst_inv
+                .slots
+                .get(3)
+                .map(|slot| match slot {
+                    None => true,
+                    Some(cur) => cur.item == clean && cur.count < cur.max_stack.min(st.max_stack.clamp(1, 64)),
+                })
+                .unwrap_or(false);
+        }
+        // Horizontal side face -> slot 4 (blaze_powder) OR slots 0..3 (bottles/potions, max 1 per slot)
+        if clean == "blaze_powder" {
+            return dst_inv
+                .slots
+                .get(4)
+                .map(|slot| match slot {
+                    None => true,
+                    Some(cur) => cur.item == "blaze_powder" && cur.count < cur.max_stack,
+                })
+                .unwrap_or(false);
+        }
+        if is_brewing_bottle(&clean) {
+            return (0..3).any(|si| dst_inv.slots.get(si).map(|s| s.is_none()).unwrap_or(false));
+        }
+        return false;
+    }
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "chiseled_bookshelf") {
+        if !is_bookshelf_book(&clean) {
+            return false;
+        }
+        return dst_inv.slots.iter().take(6).any(|s| s.is_none());
+    }
+    dst_inv.can_insert_one(&clean, st.max_stack)
+}
+
+/// Exact vanilla `WorldlyContainer` insertion shared by Hoppers & Droppers!
+/// Returns `(inserted, blockstate_changed)` — updates `dst_blk` inventory sync AND Chiseled Bookshelf
+/// `slot_i_occupied` / `last_interacted_slot` props when inserting a book (firing watching Observers!).
+pub fn insert_one_worldly(
+    dst_blk: &mut Block,
+    dst_inv: &mut Inventory,
+    push_dir: crate::types::Dir,
+    stack: ItemStack,
+) -> (bool, bool) {
+    use crate::types::{ContainerKind, Dir};
+    if !can_insert_worldly(dst_blk, dst_inv, push_dir, &stack) {
+        return (false, false);
+    }
+    let clean = normalize_item_name(&stack.item);
+    let is_furnace = matches!(
+        dst_blk,
+        Block::Container { kind: ContainerKind::Furnace, .. }
+    ) || matches!(
+        dst_blk,
+        Block::Custom { id, .. } if id == "blast_furnace" || id == "smoker"
+    );
+    if is_furnace {
+        let slot_idx = if push_dir == Dir::Down { 0usize } else { 1usize };
+        if let Some(slot) = dst_inv.slots.get_mut(slot_idx) {
+            match slot {
+                Some(cur) => cur.count += 1,
+                None => {
+                    *slot = Some(ItemStack {
+                        item: clean,
+                        count: 1,
+                        max_stack: stack.max_stack.clamp(1, 64),
+                        contents: stack.contents,
+                    });
+                }
+            }
+            sync_block_from_inventory(dst_blk, dst_inv);
+            return (true, false);
+        }
+        return (false, false);
+    }
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "brewing_stand") {
+        let target_slot = if push_dir == Dir::Down {
+            Some(3usize)
+        } else if clean == "blaze_powder" {
+            Some(4usize)
+        } else {
+            (0..3).find(|&si| dst_inv.slots.get(si).map(|s| s.is_none()).unwrap_or(false))
+        };
+        if let Some(si) = target_slot {
+            if let Some(slot) = dst_inv.slots.get_mut(si) {
+                match slot {
+                    Some(cur) => cur.count += 1,
+                    None => {
+                        *slot = Some(ItemStack {
+                            item: clean,
+                            count: 1,
+                            max_stack: if si < 3 { 1 } else { stack.max_stack.clamp(1, 64) },
+                            contents: stack.contents,
+                        });
+                    }
+                }
+                sync_block_from_inventory(dst_blk, dst_inv);
+                return (true, false);
+            }
+        }
+        return (false, false);
+    }
+    if matches!(dst_blk, Block::Custom { id, .. } if id == "chiseled_bookshelf") {
+        if let Some(si) = (0..dst_inv.slots.len().min(6)).find(|&i| dst_inv.slots[i].is_none()) {
+            dst_inv.slots[si] = Some(ItemStack {
+                item: clean,
+                count: 1,
+                max_stack: 1,
+                contents: None,
+            });
+            if let Block::Custom { props, .. } = dst_blk {
+                for (k, sl) in dst_inv.slots.iter().enumerate().take(6) {
+                    let occ = sl.as_ref().map(|s| s.count > 0).unwrap_or(false);
+                    props.insert(format!("slot_{}_occupied", k), if occ { "true" } else { "false" }.into());
+                }
+                props.insert("last_interacted_slot".into(), (si + 1).to_string());
+            }
+            return (true, true);
+        }
+        return (false, false);
+    }
+    let ok = if matches!(
+        dst_blk,
+        Block::Container { kind: ContainerKind::Crafter, .. }
+    ) {
+        dst_inv.insert_one_crafter(&clean, stack.max_stack)
+    } else {
+        dst_inv.insert_one_stack(stack)
+    };
+    if ok {
+        sync_block_from_inventory(dst_blk, dst_inv);
+    }
+    (ok, false)
+}

@@ -2000,6 +2000,177 @@ result = {
             self.engine.timeline_close(tid_f)
             self.engine.timeline_close(tid_d)
 
+    def test_27_wave6_waterlogging_worldly_containers_rails_and_delta(self) -> None:
+        def _blocks_map(blks: list) -> dict:
+            return {tuple(b["pos"]): b for b in blks}
+
+        # 1. Core waterlogging: DSL helpers + from_dict + decompile b.waterlog(...) + TNT blast absorption
+        wc = (
+            CircuitBuilder("core_waterlog", version="java_1_21_4")
+            .floor(0, 0, 4, 0)
+            .trapdoor(1, 1, 0, open=False, waterlogged=True)
+            .rail(2, 1, 0, kind="normal", axis="east_west")
+            .waterlog(2, 1, 0)
+            .top_slab(3, 1, 0, waterlogged=True)
+        )
+        wc_dict = wc.to_dict()
+        self.assertEqual(wc_dict["waterlogged"], [[1, 1, 0], [2, 1, 0], [3, 1, 0]])
+        wc_rt = CircuitBuilder.from_dict(wc_dict).to_dict()
+        self.assertEqual(wc_rt["waterlogged"], [[1, 1, 0], [2, 1, 0], [3, 1, 0]])
+
+        dec_wc = self.engine.decompile_circuit(wc_dict, version="java_1_21_4")
+        dsl_wc = dec_wc["code"]["dsl"]
+        self.assertIn("b.waterlog(1, 1, 0)", dsl_wc)
+        self.assertIn("b.waterlog(2, 1, 0)", dsl_wc)
+        self.assertIn("b.waterlog(3, 1, 0)", dsl_wc)
+
+        # Waterlogged core Trapdoor absorbs TNT blast (protecting adjacent oak_planks), whereas dry Trapdoor does not
+        shield_wet = (
+            CircuitBuilder("waterlog_blast_wet", version="java_1_21_4")
+            .trapdoor(0, 1, 0, open=False, waterlogged=True)
+            .block(1, 1, 0, "oak_planks")
+            .add_entity("primed_tnt", (0.5, 1.05, 0.5), fuse=2)
+        )
+        sim_wet = self.engine.simulate(shield_wet.to_dict(), ticks=5, version="java_1_21_4")
+        self.assertGreaterEqual(len(sim_wet["explosions"]), 1, sim_wet)
+        self.assertIn((1, 1, 0), _blocks_map(sim_wet["final_circuit"]["blocks"]))
+
+        shield_dry = (
+            CircuitBuilder("waterlog_blast_dry", version="java_1_21_4")
+            .trapdoor(0, 1, 0, open=False, waterlogged=False)
+            .block(1, 1, 0, "oak_planks")
+            .add_entity("primed_tnt", (0.5, 1.05, 0.5), fuse=2)
+        )
+        sim_dry = self.engine.simulate(shield_dry.to_dict(), ticks=5, version="java_1_21_4")
+        self.assertGreaterEqual(len(sim_dry["explosions"]), 1, sim_dry)
+        self.assertNotIn((1, 1, 0), _blocks_map(sim_dry["final_circuit"]["blocks"]))
+
+        # 2. Dropper WorldlyContainer rules on Furnace (top -> slot 0, side accepts coal & rejects cobblestone, bottom rejects)
+        fc = (
+            CircuitBuilder("dropper_worldly_furnace", version="java_1_21_4")
+            .container(2, 2, 2, kind="furnace")
+            .dropper(2, 3, 2, facing="down", items=1)
+            .dropper(1, 2, 2, facing="east", items=1)
+            .dropper(3, 2, 2, facing="west", items=1)
+            .dropper(2, 1, 2, facing="up", items=1)
+            .input_lever("TOP", 2, 4, 2, attached="down", auto_support=False)
+            .input_lever("SIDE_COAL", 0, 2, 2, attached="east", auto_support=False)
+            .input_lever("SIDE_ROCK", 4, 2, 2, attached="west", auto_support=False)
+            .input_lever("BOT", 2, 0, 2, attached="up", auto_support=False)
+            .set_inventory(2, 3, 2, [("raw_iron", 1)], size=9)
+            .set_inventory(1, 2, 2, [("coal", 1)], size=9)
+            .set_inventory(3, 2, 2, [("cobblestone", 1)], size=9)
+            .set_inventory(2, 1, 2, [("coal", 1)], size=9)
+        )
+        sim_f = self.engine.simulate(
+            fc.to_dict(),
+            ticks=6,
+            inputs={"TOP": 1, "SIDE_COAL": 1, "SIDE_ROCK": 1, "BOT": 1},
+            version="java_1_21_4",
+        )
+        invs_f = {tuple(inv["pos"]): inv for inv in sim_f["final_circuit"].get("inventories") or []}
+        self.assertIn((2, 2, 2), invs_f)
+        furnace_slots = {int(s["slot"]): s for s in invs_f[(2, 2, 2)].get("slots") or []}
+        self.assertEqual(furnace_slots.get(0, {}).get("item"), "raw_iron")
+        self.assertEqual(sum(int(s["count"]) for s in invs_f[(1, 2, 2)].get("slots") or []), 0)
+        self.assertEqual(sum(int(s["count"]) for s in invs_f[(3, 2, 2)].get("slots") or []), 1)
+        self.assertEqual(sum(int(s["count"]) for s in invs_f[(2, 1, 2)].get("slots") or []), 1)
+
+        # 3. Normal Rail T-junction flips south_east (se) -> north_east (ne) when powered & pulses watching Observer
+        rc = (
+            CircuitBuilder("rail_t_junction", version="java_1_21_4")
+            .floor(0, 0, 3, 3)
+            .rail(1, 1, 0, kind="normal", axis="north_south")
+            .rail(1, 1, 2, kind="normal", axis="north_south")
+            .rail(2, 1, 1, kind="normal", axis="east_west")
+            .rail(1, 1, 1, kind="normal", axis="se")
+            .input_lever("SWITCH", 0, 1, 1)
+            .observer(1, 2, 1, facing="down")
+        )
+        sim_rail_on = self.engine.simulate(
+            rc.to_dict(),
+            ticks=6,
+            schedule=[{"tick": 1, "port": "SWITCH", "value": 1}],
+            version="java_1_21_4",
+        )
+        rail_blk_on = _blocks_map(sim_rail_on["final_circuit"]["blocks"])[(1, 1, 1)]
+        self.assertEqual(rail_blk_on.get("axis"), "north_east", rail_blk_on)
+        self.assertTrue(rail_blk_on.get("powered"), rail_blk_on)
+        self.assertTrue(
+            any(ev.get("type") == "observer_pulse" and ev.get("pos") == [1, 2, 1] for ev in sim_rail_on["events"]),
+            sim_rail_on["events"],
+        )
+
+        sim_rail_off = self.engine.simulate(
+            rc.to_dict(),
+            ticks=10,
+            schedule=[
+                {"tick": 1, "port": "SWITCH", "value": 1},
+                {"tick": 5, "port": "SWITCH", "value": 0},
+            ],
+            version="java_1_21_4",
+        )
+        rail_blk_off = _blocks_map(sim_rail_off["final_circuit"]["blocks"])[(1, 1, 1)]
+        self.assertEqual(rail_blk_off.get("axis"), "south_east", rail_blk_off)
+        self.assertFalse(bool(rail_blk_off.get("powered")), rail_blk_off)
+
+        # 4. Dust shape-only Observer detection (placing unpowered Lever next to unpowered Dust fires watching Observer)
+        dc = (
+            CircuitBuilder("dust_shape_observer", version="java_1_21_4")
+            .floor(0, 0, 3, 0)
+            .dust(1, 1, 0)
+            .observer(1, 2, 0, facing="down")
+            .output_port("OBS", 1, 2, 0)
+        )
+        tl_dust = self.engine.timeline_open(dc.to_dict(), version="java_1_21_4", keyframe_interval=4)
+        tid_dust = int(tl_dust["timeline_id"])
+        try:
+            for _ in range(4):
+                st = self.engine.timeline_step(tid_dust, 1)
+                self.assertEqual(st["outputs"]["OBS"], 0, "No spurious Observer pulse before dust shape change")
+            self.engine.timeline_edit_at(
+                tid_dust,
+                4,
+                {"type": "set_block", "pos": [2, 1, 0], "block": {"type": "lever", "attached": "down", "powered": False}},
+            )
+            saw_obs_pulse = False
+            for _ in range(6):
+                st = self.engine.timeline_step(tid_dust, 1)
+                dust_blk = _blocks_map(st["blocks"])[(1, 1, 0)]
+                self.assertEqual(int(dust_blk.get("power") or 0), 0, "Dust must remain unpowered during shape-only pulse")
+                if st["outputs"]["OBS"] == 1:
+                    saw_obs_pulse = True
+            self.assertTrue(saw_obs_pulse, "Observer MUST pulse when unpowered Lever redirects unpowered Dust shape!")
+        finally:
+            self.engine.timeline_close(tid_dust)
+
+        # 5. timeline_step_delta on flying_machine_2way matches full timeline_state block diff across multiple ticks
+        fm = self.engine.get_template("flying_machine_2way")
+        tl_fm = self.engine.timeline_open(
+            fm,
+            version="java_1_21_4",
+            keyframe_interval=8,
+            actions=[{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}],
+        )
+        tid_fm = int(tl_fm["timeline_id"])
+        try:
+            bmap = _blocks_map(tl_fm["state"]["blocks"])
+            total_deltas = 0
+            for step_n in (1, 1, 1, 1, 2, 3, 4, 3):
+                delta = self.engine.timeline_step_delta(tid_fm, step_n)
+                for rpos in delta["removed_positions"]:
+                    bmap.pop(tuple(rpos), None)
+                for cb in delta["changed_blocks"]:
+                    bmap[tuple(cb["pos"])] = cb
+                total_deltas += len(delta["changed_blocks"]) + len(delta["removed_positions"])
+                full_st = self.engine.timeline_state(tid_fm)
+                self.assertEqual(delta["gt"], full_st["gt"])
+                self.assertEqual(delta["outputs"], full_st["outputs"])
+                self.assertEqual(bmap, _blocks_map(full_st["blocks"]), f"delta vs full state mismatch at GT {full_st['gt']}")
+            self.assertGreater(total_deltas, 0)
+        finally:
+            self.engine.timeline_close(tid_fm)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

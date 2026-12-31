@@ -449,6 +449,23 @@ impl<T> DenseGrid3D<T> {
         }
     }
 
+    /// Alias for [`Self::set`] (explicitly documents bounded write semantics).
+    #[inline(always)]
+    pub fn set_if_in_bounds(&mut self, pos: Pos, val: T) -> bool {
+        self.set(pos, val)
+    }
+
+    /// True if two grids have identical origin and dimensions.
+    #[inline(always)]
+    pub fn same_bounds_as(&self, other: &Self) -> bool {
+        self.min_x == other.min_x
+            && self.min_y == other.min_y
+            && self.min_z == other.min_z
+            && self.sx == other.sx
+            && self.sy == other.sy
+            && self.sz == other.sz
+    }
+
     /// Swap `val` into `pos`, returning the previous value if in bounds.
     #[inline]
     pub fn replace(&mut self, pos: Pos, val: T) -> Option<T> {

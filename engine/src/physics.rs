@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fast_hash::{fast_map, fast_set, FastMap, FastSet};
 use crate::mechanics::get_block;
@@ -10,6 +10,36 @@ use crate::world_logic::{
     is_spawnable_surface, sky_darken_for_time, spawn_classes_at, Dimension, Weather,
     WorldEnvironment,
 };
+
+#[inline(always)]
+pub(crate) fn note_dirty_opt(
+    dirty: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+) {
+    if let Some(d) = dirty.as_deref_mut() {
+        d.entry(pos).or_insert_with(|| blocks.get(&pos).cloned());
+    }
+}
+
+#[inline(always)]
+pub(crate) fn is_wl_at(blk: &Block, pos: Pos, waterlogged: &BTreeSet<Pos>) -> bool {
+    blk.is_waterlogged() || (!waterlogged.is_empty() && waterlogged.contains(&pos))
+}
+
+#[inline(always)]
+pub(crate) fn is_water_at(blk: &Block, pos: Pos, waterlogged: &BTreeSet<Pos>) -> bool {
+    blk.is_water() || (!waterlogged.is_empty() && waterlogged.contains(&pos))
+}
+
+/// Pre-cached slices passed from `Simulator` into `physics.rs` so mob AI & waterlogging never scan `blocks.iter()`.
+#[derive(Clone, Copy)]
+pub struct PhysicsCaches<'a> {
+    pub flowers: &'a [Pos],
+    pub beehives: &'a [Pos],
+    pub turtle_eggs: &'a [Pos],
+    pub waterlogged: &'a BTreeSet<Pos>,
+}
 
 /// Vibration frequencies matching vanilla Minecraft 1.20/1.21 Sculk Sensor table.
 pub const VIB_STEP: u8 = 1;
@@ -132,6 +162,16 @@ pub fn scan_gravity_and_concrete(
     blocks: &mut BTreeMap<Pos, Block>,
     next_entity_id: &mut u32,
 ) -> (Vec<Pos>, Vec<Entity>) {
+    let empty_wl = BTreeSet::new();
+    scan_gravity_and_concrete_dirty(blocks, next_entity_id, &empty_wl, None)
+}
+
+pub fn scan_gravity_and_concrete_dirty(
+    blocks: &mut BTreeMap<Pos, Block>,
+    next_entity_id: &mut u32,
+    waterlogged: &BTreeSet<Pos>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (Vec<Pos>, Vec<Entity>) {
     let falling_positions: Vec<(Pos, GravityKind)> = blocks
         .iter()
         .filter_map(|(&p, b)| match b {
@@ -158,8 +198,12 @@ pub fn scan_gravity_and_concrete(
         if let GravityKind::ConcretePowder(col) = kind {
             let touches_water = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up]
                 .iter()
-                .any(|&d| get_block(blocks, pos.offset(d)).is_water());
+                .any(|&d| {
+                    let np = pos.offset(d);
+                    is_water_at(get_block(blocks, np), np, waterlogged)
+                });
             if touches_water {
+                note_dirty_opt(&mut dirty_orig, blocks, pos);
                 blocks.insert(
                     pos,
                     Block::Solid {
@@ -182,6 +226,7 @@ pub fn scan_gravity_and_concrete(
                             && props.get("vertical_direction").map(String::as_str) == Some("down")
                 );
             if !supported {
+                note_dirty_opt(&mut dirty_orig, blocks, pos);
                 blocks.remove(&pos);
                 let id = *next_entity_id;
                 *next_entity_id += 1;
@@ -202,6 +247,7 @@ pub fn scan_gravity_and_concrete(
         // 3. Standard gravity blocks fall when block directly underneath is not collidable!
         let below = get_block(blocks, pos.offset(Dir::Down));
         if !below.is_collidable() {
+            note_dirty_opt(&mut dirty_orig, blocks, pos);
             blocks.remove(&pos);
             let id = *next_entity_id;
             *next_entity_id += 1;
@@ -223,6 +269,14 @@ pub fn scan_gravity_and_concrete(
 
 /// Update Bubble Columns above SoulSand / MagmaBlock inside water stacks (1.13+).
 pub fn update_bubble_columns(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules) -> Vec<Pos> {
+    update_bubble_columns_dirty(blocks, rules, None)
+}
+
+pub fn update_bubble_columns_dirty(
+    blocks: &mut BTreeMap<Pos, Block>,
+    rules: VersionRules,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Vec<Pos> {
     if !rules.has_bubble_columns {
         return Vec::new();
     }
@@ -251,6 +305,7 @@ pub fn update_bubble_columns(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRu
                     kind: FluidKind::Water,
                     level: 0,
                 } => {
+                    note_dirty_opt(&mut dirty_orig, blocks, cur);
                     blocks.insert(cur, Block::BubbleColumn { upward });
                     active_bubble_cols.insert(cur);
                     changed.push(cur);
@@ -259,6 +314,7 @@ pub fn update_bubble_columns(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRu
                 Block::BubbleColumn { upward: u2 } => {
                     active_bubble_cols.insert(cur);
                     if *u2 != upward {
+                        note_dirty_opt(&mut dirty_orig, blocks, cur);
                         blocks.insert(cur, Block::BubbleColumn { upward });
                         changed.push(cur);
                     }
@@ -281,6 +337,7 @@ pub fn update_bubble_columns(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRu
         })
         .collect();
     for p in orphans {
+        note_dirty_opt(&mut dirty_orig, blocks, p);
         blocks.insert(
             p,
             Block::Fluid {
@@ -299,10 +356,12 @@ pub fn update_bubble_columns(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRu
 /// - Water adjacent on Up/N/E/S/W of Lava -> replaces `lpos` with `Obsidian` (source) or `Cobblestone` (flowing)
 /// - Lava over `soul_soil` adjacent to `blue_ice` -> replaces `lpos` with `basalt`
 /// - `ConcretePowder` adjacent to Water -> solidifies into matching `Concrete`
-fn resolve_fluid_mixing(
+fn resolve_fluid_mixing_wl(
     blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &mut BTreeSet<Pos>,
     env: &WorldEnvironment,
     changed: &mut Vec<Pos>,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
 ) {
     if env.dimension == Dimension::Nether {
         let waters: Vec<(Pos, bool)> = blocks
@@ -310,7 +369,7 @@ fn resolve_fluid_mixing(
             .filter_map(|(&p, b)| {
                 if matches!(b, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. }) {
                     Some((p, false))
-                } else if b.is_waterlogged() {
+                } else if is_wl_at(b, p, waterlogged) {
                     Some((p, true))
                 } else {
                     None
@@ -318,7 +377,9 @@ fn resolve_fluid_mixing(
             })
             .collect();
         for (wp, is_wl) in waters {
+            note_dirty_opt(dirty_orig, blocks, wp);
             if is_wl {
+                waterlogged.remove(&wp);
                 if let Some(Block::Custom { props, .. }) = blocks.get_mut(&wp) {
                     props.insert("waterlogged".into(), "false".into());
                 }
@@ -345,15 +406,19 @@ fn resolve_fluid_mixing(
         let down_blk = get_block(blocks, down_pos);
         // Only replace pure Water/BubbleColumn below Lava with Stone — NEVER delete waterlogged stairs/slabs/signs!
         if matches!(down_blk, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. }) {
+            note_dirty_opt(dirty_orig, blocks, down_pos);
             blocks.insert(down_pos, Block::Solid { material: Material::Stone });
             changed.push(down_pos);
         }
 
-        let water_touch = get_block(blocks, lpos.offset(Dir::Up)).is_water()
-            || Dir::HORIZONTAL
-                .iter()
-                .any(|&d| get_block(blocks, lpos.offset(d)).is_water());
+        let up_pos = lpos.offset(Dir::Up);
+        let water_touch = is_water_at(get_block(blocks, up_pos), up_pos, waterlogged)
+            || Dir::HORIZONTAL.iter().any(|&d| {
+                let np = lpos.offset(d);
+                is_water_at(get_block(blocks, np), np, waterlogged)
+            });
         if water_touch {
+            note_dirty_opt(dirty_orig, blocks, lpos);
             if llevel == 0 {
                 blocks.insert(lpos, Block::Obsidian);
             } else {
@@ -374,6 +439,7 @@ fn resolve_fluid_mixing(
                     .iter()
                     .any(|&d| get_block(blocks, lpos.offset(d)).is_blue_ice());
             if near_blue_ice {
+                note_dirty_opt(dirty_orig, blocks, lpos);
                 blocks.insert(lpos, Block::custom("basalt", BTreeMap::new()));
                 changed.push(lpos);
             }
@@ -390,10 +456,11 @@ fn resolve_fluid_mixing(
         })
         .collect();
     for (ppos, col) in powders {
-        if Dir::ALL
-            .iter()
-            .any(|&d| get_block(blocks, ppos.offset(d)).is_water())
-        {
+        if Dir::ALL.iter().any(|&d| {
+            let np = ppos.offset(d);
+            is_water_at(get_block(blocks, np), np, waterlogged)
+        }) {
+            note_dirty_opt(dirty_orig, blocks, ppos);
             blocks.insert(
                 ppos,
                 Block::Solid {
@@ -431,10 +498,24 @@ pub fn tick_fluids_rules(
     env: &WorldEnvironment,
     rules: VersionRules,
 ) -> (Vec<Pos>, Vec<WaterFloodRecord>) {
+    let mut empty_wl = BTreeSet::new();
+    tick_fluids_rules_wl(gt, blocks, &mut empty_wl, bounds_limit, env, rules, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tick_fluids_rules_wl(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &mut BTreeSet<Pos>,
+    bounds_limit: Bounds,
+    env: &WorldEnvironment,
+    rules: VersionRules,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (Vec<Pos>, Vec<WaterFloodRecord>) {
     let mut changed = Vec::new();
     let mut floods = Vec::new();
 
-    resolve_fluid_mixing(blocks, env, &mut changed);
+    resolve_fluid_mixing_wl(blocks, waterlogged, env, &mut changed, &mut dirty_orig);
 
     let (lava_interval, lava_max_lvl) = if env.dimension == Dimension::Nether {
         (10u64, 7u8)
@@ -457,7 +538,7 @@ pub fn tick_fluids_rules(
             .filter_map(|(&p, b)| match b {
                 Block::Fluid { kind, level } if *kind == fkind => Some((p, *level, false)),
                 Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some((p, 0, false)),
-                _ if fkind == FluidKind::Water && b.is_waterlogged() => Some((p, 0, true)),
+                _ if fkind == FluidKind::Water && is_wl_at(b, p, waterlogged) => Some((p, 0, true)),
                 _ => None,
             })
             .collect();
@@ -468,11 +549,12 @@ pub fn tick_fluids_rules(
             if lvl == 0 || is_wl {
                 continue;
             }
-            let up_blk = get_block(blocks, pos.offset(Dir::Up));
+            let up_pos = pos.offset(Dir::Up);
+            let up_blk = get_block(blocks, up_pos);
             let fed_from_above = match fkind {
                 FluidKind::Water => {
                     matches!(up_blk, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. })
-                        || (up_blk.is_waterlogged() && up_blk.waterlogged_can_flow_out(Dir::Down, rules))
+                        || (is_wl_at(up_blk, up_pos, waterlogged) && up_blk.waterlogged_can_flow_out(Dir::Down, rules))
                 }
                 FluidKind::Lava => matches!(up_blk, Block::Fluid { kind: FluidKind::Lava, .. }),
             };
@@ -485,13 +567,14 @@ pub fn tick_fluids_rules(
             // Check minimum horizontal feeder level
             let mut min_feeder = u8::MAX;
             for d in Dir::HORIZONTAL {
-                let nb = get_block(blocks, pos.offset(d));
+                let npos = pos.offset(d);
+                let nb = get_block(blocks, npos);
                 let nlvl = match nb {
                     Block::Fluid { kind, level } if *kind == fkind => {
                         if *level == 8 { Some(0) } else { Some(*level) }
                     }
                     Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some(0),
-                    _ if fkind == FluidKind::Water && nb.is_waterlogged() && nb.waterlogged_can_flow_out(d.opposite(), rules) => {
+                    _ if fkind == FluidKind::Water && is_wl_at(nb, npos, waterlogged) && nb.waterlogged_can_flow_out(d.opposite(), rules) => {
                         Some(0)
                     }
                     _ => None,
@@ -522,6 +605,7 @@ pub fn tick_fluids_rules(
             }
         }
         for (dp, next_opt) in decay_updates {
+            note_dirty_opt(&mut dirty_orig, blocks, dp);
             match next_opt {
                 Some(nl) => {
                     blocks.insert(dp, Block::Fluid { kind: fkind, level: nl });
@@ -539,7 +623,7 @@ pub fn tick_fluids_rules(
             .filter_map(|(&p, b)| match b {
                 Block::Fluid { kind, level } if *kind == fkind => Some((p, *level, false)),
                 Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some((p, 0, false)),
-                _ if fkind == FluidKind::Water && b.is_waterlogged() => Some((p, 0, true)),
+                _ if fkind == FluidKind::Water && is_wl_at(b, p, waterlogged) => Some((p, 0, true)),
                 _ => None,
             })
             .collect();
@@ -681,6 +765,7 @@ pub fn tick_fluids_rules(
                     destroyed_kind: old.kind_name(),
                 });
             }
+            note_dirty_opt(&mut dirty_orig, blocks, p);
             blocks.insert(
                 p,
                 Block::Fluid {
@@ -711,9 +796,10 @@ pub fn tick_fluids_rules(
                 let adj_sources = Dir::HORIZONTAL
                     .iter()
                     .filter(|&&d| {
-                        let nb = get_block(blocks, wp.offset(d));
+                        let npos = wp.offset(d);
+                        let nb = get_block(blocks, npos);
                         matches!(nb, Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. })
-                            || (nb.is_waterlogged() && nb.waterlogged_can_flow_out(d.opposite(), rules))
+                            || (is_wl_at(nb, npos, waterlogged) && nb.waterlogged_can_flow_out(d.opposite(), rules))
                     })
                     .count();
                 if adj_sources >= 2 {
@@ -721,6 +807,7 @@ pub fn tick_fluids_rules(
                 }
             }
             for sp in new_sources {
+                note_dirty_opt(&mut dirty_orig, blocks, sp);
                 blocks.insert(sp, Block::Fluid { kind: FluidKind::Water, level: 0 });
                 changed.push(sp);
             }
@@ -728,7 +815,7 @@ pub fn tick_fluids_rules(
     }
 
     if !changed.is_empty() {
-        resolve_fluid_mixing(blocks, env, &mut changed);
+        resolve_fluid_mixing_wl(blocks, waterlogged, env, &mut changed, &mut dirty_orig);
     }
 
     (changed, floods)
@@ -805,6 +892,21 @@ pub fn execute_explosion(
     entities: &mut Vec<Entity>,
     next_entity_id: &mut u32,
 ) -> (ExplosionRecord, Vec<Pos>) {
+    let empty_wl = BTreeSet::new();
+    execute_explosion_wl(gt, center, power, blocks, &empty_wl, entities, next_entity_id, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_explosion_wl(
+    gt: u64,
+    center: [f64; 3],
+    power: f32,
+    blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &BTreeSet<Pos>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (ExplosionRecord, Vec<Pos>) {
     let mut to_destroy: FastSet<Pos> = fast_set();
     let mut chain_tnt: FastSet<Pos> = fast_set();
 
@@ -836,8 +938,8 @@ pub fn execute_explosion(
                     let bpos = Pos::new(rx.floor() as i32, ry.floor() as i32, rz.floor() as i32);
                     let blk = get_block(blocks, bpos);
                     if !blk.is_air() {
-                        if blk.is_water() || matches!(blk, Block::Fluid { .. }) {
-                            // Vanilla Java fluid blast absorption: instantly stops block destruction!
+                        if is_water_at(blk, bpos, waterlogged) || matches!(blk, Block::Fluid { .. }) {
+                            // Vanilla Java fluid/waterlogged blast absorption: instantly stops block destruction!
                             ray_power -= 30.0;
                         } else {
                             let res = blk.blast_resistance();
@@ -863,11 +965,13 @@ pub fn execute_explosion(
     let mut changed = Vec::new();
     let mut destroyed_positions = Vec::new();
     for p in to_destroy {
+        note_dirty_opt(&mut dirty_orig, blocks, p);
         blocks.remove(&p);
         destroyed_positions.push(p);
         changed.push(p);
     }
     for p in chain_tnt {
+        note_dirty_opt(&mut dirty_orig, blocks, p);
         blocks.remove(&p);
         let id = *next_entity_id;
         *next_entity_id += 1;
@@ -1094,6 +1198,46 @@ pub fn tick_entities_full_fast(
     inv_changed: &mut Vec<Pos>,
     fast_flags: WorldFastFlags,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
+    let empty_wl = BTreeSet::new();
+    tick_entities_full_cached(
+        gt,
+        blocks,
+        inventories,
+        entities,
+        next_entity_id,
+        items_lost,
+        env,
+        version,
+        pearl_teleports,
+        entity_meta,
+        portal_triggers,
+        inv_changed,
+        fast_flags,
+        None,
+        &empty_wl,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tick_entities_full_cached(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    inventories: &mut BTreeMap<Pos, Inventory>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    items_lost: &mut u32,
+    env: &WorldEnvironment,
+    version: MinecraftVersion,
+    pearl_teleports: &mut Vec<[f64; 3]>,
+    entity_meta: &mut FastMap<u32, EntityMeta>,
+    portal_triggers: &mut Vec<(Pos, String)>,
+    inv_changed: &mut Vec<Pos>,
+    fast_flags: WorldFastFlags,
+    caches: Option<PhysicsCaches<'_>>,
+    waterlogged: &BTreeSet<Pos>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let rules = version.rules();
     let mut changed = Vec::new();
     let mut explosions = Vec::new();
@@ -1130,6 +1274,7 @@ pub fn tick_entities_full_fast(
             })
             .collect();
         for gp in dirt_to_regrow {
+            note_dirty_opt(&mut dirty_orig, blocks, gp);
             blocks.insert(gp, Block::solid_mat(Material::GrassBlock));
             changed.push(gp);
         }
@@ -1234,7 +1379,8 @@ pub fn tick_entities_full_fast(
             EntityDispatch::FallingBlock(kind) => {
                 let cur_bp = entities[i].block_pos();
                 if let GravityKind::ConcretePowder(col) = kind {
-                    if get_block(blocks, cur_bp).is_water() {
+                    if is_water_at(get_block(blocks, cur_bp), cur_bp, waterlogged) {
+                        note_dirty_opt(&mut dirty_orig, blocks, cur_bp);
                         blocks.insert(
                             cur_bp,
                             Block::Solid {
@@ -1322,7 +1468,10 @@ pub fn tick_entities_full_fast(
                             vibrations.push((land_pos, VIB_BLOCK_DESTROY));
                         } else {
                             let placed = if let GravityKind::ConcretePowder(col) = kind {
-                                if Dir::ALL.iter().any(|&d| get_block(blocks, land_pos.offset(d)).is_water()) {
+                                if Dir::ALL.iter().any(|&d| {
+                                    let np = land_pos.offset(d);
+                                    is_water_at(get_block(blocks, np), np, waterlogged)
+                                }) {
                                     Block::Solid { material: Material::Concrete(col) }
                                 } else {
                                     Block::Falling { kind }
@@ -1330,6 +1479,7 @@ pub fn tick_entities_full_fast(
                             } else {
                                 Block::Falling { kind }
                             };
+                            note_dirty_opt(&mut dirty_orig, blocks, land_pos);
                             blocks.insert(land_pos, placed);
                             changed.push(land_pos);
                             vibrations.push((land_pos, VIB_BLOCK_PLACE));
@@ -1502,6 +1652,7 @@ pub fn tick_entities_full_fast(
                                 inv.insert_many(name, *count, ms)
                             };
                             if inserted > 0 {
+                                note_dirty_opt(&mut dirty_orig, blocks, hbp);
                                 if let Some(blk) = blocks.get_mut(&hbp) {
                                     sync_block_from_inventory(blk, inv);
                                     if let Block::Hopper { cooldown, .. } = blk {
@@ -1534,6 +1685,7 @@ pub fn tick_entities_full_fast(
                                     inv.insert_many(name, *count, ms)
                                 };
                                 if inserted > 0 {
+                                    note_dirty_opt(&mut dirty_orig, blocks, hbp);
                                     if let Some(blk) = blocks.get_mut(&hbp) {
                                         sync_block_from_inventory(blk, &inv);
                                         if let Block::Hopper { cooldown, .. } = blk {
@@ -1551,13 +1703,16 @@ pub fn tick_entities_full_fast(
                                         continue;
                                     }
                                 }
-                            } else if let Some(Block::Hopper { items, cooldown, locked: false, .. }) = blocks.get_mut(&hbp) {
-                                if *items < 320 {
-                                    *items = items.saturating_add(*count);
-                                    *cooldown = 8;
-                                    ent.alive = false;
-                                    inv_changed.push(hbp);
-                                    continue;
+                            } else {
+                                note_dirty_opt(&mut dirty_orig, blocks, hbp);
+                                if let Some(Block::Hopper { items, cooldown, locked: false, .. }) = blocks.get_mut(&hbp) {
+                                    if *items < 320 {
+                                        *items = items.saturating_add(*count);
+                                        *cooldown = 8;
+                                        ent.alive = false;
+                                        inv_changed.push(hbp);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -1641,6 +1796,7 @@ pub fn tick_entities_full_fast(
                 if get_block(blocks, target_bp).is_collidable() {
                     entities[i].vel = [0.0, 0.0, 0.0];
                     entities[i].kind = EntityKind::Arrow { stuck: true };
+                    note_dirty_opt(&mut dirty_orig, blocks, target_bp);
                     if let Some(Block::Target { power }) = blocks.get_mut(&target_bp) {
                         *power = target_bullseye_power([nx, ny, nz], target_bp);
                         changed.push(target_bp);
@@ -1829,6 +1985,7 @@ pub fn tick_entities_full_fast(
                 }
 
                 if let Some((hit_bp, [hx, hy, hz])) = hit_block_pos {
+                    note_dirty_opt(&mut dirty_orig, blocks, hit_bp);
                     if let Some(Block::Target { power }) = blocks.get_mut(&hit_bp) {
                         *power = target_bullseye_power([hx, hy, hz], hit_bp);
                         changed.push(hit_bp);
@@ -2049,6 +2206,7 @@ pub fn tick_entities_full_fast(
                         };
                         if is_above_full_composter && minv.can_insert_one("bone_meal", 64) {
                             minv.insert_one("bone_meal", 64);
+                            note_dirty_opt(&mut dirty_orig, blocks, above_bp);
                             match blocks.get_mut(&above_bp) {
                                 Some(Block::Container { kind: ContainerKind::Composter, signal, .. }) => *signal = 0,
                                 Some(Block::Custom { id, props, .. }) if id == "composter" => {
@@ -2098,6 +2256,7 @@ pub fn tick_entities_full_fast(
                                 };
                                 if let Some(st) = picked {
                                     minv.insert_one_stack(st);
+                                    note_dirty_opt(&mut dirty_orig, blocks, above_bp);
                                     if let Some(ab) = blocks.get_mut(&above_bp) {
                                         sync_block_from_inventory(ab, above_inv);
                                     }
@@ -2110,6 +2269,7 @@ pub fn tick_entities_full_fast(
                                     if let Some(pinv) = inventories.get_mut(&partner) {
                                         if let Some(st) = pinv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack)) {
                                             minv.insert_one_stack(st);
+                                            note_dirty_opt(&mut dirty_orig, blocks, partner);
                                             if let Some(pb) = blocks.get_mut(&partner) {
                                                 sync_block_from_inventory(pb, pinv);
                                             }
@@ -2794,6 +2954,7 @@ pub fn tick_entities_full_fast(
                         MobKind::Sheep => {
                             ai_timer = 35;
                             if get_block(blocks, below_bp).is_grass_block() {
+                                note_dirty_opt(&mut dirty_orig, blocks, below_bp);
                                 blocks.insert(below_bp, Block::solid_mat(Material::Dirt));
                                 changed.push(below_bp);
                                 sheared = false;
@@ -2864,23 +3025,31 @@ pub fn tick_entities_full_fast(
                             ai_timer = 15;
                             let has_pollen = entity_meta.get(&mob_id).map(|m| m.bee_pollen).unwrap_or(false);
                             if !has_pollen {
-                                let flower = blocks.iter().find_map(|(&fp, fb)| {
-                                    let is_flower = matches!(fb, Block::Custom { id, .. } if matches!(
-                                        id.as_str(),
-                                        "poppy" | "dandelion" | "blue_orchid" | "allium" | "azure_bluet"
-                                            | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "sunflower"
-                                            | "lilac" | "rose_bush" | "peony" | "wither_rose" | "torchflower"
-                                    ) || id.ends_with("_tulip"));
-                                    if is_flower
-                                        && (fp.x - feet_bp.x).abs() <= 6
-                                        && (fp.y - feet_bp.y).abs() <= 3
-                                        && (fp.z - feet_bp.z).abs() <= 6
-                                    {
-                                        Some(fp)
-                                    } else {
-                                        None
-                                    }
-                                });
+                                let flower = if let Some(ref c) = caches {
+                                    c.flowers.iter().copied().find(|&fp| {
+                                        (fp.x - feet_bp.x).abs() <= 6
+                                            && (fp.y - feet_bp.y).abs() <= 3
+                                            && (fp.z - feet_bp.z).abs() <= 6
+                                    })
+                                } else {
+                                    blocks.iter().find_map(|(&fp, fb)| {
+                                        let is_flower = matches!(fb, Block::Custom { id, .. } if matches!(
+                                            id.as_str(),
+                                            "poppy" | "dandelion" | "blue_orchid" | "allium" | "azure_bluet"
+                                                | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "sunflower"
+                                                | "lilac" | "rose_bush" | "peony" | "wither_rose" | "torchflower"
+                                        ) || id.ends_with("_tulip"));
+                                        if is_flower
+                                            && (fp.x - feet_bp.x).abs() <= 6
+                                            && (fp.y - feet_bp.y).abs() <= 3
+                                            && (fp.z - feet_bp.z).abs() <= 6
+                                        {
+                                            Some(fp)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
                                 if let Some(fp) = flower {
                                     let dx = (fp.x as f64 + 0.5) - entities[i].pos[0];
                                     let dz = (fp.z as f64 + 0.5) - entities[i].pos[2];
@@ -2893,22 +3062,31 @@ pub fn tick_entities_full_fast(
                                     }
                                 }
                             } else {
-                                let hive = blocks.iter().find_map(|(&hp, hb)| {
-                                    if matches!(hb, Block::Custom { id, .. } if id == "beehive" || id == "bee_nest")
-                                        && (hp.x - feet_bp.x).abs() <= 8
-                                        && (hp.y - feet_bp.y).abs() <= 4
-                                        && (hp.z - feet_bp.z).abs() <= 8
-                                    {
-                                        Some(hp)
-                                    } else {
-                                        None
-                                    }
-                                });
+                                let hive = if let Some(ref c) = caches {
+                                    c.beehives.iter().copied().find(|&hp| {
+                                        (hp.x - feet_bp.x).abs() <= 8
+                                            && (hp.y - feet_bp.y).abs() <= 4
+                                            && (hp.z - feet_bp.z).abs() <= 8
+                                    })
+                                } else {
+                                    blocks.iter().find_map(|(&hp, hb)| {
+                                        if matches!(hb, Block::Custom { id, .. } if id == "beehive" || id == "bee_nest")
+                                            && (hp.x - feet_bp.x).abs() <= 8
+                                            && (hp.y - feet_bp.y).abs() <= 4
+                                            && (hp.z - feet_bp.z).abs() <= 8
+                                        {
+                                            Some(hp)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
                                 if let Some(hp) = hive {
                                     let dx = (hp.x as f64 + 0.5) - entities[i].pos[0];
                                     let dz = (hp.z as f64 + 0.5) - entities[i].pos[2];
                                     let d = (dx * dx + dz * dz).sqrt();
                                     if d <= 2.2 {
+                                        note_dirty_opt(&mut dirty_orig, blocks, hp);
                                         if let Some(Block::Custom { props, .. }) = blocks.get_mut(&hp) {
                                             let cur = props.get("honey_level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
                                             if cur < 5 {
@@ -3117,6 +3295,7 @@ pub fn tick_entities_full_fast(
                                             .get_mut(&sp)
                                             .and_then(|sinv| sinv.extract_one_where(|s| s.item == iname));
                                         if let Some(st) = extracted {
+                                            note_dirty_opt(&mut dirty_orig, blocks, sp);
                                             if let Some(sb) = blocks.get_mut(&sp) {
                                                 if let Some(sinv) = inventories.get(&sp) {
                                                     sync_block_from_inventory(sb, sinv);
@@ -3124,6 +3303,7 @@ pub fn tick_entities_full_fast(
                                             }
                                             if let Some(dinv) = inventories.get_mut(&dp) {
                                                 dinv.insert_one_stack(st);
+                                                note_dirty_opt(&mut dirty_orig, blocks, dp);
                                                 if let Some(db) = blocks.get_mut(&dp) {
                                                     sync_block_from_inventory(db, dinv);
                                                 }
@@ -3141,18 +3321,35 @@ pub fn tick_entities_full_fast(
                             ai_timer = 4;
                             let mut best_target: Option<[f64; 2]> = None;
                             let mut best_d2 = 576.0_f64; // 24 blocks
-                            for (&ep, eb) in blocks.iter() {
-                                if matches!(eb, Block::Custom { id, .. } if id == "turtle_egg")
-                                    && (ep.y - feet_bp.y).abs() <= 3
-                                    && !get_block(blocks, ep.add(0, 1, 0)).is_collidable()
-                                    && !get_block(blocks, ep.add(0, 2, 0)).is_collidable()
-                                {
-                                    let dx = (ep.x as f64 + 0.5) - entities[i].pos[0];
-                                    let dz = (ep.z as f64 + 0.5) - entities[i].pos[2];
-                                    let d2 = dx * dx + dz * dz;
-                                    if d2 < best_d2 {
-                                        best_d2 = d2;
-                                        best_target = Some([dx, dz]);
+                            if let Some(ref c) = caches {
+                                for &ep in c.turtle_eggs {
+                                    if (ep.y - feet_bp.y).abs() <= 3
+                                        && !get_block(blocks, ep.add(0, 1, 0)).is_collidable()
+                                        && !get_block(blocks, ep.add(0, 2, 0)).is_collidable()
+                                    {
+                                        let dx = (ep.x as f64 + 0.5) - entities[i].pos[0];
+                                        let dz = (ep.z as f64 + 0.5) - entities[i].pos[2];
+                                        let d2 = dx * dx + dz * dz;
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_target = Some([dx, dz]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (&ep, eb) in blocks.iter() {
+                                    if matches!(eb, Block::Custom { id, .. } if id == "turtle_egg")
+                                        && (ep.y - feet_bp.y).abs() <= 3
+                                        && !get_block(blocks, ep.add(0, 1, 0)).is_collidable()
+                                        && !get_block(blocks, ep.add(0, 2, 0)).is_collidable()
+                                    {
+                                        let dx = (ep.x as f64 + 0.5) - entities[i].pos[0];
+                                        let dz = (ep.z as f64 + 0.5) - entities[i].pos[2];
+                                        let d2 = dx * dx + dz * dz;
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_target = Some([dx, dz]);
+                                        }
                                     }
                                 }
                             }
@@ -3767,6 +3964,9 @@ pub fn tick_entities_full_fast(
                     }
                     let mut toggled = false;
                     let mut break_kind: Option<String> = None;
+                    if dirty_orig.is_some() && blocks.contains_key(&bp) {
+                        note_dirty_opt(&mut dirty_orig, blocks, bp);
+                    }
                     if let Some(blk) = blocks.get_mut(&bp) {
                         match blk {
                             Block::Trapdoor { open } => {
@@ -3866,7 +4066,16 @@ pub fn tick_entities_full_fast(
 
     // Execute queued TNT explosions (in deterministic order)
     for center in explode_centers {
-        let (rec, ch) = execute_explosion(gt, center, 4.0, blocks, entities, next_entity_id);
+        let (rec, ch) = execute_explosion_wl(
+            gt,
+            center,
+            4.0,
+            blocks,
+            waterlogged,
+            entities,
+            next_entity_id,
+            dirty_orig.as_deref_mut(),
+        );
         let bp = Pos::new(center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
         vibrations.push((bp, VIB_EXPLOSION));
         explosions.push(rec);
@@ -4217,6 +4426,35 @@ pub fn tick_random_blocks_cached(
     cached_spawners: &[(Pos, String)],
     cached_candidates: &[Pos],
 ) -> (Vec<Pos>, Vec<(Pos, u8)>) {
+    tick_random_blocks_dirty(
+        gt,
+        blocks,
+        entities,
+        next_entity_id,
+        rng_state,
+        env,
+        version,
+        cached_cacti,
+        cached_spawners,
+        cached_candidates,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tick_random_blocks_dirty(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    rng_state: &mut u64,
+    env: &WorldEnvironment,
+    version: MinecraftVersion,
+    cached_cacti: &[Pos],
+    cached_spawners: &[(Pos, String)],
+    cached_candidates: &[Pos],
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (Vec<Pos>, Vec<(Pos, u8)>) {
     let mut changed = Vec::new();
     let mut vibrations = Vec::new();
 
@@ -4243,6 +4481,7 @@ pub fn tick_random_blocks_cached(
                 .unwrap_or((0.0, 0.0));
             let mut cur = cp;
             while matches!(get_block(blocks, cur), Block::Custom { id, .. } if id == "cactus") {
+                note_dirty_opt(&mut dirty_orig, blocks, cur);
                 blocks.remove(&cur);
                 changed.push(cur);
                 vibrations.push((cur, VIB_BLOCK_DESTROY));
@@ -4347,7 +4586,7 @@ pub fn tick_random_blocks_cached(
             continue;
         }
         let blk = get_block(blocks, pos).clone();
-        apply_random_tick_to_block(pos, blk, blocks, entities, next_entity_id, rng_state, env, water_op, rts, &mut light_cache, &mut changed, &mut vibrations);
+        apply_random_tick_to_block(pos, blk, blocks, entities, next_entity_id, rng_state, env, water_op, rts, &mut light_cache, &mut changed, &mut vibrations, &mut dirty_orig);
     }
 
     (changed, vibrations)
@@ -4367,6 +4606,7 @@ fn apply_random_tick_to_block(
     light_cache: &mut Option<crate::world_logic::LightGrid>,
     changed: &mut Vec<Pos>,
     _vibrations: &mut Vec<(Pos, u8)>,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
 ) {
     match blk {
         Block::Solid {
@@ -4374,6 +4614,7 @@ fn apply_random_tick_to_block(
         } => {
             let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
             if lg.block_light_at(pos) >= 11 {
+                note_dirty_opt(dirty_orig, blocks, pos);
                 if env.dimension == Dimension::Nether {
                     blocks.remove(&pos);
                 } else {
@@ -4385,6 +4626,7 @@ fn apply_random_tick_to_block(
         Block::Custom { ref id, .. } if id == "ice" => {
             let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
             if lg.block_light_at(pos) >= 11 {
+                note_dirty_opt(dirty_orig, blocks, pos);
                 if env.dimension == Dimension::Nether {
                     blocks.remove(&pos);
                 } else {
@@ -4397,6 +4639,7 @@ fn apply_random_tick_to_block(
             let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
             let above = get_block(blocks, pos.offset(Dir::Up));
             if crate::world_logic::block_light_opacity(above) >= 15 || above.is_water() {
+                note_dirty_opt(dirty_orig, blocks, pos);
                 blocks.insert(pos, Block::solid_mat(Material::Dirt));
                 changed.push(pos);
             } else if lg.effective_light_at(pos.offset(Dir::Up)) >= 9 {
@@ -4412,6 +4655,7 @@ fn apply_random_tick_to_block(
                             && !tabove.is_water()
                             && lg.effective_light_at(tp.offset(Dir::Up)) >= 4
                         {
+                            note_dirty_opt(dirty_orig, blocks, tp);
                             blocks.insert(tp, Block::solid_mat(Material::GrassBlock));
                             changed.push(tp);
                         }
@@ -4437,6 +4681,7 @@ fn apply_random_tick_to_block(
             let ceiling_blk = get_block(blocks, ceiling_pos).clone();
             if matches!(ceiling_blk, Block::Custom { ref id, .. } if id == "mud") {
                 if rts >= 4096 || (splitmix64(rng_state) % 256) < 45 {
+                    note_dirty_opt(dirty_orig, blocks, ceiling_pos);
                     blocks.insert(ceiling_pos, Block::custom("clay", BTreeMap::new()));
                     changed.push(ceiling_pos);
                 }
@@ -4460,14 +4705,17 @@ fn apply_random_tick_to_block(
                             match cb {
                                 Block::Container { kind: ContainerKind::Cauldron, signal, .. } => {
                                     if fk == FluidKind::Water && signal < 3 {
+                                        note_dirty_opt(dirty_orig, blocks, cp);
                                         blocks.insert(cp, Block::Container { kind: ContainerKind::Cauldron, signal: signal + 1, items: 0 });
                                         changed.push(cp);
                                     } else if fk == FluidKind::Lava && signal == 0 {
+                                        note_dirty_opt(dirty_orig, blocks, cp);
                                         blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
                                         changed.push(cp);
                                     }
                                 }
                                 Block::Custom { id: ref cid, .. } if cid == "cauldron" => {
+                                    note_dirty_opt(dirty_orig, blocks, cp);
                                     if fk == FluidKind::Lava {
                                         blocks.insert(cp, Block::custom("lava_cauldron", BTreeMap::new()));
                                     } else {
@@ -4480,6 +4728,7 @@ fn apply_random_tick_to_block(
                                 Block::Custom { id: ref cid, props: ref cprops, .. } if cid == "water_cauldron" && fk == FluidKind::Water => {
                                     let lvl = cprops.get("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
                                     if lvl < 3 {
+                                        note_dirty_opt(dirty_orig, blocks, cp);
                                         let mut np = cprops.clone();
                                         np.insert("level".into(), (lvl + 1).to_string());
                                         blocks.insert(cp, Block::custom("water_cauldron", np));
@@ -4508,6 +4757,7 @@ fn apply_random_tick_to_block(
                     _ => None,
                 };
                 if let Some(stage) = next_stage {
+                    note_dirty_opt(dirty_orig, blocks, gp);
                     let mut np = BTreeMap::new();
                     np.insert("facing".into(), dir.as_str().into());
                     blocks.insert(gp, Block::custom(stage, np));
@@ -4526,14 +4776,17 @@ fn apply_random_tick_to_block(
                 if height < 3 {
                     let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
                     if age >= 15 {
+                        note_dirty_opt(dirty_orig, blocks, pos);
                         props.insert("age".into(), "0".into());
                         blocks.insert(pos, Block::custom("cactus", props));
                         let mut np = BTreeMap::new();
                         np.insert("age".into(), "0".into());
                         let up = pos.offset(Dir::Up);
+                        note_dirty_opt(dirty_orig, blocks, up);
                         blocks.insert(up, Block::custom("cactus", np));
                         changed.push(up);
                     } else {
+                        note_dirty_opt(dirty_orig, blocks, pos);
                         props.insert("age".into(), (age + 1).to_string());
                         blocks.insert(pos, Block::custom("cactus", props));
                     }
@@ -4553,14 +4806,17 @@ fn apply_random_tick_to_block(
                 if height < 3 && has_water {
                     let age: u8 = props.get("age").and_then(|s| s.parse().ok()).unwrap_or(0);
                     if age >= 15 {
+                        note_dirty_opt(dirty_orig, blocks, pos);
                         props.insert("age".into(), "0".into());
                         blocks.insert(pos, Block::custom("sugar_cane", props));
                         let mut np = BTreeMap::new();
                         np.insert("age".into(), "0".into());
                         let up = pos.offset(Dir::Up);
+                        note_dirty_opt(dirty_orig, blocks, up);
                         blocks.insert(up, Block::custom("sugar_cane", np));
                         changed.push(up);
                     } else {
+                        note_dirty_opt(dirty_orig, blocks, pos);
                         props.insert("age".into(), (age + 1).to_string());
                         blocks.insert(pos, Block::custom("sugar_cane", props));
                     }
@@ -4572,6 +4828,7 @@ fn apply_random_tick_to_block(
             let cur_m: u8 = props.get("moisture").and_then(|s| s.parse().ok()).unwrap_or(0);
             let next_m = if hydrated { 7 } else { cur_m.saturating_sub(1) };
             if next_m != cur_m {
+                note_dirty_opt(dirty_orig, blocks, pos);
                 props.insert("moisture".into(), next_m.to_string());
                 blocks.insert(pos, Block::custom("farmland", props));
                 changed.push(pos);
@@ -4589,6 +4846,7 @@ fn apply_random_tick_to_block(
                     let denom = ((25.0 / cc.growth_speed).floor() as u64) + 1;
                     let beet_ok = id != "beetroots" || (splitmix64(rng_state) % 3 != 0);
                     if beet_ok && (splitmix64(rng_state) % denom) == 0 {
+                        note_dirty_opt(dirty_orig, blocks, pos);
                         props.insert("age".into(), (age + 1).to_string());
                         blocks.insert(pos, Block::custom(id.clone(), props));
                         changed.push(pos);
@@ -4644,6 +4902,7 @@ fn apply_random_tick_to_block(
                     Some(format!("exposed_{}", id))
                 };
                 if let Some(nid) = next_id {
+                    note_dirty_opt(dirty_orig, blocks, pos);
                     blocks.insert(pos, Block::custom(nid, props.clone()));
                     changed.push(pos);
                 }
@@ -4656,7 +4915,7 @@ fn apply_random_tick_to_block(
                 let lg = light_cache
                     .get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
                 if lg.effective_light_at(pos) >= 9 {
-                    let _ = try_grow_sapling(blocks, pos, id, changed, rng_state);
+                    let _ = try_grow_sapling_dirty(blocks, pos, id, changed, rng_state, dirty_orig);
                 }
             }
         }
@@ -4668,6 +4927,7 @@ fn apply_random_tick_to_block(
             } else {
                 20
             };
+            note_dirty_opt(dirty_orig, blocks, pos);
             blocks.remove(&pos);
             changed.push(pos);
             if let Some(sap_item) = sap_drop {
@@ -4746,6 +5006,7 @@ fn try_grow_giant_2x2_tree(
     sapling_id: &str,
     changed: &mut Vec<Pos>,
     rng_state: &mut u64,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> Option<String> {
     let (log_id, leaf_id, min_h, max_h) = match sapling_id {
         "spruce_sapling" => ("spruce_log", "spruce_leaves", 13i32, 24i32),
@@ -4771,6 +5032,7 @@ fn try_grow_giant_2x2_tree(
     for &(dx, dz) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
         let soil_p = anchor.add(dx, -1, dz);
         if get_block(blocks, soil_p).is_grass_block() {
+            note_dirty_opt(dirty_orig, blocks, soil_p);
             blocks.insert(soil_p, Block::solid_mat(Material::Dirt));
             changed.push(soil_p);
         }
@@ -4779,6 +5041,7 @@ fn try_grow_giant_2x2_tree(
     for dy in 0..trunk_h {
         for &(dx, dz) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
             let lp = anchor.add(dx, dy, dz);
+            note_dirty_opt(dirty_orig, blocks, lp);
             blocks.insert(lp, Block::custom(log_id, BTreeMap::new()));
             changed.push(lp);
         }
@@ -4797,6 +5060,7 @@ fn try_grow_giant_2x2_tree(
             let mut props = BTreeMap::new();
             props.insert("distance".into(), dist_to_trunk(ox, dy, oz).to_string());
             props.insert("persistent".into(), "false".into());
+            note_dirty_opt(dirty_orig, blocks, lp);
             blocks.insert(lp, Block::custom(leaf_id, props));
             changed.push(lp);
             leaves_placed += 1;
@@ -4899,6 +5163,18 @@ pub fn try_grow_sapling(
     changed: &mut Vec<Pos>,
     rng_state: &mut u64,
 ) -> Option<String> {
+    let mut no_dirty = None;
+    try_grow_sapling_dirty(blocks, pos, sapling_id, changed, rng_state, &mut no_dirty)
+}
+
+pub fn try_grow_sapling_dirty(
+    blocks: &mut BTreeMap<Pos, Block>,
+    pos: Pos,
+    sapling_id: &str,
+    changed: &mut Vec<Pos>,
+    rng_state: &mut u64,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Option<String> {
     let below_pos = pos.offset(Dir::Down);
     let below = get_block(blocks, below_pos);
     if !is_valid_tree_soil(below) {
@@ -4919,6 +5195,7 @@ pub fn try_grow_sapling(
             _ => BTreeMap::new(),
         };
         np.insert("stage".into(), "1".into());
+        note_dirty_opt(dirty_orig, blocks, pos);
         blocks.insert(pos, Block::custom(sapling_id, np));
         changed.push(pos);
         return Some(format!("{} stage 0 -> 1", sapling_id));
@@ -4927,7 +5204,7 @@ pub fn try_grow_sapling(
     // Vanilla 2x2 Giant Tree check (Spruce, Jungle, Dark Oak; Dark Oak REQUIRES 2x2!)
     if matches!(sapling_id, "spruce_sapling" | "dark_oak_sapling" | "jungle_sapling") {
         if let Some(anchor) = find_2x2_sapling_anchor(blocks, pos, sapling_id) {
-            return try_grow_giant_2x2_tree(blocks, anchor, sapling_id, changed, rng_state);
+            return try_grow_giant_2x2_tree(blocks, anchor, sapling_id, changed, rng_state, dirty_orig);
         }
         if sapling_id == "dark_oak_sapling" {
             return None;
@@ -4976,9 +5253,11 @@ pub fn try_grow_sapling(
 
     // Convert soil under trunk (`rooted_dirt` for Azalea, `dirt` for GrassBlock!)
     if is_azalea {
+        note_dirty_opt(dirty_orig, blocks, below_pos);
         blocks.insert(below_pos, Block::custom("rooted_dirt", BTreeMap::new()));
         changed.push(below_pos);
     } else if below.is_grass_block() {
+        note_dirty_opt(dirty_orig, blocks, below_pos);
         blocks.insert(below_pos, Block::solid_mat(Material::Dirt));
         changed.push(below_pos);
     }
@@ -4993,6 +5272,7 @@ pub fn try_grow_sapling(
         } else {
             Block::custom(log_kind.unwrap_or("oak_log"), BTreeMap::new())
         };
+        note_dirty_opt(dirty_orig, blocks, lp);
         blocks.insert(lp, log_blk);
         changed.push(lp);
     }
@@ -5004,6 +5284,7 @@ pub fn try_grow_sapling(
             let mut props = BTreeMap::new();
             props.insert("distance".into(), dist.clamp(1, 7).to_string());
             props.insert("persistent".into(), "false".into());
+            note_dirty_opt(dirty_orig, blocks, lp);
             blocks.insert(lp, Block::custom(leaf_id, props));
             changed.push(lp);
             leaves_placed += 1;
@@ -5135,7 +5416,6 @@ pub fn update_entity_sensors_held(
     sensor_hold_until: &mut FastMap<Pos, u64>,
     enforce_min_hold: bool,
 ) -> Vec<Pos> {
-    let mut changed = Vec::new();
     let sensor_positions: Vec<Pos> = blocks
         .iter()
         .filter_map(|(&p, b)| {
@@ -5151,6 +5431,23 @@ pub fn update_entity_sensors_held(
             .then_some(p)
         })
         .collect();
+    update_entity_sensors_cached(gt, blocks, entities, sensor_hold_until, enforce_min_hold, &sensor_positions, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_entity_sensors_cached(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    entities: &[Entity],
+    sensor_hold_until: &mut FastMap<Pos, u64>,
+    enforce_min_hold: bool,
+    sensor_positions: &[Pos],
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Vec<Pos> {
+    let mut changed = Vec::new();
+    if sensor_positions.is_empty() {
+        return changed;
+    }
 
     #[inline]
     fn entity_overlaps_inset(e: &Entity, bp: Pos, inset_xz: f64, max_h: f64) -> bool {
@@ -5170,16 +5467,31 @@ pub fn update_entity_sensors_held(
             && (e.pos[2] - hw) < bz1
     }
 
-    for spos in sensor_positions {
-        match blocks.get(&spos).cloned() {
-            Some(Block::PressurePlate { kind, power }) => {
+    for &spos in sensor_positions {
+        let kind_copy = match blocks.get(&spos) {
+            Some(Block::PressurePlate { kind, power }) => Some((0u8, *kind as u8, *power, false)),
+            Some(Block::Tripwire { triggered }) => Some((1u8, 0, 0, *triggered)),
+            Some(Block::Rail {
+                kind: RailKind::Detector,
+                powered,
+                ..
+            }) => Some((2u8, 0, 0, *powered)),
+            _ => None,
+        };
+        match kind_copy {
+            Some((0, kcode, power, _)) => {
+                let kind = match kcode {
+                    0 => PlateKind::Wood,
+                    1 => PlateKind::Stone,
+                    2 => PlateKind::LightWeighted,
+                    _ => PlateKind::HeavyWeighted,
+                };
                 let mut count = 0usize;
                 for e in entities {
                     if !e.alive || !entity_overlaps_inset(e, spos, 0.125, 0.25) {
                         continue;
                     }
                     let matches_plate = match kind {
-                        // Exact vanilla Stone Pressure Plate: ONLY Living Mobs & Armor Stands!
                         PlateKind::Stone => matches!(e.kind, EntityKind::Mob { .. } | EntityKind::ArmorStand),
                         _ => true,
                     };
@@ -5216,26 +5528,24 @@ pub fn update_entity_sensors_held(
                     want
                 };
                 if eff_want != power {
+                    note_dirty_opt(&mut dirty_orig, blocks, spos);
                     if let Some(Block::PressurePlate { power: p, .. }) = blocks.get_mut(&spos) {
                         *p = eff_want;
                     }
                     changed.push(spos);
                 }
             }
-            Some(Block::Tripwire { triggered }) => {
+            Some((1, _, _, triggered)) => {
                 let hit = entities.iter().any(|e| e.alive && entity_overlaps_inset(e, spos, 0.0, 0.5));
                 if hit != triggered {
+                    note_dirty_opt(&mut dirty_orig, blocks, spos);
                     if let Some(Block::Tripwire { triggered: t }) = blocks.get_mut(&spos) {
                         *t = hit;
                     }
                     changed.push(spos);
                 }
             }
-            Some(Block::Rail {
-                kind: RailKind::Detector,
-                powered,
-                ..
-            }) => {
+            Some((2, _, _, powered)) => {
                 let hit = entities
                     .iter()
                     .any(|e| e.alive && matches!(e.kind, EntityKind::Minecart { .. }) && entity_overlaps_inset(e, spos, 0.2, 0.5));
@@ -5253,6 +5563,7 @@ pub fn update_entity_sensors_held(
                     hit
                 };
                 if eff_hit != powered {
+                    note_dirty_opt(&mut dirty_orig, blocks, spos);
                     if let Some(Block::Rail { powered: p, .. }) = blocks.get_mut(&spos) {
                         *p = eff_hit;
                     }

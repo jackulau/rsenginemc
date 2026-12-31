@@ -1238,6 +1238,14 @@ impl Block {
 
     pub fn is_waterloggable(&self) -> bool {
         match self {
+            Block::Trapdoor { .. }
+            | Block::TopSlab
+            | Block::Rail { .. }
+            | Block::SculkSensor { .. }
+            | Block::Container {
+                kind: ContainerKind::Chest | ContainerKind::CopperChest,
+                ..
+            } => true,
             Block::Custom { id, props, .. } => {
                 if id.ends_with("_slab") && props.get("type").map(String::as_str) == Some("double") {
                     return false;
@@ -1276,41 +1284,45 @@ impl Block {
 
     /// Exact vanilla Java 1.13+ waterlogged face-blocking & Java 1.19+ self-contained leaves rule!
     pub fn waterlogged_can_flow_out(&self, dir: Dir, rules: VersionRules) -> bool {
-        let Block::Custom { id, props, .. } = self else {
-            return true;
-        };
-        if (id.ends_with("_leaves") || id == "mangrove_roots") && !rules.version.is_bedrock() {
-            return false; // Java 1.19+: waterlogged leaves/mangrove roots NEVER leak water out!
-        }
-        if id.ends_with("_slab") {
-            return !(dir == Dir::Down
-                && props.get("type").map(String::as_str).unwrap_or("bottom") == "bottom");
-        }
-        if id.ends_with("_trapdoor") {
-            let open = props.get("open").map(String::as_str) == Some("true");
-            if open {
-                return props
-                    .get("facing")
-                    .and_then(|s| Dir::from_str(s))
-                    .map(|f| dir != f.opposite())
-                    .unwrap_or(true);
+        match self {
+            Block::TopSlab => return dir != Dir::Up,
+            Block::Trapdoor { open, .. } => return if *open { true } else { dir != Dir::Down },
+            Block::Custom { id, props, .. } => {
+                if (id.ends_with("_leaves") || id == "mangrove_roots") && !rules.version.is_bedrock() {
+                    return false; // Java 1.19+: waterlogged leaves/mangrove roots NEVER leak water out!
+                }
+                if id.ends_with("_slab") {
+                    return !(dir == Dir::Down
+                        && props.get("type").map(String::as_str).unwrap_or("bottom") == "bottom");
+                }
+                if id.ends_with("_trapdoor") {
+                    let open = props.get("open").map(String::as_str) == Some("true");
+                    if open {
+                        return props
+                            .get("facing")
+                            .and_then(|s| Dir::from_str(s))
+                            .map(|f| dir != f.opposite())
+                            .unwrap_or(true);
+                    }
+                    return !(dir == Dir::Down
+                        && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom");
+                }
+                if id.ends_with("_stairs") {
+                    if dir == Dir::Down
+                        && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom"
+                    {
+                        return false;
+                    }
+                    return props
+                        .get("facing")
+                        .and_then(|s| Dir::from_str(s))
+                        .map(|f| dir != f)
+                        .unwrap_or(true);
+                }
+                true
             }
-            return !(dir == Dir::Down
-                && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom");
+            _ => true,
         }
-        if id.ends_with("_stairs") {
-            if dir == Dir::Down
-                && props.get("half").map(String::as_str).unwrap_or("bottom") == "bottom"
-            {
-                return false;
-            }
-            return props
-                .get("facing")
-                .and_then(|s| Dir::from_str(s))
-                .map(|f| dir != f)
-                .unwrap_or(true);
-        }
-        true
     }
 
     /// True if this block is a vanilla climbable block that disables 24-entity cramming!
@@ -3346,6 +3358,7 @@ pub struct Circuit {
     pub world_time: u64, // 0..24000 for DaylightDetector
     pub environment: Option<crate::world_logic::WorldEnvironment>,
     pub blocks: BTreeMap<Pos, Block>,
+    pub waterlogged: std::collections::BTreeSet<Pos>,
     pub inventories: BTreeMap<Pos, Inventory>,
     pub entities: Vec<Entity>,
     pub inputs: Vec<Port>,
@@ -3360,11 +3373,17 @@ impl Circuit {
             world_time: 6000, // Noon default
             environment: None,
             blocks: BTreeMap::new(),
+            waterlogged: std::collections::BTreeSet::new(),
             inventories: BTreeMap::new(),
             entities: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    pub fn waterlog(&mut self, pos: Pos) -> &mut Self {
+        self.waterlogged.insert(pos);
+        self
     }
 
     pub fn effective_environment(&self) -> crate::world_logic::WorldEnvironment {
@@ -3400,6 +3419,7 @@ impl Circuit {
     pub fn set(&mut self, pos: Pos, block: Block) {
         if matches!(block, Block::Air) {
             self.blocks.remove(&pos);
+            self.waterlogged.remove(&pos);
         } else {
             self.blocks.insert(pos, block);
         }

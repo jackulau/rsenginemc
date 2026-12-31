@@ -3379,4 +3379,298 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_wave6_parity_fast_grid_and_step_delta_all_64_templates() {
+        use crate::compiler::verify_and_benchmark_jit;
+        use crate::decompile::decompile_circuit;
+        use crate::json::{circuit_from_json, circuit_to_json};
+        use crate::library::{get_template, list_templates};
+        use crate::sim::SimEvent;
+        use crate::storage::{Inventory, ItemStack};
+        use crate::timeline::{Timeline, TimelineAction};
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        // 1. ALL 64 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
+        let all_templates = list_templates();
+        assert_eq!(all_templates.len(), 64, "Expected 64 built-in templates");
+        for (name, _) in &all_templates {
+            let c = get_template(name).unwrap();
+            let mut tl = Timeline::new(c.clone(), c.version, 8);
+            tl.sim.assert_fast_grid_in_sync();
+            let first_input = c.inputs.first().map(|p| p.name.clone());
+            for (step_idx, &stride) in [1u64, 3, 7, 1, 5].iter().enumerate() {
+                if let Some(ref in_name) = first_input {
+                    if step_idx == 1 {
+                        tl.edit_at(
+                            tl.current_gt,
+                            TimelineAction::SetInput {
+                                port: in_name.clone(),
+                                value: 1,
+                            },
+                        );
+                        tl.sim.assert_fast_grid_in_sync();
+                    } else if step_idx == 3 {
+                        tl.edit_at(
+                            tl.current_gt,
+                            TimelineAction::SetInput {
+                                port: in_name.clone(),
+                                value: 0,
+                            },
+                        );
+                        tl.sim.assert_fast_grid_in_sync();
+                    }
+                }
+                let before_blocks = tl.sim.blocks.clone();
+                let before_wl = tl.sim.waterlogged.clone();
+                let (got_changed, got_removed) = tl.step_delta(stride);
+                tl.sim.assert_fast_grid_in_sync();
+
+                let mut exp_changed: Vec<(Pos, Block)> = Vec::new();
+                let mut exp_removed: Vec<Pos> = Vec::new();
+                for (&p, b) in &tl.sim.blocks {
+                    let wl_diff = before_wl.contains(&p) != tl.sim.waterlogged.contains(&p);
+                    if before_blocks.get(&p) != Some(b) || wl_diff {
+                        exp_changed.push((p, b.clone()));
+                    }
+                }
+                for &p in before_blocks.keys() {
+                    if !tl.sim.blocks.contains_key(&p) {
+                        exp_removed.push(p);
+                    }
+                }
+                assert_eq!(
+                    got_changed, exp_changed,
+                    "step_delta changed mismatch on template '{}' step {} (gt={})",
+                    name, step_idx, tl.current_gt
+                );
+                assert_eq!(
+                    got_removed, exp_removed,
+                    "step_delta removed mismatch on template '{}' step {} (gt={})",
+                    name, step_idx, tl.current_gt
+                );
+            }
+        }
+
+        // 2. Dropper WorldlyContainer parity (Furnace top/side/bottom, BrewingStand, ChiseledBookshelf + Observer pulse)!
+        {
+            // 2a. Furnace: top Dropper -> slot 0; side Dropper accepts coal (slot 1) & rejects cobblestone; bottom Dropper rejects!
+            let mut fc = Circuit::new("dropper_worldly_furnace");
+            fc.set(Pos::new(2, 2, 2), Block::Container { kind: ContainerKind::Furnace, signal: 0, items: 0 });
+            fc.set(Pos::new(2, 3, 2), Block::Dropper { facing: Dir::Down, items: 1, triggered: false });
+            fc.set(Pos::new(1, 2, 2), Block::Dropper { facing: Dir::East, items: 1, triggered: false });
+            fc.set(Pos::new(3, 2, 2), Block::Dropper { facing: Dir::West, items: 1, triggered: false });
+            fc.set(Pos::new(2, 1, 2), Block::Dropper { facing: Dir::Up, items: 1, triggered: false });
+            fc.set(Pos::new(2, 4, 2), Block::Lever { attached: Dir::Down, powered: false });
+            fc.set(Pos::new(0, 2, 2), Block::Lever { attached: Dir::East, powered: false });
+            fc.set(Pos::new(4, 2, 2), Block::Lever { attached: Dir::West, powered: false });
+            fc.set(Pos::new(2, 0, 2), Block::Lever { attached: Dir::Up, powered: false });
+            fc.add_input("TOP", Pos::new(2, 4, 2), PortKind::Digital);
+            fc.add_input("SIDE_COAL", Pos::new(0, 2, 2), PortKind::Digital);
+            fc.add_input("SIDE_ROCK", Pos::new(4, 2, 2), PortKind::Digital);
+            fc.add_input("BOT", Pos::new(2, 0, 2), PortKind::Digital);
+            let mut inv_top = Inventory::new(9);
+            inv_top.set_slot(0, Some(ItemStack::new("raw_iron", 1)));
+            fc.set_inventory(Pos::new(2, 3, 2), inv_top);
+            let mut inv_coal = Inventory::new(9);
+            inv_coal.set_slot(0, Some(ItemStack::new("coal", 1)));
+            fc.set_inventory(Pos::new(1, 2, 2), inv_coal);
+            let mut inv_rock = Inventory::new(9);
+            inv_rock.set_slot(0, Some(ItemStack::new("cobblestone", 1)));
+            fc.set_inventory(Pos::new(3, 2, 2), inv_rock);
+            let mut inv_bot = Inventory::new(9);
+            inv_bot.set_slot(0, Some(ItemStack::new("coal", 1)));
+            fc.set_inventory(Pos::new(2, 1, 2), inv_bot);
+
+            let mut sim = Simulator::from_circuit_version(&fc, MinecraftVersion::Java1_21_4);
+            sim.set_input("TOP", 1).unwrap();
+            sim.set_input("SIDE_COAL", 1).unwrap();
+            sim.set_input("SIDE_ROCK", 1).unwrap();
+            sim.set_input("BOT", 1).unwrap();
+            sim.step_ticks(6);
+            let finv = sim.inventories.get(&Pos::new(2, 2, 2)).expect("furnace inventory created");
+            assert_eq!(finv.slots[0].as_ref().map(|s| s.item.as_str()), Some("raw_iron"), "Top dropper inserts smelt input into slot 0");
+            // Coal immediately ignited furnace burn (so slot 1 consumed or coal present) -> furnace_state burn > 0!
+            let (burn, _) = sim.furnace_state.get(&Pos::new(2, 2, 2)).copied().unwrap_or((0, 0));
+            assert!(burn > 0 || finv.slots[1].as_ref().map(|s| s.item.as_str()) == Some("coal"), "Side dropper inserts coal fuel into slot 1");
+            assert_eq!(sim.inventories.get(&Pos::new(3, 2, 2)).unwrap().total_items(), 1, "Side dropper MUST reject non-fuel cobblestone!");
+            assert_eq!(sim.inventories.get(&Pos::new(2, 1, 2)).unwrap().total_items(), 1, "Bottom dropper MUST reject inserting into furnace bottom!");
+
+            // 2b. ChiseledBookshelf: Dropper inserts book -> updates `slot_0_occupied` + pulses Observer!
+            let mut bc = Circuit::new("dropper_chiseled_bookshelf");
+            bc.set(Pos::new(1, 1, 1), Block::Dropper { facing: Dir::East, items: 1, triggered: false });
+            bc.set(Pos::new(2, 1, 1), Block::custom("chiseled_bookshelf", BTreeMap::new()));
+            bc.set(Pos::new(3, 1, 1), Block::Observer { facing: Dir::West, powered: false });
+            bc.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::East, powered: false });
+            bc.add_input("FIRE", Pos::new(0, 1, 1), PortKind::Digital);
+            let mut d_inv = Inventory::new(9);
+            d_inv.set_slot(0, Some(ItemStack::new("enchanted_book", 1)));
+            bc.set_inventory(Pos::new(1, 1, 1), d_inv);
+            let mut bsim = Simulator::from_circuit_version(&bc, MinecraftVersion::Java1_21_4).with_events(true);
+            bsim.set_input("FIRE", 1).unwrap();
+            bsim.step_ticks(8);
+            if let Some(Block::Custom { props, .. }) = bsim.blocks.get(&Pos::new(2, 1, 1)) {
+                assert_eq!(props.get("slot_0_occupied").map(String::as_str), Some("true"));
+                assert_eq!(props.get("last_interacted_slot").map(String::as_str), Some("1"));
+            } else {
+                panic!("Expected chiseled_bookshelf at (2,1,1)");
+            }
+            assert!(
+                bsim.events.iter().any(|e| matches!(e, SimEvent::ObserverPulse { pos, .. } if *pos == Pos::new(3, 1, 1))),
+                "Observer watching Chiseled Bookshelf MUST pulse when Dropper inserts a book!"
+            );
+        }
+
+        // 3. Dust Shape-Only Observer Detection (unpowered dust changes pointing shape -> Observer fires!)
+        {
+            let mut dc = Circuit::new("dust_shape_observer");
+            for x in 0..=3 {
+                dc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            dc.set(Pos::new(1, 1, 0), Block::dust());
+            dc.set(Pos::new(1, 2, 0), Block::Observer { facing: Dir::Down, powered: false });
+            let mut dsim = Simulator::from_circuit_version(&dc, MinecraftVersion::Java1_21_4).with_events(true);
+            dsim.step_ticks(4);
+            assert!(dsim.events.is_empty(), "No spurious pulse at startup");
+            // Place an UNPOWERED Lever next to unpowered dust -> dust power stays 0, ONLY shape changes!
+            dsim.set_block_live(Pos::new(2, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            dsim.step_ticks(4);
+            assert!(
+                dsim.events.iter().any(|e| matches!(e, SimEvent::ObserverPulse { pos, .. } if *pos == Pos::new(1, 2, 0))),
+                "Observer watching unpowered Redstone Dust MUST pulse when dust shape redirects!"
+            );
+        }
+
+        // 4. Normal Rail T-Junction Redstone Curve Switching + Observer Pulse!
+        {
+            let mut rc = Circuit::new("rail_t_junction");
+            for x in 0..=3 {
+                for z in 0..=3 {
+                    rc.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            // Center T-junction at (1,1,1) with rails to North(1,1,0), East(2,1,1), South(1,1,2)
+            rc.set(Pos::new(1, 1, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::NorthSouth, powered: false });
+            rc.set(Pos::new(1, 1, 2), Block::Rail { kind: RailKind::Normal, axis: RailAxis::NorthSouth, powered: false });
+            rc.set(Pos::new(2, 1, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            rc.set(Pos::new(1, 1, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::SouthEast, powered: false });
+            rc.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+            rc.set(Pos::new(1, 2, 1), Block::Observer { facing: Dir::Down, powered: false });
+            rc.add_input("SWITCH", Pos::new(0, 1, 1), PortKind::Digital);
+
+            let mut rsim = Simulator::from_circuit_version(&rc, MinecraftVersion::Java1_21_4).with_events(true);
+            assert!(matches!(rsim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Rail { axis: RailAxis::SouthEast, .. })));
+            rsim.set_input("SWITCH", 1).unwrap();
+            rsim.step_ticks(4);
+            assert!(
+                matches!(rsim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Rail { axis: RailAxis::NorthEast, powered: true, .. })),
+                "Powered T-junction Normal rail MUST flip from SouthEast to NorthEast!"
+            );
+            assert!(
+                rsim.events.iter().any(|e| matches!(e, SimEvent::ObserverPulse { pos, .. } if *pos == Pos::new(1, 2, 1))),
+                "Observer watching T-junction rail MUST pulse when curve flips!"
+            );
+            rsim.set_input("SWITCH", 0).unwrap();
+            rsim.step_ticks(4);
+            assert!(matches!(rsim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Rail { axis: RailAxis::SouthEast, powered: false, .. })));
+        }
+
+        // 5. Java 1.21.2+ Orientation-Relative `experimental_wire_order` tracking!
+        {
+            let mut ec = Circuit::new("exp_wire_orient");
+            for x in 0..=4 {
+                ec.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            ec.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            for x in 1..=3 {
+                ec.set(Pos::new(x, 1, 0), Block::dust());
+            }
+            ec.add_input("IN", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut esim = Simulator::from_circuit_version(&ec, MinecraftVersion::Java1_21Exp);
+            esim.set_input("IN", 1).unwrap();
+            assert_eq!(esim.dust_graph.orient_at(Pos::new(2, 1, 0)), Some(Dir::East), "Eastward dust flow must record Dir::East arrival orientation!");
+            esim.assert_fast_grid_in_sync();
+        }
+
+        // 6. Core Waterlogging (`Trapdoor`, `TopSlab`, `Rail`, `SculkSensor`, `Chest`): JSON + DSL + Dispenser bucket + Blast absorption + Fluid spread!
+        {
+            let mut wc = Circuit::new("core_waterlog_test");
+            for x in 0..=4 {
+                wc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            wc.set(Pos::new(1, 1, 0), Block::Trapdoor { open: false });
+            wc.waterlog(Pos::new(1, 1, 0));
+            wc.set(Pos::new(3, 1, 0), Block::TopSlab);
+            wc.waterlog(Pos::new(3, 1, 0));
+
+            // 6a. JSON + DSL round-trip preserves core `waterlogged`!
+            let j = circuit_to_json(&wc);
+            let rt = circuit_from_json(&j).unwrap();
+            assert!(rt.waterlogged.contains(&Pos::new(1, 1, 0)));
+            assert!(rt.waterlogged.contains(&Pos::new(3, 1, 0)));
+            let dec = decompile_circuit(&wc, MinecraftVersion::Java1_21_4);
+            assert!(dec.dsl.contains("b.waterlog(1, 1, 0)"), "DSL must emit b.waterlog() for core waterlogged blocks!");
+
+            // 6b. Dispenser `water_bucket` waterlogs a core Trapdoor & empty `bucket` scoops it cleanly!
+            let mut dc = Circuit::new("dispenser_core_waterlog");
+            dc.set(Pos::new(0, 0, 0), Block::solid());
+            dc.set(Pos::new(1, 0, 0), Block::solid());
+            dc.set(Pos::new(2, 0, 0), Block::solid());
+            dc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            dc.set(Pos::new(1, 1, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 1, triggered: false });
+            dc.set(Pos::new(2, 1, 0), Block::Trapdoor { open: false });
+            dc.add_input("PULSE", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut dinv = Inventory::new(9);
+            dinv.set_slot(0, Some(ItemStack::new("water_bucket", 1)));
+            dc.set_inventory(Pos::new(1, 1, 0), dinv);
+            let mut dsim = Simulator::from_circuit_version(&dc, MinecraftVersion::Java1_21_4);
+            dsim.set_input("PULSE", 1).unwrap();
+            dsim.step_ticks(6);
+            assert!(dsim.waterlogged.contains(&Pos::new(2, 1, 0)), "Dispenser water_bucket MUST waterlog core Trapdoor!");
+            assert_eq!(dsim.inventories.get(&Pos::new(1, 1, 0)).unwrap().slots[0].as_ref().unwrap().item, "bucket");
+            // Toggle OFF then ON -> empty bucket scoops water back out!
+            dsim.set_input("PULSE", 0).unwrap();
+            dsim.step_ticks(2);
+            dsim.set_input("PULSE", 1).unwrap();
+            dsim.step_ticks(6);
+            assert!(!dsim.waterlogged.contains(&Pos::new(2, 1, 0)), "Dispenser empty bucket MUST scoop water out of core Trapdoor!");
+            assert_eq!(dsim.inventories.get(&Pos::new(1, 1, 0)).unwrap().slots[0].as_ref().unwrap().item, "water_bucket");
+
+            // 6c. Waterlogged core Trapdoor absorbs TNT explosion blast (protects block right behind it)!
+            let mut ex_c = Circuit::new("waterlog_blast_shield");
+            ex_c.set(Pos::new(0, 1, 0), Block::Trapdoor { open: false });
+            ex_c.waterlog(Pos::new(0, 1, 0));
+            ex_c.set(Pos::new(1, 1, 0), Block::solid_mat(Material::OakPlanks));
+            ex_c.entities.push(Entity {
+                id: 1,
+                pos: [0.5, 1.05, 0.5],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::PrimedTnt { fuse: 2 },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            let mut ex_sim = Simulator::from_circuit_version(&ex_c, MinecraftVersion::Java1_21_4);
+            ex_sim.step_ticks(5);
+            assert!(ex_sim.blocks.contains_key(&Pos::new(1, 1, 0)), "Waterlogged core Trapdoor MUST absorb TNT explosion blast!");
+        }
+
+        // 7. Default Bedrock Edition RNG seed is non-zero (authentic random piston tie-breaking), Java is 0!
+        {
+            let xor = get_template("xor_gate").unwrap();
+            let bsim = Simulator::from_circuit_version(&xor, MinecraftVersion::Bedrock1_21);
+            let jsim = Simulator::from_circuit_version(&xor, MinecraftVersion::Java1_21_4);
+            assert_ne!(bsim.bedrock_rng_state, 0, "Bedrock1_21 MUST default to non-zero bedrock_rng_state!");
+            assert_eq!(jsim.bedrock_rng_state, 0, "Java1_21_4 MUST keep bedrock_rng_state == 0!");
+        }
+
+        // 8. Wave 6 Pure-Shift 16-GT BitJit64 unrolled active loop is 100% bit-exact vs Voxel Simulator!
+        {
+            let pipe = get_template("cpu_pipeline_32").unwrap();
+            let jrep = verify_and_benchmark_jit(&pipe, MinecraftVersion::Java1_21, 100_000);
+            assert!(jrep.compiled && jrep.bit_exact, "Pure-shift 16-GT BitJit64 MUST be bit-exact on cpu_pipeline_32!");
+        }
+    }
 }

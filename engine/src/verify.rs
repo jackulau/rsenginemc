@@ -995,36 +995,120 @@ fn try_verify_direct_flat16(
         return None;
     }
 
-    // Helper: fill stack-allocated `(ii, val)` and `(Option<oi>, exp)` slices with ZERO heap allocs or BTreeMap lookups!
+    // Pre-sort port names lexicographically (matching `BTreeMap<String, u8>` iteration order!)
+    // so vector I/O extraction zips in O(n_in + n_out) with ZERO linear string searches!
+    let mut in_map: [(&str, usize); 8] = [("", 0); 8];
+    for (ii, p) in circuit.inputs.iter().enumerate() {
+        in_map[ii] = (p.name.as_str(), ii);
+    }
+    if n_in == 2 {
+        if in_map[0].0 > in_map[1].0 {
+            in_map.swap(0, 1);
+        }
+    } else if n_in > 2 {
+        in_map[..n_in].sort_unstable_by_key(|&(name, _)| name);
+    }
+
+    let mut out_map: [(&str, Option<usize>); 8] = [("", None); 8];
+    for (oi, p) in circuit.outputs.iter().enumerate() {
+        out_map[oi] = (p.name.as_str(), Some(oi));
+    }
+    if n_out == 2 {
+        if out_map[0].0 > out_map[1].0 {
+            out_map.swap(0, 1);
+        }
+    } else if n_out > 2 {
+        out_map[..n_out].sort_unstable_by_key(|&(name, _)| name);
+    }
+
+    // Helper: fill stack-allocated `(ii, val)` and `(Option<oi>, exp)` slices with ZERO heap allocs!
     #[inline(always)]
     fn extract_io(
         circuit: &Circuit,
+        in_map: &[(&str, usize)],
+        out_map: &[(&str, Option<usize>)],
         vec: &TestVector,
         in_buf: &mut [(usize, u8); 8],
         exp_buf: &mut [(Option<usize>, u8); 8],
     ) -> Option<(usize, usize)> {
-        let mut in_len = 0usize;
-        for (k, &v) in &vec.inputs {
-            if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == k) {
-                if in_len >= 8 {
+        let in_len = if vec.inputs.len() == in_map.len() {
+            let mut ok = true;
+            for (idx, ((k, &v), &(expected_k, ii))) in vec.inputs.iter().zip(in_map.iter()).enumerate() {
+                if k.as_str() != expected_k {
+                    ok = false;
+                    break;
+                }
+                in_buf[idx] = (ii, v);
+            }
+            if ok {
+                in_map.len()
+            } else {
+                let mut cnt = 0usize;
+                for (k, &v) in &vec.inputs {
+                    if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == k) {
+                        if cnt >= 8 {
+                            return None;
+                        }
+                        in_buf[cnt] = (ii, v);
+                        cnt += 1;
+                    }
+                }
+                cnt
+            }
+        } else {
+            let mut cnt = 0usize;
+            for (k, &v) in &vec.inputs {
+                if let Some(ii) = circuit.inputs.iter().position(|p| &p.name == k) {
+                    if cnt >= 8 {
+                        return None;
+                    }
+                    in_buf[cnt] = (ii, v);
+                    cnt += 1;
+                }
+            }
+            cnt
+        };
+
+        let exp_len = if vec.expected.len() == out_map.len() {
+            let mut ok = true;
+            for (idx, ((k, &exp_v), &(expected_k, oi))) in vec.expected.iter().zip(out_map.iter()).enumerate() {
+                if k.as_str() != expected_k {
+                    ok = false;
+                    break;
+                }
+                exp_buf[idx] = (oi, exp_v);
+            }
+            if ok {
+                out_map.len()
+            } else {
+                let mut cnt = 0usize;
+                for (k, &exp_v) in &vec.expected {
+                    if cnt >= 8 {
+                        return None;
+                    }
+                    let oi = circuit.outputs.iter().position(|p| &p.name == k);
+                    exp_buf[cnt] = (oi, exp_v);
+                    cnt += 1;
+                }
+                cnt
+            }
+        } else {
+            let mut cnt = 0usize;
+            for (k, &exp_v) in &vec.expected {
+                if cnt >= 8 {
                     return None;
                 }
-                in_buf[in_len] = (ii, v);
-                in_len += 1;
+                let oi = circuit.outputs.iter().position(|p| &p.name == k);
+                exp_buf[cnt] = (oi, exp_v);
+                cnt += 1;
             }
-        }
-        let mut exp_len = 0usize;
-        for (k, &exp_v) in &vec.expected {
-            if exp_len >= 8 {
-                return None;
-            }
-            let oi = circuit.outputs.iter().position(|p| &p.name == k);
-            exp_buf[exp_len] = (oi, exp_v);
-            exp_len += 1;
-        }
+            cnt
+        };
         Some((in_len, exp_len))
     }
 
+    let in_map_slice = &in_map[..n_in];
+    let out_map_slice = &out_map[..n_out];
     let mut in_buf = [(0usize, 0u8); 8];
     let mut exp_buf = [(None::<usize>, 0u8); 8];
 
@@ -1038,10 +1122,10 @@ fn try_verify_direct_flat16(
             base_port[oi] = prog.read_output_from_arrays(&base_out, &base_state, oi);
         }
 
-        let mut cur_out = [0u8; 16];
-        let mut cur_state = [0u8; 16];
+        let mut cur_out = base_out;
+        let mut cur_state = base_state;
         let mut passed = 0usize;
-        let mut total_abs_err = 0.0f64;
+        let mut total_abs_err_u32 = 0u32;
         let mut total_outputs = 0usize;
         let mut worst_latency_gt = 0u64;
         let mut latency_sum = 0u64;
@@ -1055,10 +1139,14 @@ fn try_verify_direct_flat16(
                 _ => slot,
             };
             let vec = &vectors[v_idx];
-            let (in_len, exp_len) = extract_io(circuit, vec, &mut in_buf, &mut exp_buf)?;
+            let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
             let exp_slice = &exp_buf[..exp_len];
 
-            prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..in_len], &mut cur_out, &mut cur_state);
+            if in_len == n_in {
+                prog.eval_dag_steady_inplace(&in_buf[..in_len], &mut cur_out, &mut cur_state);
+            } else {
+                prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..in_len], &mut cur_out, &mut cur_state);
+            }
 
             let mut all_match = true;
             let mut lat = 0u64;
@@ -1079,7 +1167,7 @@ fn try_verify_direct_flat16(
                 } else {
                     all_match = false;
                 }
-                total_abs_err += (act as f64 - exp as f64).abs();
+                total_abs_err_u32 += act.abs_diff(exp) as u32;
                 total_outputs += 1;
             }
             if all_match {
@@ -1100,7 +1188,7 @@ fn try_verify_direct_flat16(
         }
 
         let accuracy = passed as f64 / len as f64;
-        let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
+        let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err_u32 as f64 / total_outputs as f64 };
         let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
         let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
         let verified = passed == len && (!require_drc || drc.valid);
@@ -1127,8 +1215,8 @@ fn try_verify_direct_flat16(
         let mut base_out = [0u8; 16];
         let mut base_state = [0u8; 16];
         prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
-        let mut cur_out = [0u8; 16];
-        let mut cur_state = [0u8; 16];
+        let mut cur_out = base_out;
+        let mut cur_state = base_state;
 
         for slot in 0..len {
             let v_idx = match killer_order.as_deref() {
@@ -1136,8 +1224,12 @@ fn try_verify_direct_flat16(
                 _ => slot,
             };
             let vec = &vectors[v_idx];
-            let (in_len, exp_len) = extract_io(circuit, vec, &mut in_buf, &mut exp_buf)?;
-            prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..in_len], &mut cur_out, &mut cur_state);
+            let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
+            if in_len == n_in {
+                prog.eval_dag_steady_inplace(&in_buf[..in_len], &mut cur_out, &mut cur_state);
+            } else {
+                prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..in_len], &mut cur_out, &mut cur_state);
+            }
             let mut ok = true;
             for &(oi, exp) in &exp_buf[..exp_len] {
                 let act = oi.map(|idx| prog.read_output_from_arrays(&cur_out, &cur_state, idx)).unwrap_or(0);
@@ -1211,7 +1303,7 @@ fn try_verify_direct_flat16(
             _ => slot,
         };
         let vec = &vectors[v_idx];
-        let (in_len, exp_len) = extract_io(circuit, vec, &mut in_buf, &mut exp_buf)?;
+        let (in_len, exp_len) = extract_io(circuit, in_map_slice, out_map_slice, vec, &mut in_buf, &mut exp_buf)?;
         let exp_slice = &exp_buf[..exp_len];
 
         work.reset_from(&base_st, &prog);

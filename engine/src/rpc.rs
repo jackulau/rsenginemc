@@ -656,6 +656,7 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             let mut final_circuit = c.clone();
             final_circuit.version = ver;
             final_circuit.blocks = sim.blocks.clone();
+            final_circuit.waterlogged = sim.waterlogged.clone();
             final_circuit.inventories = sim.inventories.clone();
             final_circuit.entities = sim.entities.clone();
 
@@ -1165,6 +1166,9 @@ fn timeline_delta_to_json(
     for (pos, blk) in changed_blocks {
         let mut b = block_to_json(blk);
         b.insert("pos", pos_to_json(*pos));
+        if !tl.sim.waterlogged.is_empty() && tl.sim.waterlogged.contains(pos) && !blk.is_waterlogged() {
+            b.insert("waterlogged", Json::Bool(true));
+        }
         ch.push(b);
     }
     o.insert("changed_blocks", Json::Arr(ch));
@@ -1665,6 +1669,9 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     for (&pos, blk) in &tl.sim.blocks {
         let mut b = block_to_json(blk);
         b.insert("pos", pos_to_json(pos));
+        if !tl.sim.waterlogged.is_empty() && tl.sim.waterlogged.contains(&pos) && !blk.is_waterlogged() {
+            b.insert("waterlogged", Json::Bool(true));
+        }
         blocks.push(b);
     }
     o.insert("blocks", Json::Arr(blocks));
@@ -2139,6 +2146,9 @@ fn frame_to_json(gt: u64, sim: &Simulator) -> Json {
     for (&pos, blk) in &sim.blocks {
         let mut b = block_to_json(blk);
         b.insert("pos", pos_to_json(pos));
+        if !sim.waterlogged.is_empty() && sim.waterlogged.contains(&pos) && !blk.is_waterlogged() {
+            b.insert("waterlogged", Json::Bool(true));
+        }
         blocks.push(b);
     }
     o.insert("blocks", Json::Arr(blocks));

@@ -756,86 +756,324 @@ impl BitJitState {
 
             let blocks = ticks >> 3;
             if r0 == 0 && r1 == 0 && r3 == 0 && l1 == 0 && l3 == 0 && !in_feeds_lamp {
-                // Ultra-pure even-tick register-only loop: odd slots r1/r3/l1/l3 are provably 0 forever,
-                // and r0/r2 strictly alternate with zero pending_bits bookkeeping for repeaters!
-                let mut lamp_pend = pend & lamp_mask;
-                #[inline(always)]
-                fn step_even(
-                    bp: &BitJitProgram,
-                    sp: &ShiftBitPlan,
-                    s0: u8,
-                    m0: u64,
-                    rep_mask: u64,
-                    has_lamp: bool,
-                    lamp_mask: u64,
-                    lamp_feeder: u64,
-                    out: &mut u64,
-                    state: &mut u64,
-                    lamp_pend: &mut u64,
-                    r_cur: &mut u64,
-                    r_nxt: &mut u64,
-                    l_cur: &mut u64,
-                ) {
-                    let rm = *r_cur;
-                    let lm = *l_cur;
-                    if (rm | lm) == 0 {
-                        return;
+                // Ultra-pure even-tick register-only loop: odd slots r1/r3/l1/l3 are provably 0 forever!
+                // First check the mathematically exact pure-shift register invariant (no overlap edges,
+                // <=2 positive lamp shifts): executes 16 GT per loop iteration in pure registers with
+                // parallel 4-step shift equations `o1..o4` and branchless Mojang lamp turn-off!
+                let init_r = (((out << s0) & m0) ^ out) & rep_mask;
+                let out_b0 = out & !in_mask;
+                let r_b0 = (((out_b0 << s0) & m0) ^ out_b0) & rep_mask;
+                let mut lamp_shift_ok = true;
+                let mut lp_cnt = 0usize;
+                let mut lp: [(u8, u64); 4] = [(0, 0); 4];
+                let mut ln_cnt = 0usize;
+                let mut ln: [(u8, u64); 2] = [(0, 0); 2];
+                if has_lamp {
+                    let mut k = 0usize;
+                    while k < sp.pos_count as usize {
+                        let m = sp.pos_shifts[k].1 & lamp_mask;
+                        if m != 0 {
+                            if lp_cnt < 4 {
+                                lp[lp_cnt] = (sp.pos_shifts[k].0, m);
+                                lp_cnt += 1;
+                            } else {
+                                lamp_shift_ok = false;
+                            }
+                        }
+                        k += 1;
                     }
-                    *r_cur = 0;
-                    let mut flip = 0u64;
-                    if rm != 0 {
-                        let o = *out;
-                        if (((rm << s0) & m0) & rm) == 0 {
-                            let rear = (o << s0) & m0;
-                            flip = rm & !(o & rear);
-                            let o2 = o ^ flip;
-                            *out = o2;
-                            let rear2 = (o2 << s0) & m0;
-                            *r_nxt = (rear2 ^ o2) & rep_mask;
-                        } else {
-                            let mut tmp_p = 0u64;
-                            flip = step_sh1_slow_overlap(bp, rm, out, &mut tmp_p, r_nxt);
-                            let cur_out = *out;
-                            let rear2 = (cur_out << s0) & m0;
-                            *r_nxt |= (rear2 ^ cur_out) & rep_mask & !tmp_p;
+                    let mut j = 0usize;
+                    while j < sp.neg_count as usize {
+                        let m = sp.neg_shifts[j].1 & lamp_mask;
+                        if m != 0 {
+                            if ln_cnt < 2 {
+                                ln[ln_cnt] = (sp.neg_shifts[j].0, m);
+                                ln_cnt += 1;
+                            } else {
+                                lamp_shift_ok = false;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if lamp_shift_ok {
+                        let init_rl = ((out << lp[0].0) & lp[0].1)
+                            | ((out << lp[1].0) & lp[1].1)
+                            | ((out << lp[2].0) & lp[2].1)
+                            | ((out << lp[3].0) & lp[3].1)
+                            | ((out >> ln[0].0) & ln[0].1)
+                            | ((out >> ln[1].0) & ln[1].1);
+                        if (state & lamp_mask & !init_rl & !(l0 | l2)) != 0 || (l0 & l2) != 0 {
+                            lamp_shift_ok = false;
                         }
                     }
-                    if has_lamp && (lm != 0 || (flip & lamp_feeder) != 0) {
-                        let rear_l = sp.eval(*out);
-                        if lm != 0 {
-                            *l_cur = 0;
-                            *lamp_pend &= !lm;
-                            *state &= !(lm & !rear_l);
+                }
+                let pure_shift_ok = blocks > 0
+                    && s0 > 0
+                    && (4 * (s0 as usize)) < 64
+                    && (m0 & !rep_mask) == 0
+                    && (in_mask & rep_mask) == 0
+                    && r2 == init_r
+                    && (((init_r << s0) & m0) & init_r) == 0
+                    && ((out & in_mask) == 0
+                        || ((r2 & ((in_mask << s0) & m0)) == 0
+                            && (((r_b0 << s0) & m0) & r_b0) == 0))
+                    && lamp_shift_ok;
+
+                if pure_shift_ok {
+                    let base_off = (out & !in_mask) & !rep_mask;
+                    let base_on = (out | in_mask) & !rep_mask;
+                    let m1 = m0;
+                    let m2 = (m1 << s0) & m0;
+                    let m3 = (m2 << s0) & m0;
+                    let m4 = (m3 << s0) & m0;
+                    let s1 = s0;
+                    let s2 = s0 * 2;
+                    let s3 = s0 * 3;
+                    let s4 = s0 * 4;
+
+                    let bo1 = base_off | ((base_off << s0) & m0);
+                    let bo2 = base_off | ((bo1 << s0) & m0);
+                    let bo3 = base_off | ((bo2 << s0) & m0);
+
+                    let bn1 = base_on | ((base_on << s0) & m0);
+                    let bn2 = base_on | ((bn1 << s0) & m0);
+                    let bn3 = base_on | ((bn2 << s0) & m0);
+
+                    #[inline(always)]
+                    fn lamp_step_rl(
+                        rl: u64,
+                        lamp_mask: u64,
+                        state: &mut u64,
+                        l_cur: &mut u64,
+                        l_other: u64,
+                    ) {
+                        let alive = *state & !*l_cur;
+                        *state = alive | rl;
+                        *l_cur = lamp_mask & alive & !rl & !l_other;
+                    }
+
+                    let pairs = blocks >> 1;
+                    if !has_lamp {
+                        for _ in 0..pairs {
+                            let o4 = bo3 | ((out << s4) & m4);
+                            out = bn3 | ((o4 << s4) & m4);
                         }
-                        if flip != 0 {
-                            *state |= lamp_mask & rear_l;
-                            let l_off = lamp_mask & *state & !rear_l & !*lamp_pend;
-                            if l_off != 0 {
-                                *lamp_pend |= l_off;
-                                *l_cur |= l_off;
+                        if (blocks & 1) != 0 {
+                            out = bo3 | ((out << s4) & m4);
+                        }
+                    } else if ln_cnt == 0 && lp_cnt <= 2 {
+                        let (ls0, lm0) = lp[0];
+                        let (ls1, lm1) = lp[1];
+                        for _ in 0..pairs {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            let rl1 = ((o1 << ls0) & lm0) | ((o1 << ls1) & lm1);
+                            let rl2 = ((o2 << ls0) & lm0) | ((o2 << ls1) & lm1);
+                            let rl3 = ((o3 << ls0) & lm0) | ((o3 << ls1) & lm1);
+                            let rl4 = ((o4 << ls0) & lm0) | ((o4 << ls1) & lm1);
+                            lamp_step_rl(rl1, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl2, lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(rl3, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl4, lamp_mask, &mut state, &mut l0, l2);
+
+                            let o5 = base_on | ((o4 << s1) & m1);
+                            let o6 = bn1 | ((o4 << s2) & m2);
+                            let o7 = bn2 | ((o4 << s3) & m3);
+                            let o8 = bn3 | ((o4 << s4) & m4);
+                            let rl5 = ((o5 << ls0) & lm0) | ((o5 << ls1) & lm1);
+                            let rl6 = ((o6 << ls0) & lm0) | ((o6 << ls1) & lm1);
+                            let rl7 = ((o7 << ls0) & lm0) | ((o7 << ls1) & lm1);
+                            let rl8 = ((o8 << ls0) & lm0) | ((o8 << ls1) & lm1);
+                            lamp_step_rl(rl5, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl6, lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(rl7, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl8, lamp_mask, &mut state, &mut l0, l2);
+                            out = o8;
+                        }
+                        if (blocks & 1) != 0 {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            lamp_step_rl(((o1 << ls0) & lm0) | ((o1 << ls1) & lm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(((o2 << ls0) & lm0) | ((o2 << ls1) & lm1), lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(((o3 << ls0) & lm0) | ((o3 << ls1) & lm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(((o4 << ls0) & lm0) | ((o4 << ls1) & lm1), lamp_mask, &mut state, &mut l0, l2);
+                            out = o4;
+                        }
+                    } else if ln_cnt == 0 {
+                        let (ls0, lm0) = lp[0];
+                        let (ls1, lm1) = lp[1];
+                        let (ls2, lm2) = lp[2];
+                        let (ls3, lm3) = lp[3];
+                        for _ in 0..pairs {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            let rl1 = ((o1 << ls0) & lm0) | ((o1 << ls1) & lm1) | ((o1 << ls2) & lm2) | ((o1 << ls3) & lm3);
+                            let rl2 = ((o2 << ls0) & lm0) | ((o2 << ls1) & lm1) | ((o2 << ls2) & lm2) | ((o2 << ls3) & lm3);
+                            let rl3 = ((o3 << ls0) & lm0) | ((o3 << ls1) & lm1) | ((o3 << ls2) & lm2) | ((o3 << ls3) & lm3);
+                            let rl4 = ((o4 << ls0) & lm0) | ((o4 << ls1) & lm1) | ((o4 << ls2) & lm2) | ((o4 << ls3) & lm3);
+                            lamp_step_rl(rl1, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl2, lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(rl3, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl4, lamp_mask, &mut state, &mut l0, l2);
+
+                            let o5 = base_on | ((o4 << s1) & m1);
+                            let o6 = bn1 | ((o4 << s2) & m2);
+                            let o7 = bn2 | ((o4 << s3) & m3);
+                            let o8 = bn3 | ((o4 << s4) & m4);
+                            let rl5 = ((o5 << ls0) & lm0) | ((o5 << ls1) & lm1) | ((o5 << ls2) & lm2) | ((o5 << ls3) & lm3);
+                            let rl6 = ((o6 << ls0) & lm0) | ((o6 << ls1) & lm1) | ((o6 << ls2) & lm2) | ((o6 << ls3) & lm3);
+                            let rl7 = ((o7 << ls0) & lm0) | ((o7 << ls1) & lm1) | ((o7 << ls2) & lm2) | ((o7 << ls3) & lm3);
+                            let rl8 = ((o8 << ls0) & lm0) | ((o8 << ls1) & lm1) | ((o8 << ls2) & lm2) | ((o8 << ls3) & lm3);
+                            lamp_step_rl(rl5, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl6, lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(rl7, lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(rl8, lamp_mask, &mut state, &mut l0, l2);
+                            out = o8;
+                        }
+                        if (blocks & 1) != 0 {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            lamp_step_rl(((o1 << ls0) & lm0) | ((o1 << ls1) & lm1) | ((o1 << ls2) & lm2) | ((o1 << ls3) & lm3), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(((o2 << ls0) & lm0) | ((o2 << ls1) & lm1) | ((o2 << ls2) & lm2) | ((o2 << ls3) & lm3), lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(((o3 << ls0) & lm0) | ((o3 << ls1) & lm1) | ((o3 << ls2) & lm2) | ((o3 << ls3) & lm3), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(((o4 << ls0) & lm0) | ((o4 << ls1) & lm1) | ((o4 << ls2) & lm2) | ((o4 << ls3) & lm3), lamp_mask, &mut state, &mut l0, l2);
+                            out = o4;
+                        }
+                    } else {
+                        let (ls0, lm0) = lp[0];
+                        let (ls1, lm1) = lp[1];
+                        let (ls2, lm2) = lp[2];
+                        let (ls3, lm3) = lp[3];
+                        let (ns0, nm0) = ln[0];
+                        let (ns1, nm1) = ln[1];
+                        #[inline(always)]
+                        fn eval_rl_all(o: u64, ls0: u8, lm0: u64, ls1: u8, lm1: u64, ls2: u8, lm2: u64, ls3: u8, lm3: u64, ns0: u8, nm0: u64, ns1: u8, nm1: u64) -> u64 {
+                            ((o << ls0) & lm0) | ((o << ls1) & lm1) | ((o << ls2) & lm2) | ((o << ls3) & lm3) | ((o >> ns0) & nm0) | ((o >> ns1) & nm1)
+                        }
+                        for _ in 0..pairs {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            lamp_step_rl(eval_rl_all(o1, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o2, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(eval_rl_all(o3, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o4, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+
+                            let o5 = base_on | ((o4 << s1) & m1);
+                            let o6 = bn1 | ((o4 << s2) & m2);
+                            let o7 = bn2 | ((o4 << s3) & m3);
+                            let o8 = bn3 | ((o4 << s4) & m4);
+                            lamp_step_rl(eval_rl_all(o5, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o6, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(eval_rl_all(o7, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o8, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+                            out = o8;
+                        }
+                        if (blocks & 1) != 0 {
+                            let o1 = base_off | ((out << s1) & m1);
+                            let o2 = bo1 | ((out << s2) & m2);
+                            let o3 = bo2 | ((out << s3) & m3);
+                            let o4 = bo3 | ((out << s4) & m4);
+                            lamp_step_rl(eval_rl_all(o1, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o2, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+                            lamp_step_rl(eval_rl_all(o3, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l2, l0);
+                            lamp_step_rl(eval_rl_all(o4, ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3, ns0, nm0, ns1, nm1), lamp_mask, &mut state, &mut l0, l2);
+                            out = o4;
+                        }
+                    }
+                    cur_gt += blocks << 3;
+                    r0 = 0;
+                    r2 = (((out << s0) & m0) ^ out) & rep_mask;
+                    pend = r2 | l0 | l2;
+                } else {
+                    let mut lamp_pend = pend & lamp_mask;
+                    #[inline(always)]
+                    fn step_even(
+                        bp: &BitJitProgram,
+                        sp: &ShiftBitPlan,
+                        s0: u8,
+                        m0: u64,
+                        rep_mask: u64,
+                        has_lamp: bool,
+                        lamp_mask: u64,
+                        lamp_feeder: u64,
+                        out: &mut u64,
+                        state: &mut u64,
+                        lamp_pend: &mut u64,
+                        r_cur: &mut u64,
+                        r_nxt: &mut u64,
+                        l_cur: &mut u64,
+                    ) {
+                        let rm = *r_cur;
+                        let lm = *l_cur;
+                        if (rm | lm) == 0 {
+                            return;
+                        }
+                        *r_cur = 0;
+                        let mut flip = 0u64;
+                        if rm != 0 {
+                            let o = *out;
+                            if (((rm << s0) & m0) & rm) == 0 {
+                                let rear = (o << s0) & m0;
+                                flip = rm & !(o & rear);
+                                let o2 = o ^ flip;
+                                *out = o2;
+                                let rear2 = (o2 << s0) & m0;
+                                *r_nxt = (rear2 ^ o2) & rep_mask;
+                            } else {
+                                let mut tmp_p = 0u64;
+                                flip = step_sh1_slow_overlap(bp, rm, out, &mut tmp_p, r_nxt);
+                                let cur_out = *out;
+                                let rear2 = (cur_out << s0) & m0;
+                                *r_nxt |= (rear2 ^ cur_out) & rep_mask & !tmp_p;
+                            }
+                        }
+                        if has_lamp && (lm != 0 || (flip & lamp_feeder) != 0) {
+                            let rear_l = sp.eval(*out);
+                            if lm != 0 {
+                                *l_cur = 0;
+                                *lamp_pend &= !lm;
+                                *state &= !(lm & !rear_l);
+                            }
+                            if flip != 0 {
+                                *state |= lamp_mask & rear_l;
+                                let l_off = lamp_mask & *state & !rear_l & !*lamp_pend;
+                                if l_off != 0 {
+                                    *lamp_pend |= l_off;
+                                    *l_cur |= l_off;
+                                }
                             }
                         }
                     }
-                }
 
-                for b in 0..blocks {
-                    if in_mask != 0 {
-                        let want_on = (b & 1) != 0;
-                        let was_on = (out & in_mask) != 0;
-                        if want_on != was_on {
-                            out ^= in_mask;
-                            let rear = (out << s0) & m0;
-                            r2 |= (rear ^ out) & rep_mask;
+                    for b in 0..blocks {
+                        if in_mask != 0 {
+                            let want_on = (b & 1) != 0;
+                            let was_on = (out & in_mask) != 0;
+                            if want_on != was_on {
+                                out ^= in_mask;
+                                let rear = (out << s0) & m0;
+                                r2 |= (rear ^ out) & rep_mask;
+                            }
                         }
+                        // 4 even ticks per 8-tick block (ticks +2, +4, +6, +8); odd ticks are provably empty!
+                        step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r2, &mut r0, &mut l2);
+                        step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r0, &mut r2, &mut l0);
+                        step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r2, &mut r0, &mut l2);
+                        step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r0, &mut r2, &mut l0);
+                        cur_gt += 8;
                     }
-                    // 4 even ticks per 8-tick block (ticks +2, +4, +6, +8); odd ticks are provably empty!
-                    step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r2, &mut r0, &mut l2);
-                    step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r0, &mut r2, &mut l0);
-                    step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r2, &mut r0, &mut l2);
-                    step_even(bp, sp, s0, m0, rep_mask, has_lamp, lamp_mask, lamp_feeder, &mut out, &mut state, &mut lamp_pend, &mut r0, &mut r2, &mut l0);
-                    cur_gt += 8;
+                    pend = r0 | r2 | lamp_pend;
                 }
-                pend = r0 | r2 | lamp_pend;
             } else {
                 for b in 0..blocks {
                     // Toggle at start of 8-tick block (cur_gt & 3 == 0 => slot 0, schedules into slot 2 = r2!)
@@ -4647,16 +4885,12 @@ impl DirectFlat16Program {
     }
 
     #[inline(always)]
-    pub fn eval_dag_steady_from(
+    pub fn eval_dag_steady_inplace(
         &self,
-        base_out: &[u8; 16],
-        base_state: &[u8; 16],
         in_vals: &[(usize, u8)],
         out_val: &mut [u8; 16],
         state_val: &mut [u8; 16],
     ) {
-        *out_val = *base_out;
-        *state_val = *base_state;
         for &(ii, val) in in_vals {
             let ni = (self.input_nodes[ii & 7] as usize) & 15;
             out_val[ni] = match self.kind[ni] {
@@ -4689,6 +4923,20 @@ impl DirectFlat16Program {
             }
             k += 1;
         }
+    }
+
+    #[inline(always)]
+    pub fn eval_dag_steady_from(
+        &self,
+        base_out: &[u8; 16],
+        base_state: &[u8; 16],
+        in_vals: &[(usize, u8)],
+        out_val: &mut [u8; 16],
+        state_val: &mut [u8; 16],
+    ) {
+        *out_val = *base_out;
+        *state_val = *base_state;
+        self.eval_dag_steady_inplace(in_vals, out_val, state_val);
     }
 
     #[inline(always)]
@@ -5364,8 +5612,8 @@ fn compile_direct_flat16_with_scratch(
 
     for (&p, blk) in &circuit.blocks {
         match blk {
-            Block::Air
-            | Block::Solid { .. }
+            Block::Air => continue,
+            Block::Solid { .. }
             | Block::Glass
             | Block::TopSlab
             | Block::Glowstone

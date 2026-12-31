@@ -1,7 +1,7 @@
 """Fluent 3D Redstone Circuit Builder DSL for AI agents and engineers."""
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Set, Tuple, Any
 
 Pos = Tuple[int, int, int]
 
@@ -17,6 +17,7 @@ class CircuitBuilder:
         self._blocks: Dict[Pos, Dict[str, Any]] = {}
         self._entities: List[Dict[str, Any]] = []
         self._inventories: Dict[Pos, Dict[str, Any]] = {}
+        self._waterlogged: Set[Pos] = set()
         self._inputs: List[Dict[str, Any]] = []
         self._outputs: List[Dict[str, Any]] = []
 
@@ -36,6 +37,9 @@ class CircuitBuilder:
         for inv in data.get("inventories", []):
             pos = tuple(inv["pos"])
             b._inventories[pos] = {k: v for k, v in inv.items() if k != "pos"}
+        for wp in data.get("waterlogged", []):
+            if wp and len(wp) >= 3:
+                b._waterlogged.add((int(wp[0]), int(wp[1]), int(wp[2])))
         b._entities = [dict(e) for e in data.get("entities", [])]
         b._inputs = [dict(p) for p in data.get("inputs", [])]
         b._outputs = [dict(p) for p in data.get("outputs", [])]
@@ -109,7 +113,18 @@ class CircuitBuilder:
         return self
 
     def air(self, x: int, y: int, z: int) -> "CircuitBuilder":
-        self._blocks.pop((int(x), int(y), int(z)), None)
+        pos = (int(x), int(y), int(z))
+        self._blocks.pop(pos, None)
+        self._waterlogged.discard(pos)
+        return self
+
+    def waterlog(self, x: int, y: int, z: int, waterlogged: bool = True) -> "CircuitBuilder":
+        """Mark or unmark a block coordinate (x, y, z) as waterlogged."""
+        pos = (int(x), int(y), int(z))
+        if waterlogged:
+            self._waterlogged.add(pos)
+        else:
+            self._waterlogged.discard(pos)
         return self
 
     def _ensure_floor_support(self, x: int, y: int, z: int) -> None:
@@ -135,8 +150,11 @@ class CircuitBuilder:
     def glass(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "glass"})
 
-    def top_slab(self, x: int, y: int, z: int) -> "CircuitBuilder":
-        return self.set(x, y, z, {"type": "top_slab"})
+    def top_slab(self, x: int, y: int, z: int, waterlogged: bool = False) -> "CircuitBuilder":
+        self.set(x, y, z, {"type": "top_slab"})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
 
     def glowstone(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "glowstone"})
@@ -229,8 +247,11 @@ class CircuitBuilder:
     def note_block(self, x: int, y: int, z: int, note: int = 0) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "note_block", "note": int(note)})
 
-    def trapdoor(self, x: int, y: int, z: int, open: bool = False) -> "CircuitBuilder":
-        return self.set(x, y, z, {"type": "trapdoor", "open": open})
+    def trapdoor(self, x: int, y: int, z: int, open: bool = False, waterlogged: bool = False) -> "CircuitBuilder":
+        self.set(x, y, z, {"type": "trapdoor", "open": open})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
 
     def hopper(self, x: int, y: int, z: int, facing: str = "down", items: int = 0) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "hopper", "facing": facing, "items": int(items)})
@@ -238,13 +259,60 @@ class CircuitBuilder:
     def dropper(self, x: int, y: int, z: int, facing: str = "east", items: int = 0) -> "CircuitBuilder":
         return self.set(x, y, z, {"type": "dropper", "facing": facing, "items": int(items)})
 
-    def container(self, x: int, y: int, z: int, kind: str = "lectern", signal: int = 0, items: int = 0) -> "CircuitBuilder":
-        return self.set(x, y, z, {"type": "container", "kind": kind, "signal": int(signal), "items": int(items)})
+    def container(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        kind: str = "lectern",
+        signal: int = 0,
+        items: int = 0,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        self.set(x, y, z, {"type": "container", "kind": kind, "signal": int(signal), "items": int(items)})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
 
-    def rail(self, x: int, y: int, z: int, kind: str = "powered", axis: str = "east_west", auto_support: bool = True) -> "CircuitBuilder":
+    def chest(
+        self,
+        x_or_pos: Any,
+        y: Optional[int] = None,
+        z: Optional[int] = None,
+        items: Optional[Any] = None,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a 27-slot Chest via `chest(x, y, z, ...)` or `chest((x, y, z), ...)`."""
+        if isinstance(x_or_pos, (tuple, list)):
+            x, iy, iz = int(x_or_pos[0]), int(x_or_pos[1]), int(x_or_pos[2])
+            if y is not None and items is None:
+                items = y
+        elif y is not None and z is not None:
+            x, iy, iz = int(x_or_pos), int(y), int(z)
+        else:
+            raise TypeError("chest() expects either (x, y, z) ints or a (x, y, z) pos tuple")
+        slots, total = self._normalize_slots(items, size=27)
+        self.container(x, iy, iz, kind="chest", signal=0, items=total, waterlogged=waterlogged)
+        if items is not None:
+            self._inventories[(x, iy, iz)] = {"size": 27, "locked_slots": 0, "slots": slots}
+        return self
+
+    def rail(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        kind: str = "powered",
+        axis: str = "east_west",
+        auto_support: bool = True,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
         if auto_support:
             self._ensure_floor_support(x, y, z)
-        return self.set(x, y, z, {"type": "rail", "kind": kind, "axis": axis})
+        self.set(x, y, z, {"type": "rail", "kind": kind, "axis": axis})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
 
     def lever(self, x: int, y: int, z: int, attached: str = "down", powered: bool = False, auto_support: bool = True) -> "CircuitBuilder":
         if auto_support and attached == "down":
@@ -313,8 +381,26 @@ class CircuitBuilder:
     def magma_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
         return self.block(x, y, z, "magma_block")
 
-    def sculk_sensor(self, x: int, y: int, z: int, calibrated: bool = False, facing: str = "north") -> "CircuitBuilder":
-        return self.block(x, y, z, "calibrated_sculk_sensor" if calibrated else "sculk_sensor", calibrated=calibrated, facing=facing)
+    def sculk_sensor(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        calibrated: bool = False,
+        facing: str = "north",
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        self.block(
+            x,
+            y,
+            z,
+            "calibrated_sculk_sensor" if calibrated else "sculk_sensor",
+            calibrated=calibrated,
+            facing=facing,
+        )
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
 
     def dispenser(self, x: int, y: int, z: int, facing: str = "east", payload: str = "items", items: int = 16) -> "CircuitBuilder":
         return self.block(x, y, z, "dispenser", facing=facing, payload=payload, items=int(items))
@@ -394,11 +480,11 @@ class CircuitBuilder:
         self._inventories[(x, y, z)] = {"size": 3, "locked_slots": 0, "slots": slots}
         return self
 
-    def copper_chest(self, pos: Pos, items: Optional[Any] = None) -> "CircuitBuilder":
+    def copper_chest(self, pos: Pos, items: Optional[Any] = None, waterlogged: bool = False) -> "CircuitBuilder":
         """Place a Java 1.21.9–26.1 27-slot Copper Chest (sorted by Copper Golems) at pos=(x,y,z)."""
         x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
         slots, total = self._normalize_slots(items, size=27)
-        self.container(x, y, z, kind="copper_chest", signal=0, items=total)
+        self.container(x, y, z, kind="copper_chest", signal=0, items=total, waterlogged=waterlogged)
         self._inventories[(x, y, z)] = {"size": 27, "locked_slots": 0, "slots": slots}
         return self
 
@@ -574,6 +660,8 @@ class CircuitBuilder:
                 io["pos"] = list(pos)
                 invs.append(io)
             out["inventories"] = invs
+        if self._waterlogged:
+            out["waterlogged"] = [list(p) for p in sorted(self._waterlogged)]
         return out
 
     def to_dict(self) -> Dict[str, Any]:

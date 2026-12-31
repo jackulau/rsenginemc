@@ -906,6 +906,17 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 6, 7, '#26190d', 4, 2);
       return false;
     }
+    case 'barrel_top_open': {
+      fillGrain(ctx, [134, 100, 62], 9, 46, 4);
+      px(ctx, 0, 0, '#4f371e', 16, 1); px(ctx, 0, 15, '#4f371e', 16, 1);
+      px(ctx, 0, 0, '#4f371e', 1, 16); px(ctx, 15, 0, '#4f371e', 1, 16);
+      // Deep open hollow interior cavity
+      px(ctx, 2, 2, '#3d2815', 12, 12);
+      px(ctx, 3, 3, '#26180c', 10, 10);
+      px(ctx, 4, 4, '#1b1108', 8, 8);
+      px(ctx, 2, 13, '#583b1e', 12, 1);
+      return false;
+    }
     case 'barrel_bottom': {
       fillGrain(ctx, [126, 94, 58], 9, 53, 4);
       for (const y of [4, 8, 12]) px(ctx, 1, y, '#6e4e2d', 14, 1);
@@ -1113,6 +1124,90 @@ function drawTextureToCanvas(kind, ctx) {
       }
       return false;
     }
+    case 'blast_furnace_top': {
+      fillGrain(ctx, [86, 88, 94], 7, 177);
+      px(ctx, 0, 0, '#3e4046', 16, 1); px(ctx, 0, 15, '#3e4046', 16, 1);
+      px(ctx, 0, 0, '#3e4046', 1, 16); px(ctx, 15, 0, '#3e4046', 1, 16);
+      px(ctx, 1, 7, '#4e5058', 14, 2); px(ctx, 7, 1, '#4e5058', 2, 14);
+      px(ctx, 2, 2, '#a2a6b0', 2, 2); px(ctx, 12, 2, '#a2a6b0', 2, 2);
+      px(ctx, 2, 12, '#a2a6b0', 2, 2); px(ctx, 12, 12, '#a2a6b0', 2, 2);
+      return false;
+    }
+    case 'blast_furnace_side': {
+      fillGrain(ctx, [84, 86, 92], 8, 178, 4);
+      px(ctx, 0, 0, '#3a3c42', 16, 1); px(ctx, 0, 15, '#3a3c42', 16, 1);
+      px(ctx, 0, 0, '#3a3c42', 1, 16); px(ctx, 15, 0, '#3a3c42', 1, 16);
+      // Smooth stone armor band across middle + darker base masonry
+      px(ctx, 1, 7, '#a6aab4', 14, 2);
+      px(ctx, 1, 9, '#52545c', 14, 6);
+      px(ctx, 5, 9, '#3e4046', 1, 6); px(ctx, 11, 9, '#3e4046', 1, 6);
+      return false;
+    }
+    case 'blast_furnace':
+    case 'blast_furnace_front':
+    case 'blast_furnace_front_on': {
+      const lit = kind.endsWith('_on');
+      fillGrain(ctx, [84, 86, 92], 8, 179);
+      px(ctx, 0, 0, '#3a3c42', 16, 1); px(ctx, 0, 15, '#3a3c42', 16, 1);
+      px(ctx, 0, 0, '#3a3c42', 1, 16); px(ctx, 15, 0, '#3a3c42', 1, 16);
+      // Upper armored visor + lower grated blast hearth
+      px(ctx, 2, 2, '#42444c', 12, 4);
+      px(ctx, 3, 3, '#1a1b20', 10, 2);
+      px(ctx, 2, 8, '#191a1e', 12, 6);
+      if (lit) {
+        px(ctx, 3, 9, '#ea580c', 10, 5);
+        px(ctx, 4, 10, '#facc15', 8, 3);
+        px(ctx, 5, 11, '#fef08a', 6, 2);
+      }
+      // Heavy iron grate bars
+      px(ctx, 5, 8, '#666a74', 1, 6);
+      px(ctx, 8, 8, '#666a74', 1, 6);
+      px(ctx, 11, 8, '#666a74', 1, 6);
+      return false;
+    }
+    case 'smoker_top': {
+      fillGrain(ctx, [98, 96, 94], 9, 180);
+      px(ctx, 0, 0, '#4a4a4e', 16, 1); px(ctx, 0, 15, '#4a4a4e', 16, 1);
+      px(ctx, 0, 0, '#4a4a4e', 1, 16); px(ctx, 15, 0, '#4a4a4e', 1, 16);
+      px(ctx, 2, 2, '#4c3522', 12, 12);
+      px(ctx, 4, 4, '#242528', 8, 8);
+      px(ctx, 5, 5, '#141518', 6, 6);
+      return false;
+    }
+    case 'smoker_bottom': {
+      fillGrain(ctx, [96, 94, 92], 9, 181);
+      px(ctx, 0, 0, '#4a4a4e', 16, 1); px(ctx, 0, 15, '#4a4a4e', 16, 1);
+      px(ctx, 0, 0, '#4a4a4e', 1, 16); px(ctx, 15, 0, '#4a4a4e', 1, 16);
+      px(ctx, 2, 2, '#62462b', 12, 12);
+      px(ctx, 3, 3, '#4e3720', 10, 10);
+      return false;
+    }
+    case 'smoker_side': {
+      // Dark oak vertical bark panel framed by stone top/bottom & corners
+      fillGrain(ctx, [78, 56, 36], 8, 183);
+      px(ctx, 0, 0, '#6a6c72', 16, 3); px(ctx, 0, 13, '#6a6c72', 16, 3);
+      px(ctx, 0, 0, '#4a4c52', 16, 1); px(ctx, 0, 15, '#4a4c52', 16, 1);
+      px(ctx, 0, 3, '#42444a', 2, 10); px(ctx, 14, 3, '#42444a', 2, 10);
+      px(ctx, 5, 3, '#3c2918', 1, 10); px(ctx, 10, 3, '#3c2918', 1, 10);
+      return false;
+    }
+    case 'smoker':
+    case 'smoker_front':
+    case 'smoker_front_on': {
+      const lit = kind.endsWith('_on');
+      fillGrain(ctx, [86, 62, 40], 8, 184);
+      px(ctx, 0, 0, '#6e7076', 16, 3); px(ctx, 0, 13, '#6e7076', 16, 3);
+      px(ctx, 0, 0, '#4a4c52', 16, 1); px(ctx, 0, 15, '#4a4c52', 16, 1);
+      px(ctx, 0, 3, '#4e5056', 2, 10); px(ctx, 14, 3, '#4e5056', 2, 10);
+      px(ctx, 4, 4, '#56585e', 8, 9);
+      px(ctx, 5, 5, '#1a1b1f', 6, 8);
+      if (lit) {
+        px(ctx, 5, 9, '#ea580c', 6, 4);
+        px(ctx, 6, 10, '#facc15', 4, 3);
+        px(ctx, 7, 11, '#fef08a', 2, 2);
+      }
+      return false;
+    }
     case 'crafter':
     case 'crafter_north': {
       fillGrain(ctx, [132, 134, 138], 8, 24);
@@ -1277,9 +1372,54 @@ function drawTextureToCanvas(kind, ctx) {
       return false;
     }
     case 'note_block': {
-      fillGrain(ctx, [106, 68, 48], 10, 31);
+      fillGrain(ctx, [106, 68, 48], 10, 31, 4);
       px(ctx, 0, 0, '#4c2e1e', 16, 1); px(ctx, 0, 15, '#4c2e1e', 16, 1);
       px(ctx, 0, 0, '#4c2e1e', 1, 16); px(ctx, 15, 0, '#4c2e1e', 1, 16);
+      // Recessed acoustic speaker grille lattice
+      px(ctx, 3, 3, '#583624', 10, 10);
+      px(ctx, 4, 4, '#7a4d36', 8, 8);
+      for (const gx of [4, 7, 10]) {
+        for (const gy of [4, 7, 10]) {
+          px(ctx, gx, gy, '#2b180e', 2, 2);
+        }
+      }
+      return false;
+    }
+    case 'minecart_side': {
+      fillGrain(ctx, [86, 90, 96], 8, 185, 6);
+      px(ctx, 0, 0, '#b4bac4', 16, 2);
+      px(ctx, 0, 2, '#50545c', 16, 1);
+      px(ctx, 0, 14, '#3a3d44', 16, 2);
+      px(ctx, 0, 0, '#464952', 1, 16); px(ctx, 15, 0, '#464952', 1, 16);
+      // Iron rivets along chassis seam
+      for (const rx of [2, 6, 10, 13]) {
+        px(ctx, rx, 5, '#363940', 1, 1);
+        px(ctx, rx, 11, '#363940', 1, 1);
+      }
+      return false;
+    }
+    case 'minecart_bottom': {
+      fillGrain(ctx, [68, 72, 78], 8, 186, 4);
+      px(ctx, 0, 0, '#363940', 16, 2); px(ctx, 0, 14, '#363940', 16, 2);
+      px(ctx, 0, 0, '#363940', 2, 16); px(ctx, 14, 0, '#363940', 2, 16);
+      px(ctx, 3, 4, '#50545e', 10, 2); px(ctx, 3, 10, '#50545e', 10, 2);
+      return false;
+    }
+    case 'bell_top':
+    case 'bell_bottom':
+    case 'bell_side': {
+      fillGrain(ctx, [234, 188, 44], 10, kind === 'bell_side' ? 187 : 188, 4);
+      px(ctx, 0, 0, '#a87816', 16, 1); px(ctx, 0, 15, '#a87816', 16, 1);
+      px(ctx, 0, 0, '#a87816', 1, 16); px(ctx, 15, 0, '#a87816', 1, 16);
+      if (kind === 'bell_side') {
+        px(ctx, 2, 2, '#fde047', 3, 12);
+        px(ctx, 1, 12, '#c8921c', 14, 2);
+      } else if (kind === 'bell_bottom') {
+        px(ctx, 3, 3, '#7a5410', 10, 10);
+        px(ctx, 5, 5, '#463008', 6, 6);
+      } else {
+        px(ctx, 3, 3, '#fde047', 4, 4);
+      }
       return false;
     }
     case 'redstone_dust_line': {
@@ -2023,6 +2163,24 @@ function drawTextureToCanvas(kind, ctx) {
       }
       return false;
     }
+    case 'mob_sheep_head_wool': {
+      fillGrain(ctx, [242, 241, 236], 9, 250);
+      px(ctx, 1, 1, '#ffffff', 6, 4); px(ctx, 9, 6, '#e2e2da', 6, 5);
+      px(ctx, 2, 12, '#d0d0c8', 12, 3);
+      return false;
+    }
+    case 'mob_sheep_head_side': {
+      fillGrain(ctx, [222, 184, 162], 8, 251);
+      px(ctx, 0, 0, '#ecece6', 6, 16);
+      px(ctx, 6, 0, '#d8d8d0', 2, 12);
+      return false;
+    }
+    case 'mob_sheep_leg_wool': {
+      fillGrain(ctx, [238, 238, 232], 9, 252);
+      px(ctx, 2, 2, '#ffffff', 5, 5);
+      px(ctx, 0, 13, '#c8c8be', 16, 3);
+      return false;
+    }
     case 'mob_sheep_skin': {
       fillGrain(ctx, [222, 186, 158], 10, 202);
       px(ctx, 2, 3, '#c89e82', 3, 2); px(ctx, 10, 9, '#c89e82', 3, 2);
@@ -2255,8 +2413,46 @@ function drawTextureToCanvas(kind, ctx) {
       fillGrain(ctx, kind.startsWith('mob_zombified') ? [176, 146, 128] : [218, 154, 134], 10, 225);
       return false;
     }
+    case 'mob_piglin_body': {
+      fillGrain(ctx, [118, 72, 46], 10, 253);
+      px(ctx, 2, 0, '#d89a86', 12, 3);
+      px(ctx, 0, 10, '#4e2e1a', 16, 2);
+      px(ctx, 6, 10, '#eab308', 4, 2);
+      return false;
+    }
+    case 'mob_zombified_piglin_body': {
+      fillGrain(ctx, [176, 118, 112], 10, 254);
+      px(ctx, 0, 0, '#6c9c4e', 7, 10);
+      px(ctx, 9, 4, '#dcd8cc', 5, 2); px(ctx, 9, 7, '#dcd8cc', 5, 2);
+      px(ctx, 0, 11, '#4a3626', 16, 5);
+      return false;
+    }
     case 'mob_drowned_head': {
       fillGrain(ctx, [64, 136, 132], 12, 207);
+      return false;
+    }
+    case 'mob_drowned_face': {
+      fillGrain(ctx, [64, 136, 132], 12, 255);
+      px(ctx, 0, 0, '#2a5856', 16, 3);
+      px(ctx, 2, 6, '#38f8e8', 4, 2); px(ctx, 10, 6, '#38f8e8', 4, 2);
+      px(ctx, 5, 11, '#1e4240', 6, 3); px(ctx, 6, 12, '#38f8e8', 4, 1);
+      return false;
+    }
+    case 'mob_drowned_skin': {
+      fillGrain(ctx, [68, 142, 136], 11, 256);
+      px(ctx, 2, 4, '#36746e', 5, 4); px(ctx, 9, 9, '#2e6660', 4, 5);
+      return false;
+    }
+    case 'mob_drowned_body': {
+      fillGrain(ctx, [56, 118, 116], 11, 257);
+      px(ctx, 2, 2, '#347274', 12, 5);
+      px(ctx, 4, 8, '#38f8e8', 2, 3); px(ctx, 10, 8, '#38f8e8', 2, 3);
+      px(ctx, 0, 12, '#285254', 16, 4);
+      return false;
+    }
+    case 'mob_drowned_pants': {
+      fillGrain(ctx, [46, 84, 92], 10, 258);
+      px(ctx, 2, 3, '#2d5860', 5, 6); px(ctx, 9, 8, '#387072', 5, 5);
       return false;
     }
     case 'mob_piglin_face':
@@ -2371,6 +2567,12 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 0, 4, '#2c2218', 16, 3); px(ctx, 0, 10, '#2c2218', 16, 3);
       return false;
     }
+    case 'mob_bee_side': {
+      fillGrain(ctx, [244, 198, 46], 10, 259);
+      px(ctx, 4, 0, '#2c2218', 3, 16); px(ctx, 10, 0, '#2c2218', 3, 16);
+      px(ctx, 0, 13, '#523c1a', 16, 3);
+      return false;
+    }
     case 'mob_frog_face': {
       fillGrain(ctx, [206, 138, 64], 10, 239);
       px(ctx, 2, 2, '#18181b', 3, 3); px(ctx, 11, 2, '#18181b', 3, 3);
@@ -2378,11 +2580,30 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 2, 10, '#f4dfc2', 12, 5);
       return false;
     }
+    case 'mob_frog_body': {
+      fillGrain(ctx, [202, 132, 58], 10, 260);
+      px(ctx, 3, 3, '#a8682c', 3, 2); px(ctx, 10, 5, '#a8682c', 3, 2);
+      px(ctx, 0, 12, '#f2dcc0', 16, 4);
+      return false;
+    }
     case 'mob_magma_cube_face': {
       fillGrain(ctx, [46, 24, 24], 9, 240);
       px(ctx, 2, 5, '#f97316', 4, 3); px(ctx, 10, 5, '#f97316', 4, 3);
       px(ctx, 3, 6, '#fef08a', 2, 1); px(ctx, 11, 6, '#fef08a', 2, 1);
       px(ctx, 0, 12, '#ea580c', 16, 2);
+      return false;
+    }
+    case 'mob_magma_cube_body': {
+      fillGrain(ctx, [44, 22, 22], 9, 261);
+      px(ctx, 2, 4, '#c2410c', 4, 2); px(ctx, 9, 10, '#ea580c', 5, 2);
+      px(ctx, 0, 14, '#7c2d12', 16, 2);
+      return false;
+    }
+    case 'mob_magma_cube_core': {
+      fillGrain(ctx, [234, 88, 12], 12, 262);
+      px(ctx, 2, 2, '#f97316', 12, 12);
+      px(ctx, 4, 4, '#facc15', 8, 8);
+      px(ctx, 6, 6, '#fef08a', 4, 4);
       return false;
     }
     case 'mob_breeze_face': {
@@ -2451,6 +2672,44 @@ function drawTextureToCanvas(kind, ctx) {
       fillGrain(ctx, [18, 42, 52], 8, 243);
       px(ctx, 2, 2, '#96c8c0', 12, 3);
       px(ctx, 4, 8, '#0c1c24', 8, 6); px(ctx, 5, 10, '#22d3ee', 6, 2);
+      return false;
+    }
+    case 'mob_warden_body': {
+      fillGrain(ctx, [14, 34, 44], 8, 263);
+      // Glowing cyan sculk ribcage & pulsing soul heart
+      px(ctx, 3, 2, '#78b8b2', 10, 2);
+      px(ctx, 2, 5, '#78b8b2', 3, 2); px(ctx, 11, 5, '#78b8b2', 3, 2);
+      px(ctx, 2, 9, '#78b8b2', 3, 2); px(ctx, 11, 9, '#78b8b2', 3, 2);
+      px(ctx, 5, 5, '#0b222c', 6, 7);
+      px(ctx, 6, 6, '#22d3ee', 4, 5);
+      px(ctx, 7, 7, '#a5f3fc', 2, 3);
+      return false;
+    }
+    case 'mob_hoglin_face': {
+      fillGrain(ctx, [176, 108, 86], 10, 264);
+      px(ctx, 0, 0, '#5a3428', 16, 3);
+      px(ctx, 2, 5, '#f8fafc', 3, 2); px(ctx, 11, 5, '#f8fafc', 3, 2);
+      px(ctx, 4, 9, '#d2866e', 8, 5);
+      px(ctx, 5, 10, '#4a241c', 2, 2); px(ctx, 9, 10, '#4a241c', 2, 2);
+      px(ctx, 1, 11, '#f4efe6', 2, 4); px(ctx, 13, 11, '#f4efe6', 2, 4);
+      return false;
+    }
+    case 'mob_hoglin_body': {
+      fillGrain(ctx, [166, 100, 78], 10, 265);
+      px(ctx, 0, 0, '#6a3c2c', 16, 3);
+      px(ctx, 3, 6, '#8e523e', 10, 2);
+      return false;
+    }
+    case 'mob_endermite_body': {
+      fillGrain(ctx, [42, 24, 58], 10, 266);
+      px(ctx, 0, 4, '#241434', 16, 2); px(ctx, 0, 10, '#241434', 16, 2);
+      px(ctx, 6, 6, '#a855f7', 4, 2);
+      return false;
+    }
+    case 'mob_silverfish_body': {
+      fillGrain(ctx, [112, 118, 126], 10, 267, 4);
+      px(ctx, 0, 3, '#525862', 16, 2); px(ctx, 0, 9, '#525862', 16, 2);
+      px(ctx, 2, 5, '#d4d8e0', 12, 2);
       return false;
     }
     default: {
@@ -2532,6 +2791,55 @@ function drawTextureToCanvas(kind, ctx) {
           px(ctx, 3, 3, hi, 10, 10);
           px(ctx, 5, 5, rim, 6, 6);
         }
+        return false;
+      }
+      // Alpha-cutout coral fan & wall coral fan pixel art (dead grey-tan vs vibrant live coral)
+      if (kind.endsWith('_coral_wall_fan') || kind.endsWith('_coral_fan')) {
+        ctx.clearRect(0, 0, 16, 16);
+        const isDead = kind.startsWith('dead_');
+        let cRgb = isDead ? [132, 126, 120] : getCatalogFallbackRgb(kind);
+        if (!isDead) {
+          if (kind.includes('tube')) cRgb = [50, 91, 212];
+          else if (kind.includes('brain')) cRgb = [212, 92, 162];
+          else if (kind.includes('bubble')) cRgb = [168, 36, 168];
+          else if (kind.includes('fire')) cRgb = [184, 38, 52];
+          else if (kind.includes('horn')) cRgb = [218, 192, 58];
+        }
+        const dark = `rgb(${clampByte(cRgb[0] * 0.66)},${clampByte(cRgb[1] * 0.66)},${clampByte(cRgb[2] * 0.66)})`;
+        const mid = `rgb(${clampByte(cRgb[0])},${clampByte(cRgb[1])},${clampByte(cRgb[2])})`;
+        const hi = `rgb(${clampByte(cRgb[0] * 1.22)},${clampByte(cRgb[1] * 1.22)},${clampByte(cRgb[2] * 1.22)})`;
+        // Central stem base anchored at bottom (y=12..15)
+        px(ctx, 6, 13, dark, 4, 3);
+        px(ctx, 7, 12, mid, 2, 3);
+        // Radiating serrated coral fan fronds
+        px(ctx, 4, 10, dark, 8, 3);
+        px(ctx, 5, 9, mid, 6, 3);
+        // 5 organic frond blades with cutout gaps
+        px(ctx, 1, 7, mid, 3, 4); px(ctx, 2, 6, hi, 2, 2);
+        px(ctx, 3, 4, mid, 3, 5); px(ctx, 4, 3, hi, 2, 2);
+        px(ctx, 7, 2, mid, 2, 8); px(ctx, 7, 1, hi, 2, 3);
+        px(ctx, 10, 4, mid, 3, 5); px(ctx, 10, 3, hi, 2, 2);
+        px(ctx, 12, 7, mid, 3, 4); px(ctx, 12, 6, hi, 2, 2);
+        // Fine surface speckles
+        px(ctx, 5, 11, hi, 1, 1); px(ctx, 10, 10, dark, 1, 1); px(ctx, 8, 6, hi, 1, 2);
+        return true;
+      }
+      // Geometric mosaic/arrow pattern for all 16 dyed glazed terracotta blocks
+      if (kind.endsWith('_glazed_terracotta')) {
+        const gRgb = getCatalogFallbackRgb(kind);
+        fillGrain(ctx, gRgb, 8, hashStr(kind));
+        const dark = `rgb(${clampByte(gRgb[0] * 0.52)},${clampByte(gRgb[1] * 0.52)},${clampByte(gRgb[2] * 0.52)})`;
+        const hi = `rgb(${clampByte(gRgb[0] * 1.32)},${clampByte(gRgb[1] * 1.32)},${clampByte(gRgb[2] * 1.32)})`;
+        const gold = '#e8c44e';
+        px(ctx, 0, 0, dark, 16, 1); px(ctx, 0, 15, dark, 16, 1);
+        px(ctx, 0, 0, dark, 1, 16); px(ctx, 15, 0, dark, 1, 16);
+        // Iconic glazed terracotta directional chevron/mosaic medallion
+        px(ctx, 2, 2, gold, 6, 2); px(ctx, 2, 2, gold, 2, 6);
+        px(ctx, 4, 4, hi, 5, 2); px(ctx, 4, 4, hi, 2, 5);
+        px(ctx, 7, 7, dark, 6, 6);
+        px(ctx, 8, 8, gold, 4, 4);
+        px(ctx, 9, 9, hi, 2, 2);
+        px(ctx, 11, 2, dark, 3, 3); px(ctx, 2, 11, dark, 3, 3);
         return false;
       }
       // Universal procedural pixel-art fallback for ALL 1,087 Minecraft blocks using exact mc_catalog.json RGB!
@@ -2865,12 +3173,12 @@ const OFFICIAL_TEX_SPEC = {
   lava: { path: 'block/lava_still' },
   tnt: { path: 'block/tnt_side' },
   sculk_sensor: { path: 'block/sculk_sensor_side' },
-  copper_chest: { path: 'block/copper_block' },
-  copper_chest_top: { path: 'block/copper_block' },
-  copper_chest_bottom: { path: 'block/copper_block' },
-  copper_chest_front: { path: 'block/chiseled_copper' },
-  copper_chest_side: { path: 'block/copper_block' },
-  copper_chest_latch: { path: 'block/chiseled_copper' },
+  copper_chest: { path: 'block/copper_block', copperChestPart: 'icon' },
+  copper_chest_top: { path: 'block/copper_block', copperChestPart: 'top' },
+  copper_chest_bottom: { path: 'block/copper_block', copperChestPart: 'bottom' },
+  copper_chest_front: { path: 'block/copper_block', copperChestPart: 'front' },
+  copper_chest_side: { path: 'block/copper_block', copperChestPart: 'side' },
+  copper_chest_latch: { path: 'block/oxidized_copper', copperChestPart: 'latch' },
   shelf: { path: 'block/oak_planks' },
   shelf_top: { path: 'block/oak_planks' },
   shelf_front: { path: 'block/chiseled_bookshelf_empty' },
@@ -3070,7 +3378,8 @@ function resolveOfficialSpec(kind) {
   }
   if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
   if (/^[a-z0-9_]+$/.test(kind)) {
-    const spec = { path: `block/${kind}` };
+    const texPath = kind.endsWith('_coral_wall_fan') ? kind.replace(/_wall_fan$/, '_fan') : kind;
+    const spec = { path: `block/${texPath}` };
     if (GRASS_TINT_TEX.has(kind)) spec.tint = [0x79, 0xc0, 0x5a];
     else if (FOLIAGE_TINT_TEX.has(kind)) spec.tint = [0x59, 0xae, 0x30];
     else if (kind === 'spruce_leaves') spec.tint = [0x61, 0x99, 0x61];
@@ -3081,7 +3390,7 @@ function resolveOfficialSpec(kind) {
       kind.includes('glass') || kind.includes('leaves') || kind.includes('bars') || kind.includes('lantern') ||
       kind.includes('chain') || kind.includes('torch') || kind.includes('rail') || kind.includes('door') ||
       kind.includes('trapdoor') || kind.includes('grate') || kind.includes('cobweb') || kind.includes('spawner') ||
-      kind.includes('scaffolding') || kind.includes('coral_fan') || kind.includes('dripleaf') ||
+      kind.includes('scaffolding') || kind.includes('coral_fan') || kind.includes('coral_wall_fan') || kind.includes('dripleaf') ||
       kind.includes('tendril') || kind.includes('amethyst_cluster') || kind.includes('amethyst_bud') || kind.includes('sculk_sensor_amethyst') || kind.includes('vine') || kind.includes('lichen') ||
       kind.includes('frogspawn') || kind.includes('resin_clump') || kind.includes('brewing_stand') ||
       kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal' ||
@@ -3262,6 +3571,37 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
       tctx.putImageData(id, 0, 0);
     }
     ctx.drawImage(_overlayScratchCanvas, 0, 0);
+  }
+
+  if (spec.copperChestPart) {
+    const p = spec.copperChestPart;
+    const sx = dw / 16;
+    const sy = dh / 16;
+    const rect = (x, y, w, h, col) => {
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.round(x * sx), Math.round(y * sy), Math.max(1, Math.round(w * sx)), Math.max(1, Math.round(h * sy)));
+    };
+    if (p === 'latch') {
+      rect(0, 0, 16, 2, 'rgba(220, 250, 240, 0.35)');
+      rect(0, 8, 16, 8, 'rgba(18, 52, 44, 0.55)');
+      rect(0, 0, 16, 1, 'rgba(24, 58, 48, 0.72)');
+      rect(0, 15, 16, 1, 'rgba(24, 58, 48, 0.72)');
+    } else {
+      rect(0, 0, 16, 1, 'rgba(64, 30, 14, 0.82)');
+      rect(0, 15, 16, 1, 'rgba(64, 30, 14, 0.82)');
+      rect(0, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
+      rect(15, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
+      rect(1, 1, 14, 1, 'rgba(255, 200, 165, 0.22)');
+      if (p === 'front' || p === 'side' || p === 'icon') {
+        rect(0, 5, 16, 1, 'rgba(32, 14, 6, 0.90)');
+        rect(1, 6, 14, 1, 'rgba(92, 178, 154, 0.30)');
+      }
+      if (p === 'front' || p === 'icon') {
+        rect(6, 4, 4, 5, 'rgba(32, 14, 6, 0.45)');
+        rect(7, 4, 2, 4, p === 'icon' ? '#58c0a2' : 'rgba(88, 192, 162, 0.85)');
+        rect(7, 6, 2, 2, 'rgba(38, 104, 88, 0.90)');
+      }
+    }
   }
 }
 

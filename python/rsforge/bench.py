@@ -155,6 +155,47 @@ def run_synthesis_bench(eng: RedstoneEngine, quick: bool = False) -> List[Dict[s
     return out
 
 
+def run_timeline_delta_bench(eng: RedstoneEngine, quick: bool = False) -> List[Dict[str, Any]]:
+    """Measure live per-tick `timeline_step_delta(1)` throughput on an active moving flying machine."""
+    ticks = 100 if quick else 200
+    fm = eng.get_template("flying_machine_2way")
+    tl = eng.timeline_open(
+        fm,
+        version="java_1_21_4",
+        keyframe_interval=16,
+        actions=[{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}],
+    )
+    tid = int(tl["timeline_id"])
+    total_changed = 0
+    total_removed = 0
+    try:
+        t0 = time.perf_counter()
+        for _ in range(ticks):
+            delta = eng.timeline_step_delta(tid, 1)
+            total_changed += len(delta.get("changed_blocks") or [])
+            total_removed += len(delta.get("removed_positions") or [])
+        dt = max(time.perf_counter() - t0, 1e-9)
+    finally:
+        eng.timeline_close(tid)
+
+    tps = float(ticks) / dt
+    elapsed_ms = dt * 1000.0
+    ms_per_frame = elapsed_ms / float(ticks)
+    return [
+        {
+            "name": "timeline_step_delta",
+            "category": "physics",
+            "value": tps,
+            "unit": "TPS",
+            "elapsed_ms": elapsed_ms,
+            "detail": (
+                f"flying_machine_2way ({ticks} GT, {ms_per_frame:.3f} ms/frame, "
+                f"{total_changed} changed, {total_removed} removed)"
+            ),
+        }
+    ]
+
+
 def run_benchmarks(
     engine: Optional[RedstoneEngine] = None,
     *,
@@ -173,10 +214,15 @@ def run_benchmarks(
     eng = engine or RedstoneEngine().start()
     try:
         metrics: List[Dict[str, Any]] = []
-        if suite_l != "wasm":
+        if suite_l not in ("wasm", "timeline"):
             native_rep = eng.bench(quick=quick, filter=filter)
             for m in native_rep.get("metrics", []):
                 if cat_filter and m.get("category") != cat_filter:
+                    continue
+                metrics.append(m)
+        if suite_l in ("all", "native", "physics", "timeline"):
+            for m in run_timeline_delta_bench(eng, quick=quick):
+                if filter and filter.lower() not in m["name"].lower():
                     continue
                 metrics.append(m)
         if include_synth and suite_l in ("all", "optimize"):
@@ -261,7 +307,12 @@ def format_bench_table(
         for r in rows:
             res_s = f"{_format_val(r['value'], r['unit'])} {r['unit']}".strip()
             if baseline:
-                d_s = f"**{r['speedup_x']:.2f}x**" if r["speedup_x"] is not None else "-"
+                if r["speedup_x"] is not None:
+                    d_s = f"**{r['speedup_x']:.2f}x**"
+                elif r["baseline"] is None:
+                    d_s = "(new)"
+                else:
+                    d_s = "-"
                 lines.append(f"| `{r['name']}` | {r['category']} | **{res_s}** | {d_s} | {r['detail']} |")
             else:
                 lines.append(f"| `{r['name']}` | {r['category']} | **{res_s}** | {r['detail']} |")
@@ -273,7 +324,15 @@ def format_bench_table(
     ]
     for r in rows:
         res_s = f"{_format_val(r['value'], r['unit'])} {r['unit']}".strip()
-        delta_s = f" ({r['speedup_x']:.2f}x)" if r["speedup_x"] is not None else ""
+        if baseline:
+            if r["speedup_x"] is not None:
+                delta_s = f" ({r['speedup_x']:.2f}x)"
+            elif r["baseline"] is None:
+                delta_s = " (new)"
+            else:
+                delta_s = " (-)"
+        else:
+            delta_s = ""
         lines.append(f"{r['name']:<26} [{r['category']:<8}] {res_s:>18}{delta_s:<10} | {r['detail']}")
     lines.append("-" * 104)
     lines.append(f"Completed {len(rows)} benchmarks in {report.get('total_elapsed_ms', 0.0):.1f} ms")

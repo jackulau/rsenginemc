@@ -1854,6 +1854,11 @@ fn emit_dsl(c: &Circuit) -> String {
         }
         out.push_str(&format!("b.set_environment({})\n", args.join(", ")));
     }
+    if !c.waterlogged.is_empty() {
+        for &pos in &c.waterlogged {
+            out.push_str(&format!("b.waterlog({}, {}, {})\n", pos.x, pos.y, pos.z));
+        }
+    }
 
     // Separate static simple blocks (eligible for 3D box merging) from stateful/oriented blocks
     let mut simple_by_key: BTreeMap<String, BTreeSet<Pos>> = BTreeMap::new();

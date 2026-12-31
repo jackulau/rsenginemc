@@ -761,6 +761,60 @@ async function main() {
   assert.ok(gcSim.outputs.CMP >= 1, 'Chest under Glass must output Comparator>=1 in WASM');
   console.log('[PASS] Suite 16: Flush 2x2 Jeb Door (#64) & Vanilla Chest Lid Obstruction verified in WASM!');
 
+  // 17. Wave 6: Core Waterlogging JSON/DSL/Timeline-Delta, Dropper WorldlyContainer, Normal Rail T-Junction & Dust-Shape Observer in WASM!
+  const wlCircuit = {
+    name: 'wasm_wave6_core_waterlog',
+    blocks: [
+      { pos: [0, 0, 0], type: 'stone' },
+      { pos: [1, 0, 0], type: 'stone' },
+      { pos: [2, 0, 0], type: 'stone' },
+      { pos: [0, 1, 0], type: 'lever', attached: 'down', powered: false },
+      { pos: [1, 1, 0], type: 'dispenser', facing: 'east', items: 1 },
+      { pos: [2, 1, 0], type: 'oak_trapdoor', open: false },
+    ],
+    inventories: [{ pos: [1, 1, 0], size: 9, slots: [{ slot: 0, item: 'water_bucket', count: 1, max_stack: 1 }] }],
+    inputs: [{ name: 'PULSE', pos: [0, 1, 0], kind: 'digital' }],
+    outputs: [],
+  };
+  const wlTl = eng.call('timeline_open', { circuit: wlCircuit, version: 'java_1_21_4' });
+  eng.call('timeline_edit_at', { timeline_id: wlTl.timeline_id, gt: 0, action: { type: 'set_input', port: 'PULSE', value: 1 } });
+  const wlDelta = eng.call('timeline_step_delta', { timeline_id: wlTl.timeline_id, ticks: 6 });
+  const wlTrap = (wlDelta.changed_blocks || []).find((b) => b.pos[0] === 2 && b.pos[1] === 1 && b.pos[2] === 0);
+  assert.ok(wlTrap && wlTrap.waterlogged === true, `timeline_step_delta must emit waterlogged=true on core Trapdoor: ${JSON.stringify(wlDelta.changed_blocks)}`);
+  eng.call('timeline_close', { timeline_id: wlTl.timeline_id });
+
+  // Normal Rail T-Junction flipping in WASM
+  const tjCircuit = {
+    name: 'wasm_wave6_t_junction',
+    blocks: [
+      { pos: [1, 0, 0], type: 'stone' }, { pos: [1, 0, 1], type: 'stone' }, { pos: [1, 0, 2], type: 'stone' },
+      { pos: [2, 0, 1], type: 'stone' }, { pos: [0, 0, 1], type: 'stone' },
+      { pos: [1, 1, 0], type: 'normal_rail', axis: 'ns' },
+      { pos: [1, 1, 2], type: 'normal_rail', axis: 'ns' },
+      { pos: [2, 1, 1], type: 'normal_rail', axis: 'ew' },
+      { pos: [1, 1, 1], type: 'normal_rail', axis: 'se' },
+      { pos: [0, 1, 1], type: 'lever', attached: 'down', powered: false },
+    ],
+    inputs: [{ name: 'SW', pos: [0, 1, 1], kind: 'digital' }],
+    outputs: [],
+  };
+  const tjSim = eng.call('simulate', { circuit: tjCircuit, version: 'java_1_21_4', ticks: 4, inputs: { SW: 1 } });
+  const tjCenter = tjSim.final_circuit.blocks.find((b) => b.pos[0] === 1 && b.pos[1] === 1 && b.pos[2] === 1);
+  assert.equal(tjCenter?.axis, 'north_east', `Powered T-junction Normal rail must flip south_east->north_east in WASM, got ${JSON.stringify(tjCenter)}`);
+
+  // O(K) timeline_step_delta on flying_machine_2way
+  const fm2 = eng.call('get_template', { name: 'flying_machine_2way' });
+  const fmTl = eng.call('timeline_open', { circuit: fm2, version: 'java_1_21_4' });
+  eng.call('timeline_edit_at', { timeline_id: fmTl.timeline_id, gt: 0, action: { type: 'set_input', port: 'LAUNCH', value: 1 } });
+  let fmMoved = 0;
+  for (let i = 0; i < 20; i++) {
+    const d = eng.call('timeline_step_delta', { timeline_id: fmTl.timeline_id, ticks: 1 });
+    fmMoved += (d.changed_blocks?.length || 0) + (d.removed_positions?.length || 0);
+  }
+  assert.ok(fmMoved > 10, `flying_machine_2way timeline_step_delta must stream block deltas, got ${fmMoved}`);
+  eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
+  console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
+
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

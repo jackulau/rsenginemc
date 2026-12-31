@@ -1,9 +1,439 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::fast_hash::{fast_map_with_capacity, fast_set_with_capacity, FastMap, FastSet};
+use crate::fast_hash::{
+    fast_map, fast_map_with_capacity, fast_set_with_capacity, DenseGrid3D, FastMap, FastSet,
+};
 use crate::storage::{double_chest_comparator_signal, Inventory};
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
+
+/// O(1) flat 3D cache of dust pointing masks (0..=15) backed by `DenseGrid3D<u8>` (0xFF = unset)
+/// with automatic `FastMap` fallback for unbounded sparse schematics.
+#[derive(Debug, Clone)]
+pub struct PointingCache {
+    pub grid: DenseGrid3D<u8>,
+    pub overflow: FastMap<Pos, u8>,
+}
+
+impl Default for PointingCache {
+    fn default() -> Self {
+        Self {
+            grid: DenseGrid3D::empty(),
+            overflow: fast_map(),
+        }
+    }
+}
+
+impl PointingCache {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.grid = DenseGrid3D::empty();
+        self.overflow.clear();
+    }
+
+    pub fn init_bounds(&mut self, min: Pos, max: Pos) {
+        self.overflow.clear();
+        let sx = (max.x as i64 - min.x as i64 + 1).max(0) as u64;
+        let sy = (max.y as i64 - min.y as i64 + 1).max(0) as u64;
+        let sz = (max.z as i64 - min.z as i64 + 1).max(0) as u64;
+        let vol = sx.saturating_mul(sy).saturating_mul(sz);
+        if vol > 0 && vol <= 65_536 {
+            self.grid = DenseGrid3D::new(min, max, 0xFF);
+        } else {
+            self.grid = DenseGrid3D::empty();
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, pos: Pos, mask: u8) {
+        if !self.grid.set_if_in_bounds(pos, mask) {
+            self.overflow.insert(pos, mask);
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, pos: &Pos) -> Option<u8> {
+        if let Some(&v) = self.grid.get(*pos) {
+            if v != 0xFF {
+                return Some(v);
+            }
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.get(pos).copied()
+        } else {
+            None
+        }
+    }
+}
+
+// ============================================================================
+// 8-byte Copy `FastCell` & `FastBlockView` (L1-resident mirror of `blocks`)
+// ============================================================================
+
+pub const FC_AIR: u8 = 0;
+pub const FC_STATIC: u8 = 1;
+pub const FC_DUST: u8 = 2;
+pub const FC_LEVER: u8 = 3;
+pub const FC_BUTTON: u8 = 4;
+pub const FC_RBLOCK: u8 = 5;
+pub const FC_REPEATER: u8 = 6;
+pub const FC_COMPARATOR: u8 = 7;
+pub const FC_TORCH: u8 = 8;
+pub const FC_OBSERVER: u8 = 9;
+pub const FC_LAMP: u8 = 10;
+pub const FC_TARGET: u8 = 11;
+pub const FC_BULB: u8 = 12;
+pub const FC_PISTON: u8 = 13;
+pub const FC_RAIL: u8 = 14;
+pub const FC_PLATE: u8 = 15;
+pub const FC_TRIPWIRE: u8 = 16;
+pub const FC_DAYLIGHT: u8 = 17;
+pub const FC_SCULK: u8 = 18;
+pub const FC_TNT: u8 = 19;
+pub const FC_HOPPER: u8 = 20;
+pub const FC_DROPPER: u8 = 21;
+pub const FC_DISPENSER: u8 = 22;
+pub const FC_FALLBACK: u8 = 31;
+
+const FC_BIT_COND: u64 = 1u64 << 24;
+const FC_BIT_REACTIVE: u64 = 1u64 << 25;
+const FC_BIT_B0: u64 = 1u64 << 14;
+const FC_BIT_B1: u64 = 1u64 << 15;
+
+#[inline(always)]
+const fn dir_to_u8(d: Dir) -> u8 {
+    match d {
+        Dir::North => 0,
+        Dir::East => 1,
+        Dir::South => 2,
+        Dir::West => 3,
+        Dir::Up => 4,
+        Dir::Down => 5,
+    }
+}
+
+#[inline(always)]
+const fn u8_to_dir(v: u8) -> Dir {
+    match v {
+        0 => Dir::North,
+        1 => Dir::East,
+        2 => Dir::South,
+        3 => Dir::West,
+        4 => Dir::Up,
+        _ => Dir::Down,
+    }
+}
+
+#[inline]
+pub fn is_reactive_target_block(b: &Block) -> bool {
+    match b {
+        Block::Tnt
+        | Block::Repeater { .. }
+        | Block::Comparator { .. }
+        | Block::Torch { .. }
+        | Block::Lamp { .. }
+        | Block::CopperBulb { .. }
+        | Block::Piston { .. }
+        | Block::Hopper { .. }
+        | Block::Dropper { .. }
+        | Block::Dispenser { .. }
+        | Block::Container {
+            kind: ContainerKind::Crafter,
+            ..
+        }
+        | Block::NoteBlock { .. }
+        | Block::Door { .. }
+        | Block::Trapdoor { .. }
+        | Block::FenceGate { .. }
+        | Block::Target { .. } => true,
+        Block::Custom { id, .. } => {
+            id.ends_with("_trapdoor")
+                || id.ends_with("_door")
+                || id.ends_with("_fence_gate")
+                || id.ends_with("copper_bulb")
+                || id.ends_with("_wall")
+                || id.ends_with("_leaves")
+                || id == "scaffolding"
+                || id == "bell"
+        }
+        _ => false,
+    }
+}
+
+/// Compact 8-byte `Copy` encoding of any `Block` for L1-resident `DenseGrid3D<FastCell>` lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FastCell(pub u64);
+
+impl FastCell {
+    pub const AIR: Self = Self(0);
+
+    #[inline(always)]
+    const fn pack(tag: u8, dir: u8, sig: u8, bools: u64, sub: u8, flags: u64) -> Self {
+        Self(
+            (tag as u64)
+                | ((dir as u64) << 6)
+                | ((sig as u64) << 10)
+                | bools
+                | ((sub as u64) << 18)
+                | flags,
+        )
+    }
+
+    #[inline(always)]
+    pub const fn dust(power: u8, dot: bool) -> Self {
+        Self::pack(FC_DUST, 0, power & 15, if dot { FC_BIT_B0 } else { 0 }, 0, 0)
+    }
+
+    #[inline]
+    pub fn from_block(blk: &Block, rules: VersionRules) -> Self {
+        let mut flags = 0u64;
+        if blk.is_conductor_in(rules) {
+            flags |= FC_BIT_COND;
+        }
+        if is_reactive_target_block(blk) {
+            flags |= FC_BIT_REACTIVE;
+        }
+        match blk {
+            Block::Air => Self::AIR,
+            Block::Solid { .. }
+            | Block::Glass
+            | Block::TopSlab
+            | Block::Glowstone
+            | Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::Slime
+            | Block::Honey
+            | Block::PistonHead { .. }
+            | Block::NoteBlock { .. }
+            | Block::Door { .. }
+            | Block::Trapdoor { .. }
+            | Block::FenceGate { .. }
+            | Block::Container { .. }
+            | Block::Falling { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, flags),
+            Block::Dust { power, dot } => {
+                Self::pack(FC_DUST, 0, *power & 15, if *dot { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
+            Block::Lever { attached, powered } => Self::pack(
+                FC_LEVER,
+                dir_to_u8(*attached),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Button { attached, powered, .. } => Self::pack(
+                FC_BUTTON,
+                dir_to_u8(*attached),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::RedstoneBlock => Self::pack(FC_RBLOCK, 0, 15, 0, 0, flags),
+            Block::Repeater {
+                facing,
+                delay,
+                powered,
+                locked,
+            } => Self::pack(
+                FC_REPEATER,
+                dir_to_u8(*facing),
+                *delay & 7,
+                (if *powered { FC_BIT_B0 } else { 0 }) | (if *locked { FC_BIT_B1 } else { 0 }),
+                0,
+                flags,
+            ),
+            Block::Comparator { facing, mode, output } => Self::pack(
+                FC_COMPARATOR,
+                dir_to_u8(*facing),
+                *output & 15,
+                if matches!(mode, ComparatorMode::Subtract) { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Torch { attached, lit } => Self::pack(
+                FC_TORCH,
+                dir_to_u8(*attached),
+                0,
+                if *lit { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Observer { facing, powered } => Self::pack(
+                FC_OBSERVER,
+                dir_to_u8(*facing),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Lamp { lit } => {
+                Self::pack(FC_LAMP, 0, 0, if *lit { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
+            Block::Target { power } => Self::pack(FC_TARGET, 0, *power & 15, 0, 0, flags),
+            Block::CopperBulb { lit, powered } => Self::pack(
+                FC_BULB,
+                0,
+                0,
+                (if *lit { FC_BIT_B0 } else { 0 }) | (if *powered { FC_BIT_B1 } else { 0 }),
+                0,
+                flags,
+            ),
+            Block::Piston {
+                sticky,
+                facing,
+                extended,
+            } => Self::pack(
+                FC_PISTON,
+                dir_to_u8(*facing),
+                0,
+                (if *sticky { FC_BIT_B0 } else { 0 }) | (if *extended { FC_BIT_B1 } else { 0 }),
+                0,
+                flags,
+            ),
+            Block::Rail { kind, powered, .. } => {
+                let sub = match kind {
+                    RailKind::Normal => 0,
+                    RailKind::Powered => 1,
+                    RailKind::Detector => 2,
+                    RailKind::Activator => 3,
+                };
+                Self::pack(FC_RAIL, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, sub, flags)
+            }
+            Block::PressurePlate { power, .. } => Self::pack(FC_PLATE, 0, *power & 15, 0, 0, flags),
+            Block::Tripwire { triggered } => {
+                Self::pack(FC_TRIPWIRE, 0, 0, if *triggered { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
+            Block::DaylightDetector { inverted, power } => Self::pack(
+                FC_DAYLIGHT,
+                0,
+                *power & 15,
+                if *inverted { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::SculkSensor {
+                calibrated,
+                facing,
+                power,
+                ..
+            } => Self::pack(
+                FC_SCULK,
+                dir_to_u8(*facing),
+                *power & 15,
+                if *calibrated { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Tnt => Self::pack(FC_TNT, 0, 0, 0, 0, flags),
+            Block::Hopper { facing, locked, .. } => Self::pack(
+                FC_HOPPER,
+                dir_to_u8(*facing),
+                0,
+                if *locked { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Dropper { facing, triggered, .. } => Self::pack(
+                FC_DROPPER,
+                dir_to_u8(*facing),
+                0,
+                if *triggered { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            Block::Dispenser { facing, triggered, .. } => Self::pack(
+                FC_DISPENSER,
+                dir_to_u8(*facing),
+                0,
+                if *triggered { FC_BIT_B0 } else { 0 },
+                0,
+                flags,
+            ),
+            _ => Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn tag(self) -> u8 {
+        (self.0 & 0x3F) as u8
+    }
+
+    #[inline(always)]
+    pub const fn dir(self) -> Dir {
+        u8_to_dir(((self.0 >> 6) & 0xF) as u8)
+    }
+
+    #[inline(always)]
+    pub const fn sig(self) -> u8 {
+        ((self.0 >> 10) & 0xF) as u8
+    }
+
+    #[inline(always)]
+    pub const fn b0(self) -> bool {
+        (self.0 & FC_BIT_B0) != 0
+    }
+
+    #[inline(always)]
+    pub const fn sub(self) -> u8 {
+        ((self.0 >> 18) & 0x3F) as u8
+    }
+
+    #[inline(always)]
+    pub const fn is_air(self) -> bool {
+        self.tag() == FC_AIR
+    }
+
+    #[inline(always)]
+    pub const fn is_conductor(self) -> bool {
+        (self.0 & FC_BIT_COND) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_reactive(self) -> bool {
+        (self.0 & FC_BIT_REACTIVE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_qc_block(self) -> bool {
+        matches!(self.tag(), FC_PISTON | FC_DROPPER | FC_DISPENSER)
+    }
+}
+
+/// Zero-hash L1-resident view of `blocks` backed by `DenseGrid3D<FastCell>` with transparent `BTreeMap` fallback.
+#[derive(Clone, Copy)]
+pub struct FastBlockView<'a> {
+    pub grid: &'a DenseGrid3D<FastCell>,
+    pub blocks: &'a BTreeMap<Pos, Block>,
+    pub grid_valid: bool,
+    pub rules: VersionRules,
+}
+
+impl<'a> FastBlockView<'a> {
+    #[inline(always)]
+    pub fn new(
+        grid: &'a DenseGrid3D<FastCell>,
+        blocks: &'a BTreeMap<Pos, Block>,
+        grid_valid: bool,
+        rules: VersionRules,
+    ) -> Self {
+        Self {
+            grid,
+            blocks,
+            grid_valid,
+            rules,
+        }
+    }
+
+    #[inline(always)]
+    pub fn cell(&self, pos: Pos) -> FastCell {
+        if self.grid_valid {
+            self.grid.get(pos).copied().unwrap_or(FastCell::AIR)
+        } else {
+            FastCell::from_block(get_block(self.blocks, pos), self.rules)
+        }
+    }
+}
 
 /// Compact CSR cached redstone dust topology graph (rebuilt ONLY on block placement/break/piston move!).
 /// Pre-indexes direction-filtered external emitters partitioned by weakly-connected dust component so
@@ -26,7 +456,13 @@ pub struct DustGraph {
     /// Reverse index: `emitter_pos -> (start, len)` into `emitter_comp_ids` (zero per-key heap allocs!).
     pub emitter_comp_ranges: FastMap<Pos, (u32, u32)>,
     pub emitter_comp_ids: Vec<u32>,
-    pub pointing_masks: FastMap<Pos, u8>,
+    pub pointing_masks: PointingCache,
+    /// Full 8-bit dust connection shape (`pointing_mask | (climb_mask << 4)`) for shape-only Observer detection.
+    pub prev_dust_shapes: FastMap<Pos, u8>,
+    pub last_shape_changed: Vec<Pos>,
+    /// Java 1.21.2+ `experimental_wire_order` arrival orientation per dust node (`0=N,1=E,2=S,3=W,0xFF=none`).
+    pub dust_orient: Vec<u8>,
+    pub pos_to_idx: FastMap<Pos, u32>,
     pub prev_powers: Vec<u8>,
     pub powers: Vec<u8>,
     pub buckets: [Vec<u32>; 16],
@@ -99,36 +535,71 @@ impl DustGraph {
         self.emitter_comp_ranges.clear();
         self.emitter_comp_ids.clear();
         self.pointing_masks.clear();
+        self.last_shape_changed.clear();
+        self.pos_to_idx.clear();
         self.prev_powers.clear();
+        let mut min_p = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+        let mut max_p = Pos::new(i32::MIN, i32::MIN, i32::MIN);
         for (&p, b) in blocks {
             if let Block::Dust { power, .. } = b {
                 self.positions.push(p);
                 self.prev_powers.push(*power);
+                min_p.x = min_p.x.min(p.x);
+                min_p.y = min_p.y.min(p.y);
+                min_p.z = min_p.z.min(p.z);
+                max_p.x = max_p.x.max(p.x);
+                max_p.y = max_p.y.max(p.y);
+                max_p.z = max_p.z.max(p.z);
             }
         }
         let n = self.positions.len();
         self.powers.resize(n, 0);
+        self.dust_orient.resize(n, 0xFF);
         if n == 0 {
             self.adj_offsets.push(0);
+            self.prev_dust_shapes.clear();
             return;
         }
-        let mut pos_to_idx: FastMap<Pos, u32> = fast_map_with_capacity(n);
+        self.pointing_masks.init_bounds(min_p, max_p);
+        self.pos_to_idx.reserve(n);
         for (i, &p) in self.positions.iter().enumerate() {
-            pos_to_idx.insert(p, i as u32);
+            self.pos_to_idx.insert(p, i as u32);
         }
+        let had_prev_shapes = !self.prev_dust_shapes.is_empty();
+        let mut new_shapes: FastMap<Pos, u8> = fast_map_with_capacity(n);
         let mut fwd: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut buf = [Pos::new(0, 0, 0); 12];
         for (dst_idx, &dst) in self.positions.iter().enumerate() {
             let cnt = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
             for &src in &buf[..cnt] {
-                if let Some(&src_idx) = pos_to_idx.get(&src) {
+                if let Some(&src_idx) = self.pos_to_idx.get(&src) {
                     fwd[src_idx as usize].push(dst_idx as u32);
                     undir[src_idx as usize].push(dst_idx as u32);
                     undir[dst_idx].push(src_idx);
                 }
             }
-            self.pointing_masks.insert(dst, dust_pointing_mask_v(blocks, dst, rules));
+            let pmask = dust_pointing_mask_v(blocks, dst, rules);
+            self.pointing_masks.insert(dst, pmask);
+            // Compute exact 8-bit shape (horizontal pointing + climb-up bitmask) for shape-only Observer detection!
+            let above_cuts = get_block(blocks, dst.offset(Dir::Up)).cuts_dust_in(rules);
+            let mut climb_mask = 0u8;
+            if !above_cuts {
+                for d in Dir::HORIZONTAL {
+                    if matches!(get_block(blocks, dst.offset(d).offset(Dir::Up)), Block::Dust { .. }) {
+                        climb_mask |= dir_bit(d);
+                    }
+                }
+            }
+            let full_shape = (pmask & 0x0F) | (climb_mask << 4);
+            if had_prev_shapes {
+                if let Some(&old_shape) = self.prev_dust_shapes.get(&dst) {
+                    if old_shape != full_shape {
+                        self.last_shape_changed.push(dst);
+                    }
+                }
+            }
+            new_shapes.insert(dst, full_shape);
             // Pre-index exact direction-filtered external emitter positions feeding dust cell `dst_idx`!
             let mut has_ext = false;
             for d in Dir::ALL {
@@ -218,23 +689,46 @@ impl DustGraph {
             self.emitter_comp_ids.extend(cids);
             self.emitter_comp_ranges.insert(epos, (start, len));
         }
+        self.prev_dust_shapes = new_shapes;
+    }
+
+    #[inline]
+    pub fn orient_at(&self, pos: Pos) -> Option<Dir> {
+        let idx = *self.pos_to_idx.get(&pos)? as usize;
+        let o = *self.dust_orient.get(idx)?;
+        if o < 4 { Some(u8_to_dir(o)) } else { None }
     }
 
     #[inline]
     pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules, out_changed: &mut Vec<Pos>) {
-        self.recompute_dirty(blocks, rules, &[], true, out_changed);
+        self.recompute_dirty_fast(blocks, None, false, rules, &[], true, out_changed, None);
     }
 
-    /// Incremental connected-component dust solver:
-    /// - When `force_all == false`, only recomputes dust components whose external emitters appear in `newly_changed`.
-    /// - Returns in O(1) with zero bucket/array work when no emitter in `newly_changed` feeds any dust component!
+    #[inline]
     pub fn recompute_dirty(
         &mut self,
         blocks: &mut BTreeMap<Pos, Block>,
-        _rules: VersionRules,
+        rules: VersionRules,
         newly_changed: &[Pos],
         force_all: bool,
         out_changed: &mut Vec<Pos>,
+    ) {
+        self.recompute_dirty_fast(blocks, None, false, rules, newly_changed, force_all, out_changed, None);
+    }
+
+    /// Incremental connected-component dust solver with L1 `FastCell` reads, Java 1.21.2+ orientation-relative
+    /// BFS order (`rules.experimental_wire_order`), and zero-cost `dirty_orig` tracking for O(K) `Timeline::step_delta`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn recompute_dirty_fast(
+        &mut self,
+        blocks: &mut BTreeMap<Pos, Block>,
+        mut fast_grid: Option<&mut DenseGrid3D<FastCell>>,
+        fast_grid_valid: bool,
+        rules: VersionRules,
+        newly_changed: &[Pos],
+        force_all: bool,
+        out_changed: &mut Vec<Pos>,
+        mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
     ) {
         let n = self.positions.len();
         if n == 0 {
@@ -272,7 +766,51 @@ impl DustGraph {
         }
 
         #[inline(always)]
-        fn eval_ext_source(blocks: &BTreeMap<Pos, Block>, src_pos: Pos, dir_arg: Dir, is_direct: bool) -> u8 {
+        fn eval_ext_source_fast(
+            blocks: &BTreeMap<Pos, Block>,
+            grid: Option<&DenseGrid3D<FastCell>>,
+            grid_valid: bool,
+            src_pos: Pos,
+            dir_arg: Dir,
+            is_direct: bool,
+            rules: VersionRules,
+        ) -> u8 {
+            if let (Some(g), true) = (grid, grid_valid) {
+                let c = g.get(src_pos).copied().unwrap_or(FastCell::AIR);
+                if c.tag() != FC_FALLBACK {
+                    if is_direct {
+                        return match c.tag() {
+                            FC_RBLOCK => 15,
+                            FC_TORCH | FC_LEVER | FC_BUTTON | FC_TRIPWIRE if c.b0() => 15,
+                            FC_PLATE | FC_DAYLIGHT | FC_TARGET => c.sig(),
+                            FC_SCULK => {
+                                if c.b0() && c.dir().opposite() == dir_arg.opposite() {
+                                    0
+                                } else {
+                                    c.sig()
+                                }
+                            }
+                            FC_REPEATER if c.b0() && c.dir() == dir_arg.opposite() => 15,
+                            FC_COMPARATOR if c.dir() == dir_arg.opposite() => c.sig(),
+                            FC_OBSERVER if c.b0() && c.dir().opposite() == dir_arg.opposite() => 15,
+                            FC_RAIL if c.sub() == 2 && c.b0() => 15,
+                            _ => 0,
+                        };
+                    } else {
+                        return match c.tag() {
+                            FC_REPEATER if c.b0() && c.dir() == dir_arg => 15,
+                            FC_COMPARATOR if c.dir() == dir_arg => c.sig(),
+                            FC_OBSERVER if c.b0() && c.dir().opposite() == dir_arg => 15,
+                            FC_TORCH if c.b0() && dir_arg == Dir::Up => 15,
+                            FC_LEVER | FC_BUTTON if c.b0() && c.dir() == dir_arg => 15,
+                            FC_PLATE if dir_arg == Dir::Down => c.sig(),
+                            FC_RAIL if c.sub() == 2 && c.b0() && dir_arg == Dir::Down => 15,
+                            _ => 0,
+                        };
+                    }
+                }
+            }
+            let _ = rules;
             if is_direct {
                 match get_block(blocks, src_pos) {
                     Block::RedstoneBlock => 15,
@@ -346,99 +884,210 @@ impl DustGraph {
             }
         }
 
-        if force_all {
-            self.powers.fill(0);
-            for &(idx_u32, src_pos, dir_arg, is_direct) in &self.ext_sources {
-                let i = idx_u32 as usize;
-                if self.powers[i] == 15 {
-                    continue;
+        let exp_order = rules.experimental_wire_order;
+        {
+            let grid_ref: Option<&DenseGrid3D<FastCell>> = fast_grid.as_deref();
+            if force_all {
+                self.powers.fill(0);
+                if exp_order {
+                    self.dust_orient.fill(0xFF);
                 }
-                let p = eval_ext_source(blocks, src_pos, dir_arg, is_direct);
-                if p > self.powers[i] {
-                    self.powers[i] = p;
-                }
-            }
-            for &idx_u32 in &self.ext_dust_indices {
-                let ext = self.powers[idx_u32 as usize];
-                if ext > 0 {
-                    self.buckets[ext as usize].push(idx_u32);
-                }
-            }
-        } else {
-            for &cid in &self.touched_comp_list {
-                let cu = cid as usize;
-                let ds = self.comp_dust_offsets[cu] as usize;
-                let de = self.comp_dust_offsets[cu + 1] as usize;
-                for &d_u32 in &self.comp_dust_nodes[ds..de] {
-                    self.powers[d_u32 as usize] = 0;
-                }
-                let es = self.comp_ext_offsets[cu] as usize;
-                let ee = self.comp_ext_offsets[cu + 1] as usize;
-                for &(idx_u32, src_pos, dir_arg, is_direct) in &self.comp_ext_sources[es..ee] {
+                for &(idx_u32, src_pos, dir_arg, is_direct) in &self.ext_sources {
                     let i = idx_u32 as usize;
                     if self.powers[i] == 15 {
                         continue;
                     }
-                    let p = eval_ext_source(blocks, src_pos, dir_arg, is_direct);
+                    let p = eval_ext_source_fast(blocks, grid_ref, fast_grid_valid, src_pos, dir_arg, is_direct, rules);
                     if p > self.powers[i] {
                         self.powers[i] = p;
+                        if exp_order {
+                            let d = if is_direct { dir_arg.opposite() } else { dir_arg };
+                            if d.is_horizontal() {
+                                self.dust_orient[i] = dir_to_u8(d);
+                            }
+                        }
                     }
                 }
-                for &d_u32 in &self.comp_dust_nodes[ds..de] {
-                    let ext = self.powers[d_u32 as usize];
+                for &idx_u32 in &self.ext_dust_indices {
+                    let ext = self.powers[idx_u32 as usize];
                     if ext > 0 {
-                        self.buckets[ext as usize].push(d_u32);
+                        self.buckets[ext as usize].push(idx_u32);
+                    }
+                }
+            } else {
+                for &cid in &self.touched_comp_list {
+                    let cu = cid as usize;
+                    let ds = self.comp_dust_offsets[cu] as usize;
+                    let de = self.comp_dust_offsets[cu + 1] as usize;
+                    for &d_u32 in &self.comp_dust_nodes[ds..de] {
+                        self.powers[d_u32 as usize] = 0;
+                        if exp_order {
+                            self.dust_orient[d_u32 as usize] = 0xFF;
+                        }
+                    }
+                    let es = self.comp_ext_offsets[cu] as usize;
+                    let ee = self.comp_ext_offsets[cu + 1] as usize;
+                    for &(idx_u32, src_pos, dir_arg, is_direct) in &self.comp_ext_sources[es..ee] {
+                        let i = idx_u32 as usize;
+                        if self.powers[i] == 15 {
+                            continue;
+                        }
+                        let p = eval_ext_source_fast(blocks, grid_ref, fast_grid_valid, src_pos, dir_arg, is_direct, rules);
+                        if p > self.powers[i] {
+                            self.powers[i] = p;
+                            if exp_order {
+                                let d = if is_direct { dir_arg.opposite() } else { dir_arg };
+                                if d.is_horizontal() {
+                                    self.dust_orient[i] = dir_to_u8(d);
+                                }
+                            }
+                        }
+                    }
+                    for &d_u32 in &self.comp_dust_nodes[ds..de] {
+                        let ext = self.powers[d_u32 as usize];
+                        if ext > 0 {
+                            self.buckets[ext as usize].push(d_u32);
+                        }
                     }
                 }
             }
         }
 
-        for level in (2..=15).rev() {
-            let mut idx = 0;
-            while idx < self.buckets[level].len() {
-                let u = self.buckets[level][idx] as usize;
-                idx += 1;
-                if self.powers[u] != level as u8 {
-                    continue;
+        if exp_order {
+            // Mojang 1.21.2+ `ExperimentalRedstoneWireEvaluator`: orientation-relative (front -> left -> right -> back) BFS!
+            #[inline]
+            fn horiz_dir_between(a: Pos, b: Pos) -> u8 {
+                let dx = b.x - a.x;
+                let dz = b.z - a.z;
+                if dz < 0 { 0 } else if dx > 0 { 1 } else if dz > 0 { 2 } else if dx < 0 { 3 } else { 0xFF }
+            }
+            #[inline]
+            fn exp_rel_rank(front: u8, step_dir: u8, dy: i32) -> u8 {
+                if step_dir >= 4 {
+                    return if dy > 0 { 4 } else { 5 };
                 }
-                let start = self.adj_offsets[u] as usize;
-                let end = self.adj_offsets[u + 1] as usize;
-                let next_lvl = (level - 1) as u8;
-                for &v_u32 in &self.adj_targets[start..end] {
-                    let v = v_u32 as usize;
-                    if next_lvl > self.powers[v] {
-                        self.powers[v] = next_lvl;
-                        self.buckets[next_lvl as usize].push(v_u32);
+                let f = if front < 4 { front } else { 0 };
+                let left = (f + 3) & 3;
+                let right = (f + 1) & 3;
+                let rank = if step_dir == f {
+                    0
+                } else if step_dir == left {
+                    1
+                } else if step_dir == right {
+                    2
+                } else {
+                    3
+                };
+                rank * 3 + if dy == 0 { 0 } else if dy > 0 { 1 } else { 2 }
+            }
+            for level in (2..=15).rev() {
+                let mut idx = 0;
+                while idx < self.buckets[level].len() {
+                    let u = self.buckets[level][idx] as usize;
+                    idx += 1;
+                    if self.powers[u] != level as u8 {
+                        continue;
+                    }
+                    let upos = self.positions[u];
+                    let front = self.dust_orient[u];
+                    let start = self.adj_offsets[u] as usize;
+                    let end = self.adj_offsets[u + 1] as usize;
+                    let next_lvl = (level - 1) as u8;
+                    let mut nbrs: [(u8, u32, u8); 12] = [(255, 0, 0xFF); 12];
+                    let mut ncnt = 0usize;
+                    for &v_u32 in &self.adj_targets[start..end] {
+                        let v = v_u32 as usize;
+                        if next_lvl > self.powers[v] {
+                            let vpos = self.positions[v];
+                            let sd = horiz_dir_between(upos, vpos);
+                            let rk = exp_rel_rank(front, sd, vpos.y - upos.y);
+                            if ncnt < 12 {
+                                nbrs[ncnt] = (rk, v_u32, sd);
+                                ncnt += 1;
+                            }
+                        }
+                    }
+                    nbrs[..ncnt].sort_unstable_by_key(|&(rk, _, _)| rk);
+                    for &(_, v_u32, sd) in &nbrs[..ncnt] {
+                        let v = v_u32 as usize;
+                        if next_lvl > self.powers[v] {
+                            self.powers[v] = next_lvl;
+                            self.dust_orient[v] = sd;
+                            self.buckets[next_lvl as usize].push(v_u32);
+                        }
+                    }
+                }
+            }
+        } else {
+            for level in (2..=15).rev() {
+                let mut idx = 0;
+                while idx < self.buckets[level].len() {
+                    let u = self.buckets[level][idx] as usize;
+                    idx += 1;
+                    if self.powers[u] != level as u8 {
+                        continue;
+                    }
+                    let start = self.adj_offsets[u] as usize;
+                    let end = self.adj_offsets[u + 1] as usize;
+                    let next_lvl = (level - 1) as u8;
+                    for &v_u32 in &self.adj_targets[start..end] {
+                        let v = v_u32 as usize;
+                        if next_lvl > self.powers[v] {
+                            self.powers[v] = next_lvl;
+                            self.buckets[next_lvl as usize].push(v_u32);
+                        }
                     }
                 }
             }
         }
 
         // Emit changed dust in propagation order (high power -> low power along BFS buckets, then unpowered)!
+        #[inline(always)]
+        fn write_dust_power(
+            blocks: &mut BTreeMap<Pos, Block>,
+            fast_grid: &mut Option<&mut DenseGrid3D<FastCell>>,
+            dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+            p: Pos,
+            old_p: u8,
+            target_p: u8,
+            out_changed: &mut Vec<Pos>,
+        ) {
+            if let Some(Block::Dust { power, dot }) = blocks.get_mut(&p) {
+                let d_flag = *dot;
+                if let Some(dmap) = dirty_orig.as_deref_mut() {
+                    dmap.entry(p).or_insert(Some(Block::Dust {
+                        power: old_p,
+                        dot: d_flag,
+                    }));
+                }
+                *power = target_p;
+                if let Some(g) = fast_grid.as_deref_mut() {
+                    g.set_if_in_bounds(p, FastCell::dust(target_p, d_flag));
+                }
+                out_changed.push(p);
+            }
+        }
+
         for level in (1..=15).rev() {
             for &idx_u32 in &self.buckets[level] {
                 let i = idx_u32 as usize;
                 let target_p = self.powers[i];
-                if target_p == level as u8 && target_p != self.prev_powers[i] {
+                let old_p = self.prev_powers[i];
+                if target_p == level as u8 && target_p != old_p {
                     let p = self.positions[i];
                     self.prev_powers[i] = target_p;
-                    if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
-                        *power = target_p;
-                        out_changed.push(p);
-                    }
+                    write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
                 }
             }
         }
         if force_all {
             for i in 0..n {
                 let target_p = self.powers[i];
-                if target_p != self.prev_powers[i] {
+                let old_p = self.prev_powers[i];
+                if target_p != old_p {
                     let p = self.positions[i];
                     self.prev_powers[i] = target_p;
-                    if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
-                        *power = target_p;
-                        out_changed.push(p);
-                    }
+                    write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
                 }
             }
         } else {
@@ -449,13 +1098,11 @@ impl DustGraph {
                 for &d_u32 in &self.comp_dust_nodes[ds..de] {
                     let i = d_u32 as usize;
                     let target_p = self.powers[i];
-                    if target_p != self.prev_powers[i] {
+                    let old_p = self.prev_powers[i];
+                    if target_p != old_p {
                         let p = self.positions[i];
                         self.prev_powers[i] = target_p;
-                        if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
-                            *power = target_p;
-                            out_changed.push(p);
-                        }
+                        write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
                     }
                 }
             }
@@ -710,7 +1357,7 @@ pub fn weak_power_of_block_cached(
     blocks: &BTreeMap<Pos, Block>,
     pos: Pos,
     rules: VersionRules,
-    dust_masks: &FastMap<Pos, u8>,
+    dust_masks: &PointingCache,
 ) -> u8 {
     if !get_block(blocks, pos).is_conductor_in(rules) {
         return 0;
@@ -728,7 +1375,6 @@ pub fn weak_power_of_block_cached(
             if *power > best {
                 let mask = dust_masks
                     .get(&npos)
-                    .copied()
                     .unwrap_or_else(|| dust_pointing_mask_v(blocks, npos, rules));
                 if (mask & dir_bit(d.opposite())) != 0 {
                     best = *power;
@@ -744,7 +1390,7 @@ pub fn component_power_cached(
     pos: Pos,
     skip_dir: Option<Dir>,
     rules: VersionRules,
-    dust_masks: &FastMap<Pos, u8>,
+    dust_masks: &PointingCache,
 ) -> u8 {
     let mut best = 0u8;
     for d in Dir::ALL {
@@ -759,7 +1405,6 @@ pub fn component_power_cached(
                 } else if d.is_horizontal() && *power > best {
                     let mask = dust_masks
                         .get(&npos)
-                        .copied()
                         .unwrap_or_else(|| dust_pointing_mask_v(blocks, npos, rules));
                     if (mask & dir_bit(d.opposite())) != 0 {
                         *power
@@ -789,7 +1434,7 @@ pub fn torch_support_powered_cached(
     pos: Pos,
     attached: Dir,
     rules: VersionRules,
-    dust_masks: &FastMap<Pos, u8>,
+    dust_masks: &PointingCache,
 ) -> bool {
     let support_pos = pos.offset(attached);
     let support_blk = get_block(blocks, support_pos);
@@ -810,7 +1455,7 @@ pub fn diode_rear_signal_cached(
     pos: Pos,
     facing: Dir,
     rules: VersionRules,
-    dust_masks: &FastMap<Pos, u8>,
+    dust_masks: &PointingCache,
 ) -> u8 {
     let rear_pos = pos.offset(facing.opposite());
     match get_block(blocks, rear_pos) {
@@ -819,6 +1464,237 @@ pub fn diode_rear_signal_cached(
         b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, rear_pos, rules, dust_masks),
         _ => diode_rear_signal_v(blocks, pos, facing, rules),
     }
+}
+
+// --- L1-resident `FastBlockView` power queries (zero BTreeMap lookups on built-in blocks!) ---
+
+#[inline(always)]
+pub fn emitted_strong_power_fast(view: FastBlockView<'_>, src: Pos, toward: Dir) -> u8 {
+    let c = view.cell(src);
+    match c.tag() {
+        FC_AIR | FC_STATIC | FC_DUST | FC_RBLOCK | FC_LAMP | FC_TARGET | FC_BULB | FC_PISTON
+        | FC_TRIPWIRE | FC_DAYLIGHT | FC_SCULK | FC_TNT | FC_HOPPER | FC_DROPPER | FC_DISPENSER => 0,
+        FC_REPEATER if c.b0() && c.dir() == toward => 15,
+        FC_COMPARATOR if c.dir() == toward => c.sig(),
+        FC_OBSERVER if c.b0() && c.dir().opposite() == toward => 15,
+        FC_TORCH if c.b0() && toward == Dir::Up => 15,
+        FC_LEVER | FC_BUTTON if c.b0() && c.dir() == toward => 15,
+        FC_PLATE if toward == Dir::Down => c.sig(),
+        FC_RAIL if c.sub() == 2 && c.b0() && toward == Dir::Down => 15,
+        FC_FALLBACK => emitted_strong_power(view.blocks, src, toward),
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn strong_power_of_block_fast(view: FastBlockView<'_>, pos: Pos) -> u8 {
+    if !view.cell(pos).is_conductor() {
+        return 0;
+    }
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        let p = emitted_strong_power_fast(view, pos.offset(d), d.opposite());
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+pub fn weak_power_of_block_fast(
+    view: FastBlockView<'_>,
+    pos: Pos,
+    dust_masks: &PointingCache,
+) -> u8 {
+    if !view.cell(pos).is_conductor() {
+        return 0;
+    }
+    let mut best = strong_power_of_block_fast(view, pos);
+    if best == 15 {
+        return 15;
+    }
+    let up_c = view.cell(pos.offset(Dir::Up));
+    if up_c.tag() == FC_DUST {
+        best = best.max(up_c.sig());
+    }
+    for d in Dir::HORIZONTAL {
+        let npos = pos.offset(d);
+        let nc = view.cell(npos);
+        if nc.tag() == FC_DUST {
+            let power = nc.sig();
+            if power > best {
+                let mask = dust_masks
+                    .get(&npos)
+                    .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
+                if (mask & dir_bit(d.opposite())) != 0 {
+                    best = power;
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+pub fn component_power_fast(
+    view: FastBlockView<'_>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    dust_masks: &PointingCache,
+) -> u8 {
+    let mut best = 0u8;
+    for d in Dir::ALL {
+        if Some(d) == skip_dir {
+            continue;
+        }
+        let npos = pos.offset(d);
+        let nc = view.cell(npos);
+        let p = match nc.tag() {
+            FC_AIR => 0,
+            FC_DUST => {
+                let power = nc.sig();
+                if d == Dir::Up {
+                    power
+                } else if d.is_horizontal() && power > best {
+                    let mask = dust_masks
+                        .get(&npos)
+                        .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
+                    if (mask & dir_bit(d.opposite())) != 0 { power } else { 0 }
+                } else {
+                    0
+                }
+            }
+            FC_RBLOCK => 15,
+            FC_TORCH if nc.b0() => if nc.dir() == d.opposite() { 0 } else { 15 },
+            FC_LEVER | FC_BUTTON | FC_TRIPWIRE if nc.b0() => 15,
+            FC_PLATE | FC_DAYLIGHT => nc.sig(),
+            FC_SCULK => {
+                if nc.b0() && nc.dir().opposite() == d.opposite() { 0 } else { nc.sig() }
+            }
+            FC_REPEATER if nc.b0() && nc.dir() == d.opposite() => 15,
+            FC_COMPARATOR if nc.dir() == d.opposite() => nc.sig(),
+            FC_OBSERVER if nc.b0() && nc.dir().opposite() == d.opposite() => 15,
+            FC_RAIL if nc.sub() == 2 && nc.b0() => 15,
+            FC_TARGET => nc.sig().max(weak_power_of_block_fast(view, npos, dust_masks)),
+            FC_FALLBACK => {
+                if nc.is_conductor() {
+                    weak_power_of_block_fast(view, npos, dust_masks)
+                } else {
+                    power_from_neighbor_to_component_v(view.blocks, pos, d, view.rules)
+                }
+            }
+            _ => {
+                if nc.is_conductor() {
+                    weak_power_of_block_fast(view, npos, dust_masks)
+                } else {
+                    0
+                }
+            }
+        };
+        if p > best {
+            best = p;
+            if best == 15 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+pub fn is_powered_with_qc_fast(
+    view: FastBlockView<'_>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    dust_masks: &PointingCache,
+) -> bool {
+    if component_power_fast(view, pos, skip_dir, dust_masks) > 0 {
+        return true;
+    }
+    if !view.rules.quasi_connectivity {
+        return false;
+    }
+    component_power_fast(view, pos.offset(Dir::Up), Some(Dir::Down), dust_masks) > 0
+}
+
+#[inline]
+pub fn torch_support_powered_fast(
+    view: FastBlockView<'_>,
+    pos: Pos,
+    attached: Dir,
+    dust_masks: &PointingCache,
+) -> bool {
+    let support_pos = pos.offset(attached);
+    let sc = view.cell(support_pos);
+    match sc.tag() {
+        FC_RBLOCK => true,
+        FC_TARGET => sc.sig() > 0 || weak_power_of_block_fast(view, support_pos, dust_masks) > 0,
+        FC_OBSERVER if sc.b0() && sc.dir() == attached => true,
+        FC_PISTON if view.rules.soft_inversion_piston_torch => {
+            component_power_fast(view, support_pos, Some(sc.dir()), dust_masks) > 0
+        }
+        _ if sc.is_conductor() => weak_power_of_block_fast(view, support_pos, dust_masks) > 0,
+        _ => false,
+    }
+}
+
+#[inline]
+pub fn diode_rear_signal_fast(
+    view: FastBlockView<'_>,
+    pos: Pos,
+    facing: Dir,
+    dust_masks: &PointingCache,
+) -> u8 {
+    let rear_pos = pos.offset(facing.opposite());
+    let rc = view.cell(rear_pos);
+    match rc.tag() {
+        FC_AIR => 0,
+        FC_DUST | FC_PLATE | FC_DAYLIGHT => rc.sig(),
+        FC_RBLOCK => 15,
+        FC_TORCH | FC_LEVER | FC_BUTTON | FC_TRIPWIRE if rc.b0() => 15,
+        FC_SCULK => {
+            if rc.b0() && rc.dir().opposite() == facing { 0 } else { rc.sig() }
+        }
+        FC_REPEATER if rc.b0() && rc.dir() == facing => 15,
+        FC_COMPARATOR if rc.dir() == facing => rc.sig(),
+        FC_OBSERVER if rc.b0() && rc.dir().opposite() == facing => 15,
+        FC_RAIL if rc.sub() == 2 && rc.b0() => 15,
+        FC_TARGET => rc.sig().max(weak_power_of_block_fast(view, rear_pos, dust_masks)),
+        FC_FALLBACK => {
+            if rc.is_conductor() {
+                weak_power_of_block_fast(view, rear_pos, dust_masks)
+            } else {
+                diode_rear_signal_v(view.blocks, pos, facing, view.rules)
+            }
+        }
+        _ => {
+            if rc.is_conductor() {
+                weak_power_of_block_fast(view, rear_pos, dust_masks)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn repeater_is_locked_fast(view: FastBlockView<'_>, pos: Pos, facing: Dir) -> bool {
+    if !view.rules.repeater_locking {
+        return false;
+    }
+    for side_dir in [facing.rotate_ccw(), facing.rotate_cw()] {
+        let sc = view.cell(pos.offset(side_dir));
+        match sc.tag() {
+            FC_REPEATER if sc.b0() && sc.dir() == side_dir.opposite() => return true,
+            FC_COMPARATOR if sc.dir() == side_dir.opposite() && sc.sig() > 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn weak_power_of_block(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> u8 {
@@ -1086,7 +1962,7 @@ pub fn is_powered_with_qc_cached(
     pos: Pos,
     skip_dir: Option<Dir>,
     rules: VersionRules,
-    pointing_masks: &FastMap<Pos, u8>,
+    pointing_masks: &PointingCache,
 ) -> bool {
     if component_power_cached(blocks, pos, skip_dir, rules, pointing_masks) > 0 {
         return true;
@@ -1554,19 +2430,234 @@ pub fn recompute_all_rails_ordered_v(
     recompute_all_rails_ordered_cached_v(blocks, rules, trigger_sources, &rail_positions, None)
 }
 
-/// Fast cached-rail + FastSet variant avoiding O(world) `blocks.iter()` and SipHash allocations!
+/// Fast cached-rail solver with zero-allocation stack `u64` bitmasks for `<= 64` rails!
 pub fn recompute_all_rails_ordered_cached_v(
     blocks: &mut BTreeMap<Pos, Block>,
     rules: VersionRules,
     trigger_sources: &[Pos],
     rail_positions: &[(Pos, RailKind, RailAxis)],
-    pointing_masks: Option<&FastMap<Pos, u8>>,
+    pointing_masks: Option<&PointingCache>,
+) -> Vec<Pos> {
+    recompute_all_rails_ordered_fast_v(
+        blocks,
+        None,
+        false,
+        rules,
+        trigger_sources,
+        rail_positions,
+        pointing_masks,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recompute_all_rails_ordered_fast_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    mut fast_grid: Option<&mut DenseGrid3D<FastCell>>,
+    fast_grid_valid: bool,
+    rules: VersionRules,
+    trigger_sources: &[Pos],
+    rail_positions: &[(Pos, RailKind, RailAxis)],
+    pointing_masks: Option<&PointingCache>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> Vec<Pos> {
     if rail_positions.is_empty() {
         return Vec::new();
     }
 
     let n_rails = rail_positions.len();
+
+    // Fast path: <= 64 powered/activator rails -> 100% stack `u64` bitmasks, ZERO heap allocations!
+    if n_rails <= 64 {
+        let mut direct_mask = 0u64;
+        for (i, &(p, _, _)) in rail_positions.iter().enumerate() {
+            let pw = match (fast_grid.as_deref(), fast_grid_valid, pointing_masks) {
+                (Some(g), true, Some(pm)) => {
+                    component_power_fast(FastBlockView::new(g, blocks, true, rules), p, None, pm)
+                }
+                (_, _, Some(pm)) => component_power_cached(blocks, p, None, rules, pm),
+                _ => component_power_v(blocks, p, None, rules),
+            };
+            if pw > 0 {
+                direct_mask |= 1u64 << i;
+            }
+        }
+
+        let mut final_mask = direct_mask;
+        let find_rail_idx = |cand: Pos, kind: RailKind, axis: RailAxis| -> Option<usize> {
+            for (j, &(rp, rk, ra)) in rail_positions.iter().enumerate() {
+                if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
+                    return Some(j);
+                }
+            }
+            None
+        };
+
+        let mut dm = direct_mask;
+        while dm != 0 {
+            let i = dm.trailing_zeros() as usize;
+            dm &= dm - 1;
+            let (start, kind, axis) = rail_positions[i];
+            for dir in axis.dirs() {
+                let mut cur = start;
+                for _step in 1..=8 {
+                    let base_next = cur.offset(dir);
+                    let mut found: Option<(usize, Pos)> = None;
+                    for dy in [0, 1, -1] {
+                        let cand = base_next.add(0, dy, 0);
+                        if let Some(j) = find_rail_idx(cand, kind, axis) {
+                            found = Some((j, cand));
+                            break;
+                        }
+                    }
+                    if let Some((j, next_p)) = found {
+                        final_mask |= 1u64 << j;
+                        cur = next_p;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut changed_mask = 0u64;
+        let mut changed_count = 0usize;
+        let mut single_pos = Pos::new(0, 0, 0);
+        for (i, &(p, kind, axis)) in rail_positions.iter().enumerate() {
+            let want = ((final_mask >> i) & 1) != 0;
+            if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
+                if *powered != want {
+                    if let Some(dmap) = dirty_orig.as_deref_mut() {
+                        dmap.entry(p).or_insert(Some(Block::Rail {
+                            kind,
+                            axis,
+                            powered: *powered,
+                        }));
+                    }
+                    *powered = want;
+                    if let Some(g) = fast_grid.as_deref_mut() {
+                        g.set_if_in_bounds(
+                            p,
+                            FastCell::from_block(&Block::Rail { kind, axis, powered: want }, rules),
+                        );
+                    }
+                    changed_mask |= 1u64 << i;
+                    changed_count += 1;
+                    single_pos = p;
+                }
+            }
+        }
+        if changed_count == 0 {
+            return Vec::new();
+        }
+        if changed_count == 1 {
+            return vec![single_pos];
+        }
+
+        let mut ordered = Vec::with_capacity(changed_count);
+        let mut visited_mask = 0u64;
+        let mut queue = [0usize; 64];
+        let mut qh = 0usize;
+        let mut qt = 0usize;
+
+        let find_changed = |pos: Pos| -> Option<usize> {
+            let mut cm = changed_mask;
+            while cm != 0 {
+                let idx = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if rail_positions[idx].0 == pos {
+                    return Some(idx);
+                }
+            }
+            None
+        };
+
+        let is_cond = |pos: Pos| -> bool {
+            if let (Some(g), true) = (fast_grid.as_deref(), fast_grid_valid) {
+                g.get(pos).copied().unwrap_or(FastCell::AIR).is_conductor()
+            } else {
+                get_block(blocks, pos).is_conductor_in(rules)
+            }
+        };
+
+        for &src in trigger_sources {
+            if let Some(idx) = find_changed(src) {
+                if (visited_mask & (1u64 << idx)) == 0 {
+                    visited_mask |= 1u64 << idx;
+                    queue[qt] = idx;
+                    qt += 1;
+                }
+            }
+            for d in Dir::UPDATE_ORDER {
+                let n1 = src.offset(d);
+                if let Some(idx) = find_changed(n1) {
+                    if (visited_mask & (1u64 << idx)) == 0 {
+                        visited_mask |= 1u64 << idx;
+                        queue[qt] = idx;
+                        qt += 1;
+                    }
+                }
+                if is_cond(n1) {
+                    for d2 in Dir::UPDATE_ORDER {
+                        let n2 = n1.offset(d2);
+                        if let Some(idx) = find_changed(n2) {
+                            if (visited_mask & (1u64 << idx)) == 0 {
+                                visited_mask |= 1u64 << idx;
+                                queue[qt] = idx;
+                                qt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dm2 = changed_mask & direct_mask & !visited_mask;
+        while dm2 != 0 {
+            let idx = dm2.trailing_zeros() as usize;
+            dm2 &= dm2 - 1;
+            visited_mask |= 1u64 << idx;
+            queue[qt] = idx;
+            qt += 1;
+        }
+
+        loop {
+            while qh < qt {
+                let cur_idx = queue[qh];
+                qh += 1;
+                let (cur, kind, axis) = rail_positions[cur_idx];
+                ordered.push(cur);
+                for dir in axis.dirs() {
+                    let base = cur.offset(dir);
+                    for dy in [0, 1, -1] {
+                        let cand = base.add(0, dy, 0);
+                        let mut rem = changed_mask & !visited_mask;
+                        while rem != 0 {
+                            let j = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            let (rp, rk, ra) = rail_positions[j];
+                            if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
+                                visited_mask |= 1u64 << j;
+                                queue[qt] = j;
+                                qt += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let rem = changed_mask & !visited_mask;
+            if rem == 0 {
+                break;
+            }
+            let idx = rem.trailing_zeros() as usize;
+            visited_mask |= 1u64 << idx;
+            queue[qt] = idx;
+            qt += 1;
+        }
+        return ordered;
+    }
+
     let mut direct_powered: FastSet<Pos> = fast_set_with_capacity(n_rails);
     for &(p, _, _) in rail_positions {
         let pw = if let Some(pm) = pointing_masks {
@@ -1619,7 +2710,20 @@ pub fn recompute_all_rails_ordered_cached_v(
         let want = final_powered.contains(&p);
         if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
             if *powered != want {
+                if let Some(dmap) = dirty_orig.as_deref_mut() {
+                    dmap.entry(p).or_insert(Some(Block::Rail {
+                        kind,
+                        axis,
+                        powered: *powered,
+                    }));
+                }
                 *powered = want;
+                if let Some(g) = fast_grid.as_deref_mut() {
+                    g.set_if_in_bounds(
+                        p,
+                        FastCell::from_block(&Block::Rail { kind, axis, powered: want }, rules),
+                    );
+                }
                 changed_meta.insert(p, (kind, axis));
                 changed_keys.push(p);
             }
@@ -1692,6 +2796,101 @@ pub fn recompute_all_rails_ordered_cached_v(
         }
     }
     ordered
+}
+
+/// Mojang `RailState.place` T-junction Normal rail shape switching:
+/// Given a Normal rail with >= 3 horizontal rail neighbors, flips between its unpowered
+/// (S-E-W-N priority) and powered (N-E-W-S reverse priority) curved `RailAxis` when redstone power toggles!
+#[allow(clippy::too_many_arguments)]
+pub fn recompute_t_junction_rails_fast_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    mut fast_grid: Option<&mut DenseGrid3D<FastCell>>,
+    fast_grid_valid: bool,
+    rules: VersionRules,
+    t_junctions: &[(Pos, RailAxis, RailAxis)],
+    pointing_masks: &PointingCache,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Vec<Pos> {
+    if t_junctions.is_empty() {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for &(pos, unpow_axis, pow_axis) in t_junctions {
+        let want_pow = if let (Some(g), true) = (fast_grid.as_deref(), fast_grid_valid) {
+            component_power_fast(FastBlockView::new(g, blocks, true, rules), pos, None, pointing_masks) > 0
+        } else {
+            component_power_cached(blocks, pos, None, rules, pointing_masks) > 0
+        };
+        let want_axis = if want_pow { pow_axis } else { unpow_axis };
+        if let Some(Block::Rail {
+            kind: RailKind::Normal,
+            axis,
+            powered,
+        }) = blocks.get_mut(&pos)
+        {
+            if *axis != want_axis || *powered != want_pow {
+                if let Some(dmap) = dirty_orig.as_deref_mut() {
+                    dmap.entry(pos).or_insert(Some(Block::Rail {
+                        kind: RailKind::Normal,
+                        axis: *axis,
+                        powered: *powered,
+                    }));
+                }
+                *axis = want_axis;
+                *powered = want_pow;
+                if let Some(g) = fast_grid.as_deref_mut() {
+                    g.set_if_in_bounds(
+                        pos,
+                        FastCell::from_block(
+                            &Block::Rail {
+                                kind: RailKind::Normal,
+                                axis: want_axis,
+                                powered: want_pow,
+                            },
+                            rules,
+                        ),
+                    );
+                }
+                changed.push(pos);
+            }
+        }
+    }
+    changed
+}
+
+/// Detect `(unpowered_curve, powered_curve)` for a Normal rail at `pos` if it forms a T-junction (>= 3 rail neighbors).
+pub fn detect_t_junction_axes(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<(RailAxis, RailAxis)> {
+    let has_rail = |d: Dir| -> bool {
+        let base = pos.offset(d);
+        [-1, 0, 1].iter().any(|&dy| matches!(get_block(blocks, base.add(0, dy, 0)), Block::Rail { .. }))
+    };
+    let n = has_rail(Dir::North);
+    let e = has_rail(Dir::East);
+    let s = has_rail(Dir::South);
+    let w = has_rail(Dir::West);
+    let cnt = (n as u8) + (e as u8) + (s as u8) + (w as u8);
+    if cnt < 3 {
+        return None;
+    }
+    let unpow = if s && e {
+        RailAxis::SouthEast
+    } else if s && w {
+        RailAxis::SouthWest
+    } else if n && w {
+        RailAxis::NorthWest
+    } else {
+        RailAxis::NorthEast
+    };
+    let pow = if n && e {
+        RailAxis::NorthEast
+    } else if n && w {
+        RailAxis::NorthWest
+    } else if s && w {
+        RailAxis::SouthWest
+    } else {
+        RailAxis::SouthEast
+    };
+    if unpow != pow { Some((unpow, pow)) } else { None }
 }
 
 #[derive(Debug, Clone)]
