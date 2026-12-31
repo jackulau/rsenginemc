@@ -289,6 +289,7 @@ const state = {
   timelineId: null,
   tlState: null,
   blockByPos: new Map(),
+  _blocksDirty: false,
   allTemplates: [],
   tplGalleryCat: 'all',
   tplGalleryQuery: '',
@@ -374,11 +375,21 @@ const fmtPos = (pos) => pos.join(', ');
 
 function rebuildBlockIndex(blocks) {
   state.blockByPos.clear();
+  state._blocksDirty = false;
   if (!blocks) return;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (b?.pos) state.blockByPos.set(posStr(b.pos), b);
   }
+}
+
+function getBlocksArray() {
+  if (!state.tlState) return [];
+  if (state._blocksDirty || !Array.isArray(state.tlState.blocks)) {
+    state.tlState.blocks = Array.from(state.blockByPos.values());
+    state._blocksDirty = false;
+  }
+  return state.tlState.blocks;
 }
 
 function applyDeltaState(delta) {
@@ -391,9 +402,11 @@ function applyDeltaState(delta) {
     }
     for (let i = 0; i < changed.length; i++) {
       const b = changed[i];
-      if (b?.pos) state.blockByPos.set(posStr(b.pos), b);
+      if (!b?.pos) continue;
+      if (b.type === 'air') state.blockByPos.delete(posStr(b.pos));
+      else state.blockByPos.set(posStr(b.pos), b);
     }
-    state.tlState.blocks = Array.from(state.blockByPos.values());
+    state._blocksDirty = true;
   }
   state.tlState.gt = delta.gt;
   state.tlState.max_gt = delta.max_gt;
@@ -482,7 +495,7 @@ function formatTps(tps) {
 
 function getCurrentLiveCircuit() {
   if (!state.circuit) return null;
-  const blocks = state.tlState?.blocks || state.circuit.blocks || [];
+  const blocks = state.tlState ? getBlocksArray() : (state.circuit.blocks || []);
   const occupied = new Set(blocks.map((b) => b.pos.join(',')));
   return {
     ...state.circuit,
@@ -641,22 +654,13 @@ function clearResults() {
   }
 }
 
-function renderTimelineState(frameCam = false) {
-  const st = state.tlState;
-  if (!st) return;
-  const blocks = st.blocks || [];
-  const entities = st.entities || [];
-
-  state.renderer.updateScene(blocks, entities);
-  if (frameCam) state.renderer.frameCircuit(blocks);
-
+function _syncTimelineUi(st, blockCount, entities) {
   // Top-left HUD (clean, readable, zero cryptic FPS/branch clutter)
   const branches = st.branches || [];
-  const branch = branches.find((b) => b.id === st.active_branch);
   $('hudCircuitName').textContent = formatTemplateName(state.circuit?.name);
   const entWord = entities.every((e) => e.type === 'item') ? 'item' : 'entity';
   $('hudCircuitInfo').textContent =
-    plural(blocks.length, 'block') + (entities.length ? `, ${entities.length === 1 ? `1 ${entWord}` : `${entities.length} ${entWord === 'entity' ? 'entities' : 'items'}`}` : '');
+    plural(blockCount, 'block') + (entities.length ? `, ${entities.length === 1 ? `1 ${entWord}` : `${entities.length} ${entWord === 'entity' ? 'entities' : 'items'}`}` : '');
   renderEntitiesList(entities);
   const showBranch = branches.length > 1;
   $('hudBranchWrap').hidden = !showBranch;
@@ -693,6 +697,31 @@ function renderTimelineState(frameCam = false) {
   if (state.selectedPos) updateInspector(state.selectedPos);
 }
 
+function renderTimelineState(frameCam = false) {
+  const st = state.tlState;
+  if (!st) return;
+  const blocks = getBlocksArray();
+  const entities = st.entities || [];
+
+  state.renderer.updateScene(blocks, entities);
+  if (frameCam) state.renderer.frameCircuit(blocks);
+  _syncTimelineUi(st, blocks.length, entities);
+}
+
+function renderTimelineDelta(delta) {
+  const st = state.tlState;
+  if (!st) return;
+  const entities = st.entities || [];
+
+  state.renderer.applySceneDelta(
+    delta?.changed_blocks || [],
+    delta?.removed_positions || [],
+    entities,
+    getBlocksArray,
+  );
+  _syncTimelineUi(st, state.blockByPos.size, entities);
+}
+
 /**
  * Clean, intuitive Input toggle buttons & Output signal readouts (no confusing red/green lights).
  */
@@ -709,7 +738,7 @@ function renderPorts() {
     return portDef?.kind === 'analog' || name.endsWith('_SS');
   };
   const readInput = (p) => {
-    const blk = state.blockByPos.get(posStr(p.pos)) || (state.tlState.blocks || []).find((b) => samePos(b.pos, p.pos));
+    const blk = state.blockByPos.get(posStr(p.pos));
     const on = !!blk && (!!blk.powered || (blk.signal | 0) > 0);
     return { on, value: isAnalogIn(p) ? (blk?.signal ?? 0) : (on ? 1 : 0) };
   };
@@ -858,7 +887,7 @@ function stepTimeline(ticks) {
     try {
       const delta = state.engine.call('timeline_step_delta', { timeline_id: state.timelineId, ticks });
       applyDeltaState(delta);
-      renderTimelineState(false);
+      renderTimelineDelta(delta);
       return;
     } catch {}
   }
@@ -1180,7 +1209,7 @@ function syncSubtickOverlay() {
     state.renderer.setSubtickOverlay(null, null);
     return;
   }
-  state.renderer.setSubtickOverlay(state.lastSubtickEvents || [], state.tlState.blocks || [], {
+  state.renderer.setSubtickOverlay(state.lastSubtickEvents || [], getBlocksArray(), {
     activeStep: state.tlState.subtick_step || null,
     enableQc: state.version !== 'bedrock_1_21',
   });
@@ -1943,7 +1972,7 @@ function updateInspector(pos, force = false) {
     state._inspectorDirty = true;
     return;
   }
-  const blk = state.blockByPos.get(posStr(pos)) || (state.tlState?.blocks || []).find((b) => samePos(b.pos, pos));
+  const blk = state.blockByPos.get(posStr(pos));
   const isStorage = isStorageContainer(blk);
   const inv = isStorage ? (state.tlState?.inventories || []).find((iv) => samePos(iv.pos, pos)) : null;
   const sig = JSON.stringify([pos, blk || null, inv || null]);
@@ -3705,7 +3734,7 @@ async function importSchematicFile(file, { merge = false } = {}) {
     const buf = await file.arrayBuffer();
     const parsed = await parseAnySchematicFile(file.name, buf);
     const circuit = merge && state.circuit
-      ? mergeCircuits({ ...state.circuit, blocks: state.tlState?.blocks || state.circuit.blocks, inventories: state.tlState?.inventories || state.circuit.inventories }, parsed)
+      ? mergeCircuits({ ...state.circuit, blocks: state.tlState ? getBlocksArray() : state.circuit.blocks, inventories: state.tlState?.inventories || state.circuit.inventories }, parsed)
       : parsed;
     openFresh(circuit);
 
@@ -3726,7 +3755,7 @@ async function exportCurrentCircuit(fmt) {
   if (!state.circuit || !fmt) return;
   const liveCircuit = {
     ...state.circuit,
-    blocks: state.tlState?.blocks || state.circuit.blocks,
+    blocks: state.tlState ? getBlocksArray() : state.circuit.blocks,
     inventories: state.tlState?.inventories || state.circuit.inventories,
   };
   const filename = `${fileBase(liveCircuit.name)}.${fmt}`;
@@ -4382,7 +4411,7 @@ function wireInspector() {
   });
   $('btnDropItem').onclick = guard(() => {
     const rawVal = $('dropItemType').value;
-    const blocks = state.tlState?.blocks || [];
+    const blocks = getBlocksArray();
     if (rawVal.startsWith('entity:')) {
       const et = rawVal.slice('entity:'.length);
       const isCart = et.includes('minecart');
@@ -4647,7 +4676,7 @@ function wireKeyboard() {
       setTool('erase');
     } else if (e.code === 'KeyF') {
       e.preventDefault();
-      state.renderer?.frameCircuit(state.tlState?.blocks || []);
+      state.renderer?.frameCircuit(getBlocksArray());
     } else if (e.code === 'KeyL') {
       e.preventDefault();
       guard(toggleLightOverlayUI)();
@@ -4707,6 +4736,7 @@ async function boot() {
     });
     window.__rsStudio = {
       state,
+      getBlocksArray,
       traceCausalAt,
       stepSubtick,
       openTemplateGallery,

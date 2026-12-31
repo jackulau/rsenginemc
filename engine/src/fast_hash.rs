@@ -218,7 +218,7 @@ fn compute_grid_dims(min: Pos, max: Pos) -> (usize, usize, usize, usize, usize) 
     (sx, sy, sz, stride_y, total)
 }
 
-#[inline]
+#[inline(always)]
 fn flat_index_checked(
     pos: Pos,
     min_x: i32,
@@ -229,10 +229,10 @@ fn flat_index_checked(
     sz: usize,
     stride_y: usize,
 ) -> Option<usize> {
-    let dx = (pos.x as i64 - min_x as i64) as u64;
-    let dy = (pos.y as i64 - min_y as i64) as u64;
-    let dz = (pos.z as i64 - min_z as i64) as u64;
-    if dx < sx as u64 && dy < sy as u64 && dz < sz as u64 {
+    let dx = pos.x.wrapping_sub(min_x) as u32;
+    let dy = pos.y.wrapping_sub(min_y) as u32;
+    let dz = pos.z.wrapping_sub(min_z) as u32;
+    if dx < sx as u32 && dy < sy as u32 && dz < sz as u32 {
         Some((dy as usize) * stride_y + (dz as usize) * sx + (dx as usize))
     } else {
         None
@@ -373,12 +373,12 @@ impl<T> DenseGrid3D<T> {
     }
 
     /// Fast O(1) bounds test.
-    #[inline]
+    #[inline(always)]
     pub fn in_bounds(&self, pos: Pos) -> bool {
-        let dx = (pos.x as i64 - self.min_x as i64) as u64;
-        let dy = (pos.y as i64 - self.min_y as i64) as u64;
-        let dz = (pos.z as i64 - self.min_z as i64) as u64;
-        dx < self.sx as u64 && dy < self.sy as u64 && dz < self.sz as u64
+        let dx = pos.x.wrapping_sub(self.min_x) as u32;
+        let dy = pos.y.wrapping_sub(self.min_y) as u32;
+        let dz = pos.z.wrapping_sub(self.min_z) as u32;
+        dx < self.sx as u32 && dy < self.sy as u32 && dz < self.sz as u32
     }
 
     /// Compute flat array index `(y - min_y) * sx * sz + (z - min_z) * sx + (x - min_x)`.
@@ -677,12 +677,12 @@ impl PosBitSet {
         self.total_bits
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn in_bounds(&self, pos: Pos) -> bool {
-        let dx = (pos.x as i64 - self.min_x as i64) as u64;
-        let dy = (pos.y as i64 - self.min_y as i64) as u64;
-        let dz = (pos.z as i64 - self.min_z as i64) as u64;
-        dx < self.sx as u64 && dy < self.sy as u64 && dz < self.sz as u64
+        let dx = pos.x.wrapping_sub(self.min_x) as u32;
+        let dy = pos.y.wrapping_sub(self.min_y) as u32;
+        let dz = pos.z.wrapping_sub(self.min_z) as u32;
+        dx < self.sx as u32 && dy < self.sy as u32 && dz < self.sz as u32
     }
 
     #[inline]

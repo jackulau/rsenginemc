@@ -176,6 +176,7 @@ impl Inventory {
                 "brewing_stand" => Some(Self::new(5)),
                 "blast_furnace" | "smoker" => Some(Self::new(3)),
                 "trapped_chest" => Some(Self::new(27)),
+                s if s == "shulker_box" || s.ends_with("_shulker_box") => Some(Self::shulker()),
                 _ => None,
             },
             _ => None,

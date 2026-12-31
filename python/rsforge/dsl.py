@@ -477,18 +477,46 @@ class CircuitBuilder:
         """Add any of 33 living Minecraft mob entities (sheep, iron_golem, chicken, zombie, drowned, skeleton, stray, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, zombified_piglin, enderman, endermite, allay, copper_golem, blaze, slime, magma_cube, shulker, cat, snow_golem, bee, frog, guardian, breeze, silverfish, hoglin, warden)."""
         return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
 
-    def minecart(self, variant: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), axis: str = "east_west", items: Optional[List[Dict[str, Any]]] = None) -> "CircuitBuilder":
+    def minecart(
+        self,
+        variant: str,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        axis: str = "east_west",
+        items: Optional[List[Dict[str, Any]]] = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
         """Add a Minecart entity (variant: 'minecart', 'hopper_minecart', 'chest_minecart', 'tnt_minecart')."""
         extra: Dict[str, Any] = {"axis": axis}
         if items:
             extra["items"] = items
+        extra.update(props)
         return self.add_entity(variant, pos, vel=vel, **extra)
 
-    def armor_stand(self, pos: Tuple[float, float, float]) -> "CircuitBuilder":
-        return self.add_entity("armor_stand", pos)
+    def armor_stand(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        return self.add_entity("armor_stand", pos, vel=vel, **props)
 
-    def boat(self, pos: Tuple[float, float, float], wood: str = "oak") -> "CircuitBuilder":
-        return self.add_entity("boat", pos, wood=wood)
+    def boat(
+        self,
+        pos: Tuple[float, float, float],
+        wood: str = "oak",
+        chest: bool = False,
+        items: Optional[List[Dict[str, Any]]] = None,
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Add a Boat or Chest Boat entity."""
+        extra: Dict[str, Any] = {"wood": wood}
+        if items:
+            extra["items"] = items
+        extra.update(props)
+        kind = "chest_boat" if (chest or items) else "boat"
+        return self.add_entity(kind, pos, vel=vel, **extra)
 
     def trident(self, pos: Tuple[float, float, float], stuck: bool = True) -> "CircuitBuilder":
         return self.add_entity("trident", pos, stuck=stuck)

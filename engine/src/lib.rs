@@ -2023,9 +2023,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 63 built-in templates instantiate cleanly!
+        // 1. All 64 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 63, "Expected 63 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 64, "Expected 64 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3154,6 +3154,229 @@ mod tests {
             let sf_rep = decompile_circuit(&sf, MinecraftVersion::Java1_21_4);
             assert!(sf_rep.dsl.contains("b.set_inventory("), "DSL must preserve inventories!");
             assert!(sf_rep.dsl.contains("b.mob(\"sheep\""), "DSL must preserve mob entities!");
+
+            // Also verify lossless Chest Boat & Chest Minecart entity inventory + 4-decimal precision!
+            let cb = get_template("chest_boat_4hopper_unloader").unwrap();
+            let cb_rep = decompile_circuit(&cb, MinecraftVersion::Java1_21_4);
+            assert!(cb_rep.dsl.contains("chest=True") && cb_rep.dsl.contains("diamond"), "DSL must preserve Chest Boat inventory!");
+            let mu = get_template("minecart_unloader_station").unwrap();
+            let mu_rep = decompile_circuit(&mu, MinecraftVersion::Java1_21_4);
+            assert!(mu_rep.dsl.contains("2.0625") && mu_rep.dsl.contains("iron_ingot"), "DSL must preserve 4-decimal rail Y & Chest Minecart inventory!");
+        }
+    }
+
+    #[test]
+    fn test_wave5_technical_mc_edge_cases_and_jeb_door() {
+        use std::collections::BTreeMap;
+        use crate::storage::Inventory;
+        use crate::versions::MinecraftVersion;
+
+        // 1. Chest Lid Obstruction (`ChestBlock.isChestBlockedAt`) across Hopper, Dropper, Hopper Minecart & Comparator!
+        {
+            let mut c = Circuit::new("chest_lid_obstruction");
+            for x in 0..=4 {
+                for z in 0..=2 {
+                    c.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            // Chest at (1,2,1) holding 64 diamonds, blocked by Solid Stone at (1,3,1)!
+            c.set(Pos::new(1, 2, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            let mut chest_inv = Inventory::new(27);
+            chest_inv.insert_many("diamond", 64, 64);
+            c.set_inventory(Pos::new(1, 2, 1), chest_inv);
+            c.set(Pos::new(1, 3, 1), Block::solid()); // Blocks Chest lid!
+            c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+            c.set(Pos::new(2, 1, 1), Block::solid());
+            c.set(Pos::new(2, 2, 1), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+            // Dropper at (0,2,1) facing East into blocked Chest -> must SPIT item instead of inserting!
+            c.set(Pos::new(0, 1, 1), Block::solid());
+            c.set(Pos::new(0, 2, 1), Block::Dropper { facing: Dir::East, items: 0, triggered: false });
+            let mut dinv = Inventory::new(9);
+            dinv.insert_many("emerald", 1, 64);
+            c.set_inventory(Pos::new(0, 2, 1), dinv);
+            c.set(Pos::new(0, 3, 1), Block::Lever { attached: Dir::Down, powered: false });
+            c.add_input("DROP", Pos::new(0, 3, 1), PortKind::Digital);
+            c.add_output("CMP", Pos::new(2, 2, 1), PortKind::Analog);
+
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            sim.set_input("DROP", 1).unwrap();
+            sim.step_ticks(20);
+            assert_eq!(sim.read_output("CMP").unwrap(), 0, "Blocked Chest Comparator MUST output 0!");
+            assert_eq!(sim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.total_items()).unwrap_or(0), 0, "Hopper MUST NOT pull from lid-blocked Chest!");
+            assert_eq!(sim.inventories.get(&Pos::new(1, 2, 1)).map(|i| i.count_item("emerald")).unwrap_or(0), 0, "Dropper MUST NOT insert into lid-blocked Chest!");
+            assert!(sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "emerald")), "Dropper facing blocked Chest must spit emerald as item entity!");
+
+            // Swap (1,3,1) Stone -> Glass -> Chest unblocks immediately: Comparator reads >= 1 and Hopper drains!
+            sim.set_block_live(Pos::new(1, 3, 1), Block::Glass);
+            sim.step_ticks(20);
+            assert!(sim.read_output("CMP").unwrap() >= 1, "Glass above Chest must NOT block Comparator!");
+            assert!(sim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.total_items()).unwrap_or(0) >= 2, "Hopper must pull from Chest under Glass!");
+        }
+
+        // 2. Hopper Entity Suction: 8-GT Cooldown, No Teleport Through Chest, AND Zero Spurious Observer Pulse!
+        {
+            let mut c = Circuit::new("hopper_suction_and_observer");
+            for x in 0..=4 {
+                for z in 0..=2 {
+                    c.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            // Hopper at (1,1,1) watched by Observer at (2,1,1) facing West -> Lamp at (3,1,1)
+            c.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+            c.set(Pos::new(2, 1, 1), Block::Observer { facing: Dir::West, powered: false });
+            c.set(Pos::new(3, 1, 1), Block::Lamp { lit: false });
+            // Chest at (4,2,1) above Hopper at (4,1,1) with loose item on top of Chest -> Hopper MUST NOT teleport item through Chest!
+            c.set(Pos::new(4, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            c.set_inventory(Pos::new(4, 1, 1), Inventory::new(5));
+            c.set(Pos::new(4, 2, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            c.set_inventory(Pos::new(4, 2, 1), Inventory::new(27));
+            // Drop 2 separate item entities onto Hopper (1,1,1) and 1 item onto Chest (4,2,1)
+            c.entities.push(Entity { id: 1, pos: [1.5, 2.05, 1.5], vel: [0.0, 0.0, 0.0], kind: EntityKind::Item { name: "diamond".into(), count: 1 }, age: 0, on_ground: true, alive: true });
+            c.entities.push(Entity { id: 2, pos: [1.5, 2.05, 1.5], vel: [0.0, 0.0, 0.0], kind: EntityKind::Item { name: "emerald".into(), count: 1 }, age: 0, on_ground: true, alive: true });
+            c.entities.push(Entity { id: 3, pos: [4.5, 3.05, 1.5], vel: [0.0, 0.0, 0.0], kind: EntityKind::Item { name: "gold_ingot".into(), count: 1 }, age: 0, on_ground: true, alive: true });
+
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            sim.step_ticks(2);
+            // Only 1 stack picked up on tick 1 because Hopper enters 8-GT cooldown!
+            assert_eq!(sim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.total_items()).unwrap_or(0), 1, "Hopper must obey 8-GT cooldown on entity suction!");
+            // Observer watching Hopper must NEVER fire from inventory suction!
+            let mut obs_ever_fired = false;
+            for _ in 0..14 {
+                sim.step_tick();
+                if matches!(sim.blocks.get(&Pos::new(2, 1, 1)), Some(Block::Observer { powered: true, .. })) {
+                    obs_ever_fired = true;
+                }
+            }
+            assert!(!obs_ever_fired, "Hopper Phase-4 item suction must NEVER falsely pulse an Observer!");
+            assert_eq!(sim.inventories.get(&Pos::new(1, 1, 1)).map(|i| i.total_items()).unwrap_or(0), 2, "Second item stack must be sucked after 8-GT cooldown expires!");
+            assert_eq!(sim.inventories.get(&Pos::new(4, 1, 1)).map(|i| i.total_items()).unwrap_or(0), 0, "Hopper must NEVER teleport loose items through a Chest!");
+        }
+
+        // 3. Double Chest Comparator Partner Sync + Dyed `blue_shulker_box` Piston Drop + Nested Shulker Preservation!
+        {
+            let mut c = Circuit::new("double_chest_and_dyed_shulker");
+            for x in 0..=6 {
+                for z in 0..=3 {
+                    c.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            // Double Chest at (1,1,1) & (1,1,2), Comparator reading partner (1,1,2) facing South -> (1,1,3)
+            c.set(Pos::new(1, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            c.set(Pos::new(1, 1, 2), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            c.set(Pos::new(1, 1, 3), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+            // Hopper at (1,2,1) pushing into half A (1,1,1)
+            c.set(Pos::new(1, 2, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            let mut hinv = Inventory::new(5);
+            hinv.insert_many("diamond", 16, 64);
+            c.set_inventory(Pos::new(1, 2, 1), hinv);
+
+            // Dyed `blue_shulker_box` at (4,1,1) holding 32 emeralds, broken by Piston at (3,1,1) facing East!
+            c.set(Pos::new(3, 1, 1), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+            c.set(Pos::new(3, 2, 1), Block::Lever { attached: Dir::Down, powered: false });
+            c.set(Pos::new(4, 1, 1), Block::custom("blue_shulker_box", BTreeMap::new()));
+            let mut sinv = Inventory::shulker();
+            sinv.insert_many("emerald", 32, 64);
+            c.set_inventory(Pos::new(4, 1, 1), sinv);
+            c.add_input("BREAK", Pos::new(3, 2, 1), PortKind::Digital);
+            c.add_output("DC_CMP", Pos::new(1, 1, 3), PortKind::Analog);
+
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            sim.set_input("BREAK", 1).unwrap();
+            sim.step_ticks(20);
+            assert!(sim.read_output("DC_CMP").unwrap() >= 1, "Double Chest Comparator on partner half MUST update when half A receives items!");
+            let dropped = sim.entities.iter().find(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "blue_shulker_box"));
+            let ent = dropped.expect("Piston breaking dyed blue_shulker_box MUST drop blue_shulker_box item entity!");
+            let saved_emeralds = sim.entity_meta.get(&ent.id).and_then(|m| m.shulker_contents.as_ref()).map(|inv| inv.count_item("emerald")).unwrap_or(0);
+            assert_eq!(saved_emeralds, 32, "Dropped dyed blue_shulker_box MUST preserve all 32 emeralds!");
+        }
+
+        // 4. Extending Piston Back-Face Lever/Torch Survival + Downward Piston Top-Face Dust Survival!
+        {
+            let mut c = Circuit::new("piston_sturdy_back_and_down_top");
+            for x in 0..=4 {
+                for z in 0..=2 {
+                    c.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            // Piston facing East at (1,1,1) with Lever on its BACK (West) face at (0,1,1)
+            c.set(Pos::new(1, 1, 1), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+            c.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::East, powered: false });
+            // Downward Piston at (3,2,1) with Dust on top at (3,3,1) powered by Lever at (4,3,1)
+            c.set(Pos::new(3, 2, 1), Block::Piston { facing: Dir::Down, sticky: false, extended: false });
+            c.set(Pos::new(3, 3, 1), Block::dust());
+            c.set(Pos::new(4, 2, 1), Block::solid());
+            c.set(Pos::new(4, 3, 1), Block::Lever { attached: Dir::Down, powered: false });
+            c.add_input("L_BACK", Pos::new(0, 1, 1), PortKind::Digital);
+            c.add_input("L_DOWN", Pos::new(4, 3, 1), PortKind::Digital);
+
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            sim.set_input("L_BACK", 1).unwrap();
+            sim.set_input("L_DOWN", 1).unwrap();
+            sim.step_ticks(6);
+            assert!(matches!(sim.blocks.get(&Pos::new(0, 1, 1)), Some(Block::Lever { powered: true, .. })), "Lever attached to extended Piston's BACK face MUST survive!");
+            assert!(matches!(sim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Piston { extended: true, .. })), "Back-lever Piston must extend!");
+            assert!(matches!(sim.blocks.get(&Pos::new(3, 3, 1)), Some(Block::Dust { .. })), "Dust on top of extended DOWNWARD Piston MUST survive!");
+            assert!(matches!(sim.blocks.get(&Pos::new(3, 2, 1)), Some(Block::Piston { extended: true, .. })), "Downward Piston must extend!");
+        }
+
+        // 5. Comparator Analog Fixes + Playing Jukebox Direct Power-15 + Scaffolding Overhang + Pre-1.14 Top Slab!
+        {
+            let mut cmd_p = BTreeMap::new();
+            cmd_p.insert("success_count".into(), "9".into());
+            assert_eq!(Block::custom("command_block", cmd_p).analog_output(), Some(9));
+            assert_eq!(Block::custom("candle_cake", BTreeMap::new()).analog_output(), Some(14));
+            assert_eq!(Block::custom("lectern", BTreeMap::new()).analog_output(), Some(0));
+            assert_eq!(Block::custom("blast_furnace", BTreeMap::new()).analog_output(), Some(0));
+            let mut juk_p = BTreeMap::new();
+            juk_p.insert("has_record".into(), "true".into());
+            juk_p.insert("record".into(), "minecraft:cat".into());
+            assert_eq!(Block::custom("jukebox", juk_p.clone()).analog_output(), Some(2));
+
+            // Pre-1.14 custom top slab must still support dust!
+            let mut ts_p = BTreeMap::new();
+            ts_p.insert("type".into(), "top".into());
+            assert!(Block::custom("stone_slab", ts_p).has_sturdy_top_in(MinecraftVersion::Java1_8.rules()));
+
+            // Playing Jukebox directly powers adjacent Redstone Dust = 15, AND Scaffolding pillar on overhang survives!
+            let mut c = Circuit::new("jukebox_and_scaffolding_overhang");
+            for x in 0..=4 {
+                c.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            c.set(Pos::new(0, 1, 0), Block::custom("jukebox", juk_p));
+            c.set(Pos::new(1, 1, 0), Block::dust());
+            // Scaffolding pillar at (3,1,0) [dist=0] -> overhang at (4,1,0) [dist=1] -> pillar above overhang at (4,2,0) [must stay dist=1, NOT collapse!]
+            let mut s0 = BTreeMap::new(); s0.insert("distance".into(), "0".into());
+            let mut s1 = BTreeMap::new(); s1.insert("distance".into(), "1".into());
+            c.set(Pos::new(3, 1, 0), Block::custom("scaffolding", s0));
+            c.set(Pos::new(4, 1, 0), Block::custom("scaffolding", s1.clone()));
+            c.set(Pos::new(4, 2, 0), Block::custom("scaffolding", s1));
+            c.blocks.remove(&Pos::new(4, 0, 0)); // Remove floor under (4,1,0) so it's a genuine overhang!
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            sim.set_block_live(Pos::new(4, 2, 1), Block::solid());
+            sim.set_block_live(Pos::new(4, 2, 1), Block::Air);
+            sim.step_ticks(6);
+            assert!(matches!(sim.blocks.get(&Pos::new(1, 1, 0)), Some(Block::Dust { power: 15, .. })), "Playing Jukebox must power adjacent Dust to 15!");
+            assert!(matches!(sim.blocks.get(&Pos::new(4, 2, 0)), Some(Block::Custom { id, .. }) if id == "scaffolding"), "Scaffolding column atop 1-block overhang must NOT collapse!");
+        }
+
+        // 6. Flush 2x2 Jeb Door Template (#64): Closes 100% flush with z=3 wall, then opens 100% clear!
+        {
+            let jeb = get_template("flush_2x2_jeb_door").unwrap();
+            let mut sim = Simulator::from_circuit_version(&jeb, MinecraftVersion::Java1_21_4);
+            assert_eq!(sim.read_output("DOOR_BL").unwrap(), 0, "Jeb door starts OPEN");
+            assert_eq!(sim.read_output("DOOR_TR").unwrap(), 0, "Jeb door starts OPEN");
+            sim.set_input("CLOSE", 1).unwrap();
+            sim.step_ticks(16);
+            for p in ["DOOR_BL", "DOOR_TL", "DOOR_BR", "DOOR_TR"] {
+                assert_eq!(sim.read_output(p).unwrap(), 1, "Jeb door {} must close 100% flush at z=3!", p);
+            }
+            sim.set_input("CLOSE", 0).unwrap();
+            sim.step_ticks(18);
+            for p in ["DOOR_BL", "DOOR_TL", "DOOR_BR", "DOOR_TR"] {
+                assert_eq!(sim.read_output(p).unwrap(), 0, "Jeb door {} must open 100% clear!", p);
+            }
         }
     }
 }

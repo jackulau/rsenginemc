@@ -5287,9 +5287,52 @@ fn flat16_push_component_edges(
     true
 }
 
+struct Flat16CompileScratch {
+    grid: [u32; 1024],
+    touched: Vec<u16>,
+}
+
+impl Default for Flat16CompileScratch {
+    fn default() -> Self {
+        Self {
+            grid: [0u32; 1024],
+            touched: Vec::with_capacity(128),
+        }
+    }
+}
+
+struct Flat16GridGuard<'a>(&'a mut Flat16CompileScratch);
+
+impl<'a> Drop for Flat16GridGuard<'a> {
+    #[inline]
+    fn drop(&mut self) {
+        for &idx in &self.0.touched {
+            self.0.grid[idx as usize] = 0;
+        }
+        self.0.touched.clear();
+    }
+}
+
+thread_local! {
+    static FLAT16_COMPILE_SCRATCH: std::cell::RefCell<Flat16CompileScratch> =
+        std::cell::RefCell::new(Flat16CompileScratch::default());
+}
+
 /// Ultra-compact zero-allocation compiler for small/medium static analog & digital circuits
 /// (`<= 16` nodes, `<= 32` dust, `<= 64` edges, `<= 8` I/O — 8x less stack memory than `DirectFlat64`!).
 pub fn compile_direct_flat16(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat16Program> {
+    FLAT16_COMPILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let guard = Flat16GridGuard(&mut sc);
+        compile_direct_flat16_with_scratch(circuit, version, guard.0)
+    })
+}
+
+fn compile_direct_flat16_with_scratch(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    scratch: &mut Flat16CompileScratch,
+) -> Option<DirectFlat16Program> {
     if !circuit.entities.is_empty()
         || !circuit.inventories.is_empty()
         || circuit.blocks.is_empty()
@@ -5398,14 +5441,8 @@ pub fn compile_direct_flat16(circuit: &Circuit, version: MinecraftVersion) -> Op
         return None;
     }
 
-    let mut small_grid = [0u32; 256];
-    let mut med_grid: [u32; 1024];
-    let grid: &mut [u32] = if vol <= 256 {
-        &mut small_grid[..vol]
-    } else {
-        med_grid = [0u32; 1024];
-        &mut med_grid[..vol]
-    };
+    let grid: &mut [u32] = &mut scratch.grid[..vol];
+    let touched = &mut scratch.touched;
 
     let deltas: [isize; 6] = [
         -(sx as isize),
@@ -5573,6 +5610,7 @@ pub fn compile_direct_flat16(circuit: &Circuit, version: MinecraftVersion) -> Op
             _ => return None,
         };
         grid[idx] = cell;
+        touched.push(idx as u16);
     }
 
     prog.n = n_nodes;

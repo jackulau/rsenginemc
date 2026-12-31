@@ -31,7 +31,7 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 63, `Expected >=63 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 64, `Expected >=64 templates, got ${tpls.length}`);
   const versions = eng.call('list_versions');
   assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
@@ -715,6 +715,51 @@ async function main() {
   const fanoutVerify = eng.call('verify_truth_table', { circuit: wideFanout, version: 'java_1_21_4', spec: 'OUT = IN', settle_ticks: 10 });
   assert.equal(fanoutVerify.verified, true, `12-repeater simultaneous fanout must pass zero-overflow wheel: ${JSON.stringify(fanoutVerify)}`);
   console.log('[PASS] Suite 15: Push+Pull Java TNT Duper, Lossless Decompile DSL, 2x2 Giant Trees + Leaf Decay & Zero-Overflow Bitmask Wheel verified in WASM!');
+
+  // 16. Wave 5: Flush 2x2 Jeb Door (#64), Chest Lid Obstruction, Piston Back-Face Sturdy Support & Lossless Chest Boat/Cart DSL in WASM!
+  const jeb = eng.call('get_template', { name: 'flush_2x2_jeb_door' });
+  const jebTrial = eng.call('run_trials', {
+    circuit: jeb,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'flush_jeb_door_close_open_wasm',
+      total_ticks: 36,
+      actions: [
+        { gt: 0, type: 'set_input', port: 'CLOSE', value: 1 },
+        { gt: 16, type: 'set_input', port: 'CLOSE', value: 0 },
+      ],
+      assertions: [
+        { at_gt: 15, type: 'output_equals', port: 'DOOR_BL', expected: 1 },
+        { at_gt: 15, type: 'output_equals', port: 'DOOR_TL', expected: 1 },
+        { at_gt: 15, type: 'output_equals', port: 'DOOR_BR', expected: 1 },
+        { at_gt: 15, type: 'output_equals', port: 'DOOR_TR', expected: 1 },
+        { at_gt: 34, type: 'output_equals', port: 'DOOR_BL', expected: 0 },
+        { at_gt: 34, type: 'output_equals', port: 'DOOR_TR', expected: 0 },
+      ],
+    }],
+  });
+  assert.equal(jebTrial.failed, 0, `flush_2x2_jeb_door failed in WASM: ${JSON.stringify(jebTrial)}`);
+
+  // Chest Lid Obstruction: Stone above Chest blocks Comparator -> 0; Glass above Chest -> >= 1
+  const blockedChest = {
+    name: 'wasm_chest_lid_obstruction',
+    blocks: [
+      { pos: [0, 0, 0], type: 'stone' }, { pos: [1, 0, 0], type: 'stone' },
+      { pos: [0, 1, 0], type: 'chest' },
+      { pos: [0, 2, 0], type: 'stone' },
+      { pos: [1, 1, 0], type: 'comparator', facing: 'east', mode: 'compare' },
+    ],
+    inventories: [{ pos: [0, 1, 0], size: 27, slots: [{ slot: 0, item: 'diamond', count: 64, max_stack: 64 }] }],
+    inputs: [],
+    outputs: [{ name: 'CMP', pos: [1, 1, 0], kind: 'analog' }],
+  };
+  const bcSim = eng.call('simulate', { circuit: blockedChest, version: 'java_1_21_4', ticks: 4 });
+  assert.equal(bcSim.outputs.CMP, 0, 'Lid-blocked Chest under Stone must output Comparator=0 in WASM');
+  blockedChest.blocks[3] = { pos: [0, 2, 0], type: 'glass' };
+  const gcSim = eng.call('simulate', { circuit: blockedChest, version: 'java_1_21_4', ticks: 4 });
+  assert.ok(gcSim.outputs.CMP >= 1, 'Chest under Glass must output Comparator>=1 in WASM');
+  console.log('[PASS] Suite 16: Flush 2x2 Jeb Door (#64) & Vanilla Chest Lid Obstruction verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

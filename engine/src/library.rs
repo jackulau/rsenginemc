@@ -69,6 +69,7 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("double_piston_extender", "Flush Horizontal Double Piston Extender (ABBA 2-Block Extend + 3-Step Full Retraction)"),
         ("instant_repeater_wire", "3-Stage 0-GT Instant Piston Repeater Wire (Single-Tick Block-Event BED Chain Across 24 Blocks)"),
         ("piston_feed_tape", "4-State Rotating Piston Feed Tape Memory Ring (Clockwise Ring Shift Register)"),
+        ("flush_2x2_jeb_door", "Classic Flush 2x2 Jeb Piston Door (12 Sticky Pistons, Java QC + ABBA Timing, Zero Exposed Wiring)"),
     ]
 }
 
@@ -137,6 +138,7 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "double_piston_extender" => Ok(build_double_piston_extender()),
         "instant_repeater_wire" => Ok(build_instant_repeater_wire()),
         "piston_feed_tape" => Ok(build_piston_feed_tape()),
+        "flush_2x2_jeb_door" => Ok(build_flush_2x2_jeb_door()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1242,7 +1244,8 @@ pub fn build_minecart_unloader_station() -> Circuit {
     // AND Repeater at (2,1,3) facing West strongly powers Solid (1,1,3), which turns OFF Torch (1,2,3) -> unpowers Dust (1,2,2) -> unpowers Powered Rail (1,2,1)!
 
     // Track on Layer y=2, z=1:
-    c.set(Pos::new(0, 2, 1), Block::solid_mat(Material::Stone)); // West bumper
+    // Use Glass as West bumper above the Chest at (0,1,1) so the Chest lid stays unblocked in vanilla Minecraft!
+    c.set(Pos::new(0, 2, 1), Block::Glass); // West bumper (transparent -> does not block Chest lid!)
     c.set(Pos::new(1, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
     c.set(Pos::new(2, 2, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
     c.set(Pos::new(3, 2, 1), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
@@ -1316,7 +1319,8 @@ pub fn build_iron_golem_farm_killchamber() -> Circuit {
     }
     for y in 2..=4 {
         for z in 1..=3 {
-            c.set(Pos::new(0, y, z), custom("stone_bricks"));
+            // Keep Glass directly above the collection Chest at (0,1,1) so the Chest lid stays unblocked in vanilla!
+            c.set(Pos::new(0, y, z), if y == 2 && z == 1 { Block::Glass } else { custom("stone_bricks") });
             c.set(Pos::new(7, y, z), custom("stone_bricks"));
         }
     }
@@ -1444,9 +1448,7 @@ pub fn build_bonemeal_bamboo_farm() -> Circuit {
 /// -> items float up 4 blocks -> top water stream glides over Blue Ice into Hopper -> Upper Chest!
 pub fn build_dropper_item_elevator() -> Circuit {
     use crate::storage::{Inventory, ItemStack};
-    use std::collections::BTreeMap;
     let mut c = Circuit::new("dropper_item_elevator");
-    let custom = |id: &str| Block::custom(id, BTreeMap::new());
 
     fill_floor(&mut c, 0, 0, 6, 3);
 
@@ -1529,7 +1531,8 @@ pub fn build_dropper_item_elevator() -> Circuit {
     c.set_inventory(Pos::new(6, 4, 1), Inventory::new(27));
     c.set(Pos::new(4, 5, 1), Block::Fluid { kind: FluidKind::Water, level: 1 });
     c.set(Pos::new(5, 5, 1), Block::Fluid { kind: FluidKind::Water, level: 2 });
-    c.set(Pos::new(6, 5, 1), custom("stone_bricks")); // backstop
+    // Glass backstop directly above upper Chest (6,4,1) so Chest lid stays unblocked in vanilla!
+    c.set(Pos::new(6, 5, 1), Block::Glass); // backstop
     for x in 4..=6 {
         c.set(Pos::new(x, 5, 0), Block::Glass);
         c.set(Pos::new(x, 5, 2), Block::Glass);
@@ -3062,5 +3065,115 @@ pub fn build_piston_feed_tape() -> Circuit {
     c.add_output("POS_N", Pos::new(4, 2, 3), PortKind::Digital);
     c.add_output("POS_E", Pos::new(5, 2, 4), PortKind::Digital);
     c.add_output("POS_S", Pos::new(4, 2, 5), PortKind::Digital);
+    c
+}
+
+/// Classic Flush 2x2 Jeb Piston Door (12 Sticky Pistons, Java QC + ABBA timing):
+/// - Corridor face sits at `z=3` (`x=3..4, y=1..2` doorway).
+/// - `CLOSE = 1`: Rear side pistons extend immediately (`0 GT`), sliding the 4 front sticky pistons and
+///   4 Chiseled Stone Brick door panels inward; 4 GT later the front pistons extend South via Java QC,
+///   pushing all 4 door blocks 100% flush with the `z=3` stone-brick wall!
+/// - `CLOSE = 0`: Front pistons retract at `4 GT`, pulling door blocks to `z=2`; Rear pistons retract at
+///   `8 GT`, pulling both front pistons and door panels cleanly back into the wall pockets!
+pub fn build_flush_2x2_jeb_door() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("flush_2x2_jeb_door");
+    fill_floor(&mut c, 0, 0, 7, 4);
+
+    let stone_bricks = || Block::custom("stone_bricks", BTreeMap::new());
+    let chiseled = || Block::custom("chiseled_stone_bricks", BTreeMap::new());
+
+    // Corridor stone-brick wall frame at z=3 (leaving 2x2 doorway at x=3..4, y=1..2)
+    for x in 0..=7 {
+        for y in 1..=3 {
+            if (x == 3 || x == 4) && (y == 1 || y == 2) {
+                continue;
+            }
+            c.set(Pos::new(x, y, 3), stone_bricks());
+        }
+    }
+
+    // Left Rear Sticky Pistons (facing East) at x=1, y=1..2, z=1..2
+    // Right Rear Sticky Pistons (facing West) at x=6, y=1..2, z=1..2
+    for y in 1..=2 {
+        for z in 1..=2 {
+            c.set(Pos::new(1, y, z), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+            c.set(Pos::new(6, y, z), Block::Piston { facing: Dir::West, sticky: true, extended: false });
+        }
+        // Front Sticky Pistons (facing South) tucked at x=2 (left) and x=5 (right), z=1
+        c.set(Pos::new(2, y, 1), Block::Piston { facing: Dir::South, sticky: true, extended: false });
+        c.set(Pos::new(5, y, 1), Block::Piston { facing: Dir::South, sticky: true, extended: false });
+        // Flush door panels (Chiseled Stone Bricks) tucked at x=2 and x=5, z=2
+        c.set(Pos::new(2, y, 2), chiseled());
+        c.set(Pos::new(5, y, 2), chiseled());
+    }
+
+    // Roof support deck at y=3 powering y=2 directly & y=1 via Java Quasi-Connectivity (QC)!
+    for x in 1..=6 {
+        for z in 0..=2 {
+            c.set(Pos::new(x, 3, z), Block::solid());
+        }
+    }
+    // Separate wiring deck at z=-1? No, fit cleanly on z=0..2 at y=4!
+    // Input Lever CLOSE at (3, 4, 0):
+    // - Rear Bus (ABBA pulse-extended: ON @ 0 GT via direct dust, OFF @ 8 GT via delay=4 repeater!):
+    //   Direct branch: (3,4,0) Lever -> (2,4,0) & (4,4,0) -> (1,4,0) & (5,4,0) -> (1,4,1..2) & (6,4,1..2)
+    //   Wait: keep Rear bus isolated from Front bus at (3,4,1) & (4,4,1)!
+    //   Put Rear bus on x=1 (z=0..2) and x=6 (z=0..2), Front bus on x=3..4 (z=2), connected cleanly on y=4!
+    c.set(Pos::new(0, 3, 0), Block::solid());
+    c.set(Pos::new(7, 3, 0), Block::solid());
+
+    // Lever CLOSE at (3, 4, 0) + Dust bus along z=0 (x=1..6):
+    // Wait: if (3,4,0) and (4,4,0) are Dust on z=0, don't let them bleed into (3,4,1)/(4,4,1) Front pistons!
+    // Place Repeaters facing South at (3,4,1) and (4,4,1) (delay=2 -> 4 GT) pointing into (3,4,2) & (4,4,2)?
+    // Even cleaner: Front pistons sit at z=1 (`(3,1..2,1)` & `(4,1..2,1)`), so powering `(3,3,1)` & `(4,3,1)` via
+    // Repeaters at `(3,4,0)` & `(4,4,0)` facing South into `(3,4,1)` & `(4,4,1)`? Put Lever at `(3,4,-1)` on `(3,3,-1)`!
+    for x in 1..=6 {
+        c.set(Pos::new(x, 3, -1), Block::solid());
+    }
+    c.set(Pos::new(3, 4, -1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(4, 4, -1), Block::dust());
+    c.set(Pos::new(2, 4, -1), Block::dust());
+    c.set(Pos::new(5, 4, -1), Block::dust());
+    c.set(Pos::new(1, 4, -1), Block::dust());
+    c.set(Pos::new(6, 4, -1), Block::dust());
+
+    // Front Bus (6 GT delay on both rising and falling edges!):
+    // Repeaters at (3,4,0) & (4,4,0) facing South (delay=3 = 6 GT) -> Dust at (3,4,1) & (4,4,1) -> powers (3,3,1)/(4,3,1) -> QC Front Pistons!
+    c.set(Pos::new(3, 4, 0), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(4, 4, 0), Block::Repeater { facing: Dir::South, delay: 3, powered: false, locked: false });
+    c.set(Pos::new(3, 4, 1), Block::dust());
+    c.set(Pos::new(4, 4, 1), Block::dust());
+
+    // Rear Bus Left (x=1, z=1..2) & Right (x=6, z=1..2):
+    // True diode-isolated ABBA Pulse Extender on BOTH wings (ON @ 2 GT, OFF @ 10 GT):
+    // - Fast diode path: (1,4,0) & (6,4,0) Repeater(South, delay=1 = 2 GT) -> prevents slow branch feeding back to z=-1!
+    // - Slow hold path: (0,4,0) Repeater(South, delay=4 = 8 GT) -> (0,4,1) Repeater(South, delay=1 = +2 GT -> 10 GT total!) -> (0,4,2) Dust -> (1,4,2) Dust!
+    for z in -1..=2 {
+        c.set(Pos::new(0, 3, z), Block::solid());
+        c.set(Pos::new(7, 3, z), Block::solid());
+    }
+    c.set(Pos::new(0, 4, -1), Block::dust());
+    c.set(Pos::new(0, 4, 0), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(0, 4, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(0, 4, 2), Block::dust()); // Connects East to (1,4,2) Rear Left bus!
+    c.set(Pos::new(1, 4, 0), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(1, 4, 1), Block::dust());
+    c.set(Pos::new(1, 4, 2), Block::dust());
+
+    c.set(Pos::new(7, 4, -1), Block::dust());
+    c.set(Pos::new(7, 4, 0), Block::Repeater { facing: Dir::South, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(7, 4, 1), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(7, 4, 2), Block::dust()); // Connects West to (6,4,2) Rear Right bus!
+    c.set(Pos::new(6, 4, 0), Block::Repeater { facing: Dir::South, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(6, 4, 1), Block::dust());
+    c.set(Pos::new(6, 4, 2), Block::dust());
+
+    // Keep x=2 & x=5 at y=4, z=0..2 EMPTY so Rear bus (x=1, x=6) and Front bus (x=3..4) have 100% clean separation!
+    c.add_input("CLOSE", Pos::new(3, 4, -1), PortKind::Digital);
+    c.add_output("DOOR_BL", Pos::new(3, 1, 3), PortKind::BlockState);
+    c.add_output("DOOR_TL", Pos::new(3, 2, 3), PortKind::BlockState);
+    c.add_output("DOOR_BR", Pos::new(4, 1, 3), PortKind::BlockState);
+    c.add_output("DOOR_TR", Pos::new(4, 2, 3), PortKind::BlockState);
     c
 }

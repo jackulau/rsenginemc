@@ -815,6 +815,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
             | "blast_furnace"
             | "smoker"
             | "trapped_chest"
+            | "lectern"
             | "campfire"
             | "soul_campfire"
             | "suspicious_sand"
@@ -822,7 +823,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     ) {
         let non_solid = matches!(
             clean,
-            "brewing_stand" | "campfire" | "soul_campfire" | "decorated_pot" | "trapped_chest"
+            "brewing_stand" | "campfire" | "soul_campfire" | "decorated_pot" | "trapped_chest" | "lectern"
         );
         let mut f = MC_FLAG_COLLIDABLE;
         if non_solid {
@@ -831,6 +832,14 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
             f |= MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP;
         }
         return f;
+    }
+
+    // 5a2. Transparent non-conductor full/box blocks (`glowstone`, `honey_block`, `tnt`, dyed `*_shulker_box`)
+    if clean == "glowstone" || clean == "honey_block" {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE;
+    }
+    if clean == "tnt" || clean == "shulker_box" || clean.ends_with("_shulker_box") {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE;
     }
 
     // 5b. Signs & banners: non-collidable to entities, yet BLOCK water & lava flow (exact Mojang lava-blade & water-gate physics!)
@@ -1720,9 +1729,11 @@ impl Block {
 
     /// True if this block cuts diagonal climbing redstone dust when placed directly above lower wire!
     /// Live-verified: on Java, equals `is_conductor_in`; on Bedrock, CopperBulb ALSO cuts wire (even though non-conductive)!
-    pub const fn cuts_dust_in(&self, rules: VersionRules) -> bool {
+    pub fn cuts_dust_in(&self, rules: VersionRules) -> bool {
         self.is_conductor_in(rules)
-            || (rules.copper_bulb_cuts_wire && matches!(self, Block::CopperBulb { .. }))
+            || (rules.copper_bulb_cuts_wire
+                && (matches!(self, Block::CopperBulb { .. })
+                    || matches!(self, Block::Custom { id, .. } if id.ends_with("copper_bulb"))))
     }
 
     /// True if redstone dust sitting on top of this block can send signal DOWNWARD to adjacent lower dust!
@@ -1735,25 +1746,28 @@ impl Block {
         } else {
             self.is_conductor_in(rules)
                 || matches!(self, Block::Glass | Block::CopperBulb { .. } | Block::Piston { .. })
-                || matches!(self, Block::Custom { id, .. } if id == "glass" || id.ends_with("_stained_glass"))
+                || matches!(self, Block::Custom { id, .. } if id == "glass" || id.ends_with("_stained_glass") || id.ends_with("copper_bulb"))
         }
     }
 
-    pub const fn has_sturdy_top(&self) -> bool {
+    pub fn has_sturdy_top(&self) -> bool {
         self.has_sturdy_top_in(MinecraftVersion::Java1_21.rules())
     }
 
     /// Version-aware sturdy top face for Dust/Repeater/Comparator/Torch/Rail placement!
-    /// Live-verified: pre-1.14 Java (`glass_supports_dust == false`) rejects dust on Glass; Bedrock Honey supports dust.
-    pub const fn has_sturdy_top_in(&self, rules: VersionRules) -> bool {
+    /// Live-verified: pre-1.14 Java (`glass_supports_dust == false`) rejects dust on Glass; Bedrock Honey supports dust;
+    /// downward-facing extended pistons retain a full sturdy top face on BOTH Java and Bedrock!
+    pub fn has_sturdy_top_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Glass => rules.glass_supports_dust,
             Block::Honey => rules.honey_is_conductor,
-            Block::Custom { flags, .. } => {
+            Block::Custom { id, flags, .. } => {
                 if (*flags & MC_FLAG_STURDY_TOP) == 0 {
                     false
-                } else if (*flags & MC_FLAG_TRANSPARENT) != 0 && (*flags & MC_FLAG_UPWARD_DIODE) != 0 {
+                } else if id == "glass" || id.ends_with("_stained_glass") {
                     rules.glass_supports_dust
+                } else if id == "honey_block" {
+                    rules.honey_is_conductor
                 } else {
                     true
                 }
@@ -1778,14 +1792,14 @@ impl Block {
             Block::Falling { kind } => !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone),
             Block::Piston {
                 facing, extended, ..
-            } => !*extended || (rules.version.is_bedrock() && !matches!(facing, Dir::Up)),
+            } => !*extended || matches!(facing, Dir::Down) || (rules.version.is_bedrock() && !matches!(facing, Dir::Up)),
             _ => false,
         }
     }
 
     /// Center-only top support (`SupportType.CENTER` in Mojang Java): standing Redstone Torches
     /// survive on top of horizontally- or downward-extended Pistons on BOTH Java and Bedrock!
-    pub const fn has_center_top_in(&self, rules: VersionRules) -> bool {
+    pub fn has_center_top_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Piston {
                 facing, extended, ..
@@ -1814,6 +1828,22 @@ impl Block {
             Block::Container { kind, .. } => kind.is_conductor(),
             Block::Piston { extended, .. } => !*extended,
             _ => false,
+        }
+    }
+
+    /// Direction- and version-aware sturdy face check (`face_on_support` is the face of THIS block that
+    /// the attached Lever/Button/WallTorch mounts onto). In vanilla Java, an extended Piston's BACK face
+    /// (`facing.opposite()`) remains a full 16x16 sturdy face, and on Bedrock non-front faces remain sturdy!
+    pub const fn has_sturdy_face_in(&self, face_on_support: Dir, rules: VersionRules) -> bool {
+        match self {
+            Block::Piston {
+                facing, extended, ..
+            } => {
+                !*extended
+                    || (face_on_support as u8) == (facing.opposite() as u8)
+                    || (rules.version.is_bedrock() && (face_on_support as u8) != (*facing as u8))
+            }
+            _ => self.has_sturdy_face(),
         }
     }
 
@@ -2025,8 +2055,10 @@ impl Block {
         )
     }
 
-    /// True if this block is a low-height (< 1 full block) floor that normal Hoppers can suck items through
-    /// (Soul Sand, Farmland, Dirt Path, Mud, Bottom Slab, Honey Block, Campfire, Carpet, DaylightDetector, Chest, EnchantingTable, Bed, Cake).
+    /// True if this block is a low-height (< 1 full block) non-container floor that normal Hoppers can suck items through
+    /// (Soul Sand, Farmland, Dirt Path, Mud, Bottom Slab, Honey Block, Campfire, Carpet, DaylightDetector, EnderChest, EnchantingTable, Bed, Cake).
+    /// Vanilla Java `HopperBlockEntity.suckInItems`: if ANY container (Chest/CopperChest/TrappedChest) is above a hopper,
+    /// the hopper ONLY pulls from that container and NEVER sucks loose world items through it!
     pub fn hopper_can_pull_through(&self) -> bool {
         match self {
             Block::Solid {
@@ -2034,11 +2066,7 @@ impl Block {
             }
             | Block::Honey
             | Block::DaylightDetector { .. }
-            | Block::SculkSensor { .. }
-            | Block::Container {
-                kind: ContainerKind::Chest | ContainerKind::CopperChest,
-                ..
-            } => true,
+            | Block::SculkSensor { .. } => true,
             Block::Custom { id, props, .. } => {
                 matches!(
                     id.as_str(),
@@ -2052,7 +2080,6 @@ impl Block {
                         | "daylight_detector"
                         | "sculk_sensor"
                         | "calibrated_sculk_sensor"
-                        | "trapped_chest"
                         | "ender_chest"
                         | "cake"
                 ) || id.ends_with("_carpet")
@@ -2276,7 +2303,8 @@ impl Block {
                             | "blast_furnace"
                             | "smoker"
                             | "trapped_chest"
-                    ) =>
+                            | "shulker_box"
+                    ) || id.ends_with("_shulker_box") =>
                 {
                     return Some(iv.comparator_signal(false));
                 }
@@ -2337,11 +2365,8 @@ impl Block {
                         return Some(0);
                     }
                     if let Some(rec) = props.get("record").map(String::as_str) {
-                        let clean = rec
-                            .strip_prefix("minecraft:")
-                            .unwrap_or(rec)
-                            .strip_prefix("music_disc_")
-                            .unwrap_or(rec);
+                        let no_ns = rec.strip_prefix("minecraft:").unwrap_or(rec);
+                        let clean = no_ns.strip_prefix("music_disc_").unwrap_or(no_ns);
                         let s = match clean {
                             "13" => 1,
                             "cat" => 2,
@@ -2376,7 +2401,32 @@ impl Block {
                         .min(6);
                     Some(2 * (7 - bites))
                 }
+                "candle_cake" => Some(14),
                 s if s.ends_with("_candle_cake") => Some(14),
+                "command_block" | "repeating_command_block" | "chain_command_block" => Some(
+                    props
+                        .get("success_count")
+                        .or_else(|| props.get("signal"))
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
+                ),
+                "blast_furnace" | "smoker" | "brewing_stand" | "trapped_chest" | "shulker_box" => {
+                    Some(
+                        props
+                            .get("signal")
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0)
+                            .min(15),
+                    )
+                }
+                s if s.ends_with("_shulker_box") => Some(
+                    props
+                        .get("signal")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
+                ),
                 "respawn_anchor" => Some(
                     match props.get("charges").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) {
                         0 => 0,
@@ -2426,7 +2476,8 @@ impl Block {
                     if let Some(sig) = props.get("signal").and_then(|s| s.parse::<u8>().ok()) {
                         return Some(sig.min(15));
                     }
-                    if props.get("has_book").map(String::as_str) == Some("false") {
+                    let has_book = props.get("has_book").map(String::as_str);
+                    if has_book == Some("false") || (has_book.is_none() && props.get("page").is_none()) {
                         return Some(0);
                     }
                     let page = props.get("page").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);

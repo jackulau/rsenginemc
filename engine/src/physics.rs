@@ -1058,7 +1058,8 @@ pub fn tick_entities_full(
     entity_meta: &mut FastMap<u32, EntityMeta>,
     portal_triggers: &mut Vec<(Pos, String)>,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
-    tick_entities_full_fast(
+    let mut inv_changed = Vec::new();
+    let (mut ch, exps, vibs) = tick_entities_full_fast(
         gt,
         blocks,
         inventories,
@@ -1070,8 +1071,11 @@ pub fn tick_entities_full(
         pearl_teleports,
         entity_meta,
         portal_triggers,
+        &mut inv_changed,
         WorldFastFlags::default(),
-    )
+    );
+    ch.extend(inv_changed);
+    (ch, exps, vibs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1087,6 +1091,7 @@ pub fn tick_entities_full_fast(
     pearl_teleports: &mut Vec<[f64; 3]>,
     entity_meta: &mut FastMap<u32, EntityMeta>,
     portal_triggers: &mut Vec<(Pos, String)>,
+    inv_changed: &mut Vec<Pos>,
     fast_flags: WorldFastFlags,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let rules = version.rules();
@@ -1443,21 +1448,31 @@ pub fn tick_entities_full_fast(
                 let mut hopper_target: Option<Pos> = None;
                 'hscan: for hx in ix0..=ix1 {
                     for hz in iz0..=iz1 {
+                        let same_y = Pos::new(hx, cur_bp.y, hz);
+                        let cur_blk = get_block(blocks, same_y);
                         let direct = Pos::new(hx, cur_bp.y - 1, hz);
-                        if matches!(blocks.get(&direct), Some(Block::Hopper { locked: false, .. })) {
+                        // Vanilla `HopperBlockEntity.suckInItems`: if ANY container sits at `same_y` (e.g. Chest with
+                        // 0.875 hitbox so items rest inside `same_y`), the hopper below CANNOT suck world items through it!
+                        let cur_allows_below_suck = Inventory::for_block(cur_blk).is_none()
+                            && (!cur_blk.is_collidable() || cur_blk.hopper_can_pull_through());
+                        if cur_allows_below_suck
+                            && matches!(blocks.get(&direct), Some(Block::Hopper { locked: false, cooldown: 0, .. }))
+                        {
                             hopper_target = Some(direct);
                             break 'hscan;
                         }
                         if iy - (cur_bp.y as f64) <= 0.375 {
-                            let same_y = Pos::new(hx, cur_bp.y, hz);
-                            if matches!(blocks.get(&same_y), Some(Block::Hopper { locked: false, .. })) {
+                            if matches!(cur_blk, Block::Hopper { locked: false, cooldown: 0, .. }) {
                                 hopper_target = Some(same_y);
                                 break 'hscan;
                             }
                         }
                         let below2 = Pos::new(hx, cur_bp.y - 2, hz);
-                        if get_block(blocks, direct).hopper_can_pull_through()
-                            && matches!(blocks.get(&below2), Some(Block::Hopper { locked: false, .. }))
+                        let direct_blk = get_block(blocks, direct);
+                        if cur_allows_below_suck
+                            && direct_blk.hopper_can_pull_through()
+                            && Inventory::for_block(direct_blk).is_none()
+                            && matches!(blocks.get(&below2), Some(Block::Hopper { locked: false, cooldown: 0, .. }))
                         {
                             hopper_target = Some(below2);
                             break 'hscan;
@@ -1489,13 +1504,16 @@ pub fn tick_entities_full_fast(
                             if inserted > 0 {
                                 if let Some(blk) = blocks.get_mut(&hbp) {
                                     sync_block_from_inventory(blk, inv);
+                                    if let Block::Hopper { cooldown, .. } = blk {
+                                        *cooldown = 8;
+                                    }
                                 }
                                 if inserted >= *count {
                                     ent.alive = false;
                                 } else {
                                     *count -= inserted;
                                 }
-                                changed.push(hbp);
+                                inv_changed.push(hbp);
                                 if !ent.alive {
                                     continue;
                                 }
@@ -1518,6 +1536,9 @@ pub fn tick_entities_full_fast(
                                 if inserted > 0 {
                                     if let Some(blk) = blocks.get_mut(&hbp) {
                                         sync_block_from_inventory(blk, &inv);
+                                        if let Block::Hopper { cooldown, .. } = blk {
+                                            *cooldown = 8;
+                                        }
                                     }
                                     inventories.insert(hbp, inv);
                                     if inserted >= *count {
@@ -1525,16 +1546,17 @@ pub fn tick_entities_full_fast(
                                     } else {
                                         *count -= inserted;
                                     }
-                                    changed.push(hbp);
+                                    inv_changed.push(hbp);
                                     if !ent.alive {
                                         continue;
                                     }
                                 }
-                            } else if let Some(Block::Hopper { items, locked: false, .. }) = blocks.get_mut(&hbp) {
+                            } else if let Some(Block::Hopper { items, cooldown, locked: false, .. }) = blocks.get_mut(&hbp) {
                                 if *items < 320 {
                                     *items = items.saturating_add(*count);
+                                    *cooldown = 8;
                                     ent.alive = false;
-                                    changed.push(hbp);
+                                    inv_changed.push(hbp);
                                     continue;
                                 }
                             }
@@ -2036,59 +2058,65 @@ pub fn tick_entities_full_fast(
                             }
                             changed.push(above_bp);
                             inv_dirty = true;
-                        } else if let Some(above_inv) = inventories.get_mut(&above_bp) {
-                            let picked = if is_above_furnace {
-                                let mut got = None;
-                                if let Some(slot2) = above_inv.slots.get_mut(2) {
-                                    if let Some(st) = slot2.as_mut() {
-                                        if st.count > 0 && minv.can_insert_one(&st.item, st.max_stack) {
-                                            got = Some(crate::storage::ItemStack {
-                                                item: st.item.clone(),
-                                                count: 1,
-                                                max_stack: st.max_stack,
-                                                contents: st.contents.clone(),
-                                            });
-                                            st.count -= 1;
-                                            if st.count == 0 { *slot2 = None; }
-                                        }
-                                    }
-                                }
-                                if got.is_none() {
-                                    if let Some(slot1) = above_inv.slots.get_mut(1) {
-                                        if let Some(st) = slot1.as_mut() {
-                                            if st.item == "bucket" && st.count > 0 && minv.can_insert_one("bucket", 16) {
+                        } else if !crate::mechanics::is_chest_blocked(blocks, above_bp, rules) {
+                            if let Some(above_inv) = inventories.get_mut(&above_bp) {
+                                let picked = if is_above_furnace {
+                                    let mut got = None;
+                                    if let Some(slot2) = above_inv.slots.get_mut(2) {
+                                        if let Some(st) = slot2.as_mut() {
+                                            if st.count > 0 && minv.can_insert_one(&st.item, st.max_stack) {
                                                 got = Some(crate::storage::ItemStack {
-                                                    item: "bucket".into(),
+                                                    item: st.item.clone(),
                                                     count: 1,
-                                                    max_stack: 16,
-                                                    contents: None,
+                                                    max_stack: st.max_stack,
+                                                    contents: st.contents.clone(),
                                                 });
                                                 st.count -= 1;
-                                                if st.count == 0 { *slot1 = None; }
+                                                if st.count == 0 { *slot2 = None; }
                                             }
                                         }
                                     }
-                                }
-                                got
-                            } else {
-                                above_inv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack))
-                            };
-                            if let Some(st) = picked {
-                                minv.insert_one_stack(st);
-                                if let Some(ab) = blocks.get_mut(&above_bp) {
-                                    sync_block_from_inventory(ab, above_inv);
-                                }
-                                changed.push(above_bp);
-                                inv_dirty = true;
-                            } else if let Some(partner) = crate::mechanics::double_chest_partner(blocks, above_bp) {
-                                if let Some(pinv) = inventories.get_mut(&partner) {
-                                    if let Some(st) = pinv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack)) {
-                                        minv.insert_one_stack(st);
-                                        if let Some(pb) = blocks.get_mut(&partner) {
-                                            sync_block_from_inventory(pb, pinv);
+                                    if got.is_none() {
+                                        if let Some(slot1) = above_inv.slots.get_mut(1) {
+                                            if let Some(st) = slot1.as_mut() {
+                                                if st.item == "bucket" && st.count > 0 && minv.can_insert_one("bucket", 16) {
+                                                    got = Some(crate::storage::ItemStack {
+                                                        item: "bucket".into(),
+                                                        count: 1,
+                                                        max_stack: 16,
+                                                        contents: None,
+                                                    });
+                                                    st.count -= 1;
+                                                    if st.count == 0 { *slot1 = None; }
+                                                }
+                                            }
                                         }
-                                        changed.push(partner);
-                                        inv_dirty = true;
+                                    }
+                                    got
+                                } else {
+                                    above_inv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack))
+                                };
+                                if let Some(st) = picked {
+                                    minv.insert_one_stack(st);
+                                    if let Some(ab) = blocks.get_mut(&above_bp) {
+                                        sync_block_from_inventory(ab, above_inv);
+                                    }
+                                    inv_changed.push(above_bp);
+                                    if let Some(partner) = crate::mechanics::double_chest_partner(blocks, above_bp) {
+                                        inv_changed.push(partner);
+                                    }
+                                    inv_dirty = true;
+                                } else if let Some(partner) = crate::mechanics::double_chest_partner(blocks, above_bp) {
+                                    if let Some(pinv) = inventories.get_mut(&partner) {
+                                        if let Some(st) = pinv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack)) {
+                                            minv.insert_one_stack(st);
+                                            if let Some(pb) = blocks.get_mut(&partner) {
+                                                sync_block_from_inventory(pb, pinv);
+                                            }
+                                            inv_changed.push(above_bp);
+                                            inv_changed.push(partner);
+                                            inv_dirty = true;
+                                        }
                                     }
                                 }
                             }
@@ -3095,13 +3123,13 @@ pub fn tick_entities_full_fast(
                                                 }
                                             }
                                             if let Some(dinv) = inventories.get_mut(&dp) {
-                                                dinv.insert_one(&st.item, st.max_stack);
+                                                dinv.insert_one_stack(st);
                                                 if let Some(db) = blocks.get_mut(&dp) {
                                                     sync_block_from_inventory(db, dinv);
                                                 }
                                             }
-                                            changed.push(sp);
-                                            changed.push(dp);
+                                            inv_changed.push(sp);
+                                            inv_changed.push(dp);
                                             vibrations.push((dp, VIB_ACTIVATE));
                                         }
                                     }

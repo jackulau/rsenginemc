@@ -69,6 +69,21 @@ const FULL_OCCLUDER_EXCLUDE = new Set([
   'lightning_rod', 'end_rod', 'flower_pot', 'cake', 'amethyst_cluster', 'moving_piston',
 ]);
 
+function isFullCubeTranslucent(type) {
+  if (!type) return false;
+  const id = type === 'slime' ? 'slime_block' : (type === 'honey' ? 'honey_block' : type);
+  if (
+    id === 'glass' || id === 'tinted_glass' ||
+    id === 'ice' || id === 'frosted_ice' ||
+    id === 'slime_block' || id === 'honey_block' ||
+    id === 'spawner' || id === 'trial_spawner' ||
+    id === 'vault' || id === 'mangrove_roots'
+  ) return true;
+  if (id.endsWith('_stained_glass') || id.endsWith('_leaves') || id.endsWith('_grate')) return true;
+  const cat = getCatalogEntry(id);
+  return !!cat && cat.shape === 'cube' && !!cat.tr && id !== 'nether_portal';
+}
+
 const FACING_NORTH_YAW = {
   north: 0,
   west: Math.PI / 2,
@@ -727,15 +742,34 @@ export class RedstoneRenderer3D {
     // Incremental diff-based scene maps
     this._blockMeshes = new Map();
     this._entityMeshes = new Map();
+    this._posLookup = new Map();
+    this._visibleBlocks = new Map();
+    this._selfDirty = new Set();
+    this._neighborDirty = new Set();
+    this._toRebuild = new Set();
+    this._activeEntityIds = new Set();
+    this._worldBounds = {
+      minX: Infinity,
+      minY: Infinity,
+      minZ: Infinity,
+      maxX: -Infinity,
+      maxY: -Infinity,
+      maxZ: -Infinity,
+      dirty: false,
+    };
+    this._ddaHits = [];
     this._lastSceneKey = '';
+    this._lastBlocksDirty = false;
+    this._getFallbackAllBlocks = null;
     this._hasSpinningEntities = false;
     this._usedNeighbor = false;
+    this._boundIsSolidAt = (x, y, z) => this._isSolidAt(x, y, z);
+    this._boundIsFullOpaqueAt = (x, y, z) => this._isFullOpaqueAt(x, y, z);
 
     this.lastBlocks = [];
     this.lastEntities = [];
     this.lastCausalEdges = [];
     this.diffHighlightSet = new Set();
-    this.pickableMeshes = [];
     this.selectedPos = null;
     this._lastQuatKey = '';
 
@@ -1078,27 +1112,158 @@ export class RedstoneRenderer3D {
       -((event.clientY - rect.top) / rect.height) * 2 + 1
     );
     this.raycaster.setFromCamera(this._mouseVec2, this.camera);
-    const hits = this.raycaster.intersectObjects(this.pickableMeshes, true);
-    if (hits.length) {
-      let obj = hits[0].object;
-      while (obj && !obj.userData?.block) obj = obj.parent;
-      if (obj && obj.userData?.block) {
-        const blk = obj.userData.block;
-        let nx = 0, ny = 1, nz = 0;
-        if (hits[0].face?.normal) {
-          this._tmpVec3.copy(hits[0].face.normal).transformDirection(hits[0].object.matrixWorld);
-          nx = Math.round(this._tmpVec3.x);
-          ny = Math.round(this._tmpVec3.y);
-          nz = Math.round(this._tmpVec3.z);
+
+    // Amanatides-Woo 3D Voxel DDA picking over world AABB clipped to active X-ray Y bounds
+    if (this._blockMeshes.size > 0) {
+      const wb = this._ensureWorldBounds();
+      const bMinX = wb.minX;
+      const bMaxX = wb.maxX;
+      const bMinY = Math.max(wb.minY, this.xray.minY);
+      const bMaxY = Math.min(wb.maxY, this.xray.maxY);
+      const bMinZ = wb.minZ;
+      const bMaxZ = wb.maxZ;
+
+      if (bMinX <= bMaxX && bMinY <= bMaxY && bMinZ <= bMaxZ) {
+        const ray = this.raycaster.ray;
+        const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
+        const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
+
+        const boxMinX = bMinX, boxMaxX = bMaxX + 1;
+        const boxMinY = bMinY, boxMaxY = bMaxY + 1;
+        const boxMinZ = bMinZ, boxMaxZ = bMaxZ + 1;
+
+        let tmin = 0;
+        let tmax = Infinity;
+        let entryAxis = -1;
+
+        if (Math.abs(dx) < 1e-12) {
+          if (ox < boxMinX || ox > boxMaxX) tmin = Infinity;
+        } else {
+          const inv = 1 / dx;
+          let t1 = (boxMinX - ox) * inv;
+          let t2 = (boxMaxX - ox) * inv;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          if (t1 > tmin) { tmin = t1; entryAxis = 0; }
+          if (t2 < tmax) tmax = t2;
         }
-        return {
-          hitBlock: true,
-          blk,
-          normal: [nx, ny, nz],
-          adjacentPos: [blk.pos[0] + nx, blk.pos[1] + ny, blk.pos[2] + nz],
-        };
+        if (tmin < tmax) {
+          if (Math.abs(dy) < 1e-12) {
+            if (oy < boxMinY || oy > boxMaxY) tmin = Infinity;
+          } else {
+            const inv = 1 / dy;
+            let t1 = (boxMinY - oy) * inv;
+            let t2 = (boxMaxY - oy) * inv;
+            if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) { tmin = t1; entryAxis = 1; }
+            if (t2 < tmax) tmax = t2;
+          }
+        }
+        if (tmin < tmax) {
+          if (Math.abs(dz) < 1e-12) {
+            if (oz < boxMinZ || oz > boxMaxZ) tmin = Infinity;
+          } else {
+            const inv = 1 / dz;
+            let t1 = (boxMinZ - oz) * inv;
+            let t2 = (boxMaxZ - oz) * inv;
+            if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) { tmin = t1; entryAxis = 2; }
+            if (t2 < tmax) tmax = t2;
+          }
+        }
+
+        if (tmin < tmax) {
+          const tStart = entryAxis >= 0 ? Math.min(tmin + 1e-5, (tmin + tmax) * 0.5) : 0;
+          let ix = Math.max(bMinX, Math.min(bMaxX, Math.floor(ox + dx * tStart)));
+          let iy = Math.max(bMinY, Math.min(bMaxY, Math.floor(oy + dy * tStart)));
+          let iz = Math.max(bMinZ, Math.min(bMaxZ, Math.floor(oz + dz * tStart)));
+
+          const stepX = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+          const stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+          const stepZ = dz > 0 ? 1 : (dz < 0 ? -1 : 0);
+
+          const tDeltaX = stepX !== 0 ? Math.abs(1 / dx) : Infinity;
+          const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Infinity;
+          const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dz) : Infinity;
+
+          let tMaxX = stepX > 0 ? ((ix + 1) - ox) / dx : (stepX < 0 ? (ix - ox) / dx : Infinity);
+          let tMaxY = stepY > 0 ? ((iy + 1) - oy) / dy : (stepY < 0 ? (iy - oy) / dy : Infinity);
+          let tMaxZ = stepZ > 0 ? ((iz + 1) - oz) / dz : (stepZ < 0 ? (iz - oz) / dz : Infinity);
+
+          let lastAxis = entryAxis;
+          const maxSteps = (bMaxX - bMinX + 1) + (bMaxY - bMinY + 1) + (bMaxZ - bMinZ + 1) + 4;
+          for (let step = 0; step < maxSteps; step++) {
+            if (ix < bMinX || ix > bMaxX || iy < bMinY || iy > bMaxY || iz < bMinZ || iz > bMaxZ) break;
+            const entry = this._blockMeshes.get(posKey(ix, iy, iz));
+            if (entry && entry.node) {
+              if (entry.isFullCube && lastAxis >= 0) {
+                const blk = entry.node.userData?.block;
+                if (blk) {
+                  const nx = lastAxis === 0 ? -stepX : 0;
+                  const ny = lastAxis === 1 ? -stepY : 0;
+                  const nz = lastAxis === 2 ? -stepZ : 0;
+                  return {
+                    hitBlock: true,
+                    blk,
+                    normal: [nx, ny, nz],
+                    adjacentPos: [blk.pos[0] + nx, blk.pos[1] + ny, blk.pos[2] + nz],
+                  };
+                }
+              } else {
+                entry.node.updateMatrixWorld();
+                this._ddaHits.length = 0;
+                this.raycaster.intersectObject(entry.node, true, this._ddaHits);
+                if (this._ddaHits.length) {
+                  let hit = null;
+                  for (let hi = 0; hi < this._ddaHits.length; hi++) {
+                    const cand = this._ddaHits[hi];
+                    if (cand.object && cand.object.isMesh) { hit = cand; break; }
+                  }
+                  if (!hit) hit = this._ddaHits[0];
+                  let obj = hit.object;
+                  while (obj && !obj.userData?.block) obj = obj.parent;
+                  if (obj && obj.userData?.block) {
+                    const blk = obj.userData.block;
+                    let nx = 0, ny = 1, nz = 0;
+                    if (hit.face?.normal) {
+                      this._tmpVec3.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
+                      nx = Math.round(this._tmpVec3.x);
+                      ny = Math.round(this._tmpVec3.y);
+                      nz = Math.round(this._tmpVec3.z);
+                    }
+                    return {
+                      hitBlock: true,
+                      blk,
+                      normal: [nx, ny, nz],
+                      adjacentPos: [blk.pos[0] + nx, blk.pos[1] + ny, blk.pos[2] + nz],
+                    };
+                  }
+                }
+              }
+            }
+            if (tMaxX < tMaxY) {
+              if (tMaxX < tMaxZ) {
+                ix += stepX;
+                tMaxX += tDeltaX;
+                lastAxis = 0;
+              } else {
+                iz += stepZ;
+                tMaxZ += tDeltaZ;
+                lastAxis = 2;
+              }
+            } else if (tMaxY < tMaxZ) {
+              iy += stepY;
+              tMaxY += tDeltaY;
+              lastAxis = 1;
+            } else {
+              iz += stepZ;
+              tMaxZ += tDeltaZ;
+              lastAxis = 2;
+            }
+          }
+        }
       }
     }
+
     // Fallback to ground floor grid cell (for empty canvas or building outward on y=floorY)
     if (this.raycaster.ray.intersectPlane(this.floorPlane, this._tmpVec3)) {
       if (Math.abs(this._tmpVec3.x) <= 64 && Math.abs(this._tmpVec3.z) <= 64) {
@@ -1245,6 +1410,12 @@ export class RedstoneRenderer3D {
 
   setXray(opts) {
     Object.assign(this.xray, opts);
+    if (this._lastBlocksDirty) {
+      this.lastBlocks = typeof this._getFallbackAllBlocks === 'function'
+        ? this._getFallbackAllBlocks()
+        : Array.from(this._posLookup.values());
+      this._lastBlocksDirty = false;
+    }
     this.updateScene(this.lastBlocks, this.lastEntities);
   }
 
@@ -1381,11 +1552,14 @@ export class RedstoneRenderer3D {
    * Render 3D numbered sub-tick execution order badges + dashed cyan Java Quasi-Connectivity / BUD links.
    */
   setSubtickOverlay(events, blocks, { activeStep = null, enableQc = true } = {}) {
-    this._clearGroup(this.subtickOverlayGroup);
     if (!events && !blocks) {
-      this.requestRender();
+      if (this.subtickOverlayGroup.children.length > 0) {
+        this._clearGroup(this.subtickOverlayGroup);
+        this.requestRender();
+      }
       return;
     }
+    this._clearGroup(this.subtickOverlayGroup);
 
     const badgePositions = new Set();
     const activePosKey = activeStep?.pos ? posKey(activeStep.pos[0], activeStep.pos[1], activeStep.pos[2]) : null;
@@ -1836,6 +2010,49 @@ export class RedstoneRenderer3D {
         if (ch.userData?.isTorchTip) { ch.material = tipMat; patched = true; }
       });
       if (!patched) return false;
+    } else if (
+      t === 'repeater' &&
+      (oldB.facing || 'east') === (b.facing || 'east') &&
+      (oldB.delay || 1) === (b.delay || 1) &&
+      !!oldB.locked === !!b.locked
+    ) {
+      const base = node.children[0];
+      if (!base || !Array.isArray(base.material)) return false;
+      const lit = !!b.powered;
+      base.material[0] = this._makeStdMat(lit ? 'repeater_top_on' : 'repeater_top_off', op, { vertexColors: true });
+      const tipMat = this._makeStdMat(lit ? 'torch_head_on' : 'torch_head_off', op, {
+        emissive: lit ? 0xd91810 : 0x000000,
+        emissiveIntensity: lit ? 0.55 : 0,
+      });
+      let patched = false;
+      node.traverse((ch) => {
+        if (ch.userData?.isTorchTip) { ch.material = tipMat; patched = true; }
+      });
+      if (!patched) return false;
+    } else if (
+      t === 'comparator' &&
+      (oldB.facing || 'east') === (b.facing || 'east') &&
+      (oldB.mode || 'compare') === (b.mode || 'compare')
+    ) {
+      const base = node.children[0];
+      if (!base || !Array.isArray(base.material)) return false;
+      const outLit = (b.output | 0) > 0;
+      base.material[0] = this._makeStdMat(outLit ? 'comparator_top_on' : 'comparator_top_off', op, { vertexColors: true });
+      const tipMat = this._makeStdMat(outLit ? 'torch_head_on' : 'torch_head_off', op, {
+        emissive: outLit ? 0xd91810 : 0x000000,
+        emissiveIntensity: outLit ? 0.55 : 0,
+      });
+      let patched = 0;
+      for (let i = 1; i < node.children.length; i++) {
+        const ch = node.children[i];
+        if (!ch.userData?.isComparatorRear) continue;
+        ch.traverse((sub) => {
+          if (sub.userData?.isTorchTip) { sub.material = tipMat; patched++; }
+        });
+      }
+      if (!patched) return false;
+    } else if (t === 'note_block') {
+      // Static cube mesh; only metadata/signal state updates in-place.
     } else if (t === 'dust') {
       const power = b.power | 0;
       const dotMat = this._makeDustMat('redstone_dust_dot', power, op);
@@ -1869,11 +2086,8 @@ export class RedstoneRenderer3D {
     return true;
   }
 
-  updateScene(blocks, entities = []) {
-    this.lastBlocks = blocks || [];
-    this.lastEntities = entities || [];
-
-    const sceneKey = [
+  _computeSceneKey() {
+    return [
       this.xray.minY,
       this.xray.maxY,
       Math.round(this.xray.solidOpacity * 1000),
@@ -1883,173 +2097,139 @@ export class RedstoneRenderer3D {
       this.envMode,
       getCatalogEntry('stone') ? 1 : 0,
     ].join('|');
+  }
 
-    const fullRebuild = sceneKey !== this._lastSceneKey;
-    if (fullRebuild) {
-      this._lastSceneKey = sceneKey;
-      this._clearGroup(this.worldGroup);
-      this._clearGroup(this.labelGroup);
-      this._blockMeshes.clear();
-      this.pickableMeshes = [];
+  _isOccluderBlock(nb) {
+    if (!nb) return false;
+    if (FULL_OCCLUDER_EXCLUDE.has(nb.type)) return false;
+    if (nb.type === 'container' && nb.kind && FULL_OCCLUDER_EXCLUDE.has(nb.kind)) return false;
+    if ((nb.type === 'piston' || nb.type === 'sticky_piston') && nb.extended) return false;
+    const cat = getCatalogEntry(nb.type);
+    if (cat) {
+      if (cat.tr) return false;
+      if (cat.shape === 'slab') return nb.props?.type === 'double';
+      if (cat.shape !== 'cube' && cat.shape !== 'shulker') return false;
+    } else if (
+      nb.type.includes('glass') || nb.type.endsWith('_leaves') ||
+      nb.type === 'ice' || nb.type === 'frosted_ice'
+    ) {
+      return false;
     }
+    return true;
+  }
 
-    if (!this._posLookup) {
-      this._posLookup = new Map();
-      this._visibleBlocks = new Map();
-      this._selfDirty = new Set();
-      this._neighborDirty = new Set();
-      this._toRebuild = new Set();
-    }
-    const posLookup = this._posLookup;
-    posLookup.clear();
-    for (let i = 0; i < this.lastBlocks.length; i++) {
-      const b = this.lastBlocks[i];
-      posLookup.set(posKey(b.pos[0], b.pos[1], b.pos[2]), b);
-    }
+  _isSolidAt(x, y, z) {
+    if (y < this.xray.minY || y > this.xray.maxY) return false;
+    const nb = this._posLookup.get(posKey(x, y, z));
+    if (!this._isOccluderBlock(nb)) return false;
+    return this._categoryOpacity(nb.type) > 0.7;
+  }
 
-    const isOccluderBlock = (nb) => {
-      if (!nb) return false;
-      if (FULL_OCCLUDER_EXCLUDE.has(nb.type)) return false;
-      if ((nb.type === 'piston' || nb.type === 'sticky_piston') && nb.extended) return false;
-      const cat = getCatalogEntry(nb.type);
-      if (cat) {
-        if (cat.tr) return false;
-        if (cat.shape === 'slab') return nb.props?.type === 'double';
-        if (cat.shape !== 'cube' && cat.shape !== 'shulker') return false;
-      } else if (
-        nb.type.includes('glass') || nb.type.endsWith('_leaves') ||
-        nb.type === 'ice' || nb.type === 'frosted_ice'
-      ) {
-        return false;
-      }
-      return true;
+  _isFullOpaqueAt(x, y, z) {
+    if (y < this.xray.minY || y > this.xray.maxY) return false;
+    const nb = this._posLookup.get(posKey(x, y, z));
+    if (!this._isOccluderBlock(nb)) return false;
+    return this._categoryOpacity(nb.type) >= 0.99;
+  }
+
+  _makeBlockInfo(b) {
+    if (!b || !b.pos || b.type === 'air') return null;
+    const [x, y, z] = b.pos;
+    if (y < this.xray.minY || y > this.xray.maxY) return null;
+    const op = this._categoryOpacity(b.type);
+    if (op <= 0.01) return null;
+    const occBase = this._isOccluderBlock(b);
+    return {
+      b,
+      x,
+      y,
+      z,
+      op,
+      sig: blockSig(b, op),
+      isOccluder: occBase && op > 0.7,
+      isFullOpaque: occBase && op >= 0.99,
+      isFullCube: occBase || isFullCubeTranslucent(b.type),
     };
+  }
 
-    const isSolidAt = (x, y, z) => {
-      if (y < this.xray.minY || y > this.xray.maxY) return false;
-      const nb = posLookup.get(posKey(x, y, z));
-      if (!isOccluderBlock(nb)) return false;
-      return this._categoryOpacity(nb.type) > 0.7;
-    };
+  _resetWorldBounds() {
+    const wb = this._worldBounds;
+    wb.minX = Infinity; wb.minY = Infinity; wb.minZ = Infinity;
+    wb.maxX = -Infinity; wb.maxY = -Infinity; wb.maxZ = -Infinity;
+    wb.dirty = false;
+  }
 
-    const isFullOpaqueAt = (x, y, z) => {
-      if (y < this.xray.minY || y > this.xray.maxY) return false;
-      const nb = posLookup.get(posKey(x, y, z));
-      if (!isOccluderBlock(nb)) return false;
-      return this._categoryOpacity(nb.type) >= 0.99;
-    };
+  _expandWorldBounds(x, y, z) {
+    const wb = this._worldBounds;
+    if (wb.dirty) return;
+    if (x < wb.minX) wb.minX = x;
+    if (y < wb.minY) wb.minY = y;
+    if (z < wb.minZ) wb.minZ = z;
+    if (x > wb.maxX) wb.maxX = x;
+    if (y > wb.maxY) wb.maxY = y;
+    if (z > wb.maxZ) wb.maxZ = z;
+  }
 
-    const visibleBlocks = this._visibleBlocks;
-    visibleBlocks.clear();
-    for (let i = 0; i < this.lastBlocks.length; i++) {
-      const b = this.lastBlocks[i];
-      const [x, y, z] = b.pos;
-      if (y < this.xray.minY || y > this.xray.maxY) continue;
-      const op = this._categoryOpacity(b.type);
-      if (op <= 0.01) continue;
-      const key = posKey(x, y, z);
-      const occBase = isOccluderBlock(b);
-      visibleBlocks.set(key, {
-        b,
-        x,
-        y,
-        z,
-        op,
-        sig: blockSig(b, op),
-        isOccluder: occBase && op > 0.7,
-        isFullOpaque: occBase && op >= 0.99,
-      });
+  _ensureWorldBounds() {
+    const wb = this._worldBounds;
+    if (!wb.dirty) return wb;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const entry of this._blockMeshes.values()) {
+      if (!entry.node) continue;
+      if (entry.x < minX) minX = entry.x;
+      if (entry.y < minY) minY = entry.y;
+      if (entry.z < minZ) minZ = entry.z;
+      if (entry.x > maxX) maxX = entry.x;
+      if (entry.y > maxY) maxY = entry.y;
+      if (entry.z > maxZ) maxZ = entry.z;
     }
+    wb.minX = minX; wb.minY = minY; wb.minZ = minZ;
+    wb.maxX = maxX; wb.maxY = maxY; wb.maxZ = maxZ;
+    wb.dirty = false;
+    return wb;
+  }
 
-    const selfDirty = this._selfDirty;
+  _markBoundsDirtyIfEdge(x, y, z) {
+    const wb = this._worldBounds;
+    if (wb.dirty) return;
+    if (x <= wb.minX || x >= wb.maxX || y <= wb.minY || y >= wb.maxY || z <= wb.minZ || z >= wb.maxZ) {
+      wb.dirty = true;
+    }
+  }
+
+  _removeBlockEntry(key, prev) {
+    if (prev.node) {
+      this.worldGroup.remove(prev.node);
+      this._disposeObject(prev.node);
+      this._markBoundsDirtyIfEdge(prev.x, prev.y, prev.z);
+    }
+    if (prev.labelSprite) this.labelGroup.remove(prev.labelSprite);
+    if (prev.diffLine) this.labelGroup.remove(prev.diffLine);
+    this._blockMeshes.delete(key);
+  }
+
+  _markNeighborhoodDirty(x, y, z) {
     const neighborDirty = this._neighborDirty;
-    selfDirty.clear();
-    neighborDirty.clear();
-    const markNeighborhoodDirty = (x, y, z) => {
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dz = -1; dz <= 1; dz++) {
-            if (dx === 0 && dy === 0 && dz === 0) continue;
-            neighborDirty.add(posKey(x + dx, y + dy, z + dz));
-          }
-        }
-      }
-    };
-
-    let blocksChanged = fullRebuild;
-    let geometryChanged = fullRebuild;
-
-    // 1. Remove blocks no longer present or now hidden by X-ray
-    if (!fullRebuild) {
-      for (const [key, prev] of this._blockMeshes.entries()) {
-        if (!visibleBlocks.has(key)) {
-          if (prev.node) {
-            this.worldGroup.remove(prev.node);
-            this._disposeObject(prev.node);
-          }
-          if (prev.labelSprite) this.labelGroup.remove(prev.labelSprite);
-          if (prev.diffLine) this.labelGroup.remove(prev.diffLine);
-          this._blockMeshes.delete(key);
-          markNeighborhoodDirty(prev.x, prev.y, prev.z);
-          blocksChanged = true;
-          geometryChanged = true;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          if (dx === 0 && dy === 0 && dz === 0) continue;
+          neighborDirty.add(posKey(x + dx, y + dy, z + dz));
         }
       }
     }
+  }
 
-    // 2. Diff visible blocks against cached scene nodes
-    for (const [key, info] of visibleBlocks.entries()) {
-      const prev = this._blockMeshes.get(key);
-      if (!prev) {
-        selfDirty.add(key);
-        if (!fullRebuild) markNeighborhoodDirty(info.x, info.y, info.z);
-      } else if (
-        prev.type !== info.b.type ||
-        prev.isOccluder !== info.isOccluder ||
-        prev.isFullOpaque !== info.isFullOpaque
-      ) {
-        selfDirty.add(key);
-        markNeighborhoodDirty(info.x, info.y, info.z);
-      } else if (prev.sig !== info.sig) {
-        if (this._tryPatchBlockInPlace(prev, info)) {
-          blocksChanged = true;
-        } else {
-          selfDirty.add(key);
-        }
-      } else {
-        // Unchanged visual state: refresh userData.block pointer so inspector/clicks see fresh tick state
-        if (prev.node) prev.node.userData.block = info.b;
-        const wantDiff = this.diffHighlightSet.has(key);
-        if (wantDiff && !prev.diffLine) {
-          const hl = new THREE.LineSegments(this.geoDiffEdges, this._diffLineMat);
-          hl.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
-          this.labelGroup.add(hl);
-          prev.diffLine = hl;
-          blocksChanged = true;
-        } else if (!wantDiff && prev.diffLine) {
-          this.labelGroup.remove(prev.diffLine);
-          prev.diffLine = null;
-          blocksChanged = true;
-        }
-      }
-    }
-
-    // 3. Rebuild only dirty blocks + neighbor-dependent blocks adjacent to structural/occluder changes
-    const toRebuild = this._toRebuild;
-    toRebuild.clear();
-    for (const key of selfDirty) toRebuild.add(key);
-    for (const key of neighborDirty) {
-      if (toRebuild.has(key)) continue;
-      const prev = this._blockMeshes.get(key);
-      if (prev && prev.neighborDependent && visibleBlocks.has(key)) {
-        toRebuild.add(key);
-      }
-    }
-
+  _rebuildDirtyKeys(toRebuild) {
+    let rebuiltAny = false;
+    const posLookup = this._posLookup;
+    const visibleBlocks = this._visibleBlocks;
     for (const key of toRebuild) {
       const info = visibleBlocks.get(key);
       if (!info) continue;
       const prev = this._blockMeshes.get(key);
+      const hadNode = !!(prev && prev.node);
       if (prev) {
         if (prev.node) {
           this.worldGroup.remove(prev.node);
@@ -2061,9 +2241,10 @@ export class RedstoneRenderer3D {
       }
 
       this._usedNeighbor = false;
-      const node = this._buildBlockMesh(info.b, posLookup, isSolidAt, info.op, isFullOpaqueAt);
+      const node = this._buildBlockMesh(info.b, posLookup, this._boundIsSolidAt, info.op, this._boundIsFullOpaqueAt);
       const neighborDependent = this._usedNeighbor;
       if (!node) {
+        if (hadNode) this._markBoundsDirtyIfEdge(info.x, info.y, info.z);
         // Keep lightweight tombstone for buried cubes so removing a neighbor uncovers them immediately
         if (neighborDependent) {
           this._blockMeshes.set(key, {
@@ -2072,6 +2253,7 @@ export class RedstoneRenderer3D {
             type: info.b.type,
             isOccluder: info.isOccluder,
             isFullOpaque: info.isFullOpaque,
+            isFullCube: info.isFullCube,
             neighborDependent: true,
             labelSprite: null,
             diffLine: null,
@@ -2080,14 +2262,14 @@ export class RedstoneRenderer3D {
             z: info.z,
           });
         }
-        blocksChanged = true;
-        geometryChanged = true;
+        rebuiltAny = true;
         continue;
       }
 
       node.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
       node.userData.block = info.b;
       this.worldGroup.add(node);
+      this._expandWorldBounds(info.x, info.y, info.z);
 
       let diffLine = null;
       if (this.diffHighlightSet.has(key)) {
@@ -2105,6 +2287,7 @@ export class RedstoneRenderer3D {
         type: info.b.type,
         isOccluder: info.isOccluder,
         isFullOpaque: info.isFullOpaque,
+        isFullCube: info.isFullCube,
         neighborDependent,
         labelSprite,
         diffLine,
@@ -2112,20 +2295,14 @@ export class RedstoneRenderer3D {
         y: info.y,
         z: info.z,
       });
-      blocksChanged = true;
-      geometryChanged = true;
+      rebuiltAny = true;
     }
+    return rebuiltAny;
+  }
 
-    if (geometryChanged) {
-      this.pickableMeshes = [];
-      for (const entry of this._blockMeshes.values()) {
-        if (entry.node) this.pickableMeshes.push(entry.node);
-      }
-    }
-
-    // 4. Incremental Entity Updates (update position/rotation in-place when visual signature matches!)
+  _updateEntities(entities) {
+    this.lastEntities = entities || [];
     let entitiesChanged = false;
-    if (!this._activeEntityIds) this._activeEntityIds = new Set();
     const activeEntityIds = this._activeEntityIds;
     activeEntityIds.clear();
     let hasSpinning = false;
@@ -2180,6 +2357,258 @@ export class RedstoneRenderer3D {
     }
 
     this._hasSpinningEntities = hasSpinning;
+    return { entitiesChanged, hasSpinning };
+  }
+
+  updateScene(blocks, entities = []) {
+    this.lastBlocks = blocks || [];
+    this._lastBlocksDirty = false;
+
+    const sceneKey = this._computeSceneKey();
+    const fullRebuild = sceneKey !== this._lastSceneKey;
+    if (fullRebuild) {
+      this._lastSceneKey = sceneKey;
+      this._clearGroup(this.worldGroup);
+      this._clearGroup(this.labelGroup);
+      this._blockMeshes.clear();
+      this._resetWorldBounds();
+    }
+
+    const posLookup = this._posLookup;
+    posLookup.clear();
+    for (let i = 0; i < this.lastBlocks.length; i++) {
+      const b = this.lastBlocks[i];
+      if (!b?.pos || b.type === 'air') continue;
+      posLookup.set(posKey(b.pos[0], b.pos[1], b.pos[2]), b);
+    }
+
+    const visibleBlocks = this._visibleBlocks;
+    visibleBlocks.clear();
+    for (let i = 0; i < this.lastBlocks.length; i++) {
+      const info = this._makeBlockInfo(this.lastBlocks[i]);
+      if (!info) continue;
+      visibleBlocks.set(posKey(info.x, info.y, info.z), info);
+    }
+
+    const selfDirty = this._selfDirty;
+    const neighborDirty = this._neighborDirty;
+    selfDirty.clear();
+    neighborDirty.clear();
+
+    let blocksChanged = fullRebuild;
+    let geometryChanged = fullRebuild;
+
+    // 1. Remove blocks no longer present or now hidden by X-ray
+    if (!fullRebuild) {
+      for (const [key, prev] of this._blockMeshes.entries()) {
+        if (!visibleBlocks.has(key)) {
+          this._removeBlockEntry(key, prev);
+          this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+          blocksChanged = true;
+          geometryChanged = true;
+        }
+      }
+    }
+
+    // 2. Diff visible blocks against cached scene nodes
+    for (const [key, info] of visibleBlocks.entries()) {
+      const prev = this._blockMeshes.get(key);
+      if (!prev) {
+        selfDirty.add(key);
+        if (!fullRebuild) this._markNeighborhoodDirty(info.x, info.y, info.z);
+      } else if (
+        prev.type !== info.b.type ||
+        prev.isOccluder !== info.isOccluder ||
+        prev.isFullOpaque !== info.isFullOpaque
+      ) {
+        selfDirty.add(key);
+        this._markNeighborhoodDirty(info.x, info.y, info.z);
+      } else if (prev.sig !== info.sig) {
+        if (this._tryPatchBlockInPlace(prev, info)) {
+          blocksChanged = true;
+        } else {
+          selfDirty.add(key);
+        }
+      } else {
+        // Unchanged visual state: refresh userData.block pointer so inspector/clicks see fresh tick state
+        if (prev.node) prev.node.userData.block = info.b;
+        const wantDiff = this.diffHighlightSet.has(key);
+        if (wantDiff && !prev.diffLine) {
+          const hl = new THREE.LineSegments(this.geoDiffEdges, this._diffLineMat);
+          hl.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
+          this.labelGroup.add(hl);
+          prev.diffLine = hl;
+          blocksChanged = true;
+        } else if (!wantDiff && prev.diffLine) {
+          this.labelGroup.remove(prev.diffLine);
+          prev.diffLine = null;
+          blocksChanged = true;
+        }
+      }
+    }
+
+    // 3. Rebuild only dirty blocks + neighbor-dependent blocks adjacent to structural/occluder changes
+    const toRebuild = this._toRebuild;
+    toRebuild.clear();
+    for (const key of selfDirty) toRebuild.add(key);
+    for (const key of neighborDirty) {
+      if (toRebuild.has(key)) continue;
+      const prev = this._blockMeshes.get(key);
+      if (prev && prev.neighborDependent && visibleBlocks.has(key)) {
+        toRebuild.add(key);
+      }
+    }
+
+    if (this._rebuildDirtyKeys(toRebuild)) {
+      blocksChanged = true;
+      geometryChanged = true;
+    }
+
+    // 4. Incremental Entity Updates (update position/rotation in-place when visual signature matches!)
+    const { entitiesChanged, hasSpinning } = this._updateEntities(entities);
+
+    if (blocksChanged || entitiesChanged || hasSpinning) {
+      if (geometryChanged || entitiesChanged) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+      this.requestRender();
+    }
+  }
+
+  /**
+   * O(K) incremental delta scene updater for simulation ticks (avoids scanning all W world blocks).
+   * Falls back cleanly to full updateScene when X-ray/environment/catalog scene key changes or uninitialized.
+   */
+  applySceneDelta(changedBlocks, removedPositions, entities, getFallbackAllBlocks) {
+    if (typeof getFallbackAllBlocks === 'function') {
+      this._getFallbackAllBlocks = getFallbackAllBlocks;
+    }
+    if (!this._posLookup || !this._lastSceneKey || this._computeSceneKey() !== this._lastSceneKey) {
+      const all = typeof getFallbackAllBlocks === 'function'
+        ? getFallbackAllBlocks()
+        : (this._lastBlocksDirty ? Array.from(this._posLookup?.values() || []) : this.lastBlocks);
+      this.updateScene(all, entities !== undefined ? entities : this.lastEntities);
+      return;
+    }
+
+    const changed = changedBlocks || [];
+    const removed = removedPositions || [];
+    const posLookup = this._posLookup;
+    const visibleBlocks = this._visibleBlocks;
+    const selfDirty = this._selfDirty;
+    const neighborDirty = this._neighborDirty;
+    selfDirty.clear();
+    neighborDirty.clear();
+
+    let blocksChanged = false;
+    let geometryChanged = false;
+
+    // 1. Process removals in O(|removed|)
+    for (let i = 0; i < removed.length; i++) {
+      const p = removed[i];
+      if (!p) continue;
+      const key = posKey(p[0], p[1], p[2]);
+      posLookup.delete(key);
+      visibleBlocks.delete(key);
+      const prev = this._blockMeshes.get(key);
+      if (prev) {
+        this._removeBlockEntry(key, prev);
+        this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+        blocksChanged = true;
+        geometryChanged = true;
+      }
+    }
+
+    // 2. Write ALL changed blocks into _posLookup first so simultaneous moves see consistent neighbors
+    for (let i = 0; i < changed.length; i++) {
+      const b = changed[i];
+      if (!b?.pos) continue;
+      const key = posKey(b.pos[0], b.pos[1], b.pos[2]);
+      if (b.type === 'air') {
+        posLookup.delete(key);
+      } else {
+        posLookup.set(key, b);
+      }
+    }
+
+    // 3. Diff changed blocks against cached scene entries in O(|changed|)
+    for (let i = 0; i < changed.length; i++) {
+      const b = changed[i];
+      if (!b?.pos) continue;
+      const key = posKey(b.pos[0], b.pos[1], b.pos[2]);
+      const info = this._makeBlockInfo(b);
+      if (!info) {
+        visibleBlocks.delete(key);
+        const prev = this._blockMeshes.get(key);
+        if (prev) {
+          this._removeBlockEntry(key, prev);
+          this._markNeighborhoodDirty(prev.x, prev.y, prev.z);
+          blocksChanged = true;
+          geometryChanged = true;
+        }
+        continue;
+      }
+
+      visibleBlocks.set(key, info);
+      const prev = this._blockMeshes.get(key);
+      if (!prev) {
+        selfDirty.add(key);
+        this._markNeighborhoodDirty(info.x, info.y, info.z);
+      } else if (
+        prev.type !== info.b.type ||
+        prev.isOccluder !== info.isOccluder ||
+        prev.isFullOpaque !== info.isFullOpaque
+      ) {
+        selfDirty.add(key);
+        this._markNeighborhoodDirty(info.x, info.y, info.z);
+      } else if (prev.sig !== info.sig) {
+        if (this._tryPatchBlockInPlace(prev, info)) {
+          blocksChanged = true;
+        } else {
+          selfDirty.add(key);
+        }
+      } else {
+        if (prev.node) prev.node.userData.block = info.b;
+        const wantDiff = this.diffHighlightSet.has(key);
+        if (wantDiff && !prev.diffLine) {
+          const hl = new THREE.LineSegments(this.geoDiffEdges, this._diffLineMat);
+          hl.position.set(info.x + 0.5, info.y + 0.5, info.z + 0.5);
+          this.labelGroup.add(hl);
+          prev.diffLine = hl;
+          blocksChanged = true;
+        } else if (!wantDiff && prev.diffLine) {
+          this.labelGroup.remove(prev.diffLine);
+          prev.diffLine = null;
+          blocksChanged = true;
+        }
+      }
+    }
+
+    if (changed.length || removed.length) {
+      this._lastBlocksDirty = true;
+    }
+
+    // 4. Rebuild dirty union: selfDirty U {k in neighborDirty : prev?.neighborDependent}
+    const toRebuild = this._toRebuild;
+    toRebuild.clear();
+    for (const key of selfDirty) toRebuild.add(key);
+    for (const key of neighborDirty) {
+      if (toRebuild.has(key)) continue;
+      const prev = this._blockMeshes.get(key);
+      if (prev && prev.neighborDependent && visibleBlocks.has(key)) {
+        toRebuild.add(key);
+      }
+    }
+
+    if (toRebuild.size > 0 && this._rebuildDirtyKeys(toRebuild)) {
+      blocksChanged = true;
+      geometryChanged = true;
+    }
+
+    // 5. Incremental entity updates
+    const { entitiesChanged, hasSpinning } = entities !== undefined
+      ? this._updateEntities(entities)
+      : { entitiesChanged: false, hasSpinning: this._hasSpinningEntities };
 
     if (blocksChanged || entitiesChanged || hasSpinning) {
       if (geometryChanged || entitiesChanged) {
@@ -3099,6 +3528,7 @@ export class RedstoneRenderer3D {
 
       for (const zOff of [-0.1875, 0.1875]) {
         const rt = this._buildTorchAssembly(outLit, true, opacity);
+        rt.userData.isComparatorRear = true;
         rt.position.set(-0.25, -0.375, zOff);
         grp.add(rt);
       }

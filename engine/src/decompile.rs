@@ -2132,9 +2132,23 @@ fn emit_dsl(c: &Circuit) -> String {
     // Preserve Entities (Mobs, Minecarts, Items, Boats, Projectiles, Armor Stands, Primed TNT)
     if !c.entities.is_empty() {
         out.push_str("\n# Entities\n");
+        let fmt_inv_items = |inv: &crate::storage::Inventory| -> String {
+            let mut items = Vec::new();
+            for stack in inv.slots.iter().flatten() {
+                if stack.count > 0 {
+                    items.push(format!(
+                        "{{\"item\": \"{}\", \"count\": {}, \"max_stack\": {}}}",
+                        py_escape(&stack.item),
+                        stack.count,
+                        stack.max_stack
+                    ));
+                }
+            }
+            items.join(", ")
+        };
         for ent in &c.entities {
-            let pos_s = format!("({:.3}, {:.3}, {:.3})", ent.pos[0], ent.pos[1], ent.pos[2]);
-            let vel_s = format!("({:.3}, {:.3}, {:.3})", ent.vel[0], ent.vel[1], ent.vel[2]);
+            let pos_s = format!("({:.4}, {:.4}, {:.4})", ent.pos[0], ent.pos[1], ent.pos[2]);
+            let vel_s = format!("({:.4}, {:.4}, {:.4})", ent.vel[0], ent.vel[1], ent.vel[2]);
             let line = match &ent.kind {
                 EntityKind::FallingBlock { kind } => format!(
                     "b.add_entity(\"falling_block\", {}, vel={}, block=\"{}\")",
@@ -2156,10 +2170,16 @@ fn emit_dsl(c: &Circuit) -> String {
                     "b.add_entity(\"{}\", {}, vel={}, stuck={})",
                     kind.as_str(), pos_s, vel_s, py_bool(*stuck)
                 ),
-                EntityKind::Minecart { axis, variant, fuse, .. } => {
+                EntityKind::Minecart { axis, variant, fuse, inventory } => {
                     let mut extra = format!("axis=\"{}\"", axis.as_str());
                     if let Some(f) = fuse {
                         extra.push_str(&format!(", fuse={}", f));
+                    }
+                    if let Some(inv) = inventory {
+                        let items_s = fmt_inv_items(inv);
+                        if !items_s.is_empty() {
+                            extra.push_str(&format!(", items=[{}]", items_s));
+                        }
                     }
                     format!(
                         "b.add_entity(\"{}\", {}, vel={}, {})",
@@ -2177,10 +2197,20 @@ fn emit_dsl(c: &Circuit) -> String {
                     "b.mob(\"{}\", {}, vel={}, health={:.1}, max_health={:.1}, sheared={}, baby={})",
                     mob_type.as_str(), pos_s, vel_s, health, max_health, py_bool(*sheared), py_bool(*baby)
                 ),
-                EntityKind::Boat { wood, .. } => format!(
-                    "b.boat({}, wood=\"{}\")",
-                    pos_s, py_escape(wood)
-                ),
+                EntityKind::Boat { wood, inventory } => {
+                    if let Some(inv) = inventory {
+                        let items_s = fmt_inv_items(inv);
+                        format!(
+                            "b.boat({}, wood=\"{}\", chest=True, items=[{}])",
+                            pos_s, py_escape(wood), items_s
+                        )
+                    } else {
+                        format!(
+                            "b.boat({}, wood=\"{}\")",
+                            pos_s, py_escape(wood)
+                        )
+                    }
+                }
                 EntityKind::ItemFrame { facing, has_item, rotation, glow } => format!(
                     "b.add_entity(\"item_frame\", {}, facing=\"{}\", has_item={}, rotation={}, glow={})",
                     pos_s, facing.as_str(), py_bool(*has_item), rotation, py_bool(*glow)

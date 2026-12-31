@@ -566,15 +566,32 @@ fn repair_minor_support_local(
     undo: &mut Vec<(Pos, Option<Block>)>,
 ) {
     let orig_len = undo.len();
-    let mut check_buf: Vec<Pos> = Vec::with_capacity(orig_len * 7);
-    for idx in 0..orig_len {
-        let p = undo[idx].0;
-        check_buf.push(p);
-        for d in Dir::ALL {
-            check_buf.push(p.offset(d));
+    let mut stack_buf = [Pos::new(0, 0, 0); 64];
+    let mut heap_buf: Vec<Pos> = Vec::new();
+    let check_slice: &[Pos] = if orig_len <= 9 {
+        let mut n = 0usize;
+        for idx in 0..orig_len {
+            let p = undo[idx].0;
+            stack_buf[n] = p;
+            n += 1;
+            for d in Dir::ALL {
+                stack_buf[n] = p.offset(d);
+                n += 1;
+            }
         }
-    }
-    for pos in check_buf {
+        &stack_buf[..n]
+    } else {
+        heap_buf.reserve(orig_len * 7);
+        for idx in 0..orig_len {
+            let p = undo[idx].0;
+            heap_buf.push(p);
+            for d in Dir::ALL {
+                heap_buf.push(p.offset(d));
+            }
+        }
+        &heap_buf[..]
+    };
+    for &pos in check_slice {
         let needs_fix = match circuit.get(pos) {
             Block::Dust { .. }
             | Block::Repeater { .. }
@@ -1801,8 +1818,57 @@ fn prune_and_simplify_with_eval(
     if !best_eval.verified {
         return (best, best_eval, 0, 0);
     }
+    let protected_set = build_protected_set(&best);
+    let mut killer_order: Vec<usize> = (0..vectors.len()).collect();
     let mut pruned_count = 0usize;
     let mut evals_used = 0usize;
+
+    // Pre-pass: Batch-remove isolated dead Solid blocks (zero non-solid/non-air blocks within 3x3x3 neighborhood)
+    // in 1 single verification call instead of 40-60 individual evals!
+    {
+        let dead_solids: Vec<Pos> = best
+            .blocks
+            .iter()
+            .filter_map(|(&p, b)| {
+                if !matches!(b, Block::Solid { .. }) || protected_set.contains(&p) {
+                    return None;
+                }
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            if let Some(nb) = best.blocks.get(&p.add(dx, dy, dz)) {
+                                if !matches!(nb, Block::Air | Block::Solid { .. }) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(p)
+            })
+            .collect();
+        if !dead_solids.is_empty() {
+            let mut saved: Vec<(Pos, Block)> = Vec::with_capacity(dead_solids.len());
+            for pos in dead_solids {
+                if let Some(old) = best.blocks.remove(&pos) {
+                    saved.push((pos, old));
+                }
+            }
+            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
+            evals_used += 1;
+            if ev.verified && ev.score >= best_eval.score {
+                best_eval = ev;
+                pruned_count += saved.len();
+            } else {
+                for (pos, old) in saved {
+                    best.blocks.insert(pos, old);
+                }
+            }
+        }
+    }
 
     // Pass 0: Fast Delta-Debugging / Coarse-Batch Pruner for large builds (> 64 non-port blocks)!
     {
@@ -1812,7 +1878,7 @@ fn prune_and_simplify_with_eval(
                 .blocks
                 .keys()
                 .copied()
-                .filter(|&p| !is_protected_pos(&best, p))
+                .filter(|p| !protected_set.contains(p))
                 .collect();
             if candidates.len() <= 64 {
                 break;
@@ -1830,7 +1896,7 @@ fn prune_and_simplify_with_eval(
                         saved.push((pos, old));
                     }
                 }
-                let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+                let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
                 evals_used += 1;
                 if ev.verified && ev.score >= best_eval.score {
                     best_eval = ev;
@@ -1861,7 +1927,7 @@ fn prune_and_simplify_with_eval(
             .blocks
             .keys()
             .copied()
-            .filter(|&p| !is_protected_pos(&best, p))
+            .filter(|p| !protected_set.contains(p))
             .collect();
 
         if let Some(bb) = b {
@@ -1898,7 +1964,7 @@ fn prune_and_simplify_with_eval(
             let Some(old) = best.blocks.remove(&pos) else {
                 continue;
             };
-            let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
             evals_used += 1;
             if ev.verified && ev.score >= best_eval.score {
                 best_eval = ev;
@@ -1918,23 +1984,29 @@ fn prune_and_simplify_with_eval(
         .blocks
         .iter()
         .filter_map(|(&p, b)| match b {
-            Block::Repeater { .. } if !is_protected_pos(&best, p) => Some(p),
+            Block::Repeater { .. } if !protected_set.contains(&p) => Some(p),
             _ => None,
         })
         .collect();
-
     if repeaters.len() >= 2 {
         for sync_d in 1..=4u8 {
             let saved: Vec<(Pos, Block)> = repeaters
                 .iter()
                 .filter_map(|&pos| best.blocks.get(&pos).cloned().map(|b| (pos, b)))
                 .collect();
+            let mut any_changed = false;
             for &pos in &repeaters {
                 if let Some(Block::Repeater { delay, .. }) = best.blocks.get_mut(&pos) {
-                    *delay = sync_d;
+                    if *delay != sync_d {
+                        *delay = sync_d;
+                        any_changed = true;
+                    }
                 }
             }
-            let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+            if !any_changed {
+                continue;
+            }
+            let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
             evals_used += 1;
             if ev.verified && ev.score > best_eval.score {
                 best_eval = ev;
@@ -1959,7 +2031,7 @@ fn prune_and_simplify_with_eval(
         {
             // First test replacing redundant Repeater with Dust (drops 2 GT latency & cost!)
             best.blocks.insert(pos, Block::dust());
-            let ev_dust = evaluate_candidate_mode(&best, vectors, cfg, true);
+            let ev_dust = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
             evals_used += 1;
             if ev_dust.verified && ev_dust.score > best_eval.score {
                 best_eval = ev_dust;
@@ -1979,7 +2051,7 @@ fn prune_and_simplify_with_eval(
                     locked,
                 };
                 best.blocks.insert(pos, cand_blk.clone());
-                let ev = evaluate_candidate_mode(&best, vectors, cfg, true);
+                let ev = evaluate_candidate_ordered(&best, vectors, cfg, true, Some(&mut killer_order));
                 evals_used += 1;
                 if ev.verified && ev.score > best_eval.score {
                     best_eval = ev;
@@ -2227,18 +2299,31 @@ pub fn optimize_circuit(
         let base_init = initial.clone();
         let base_init_eval = initial_metrics.clone();
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(total_restarts);
-            for restart in 0..total_restarts {
+            let mut handles = Vec::with_capacity(total_restarts - 1);
+            for restart in 1..total_restarts {
                 let start_from_best = base_best_eval.verified || restart % 2 == 0;
                 let sc = if start_from_best { base_best.clone() } else { base_init.clone() };
                 let se = if start_from_best { base_best_eval.clone() } else { base_init_eval.clone() };
                 let runner = &run_one_restart;
                 handles.push(s.spawn(move || runner(restart, sc, se)));
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            let first = run_one_restart(0, base_best, base_best_eval);
+            let mut out = Vec::with_capacity(total_restarts);
+            out.push(first);
+            for h in handles {
+                out.push(h.join().unwrap());
+            }
+            out
         })
     } else {
-        vec![run_one_restart(0, global_best.clone(), global_best_eval.clone())]
+        (0..total_restarts)
+            .map(|restart| {
+                let start_from_best = global_best_eval.verified || restart % 2 == 0;
+                let sc = if start_from_best { global_best.clone() } else { initial.clone() };
+                let se = if start_from_best { global_best_eval.clone() } else { initial_metrics.clone() };
+                run_one_restart(restart, sc, se)
+            })
+            .collect()
     };
 
     #[cfg(target_arch = "wasm32")]

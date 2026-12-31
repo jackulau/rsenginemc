@@ -1,32 +1,42 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
-use crate::fast_hash::{fast_map_with_capacity, FastMap};
+use crate::fast_hash::{fast_map_with_capacity, fast_set_with_capacity, FastMap, FastSet};
 use crate::storage::{double_chest_comparator_signal, Inventory};
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 
 /// Compact CSR cached redstone dust topology graph (rebuilt ONLY on block placement/break/piston move!).
-/// Pre-indexes exact external emitter entries `(dust_idx, emitter_pos, dir_arg, is_direct)` and caches
-/// both `pointing_masks` and `prev_powers` so unchanged dust never triggers `BTreeMap::get_mut` and
-/// `recompute()` avoids 6x6 neighbor sweeps over air/floor blocks!
+/// Pre-indexes direction-filtered external emitters partitioned by weakly-connected dust component so
+/// `recompute_dirty()` only updates the 1-2 components actually touched by `newly_changed` (O(component)
+/// instead of O(whole circuit), and O(1) instant return on pass 1 / non-emitter updates!).
 #[derive(Debug, Clone, Default)]
 pub struct DustGraph {
     pub positions: Vec<Pos>,
     pub adj_offsets: Vec<u32>,
     pub adj_targets: Vec<u32>,
     pub ext_dust_indices: Vec<u32>,
-    /// Pre-indexed exact emitter queries `(dust_idx, emitter_pos, dir_arg, is_direct)`:
-    /// - `is_direct == true`: `emitter_pos` is directly adjacent to dust in direction `dir_arg` from dust.
-    /// - `is_direct == false`: `emitter_pos` strongly powers a conductor adjacent to dust toward `dir_arg`.
+    /// Pre-indexed direction-filtered emitter queries `(dust_idx, emitter_pos, dir_arg, is_direct)`.
     pub ext_sources: Vec<(u32, Pos, Dir, bool)>,
+    /// Weakly-connected dust component CSR (`comp_id` per dust node, dust nodes & emitters per component).
+    pub num_comps: usize,
+    pub comp_dust_offsets: Vec<u32>,
+    pub comp_dust_nodes: Vec<u32>,
+    pub comp_ext_offsets: Vec<u32>,
+    pub comp_ext_sources: Vec<(u32, Pos, Dir, bool)>,
+    /// Reverse index: `emitter_pos -> (start, len)` into `emitter_comp_ids` (zero per-key heap allocs!).
+    pub emitter_comp_ranges: FastMap<Pos, (u32, u32)>,
+    pub emitter_comp_ids: Vec<u32>,
     pub pointing_masks: FastMap<Pos, u8>,
     pub prev_powers: Vec<u8>,
     pub powers: Vec<u8>,
     pub buckets: [Vec<u32>; 16],
+    touched_comp_stamp: Vec<u32>,
+    touched_comp_list: Vec<u32>,
+    touched_stamp_cur: u32,
 }
 
 #[inline]
-fn is_potential_dust_direct_source(b: &Block) -> bool {
+fn is_potential_dust_direct_source_dir(b: &Block, dir_from_dust: Dir) -> bool {
     match b {
         Block::RedstoneBlock
         | Block::Torch { .. }
@@ -34,32 +44,33 @@ fn is_potential_dust_direct_source(b: &Block) -> bool {
         | Block::Button { .. }
         | Block::PressurePlate { .. }
         | Block::Tripwire { .. }
-        | Block::SculkSensor { .. }
         | Block::DaylightDetector { .. }
-        | Block::Repeater { .. }
-        | Block::Comparator { .. }
-        | Block::Observer { .. }
         | Block::Target { .. } => true,
+        Block::SculkSensor { calibrated, facing, .. } => {
+            !(*calibrated && facing.opposite() == dir_from_dust.opposite())
+        }
+        Block::Repeater { facing, .. } | Block::Comparator { facing, .. } => {
+            *facing == dir_from_dust.opposite()
+        }
+        Block::Observer { facing, .. } => facing.opposite() == dir_from_dust.opposite(),
         Block::Rail { kind: RailKind::Detector, .. } => true,
         Block::Custom { id, .. } => matches!(
             id.as_str(),
-            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
+            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox"
         ),
         _ => false,
     }
 }
 
 #[inline]
-fn is_potential_strong_emitter(b: &Block) -> bool {
+fn is_potential_strong_emitter_toward(b: &Block, toward: Dir) -> bool {
     match b {
-        Block::Repeater { .. }
-        | Block::Comparator { .. }
-        | Block::Observer { .. }
-        | Block::Torch { .. }
-        | Block::Lever { .. }
-        | Block::Button { .. }
-        | Block::PressurePlate { .. } => true,
-        Block::Rail { kind: RailKind::Detector, .. } => true,
+        Block::Repeater { facing, .. } | Block::Comparator { facing, .. } => *facing == toward,
+        Block::Observer { facing, .. } => facing.opposite() == toward,
+        Block::Torch { .. } => toward == Dir::Up,
+        Block::Lever { attached, .. } | Block::Button { attached, .. } => *attached == toward,
+        Block::PressurePlate { .. } => toward == Dir::Down,
+        Block::Rail { kind: RailKind::Detector, .. } => toward == Dir::Down,
         Block::Custom { id, .. } => matches!(
             id.as_str(),
             "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
@@ -80,6 +91,13 @@ impl DustGraph {
         self.adj_targets.clear();
         self.ext_dust_indices.clear();
         self.ext_sources.clear();
+        self.num_comps = 0;
+        self.comp_dust_offsets.clear();
+        self.comp_dust_nodes.clear();
+        self.comp_ext_offsets.clear();
+        self.comp_ext_sources.clear();
+        self.emitter_comp_ranges.clear();
+        self.emitter_comp_ids.clear();
         self.pointing_masks.clear();
         self.prev_powers.clear();
         for (&p, b) in blocks {
@@ -99,21 +117,24 @@ impl DustGraph {
             pos_to_idx.insert(p, i as u32);
         }
         let mut fwd: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut buf = [Pos::new(0, 0, 0); 12];
         for (dst_idx, &dst) in self.positions.iter().enumerate() {
             let cnt = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
             for &src in &buf[..cnt] {
                 if let Some(&src_idx) = pos_to_idx.get(&src) {
                     fwd[src_idx as usize].push(dst_idx as u32);
+                    undir[src_idx as usize].push(dst_idx as u32);
+                    undir[dst_idx].push(src_idx);
                 }
             }
             self.pointing_masks.insert(dst, dust_pointing_mask_v(blocks, dst, rules));
-            // Pre-index exact external emitter positions feeding dust cell `dst_idx`!
+            // Pre-index exact direction-filtered external emitter positions feeding dust cell `dst_idx`!
             let mut has_ext = false;
             for d in Dir::ALL {
                 let npos = dst.offset(d);
                 let nblk = get_block(blocks, npos);
-                if is_potential_dust_direct_source(nblk) {
+                if is_potential_dust_direct_source_dir(nblk, d) {
                     self.ext_sources.push((dst_idx as u32, npos, d, true));
                     has_ext = true;
                 }
@@ -121,8 +142,9 @@ impl DustGraph {
                     for d2 in Dir::ALL {
                         let cpos = npos.offset(d2);
                         let cblk = get_block(blocks, cpos);
-                        if is_potential_strong_emitter(cblk) {
-                            self.ext_sources.push((dst_idx as u32, cpos, d2.opposite(), false));
+                        let toward = d2.opposite();
+                        if is_potential_strong_emitter_toward(cblk, toward) {
+                            self.ext_sources.push((dst_idx as u32, cpos, toward, false));
                             has_ext = true;
                         }
                     }
@@ -140,23 +162,118 @@ impl DustGraph {
             offset += edges.len() as u32;
         }
         self.adj_offsets.push(offset);
+
+        // Partition dust into weakly-connected components so single-emitter toggles only recompute 1 component!
+        let mut node_comp = vec![u32::MAX; n];
+        let mut stack: Vec<u32> = Vec::with_capacity(16);
+        let mut comp_count = 0u32;
+        self.comp_dust_offsets.push(0);
+        for start in 0..n {
+            if node_comp[start] != u32::MAX {
+                continue;
+            }
+            let cid = comp_count;
+            comp_count += 1;
+            node_comp[start] = cid;
+            stack.push(start as u32);
+            while let Some(u) = stack.pop() {
+                self.comp_dust_nodes.push(u);
+                for &v in &undir[u as usize] {
+                    if node_comp[v as usize] == u32::MAX {
+                        node_comp[v as usize] = cid;
+                        stack.push(v);
+                    }
+                }
+            }
+            self.comp_dust_offsets.push(self.comp_dust_nodes.len() as u32);
+        }
+        self.num_comps = comp_count as usize;
+        if self.touched_comp_stamp.len() < self.num_comps {
+            self.touched_comp_stamp.resize(self.num_comps, 0);
+        }
+
+        // Group `ext_sources` by component AND build compact `emitter_pos -> [comp_id]` CSR index!
+        let mut comp_ext_buckets: Vec<Vec<(u32, Pos, Dir, bool)>> = vec![Vec::new(); self.num_comps];
+        let mut em_map: FastMap<Pos, Vec<u32>> = fast_map_with_capacity(self.ext_sources.len());
+        for &(d_idx, src_pos, dir_arg, is_direct) in &self.ext_sources {
+            let cid = node_comp[d_idx as usize];
+            comp_ext_buckets[cid as usize].push((d_idx, src_pos, dir_arg, is_direct));
+            let list = em_map.entry(src_pos).or_default();
+            if !list.contains(&cid) {
+                list.push(cid);
+            }
+        }
+        self.comp_ext_offsets.reserve(self.num_comps + 1);
+        let mut eoff = 0u32;
+        for bucket in comp_ext_buckets {
+            self.comp_ext_offsets.push(eoff);
+            eoff += bucket.len() as u32;
+            self.comp_ext_sources.extend(bucket);
+        }
+        self.comp_ext_offsets.push(eoff);
+
+        for (epos, cids) in em_map {
+            let start = self.emitter_comp_ids.len() as u32;
+            let len = cids.len() as u32;
+            self.emitter_comp_ids.extend(cids);
+            self.emitter_comp_ranges.insert(epos, (start, len));
+        }
     }
 
-    pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, _rules: VersionRules, out_changed: &mut Vec<Pos>) {
+    #[inline]
+    pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules, out_changed: &mut Vec<Pos>) {
+        self.recompute_dirty(blocks, rules, &[], true, out_changed);
+    }
+
+    /// Incremental connected-component dust solver:
+    /// - When `force_all == false`, only recomputes dust components whose external emitters appear in `newly_changed`.
+    /// - Returns in O(1) with zero bucket/array work when no emitter in `newly_changed` feeds any dust component!
+    pub fn recompute_dirty(
+        &mut self,
+        blocks: &mut BTreeMap<Pos, Block>,
+        _rules: VersionRules,
+        newly_changed: &[Pos],
+        force_all: bool,
+        out_changed: &mut Vec<Pos>,
+    ) {
         let n = self.positions.len();
         if n == 0 {
             return;
         }
+
+        if !force_all {
+            self.touched_comp_list.clear();
+            self.touched_stamp_cur = self.touched_stamp_cur.wrapping_add(1);
+            if self.touched_stamp_cur == 0 {
+                self.touched_comp_stamp.fill(0);
+                self.touched_stamp_cur = 1;
+            }
+            let stamp = self.touched_stamp_cur;
+            for &cpos in newly_changed {
+                if let Some(&(start, len)) = self.emitter_comp_ranges.get(&cpos) {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    for &cid in &self.emitter_comp_ids[s..e] {
+                        let cu = cid as usize;
+                        if self.touched_comp_stamp[cu] != stamp {
+                            self.touched_comp_stamp[cu] = stamp;
+                            self.touched_comp_list.push(cid);
+                        }
+                    }
+                }
+            }
+            if self.touched_comp_list.is_empty() {
+                return;
+            }
+        }
+
         for b in &mut self.buckets {
             b.clear();
         }
-        self.powers.fill(0);
-        for &(idx_u32, src_pos, dir_arg, is_direct) in &self.ext_sources {
-            let i = idx_u32 as usize;
-            if self.powers[i] == 15 {
-                continue;
-            }
-            let p = if is_direct {
+
+        #[inline(always)]
+        fn eval_ext_source(blocks: &BTreeMap<Pos, Block>, src_pos: Pos, dir_arg: Dir, is_direct: bool) -> u8 {
+            if is_direct {
                 match get_block(blocks, src_pos) {
                     Block::RedstoneBlock => 15,
                     Block::Torch { lit: true, .. } => 15,
@@ -200,6 +317,12 @@ impl DustGraph {
                     {
                         15
                     }
+                    Block::Custom { id, props, .. }
+                        if id == "jukebox"
+                            && props.get("has_record").map(String::as_str) == Some("true") =>
+                    {
+                        15
+                    }
                     Block::Repeater {
                         facing,
                         powered: true,
@@ -220,17 +343,56 @@ impl DustGraph {
                 }
             } else {
                 emitted_strong_power(blocks, src_pos, dir_arg)
-            };
-            if p > self.powers[i] {
-                self.powers[i] = p;
             }
         }
-        for &idx_u32 in &self.ext_dust_indices {
-            let ext = self.powers[idx_u32 as usize];
-            if ext > 0 {
-                self.buckets[ext as usize].push(idx_u32);
+
+        if force_all {
+            self.powers.fill(0);
+            for &(idx_u32, src_pos, dir_arg, is_direct) in &self.ext_sources {
+                let i = idx_u32 as usize;
+                if self.powers[i] == 15 {
+                    continue;
+                }
+                let p = eval_ext_source(blocks, src_pos, dir_arg, is_direct);
+                if p > self.powers[i] {
+                    self.powers[i] = p;
+                }
+            }
+            for &idx_u32 in &self.ext_dust_indices {
+                let ext = self.powers[idx_u32 as usize];
+                if ext > 0 {
+                    self.buckets[ext as usize].push(idx_u32);
+                }
+            }
+        } else {
+            for &cid in &self.touched_comp_list {
+                let cu = cid as usize;
+                let ds = self.comp_dust_offsets[cu] as usize;
+                let de = self.comp_dust_offsets[cu + 1] as usize;
+                for &d_u32 in &self.comp_dust_nodes[ds..de] {
+                    self.powers[d_u32 as usize] = 0;
+                }
+                let es = self.comp_ext_offsets[cu] as usize;
+                let ee = self.comp_ext_offsets[cu + 1] as usize;
+                for &(idx_u32, src_pos, dir_arg, is_direct) in &self.comp_ext_sources[es..ee] {
+                    let i = idx_u32 as usize;
+                    if self.powers[i] == 15 {
+                        continue;
+                    }
+                    let p = eval_ext_source(blocks, src_pos, dir_arg, is_direct);
+                    if p > self.powers[i] {
+                        self.powers[i] = p;
+                    }
+                }
+                for &d_u32 in &self.comp_dust_nodes[ds..de] {
+                    let ext = self.powers[d_u32 as usize];
+                    if ext > 0 {
+                        self.buckets[ext as usize].push(d_u32);
+                    }
+                }
             }
         }
+
         for level in (2..=15).rev() {
             let mut idx = 0;
             while idx < self.buckets[level].len() {
@@ -251,6 +413,7 @@ impl DustGraph {
                 }
             }
         }
+
         // Emit changed dust in propagation order (high power -> low power along BFS buckets, then unpowered)!
         for level in (1..=15).rev() {
             for &idx_u32 in &self.buckets[level] {
@@ -266,14 +429,34 @@ impl DustGraph {
                 }
             }
         }
-        for i in 0..n {
-            let target_p = self.powers[i];
-            if target_p != self.prev_powers[i] {
-                let p = self.positions[i];
-                self.prev_powers[i] = target_p;
-                if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
-                    *power = target_p;
-                    out_changed.push(p);
+        if force_all {
+            for i in 0..n {
+                let target_p = self.powers[i];
+                if target_p != self.prev_powers[i] {
+                    let p = self.positions[i];
+                    self.prev_powers[i] = target_p;
+                    if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
+                        *power = target_p;
+                        out_changed.push(p);
+                    }
+                }
+            }
+        } else {
+            for &cid in &self.touched_comp_list {
+                let cu = cid as usize;
+                let ds = self.comp_dust_offsets[cu] as usize;
+                let de = self.comp_dust_offsets[cu + 1] as usize;
+                for &d_u32 in &self.comp_dust_nodes[ds..de] {
+                    let i = d_u32 as usize;
+                    let target_p = self.powers[i];
+                    if target_p != self.prev_powers[i] {
+                        let p = self.positions[i];
+                        self.prev_powers[i] = target_p;
+                        if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
+                            *power = target_p;
+                            out_changed.push(p);
+                        }
+                    }
                 }
             }
         }
@@ -308,11 +491,9 @@ pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionR
         | Block::Comparator { .. }
         | Block::PressurePlate { .. }
         | Block::DaylightDetector { .. } => true,
-        Block::SculkSensor {
-            calibrated, facing, ..
-        } => !(*calibrated && facing.opposite() == dir_from_dust.opposite()),
+        Block::SculkSensor { .. } => true,
         Block::Custom { id, .. }
-            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook") =>
+            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox") =>
         {
             true
         }
@@ -680,6 +861,7 @@ pub fn dust_external_power_v(
             }
             Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
+            Block::Custom { id, props, .. } if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") => 15,
             Block::Repeater {
                 facing,
                 powered: true,
@@ -897,6 +1079,25 @@ pub fn is_powered_with_qc_v(
     component_power_v(blocks, above, Some(Dir::Down), rules) > 0
 }
 
+/// Fast cached-pointing-mask variant of `is_powered_with_qc_v`.
+#[inline]
+pub fn is_powered_with_qc_cached(
+    blocks: &BTreeMap<Pos, Block>,
+    pos: Pos,
+    skip_dir: Option<Dir>,
+    rules: VersionRules,
+    pointing_masks: &FastMap<Pos, u8>,
+) -> bool {
+    if component_power_cached(blocks, pos, skip_dir, rules, pointing_masks) > 0 {
+        return true;
+    }
+    if !rules.quasi_connectivity {
+        return false;
+    }
+    let above = pos.offset(Dir::Up);
+    component_power_cached(blocks, above, Some(Dir::Down), rules, pointing_masks) > 0
+}
+
 pub fn torch_support_powered_v(
     blocks: &BTreeMap<Pos, Block>,
     pos: Pos,
@@ -1107,11 +1308,41 @@ pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<P
     None
 }
 
+/// Exact Mojang `ChestBlock.isChestBlockedAt`: returns `true` if a Chest, Copper Chest, Trapped Chest,
+/// or EITHER half of a Double Chest has a redstone-conducting solid block directly on top of it,
+/// blocking Hoppers, Hopper Minecarts, Droppers, Crafters, and Comparators!
+pub fn is_chest_blocked(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionRules) -> bool {
+    let blk = get_block(blocks, pos);
+    let is_chest = matches!(
+        blk,
+        Block::Container {
+            kind: ContainerKind::Chest | ContainerKind::CopperChest,
+            ..
+        }
+    ) || matches!(blk, Block::Custom { id, .. } if id == "trapped_chest");
+    if !is_chest {
+        return false;
+    }
+    if get_block(blocks, pos.offset(Dir::Up)).is_conductor_in(rules) {
+        return true;
+    }
+    if let Some(partner) = double_chest_partner(blocks, pos) {
+        if get_block(blocks, partner.offset(Dir::Up)).is_conductor_in(rules) {
+            return true;
+        }
+    }
+    false
+}
+
 fn block_analog_with_double_chest(
     blocks: &BTreeMap<Pos, Block>,
     inventories: Option<&BTreeMap<Pos, Inventory>>,
     pos: Pos,
+    rules: VersionRules,
 ) -> Option<u8> {
+    if is_chest_blocked(blocks, pos, rules) {
+        return Some(0);
+    }
     let blk = get_block(blocks, pos);
     if let (Some(invs), Some(partner)) = (inventories, double_chest_partner(blocks, pos)) {
         let inv_a = invs.get(&pos);
@@ -1142,7 +1373,7 @@ pub fn comparator_rear_signal_full_v(
     if let Some(analog) = detector_rail_analog_signal(blocks, entities, rear_pos) {
         return analog;
     }
-    if let Some(analog) = block_analog_with_double_chest(blocks, inventories, rear_pos) {
+    if let Some(analog) = block_analog_with_double_chest(blocks, inventories, rear_pos, rules) {
         return analog;
     }
     // ItemFrame directly in `rear_pos` (1 block behind Comparator, facing back toward Comparator or wall!)
@@ -1186,7 +1417,7 @@ pub fn comparator_rear_signal_full_v(
                 })
             });
             let blk_sig = detector_rail_analog_signal(blocks, entities, behind_pos)
-                .or_else(|| block_analog_with_double_chest(blocks, inventories, behind_pos));
+                .or_else(|| block_analog_with_double_chest(blocks, inventories, behind_pos, rules));
             if let Some(best) = match (frame_sig, blk_sig) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) | (None, Some(a)) => Some(a),
@@ -1320,20 +1551,36 @@ pub fn recompute_all_rails_ordered_v(
             _ => None,
         })
         .collect();
+    recompute_all_rails_ordered_cached_v(blocks, rules, trigger_sources, &rail_positions, None)
+}
 
+/// Fast cached-rail + FastSet variant avoiding O(world) `blocks.iter()` and SipHash allocations!
+pub fn recompute_all_rails_ordered_cached_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    rules: VersionRules,
+    trigger_sources: &[Pos],
+    rail_positions: &[(Pos, RailKind, RailAxis)],
+    pointing_masks: Option<&FastMap<Pos, u8>>,
+) -> Vec<Pos> {
     if rail_positions.is_empty() {
         return Vec::new();
     }
 
-    let mut direct_powered: HashSet<Pos> = HashSet::new();
-    for &(p, _, _) in &rail_positions {
-        if component_power_v(blocks, p, None, rules) > 0 {
+    let n_rails = rail_positions.len();
+    let mut direct_powered: FastSet<Pos> = fast_set_with_capacity(n_rails);
+    for &(p, _, _) in rail_positions {
+        let pw = if let Some(pm) = pointing_masks {
+            component_power_cached(blocks, p, None, rules, pm)
+        } else {
+            component_power_v(blocks, p, None, rules)
+        };
+        if pw > 0 {
             direct_powered.insert(p);
         }
     }
 
-    let mut final_powered: HashSet<Pos> = direct_powered.clone();
-    for &(start, kind, axis) in &rail_positions {
+    let mut final_powered: FastSet<Pos> = direct_powered.clone();
+    for &(start, kind, axis) in rail_positions {
         if !direct_powered.contains(&start) {
             continue;
         }
@@ -1366,24 +1613,26 @@ pub fn recompute_all_rails_ordered_v(
         }
     }
 
-    let mut changed_meta: BTreeMap<Pos, (RailKind, RailAxis)> = BTreeMap::new();
-    for &(p, kind, axis) in &rail_positions {
+    let mut changed_meta: FastMap<Pos, (RailKind, RailAxis)> = fast_map_with_capacity(n_rails);
+    let mut changed_keys: Vec<Pos> = Vec::new();
+    for &(p, kind, axis) in rail_positions {
         let want = final_powered.contains(&p);
         if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
             if *powered != want {
                 *powered = want;
                 changed_meta.insert(p, (kind, axis));
+                changed_keys.push(p);
             }
         }
     }
-    if changed_meta.len() <= 1 {
-        return changed_meta.keys().copied().collect();
+    if changed_keys.len() <= 1 {
+        return changed_keys;
     }
 
     // Order changed rails in exact BFS propagation wave starting from `trigger_sources`!
-    let mut ordered = Vec::with_capacity(changed_meta.len());
-    let mut visited: HashSet<Pos> = HashSet::with_capacity(changed_meta.len());
-    let mut queue: VecDeque<Pos> = VecDeque::new();
+    let mut ordered = Vec::with_capacity(changed_keys.len());
+    let mut visited: FastSet<Pos> = fast_set_with_capacity(changed_keys.len());
+    let mut queue: VecDeque<Pos> = VecDeque::with_capacity(changed_keys.len());
 
     // 1. Seed rails directly at or adjacent to `trigger_sources` (in exact trigger order + Mojang W-E-D-U-N-S)
     for &src in trigger_sources {
@@ -1406,16 +1655,16 @@ pub fn recompute_all_rails_ordered_v(
         }
     }
     // 2. Also seed any directly-powered changed rails not yet queued
-    for &p in changed_meta.keys() {
+    for &p in &changed_keys {
         if direct_powered.contains(&p) && visited.insert(p) {
             queue.push_back(p);
         }
     }
 
     let drain_bfs = |queue: &mut VecDeque<Pos>,
-                     visited: &mut HashSet<Pos>,
+                     visited: &mut FastSet<Pos>,
                      ordered: &mut Vec<Pos>,
-                     changed_meta: &BTreeMap<Pos, (RailKind, RailAxis)>| {
+                     changed_meta: &FastMap<Pos, (RailKind, RailAxis)>| {
         while let Some(cur) = queue.pop_front() {
             ordered.push(cur);
             if let Some(&(kind, axis)) = changed_meta.get(&cur) {
@@ -1436,7 +1685,7 @@ pub fn recompute_all_rails_ordered_v(
 
     drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
     // 3. Drain any disconnected changed rails remaining
-    for &p in changed_meta.keys() {
+    for &p in &changed_keys {
         if visited.insert(p) {
             queue.push_back(p);
             drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
@@ -1452,6 +1701,7 @@ pub struct PistonStructure {
 }
 
 /// Version-aware Piston Structure Resolver (12-block limit, Slime/Honey separation, Bedrock movable tile entities!).
+/// Uses zero-allocation stack `[Pos; 12]` buffers instead of SipHash `HashSet`/`VecDeque`!
 pub fn resolve_piston_structure_v(
     blocks: &BTreeMap<Pos, Block>,
     piston_pos: Pos,
@@ -1459,65 +1709,65 @@ pub fn resolve_piston_structure_v(
     start_pos: Pos,
     rules: VersionRules,
 ) -> Option<PistonStructure> {
-    let mut to_move: Vec<Pos> = Vec::new();
-    let mut to_destroy: Vec<Pos> = Vec::new();
-    let mut move_set: HashSet<Pos> = HashSet::new();
-
     let first_blk = get_block(blocks, start_pos);
     if first_blk.is_air() {
         return Some(PistonStructure {
-            to_move,
-            to_destroy,
+            to_move: Vec::new(),
+            to_destroy: Vec::new(),
         });
     }
     if first_blk.breaks_when_pushed_in(rules) {
-        to_destroy.push(start_pos);
         return Some(PistonStructure {
-            to_move,
-            to_destroy,
+            to_move: Vec::new(),
+            to_destroy: vec![start_pos],
         });
     }
     if !first_blk.is_piston_movable_in(rules) {
         return None;
     }
 
-    let mut queue: VecDeque<Pos> = VecDeque::new();
-    if !add_branch_line_v(
+    let mut to_move_arr = [Pos::new(0, 0, 0); 12];
+    let mut to_move_len = 0usize;
+    let mut to_destroy: Vec<Pos> = Vec::new();
+
+    if !add_branch_line_stack_v(
         blocks,
         piston_pos,
         start_pos,
         move_dir,
         rules,
-        &mut to_move,
-        &mut move_set,
+        &mut to_move_arr,
+        &mut to_move_len,
         &mut to_destroy,
-        &mut queue,
     ) {
         return None;
     }
 
-    while let Some(cur) = queue.pop_front() {
+    // Notice `to_move_arr[0..to_move_len]` IS ALREADY our FIFO BFS queue!
+    let mut q_head = 0usize;
+    while q_head < to_move_len {
+        let cur = to_move_arr[q_head];
+        q_head += 1;
         let cur_blk = get_block(blocks, cur);
         if !cur_blk.is_sticky_block() {
             continue;
         }
         for d in Dir::ALL {
             let adj = cur.offset(d);
-            if adj == piston_pos || move_set.contains(&adj) {
+            if adj == piston_pos || to_move_arr[..to_move_len].contains(&adj) {
                 continue;
             }
             let adj_blk = get_block(blocks, adj);
             if cur_blk.sticks_to_in(adj_blk, rules) {
-                if !add_branch_line_v(
+                if !add_branch_line_stack_v(
                     blocks,
                     piston_pos,
                     adj,
                     move_dir,
                     rules,
-                    &mut to_move,
-                    &mut move_set,
+                    &mut to_move_arr,
+                    &mut to_move_len,
                     &mut to_destroy,
-                    &mut queue,
                 ) {
                     return None;
                 }
@@ -1526,25 +1776,24 @@ pub fn resolve_piston_structure_v(
     }
 
     Some(PistonStructure {
-        to_move,
+        to_move: to_move_arr[..to_move_len].to_vec(),
         to_destroy,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_branch_line_v(
+fn add_branch_line_stack_v(
     blocks: &BTreeMap<Pos, Block>,
     piston_pos: Pos,
     origin: Pos,
     move_dir: Dir,
     rules: VersionRules,
-    to_move: &mut Vec<Pos>,
-    move_set: &mut HashSet<Pos>,
+    to_move: &mut [Pos; 12],
+    to_move_len: &mut usize,
     to_destroy: &mut Vec<Pos>,
-    queue: &mut VecDeque<Pos>,
 ) -> bool {
     let origin_blk = get_block(blocks, origin);
-    if origin_blk.is_air() || move_set.contains(&origin) || origin == piston_pos {
+    if origin_blk.is_air() || to_move[..*to_move_len].contains(&origin) || origin == piston_pos {
         return true;
     }
     if origin_blk.breaks_when_pushed_in(rules) {
@@ -1557,7 +1806,9 @@ fn add_branch_line_v(
         return false;
     }
 
-    let mut line = vec![origin];
+    let mut line = [Pos::new(0, 0, 0); 12];
+    line[0] = origin;
+    let mut line_len = 1usize;
     let mut back = origin;
     loop {
         let prev = back.offset(move_dir.opposite());
@@ -1569,24 +1820,25 @@ fn add_branch_line_v(
         if !back_blk.is_sticky_block() || !back_blk.sticks_to_in(prev_blk, rules) {
             break;
         }
-        if move_set.contains(&prev) {
+        if to_move[..*to_move_len].contains(&prev) {
             break;
         }
-        line.push(prev);
-        back = prev;
-        if to_move.len() + line.len() > 12 {
+        if *to_move_len + line_len >= 12 {
             return false;
         }
+        line[line_len] = prev;
+        line_len += 1;
+        back = prev;
     }
 
-    for p in line.into_iter().rev() {
-        if !move_set.contains(&p) {
-            if to_move.len() >= 12 {
+    for idx in (0..line_len).rev() {
+        let p = line[idx];
+        if !to_move[..*to_move_len].contains(&p) {
+            if *to_move_len >= 12 {
                 return false;
             }
-            move_set.insert(p);
-            to_move.push(p);
-            queue.push_back(p);
+            to_move[*to_move_len] = p;
+            *to_move_len += 1;
         }
     }
 
@@ -1595,7 +1847,7 @@ fn add_branch_line_v(
         if fwd == piston_pos {
             return false;
         }
-        if move_set.contains(&fwd) {
+        if to_move[..*to_move_len].contains(&fwd) {
             return true;
         }
         let blk = get_block(blocks, fwd);
@@ -1611,12 +1863,11 @@ fn add_branch_line_v(
         if !blk.is_piston_movable_in(rules) {
             return false;
         }
-        if to_move.len() >= 12 {
+        if *to_move_len >= 12 {
             return false;
         }
-        move_set.insert(fwd);
-        to_move.push(fwd);
-        queue.push_back(fwd);
+        to_move[*to_move_len] = fwd;
+        *to_move_len += 1;
         fwd = fwd.offset(move_dir);
     }
 }

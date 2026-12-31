@@ -1819,6 +1819,187 @@ result = {
             self.assertTrue(snap_content["text"].startswith("<svg"))
             ET.fromstring(snap_content["text"])
 
+    def test_26_wave5_lossless_dsl_roundtrip_and_timeline_delta(self) -> None:
+        # 1. Lossless Build-to-Code DSL round-trip across 12 diverse real builds
+        roundtrip_templates = [
+            "xor_gate",
+            "zero_tick_update_order",
+            "impulsesv_item_sorter",
+            "auto_wool_farm",
+            "java_tnt_duper",
+            "qc_tree_farm_utf",
+            "villager_iron_farm",
+            "copper_bulb_tff",
+            "beehive_froglight_smelter",
+            "double_piston_extender",
+            "creeper_trapdoor_farm",
+            "slimestone_mbe_flying_machine",
+        ]
+
+        def _inv_signature(circuit: dict) -> dict:
+            out = {}
+            for inv in circuit.get("inventories") or []:
+                pos = tuple(inv["pos"])
+                slots = sorted((int(s["slot"]), str(s["item"]), int(s["count"])) for s in inv.get("slots") or [])
+                out[pos] = (
+                    int(inv.get("size", 27)),
+                    int(inv.get("locked_slots", 0)),
+                    bool(inv.get("is_shulker", False)),
+                    slots,
+                )
+            return out
+
+        def _blocks_map(blks: list) -> dict:
+            return {tuple(b["pos"]): b for b in blks}
+
+        rebuilt_by_name: dict = {}
+        orig_by_name: dict = {}
+
+        for tname in roundtrip_templates:
+            orig = self.engine.get_template(tname)
+            rep = self.engine.decompile_circuit(orig)
+            dsl_code = rep["code"]["dsl"]
+            ns: dict = {}
+            exec(dsl_code, ns)  # noqa: S102
+            rt = ns["circuit"] if "circuit" in ns else ns["b"].build()
+
+            self.assertEqual(len(rt["blocks"]), len(orig["blocks"]), f"{tname}: block count mismatch")
+            self.assertEqual(rt.get("version"), orig.get("version"), f"{tname}: version mismatch")
+            self.assertEqual(rt.get("world_time"), orig.get("world_time"), f"{tname}: world_time mismatch")
+            self.assertEqual(rt.get("inputs", []), orig.get("inputs", []), f"{tname}: inputs mismatch")
+            self.assertEqual(rt.get("outputs", []), orig.get("outputs", []), f"{tname}: outputs mismatch")
+            self.assertEqual(
+                len(rt.get("entities") or []),
+                len(orig.get("entities") or []),
+                f"{tname}: entity count mismatch",
+            )
+            self.assertEqual(_inv_signature(rt), _inv_signature(orig), f"{tname}: inventory mismatch")
+
+            # Verify parsed canonical block states & environment match via 0-tick engine parse
+            s_orig0 = self.engine.simulate(orig, ticks=0)
+            s_rt0 = self.engine.simulate(rt, ticks=0)
+            self.assertEqual(
+                _blocks_map(s_rt0["final_circuit"]["blocks"]),
+                _blocks_map(s_orig0["final_circuit"]["blocks"]),
+                f"{tname}: canonical block state mismatch",
+            )
+            self.assertEqual(
+                s_rt0["final_circuit"].get("environment"),
+                s_orig0["final_circuit"].get("environment"),
+                f"{tname}: environment mismatch",
+            )
+
+            orig_by_name[tname] = orig
+            rebuilt_by_name[tname] = rt
+
+        # 2. Simulation equivalence on key round-tripped builds
+        # 2a. xor_gate: all 4 Boolean vectors
+        for a in (0, 1):
+            for b in (0, 1):
+                o1 = self.engine.simulate(orig_by_name["xor_gate"], ticks=20, inputs={"A": a, "B": b})["outputs"]
+                o2 = self.engine.simulate(rebuilt_by_name["xor_gate"], ticks=20, inputs={"A": a, "B": b})["outputs"]
+                self.assertEqual(o2, o1, f"xor_gate ({a},{b})")
+                self.assertEqual(o2["Y"], a ^ b)
+
+        # 2b. zero_tick_update_order: LEFT_A -> (1,1,1) vs RIGHT_B -> (0,0,0)
+        for port, expected in (("LEFT_A", (1, 1, 1)), ("RIGHT_B", (0, 0, 0))):
+            sched = [{"tick": 0, "port": port, "value": 1}]
+            o1 = self.engine.simulate(orig_by_name["zero_tick_update_order"], ticks=20, schedule=sched, version="java_1_21_4")["outputs"]
+            o2 = self.engine.simulate(rebuilt_by_name["zero_tick_update_order"], ticks=20, schedule=sched, version="java_1_21_4")["outputs"]
+            self.assertEqual(o2, o1, f"zero_tick_update_order {port}")
+            self.assertEqual((o2["Y1"], o2["Y2"], o2["Y3"]), expected)
+
+        # 2c. java_tnt_duper: push + pull dupes 2 primed_tnt entities identically
+        duper_sched = [{"tick": 0, "port": "PULSE", "value": 1}, {"tick": 12, "port": "PULSE", "value": 0}]
+        sd1 = self.engine.simulate(orig_by_name["java_tnt_duper"], ticks=40, schedule=duper_sched, version="java_1_21_4")
+        sd2 = self.engine.simulate(rebuilt_by_name["java_tnt_duper"], ticks=40, schedule=duper_sched, version="java_1_21_4")
+        self.assertEqual(sd2["outputs"], sd1["outputs"])
+        tnt1 = sum(1 for ent in sd1["entities"] if ent.get("type") == "primed_tnt")
+        tnt2 = sum(1 for ent in sd2["entities"] if ent.get("type") == "primed_tnt")
+        self.assertEqual(tnt2, tnt1)
+        self.assertGreaterEqual(tnt2, 2)
+
+        # 2d. slimestone_mbe_flying_machine: Carpet MBE cargo & furnace arrival preserved
+        mbe_trial = [
+            {
+                "name": "mbe_rt",
+                "total_ticks": 48,
+                "actions": [{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}],
+                "assertions": [
+                    {"at_gt": 44, "type": "container_has_item", "pos": [8, 4, 1], "item": "diamond", "min_count": 64},
+                    {"at_gt": 44, "type": "output_equals", "port": "FURNACE_ARRIVED", "expected": 1},
+                ],
+            }
+        ]
+        mbe_rt_rep = self.engine.run_trials(rebuilt_by_name["slimestone_mbe_flying_machine"], mbe_trial, version="java_1_21_4")
+        self.assertEqual(mbe_rt_rep["failed"], 0, mbe_rt_rep)
+
+        # 3. Golden timeline_step_delta vs timeline_step block-map equivalence guard
+        delta_cases = [
+            ("zero_tick_update_order", [{"gt": 0, "type": "set_input", "port": "LEFT_A", "value": 1}], 24),
+            ("flying_machine_2way", [{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}], 40),
+            ("slimestone_mbe_flying_machine", [{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}], 36),
+        ]
+        for tname, actions, nticks in delta_cases:
+            c = self.engine.get_template(tname)
+            tl_f = self.engine.timeline_open(c, version="java_1_21_4", keyframe_interval=8, actions=actions)
+            tl_d = self.engine.timeline_open(c, version="java_1_21_4", keyframe_interval=8, actions=actions)
+            tid_f, tid_d = int(tl_f["timeline_id"]), int(tl_d["timeline_id"])
+            try:
+                bmap = _blocks_map(tl_d["state"]["blocks"])
+                self.assertEqual(bmap, _blocks_map(tl_f["state"]["blocks"]), f"{tname} GT 0 mismatch")
+                total_changes = 0
+                for gt in range(1, nticks + 1):
+                    sf = self.engine.timeline_step(tid_f, 1)
+                    sd = self.engine.timeline_step_delta(tid_d, 1)
+                    for rpos in sd["removed_positions"]:
+                        bmap.pop(tuple(rpos), None)
+                    for cb in sd["changed_blocks"]:
+                        bmap[tuple(cb["pos"])] = cb
+                    total_changes += len(sd["changed_blocks"]) + len(sd["removed_positions"])
+                    self.assertEqual(sd["gt"], sf["gt"])
+                    self.assertEqual(sd["outputs"], sf["outputs"], f"{tname} GT {gt} outputs")
+                    self.assertEqual(bmap, _blocks_map(sf["blocks"]), f"{tname} GT {gt} blocks")
+                self.assertGreater(total_changes, 0, f"{tname} expected non-zero block deltas")
+            finally:
+                self.engine.timeline_close(tid_f)
+                self.engine.timeline_close(tid_d)
+
+        # 3b. Multi-tick delta stepping + backward seek + resumed delta stepping on flying_machine_2way
+        fm = self.engine.get_template("flying_machine_2way")
+        fm_acts = [{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}]
+        tl_f = self.engine.timeline_open(fm, version="java_1_21_4", keyframe_interval=8, actions=fm_acts)
+        tl_d = self.engine.timeline_open(fm, version="java_1_21_4", keyframe_interval=8, actions=fm_acts)
+        tid_f, tid_d = int(tl_f["timeline_id"]), int(tl_d["timeline_id"])
+        try:
+            bmap = _blocks_map(tl_d["state"]["blocks"])
+            for step_n in (1, 3, 5, 7, 10):
+                sf = self.engine.timeline_step(tid_f, step_n)
+                sd = self.engine.timeline_step_delta(tid_d, step_n)
+                for rpos in sd["removed_positions"]:
+                    bmap.pop(tuple(rpos), None)
+                for cb in sd["changed_blocks"]:
+                    bmap[tuple(cb["pos"])] = cb
+                self.assertEqual(bmap, _blocks_map(sf["blocks"]), f"multi-tick step_delta({step_n})")
+                self.assertEqual(sd["outputs"], sf["outputs"])
+
+            # Seek backward and resume delta stepping
+            sf_seek = self.engine.timeline_seek(tid_f, 4)
+            sd_seek = self.engine.timeline_seek(tid_d, 4)
+            bmap = _blocks_map(sd_seek["blocks"])
+            self.assertEqual(bmap, _blocks_map(sf_seek["blocks"]))
+            for step_n in (2, 6):
+                sf = self.engine.timeline_step(tid_f, step_n)
+                sd = self.engine.timeline_step_delta(tid_d, step_n)
+                for rpos in sd["removed_positions"]:
+                    bmap.pop(tuple(rpos), None)
+                for cb in sd["changed_blocks"]:
+                    bmap[tuple(cb["pos"])] = cb
+                self.assertEqual(bmap, _blocks_map(sf["blocks"]), f"post-seek step_delta({step_n})")
+        finally:
+            self.engine.timeline_close(tid_f)
+            self.engine.timeline_close(tid_d)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
