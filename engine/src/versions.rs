@@ -185,6 +185,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
+                tnt_explosion_drop_decay: true, // Pre-1.14 Java: TNT explosions decayed drops by 1/power!
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_5 => VersionRules {
@@ -241,6 +242,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
+                tnt_explosion_drop_decay: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_8 => VersionRules {
@@ -297,6 +299,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
+                tnt_explosion_drop_decay: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_11 => VersionRules {
@@ -353,6 +356,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
+                tnt_explosion_drop_decay: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_13 => VersionRules {
@@ -409,6 +413,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
+                tnt_explosion_drop_decay: true, // Java 1.13 pre-1.14 TNT drop decay!
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_16 => VersionRules {
@@ -465,6 +470,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 128, // Java 1.17+ (1.16–1.17 bucket): 128-block radius!
                 zero_tick_crop_growth: false, // Patched in Java 1.16 (20w12a)!
+                tnt_explosion_drop_decay: false, // Java 1.14+: TNT drops 100% of destroyed blocks!
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
             MinecraftVersion::Java1_18 => VersionRules {
@@ -521,6 +527,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 128,
                 zero_tick_crop_growth: false,
+                tnt_explosion_drop_decay: false,
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
             MinecraftVersion::Java1_21
@@ -580,6 +587,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 160,
                 lightning_rod_radius: 128,
                 zero_tick_crop_growth: false,
+                tnt_explosion_drop_decay: false,
                 min_world_y: -64,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
@@ -636,6 +644,7 @@ impl MinecraftVersion {
                 torch_burnout_recovery_gt: 80, // Bedrock torch burnout recovers in 80 GT (Java = 160 GT)!
                 lightning_rod_radius: 64,        // Bedrock 64-block lightning rod redirection vs Java 128-block!
                 zero_tick_crop_growth: false,
+                tnt_explosion_drop_decay: false, // Bedrock 1.21+: TNT drops 100% of destroyed blocks!
                 min_world_y: -64,
             },
         }
@@ -740,6 +749,8 @@ pub struct VersionRules {
     pub lightning_rod_radius: i32,
     /// Pre-1.16 Java 0-tick forced plant growth (`MC-113809`, patched in 20w12a / Java 1.16 and absent on Bedrock).
     pub zero_tick_crop_growth: bool,
+    /// Pre-1.14 Java TNT explosion drop decay (`1 / power`); FALSE in Java 1.14+ (`Java1_16+`) & Bedrock 1.21+ (100% block drops!).
+    pub tnt_explosion_drop_decay: bool,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).
     pub min_world_y: i32,
 }

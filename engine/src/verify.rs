@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::compiler::{
     compile_bit64_direct, compile_circuit, compile_direct_flat16_lazy,
-    compile_direct_flat16_lazy_with_drc, compile_direct_flat64, BitJitState, CompiledPortRead,
+    compile_direct_flat64, with_compiled_flat16_lazy_with_drc, BitJitState, CompiledPortRead,
     CompiledSim, DirectFlat16Program, DirectFlat16State, DirectFlat64Program, DirectFlat64State,
-    Flat16DrcCompile,
+    Flat16DrcCompileRef,
 };
 use crate::drc::{run_drc_fast, run_drc_for_version, DrcReport};
 use crate::mechanics::*;
@@ -1024,24 +1024,26 @@ fn try_verify_direct_flat16(
     killer_order: Option<&mut Vec<usize>>,
     hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
-    let prog = compile_direct_flat16_lazy(circuit, version)?;
-    try_verify_direct_flat16_prog(
-        prog,
-        circuit,
-        vectors,
-        flat_vecs,
-        settle_ticks,
-        require_drc,
-        fail_fast,
-        drc,
-        killer_order,
-        hazards_out,
-    )
+    with_compiled_flat16_lazy_with_drc(circuit, version, false, |res| match res {
+        Flat16DrcCompileRef::Ok(prog) => try_verify_direct_flat16_prog(
+            prog,
+            circuit,
+            vectors,
+            flat_vecs,
+            settle_ticks,
+            require_drc,
+            fail_fast,
+            drc,
+            killer_order,
+            hazards_out,
+        ),
+        _ => None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn try_verify_direct_flat16_prog(
-    mut prog: DirectFlat16Program,
+    prog: &mut DirectFlat16Program,
     circuit: &Circuit,
     vectors: &[TestVector],
     flat_vecs: Option<&FlatVectors>,
@@ -1325,6 +1327,25 @@ fn try_verify_direct_flat16_prog(
         let mut val_masks = [0u16; 8];
         let mut bit_matches = 0usize;
         let mut failed_slot: Option<usize> = None;
+        let fast_2in_1out_sc = fv_ok.is_none()
+            && n_in == 2
+            && n_out == 1
+            && in_map[0].0.len() == 1
+            && in_map[1].0.len() == 1
+            && out_map[0].0.len() == 1
+            && out_map[0].1.is_some();
+        let (sc_b0, sc_i0, sc_b1, sc_i1, sc_ob0, sc_oi0) = if fast_2in_1out_sc {
+            (
+                in_map[0].0.as_bytes()[0],
+                in_map[0].1,
+                in_map[1].0.as_bytes()[0],
+                in_map[1].1,
+                out_map[0].0.as_bytes()[0],
+                out_map[0].1.unwrap(),
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
 
         for slot in 0..len {
             let v_idx = match killer_order.as_deref() {
@@ -1340,6 +1361,33 @@ fn try_verify_direct_flat16_prog(
                     exp_buf[oi] = (Some(oi), ev[oi]);
                 }
                 (n_in, n_out)
+            } else if fast_2in_1out_sc
+                && vectors[v_idx].inputs.len() == 2
+                && vectors[v_idx].expected.len() == 1
+            {
+                let v = &vectors[v_idx];
+                if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
+                    v.inputs.first_key_value(),
+                    v.inputs.last_key_value(),
+                    v.expected.first_key_value(),
+                ) {
+                    if k0.len() == 1
+                        && k0.as_bytes()[0] == sc_b0
+                        && k1.len() == 1
+                        && k1.as_bytes()[0] == sc_b1
+                        && ek.len() == 1
+                        && ek.as_bytes()[0] == sc_ob0
+                    {
+                        in_buf[0] = (sc_i0, v0);
+                        in_buf[1] = (sc_i1, v1);
+                        exp_buf[0] = (Some(sc_oi0), ev);
+                        (2, 1)
+                    } else {
+                        extract_io(circuit, in_map_slice, out_map_slice, v, &mut in_buf, &mut exp_buf)?
+                    }
+                } else {
+                    extract_io(circuit, in_map_slice, out_map_slice, v, &mut in_buf, &mut exp_buf)?
+                }
             } else {
                 extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)?
             };
@@ -1529,10 +1577,11 @@ fn try_verify_direct_flat16_prog(
                 for l in 0..blen {
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
-                        let mut it = v.inputs.iter();
-                        if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) =
-                            (it.next(), it.next(), v.expected.iter().next())
-                        {
+                        if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
+                            v.inputs.first_key_value(),
+                            v.inputs.last_key_value(),
+                            v.expected.first_key_value(),
+                        ) {
                             if k0.len() == 1
                                 && k0.as_bytes()[0] == in_b0
                                 && k1.len() == 1
@@ -1693,7 +1742,7 @@ fn try_verify_direct_flat16_prog(
             let verified = passed == len && (!require_drc || drc.valid);
             if verified {
                 if let Some(hout) = hazards_out.as_deref_mut() {
-                    *hout = count_hazards_flat16(&mut prog, settle_ticks, false);
+                    *hout = count_hazards_flat16(prog, settle_ticks, false);
                 }
             }
             return Some(TruthTableReport {
@@ -1851,7 +1900,7 @@ fn try_verify_direct_flat16_prog(
     let verified = passed == len && (!require_drc || drc.valid);
     if verified {
         if let Some(hout) = hazards_out.as_deref_mut() {
-            *hout = count_hazards_flat16(&mut prog, settle_ticks, false);
+            *hout = count_hazards_flat16(prog, settle_ticks, false);
         }
     }
 
@@ -2168,33 +2217,31 @@ pub fn verify_truth_table_and_hazards_flat(
         && circuit.blocks.len() <= 256
     {
         let need_drc = require_drc && !drc_known_valid;
-        match compile_direct_flat16_lazy_with_drc(circuit, version, need_drc) {
-            Flat16DrcCompile::DrcInvalid if fail_fast => {
-                return (
-                    TruthTableReport {
-                        verified: false,
-                        passed: 0,
-                        total: vectors.len(),
-                        accuracy: 0.0,
-                        analog_mae: 15.0,
-                        sensitivity_score: 0.0,
-                        worst_latency_gt: 0,
-                        avg_latency_gt: 0.0,
-                        unsettled_count: 0,
-                        burnout_count: 0,
-                        drc: DrcReport {
-                            valid: false,
-                            version,
-                            error_count: 1,
-                            warning_count: 0,
-                            issues: Vec::new(),
-                        },
-                        counterexamples: Vec::new(),
+        let early_out = with_compiled_flat16_lazy_with_drc(circuit, version, need_drc, |res| match res {
+            Flat16DrcCompileRef::DrcInvalid if fail_fast => Some((
+                TruthTableReport {
+                    verified: false,
+                    passed: 0,
+                    total: vectors.len(),
+                    accuracy: 0.0,
+                    analog_mae: 15.0,
+                    sensitivity_score: 0.0,
+                    worst_latency_gt: 0,
+                    avg_latency_gt: 0.0,
+                    unsettled_count: 0,
+                    burnout_count: 0,
+                    drc: DrcReport {
+                        valid: false,
+                        version,
+                        error_count: 1,
+                        warning_count: 0,
+                        issues: Vec::new(),
                     },
-                    None,
-                );
-            }
-            Flat16DrcCompile::Ok(prog) => {
+                    counterexamples: Vec::new(),
+                },
+                None,
+            )),
+            Flat16DrcCompileRef::Ok(prog) => {
                 let drc = DrcReport {
                     valid: true,
                     version,
@@ -2203,7 +2250,7 @@ pub fn verify_truth_table_and_hazards_flat(
                     issues: Vec::new(),
                 };
                 let mut hz_opt: Option<usize> = None;
-                if let Some(fast_report) = try_verify_direct_flat16_prog(
+                try_verify_direct_flat16_prog(
                     prog,
                     circuit,
                     vectors,
@@ -2214,11 +2261,13 @@ pub fn verify_truth_table_and_hazards_flat(
                     &drc,
                     killer_order.as_deref_mut(),
                     if want_hazards { Some(&mut hz_opt) } else { None },
-                ) {
-                    return (fast_report, hz_opt);
-                }
+                )
+                .map(|fast_report| (fast_report, hz_opt))
             }
-            _ => {}
+            _ => None,
+        });
+        if let Some(res) = early_out {
+            return res;
         }
     }
 
@@ -4038,6 +4087,7 @@ fn count_hazards_flat16(
         let mut lane = 0usize;
         let mut total_hz = 0usize;
         let mut in_buf = [(0usize, 0u8); 8];
+        let has_lamps = prog.dag_has_lamps;
 
         if count <= 16 {
             let mut u_outs = [[0u8; 16]; 16];
@@ -4053,9 +4103,15 @@ fn count_hazards_flat16(
                     if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
                         continue;
                     }
-                    for ni in 0..prog.n {
-                        init_out[ni][lane] = u_outs[u][ni];
-                        init_state[ni][lane] = u_states[u][ni];
+                    if has_lamps {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                            init_state[ni][lane] = u_states[u][ni];
+                        }
+                    } else {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                        }
                     }
                     for ii in 0..n_in {
                         to_in[ii][lane] = ((v >> ii) & 1) as u8;
@@ -4081,9 +4137,15 @@ fn count_hazards_flat16(
                     if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
                         continue;
                     }
-                    for ni in 0..prog.n {
-                        init_out[ni][lane] = u_outs[u][ni];
-                        init_state[ni][lane] = u_states[u][ni];
+                    if has_lamps {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                            init_state[ni][lane] = u_states[u][ni];
+                        }
+                    } else {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                        }
                     }
                     for ii in 0..n_in {
                         to_in[ii][lane] = ((v >> ii) & 1) as u8;

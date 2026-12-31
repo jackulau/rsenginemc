@@ -13,6 +13,7 @@ from .dsl import (
     circuit_bom,
     crop_circuit,
     diff_bom,
+    diff_mcfunction_patch,
     find_blocks,
     mirror_circuit,
     rotate_circuit,
@@ -409,6 +410,7 @@ def main(argv: list[str] | None = None) -> None:
     p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction export")
     p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
     p_export.add_argument("--compress-fill", action="store_true", help="Enable 3D RLE fill compression for .mcfunction export")
+    p_export.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
     p_export.add_argument("--json", dest="as_json", action="store_true")
 
     p_mcf = sub.add_parser(
@@ -420,6 +422,7 @@ def main(argv: list[str] | None = None) -> None:
     p_mcf.add_argument("--origin", default="0,0,0", help="Relative origin offset X,Y,Z (default 0,0,0)")
     p_mcf.add_argument("--no-nbt", action="store_true", help="Disable BlockEntity SNBT and entity summon commands")
     p_mcf.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands")
+    p_mcf.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
     p_mcf.add_argument("--json", dest="as_json", action="store_true")
 
     p_find = sub.add_parser(
@@ -464,6 +467,7 @@ def main(argv: list[str] | None = None) -> None:
     p_diff.add_argument("target_b", help="Target template name or schematic/circuit path")
     p_diff.add_argument("--bom", action="store_true", help="Include survival Bill-of-Materials delta")
     p_diff.add_argument("--out-svg", default=None, help="Optional destination path for isometric diff SVG")
+    p_diff.add_argument("--out-patch", default=None, help="Optional destination path for minimal .mcfunction diff patch")
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
     p_xf = sub.add_parser(
@@ -1253,6 +1257,7 @@ def main(argv: list[str] | None = None) -> None:
                         origin=(ox, oy, oz),
                         include_nbt=not bool(args.no_nbt),
                         compress_fill=bool(args.compress_fill),
+                        data_merge=bool(args.data_merge),
                     ),
                     encoding="utf-8",
                 )
@@ -1296,6 +1301,7 @@ def main(argv: list[str] | None = None) -> None:
                 origin=(ox, oy, oz),
                 include_nbt=not bool(args.no_nbt),
                 compress_fill=bool(args.compress_fill),
+                data_merge=bool(args.data_merge),
             )
             cmd_lines = [ln for ln in mcf_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
             saved_to = None
@@ -1313,6 +1319,7 @@ def main(argv: list[str] | None = None) -> None:
                             "origin": [ox, oy, oz],
                             "include_nbt": not bool(args.no_nbt),
                             "compress_fill": bool(args.compress_fill),
+                            "data_merge": bool(args.data_merge),
                             "command_count": len(cmd_lines),
                             "bytes": len(mcf_text.encode("utf-8")),
                         },
@@ -1322,7 +1329,8 @@ def main(argv: list[str] | None = None) -> None:
             elif saved_to:
                 print(
                     f"Exported .mcfunction -> {saved_to} ({len(cmd_lines)} commands, "
-                    f"nbt={not bool(args.no_nbt)}, compress_fill={bool(args.compress_fill)})"
+                    f"nbt={not bool(args.no_nbt)}, compress_fill={bool(args.compress_fill)}, "
+                    f"data_merge={bool(args.data_merge)})"
                 )
             else:
                 print(mcf_text, end="")
@@ -1424,6 +1432,15 @@ def main(argv: list[str] | None = None) -> None:
                 svg_p.write_text(svg_text, encoding="utf-8")
                 rep_diff["saved_svg"] = str(svg_p.resolve())
                 rep_diff["svg_bytes"] = len(svg_text.encode("utf-8"))
+            if args.out_patch:
+                patch_p = Path(args.out_patch)
+                patch_p.parent.mkdir(parents=True, exist_ok=True)
+                patch_text = diff_mcfunction_patch(ca, cb, include_nbt=True)
+                patch_p.write_text(patch_text, encoding="utf-8")
+                patch_cmds = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                rep_diff["saved_patch"] = str(patch_p.resolve())
+                rep_diff["patch_commands"] = len(patch_cmds)
+                rep_diff["patch_bytes"] = len(patch_text.encode("utf-8"))
             if args.as_json:
                 print(json.dumps(rep_diff, indent=2))
             else:
@@ -1437,6 +1454,11 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 if rep_diff.get("saved_svg"):
                     print(f"Saved diff SVG ({rep_diff['svg_bytes']} bytes) -> {rep_diff['saved_svg']}")
+                if rep_diff.get("saved_patch"):
+                    print(
+                        f"Saved diff patch ({rep_diff['patch_commands']} commands, "
+                        f"{rep_diff['patch_bytes']} bytes) -> {rep_diff['saved_patch']}"
+                    )
         elif args.cmd == "transform":
             c = load_target(args.target)
             if args.rotate:

@@ -4964,6 +4964,8 @@ pub struct DirectFlat16Program {
     pub dag_equal_delay: bool,
     pub dag_timed_checked: bool,
     pub dag_timed_valid: bool,
+    pub dag_has_lamps: bool,
+    pub dag_all_delay2: bool,
     pub topo_order: [u8; 16],
     pub timed_order: [u8; 16],
     pub timed_reactive_n: usize,
@@ -5370,17 +5372,28 @@ impl DirectFlat16Program {
         }
         let mut t_ord = [0u8; 16];
         let mut amask = 0u64;
+        let mut has_lamps = false;
+        let mut all_d2 = true;
         for k in 0..n_nodes {
             let v = self.topo_order[k] as usize;
             let b = bucket_arr[v] as usize;
             t_ord[b_off[b]] = v as u8;
             b_off[b] += 1;
             amask |= ntimes[v];
+            if b < 4 {
+                match self.kind[v] {
+                    BK_LAMP => { has_lamps = true; all_d2 = false; }
+                    BK_REPEATER if self.delay[v] > 2 => { all_d2 = false; }
+                    _ => {}
+                }
+            }
         }
         self.node_times = ntimes;
         self.active_times_mask = amask & !1u64;
         self.timed_order = t_ord;
         self.timed_reactive_n = (b_cnt[0] + b_cnt[1] + b_cnt[2] + b_cnt[3]) as usize;
+        self.dag_has_lamps = has_lamps;
+        self.dag_all_delay2 = all_d2;
         self.dag_timed_valid = true;
         true
     }
@@ -5398,11 +5411,13 @@ impl DirectFlat16Program {
     ) -> ([[u8; 16]; 8], [u8; 16]) {
         let lane_mask: u16 = if lanes >= 16 { u16::MAX } else { (1u16 << lanes) - 1 };
 
-        // Register-only fast path for single-wave 2-GT circuits (e.g. `analog_subtractor`, 1-stage comparators/torches/repeaters):
-        // skips 512 bytes of `state_val` + `due` stack zeroing and executes in a single SIMD pass!
-        if self.active_times_mask == (1u64 << 2)
-            && settle_ticks >= 2
-            && (0..self.timed_reactive_n).all(|idx| self.kind[(self.timed_order[idx] as usize) & 15] != BK_LAMP)
+        // Register-only fast path for 1- or 2-wave delay-2 circuits without lamps
+        // (`active_times_mask` subset of `{2, 4}`, e.g. `analog_subtractor`, 1-2 stage comparators/torches/repeaters):
+        // skips 512 bytes of `state_val` + `due` ring stack zeroing and runs directly in SIMD registers!
+        if !self.dag_has_lamps
+            && self.dag_all_delay2
+            && (self.active_times_mask & !((1u64 << 2) | (1u64 << 4))) == 0
+            && settle_ticks >= 4
         {
             let mut out_val = [[0u8; 16]; 16];
             for i in 0..self.n {
@@ -5424,35 +5439,110 @@ impl DirectFlat16Program {
                 let act0 = self.read_output_x16(&out_val, &empty_state, oi);
                 match0 &= !simd16::ne_mask(act0, exp_vals[oi]);
             }
+            let has_t4 = (self.active_times_mask & (1u64 << 4)) != 0;
+            // Compute exact `due2` mask at t=0 (only nodes whose desired state differs from base_out schedule at t=2!)
+            let mut due2 = [0u16; 16];
             for idx in 0..self.timed_reactive_n {
                 let v = (self.timed_order[idx] as usize) & 15;
-                match self.kind[v] {
+                if (self.node_times[v] & (1u64 << 2)) == 0 {
+                    continue;
+                }
+                let diff = match self.kind[v] {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        out_val[v] = simd16::select_gt0(rear, 15, 0);
+                        simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v])
                     }
                     BK_COMPARATOR => {
-                        out_val[v] = self.compute_comparator_desired_x16(&out_val, v);
+                        let des = self.compute_comparator_desired_x16(&out_val, v);
+                        simd16::ne_mask(des, out_val[v])
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        out_val[v] = simd16::select_gt0(rear, 0, 15);
+                        !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v]))
                     }
-                    _ => {}
+                    _ => 0,
+                };
+                due2[v] = diff & lane_mask;
+            }
+            // Wave t = 2: Gauss-Seidel in-place in exact `timed_order` matching the general timed DAG loop!
+            for idx in 0..self.timed_reactive_n {
+                let v = (self.timed_order[idx] as usize) & 15;
+                let dm = due2[v];
+                if dm == 0 {
+                    continue;
                 }
+                let des = match self.kind[v] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v],
+                };
+                out_val[v] = simd16::blend_u16(out_val[v], des, dm);
             }
             let mut final_outs = [[0u8; 16]; 8];
             let mut match2 = lane_mask;
             for oi in 0..self.output_count {
                 let act2 = self.read_output_x16(&out_val, &empty_state, oi);
-                final_outs[oi] = act2;
+                if !has_t4 {
+                    final_outs[oi] = act2;
+                }
                 match2 &= !simd16::ne_mask(act2, exp_vals[oi]);
+            }
+            if !has_t4 {
+                let mut lats = [0u8; 16];
+                for l in 0..lanes {
+                    let m0 = ((match0 >> l) & 1) != 0;
+                    let m2 = ((match2 >> l) & 1) != 0;
+                    lats[l] = if m0 && m2 { 0 } else if m2 { 2 } else { 3 };
+                }
+                return (final_outs, lats);
+            }
+            // Wave t = 4: Gauss-Seidel in-place in exact `timed_order`!
+            for idx in 0..self.timed_reactive_n {
+                let v = (self.timed_order[idx] as usize) & 15;
+                if (self.node_times[v] & (1u64 << 4)) == 0 {
+                    continue;
+                }
+                let des = match self.kind[v] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v],
+                };
+                out_val[v] = des;
+            }
+            let mut match4 = lane_mask;
+            for oi in 0..self.output_count {
+                let act4 = self.read_output_x16(&out_val, &empty_state, oi);
+                final_outs[oi] = act4;
+                match4 &= !simd16::ne_mask(act4, exp_vals[oi]);
             }
             let mut lats = [0u8; 16];
             for l in 0..lanes {
                 let m0 = ((match0 >> l) & 1) != 0;
                 let m2 = ((match2 >> l) & 1) != 0;
-                lats[l] = if m0 && m2 { 0 } else if m2 { 2 } else { 3 };
+                let m4 = ((match4 >> l) & 1) != 0;
+                lats[l] = if m0 && m2 && m4 {
+                    0
+                } else if m2 && m4 {
+                    2
+                } else if m4 {
+                    4
+                } else {
+                    5
+                };
             }
             return (final_outs, lats);
         }
@@ -6968,6 +7058,9 @@ struct Flat16CompileScratch {
     grid: [u32; 1024],
     touched: Vec<u16>,
     raw_entries: Vec<(i32, i32, i32, u32)>,
+    dust_in_src: [[u8; 12]; 32],
+    atten: [[u8; 16]; 32],
+    prog: DirectFlat16Program,
 }
 
 impl Default for Flat16CompileScratch {
@@ -6976,6 +7069,53 @@ impl Default for Flat16CompileScratch {
             grid: [0u32; 1024],
             touched: Vec::with_capacity(128),
             raw_entries: Vec::with_capacity(128),
+            dust_in_src: [[0u8; 12]; 32],
+            atten: [[0u8; 16]; 32],
+            prog: DirectFlat16Program {
+                n: 0,
+                rules: MinecraftVersion::Java1_21_4.rules(),
+                kind: [0; 16],
+                delay: [0; 16],
+                flags: [0; 16],
+                init_out: [0; 16],
+                init_state: [0; 16],
+                edges: [(0, 0); 64],
+                edge_count: 0,
+                rear_start: [0; 16],
+                rear_len: [0; 16],
+                side_start: [0; 16],
+                side_len: [0; 16],
+                ov15_start: [0; 16],
+                ov15_len: [0; 16],
+                lock_mask: [0; 16],
+                out_mask: [0; 16],
+                pred_mask: [0; 16],
+                obs_direct_mask: [0; 16],
+                reactive_mask: 0,
+                has_locking: false,
+                has_any_observer: false,
+                has_any_torch: false,
+                input_nodes: [0; 8],
+                input_node_mask: 0,
+                input_count: 0,
+                output_readers: [FlatOutReader::None; 8],
+                output_count: 0,
+                dag_valid: false,
+                dag_equal_delay: false,
+                dag_timed_checked: false,
+                dag_timed_valid: false,
+                dag_has_lamps: false,
+                dag_all_delay2: false,
+                topo_order: [0; 16],
+                timed_order: [0; 16],
+                timed_reactive_n: 0,
+                node_delay: [0; 16],
+                node_times: [0; 16],
+                active_times_mask: 0,
+                out_port_delay: [0; 8],
+                out_port_is_lamp: [false; 8],
+                max_dag_delay: 0,
+            },
         }
     }
 }
@@ -7005,6 +7145,20 @@ pub enum Flat16DrcCompile {
     Ok(DirectFlat16Program),
 }
 
+/// Zero-copy borrowed result of in-place `DirectFlat16` compilation directly inside TLS scratch!
+pub enum Flat16DrcCompileRef<'a> {
+    DrcInvalid,
+    Unsupported,
+    Ok(&'a mut DirectFlat16Program),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompileInPlaceStatus {
+    DrcInvalid,
+    Unsupported,
+    Ok,
+}
+
 /// Ultra-compact zero-allocation compiler for small/medium static analog & digital circuits
 /// (`<= 16` nodes, `<= 32` dust, `<= 64` edges, `<= 8` I/O — 8x less stack memory than `DirectFlat64`!).
 /// Builds the multi-timestamp timed DAG schedule eagerly for backwards compatibility.
@@ -7030,35 +7184,55 @@ pub fn compile_direct_flat16_lazy_with_drc(
     version: MinecraftVersion,
     check_drc: bool,
 ) -> Flat16DrcCompile {
-    FLAT16_COMPILE_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        let guard = Flat16GridGuard(&mut sc);
-        compile_direct_flat16_with_scratch(circuit, version, guard.0, check_drc)
+    with_compiled_flat16_lazy_with_drc(circuit, version, check_drc, |res| match res {
+        Flat16DrcCompileRef::DrcInvalid => Flat16DrcCompile::DrcInvalid,
+        Flat16DrcCompileRef::Unsupported => Flat16DrcCompile::Unsupported,
+        Flat16DrcCompileRef::Ok(prog) => Flat16DrcCompile::Ok(prog.clone()),
     })
 }
 
-fn compile_direct_flat16_with_scratch(
+/// Zero-copy Wave 14 P1 entry point: compiles directly into TLS `scratch.prog` (zero 700 B return memcpy,
+/// zero 1.8 KB stack zeroing!) and passes `&mut DirectFlat16Program` straight to the verifier closure.
+#[inline]
+pub fn with_compiled_flat16_lazy_with_drc<R>(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    check_drc: bool,
+    f: impl FnOnce(Flat16DrcCompileRef<'_>) -> R,
+) -> R {
+    FLAT16_COMPILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let guard = Flat16GridGuard(&mut sc);
+        match compile_direct_flat16_into_scratch(circuit, version, guard.0, check_drc) {
+            CompileInPlaceStatus::DrcInvalid => f(Flat16DrcCompileRef::DrcInvalid),
+            CompileInPlaceStatus::Unsupported => f(Flat16DrcCompileRef::Unsupported),
+            CompileInPlaceStatus::Ok => f(Flat16DrcCompileRef::Ok(&mut guard.0.prog)),
+        }
+    })
+}
+
+fn compile_direct_flat16_into_scratch(
     circuit: &Circuit,
     version: MinecraftVersion,
     scratch: &mut Flat16CompileScratch,
     check_drc: bool,
-) -> Flat16DrcCompile {
+) -> CompileInPlaceStatus {
     if !circuit.entities.is_empty()
         || !circuit.inventories.is_empty()
         || circuit.blocks.is_empty()
         || circuit.inputs.len() > 8
         || circuit.outputs.len() > 8
     {
-        return Flat16DrcCompile::Unsupported;
+        return CompileInPlaceStatus::Unsupported;
     }
     for inp in &circuit.inputs {
         if inp.kind == PortKind::BlockState {
-            return Flat16DrcCompile::Unsupported;
+            return CompileInPlaceStatus::Unsupported;
         }
     }
     for out in &circuit.outputs {
         if out.kind == PortKind::BlockState {
-            return Flat16DrcCompile::Unsupported;
+            return CompileInPlaceStatus::Unsupported;
         }
     }
 
@@ -7070,49 +7244,26 @@ fn compile_direct_flat16_with_scratch(
     let mut max_y = i32::MIN;
     let mut max_z = i32::MIN;
 
-    let mut prog = DirectFlat16Program {
-        n: 0,
-        rules,
-        kind: [0; 16],
-        delay: [0; 16],
-        flags: [0; 16],
-        init_out: [0; 16],
-        init_state: [0; 16],
-        edges: [(0, 0); 64],
-        edge_count: 0,
-        rear_start: [0; 16],
-        rear_len: [0; 16],
-        side_start: [0; 16],
-        side_len: [0; 16],
-        ov15_start: [0; 16],
-        ov15_len: [0; 16],
-        lock_mask: [0; 16],
-        out_mask: [0; 16],
-        pred_mask: [0; 16],
-        obs_direct_mask: [0; 16],
-        reactive_mask: 0,
-        has_locking: false,
-        has_any_observer: false,
-        has_any_torch: false,
-        input_nodes: [0; 8],
-        input_node_mask: 0,
-        input_count: circuit.inputs.len(),
-        output_readers: [FlatOutReader::None; 8],
-        output_count: circuit.outputs.len(),
-        dag_valid: false,
-        dag_equal_delay: false,
-        dag_timed_checked: false,
-        dag_timed_valid: false,
-        topo_order: [0; 16],
-        timed_order: [0; 16],
-        timed_reactive_n: 0,
-        node_delay: [0; 16],
-        node_times: [0; 16],
-        active_times_mask: 0,
-        out_port_delay: [0; 8],
-        out_port_is_lamp: [false; 8],
-        max_dag_delay: 0,
-    };
+    let prog = &mut scratch.prog;
+    prog.n = 0;
+    prog.rules = rules;
+    prog.edge_count = 0;
+    prog.reactive_mask = 0;
+    prog.has_locking = false;
+    prog.has_any_observer = false;
+    prog.has_any_torch = false;
+    prog.input_node_mask = 0;
+    prog.input_count = circuit.inputs.len();
+    prog.output_count = circuit.outputs.len();
+    prog.dag_valid = false;
+    prog.dag_equal_delay = false;
+    prog.dag_timed_checked = false;
+    prog.dag_timed_valid = false;
+    prog.dag_has_lamps = false;
+    prog.dag_all_delay2 = false;
+    prog.timed_reactive_n = 0;
+    prog.active_times_mask = 0;
+    prog.max_dag_delay = 0;
 
     let mut n_nodes = 0usize;
     let mut n_dust = 0usize;
@@ -7156,42 +7307,46 @@ fn compile_direct_flat16_with_scratch(
             Block::Target { power: 0 } => CT_STATIC | cond_all_f | CF_CONNECTS_ALL | (0xFF << 18),
             Block::Dust { dot, .. } => {
                 if n_dust >= 32 {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 let did = n_dust;
                 n_dust += 1;
                 let dot_f = if *dot && rules.dust_dot_toggle { CF_DOT } else { 0 };
                 CT_DUST | CF_CONNECTS_ALL | dot_f | ((did as u32) << 18)
             }
-            Block::Container { kind: ContainerKind::Chest, .. } => return Flat16DrcCompile::Unsupported,
+            Block::Container { kind: ContainerKind::Chest, .. } => return CompileInPlaceStatus::Unsupported,
             Block::Lever { attached, powered } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_LEVER;
+                prog.delay[nid] = 0; prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 CT_LEVER | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::Button { attached, wood, powered } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 has_button_or_bulb = true;
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_BUTTON;
                 prog.delay[nid] = if *wood { 30 } else { 20 };
+                prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 CT_BUTTON | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::RedstoneBlock => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_REDSTONE_BLOCK;
+                prog.delay[nid] = 0; prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = 15;
                 CT_RBLOCK | CF_STURDY | sturdy_face_f | CF_CONNECTS_ALL | ((nid as u32) << 18)
             }
             Block::Container { kind, signal, items } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_CONTAINER;
                 prog.delay[nid] = kind.max_signal();
+                prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = if *items != 0 {
                     blk.analog_output().unwrap_or(0)
                 } else {
@@ -7201,46 +7356,50 @@ fn compile_direct_flat16_with_scratch(
                 CT_CONTAINER | flags | ((nid as u32) << 18)
             }
             Block::Repeater { facing, delay, powered, locked } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 if check_drc && (!facing.is_horizontal() || *delay < 1 || *delay > 4) {
                     drc_err = true;
                 }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_REPEATER;
                 prog.delay[nid] = (*delay).clamp(1, 4) * 2;
+                prog.flags[nid] = 0;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 prog.init_state[nid] = (*locked as u8) << 1;
                 prog.reactive_mask |= 1u16 << nid;
                 CT_REPEATER | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Comparator { facing, mode, output } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 if check_drc && !facing.is_horizontal() {
                     drc_err = true;
                 }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_COMPARATOR;
+                prog.delay[nid] = 0; prog.init_state[nid] = 0;
                 prog.flags[nid] = if matches!(mode, ComparatorMode::Subtract) { 2 } else { 0 };
                 prog.init_out[nid] = *output;
                 prog.reactive_mask |= 1u16 << nid;
                 CT_COMPARATOR | CF_CONNECTS_ALL | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Torch { attached, lit } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 if check_drc && *attached == Dir::Up {
                     drc_err = true;
                 }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_TORCH;
+                prog.delay[nid] = 0; prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = if *lit { 15 } else { 0 };
                 prog.reactive_mask |= 1u16 << nid;
                 prog.has_any_torch = true;
                 CT_TORCH | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::Observer { facing, powered } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_OBSERVER;
+                prog.delay[nid] = 0; prog.flags[nid] = 0; prog.init_state[nid] = 0;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 prog.reactive_mask |= 1u16 << nid;
                 if rules.has_observers {
@@ -7249,24 +7408,26 @@ fn compile_direct_flat16_with_scratch(
                 CT_OBSERVER | CF_STURDY | sturdy_face_f | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Lamp { lit } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_LAMP;
+                prog.delay[nid] = 0; prog.flags[nid] = 0; prog.init_out[nid] = 0;
                 prog.init_state[nid] = *lit as u8;
                 prog.reactive_mask |= 1u16 << nid;
                 CT_LAMP | cond_all_f | ((nid as u32) << 18)
             }
             Block::CopperBulb { lit, powered } => {
-                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if n_nodes >= 16 { return CompileInPlaceStatus::Unsupported; }
                 has_button_or_bulb = true;
                 let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_COPPER_BULB;
+                prog.delay[nid] = 0; prog.flags[nid] = 0;
                 prog.init_out[nid] = if *lit { 15 } else { 0 };
                 prog.init_state[nid] = (*lit as u8) | ((*powered as u8) << 1);
                 prog.reactive_mask |= 1u16 << nid;
                 CT_BULB | bulb_f | ((nid as u32) << 18)
             }
-            _ => return Flat16DrcCompile::Unsupported,
+            _ => return CompileInPlaceStatus::Unsupported,
         };
         raw_entries.push((p.x, p.y, p.z, cell));
         min_x = min_x.min(p.x);
@@ -7277,10 +7438,29 @@ fn compile_direct_flat16_with_scratch(
         max_z = max_z.max(p.z);
     }
     if check_drc && drc_err {
-        return Flat16DrcCompile::DrcInvalid;
+        return CompileInPlaceStatus::DrcInvalid;
     }
     if n_nodes == 0 {
-        return Flat16DrcCompile::Unsupported;
+        return CompileInPlaceStatus::Unsupported;
+    }
+    for i in 0..n_nodes {
+        prog.rear_start[i] = 0;
+        prog.rear_len[i] = 0;
+        prog.side_start[i] = 0;
+        prog.side_len[i] = 0;
+        prog.ov15_start[i] = 0;
+        prog.ov15_len[i] = 0;
+        prog.lock_mask[i] = 0;
+        prog.out_mask[i] = 0;
+        prog.pred_mask[i] = 0;
+        prog.obs_direct_mask[i] = 0;
+        prog.node_delay[i] = 0;
+        prog.node_times[i] = 0;
+    }
+    for oi in 0..prog.output_count {
+        prog.output_readers[oi] = FlatOutReader::None;
+        prog.out_port_delay[oi] = 0;
+        prog.out_port_is_lamp[oi] = false;
     }
     for p in &circuit.inputs {
         min_x = min_x.min(p.pos.x);
@@ -7309,10 +7489,10 @@ fn compile_direct_flat16_with_scratch(
     let sx = (max_x - min_x + 1) as usize;
     let sy = (max_y - min_y + 1) as usize;
     let sz = (max_z - min_z + 1) as usize;
-    let Some(stride_y) = sx.checked_mul(sz) else { return Flat16DrcCompile::Unsupported; };
-    let Some(vol) = stride_y.checked_mul(sy) else { return Flat16DrcCompile::Unsupported; };
+    let Some(stride_y) = sx.checked_mul(sz) else { return CompileInPlaceStatus::Unsupported; };
+    let Some(vol) = stride_y.checked_mul(sy) else { return CompileInPlaceStatus::Unsupported; };
     if vol > 1024 {
-        return Flat16DrcCompile::Unsupported;
+        return CompileInPlaceStatus::Unsupported;
     }
 
     let grid: &mut [u32] = &mut scratch.grid[..vol];
@@ -7348,7 +7528,7 @@ fn compile_direct_flat16_with_scratch(
         for d_i in 0..n_dust {
             let idx = dust_grid_idx[d_i];
             if (grid[(idx as isize + deltas[5]) as usize] & CF_STURDY) == 0 {
-                return Flat16DrcCompile::DrcInvalid;
+                return CompileInPlaceStatus::DrcInvalid;
             }
         }
         for nid in 0..n_nodes {
@@ -7357,7 +7537,7 @@ fn compile_direct_flat16_with_scratch(
             match cell_tag(c) {
                 CT_REPEATER | CT_COMPARATOR => {
                     if (grid[(idx as isize + deltas[5]) as usize] & CF_STURDY) == 0 {
-                        return Flat16DrcCompile::DrcInvalid;
+                        return CompileInPlaceStatus::DrcInvalid;
                     }
                 }
                 CT_TORCH | CT_LEVER | CT_BUTTON => {
@@ -7369,7 +7549,7 @@ fn compile_direct_flat16_with_scratch(
                         (sup & CF_STURDY_FACE) != 0
                     };
                     if !ok {
-                        return Flat16DrcCompile::DrcInvalid;
+                        return CompileInPlaceStatus::DrcInvalid;
                     }
                 }
                 _ => {}
@@ -7380,10 +7560,11 @@ fn compile_direct_flat16_with_scratch(
     prog.n = n_nodes;
 
     let mut dust_in_cnt = [0u8; 32];
-    let mut dust_in_src = [[0u8; 12]; 32];
+    let mut dust_in_mask = [0u32; 32];
+    let dust_in_src = &mut scratch.dust_in_src;
     let mut reach = [0u16; 32];
     let mut frontier = [0u16; 32];
-    let mut atten = [[0u8; 16]; 32];
+    let atten = &mut scratch.atten;
     let climb_transparent = rules.dust_climb_transparent_bends;
 
     for d_i in 0..n_dust {
@@ -7393,23 +7574,30 @@ fn compile_direct_flat16_with_scratch(
 
         let mut pmask = 0u32;
         let mut in_len = 0usize;
+        let mut in_m = 0u32;
         for dir in 0..4usize {
             let side_idx = (idx as isize + deltas[dir]) as usize;
             let side_cell = grid[side_idx];
             if cell_tag(side_cell) == CT_DUST {
-                dust_in_src[d_i][in_len] = cell_id(side_cell) as u8;
+                let sid = cell_id(side_cell) as u8;
+                dust_in_src[d_i][in_len] = sid;
+                in_m |= 1u32 << (sid & 31);
                 in_len += 1;
             }
             let up_cell = grid[(side_idx as isize + deltas[4]) as usize];
             let up_is_dust = cell_tag(up_cell) == CT_DUST;
             if !above_cuts && (side_cell & CF_DOWN_DUST) != 0 && up_is_dust {
-                dust_in_src[d_i][in_len] = cell_id(up_cell) as u8;
+                let sid = cell_id(up_cell) as u8;
+                dust_in_src[d_i][in_len] = sid;
+                in_m |= 1u32 << (sid & 31);
                 in_len += 1;
             }
             let down_cell = grid[(side_idx as isize + deltas[5]) as usize];
             let down_is_dust = cell_tag(down_cell) == CT_DUST;
             if (side_cell & CF_CUTS) == 0 && down_is_dust {
-                dust_in_src[d_i][in_len] = cell_id(down_cell) as u8;
+                let sid = cell_id(down_cell) as u8;
+                dust_in_src[d_i][in_len] = sid;
+                in_m |= 1u32 << (sid & 31);
                 in_len += 1;
             }
             let can_climb_up = if climb_transparent {
@@ -7437,6 +7625,7 @@ fn compile_direct_flat16_with_scratch(
         };
         grid[idx] = cell | (final_mask << 14);
         dust_in_cnt[d_i] = in_len as u8;
+        dust_in_mask[d_i] = in_m;
 
         let mut ext = 0u16;
         for dir in 0..6usize {
@@ -7503,11 +7692,11 @@ fn compile_direct_flat16_with_scratch(
             for hop in 1u8..=14u8 {
                 let mut next_active = 0u32;
                 for d_i in 0..n_dust {
-                    let cnt = dust_in_cnt[d_i] as usize;
-                    if cnt == 0 {
+                    if (dust_in_mask[d_i] & active_mask) == 0 {
                         next_frontier[d_i] = 0;
                         continue;
                     }
+                    let cnt = dust_in_cnt[d_i] as usize;
                     let mut acc = 0u16;
                     let srcs = &dust_in_src[d_i];
                     for k in 0..cnt {
@@ -7556,7 +7745,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, rear_idx, f, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -7590,7 +7779,7 @@ fn compile_direct_flat16_with_scratch(
                 let mut rlen = 0u8;
                 if rtag == CT_CONTAINER || rtag == CT_BULB {
                     if !push_flat16_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(rcell) as u8, 0) {
-                        return Flat16DrcCompile::Unsupported;
+                        return CompileInPlaceStatus::Unsupported;
                     }
                 } else if (rcell & CF_COND) != 0 {
                     let behind_idx = (rear_idx as isize + deltas[rear_d]) as usize;
@@ -7598,7 +7787,7 @@ fn compile_direct_flat16_with_scratch(
                     let btag = cell_tag(bcell);
                     if btag == CT_CONTAINER || btag == CT_BULB {
                         if !push_flat16_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(bcell) as u8, 0) {
-                            return Flat16DrcCompile::Unsupported;
+                            return CompileInPlaceStatus::Unsupported;
                         }
                         if rules.comparator_through_solid_override_15 {
                             let ostart = prog.edge_count;
@@ -7607,7 +7796,7 @@ fn compile_direct_flat16_with_scratch(
                                 grid, &reach, &atten, rear_idx, &deltas,
                                 &mut prog.edges, &mut prog.edge_count, ostart, &mut olen,
                             ) {
-                                return Flat16DrcCompile::Unsupported;
+                                return CompileInPlaceStatus::Unsupported;
                             }
                             prog.ov15_start[nid] = ostart as u8;
                             prog.ov15_len[nid] = olen;
@@ -7616,13 +7805,13 @@ fn compile_direct_flat16_with_scratch(
                         grid, &reach, &atten, rear_idx, &deltas,
                         &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
                     ) {
-                        return Flat16DrcCompile::Unsupported;
+                        return CompileInPlaceStatus::Unsupported;
                     }
                 } else if !flat16_push_diode_rear_edges(
                     grid, &reach, &atten, rear_idx, f, &deltas,
                     &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 prog.rear_start[nid] = rstart as u8;
                 prog.rear_len[nid] = rlen;
@@ -7646,7 +7835,7 @@ fn compile_direct_flat16_with_scratch(
                         _ => true,
                     };
                     if !ok {
-                        return Flat16DrcCompile::Unsupported;
+                        return CompileInPlaceStatus::Unsupported;
                     }
                 }
                 prog.side_start[nid] = sstart as u8;
@@ -7671,7 +7860,7 @@ fn compile_direct_flat16_with_scratch(
                     _ => true,
                 };
                 if !ok {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -7683,7 +7872,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -7744,7 +7933,7 @@ fn compile_direct_flat16_with_scratch(
         let c = grid[idx];
         let tag = cell_tag(c);
         if !matches!(tag, CT_LEVER | CT_BUTTON | CT_CONTAINER | CT_COMPARATOR) {
-            return Flat16DrcCompile::Unsupported;
+            return CompileInPlaceStatus::Unsupported;
         }
         let nid = cell_id(c) as u8;
         prog.input_nodes[ii] = nid;
@@ -7770,7 +7959,7 @@ fn compile_direct_flat16_with_scratch(
                     cell_id(c), &reach, &atten,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7781,7 +7970,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7792,7 +7981,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return Flat16DrcCompile::Unsupported;
+                    return CompileInPlaceStatus::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7942,7 +8131,7 @@ fn compile_direct_flat16_with_scratch(
         }
     }
 
-    Flat16DrcCompile::Ok(prog)
+    CompileInPlaceStatus::Ok
 }
 
 impl CompiledSim {

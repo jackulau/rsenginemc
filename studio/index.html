@@ -157,6 +157,18 @@
     <symbol id="i-calc" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2.6" y="1.8" width="10.8" height="12.4" rx="1.4" /><path d="M5 4.4h6M5.2 7.8h1.2M8.4 7.8h2.4M5.2 10.8h1.2M8.4 10.8h2.4" />
     </symbol>
+    <symbol id="i-slice" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.2 8h11.6M4 4.2l4-2.2 4 2.2M4 11.8l4 2.2 4-2.2" />
+    </symbol>
+    <symbol id="i-undo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.4 4.2L2.4 7.2l3 3M2.8 7.2h6.8a3.6 3.6 0 0 1 0 7.2H7.2" />
+    </symbol>
+    <symbol id="i-redo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10.6 4.2l3 3-3 3M13.2 7.2H6.4a3.6 3.6 0 0 0 0 7.2h2.4" />
+    </symbol>
+    <symbol id="i-command" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.5 6A1.5 1.5 0 1 1 6 4.5v7a1.5 1.5 0 1 1-1.5-1.5h7A1.5 1.5 0 1 1 10 11.5v-7A1.5 1.5 0 1 1 11.5 6h-7z" />
+    </symbol>
   </defs>
 </svg>
 
@@ -211,6 +223,7 @@
       <button data-export="mcstructure"><span>Bedrock Structure</span><code>.mcstructure</code></button>
       <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
       <button data-export="blueprint_png"><span>6-Angle Blueprint</span><code>.png</code></button>
+      <button id="btnExportHtmlReport" data-export="html_report"><span>Offline HTML Report</span><code>.html</code></button>
       <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
     </div>
 
@@ -220,7 +233,7 @@
       <button class="tool-btn" data-tool="interact" aria-pressed="true" aria-label="Interact" title="Flip levers, cycle repeater delay, toggle comparator mode, inspect blocks (I / Esc)"><svg class="i"><use href="#i-interact" /></svg><span class="lbl">Interact</span></button>
       <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it (T)"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
       <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (P or 1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
-      <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it (X)"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
+      <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it (Shift+X)"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
       <button class="tool-btn" data-tool="select" aria-pressed="false" aria-label="Select region" title="Select 3D region to copy, paste, rotate, mirror, nudge, fill or clear (S)"><svg class="i"><use href="#i-select" /></svg><span class="lbl">Select</span></button>
       <button class="tool-btn" data-tool="measure" aria-pressed="false" aria-label="Measure" title="Measure 3D distance, volume, repeaters, and chunk crossings (M)"><svg class="i"><use href="#i-ruler" /></svg><span class="lbl">Measure</span></button>
     </div>
@@ -241,6 +254,9 @@
     <button id="btnQuickXray" class="ghost icon-only desktop-only" aria-pressed="false" aria-label="1-Click Redstone X-Ray" title="Toggle 1-Click Redstone X-Ray (V)">
       <svg class="i"><use href="#i-xray" /></svg>
     </button>
+    <button id="btnCmdPalette" class="ghost icon-only desktop-only" aria-label="Quick Action Command Palette" title="Quick Action Command Palette (Ctrl+Shift+P)">
+      <svg class="i"><use href="#i-command" /></svg>
+    </button>
 
     <div class="spacer"></div>
 
@@ -258,6 +274,8 @@
       <svg class="i"><use href="#i-more" /></svg>
     </button>
     <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
+      <button data-mobile="cmd-palette"><span>Command palette</span><code>Ctrl+Shift+P</code></button>
+      <button data-mobile="slice-hud"><span>3-Axis Cross-Section Slice</span><code>X</code></button>
       <button data-mobile="projects"><span>Projects &amp; Save</span><code>Ctrl+S</code></button>
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
       <button data-mobile="finder"><span>Find (Ctrl+F)</span><code>Ctrl+F</code></button>
@@ -274,6 +292,7 @@
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
       <button data-mobile="export-mcstructure"><span>Export .mcstructure</span><code>Bedrock</code></button>
       <button data-mobile="export-blueprint"><span>6-Angle Blueprint (.png)</span><code>PNG</code></button>
+      <button data-mobile="export-html-report"><span>Offline HTML Report (.html)</span><code>HTML</code></button>
       <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
       <button data-mobile="share"><span>Copy share link</span><code>URL</code></button>
       <button data-mobile="version-cycle"><span>Switch MC version</span><code id="mobileVersionLabel">1.21.4</code></button>
@@ -427,11 +446,38 @@
       </div>
     </div>
 
+    <div class="history-pill" id="historyPill" role="group" aria-label="Edit history">
+      <button id="btnHistoryUndo" class="ghost icon-only" disabled aria-label="Undo edit" title="Undo last edit (Ctrl+Z)"><svg class="i i-sm"><use href="#i-undo" /></svg></button>
+      <button id="btnHistoryRedo" class="ghost icon-only" disabled aria-label="Redo edit" title="Redo edit (Ctrl+Y)"><svg class="i i-sm"><use href="#i-redo" /></svg></button>
+      <button id="btnHistoryMenu" class="ghost mono" popovertarget="historyPopover" aria-label="Edit history list" title="View edit history (last 20 edits)">0</button>
+    </div>
+    <div id="historyPopover" class="menu history-popover" popover aria-label="Edit history">
+      <div class="history-pop-head">
+        <span>Edit History</span>
+        <span id="historyPopCount" class="dim mono">0 edits</span>
+      </div>
+      <div id="historyPopList" class="history-pop-list"></div>
+    </div>
+
+    <div class="slice-hud" id="sliceHud" hidden role="region" aria-label="3-Axis cross-section cutaway">
+      <div class="slice-axis-group" id="sliceAxisGroup" role="group" aria-label="Slice axis">
+        <button type="button" data-slice-axis="x" aria-pressed="false" title="Slice along X axis">X</button>
+        <button type="button" data-slice-axis="y" aria-pressed="true" title="Slice along Y axis">Y</button>
+        <button type="button" data-slice-axis="z" aria-pressed="false" title="Slice along Z axis">Z</button>
+      </div>
+      <input type="range" id="sliceHudRange" class="slice-slider" min="0" max="20" value="20" aria-label="Cross-section slice coordinate" />
+      <output id="sliceHudVal" class="slice-val mono">All</output>
+      <button type="button" id="btnSliceFlip" class="sm" aria-pressed="false" title="Flip slice direction (hide below vs above)">Flip</button>
+      <button type="button" id="btnSliceReset" class="sm" title="Reset X, Y, Z cross-section cutaway">Reset</button>
+      <button type="button" id="btnSliceClose" class="ghost icon-only sel-pill-close" aria-label="Close cross-section HUD" title="Close Slice HUD (X)"><svg class="i i-sm"><use href="#i-x" /></svg></button>
+    </div>
+
     <div class="compass" id="compass" role="group" aria-label="View orientation">
       <svg class="compass-axes" viewBox="0 0 104 104" aria-hidden="true">
         <circle class="compass-disc" cx="52" cy="52" r="51.5" />
         <g id="compassLines"></g>
       </svg>
+      <button class="compass-slice" id="btnSliceHud" aria-pressed="false" aria-label="3-Axis Cross-Section Slice" title="Toggle 3-Axis Cross-Section Slice HUD (X)"><svg class="i"><use href="#i-slice" /></svg></button>
       <button class="compass-frame" id="btnViewFrame" aria-label="Frame circuit" title="Frame circuit (F)"><svg class="i"><use href="#i-frame" /></svg></button>
       <button class="compass-iso" id="btnViewIso" aria-label="Isometric view" title="Isometric view"><svg class="i"><use href="#i-cube" /></svg></button>
     </div>
@@ -1023,6 +1069,7 @@
         <div class="row compact ab-actions" id="schematicDiffActions" hidden>
           <button id="btnAbSwap" class="sm" type="button" title="Swap Build A and Build B roles">Swap A/B</button>
           <button id="btnAbToggle3d" class="sm" type="button" aria-pressed="true" title="Show or hide 3D diff highlights">3D Diff</button>
+          <button id="btnAbExportPatch" class="sm" type="button" title="Export minimal .mcfunction patch for +added, -removed, and ~modified blocks">Export Patch (.mcfunction)</button>
           <button id="btnDiffRecompute" class="sm" type="button" title="Refresh diff against stored baseline">Refresh</button>
           <button id="btnDiffClear" class="sm" type="button" title="Clear 3D schematic diff overlay">Clear</button>
         </div>
@@ -1245,13 +1292,15 @@
       <div class="sc-row"><span>Play / Pause simulation</span><kbd>Space</kbd></div>
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
       <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
+      <div class="sc-row"><span>Quick Action Command Palette</span><kbd>Ctrl+Shift+P</kbd></div>
       <div class="sc-row"><span id="scTemplatesRow">Browse all templates</span><kbd>Ctrl+K</kbd></div>
       <div class="sc-row"><span>Quick-save to Local Projects</span><kbd>Ctrl+S</kbd></div>
       <div class="sc-row"><span>Find blocks, ports &amp; entities (Next / Prev)</span><span><kbd>Ctrl+F</kbd> <kbd>F3</kbd></span></div>
       <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
-      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase / Select / Measure</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd> <kbd>S</kbd> <kbd>M</kbd></span></div>
+      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase / Select / Measure</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>Shift+X</kbd> <kbd>S</kbd> <kbd>M</kbd></span></div>
+      <div class="sc-row"><span>Toggle 3-Axis Cross-Section Slice HUD</span><kbd>X</kbd></div>
       <div class="sc-row"><span>Toggle 1-Click Redstone X-Ray</span><kbd>V</kbd></div>
       <div class="sc-row"><span>Copy / Paste selected 3D region</span><span><kbd>Ctrl+C</kbd> <kbd>Ctrl+V</kbd></span></div>
       <div class="sc-row"><span>Layer-by-layer build guide down / up</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
@@ -1264,7 +1313,7 @@
       <div class="sc-row"><span>Toggle Logic Analyzer waveform</span><kbd>G</kbd></div>
       <div class="sc-row"><span>Fly camera / vertical</span><span><kbd>WASD</kbd> <kbd>Q</kbd> <kbd>E</kbd></span></div>
       <div class="sc-row"><span>Pick block from viewport</span><span><kbd>Middle Click</kbd> <kbd>Alt+Click</kbd> <kbd>C</kbd></span></div>
-      <div class="sc-row"><span>Mobile: Orbit / Pinch zoom &amp; pan / Long-press Pick</span><span><kbd>1 / 2 Fingers</kbd> <kbd>Hold 450ms</kbd></span></div>
+      <div class="sc-row"><span>Mobile: Orbit / Pinch / Hold Pick / Double-Tap Empty Frame</span><span><kbd>1 / 2 Fingers</kbd> <kbd>2x Tap</kbd></span></div>
     </div>
   </div>
 </dialog>
@@ -1324,6 +1373,27 @@
       </div>
     </div>
     <div id="projectsList" class="list-box projects-list"><p class="hint">No local projects saved yet. Press Ctrl+S or click Save to store the current build.</p></div>
+  </div>
+</dialog>
+
+<!-- QUICK ACTION COMMAND PALETTE MODAL (Ctrl+Shift+P) -->
+<dialog id="cmdPaletteModal" class="modal cmd-palette-modal" aria-label="Quick Action Command Palette">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Command Palette</h2>
+      <span id="cmdPaletteCount" class="meta mono">0 commands</span>
+    </div>
+    <button id="btnCloseCmdPalette" class="ghost icon-only" aria-label="Close command palette"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body cmd-palette-body">
+    <div class="bb-search-wrap">
+      <svg class="i i-sm"><use href="#i-search" /></svg>
+      <input type="text" id="cmdPaletteInput" class="bb-search" placeholder="Type a command, template, tool, export, or project..." spellcheck="false" autocomplete="off" aria-label="Search commands" />
+    </div>
+    <div id="cmdPaletteList" class="cmd-palette-list" role="listbox" aria-label="Matching commands"></div>
+    <div class="cmd-palette-foot">
+      <span class="dim"><kbd>Up</kbd> <kbd>Down</kbd> navigate · <kbd>Enter</kbd> run · <kbd>Esc</kbd> close</span>
+    </div>
   </div>
 </dialog>
 

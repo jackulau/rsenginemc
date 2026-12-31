@@ -3087,6 +3087,156 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 8, 9, '#fde047', 1, 1);
       return false;
     }
+    case 'creaking_heart':
+    case 'creaking_heart_dormant':
+    case 'creaking_heart_awake': {
+      fillGrain(ctx, [94, 88, 84], 11, 271, 4);
+      px(ctx, 2, 0, '#5a534f', 2, 16); px(ctx, 12, 0, '#5a534f', 2, 16);
+      const isAwake = kind === 'creaking_heart_awake';
+      const isDormant = kind === 'creaking_heart_dormant';
+      px(ctx, 5, 2, '#3a3432', 6, 12);
+      px(ctx, 6, 3, isAwake ? '#ff7b1c' : (isDormant ? '#7c4324' : '#4a4340'), 4, 10);
+      if (isAwake) {
+        px(ctx, 7, 5, '#fde047', 2, 6);
+      }
+      return false;
+    }
+    case 'creaking_heart_top':
+    case 'creaking_heart_top_dormant':
+    case 'creaking_heart_top_awake': {
+      fillGrain(ctx, [104, 98, 94], 10, 272);
+      px(ctx, 2, 2, '#625a55', 12, 12);
+      const isAwake = kind === 'creaking_heart_top_awake';
+      const isDormant = kind === 'creaking_heart_top_dormant';
+      px(ctx, 4, 4, isAwake ? '#ea580c' : (isDormant ? '#6e3c20' : '#48413e'), 8, 8);
+      if (isAwake) px(ctx, 6, 6, '#facc15', 4, 4);
+      return false;
+    }
+    case 'pale_hanging_moss':
+    case 'pale_hanging_moss_tip': {
+      ctx.clearRect(0, 0, 16, 16);
+      const tip = kind === 'pale_hanging_moss_tip';
+      px(ctx, 3, 0, '#858d83', 2, tip ? 10 : 16);
+      px(ctx, 7, 0, '#99a196', 3, tip ? 13 : 16);
+      px(ctx, 11, 0, '#788076', 2, tip ? 9 : 16);
+      px(ctx, 5, 2, '#6d756b', 2, tip ? 8 : 14);
+      px(ctx, 10, 1, '#a5ada2', 1, tip ? 11 : 15);
+      return true;
+    }
+    case 'open_eyeblossom':
+    case 'closed_eyeblossom': {
+      ctx.clearRect(0, 0, 16, 16);
+      const open = kind === 'open_eyeblossom';
+      px(ctx, 7, 7, '#5c6659', 2, 9);
+      px(ctx, 5, 11, '#6f796c', 2, 2); px(ctx, 9, 10, '#6f796c', 2, 2);
+      px(ctx, 5, 3, '#8b8387', 6, 5);
+      px(ctx, 6, 2, '#a39ba0', 4, 1);
+      if (open) {
+        px(ctx, 6, 4, '#ff8c1a', 4, 3);
+        px(ctx, 7, 5, '#fef08a', 2, 1);
+      } else {
+        px(ctx, 7, 4, '#4e464b', 2, 3);
+      }
+      return true;
+    }
+    case 'mob_snow_golem_face': {
+      fillGrain(ctx, [238, 246, 248], 5, 273);
+      px(ctx, 3, 5, '#1e2024', 2, 2); px(ctx, 11, 5, '#1e2024', 2, 2);
+      px(ctx, 4, 11, '#22262b', 2, 2); px(ctx, 6, 12, '#22262b', 4, 2); px(ctx, 10, 11, '#22262b', 2, 2);
+      return false;
+    }
+    case 'mob_wither_head': {
+      fillGrain(ctx, [36, 36, 40], 7, 274);
+      px(ctx, 0, 12, '#26262a', 16, 4);
+      return false;
+    }
+    case 'mob_wither_face': {
+      fillGrain(ctx, [38, 38, 42], 7, 275);
+      px(ctx, 2, 5, '#d8e4f0', 4, 3); px(ctx, 10, 5, '#d8e4f0', 4, 3);
+      px(ctx, 3, 6, '#141418', 2, 1); px(ctx, 11, 6, '#141418', 2, 1);
+      px(ctx, 4, 11, '#1c1c20', 8, 3);
+      px(ctx, 5, 11, '#787882', 1, 2); px(ctx, 8, 11, '#787882', 1, 2); px(ctx, 10, 11, '#787882', 1, 2);
+      return false;
+    }
+    case 'mob_wither_body': {
+      fillGrain(ctx, [34, 34, 38], 6, 276);
+      px(ctx, 2, 3, '#585862', 12, 2);
+      px(ctx, 2, 7, '#585862', 12, 2);
+      px(ctx, 2, 11, '#585862', 12, 2);
+      return false;
+    }
+    case 'mob_wither_armor': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 0, 2, 'rgba(96, 165, 250, 0.55)', 16, 2);
+      px(ctx, 0, 8, 'rgba(147, 197, 253, 0.60)', 16, 2);
+      px(ctx, 3, 0, 'rgba(56, 189, 248, 0.50)', 2, 16);
+      px(ctx, 11, 0, 'rgba(56, 189, 248, 0.50)', 2, 16);
+      return true;
+    }
+    case 'mob_ravager_body': {
+      fillGrain(ctx, [72, 76, 82], 9, 277);
+      px(ctx, 0, 0, '#50545a', 16, 3);
+      px(ctx, 3, 5, '#8a7662', 10, 6);
+      return false;
+    }
+    case 'mob_ravager_armor': {
+      fillGrain(ctx, [112, 116, 122], 8, 278);
+      px(ctx, 0, 0, '#4a4e54', 16, 2); px(ctx, 0, 14, '#4a4e54', 16, 2);
+      px(ctx, 2, 4, '#d0d4da', 12, 2);
+      return false;
+    }
+    case 'mob_ravager_face': {
+      fillGrain(ctx, [82, 86, 92], 8, 279);
+      px(ctx, 1, 2, '#2d3138', 14, 3);
+      px(ctx, 2, 5, '#dcfce7', 4, 2); px(ctx, 10, 5, '#dcfce7', 4, 2);
+      px(ctx, 3, 5, '#166534', 2, 2); px(ctx, 11, 5, '#166534', 2, 2);
+      px(ctx, 6, 8, '#585c64', 4, 5);
+      px(ctx, 2, 13, '#383c42', 12, 2);
+      return false;
+    }
+    case 'mob_vex_head':
+    case 'mob_vex_body': {
+      fillGrain(ctx, [126, 152, 176], 9, 280);
+      px(ctx, 0, 0, '#5e768e', 16, 2);
+      return false;
+    }
+    case 'mob_vex_face': {
+      fillGrain(ctx, [138, 164, 188], 9, 281);
+      px(ctx, 2, 5, '#1e293b', 4, 3); px(ctx, 10, 5, '#1e293b', 4, 3);
+      px(ctx, 3, 6, '#e0f2fe', 2, 1); px(ctx, 11, 6, '#e0f2fe', 2, 1);
+      px(ctx, 5, 11, '#334155', 6, 2);
+      return false;
+    }
+    case 'mob_vex_charging_body': {
+      fillGrain(ctx, [142, 74, 82], 10, 282);
+      px(ctx, 2, 3, '#dc2626', 12, 4);
+      return false;
+    }
+    case 'mob_vex_charging_face': {
+      fillGrain(ctx, [148, 84, 92], 10, 283);
+      px(ctx, 2, 5, '#450a0a', 4, 3); px(ctx, 10, 5, '#450a0a', 4, 3);
+      px(ctx, 3, 6, '#fca5a5', 2, 1); px(ctx, 11, 6, '#fca5a5', 2, 1);
+      px(ctx, 4, 10, '#ef4444', 8, 3);
+      return false;
+    }
+    case 'mob_zombie_villager_head': {
+      fillGrain(ctx, [86, 124, 68], 9, 284);
+      return false;
+    }
+    case 'mob_zombie_villager_face': {
+      fillGrain(ctx, [86, 124, 68], 9, 285);
+      px(ctx, 2, 4, '#2f4a24', 12, 2);
+      px(ctx, 3, 6, '#dc2626', 3, 2); px(ctx, 10, 6, '#dc2626', 3, 2);
+      px(ctx, 6, 8, '#5f8a4a', 4, 5);
+      return false;
+    }
+    case 'mob_zombie_villager_robe':
+    case 'mob_zombie_villager_legs': {
+      fillGrain(ctx, [106, 78, 56], 10, 286);
+      px(ctx, 2, 4, '#567844', 4, 4);
+      px(ctx, 9, 8, '#4a3424', 5, 5);
+      return false;
+    }
     case 'mob_zoglin_body': {
       fillGrain(ctx, [150, 128, 124], 12, 256);
       px(ctx, 2, 3, '#6b8e4e', 5, 5); px(ctx, 10, 7, '#587840', 5, 6);
@@ -4320,6 +4470,18 @@ const OFFICIAL_TEX_SPEC = {
   heavy_core_top: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
   heavy_core_bottom: { path: 'block/heavy_core', crop: [8, 0, 8, 8], sheet: [32, 32] },
   heavy_core_side: { path: 'block/heavy_core', crop: [0, 8, 8, 8], sheet: [32, 32] },
+  item_heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
+  item_shield: { path: 'entity/shield_base_nopattern', crop: [2, 2, 12, 20], sheet: [64, 64] },
+  snow_block: { path: 'block/snow' },
+  creaking_heart: { path: 'block/creaking_heart' },
+  creaking_heart_top: { path: 'block/creaking_heart_top' },
+  creaking_heart_dormant: { path: 'block/creaking_heart' },
+  creaking_heart_top_dormant: { path: 'block/creaking_heart_top' },
+  creaking_heart_awake: { path: 'block/creaking_heart_active' },
+  creaking_heart_top_awake: { path: 'block/creaking_heart_top_active' },
+  creaking_heart_active: { path: 'block/creaking_heart_active' },
+  creaking_heart_top_active: { path: 'block/creaking_heart_top_active' },
+  pale_hanging_moss_tip: { path: 'block/pale_hanging_moss_tip', transparent: true },
   minecart_side: { path: 'entity/minecart', crop: [2, 2, 16, 8], sheet: [64, 32] },
   minecart_bottom: { path: 'entity/minecart', crop: [2, 12, 20, 16], sheet: [64, 32] },
   calibrated_sculk_sensor_amethyst: { path: 'block/calibrated_sculk_sensor_amethyst', transparent: true },
@@ -4464,6 +4626,23 @@ const OFFICIAL_TEX_SPEC = {
   mob_allay_body: { path: 'entity/allay/allay', crop: [4, 14, 4, 5], sheet: [32, 32] },
   mob_iron_golem_nose: { path: 'entity/iron_golem/iron_golem', crop: [26, 2, 2, 4], sheet: [128, 128] },
   mob_snow_golem_body: { path: 'entity/snow_golem', crop: [12, 28, 12, 12], sheet: [64, 64] },
+  mob_snow_golem_face: { path: 'entity/snow_golem', crop: [8, 8, 8, 8], sheet: [64, 64] },
+  mob_wither_face: { path: 'entity/wither/wither', crop: [8, 8, 8, 8], sheet: [64, 64] },
+  mob_wither_head: { path: 'entity/wither/wither', crop: [0, 8, 8, 8], sheet: [64, 64] },
+  mob_wither_body: { path: 'entity/wither/wither', crop: [0, 22, 12, 10], sheet: [64, 64] },
+  mob_wither_armor: { path: 'entity/wither/wither_armor', crop: [8, 8, 16, 16], sheet: [64, 64], transparent: true },
+  mob_ravager_face: { path: 'entity/illager/ravager', crop: [16, 16, 16, 20], sheet: [128, 128] },
+  mob_ravager_body: { path: 'entity/illager/ravager', crop: [16, 71, 16, 20], sheet: [128, 128] },
+  mob_ravager_armor: { path: 'entity/illager/ravager', crop: [16, 51, 16, 16], sheet: [128, 128] },
+  mob_vex_face: { path: 'entity/illager/vex', crop: [5, 5, 5, 5], sheet: [32, 32] },
+  mob_vex_head: { path: 'entity/illager/vex', crop: [0, 5, 5, 5], sheet: [32, 32] },
+  mob_vex_body: { path: 'entity/illager/vex', crop: [4, 14, 4, 5], sheet: [32, 32] },
+  mob_vex_charging_face: { path: 'entity/illager/vex_charging', crop: [5, 5, 5, 5], sheet: [32, 32] },
+  mob_vex_charging_body: { path: 'entity/illager/vex_charging', crop: [4, 14, 4, 5], sheet: [32, 32] },
+  mob_zombie_villager_face: { path: 'entity/zombie_villager/zombie_villager', crop: [8, 8, 8, 10], sheet: [64, 64] },
+  mob_zombie_villager_head: { path: 'entity/zombie_villager/zombie_villager', crop: [0, 8, 8, 10], sheet: [64, 64] },
+  mob_zombie_villager_robe: { path: 'entity/zombie_villager/zombie_villager', crop: [22, 26, 8, 12], sheet: [64, 64] },
+  mob_zombie_villager_legs: { path: 'entity/zombie_villager/zombie_villager', crop: [4, 26, 4, 12], sheet: [64, 64] },
   mob_copper_golem_body: { path: 'block/copper_block' },
   mob_copper_golem_face: { path: 'block/copper_block', copperGolemFace: true },
   mob_copper_golem_exposed_body: { path: 'block/exposed_copper' },
@@ -4704,7 +4883,8 @@ function resolveOfficialSpec(kind) {
       kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal' ||
       kind === 'wither_rose' || kind.includes('pointed_dripstone') || kind.includes('sweet_berry_bush') ||
       kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots') ||
-      kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom'
+      kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom' ||
+      kind.includes('pale_hanging_moss') || kind.includes('eyeblossom')
     ) {
       spec.transparent = true;
     }
@@ -5334,6 +5514,119 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
   }
 
   return { tex, canvas, getTile, syncTile, syncAll, dispose, get size() { return tiles.size; } };
+}
+
+/**
+ * Dynamic 512x512 1:1 Native-Pixel Entity Texture Atlas (16x16 grid of 32x32 cells = 256 slots).
+ * Packs native Mojang entity UV crops (4x12, 8x10, 8x12, 16x20, 4x30, etc.) at exact 1:1 pixel ratio
+ * with 1px edge clamp padding (zero distortion, zero bleed) plus slot 0 solid white tile for vertex colors.
+ */
+export function createEntityTextureAtlas(THREE, blockTextures) {
+  const ATLAS_SIZE = 512;
+  const CELL_SIZE = 32;
+  const GRID_COLS = ATLAS_SIZE / CELL_SIZE; // 16
+  const MAX_TILES = GRID_COLS * GRID_COLS;  // 256
+
+  const canvas = document.createElement('canvas');
+  canvas.width = ATLAS_SIZE;
+  canvas.height = ATLAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  // Reserve cell 0 (0,0) as a crisp solid white 4x4 tile for vertex-colored solid entity boxes
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, 8, 8);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = false;
+
+  const whiteTile = {
+    col: 0, row: 0, cw: 4, ch: 4,
+    u0: 1 / ATLAS_SIZE, u1: 5 / ATLAS_SIZE,
+    v0: 1 - 5 / ATLAS_SIZE, v1: 1 - 1 / ATLAS_SIZE,
+    entry: null,
+  };
+  const tiles = new Map();
+  let nextIdx = 1;
+
+  function blitTile(tile) {
+    if (!tile.entry?.canvas) return;
+    const px0 = tile.col * CELL_SIZE;
+    const py0 = tile.row * CELL_SIZE;
+    const cw = tile.cw;
+    const ch = tile.ch;
+    ctx.clearRect(px0, py0, CELL_SIZE, CELL_SIZE);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tile.entry.canvas, 0, 0, cw, ch, px0, py0, cw, ch);
+    // 1px edge clamp padding on right/bottom when texture is smaller than cell
+    if (cw < CELL_SIZE) {
+      ctx.drawImage(tile.entry.canvas, cw - 1, 0, 1, ch, px0 + cw, py0, 1, ch);
+    }
+    if (ch < CELL_SIZE) {
+      ctx.drawImage(tile.entry.canvas, 0, ch - 1, cw, 1, px0, py0 + ch, cw, 1);
+    }
+  }
+
+  function getWhiteTile() {
+    return whiteTile;
+  }
+
+  function getTile(texKey) {
+    if (!texKey) return null;
+    if (texKey === '__white__') return whiteTile;
+    const existing = tiles.get(texKey);
+    if (existing) return existing;
+    if (nextIdx >= MAX_TILES) return null;
+    const entry = blockTextures.getTexture(texKey);
+    const cw = entry?.canvas?.width || 0;
+    const ch = entry?.canvas?.height || 0;
+    if (!entry?.canvas || cw < 1 || ch < 1 || cw > CELL_SIZE || ch > CELL_SIZE) {
+      return null;
+    }
+    const idx = nextIdx++;
+    const col = idx % GRID_COLS;
+    const row = (idx / GRID_COLS) | 0;
+    const px0 = col * CELL_SIZE;
+    const py0 = row * CELL_SIZE;
+    const eps = 0.02 / ATLAS_SIZE;
+    const tile = {
+      col, row, cw, ch, entry,
+      u0: px0 / ATLAS_SIZE + eps,
+      u1: (px0 + cw) / ATLAS_SIZE - eps,
+      v1: 1 - py0 / ATLAS_SIZE - eps,
+      v0: 1 - (py0 + ch) / ATLAS_SIZE + eps,
+    };
+    tiles.set(texKey, tile);
+    blitTile(tile);
+    tex.needsUpdate = true;
+    return tile;
+  }
+
+  function syncTile(texKey) {
+    const tile = tiles.get(texKey);
+    if (!tile) return false;
+    blitTile(tile);
+    tex.needsUpdate = true;
+    return true;
+  }
+
+  function syncAll() {
+    if (!tiles.size) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, 8, 8);
+    for (const tile of tiles.values()) blitTile(tile);
+    tex.needsUpdate = true;
+  }
+
+  function dispose() {
+    tiles.clear();
+    tex.dispose();
+  }
+
+  return { tex, canvas, getTile, getWhiteTile, syncTile, syncAll, dispose, get size() { return tiles.size; } };
 }
 
 /**

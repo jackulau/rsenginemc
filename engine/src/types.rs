@@ -2562,6 +2562,138 @@ impl Block {
         }
     }
 
+    /// Exact vanilla `#minecraft:wither_immune` tag: blocks that even a charged Blue Wither Skull CANNOT destroy!
+    pub fn is_wither_immune(&self) -> bool {
+        match self {
+            Block::Air | Block::MovingPiston { .. } | Block::Fluid { .. } | Block::BubbleColumn { .. } => true,
+            Block::Custom { id, .. } => matches!(
+                id.as_str(),
+                "bedrock"
+                    | "barrier"
+                    | "end_portal"
+                    | "end_portal_frame"
+                    | "end_gateway"
+                    | "command_block"
+                    | "repeating_command_block"
+                    | "chain_command_block"
+                    | "structure_block"
+                    | "jigsaw"
+                    | "reinforced_deepslate"
+                    | "light"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Vanilla block drop item name when destroyed by an explosion (None = glass/ice/air/spawner/tnt/fluid).
+    pub fn blast_drop_item(&self) -> Option<&'static str> {
+        match self {
+            Block::Air | Block::Fluid { .. } | Block::BubbleColumn { .. } | Block::Tnt | Block::Glass
+            | Block::MovingPiston { .. } | Block::PistonHead { .. } | Block::Leaves { .. } => None,
+            Block::Solid { material } => match material {
+                Material::Stone => Some("cobblestone"),
+                Material::SmoothStone => Some("smooth_stone"),
+                Material::Cobblestone => Some("cobblestone"),
+                Material::Deepslate => Some("cobbled_deepslate"),
+                Material::Dirt | Material::GrassBlock => Some("dirt"),
+                Material::OakPlanks => Some("oak_planks"),
+                Material::OakLog => Some("oak_log"),
+                Material::Bricks => Some("bricks"),
+                Material::Sandstone => Some("sandstone"),
+                Material::QuartzBlock => Some("quartz_block"),
+                Material::IronBlock => Some("iron_block"),
+                Material::GoldBlock => Some("gold_block"),
+                Material::EmeraldBlock => Some("emerald_block"),
+                Material::DiamondBlock => Some("diamond_block"),
+                Material::NetheriteBlock => Some("netherite_block"),
+                Material::AmethystBlock => Some("amethyst_block"),
+                Material::HayBlock => Some("hay_block"),
+                Material::Wool(_) => Some("white_wool"),
+                Material::Concrete(_) => Some("white_concrete"),
+                _ => Some("cobblestone"),
+            },
+            Block::Obsidian => Some("obsidian"),
+            Block::RedstoneBlock => Some("redstone_block"),
+            Block::Glowstone => Some("glowstone_dust"),
+            Block::TopSlab => Some("smooth_stone_slab"),
+            Block::Slime => Some("slime_block"),
+            Block::Honey => Some("honey_block"),
+            Block::GlazedTerracotta => Some("white_glazed_terracotta"),
+            Block::Dust { .. } => Some("redstone"),
+            Block::Torch { .. } => Some("redstone_torch"),
+            Block::Repeater { .. } => Some("repeater"),
+            Block::Comparator { .. } => Some("comparator"),
+            Block::Lever { .. } => Some("lever"),
+            Block::Button { .. } => Some("stone_button"),
+            Block::Lamp { .. } => Some("redstone_lamp"),
+            Block::Target { .. } => Some("target"),
+            Block::Piston { sticky, .. } => Some(if *sticky { "sticky_piston" } else { "piston" }),
+            Block::Observer { .. } => Some("observer"),
+            Block::CopperBulb { .. } => Some("copper_bulb"),
+            Block::Hopper { .. } => Some("hopper"),
+            Block::Dropper { .. } => Some("dropper"),
+            Block::Dispenser { .. } => Some("dispenser"),
+            Block::Container { kind, .. } => Some(kind.as_str()),
+            Block::Falling { kind } => Some(match kind {
+                GravityKind::Sand => "sand",
+                GravityKind::RedSand => "red_sand",
+                GravityKind::Gravel => "gravel",
+                GravityKind::ConcretePowder(_) => "white_concrete_powder",
+                GravityKind::Anvil => "anvil",
+                GravityKind::PointedDripstone => "pointed_dripstone",
+                GravityKind::DragonEgg => "dragon_egg",
+            }),
+            Block::Rail { kind, .. } => Some(kind.as_str()),
+            Block::SculkSensor { calibrated, .. } => Some(if *calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }),
+            Block::NoteBlock { .. } => Some("note_block"),
+            Block::DaylightDetector { .. } => Some("daylight_detector"),
+            Block::PressurePlate { .. } => Some("stone_pressure_plate"),
+            Block::Door { iron, .. } => Some(if *iron { "iron_door" } else { "oak_door" }),
+            Block::Trapdoor { .. } => Some("oak_trapdoor"),
+            Block::FenceGate { .. } => Some("oak_fence_gate"),
+            Block::Tripwire { .. } => Some("string"),
+            Block::Custom { id, .. } => {
+                let s = id.as_str();
+                if s.contains("glass") || s == "ice" || s == "frosted_ice" || s == "packed_ice" || s == "blue_ice"
+                    || s == "spawner" || s == "trial_spawner" || s == "fire" || s == "soul_fire"
+                    || s == "water" || s == "lava" || s.ends_with("_leaves")
+                {
+                    return None;
+                }
+                match s {
+                    "stone" => Some("cobblestone"),
+                    "deepslate" => Some("cobbled_deepslate"),
+                    "grass_block" | "mycelium" | "podzol" | "dirt_path" | "farmland" => Some("dirt"),
+                    "cobblestone" => Some("cobblestone"),
+                    "basalt" | "polished_basalt" | "smooth_basalt" => Some("basalt"),
+                    "oak_log" => Some("oak_log"),
+                    "spruce_log" => Some("spruce_log"),
+                    "birch_log" => Some("birch_log"),
+                    "jungle_log" => Some("jungle_log"),
+                    "acacia_log" => Some("acacia_log"),
+                    "dark_oak_log" => Some("dark_oak_log"),
+                    "pale_oak_log" => Some("pale_oak_log"),
+                    "sand" => Some("sand"),
+                    "gravel" => Some("gravel"),
+                    "obsidian" => Some("obsidian"),
+                    "crying_obsidian" => Some("crying_obsidian"),
+                    "ancient_debris" => Some("ancient_debris"),
+                    "netherrack" => Some("netherrack"),
+                    "end_stone" => Some("end_stone"),
+                    "nether_bricks" => Some("nether_bricks"),
+                    "blackstone" => Some("blackstone"),
+                    "chest" | "trapped_chest" => Some("chest"),
+                    "barrel" => Some("barrel"),
+                    "shulker_box" => Some("shulker_box"),
+                    "concrete" | "white_concrete" => Some("white_concrete"),
+                    "chorus_flower" => Some("chorus_flower"),
+                    "chorus_plant" => Some("chorus_fruit"),
+                    _ => Some("cobblestone"),
+                }
+            }
+        }
+    }
+
     /// Vanilla blast resistance for explosion raycasting!
     pub fn blast_resistance(&self) -> f32 {
         match self {
@@ -3312,6 +3444,13 @@ pub enum MobKind {
     Warden,
     Bogged,
     Creaking,
+    Wither,
+    ZombieVillager,
+    Pillager,
+    Vindicator,
+    Evoker,
+    Ravager,
+    Vex,
 }
 
 impl MobKind {
@@ -3354,6 +3493,13 @@ impl MobKind {
             MobKind::Warden => "warden",
             MobKind::Bogged => "bogged",
             MobKind::Creaking => "creaking",
+            MobKind::Wither => "wither",
+            MobKind::ZombieVillager => "zombie_villager",
+            MobKind::Pillager => "pillager",
+            MobKind::Vindicator => "vindicator",
+            MobKind::Evoker => "evoker",
+            MobKind::Ravager => "ravager",
+            MobKind::Vex => "vex",
         }
     }
 
@@ -3377,7 +3523,7 @@ impl MobKind {
             "pig" => Some(MobKind::Pig),
             "villager" => Some(MobKind::Villager),
             "witch" => Some(MobKind::Witch),
-            "piglin" => Some(MobKind::Piglin),
+            "piglin" | "piglin_brute" => Some(MobKind::Piglin),
             "zombified_piglin" | "zombie_pigman" => Some(MobKind::ZombifiedPiglin),
             "enderman" => Some(MobKind::Enderman),
             "allay" => Some(MobKind::Allay),
@@ -3399,6 +3545,13 @@ impl MobKind {
             "warden" => Some(MobKind::Warden),
             "bogged" => Some(MobKind::Bogged),
             "creaking" => Some(MobKind::Creaking),
+            "wither" | "ender_dragon" => Some(MobKind::Wither),
+            "zombie_villager" => Some(MobKind::ZombieVillager),
+            "pillager" => Some(MobKind::Pillager),
+            "vindicator" => Some(MobKind::Vindicator),
+            "evoker" => Some(MobKind::Evoker),
+            "ravager" => Some(MobKind::Ravager),
+            "vex" | "phantom" => Some(MobKind::Vex),
             _ => None,
         }
     }
@@ -3411,7 +3564,9 @@ impl MobKind {
             MobKind::CopperGolem => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
+            MobKind::Vex => 14.0,
             MobKind::Zombie
+            | MobKind::ZombieVillager
             | MobKind::Drowned
             | MobKind::Skeleton
             | MobKind::Stray
@@ -3421,24 +3576,26 @@ impl MobKind {
             | MobKind::Villager
             | MobKind::Allay
             | MobKind::Blaze => 20.0,
+            MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
             MobKind::Shulker | MobKind::Guardian | MobKind::Breeze => 30.0,
             MobKind::Enderman | MobKind::Hoglin | MobKind::Zoglin => 40.0,
-            MobKind::IronGolem => 100.0,
+            MobKind::IronGolem | MobKind::Ravager => 100.0,
+            MobKind::Wither => 300.0,
             MobKind::Warden => 500.0,
         }
     }
 
     pub const fn half_width(self) -> f64 {
         match self {
-            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish => 0.2,
+            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex => 0.2,
             MobKind::CopperGolem | MobKind::Frog => 0.25,
             MobKind::SnowGolem | MobKind::Bee => 0.35,
             MobKind::Guardian => 0.425,
-            MobKind::Warden => 0.45,
-            MobKind::Creaking => 0.45,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::IronGolem => 0.7,
+            MobKind::Ravager => 0.975,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.42,
@@ -3452,6 +3609,7 @@ impl MobKind {
             MobKind::Frog => 0.5,
             MobKind::Allay | MobKind::Bee => 0.6,
             MobKind::Chicken | MobKind::Cat => 0.7,
+            MobKind::Vex => 0.8,
             MobKind::Guardian => 0.85,
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
@@ -3462,16 +3620,29 @@ impl MobKind {
             MobKind::Blaze => 1.8,
             MobKind::SnowGolem => 1.9,
             MobKind::Zombie
+            | MobKind::ZombieVillager
             | MobKind::Drowned
             | MobKind::Villager
             | MobKind::Witch
             | MobKind::Piglin
-            | MobKind::ZombifiedPiglin => 1.95,
+            | MobKind::ZombifiedPiglin
+            | MobKind::Pillager
+            | MobKind::Vindicator
+            | MobKind::Evoker => 1.95,
             MobKind::Skeleton | MobKind::Stray | MobKind::Bogged => 1.99,
+            MobKind::Ravager => 2.2,
             MobKind::WitherSkeleton => 2.4,
             MobKind::IronGolem | MobKind::Creaking => 2.7,
             MobKind::Enderman | MobKind::Warden => 2.9,
+            MobKind::Wither => 3.5,
         }
+    }
+
+    pub const fn is_raider(self) -> bool {
+        matches!(
+            self,
+            MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker | MobKind::Ravager | MobKind::Witch
+        )
     }
 
     pub const fn immune_to_fall_damage(self) -> bool {
@@ -3487,6 +3658,8 @@ impl MobKind {
                 | MobKind::Bee
                 | MobKind::MagmaCube
                 | MobKind::Breeze
+                | MobKind::Wither
+                | MobKind::Vex
         )
     }
 
@@ -3498,13 +3671,14 @@ impl MobKind {
                 | MobKind::ZombifiedPiglin
                 | MobKind::MagmaCube
                 | MobKind::Warden
+                | MobKind::Wither
         )
     }
 
     pub const fn is_undead_sun_burn(self) -> bool {
         matches!(
             self,
-            MobKind::Zombie | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray | MobKind::Bogged
+            MobKind::Zombie | MobKind::ZombieVillager | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray | MobKind::Bogged
         )
     }
 
@@ -3533,7 +3707,7 @@ impl MobKind {
                 ("leather", 1),
             ],
             MobKind::Zoglin => vec![("rotten_flesh", 2)],
-            MobKind::Zombie => vec![("rotten_flesh", 1)],
+            MobKind::Zombie | MobKind::ZombieVillager => vec![("rotten_flesh", 1)],
             MobKind::Drowned => vec![("rotten_flesh", 1), ("copper_ingot", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
             MobKind::Stray => vec![("bone", 1), ("tipped_arrow", 1)],
@@ -3562,13 +3736,19 @@ impl MobKind {
             MobKind::Guardian => vec![("prismarine_shard", 2), ("prismarine_crystals", 1)],
             MobKind::Breeze => vec![("breeze_rod", 2)],
             MobKind::Warden => vec![("sculk_catalyst", 1)],
+            MobKind::Wither => vec![("nether_star", 1)],
+            MobKind::Pillager => vec![("arrow", 1)],
+            MobKind::Vindicator => vec![("emerald", 1)],
+            MobKind::Evoker => vec![("totem_of_undying", 1), ("emerald", 1)],
+            MobKind::Ravager => vec![("saddle", 1)],
             MobKind::Villager
             | MobKind::Allay
             | MobKind::Bee
             | MobKind::Endermite
             | MobKind::Frog
             | MobKind::Silverfish
-            | MobKind::Creaking => vec![],
+            | MobKind::Creaking
+            | MobKind::Vex => vec![],
         }
     }
 
@@ -3578,7 +3758,8 @@ impl MobKind {
             | MobKind::IronGolem
             | MobKind::Allay
             | MobKind::CopperGolem
-            | MobKind::SnowGolem => 0,
+            | MobKind::SnowGolem
+            | MobKind::Creaking => 0,
             MobKind::Sheep
             | MobKind::Chicken
             | MobKind::Cow
@@ -3587,8 +3768,10 @@ impl MobKind {
             | MobKind::Cat
             | MobKind::Bee
             | MobKind::Frog => 2,
-            MobKind::Endermite => 3,
-            MobKind::Blaze | MobKind::Guardian | MobKind::Breeze => 10,
+            MobKind::Endermite | MobKind::Vex => 3,
+            MobKind::Blaze | MobKind::Guardian | MobKind::Breeze | MobKind::Evoker => 10,
+            MobKind::Ravager => 20,
+            MobKind::Wither => 50,
             _ => 5,
         }
     }
@@ -3603,6 +3786,12 @@ pub enum ProjectileKind {
     EnderPearl,
     WindCharge,
     SmallFireball,
+    WitherSkull,
+    FireworkRocket,
+    ExperienceBottle,
+    FishingBobber,
+    SplashPotion,
+    LingeringPotion,
 }
 
 impl ProjectileKind {
@@ -3614,6 +3803,12 @@ impl ProjectileKind {
             ProjectileKind::EnderPearl => "ender_pearl",
             ProjectileKind::WindCharge => "wind_charge",
             ProjectileKind::SmallFireball => "small_fireball",
+            ProjectileKind::WitherSkull => "wither_skull",
+            ProjectileKind::FireworkRocket => "firework_rocket",
+            ProjectileKind::ExperienceBottle => "experience_bottle",
+            ProjectileKind::FishingBobber => "fishing_bobber",
+            ProjectileKind::SplashPotion => "splash_potion",
+            ProjectileKind::LingeringPotion => "lingering_potion",
         }
     }
 
@@ -3627,6 +3822,12 @@ impl ProjectileKind {
             "ender_pearl" => Some(ProjectileKind::EnderPearl),
             "wind_charge" => Some(ProjectileKind::WindCharge),
             "small_fireball" | "fire_charge" => Some(ProjectileKind::SmallFireball),
+            "wither_skull" => Some(ProjectileKind::WitherSkull),
+            "firework_rocket" | "firework" => Some(ProjectileKind::FireworkRocket),
+            "experience_bottle" | "thrown_exp_bottle" | "xp_bottle" => Some(ProjectileKind::ExperienceBottle),
+            "fishing_bobber" | "fishing_hook" => Some(ProjectileKind::FishingBobber),
+            "splash_potion" | "potion" | "thrown_potion" => Some(ProjectileKind::SplashPotion),
+            "lingering_potion" => Some(ProjectileKind::LingeringPotion),
             _ => None,
         }
     }
@@ -3744,6 +3945,32 @@ pub struct EntityMeta {
     pub furnace_fuel: u32,
     /// Bedrock Hopper Minecart 2-GT container suction cooldown (`0` on Java, `1` on Bedrock).
     pub cart_suction_cooldown: u8,
+    /// 1.21.4 Pale Garden: linked `creaking_heart` block position & 100-GT resin farm cooldown.
+    pub creaking_heart_pos: Option<Pos>,
+    pub resin_cooldown: u16,
+    /// Wither boss: 220-GT spawn invulnerability countdown & Blue Skull (`charged = true`) obsidian-breaker flag.
+    pub wither_invuln_ticks: u16,
+    pub wither_skull_charged: bool,
+    /// Villager / ZombieVillager trading-hall state: Weakness, Golden Apple curing timer (`3600..=6000` GT), cure count, profession, food & sleep tick.
+    pub weakness_ticks: u16,
+    pub cure_ticks: u16,
+    pub cured_count: u8,
+    pub villager_profession: Option<String>,
+    pub villager_food: u16,
+    pub last_slept_gt: u64,
+    /// Warden real AI: anger `0..=150`, target entity ID, 1200-GT calm dig-down counter, 60-GT Sonic Boom cooldown & 34-GT charge.
+    pub warden_anger: u8,
+    pub warden_target: Option<u32>,
+    pub warden_calm_ticks: u16,
+    pub warden_sonic_cd: u16,
+    pub warden_sonic_charge: u8,
+    /// Glowing status effect remaining ticks (Bell highlights Raiders for `60 GT`).
+    pub glowing_ticks: u16,
+    /// FireworkRocket flight timer (`life` / `lifetime`, default 25 GT).
+    pub firework_life: u16,
+    pub firework_lifetime: u16,
+    /// FishingBobber hooked mob/item entity ID.
+    pub hooked_entity: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4193,6 +4420,20 @@ impl Circuit {
             ne.pos[1] += dy as f64;
             ne.pos[2] += dz as f64;
             out.entities.push(ne);
+        }
+        // Wave 14 Gap #10: Preserve all EntityMeta and shift stored world Pos fields by (dx, dy, dz)!
+        for (&eid, meta) in &self.entity_meta {
+            let mut nm = meta.clone();
+            if let Some(p) = nm.allay_note_pos {
+                nm.allay_note_pos = Some(p.add(dx, dy, dz));
+            }
+            if let Some(p) = nm.creaking_heart_pos {
+                nm.creaking_heart_pos = Some(p.add(dx, dy, dz));
+            }
+            if let Some(wy) = nm.wind_launch_y {
+                nm.wind_launch_y = Some(wy + dy as f64);
+            }
+            out.entity_meta.insert(eid, nm);
         }
         for p in &self.inputs {
             out.inputs.push(Port {

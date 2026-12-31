@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 85, "Expected 85 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 88, "Expected 88 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 85, "Expected 85 built-in templates");
+        assert_eq!(all_templates.len(), 88, "Expected 88 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -5720,9 +5720,9 @@ mod tests {
         use crate::world_logic::{Dimension, Weather, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 0. Total template count == 85!
+        // 0. Total template count >= 85!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 85, "Expected 85 templates in Wave 13, got {}", tpls.len());
+        assert!(tpls.len() >= 85, "Expected >= 85 templates, got {}", tpls.len());
 
         // 1. Template #83 (`nether_blast_chamber_lab`) + Gaps 1 & 2:
         //    Nether Bed Blast + Fire + Blast-Resistance Ring + Overworld Respawn Anchor Blast + Pre-1.16 gate + Obsidian-Shielded Creeper!
@@ -6028,6 +6028,212 @@ mod tests {
             s_fast.step_ticks(32);
             assert_eq!(s_fast.state_hash(), s_ref.state_hash(), "post-bench 32-tick state_hash mismatch on {}!", tpl_name);
             s_fast.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave14_pale_garden_wither_tnt_villager_warden_raids_chorus() {
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        // 0. Total template count == 88!
+        let tpls = list_templates();
+        assert_eq!(tpls.len(), 88, "Expected 88 templates in Wave 14, got {}", tpls.len());
+
+        // 1. Template #86 (`pale_garden_warden_chorus_lab`):
+        //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
+        //    Warden Through-Wall Sonic Boom + Chorus Flower Arrow Harvester + Fishing Bobber Plate!
+        {
+            let lab = get_template("pale_garden_warden_chorus_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.step_ticks(6);
+            assert!(sim.read_output("HEART_SIGNAL").unwrap_or(0) >= 12, "Awake Creaking Heart must output distance comparator SS>=12! got {:?}", sim.read_output("HEART_SIGNAL"));
+            assert_eq!(sim.read_output("EYEBLOSSOM_OPEN"), Some(1), "Overworld night must open closed_eyeblossom and latch EYEBLOSSOM_OPEN!");
+            assert_eq!(sim.read_output("BOBBER_PLATE"), Some(1), "FishingBobber must depress Wooden Pressure Plate -> BOBBER_PLATE=1!");
+
+            // Diagonal 1-thick Wool corner-baffle MUST block vibration via exact 3D Amanatides-Woo DDA!
+            sim.set_input("WOOL_TEST", 1).unwrap();
+            sim.step_ticks(8);
+            assert_eq!(sim.read_output("WOOL_LEAK"), Some(0), "1-thick Wool diagonal corner baffle MUST block Sculk vibration (WOOL_LEAK=0)!");
+
+            // Poke Creaking with Arrow -> 0 HP damage + spawns resin_clump -> RESIN_FARMED = 1!
+            sim.set_input("POKE_CREAKING", 1).unwrap();
+            sim.step_ticks(12);
+            let cr_alive = sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. }));
+            assert!(cr_alive, "Creaking must remain invulnerable (alive) when hit by Arrow!");
+            assert_eq!(sim.read_output("RESIN_FARMED"), Some(1), "Hitting linked Creaking must spawn resin_clump on pale_oak_log -> RESIN_FARMED=1!");
+
+            // Provoke Warden 3 times -> anger >= 80 -> fires Through-Wall Sonic Boom hitting Zombie behind 2-high solid wall!
+            let z_hp0 = sim.entities.iter().find_map(|e| match e.kind {
+                EntityKind::Mob { mob_type: MobKind::Zombie, health, .. } => Some(health),
+                _ => None,
+            }).unwrap();
+            for _ in 0..3 {
+                sim.set_input("PROVOKE_WARDEN", 1).unwrap();
+                sim.step_ticks(2);
+                sim.set_input("PROVOKE_WARDEN", 0).unwrap();
+                sim.step_ticks(2);
+            }
+            sim.step_ticks(45);
+            let z_hp1 = sim.entities.iter().find_map(|e| match e.kind {
+                EntityKind::Mob { mob_type: MobKind::Zombie, health, .. } => Some(health),
+                _ => None,
+            }).unwrap_or(0.0);
+            assert!(z_hp1 < z_hp0, "Warden must damage Zombie behind solid wall via through-wall Sonic Boom! before={} after={}", z_hp0, z_hp1);
+
+            // Harvest Chorus Flower with Arrow -> drops 1x chorus_flower -> sucked by Hopper Minecart -> Barrel -> CHORUS_COLLECTED > 0!
+            sim.set_input("HARVEST_CHORUS", 1).unwrap();
+            sim.step_ticks(35);
+            assert!(sim.blocks.get(&Pos::new(12, 4, 2)).is_none(), "Arrow must break chorus_flower at (12,4,2)!");
+            assert!(sim.read_output("CHORUS_COLLECTED").unwrap_or(0) > 0, "Chorus Flower must be collected into Barrel -> CHORUS_COLLECTED>0! got {:?}", sim.read_output("CHORUS_COLLECTED"));
+
+            // Reel Fishing Bobber pulls & despawns bobber
+            let bob_id = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::FishingBobber, .. })).unwrap().id;
+            let _ = sim.reel_fishing_bobber(bob_id);
+            assert!(!sim.entities.iter().any(|e| e.id == bob_id && e.alive), "reel_fishing_bobber must despawn bobber!");
+
+            // Pre-1.21.4 Pale Garden gating: closed_eyeblossom must NOT open on Java 1.21.1!
+            let mut old_sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21);
+            old_sim.step_ticks(6);
+            assert_eq!(old_sim.read_output("EYEBLOSSOM_OPEN"), Some(0), "Java 1.21.0 must gate Pale Garden runtime!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #87 (`wither_tnt_blast_chamber_lab`):
+        //    Dispenser Wither Boss + 220-GT Charge-Up + Nether Star Blast Immunity + Java 1.14+ 100%-Drop TNT vs Java 1.13 Decay +
+        //    Honeycomb Copper Waxing + Firework Rocket + XP Bottle + Candle Lighting!
+        {
+            let lab = get_template("wither_tnt_blast_chamber_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            // Summon Wither via Dispenser placing 3rd skull!
+            sim.set_input("SUMMON_WITHER", 1).unwrap();
+            sim.step_ticks(8);
+            let wither_id = sim.entities.iter()
+                .find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Wither, .. }))
+                .expect("Dispenser placing 3rd wither_skeleton_skull on soul_sand T-shape must spawn Wither!")
+                .id;
+            assert!(sim.entity_meta.get(&wither_id).map(|m| m.wither_invuln_ticks > 0).unwrap_or(false), "Newly summoned Wither must start 220-GT invulnerable charge-up!");
+            // Damage during invulnerability deals 0 HP!
+            let (dmg0, died0) = sim.damage_mob(wither_id, 50.0);
+            assert_eq!(dmg0, 0.0, "Charging Wither must be invulnerable!");
+            assert!(!died0);
+
+            // Honeycomb Copper Waxing + Firework + XP Bottle!
+            sim.set_input("WAX_COPPER", 1).unwrap();
+            sim.set_input("LAUNCH_FIREWORK", 1).unwrap();
+            sim.set_input("THROW_XP", 1).unwrap();
+            sim.step_ticks(12);
+            assert!(matches!(sim.blocks.get(&Pos::new(12, 1, 2)), Some(Block::Custom { id, .. }) if id == "waxed_copper_block"), "Honeycomb dispenser must wax copper_block!");
+            assert_eq!(sim.read_output("COPPER_WAXED"), Some(1), "Waxing copper_block must fire Observer -> COPPER_WAXED=1!");
+            assert_eq!(sim.read_output("FIREWORK_BURST"), Some(1), "Launching firework must latch FIREWORK_BURST=1!");
+            sim.step_ticks(20);
+            assert!(sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::XpOrb { .. })), "Experience Bottle impact must spawn XpOrb!");
+
+            // Fire TNT in Java 1.21.4 (100% drop rate) -> BLAST_DROPS > 0!
+            sim.set_input("FIRE_TNT", 1).unwrap();
+            sim.step_ticks(115);
+            assert!(sim.read_output("BLAST_DROPS").unwrap_or(0) > 0, "Java 1.21.4 TNT blast must drop 100% of cobblestone blocks into Barrel -> BLAST_DROPS>0!");
+
+            // Verify Java 1.21.4 vs Java 1.13 TNT drop decay AND Nether Star blast immunity + Blue Wither Skull breaking Obsidian!
+            let mut blast_c = Circuit::new("tnt_drop_vs_decay");
+            for x in 0..=4 { for z in 0..=4 { blast_c.set(Pos::new(x, 0, z), Block::Obsidian); } }
+            for x in 1..=3 {
+                for z in 1..=3 {
+                    if !(x == 2 && z == 2) {
+                        blast_c.set(Pos::new(x, 1, z), Block::Solid { material: Material::Cobblestone });
+                    }
+                }
+            }
+            blast_c.add_entity([2.5, 1.2, 2.5], [0.0, 0.0, 0.0], EntityKind::PrimedTnt { fuse: 2 });
+            blast_c.add_entity([2.5, 1.5, 2.5], [0.0, 0.0, 0.0], EntityKind::Item { name: "nether_star".into(), count: 1 });
+            let mut s121 = Simulator::from_circuit_version(&blast_c, MinecraftVersion::Java1_21_4);
+            let mut s113 = Simulator::from_circuit_version(&blast_c, MinecraftVersion::Java1_13);
+            s121.step_ticks(5);
+            s113.step_ticks(5);
+            let drops121: u32 = s121.entities.iter().filter_map(|e| match &e.kind { EntityKind::Item { name, count } if e.alive && name == "cobblestone" => Some(*count as u32), _ => None }).sum();
+            let drops113: u32 = s113.entities.iter().filter_map(|e| match &e.kind { EntityKind::Item { name, count } if e.alive && name == "cobblestone" => Some(*count as u32), _ => None }).sum();
+            assert_eq!(drops121, 8, "Java 1.21.4 TNT must drop 100% (all 8) cobblestone blocks! got {}", drops121);
+            assert!(drops113 < drops121, "Java 1.13 TNT must apply 1/power drop decay (< 8)! got {}", drops113);
+            assert!(s121.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "nether_star")), "nether_star item MUST survive TNT explosion!");
+
+            // Blue Wither Skull breaks Obsidian while Bedrock survives!
+            let mut ws_c = Circuit::new("blue_wither_skull");
+            ws_c.set(Pos::new(2, 1, 0), Block::Obsidian);
+            ws_c.set(Pos::new(2, 0, 0), Block::custom("bedrock", BTreeMap::new()));
+            ws_c.add_entity([0.5, 1.5, 0.5], [0.9, 0.0, 0.0], EntityKind::Projectile { kind: ProjectileKind::WitherSkull, stuck: false });
+            let sk_id = ws_c.entities[0].id;
+            let mut skm = EntityMeta::default();
+            skm.wither_skull_charged = true;
+            ws_c.set_entity_meta(sk_id, skm);
+            let mut wssim = Simulator::from_circuit_version(&ws_c, MinecraftVersion::Java1_21_4);
+            wssim.step_ticks(6);
+            assert!(wssim.blocks.get(&Pos::new(2, 1, 0)).is_none(), "Blue Wither Skull MUST break Obsidian!");
+            assert!(matches!(wssim.blocks.get(&Pos::new(2, 0, 0)), Some(Block::Custom { id, .. }) if id == "bedrock"), "Bedrock MUST remain immune to Blue Wither Skull!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #88 (`villager_trading_raid_trial_lab`):
+        //    Splash Weakness + Golden Apple Curing -> Villager (cured_count=1) + Bell Raider Glow +
+        //    Ominous Bottle -> Trial Omen + Vault Proximity/Unlock/Eject State Machine + Circuit::translated EntityMeta!
+        {
+            let lab = get_template("villager_trading_raid_trial_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.step_ticks(4);
+            // Vault at (12,1,4) is within 4.0 blk of player_pos [10.5, 2.0, 3.5] -> activates & triggers VAULT_PULSE!
+            assert_eq!(sim.read_output("VAULT_PULSE"), Some(1), "Vault proximity activation must fire Observer -> VAULT_PULSE=1!");
+
+            // Splash Weakness onto ZombieVillager -> cure_villager -> converts to Villager with cured_count == 1!
+            let zv_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombieVillager, .. })).unwrap().id;
+            sim.set_input("SPLASH_WEAKNESS", 1).unwrap();
+            sim.step_ticks(8);
+            assert!(sim.entity_meta.get(&zv_id).map(|m| m.weakness_ticks > 0).unwrap_or(false), "splash_weakness must apply weakness_ticks to ZombieVillager!");
+            assert_eq!(sim.cure_villager(zv_id, Some(20)).unwrap(), 20);
+            sim.step_ticks(25);
+            let cured = sim.entities.iter().find(|e| e.id == zv_id).unwrap();
+            assert!(matches!(cured.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. }), "Cured ZombieVillager must transform into Villager!");
+            assert_eq!(sim.entity_meta.get(&zv_id).map(|m| m.cured_count), Some(1), "Cured Villager must increment cured_count == 1!");
+
+            // Ring Bell highlights all 4 raiders within 32 blocks with glowing_ticks > 0!
+            let glow_cnt = sim.ring_bell(Pos::new(7, 1, 2));
+            assert_eq!(glow_cnt, 4, "Ringing Bell must highlight all 4 raiders (Pillager, Vindicator, Evoker, Ravager)! got {}", glow_cnt);
+
+            // Ominous Bottle within 14 blk of Trial Spawner grants trial_omen and upgrades Trial Spawner to ominous!
+            let eff = sim.apply_ominous_bottle(1);
+            assert_eq!(eff, "trial_omen", "Ominous Bottle near Trial Spawner must grant trial_omen!");
+            sim.step_ticks(4);
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(11, 1, 2)), Some(Block::Custom { id, props, .. }) if id == "trial_spawner" && props.get("ominous").map(String::as_str) == Some("true")),
+                "trial_omen must automatically flip Trial Spawner to ominous=true!"
+            );
+
+            // Vault unlock -> 20 GT unlocking -> 80 GT ejecting 4 items -> inactive, and rejects same player twice!
+            let loot = sim.interact_vault(Pos::new(12, 1, 4), "steve", "trial_key").unwrap();
+            assert_eq!(loot.len(), 4);
+            assert!(sim.interact_vault(Pos::new(12, 1, 4), "steve", "trial_key").is_err(), "Vault must permanently reject already-rewarded player!");
+            sim.step_ticks(110);
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(12, 1, 4)), Some(Block::Custom { id, props, .. }) if id == "vault" && props.get("vault_state").map(String::as_str) == Some("inactive")),
+                "Vault must finish ejecting all 4 items and return to vault_state=inactive!"
+            );
+
+            // Gap #10: Circuit::translated must copy & translate entity_meta!
+            let mut tc = Circuit::new("meta_shift");
+            tc.add_entity([1.5, 2.0, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Creaking, health: 1.0, max_health: 1.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let eid = tc.entities[0].id;
+            let mut tm = EntityMeta::default();
+            tm.creaking_heart_pos = Some(Pos::new(1, 2, 3));
+            tm.allay_note_pos = Some(Pos::new(4, 5, 6));
+            tm.wind_launch_y = Some(10.0);
+            tc.set_entity_meta(eid, tm);
+            let shifted = tc.translated(10, 5, -2);
+            let sm = shifted.entity_meta.get(&eid).expect("translated Circuit must preserve entity_meta!");
+            assert_eq!(sm.creaking_heart_pos, Some(Pos::new(11, 7, 1)));
+            assert_eq!(sm.allay_note_pos, Some(Pos::new(14, 10, 4)));
+            assert_eq!(sm.wind_launch_y, Some(15.0));
+            sim.assert_fast_grid_in_sync();
         }
     }
 }

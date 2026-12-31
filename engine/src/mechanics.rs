@@ -920,6 +920,64 @@ impl FastCell {
     pub const fn preserving_meta_from(self, prev: Self) -> Self {
         Self((self.0 & !FC_PRESERVE_META_MASK) | (prev.0 & FC_PRESERVE_META_MASK))
     }
+
+    /// True if this block can EVER act as a strong redstone emitter into an adjacent conductor
+    /// (used for Wave 14 P0a distance-2 `dust_adj` bit-0x02 filtering: logs/leaves/air/pistons/slime are all `false`!).
+    #[inline(always)]
+    pub const fn is_potential_strong_emitter_any(self) -> bool {
+        matches!(
+            self.tag(),
+            FC_REPEATER
+                | FC_COMPARATOR
+                | FC_OBSERVER
+                | FC_TORCH
+                | FC_LEVER
+                | FC_BUTTON
+                | FC_PLATE
+                | FC_RAIL
+                | FC_FALLBACK
+        )
+    }
+
+    /// Exact dust-topology signature for Wave 14 P0a: changes ONLY when a block mutation can alter
+    /// dust connectivity, climbing, pointing mask, or external emitter graph (ignores `Lamp.lit`,
+    /// `Leaves.distance`, `Dispenser.triggered`, `NoteBlock.powered`, `Dust.power`, `Torch.lit`, etc.!).
+    #[inline(always)]
+    pub const fn dust_topo_sig(self) -> u32 {
+        let tag = self.tag();
+        if tag == FC_FALLBACK {
+            return u32::MAX;
+        }
+        let cond = self.is_conductor() as u32;
+        let sturdy = self.has_sturdy_top() as u32;
+        let extra = match tag {
+            FC_REPEATER | FC_COMPARATOR | FC_OBSERVER | FC_PISTON => self.dir() as u32,
+            FC_SCULK => (self.dir() as u32) | ((self.b0() as u32) << 3),
+            FC_DUST => self.b0() as u32, // dot mode
+            FC_RAIL => (self.sub() == 2) as u32, // detector rail
+            _ => 0,
+        };
+        (tag as u32) | (cond << 6) | (sturdy << 7) | (extra << 8)
+    }
+
+    #[inline(always)]
+    pub fn connects_to_dust_fast(self, dir_from_dust: Dir, rules: VersionRules) -> Option<bool> {
+        match self.tag() {
+            FC_AIR | FC_STATIC | FC_LAMP | FC_BULB | FC_TNT | FC_HOPPER | FC_DROPPER | FC_DISPENSER
+            | FC_LEAVES | FC_LOG | FC_NOTEBLOCK => Some(false),
+            FC_DUST | FC_TORCH | FC_RBLOCK | FC_COMPARATOR | FC_LEVER | FC_BUTTON | FC_TARGET
+            | FC_DAYLIGHT | FC_PLATE | FC_TRIPWIRE => Some(true),
+            FC_RAIL => Some(self.sub() == 2),
+            FC_REPEATER => {
+                let f = self.dir();
+                Some(dir_from_dust == f || dir_from_dust == f.opposite())
+            }
+            FC_OBSERVER => Some(dir_from_dust == self.dir()),
+            FC_SCULK => Some(!(self.b0() && dir_from_dust == self.dir().opposite())),
+            FC_PISTON => Some(rules.dust_redirects_into_pistons),
+            _ => None,
+        }
+    }
 }
 
 /// Zero-hash L1-resident view of `blocks` backed by `DenseGrid3D<FastCell>` with transparent `BTreeMap` fallback.
@@ -928,6 +986,7 @@ pub struct FastBlockView<'a> {
     pub grid: &'a DenseGrid3D<FastCell>,
     pub blocks: &'a BTreeMap<Pos, Block>,
     pub grid_valid: bool,
+    pub has_dust: bool,
     pub rules: VersionRules,
 }
 
@@ -943,6 +1002,24 @@ impl<'a> FastBlockView<'a> {
             grid,
             blocks,
             grid_valid,
+            has_dust: true,
+            rules,
+        }
+    }
+
+    #[inline(always)]
+    pub fn new_with_dust(
+        grid: &'a DenseGrid3D<FastCell>,
+        blocks: &'a BTreeMap<Pos, Block>,
+        grid_valid: bool,
+        has_dust: bool,
+        rules: VersionRules,
+    ) -> Self {
+        Self {
+            grid,
+            blocks,
+            grid_valid,
+            has_dust,
             rules,
         }
     }
@@ -1061,8 +1138,11 @@ impl DustGraph {
         self.prev_powers.fill(0);
     }
 
+    /// Returns 2-bit dust adjacency mask:
+    /// - bit `0x01`: inside 3×3×3 cube of any dust cell (checks `dust_topo_sig`)
+    /// - bit `0x02`: strictly at axial distance 2 from any dust cell (checks strong-emitter capability only)
     #[inline(always)]
-    pub fn pos_near_dust(&self, p: Pos) -> bool {
+    pub fn dust_adj_mask(&self, p: Pos) -> u8 {
         if !self.has_bounds
             || p.x < self.min_pad.x
             || p.x > self.max_pad.x
@@ -1071,27 +1151,42 @@ impl DustGraph {
             || p.z < self.min_pad.z
             || p.z > self.max_pad.z
         {
-            return false;
+            return 0;
         }
         if !self.dust_adj.is_empty() {
-            self.dust_adj.get(p).copied().unwrap_or(0) != 0
+            self.dust_adj.get(p).copied().unwrap_or(0)
         } else {
-            true
+            0x03
         }
+    }
+
+    #[inline(always)]
+    pub fn pos_near_dust(&self, p: Pos) -> bool {
+        self.dust_adj_mask(p) != 0
     }
 
     #[inline]
     pub fn rebuild(&mut self, blocks: &BTreeMap<Pos, Block>, rules: VersionRules) {
-        self.rebuild_with_fast(blocks, None, rules);
+        self.rebuild_with_fast_opts(blocks, None, rules, true);
     }
 
+    #[inline]
     pub fn rebuild_with_fast(
         &mut self,
         blocks: &BTreeMap<Pos, Block>,
         fast_grid: Option<&DenseGrid3D<FastCell>>,
         rules: VersionRules,
     ) {
-        self.positions.clear();
+        self.rebuild_with_fast_opts(blocks, fast_grid, rules, true);
+    }
+
+    pub fn rebuild_with_fast_opts(
+        &mut self,
+        blocks: &BTreeMap<Pos, Block>,
+        fast_grid: Option<&DenseGrid3D<FastCell>>,
+        rules: VersionRules,
+        positions_dirty: bool,
+    ) {
         self.adj_offsets.clear();
         self.adj_targets.clear();
         self.ext_dust_indices.clear();
@@ -1104,64 +1199,84 @@ impl DustGraph {
         self.emitter_comp_ranges.clear();
         self.emitter_comp_ids.clear();
         self.last_shape_changed.clear();
-        self.pos_to_idx.clear();
-        self.prev_powers.clear();
-        let mut min_p = Pos::new(i32::MAX, i32::MAX, i32::MAX);
-        let mut max_p = Pos::new(i32::MIN, i32::MIN, i32::MIN);
-        for (&p, b) in blocks {
-            if let Block::Dust { power, .. } = b {
-                self.positions.push(p);
-                self.prev_powers.push(*power);
-                min_p.x = min_p.x.min(p.x);
-                min_p.y = min_p.y.min(p.y);
-                min_p.z = min_p.z.min(p.z);
-                max_p.x = max_p.x.max(p.x);
-                max_p.y = max_p.y.max(p.y);
-                max_p.z = max_p.z.max(p.z);
+
+        let reuse_positions = !positions_dirty && fast_grid.is_some() && !self.positions.is_empty();
+        if reuse_positions {
+            let fg = fast_grid.unwrap();
+            let n = self.positions.len();
+            self.prev_powers.resize(n, 0);
+            for (i, &p) in self.positions.iter().enumerate() {
+                self.prev_powers[i] = fg.get(p).map_or(0, |c| c.sig());
             }
-        }
-        let n = self.positions.len();
-        self.powers.resize(n, 0);
-        self.dust_orient.resize(n, 0xFF);
-        if n == 0 {
-            self.adj_offsets.push(0);
-            self.prev_dust_shapes.clear();
-            self.pointing_masks.clear();
-            self.emitter_comp_grid.clear_fill((0, 0));
-            self.has_bounds = false;
-            self.dust_adj.clear_fill(0u8);
-            return;
-        }
-        self.min_pad = min_p.add(-2, -2, -2);
-        self.max_pad = max_p.add(2, 2, 2);
-        self.has_bounds = true;
-        let pad_vol = ((self.max_pad.x as i64 - self.min_pad.x as i64 + 1).max(0) as u64)
-            .saturating_mul((self.max_pad.y as i64 - self.min_pad.y as i64 + 1).max(0) as u64)
-            .saturating_mul((self.max_pad.z as i64 - self.min_pad.z as i64 + 1).max(0) as u64);
-        if pad_vol > 0 && pad_vol <= 65_536 {
-            self.dust_adj.reset_bounds_fill(self.min_pad, self.max_pad, 0u8);
-            for &dp in &self.positions {
-                for dy in -2..=2i32 {
-                    for dz in -2..=2i32 {
-                        for dx in -2..=2i32 {
-                            let adx = dx.abs();
-                            let ady = dy.abs();
-                            let adz = dz.abs();
-                            if (adx + ady + adz <= 2) || (adx <= 1 && ady <= 1 && adz <= 1) {
-                                self.dust_adj.set_if_in_bounds(dp.add(dx, dy, dz), 1u8);
+            self.powers.resize(n, 0);
+            self.dust_orient.resize(n, 0xFF);
+        } else {
+            self.positions.clear();
+            self.pos_to_idx.clear();
+            self.prev_powers.clear();
+            let mut min_p = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+            let mut max_p = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+            for (&p, b) in blocks {
+                if let Block::Dust { power, .. } = b {
+                    self.positions.push(p);
+                    self.prev_powers.push(*power);
+                    min_p.x = min_p.x.min(p.x);
+                    min_p.y = min_p.y.min(p.y);
+                    min_p.z = min_p.z.min(p.z);
+                    max_p.x = max_p.x.max(p.x);
+                    max_p.y = max_p.y.max(p.y);
+                    max_p.z = max_p.z.max(p.z);
+                }
+            }
+            let n = self.positions.len();
+            self.powers.resize(n, 0);
+            self.dust_orient.resize(n, 0xFF);
+            if n == 0 {
+                self.adj_offsets.push(0);
+                self.prev_dust_shapes.clear();
+                self.pointing_masks.clear();
+                self.emitter_comp_grid.clear_fill((0, 0));
+                self.has_bounds = false;
+                self.dust_adj.clear_fill(0u8);
+                return;
+            }
+            self.min_pad = min_p.add(-2, -2, -2);
+            self.max_pad = max_p.add(2, 2, 2);
+            self.has_bounds = true;
+            let pad_vol = ((self.max_pad.x as i64 - self.min_pad.x as i64 + 1).max(0) as u64)
+                .saturating_mul((self.max_pad.y as i64 - self.min_pad.y as i64 + 1).max(0) as u64)
+                .saturating_mul((self.max_pad.z as i64 - self.min_pad.z as i64 + 1).max(0) as u64);
+            if pad_vol > 0 && pad_vol <= 65_536 {
+                self.dust_adj.reset_bounds_fill(self.min_pad, self.max_pad, 0u8);
+                for &dp in &self.positions {
+                    for dy in -1..=1i32 {
+                        for dz in -1..=1i32 {
+                            for dx in -1..=1i32 {
+                                let p3 = dp.add(dx, dy, dz);
+                                let prev = self.dust_adj.get(p3).copied().unwrap_or(0);
+                                self.dust_adj.set_if_in_bounds(p3, prev | 0x01);
                             }
                         }
                     }
+                    // Strictly axial distance-2 cells (can only affect dust via strong emission into an adjacent conductor!)
+                    for &(dx, dy, dz) in &[
+                        (2, 0, 0), (-2, 0, 0), (0, 2, 0), (0, -2, 0), (0, 0, 2), (0, 0, -2),
+                    ] {
+                        let p2 = dp.add(dx, dy, dz);
+                        let prev = self.dust_adj.get(p2).copied().unwrap_or(0);
+                        self.dust_adj.set_if_in_bounds(p2, prev | 0x02);
+                    }
                 }
+            } else {
+                self.dust_adj = DenseGrid3D::empty();
             }
-        } else {
-            self.dust_adj = DenseGrid3D::empty();
+            self.pointing_masks.init_bounds(min_p, max_p);
+            self.pos_to_idx.reserve(n);
+            for (i, &p) in self.positions.iter().enumerate() {
+                self.pos_to_idx.insert(p, i as u32);
+            }
         }
-        self.pointing_masks.init_bounds(min_p, max_p);
-        self.pos_to_idx.reserve(n);
-        for (i, &p) in self.positions.iter().enumerate() {
-            self.pos_to_idx.insert(p, i as u32);
-        }
+        let n = self.positions.len();
         let had_prev_shapes = !self.prev_dust_shapes.is_empty();
         self.tmp_new_shapes.clear();
         if self.tmp_new_shapes.capacity() < n {
@@ -1200,8 +1315,84 @@ impl DustGraph {
                 _ => None,
             }
         }
+        let java_down_dust = rules.transparent_blocks_downward_dust && !rules.copper_bulb_cuts_wire;
         for (dst_idx, &dst) in self.positions.iter().enumerate() {
-            let cnt = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
+            let (cnt, pmask, above_cuts) = if let (Some(fg), true) = (fast_grid, java_down_dust) {
+                let self_c = fg.get(dst).copied().unwrap_or(FastCell::AIR);
+                let dot = self_c.tag() == FC_DUST && self_c.b0() && rules.dust_dot_toggle;
+                let up_c = fg.get(dst.offset(Dir::Up)).copied().unwrap_or(FastCell::AIR);
+                let ac = if up_c.tag() == FC_FALLBACK {
+                    get_block(blocks, dst.offset(Dir::Up)).cuts_dust_in(rules)
+                } else {
+                    up_c.is_conductor()
+                };
+                let mut s_len = 0usize;
+                let mut pm = 0u8;
+                for d in Dir::HORIZONTAL {
+                    let side = dst.offset(d);
+                    let sc = fg.get(side).copied().unwrap_or(FastCell::AIR);
+                    let side_cuts = if sc.tag() == FC_FALLBACK {
+                        get_block(blocks, side).cuts_dust_in(rules)
+                    } else {
+                        sc.is_conductor()
+                    };
+                    if sc.tag() == FC_DUST {
+                        buf[s_len] = side;
+                        s_len += 1;
+                    }
+                    let up_p = side.offset(Dir::Up);
+                    let up_is_dust = !ac && fg.get(up_p).map_or(false, |c| c.tag() == FC_DUST);
+                    if side_cuts && up_is_dust {
+                        buf[s_len] = up_p;
+                        s_len += 1;
+                    }
+                    let down_p = side.offset(Dir::Down);
+                    let down_is_dust = !side_cuts && fg.get(down_p).map_or(false, |c| c.tag() == FC_DUST);
+                    if down_is_dust {
+                        buf[s_len] = down_p;
+                        s_len += 1;
+                    }
+                    let can_climb_up = if rules.dust_climb_transparent_bends {
+                        if sc.tag() == FC_FALLBACK {
+                            get_block(blocks, side).has_sturdy_top_in(rules)
+                        } else {
+                            sc.has_sturdy_top()
+                        }
+                    } else {
+                        side_cuts
+                    };
+                    let conn = if up_is_dust && can_climb_up {
+                        true
+                    } else if sc.connects_to_dust_fast(d, rules).unwrap_or_else(|| block_connects_to_dust_v(get_block(blocks, side), d, rules)) {
+                        true
+                    } else {
+                        down_is_dust
+                    };
+                    if conn {
+                        pm |= dir_bit(d);
+                    }
+                }
+                let final_pm = if pm == 0 {
+                    if dot { 0 } else { 0b1111 }
+                } else if pm.count_ones() == 1 {
+                    let opp = match pm {
+                        1 => 4,
+                        2 => 8,
+                        4 => 1,
+                        8 => 2,
+                        _ => 0,
+                    };
+                    pm | opp
+                } else {
+                    pm
+                };
+                (s_len, final_pm, ac)
+            } else {
+                let c = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
+                let pm = dust_pointing_mask_v(blocks, dst, rules);
+                let ac = get_block(blocks, dst.offset(Dir::Up)).cuts_dust_in(rules);
+                (c, pm, ac)
+            };
             for &src in &buf[..cnt] {
                 if let Some(&src_idx) = self.pos_to_idx.get(&src) {
                     self.tmp_fwd_edges.push((src_idx, dst_idx as u32));
@@ -1210,10 +1401,8 @@ impl DustGraph {
                     self.tmp_undir_edges.push((dst_idx as u32, src_idx));
                 }
             }
-            let pmask = dust_pointing_mask_v(blocks, dst, rules);
             self.pointing_masks.insert(dst, pmask);
             // Compute exact 8-bit shape (horizontal pointing + climb-up bitmask) for shape-only Observer detection!
-            let above_cuts = get_block(blocks, dst.offset(Dir::Up)).cuts_dust_in(rules);
             let mut climb_mask = 0u8;
             if !above_cuts {
                 for d in Dir::HORIZONTAL {
@@ -1377,8 +1566,8 @@ impl DustGraph {
             self.tmp_cursors[cid] = (slot + 1) as u32;
         }
 
-        let em_min = min_p.add(-3, -3, -3);
-        let em_max = max_p.add(3, 3, 3);
+        let em_min = self.min_pad.add(-1, -1, -1);
+        let em_max = self.max_pad.add(1, 1, 1);
         let em_sx = (em_max.x as i64 - em_min.x as i64 + 1).max(0) as u64;
         let em_sy = (em_max.y as i64 - em_min.y as i64 + 1).max(0) as u64;
         let em_sz = (em_max.z as i64 - em_min.z as i64 + 1).max(0) as u64;
@@ -2373,7 +2562,14 @@ pub fn strong_power_of_block_fast(view: FastBlockView<'_>, pos: Pos) -> u8 {
             const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
             for (di, &d) in DIRS.iter().enumerate() {
                 let nc = cells[(idx as isize + deltas[di]) as usize];
-                let p = emitted_strong_power_cell(nc, pos.offset(d), d.opposite(), view.blocks);
+                if nc.is_air() {
+                    continue;
+                }
+                let p = if nc.tag() == FC_FALLBACK {
+                    emitted_strong_power(view.blocks, pos.offset(d), d.opposite())
+                } else {
+                    emitted_strong_power_cell(nc, pos, d.opposite(), view.blocks)
+                };
                 if p > best {
                     best = p;
                     if best == 15 {
@@ -2416,7 +2612,14 @@ pub fn weak_power_of_block_fast(
             const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
             for (di, &d) in DIRS.iter().enumerate() {
                 let nc = cells[(idx as isize + deltas[di]) as usize];
-                let p = emitted_strong_power_cell(nc, pos.offset(d), d.opposite(), view.blocks);
+                if nc.is_air() {
+                    continue;
+                }
+                let p = if nc.tag() == FC_FALLBACK {
+                    emitted_strong_power(view.blocks, pos.offset(d), d.opposite())
+                } else {
+                    emitted_strong_power_cell(nc, pos, d.opposite(), view.blocks)
+                };
                 if p > best {
                     best = p;
                     if best == 15 {
@@ -2424,25 +2627,27 @@ pub fn weak_power_of_block_fast(
                     }
                 }
             }
-            let up_c = cells[(idx as isize + deltas[4]) as usize];
-            if up_c.tag() == FC_DUST {
-                best = best.max(up_c.sig());
-                if best == 15 {
-                    return 15;
+            if view.has_dust {
+                let up_c = cells[(idx as isize + deltas[4]) as usize];
+                if up_c.tag() == FC_DUST {
+                    best = best.max(up_c.sig());
+                    if best == 15 {
+                        return 15;
+                    }
                 }
-            }
-            const HDIRS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
-            for (di, &d) in HDIRS.iter().enumerate() {
-                let nc = cells[(idx as isize + deltas[di]) as usize];
-                if nc.tag() == FC_DUST {
-                    let power = nc.sig();
-                    if power > best {
-                        let npos = pos.offset(d);
-                        let mask = dust_masks
-                            .get(&npos)
-                            .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
-                        if (mask & dir_bit(d.opposite())) != 0 {
-                            best = power;
+                const HDIRS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
+                for (di, &d) in HDIRS.iter().enumerate() {
+                    let nc = cells[(idx as isize + deltas[di]) as usize];
+                    if nc.tag() == FC_DUST {
+                        let power = nc.sig();
+                        if power > best {
+                            let npos = pos.offset(d);
+                            let mask = dust_masks
+                                .get(&npos)
+                                .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
+                            if (mask & dir_bit(d.opposite())) != 0 {
+                                best = power;
+                            }
                         }
                     }
                 }
@@ -2454,8 +2659,8 @@ pub fn weak_power_of_block_fast(
         return 0;
     }
     let mut best = strong_power_of_block_fast(view, pos);
-    if best == 15 {
-        return 15;
+    if best == 15 || !view.has_dust {
+        return best;
     }
     let up_c = view.cell(pos.offset(Dir::Up));
     if up_c.tag() == FC_DUST {

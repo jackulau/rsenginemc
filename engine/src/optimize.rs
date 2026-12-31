@@ -1972,20 +1972,16 @@ fn prune_and_simplify_with_eval(
     // Pass 1: Iteratively remove redundant blocks in-place (zero per-trial Circuit clones!)
     // Cache positions whose removal failed and only invalidate nearby blocks (Manhattan <= 4) when a block is removed!
     let mut failed_prune: FastSet<Pos> = fast_set();
+    let mut candidates: Vec<(Pos, bool)> = Vec::with_capacity(best.blocks.len());
     loop {
         let mut removed_any = false;
         let b = best.bounds();
-        let mut candidates: Vec<(Pos, bool)> = best
-            .blocks
-            .iter()
-            .filter_map(|(&p, blk)| {
-                if !protected_set.contains(&p) && !failed_prune.contains(&p) {
-                    Some((p, matches!(blk, Block::Solid { .. })))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        candidates.clear();
+        for (&p, blk) in &best.blocks {
+            if !protected_set.contains(&p) && !failed_prune.contains(&p) {
+                candidates.push((p, matches!(blk, Block::Solid { .. })));
+            }
+        }
 
         if let Some(bb) = b {
             candidates.sort_unstable_by_key(|&(p, is_solid)| {
@@ -2005,7 +2001,8 @@ fn prune_and_simplify_with_eval(
         } else {
             &cfg.target_versions
         };
-        for (pos, _) in candidates {
+        for ci in 0..candidates.len() {
+            let pos = candidates[ci].0;
             // Fast O(1) DRC pre-filter: skip removing blocks directly supporting a top-mounted component!
             if cfg.enforce_drc {
                 let above = best.get(pos.offset(Dir::Up));

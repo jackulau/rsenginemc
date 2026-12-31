@@ -403,6 +403,39 @@ def transform_circuit_dict(
         else:
             out.pop("waterlogged", None)
 
+    # Pending Block & Fluid Ticks (.litematic scheduled ticks)
+    for tick_key, id_field in (("pending_block_ticks", "block"), ("pending_fluid_ticks", "fluid")):
+        if tick_key in circuit:
+            new_ticks: List[Dict[str, Any]] = []
+            seen_ticks: Set[Tuple[Pos, int, int, str]] = set()
+            for pt in circuit.get(tick_key) or []:
+                if not isinstance(pt, dict):
+                    continue
+                pos = pt.get("pos")
+                if pos and len(pos) >= 3:
+                    npos = _xform_block_pos(pos, turns, mirror_axes, t_vec)
+                elif all(k in pt for k in ("x", "y", "z")):
+                    npos = _xform_block_pos((int(pt["x"]), int(pt["y"]), int(pt["z"])), turns, mirror_axes, t_vec)
+                else:
+                    continue
+                if not _in_crop_block(npos):
+                    continue
+                npt = copy.deepcopy(pt)
+                npt["pos"] = npos
+                if "x" in npt and "y" in npt and "z" in npt:
+                    npt["x"], npt["y"], npt["z"] = npos[0], npos[1], npos[2]
+                t_val = int(npt.get("time", npt.get("Time", 0)))
+                p_val = int(npt.get("priority", npt.get("Priority", 0)))
+                id_val = str(npt.get(id_field) or npt.get(id_field.capitalize()) or "")
+                dkey = ((npos[0], npos[1], npos[2]), t_val, p_val, id_val)
+                if dkey not in seen_ticks:
+                    seen_ticks.add(dkey)
+                    new_ticks.append(npt)
+            if new_ticks:
+                out[tick_key] = new_ticks
+            else:
+                out.pop(tick_key, None)
+
     # Entities
     def _xform_entity_rec(ent: Dict[str, Any], enforce_crop: bool = True) -> Optional[Dict[str, Any]]:
         ne = copy.deepcopy(ent)
@@ -504,6 +537,8 @@ class CircuitBuilder:
         self._entities: List[Dict[str, Any]] = []
         self._inventories: Dict[Pos, Dict[str, Any]] = {}
         self._waterlogged: Set[Pos] = set()
+        self._pending_block_ticks: List[Dict[str, Any]] = []
+        self._pending_fluid_ticks: List[Dict[str, Any]] = []
         self._inputs: List[Dict[str, Any]] = []
         self._outputs: List[Dict[str, Any]] = []
 
@@ -534,6 +569,8 @@ class CircuitBuilder:
             if wp and len(wp) >= 3:
                 b._waterlogged.add((int(wp[0]), int(wp[1]), int(wp[2])))
         b._entities = [copy.deepcopy(e) for e in data.get("entities", [])]
+        b._pending_block_ticks = [copy.deepcopy(t) for t in data.get("pending_block_ticks", []) if isinstance(t, dict)]
+        b._pending_fluid_ticks = [copy.deepcopy(t) for t in data.get("pending_fluid_ticks", []) if isinstance(t, dict)]
         b._inputs = [copy.deepcopy(p) for p in data.get("inputs", [])]
         b._outputs = [copy.deepcopy(p) for p in data.get("outputs", [])]
         return b
@@ -660,6 +697,8 @@ class CircuitBuilder:
         self._entities = rebuilt._entities
         self._inventories = rebuilt._inventories
         self._waterlogged = rebuilt._waterlogged
+        self._pending_block_ticks = rebuilt._pending_block_ticks
+        self._pending_fluid_ticks = rebuilt._pending_fluid_ticks
         self._inputs = rebuilt._inputs
         self._outputs = rebuilt._outputs
         return self
@@ -721,6 +760,13 @@ class CircuitBuilder:
         for ent in shifted.get("entities") or []:
             if isinstance(ent, dict):
                 self._entities.append(copy.deepcopy(ent))
+
+        for pt in shifted.get("pending_block_ticks") or []:
+            if isinstance(pt, dict):
+                self._pending_block_ticks.append(copy.deepcopy(pt))
+        for pt in shifted.get("pending_fluid_ticks") or []:
+            if isinstance(pt, dict):
+                self._pending_fluid_ticks.append(copy.deepcopy(pt))
 
         for attr, key in (("_inputs", "inputs"), ("_outputs", "outputs")):
             existing_ports: List[Dict[str, Any]] = getattr(self, attr)
@@ -2151,8 +2197,8 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
+        state: str = "active",
         ominous: bool = False,
-        state: str = "waiting_for_players",
     ) -> "CircuitBuilder":
         """Place a 1.21 Trial Spawner block."""
         return self.set(
@@ -2163,7 +2209,7 @@ class CircuitBuilder:
                 "type": "trial_spawner",
                 "props": {
                     "ominous": "true" if ominous else "false",
-                    "trial_spawner_state": str(state or "waiting_for_players"),
+                    "trial_spawner_state": str(state or "active").strip().lower(),
                 },
             },
         )
@@ -2174,8 +2220,8 @@ class CircuitBuilder:
         y: int,
         z: int,
         facing: str = "north",
+        state: str = "active",
         ominous: bool = False,
-        state: str = "inactive",
     ) -> "CircuitBuilder":
         """Place a 1.21 Vault block."""
         fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
@@ -2188,10 +2234,128 @@ class CircuitBuilder:
                 "props": {
                     "facing": fac,
                     "ominous": "true" if ominous else "false",
-                    "vault_state": str(state or "inactive"),
+                    "vault_state": str(state or "active").strip().lower(),
                 },
             },
         )
+
+    def creaking_heart(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        state: str = "awake",
+        axis: str = "y",
+    ) -> "CircuitBuilder":
+        """Place a 1.21.4 Pale Garden Creaking Heart block (`state='uprooted'|'dormant'|'awake'`, `axis='x'|'y'|'z'`)."""
+        st = str(state or "awake").strip().lower()
+        if st not in ("uprooted", "dormant", "awake"):
+            raise ValueError(f"Invalid creaking_heart state '{state}'. Expected 'uprooted', 'dormant', or 'awake'.")
+        ax = str(axis or "y").strip().lower()
+        if ax not in ("x", "y", "z"):
+            raise ValueError(f"Invalid creaking_heart axis '{axis}'. Expected 'x', 'y', or 'z'.")
+        return self.set(
+            x,
+            y,
+            z,
+            {
+                "type": "creaking_heart",
+                "props": {"axis": ax, "creaking_heart_state": st},
+            },
+        )
+
+    def pale_hanging_moss(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        tip: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a 1.21.4 Pale Hanging Moss block (`tip=True|False`)."""
+        return self.set(
+            x,
+            y,
+            z,
+            {"type": "pale_hanging_moss", "props": {"tip": "true" if tip else "false"}},
+        )
+
+    def eyeblossom(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        open: bool = True,
+    ) -> "CircuitBuilder":
+        """Place a 1.21.4 Pale Garden Eyeblossom (`open_eyeblossom` when `open=True`, else `closed_eyeblossom`)."""
+        return self.block(x, y, z, "open_eyeblossom" if open else "closed_eyeblossom")
+
+    def splash_potion(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Optional[Tuple[float, float, float]] = None,
+        potion: str = "wind_charged",
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a thrown Splash Potion entity (`potion='wind_charged'|'oozing'|'weaving'|'infested'|...`)."""
+        v = (float(vel[0]), float(vel[1]), float(vel[2])) if vel is not None else (0.0, 0.0, 0.0)
+        return self.add_entity("splash_potion", pos, vel=v, potion=str(potion), **props)
+
+    def wither(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Wither boss mob."""
+        return self.mob("wither", pos, vel=vel, **props)
+
+    def ravager(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Ravager mob."""
+        return self.mob("ravager", pos, vel=vel, **props)
+
+    def vex(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Vex mob."""
+        return self.mob("vex", pos, vel=vel, **props)
+
+    def zombie_villager(
+        self,
+        pos: Tuple[float, float, float],
+        profession: str = "none",
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Zombie Villager mob (curable into a Villager via Weakness + Golden Apple)."""
+        extra = dict(props)
+        prof = str(profession or "none").strip().lower()
+        extra.setdefault("profession", prof)
+        extra.setdefault(
+            "villager_data",
+            {
+                "profession": prof,
+                "level": int(extra.get("level", 1)),
+                "type": str(extra.get("villager_type", "plains")).strip().lower(),
+            },
+        )
+        return self.mob("zombie_villager", pos, vel=vel, **extra)
+
+    def fishing_bobber(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Fishing Bobber entity (AFK fish farms / tripwire & pressure-plate triggers)."""
+        return self.add_entity("fishing_bobber", pos, vel=vel, **props)
 
     def emerald_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
         """Place an Emerald Block (solid conductive beacon base & Note Block 'bit' instrument)."""
@@ -2263,6 +2427,10 @@ class CircuitBuilder:
             out["inventories"] = invs
         if self._waterlogged:
             out["waterlogged"] = [list(p) for p in sorted(self._waterlogged)]
+        if self._pending_block_ticks:
+            out["pending_block_ticks"] = [copy.deepcopy(t) for t in self._pending_block_ticks]
+        if self._pending_fluid_ticks:
+            out["pending_fluid_ticks"] = [copy.deepcopy(t) for t in self._pending_fluid_ticks]
         return out
 
     def to_dict(self) -> Dict[str, Any]:
@@ -3226,3 +3394,137 @@ def auto_ports(
     c["inputs"] = inputs
     c["outputs"] = outputs
     return c
+
+
+# =============================================================================
+# WAVE 14 MINIMAL INCREMENTAL `.mcfunction` DIFF PATCH EXPORTER
+# =============================================================================
+
+def diff_mcfunction_patch(
+    circuit_a: Any,
+    circuit_b: Any,
+    origin: Tuple[int, int, int] = (0, 0, 0),
+    include_nbt: bool = True,
+) -> str:
+    """Emit minimal `.mcfunction` `setblock` commands transforming `circuit_a` into `circuit_b`.
+
+    Emits commands ONLY for:
+      - `-removed` blocks -> `setblock ~x ~y ~z minecraft:air` (dependent blocks cleared before support blocks)
+      - `+added` & `~modified` blocks -> `setblock ~x ~y ~z <blockstate>[<snbt>]` (structural before dependent)
+    Unchanged blocks emit zero commands.
+    """
+    from .export import DEPENDENT_TYPES, _nbt_to_snbt, to_minecraft_blockstate
+    from .schematics import _collect_block_entities_nbt, _sync_blockstate_for_export
+
+    ca = _coerce_circuit_dict(circuit_a)
+    cb = _coerce_circuit_dict(circuit_b)
+    ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+
+    def _index_circuit(c: Dict[str, Any]) -> Tuple[
+        Dict[Pos, Dict[str, Any]],
+        Set[Pos],
+        Dict[Pos, Dict[str, Any]],
+        Dict[Pos, str],
+    ]:
+        bmap: Dict[Pos, Dict[str, Any]] = {}
+        wl: Set[Pos] = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (c.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        for b in c.get("blocks") or []:
+            bp = b.get("pos")
+            if not bp or len(bp) < 3:
+                continue
+            pt = (int(bp[0]), int(bp[1]), int(bp[2]))
+            bmap[pt] = b
+            if b.get("waterlogged") is True or (
+                isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl.add(pt)
+        invs: Dict[Pos, Dict[str, Any]] = {}
+        for iv in c.get("inventories") or []:
+            ip = iv.get("pos")
+            if ip and len(ip) >= 3:
+                invs[(int(ip[0]), int(ip[1]), int(ip[2]))] = iv
+        snbt_map: Dict[Pos, str] = {}
+        if include_nbt:
+            for rel_pos, te_comp in _collect_block_entities_nbt(c, bmap, 0, 0, 0):
+                te_body = {
+                    k: v
+                    for k, v in te_comp.items()
+                    if k not in ("id", "Id", "x", "y", "z", "Pos")
+                }
+                if te_body:
+                    snbt_map[rel_pos] = _nbt_to_snbt(te_body)
+        return bmap, wl, invs, snbt_map
+
+    map_a, wl_a, inv_a, snbt_a = _index_circuit(ca)
+    map_b, wl_b, inv_b, snbt_b = _index_circuit(cb)
+
+    def _effective_cmd_spec(
+        pos: Pos,
+        bmap: Dict[Pos, Dict[str, Any]],
+        wl: Set[Pos],
+        invs: Dict[Pos, Dict[str, Any]],
+        snbts: Dict[Pos, str],
+    ) -> Optional[Tuple[str, str]]:
+        blk = bmap.get(pos)
+        if blk is None:
+            return None
+        eff_b = _sync_blockstate_for_export(blk, invs.get(pos))
+        state = to_minecraft_blockstate(eff_b, waterlogged=(pos in wl))
+        snbt = snbts.get(pos, "") if include_nbt else ""
+        return state, snbt
+
+    removed_dep: List[Pos] = []
+    removed_struct: List[Pos] = []
+    place_struct: List[Tuple[Pos, str, str]] = []
+    place_dep: List[Tuple[Pos, str, str]] = []
+
+    n_add = n_rem = n_mod = n_unch = 0
+    for pos in sorted(set(map_a.keys()) | set(map_b.keys()), key=lambda p: (p[1], p[2], p[0])):
+        spec_a = _effective_cmd_spec(pos, map_a, wl_a, inv_a, snbt_a)
+        spec_b = _effective_cmd_spec(pos, map_b, wl_b, inv_b, snbt_b)
+        if spec_a is None and spec_b is not None:
+            n_add += 1
+            b_type = str(map_b[pos].get("type") or "")
+            if b_type in DEPENDENT_TYPES:
+                place_dep.append((pos, spec_b[0], spec_b[1]))
+            else:
+                place_struct.append((pos, spec_b[0], spec_b[1]))
+        elif spec_b is None and spec_a is not None:
+            n_rem += 1
+            a_type = str(map_a[pos].get("type") or "")
+            if a_type in DEPENDENT_TYPES:
+                removed_dep.append(pos)
+            else:
+                removed_struct.append(pos)
+        elif spec_a is not None and spec_b is not None:
+            if spec_a != spec_b:
+                n_mod += 1
+                b_type = str(map_b[pos].get("type") or "")
+                if b_type in DEPENDENT_TYPES:
+                    place_dep.append((pos, spec_b[0], spec_b[1]))
+                else:
+                    place_struct.append((pos, spec_b[0], spec_b[1]))
+            else:
+                n_unch += 1
+
+    name_a = str(ca.get("name") or "circuit_a")
+    name_b = str(cb.get("name") or "circuit_b")
+    lines: List[str] = [
+        f"# RSEngineMC diff patch: {name_a} -> {name_b}",
+        f"# Changes: +{n_add} added, -{n_rem} removed, ~{n_mod} modified ({n_unch} unchanged)",
+    ]
+
+    for rx, ry, rz in removed_dep:
+        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
+    for rx, ry, rz in removed_struct:
+        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
+    for (rx, ry, rz), state, snbt in place_struct:
+        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+    for (rx, ry, rz), state, snbt in place_dep:
+        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+
+    return "\n".join(lines) + "\n"

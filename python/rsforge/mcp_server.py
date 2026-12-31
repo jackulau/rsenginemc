@@ -47,6 +47,7 @@ from .dsl import (
     compose_circuits,
     crop_circuit,
     diff_bom,
+    diff_mcfunction_patch,
     find_blocks,
     find_slime_seeds,
     is_slime_chunk,
@@ -503,6 +504,22 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with added, removed, changed, net_block_delta, net_stack_delta, shulker_boxes_delta, markdown.",
         "tags": ["bom", "diff", "materials", "stacks", "shulker", "delta"],
         "example": "rs.circuit.diff_bom('before', 'after')['markdown']",
+    },
+    {
+        "name": "circuit.diff_patch",
+        "namespace": "circuit",
+        "summary": "Generate a minimal incremental `.mcfunction` diff patch emitting `setblock` ONLY for +added, -removed (`minecraft:air`), and ~modified blocks.",
+        "signature": "rs.circuit.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0)) -> dict",
+        "params": {
+            "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
+            "output_path": "Optional `.mcfunction` file path to save the patch.",
+            "include_nbt": "Include BlockEntity SNBT in added/modified `setblock` lines (default True).",
+            "origin": "Optional relative `(ox, oy, oz)` coordinate offset (default `(0, 0, 0)`).",
+        },
+        "returns": "Dict with patch (str), command_count, bytes, saved_to, include_nbt, origin.",
+        "tags": ["diff", "patch", "mcfunction", "incremental", "setblock", "delta"],
+        "example": "rs.circuit.diff_patch('before', 'after', output_path='out/delta.mcfunction')['command_count']",
     },
     {
         "name": "circuit.rotate",
@@ -1463,6 +1480,88 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["boat", "ice_highway", "blue_ice", "physics", "steering", "timeline"],
         "example": "rs.timeline.set_boat_input(tid, 1, [1.0, 0.0])",
     },
+    {
+        "name": "timeline.interact_vault",
+        "namespace": "timeline",
+        "summary": "Unlock a 1.21 Trial Chamber Vault at `pos` for `player` using `key_item` ('trial_key' or 'ominous_trial_key').",
+        "signature": "rs.timeline.interact_vault(timeline_id: int, pos: Sequence[int], player='p1', key_item='trial_key') -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Integer [x, y, z] coordinates of the Vault block.",
+            "player": "Player identifier tracking per-player loot lock (default 'p1').",
+            "key_item": "'trial_key' or 'ominous_trial_key' (default 'trial_key').",
+        },
+        "returns": "Dict with unlock result, ejected loot, and updated TimelineState.",
+        "tags": ["vault", "trial_chamber", "ominous", "key", "loot", "timeline"],
+        "example": "rs.timeline.interact_vault(tid, [2, 1, 2], player='p1', key_item='ominous_trial_key')",
+    },
+    {
+        "name": "timeline.cure_villager",
+        "namespace": "timeline",
+        "summary": "Start curing a Zombie Villager entity (Weakness + Golden Apple -> Villager with preserved profession).",
+        "signature": "rs.timeline.cure_villager(timeline_id: int, entity_id: int, fast_ticks=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the Zombie Villager.",
+            "fast_ticks": "Optional shortened conversion timer in GT for fast simulation tests.",
+        },
+        "returns": "Dict with cure initiation result and updated TimelineState.",
+        "tags": ["villager", "zombie_villager", "curing", "trading", "timeline"],
+        "example": "rs.timeline.cure_villager(tid, 1, fast_ticks=20)",
+    },
+    {
+        "name": "timeline.apply_ominous_bottle",
+        "namespace": "timeline",
+        "summary": "Apply Bad Omen (Ominous Bottle I..V, amplifier 0..4) to trigger Trial Omen / Raid Omen on an open timeline.",
+        "signature": "rs.timeline.apply_ominous_bottle(timeline_id: int, amplifier=0) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "amplifier": "Bad Omen amplifier 0..4 (Ominous Bottle I..V, default 0).",
+        },
+        "returns": "Dict with Bad Omen / Trial Omen / Raid Omen activation state.",
+        "tags": ["ominous", "bad_omen", "trial_omen", "raid", "trial_spawner", "timeline"],
+        "example": "rs.timeline.apply_ominous_bottle(tid, amplifier=2)",
+    },
+    {
+        "name": "timeline.ring_bell",
+        "namespace": "timeline",
+        "summary": "Ring a Bell block at `pos` on an open timeline (highlights raiders, emits vibration, alerts villagers/iron golems).",
+        "signature": "rs.timeline.ring_bell(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Integer [x, y, z] coordinates of the Bell block.",
+        },
+        "returns": "Dict with resonance/raid detection result and updated TimelineState.",
+        "tags": ["bell", "raid", "villager", "vibration", "sculk", "timeline"],
+        "example": "rs.timeline.ring_bell(tid, [3, 2, 1])",
+    },
+    {
+        "name": "timeline.reel_fishing_bobber",
+        "namespace": "timeline",
+        "summary": "Reel in a Fishing Bobber entity on an open timeline (harvests fish/treasure/junk catch or pulls hooked entity).",
+        "signature": "rs.timeline.reel_fishing_bobber(timeline_id: int, entity_id: int) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the Fishing Bobber.",
+        },
+        "returns": "Dict with catch/pull outcome and updated TimelineState.",
+        "tags": ["fishing", "bobber", "afk_fish", "loot", "timeline"],
+        "example": "rs.timeline.reel_fishing_bobber(tid, 1)",
+    },
+    {
+        "name": "timeline.damage_mob",
+        "namespace": "timeline",
+        "summary": "Deal `amount` damage to a mob entity on an open timeline (triggers drops, Infested/Oozing/Weaving/Wind Charged effects, Creaking resin).",
+        "signature": "rs.timeline.damage_mob(timeline_id: int, entity_id: int, amount=1.0) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the target mob.",
+            "amount": "Damage amount in half-hearts (default 1.0).",
+        },
+        "returns": "Dict with damage/death/resin/potion-effect result and updated TimelineState.",
+        "tags": ["mob", "damage", "combat", "creaking", "resin", "infested", "oozing", "timeline"],
+        "example": "rs.timeline.damage_mob(tid, 1, amount=4.0)",
+    },
     # jit
     {
         "name": "jit.benchmark",
@@ -1717,10 +1816,10 @@ API_CATALOG: List[Dict[str, Any]] = [
         "summary": "Fluent 3D voxel, entity & environment CircuitBuilder (pre-bound as `Circuit`).",
         "signature": "Circuit(name='circuit', version='java_1_21_4', world_time=6000)",
         "params": {
-            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding, .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None)",
+            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding, .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None), .trial_spawner(x, y, z, state='active', ominous=False), .vault(x, y, z, facing='north', state='active', ominous=False), .creaking_heart(x, y, z, state='awake', axis='y'), .pale_hanging_moss(x, y, z, tip=False), .eyeblossom(x, y, z, open=True)",
             "transforms": ".patch_blocks(edits), .translate(dx, dy, dz), .rotate_y(degrees=90), .mirror(axis='x')",
             "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
-            "entities": ".item_frame, .ender_pearl(pos, vel), .wind_charge(pos, vel), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
+            "entities": ".item_frame, .ender_pearl(pos, vel), .wind_charge(pos, vel), .splash_potion(pos, vel, potion='wind_charged'), .fishing_bobber(pos), .wither(pos), .ravager(pos), .vex(pos), .zombie_villager(pos, profession='none'), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
             "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None)",
             "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
         },
@@ -1871,6 +1970,20 @@ result = {
     "exported": exp,
 }
 ```
+
+## Recipe 4 — Minimal Diff Patch & Live Timeline Interactions (Wave 14)
+```python
+# Emit minimal .mcfunction patch for only +added, -removed (air), ~modified blocks
+patch = rs.circuit.diff_patch("before", "after", output_path="out/patch.mcfunction")
+# Interactive Timeline RPCs:
+# rs.timeline.interact_vault(tid, [x, y, z], player="p1", key_item="trial_key")
+# rs.timeline.cure_villager(tid, entity_id, fast_ticks=20)
+# rs.timeline.apply_ominous_bottle(tid, amplifier=0)
+# rs.timeline.ring_bell(tid, [x, y, z])
+# rs.timeline.reel_fishing_bobber(tid, entity_id)
+# rs.timeline.damage_mob(tid, entity_id, amount=2.0)
+result = {"commands": patch["command_count"], "saved_to": patch["saved_to"]}
+```
 """
 
 ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
@@ -1882,6 +1995,30 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         "wind_charge": {
             "dsl": "Circuit.wind_charge(pos, vel=(0,0,0))",
             "mechanics": "Java 1.21+ / Bedrock 1.21+ projectile; wind burst wirelessly toggles Copper Bulbs, Trapdoors, Doors, Fence Gates, Buttons, and Levers across air gaps.",
+        },
+        "splash_potion": {
+            "dsl": "Circuit.splash_potion(pos, vel=None, potion='wind_charged')",
+            "mechanics": "Thrown splash/lingering potion (`Item.components[\"minecraft:potion_contents\"].potion`); applies Infested, Oozing, Weaving, Wind Charged, Weakness, and Healing effects to mobs in blast radius.",
+        },
+        "lingering_potion": {
+            "dsl": "Circuit.add_entity('lingering_potion', pos, vel=(0,0,0), potion='oozing')",
+            "mechanics": "Creates an Area Effect Cloud applying status effects over time.",
+        },
+        "firework_rocket": {
+            "dsl": "Circuit.add_entity('firework_rocket', pos, vel=(0,0,0), flight_duration=1, shot_at_angle=False)",
+            "mechanics": "Dispensed or crossbow-fired rocket (`FireworksItem.components[\"minecraft:fireworks\"]`) with flight duration 1..3 and radial blast damage.",
+        },
+        "fishing_bobber": {
+            "dsl": "Circuit.fishing_bobber(pos)",
+            "mechanics": "Floats on water, triggers wooden pressure plates and tripwires in AFK fish farms; reeled in via `rs.timeline.reel_fishing_bobber(tid, entity_id)`.",
+        },
+        "wither_skull": {
+            "dsl": "Circuit.add_entity('wither_skull', pos, vel=(0,0,0), charged=False)",
+            "mechanics": "Wither boss projectile; blue/charged skulls (`charged=True`, Java `dangerous=1b`) break high-blast-resistance blocks in automated wither cages & tree farms.",
+        },
+        "experience_bottle": {
+            "dsl": "Circuit.add_entity('experience_bottle', pos, vel=(0,0,0))",
+            "mechanics": "Dispensed Bottle o' Enchanting shattering into `xp_orb` entities for Sculk Catalyst & Mending stations.",
         },
         "trident": {"dsl": "Circuit.trident(pos, stuck=True)", "mechanics": "Piston-pushed trident killers damage mobs and drop player-kill loot + XP orbs."},
         "arrow": {"dsl": "Circuit.add_entity('arrow', pos, vel)", "mechanics": "Triggers wooden buttons/pressure plates and Target blocks."},
@@ -1939,6 +2076,54 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "bogged", "hp": 16, "height": 1.99, "notes": "1.21 Swamp/Trial Chamber skeleton variant; drops bone + poison arrows; shearable mushrooms."},
         {"mob": "creaking", "hp": 1, "height": 2.7, "notes": "1.21.4 Pale Garden mob linked to a Creaking Heart block; freezes when watched."},
     ],
+    "total_mob_count": 49,
+    "wave14_mobs": [
+        {"mob": "wither", "hp": 300, "height": 3.5, "notes": "Boss mob firing normal & blue charged `wither_skull` projectiles (used in bedrock wither cages & cobble/wood blast chambers); drops nether_star."},
+        {"mob": "ravager", "hp": 100, "height": 2.2, "notes": "Raid beast with knockback roar & leaf-breaking charge; drops saddle."},
+        {"mob": "vex", "hp": 14, "height": 0.8, "notes": "Flying phase-through-blocks mob summoned by Evokers in raid farms."},
+        {"mob": "zombie_villager", "hp": 20, "height": 1.95, "notes": "Curable into a Villager via Weakness + Golden Apple (`rs.timeline.cure_villager`) preserving profession & giving trade discounts."},
+        {"mob": "pillager", "hp": 24, "height": 1.95, "notes": "Crossbow raider; Raid Captain drops Ominous Bottle."},
+        {"mob": "evoker", "hp": 24, "height": 1.95, "notes": "Summons Vexes & fangs; drops totem_of_undying + emerald."},
+        {"mob": "vindicator", "hp": 24, "height": 1.95, "notes": "Melee raid illager; drops emerald."},
+        {"mob": "cave_spider", "hp": 12, "height": 0.5, "notes": "Compact 0.7x0.5 venomous spider variant in mineshaft spawner farms."},
+        {"mob": "husk", "hp": 20, "height": 1.95, "notes": "Desert zombie variant immune to sunlight; converts to Zombie when submerged."},
+        {"mob": "phantom", "hp": 20, "height": 0.5, "notes": "Flying insomnia undead; drops phantom_membrane."},
+        {"mob": "ender_dragon", "hp": 200, "height": 8.0, "notes": "End boss mob linked to End Crystals."},
+        {"mob": "piglin_brute", "hp": 50, "height": 1.95, "notes": "Bastion guardian immune to gold distractions."},
+        {"mob": "elder_guardian", "hp": 80, "height": 1.9975, "notes": "Ocean Monument miniboss; drops wet_sponge + prismarine."},
+    ],
+    "pale_garden_and_trial_blocks": {
+        "trial_spawner": {
+            "era": "java_1_21+ & bedrock_1_21",
+            "dsl": "Circuit.trial_spawner(x, y, z, state='active', ominous=False)",
+            "mechanics": "State machine (`inactive|waiting_for_players|active|waiting_for_reward_ejection|ejecting_reward|cooldown`); upgrades to ominous under Bad Omen (`rs.timeline.apply_ominous_bottle`).",
+        },
+        "vault": {
+            "era": "java_1_21+ & bedrock_1_21",
+            "dsl": "Circuit.vault(x, y, z, facing='north', state='active', ominous=False)",
+            "mechanics": "Per-player loot vault unlocked via `rs.timeline.interact_vault(tid, pos, player='p1', key_item='trial_key'|'ominous_trial_key')`.",
+        },
+        "creaking_heart": {
+            "era": "java_1_21_4+ & bedrock_1_21",
+            "dsl": "Circuit.creaking_heart(x, y, z, state='awake', axis='y')",
+            "mechanics": "1.21.4 Pale Garden block (`uprooted|dormant|awake`) outputting Comparator SS 1..15 inversely proportional to Creaking distance; generates `resin_clump` on adjacent Pale Oak Logs when linked Creaking is damaged.",
+        },
+        "pale_hanging_moss": {
+            "era": "java_1_21_4+ & bedrock_1_21",
+            "dsl": "Circuit.pale_hanging_moss(x, y, z, tip=False)",
+            "mechanics": "Hanging Pale Garden vine block with `tip=true|false` state.",
+        },
+        "eyeblossom": {
+            "era": "java_1_21_4+ & bedrock_1_21",
+            "dsl": "Circuit.eyeblossom(x, y, z, open=True)",
+            "mechanics": "Toggles between `open_eyeblossom` (night) and `closed_eyeblossom` (day), pulsing adjacent Observers.",
+        },
+        "resin_clump": {
+            "era": "java_1_21_4+ & bedrock_1_21",
+            "dsl": "Circuit.block(x, y, z, 'resin_clump', props={'north': 'true'})",
+            "mechanics": "Multiface waterloggable resin drop generated on Pale Oak Logs near an active Creaking Heart.",
+        },
+    },
     "redstone_storage_blocks": {
         "shelf": {
             "era": "java_26_1 (Java 1.21.9–26.1 The Copper Age)",
@@ -4123,6 +4308,35 @@ class _RsCircuitNs:
         ca = self._srv._resolve_circuit(circuit_a)
         cb = self._srv._resolve_circuit(circuit_b)
         return diff_bom(ca, cb)
+
+    def diff_patch(
+        self,
+        circuit_a: Any,
+        circuit_b: Any,
+        output_path: Optional[str] = None,
+        include_nbt: bool = True,
+        origin: Tuple[int, int, int] = (0, 0, 0),
+    ) -> Dict[str, Any]:
+        """Generate a minimal incremental `.mcfunction` diff patch (`setblock` only for +added, -removed air, ~modified)."""
+        ca = self._srv._resolve_circuit(circuit_a)
+        cb = self._srv._resolve_circuit(circuit_b)
+        ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+        patch_text = diff_mcfunction_patch(ca, cb, origin=(ox, oy, oz), include_nbt=bool(include_nbt))
+        cmd_lines = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(patch_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        return {
+            "patch": patch_text,
+            "command_count": len(cmd_lines),
+            "bytes": len(patch_text.encode("utf-8")),
+            "saved_to": saved_to,
+            "include_nbt": bool(include_nbt),
+            "origin": [ox, oy, oz],
+        }
 
     def _bounds_summary(self, circuit_dict: Dict[str, Any]) -> Tuple[int, Dict[str, List[int]]]:
         blocks = circuit_dict.get("blocks") or []
@@ -6681,6 +6895,39 @@ class _RsTimelineNs:
 
     def set_boat_input(self, timeline_id: int, entity_id: int, thrust: Sequence[float]) -> Dict[str, Any]:
         return self._srv.engine.timeline_set_boat_input(int(timeline_id), int(entity_id), thrust)
+
+    def interact_vault(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        player: str = "p1",
+        key_item: str = "trial_key",
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_vault(
+            int(timeline_id), pos, player=str(player), key_item=str(key_item)
+        )
+
+    def cure_villager(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        fast_ticks: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_cure_villager(
+            int(timeline_id), int(entity_id), fast_ticks=fast_ticks
+        )
+
+    def apply_ominous_bottle(self, timeline_id: int, amplifier: int = 0) -> Dict[str, Any]:
+        return self._srv.engine.timeline_apply_ominous_bottle(int(timeline_id), amplifier=int(amplifier))
+
+    def ring_bell(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_ring_bell(int(timeline_id), pos)
+
+    def reel_fishing_bobber(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_reel_fishing_bobber(int(timeline_id), int(entity_id))
+
+    def damage_mob(self, timeline_id: int, entity_id: int, amount: float = 1.0) -> Dict[str, Any]:
+        return self._srv.engine.timeline_damage_mob(int(timeline_id), int(entity_id), amount=float(amount))
 
     def causal_backtrace(
         self,

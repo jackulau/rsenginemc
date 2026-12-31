@@ -655,6 +655,44 @@ def from_minecraft_blockstate(name: str, props: Optional[Dict[str, str]] = None)
         blk = {"type": short, "level": _int_prop(props, "level", 0)}
     elif short == "bubble_column":
         blk = {"type": "bubble_column", "upward": not _bool_prop(props, "drag", False)}
+    # 1.21 Trial Chambers & 1.21.4 Pale Garden blocks
+    elif short == "creaking_heart":
+        ch_state = str(props.get("creaking_heart_state") or "").strip().lower()
+        if ch_state not in ("uprooted", "dormant", "awake"):
+            if "active" in props:
+                ch_state = "awake" if _bool_prop(props, "active", False) else "dormant"
+            else:
+                ch_state = "uprooted"
+        ch_axis = str(props.get("axis") or "y").strip().lower()
+        if ch_axis not in ("x", "y", "z"):
+            ch_axis = "y"
+        ch_props: Dict[str, str] = {"axis": ch_axis, "creaking_heart_state": ch_state}
+        if "natural" in props:
+            ch_props["natural"] = "true" if _bool_prop(props, "natural", False) else "false"
+        blk = {"type": "creaking_heart", "props": ch_props}
+    elif short == "pale_hanging_moss":
+        blk = {
+            "type": "pale_hanging_moss",
+            "props": {"tip": "true" if _bool_prop(props, "tip", False) else "false"},
+        }
+    elif short in ("open_eyeblossom", "closed_eyeblossom"):
+        blk = {"type": short}
+    elif short == "resin_clump":
+        rc_props = {
+            k: ("true" if _bool_prop(props, k, False) else "false")
+            for k in ("up", "down", "north", "south", "east", "west")
+            if k in props
+        }
+        blk = {"type": "resin_clump", "props": rc_props} if rc_props else {"type": "resin_clump"}
+    elif short == "trial_spawner":
+        ts_state = str(props.get("trial_spawner_state") or "waiting_for_players").strip().lower()
+        om_s = "true" if _bool_prop(props, "ominous", False) else "false"
+        blk = {"type": "trial_spawner", "props": {"ominous": om_s, "trial_spawner_state": ts_state}}
+    elif short == "vault":
+        v_state = str(props.get("vault_state") or "inactive").strip().lower()
+        om_s = "true" if _bool_prop(props, "ominous", False) else "false"
+        fac_v = str(props.get("facing") or "north").strip().lower()
+        blk = {"type": "vault", "props": {"facing": fac_v, "ominous": om_s, "vault_state": v_state}}
     # Universal lossless preservation for ALL 1,097+ Minecraft 1.21.4 blocks!
     elif short and all(ch.isalnum() or ch == "_" for ch in short):
         clean_props = {k: str(v) for k, v in props.items() if k != "waterlogged"}
@@ -727,7 +765,9 @@ _KNOWN_MOB_IDS = {
     "copper_golem", "blaze", "slime", "magma_cube", "shulker", "cat", "snow_golem",
     "zombified_piglin", "stray", "bee", "endermite", "frog", "guardian", "breeze",
     "silverfish", "hoglin", "zoglin", "drowned", "warden", "bogged", "creaking", "ghast",
-    "mooshroom",
+    "mooshroom", "pillager", "evoker", "vindicator", "cave_spider", "husk", "phantom",
+    "wither", "ender_dragon", "ravager", "vex", "piglin_brute", "elder_guardian",
+    "zombie_villager",
 }
 
 
@@ -947,6 +987,18 @@ _LEGACY_ENTITY_ID_MAP: Dict[str, str] = {
     "pigzombie": "zombified_piglin",
     "lavaslime": "magma_cube",
     "mushroomcow": "mooshroom",
+    "fireworks_rocket": "firework_rocket",
+    "wind_charge_projectile": "wind_charge",
+    "fishing_hook": "fishing_bobber",
+    "xp_bottle": "experience_bottle",
+    "thrownexpbottle": "experience_bottle",
+    "experience_orb": "xp_orb",
+    "xporb": "xp_orb",
+    "thrown_trident": "trident",
+    "frame": "item_frame",
+    "glow_frame": "glow_item_frame",
+    "villager_v2": "villager",
+    "zombie_villager_v2": "zombie_villager",
 }
 
 _DYE_COLORS_16: Tuple[str, ...] = (
@@ -1268,13 +1320,97 @@ def _parse_entity_nbt(
     elif short in ("tnt", "primed_tnt"):
         ent = {"type": "primed_tnt", "pos": pos, "vel": vel, "fuse": int(ent_nbt.get("fuse", ent_nbt.get("Fuse", 80)))}
     elif short == "falling_block":
-        bs = ent_nbt.get("BlockState") if isinstance(ent_nbt.get("BlockState"), dict) else {}
-        bname = _strip_ns(str(bs.get("Name", "sand")))
+        bs = ent_nbt.get("BlockState") if isinstance(ent_nbt.get("BlockState"), dict) else None
+        fb = ent_nbt.get("FallingBlock") if isinstance(ent_nbt.get("FallingBlock"), dict) else None
+        if bs is not None and bs.get("Name"):
+            bname = _strip_ns(str(bs["Name"]))
+        elif fb is not None and (fb.get("name") or fb.get("Name")):
+            bname = _strip_ns(str(fb.get("name") or fb.get("Name")))
+        else:
+            bname = "sand"
         ent = {"type": "falling_block", "pos": pos, "vel": vel, "block": bname}
-    elif short in ("arrow", "ender_pearl", "wind_charge", "trident", "egg", "snowball"):
+    elif short == "xp_orb":
+        ent = {"type": "xp_orb", "pos": pos, "vel": vel}
+        raw_xp = ent_nbt.get("Value")
+        if raw_xp is None:
+            raw_xp = ent_nbt.get("experience value")
+        if raw_xp is None:
+            raw_xp = ent_nbt.get("value")
+        if raw_xp is not None:
+            ent["value"] = int(raw_xp)
+    elif short in ("potion", "splash_potion", "lingering_potion"):
+        item_tag = ent_nbt.get("Item") if isinstance(ent_nbt.get("Item"), dict) else {}
+        raw_item_id = _strip_ns(str(item_tag.get("id") or item_tag.get("Name") or "")).lower()
+        if short == "lingering_potion" or "lingering" in raw_item_id:
+            pot_etype = "lingering_potion"
+        else:
+            pot_etype = "splash_potion"
+        pot_val: Optional[str] = None
+        comps_p = item_tag.get("components") if isinstance(item_tag.get("components"), dict) else None
+        if comps_p is not None:
+            pc = comps_p.get("minecraft:potion_contents") or comps_p.get("potion_contents")
+            if isinstance(pc, dict) and pc.get("potion") is not None:
+                pot_val = _strip_ns(str(pc["potion"])).lower()
+        if pot_val is None and isinstance(item_tag.get("tag"), dict):
+            itag = item_tag["tag"]
+            if itag.get("Potion") is not None:
+                pot_val = _strip_ns(str(itag["Potion"])).lower()
+            elif itag.get("potion") is not None:
+                pot_val = _strip_ns(str(itag["potion"])).lower()
+        if pot_val is None:
+            raw_p = ent_nbt.get("Potion") if ent_nbt.get("Potion") is not None else ent_nbt.get("potion")
+            if raw_p is not None and str(raw_p).strip():
+                pot_val = _strip_ns(str(raw_p)).lower()
+        ent = {"type": pot_etype, "pos": pos, "vel": vel}
+        if pot_val:
+            ent["potion"] = pot_val
+        if rot is not None:
+            ent["rotation"] = rot
+    elif short == "firework_rocket":
+        ent = {"type": "firework_rocket", "pos": pos, "vel": vel}
+        if "Life" in ent_nbt:
+            ent["life"] = int(ent_nbt["Life"])
+        if "LifeTime" in ent_nbt:
+            ent["lifetime"] = int(ent_nbt["LifeTime"])
+        if "ShotAtAngle" in ent_nbt:
+            ent["shot_at_angle"] = bool(ent_nbt["ShotAtAngle"])
+        fw_item = ent_nbt.get("FireworksItem") if isinstance(ent_nbt.get("FireworksItem"), dict) else (
+            ent_nbt.get("Item") if isinstance(ent_nbt.get("Item"), dict) else None
+        )
+        fd_val: Optional[int] = None
+        if isinstance(fw_item, dict):
+            fw_comps = fw_item.get("components") if isinstance(fw_item.get("components"), dict) else None
+            if fw_comps is not None:
+                fw_c = fw_comps.get("minecraft:fireworks") or fw_comps.get("fireworks")
+                if isinstance(fw_c, dict) and "flight_duration" in fw_c:
+                    fd_val = int(fw_c["flight_duration"])
+            if fd_val is None and isinstance(fw_item.get("tag"), dict):
+                fw_tag = fw_item["tag"].get("Fireworks")
+                if isinstance(fw_tag, dict) and "Flight" in fw_tag:
+                    fd_val = int(fw_tag["Flight"])
+        if fd_val is None and "Flight" in ent_nbt:
+            fd_val = int(ent_nbt["Flight"])
+        if fd_val is not None:
+            ent["flight_duration"] = fd_val
+        if rot is not None:
+            ent["rotation"] = rot
+    elif short in ("wither_skull", "wither_skull_dangerous"):
+        ent = {"type": "wither_skull", "pos": pos, "vel": vel}
+        if (
+            short == "wither_skull_dangerous"
+            or ent_nbt.get("dangerous")
+            or ent_nbt.get("charged")
+            or ent_nbt.get("Charged")
+        ):
+            ent["charged"] = True
+        if rot is not None:
+            ent["rotation"] = rot
+    elif short in ("arrow", "ender_pearl", "wind_charge", "trident", "egg", "snowball", "fishing_bobber", "experience_bottle"):
         ent = {"type": short, "pos": pos, "vel": vel}
         if "inGround" in ent_nbt:
             ent["stuck"] = bool(ent_nbt["inGround"])
+        if rot is not None:
+            ent["rotation"] = rot
     elif short == "boat" or short.endswith("_boat") or short == "chest_boat" or short.endswith("_chest_boat"):
         is_chest = "chest_boat" in short
         wood = str(ent_nbt.get("Type") or "").strip().lower()
@@ -1293,6 +1429,8 @@ def _parse_entity_nbt(
         if "Health" in ent_nbt:
             ent["health"] = float(ent_nbt["Health"])
         if ent_nbt.get("Sheared"):
+            ent["sheared"] = True
+        if short == "snow_golem" and "Pumpkin" in ent_nbt and not bool(ent_nbt["Pumpkin"]):
             ent["sheared"] = True
         if "Age" in ent_nbt and int(ent_nbt["Age"]) < 0:
             ent["baby"] = True
@@ -1354,14 +1492,19 @@ def _parse_entity_nbt(
                 ent["variant"] = _strip_ns(str(ent_nbt["Type"])).lower()
             elif "Variant" in ent_nbt:
                 ent["variant"] = "brown" if int(ent_nbt["Variant"]) == 1 else "red"
-        elif short == "villager":
+        elif short in ("villager", "zombie_villager"):
             vd = ent_nbt.get("VillagerData")
             if isinstance(vd, dict):
-                ent["villager_data"] = {
+                vd_norm = {
                     "profession": _strip_ns(str(vd.get("profession") or "none")).lower(),
                     "level": int(vd.get("level", 1)),
                     "type": _strip_ns(str(vd.get("type") or "plains")).lower(),
                 }
+                ent["villager_data"] = vd_norm
+                if short == "zombie_villager":
+                    ent["profession"] = vd_norm["profession"]
+            if short == "zombie_villager" and "ConversionTime" in ent_nbt and int(ent_nbt["ConversionTime"]) >= 0:
+                ent["conversion_time"] = int(ent_nbt["ConversionTime"])
         elif short == "copper_golem":
             ox_raw = ent_nbt.get("weather_state")
             if ox_raw is None:
@@ -1432,6 +1575,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         mc_id = f"minecraft:{mob_name}"
     elif etype == "primed_tnt":
         mc_id = "minecraft:tnt"
+    elif etype == "xp_orb":
+        mc_id = "minecraft:experience_orb"
     elif etype in ("boat", "chest_boat"):
         wood = str(ent.get("wood") or "oak").lower()
         mc_id = f"minecraft:{wood}_{etype}"
@@ -1521,12 +1666,52 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         if ":" not in bname:
             bname = f"minecraft:{bname}"
         comp["BlockState"] = {"Name": nbt_str(bname)}
+    elif etype == "xp_orb":
+        comp["Value"] = nbt_short(int(ent.get("value", 5)))
+    elif etype in ("splash_potion", "lingering_potion"):
+        pot_name = str(ent.get("potion") or "water").strip().lower()
+        if ":" not in pot_name:
+            pot_name = f"minecraft:{pot_name}"
+        comp["Item"] = {
+            "id": nbt_str(f"minecraft:{etype}"),
+            "count": nbt_int(1),
+            "components": {
+                "minecraft:potion_contents": {
+                    "potion": nbt_str(pot_name),
+                }
+            },
+        }
+    elif etype == "firework_rocket":
+        if ent.get("life") is not None:
+            comp["Life"] = nbt_int(int(ent["life"]))
+        if ent.get("lifetime") is not None:
+            comp["LifeTime"] = nbt_int(int(ent["lifetime"]))
+        if "shot_at_angle" in ent:
+            comp["ShotAtAngle"] = nbt_byte(1 if ent["shot_at_angle"] else 0)
+        fd = int(ent.get("flight_duration", 1))
+        comp["FireworksItem"] = {
+            "id": nbt_str("minecraft:firework_rocket"),
+            "count": nbt_int(1),
+            "components": {
+                "minecraft:fireworks": {
+                    "flight_duration": nbt_byte(fd),
+                }
+            },
+        }
+    elif etype == "wither_skull":
+        if ent.get("charged"):
+            comp["dangerous"] = nbt_byte(1)
     elif etype == "mob":
         mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
             comp["Health"] = nbt_float(float(ent["health"]))
         if ent.get("sheared"):
-            comp["Sheared"] = nbt_byte(1)
+            if mob_name == "snow_golem":
+                comp["Pumpkin"] = nbt_byte(0)
+            else:
+                comp["Sheared"] = nbt_byte(1)
+        elif mob_name == "snow_golem" and "sheared" in ent:
+            comp["Pumpkin"] = nbt_byte(1)
         if ent.get("baby"):
             comp["Age"] = nbt_int(-24000)
         main_raw = ent.get("held_item")
@@ -1569,7 +1754,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             m_var = ent.get("variant") or ent.get("mooshroom_type")
             if m_var is not None and str(m_var).strip():
                 comp["Type"] = nbt_str(_strip_ns(str(m_var)).lower())
-        elif mob_name == "villager":
+        elif mob_name in ("villager", "zombie_villager"):
             vd = ent.get("villager_data") if isinstance(ent.get("villager_data"), dict) else None
             if vd is not None or any(k in ent for k in ("profession", "level", "villager_type")):
                 prof = str((vd or {}).get("profession") or ent.get("profession") or "none").strip().lower()
@@ -1584,6 +1769,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                     "level": nbt_int(vlvl),
                     "type": nbt_str(vtype),
                 }
+            if mob_name == "zombie_villager" and ent.get("conversion_time") is not None:
+                comp["ConversionTime"] = nbt_int(int(ent["conversion_time"]))
         elif mob_name == "copper_golem":
             if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
                 comp["weather_state"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
@@ -1596,7 +1783,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 if ":" not in fv:
                     fv = f"minecraft:{fv}"
                 comp["variant"] = nbt_str(fv)
-    elif etype in ("arrow", "trident") and ent.get("stuck"):
+    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber") and ent.get("stuck"):
         comp["inGround"] = nbt_byte(1)
 
     # Common entity metadata
@@ -1770,6 +1957,17 @@ def _is_brewing_stand_block(blk: Dict[str, Any]) -> bool:
     if t == "brewing_stand":
         return True
     return t == "container" and str(blk.get("kind") or "").strip().lower() == "brewing_stand"
+
+
+def _is_furnace_block(blk: Dict[str, Any]) -> bool:
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else None
+    raw_mc = str(blk.get("_mc_id") or (props.get("_mc_id") if props else None) or "").strip().lower()
+    if _strip_ns(raw_mc) in ("furnace", "blast_furnace", "smoker"):
+        return True
+    t = str(blk.get("type") or "").strip().lower()
+    if t in ("furnace", "blast_furnace", "smoker"):
+        return True
+    return t == "container" and str(blk.get("kind") or "").strip().lower() in ("furnace", "blast_furnace", "smoker")
 
 
 def _is_chiseled_bookshelf_block(blk: Dict[str, Any]) -> bool:
@@ -2322,6 +2520,14 @@ def _build_tile_entity_nbt(inv: Optional[Dict[str, Any]], blk: Dict[str, Any], r
         props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
         last_s = blk.get("last_interacted_slot", props.get("last_interacted_slot", -1))
         te["last_interacted_slot"] = nbt_int(int(last_s if last_s is not None else -1))
+    elif te_id in ("minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker") or _is_furnace_block(blk):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        burn_t = blk.get("burn_time", props.get("burn_time"))
+        cook_t = blk.get("cook_time", props.get("cook_time"))
+        if burn_t is not None:
+            te["BurnTime"] = nbt_short(int(burn_t))
+        if cook_t is not None:
+            te["CookTime"] = nbt_short(int(cook_t))
     return te
 
 
@@ -2452,6 +2658,24 @@ def _collect_block_entities_nbt(
                 if synth is not None:
                     eff_inv = {**(eff_inv or {}), **synth}
             if (eff_inv is not None and eff_inv.get("slots")) or disabled:
+                collected.append((rel, _build_tile_entity_nbt(eff_inv, blk, rx, ry, rz)))
+            continue
+
+        # 8b. Furnace / Blast Furnace / Smoker (Items / BurnTime / CookTime)
+        if _is_furnace_block(blk):
+            props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+            has_fmeta = (
+                blk.get("burn_time") is not None
+                or blk.get("cook_time") is not None
+                or props.get("burn_time") is not None
+                or props.get("cook_time") is not None
+            )
+            eff_inv = inv
+            if eff_inv is None or not (eff_inv.get("slots")):
+                synth = _synthesize_shorthand_inventory(blk)
+                if synth is not None:
+                    eff_inv = {**(eff_inv or {}), **synth}
+            if (eff_inv is not None and eff_inv.get("slots")) or has_fmeta:
                 collected.append((rel, _build_tile_entity_nbt(eff_inv, blk, rx, ry, rz)))
             continue
 
@@ -2699,6 +2923,17 @@ def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Opti
         if "Fuel" in te:
             blk["fuel"] = int(te["Fuel"])
 
+    # 6b. Furnace / Blast Furnace / Smoker metadata (BurnTime + CookTime)
+    if _is_furnace_block(blk):
+        if "BurnTime" in te:
+            blk["burn_time"] = int(te["BurnTime"])
+        elif "lit_time_remaining" in te:
+            blk["burn_time"] = int(te["lit_time_remaining"])
+        if "CookTime" in te:
+            blk["cook_time"] = int(te["CookTime"])
+        elif "cooking_time_spent" in te:
+            blk["cook_time"] = int(te["cooking_time_spent"])
+
     # 7. Chiseled Bookshelf metadata (last_interacted_slot)
     is_bookshelf = _is_chiseled_bookshelf_block(blk)
     if is_bookshelf and "last_interacted_slot" in te:
@@ -2834,6 +3069,10 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
     inventories_by_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     waterlogged_set: set = set()
     entities: List[Dict[str, Any]] = []
+    pending_block_ticks_raw: List[Dict[str, Any]] = []
+    pending_fluid_ticks_raw: List[Dict[str, Any]] = []
+    seen_block_ticks: set = set()
+    seen_fluid_ticks: set = set()
     region_origins: List[Tuple[int, int, int]] = []
     region_meta: List[Tuple[str, int, int, int, int, int, int]] = []
 
@@ -2957,6 +3196,51 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
             if parsed_ent is not None:
                 entities.append(parsed_ent)
 
+        # Parse PendingBlockTicks & PendingFluidTicks (world-offset normalized by region origin, deduplicated)
+        for pt in reg.get("PendingBlockTicks", []) or []:
+            if not isinstance(pt, dict):
+                continue
+            tx, ty, tz = _resolve_te_pos(int(pt.get("x", 0)), int(pt.get("y", 0)), int(pt.get("z", 0)))
+            raw_blk = str(pt.get("Block") or pt.get("block") or pt.get("i") or "").strip()
+            blk_name = raw_blk[10:] if raw_blk.startswith("minecraft:") else raw_blk
+            t_val = int(pt.get("Time", pt.get("time", 0)))
+            p_val = int(pt.get("Priority", pt.get("priority", 0)))
+            st_val = int(pt.get("SubTick", pt.get("sub_tick", 0)))
+            dedup_key = ((tx, ty, tz), t_val, p_val, blk_name)
+            if dedup_key not in seen_block_ticks:
+                seen_block_ticks.add(dedup_key)
+                pending_block_ticks_raw.append(
+                    {
+                        "block": blk_name,
+                        "pos": [tx, ty, tz],
+                        "time": t_val,
+                        "priority": p_val,
+                        "sub_tick": st_val,
+                    }
+                )
+
+        for pt in reg.get("PendingFluidTicks", []) or []:
+            if not isinstance(pt, dict):
+                continue
+            tx, ty, tz = _resolve_te_pos(int(pt.get("x", 0)), int(pt.get("y", 0)), int(pt.get("z", 0)))
+            raw_fl = str(pt.get("Fluid") or pt.get("fluid") or pt.get("i") or "").strip()
+            fl_name = raw_fl[10:] if raw_fl.startswith("minecraft:") else raw_fl
+            t_val = int(pt.get("Time", pt.get("time", 0)))
+            p_val = int(pt.get("Priority", pt.get("priority", 0)))
+            st_val = int(pt.get("SubTick", pt.get("sub_tick", 0)))
+            dedup_key = ((tx, ty, tz), t_val, p_val, fl_name)
+            if dedup_key not in seen_fluid_ticks:
+                seen_fluid_ticks.add(dedup_key)
+                pending_fluid_ticks_raw.append(
+                    {
+                        "fluid": fl_name,
+                        "pos": [tx, ty, tz],
+                        "time": t_val,
+                        "priority": p_val,
+                        "sub_tick": st_val,
+                    }
+                )
+
     # Normalize coordinates so min=(0, 0, 0) (handles entity-only / 0-block schematics safely)
     if block_map:
         min_x = min(k[0] for k in block_map)
@@ -2986,6 +3270,20 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         _shift_entity_pos_recursive(ent, -float(min_x), -float(min_y), -float(min_z))
         for ent in entities
     ]
+    norm_block_ticks: List[Dict[str, Any]] = [
+        {
+            **pt,
+            "pos": [int(pt["pos"][0]) - min_x, int(pt["pos"][1]) - min_y, int(pt["pos"][2]) - min_z],
+        }
+        for pt in pending_block_ticks_raw
+    ]
+    norm_fluid_ticks: List[Dict[str, Any]] = [
+        {
+            **pt,
+            "pos": [int(pt["pos"][0]) - min_x, int(pt["pos"][1]) - min_y, int(pt["pos"][2]) - min_z],
+        }
+        for pt in pending_fluid_ticks_raw
+    ]
 
     inputs, outputs = _auto_detect_ports(blocks)
     out: Dict[str, Any] = {
@@ -3000,6 +3298,10 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         out["waterlogged"] = norm_wl
     if norm_ents:
         out["entities"] = norm_ents
+    if norm_block_ticks:
+        out["pending_block_ticks"] = norm_block_ticks
+    if norm_fluid_ticks:
+        out["pending_fluid_ticks"] = norm_fluid_ticks
     if len(region_meta) > 1:
         out["regions"] = [
             {
@@ -3084,6 +3386,47 @@ def _pack_single_litematic_region(
         if isinstance(ent, dict)
     ]
 
+    def _pack_pending_ticks(raw_list: Any, id_key: str, nbt_id_key: str) -> List[Dict[str, Any]]:
+        packed: List[Dict[str, Any]] = []
+        seen_t: set = set()
+        for pt in raw_list or []:
+            if not isinstance(pt, dict):
+                continue
+            pos_raw = pt.get("pos")
+            if isinstance(pos_raw, (list, tuple)) and len(pos_raw) >= 3:
+                tx, ty, tz = int(pos_raw[0]), int(pos_raw[1]), int(pos_raw[2])
+            elif all(k in pt for k in ("x", "y", "z")):
+                tx, ty, tz = int(pt["x"]), int(pt["y"]), int(pt["z"])
+            else:
+                continue
+            if not (ox <= tx < ox + sx and oy <= ty < oy + sy and oz <= tz < oz + sz):
+                continue
+            lx, ly, lz = tx - ox, ty - oy, tz - oz
+            raw_id = str(pt.get(id_key) or pt.get(nbt_id_key) or pt.get("i") or "").strip()
+            mc_id_t = raw_id if (":" in raw_id or not raw_id) else f"minecraft:{raw_id}"
+            t_val = int(pt.get("time", pt.get("Time", 0)))
+            p_val = int(pt.get("priority", pt.get("Priority", 0)))
+            st_val = int(pt.get("sub_tick", pt.get("SubTick", 0)))
+            dkey = ((lx, ly, lz), t_val, p_val, mc_id_t)
+            if dkey in seen_t:
+                continue
+            seen_t.add(dkey)
+            packed.append(
+                {
+                    nbt_id_key: nbt_str(mc_id_t),
+                    "Priority": nbt_int(p_val),
+                    "SubTick": nbt_long(st_val),
+                    "Time": nbt_int(t_val),
+                    "x": nbt_int(lx),
+                    "y": nbt_int(ly),
+                    "z": nbt_int(lz),
+                }
+            )
+        return packed
+
+    nbt_block_ticks = _pack_pending_ticks(circuit.get("pending_block_ticks"), "block", "Block")
+    nbt_fluid_ticks = _pack_pending_ticks(circuit.get("pending_fluid_ticks"), "fluid", "Fluid")
+
     reg_nbt: Dict[str, Any] = {
         "Position": {"x": nbt_int(rel_pos[0]), "y": nbt_int(rel_pos[1]), "z": nbt_int(rel_pos[2])},
         "Size": {"x": nbt_int(sx), "y": nbt_int(sy), "z": nbt_int(sz)},
@@ -3091,8 +3434,8 @@ def _pack_single_litematic_region(
         "BlockStates": nbt_long_array(packed_longs),
         "TileEntities": nbt_list(TAG_COMPOUND, tile_entities),
         "Entities": nbt_list(TAG_COMPOUND, nbt_entities),
-        "PendingBlockTicks": nbt_list(TAG_COMPOUND, []),
-        "PendingFluidTicks": nbt_list(TAG_COMPOUND, []),
+        "PendingBlockTicks": nbt_list(TAG_COMPOUND, nbt_block_ticks),
+        "PendingFluidTicks": nbt_list(TAG_COMPOUND, nbt_fluid_ticks),
     }
     return reg_nbt, total_non_air
 
@@ -4031,7 +4374,24 @@ _BEDROCK_TE_ID_FROM_JAVA: Dict[str, str] = {
     "minecraft:banner": "Banner",
     "minecraft:beacon": "Beacon",
     "minecraft:command_block": "CommandBlock",
+    "minecraft:copper_chest": "CopperChest",
+    "minecraft:shelf": "Shelf",
+    "minecraft:trial_spawner": "TrialSpawner",
+    "minecraft:vault": "Vault",
 }
+
+_BEDROCK_TRIAL_SPAWNER_STATES: Tuple[str, ...] = (
+    "inactive",
+    "waiting_for_players",
+    "active",
+    "waiting_for_reward_ejection",
+    "ejecting_reward",
+    "cooldown",
+)
+_BEDROCK_TRIAL_SPAWNER_STATE_TO_INT: Dict[str, int] = {s: i for i, s in enumerate(_BEDROCK_TRIAL_SPAWNER_STATES)}
+_BEDROCK_MULTIFACE_FACES: Tuple[str, ...] = ("down", "up", "south", "west", "north", "east")
+_BEDROCK_SHELF_CHAIN_FROM_INT: Dict[int, str] = {0: "unconnected", 1: "right", 2: "center", 3: "left"}
+_BEDROCK_SHELF_CHAIN_TO_INT: Dict[str, int] = {v: k for k, v in _BEDROCK_SHELF_CHAIN_FROM_INT.items()}
 
 
 def _bedrock_bool(val: Any, default: bool = False) -> bool:
@@ -4357,6 +4717,73 @@ def _from_bedrock_blockstate(name: str, states: Optional[Dict[str, Any]] = None)
                 "conditional": "true" if _bedrock_bool(states.get("conditional_bit"), False) else "false",
             },
         )
+    # 1.21 Trial Spawner & Vault
+    if short == "trial_spawner":
+        raw_ts = states.get("trial_spawner_state", 1)
+        if isinstance(raw_ts, int) and not isinstance(raw_ts, bool):
+            ts_str = _BEDROCK_TRIAL_SPAWNER_STATES[raw_ts] if 0 <= raw_ts < len(_BEDROCK_TRIAL_SPAWNER_STATES) else "waiting_for_players"
+        else:
+            ts_str = str(raw_ts or "waiting_for_players").strip().lower()
+        om_s = "true" if _bedrock_bool(states.get("ominous"), False) else "false"
+        return from_minecraft_blockstate("trial_spawner", {"trial_spawner_state": ts_str, "ominous": om_s})
+    if short == "vault":
+        v_str = str(states.get("vault_state") or "inactive").strip().lower()
+        om_s = "true" if _bedrock_bool(states.get("ominous"), False) else "false"
+        fac_v = _bedrock_cardinal(states, default="north")
+        return from_minecraft_blockstate("vault", {"facing": fac_v, "ominous": om_s, "vault_state": v_str})
+    # 1.21.4 Pale Garden blocks
+    if short == "creaking_heart":
+        ax = str(states.get("pillar_axis") or states.get("axis") or "y").strip().lower()
+        ch_st = str(states.get("creaking_heart_state") or "").strip().lower()
+        if ch_st not in ("uprooted", "dormant", "awake"):
+            ch_st = "awake" if _bedrock_bool(states.get("active"), False) else "uprooted"
+        ch_p: Dict[str, str] = {"axis": ax if ax in ("x", "y", "z") else "y", "creaking_heart_state": ch_st}
+        if "natural" in states:
+            ch_p["natural"] = "true" if _bedrock_bool(states.get("natural"), False) else "false"
+        return from_minecraft_blockstate("creaking_heart", ch_p)
+    if short == "pale_hanging_moss":
+        return from_minecraft_blockstate("pale_hanging_moss", {"tip": "true" if _bedrock_bool(states.get("tip"), False) else "false"})
+    if short in ("open_eyeblossom", "closed_eyeblossom"):
+        return from_minecraft_blockstate(short)
+    if short == "resin_clump":
+        bits = int(states.get("multi_face_direction_bits", 0))
+        rc_p: Dict[str, str] = {}
+        for b_i, fname in enumerate(_BEDROCK_MULTIFACE_FACES):
+            if (bits >> b_i) & 1:
+                rc_p[fname] = "true"
+        return from_minecraft_blockstate("resin_clump", rc_p)
+    # Copper Chest & Shelf (1.21.9-26.1 Copper Age)
+    if short == "copper_chest" or short.endswith("_copper_chest"):
+        return from_minecraft_blockstate(short, {"facing": _bedrock_cardinal(states, default="north"), "type": "single"})
+    if short == "shelf" or short.endswith("_shelf"):
+        sh_p: Dict[str, str] = {"facing": _bedrock_cardinal(states, default="north")}
+        if "powered_bit" in states:
+            sh_p["powered"] = "true" if _bedrock_bool(states.get("powered_bit"), False) else "false"
+        if "powered_shelf_type" in states:
+            sh_p["side_chain"] = _BEDROCK_SHELF_CHAIN_FROM_INT.get(int(states["powered_shelf_type"]), "unconnected")
+        elif "side_chain" in states:
+            sh_p["side_chain"] = str(states["side_chain"]).strip().lower()
+        return from_minecraft_blockstate(short, sh_p)
+    # Brewing Stand, Decorated Pot & Beehive / Bee Nest
+    if short == "brewing_stand":
+        return from_minecraft_blockstate(
+            "brewing_stand",
+            {
+                "has_bottle_0": "true" if _bedrock_bool(states.get("brewing_stand_slot_a_bit"), False) else "false",
+                "has_bottle_1": "true" if _bedrock_bool(states.get("brewing_stand_slot_b_bit"), False) else "false",
+                "has_bottle_2": "true" if _bedrock_bool(states.get("brewing_stand_slot_c_bit"), False) else "false",
+            },
+        )
+    if short == "decorated_pot":
+        return from_minecraft_blockstate("decorated_pot", {"facing": _bedrock_cardinal(states, default="north")})
+    if short in ("beehive", "bee_nest"):
+        bh_p: Dict[str, str] = {"facing": _bedrock_cardinal(states, default="north")}
+        if "honey_level" in states:
+            bh_p["honey_level"] = str(max(0, min(5, int(states["honey_level"]))))
+        blk_bh = from_minecraft_blockstate(short, bh_p)
+        if blk_bh is not None and "honey_level" in states:
+            blk_bh["honey_level"] = max(0, min(5, int(states["honey_level"])))
+        return blk_bh
 
     # Generic fallback: convert states cleanly to strings
     clean_props: Dict[str, str] = {}
@@ -4619,6 +5046,64 @@ def _to_bedrock_blockstate(blk: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
             "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac_cb, 2)),
             "conditional_bit": nbt_byte(1 if cond_cb else 0),
         }
+    if short == "trial_spawner":
+        ts_st = str(props.get("trial_spawner_state", "waiting_for_players")).strip().lower()
+        return "minecraft:trial_spawner", {
+            "trial_spawner_state": nbt_int(_BEDROCK_TRIAL_SPAWNER_STATE_TO_INT.get(ts_st, 1)),
+            "ominous": nbt_byte(1 if _bool_prop(props, "ominous", False) else 0),
+        }
+    if short == "vault":
+        return "minecraft:vault", {
+            "minecraft:cardinal_direction": nbt_str(props.get("facing", "north")),
+            "vault_state": nbt_str(str(props.get("vault_state", "inactive")).strip().lower()),
+            "ominous": nbt_byte(1 if _bool_prop(props, "ominous", False) else 0),
+        }
+    if short == "creaking_heart":
+        ch_st = str(props.get("creaking_heart_state", "uprooted")).strip().lower()
+        ch_out: Dict[str, Any] = {
+            "pillar_axis": nbt_str(str(props.get("axis", "y")).strip().lower()),
+            "creaking_heart_state": nbt_str(ch_st if ch_st in ("uprooted", "dormant", "awake") else "uprooted"),
+        }
+        if "natural" in props:
+            ch_out["natural"] = nbt_byte(1 if _bool_prop(props, "natural", False) else 0)
+        return "minecraft:creaking_heart", ch_out
+    if short == "pale_hanging_moss":
+        return "minecraft:pale_hanging_moss", {"tip": nbt_byte(1 if _bool_prop(props, "tip", False) else 0)}
+    if short in ("open_eyeblossom", "closed_eyeblossom"):
+        return f"minecraft:{short}", {}
+    if short == "resin_clump":
+        bits = 0
+        for b_i, fname in enumerate(_BEDROCK_MULTIFACE_FACES):
+            if _bool_prop(props, fname, False):
+                bits |= 1 << b_i
+        return "minecraft:resin_clump", {"multi_face_direction_bits": nbt_int(bits)}
+    if short == "copper_chest" or short.endswith("_copper_chest"):
+        return f"minecraft:{short}", {"minecraft:cardinal_direction": nbt_str(props.get("facing", "north"))}
+    if short == "shelf" or short.endswith("_shelf"):
+        st_sh: Dict[str, Any] = {"minecraft:cardinal_direction": nbt_str(props.get("facing", "north"))}
+        if "powered" in props:
+            st_sh["powered_bit"] = nbt_byte(1 if _bool_prop(props, "powered", False) else 0)
+        if "side_chain" in props:
+            st_sh["powered_shelf_type"] = nbt_int(
+                _BEDROCK_SHELF_CHAIN_TO_INT.get(str(props["side_chain"]).strip().lower(), 0)
+            )
+        return f"minecraft:{short}", st_sh
+    if short == "brewing_stand":
+        return "minecraft:brewing_stand", {
+            "brewing_stand_slot_a_bit": nbt_byte(1 if _bool_prop(props, "has_bottle_0", False) else 0),
+            "brewing_stand_slot_b_bit": nbt_byte(1 if _bool_prop(props, "has_bottle_1", False) else 0),
+            "brewing_stand_slot_c_bit": nbt_byte(1 if _bool_prop(props, "has_bottle_2", False) else 0),
+        }
+    if short == "decorated_pot":
+        return "minecraft:decorated_pot", {
+            "direction": nbt_int(_BEDROCK_DIR_TO_INT.get(props.get("facing", "north"), 2))
+        }
+    if short in ("beehive", "bee_nest"):
+        hl = max(0, min(5, _int_prop(props, "honey_level", int(blk.get("honey_level", 0) or 0))))
+        return f"minecraft:{short}", {
+            "direction": nbt_int(_BEDROCK_DIR_TO_INT.get(props.get("facing", "north"), 2)),
+            "honey_level": nbt_int(hl),
+        }
 
     # Generic state preservation
     out_states: Dict[str, Any] = {}
@@ -4777,6 +5262,56 @@ def _build_bedrock_be_nbt(
         be["TrackOutput"] = nbt_byte(1 if track_v else 0)
         be["powered"] = nbt_byte(1 if pow_v else 0)
         return be
+    if _is_decorated_pot_block(blk):
+        sherds = blk.get("sherds")
+        if isinstance(sherds, (list, tuple)) and sherds:
+            norm_sh = [s if ":" in str(s) else f"minecraft:{str(s)}" for s in list(sherds)[:4]]
+            while len(norm_sh) < 4:
+                norm_sh.append("minecraft:brick")
+            be["sherds"] = nbt_list(TAG_STRING, [nbt_str(s) for s in norm_sh])
+        item_st = None
+        if isinstance(inv, dict) and inv.get("slots"):
+            item_st = inv["slots"][0]
+        elif isinstance(blk.get("item"), dict):
+            item_st = blk["item"]
+        if isinstance(item_st, dict) and item_st.get("item"):
+            be["item"] = _serialize_bedrock_item_nbt(item_st, slot_num=None)
+        return be
+    if _is_beehive_block(blk):
+        raw_bees = blk.get("bees")
+        occ_list: List[Dict[str, Any]] = []
+        if isinstance(raw_bees, int) and not isinstance(raw_bees, bool):
+            for _ in range(max(0, min(3, raw_bees))):
+                occ_list.append(
+                    {
+                        "ActorIdentifier": nbt_str("minecraft:bee<>"),
+                        "SaveData": {"identifier": nbt_str("minecraft:bee")},
+                        "TicksLeftToStay": nbt_int(600),
+                        "MinOccupationTicks": nbt_int(600),
+                    }
+                )
+        elif isinstance(raw_bees, list):
+            for b_ent in raw_bees:
+                if not isinstance(b_ent, dict):
+                    continue
+                ed_raw = b_ent.get("entity_data") if isinstance(b_ent.get("entity_data"), dict) else {}
+                aid = str(ed_raw.get("id") or "minecraft:bee")
+                min_t = int(b_ent.get("min_ticks_in_hive", 600))
+                in_t = int(b_ent.get("ticks_in_hive", 0))
+                left_t = max(0, min_t - in_t)
+                save_data: Dict[str, Any] = {"identifier": nbt_str(aid)}
+                if ed_raw.get("HasNectar") is not None:
+                    save_data["HasNectar"] = nbt_byte(1 if ed_raw["HasNectar"] else 0)
+                occ_list.append(
+                    {
+                        "ActorIdentifier": nbt_str(f"{aid}<>" if "<" not in aid else aid),
+                        "SaveData": save_data,
+                        "TicksLeftToStay": nbt_int(left_t),
+                        "MinOccupationTicks": nbt_int(min_t),
+                    }
+                )
+        be["Occupants"] = nbt_list(TAG_COMPOUND, occ_list)
+        return be
 
     items_list: List[Dict[str, Any]] = []
     for s_idx, st in enumerate((inv or {}).get("slots", []) or []):
@@ -4787,6 +5322,25 @@ def _build_bedrock_be_nbt(
         disabled = _extract_disabled_slots(inv, blk)
         if disabled:
             be["disabled_slots"] = nbt_int_array(disabled)
+    elif _is_brewing_stand_block(blk):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        brew_t = int(blk.get("brew_time", props.get("brew_time", 0)) or 0)
+        fuel_v = int(blk.get("fuel", props.get("fuel", 0)) or 0)
+        be["CookTime"] = nbt_short(brew_t)
+        be["FuelAmount"] = nbt_short(fuel_v)
+        be["FuelTotal"] = nbt_short(20)
+    elif _is_furnace_block(blk):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        burn_t = blk.get("burn_time", props.get("burn_time"))
+        cook_t = blk.get("cook_time", props.get("cook_time"))
+        if burn_t is not None:
+            be["BurnTime"] = nbt_short(int(burn_t))
+        if cook_t is not None:
+            be["CookTime"] = nbt_short(int(cook_t))
+    elif _is_chiseled_bookshelf_block(blk):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        last_s = blk.get("last_interacted_slot", props.get("last_interacted_slot", -1))
+        be["LastInteractedSlot"] = nbt_int(int(last_s if last_s is not None else -1))
     return be
 
 
@@ -4839,6 +5393,38 @@ def _normalize_bedrock_be_for_extract(be_data: Dict[str, Any], blk: Dict[str, An
                     c_name = str(c_raw or "white").strip().lower()
                 conv_pats.append({"pattern": p_name, "color": c_name})
             te["patterns"] = conv_pats
+    elif _is_brewing_stand_block(blk):
+        if "BrewTime" not in te and "CookTime" in be_data:
+            te["BrewTime"] = int(be_data["CookTime"])
+        if "Fuel" not in te and "FuelAmount" in be_data:
+            te["Fuel"] = int(be_data["FuelAmount"])
+    elif _is_beehive_block(blk):
+        if "bees" not in te and "Bees" not in te and isinstance(be_data.get("Occupants"), list):
+            norm_occ: List[Dict[str, Any]] = []
+            for occ in be_data["Occupants"]:
+                if not isinstance(occ, dict):
+                    continue
+                sd = occ.get("SaveData") if isinstance(occ.get("SaveData"), dict) else {}
+                raw_aid = str(sd.get("identifier") or occ.get("ActorIdentifier") or "minecraft:bee")
+                if "<" in raw_aid:
+                    raw_aid = raw_aid.split("<", 1)[0]
+                ed_out: Dict[str, Any] = {"id": raw_aid}
+                if "HasNectar" in sd:
+                    ed_out["HasNectar"] = bool(sd["HasNectar"])
+                left_t = int(occ.get("TicksLeftToStay", 600))
+                min_t = int(occ.get("MinOccupationTicks", max(600, left_t)))
+                ticks_in = max(0, min_t - left_t)
+                norm_occ.append(
+                    {
+                        "entity_data": ed_out,
+                        "min_ticks_in_hive": min_t,
+                        "ticks_in_hive": ticks_in,
+                    }
+                )
+            te["bees"] = norm_occ
+    elif _is_chiseled_bookshelf_block(blk):
+        if "last_interacted_slot" not in te and "LastInteractedSlot" in be_data:
+            te["last_interacted_slot"] = int(be_data["LastInteractedSlot"])
     return te
 
 
@@ -4857,6 +5443,20 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
         ident = "minecraft:tnt"
     elif etype == "end_crystal":
         ident = "minecraft:ender_crystal"
+    elif etype == "xp_orb":
+        ident = "minecraft:xp_orb"
+    elif etype == "wind_charge":
+        ident = "minecraft:wind_charge_projectile"
+    elif etype == "trident":
+        ident = "minecraft:thrown_trident"
+    elif etype == "firework_rocket":
+        ident = "minecraft:fireworks_rocket"
+    elif etype == "fishing_bobber":
+        ident = "minecraft:fishing_hook"
+    elif etype == "experience_bottle":
+        ident = "minecraft:xp_bottle"
+    elif etype == "wither_skull":
+        ident = "minecraft:wither_skull_dangerous" if ent.get("charged") else "minecraft:wither_skull"
 
     rot_raw = ent.get("rotation")
     if isinstance(rot_raw, (list, tuple)) and len(rot_raw) >= 2:
@@ -4924,12 +5524,70 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             comp["Fuel"] = nbt_short(int(ent["fuel"]))
     elif etype == "primed_tnt":
         comp["Fuse"] = nbt_byte(min(127, max(0, int(ent.get("fuse", 80)))))
+    elif etype == "falling_block":
+        bname = str(ent.get("block") or "sand")
+        if ":" not in bname:
+            bname = f"minecraft:{bname}"
+        comp["FallingBlock"] = {
+            "name": nbt_str(bname),
+            "states": {},
+            "version": nbt_int(_BEDROCK_BLOCK_VERSION),
+        }
+    elif etype in ("item_frame", "glow_item_frame"):
+        facing = str(ent.get("facing") or "north").lower()
+        comp["Facing"] = nbt_byte(_ENTITY_FACING_TO_BYTE.get(facing, 2))
+        rot_idx = int(rot_raw) % 8 if isinstance(rot_raw, int) else 0
+        comp["ItemRotation"] = nbt_byte(rot_idx)
+        if ent.get("has_item", True):
+            comp["Item"] = _serialize_bedrock_item_nbt(
+                {"item": str(ent.get("item") or "arrow"), "count": 1},
+                slot_num=None,
+            )
+    elif etype == "xp_orb":
+        xp_v = int(ent.get("value", 5))
+        comp["experience value"] = nbt_int(xp_v)
+        comp["Value"] = nbt_short(xp_v)
+    elif etype in ("splash_potion", "lingering_potion"):
+        pot_name = str(ent.get("potion") or "water").strip().lower()
+        if ":" not in pot_name:
+            pot_name = f"minecraft:{pot_name}"
+        comp["Potion"] = nbt_str(pot_name)
+        comp["Item"] = {
+            "Name": nbt_str(f"minecraft:{etype}"),
+            "Count": nbt_byte(1),
+            "Damage": nbt_short(0),
+            "tag": {"Potion": nbt_str(pot_name)},
+        }
+    elif etype == "firework_rocket":
+        if ent.get("life") is not None:
+            comp["Life"] = nbt_int(int(ent["life"]))
+        if ent.get("lifetime") is not None:
+            comp["LifeTime"] = nbt_int(int(ent["lifetime"]))
+        if "shot_at_angle" in ent:
+            comp["ShotAtAngle"] = nbt_byte(1 if ent["shot_at_angle"] else 0)
+        fd = int(ent.get("flight_duration", 1))
+        comp["Item"] = {
+            "Name": nbt_str("minecraft:firework_rocket"),
+            "Count": nbt_byte(1),
+            "Damage": nbt_short(0),
+            "tag": {"Fireworks": {"Flight": nbt_byte(fd)}},
+        }
+    elif etype == "wither_skull":
+        if ent.get("charged"):
+            comp["dangerous"] = nbt_byte(1)
+    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber"):
+        if ent.get("stuck"):
+            comp["inGround"] = nbt_byte(1)
     elif etype == "mob":
         mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
             comp["Health"] = nbt_float(float(ent["health"]))
         if ent.get("sheared"):
             comp["Sheared"] = nbt_byte(1)
+            if mob_name == "snow_golem":
+                comp["Pumpkin"] = nbt_byte(0)
+        elif mob_name == "snow_golem" and "sheared" in ent:
+            comp["Pumpkin"] = nbt_byte(1)
         if ent.get("baby"):
             comp["Age"] = nbt_int(-24000)
         main_raw = ent.get("held_item")
@@ -4976,7 +5634,7 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 ms = _strip_ns(str(m_var)).lower()
                 comp["Variant"] = nbt_int(1 if ms == "brown" else 0)
                 comp["Type"] = nbt_str(ms)
-        elif mob_name == "villager":
+        elif mob_name in ("villager", "zombie_villager"):
             vd = ent.get("villager_data") if isinstance(ent.get("villager_data"), dict) else None
             if vd is not None or any(k in ent for k in ("profession", "level", "villager_type")):
                 prof = str((vd or {}).get("profession") or ent.get("profession") or "none").strip().lower()
@@ -4991,6 +5649,8 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                     "level": nbt_int(vlvl),
                     "type": nbt_str(vtype),
                 }
+            if mob_name == "zombie_villager" and ent.get("conversion_time") is not None:
+                comp["ConversionTime"] = nbt_int(int(ent["conversion_time"]))
         elif mob_name == "copper_golem":
             if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
                 comp["oxidation"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
@@ -5391,6 +6051,7 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
         "setblock": 0,
         "fill": 0,
         "summon": 0,
+        "data_merge": 0,
         "comments": 0,
         "ignored": 0,
         "total_commands": 0,
@@ -5556,6 +6217,32 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
             parsed_ent = _parse_entity_nbt(ent_nbt)
             if parsed_ent is not None:
                 entities.append(parsed_ent)
+        elif verb_low == "data":
+            sub1, idx = _mcfunc_read_token(line, idx)
+            sub2, idx = _mcfunc_read_token(line, idx)
+            if sub1.lower() == "merge" and sub2.lower() == "block":
+                stats["data_merge"] += 1
+                stats["total_commands"] += 1
+                tx, idx = _mcfunc_read_token(line, idx)
+                ty, idx = _mcfunc_read_token(line, idx)
+                tz, idx = _mcfunc_read_token(line, idx)
+                x, _ = _mcfunc_parse_coord(tx, as_float=False)
+                y, _ = _mcfunc_parse_coord(ty, as_float=False)
+                z, _ = _mcfunc_parse_coord(tz, as_float=False)
+                idx = _mcfunc_skip_ws(line, idx)
+                if idx < len(line) and line[idx] == "{":
+                    parsed_nbt, idx = parse_snbt_prefix(line, idx)
+                    if isinstance(parsed_nbt, dict):
+                        pos = (int(x), int(y), int(z))
+                        blk = block_map.get(pos)
+                        if blk is not None:
+                            inv = _extract_inventory_from_nbt(parsed_nbt, blk)
+                            if inv is not None:
+                                inv_map[pos] = {"pos": [pos[0], pos[1], pos[2]], **inv}
+                            elif "Items" in parsed_nbt and isinstance(parsed_nbt["Items"], list) and not parsed_nbt["Items"]:
+                                inv_map.pop(pos, None)
+            else:
+                stats["ignored"] += 1
         else:
             stats["ignored"] += 1
 
@@ -5627,7 +6314,7 @@ def _looks_like_mcfunction(raw: bytes) -> bool:
         if s.startswith("/"):
             s = s[1:].lstrip()
         verb = s.split(None, 1)[0].lower() if s else ""
-        if verb in ("setblock", "fill", "summon"):
+        if verb in ("setblock", "fill", "summon") or s.lower().startswith("data merge block "):
             return True
     return False
 

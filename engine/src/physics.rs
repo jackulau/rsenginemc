@@ -101,73 +101,277 @@ pub fn daylight_signal(world_time: u64, inverted: bool) -> u8 {
     }
 }
 
-/// 3D raycast check: returns true if ANY Wool block lies strictly between `a` and `b`!
+/// Exact 3D Amanatides–Woo Voxel DDA (`BlockGetter.traverseBlocks`) for Wool occlusion between `a` and `b`!
+/// Eliminates fixed-step diagonal corner tunneling through 1-block Wool baffles!
 pub fn is_wool_occluded(blocks: &BTreeMap<Pos, Block>, a: [f64; 3], b: [f64; 3]) -> bool {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dz = b[2] - a[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if dist < 0.25 {
+    if dx * dx + dy * dy + dz * dz < 1e-8 {
         return false;
     }
-    let steps = (dist / 0.2).ceil() as usize;
     let start_pos = Pos::new(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32);
     let end_pos = Pos::new(b[0].floor() as i32, b[1].floor() as i32, b[2].floor() as i32);
-    for i in 1..steps {
-        let t = i as f64 / steps as f64;
-        let p = Pos::new(
-            (a[0] + dx * t).floor() as i32,
-            (a[1] + dy * t).floor() as i32,
-            (a[2] + dz * t).floor() as i32,
-        );
-        if p == start_pos || p == end_pos {
-            continue;
+    let mut x = start_pos.x;
+    let mut y = start_pos.y;
+    let mut z = start_pos.z;
+
+    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+    let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
+
+    let t_delta_x = if step_x != 0 { (1.0 / dx).abs() } else { f64::INFINITY };
+    let t_delta_y = if step_y != 0 { (1.0 / dy).abs() } else { f64::INFINITY };
+    let t_delta_z = if step_z != 0 { (1.0 / dz).abs() } else { f64::INFINITY };
+
+    let mut t_max_x = if step_x > 0 {
+        ((x as f64 + 1.0) - a[0]) / dx
+    } else if step_x < 0 {
+        (x as f64 - a[0]) / dx
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((y as f64 + 1.0) - a[1]) / dy
+    } else if step_y < 0 {
+        (y as f64 - a[1]) / dy
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_z = if step_z > 0 {
+        ((z as f64 + 1.0) - a[2]) / dz
+    } else if step_z < 0 {
+        (z as f64 - a[2]) / dz
+    } else {
+        f64::INFINITY
+    };
+
+    for _ in 0..256 {
+        let t_next = t_max_x.min(t_max_y).min(t_max_z);
+        if t_next > 1.0 + 1e-9 {
+            break;
         }
-        if get_block(blocks, p).is_wool() {
+        const EPS: f64 = 1e-7;
+        let tie_x = (t_max_x - t_next).abs() <= EPS && step_x != 0;
+        let tie_y = (t_max_y - t_next).abs() <= EPS && step_y != 0;
+        let tie_z = (t_max_z - t_next).abs() <= EPS && step_z != 0;
+        if (tie_x as u8 + tie_y as u8 + tie_z as u8) >= 2 {
+            if tie_x {
+                let p = Pos::new(x + step_x, y, z);
+                if p != start_pos && p != end_pos && get_block(blocks, p).is_wool() {
+                    return true;
+                }
+            }
+            if tie_y {
+                let p = Pos::new(x, y + step_y, z);
+                if p != start_pos && p != end_pos && get_block(blocks, p).is_wool() {
+                    return true;
+                }
+            }
+            if tie_z {
+                let p = Pos::new(x, y, z + step_z);
+                if p != start_pos && p != end_pos && get_block(blocks, p).is_wool() {
+                    return true;
+                }
+            }
+        }
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            x += step_x;
+            t_max_x += t_delta_x;
+        } else if t_max_y <= t_max_z {
+            y += step_y;
+            t_max_y += t_delta_y;
+        } else {
+            z += step_z;
+            t_max_z += t_delta_z;
+        }
+        let p = Pos::new(x, y, z);
+        if p == end_pos {
+            break;
+        }
+        if p != start_pos && get_block(blocks, p).is_wool() {
             return true;
         }
     }
     false
 }
 
-/// Check if line of sight between `a` and `b` is unobstructed by solid collidable block AABBs
-/// (Water does NOT block entity explosion impulse; slabs/chests/honey occlude strictly their true AABB!).
+/// Exact 3D Amanatides–Woo Voxel DDA + slab-test line-of-sight check for explosion exposure (`Explosion.getSeenPercent`):
+/// checks every voxel traversed along `[a -> b]` against the block's exact local collision AABB!
 pub fn has_blast_los(blocks: &BTreeMap<Pos, Block>, a: [f64; 3], b: [f64; 3]) -> bool {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dz = b[2] - a[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if dist < 0.15 {
+    if dx * dx + dy * dy + dz * dz < 1e-6 {
         return true;
     }
-    let steps = (dist / 0.2).ceil().max(2.0) as usize;
     let start_p = Pos::new(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32);
-    for i in 1..steps {
-        let t = i as f64 / steps as f64;
-        let rx = a[0] + dx * t;
-        let ry = a[1] + dy * t;
-        let rz = a[2] + dz * t;
-        let p = Pos::new(rx.floor() as i32, ry.floor() as i32, rz.floor() as i32);
+    let end_p = Pos::new(b[0].floor() as i32, b[1].floor() as i32, b[2].floor() as i32);
+    let mut x = start_p.x;
+    let mut y = start_p.y;
+    let mut z = start_p.z;
+
+    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+    let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
+
+    let inv_dx = if step_x != 0 { 1.0 / dx } else { f64::INFINITY };
+    let inv_dy = if step_y != 0 { 1.0 / dy } else { f64::INFINITY };
+    let inv_dz = if step_z != 0 { 1.0 / dz } else { f64::INFINITY };
+
+    let t_delta_x = inv_dx.abs();
+    let t_delta_y = inv_dy.abs();
+    let t_delta_z = inv_dz.abs();
+
+    let mut t_max_x = if step_x > 0 {
+        ((x as f64 + 1.0) - a[0]) * inv_dx
+    } else if step_x < 0 {
+        (x as f64 - a[0]) * inv_dx
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((y as f64 + 1.0) - a[1]) * inv_dy
+    } else if step_y < 0 {
+        (y as f64 - a[1]) * inv_dy
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_z = if step_z > 0 {
+        ((z as f64 + 1.0) - a[2]) * inv_dz
+    } else if step_z < 0 {
+        (z as f64 - a[2]) * inv_dz
+    } else {
+        f64::INFINITY
+    };
+
+    #[inline]
+    fn ray_hits_aabb(a: [f64; 3], d: [f64; 3], p: Pos, bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+        let mut tmin = 0.0_f64;
+        let mut tmax = 1.0_f64;
+        let coords = [p.x as f64, p.y as f64, p.z as f64];
+        for axis in 0..3 {
+            // Exact AABB slab test with tiny outward seam guard (1e-7) so stacked/adjacent solid blocks NEVER leak at integer seams!
+            let lo = coords[axis] + bmin[axis] - 1e-7;
+            let hi = coords[axis] + bmax[axis] + 1e-7;
+            if d[axis].abs() < 1e-12 {
+                if a[axis] < lo || a[axis] > hi {
+                    return false;
+                }
+            } else {
+                let mut t0 = (lo - a[axis]) / d[axis];
+                let mut t1 = (hi - a[axis]) / d[axis];
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                tmin = tmin.max(t0);
+                tmax = tmax.min(t1);
+                if tmax < tmin {
+                    return false;
+                }
+            }
+        }
+        tmax > 1e-5 && tmin < 1.0 - 1e-5
+    }
+
+    let dvec = [dx, dy, dz];
+    for _ in 0..256 {
+        let t_next = t_max_x.min(t_max_y).min(t_max_z);
+        if t_next > 1.0 + 1e-9 {
+            break;
+        }
+        const EPS: f64 = 1e-7;
+        let tie_x = (t_max_x - t_next).abs() <= EPS && step_x != 0;
+        let tie_y = (t_max_y - t_next).abs() <= EPS && step_y != 0;
+        let tie_z = (t_max_z - t_next).abs() <= EPS && step_z != 0;
+        if (tie_x as u8 + tie_y as u8 + tie_z as u8) >= 2 {
+            for (cond, cp) in [
+                (tie_x, Pos::new(x + step_x, y, z)),
+                (tie_y, Pos::new(x, y + step_y, z)),
+                (tie_z, Pos::new(x, y, z + step_z)),
+            ] {
+                if cond && cp != start_p {
+                    if let Some((bmin, bmax)) = get_block(blocks, cp).collision_aabb_in(blocks, cp) {
+                        if ray_hits_aabb(a, dvec, cp, bmin, bmax) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            x += step_x;
+            t_max_x += t_delta_x;
+        } else if t_max_y <= t_max_z {
+            y += step_y;
+            t_max_y += t_delta_y;
+        } else {
+            z += step_z;
+            t_max_z += t_delta_z;
+        }
+        let p = Pos::new(x, y, z);
         if p == start_p {
             continue;
         }
         let blk = get_block(blocks, p);
         if let Some((bmin, bmax)) = blk.collision_aabb_in(blocks, p) {
-            let fx = rx - p.x as f64;
-            let fy = ry - p.y as f64;
-            let fz = rz - p.z as f64;
-            if fx > bmin[0] + 1e-4
-                && fx < bmax[0] - 1e-4
-                && fy > bmin[1] + 1e-4
-                && fy < bmax[1] - 1e-4
-                && fz > bmin[2] + 1e-4
-                && fz < bmax[2] - 1e-4
-            {
+            if ray_hits_aabb(a, dvec, p, bmin, bmax) {
                 return false;
             }
         }
+        if p == end_p {
+            break;
+        }
     }
     true
+}
+
+/// Wave 14 Gap #1: Spawn `2..=3` `resin_clump` blocks on open air faces adjacent to `pale_oak_log`/`pale_oak_wood`
+/// within 2 blocks of a `creaking_heart` whenever its linked invulnerable Creaking is hit!
+pub fn spawn_creaking_resin_near_heart(
+    heart_pos: Pos,
+    blocks: &mut BTreeMap<Pos, Block>,
+    rng_state: &mut u64,
+    changed: &mut Vec<Pos>,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+) -> usize {
+    let mut cands: Vec<Pos> = Vec::new();
+    for dy in -2..=2 {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let lp = heart_pos.add(dx, dy, dz);
+                let is_pale_log = matches!(
+                    get_block(blocks, lp),
+                    Block::Custom { id, .. }
+                        if matches!(
+                            id.as_str(),
+                            "pale_oak_log" | "stripped_pale_oak_log" | "pale_oak_wood" | "stripped_pale_oak_wood"
+                        )
+                );
+                if !is_pale_log {
+                    continue;
+                }
+                for d in Dir::ALL {
+                    let ap = lp.offset(d);
+                    if get_block(blocks, ap).is_air() && !cands.contains(&ap) {
+                        cands.push(ap);
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
+    let want = 2 + (splitmix64(rng_state) % 2) as usize;
+    let mut placed = 0usize;
+    for ap in cands.into_iter().take(want) {
+        note_dirty_opt(dirty_orig, blocks, ap);
+        blocks.insert(ap, Block::custom("resin_clump", BTreeMap::new()));
+        changed.push(ap);
+        placed += 1;
+    }
+    placed
 }
 
 /// Exact Mojang `Explosion.getSeenPercent(Vec3, Entity)`: samples an AABB grid across the entity's
@@ -1032,6 +1236,24 @@ pub fn execute_explosion_wl(
     )
 }
 
+/// Options controlling exact vanilla explosion behavior (fire ignition, Java 1.14+ 100%-drop TNT vs decay, Blue Wither Skull obsidian-breaking!).
+#[derive(Debug, Clone, Copy)]
+pub struct ExplosionOpts {
+    pub causes_fire: bool,
+    pub drop_decay: bool,
+    pub is_wither_blue: bool,
+}
+
+impl Default for ExplosionOpts {
+    fn default() -> Self {
+        Self {
+            causes_fire: false,
+            drop_decay: true,
+            is_wither_blue: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_explosion_full(
     gt: u64,
@@ -1043,22 +1265,57 @@ pub fn execute_explosion_full(
     waterlogged: &BTreeSet<Pos>,
     entities: &mut Vec<Entity>,
     next_entity_id: &mut u32,
+    dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (ExplosionRecord, Vec<Pos>) {
+    execute_explosion_ex(
+        gt,
+        center,
+        power,
+        ExplosionOpts {
+            causes_fire,
+            drop_decay: true,
+            is_wither_blue: false,
+        },
+        rng_state,
+        blocks,
+        waterlogged,
+        None,
+        entities,
+        None,
+        next_entity_id,
+        dirty_orig,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_explosion_ex(
+    gt: u64,
+    center: [f64; 3],
+    power: f32,
+    opts: ExplosionOpts,
+    rng_state: &mut u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &BTreeSet<Pos>,
+    mut inventories: Option<&mut BTreeMap<Pos, Inventory>>,
+    entities: &mut Vec<Entity>,
+    mut entity_meta: Option<&mut FastMap<u32, EntityMeta>>,
+    next_entity_id: &mut u32,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> (ExplosionRecord, Vec<Pos>) {
-    let mut worklist: Vec<([f64; 3], f32, bool)> = vec![(center, power, causes_fire)];
+    let mut worklist: Vec<([f64; 3], f32, ExplosionOpts)> = vec![(center, power, opts)];
     let mut total_changed = Vec::new();
     let mut total_destroyed = Vec::new();
     let mut total_pushed = 0usize;
     let mut wi = 0usize;
 
     while wi < worklist.len() && wi < 32 {
-        let (cur_center, cur_power, cur_fire) = worklist[wi];
+        let (cur_center, cur_power, cur_opts) = worklist[wi];
+        let cur_fire = cur_opts.causes_fire;
         wi += 1;
 
         let mut to_destroy: FastSet<Pos> = fast_set();
         let mut chain_tnt: FastSet<Pos> = fast_set();
 
-        // Deterministic spherical shell rays (9x9x9 surface grid = 386 rays — fast & symmetric!)
         let n = 8i32;
         for ix in 0..=n {
             for iy in 0..=n {
@@ -1077,7 +1334,7 @@ pub fn execute_explosion_full(
                     dy /= len;
                     dz /= len;
 
-                    let mut ray_power = cur_power; // deterministic vanilla mean (0.7..1.3 -> 1.0)
+                    let mut ray_power = cur_power;
                     let mut rx = cur_center[0];
                     let mut ry = cur_center[1];
                     let mut rz = cur_center[2];
@@ -1090,10 +1347,17 @@ pub fn execute_explosion_full(
                                 || matches!(blk, Block::Fluid { .. })
                                 || matches!(blk, Block::Custom { id, .. } if matches!(id.as_str(), "water" | "lava"));
                             if is_fluid {
-                                // Vanilla Java fluid/waterlogged blast absorption (100.0): instantly stops block destruction!
                                 ray_power -= 30.0;
                             } else {
-                                let res = blk.blast_resistance();
+                                let res = if cur_opts.is_wither_blue {
+                                    if blk.is_wither_immune() {
+                                        3_600_000.0
+                                    } else {
+                                        blk.blast_resistance().min(0.8)
+                                    }
+                                } else {
+                                    blk.blast_resistance()
+                                };
                                 ray_power -= (res + 0.3) * 0.3;
                                 if ray_power > 0.0 {
                                     if matches!(blk, Block::Tnt)
@@ -1115,24 +1379,185 @@ pub fn execute_explosion_full(
             }
         }
 
+        // Apply impulse knockback + exposure-scaled blast damage BEFORE spawning newly dropped block items!
+        let radius = (cur_power as f64) * 2.0;
+        for ent in entities.iter_mut() {
+            if !ent.alive {
+                continue;
+            }
+            let eye_h = match &ent.kind {
+                EntityKind::PrimedTnt { .. } => 0.0,
+                EntityKind::Projectile { .. } | EntityKind::Item { .. } => 0.2125,
+                EntityKind::Mob { mob_type, .. } => mob_type.height() * 0.85,
+                _ => 0.49,
+            };
+            let ex = ent.pos[0] - cur_center[0];
+            let ey = (ent.pos[1] + eye_h) - cur_center[1];
+            let ez = ent.pos[2] - cur_center[2];
+            let dist = (ex * ex + ey * ey + ez * ez).sqrt();
+            if dist >= radius || dist < 1e-6 {
+                continue;
+            }
+            let exposure = blast_exposure_fraction(blocks, cur_center, ent);
+            if exposure <= 0.0 {
+                continue;
+            }
+            let impact = (1.0 - dist / radius) * exposure;
+            let blast_dmg = (((impact * impact + impact) / 2.0) * 7.0 * radius + 1.0) as f32;
+
+            if matches!(ent.kind, EntityKind::EndCrystal { .. }) {
+                ent.alive = false;
+                worklist.push((
+                    [ent.pos[0], ent.pos[1] + 0.5, ent.pos[2]],
+                    6.0,
+                    ExplosionOpts::default(),
+                ));
+                total_pushed += 1;
+                continue;
+            }
+            if matches!(&ent.kind, EntityKind::Item { name, .. } if name == "nether_star") {
+                total_pushed += 1;
+                continue;
+            }
+            if matches!(
+                ent.kind,
+                EntityKind::Item { .. }
+                    | EntityKind::XpOrb { .. }
+                    | EntityKind::ArmorStand
+                    | EntityKind::ItemFrame { .. }
+            ) {
+                ent.alive = false;
+                total_pushed += 1;
+                continue;
+            }
+            let is_invuln_wither = matches!(ent.kind, EntityKind::Mob { mob_type: MobKind::Wither, .. })
+                && entity_meta
+                    .as_deref()
+                    .and_then(|em| em.get(&ent.id))
+                    .map(|m| m.wither_invuln_ticks > 0)
+                    .unwrap_or(false);
+            let is_linked_creaking = matches!(ent.kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. })
+                && entity_meta
+                    .as_deref()
+                    .and_then(|em| em.get(&ent.id))
+                    .and_then(|m| m.creaking_heart_pos)
+                    .is_some();
+            if !is_invuln_wither && !is_linked_creaking {
+                if let EntityKind::Mob {
+                    health,
+                    hurt_cooldown,
+                    ..
+                } = &mut ent.kind
+                {
+                    *health -= blast_dmg;
+                    *hurt_cooldown = 10;
+                }
+            }
+            if let EntityKind::Minecart {
+                variant: MinecartKind::Tnt,
+                fuse,
+                ..
+            } = &mut ent.kind
+            {
+                *fuse = Some(1);
+            }
+            let is_shulker = matches!(
+                ent.kind,
+                EntityKind::Mob {
+                    mob_type: MobKind::Shulker,
+                    ..
+                }
+            );
+            if !is_shulker {
+                ent.vel[0] += (ex / dist) * impact;
+                ent.vel[1] += (ey / dist) * impact;
+                ent.vel[2] += (ez / dist) * impact;
+                ent.on_ground = false;
+            }
+            total_pushed += 1;
+        }
+
         let mut destroyed_sorted: Vec<Pos> = to_destroy.into_iter().collect();
         destroyed_sorted.sort_unstable();
+        let decay_mod = (cur_power.ceil().max(1.0) as u64).max(1);
         for &p in &destroyed_sorted {
             note_dirty_opt(&mut dirty_orig, blocks, p);
-            blocks.remove(&p);
+            let removed_blk = blocks.remove(&p);
             total_destroyed.push(p);
             total_changed.push(p);
+
+            let is_shulker = match removed_blk.as_ref() {
+                Some(Block::Container { kind: ContainerKind::ShulkerBox, .. }) => true,
+                Some(Block::Custom { id, .. }) if id == "shulker_box" || id.ends_with("_shulker_box") => true,
+                _ => false,
+            };
+            let removed_inv = inventories.as_deref_mut().and_then(|invs| invs.remove(&p));
+            if is_shulker {
+                let sid = *next_entity_id;
+                *next_entity_id += 1;
+                entities.push(Entity {
+                    id: sid,
+                    pos: [p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5],
+                    vel: [0.0, 0.1, 0.0],
+                    kind: EntityKind::Item { name: "shulker_box".into(), count: 1 },
+                    age: 0,
+                    on_ground: false,
+                    alive: true,
+                });
+                if let (Some(inv), Some(em)) = (removed_inv, entity_meta.as_deref_mut()) {
+                    em.entry(sid).or_default().shulker_contents = Some(inv);
+                }
+            } else {
+                if let Some(inv) = removed_inv {
+                    for st in inv.slots.into_iter().flatten() {
+                        if st.count > 0 {
+                            let sid = *next_entity_id;
+                            *next_entity_id += 1;
+                            entities.push(Entity {
+                                id: sid,
+                                pos: [p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5],
+                                vel: [0.0, 0.1, 0.0],
+                                kind: EntityKind::Item { name: st.item, count: st.count as u16 },
+                                age: 0,
+                                on_ground: false,
+                                alive: true,
+                            });
+                        }
+                    }
+                }
+                if let Some(ref b) = removed_blk {
+                    if let Some(drop_name) = b.blast_drop_item() {
+                        let should_drop = !cur_opts.drop_decay || (splitmix64(rng_state) % decay_mod) == 0;
+                        if should_drop {
+                            let did = *next_entity_id;
+                            *next_entity_id += 1;
+                            entities.push(Entity {
+                                id: did,
+                                pos: [p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5],
+                                vel: [0.0, 0.1, 0.0],
+                                kind: EntityKind::Item { name: drop_name.into(), count: 1 },
+                                age: 0,
+                                on_ground: false,
+                                alive: true,
+                            });
+                        }
+                    }
+                }
+            }
         }
-        for p in chain_tnt {
+        let mut chain_sorted: Vec<Pos> = chain_tnt.into_iter().collect();
+        chain_sorted.sort_unstable();
+        for p in chain_sorted {
             note_dirty_opt(&mut dirty_orig, blocks, p);
             blocks.remove(&p);
             let id = *next_entity_id;
             *next_entity_id += 1;
+            let chain_fuse = (10 + (splitmix64(rng_state) % 20)) as u16;
             entities.push(Entity {
                 id,
                 pos: [p.x as f64 + 0.5, p.y as f64 + 0.05, p.z as f64 + 0.5],
                 vel: [0.0, 0.2, 0.0],
-                kind: EntityKind::PrimedTnt { fuse: 15 },
+                kind: EntityKind::PrimedTnt { fuse: chain_fuse },
                 age: 0,
                 on_ground: false,
                 alive: true,
@@ -1140,7 +1565,6 @@ pub fn execute_explosion_full(
             total_changed.push(p);
         }
 
-        // Exact vanilla Bed / Respawn Anchor / Ghast fire ignition (1/3 probability on sturdy floor top!)
         if cur_fire {
             let r_i = (cur_power.ceil() as i32).min(6);
             let cx = cur_center[0].floor() as i32;
@@ -1173,88 +1597,6 @@ pub fn execute_explosion_full(
                     total_changed.push(fp);
                 }
             }
-        }
-
-        // Apply impulse knockback + exact vanilla exposure-scaled blast damage to all alive entities within 2 * power!
-        let radius = (cur_power as f64) * 2.0;
-        for ent in entities.iter_mut() {
-            if !ent.alive {
-                continue;
-            }
-            // Vanilla Explosion.java entity-specific eye height (critical for horizontal FTL Ender Pearl cannons!)
-            let eye_h = match &ent.kind {
-                EntityKind::PrimedTnt { .. } => 0.0,
-                EntityKind::Projectile { .. } | EntityKind::Item { .. } => 0.2125,
-                EntityKind::Mob { mob_type, .. } => mob_type.height() * 0.85,
-                _ => 0.49,
-            };
-            let ex = ent.pos[0] - cur_center[0];
-            let ey = (ent.pos[1] + eye_h) - cur_center[1];
-            let ez = ent.pos[2] - cur_center[2];
-            let dist = (ex * ex + ey * ey + ez * ez).sqrt();
-            if dist >= radius || dist < 1e-6 {
-                continue;
-            }
-            let exposure = blast_exposure_fraction(blocks, cur_center, ent);
-            if exposure <= 0.0 {
-                continue;
-            }
-            let impact = (1.0 - dist / radius) * exposure;
-            let blast_dmg = (((impact * impact + impact) / 2.0) * 7.0 * radius + 1.0) as f32;
-
-            // Chain-detonate End Crystals caught in blast!
-            if matches!(ent.kind, EntityKind::EndCrystal { .. }) {
-                ent.alive = false;
-                worklist.push(([ent.pos[0], ent.pos[1] + 0.5, ent.pos[2]], 6.0, false));
-                total_pushed += 1;
-                continue;
-            }
-            // Destroy fragile entities (Items, XP Orbs, Armor Stands, Item Frames) caught in blast!
-            if matches!(
-                ent.kind,
-                EntityKind::Item { .. }
-                    | EntityKind::XpOrb { .. }
-                    | EntityKind::ArmorStand
-                    | EntityKind::ItemFrame { .. }
-            ) {
-                ent.alive = false;
-                total_pushed += 1;
-                continue;
-            }
-            // Deal vanilla explosion damage to Mobs!
-            if let EntityKind::Mob {
-                health,
-                hurt_cooldown,
-                ..
-            } = &mut ent.kind
-            {
-                *health -= blast_dmg;
-                *hurt_cooldown = 10;
-            }
-            // Chain-detonate TNT Minecarts caught in explosion blast!
-            if let EntityKind::Minecart {
-                variant: MinecartKind::Tnt,
-                fuse,
-                ..
-            } = &mut ent.kind
-            {
-                *fuse = Some(1);
-            }
-            // Shulker mobs have 0 horizontal knockback!
-            let is_shulker = matches!(
-                ent.kind,
-                EntityKind::Mob {
-                    mob_type: MobKind::Shulker,
-                    ..
-                }
-            );
-            if !is_shulker {
-                ent.vel[0] += (ex / dist) * impact;
-                ent.vel[1] += (ey / dist) * impact;
-                ent.vel[2] += (ez / dist) * impact;
-                ent.on_ground = false;
-            }
-            total_pushed += 1;
         }
     }
 
@@ -1339,6 +1681,10 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
             || m.wind_charged_ticks > 0
             || m.dismount_cooldown > 0
             || m.wind_launch_y.is_some()
+            || m.resin_cooldown > 0
+            || m.weakness_ticks > 0
+            || m.glowing_ticks > 0
+            || m.warden_sonic_cd > 0
         {
             f |= EM_HAS_STATUS;
         }
@@ -1528,7 +1874,9 @@ pub fn tick_entities_full_cached(
     let mut changed = Vec::new();
     let mut explosions = Vec::new();
     let mut vibrations = Vec::new();
-    let mut explode_events: Vec<([f64; 3], f32)> = Vec::new();
+    let mut explode_events: Vec<([f64; 3], f32, ExplosionOpts)> = Vec::new();
+    let mut phys_rng: u64 = env.world_seed.map(|s| s as u64).unwrap_or(0x517C_C1B7_2722_0A95)
+        ^ gt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut wind_bursts: Vec<([f64; 3], f64)> = Vec::new();
     let mut newly_spawned: Vec<Entity> = Vec::new();
     // Mob entity IDs damaged by external sources (arrows/tridents/fireballs/anvils/iron golem/etc.) this tick!
@@ -1802,13 +2150,22 @@ pub fn tick_entities_full_cached(
                 if entities[i].on_ground {
                     entities[i].vel[0] *= 0.7;
                     entities[i].vel[2] *= 0.7;
+                    entities[i].vel[1] *= -0.5;
                 }
 
                 let next_fuse = fuse.saturating_sub(1);
                 if next_fuse == 0 {
                     entities[i].alive = false;
                     let c = [entities[i].pos[0], entities[i].pos[1] + 0.0625, entities[i].pos[2]];
-                    explode_events.push((c, 4.0));
+                    explode_events.push((
+                        c,
+                        4.0,
+                        ExplosionOpts {
+                            causes_fire: false,
+                            drop_decay: rules.tnt_explosion_drop_decay,
+                            is_wither_blue: false,
+                        },
+                    ));
                 } else {
                     entities[i].kind = EntityKind::PrimedTnt { fuse: next_fuse };
                 }
@@ -2140,16 +2497,17 @@ pub fn tick_entities_full_cached(
                                 if matches!(entities[j].kind, EntityKind::EndCrystal { .. }) {
                                     entities[j].alive = false;
                                     entities[i].alive = false;
-                                    explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0));
+                                    explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0, ExplosionOpts::default()));
                                     hit_mob = true;
                                     break 'asweep;
                                 }
-                                if let EntityKind::Mob { mob_type, health, hurt_cooldown, .. } = &mut entities[j].kind {
+                                let target_eid = entities[j].id;
+                                if let EntityKind::Mob { mob_type, health, max_health, hurt_cooldown, .. } = &mut entities[j].kind {
                                     if *mob_type == MobKind::Enderman {
                                         let cand = Pos::new(
-                                            (entities[j].pos[0] + 1.0).floor() as i32,
-                                            entities[j].pos[1].floor() as i32,
-                                            entities[j].pos[2].floor() as i32,
+                                            (epos[0] + 1.0).floor() as i32,
+                                            epos[1].floor() as i32,
+                                            epos[2].floor() as i32,
                                         );
                                         if get_block(blocks, cand).is_air()
                                             && get_block(blocks, cand.add(0, 1, 0)).is_air()
@@ -2171,10 +2529,29 @@ pub fn tick_entities_full_cached(
                                         hit_mob = true;
                                         break 'asweep;
                                     }
+                                    if *mob_type == MobKind::Creaking {
+                                        let heart_opt = entity_meta.get(&target_eid).and_then(|m| m.creaking_heart_pos);
+                                        if let Some(hp) = heart_opt {
+                                            let cd_ok = entity_meta.get(&target_eid).map(|m| m.resin_cooldown == 0).unwrap_or(true);
+                                            if cd_ok {
+                                                entity_meta.entry(target_eid).or_default().resin_cooldown = 100;
+                                                *meta_flags |= EM_HAS_STATUS;
+                                                spawn_creaking_resin_near_heart(hp, blocks, &mut phys_rng, &mut changed, &mut dirty_orig);
+                                            }
+                                            entities[i].alive = false;
+                                            hit_mob = true;
+                                            break 'asweep;
+                                        }
+                                    }
+                                    if *mob_type == MobKind::Wither && *health <= *max_health * 0.5 {
+                                        entities[i].alive = false;
+                                        hit_mob = true;
+                                        break 'asweep;
+                                    }
                                     if *hurt_cooldown == 0 {
                                         *health -= 4.0;
                                         *hurt_cooldown = 10;
-                                        external_damaged_mobs.push(entities[j].id);
+                                        external_damaged_mobs.push(target_eid);
                                     }
                                     entities[i].alive = false;
                                     hit_mob = true;
@@ -2224,6 +2601,25 @@ pub fn tick_entities_full_cached(
                 if let Some((target_bp, [hx, hy, hz])) = hit_block_pos {
                     note_dirty_opt(&mut dirty_orig, blocks, target_bp);
                     let hit_pot = matches!(get_block(blocks, target_bp), Block::Custom { id, .. } if id == "decorated_pot");
+                    let hit_chorus = matches!(get_block(blocks, target_bp), Block::Custom { id, .. } if id == "chorus_flower");
+                    if hit_chorus {
+                        blocks.remove(&target_bp);
+                        changed.push(target_bp);
+                        vibrations.push((target_bp, VIB_BLOCK_DESTROY));
+                        let cid = *next_entity_id;
+                        *next_entity_id += 1;
+                        newly_spawned.push(Entity {
+                            id: cid,
+                            pos: [target_bp.x as f64 + 0.5, target_bp.y as f64 + 0.3, target_bp.z as f64 + 0.5],
+                            vel: [0.0, 0.08, 0.0],
+                            kind: EntityKind::Item { name: "chorus_flower".into(), count: 1 },
+                            age: 0,
+                            on_ground: false,
+                            alive: true,
+                        });
+                        entities[i].alive = false;
+                        continue;
+                    }
                     if hit_pot {
                         blocks.remove(&target_bp);
                         changed.push(target_bp);
@@ -2318,6 +2714,59 @@ pub fn tick_entities_full_cached(
                     entities[i].alive = false;
                     continue;
                 }
+                if pkind == ProjectileKind::FireworkRocket {
+                    let (life, max_life) = {
+                        let m = entity_meta.entry(entities[i].id).or_default();
+                        if m.firework_lifetime == 0 {
+                            m.firework_lifetime = 25;
+                        }
+                        m.firework_life = m.firework_life.saturating_add(1);
+                        (m.firework_life, m.firework_lifetime)
+                    };
+                    if entities[i].vel[0].abs() + entities[i].vel[1].abs() + entities[i].vel[2].abs() < 1e-4 {
+                        entities[i].vel[1] = 0.25;
+                    }
+                    entities[i].pos[0] += entities[i].vel[0];
+                    entities[i].pos[1] += entities[i].vel[1];
+                    entities[i].pos[2] += entities[i].vel[2];
+                    let fbp = entities[i].block_pos();
+                    let hit_solid = get_block(blocks, fbp).is_collidable();
+                    if life >= max_life || hit_solid {
+                        entities[i].alive = false;
+                        vibrations.push((fbp, VIB_EXPLOSION));
+                    }
+                    continue;
+                }
+                if pkind == ProjectileKind::FishingBobber {
+                    let cur_bp = entities[i].block_pos();
+                    let in_water = get_block(blocks, cur_bp).is_water();
+                    if in_water {
+                        entities[i].vel[1] = (entities[i].vel[1] + 0.04).clamp(-0.1, 0.06);
+                    } else {
+                        entities[i].vel[1] -= 0.03;
+                    }
+                    move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
+                    entities[i].vel[0] *= 0.88;
+                    entities[i].vel[1] *= 0.92;
+                    entities[i].vel[2] *= 0.88;
+                    let already_hooked = entity_meta.get(&entities[i].id).and_then(|m| m.hooked_entity).is_some();
+                    if !already_hooked {
+                        let bp0 = entities[i].pos;
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive { continue; }
+                            if matches!(entities[j].kind, EntityKind::Mob { .. } | EntityKind::Item { .. }) {
+                                let d2 = (entities[j].pos[0] - bp0[0]).powi(2)
+                                    + (entities[j].pos[1] - bp0[1]).powi(2)
+                                    + (entities[j].pos[2] - bp0[2]).powi(2);
+                                if d2 <= 0.64 {
+                                    entity_meta.entry(entities[i].id).or_default().hooked_entity = Some(entities[j].id);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let cur_bp = entities[i].block_pos();
                 // Ender Pearl floats inside upward Bubble Column (preserves high FTL vertical blast velocity!)
                 if pkind == ProjectileKind::EnderPearl {
@@ -2347,7 +2796,12 @@ pub fn tick_entities_full_cached(
                     }
                 } else if pkind == ProjectileKind::Trident {
                     entities[i].vel[1] -= 0.05;
-                } else if !matches!(pkind, ProjectileKind::WindCharge | ProjectileKind::SmallFireball) {
+                } else if pkind == ProjectileKind::ExperienceBottle {
+                    entities[i].vel[1] -= 0.07;
+                } else if !matches!(
+                    pkind,
+                    ProjectileKind::WindCharge | ProjectileKind::SmallFireball | ProjectileKind::WitherSkull
+                ) {
                     entities[i].vel[1] -= 0.03;
                 }
 
@@ -2385,7 +2839,7 @@ pub fn tick_entities_full_cached(
                             if matches!(entities[j].kind, EntityKind::EndCrystal { .. }) {
                                 entities[j].alive = false;
                                 entities[i].alive = false;
-                                explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0));
+                                explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0, ExplosionOpts::default()));
                                 hit_mob = true;
                                 break 'sweep;
                             }
@@ -2473,12 +2927,64 @@ pub fn tick_entities_full_cached(
                                 }
                                 let hbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
                                 vibrations.push((hbp, VIB_EXPLOSION));
+                            } else if pkind == ProjectileKind::WitherSkull {
+                                let is_charged = entity_meta
+                                    .get(&entities[i].id)
+                                    .map(|m| m.wither_skull_charged)
+                                    .unwrap_or(false);
+                                if let EntityKind::Mob { mob_type: mk2, health, hurt_cooldown, .. } = &mut entities[j].kind {
+                                    if *mk2 != MobKind::Wither && *hurt_cooldown == 0 {
+                                        *health -= 8.0;
+                                        *hurt_cooldown = 10;
+                                        external_damaged_mobs.push(entities[j].id);
+                                        entity_meta.entry(entities[j].id).or_default().wither_ticks = 200;
+                                    }
+                                }
+                                entities[i].alive = false;
+                                explode_events.push((
+                                    [sx, sy, sz],
+                                    1.0,
+                                    ExplosionOpts {
+                                        causes_fire: false,
+                                        drop_decay: true,
+                                        is_wither_blue: is_charged,
+                                    },
+                                ));
+                            } else if pkind == ProjectileKind::ExperienceBottle {
+                                entities[i].alive = false;
+                                let xid = *next_entity_id;
+                                *next_entity_id += 1;
+                                let xval = 3 + (splitmix64(&mut phys_rng) % 9) as u16;
+                                newly_spawned.push(Entity {
+                                    id: xid,
+                                    pos: [sx, sy, sz],
+                                    vel: [0.0, 0.1, 0.0],
+                                    kind: EntityKind::XpOrb { value: xval },
+                                    age: 0,
+                                    on_ground: false,
+                                    alive: true,
+                                });
+                                let hbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
+                                vibrations.push((hbp, VIB_PROJECTILE_LAND));
                             } else if pkind == ProjectileKind::EnderPearl {
                                 entities[i].alive = false;
                                 pearl_teleports.push([sx, sy, sz]);
                                 let hbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
                                 vibrations.push((hbp, VIB_TELEPORT));
                             } else {
+                                if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. }) {
+                                    if let Some(hp) = entity_meta.get(&entities[j].id).and_then(|m| m.creaking_heart_pos) {
+                                        let cd_ok = entity_meta.get(&entities[j].id).map(|m| m.resin_cooldown == 0).unwrap_or(true);
+                                        if cd_ok {
+                                            entity_meta.entry(entities[j].id).or_default().resin_cooldown = 100;
+                                            *meta_flags |= EM_HAS_STATUS;
+                                            spawn_creaking_resin_near_heart(hp, blocks, &mut phys_rng, &mut changed, &mut dirty_orig);
+                                        }
+                                        entities[i].alive = false;
+                                        hit_mob = true;
+                                        break 'sweep;
+                                    }
+                                }
                                 if pkind == ProjectileKind::Snowball {
                                     if let EntityKind::Mob { mob_type: MobKind::Blaze, health, hurt_cooldown, .. } = &mut entities[j].kind {
                                         if *hurt_cooldown == 0 {
@@ -2559,6 +3065,31 @@ pub fn tick_entities_full_cached(
                 if let Some((hit_bp, [hx, hy, hz])) = hit_block_pos {
                     note_dirty_opt(&mut dirty_orig, blocks, hit_bp);
                     let hit_pot = matches!(get_block(blocks, hit_bp), Block::Custom { id, .. } if id == "decorated_pot");
+                    let hit_chorus = matches!(get_block(blocks, hit_bp), Block::Custom { id, .. } if id == "chorus_flower");
+                    if hit_chorus && pkind != ProjectileKind::WindCharge {
+                        blocks.remove(&hit_bp);
+                        changed.push(hit_bp);
+                        vibrations.push((hit_bp, VIB_BLOCK_DESTROY));
+                        let cid = *next_entity_id;
+                        *next_entity_id += 1;
+                        newly_spawned.push(Entity {
+                            id: cid,
+                            pos: [hit_bp.x as f64 + 0.5, hit_bp.y as f64 + 0.3, hit_bp.z as f64 + 0.5],
+                            vel: [0.0, 0.08, 0.0],
+                            kind: EntityKind::Item { name: "chorus_flower".into(), count: 1 },
+                            age: 0,
+                            on_ground: false,
+                            alive: true,
+                        });
+                        if pkind == ProjectileKind::EnderPearl {
+                            entities[i].alive = false;
+                            pearl_teleports.push([hx, hy, hz]);
+                            vibrations.push((hit_bp, VIB_TELEPORT));
+                        } else if pkind != ProjectileKind::Trident {
+                            entities[i].alive = false;
+                        }
+                        continue;
+                    }
                     if hit_pot && pkind != ProjectileKind::WindCharge {
                         blocks.remove(&hit_bp);
                         changed.push(hit_bp);
@@ -2659,7 +3190,9 @@ pub fn tick_entities_full_cached(
                                     changed.push(hit_bp);
                                 }
                                 Block::Custom { id: ref cid, ref props, .. }
-                                    if (matches!(cid.as_str(), "campfire" | "soul_campfire") || cid.ends_with("_candle"))
+                                    if (matches!(cid.as_str(), "campfire" | "soul_campfire" | "candle" | "candle_cake")
+                                        || cid.ends_with("_candle")
+                                        || cid.ends_with("_candle_cake"))
                                         && props.get("waterlogged").map(String::as_str) != Some("true")
                                         && !waterlogged.contains(&hit_bp) =>
                                 {
@@ -2722,6 +3255,43 @@ pub fn tick_entities_full_cached(
                             vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                             entities[i].alive = false;
                         }
+                        ProjectileKind::WitherSkull => {
+                            let is_charged = entity_meta
+                                .get(&entities[i].id)
+                                .map(|m| m.wither_skull_charged)
+                                .unwrap_or(false);
+                            entities[i].alive = false;
+                            explode_events.push((
+                                [hx, hy, hz],
+                                1.0,
+                                ExplosionOpts {
+                                    causes_fire: false,
+                                    drop_decay: true,
+                                    is_wither_blue: is_charged,
+                                },
+                            ));
+                        }
+                        ProjectileKind::ExperienceBottle => {
+                            entities[i].alive = false;
+                            let xid = *next_entity_id;
+                            *next_entity_id += 1;
+                            let xval = 3 + (splitmix64(&mut phys_rng) % 9) as u16;
+                            newly_spawned.push(Entity {
+                                id: xid,
+                                pos: [hx, hy + 0.1, hz],
+                                vel: [0.0, 0.1, 0.0],
+                                kind: EntityKind::XpOrb { value: xval },
+                                age: 0,
+                                on_ground: false,
+                                alive: true,
+                            });
+                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                        }
+                        ProjectileKind::SplashPotion | ProjectileKind::LingeringPotion => {
+                            entities[i].alive = false;
+                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                        }
+                        ProjectileKind::FireworkRocket | ProjectileKind::FishingBobber => {}
                     }
                 } else {
                     let nx = p0[0] + ivx;
@@ -2730,8 +3300,11 @@ pub fn tick_entities_full_cached(
                     entities[i].pos = [nx, ny, nz];
                     let target_bp = Pos::new(nx.floor() as i32, ny.floor() as i32, nz.floor() as i32);
                     // Vanilla ThrowableProjectile order: move -> drag -> gravity!
-                    let drag = if matches!(pkind, ProjectileKind::WindCharge | ProjectileKind::SmallFireball) {
-                        1.0 // Vanilla AbstractWindCharge & SmallFireball have zero air drag!
+                    let drag = if matches!(
+                        pkind,
+                        ProjectileKind::WindCharge | ProjectileKind::SmallFireball | ProjectileKind::WitherSkull
+                    ) {
+                        1.0 // Vanilla AbstractWindCharge, SmallFireball & WitherSkull have zero air drag!
                     } else if pkind == ProjectileKind::Trident {
                         0.99 // Vanilla ThrownTrident.getWaterInertia() = 0.99!
                     } else if get_block(blocks, target_bp).is_water() {
@@ -2880,7 +3453,7 @@ pub fn tick_entities_full_cached(
                     let nf = f.saturating_sub(1);
                     if nf == 0 {
                         entities[i].alive = false;
-                        explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0));
+                        explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0, ExplosionOpts { causes_fire: false, drop_decay: rules.tnt_explosion_drop_decay, is_wither_blue: false }));
                         continue;
                     } else {
                         fuse = Some(nf);
@@ -3572,7 +4145,7 @@ pub fn tick_entities_full_cached(
                 }
                 if tnt_instant_boom {
                     entities[i].alive = false;
-                    explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0));
+                    explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0, ExplosionOpts { causes_fire: false, drop_decay: rules.tnt_explosion_drop_decay, is_wither_blue: false }));
                     continue;
                 }
 
@@ -3596,7 +4169,7 @@ pub fn tick_entities_full_cached(
             EntityDispatch::Mob {
                 mob_type,
                 mut health,
-                max_health,
+                mut max_health,
                 mut sheared,
                 baby,
                 mut ai_timer,
@@ -3635,7 +4208,7 @@ pub fn tick_entities_full_cached(
                         if entities[i].vel[1] < 0.0 {
                             entities[i].vel[1] *= 0.6;
                         }
-                    } else if matches!(mob_type, MobKind::Allay | MobKind::Bee) {
+                    } else if matches!(mob_type, MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Vex) {
                         entities[i].vel[1] *= 0.85;
                     } else if mob_type == MobKind::Guardian && in_water_pre {
                         entities[i].vel[1] *= 0.85;
@@ -3721,9 +4294,13 @@ pub fn tick_entities_full_cached(
 
                 let mut mob_resting_fast = false;
                 let mut mob_below_c_fast: Option<(Pos, crate::mechanics::FastCell)> = None;
-                if mob_type != MobKind::Shulker {
+                if mob_type == MobKind::Vex {
+                    entities[i].pos[0] += entities[i].vel[0];
+                    entities[i].pos[1] += entities[i].vel[1];
+                    entities[i].pos[2] += entities[i].vel[2];
+                } else if mob_type != MobKind::Shulker {
                     // O(1) L1 resting-mob / hovering-flier collision short-circuit!
-                    let hovering_fast = matches!(mob_type, MobKind::Allay | MobKind::Bee)
+                    let hovering_fast = matches!(mob_type, MobKind::Allay | MobKind::Bee | MobKind::Wither)
                         && pre_env_clean
                         && entities[i].vel[0].abs() < 1e-6
                         && entities[i].vel[1].abs() < 1e-6
@@ -4794,9 +5371,81 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                        // Turtle Egg lure (Zombie & ZombifiedPiglin walk toward turtle_egg with 2 clear blocks above!)
-                        MobKind::Zombie | MobKind::ZombifiedPiglin => {
+                        // Turtle Egg lure + Villager attack & Hard 100% / Normal 50% ZombieVillager conversion!
+                        MobKind::Zombie | MobKind::Drowned | MobKind::ZombifiedPiglin => {
                             ai_timer = 4;
+                            let mut attacked_villager = false;
+                            if matches!(mob_type, MobKind::Zombie | MobKind::Drowned) {
+                                let mut vil_tgt: Option<(usize, f64)> = None;
+                                for j in 0..orig_len {
+                                    if j != i
+                                        && entities[j].alive
+                                        && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })
+                                    {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dy = entities[j].pos[1] - entities[i].pos[1];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 <= 256.0
+                                            && vil_tgt.map_or(true, |(_, bd)| d2 < bd)
+                                            && has_blast_los(
+                                                blocks,
+                                                [entities[i].pos[0], entities[i].pos[1] + 1.5, entities[i].pos[2]],
+                                                [entities[j].pos[0], entities[j].pos[1] + 1.5, entities[j].pos[2]],
+                                            )
+                                        {
+                                            vil_tgt = Some((j, d2));
+                                        }
+                                    }
+                                }
+                                if let Some((j, d2)) = vil_tgt {
+                                    attacked_villager = true;
+                                    if d2 <= 3.6 {
+                                        let dmg = if env.is_hard() { 6.0 } else if env.is_easy() { 2.5 } else { 4.0 };
+                                        let mut converted = false;
+                                        if let EntityKind::Mob { health: ref mut vh, hurt_cooldown: ref mut vhc, .. } = &mut entities[j].kind {
+                                            if *vhc == 0 {
+                                                *vh -= dmg;
+                                                *vhc = 10;
+                                                if *vh <= 0.0 {
+                                                    let zombify = if env.is_hard() {
+                                                        true
+                                                    } else if env.is_easy() || env.is_peaceful() {
+                                                        false
+                                                    } else {
+                                                        (splitmix64(&mut phys_rng) & 1) == 0
+                                                    };
+                                                    if zombify {
+                                                        converted = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if converted {
+                                            let baby_v = matches!(entities[j].kind, EntityKind::Mob { baby: true, .. });
+                                            entities[j].kind = EntityKind::Mob {
+                                                mob_type: MobKind::ZombieVillager,
+                                                health: 20.0,
+                                                max_health: 20.0,
+                                                sheared: false,
+                                                baby: baby_v,
+                                                ai_timer: 10,
+                                                fall_distance: 0.0,
+                                                hurt_cooldown: 10,
+                                                on_fire: 0,
+                                            };
+                                            entities[j].alive = true;
+                                        }
+                                    } else {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d = (dx * dx + dz * dz).sqrt().max(0.1);
+                                        entities[i].vel[0] += (dx / d) * 0.14;
+                                        entities[i].vel[2] += (dz / d) * 0.14;
+                                    }
+                                }
+                            }
+                            if !attacked_villager {
                             let mut best_target: Option<[f64; 2]> = None;
                             let mut best_d2 = 576.0_f64; // 24 blocks
                             if let Some(ref c) = caches {
@@ -4852,6 +5501,7 @@ pub fn tick_entities_full_cached(
                                     entities[i].vel[0] += (dx / d) * 0.13;
                                     entities[i].vel[2] += (dz / d) * 0.13;
                                 }
+                            }
                             }
                         }
                         // Cat Fear: Creepers flee directly away from any Cat within 6 blocks!
@@ -4989,6 +5639,13 @@ pub fn tick_entities_full_cached(
                                             | MobKind::Silverfish
                                             | MobKind::Endermite
                                             | MobKind::Breeze
+                                            | MobKind::ZombieVillager
+                                            | MobKind::Pillager
+                                            | MobKind::Vindicator
+                                            | MobKind::Evoker
+                                            | MobKind::Ravager
+                                            | MobKind::Vex
+                                            | MobKind::Wither
                                     ) {
                                         let dx = entities[j].pos[0] - entities[i].pos[0];
                                         let dy = entities[j].pos[1] - entities[i].pos[1];
@@ -5024,7 +5681,15 @@ pub fn tick_entities_full_cached(
                                 if !matches!(
                                     entities[j].kind,
                                     EntityKind::Mob {
-                                        mob_type: MobKind::Zombie | MobKind::Drowned | MobKind::Zoglin,
+                                        mob_type: MobKind::Zombie
+                                            | MobKind::ZombieVillager
+                                            | MobKind::Drowned
+                                            | MobKind::Zoglin
+                                            | MobKind::Pillager
+                                            | MobKind::Vindicator
+                                            | MobKind::Evoker
+                                            | MobKind::Ravager
+                                            | MobKind::Vex,
                                         ..
                                     }
                                 ) {
@@ -5160,6 +5825,90 @@ pub fn tick_entities_full_cached(
                             } else {
                                 ai_timer = 20;
                             }
+                            if !baby {
+                                let is_night = env.dimension == Dimension::Overworld && env.time_of_day >= 12000 && env.time_of_day < 23999;
+                                if is_night {
+                                    let mut sleep_bed: Option<Pos> = None;
+                                    for (&bp, blk) in blocks.iter() {
+                                        if matches!(blk, Block::Custom { id, props, .. } if id.ends_with("_bed") && props.get("part").map(String::as_str) != Some("foot") && props.get("occupied").map(String::as_str) != Some("true"))
+                                            && (bp.x - feet_bp.x).abs() <= 6
+                                            && (bp.y - feet_bp.y).abs() <= 2
+                                            && (bp.z - feet_bp.z).abs() <= 6
+                                        {
+                                            sleep_bed = Some(bp);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(bp) = sleep_bed {
+                                        note_dirty_opt(&mut dirty_orig, blocks, bp);
+                                        if let Some(Block::Custom { props, .. }) = blocks.get_mut(&bp) {
+                                            props.insert("occupied".into(), "true".into());
+                                            changed.push(bp);
+                                        }
+                                        entity_meta.entry(mob_id).or_default().last_slept_gt = gt;
+                                    }
+                                }
+                                for j in 0..orig_len {
+                                    if !entities[j].alive { continue; }
+                                    let food_pts = match &entities[j].kind {
+                                        EntityKind::Item { name, count } if *count > 0 => match name.as_str() {
+                                            "bread" => 4u16,
+                                            "carrot" | "potato" | "beetroot" => 1u16,
+                                            _ => 0,
+                                        },
+                                        _ => 0,
+                                    };
+                                    if food_pts > 0 {
+                                        let d2 = (entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                            + (entities[j].pos[1] - entities[i].pos[1]).powi(2)
+                                            + (entities[j].pos[2] - entities[i].pos[2]).powi(2);
+                                        if d2 <= 9.0 {
+                                            let take = match &mut entities[j].kind {
+                                                EntityKind::Item { count, .. } => {
+                                                    let t = (*count).min(3);
+                                                    *count -= t;
+                                                    if *count == 0 { entities[j].alive = false; }
+                                                    t
+                                                }
+                                                _ => 0,
+                                            };
+                                            if take > 0 {
+                                                let m = entity_meta.entry(mob_id).or_default();
+                                                m.villager_food = m.villager_food.saturating_add(take * food_pts);
+                                            }
+                                        }
+                                    }
+                                }
+                                let my_food = entity_meta.get(&mob_id).map(|m| m.villager_food).unwrap_or(0);
+                                let already_has_baby = newly_spawned.iter().any(|e| {
+                                    matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, baby: true, .. })
+                                });
+                                if my_food >= 12 && bed_cnt > villager_cnt && !already_has_baby {
+                                    let mut mate_id: Option<u32> = None;
+                                    for j in 0..orig_len {
+                                        if j == i || !entities[j].alive { continue; }
+                                        if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, baby: false, .. }) {
+                                            let d2 = (entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                                + (entities[j].pos[2] - entities[i].pos[2]).powi(2);
+                                            if d2 <= 36.0 && entity_meta.get(&entities[j].id).map(|m| m.villager_food).unwrap_or(0) >= 12 {
+                                                mate_id = Some(entities[j].id);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(mid) = mate_id {
+                                        entity_meta.entry(mob_id).or_default().villager_food -= 12;
+                                        entity_meta.entry(mid).or_default().villager_food -= 12;
+                                        let bid = *next_entity_id;
+                                        *next_entity_id += 1;
+                                        let mut baby_vil = Entity::new_mob(bid, entities[i].pos, [0.0, 0.05, 0.0], MobKind::Villager);
+                                        if let EntityKind::Mob { baby: ref mut b, .. } = &mut baby_vil.kind {
+                                            *b = true;
+                                        }
+                                        newly_spawned.push(baby_vil);
+                                    }
+                                }
+                            }
                         }
                         // Adult Piglin 120-GT Gold Ingot Bartering!
                         MobKind::Piglin if !baby => {
@@ -5258,8 +6007,348 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
+                        MobKind::Creaking => {
+                            ai_timer = 4;
+                            if let Some(hp) = entity_meta.get(&mob_id).and_then(|m| m.creaking_heart_pos) {
+                                let heart_awake = matches!(
+                                    get_block(blocks, hp),
+                                    Block::Custom { id, props, .. }
+                                        if id == "creaking_heart"
+                                            && props.get("creaking_heart_state").map(String::as_str) == Some("awake")
+                                );
+                                if !heart_awake {
+                                    entities[i].alive = false;
+                                }
+                            }
+                            if entities[i].alive {
+                                if let Some(pp) = env.player_pos {
+                                    let eye_p = [pp[0], pp[1] + 1.62, pp[2]];
+                                    let eye_c = [entities[i].pos[0], entities[i].pos[1] + 2.3, entities[i].pos[2]];
+                                    if has_blast_los(blocks, eye_p, eye_c) {
+                                        entities[i].vel[0] = 0.0;
+                                        entities[i].vel[2] = 0.0;
+                                    }
+                                }
+                            }
+                        }
+                        MobKind::Wither => {
+                            ai_timer = 10;
+                            let invuln = entity_meta.get(&mob_id).map(|m| m.wither_invuln_ticks).unwrap_or(0);
+                            if invuln == 0 {
+                                let mut shoot_dir: Option<[f64; 3]> = None;
+                                let mut best_d2 = 256.0_f64;
+                                for j in 0..orig_len {
+                                    if j == i || !entities[j].alive { continue; }
+                                    if let EntityKind::Mob { mob_type: mk2, .. } = entities[j].kind {
+                                        if mk2 != MobKind::Wither && !mk2.is_undead_sun_burn() {
+                                            let dx = entities[j].pos[0] - entities[i].pos[0];
+                                            let dy = (entities[j].pos[1] + 0.8) - (entities[i].pos[1] + 2.5);
+                                            let dz = entities[j].pos[2] - entities[i].pos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 < best_d2 {
+                                                best_d2 = d2;
+                                                shoot_dir = Some([dx, dy, dz]);
+                                            }
+                                        }
+                                    }
+                                }
+                                if shoot_dir.is_none() {
+                                    let mut best_bd2 = 36.0_f64;
+                                    for (&bp, blk) in blocks.iter() {
+                                        if matches!(blk, Block::Obsidian)
+                                            || matches!(blk, Block::Custom { id, .. } if id == "obsidian")
+                                        {
+                                            let dx = (bp.x as f64 + 0.5) - entities[i].pos[0];
+                                            let dy = (bp.y as f64 + 0.5) - (entities[i].pos[1] + 1.5);
+                                            let dz = (bp.z as f64 + 0.5) - entities[i].pos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 > 0.25 && d2 < best_bd2 {
+                                                best_bd2 = d2;
+                                                shoot_dir = Some([dx, dy, dz]);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some([dx, dy, dz]) = shoot_dir {
+                                    let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                                    let sid = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    let is_blue = (gt / 10) % 2 == 0;
+                                    newly_spawned.push(Entity {
+                                        id: sid,
+                                        pos: [
+                                            entities[i].pos[0] + (dx / d) * 0.7,
+                                            entities[i].pos[1] + 1.5,
+                                            entities[i].pos[2] + (dz / d) * 0.7,
+                                        ],
+                                        vel: [(dx / d) * 0.65, (dy / d) * 0.65, (dz / d) * 0.65],
+                                        kind: EntityKind::Projectile { kind: ProjectileKind::WitherSkull, stuck: false },
+                                        age: 0,
+                                        on_ground: false,
+                                        alive: true,
+                                    });
+                                    if is_blue {
+                                        entity_meta.entry(sid).or_default().wither_skull_charged = true;
+                                    }
+                                }
+                            }
+                        }
+                        MobKind::Warden => {
+                            ai_timer = 4;
+                            let (anger, sonic_cd, sonic_charge, tgt_opt) = entity_meta
+                                .get(&mob_id)
+                                .map(|m| (m.warden_anger, m.warden_sonic_cd, m.warden_sonic_charge, m.warden_target))
+                                .unwrap_or((0, 0, 0, None));
+                            if anger >= 80 {
+                                let mut best_j: Option<(usize, f64, f64)> = None;
+                                for j in 0..orig_len {
+                                    if j == i || !entities[j].alive { continue; }
+                                    if !matches!(entities[j].kind, EntityKind::Mob { mob_type: mk2, .. } if mk2 != MobKind::Warden) {
+                                        continue;
+                                    }
+                                    if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. })
+                                        && entity_meta.get(&entities[j].id).and_then(|m| m.creaking_heart_pos).is_some()
+                                    {
+                                        continue;
+                                    }
+                                    let hdist = ((entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                        + (entities[j].pos[2] - entities[i].pos[2]).powi(2))
+                                    .sqrt();
+                                    let vdist = (entities[j].pos[1] - entities[i].pos[1]).abs();
+                                    if hdist <= 15.0 && vdist <= 20.0 {
+                                        let pref = if tgt_opt == Some(entities[j].id) { 0.0 } else { hdist };
+                                        if best_j.map_or(true, |(_, bp, _)| pref < bp) {
+                                            best_j = Some((j, pref, (hdist * hdist + vdist * vdist).sqrt()));
+                                        }
+                                    }
+                                }
+                                if let Some((j, _, dist3)) = best_j {
+                                    let eye_w = [entities[i].pos[0], entities[i].pos[1] + 2.4, entities[i].pos[2]];
+                                    let eye_t = [entities[j].pos[0], entities[j].pos[1] + 1.0, entities[j].pos[2]];
+                                    let clear_melee = dist3 <= 2.5 && has_blast_los(blocks, eye_w, eye_t);
+                                    if clear_melee {
+                                        let mdmg = if env.is_hard() { 45.0 } else { 30.0 };
+                                        if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                            if *thc == 0 {
+                                                *th -= mdmg;
+                                                *thc = 10;
+                                                external_damaged_mobs.push(entities[j].id);
+                                            }
+                                        }
+                                    } else if sonic_cd == 0 && sonic_charge == 0 {
+                                        entity_meta.entry(mob_id).or_default().warden_sonic_charge = 34;
+                                    }
+                                }
+                            }
+                        }
+                        MobKind::Evoker => {
+                            ai_timer = 30;
+                            let vex_cnt = (0..orig_len)
+                                .filter(|&j| entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Vex, .. }))
+                                .count()
+                                + newly_spawned.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Vex, .. })).count();
+                            let has_foe = (0..orig_len).any(|j| {
+                                j != i
+                                    && entities[j].alive
+                                    && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. })
+                                    && (entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                        + (entities[j].pos[2] - entities[i].pos[2]).powi(2)
+                                        <= 256.0
+                            });
+                            if has_foe && vex_cnt < 3 {
+                                let vid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(Entity::new_mob(
+                                    vid,
+                                    [entities[i].pos[0], entities[i].pos[1] + 1.2, entities[i].pos[2]],
+                                    [0.05, 0.04, 0.0],
+                                    MobKind::Vex,
+                                ));
+                            }
+                        }
+                        MobKind::Ravager => {
+                            ai_timer = 6;
+                            for dy in 0..=2 {
+                                for dz in -1..=1 {
+                                    for dx in -1..=1 {
+                                        let lp = feet_bp.add(dx, dy, dz);
+                                        let is_breakable = matches!(get_block(blocks, lp), Block::Leaves { .. })
+                                            || matches!(get_block(blocks, lp), Block::Custom { id, .. } if id.ends_with("_leaves") || matches!(id.as_str(), "wheat" | "carrots" | "potatoes" | "beetroots"));
+                                        if is_breakable {
+                                            note_dirty_opt(&mut dirty_orig, blocks, lp);
+                                            blocks.remove(&lp);
+                                            changed.push(lp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        MobKind::Pillager => {
+                            ai_timer = 24;
+                            let mut tgt: Option<[f64; 3]> = None;
+                            for j in 0..orig_len {
+                                if j != i && entities[j].alive
+                                    && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. })
+                                {
+                                    let dx = entities[j].pos[0] - entities[i].pos[0];
+                                    let dy = (entities[j].pos[1] + 1.0) - (entities[i].pos[1] + 1.5);
+                                    let dz = entities[j].pos[2] - entities[i].pos[2];
+                                    if dx * dx + dy * dy + dz * dz <= 256.0 {
+                                        tgt = Some([dx, dy, dz]);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some([dx, dy, dz]) = tgt {
+                                let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                                let aid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(Entity {
+                                    id: aid,
+                                    pos: [entities[i].pos[0], entities[i].pos[1] + 1.5, entities[i].pos[2]],
+                                    vel: [(dx / d) * 1.1, (dy / d) * 1.1, (dz / d) * 1.1],
+                                    kind: EntityKind::Arrow { stuck: false },
+                                    age: 0,
+                                    on_ground: false,
+                                    alive: true,
+                                });
+                            }
+                        }
                         _ => {
                             ai_timer = 40;
+                        }
+                    }
+                }
+
+                if (*meta_flags & EM_HAS_STATUS) != 0 {
+                    if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                        if meta.resin_cooldown > 0 { meta.resin_cooldown -= 1; }
+                        if meta.weakness_ticks > 0 { meta.weakness_ticks -= 1; }
+                        if meta.glowing_ticks > 0 { meta.glowing_ticks -= 1; }
+                        if meta.warden_sonic_cd > 0 { meta.warden_sonic_cd -= 1; }
+                    }
+                }
+                if mob_type == MobKind::Wither {
+                    let boom_now = if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                        if meta.wither_invuln_ticks > 0 {
+                            meta.wither_invuln_ticks -= 1;
+                            meta.wither_invuln_ticks == 0
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if boom_now {
+                        explode_events.push((
+                            [entities[i].pos[0], entities[i].pos[1] + 1.5, entities[i].pos[2]],
+                            7.0,
+                            ExplosionOpts {
+                                causes_fire: false,
+                                drop_decay: true,
+                                is_wither_blue: false,
+                            },
+                        ));
+                    }
+                }
+                if mob_type == MobKind::ZombieVillager {
+                    let cur_ct = entity_meta.get(&mob_id).map(|m| m.cure_ticks).unwrap_or(0);
+                    if cur_ct > 0 {
+                        let mut accel = 0usize;
+                        for (&bp, blk) in blocks.iter() {
+                            if (bp.x - feet_bp.x).abs() <= 4
+                                && (bp.y - feet_bp.y).abs() <= 4
+                                && (bp.z - feet_bp.z).abs() <= 4
+                                && matches!(blk, Block::Custom { id, .. } if id == "iron_bars" || id.ends_with("_bed"))
+                            {
+                                accel += 1;
+                                if accel >= 14 { break; }
+                            }
+                        }
+                        let extra_step = if accel > 0 && ((splitmix64(&mut phys_rng) % 100) < accel as u64) { 1u16 } else { 0 };
+                        let finished = if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                            meta.cure_ticks = meta.cure_ticks.saturating_sub(1 + extra_step);
+                            if meta.cure_ticks == 0 {
+                                meta.cured_count = meta.cured_count.saturating_add(1);
+                                meta.weakness_ticks = 0;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if finished {
+                            mob_type = MobKind::Villager;
+                            health = 20.0;
+                            max_health = 20.0;
+                        }
+                    }
+                }
+                if mob_type == MobKind::Warden {
+                    let mut fire_sonic = false;
+                    let mut dig_down = false;
+                    if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                        if meta.warden_sonic_charge > 0 {
+                            meta.warden_sonic_charge -= 1;
+                            if meta.warden_sonic_charge == 0 {
+                                meta.warden_sonic_cd = 60;
+                                *meta_flags |= EM_HAS_STATUS;
+                                fire_sonic = true;
+                            }
+                        }
+                        if gt % 20 == 0 && meta.warden_anger > 0 {
+                            meta.warden_anger -= 1;
+                        }
+                        if meta.warden_anger == 0 {
+                            meta.warden_calm_ticks = meta.warden_calm_ticks.saturating_add(1);
+                            if meta.warden_calm_ticks >= 1200 {
+                                dig_down = true;
+                            }
+                        } else {
+                            meta.warden_calm_ticks = 0;
+                        }
+                    }
+                    if dig_down {
+                        entities[i].alive = false;
+                    } else if fire_sonic {
+                        let tgt_pref = entity_meta.get(&mob_id).and_then(|m| m.warden_target);
+                        let mut best_j: Option<(usize, f64)> = None;
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive { continue; }
+                            if !matches!(entities[j].kind, EntityKind::Mob { mob_type: mk2, .. } if mk2 != MobKind::Warden) {
+                                continue;
+                            }
+                            if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. })
+                                && entity_meta.get(&entities[j].id).and_then(|m| m.creaking_heart_pos).is_some()
+                            {
+                                continue;
+                            }
+                            let hdist = ((entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                + (entities[j].pos[2] - entities[i].pos[2]).powi(2))
+                            .sqrt();
+                            let vdist = (entities[j].pos[1] - entities[i].pos[1]).abs();
+                            if hdist <= 15.0 && vdist <= 20.0 {
+                                let score = if tgt_pref == Some(entities[j].id) { 0.0 } else { hdist };
+                                if best_j.map_or(true, |(_, bs)| score < bs) {
+                                    best_j = Some((j, score));
+                                }
+                            }
+                        }
+                        if let Some((j, _)) = best_j {
+                            let sdmg = if env.is_hard() { 15.0 } else { 10.0 };
+                            if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                *th -= sdmg;
+                                *thc = 10;
+                                external_damaged_mobs.push(entities[j].id);
+                            }
+                            let dx = entities[j].pos[0] - entities[i].pos[0];
+                            let dz = entities[j].pos[2] - entities[i].pos[2];
+                            let hd = (dx * dx + dz * dz).sqrt().max(0.1);
+                            entities[j].vel[0] += (dx / hd) * 2.5;
+                            entities[j].vel[1] += 0.5;
+                            entities[j].vel[2] += (dz / hd) * 2.5;
+                            entities[j].on_ground = false;
                         }
                     }
                 }
@@ -5881,15 +6970,19 @@ pub fn tick_entities_full_cached(
         );
     }
 
-    // Execute queued TNT (4.0) & End Crystal (6.0) explosions with deterministic chain detonation!
-    for &(center, power) in &explode_events {
-        let (rec, ch) = execute_explosion_wl(
+    // Execute queued TNT (4.0), End Crystal (6.0), Wither (7.0) & Blue/Black Wither Skull (1.0) explosions!
+    for &(center, power, eopts) in &explode_events {
+        let (rec, ch) = execute_explosion_ex(
             gt,
             center,
             power,
+            eopts,
+            &mut phys_rng,
             blocks,
             waterlogged,
+            Some(inventories),
             entities,
+            Some(entity_meta),
             next_entity_id,
             dirty_orig.as_deref_mut(),
         );
@@ -6746,6 +7839,22 @@ fn apply_random_tick_to_block(
                         }
                     }
                 }
+            }
+        }
+        Block::Custom { ref id, ref props, .. } if id == "chorus_flower" => {
+            let age = props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            let below = get_block(blocks, pos.offset(Dir::Down));
+            let valid_base = matches!(below, Block::Custom { id: ref bid, .. } if matches!(bid.as_str(), "end_stone" | "chorus_plant"));
+            if age < 5 && valid_base && get_block(blocks, pos.offset(Dir::Up)).is_air() {
+                let up = pos.offset(Dir::Up);
+                note_dirty_opt(dirty_orig, blocks, pos);
+                note_dirty_opt(dirty_orig, blocks, up);
+                blocks.insert(pos, Block::custom("chorus_plant", BTreeMap::new()));
+                let mut fp = BTreeMap::new();
+                fp.insert("age".into(), (age + 1).to_string());
+                blocks.insert(up, Block::custom("chorus_flower", fp));
+                changed.push(pos);
+                changed.push(up);
             }
         }
         Block::Custom { ref id, ref props, .. }

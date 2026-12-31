@@ -10,6 +10,7 @@ Run from CLI:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import platform
@@ -253,6 +254,7 @@ def run_benchmarks(
     filter: Optional[str] = None,
     include_wasm: bool = True,
     include_synth: bool = False,
+    parallel_wasm: bool = False,
 ) -> Dict[str, Any]:
     """Run unified RSEngineMC benchmarks and return a structured JSON-ready dict."""
     t_start = time.perf_counter()
@@ -260,6 +262,15 @@ def run_benchmarks(
     cat_filter = None if suite_l in ("all", "native") else suite_l
 
     own_eng = engine is None
+    wasm_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    wasm_future: Optional[concurrent.futures.Future[List[Dict[str, Any]]]] = None
+    if parallel_wasm and include_wasm and suite_l == "all":
+        # Optional P6 startup overlap (disabled by default to keep native/WASM timings free of V8 CPU contention)
+        wasm_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="rsforge-wasm-bench"
+        )
+        wasm_future = wasm_executor.submit(run_wasm_bench, quick=quick)
+
     eng = engine or RedstoneEngine().start()
     try:
         metrics: List[Dict[str, Any]] = []
@@ -280,12 +291,15 @@ def run_benchmarks(
                     continue
                 metrics.append(m)
         if include_wasm and suite_l in ("all", "wasm"):
-            for m in run_wasm_bench(quick=quick):
+            wasm_metrics = wasm_future.result() if wasm_future is not None else run_wasm_bench(quick=quick)
+            for m in wasm_metrics:
                 if filter and filter.lower() not in m["name"].lower():
                     continue
                 metrics.append(m)
         ping_info = eng.ping()
     finally:
+        if wasm_executor is not None:
+            wasm_executor.shutdown(wait=True)
         if own_eng:
             eng.close()
 

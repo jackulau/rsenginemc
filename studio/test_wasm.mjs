@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-13: 85 Templates (#65-#85),
+  // 18. Wave 7-14: 88 Templates (#65-#88),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 85, `Expected 85 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 88, `Expected 88 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1117,6 +1117,77 @@ async function main() {
     assert.equal(st85.outputs?.CAULDRON_LVL, 3, 'WASM #85 CAULDRON_LVL must be 3');
     eng.call('timeline_close', { timeline_id: tl85.timeline_id });
     console.log('[PASS] Suite 24: Wave 13 (85 Templates, Nether Blast Chamber, Trial Potions/Breeze/Copper Golem & Villager Rail/Ice Boat/Cauldron/Dragon Egg Labs + 4 RPCs) verified in WASM!');
+  }
+
+  // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
+  //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
+  {
+    assert.equal(tpls.length, 88, `Expected exactly 88 templates in Wave 14 WASM, got ${tpls.length}`);
+
+    // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
+    const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
+    const tl86 = eng.call('timeline_open', { circuit: pg, version: 'java_1_21_4' });
+    const st86a = eng.call('timeline_step', { timeline_id: tl86.timeline_id, ticks: 6 });
+    assert.ok((st86a.outputs?.HEART_SIGNAL ?? 0) >= 12, `WASM #86 HEART_SIGNAL must be >=12, got ${st86a.outputs?.HEART_SIGNAL}`);
+    assert.equal(st86a.outputs?.EYEBLOSSOM_OPEN, 1, 'WASM #86 Eyeblossom must open at Overworld night');
+    assert.equal(st86a.outputs?.BOBBER_PLATE, 1, 'WASM #86 FishingBobber must depress wooden pressure plate');
+    eng.call('timeline_edit_at', { timeline_id: tl86.timeline_id, gt: 6, action: { type: 'set_input', port: 'WOOL_TEST', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl86.timeline_id, gt: 6, action: { type: 'set_input', port: 'POKE_CREAKING', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl86.timeline_id, gt: 6, action: { type: 'set_input', port: 'HARVEST_CHORUS', value: 1 } });
+    const st86b = eng.call('timeline_step', { timeline_id: tl86.timeline_id, ticks: 36 });
+    assert.equal(st86b.outputs?.WOOL_LEAK, 0, 'WASM #86 1-thick Wool corner-baffle must block Sculk vibration');
+    assert.equal(st86b.outputs?.RESIN_FARMED, 1, 'WASM #86 Creaking arrow poke must farm resin_clump');
+    assert.ok((st86b.outputs?.CHORUS_COLLECTED ?? 0) > 0, 'WASM #86 Chorus flower must be harvested & collected');
+    const crEnt = (st86b.entities || []).find(e => e.mob === 'creaking');
+    assert.ok(crEnt, 'WASM #86 Creaking must stay alive after arrow hit');
+    const crDmg = eng.call('timeline_damage_mob', { timeline_id: tl86.timeline_id, entity_id: crEnt.id, amount: 20 });
+    assert.equal(crDmg.damage_dealt, 0, 'WASM #86 timeline_damage_mob on Creaking must deal 0 HP');
+    const bobEnt = (st86b.entities || []).find(e => e.type === 'fishing_bobber' || e.projectile === 'fishing_bobber');
+    assert.ok(bobEnt, 'WASM #86 FishingBobber must exist before reel');
+    const reelRes = eng.call('timeline_reel_fishing_bobber', { timeline_id: tl86.timeline_id, entity_id: bobEnt.id });
+    assert.equal(reelRes.ok, true, 'WASM #86 timeline_reel_fishing_bobber must succeed');
+    eng.call('timeline_close', { timeline_id: tl86.timeline_id });
+
+    // #87 Wither Boss Constructor, 100%-Drop TNT Blast Chamber & Dispenser Parity
+    const wt = eng.call('get_template', { name: 'wither_tnt_blast_chamber_lab' });
+    const tl87 = eng.call('timeline_open', { circuit: wt, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl87.timeline_id, gt: 0, action: { type: 'set_input', port: 'SUMMON_WITHER', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl87.timeline_id, gt: 0, action: { type: 'set_input', port: 'WAX_COPPER', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl87.timeline_id, gt: 0, action: { type: 'set_input', port: 'LAUNCH_FIREWORK', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl87.timeline_id, gt: 0, action: { type: 'set_input', port: 'THROW_XP', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl87.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_TNT', value: 1 } });
+    const st87a = eng.call('timeline_step', { timeline_id: tl87.timeline_id, ticks: 12 });
+    const witherEnt = (st87a.entities || []).find(e => e.mob === 'wither');
+    assert.ok(witherEnt, 'WASM #87 Dispenser must construct Wither boss');
+    const wDmg = eng.call('timeline_damage_mob', { timeline_id: tl87.timeline_id, entity_id: witherEnt.id, amount: 40 });
+    assert.equal(wDmg.damage_dealt, 0, 'WASM #87 Charging Wither must be invulnerable');
+    assert.equal(st87a.outputs?.COPPER_WAXED, 1, 'WASM #87 Honeycomb dispenser must wax copper_block');
+    assert.equal(st87a.outputs?.FIREWORK_BURST, 1, 'WASM #87 Firework dispenser must latch FIREWORK_BURST=1');
+    const st87b = eng.call('timeline_step', { timeline_id: tl87.timeline_id, ticks: 110 });
+    assert.ok((st87b.outputs?.BLAST_DROPS ?? 0) > 0, 'WASM #87 Java 1.21.4 100%-drop TNT must collect cobblestone drops');
+    eng.call('timeline_close', { timeline_id: tl87.timeline_id });
+
+    // #88 Villager Curing, Bell Raider Glow, Ominous Bottle Trial Omen & Vault State Machine
+    const vr = eng.call('get_template', { name: 'villager_trading_raid_trial_lab' });
+    const tl88 = eng.call('timeline_open', { circuit: vr, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl88.timeline_id, gt: 0, action: { type: 'set_input', port: 'SPLASH_WEAKNESS', value: 1 } });
+    const st88a = eng.call('timeline_step', { timeline_id: tl88.timeline_id, ticks: 8 });
+    assert.equal(st88a.outputs?.VAULT_PULSE, 1, 'WASM #88 Vault proximity activation must latch VAULT_PULSE=1');
+    const zvEnt = (st88a.entities || []).find(e => e.mob === 'zombie_villager');
+    assert.ok(zvEnt, 'WASM #88 must have ZombieVillager');
+    const cureRes = eng.call('timeline_cure_villager', { timeline_id: tl88.timeline_id, entity_id: zvEnt.id, fast_ticks: 20 });
+    assert.equal(cureRes.ok, true, 'WASM #88 timeline_cure_villager must succeed after Splash Weakness');
+    const bellRes = eng.call('timeline_ring_bell', { timeline_id: tl88.timeline_id, pos: [7, 1, 2] });
+    assert.equal(bellRes.glowing_raiders, 4, `WASM #88 timeline_ring_bell must glow 4 raiders, got ${bellRes.glowing_raiders}`);
+    const omRes = eng.call('timeline_apply_ominous_bottle', { timeline_id: tl88.timeline_id, amplifier: 1 });
+    assert.equal(omRes.effect, 'trial_omen', `WASM #88 Ominous Bottle near Trial Spawner must yield trial_omen, got ${omRes.effect}`);
+    const vRes = eng.call('timeline_interact_vault', { timeline_id: tl88.timeline_id, pos: [12, 1, 4], player: 'alex', key_item: 'trial_key' });
+    assert.equal(vRes.ok, true, 'WASM #88 timeline_interact_vault must unlock vault');
+    assert.equal(vRes.loot?.length, 4, 'WASM #88 vault must schedule 4 loot items');
+    const st88b = eng.call('timeline_step', { timeline_id: tl88.timeline_id, ticks: 110 });
+    assert.ok((st88b.entities || []).some(e => e.id === zvEnt.id && e.mob === 'villager'), 'WASM #88 Cured ZombieVillager must become Villager');
+    eng.call('timeline_close', { timeline_id: tl88.timeline_id });
+    console.log('[PASS] Suite 25: Wave 14 (88 Templates, Pale Garden/Warden/Chorus/Bobber, Wither/100%-TNT/Dispenser Parity & Villager Curing/Raids/Trial/Vault + 6 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

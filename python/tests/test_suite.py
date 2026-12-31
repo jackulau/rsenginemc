@@ -6214,6 +6214,643 @@ result = {
             self.assertEqual(raw_mr2["Metadata"]["RegionCount"], 2)
             self.assertEqual(raw_mr2["Metadata"]["EnclosingSize"], {"x": 5, "y": 2, "z": 2})
 
+    def test_35_wave14_ticks_bedrock_mcfunction_diff_and_parity(self):
+        """Wave 14: .litematic pending ticks, 1.21.4 Pale Garden/mobs/projectiles, Bedrock BE/entity parity,
+        .mcfunction data merge block & diff_mcfunction_patch, Visualizer colors/BOM filter, Bench P6 & 6 RPCs."""
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneEngine,
+            RedstoneMcpServer,
+            crop_circuit,
+            diff_mcfunction_patch,
+            export_litematic,
+            export_mcfunction,
+            export_sponge_schem,
+            from_minecraft_blockstate,
+            inspect_schematic,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            mirror_circuit,
+            parse_mcfunction,
+            render_html_report,
+            render_html_viewer,
+            render_isometric_svg,
+            rotate_circuit,
+            run_benchmarks,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            to_minecraft_blockstate,
+            translate_circuit,
+        )
+        from rsforge.schematics import _parse_entity_nbt, read_nbt_bytes
+        from rsforge.visualizer import _svg_block_colors
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ------------------------------------------------------------------
+            # 1. .litematic Pending Block & Fluid Ticks Preservation + Transforms
+            # ------------------------------------------------------------------
+            ticks_circuit = (
+                CircuitBuilder("pending_ticks_lab")
+                .floor(0, 0, 4, 2, y=0)
+                .repeater(1, 1, 1, facing="east", delay=2)
+                .torch(2, 1, 1, attached="down", lit=True)
+                .water(3, 1, 1, level=0)
+                .lava(4, 1, 1, level=0)
+                .to_dict()
+            )
+            ticks_circuit["pending_block_ticks"] = [
+                {"block": "repeater", "pos": [1, 1, 1], "time": 4, "priority": -1, "sub_tick": 101},
+                # Intentional duplicate to verify deduplication on (tuple(pos), time, priority, block)
+                {"block": "minecraft:repeater", "pos": [1, 1, 1], "time": 4, "priority": -1, "sub_tick": 101},
+                {"block": "redstone_torch", "pos": [2, 1, 1], "time": 2, "priority": 0, "sub_tick": 102},
+            ]
+            ticks_circuit["pending_fluid_ticks"] = [
+                {"fluid": "water", "pos": [3, 1, 1], "time": 5, "priority": 0, "sub_tick": 201},
+                {"fluid": "minecraft:water", "pos": [3, 1, 1], "time": 5, "priority": 0, "sub_tick": 201},
+                {"fluid": "lava", "pos": [4, 1, 1], "time": 30, "priority": 1, "sub_tick": 202},
+            ]
+
+            p_ticks = td_p / "ticks_single.litematic"
+            save_litematic(ticks_circuit, p_ticks)
+            _, raw_ticks = read_nbt_bytes(p_ticks.read_bytes())
+            reg_t0 = next(iter(raw_ticks["Regions"].values()))
+            self.assertEqual(len(reg_t0["PendingBlockTicks"]), 2)
+            self.assertEqual(len(reg_t0["PendingFluidTicks"]), 2)
+            self.assertEqual(reg_t0["PendingBlockTicks"][0]["Block"], "minecraft:repeater")
+            self.assertEqual(reg_t0["PendingBlockTicks"][0]["Time"], 4)
+            self.assertEqual(reg_t0["PendingBlockTicks"][0]["Priority"], -1)
+            self.assertEqual(reg_t0["PendingBlockTicks"][0]["SubTick"], 101)
+            self.assertEqual(reg_t0["PendingFluidTicks"][0]["Fluid"], "minecraft:water")
+
+            insp_t = inspect_schematic(p_ticks)
+            self.assertEqual(insp_t["pending_block_ticks"], 2)
+            self.assertEqual(insp_t["pending_fluid_ticks"], 2)
+
+            reloaded_ticks = load_litematic(p_ticks)
+            self.assertEqual(len(reloaded_ticks["pending_block_ticks"]), 2)
+            self.assertEqual(len(reloaded_ticks["pending_fluid_ticks"]), 2)
+            bt_by_pos = {tuple(t["pos"]): t for t in reloaded_ticks["pending_block_ticks"]}
+            self.assertEqual(bt_by_pos[(1, 1, 1)], {"block": "repeater", "pos": [1, 1, 1], "time": 4, "priority": -1, "sub_tick": 101})
+            self.assertEqual(bt_by_pos[(2, 1, 1)]["block"], "redstone_torch")
+            ft_by_pos = {tuple(t["pos"]): t for t in reloaded_ticks["pending_fluid_ticks"]}
+            self.assertEqual(ft_by_pos[(3, 1, 1)], {"fluid": "water", "pos": [3, 1, 1], "time": 5, "priority": 0, "sub_tick": 201})
+            self.assertEqual(ft_by_pos[(4, 1, 1)]["time"], 30)
+
+            # Multi-region overlapping .litematic pending ticks normalization & dedup
+            p_ticks_mr = td_p / "ticks_mr.litematic"
+            export_litematic(
+                reloaded_ticks,
+                p_ticks_mr,
+                regions=[
+                    {"name": "Left", "origin": [0, 0, 0], "size": [3, 2, 3]},
+                    {"name": "Right", "origin": [2, 0, 0], "size": [3, 2, 3]},
+                ],
+            )
+            reloaded_mr_ticks = load_litematic(p_ticks_mr)
+            self.assertEqual(len(reloaded_mr_ticks["pending_block_ticks"]), 2)
+            self.assertEqual(len(reloaded_mr_ticks["pending_fluid_ticks"]), 2)
+
+            # Transforms preserve & transform pending ticks coordinates alongside blocks
+            t_shift = translate_circuit(reloaded_ticks, 10, 5, -2)
+            self.assertEqual(t_shift["pending_block_ticks"][0]["pos"], [11, 6, -1])
+            self.assertEqual(t_shift["pending_fluid_ticks"][0]["pos"], [13, 6, -1])
+
+            t_rot = rotate_circuit(reloaded_ticks, 90)
+            # (1, 1, 1) rotated 90 CW -> (-z, y, x) = (-1, 1, 1)
+            self.assertEqual(t_rot["pending_block_ticks"][0]["pos"], [-1, 1, 1])
+
+            t_mir = mirror_circuit(reloaded_ticks, "x")
+            self.assertEqual(t_mir["pending_block_ticks"][0]["pos"], [-1, 1, 1])
+
+            t_crop = crop_circuit(reloaded_ticks, (1, 0, 0), (3, 2, 2), normalize_origin=True)
+            self.assertEqual(len(t_crop["pending_block_ticks"]), 2)
+            self.assertEqual(t_crop["pending_block_ticks"][0]["pos"], [0, 1, 1])
+            self.assertEqual(len(t_crop["pending_fluid_ticks"]), 1)
+            self.assertEqual(t_crop["pending_fluid_ticks"][0]["fluid"], "water")
+            self.assertEqual(t_crop["pending_fluid_ticks"][0]["pos"], [2, 1, 1])
+
+            # ------------------------------------------------------------------
+            # 2. Expanded Mobs, Snow Golem Pumpkin, Projectiles & 1.21.4 Pale Garden Parity
+            # ------------------------------------------------------------------
+            # Direct Java blockstate round-trip check for all 7 Pale Garden & Trial Chamber blocks
+            for raw_bs in (
+                "minecraft:creaking_heart[axis=z,creaking_heart_state=awake]",
+                "minecraft:creaking_heart[axis=x,creaking_heart_state=dormant]",
+                "minecraft:creaking_heart[axis=y,creaking_heart_state=uprooted]",
+                "minecraft:pale_hanging_moss[tip=true]",
+                "minecraft:pale_hanging_moss[tip=false]",
+                "minecraft:open_eyeblossom",
+                "minecraft:closed_eyeblossom",
+                "minecraft:resin_clump[down=true,north=true,waterlogged=true]",
+                "minecraft:trial_spawner[ominous=true,trial_spawner_state=active]",
+                "minecraft:vault[facing=south,ominous=true,vault_state=unlocking]",
+            ):
+                from rsforge.schematics import parse_blockstate_string
+                bn, bp = parse_blockstate_string(raw_bs)
+                blk_p = from_minecraft_blockstate(bn, bp)
+                self.assertIsNotNone(blk_p, raw_bs)
+                self.assertEqual(to_minecraft_blockstate(blk_p, waterlogged=bool(blk_p.get("waterlogged"))), raw_bs)
+
+            # Legacy 1.20.4 Item.tag.Potion parsing check
+            legacy_pot = _parse_entity_nbt(
+                {
+                    "id": "minecraft:potion",
+                    "Pos": [1.5, 2.0, 1.5],
+                    "Item": {"id": "minecraft:lingering_potion", "Count": 1, "tag": {"Potion": "minecraft:oozing"}},
+                }
+            )
+            self.assertEqual(legacy_pot["type"], "lingering_potion")
+            self.assertEqual(legacy_pot["potion"], "oozing")
+
+            w14_b = (
+                CircuitBuilder("w14_pale_trial_mobs")
+                .floor(0, 0, 6, 3, y=0)
+                .trial_spawner(0, 1, 0, state="active", ominous=True)
+                .vault(1, 1, 0, facing="east", state="active", ominous=True)
+                .creaking_heart(2, 1, 0, state="awake", axis="z")
+                .pale_hanging_moss(3, 1, 0, tip=True)
+                .eyeblossom(4, 1, 0, open=True)
+                .eyeblossom(5, 1, 0, open=False)
+                .block(6, 1, 0, "resin_clump", props={"down": "true", "north": "true"}, waterlogged=True)
+                .splash_potion((1.5, 2.0, 1.5), vel=(0.1, 0.2, 0.0), potion="wind_charged")
+                .add_entity("lingering_potion", (2.5, 2.0, 1.5), potion="weaving")
+                .add_entity(
+                    "firework_rocket",
+                    (3.5, 2.0, 1.5),
+                    flight_duration=3,
+                    life=12,
+                    lifetime=40,
+                    shot_at_angle=True,
+                )
+                .wind_charge((4.5, 2.0, 1.5), vel=(0.5, 0.0, 0.0))
+                .fishing_bobber((5.5, 2.0, 1.5))
+                .add_entity("wither_skull", (0.5, 2.5, 2.5), charged=True)
+                .add_entity("experience_bottle", (1.5, 2.5, 2.5))
+                .wither((0.5, 1.0, 2.5))
+                .ravager((1.5, 1.0, 2.5))
+                .vex((2.5, 1.0, 2.5))
+                .zombie_villager((3.5, 1.0, 2.5), profession="librarian", conversion_time=1200)
+                .mob("snow_golem", (4.5, 1.0, 2.5), sheared=True)
+            )
+            extra_mobs = (
+                "pillager", "evoker", "vindicator", "cave_spider", "husk",
+                "phantom", "ender_dragon", "piglin_brute", "elder_guardian",
+            )
+            for idx_m, m_id in enumerate(extra_mobs):
+                w14_b.mob(m_id, (0.5 + (idx_m % 6), 1.0, 3.5))
+            w14_c = w14_b.to_dict()
+
+            p_w14_lite = td_p / "w14.litematic"
+            p_w14_v3 = td_p / "w14.schem"
+            p_w14_nbt = td_p / "w14.nbt"
+            p_w14_mcs = td_p / "w14.mcstructure"
+            p_w14_mcf = td_p / "w14.mcfunction"
+            save_litematic(w14_c, p_w14_lite)
+            export_sponge_schem(w14_c, p_w14_v3, version=3)
+            save_structure_nbt(w14_c, p_w14_nbt)
+            save_mcstructure(w14_c, p_w14_mcs)
+            p_w14_mcf.write_text(export_mcfunction(w14_c, include_nbt=True), encoding="utf-8")
+
+            # Raw Java NBT checks
+            _, raw_l14 = read_nbt_bytes(p_w14_lite.read_bytes())
+            l14_ents = next(iter(raw_l14["Regions"].values()))["Entities"]
+            raw_sg = [e for e in l14_ents if e["id"] == "minecraft:snow_golem"][0]
+            self.assertEqual(raw_sg["Pumpkin"], 0)
+            raw_sp = [e for e in l14_ents if e["id"] == "minecraft:splash_potion"][0]
+            self.assertEqual(raw_sp["Item"]["components"]["minecraft:potion_contents"]["potion"], "minecraft:wind_charged")
+            raw_fw = [e for e in l14_ents if e["id"] == "minecraft:firework_rocket"][0]
+            self.assertEqual(raw_fw["FireworksItem"]["components"]["minecraft:fireworks"]["flight_duration"], 3)
+            self.assertEqual(raw_fw["Life"], 12)
+            self.assertEqual(raw_fw["LifeTime"], 40)
+            self.assertEqual(raw_fw["ShotAtAngle"], 1)
+            raw_ws = [e for e in l14_ents if e["id"] == "minecraft:wither_skull"][0]
+            self.assertEqual(raw_ws["dangerous"], 1)
+
+            # Raw Bedrock NBT check for snow_golem Pumpkin & wither_skull_dangerous
+            _, raw_m14 = read_nbt_bytes(p_w14_mcs.read_bytes(), little_endian=True)
+            b14_ents = raw_m14["structure"]["entities"]
+            b_sg = [e for e in b14_ents if e["identifier"] == "minecraft:snow_golem"][0]
+            self.assertEqual(b_sg["Pumpkin"], 0)
+            self.assertTrue(any(e["identifier"] == "minecraft:wither_skull_dangerous" for e in b14_ents))
+
+            # Full round-trip across ALL 5 formats!
+            for fmt_lbl, rel in (
+                ("litematic", load_litematic(p_w14_lite)),
+                ("schem_v3", load_schem(p_w14_v3)),
+                ("structure_nbt", load_structure_nbt(p_w14_nbt)),
+                ("mcstructure", load_mcstructure(p_w14_mcs)),
+                ("mcfunction", load_mcfunction(p_w14_mcf)),
+            ):
+                rbm = {tuple(b["pos"]): b for b in rel["blocks"]}
+                self.assertEqual(rbm[(0, 1, 0)]["type"], "trial_spawner", fmt_lbl)
+                self.assertEqual(rbm[(0, 1, 0)]["props"]["trial_spawner_state"], "active", fmt_lbl)
+                self.assertEqual(rbm[(0, 1, 0)]["props"]["ominous"], "true", fmt_lbl)
+                self.assertEqual(rbm[(1, 1, 0)]["type"], "vault", fmt_lbl)
+                self.assertEqual(rbm[(1, 1, 0)]["props"]["facing"], "east", fmt_lbl)
+                self.assertEqual(rbm[(1, 1, 0)]["props"]["vault_state"], "active", fmt_lbl)
+                self.assertEqual(rbm[(1, 1, 0)]["props"]["ominous"], "true", fmt_lbl)
+                self.assertEqual(rbm[(2, 1, 0)]["type"], "creaking_heart", fmt_lbl)
+                self.assertEqual(rbm[(2, 1, 0)]["props"]["creaking_heart_state"], "awake", fmt_lbl)
+                self.assertEqual(rbm[(2, 1, 0)]["props"]["axis"], "z", fmt_lbl)
+                self.assertEqual(rbm[(3, 1, 0)]["props"]["tip"], "true", fmt_lbl)
+                self.assertEqual(rbm[(4, 1, 0)]["type"], "open_eyeblossom", fmt_lbl)
+                self.assertEqual(rbm[(5, 1, 0)]["type"], "closed_eyeblossom", fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["type"], "resin_clump", fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["props"]["down"], "true", fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["props"]["north"], "true", fmt_lbl)
+                self.assertIn([6, 1, 0], rel.get("waterlogged") or [], fmt_lbl)
+
+                ents = rel.get("entities") or []
+                by_type = {e["type"]: e for e in ents if e.get("type") != "mob"}
+                mobs_map = {e["mob"]: e for e in ents if e.get("type") == "mob"}
+                self.assertEqual(by_type["splash_potion"]["potion"], "wind_charged", fmt_lbl)
+                self.assertEqual(by_type["lingering_potion"]["potion"], "weaving", fmt_lbl)
+                self.assertEqual(by_type["firework_rocket"]["flight_duration"], 3, fmt_lbl)
+                self.assertEqual(by_type["firework_rocket"]["life"], 12, fmt_lbl)
+                self.assertEqual(by_type["firework_rocket"]["lifetime"], 40, fmt_lbl)
+                self.assertTrue(by_type["firework_rocket"]["shot_at_angle"], fmt_lbl)
+                self.assertIn("wind_charge", by_type, fmt_lbl)
+                self.assertIn("fishing_bobber", by_type, fmt_lbl)
+                self.assertTrue(by_type["wither_skull"]["charged"], fmt_lbl)
+                self.assertIn("experience_bottle", by_type, fmt_lbl)
+
+                self.assertTrue(mobs_map["snow_golem"]["sheared"], fmt_lbl)
+                self.assertEqual(mobs_map["zombie_villager"]["profession"], "librarian", fmt_lbl)
+                self.assertEqual(mobs_map["zombie_villager"]["conversion_time"], 1200, fmt_lbl)
+                for req_m in ("wither", "ravager", "vex", *extra_mobs):
+                    self.assertIn(req_m, mobs_map, f"{fmt_lbl}:{req_m}")
+
+            # ------------------------------------------------------------------
+            # 3. Bedrock .mcstructure Block-Entity & Entity Parity
+            # ------------------------------------------------------------------
+            be_circuit = (
+                CircuitBuilder("w14_bedrock_be_parity")
+                .floor(0, 0, 6, 1, y=0)
+                .brewing_stand(0, 1, 0, items={0: "potion", 3: "breeze_rod", 4: ("blaze_powder", 8)}, brew_time=240, fuel=15)
+                .furnace(1, 1, 0, facing="east", items={0: ("raw_iron", 12), 1: ("coal", 4)}, lit=True)
+                .blast_furnace(2, 1, 0, facing="south", items={0: ("raw_gold", 6)}, lit=True)
+                .smoker(3, 1, 0, facing="west", items={0: ("beef", 8)}, lit=False)
+                .chiseled_bookshelf(4, 1, 0, facing="north", items={0: "book", 3: "enchanted_book"}, last_interacted_slot=3)
+                .copper_chest((5, 1, 0), items=[("copper_ingot", 32)])
+                .shelf((6, 1, 0), items={0: "redstone", 2: "diamond"})
+                .item_frame((1.5, 2.5, 0.5), facing="east", item="diamond", rotation=3)
+                .item_frame((2.5, 2.5, 0.5), facing="south", item="compass", rotation=5, glow=True)
+                .add_entity("falling_block", (0.5, 2.5, 0.5), block="gravel")
+                .add_entity("xp_orb", (3.5, 2.5, 0.5), value=17)
+                .add_entity("arrow", (4.5, 2.5, 0.5), stuck=True)
+                .trident((5.5, 2.5, 0.5), stuck=True)
+                .to_dict()
+            )
+            # Attach burn_time/cook_time to furnaces, decorated_pot + beehive
+            for b in be_circuit["blocks"]:
+                if b["pos"] == [1, 1, 0]:
+                    b["burn_time"] = 800
+                    b["cook_time"] = 110
+                elif b["pos"] == [2, 1, 0]:
+                    b["burn_time"] = 400
+                    b["cook_time"] = 55
+                elif b["pos"] == [3, 1, 0]:
+                    b["burn_time"] = 200
+                    b["cook_time"] = 25
+                elif b["pos"] == [6, 1, 0]:
+                    b["props"] = {"facing": "south", "powered": "true", "side_chain": "center"}
+            be_circuit["blocks"].append(
+                {
+                    "pos": [0, 1, 1],
+                    "type": "decorated_pot",
+                    "props": {"facing": "east"},
+                    "sherds": ["archer_pottery_sherd", "burn_pottery_sherd", "brick", "skull_pottery_sherd"],
+                    "item": {"item": "emerald", "count": 12},
+                }
+            )
+            be_circuit["blocks"].append(
+                {
+                    "pos": [1, 1, 1],
+                    "type": "beehive",
+                    "props": {"facing": "west", "honey_level": "4"},
+                    "honey_level": 4,
+                    "bees": [
+                        {"entity_data": {"id": "minecraft:bee", "HasNectar": True}, "min_ticks_in_hive": 600, "ticks_in_hive": 180}
+                    ],
+                }
+            )
+
+            p_be_mcs = td_p / "w14_be.mcstructure"
+            save_mcstructure(be_circuit, p_be_mcs)
+            _, raw_be_mcs = read_nbt_bytes(p_be_mcs.read_bytes(), little_endian=True)
+            bpd = raw_be_mcs["structure"]["palette"]["default"]["block_position_data"]
+            be_by_id = {v["block_entity_data"]["id"]: v["block_entity_data"] for v in bpd.values()}
+            self.assertEqual(be_by_id["BrewingStand"]["CookTime"], 240)
+            self.assertEqual(be_by_id["BrewingStand"]["FuelAmount"], 15)
+            self.assertEqual(be_by_id["BrewingStand"]["FuelTotal"], 20)
+            self.assertEqual(be_by_id["Furnace"]["BurnTime"], 800)
+            self.assertEqual(be_by_id["Furnace"]["CookTime"], 110)
+            self.assertEqual(be_by_id["BlastFurnace"]["BurnTime"], 400)
+            self.assertEqual(be_by_id["Smoker"]["CookTime"], 25)
+            self.assertEqual(be_by_id["DecoratedPot"]["sherds"][0], "minecraft:archer_pottery_sherd")
+            self.assertEqual(be_by_id["DecoratedPot"]["item"]["Name"], "minecraft:emerald")
+            self.assertEqual(be_by_id["Beehive"]["Occupants"][0]["TicksLeftToStay"], 420)
+            self.assertEqual(be_by_id["Beehive"]["Occupants"][0]["MinOccupationTicks"], 600)
+            self.assertEqual(be_by_id["ChiseledBookshelf"]["LastInteractedSlot"], 3)
+
+            rel_be = load_mcstructure(p_be_mcs)
+            rbm_be = {tuple(b["pos"]): b for b in rel_be["blocks"]}
+            rinv_be = {tuple(iv["pos"]): iv for iv in rel_be.get("inventories") or []}
+            self.assertEqual(rbm_be[(0, 1, 0)]["brew_time"], 240)
+            self.assertEqual(rbm_be[(0, 1, 0)]["fuel"], 15)
+            self.assertEqual(rbm_be[(1, 1, 0)]["burn_time"], 800)
+            self.assertEqual(rbm_be[(1, 1, 0)]["cook_time"], 110)
+            self.assertEqual(rbm_be[(2, 1, 0)]["burn_time"], 400)
+            self.assertEqual(rbm_be[(3, 1, 0)]["cook_time"], 25)
+            self.assertEqual(rbm_be[(4, 1, 0)]["last_interacted_slot"], 3)
+            self.assertEqual({s["slot"] for s in rinv_be[(4, 1, 0)]["slots"]}, {0, 3})
+            self.assertEqual(rbm_be[(5, 1, 0)]["kind"], "copper_chest")
+            self.assertEqual(rinv_be[(5, 1, 0)]["slots"][0]["item"], "copper_ingot")
+            self.assertEqual(rbm_be[(6, 1, 0)]["kind"], "shelf")
+            self.assertEqual(rbm_be[(6, 1, 0)]["props"]["side_chain"], "center")
+            self.assertEqual(rbm_be[(6, 1, 0)]["props"]["powered"], "true")
+            self.assertEqual(
+                rbm_be[(0, 1, 1)]["sherds"],
+                ["archer_pottery_sherd", "burn_pottery_sherd", "brick", "skull_pottery_sherd"],
+            )
+            self.assertEqual(rinv_be[(0, 1, 1)]["slots"][0]["item"], "emerald")
+            self.assertEqual(rinv_be[(0, 1, 1)]["slots"][0]["count"], 12)
+            self.assertEqual(rbm_be[(1, 1, 1)]["bees"][0]["ticks_in_hive"], 180)
+            self.assertTrue(rbm_be[(1, 1, 1)]["bees"][0]["entity_data"]["HasNectar"])
+
+            be_ents = {e["type"]: e for e in rel_be.get("entities") or []}
+            self.assertEqual(be_ents["falling_block"]["block"], "gravel")
+            self.assertEqual(be_ents["item_frame"]["item"], "diamond")
+            self.assertEqual(be_ents["item_frame"]["facing"], "east")
+            self.assertEqual(be_ents["item_frame"]["rotation"], 3)
+            self.assertEqual(be_ents["glow_item_frame"]["item"], "compass")
+            self.assertEqual(be_ents["xp_orb"]["value"], 17)
+            self.assertTrue(be_ents["arrow"]["stuck"])
+            self.assertTrue(be_ents["trident"]["stuck"])
+
+            # ------------------------------------------------------------------
+            # 4. .mcfunction `data merge block`, Branding Polish, diff_mcfunction_patch, CLI & MCP
+            # ------------------------------------------------------------------
+            mcf_dm = export_mcfunction(be_circuit, include_nbt=True, compress_fill=True, data_merge=True)
+            self.assertIn("# RSEngineMC export:", mcf_dm)
+            self.assertNotIn("# RedstoneForge", mcf_dm)
+            self.assertIn("data merge block ~", mcf_dm)
+            for ln in mcf_dm.splitlines():
+                if ln.startswith("setblock "):
+                    self.assertNotIn("{", ln, f"data_merge=True must keep setblock SNBT-free: {ln}")
+            parsed_dm = parse_mcfunction(mcf_dm, name="dm_rt")
+            p_dm_bm = {tuple(b["pos"]): b for b in parsed_dm["blocks"]}
+            p_dm_inv = {tuple(iv["pos"]): iv for iv in parsed_dm.get("inventories") or []}
+            self.assertEqual(p_dm_bm[(0, 1, 0)]["brew_time"], 240)
+            self.assertEqual(p_dm_bm[(0, 1, 0)]["fuel"], 15)
+            self.assertEqual(p_dm_bm[(1, 1, 0)]["burn_time"], 800)
+            self.assertEqual(p_dm_bm[(1, 1, 0)]["cook_time"], 110)
+            self.assertEqual(p_dm_bm[(4, 1, 0)]["last_interacted_slot"], 3)
+            self.assertEqual(p_dm_inv[(0, 1, 1)]["slots"][0]["item"], "emerald")
+
+            # Standalone hand-authored `data merge block` with `~` coordinates
+            hand_mcf = (
+                "setblock ~2 ~5 ~-1 minecraft:chest[facing=north]\n"
+                'data merge block ~2 ~5 ~-1 {Items:[{Slot:0b,id:"minecraft:redstone",count:42}]}\n'
+            )
+            hand_c = parse_mcfunction(hand_mcf)
+            self.assertEqual(hand_c["inventories"][0]["slots"][0]["item"], "redstone")
+            self.assertEqual(hand_c["inventories"][0]["slots"][0]["count"], 42)
+
+            # diff_mcfunction_patch minimal incremental commands
+            ca_diff = (
+                CircuitBuilder("before")
+                .floor(0, 0, 2, 0, y=0)
+                .repeater(1, 1, 0, facing="east", delay=1)
+                .lamp(2, 1, 0)
+                .to_dict()
+            )
+            cb_diff = (
+                CircuitBuilder("after")
+                .floor(0, 0, 2, 0, y=0)
+                .repeater(1, 1, 0, facing="east", delay=4)
+                .chest(0, 1, 0, items=[("diamond", 5)])
+                .to_dict()
+            )
+            patch_str = diff_mcfunction_patch(ca_diff, cb_diff, origin=(10, 20, 30), include_nbt=True)
+            patch_cmds = [ln for ln in patch_str.splitlines() if ln.strip() and not ln.startswith("#")]
+            # Only 3 blocks changed: -lamp@(2,1,0), ~repeater@(1,1,0), +chest@(0,1,0); 3 floor blocks unchanged!
+            self.assertEqual(len(patch_cmds), 3, patch_cmds)
+            self.assertIn("setblock ~12 ~21 ~30 minecraft:air", patch_cmds)
+            self.assertTrue(any("setblock ~11 ~21 ~30 minecraft:repeater[" in ln and "delay=4" in ln for ln in patch_cmds))
+            self.assertTrue(any("setblock ~10 ~21 ~30 minecraft:chest[" in ln and "diamond" in ln for ln in patch_cmds))
+
+            # Identical circuits -> 0 setblock commands
+            patch_same = diff_mcfunction_patch(ca_diff, ca_diff)
+            self.assertEqual([ln for ln in patch_same.splitlines() if ln.strip() and not ln.startswith("#")], [])
+
+            # CLI `diff --out-patch` and `export-mcfunction --data-merge`
+            p_ca = td_p / "ca.json"
+            p_cb = td_p / "cb.json"
+            p_ca.write_text(json.dumps(ca_diff), encoding="utf-8")
+            p_cb.write_text(json.dumps(cb_diff), encoding="utf-8")
+            p_patch_cli = td_p / "cli_patch.mcfunction"
+            p_dm_cli = td_p / "cli_dm.mcfunction"
+            env_cli = dict(_os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            res_diff_cli = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "diff", str(p_ca), str(p_cb), "--out-patch", str(p_patch_cli), "--json"],
+                capture_output=True,
+                text=True,
+                env=env_cli,
+                check=True,
+            )
+            diff_cli_j = json.loads(res_diff_cli.stdout)
+            self.assertEqual(diff_cli_j["patch_commands"], 3)
+            self.assertTrue(p_patch_cli.exists())
+
+            res_mcf_cli = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "export-mcfunction", str(p_cb), "-o", str(p_dm_cli), "--data-merge", "--json"],
+                capture_output=True,
+                text=True,
+                env=env_cli,
+                check=True,
+            )
+            mcf_cli_j = json.loads(res_mcf_cli.stdout)
+            self.assertTrue(mcf_cli_j["data_merge"])
+            self.assertIn("data merge block ~", p_dm_cli.read_text(encoding="utf-8"))
+
+            p_exp_dm_cli = td_p / "cli_exp_dm.mcfunction"
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "export", str(p_cb), "-o", str(p_exp_dm_cli), "--data-merge", "--json"],
+                capture_output=True,
+                text=True,
+                env=env_cli,
+                check=True,
+            )
+            self.assertIn("data merge block ~", p_exp_dm_cli.read_text(encoding="utf-8"))
+
+            # MCP Code Mode `rs.circuit.diff_patch`, catalog entries & entities resource
+            mcp = RedstoneMcpServer(mode="code", engine=self.engine)
+            mcp.circuits["w14_a"] = ca_diff
+            mcp.circuits["w14_b"] = cb_diff
+            p_mcp_patch = td_p / "mcp_patch.mcfunction"
+            mcp_patch_res = mcp._rs_api.circuit.diff_patch("w14_a", "w14_b", output_path=str(p_mcp_patch))
+            self.assertEqual(mcp_patch_res["command_count"], 3)
+            self.assertTrue(p_mcp_patch.exists())
+
+            ent_doc = json.loads(mcp.read_resource("rsenginemc://mechanics/entities")["contents"][0]["text"])
+            for proj_k in ("splash_potion", "firework_rocket", "fishing_bobber", "wither_skull", "experience_bottle"):
+                self.assertIn(proj_k, ent_doc["projectiles"])
+            w14_mob_names = {m["mob"] for m in ent_doc["wave14_mobs"]}
+            for req_wm in ("wither", "ravager", "vex", "zombie_villager"):
+                self.assertIn(req_wm, w14_mob_names)
+            for req_pg in ("trial_spawner", "vault", "creaking_heart", "pale_hanging_moss", "eyeblossom", "resin_clump"):
+                self.assertIn(req_pg, ent_doc["pale_garden_and_trial_blocks"])
+
+            # ------------------------------------------------------------------
+            # 5. Visualizer Wave 14 Colors + Branding + Zero-URL HTML Report BOM Filter
+            # ------------------------------------------------------------------
+            default_fallback = ("#94a3b8", "#64748b", "#475569")
+            w14_color_blocks = [
+                {"type": "trial_spawner", "props": {"ominous": "true"}},
+                {"type": "vault", "props": {"ominous": "false"}},
+                {"type": "creaking_heart", "props": {"creaking_heart_state": "awake"}},
+                {"type": "pale_oak_log"},
+                {"type": "pale_oak_planks"},
+                {"type": "pale_oak_leaves"},
+                {"type": "pale_hanging_moss"},
+                {"type": "open_eyeblossom"},
+                {"type": "closed_eyeblossom"},
+                {"type": "resin_block"},
+                {"type": "resin_bricks"},
+                {"type": "resin_clump"},
+                {"type": "copper_golem_statue"},
+                {"type": "container", "kind": "copper_chest"},
+                {"type": "container", "kind": "shelf"},
+            ]
+            for blk_c in w14_color_blocks:
+                self.assertNotEqual(_svg_block_colors(blk_c), default_fallback, f"Missing Wave 14 color for {blk_c}")
+
+            viewer_html = render_html_viewer({"blocks": []})
+            self.assertIn("RSEngineMC Circuit", viewer_html)
+            self.assertNotIn("RedstoneForge Circuit", viewer_html)
+            for js_kw in ("trial_spawner", "creaking_heart", "resin_block", "copper_golem_statue", "copper_chest", "shelf"):
+                self.assertIn(f'"{js_kw}"', viewer_html)
+            svg_default = render_isometric_svg({"blocks": []})
+            self.assertIn("RSEngineMC Circuit", svg_default)
+            self.assertNotIn("RedstoneForge Circuit", svg_default)
+
+            rep_html = render_html_report(w14_c, ticks=4, versions="none")
+            self.assertNotIn("http://", rep_html.lower())
+            self.assertNotIn("https://", rep_html.lower())
+            self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep_html))
+            self.assertIn('id="bom-search"', rep_html)
+            self.assertIn('id="bom-layer-filter"', rep_html)
+            self.assertIn('id="btn-copy-csv"', rep_html)
+            self.assertIn("applyBomFilters", rep_html)
+            self.assertIn('data-y="0"', rep_html)
+            self.assertIn('data-y="1"', rep_html)
+
+            # ------------------------------------------------------------------
+            # 6. Benchmark P6 Overlap + 6 Wave 14 RPCs & Templates Check
+            # ------------------------------------------------------------------
+            bench_all = run_benchmarks(engine=self.engine, suite="all", quick=True)
+            self.assertGreater(len(bench_all["metrics"]), 5)
+            bench_wasm = run_benchmarks(engine=self.engine, suite="wasm", quick=True)
+            self.assertIsInstance(bench_wasm["metrics"], list)
+
+            # Verify all 6 Wave 14 RPCs are cataloged & wired with exact payloads
+            from rsforge.mcp_server import _CATALOG_BY_NAME, CODE_MODE_GUIDE_MD
+            for rpc_name in (
+                "timeline.interact_vault",
+                "timeline.cure_villager",
+                "timeline.apply_ominous_bottle",
+                "timeline.ring_bell",
+                "timeline.reel_fishing_bobber",
+                "timeline.damage_mob",
+                "circuit.diff_patch",
+            ):
+                self.assertIn(rpc_name, _CATALOG_BY_NAME)
+            self.assertIn("diff_patch", CODE_MODE_GUIDE_MD)
+            self.assertIn("interact_vault", CODE_MODE_GUIDE_MD)
+
+            # Payload schema check via stubbed engine.call (guaranteed even before Wave 14 Rust binary finishes)
+            recorded_calls = []
+            stub_eng = RedstoneEngine()
+            stub_eng.call = lambda m, p=None: (recorded_calls.append((m, p)) or {"ok": True})  # type: ignore[method-assign]
+            stub_eng.timeline_interact_vault(7, (1, 2, 3), player="alex", key_item="ominous_trial_key")
+            stub_eng.timeline_cure_villager(7, 42, fast_ticks=20)
+            stub_eng.timeline_apply_ominous_bottle(7, amplifier=3)
+            stub_eng.timeline_ring_bell(7, (4, 5, 6))
+            stub_eng.timeline_reel_fishing_bobber(7, 99)
+            stub_eng.timeline_damage_mob(7, 55, amount=6.5)
+            self.assertEqual(
+                recorded_calls,
+                [
+                    ("timeline_interact_vault", {"timeline_id": 7, "pos": [1, 2, 3], "player": "alex", "key_item": "ominous_trial_key"}),
+                    ("timeline_cure_villager", {"timeline_id": 7, "entity_id": 42, "fast_ticks": 20}),
+                    ("timeline_apply_ominous_bottle", {"timeline_id": 7, "amplifier": 3}),
+                    ("timeline_ring_bell", {"timeline_id": 7, "pos": [4, 5, 6]}),
+                    ("timeline_reel_fishing_bobber", {"timeline_id": 7, "entity_id": 99}),
+                    ("timeline_damage_mob", {"timeline_id": 7, "entity_id": 55, "amount": 6.5}),
+                ],
+            )
+
+            # Live Rust Wave 14 binary exercise when rebuilt (#86-#88 + 6 new RPCs)
+            tpl_names = [t["name"] for t in self.engine.list_templates()]
+            if len(tpl_names) >= 88:
+                for idx_tpl in range(85, len(tpl_names)):
+                    tpl_c = self.engine.get_template(tpl_names[idx_tpl])
+                    self.assertGreater(len(tpl_c.get("blocks") or []), 0)
+                tl_probe = self.engine.timeline_open(w14_c, version="java_1_21_4")
+                tid_p = int(tl_probe["timeline_id"])
+                try:
+                    om_res = mcp._rs_api.timeline.apply_ominous_bottle(tid_p, amplifier=1)
+                    self.assertIsInstance(om_res, dict)
+                    v_res = mcp._rs_api.timeline.interact_vault(tid_p, [1, 1, 0], player="p1", key_item="ominous_trial_key")
+                    self.assertIsInstance(v_res, dict)
+                    bell_res = mcp._rs_api.timeline.ring_bell(tid_p, [0, 1, 0])
+                    self.assertIsInstance(bell_res, dict)
+                    live_ents = (tl_probe.get("state") or {}).get("entities") or []
+                    from rsforge.client import RedstoneEngineError
+                    zv_ents = [e for e in live_ents if e.get("mob") == "zombie_villager"]
+                    if zv_ents and "id" in zv_ents[0]:
+                        with self.assertRaisesRegex(RedstoneEngineError, "Weakness"):
+                            mcp._rs_api.timeline.cure_villager(tid_p, int(zv_ents[0]["id"]), fast_ticks=10)
+                    # Exercise full SPLASH_WEAKNESS -> cure_villager on live #88 villager_trading_raid_trial_lab
+                    lab88 = self.engine.get_template("villager_trading_raid_trial_lab")
+                    tl88 = self.engine.timeline_open(lab88, version="java_1_21_4")
+                    tid88 = int(tl88["timeline_id"])
+                    try:
+                        self.engine.timeline_edit_at(tid88, 0, {"type": "set_input", "port": "SPLASH_WEAKNESS", "value": 1})
+                        st88 = self.engine.timeline_step(tid88, ticks=8)
+                        zv88 = [e for e in (st88.get("entities") or []) if e.get("mob") == "zombie_villager"]
+                        self.assertTrue(zv88)
+                        self.assertIsInstance(
+                            mcp._rs_api.timeline.cure_villager(tid88, int(zv88[0]["id"]), fast_ticks=10),
+                            dict,
+                        )
+                    finally:
+                        self.engine.timeline_close(tid88)
+                    fb_ents = [e for e in live_ents if e.get("type") == "fishing_bobber"]
+                    if fb_ents and "id" in fb_ents[0]:
+                        self.assertIsInstance(
+                            mcp._rs_api.timeline.reel_fishing_bobber(tid_p, int(fb_ents[0]["id"])),
+                            dict,
+                        )
+                    mob_ents = [e for e in live_ents if e.get("type") == "mob" and "id" in e]
+                    if mob_ents:
+                        self.assertIsInstance(
+                            mcp._rs_api.timeline.damage_mob(tid_p, int(mob_ents[0]["id"]), amount=2.0),
+                            dict,
+                        )
+                finally:
+                    self.engine.timeline_close(tid_p)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

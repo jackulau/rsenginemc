@@ -91,6 +91,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("nether_blast_chamber_lab", "Nether Bed & Respawn Anchor Blast Chamber (Blast-Resistance Ring, Fire Ignition & Obsidian-Shielded Creeper Pen)"),
         ("trial_potion_breeze_golem_lab", "1.21 Trial Potions (Oozing/Weaving/Wind-Charged/Infested), Breeze Deflector & Java 26.1 Copper Golem Lab"),
         ("villager_rail_iceboat_cauldron_lab", "Villager Auto-Mount/Side-Dismount Bay, Minecart Drag Sorter, Blue-Ice 2-Seat Boat Highway, Cauldron Triad & Dragon Egg Lab"),
+        ("pale_garden_warden_chorus_lab", "1.21.4 Pale Garden Creaking Heart Resin Farm, Eyeblossom Night Clock, 3D DDA Wool Corner-Baffle, Warden Through-Wall Sonic Boom, Chorus Harvester & Fishing Bobber Plate"),
+        ("wither_tnt_blast_chamber_lab", "Dispenser Wither Boss Constructor, Java 1.14+ 100%-Drop TNT Blast Chamber & Dispenser Honeycomb/Firework/XP/Candle Parity Lab"),
+        ("villager_trading_raid_trial_lab", "Hard-Mode Zombie-Villager Iron-Bars Curing Bay, Village Bell Raider-Glow & Illager Raid Pen, 1.21 Scaling Trial Spawner & Vault Observer Lab"),
     ]
 }
 
@@ -181,6 +184,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "nether_blast_chamber_lab" => Ok(build_nether_blast_chamber_lab()),
         "trial_potion_breeze_golem_lab" => Ok(build_trial_potion_breeze_golem_lab()),
         "villager_rail_iceboat_cauldron_lab" => Ok(build_villager_rail_iceboat_cauldron_lab()),
+        "pale_garden_warden_chorus_lab" => Ok(build_pale_garden_warden_chorus_lab()),
+        "wither_tnt_blast_chamber_lab" => Ok(build_wither_tnt_blast_chamber_lab()),
+        "villager_trading_raid_trial_lab" => Ok(build_villager_trading_raid_trial_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1646,6 +1652,7 @@ pub fn build_creeper_trapdoor_farm() -> Circuit {
         movable_block_entities: None,
         world_seed: None,
         snowy: false,
+        ..WorldEnvironment::default()
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     let mut td_props = BTreeMap::new();
@@ -1839,6 +1846,7 @@ pub fn build_cactus_auto_farm() -> Circuit {
         movable_block_entities: None,
         world_seed: None,
         snowy: false,
+        ..WorldEnvironment::default()
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     fill_floor(&mut c, 0, 0, 8, 4);
@@ -2186,6 +2194,7 @@ pub fn build_dripstone_lava_basalt_farm() -> Circuit {
         movable_block_entities: None,
         world_seed: None,
         snowy: false,
+        ..WorldEnvironment::default()
     });
     fill_floor(&mut c, 0, 0, 8, 4);
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
@@ -4311,6 +4320,7 @@ pub fn build_slime_chunk_farm_lcg() -> Circuit {
         movable_block_entities: None,
         world_seed: Some(7),
         snowy: false,
+        ..WorldEnvironment::default()
     });
 
     // Sub-floor bedrock / deepslate base at y=0 (x=0..=8, z=0..=8)
@@ -6030,5 +6040,471 @@ pub fn build_villager_rail_iceboat_cauldron_lab() -> Circuit {
     c.add_output("PACKED_FINISH", Pos::new(15, 1, 8), PortKind::Digital);
     c.add_output("CAULDRON_LVL", Pos::new(14, 1, 1), PortKind::Analog);
     c.add_output("EGG_MOVED", Pos::new(12, 2, 3), PortKind::Digital);
+    c
+}
+
+/// Template #86: 1.21.4 Pale Garden Creaking Heart Resin Farm, Eyeblossom Night Clock,
+/// Exact 3D DDA Wool Corner-Baffle, Warden Through-Wall Sonic Boom Arena, Chorus Flower Harvester & Fishing Bobber Plate!
+pub fn build_pale_garden_warden_chorus_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("pale_garden_warden_chorus_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 15000, // Overworld Night -> Creaking Heart awake & Eyeblossom opens!
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([7.5, 2.0, 12.0]),
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 foundation (x=0..=14, z=0..=7) themed by zone
+    for x in 0..=14 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "pale_moss_block"
+            } else if x <= 10 {
+                "deepslate_bricks"
+            } else {
+                "end_stone_bricks"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=0..=5): Pale Garden Creaking Heart Resin Farm & Eyeblossom Night Clock ===
+    let mut log_y = BTreeMap::new();
+    log_y.insert("axis".into(), "y".into());
+    c.set(Pos::new(2, 1, 2), Block::custom("pale_oak_log", log_y.clone()));
+    let mut heart_p = BTreeMap::new();
+    heart_p.insert("axis".into(), "y".into());
+    heart_p.insert("creaking_heart_state".into(), "awake".into());
+    heart_p.insert("creaking_distance".into(), "1".into());
+    c.set(Pos::new(2, 2, 2), Block::custom("creaking_heart", heart_p));
+    c.set(Pos::new(2, 3, 2), Block::custom("pale_oak_log", log_y.clone()));
+
+    // Grounded pale_oak_planks decorative canopy supporting pale_hanging_moss at (1, 3, 2) with zero floating blocks
+    c.set(Pos::new(1, 1, 2), Block::custom("pale_moss_block", BTreeMap::new()));
+    c.set(Pos::new(0, 1, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(0, 3, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(0, 4, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(1, 4, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(2, 4, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(3, 4, 2), Block::custom("pale_oak_planks", BTreeMap::new()));
+    c.set(Pos::new(3, 3, 2), Block::Glass);
+    c.set(Pos::new(2, 3, 3), Block::Glass);
+    c.set(Pos::new(2, 3, 1), Block::Glass);
+    let mut moss_p = BTreeMap::new();
+    moss_p.insert("tip".into(), "true".into());
+    c.set(Pos::new(1, 3, 2), Block::custom("pale_hanging_moss", moss_p));
+
+    // Creaking Heart distance Comparator readout at (3,2,2) -> Dust (4,2,2) = HEART_SIGNAL
+    c.set(Pos::new(3, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(4, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(3, 2, 2), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 14 });
+    c.set(Pos::new(4, 2, 2), Block::dust());
+
+    // Resin detector: (2,1,1) is an open air face on pale_oak_log(2,1,2) -> Observer(1,1,1) East -> CopperBulb RESIN_FARMED(0,1,1)!
+    c.set(Pos::new(1, 1, 1), Block::Observer { facing: Dir::East, powered: false });
+    c.set(Pos::new(0, 1, 1), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(1, 2, 2), Block::Glass); // Keep side of heart neat & seal upper faces
+
+    // Linked Creaking in grounded Glass pen at (2, 1, 3) + POKE_CREAKING Arrow Dispenser at (2, 2, 5)
+    c.set(Pos::new(1, 1, 3), Block::Glass);
+    c.set(Pos::new(1, 2, 3), Block::Glass);
+    c.set(Pos::new(3, 1, 3), Block::Glass);
+    c.set(Pos::new(3, 2, 3), Block::Glass);
+    c.set(Pos::new(2, 1, 4), Block::Glass);
+    c.set(Pos::new(2, 1, 5), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(3, 1, 5), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(2, 2, 5), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut ainv = Inventory::new(9);
+    ainv.set_slot(0, Some(ItemStack::new("arrow", 8)));
+    c.set_inventory(Pos::new(2, 2, 5), ainv);
+    c.set(Pos::new(3, 2, 5), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_entity([2.5, 1.05, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Creaking,
+        health: 1.0,
+        max_health: 1.0,
+        sheared: false,
+        baby: false,
+        ai_timer: 0,
+        fall_distance: 0.0,
+        hurt_cooldown: 0,
+        on_fire: 0,
+    });
+    let cr_id = c.entities.last().unwrap().id;
+    let mut cr_meta = EntityMeta::default();
+    cr_meta.creaking_heart_pos = Some(Pos::new(2, 2, 2));
+    c.set_entity_meta(cr_id, cr_meta);
+
+    // Eyeblossom Night Clock at (4, 1, 4): opens automatically at night -> Observer(4,1,5) North -> CopperBulb EYEBLOSSOM_OPEN(4,1,6)!
+    c.set(Pos::new(4, 1, 4), Block::custom("closed_eyeblossom", BTreeMap::new()));
+    c.set(Pos::new(4, 1, 5), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(4, 1, 6), Block::CopperBulb { lit: false, powered: false });
+
+    // === Zone 2 (x=6..=10): Exact 3D DDA Wool Corner-Baffle & Warden Through-Wall Sonic Boom Arena ===
+    // Diagonal Note Block (7,1,1) -> 1-thick wool corner baffle at (8,1,1) & (7,1,2) -> Sculk Sensor (9,1,3) -> Lamp WOOL_LEAK (10,1,3)
+    // Acoustic rear/side wool baffles around (9,1,3) isolate Zone 2 from Zone 1 Eyeblossom & Zone 3 Bobber Plate vibrations!
+    c.set(Pos::new(6, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(7, 1, 1), Block::NoteBlock { note: 8, powered: false });
+    c.set(Pos::new(8, 1, 1), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(7, 1, 2), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(9, 1, 3), Block::SculkSensor { calibrated: false, facing: Dir::East, power: 0, frequency: 0, cooldown: 0 });
+    c.set(Pos::new(10, 1, 3), Block::Lamp { lit: false });
+    // Shield non-test faces of Sculk Sensor (9,1,3) from Zone 1 & Zone 3 ambient vibrations (keep North-West diagonal (8,1,2) OPEN!)
+    c.set(Pos::new(8, 1, 3), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(8, 1, 4), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(9, 1, 4), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(10, 1, 4), Block::Solid { material: Material::Wool(0) });
+    c.set(Pos::new(10, 2, 3), Block::Solid { material: Material::Wool(0) });
+
+    // Warden Through-Wall Sonic Boom Arena: Note Block (7,1,5) provoked by PROVOKE_WARDEN(6,1,5) -> Warden at [8.5,1.05,5.5]
+    // fires through 3-high solid deepslate_bricks wall at x=9 (z=5..=6) into Zombie target at [10.5,1.05,5.5]!
+    c.set(Pos::new(6, 1, 5), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(7, 1, 5), Block::NoteBlock { note: 2, powered: false });
+    c.set(Pos::new(9, 2, 4), Block::custom("deepslate_bricks", BTreeMap::new()));
+    c.set(Pos::new(9, 3, 4), Block::custom("deepslate_bricks", BTreeMap::new()));
+    for z in 5..=6 {
+        c.set(Pos::new(9, 1, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        c.set(Pos::new(9, 2, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        c.set(Pos::new(9, 3, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+    }
+    c.add_entity([8.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Warden,
+        health: 500.0,
+        max_health: 500.0,
+        sheared: false,
+        baby: false,
+        ai_timer: 0,
+        fall_distance: 0.0,
+        hurt_cooldown: 0,
+        on_fire: 0,
+    });
+    c.add_entity([10.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie,
+        health: 20.0,
+        max_health: 20.0,
+        sheared: false,
+        baby: false,
+        ai_timer: 0,
+        fall_distance: 0.0,
+        hurt_cooldown: 0,
+        on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=14): Chorus Flower Arrow Harvester & Fishing Bobber Plate ===
+    // Hopper (12,1,2) -> Barrel (12,1,3) -> Comparator CHORUS_COLLECTED (13,1,3); Rail(12,2,2)+HopperCart -> end_stone(12,3,2) -> chorus_flower(12,4,2)
+    c.set(Pos::new(12, 1, 2), Block::Hopper { facing: Dir::South, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(12, 1, 2), Inventory::new(5));
+    c.set(Pos::new(12, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(12, 1, 3), Inventory::new(27));
+    c.set(Pos::new(13, 1, 3), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(12, 2, 2), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    // Grounded support pillar at (11,1..=3,2) & (12,1..=3,1) holding end_stone(12,3,2)
+    for y in 1..=3 {
+        c.set(Pos::new(11, y, 2), Block::custom("end_stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(12, y, 1), Block::custom("end_stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(12, 3, 2), Block::custom("end_stone", BTreeMap::new()));
+    let mut cf_p = BTreeMap::new();
+    cf_p.insert("age".into(), "0".into());
+    c.set(Pos::new(12, 4, 2), Block::custom("chorus_flower", cf_p));
+    c.add_entity([12.5, 2.0625, 2.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+        axis: RailAxis::EastWest,
+        variant: MinecartKind::Hopper,
+        inventory: Some(Inventory::new(5)),
+        fuse: None,
+    });
+    // Grounded Arrow Dispenser tower at (14,4,2) facing West + Lever HARVEST_CHORUS at (14,5,2)
+    for y in 1..=3 {
+        c.set(Pos::new(14, y, 2), Block::custom("end_stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(14, 4, 2), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut cinv = Inventory::new(9);
+    cinv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(14, 4, 2), cinv);
+    c.set(Pos::new(14, 5, 2), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Fishing Bobber Wooden Pressure Plate at (13, 1, 6) -> Lamp BOBBER_PLATE at (14, 1, 6)
+    c.set(Pos::new(13, 1, 6), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(14, 1, 6), Block::Lamp { lit: false });
+    c.add_entity([13.5, 1.12, 6.5], [0.0, 0.0, 0.0], EntityKind::Projectile {
+        kind: ProjectileKind::FishingBobber,
+        stuck: false,
+    });
+
+    c.add_input("POKE_CREAKING", Pos::new(3, 2, 5), PortKind::Digital);
+    c.add_input("WOOL_TEST", Pos::new(6, 1, 1), PortKind::Digital);
+    c.add_input("PROVOKE_WARDEN", Pos::new(6, 1, 5), PortKind::Digital);
+    c.add_input("HARVEST_CHORUS", Pos::new(14, 5, 2), PortKind::Digital);
+    c.add_output("HEART_SIGNAL", Pos::new(4, 2, 2), PortKind::Analog);
+    c.add_output("RESIN_FARMED", Pos::new(0, 1, 1), PortKind::Digital);
+    c.add_output("EYEBLOSSOM_OPEN", Pos::new(4, 1, 6), PortKind::Digital);
+    c.add_output("WOOL_LEAK", Pos::new(10, 1, 3), PortKind::Digital);
+    c.add_output("CHORUS_COLLECTED", Pos::new(13, 1, 3), PortKind::Analog);
+    c.add_output("BOBBER_PLATE", Pos::new(14, 1, 6), PortKind::Digital);
+    c
+}
+
+/// Template #87: Dispenser Wither Boss Constructor, Java 1.14+ 100%-Drop TNT Blast Chamber &
+/// Dispenser Parity Showcase (Honeycomb Copper Waxing, Firework Rocket, Experience Bottle & Candle Lighting)!
+pub fn build_wither_tnt_blast_chamber_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("wither_tnt_blast_chamber_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+
+    // Continuous grounded y=0 Obsidian / Deepslate blast floor (x=0..=15, z=0..=6)
+    for x in 0..=15 {
+        for z in 0..=6 {
+            if x <= 10 {
+                c.set(Pos::new(x, 0, z), Block::Obsidian);
+            } else {
+                c.set(Pos::new(x, 0, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+            }
+        }
+    }
+
+    // === Bay 1 (x=1..=5, z=1..=5): Dispenser Wither Boss Constructor + Bedrock/Obsidian Cage ===
+    c.set(Pos::new(1, 1, 3), Block::custom("bedrock", BTreeMap::new()));
+    c.set(Pos::new(1, 2, 3), Block::custom("bedrock", BTreeMap::new()));
+    c.set(Pos::new(3, 1, 1), Block::Obsidian);
+    c.set(Pos::new(3, 2, 1), Block::Obsidian);
+    // Soul Sand T-shape with 2 air blocks under arms at (2,1,3) & (4,1,3)
+    c.set(Pos::new(3, 1, 3), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(3, 2, 3), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(2, 2, 3), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(4, 2, 3), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(2, 3, 3), Block::custom("wither_skeleton_skull", BTreeMap::new()));
+    c.set(Pos::new(3, 3, 3), Block::custom("wither_skeleton_skull", BTreeMap::new()));
+    // Dispenser at (5,3,3) on Obsidian pillar (5,1..=2,3) facing West -> places 3rd skull at (4,3,3) summoning Wither!
+    c.set(Pos::new(5, 1, 3), Block::Obsidian);
+    c.set(Pos::new(5, 2, 3), Block::Obsidian);
+    c.set(Pos::new(5, 3, 3), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Arrows, items: 1, triggered: false });
+    let mut winv = Inventory::new(9);
+    winv.set_slot(0, Some(ItemStack::new("wither_skeleton_skull", 1)));
+    c.set_inventory(Pos::new(5, 3, 3), winv);
+    c.set(Pos::new(5, 4, 3), Block::Lever { attached: Dir::Down, powered: false });
+
+    // === Bay 2 (x=6..=10, z=1..=5): Java 1.14+ 100%-Drop TNT Blast Chamber (Obsidian Blast Bed + Under-Bed Hopper Minecart!) ===
+    c.set(Pos::new(6, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(6, 1, 3), Inventory::new(27));
+    c.set(Pos::new(6, 1, 4), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(7, 1, 3), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(7, 1, 3), Inventory::new(5));
+    // Under-bed Rail + Hopper Minecart at (7,2,3) sucking 100%-dropped Cobblestone straight through Obsidian blast bed (7,3,3)!
+    c.set(Pos::new(7, 2, 3), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    c.add_entity(
+        [7.5, 2.0625, 3.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            variant: MinecartKind::Hopper,
+            axis: RailAxis::EastWest,
+            inventory: Some(Inventory::new(5)),
+            fuse: None,
+        },
+    );
+    // Grounded Obsidian blast containment & bed at y=1..=3 shielding Barrel/Comparator/Hopper/Cart from TNT at (8,4,2)
+    for y in 1..=3 {
+        c.set(Pos::new(6, y, 2), Block::Obsidian);
+        c.set(Pos::new(7, y, 2), Block::Obsidian);
+        c.set(Pos::new(8, y, 2), Block::Obsidian);
+        c.set(Pos::new(8, y, 3), Block::Obsidian);
+        c.set(Pos::new(8, y, 1), Block::Obsidian);
+    }
+    for y in 2..=3 {
+        c.set(Pos::new(6, y, 3), Block::Obsidian);
+        c.set(Pos::new(6, y, 4), Block::Obsidian);
+    }
+    c.set(Pos::new(7, 3, 3), Block::Obsidian);
+    c.set(Pos::new(7, 1, 4), Block::Obsidian);
+    c.set(Pos::new(7, 2, 4), Block::Obsidian);
+    c.set(Pos::new(7, 3, 4), Block::Obsidian);
+    // Target Cobblestone & Stone blocks resting directly on the Obsidian blast bed at y=4
+    c.set(Pos::new(7, 4, 3), Block::Solid { material: Material::Cobblestone });
+    c.set(Pos::new(8, 4, 3), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(7, 4, 4), Block::Solid { material: Material::Cobblestone });
+    // Obsidian shield protecting Bay 3 from Bay 2 TNT
+    for z in 1..=5 {
+        for y in 1..=4 {
+            c.set(Pos::new(10, y, z), Block::Obsidian);
+        }
+    }
+    // TNT Dispenser at (8,4,1) facing South on Obsidian pillar (8,1..=3,1) + Lever FIRE_TNT at (8,5,1)
+    c.set(Pos::new(8, 4, 1), Block::Dispenser { facing: Dir::South, payload: DispenserPayload::Tnt, items: 2, triggered: false });
+    let mut tinv = Inventory::new(9);
+    tinv.set_slot(0, Some(ItemStack::new("tnt", 2)));
+    c.set_inventory(Pos::new(8, 4, 1), tinv);
+    c.set(Pos::new(8, 5, 1), Block::Lever { attached: Dir::Down, powered: false });
+
+    // === Bay 3 (x=11..=15, z=1..=5): Honeycomb Copper Waxer + Firework + XP Bottle + Candle ===
+    // 1. Honeycomb Waxing Dispenser (11,1,2) -> copper_block (12,1,2) -> Observer(13,1,2) West -> CopperBulb COPPER_WAXED(14,1,2)
+    c.set(Pos::new(11, 1, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut hinv = Inventory::new(9);
+    hinv.set_slot(0, Some(ItemStack::new("honeycomb", 4)));
+    c.set_inventory(Pos::new(11, 1, 2), hinv);
+    c.set(Pos::new(11, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(12, 1, 2), Block::custom("copper_block", BTreeMap::new()));
+    c.set(Pos::new(13, 1, 2), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(14, 1, 2), Block::CopperBulb { lit: false, powered: false });
+
+    // 2. Firework Rocket Dispenser (12,1,4) facing Up + Lever LAUNCH_FIREWORK(11,1,4) + Observer(13,1,4) -> CopperBulb FIREWORK_BURST(14,1,4)
+    c.set(Pos::new(11, 1, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(12, 1, 4), Block::Dispenser { facing: Dir::Up, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut finv = Inventory::new(9);
+    finv.set_slot(0, Some(ItemStack::new("firework_rocket", 4)));
+    c.set_inventory(Pos::new(12, 1, 4), finv);
+    c.set(Pos::new(13, 1, 4), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(14, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    // 3. Experience Bottle Dispenser (12,1,5) facing East + Lever THROW_XP(11,1,5) + Uncolored Candle(14,1,5)
+    c.set(Pos::new(11, 1, 5), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(12, 1, 5), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut xinv = Inventory::new(9);
+    xinv.set_slot(0, Some(ItemStack::new("experience_bottle", 4)));
+    c.set_inventory(Pos::new(12, 1, 5), xinv);
+    let mut cp = BTreeMap::new();
+    cp.insert("lit".into(), "false".into());
+    cp.insert("candles".into(), "2".into());
+    c.set(Pos::new(14, 1, 5), Block::custom("candle", cp));
+    c.set(Pos::new(15, 1, 5), Block::Obsidian);
+
+    c.add_input("SUMMON_WITHER", Pos::new(5, 4, 3), PortKind::Digital);
+    c.add_input("FIRE_TNT", Pos::new(8, 5, 1), PortKind::Digital);
+    c.add_input("WAX_COPPER", Pos::new(11, 2, 2), PortKind::Digital);
+    c.add_input("LAUNCH_FIREWORK", Pos::new(11, 1, 4), PortKind::Digital);
+    c.add_input("THROW_XP", Pos::new(11, 1, 5), PortKind::Digital);
+    c.add_output("BLAST_DROPS", Pos::new(6, 1, 4), PortKind::Analog);
+    c.add_output("COPPER_WAXED", Pos::new(14, 1, 2), PortKind::Digital);
+    c.add_output("FIREWORK_BURST", Pos::new(14, 1, 4), PortKind::Digital);
+    c
+}
+
+/// Template #88: Hard-Mode Zombie-Villager Iron-Bars Curing Hall, Village Bell Raider-Glow & Illager Raid Pen,
+/// 1.21 Scaling Trial Spawner (`additional_players=1`) & Vault Proximity/Unlock Observer Lab!
+pub fn build_villager_trading_raid_trial_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("villager_trading_raid_trial_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([10.5, 2.0, 3.5]),
+        difficulty: "hard".into(),
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=14, z=0..=6)
+    for x in 0..=14 {
+        for z in 0..=6 {
+            let mat = if x <= 5 {
+                "stone_bricks"
+            } else if x <= 9 {
+                "cobblestone"
+            } else {
+                "tuff_bricks"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=1..=4, z=1..=5): Zombie-Villager Iron-Bars Accelerated Curing Chamber ===
+    for &(bx, bz) in &[(1, 1), (2, 1), (3, 1), (1, 2), (1, 3), (2, 3), (3, 3)] {
+        c.set(Pos::new(bx, 1, bz), Block::custom("iron_bars", BTreeMap::new()));
+        c.set(Pos::new(bx, 2, bz), Block::custom("iron_bars", BTreeMap::new()));
+    }
+    let mut bed_f = BTreeMap::new();
+    bed_f.insert("facing".into(), "east".into());
+    bed_f.insert("part".into(), "foot".into());
+    c.set(Pos::new(1, 1, 5), Block::custom("red_bed", bed_f));
+    let mut bed_h = BTreeMap::new();
+    bed_h.insert("facing".into(), "east".into());
+    bed_h.insert("part".into(), "head".into());
+    c.set(Pos::new(2, 1, 5), Block::custom("red_bed", bed_h));
+    // Splash Weakness Dispenser at (4,2,2) on tuff_bricks(4,1,2) facing West + Lever SPLASH_WEAKNESS at (4,3,2)
+    c.set(Pos::new(4, 1, 2), Block::custom("tuff_bricks", BTreeMap::new()));
+    c.set(Pos::new(4, 2, 2), Block::Dispenser { facing: Dir::West, payload: DispenserPayload::Arrows, items: 2, triggered: false });
+    let mut pinv = Inventory::new(9);
+    pinv.set_slot(0, Some(ItemStack::with_max_stack("splash_weakness", 2, 1)));
+    c.set_inventory(Pos::new(4, 2, 2), pinv);
+    c.set(Pos::new(4, 3, 2), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_entity([2.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::ZombieVillager,
+        health: 20.0,
+        max_health: 20.0,
+        sheared: false,
+        baby: false,
+        ai_timer: 0,
+        fall_distance: 0.0,
+        hurt_cooldown: 0,
+        on_fire: 0,
+    });
+
+    // === Zone 2 (x=6..=9, z=1..=5): Village Bell Raider-Glow & Illager Raid Showcase ===
+    c.set(Pos::new(6, 1, 2), Block::Lever { attached: Dir::Down, powered: false });
+    let mut bell_p = BTreeMap::new();
+    bell_p.insert("facing".into(), "north".into());
+    bell_p.insert("powered".into(), "false".into());
+    c.set(Pos::new(7, 1, 2), Block::custom("bell", bell_p));
+
+    // Grounded Glass containment around Raid Illagers (Pillager, Vindicator, Evoker, Ravager)
+    for x in 5..=9 {
+        c.set(Pos::new(x, 1, 6), Block::Glass);
+    }
+    c.set(Pos::new(5, 1, 4), Block::Glass);
+    c.set(Pos::new(5, 1, 5), Block::Glass);
+    c.set(Pos::new(9, 1, 4), Block::Glass);
+    c.set(Pos::new(9, 1, 5), Block::Glass);
+    for (rx, rz, mk) in [
+        (6.5, 4.5, MobKind::Pillager),
+        (7.5, 4.5, MobKind::Vindicator),
+        (8.5, 4.5, MobKind::Evoker),
+        (7.5, 5.5, MobKind::Ravager),
+    ] {
+        let hp = mk.max_health();
+        c.add_entity([rx, 1.05, rz], [0.0, 0.0, 0.0], EntityKind::Mob {
+            mob_type: mk,
+            health: hp,
+            max_health: hp,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        });
+    }
+
+    // === Zone 3 (x=10..=14, z=1..=5): 1.21 Trial Spawner (additional_players=1) & Vault Observer Lab ===
+    let mut tsp = BTreeMap::new();
+    tsp.insert("trial_spawner_state".into(), "waiting_for_players".into());
+    tsp.insert("ominous".into(), "false".into());
+    tsp.insert("total_mobs".into(), "2".into());
+    tsp.insert("additional_players".into(), "1".into());
+    tsp.insert("mob".into(), "zombie".into());
+    c.set(Pos::new(11, 1, 2), Block::custom("trial_spawner", tsp));
+
+    let mut vp = BTreeMap::new();
+    vp.insert("facing".into(), "west".into());
+    vp.insert("ominous".into(), "false".into());
+    vp.insert("vault_state".into(), "inactive".into());
+    c.set(Pos::new(12, 1, 4), Block::custom("vault", vp));
+    c.set(Pos::new(13, 1, 4), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(14, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    c.add_input("SPLASH_WEAKNESS", Pos::new(4, 3, 2), PortKind::Digital);
+    c.add_input("RING_BELL", Pos::new(6, 1, 2), PortKind::Digital);
+    c.add_output("VAULT_PULSE", Pos::new(14, 1, 4), PortKind::Digital);
     c
 }

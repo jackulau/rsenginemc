@@ -75,6 +75,8 @@ _NON_BLOCKSTATE_PROPS = frozenset(
         "record",
         "brew_time",
         "fuel",
+        "burn_time",
+        "cook_time",
         "sherds",
         "bees",
         "ticks_since_song_started",
@@ -457,6 +459,78 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
     if t == "beacon" or t == "banner" or t.endswith("_banner") or t in ("command_block", "repeating_command_block", "chain_command_block"):
         mc_id = _clean_mc_id(_get_mc_id(blk), t)
         return _merge_mc_state(mc_id, {}, extra_props=extra_props, waterlogged=False, allow_waterlogged=False)
+    if t == "creaking_heart":
+        raw_state = blk.get("creaking_heart_state")
+        if raw_state is None and extra_props:
+            raw_state = extra_props.get("creaking_heart_state")
+        if raw_state is None and extra_props and "active" in extra_props:
+            raw_state = "awake" if str(extra_props["active"]).lower() == "true" else "dormant"
+        ch_state = str(raw_state or "uprooted").strip().lower()
+        if ch_state not in ("uprooted", "dormant", "awake"):
+            ch_state = "uprooted"
+        ch_axis = str(blk.get("axis") or (extra_props or {}).get("axis") or "y").strip().lower()
+        if ch_axis not in ("x", "y", "z"):
+            ch_axis = "y"
+        return _merge_mc_state(
+            "creaking_heart",
+            {"axis": ch_axis, "creaking_heart_state": ch_state},
+            extra_props=extra_props,
+            waterlogged=False,
+            allow_waterlogged=False,
+        )
+    if t == "pale_hanging_moss":
+        if "tip" in blk:
+            tip_v = "true" if (blk["tip"] is True or str(blk["tip"]).lower() == "true") else "false"
+        elif extra_props and "tip" in extra_props:
+            tip_v = "true" if str(extra_props["tip"]).lower() == "true" else "false"
+        else:
+            tip_v = "false"
+        return _merge_mc_state(
+            "pale_hanging_moss",
+            {"tip": tip_v},
+            extra_props=extra_props,
+            waterlogged=False,
+            allow_waterlogged=False,
+        )
+    if t in ("open_eyeblossom", "closed_eyeblossom"):
+        return f"minecraft:{t}"
+    if t == "resin_clump":
+        return _merge_mc_state("resin_clump", {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+    if t == "trial_spawner":
+        ts_state = str(
+            blk.get("trial_spawner_state")
+            or (extra_props or {}).get("trial_spawner_state")
+            or "waiting_for_players"
+        ).strip().lower()
+        if "ominous" in blk:
+            om_v = "true" if (blk["ominous"] is True or str(blk["ominous"]).lower() == "true") else "false"
+        elif extra_props and "ominous" in extra_props:
+            om_v = "true" if str(extra_props["ominous"]).lower() == "true" else "false"
+        else:
+            om_v = "false"
+        return _merge_mc_state(
+            "trial_spawner",
+            {"ominous": om_v, "trial_spawner_state": ts_state},
+            extra_props=extra_props,
+            waterlogged=False,
+            allow_waterlogged=False,
+        )
+    if t == "vault":
+        v_state = str(blk.get("vault_state") or (extra_props or {}).get("vault_state") or "inactive").strip().lower()
+        fac = str(blk.get("facing") or (extra_props or {}).get("facing") or "north").strip().lower()
+        if "ominous" in blk:
+            om_v = "true" if (blk["ominous"] is True or str(blk["ominous"]).lower() == "true") else "false"
+        elif extra_props and "ominous" in extra_props:
+            om_v = "true" if str(extra_props["ominous"]).lower() == "true" else "false"
+        else:
+            om_v = "false"
+        return _merge_mc_state(
+            "vault",
+            {"facing": fac, "ominous": om_v, "vault_state": v_state},
+            extra_props=extra_props,
+            waterlogged=False,
+            allow_waterlogged=False,
+        )
     # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
     if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
         mc_id = _clean_mc_id(_get_mc_id(blk), t)
@@ -790,18 +864,21 @@ def export_mcfunction(
     origin: Tuple[int, int, int] = (0, 0, 0),
     include_nbt: bool = False,
     compress_fill: bool = False,
+    data_merge: bool = False,
 ) -> str:
     """Export circuit as Minecraft Java 1.21.4 .mcfunction commands (structural blocks placed first!).
 
     When `include_nbt=True`, appends BlockEntity SNBT (`{Items:[...]}`, Lectern `Book`/`Page`,
     Crafter `disabled_slots`, signs, jukeboxes, bookshelves) to `setblock` commands and emits
     `summon` commands for entities.
+    When `data_merge=True` (with `include_nbt=True`), emits clean `setblock`/`fill` geometry
+    first, followed by separate `data merge block ~x ~y ~z {...}` commands for BlockEntities.
     When `compress_fill=True`, merges identical NBT-free structural blocks in pass 1 into greedy
     1D/3D `fill` regions to dramatically reduce command count on large builds.
     """
     blocks = circuit.get("blocks", [])
     if not blocks:
-        return f"# RedstoneForge empty circuit '{circuit.get('name', 'unnamed')}'\n"
+        return f"# RSEngineMC empty circuit '{circuit.get('name', 'unnamed')}'\n"
 
     xs = [int(b["pos"][0]) for b in blocks]
     ys = [int(b["pos"][1]) for b in blocks]
@@ -812,7 +889,7 @@ def export_mcfunction(
 
     ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
     lines = [
-        f"# RedstoneForge export: {circuit.get('name', 'unnamed')}",
+        f"# RSEngineMC export: {circuit.get('name', 'unnamed')}",
         f"# Size: {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} ({len(blocks)} blocks)",
         f"fill ~{ox} ~{oy} ~{oz} ~{ox + max_x - min_x} ~{oy + max_y - min_y} ~{oz + max_z - min_z} minecraft:air",
     ]
@@ -854,6 +931,8 @@ def export_mcfunction(
         for rel_pos, te_comp in _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z):
             be_by_rel[rel_pos] = te_comp
 
+    emit_inline_nbt = bool(include_nbt) and not bool(data_merge)
+
     def _emit_setblock(b: Dict[str, Any]) -> None:
         x, y, z = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
         rx_rel, ry_rel, rz_rel = x - min_x, y - min_y, z - min_z
@@ -861,7 +940,7 @@ def export_mcfunction(
         eff_b = _sync_blockstate_for_export(b, inv_by_rel.get((rx_rel, ry_rel, rz_rel)))
         state = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
         snbt_suffix = ""
-        if include_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
+        if emit_inline_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
             te_body = {
                 k: v
                 for k, v in be_by_rel[(rx_rel, ry_rel, rz_rel)].items()
@@ -877,7 +956,7 @@ def export_mcfunction(
         for b in sorted(pass1, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
             x, y, z = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
             rel = (x - min_x, y - min_y, z - min_z)
-            has_nbt = include_nbt and rel in be_by_rel and any(
+            has_nbt = emit_inline_nbt and rel in be_by_rel and any(
                 k not in ("id", "Id", "x", "y", "z", "Pos") for k in be_by_rel[rel]
             )
             if has_nbt:
@@ -900,6 +979,18 @@ def export_mcfunction(
         for grp in (pass1, pass2):
             for b in sorted(grp, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
                 _emit_setblock(b)
+
+    if include_nbt and data_merge and be_by_rel:
+        for (rx_rel, ry_rel, rz_rel), te_comp in sorted(be_by_rel.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+            te_body = {
+                k: v
+                for k, v in te_comp.items()
+                if k not in ("id", "Id", "x", "y", "z", "Pos")
+            }
+            if te_body:
+                lines.append(
+                    f"data merge block ~{ox + rx_rel} ~{oy + ry_rel} ~{oz + rz_rel} {_nbt_to_snbt(te_body)}"
+                )
 
     if include_nbt and circuit.get("entities"):
         from .schematics import NbtTag, _serialize_entity_nbt
@@ -1251,6 +1342,7 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
             origin=tuple(kwargs.get("origin", (0, 0, 0))),
             include_nbt=bool(kwargs.get("include_nbt", True)),
             compress_fill=bool(kwargs.get("compress_fill", False)),
+            data_merge=bool(kwargs.get("data_merge", False)),
         )
         out.write_text(text, encoding="utf-8")
         return out

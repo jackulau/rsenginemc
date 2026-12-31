@@ -1205,6 +1205,39 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.furnace_fuel > 0 {
             o.insert("furnace_fuel", Json::Num(m.furnace_fuel as f64));
         }
+        if let Some(hp) = m.creaking_heart_pos {
+            o.insert("creaking_heart_pos", pos_to_json(hp));
+        }
+        if m.wither_invuln_ticks > 0 {
+            o.insert("wither_invuln_ticks", Json::Num(m.wither_invuln_ticks as f64));
+        }
+        if m.wither_skull_charged {
+            o.insert("wither_skull_charged", Json::Bool(true));
+        }
+        if m.weakness_ticks > 0 {
+            o.insert("weakness_ticks", Json::Num(m.weakness_ticks as f64));
+        }
+        if m.cure_ticks > 0 {
+            o.insert("cure_ticks", Json::Num(m.cure_ticks as f64));
+        }
+        if m.cured_count > 0 {
+            o.insert("cured_count", Json::Num(m.cured_count as f64));
+        }
+        if let Some(ref prof) = m.villager_profession {
+            o.insert("villager_profession", Json::Str(prof.clone()));
+        }
+        if m.warden_anger > 0 {
+            o.insert("warden_anger", Json::Num(m.warden_anger as f64));
+        }
+        if m.glowing_ticks > 0 {
+            o.insert("glowing_ticks", Json::Num(m.glowing_ticks as f64));
+        }
+        if m.firework_lifetime > 0 {
+            o.insert("firework_lifetime", Json::Num(m.firework_lifetime as f64));
+        }
+        if let Some(he) = m.hooked_entity {
+            o.insert("hooked_entity", Json::Num(he as f64));
+        }
     }
     o
 }
@@ -1313,6 +1346,42 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
             m.furnace_fuel = ff as u32;
             any = true;
         }
+    }
+    if let Some(hp) = j.get("creaking_heart_pos").and_then(|v| pos_from_json(v).ok()) {
+        m.creaking_heart_pos = Some(hp);
+        any = true;
+    }
+    if let Some(wi) = j.get("wither_invuln_ticks").and_then(Json::as_u64) {
+        if wi > 0 { m.wither_invuln_ticks = wi as u16; any = true; }
+    }
+    if j.get("wither_skull_charged").and_then(Json::as_bool).unwrap_or(false) {
+        m.wither_skull_charged = true;
+        any = true;
+    }
+    if let Some(wt) = j.get("weakness_ticks").and_then(Json::as_u64) {
+        if wt > 0 { m.weakness_ticks = wt as u16; any = true; }
+    }
+    if let Some(ct) = j.get("cure_ticks").and_then(Json::as_u64) {
+        if ct > 0 { m.cure_ticks = ct as u16; any = true; }
+    }
+    if let Some(cc) = j.get("cured_count").and_then(Json::as_u64) {
+        if cc > 0 { m.cured_count = cc as u8; any = true; }
+    }
+    if let Some(prof) = j.get("villager_profession").and_then(Json::as_str) {
+        if !prof.is_empty() { m.villager_profession = Some(prof.to_string()); any = true; }
+    }
+    if let Some(wa) = j.get("warden_anger").and_then(Json::as_u64) {
+        if wa > 0 { m.warden_anger = (wa as u8).min(150); any = true; }
+    }
+    if let Some(gt) = j.get("glowing_ticks").and_then(Json::as_u64) {
+        if gt > 0 { m.glowing_ticks = gt as u16; any = true; }
+    }
+    if let Some(fl) = j.get("firework_lifetime").and_then(Json::as_u64) {
+        if fl > 0 { m.firework_lifetime = fl as u16; any = true; }
+    }
+    if let Some(he) = j.get("hooked_entity").and_then(Json::as_u64) {
+        m.hooked_entity = Some(he as u32);
+        any = true;
     }
     if any { Some(m) } else { None }
 }
@@ -1494,7 +1563,12 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
             beam_target: j.get("beam_target").and_then(|v| pos_from_json(v).ok()),
         },
         other => {
-            if let Some(mk) = MobKind::from_str(other) {
+            if let Some(pk) = ProjectileKind::from_str(other) {
+                EntityKind::Projectile {
+                    kind: pk,
+                    stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
+                }
+            } else if let Some(mk) = MobKind::from_str(other) {
                 parse_mob(mk)
             } else {
                 return Err(format!("unknown entity type '{}'", other));

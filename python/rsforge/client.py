@@ -782,6 +782,97 @@ class RedstoneEngine:
             },
         )
 
+    def timeline_interact_vault(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        player: str = "p1",
+        key_item: str = "trial_key",
+    ) -> Dict[str, Any]:
+        """Unlock a Trial Chamber Vault at `pos` for `player` using `key_item` ('trial_key' or 'ominous_trial_key')."""
+        return self.call(
+            "timeline_interact_vault",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "player": str(player),
+                "key_item": str(key_item),
+            },
+        )
+
+    def timeline_cure_villager(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        fast_ticks: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Start curing a Zombie Villager entity on an open timeline (Weakness + Golden Apple; optional `fast_ticks`)."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+        }
+        if fast_ticks is not None:
+            params["fast_ticks"] = int(fast_ticks)
+        return self.call("timeline_cure_villager", params)
+
+    def timeline_apply_ominous_bottle(
+        self,
+        timeline_id: int,
+        amplifier: int = 0,
+    ) -> Dict[str, Any]:
+        """Apply Bad Omen (Ominous Bottle I..V, `amplifier=0..4`) to trigger Trial Omen / Raid Omen on an open timeline."""
+        return self.call(
+            "timeline_apply_ominous_bottle",
+            {
+                "timeline_id": int(timeline_id),
+                "amplifier": int(amplifier),
+            },
+        )
+
+    def timeline_ring_bell(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        """Ring a Bell block at `pos` on an open timeline (emits vibration, highlights raiders, updates villagers)."""
+        return self.call(
+            "timeline_ring_bell",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_reel_fishing_bobber(
+        self,
+        timeline_id: int,
+        entity_id: int,
+    ) -> Dict[str, Any]:
+        """Reel in a Fishing Bobber entity on an open timeline (yields catch/loot or pulls hooked entity)."""
+        return self.call(
+            "timeline_reel_fishing_bobber",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+            },
+        )
+
+    def timeline_damage_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        amount: float = 1.0,
+    ) -> Dict[str, Any]:
+        """Deal `amount` damage to a living mob entity on an open timeline (triggers drops, Infested/Oozing/Weaving/Wind Charged effects, Creaking resin)."""
+        return self.call(
+            "timeline_damage_mob",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "amount": float(amount),
+            },
+        )
+
     def timeline_close(self, timeline_id: int) -> Dict[str, Any]:
         return self.call("timeline_close", {"timeline_id": int(timeline_id)})
 

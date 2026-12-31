@@ -24,7 +24,7 @@ def render_html_viewer(
         "frames": frames or [{"gt": 0, "outputs": {}, "blocks": circuit.get("blocks", [])}],
         "verification": verification,
         "optimization": optimization,
-        "title": title or circuit.get("name", "RedstoneForge Circuit"),
+        "title": title or circuit.get("name", "RSEngineMC Circuit"),
     }
     data_json = json.dumps(payload).replace("</", "<\\/")
 
@@ -388,6 +388,46 @@ function blockColor(b) {{
   if (t === "piston" || t === "sticky_piston") return t === "sticky_piston" ? ["#86efac", "#92400e", "#78350f"] : ["#d6d3d1", "#92400e", "#78350f"];
   if (t === "lamp") return b.lit ? ["#fef08a", "#facc15", "#ca8a04"] : ["#78350f", "#5c2b0e", "#451a03"];
   if (t === "copper_bulb") return b.lit ? ["#fde047", "#c2410c", "#9a3412"] : ["#b45309", "#92400e", "#78350f"];
+  if (t === "trial_spawner") {{
+    const om = b.ominous === true || (b.props && String(b.props.ominous).toLowerCase() === "true");
+    return om ? ["#22d3ee", "#164e63", "#083344"] : ["#fb923c", "#334155", "#1e293b"];
+  }}
+  if (t === "vault") {{
+    const om = b.ominous === true || (b.props && String(b.props.ominous).toLowerCase() === "true");
+    return om ? ["#38bdf8", "#1e3a5f", "#0f172a"] : ["#f59e0b", "#475569", "#334155"];
+  }}
+  if (t === "creaking_heart") {{
+    const st = String(b.creaking_heart_state || (b.props && b.props.creaking_heart_state) || "uprooted").toLowerCase();
+    return st === "awake" ? ["#fb923c", "#4b5563", "#27272a"] : ["#6b7280", "#4b5563", "#374151"];
+  }}
+  if (t === "pale_oak_log") return ["#9ca3af", "#6b7280", "#4b5563"];
+  if (t === "pale_oak_planks") return ["#e5e7eb", "#cbd5e1", "#94a3b8"];
+  if (t === "pale_oak_leaves") return ["#a1aca5", "#7d8982", "#5e6963"];
+  if (t === "pale_hanging_moss") return ["#a8b5ab", "#7e8d82", "#5c6a60"];
+  if (t === "open_eyeblossom") return ["#fb923c", "#f97316", "#64748b"];
+  if (t === "closed_eyeblossom") return ["#64748b", "#475569", "#334155"];
+  if (t === "resin_block") return ["#f97316", "#ea580c", "#c2410c"];
+  if (t === "resin_bricks") return ["#ea580c", "#c2410c", "#9a3412"];
+  if (t === "resin_clump") return ["#fb923c", "#f97316", "#c2410c"];
+  if (t === "copper_golem_statue" || (t && t.endsWith("_copper_golem_statue"))) {{
+    const src = mcId || t;
+    if (src.includes("oxidized")) return ["#5eead4", "#14b8a6", "#0f766e"];
+    if (src.includes("weathered")) return ["#6ee7b7", "#10b981", "#047857"];
+    if (src.includes("exposed")) return ["#d69e7a", "#b07655", "#8a563b"];
+    return ["#e07a3f", "#b45309", "#92400e"];
+  }}
+  if (t === "copper_chest" || (t && t.endsWith("_copper_chest")) || (t === "container" && b.kind === "copper_chest")) {{
+    const src = mcId || t;
+    if (src.includes("oxidized")) return ["#5eead4", "#0d9488", "#115e59"];
+    if (src.includes("weathered")) return ["#6ee7b7", "#059669", "#065f46"];
+    if (src.includes("exposed")) return ["#d69e7a", "#a16244", "#7c472d"];
+    return ["#ea8c42", "#c26227", "#9a4a1a"];
+  }}
+  if (t === "shelf" || (t && t.endsWith("_shelf")) || (t === "container" && b.kind === "shelf")) {{
+    const src = mcId || t;
+    if (src.includes("pale_oak")) return ["#e2e8f0", "#cbd5e1", "#94a3b8"];
+    return ["#c89b6e", "#a17548", "#7c5630"];
+  }}
   if (t === "lever" || t === "button") return b.powered ? ["#34d399", "#059669", "#047857"] : ["#9ca3af", "#6b7280", "#4b5563"];
   if (t === "hopper" || t === "dropper" || t === "container") return ["#a78bfa", "#7c3aed", "#5b21b6"];
   return ["#94a3b8", "#64748b", "#475569"];
@@ -904,6 +944,56 @@ def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
         return ("#fef08a", "#facc15", "#ca8a04") if b.get("lit") else ("#78350f", "#5c2b0e", "#451a03")
     if t == "copper_bulb":
         return ("#fde047", "#c2410c", "#9a3412") if b.get("lit") else ("#b45309", "#92400e", "#78350f")
+    if t == "trial_spawner":
+        is_om = bool(b.get("ominous")) or str(props.get("ominous", "")).lower() == "true"
+        return ("#22d3ee", "#164e63", "#083344") if is_om else ("#fb923c", "#334155", "#1e293b")
+    if t == "vault":
+        is_om = bool(b.get("ominous")) or str(props.get("ominous", "")).lower() == "true"
+        return ("#38bdf8", "#1e3a5f", "#0f172a") if is_om else ("#f59e0b", "#475569", "#334155")
+    if t == "creaking_heart":
+        ch_st = str(b.get("creaking_heart_state") or props.get("creaking_heart_state") or "uprooted").lower()
+        return ("#fb923c", "#4b5563", "#27272a") if ch_st == "awake" else ("#6b7280", "#4b5563", "#374151")
+    if t == "pale_oak_log":
+        return ("#9ca3af", "#6b7280", "#4b5563")
+    if t == "pale_oak_planks":
+        return ("#e5e7eb", "#cbd5e1", "#94a3b8")
+    if t == "pale_oak_leaves":
+        return ("#a1aca5", "#7d8982", "#5e6963")
+    if t == "pale_hanging_moss":
+        return ("#a8b5ab", "#7e8d82", "#5c6a60")
+    if t == "open_eyeblossom":
+        return ("#fb923c", "#f97316", "#64748b")
+    if t == "closed_eyeblossom":
+        return ("#64748b", "#475569", "#334155")
+    if t == "resin_block":
+        return ("#f97316", "#ea580c", "#c2410c")
+    if t == "resin_bricks":
+        return ("#ea580c", "#c2410c", "#9a3412")
+    if t == "resin_clump":
+        return ("#fb923c", "#f97316", "#c2410c")
+    if t == "copper_golem_statue" or t.endswith("_copper_golem_statue"):
+        src_cg = (mc_id or t).lower()
+        if "oxidized" in src_cg:
+            return ("#5eead4", "#14b8a6", "#0f766e")
+        if "weathered" in src_cg:
+            return ("#6ee7b7", "#10b981", "#047857")
+        if "exposed" in src_cg:
+            return ("#d69e7a", "#b07655", "#8a563b")
+        return ("#e07a3f", "#b45309", "#92400e")
+    if t == "copper_chest" or t.endswith("_copper_chest") or (t == "container" and str(b.get("kind") or "") == "copper_chest"):
+        src_cc = (mc_id or t).lower()
+        if "oxidized" in src_cc:
+            return ("#5eead4", "#0d9488", "#115e59")
+        if "weathered" in src_cc:
+            return ("#6ee7b7", "#059669", "#065f46")
+        if "exposed" in src_cc:
+            return ("#d69e7a", "#a16244", "#7c472d")
+        return ("#ea8c42", "#c26227", "#9a4a1a")
+    if t == "shelf" or t.endswith("_shelf") or (t == "container" and str(b.get("kind") or "") == "shelf"):
+        src_sh = (mc_id or t).lower()
+        if "pale_oak" in src_sh:
+            return ("#e2e8f0", "#cbd5e1", "#94a3b8")
+        return ("#c89b6e", "#a17548", "#7c5630")
     if t in ("lever", "button"):
         return ("#34d399", "#059669", "#047857") if b.get("powered") else ("#9ca3af", "#6b7280", "#4b5563")
     if t == "rail":
@@ -1242,7 +1332,7 @@ def render_isometric_svg(
     all_blocks = list(blocks if blocks is not None else (circuit.get("blocks") or []))
     all_entities = list(entities if entities is not None else (circuit.get("entities") or []))
     version = str(circuit.get("version") or "java_1_21")
-    name = str(title or circuit.get("name") or "RedstoneForge Circuit")
+    name = str(title or circuit.get("name") or "RSEngineMC Circuit")
 
     if gt is None:
         if subticks and isinstance(subticks[0], dict) and "gt" in subticks[0]:
@@ -4181,7 +4271,7 @@ def render_html_report(
     bom_total_rows_html: List[str] = []
     for r in bom.get("items") or []:
         bom_total_rows_html.append(
-            "<tr>"
+            f'<tr data-item="{html.escape(str(r["item"]).lower())}">'
             f"<td><code>{html.escape(str(r['item']))}</code></td>"
             f'<td class="num">{int(r["count"])}</td>'
             f'<td class="num">{int(r["max_stack"])}</td>'
@@ -4195,7 +4285,7 @@ def render_html_report(
     bom_cargo_rows_html: List[str] = []
     for r in bom.get("container_items") or []:
         bom_cargo_rows_html.append(
-            "<tr>"
+            f'<tr data-item="{html.escape(str(r["item"]).lower())}">'
             f"<td><code>{html.escape(str(r['item']))}</code></td>"
             f'<td class="num">{int(r["count"])}</td>'
             f'<td class="num">{int(r["max_stack"])}</td>'
@@ -4205,11 +4295,14 @@ def render_html_report(
         )
 
     bom_layer_rows_html: List[str] = []
+    bom_layer_options_html: List[str] = ['<option value="all">All Y Layers</option>']
     for lay in bom.get("layers") or []:
+        ly_i = int(lay["y"])
         mat_summary = ", ".join(f"{it['item']} x{it['count']}" for it in (lay.get("items") or []))
+        bom_layer_options_html.append(f'<option value="{ly_i}">Y={ly_i} ({int(lay["total_blocks"])} blocks)</option>')
         bom_layer_rows_html.append(
-            "<tr>"
-            f'<td class="mono">Y={int(lay["y"])}</td>'
+            f'<tr data-y="{ly_i}" data-item="{html.escape(mat_summary.lower())}">'
+            f'<td class="mono">Y={ly_i}</td>'
             f'<td class="num">{int(lay["total_blocks"])}</td>'
             f'<td class="num">{int(lay["total_stacks"])}</td>'
             f'<td class="mono">{html.escape(mat_summary)}</td>'
@@ -4572,6 +4665,30 @@ def render_html_report(
     display: flex;
     gap: 6px;
   }}
+  .bom-controls {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }}
+  .bom-input, .bom-select {{
+    background: var(--panel-alt);
+    color: var(--fg);
+    border: 1px solid var(--border-strong);
+    padding: 5px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }}
+  .bom-input {{ min-width: 170px; }}
+  .bom-input:focus, .bom-select:focus {{
+    outline: none;
+    border-color: var(--accent);
+  }}
+  .bom-filter-status {{
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }}
   button {{
     background: var(--panel-alt);
     color: var(--fg);
@@ -4751,7 +4868,12 @@ def render_html_report(
         <button type="button" class="tab-btn" data-tab="bom-layers">By Y-Layer</button>
         {cargo_tab_btn}
       </div>
-      <button type="button" id="btn-copy-csv">Copy CSV</button>
+      <div class="bom-controls">
+        <input type="search" id="bom-search" class="bom-input" placeholder="Search BOM materials..." aria-label="Filter BOM materials" />
+        <select id="bom-layer-filter" class="bom-select" aria-label="Filter by Y layer">{"".join(bom_layer_options_html)}</select>
+        <span id="bom-filter-status" class="bom-filter-status"></span>
+        <button type="button" id="btn-copy-csv">Copy CSV</button>
+      </div>
     </div>
     <div class="tab-panel" id="bom-total">
       <table class="cad-table">
@@ -4793,13 +4915,56 @@ def render_html_report(
   }}
   var tabBtns = document.querySelectorAll(".tab-btn");
   var panels = document.querySelectorAll(".tab-panel");
+  function selectTab(target) {{
+    tabBtns.forEach(function(b) {{ b.classList.toggle("active", b.getAttribute("data-tab") === target); }});
+    panels.forEach(function(p) {{ p.hidden = (p.id !== target); }});
+  }}
   tabBtns.forEach(function(btn) {{
     btn.addEventListener("click", function() {{
-      var target = btn.getAttribute("data-tab");
-      tabBtns.forEach(function(b) {{ b.classList.toggle("active", b === btn); }});
-      panels.forEach(function(p) {{ p.hidden = (p.id !== target); }});
+      selectTab(btn.getAttribute("data-tab"));
+      applyBomFilters();
     }});
   }});
+  var bomSearch = document.getElementById("bom-search");
+  var bomLayerSel = document.getElementById("bom-layer-filter");
+  var bomStatus = document.getElementById("bom-filter-status");
+  function applyBomFilters() {{
+    var q = (bomSearch ? bomSearch.value : "").trim().toLowerCase();
+    var yVal = bomLayerSel ? bomLayerSel.value : "all";
+    var activePanel = null;
+    panels.forEach(function(p) {{ if (!p.hidden) activePanel = p; }});
+    var shown = 0, total = 0;
+    panels.forEach(function(p) {{
+      var isLayers = p.id === "bom-layers";
+      var rows = p.querySelectorAll("tbody tr[data-item]");
+      rows.forEach(function(tr) {{
+        var txt = (tr.getAttribute("data-item") || "").toLowerCase();
+        var ry = tr.getAttribute("data-y");
+        var okText = !q || txt.indexOf(q) !== -1;
+        var okLayer = !isLayers || yVal === "all" || ry === yVal;
+        var vis = okText && okLayer;
+        tr.hidden = !vis;
+        if (p === activePanel) {{
+          total += 1;
+          if (vis) shown += 1;
+        }}
+      }});
+    }});
+    if (bomStatus) {{
+      bomStatus.textContent = (q || yVal !== "all") ? (shown + "/" + total + " rows") : "";
+    }}
+  }}
+  if (bomSearch) {{
+    bomSearch.addEventListener("input", applyBomFilters);
+  }}
+  if (bomLayerSel) {{
+    bomLayerSel.addEventListener("change", function() {{
+      if (bomLayerSel.value !== "all") {{
+        selectTab("bom-layers");
+      }}
+      applyBomFilters();
+    }});
+  }}
   var csvBtn = document.getElementById("btn-copy-csv");
   var csvEl = document.getElementById("bom-csv-data");
   if (csvBtn && csvEl) {{

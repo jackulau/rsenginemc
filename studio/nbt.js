@@ -2979,6 +2979,39 @@ export async function parseMcstructure(rawBytes, fallbackName = 'imported') {
   return out;
 }
 
+const BEDROCK_BLOCK_ENTITY_ID_MAP = {
+  chest: 'Chest',
+  trapped_chest: 'Chest',
+  hopper: 'Hopper',
+  furnace: 'Furnace',
+  blast_furnace: 'BlastFurnace',
+  smoker: 'Smoker',
+  barrel: 'Barrel',
+  dropper: 'Dropper',
+  dispenser: 'Dispenser',
+  crafter: 'Crafter',
+  shulker_box: 'ShulkerBox',
+  brewing_stand: 'BrewingStand',
+  sign: 'Sign',
+  hanging_sign: 'HangingSign',
+  banner: 'Banner',
+  lectern: 'Lectern',
+  decorated_pot: 'DecoratedPot',
+  beehive: 'Beehive',
+  bee_nest: 'Beehive',
+  chiseled_bookshelf: 'ChiseledBookshelf',
+  jukebox: 'Jukebox',
+  beacon: 'Beacon',
+  command_block: 'CommandBlock',
+};
+
+function javaTeIdToBedrockId(teId) {
+  const short = stripNs(String(teId || '')).toLowerCase();
+  if (BEDROCK_BLOCK_ENTITY_ID_MAP[short]) return BEDROCK_BLOCK_ENTITY_ID_MAP[short];
+  if (!short) return 'Barrel';
+  return short.split('_').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join('');
+}
+
 export async function exportMcstructureBytes(circuit) {
   const blocks = (circuit.blocks || []).filter((b) => b.type !== 'air');
   if (!blocks.length) throw new Error('Circuit has no blocks to export.');
@@ -3045,7 +3078,7 @@ export async function exportMcstructureBytes(circuit) {
     const flatIdx = (lx * sy + ly) * sz + lz;
     blockPositionData[String(flatIdx)] = {
       block_entity_data: {
-        id: tStr(te.teId),
+        id: tStr(javaTeIdToBedrockId(te.teId)),
         x: tInt(lx),
         y: tInt(ly),
         z: tInt(lz),

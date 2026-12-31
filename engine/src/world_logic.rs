@@ -105,6 +105,24 @@ pub struct WorldEnvironment {
     pub world_seed: Option<i64>,
     /// True in cold/snowy biomes: open-sky Cauldrons fill with Powder Snow during Rain/Thunder (10% chance/RT).
     pub snowy: bool,
+    /// Vanilla game difficulty (`"peaceful"`, `"easy"`, `"normal"`, `"hard"`; default `"normal"`).
+    /// Controls Villager zombification rate (`0%` Easy / `50%` Normal / `100%` Hard) & Warden damage (`10` vs `15` HP)!
+    pub difficulty: String,
+}
+
+impl WorldEnvironment {
+    #[inline]
+    pub fn is_hard(&self) -> bool {
+        self.difficulty.eq_ignore_ascii_case("hard")
+    }
+    #[inline]
+    pub fn is_easy(&self) -> bool {
+        self.difficulty.eq_ignore_ascii_case("easy")
+    }
+    #[inline]
+    pub fn is_peaceful(&self) -> bool {
+        self.difficulty.eq_ignore_ascii_case("peaceful")
+    }
 }
 
 impl Default for WorldEnvironment {
@@ -123,6 +141,7 @@ impl Default for WorldEnvironment {
             movable_block_entities: None,
             world_seed: None,
             snowy: false,
+            difficulty: "normal".to_string(),
         }
     }
 }
@@ -992,6 +1011,7 @@ fn fill_sky_light_and_bfs(
             if y < fy {
                 any_dark_cell = true;
                 let cut_h = (dy + 1) as u16;
+                sky_light[..(dy + 1) * stride_y].fill(0);
                 for col in 0..stride_y {
                     if col_dark_dy[col] == 0 {
                         col_dark_dy[col] = cut_h;
@@ -1007,6 +1027,7 @@ fn fill_sky_light_and_bfs(
         for col in 0..stride_y {
             let mut s = col_sky[col];
             if s == 0 {
+                sky_layer[col] = 0;
                 continue;
             }
             let op = op_layer[col];
@@ -1014,6 +1035,7 @@ fn fill_sky_light_and_bfs(
                 sky_layer[col] = s;
             } else if op >= 15 {
                 col_sky[col] = 0;
+                sky_layer[col] = 0;
                 any_dark_cell = true;
                 if col_dark_dy[col] == 0 {
                     col_dark_dy[col] = h_mark;
@@ -1021,12 +1043,10 @@ fn fill_sky_light_and_bfs(
             } else {
                 s = s.saturating_sub(op);
                 col_sky[col] = s;
+                sky_layer[col] = s;
                 any_dark_cell = true;
                 if col_dark_dy[col] == 0 {
                     col_dark_dy[col] = h_mark;
-                }
-                if s > 0 {
-                    sky_layer[col] = s;
                 }
             }
         }
@@ -1994,29 +2014,32 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             };
             (op, emit, cf, pb)
         }
-        Block::Custom { id, props, .. } => {
+        Block::Custom { id, props, flags } => {
             let clean = clean_id(id);
             if clean == "carpet" || clean.ends_with("_carpet") {
                 return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
             }
             if clean.ends_with("_trapdoor") {
-                let op = if props.get("waterlogged").map(String::as_str) == Some("true") { 1 } else { 0 };
-                let open = prop_is_true(props, "open", false);
-                let oh = if open || props.get("half").map(String::as_str) == Some("bottom") {
-                    1u8
-                } else {
-                    3u8
-                };
+                // Wave 14 P3: decode `open` from MC_FLAG_COLLIDABLE + single linear props scan!
+                let open = (*flags & crate::types::MC_FLAG_COLLIDABLE) == 0;
+                let mut op = 0u8;
+                let mut is_bottom = false;
+                for (k, v) in props {
+                    match k.as_str() {
+                        "waterlogged" if v == "true" => op = 1,
+                        "half" if v == "bottom" => is_bottom = true,
+                        _ => {}
+                    }
+                }
+                let oh = if open || is_bottom { 1u8 } else { 3u8 };
                 return (op, 0, oh | CF_SPIDER_BLOCK, 0);
             }
             if clean.ends_with("_slab") {
-                let ty = props.get("type").map(String::as_str);
-                let oh = if ty == Some("top") { 2u8 } else { 1u8 };
-                let surf = if matches!(ty, Some("top") | Some("double")) {
-                    CF_SPAWN_SURF
-                } else {
-                    0
-                };
+                // Wave 14 P3: zero BTreeMap lookups — slab type is pre-encoded in MC_FLAG_CONDUCTIVE/STURDY_TOP!
+                let is_double = (*flags & crate::types::MC_FLAG_CONDUCTIVE) != 0;
+                let is_top = !is_double && (*flags & crate::types::MC_FLAG_STURDY_TOP) != 0;
+                let oh = if is_top { 2u8 } else { 1u8 };
+                let surf = if is_top || is_double { CF_SPAWN_SURF } else { 0 };
                 return (15, 0, oh | CF_SPIDER_BLOCK | surf, 0);
             }
             if clean.ends_with("_leaves") {
@@ -3971,11 +3994,10 @@ pub fn analyze_world_logic(
                 sc.block_light.resize(total, 0);
             }
         }
-        if sc.sky_light.len() == total {
-            sc.sky_light.fill(0);
-        } else {
-            sc.sky_light.clear();
-            sc.sky_light.resize(total, 0);
+        if has_sky_light {
+            if sc.sky_light.len() != total {
+                sc.sky_light.resize(total, 0);
+            }
         }
         if sc.heightmap.len() == sx * sz {
             sc.heightmap.fill(floor_y);
@@ -4078,7 +4100,7 @@ pub fn analyze_world_logic(
                 continue;
             }
             let bl = if any_block_emit { block_light[idx0] } else { 0 };
-            let sl_raw = sky_light[idx0];
+            let sl_raw = if has_sky_light { sky_light[idx0] } else { 0 };
             let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
             if is_overworld_std && (magma || bl > max_bl || sl_spawn > 7) {
                 continue;
@@ -4866,6 +4888,12 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(sn) = j.get("snowy").and_then(Json::as_bool) {
         env.snowy = sn;
     }
+    if let Some(diff) = j.get("difficulty").and_then(Json::as_str) {
+        let d = diff.to_ascii_lowercase();
+        if matches!(d.as_str(), "peaceful" | "easy" | "normal" | "hard") {
+            env.difficulty = d;
+        }
+    }
     env
 }
 
@@ -4903,6 +4931,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if env.snowy {
         o.insert("snowy", Json::Bool(true));
+    }
+    if env.difficulty != "normal" {
+        o.insert("difficulty", Json::Str(env.difficulty.clone()));
     }
     o
 }

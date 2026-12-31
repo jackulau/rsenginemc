@@ -25,6 +25,7 @@ import {
   exportStructureNbtBytes,
   exportMcstructureBytes,
   exportMcfunctionText,
+  toMinecraftBlockstate,
   mergeCircuits,
 } from './nbt.js';
 
@@ -112,6 +113,9 @@ const TEMPLATE_LABELS = {
   nether_blast_chamber_lab: 'Nether Bed & Respawn Anchor Blast Lab',
   trial_potion_breeze_golem_lab: 'Trial Potions, Breeze & Copper Golem Lab',
   villager_rail_iceboat_cauldron_lab: 'Villager Rail, Ice Boat & Cauldron Lab',
+  pale_garden_warden_chorus_lab: 'Pale Garden, Warden Sonic Boom & Chorus Lab',
+  wither_tnt_blast_chamber_lab: 'Wither Blue-Skull, 100%-Drop TNT & Dispenser Lab',
+  villager_trading_raid_trial_lab: 'Villager Cure/Breed, Raid Bell & Ominous Vault Lab',
 };
 
 function formatTemplateName(name) {
@@ -181,6 +185,39 @@ function formatPortLabel(name) {
       PACKED_FINISH: 'Packed Ice Finish',
       CAULDRON_LVL: 'Cauldron Level',
       EGG_MOVED: 'Dragon Egg Moved',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'pale_garden_warden_chorus_lab') {
+    const scoped = {
+      POKE_CREAKING: 'Poke Creaking (Resin Farm)',
+      WOOL_TEST: 'Diagonal Wool DDA Test',
+      PROVOKE_WARDEN: 'Provoke Warden (Sonic Boom)',
+      HARVEST_CHORUS: 'Arrow Harvest Chorus Flower',
+      HEART_SIGNAL: 'Creaking Heart Comparator',
+      RESIN_FARMED: 'Resin Clump Grown',
+      EYEBLOSSOM_OPEN: 'Eyeblossom Night Open',
+      WOOL_LEAK: 'Wool Baffle Leak (0)',
+      CHORUS_COLLECTED: 'Chorus Flower Barrel',
+      BOBBER_PLATE: 'Fishing Bobber Plate',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'wither_tnt_blast_chamber_lab') {
+    const scoped = {
+      SUMMON_WITHER: 'Dispense 3rd Wither Skull',
+      FIRE_TNT: 'Fire 100%-Drop TNT Blast',
+      WAX_COPPER: 'Dispense Honeycomb Wax',
+      LAUNCH_FIREWORK: 'Launch Firework Rocket',
+      THROW_XP: 'Throw XP Bottle',
+      BLAST_DROPS: 'Blast Chamber Drops',
+      COPPER_WAXED: 'Copper Bulb Waxed',
+      FIREWORK_BURST: 'Firework Explosion Detected',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'villager_trading_raid_trial_lab') {
+    const scoped = {
+      SPLASH_WEAKNESS: 'Splash Weakness Potion',
+      RING_BELL: 'Ring Raid Highlight Bell',
+      VAULT_PULSE: 'Vault 4-Block Proximity Pulse',
     };
     if (scoped[name]) return scoped[name];
   }
@@ -485,6 +522,18 @@ const state = {
     circuitB: null,
     labelB: 'Build B',
     overlayVisible: true,
+  },
+  sliceHud: {
+    open: false,
+    axis: 'y',
+    bounds: { x: [0, 10], y: [0, 10], z: [0, 10] },
+    cut: { x: null, y: null, z: null },
+    flip: { x: false, y: false, z: false },
+  },
+  cmdPalette: {
+    query: '',
+    items: [],
+    activeIndex: 0,
   },
 };
 
@@ -888,19 +937,94 @@ function setWorldSeedInputs(val) {
   return parsed;
 }
 
-function syncUndoRedoButtons() {
-  const u = $('btnUndoBuild');
-  const r = $('btnRedoBuild');
-  if (u) u.disabled = state.undoStack.length === 0;
-  if (r) r.disabled = state.redoStack.length === 0;
+function describeUndoEntry(entry) {
+  if (!entry) return 'Edit';
+  if (entry.label) return entry.label;
+  if (entry.batch) return `Batch (${plural(entry.batch.length, 'block')})`;
+  if (entry.prevInvs !== undefined) return 'Inventory edit';
+  const prevT = entry.prev?.type || 'air';
+  const nextT = entry.next?.type || 'air';
+  const coord = entry.pos ? ` (${fmtPos(entry.pos)})` : '';
+  if (prevT === 'air' && nextT !== 'air') return `Place ${getBlockLabel(entry.next?.kind || nextT)}${coord}`;
+  if (prevT !== 'air' && nextT === 'air') return `Erase ${getBlockLabel(entry.prev?.kind || prevT)}${coord}`;
+  return `Edit ${getBlockLabel(entry.next?.kind || nextT)}${coord}`;
 }
 
-function recordBuildUndo(pos, prevBlk, nextBlk) {
-  state.undoStack.push({
+function jumpHistoryTo(targetUndoCount) {
+  if (state.timelineId === null) return;
+  const target = Math.max(0, Math.min(state.undoStack.length + state.redoStack.length, Number(targetUndoCount) | 0));
+  const cur = state.undoStack.length;
+  if (target === cur) return;
+  if (target < cur) {
+    const steps = cur - target;
+    for (let i = 0; i < steps; i++) undoBuildEdit();
+  } else {
+    const steps = target - cur;
+    for (let i = 0; i < steps; i++) redoBuildEdit();
+  }
+  try { $('historyPopover')?.hidePopover(); } catch {}
+}
+
+function renderHistoryPopover() {
+  const listEl = $('historyPopList');
+  const countEl = $('historyPopCount');
+  const menuBtn = $('btnHistoryMenu');
+  const uLen = state.undoStack.length;
+  const rLen = state.redoStack.length;
+  const total = uLen + rLen;
+  if (menuBtn) {
+    menuBtn.textContent = String(uLen);
+    menuBtn.title = `View edit history (${uLen} undo, ${rLen} redo)`;
+  }
+  if (countEl) countEl.textContent = `${plural(uLen, 'edit')}${rLen ? ` · ${rLen} redo` : ''}`;
+  if (!listEl) return;
+  if (!total) {
+    listEl.replaceChildren(h('div', { class: 'hint' }, 'No edits yet. Place, erase, or modify blocks to track history.'));
+    return;
+  }
+  // Build chronological timeline (last 20 states max, newest at top)
+  const timeline = [
+    ...state.undoStack.map((e, i) => ({ idx: i + 1, label: describeUndoEntry(e), isRedo: false, isCurrent: i === uLen - 1 })),
+    ...state.redoStack.slice().reverse().map((e, i) => ({ idx: uLen + i + 1, label: describeUndoEntry(e), isRedo: true, isCurrent: false })),
+  ];
+  const recent = timeline.slice(-20).reverse();
+  const rows = recent.map((item) => h('button', {
+    type: 'button',
+    class: `${item.isCurrent ? 'is-current' : ''}${item.isRedo ? ' is-redo' : ''}`.trim(),
+    title: item.isCurrent ? 'Current state' : `Jump to edit #${item.idx}`,
+    onclick: guard(() => jumpHistoryTo(item.idx)),
+  },
+    h('span', { class: 'history-pop-label' }, item.label),
+    h('span', { class: 'dim mono' }, item.isCurrent ? 'NOW' : `#${item.idx}`)));
+  rows.push(h('button', {
+    type: 'button',
+    class: uLen === 0 ? 'is-current' : '',
+    title: 'Jump back to initial state before edits',
+    onclick: guard(() => jumpHistoryTo(0)),
+  },
+    h('span', { class: 'history-pop-label' }, 'Initial state'),
+    h('span', { class: 'dim mono' }, uLen === 0 ? 'NOW' : '#0')));
+  listEl.replaceChildren(...rows);
+}
+
+function syncUndoRedoButtons() {
+  const noUndo = state.undoStack.length === 0;
+  const noRedo = state.redoStack.length === 0;
+  if ($('btnUndoBuild')) $('btnUndoBuild').disabled = noUndo;
+  if ($('btnRedoBuild')) $('btnRedoBuild').disabled = noRedo;
+  if ($('btnHistoryUndo')) $('btnHistoryUndo').disabled = noUndo;
+  if ($('btnHistoryRedo')) $('btnHistoryRedo').disabled = noRedo;
+  renderHistoryPopover();
+}
+
+function recordBuildUndo(pos, prevBlk, nextBlk, label = '') {
+  const entry = {
     pos: [...pos],
     prev: prevBlk ? structuredClone(prevBlk) : { type: 'air' },
     next: nextBlk ? structuredClone(nextBlk) : { type: 'air' },
-  });
+  };
+  entry.label = label || describeUndoEntry(entry);
+  state.undoStack.push(entry);
   if (state.undoStack.length > 80) state.undoStack.shift();
   state.redoStack.length = 0;
   syncUndoRedoButtons();
@@ -1078,13 +1202,25 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   ruler.reset();
   waveform.reset(resetCamera);
 
-  // Update Y-slice range sliders & Layer Guide bounds (keep "All" unbounded so newly built blocks never clip)
-  const ys = (state.tlState.blocks || []).map((b) => b.pos[1]);
-  const minY = ys.length ? Math.min(...ys) : 0;
-  const maxY = ys.length ? Math.max(...ys) : 10;
+  // Update 3-axis (X/Y/Z) slice bounds & Layer Guide bounds (keep "All" unbounded so newly built blocks never clip)
+  const blkList = state.tlState.blocks || [];
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < blkList.length; i++) {
+    const p = blkList[i]?.pos;
+    if (!p) continue;
+    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+    if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2];
+  }
+  if (!Number.isFinite(minX)) { minX = 0; maxX = 10; minY = 0; maxY = 10; minZ = 0; maxZ = 10; }
   const sliderMaxY = maxY === minY ? minY + 10 : maxY;
   $('cutMinY').min = minY; $('cutMinY').max = sliderMaxY; $('cutMinY').value = minY; $('cutMinYVal').textContent = minY;
   $('cutMaxY').min = minY; $('cutMaxY').max = sliderMaxY; $('cutMaxY').value = sliderMaxY; $('cutMaxYVal').textContent = 'All';
+  state.sliceHud.bounds = {
+    x: [minX, maxX === minX ? minX + 1 : maxX],
+    y: [minY, maxY === minY ? minY + 1 : maxY],
+    z: [minZ, maxZ === minZ ? minZ + 1 : maxZ],
+  };
   state.layerGuide.minY = minY;
   state.layerGuide.maxY = maxY;
   if (resetCamera) {
@@ -1093,10 +1229,19 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
     state.bomHighlightKey = null;
     state.renderer.setBomHighlights([]);
     clearMeasure(true);
+    state.sliceHud.cut = { x: null, y: null, z: null };
+    state.sliceHud.flip = { x: false, y: false, z: false };
+    state.renderer.setSlicePlanePreview?.({ visible: false });
   }
+  state.renderer.xray.minX = -Infinity;
+  state.renderer.xray.maxX = Infinity;
   state.renderer.xray.minY = -Infinity;
   state.renderer.xray.maxY = Infinity;
+  state.renderer.xray.minZ = -Infinity;
+  state.renderer.xray.maxZ = Infinity;
   state.renderer.xray.ghostY = null;
+  if (!resetCamera) applySliceHudToXray(false);
+  syncSliceHudUi();
 
   renderTimelineState(resetCamera);
   if (resetCamera) {
@@ -2695,6 +2840,38 @@ function renderBlockQuickActions(blk) {
       onclick: guard(() => callTimelineTriggerRpc('timeline_interact_dragon_egg', { pos: blk.pos }, `Teleported Dragon Egg from (${fmtPos(blk.pos)})`)),
     }, 'Teleport Egg'));
   }
+  if (bMcId === 'vault') {
+    triggerBtns.push(
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Interact with Vault using a Trial Key (or Ominous Trial Key if ominous)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_interact_vault', { pos: blk.pos }, `Interacted with Vault at (${fmtPos(blk.pos)})`)),
+      }, 'Unlock Vault'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Apply Ominous Bottle effect near this Vault',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_apply_ominous_bottle', { pos: blk.pos }, `Applied Ominous Bottle at (${fmtPos(blk.pos)})`)),
+      }, 'Ominous Bottle'),
+    );
+  }
+  if (bMcId === 'trial_spawner') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Apply Ominous Bottle (Bad Omen) to trigger an Ominous Trial Spawner',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_apply_ominous_bottle', { pos: blk.pos }, `Applied Ominous Bottle to Trial Spawner at (${fmtPos(blk.pos)})`)),
+    }, 'Ominous Bottle'));
+  }
+  if (bMcId === 'bell') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Ring Bell (resonates and highlights nearby raiders within 32 blocks)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_ring_bell', { pos: blk.pos }, `Rang Bell at (${fmtPos(blk.pos)})`)),
+    }, 'Ring Bell'));
+  }
   if (triggerBtns.length) {
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Trigger'),
@@ -3389,6 +3566,30 @@ function renderEntitiesList(entities, force = false) {
           callTimelineTriggerRpc('timeline_give_allay_item', { entity_id: e.id, item: rawItem }, `Gave Allay #${e.id} filter item: ${rawItem}`);
         }),
       }, 'Give Filter Item'));
+    } else if (mobName === 'zombie_villager') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Feed Golden Apple to begin curing this Zombie Villager (requires Weakness effect)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_cure_villager', { entity_id: e.id }, `Started curing Zombie Villager #${e.id}`)),
+      }, 'Cure Villager'));
+    }
+    const entKind = String(e.type || e.kind || '').toLowerCase();
+    if (entKind === 'fishing_bobber') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Reel in this Fishing Bobber (pulls hooked entity / triggers release)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_reel_fishing_bobber', { entity_id: e.id }, `Reeled Fishing Bobber #${e.id}`)),
+      }, 'Reel Bobber'));
+    }
+    if (entKind === 'mob' || mobName) {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, or mob drops)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 4, damage: 4 }, `Dealt 4 damage to ${label} #${e.id}`)),
+      }, 'Damage (-4 HP)'));
     }
     if (!actBtns.length) return focusBtn;
     return h('div', { class: 'entity-item-wrap' }, focusBtn, h('div', { class: 'entity-quick-bar' }, ...actBtns));
@@ -5087,6 +5288,77 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'pale_garden_warden_chorus_lab') {
+    trials = [
+      {
+        name: 'creaking_resin_and_wool_baffle_dda',
+        total_ticks: 80,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'POKE_CREAKING', value: 1 },
+          { gt: 12, type: 'set_input', port: 'WOOL_TEST', value: 1 },
+          { gt: 24, type: 'set_input', port: 'HARVEST_CHORUS', value: 1 },
+        ],
+        assertions: [
+          { at_gt: 60, type: 'output_equals', port: 'WOOL_LEAK', expected: 0 },
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+      {
+        name: 'warden_sonic_boom_provocation',
+        total_ticks: 100,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'PROVOKE_WARDEN', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
+  } else if (cname === 'wither_tnt_blast_chamber_lab') {
+    trials = [
+      {
+        name: 'tnt_100pct_drop_wax_firework_xp',
+        total_ticks: 110,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'WAX_COPPER', value: 1 },
+          { gt: 6, type: 'set_input', port: 'FIRE_TNT', value: 1 },
+          { gt: 14, type: 'set_input', port: 'LAUNCH_FIREWORK', value: 1 },
+          { gt: 20, type: 'set_input', port: 'THROW_XP', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+      {
+        name: 'summon_wither_blue_skull',
+        total_ticks: 120,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'SUMMON_WITHER', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
+  } else if (cname === 'villager_trading_raid_trial_lab') {
+    trials = [
+      {
+        name: 'villager_weakness_and_raid_bell',
+        total_ticks: 90,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'SPLASH_WEAKNESS', value: 1 },
+          { gt: 16, type: 'set_input', port: 'RING_BELL', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -6514,6 +6786,13 @@ async function exportCurrentCircuit(fmt) {
     toast(`Exported ${bpName}`);
     return;
   }
+  if (fmt === 'html_report') {
+    const html = await buildOfflineHtmlReport({ circuit: liveCircuit });
+    const repName = `${fileBase(liveCircuit.name)}_report.html`;
+    downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), repName);
+    toast(`Exported ${repName}`);
+    return;
+  }
   const ext = fmt === 'schem3' ? 'schem' : fmt;
   const filename = `${fileBase(liveCircuit.name)}${fmt === 'schem3' ? '_v3' : ''}.${ext}`;
   if (fmt === 'litematic') {
@@ -6598,6 +6877,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
     'allay_nonstackable_sorter', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'auto_brewing_station', 'diagonal_piston_bolt_segment', 'multi_item_sorter_mis_1wide',
@@ -6611,6 +6891,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
     'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'diagonal_piston_bolt_segment',
@@ -6624,6 +6905,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'trial_potion_breeze_golem_lab', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'slime_chunk_farm_lcg', 'enderman_xp_farm_endermite',
     'qc_tree_farm_utf', 'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm',
@@ -6912,6 +7194,7 @@ function wireTopbar() {
   if ($('sidebarBackdrop')) $('sidebarBackdrop').onclick = () => setPanelVisible(false);
 
   if ($('btnTemplates')) $('btnTemplates').onclick = () => openTemplateGallery();
+  if ($('btnCmdPalette')) $('btnCmdPalette').onclick = () => openCommandPalette();
   if ($('btnBenchModal')) $('btnBenchModal').onclick = () => openBenchModal();
   if ($('btnProjects')) $('btnProjects').onclick = () => openProjectsModal();
   if ($('btnThemeToggle')) $('btnThemeToggle').onclick = () => toggleUiTheme();
@@ -6930,7 +7213,9 @@ function wireTopbar() {
       btn.onclick = guard(async () => {
         mobileMore.hidePopover();
         const act = btn.dataset.mobile;
-        if (act === 'projects') openProjectsModal();
+        if (act === 'cmd-palette') openCommandPalette();
+        else if (act === 'slice-hud') toggleSliceHud();
+        else if (act === 'projects') openProjectsModal();
         else if (act === 'templates') openTemplateGallery();
         else if (act === 'finder') openFinderModal();
         else if (act === 'breakpoints') openBreakpointsPanel();
@@ -6953,6 +7238,7 @@ function wireTopbar() {
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
         else if (act === 'export-mcstructure') await exportCurrentCircuit('mcstructure');
         else if (act === 'export-blueprint') await exportCurrentCircuit('blueprint_png');
+        else if (act === 'export-html-report') await exportCurrentCircuit('html_report');
         else if (act === 'export-json') await exportCurrentCircuit('json');
         else if (act === 'share') await copyShareLink();
         else if (act === 'version-cycle') {
@@ -6986,9 +7272,10 @@ function wireTopbar() {
   }
 
   // Wire all modals cleanly
-  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal', 'projectsModal']) {
+  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal', 'projectsModal', 'cmdPaletteModal']) {
     wireModalBackdropClose($(id));
   }
+  wireCommandPaletteUi();
   wireBreakpointsUi();
   wireFinderUi();
   wireProjectsUi();
@@ -7179,6 +7466,22 @@ function wireViewport() {
   $('btnRotateBlock').onclick = () => rotatePlaceFacing();
   if ($('btnUndoBuild')) $('btnUndoBuild').onclick = guard(undoBuildEdit);
   if ($('btnRedoBuild')) $('btnRedoBuild').onclick = guard(redoBuildEdit);
+  if ($('btnHistoryUndo')) $('btnHistoryUndo').onclick = guard(undoBuildEdit);
+  if ($('btnHistoryRedo')) $('btnHistoryRedo').onclick = guard(redoBuildEdit);
+  const histPop = $('historyPopover');
+  if (histPop) {
+    histPop.addEventListener('beforetoggle', (e) => {
+      if (e.newState !== 'open') return;
+      renderHistoryPopover();
+      const pill = $('historyPill');
+      if (pill) {
+        const r = pill.getBoundingClientRect();
+        histPop.style.top = `${r.bottom + 6}px`;
+        histPop.style.left = `${Math.max(8, Math.min(r.right - 252, window.innerWidth - 260))}px`;
+      }
+    });
+  }
+  wireSliceHudUi();
   if ($('btnDiffHudClear')) $('btnDiffHudClear').onclick = () => clearSchematicDiff();
   if ($('btnRegCopy')) $('btnRegCopy').onclick = guard(regionCopy);
   if ($('btnRegPaste')) $('btnRegPaste').onclick = guard(regionPaste);
@@ -7484,6 +7787,7 @@ function wireInspector() {
   if ($('btnDiffCompareFile')) $('btnDiffCompareFile').onclick = () => $('compareFileInput')?.click();
   if ($('btnAbSwap')) $('btnAbSwap').onclick = guard(swapAbCompare);
   if ($('btnAbToggle3d')) $('btnAbToggle3d').onclick = guard(toggleAbDiff3d);
+  if ($('btnAbExportPatch')) $('btnAbExportPatch').onclick = guard(exportAbDiffPatchMcfunction);
   if ($('btnDiffRecompute')) {
     $('btnDiffRecompute').onclick = guard(() => {
       if (!state.diffBaseline && !state.abCompare.circuitA) return toast('Snapshot Build A first.');
@@ -7567,7 +7871,15 @@ function wireCamera() {
     $('cutMaxY').value = $('cutMaxY').max;
     for (const id of ['opSolid', 'opContainer', 'opRedstone']) $(id).value = 100;
     $('chkSignalLabels').checked = false;
+    state.sliceHud.cut = { x: null, y: null, z: null };
+    state.sliceHud.flip = { x: false, y: false, z: false };
+    state.renderer.xray.minX = -Infinity;
+    state.renderer.xray.maxX = Infinity;
+    state.renderer.xray.minZ = -Infinity;
+    state.renderer.xray.maxZ = Infinity;
     state.renderer.xray.ghostY = null;
+    state.renderer.setSlicePlanePreview?.({ visible: false });
+    syncSliceHudUi();
     syncLayerGuideUi();
     syncXray();
     renderMaterialListBom();
@@ -7647,6 +7959,11 @@ function wireKeyboard() {
 
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = e.key.toLowerCase();
+      if (k === 'p' && e.shiftKey) {
+        e.preventDefault();
+        openCommandPalette();
+        return;
+      }
       if (k === 'k') {
         e.preventDefault();
         openTemplateGallery();
@@ -7744,7 +8061,8 @@ function wireKeyboard() {
       setTool('place');
     } else if (e.code === 'KeyX') {
       e.preventDefault();
-      setTool('erase');
+      if (e.shiftKey) setTool('erase');
+      else toggleSliceHud();
     } else if (e.code === 'KeyS') {
       e.preventDefault();
       e.stopPropagation();
@@ -7881,6 +8199,11 @@ async function boot() {
       refreshSsCalcUi,
       swapAbCompare,
       toggleAbDiff3d,
+      exportAbDiffPatchMcfunction,
+      openCommandPalette,
+      toggleSliceHud,
+      buildOfflineHtmlReport,
+      jumpHistoryTo,
       callTimelineTriggerRpc,
     };
     state.renderer.resize();
@@ -7970,6 +8293,9 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'pale_garden_warden_chorus_lab',
+      'wither_tnt_blast_chamber_lab',
+      'villager_trading_raid_trial_lab',
       'nether_blast_chamber_lab',
       'trial_potion_breeze_golem_lab',
       'lightning_rod_storm_lab',
@@ -9349,6 +9675,743 @@ function toggleAbDiff3d() {
   }
   renderAbCompareGrid();
   toast(state.abCompare.overlayVisible ? '3D Diff overlay visible' : '3D Diff overlay hidden');
+}
+
+// --- Wave 14: Interactive 3-Axis (X / Y / Z) Cross-Section Cutaway HUD ---
+function applySliceHudToXray(updateRenderer = true) {
+  const s = state.sliceHud;
+  const xr = {};
+  for (const ax of ['x', 'y', 'z']) {
+    const cap = ax.toUpperCase();
+    const val = s.cut[ax];
+    const [bMin, bMax] = s.bounds[ax] || [0, 10];
+    if (val === null || val === undefined) {
+      xr[`min${cap}`] = -Infinity;
+      xr[`max${cap}`] = Infinity;
+    } else if (s.flip[ax]) {
+      xr[`min${cap}`] = val <= bMin ? -Infinity : val;
+      xr[`max${cap}`] = Infinity;
+    } else {
+      xr[`min${cap}`] = -Infinity;
+      xr[`max${cap}`] = val >= bMax ? Infinity : val;
+    }
+  }
+  // Keep Camera tab Y-sliders synchronized with Y cutaway
+  if ($('cutMinY') && $('cutMaxY')) {
+    const [yMin, yMax] = s.bounds.y || [0, 10];
+    const cMin = Number.isFinite(xr.minY) ? xr.minY : yMin;
+    const cMax = Number.isFinite(xr.maxY) ? xr.maxY : Number($('cutMaxY').max);
+    $('cutMinY').value = String(cMin);
+    $('cutMaxY').value = String(cMax);
+    if ($('cutMinYVal')) $('cutMinYVal').textContent = String(cMin);
+    if ($('cutMaxYVal')) $('cutMaxYVal').textContent = Number.isFinite(xr.maxY) ? String(xr.maxY) : 'All';
+  }
+  if (updateRenderer) {
+    state.renderer?.setXray(xr);
+  } else if (state.renderer?.xray) {
+    Object.assign(state.renderer.xray, xr);
+  }
+}
+
+function syncSliceHudUi() {
+  const hud = $('sliceHud');
+  const s = state.sliceHud;
+  const ax = s.axis || 'y';
+  const [bMin, bMax] = s.bounds[ax] || [0, 10];
+  const flipped = !!s.flip[ax];
+  const cutVal = s.cut[ax];
+  const sliderVal = cutVal !== null && cutVal !== undefined ? cutVal : (flipped ? bMin : bMax);
+
+  if (hud) hud.hidden = !s.open;
+  if ($('btnSliceHud')) $('btnSliceHud').setAttribute('aria-pressed', String(!!s.open));
+  if ($('sliceAxisGroup')) {
+    for (const btn of $('sliceAxisGroup').querySelectorAll('button')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.sliceAxis === ax));
+    }
+  }
+  const range = $('sliceHudRange');
+  if (range) {
+    range.min = String(bMin);
+    range.max = String(bMax);
+    range.value = String(Math.max(bMin, Math.min(bMax, sliderVal)));
+  }
+  const out = $('sliceHudVal');
+  if (out) {
+    if (cutVal === null || cutVal === undefined) {
+      out.textContent = `${ax.toUpperCase()}: All`;
+    } else {
+      out.textContent = `${ax.toUpperCase()}${flipped ? '>=' : '<='}${cutVal}`;
+    }
+  }
+  const flipBtn = $('btnSliceFlip');
+  if (flipBtn) {
+    flipBtn.setAttribute('aria-pressed', String(flipped));
+    flipBtn.textContent = flipped ? 'Flip (Min)' : 'Flip';
+  }
+}
+
+function resetSliceHud(silent = false) {
+  state.sliceHud.cut = { x: null, y: null, z: null };
+  state.sliceHud.flip = { x: false, y: false, z: false };
+  state.renderer?.setSlicePlanePreview?.({ visible: false });
+  applySliceHudToXray(true);
+  syncSliceHudUi();
+  if (!silent) toast('Reset X / Y / Z cross-section cutaway');
+}
+
+function toggleSliceHud(force) {
+  const next = typeof force === 'boolean' ? force : !state.sliceHud.open;
+  state.sliceHud.open = next;
+  if (!next) {
+    state.renderer?.setSlicePlanePreview?.({ visible: false });
+  }
+  syncSliceHudUi();
+  return next;
+}
+
+function wireSliceHudUi() {
+  if ($('btnSliceHud')) $('btnSliceHud').onclick = () => toggleSliceHud();
+  if ($('btnSliceClose')) $('btnSliceClose').onclick = () => toggleSliceHud(false);
+  if ($('btnSliceReset')) $('btnSliceReset').onclick = () => resetSliceHud(false);
+  if ($('sliceAxisGroup')) {
+    for (const btn of $('sliceAxisGroup').querySelectorAll('button')) {
+      btn.onclick = () => {
+        const ax = btn.dataset.sliceAxis;
+        if (ax === 'x' || ax === 'y' || ax === 'z') {
+          state.sliceHud.axis = ax;
+          state.renderer?.setSlicePlanePreview?.({ visible: false });
+          syncSliceHudUi();
+        }
+      };
+    }
+  }
+  if ($('btnSliceFlip')) {
+    $('btnSliceFlip').onclick = () => {
+      const ax = state.sliceHud.axis || 'y';
+      const [bMin, bMax] = state.sliceHud.bounds[ax] || [0, 10];
+      state.sliceHud.flip[ax] = !state.sliceHud.flip[ax];
+      if (state.sliceHud.cut[ax] === null) {
+        state.sliceHud.cut[ax] = Math.round((bMin + bMax) * 0.5);
+      }
+      applySliceHudToXray(true);
+      syncSliceHudUi();
+    };
+  }
+  const range = $('sliceHudRange');
+  if (range) {
+    let sliceRaf = 0;
+    const commitRange = (showPreview) => {
+      const ax = state.sliceHud.axis || 'y';
+      const [bMin, bMax] = state.sliceHud.bounds[ax] || [0, 10];
+      const flipped = !!state.sliceHud.flip[ax];
+      const v = Number(range.value);
+      const isUnbounded = (!flipped && v >= bMax) || (flipped && v <= bMin);
+      state.sliceHud.cut[ax] = isUnbounded ? null : v;
+      syncSliceHudUi();
+      applySliceHudToXray(true);
+      state.renderer?.setSlicePlanePreview?.({
+        axis: ax,
+        value: v,
+        flip: flipped,
+        visible: showPreview && !isUnbounded,
+      });
+    };
+    range.oninput = () => {
+      if (!sliceRaf) {
+        sliceRaf = requestAnimationFrame(() => {
+          sliceRaf = 0;
+          commitRange(true);
+        });
+      }
+    };
+    const hidePreview = () => {
+      if (sliceRaf) { cancelAnimationFrame(sliceRaf); sliceRaf = 0; commitRange(false); }
+      state.renderer?.setSlicePlanePreview?.({ visible: false });
+    };
+    range.addEventListener('pointerup', hidePreview);
+    range.addEventListener('change', hidePreview);
+    range.addEventListener('blur', hidePreview);
+  }
+}
+
+// --- Wave 14: A/B Diff Minimal .mcfunction Patch Exporter ---
+const PATCH_DEPENDENT_TYPES = new Set([
+  'dust', 'torch', 'repeater', 'comparator', 'lever', 'button', 'rail',
+  'powered_rail', 'detector_rail', 'activator_rail', 'tripwire', 'tripwire_hook',
+  'oak_pressure_plate', 'stone_pressure_plate', 'light_weighted_pressure_plate',
+  'heavy_weighted_pressure_plate', 'pressure_plate', 'carpet', 'redstone_wire',
+  'sign', 'wall_sign', 'hanging_sign', 'banner', 'wall_banner', 'flower', 'sapling',
+  'ladder', 'vine', 'snow', 'amethyst_cluster', 'pointed_dripstone', 'candle',
+]);
+
+function exportAbDiffPatchMcfunction() {
+  let diff = state.schematicDiff;
+  if (!diff) {
+    const baseA = state.abCompare.circuitA || state.diffBaseline;
+    const live = getCurrentLiveCircuit();
+    if (baseA && live) {
+      diff = applySchematicDiff(baseA, live, 'A vs B');
+    }
+  }
+  if (!diff) {
+    toast('Snapshot Build A or compare a schematic first.');
+    return null;
+  }
+  const { added = [], removed = [], modified = [] } = diff;
+  const total = added.length + removed.length + modified.length;
+  if (!total) {
+    toast('No block differences to export.');
+    return null;
+  }
+
+  // Compute common origin from Build A/B (or diff coords) so relative ~dx ~dy ~dz aligns with full export
+  const refBlocks = [
+    ...(state.abCompare.circuitA?.blocks || []),
+    ...(state.abCompare.circuitB?.blocks || []),
+  ];
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  const scanList = refBlocks.length ? refBlocks : [
+    ...added.map((x) => ({ pos: x.pos })),
+    ...removed.map((x) => ({ pos: x.pos })),
+    ...modified.map((x) => ({ pos: x.pos })),
+  ];
+  for (let i = 0; i < scanList.length; i++) {
+    const p = scanList[i]?.pos;
+    if (!p) continue;
+    if (p[0] < minX) minX = p[0];
+    if (p[1] < minY) minY = p[1];
+    if (p[2] < minZ) minZ = p[2];
+  }
+  if (!Number.isFinite(minX)) { minX = 0; minY = 0; minZ = 0; }
+
+  const sortCoords = (a, b) => (a.pos[1] - b.pos[1]) || (a.pos[0] - b.pos[0]) || (a.pos[2] - b.pos[2]);
+  const isDep = (blk) => PATCH_DEPENDENT_TYPES.has(String(blk?.type || '').toLowerCase()) || PATCH_DEPENDENT_TYPES.has(String(blk?.kind || '').toLowerCase());
+  const relPos = (p) => `~${p[0] - minX} ~${p[1] - minY} ~${p[2] - minZ}`;
+
+  const lines = [
+    `# RSEngineMC A/B Diff Patch (.mcfunction)`,
+    `# From: ${state.abCompare.labelA || 'Build A'} -> To: ${state.abCompare.labelB || 'Build B'}`,
+    `# Origin: (${minX}, ${minY}, ${minZ}) | +${added.length} added, -${removed.length} removed, ~${modified.length} modified`,
+  ];
+
+  // 1. Remove deleted blocks first (top-down so dependent blocks don't drop items)
+  if (removed.length) {
+    lines.push('', `# Removed blocks (${removed.length})`);
+    const remSorted = removed.slice().sort((a, b) => (b.pos[1] - a.pos[1]) || (a.pos[0] - b.pos[0]) || (a.pos[2] - b.pos[2]));
+    for (let i = 0; i < remSorted.length; i++) {
+      lines.push(`setblock ${relPos(remSorted[i].pos)} minecraft:air replace`);
+    }
+  }
+
+  // 2. Place solid added & modified blocks first, then dependent blocks second
+  const upserts = [
+    ...added.map((it) => ({ pos: it.pos, block: it.block, tag: 'added' })),
+    ...modified.map((it) => ({ pos: it.pos, block: it.next, tag: 'modified' })),
+  ];
+  const solidUpserts = upserts.filter((u) => !isDep(u.block)).sort(sortCoords);
+  const depUpserts = upserts.filter((u) => isDep(u.block)).sort(sortCoords);
+
+  if (solidUpserts.length) {
+    lines.push('', `# Added & modified structural blocks (${solidUpserts.length})`);
+    for (let i = 0; i < solidUpserts.length; i++) {
+      const u = solidUpserts[i];
+      lines.push(`setblock ${relPos(u.pos)} ${toMinecraftBlockstate(u.block)} replace`);
+    }
+  }
+  if (depUpserts.length) {
+    lines.push('', `# Added & modified redstone & attached blocks (${depUpserts.length})`);
+    for (let i = 0; i < depUpserts.length; i++) {
+      const u = depUpserts[i];
+      lines.push(`setblock ${relPos(u.pos)} ${toMinecraftBlockstate(u.block)} replace`);
+    }
+  }
+
+  const text = `${lines.join('\n')}\n`;
+  const fname = `${fileBase(state.circuit?.name || 'circuit')}_ab_patch.mcfunction`;
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fname);
+  toast(`Exported ${fname} (${plural(total, 'setblock')})`);
+  return text;
+}
+
+// --- Wave 14: One-Click Offline HTML Engineering Report Export ---
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function buildOfflineHtmlReport(opts = {}) {
+  const circ = opts.circuit || getCurrentLiveCircuit() || state.circuit;
+  if (!circ) return '<!doctype html><html><body>No circuit loaded.</body></html>';
+  const blocks = Array.isArray(circ.blocks) ? circ.blocks.filter((b) => b && b.type !== 'air') : [];
+  const entities = Array.isArray(circ.entities) ? circ.entities : [];
+  const title = formatTemplateName(circ.name || 'Circuit');
+  const versionLabel = VERSION_LABELS[state.version] || state.version;
+  const gt = state.tlState?.gt ?? 0;
+
+  // Capture embedded viewport PNG data-URI safely
+  let pngDataUri = '';
+  try {
+    const r3 = state.renderer;
+    if (r3?.renderer && r3.scene && r3.camera) {
+      r3.renderer.render(r3.scene, r3.camera);
+      const url = r3.renderer.domElement?.toDataURL?.('image/png');
+      if (url && url.startsWith('data:image/png')) pngDataUri = url;
+    }
+  } catch {}
+
+  // Bounding box & Y-layer breakdown
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  const layerMap = new Map();
+  const bomCounts = new Map();
+  let bomTotal = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    const [x, y, z] = b.pos || [0, 0, 0];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    if (b.type !== 'piston_head' && b.type !== 'moving_piston') {
+      const k = getBomBlockKey(b);
+      let rec = bomCounts.get(k);
+      if (!rec) { rec = { key: k, label: getBlockLabel(k), count: 0 }; bomCounts.set(k, rec); }
+      rec.count++;
+      bomTotal++;
+      let ly = layerMap.get(y);
+      if (!ly) { ly = { y, count: 0, byType: new Map() }; layerMap.set(y, ly); }
+      ly.count++;
+      ly.byType.set(rec.label, (ly.byType.get(rec.label) || 0) + 1);
+    }
+  }
+  const hasBlocks = Number.isFinite(minX);
+  const dimW = hasBlocks ? (maxX - minX + 1) : 0;
+  const dimH = hasBlocks ? (maxY - minY + 1) : 0;
+  const dimL = hasBlocks ? (maxZ - minZ + 1) : 0;
+  const bomList = Array.from(bomCounts.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  let totalStacks = 0;
+  for (const item of bomList) totalStacks += Math.ceil(item.count / 64);
+  const shulkers = Math.ceil(totalStacks / 27);
+  const layers = Array.from(layerMap.values()).sort((a, b) => a.y - b.y);
+  const maxLayerCount = layers.reduce((m, l) => Math.max(m, l.count), 1);
+
+  // DRC & World-Logic summary (best-effort synchronous/cached)
+  const engMetrics = computeCircuitEngineeringMetrics(circ);
+  let wlRep = state.worldLogicReport;
+  if (!wlRep && state.engine && blocks.length <= 2500) {
+    try {
+      wlRep = state.engine.call('analyze_world_logic', {
+        circuit: circ,
+        version: state.version,
+        environment: getSelectedWorldEnvironment(),
+      });
+    } catch {}
+  }
+
+  const inputs = Array.isArray(circ.inputs) ? circ.inputs : [];
+  const outputs = Array.isArray(circ.outputs) ? circ.outputs : [];
+  const bomRowsHtml = bomList.map((item) => `<tr><td>${escHtml(item.label)}</td><td class="num">${item.count.toLocaleString()}</td><td class="num">${escHtml(formatMinecraftStacks(item.count))}</td></tr>`).join('');
+  const layerRowsHtml = layers.map((ly) => {
+    const topTypes = Array.from(ly.byType.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([lbl, c]) => `${lbl} (${c})`).join(', ');
+    const pct = Math.round((ly.count / maxLayerCount) * 100);
+    return `<tr><td class="num">Y = ${ly.y}</td><td class="num">${ly.count}</td><td><div class="bar-wrap"><div class="bar-fill" style="width:${pct}%"></div></div></td><td>${escHtml(topTypes)}</td></tr>`;
+  }).join('');
+  const portRowsHtml = [
+    ...inputs.map((p) => {
+      const blk = state.blockByPos.get(posStr(p.pos));
+      const val = p.kind === 'analog' ? `${blk?.signal ?? 0}/15` : ((blk?.powered || (blk?.signal | 0) > 0) ? 'HIGH' : 'LOW');
+      return `<tr><td><span class="badge in">IN</span></td><td class="mono">${escHtml(p.name)}</td><td>${escHtml(formatPortLabel(p.name))}</td><td class="mono">${escHtml(fmtPos(p.pos))}</td><td class="mono">${escHtml(val)}</td></tr>`;
+    }),
+    ...outputs.map((p) => {
+      const val = state.tlState?.outputs?.[p.name];
+      const st = val !== undefined ? (p.kind === 'analog' ? `${val}/15` : (val > 0 ? 'HIGH' : 'LOW')) : '-';
+      return `<tr><td><span class="badge out">OUT</span></td><td class="mono">${escHtml(p.name)}</td><td>${escHtml(formatPortLabel(p.name))}</td><td class="mono">${escHtml(fmtPos(p.pos))}</td><td class="mono">${escHtml(st)}</td></tr>`;
+    }),
+  ].join('');
+
+  const spawnTotal = wlRep?.total_spawnable_cells ?? 0;
+  const spawnCreeper = wlRep?.creeper_only_cells ?? 0;
+  const spawnLeaks = wlRep?.leak_spawn_cells ?? 0;
+  const wlWarnings = Array.isArray(wlRep?.warnings) ? wlRep.warnings : [];
+  const generatedAt = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escHtml(title)} — RSEngineMC Engineering Report</title>
+<style>
+  :root { --bg:#0d1015; --card:#141922; --line:#263042; --text:#e8edf5; --muted:#9aa5b8; --accent:#e85d3f; --blue:#38bdf8; --green:#4ade80; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--text); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:980px; margin:0 auto; display:grid; gap:16px; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; padding-bottom:12px; border-bottom:2px solid var(--accent); }
+  h1 { margin:0; font-size:22px; letter-spacing:-0.02em; }
+  .sub { color:var(--muted); font-size:12px; margin-top:4px; }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  .grid-4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:10px 12px; }
+  .kpi-k { font-size:11px; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); }
+  .kpi-v { font-size:18px; font-weight:700; margin-top:2px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:14px 16px; break-inside:avoid; }
+  .card h2 { margin:0 0 10px; font-size:14px; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); }
+  .preview { width:100%; max-height:420px; object-fit:contain; background:#090c10; border:1px solid var(--line); border-radius:4px; display:block; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:0.04em; }
+  .num { text-align:right; font-variant-numeric:tabular-nums; font-family:ui-monospace,Menlo,Consolas,monospace; }
+  .bar-wrap { width:90px; height:8px; background:#1f2735; border-radius:2px; overflow:hidden; }
+  .bar-fill { height:100%; background:var(--accent); }
+  .badge { display:inline-block; padding:1px 6px; border-radius:3px; font:700 10px/1.4 ui-monospace,monospace; }
+  .badge.in { background:rgba(56,189,248,0.16); color:var(--blue); border:1px solid rgba(56,189,248,0.4); }
+  .badge.out { background:rgba(74,222,128,0.16); color:var(--green); border:1px solid rgba(74,222,128,0.4); }
+  footer { color:var(--muted); font-size:11px; text-align:center; padding-top:8px; }
+  @media print {
+    :root { --bg:#ffffff; --card:#ffffff; --line:#d4dae3; --text:#111827; --muted:#4b5563; }
+    body { padding:0; background:#fff; color:#111; }
+    .card, .kpi { box-shadow:none; }
+    .preview { background:#f3f4f6; }
+    .bar-wrap { background:#e5e7eb; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>${escHtml(title)}</h1>
+      <div class="sub">RSEngineMC Offline Engineering Report &middot; ${escHtml(versionLabel)} &middot; GT ${gt}</div>
+    </div>
+    <div class="sub mono">Generated ${escHtml(generatedAt)}</div>
+  </header>
+
+  <div class="grid-4">
+    <div class="kpi"><div class="kpi-k">Dimensions (W&times;H&times;L)</div><div class="kpi-v mono">${dimW}&times;${dimH}&times;${dimL}</div></div>
+    <div class="kpi"><div class="kpi-k">Total Blocks</div><div class="kpi-v mono">${bomTotal.toLocaleString()}</div></div>
+    <div class="kpi"><div class="kpi-k">Survival Storage</div><div class="kpi-v mono">${totalStacks} stk &middot; ${shulkers} shulk</div></div>
+    <div class="kpi"><div class="kpi-k">Entities / Ports</div><div class="kpi-v mono">${entities.length} ent &middot; ${inputs.length}I/${outputs.length}O</div></div>
+  </div>
+
+  ${pngDataUri ? `<section class="card"><h2>3D Viewport Snapshot</h2><img class="preview" src="${pngDataUri}" alt="3D Viewport Snapshot of ${escHtml(title)}" /></section>` : ''}
+
+  <section class="card">
+    <h2>DRC &amp; World-Logic Summary</h2>
+    <div class="grid-4">
+      <div class="kpi"><div class="kpi-k">DRC Warnings</div><div class="kpi-v mono">${engMetrics.drcWarnings}</div></div>
+      <div class="kpi"><div class="kpi-k">Spawnable Cells</div><div class="kpi-v mono">${spawnTotal}</div></div>
+      <div class="kpi"><div class="kpi-k">Creeper-Only Cells</div><div class="kpi-v mono">${spawnCreeper}</div></div>
+      <div class="kpi"><div class="kpi-k">Light Leaks</div><div class="kpi-v mono">${spawnLeaks}</div></div>
+    </div>
+    ${wlWarnings.length ? `<ul class="sub" style="margin:10px 0 0 18px;">${wlWarnings.slice(0, 12).map((w) => `<li>${escHtml(typeof w === 'string' ? w : (w.message || JSON.stringify(w)))}</li>`).join('')}</ul>` : '<p class="sub" style="margin:10px 0 0;">No critical world-logic warnings reported.</p>'}
+  </section>
+
+  ${(inputs.length || outputs.length) ? `<section class="card">
+    <h2>Input &amp; Output Ports (${inputs.length} Inputs, ${outputs.length} Outputs)</h2>
+    <table><thead><tr><th>Dir</th><th>Port ID</th><th>Label</th><th>Coord</th><th>State</th></tr></thead><tbody>${portRowsHtml}</tbody></table>
+  </section>` : ''}
+
+  <section class="card">
+    <h2>Y-Layer Summary (${layers.length} Layers)</h2>
+    <table><thead><tr><th class="num">Layer</th><th class="num">Blocks</th><th>Density</th><th>Primary Materials</th></tr></thead><tbody>${layerRowsHtml || '<tr><td colspan="4">No blocks.</td></tr>'}</tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>Survival Bill of Materials (${bomList.length} Unique Materials)</h2>
+    <table><thead><tr><th>Material</th><th class="num">Count</th><th class="num">Stacks</th></tr></thead><tbody>${bomRowsHtml || '<tr><td colspan="3">No blocks.</td></tr>'}</tbody></table>
+  </section>
+
+  <footer>Self-contained offline report exported by RSEngineMC Studio (zero external dependencies). Print via Ctrl+P.</footer>
+</div>
+</body>
+</html>`;
+}
+
+// --- Wave 14: Quick Action Command Palette (Ctrl+Shift+P) ---
+const CMD_PALETTE_MRU_KEY = 'rsenginemc_cmd_mru_v1';
+
+function readCmdMru() {
+  try {
+    const raw = localStorage.getItem(CMD_PALETTE_MRU_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordCmdMru(id) {
+  if (!id) return;
+  const list = readCmdMru().filter((x) => x !== id);
+  list.unshift(id);
+  try {
+    localStorage.setItem(CMD_PALETTE_MRU_KEY, JSON.stringify(list.slice(0, 24)));
+  } catch {}
+}
+
+function fuzzyScore(query, text) {
+  if (!query) return 1;
+  const q = query.toLowerCase().trim();
+  if (!q) return 1;
+  const t = String(text || '').toLowerCase();
+  const idx = t.indexOf(q);
+  if (idx === 0) return 1000 - t.length * 0.1;
+  if (idx > 0) return 600 - idx * 2 - t.length * 0.1;
+  // Subsequence match with word-boundary bonuses
+  let qi = 0;
+  let score = 0;
+  let prev = -2;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      score += (ti === prev + 1) ? 14 : 6;
+      if (ti === 0 || t[ti - 1] === ' ' || t[ti - 1] === '_' || t[ti - 1] === '-') score += 18;
+      prev = ti;
+      qi++;
+    }
+  }
+  return qi === q.length ? score : -1;
+}
+
+function buildCommandPaletteCatalog() {
+  const cmds = [];
+  const add = (id, cat, label, sub, kbd, run) => cmds.push({ id, cat, label, sub: sub || '', kbd: kbd || '', run });
+
+  // Playback & Simulation
+  add('sim:play', 'Sim', 'Play / Pause Simulation', 'Toggle continuous tick playback', 'Space', () => togglePlayback());
+  add('sim:step1', 'Sim', 'Step Forward +1 GT', 'Advance simulation by 1 game tick', 'Right', () => stepBy(1));
+  add('sim:stepBack', 'Sim', 'Step Back -1 GT', 'Time-travel backward by 1 game tick', 'Left', () => stepBy(-1));
+  add('sim:step100', 'Sim', 'Step Forward +100 GT', 'Fast-forward 5 seconds (100 game ticks)', '', () => stepBy(100));
+  add('sim:subtick', 'Sim', 'Step Next Sub-Tick Phase', 'Inspect P0-P5 deterministic update order', '.', () => stepSubtick());
+  add('sim:reset0', 'Sim', 'Reset Timeline to GT 0', 'Jump back to initial tick', '', () => { stopPlayback(); seekTimeline(0); });
+  add('sim:fork', 'Sim', 'Fork Timeline Branch Here', 'Create parallel branch at current GT', '', () => forkTimelineAtCurrentGt());
+
+  // Tools
+  add('tool:interact', 'Tool', 'Interact Tool', 'Inspect blocks & flip levers/buttons', 'I', () => setTool('interact'));
+  add('tool:place', 'Tool', 'Place Block Tool', 'Build blocks from hotbar/browser', 'P', () => setTool('place'));
+  add('tool:erase', 'Tool', 'Erase Block Tool', 'Remove blocks in 3D viewport', 'Shift+X', () => setTool('erase'));
+  add('tool:causal', 'Tool', 'Causal Backtrace Tool', 'Trace why a block changed state', 'T', () => setTool('causal'));
+  add('tool:select', 'Tool', 'Region Select Tool', 'Copy, paste, rotate, mirror, fill', 'S', () => setTool('select'));
+  add('tool:measure', 'Tool', '3D Measure Tool', 'Measure delta X, Y, Z & distance', 'M', () => setTool('measure'));
+  add('tool:blocks', 'Tool', 'Open Block Browser', 'Search all 1,090+ Minecraft blocks', 'B', () => $('blockMenu')?.togglePopover());
+  add('tool:rotate', 'Tool', 'Rotate Placement Facing', 'Rotate active hotbar block 90 deg', 'R', () => rotatePlaceFacing());
+  add('edit:undo', 'Edit', 'Undo Last Build Edit', 'Revert most recent block change', 'Ctrl+Z', () => undoBuildEdit());
+  add('edit:redo', 'Edit', 'Redo Build Edit', 'Re-apply undone block change', 'Ctrl+Y', () => redoBuildEdit());
+
+  // Overlays & Cutaways
+  add('view:slice', 'View', 'Toggle 3-Axis Cross-Section Slice HUD', 'Cut X, Y, or Z plane interactively', 'X', () => toggleSliceHud());
+  add('view:sliceReset', 'View', 'Reset 3-Axis Cutaway', 'Show full unclipped circuit', '', () => resetSliceHud(false));
+  add('view:xray', 'View', 'Toggle Quick X-Ray Solid Opacity', 'See redstone through solid blocks', 'V', () => toggleQuickXray());
+  add('view:light', 'View', 'Toggle 3D Light & Spawn Overlay', 'Inspect block/sky light & dark spots', 'L', () => toggleLightOverlayUI());
+  add('view:subtick', 'View', 'Toggle 3D Sub-Tick Order Overlay', 'Visualize update-order numbers in 3D', 'O', () => toggleSubtickOverlayUI());
+  add('view:waveform', 'View', 'Toggle Signal Waveform Drawer', 'Inspect port timing diagrams', 'G', () => toggleWaveformUI());
+  add('view:chunks', 'View', 'Toggle 16x16 Chunk Borders', 'Show chunk boundaries & slime chunks', '', () => setChunkBordersVisible(!state.chunkBordersVisible));
+  add('view:heatOff', 'View', 'Heatmap: Off', 'Standard material rendering', '', () => setHeatmapMode('off'));
+  add('view:heatSig', 'View', 'Heatmap: Signal Strength', 'Color redstone by 0-15 power', '', () => setHeatmapMode('signal'));
+  add('view:heatAct', 'View', 'Heatmap: Toggle Activity', 'Highlight hottest switching blocks', '', () => setHeatmapMode('activity'));
+  add('view:frame', 'View', 'Frame Circuit Camera', 'Auto-fit entire build in viewport', 'F', () => state.renderer?.frameCircuit(getBlocksArray()));
+  add('view:theme', 'View', 'Toggle Dark / Light Interface Theme', 'Switch CAD interface chrome', '', () => toggleUiTheme());
+  add('view:panel', 'View', 'Toggle Right Inspector Panel', 'Expand or collapse sidebar', '', () => setPanelVisible(!isSidebarVisible()));
+  add('view:hud', 'View', 'Toggle Viewport HUD Visibility', 'Clean full-screen viewport mode', 'H', () => $('appShell').classList.toggle('hud-hidden'));
+
+  // Camera Snap & Lighting Modes
+  for (const [vId, vName] of [['iso', 'Isometric'], ['top', 'Top (+Y)'], ['bottom', 'Bottom (-Y)'], ['north', 'North (-Z)'], ['south', 'South (+Z)'], ['east', 'East (+X)'], ['west', 'West (-X)']]) {
+    add(`cam:${vId}`, 'Cam', `Camera View: ${vName}`, `Snap 3D camera to ${vName}`, '', () => state.renderer?.snapView(vId));
+  }
+  for (const [envId, envName] of [['dark', 'Dark Studio'], ['daylight', 'Daylight Sky'], ['minecraft', 'Minecraft Noon'], ['studio', 'Clean CAD Studio']]) {
+    add(`env:${envId}`, 'Light', `Lighting Mode: ${envName}`, 'Switch 3D viewport lighting', '', () => {
+      state.renderer?.setEnvironment(envId);
+      setPressed(document.querySelectorAll('.env-btn'), (b) => b.dataset.env === envId);
+      if ($('mobileEnvLabel')) $('mobileEnvLabel').textContent = envId[0].toUpperCase() + envId.slice(1);
+    });
+  }
+
+  // Modals, Panels & A/B Diff
+  add('modal:gallery', 'Open', 'Template Gallery', 'Browse all templates by category', 'Ctrl+K', () => openTemplateGallery());
+  add('modal:finder', 'Open', 'Find Block, Port, or Entity', 'Jump directly to matching elements', 'Ctrl+F', () => openFinderModal());
+  add('modal:projects', 'Open', 'Saved Local Projects', 'Manage browser-saved builds', 'Ctrl+S', () => openProjectsModal());
+  add('modal:bench', 'Open', 'Run Browser Engine Benchmarks', 'Measure real-time WASM TPS', '', () => openBenchModal());
+  add('modal:import', 'Open', 'Import / Paste Build or Pack', 'Load .litematic/.schem/.mcstructure/JSON', '', () => openQuickDropModal());
+  add('modal:shortcuts', 'Open', 'Keyboard Shortcuts Reference', 'View all Studio hotkeys', '?', () => openShortcutsModal());
+  add('ab:snapshot', 'Diff', 'A/B Diff: Snapshot Build A', 'Record current build as A/B baseline', '', () => snapshotDiffBaseline());
+  add('ab:swap', 'Diff', 'A/B Diff: Swap A and B', 'Invert diff baseline direction', '', () => swapAbCompare());
+  add('ab:patch', 'Diff', 'A/B Diff: Export Patch (.mcfunction)', 'Minimal setblock diff patch', '', () => exportAbDiffPatchMcfunction());
+  for (const [tabId, tabLabel] of [['inspector', 'Inspector'], ['trials', 'Trials & Testbench'], ['verify', 'Formal Verifier'], ['ai', 'AI & Diff'], ['world', 'World Logic & Light'], ['video', 'Camera, X-Ray & BOM'], ['code', 'Build-to-Code']]) {
+    add(`tab:${tabId}`, 'Panel', `Open Tab: ${tabLabel}`, 'Switch right sidebar tab', '', () => {
+      setPanelVisible(true);
+      const btn = $(`tabbtn-${tabId}`);
+      if (btn) selectTab(btn);
+    });
+  }
+
+  // Exports
+  for (const [fmt, lbl, sub] of [
+    ['html_report', 'Export Offline HTML Engineering Report', 'Self-contained printable .html report'],
+    ['litematic', 'Export Litematica (.litematic)', 'Java schematic with TileEntities'],
+    ['schem', 'Export Sponge v2 (.schem)', 'WorldEdit compatible schematic'],
+    ['schem3', 'Export Sponge v3 (.schem)', 'Modern Sponge v3 format'],
+    ['nbt', 'Export Vanilla Structure (.nbt)', 'Structure block NBT'],
+    ['mcstructure', 'Export Bedrock Structure (.mcstructure)', 'Bedrock little-endian NBT'],
+    ['mcfunction', 'Export Commands (.mcfunction)', 'Relative setblock command list'],
+    ['blueprint_png', 'Export 6-Angle Blueprint (.png)', 'Orthographic & iso engineering sheet'],
+    ['json', 'Export RSEngineMC JSON (.json)', 'Full circuit & port definition'],
+    ['share', 'Copy Shareable Permalink URL', 'Compressed URL hash'],
+  ]) {
+    add(`exp:${fmt}`, 'Export', lbl, sub, '', () => exportCurrentCircuit(fmt));
+  }
+
+  // Versions
+  for (const v of (state.allVersions || [])) {
+    const vLbl = v.display_name || VERSION_LABELS[v.version] || v.version;
+    add(`ver:${v.version}`, 'Ver', `Switch Rules: ${vLbl}`, v.version, '', () => {
+      state.version = v.version;
+      syncVersionUi();
+      updateSlimeChunkOracleUI();
+      if (state.circuit) openCircuit(state.circuit, { resetCamera: false });
+      toast(`Using ${vLbl} rules`);
+    });
+  }
+
+  // Templates (all 88+)
+  add('tpl:__blank__', 'Build', 'Blank Canvas (7x7 Platform)', 'Start building from scratch', '', () => {
+    const floor = [];
+    for (let x = 0; x < 7; x++) for (let z = 0; z < 7; z++) floor.push({ pos: [x, 0, z], type: 'smooth_stone' });
+    openFresh({ name: 'custom_circuit', blocks: floor, inputs: [], outputs: [] });
+    setTool('place');
+    toast('Blank 7x7 redstone platform ready.');
+  });
+  for (const t of (state.allTemplates || [])) {
+    const tName = formatTemplateName(t.name);
+    add(`tpl:${t.name}`, 'Build', tName, t.name, '', () => {
+      openFresh(state.engine.call('get_template', { name: t.name }), { templateId: t.name });
+    });
+  }
+
+  // Saved Local Projects
+  for (const p of readLocalProjects()) {
+    add(`proj:${p.id}`, 'Proj', `Open Project: ${p.name || 'Untitled'}`, `${p.blockCount || p.circuit?.blocks?.length || 0} blk`, '', () => {
+      if (!p.circuit) return;
+      state.activeProjectId = p.id;
+      if (p.mcVersion && state.allVersions.some((v) => v.version === p.mcVersion)) {
+        state.version = p.mcVersion;
+        syncVersionUi();
+      }
+      openFresh(structuredClone(p.circuit), { templateId: null });
+      toast(`Loaded project "${p.name}"`);
+    });
+  }
+
+  return cmds;
+}
+
+function renderCommandPaletteList() {
+  const listEl = $('cmdPaletteList');
+  const countEl = $('cmdPaletteCount');
+  if (!listEl) return;
+  const q = state.cmdPalette.query || '';
+  const mru = readCmdMru();
+  const mruRank = new Map(mru.map((id, i) => [id, mru.length - i]));
+  const catalog = buildCommandPaletteCatalog();
+  const scored = [];
+  for (let i = 0; i < catalog.length; i++) {
+    const c = catalog[i];
+    const hay = `${c.cat} ${c.label} ${c.sub} ${c.kbd}`;
+    const s = fuzzyScore(q, hay);
+    if (s < 0) continue;
+    const boost = (mruRank.get(c.id) || 0) * (q ? 4 : 40);
+    scored.push({ cmd: c, score: s + boost, idx: i });
+  }
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  const shown = scored.slice(0, 60).map((x) => x.cmd);
+  state.cmdPalette.items = shown;
+  if (state.cmdPalette.activeIndex >= shown.length) state.cmdPalette.activeIndex = 0;
+  if (state.cmdPalette.activeIndex < 0) state.cmdPalette.activeIndex = 0;
+  if (countEl) countEl.textContent = `${scored.length} ${scored.length === 1 ? 'command' : 'commands'}`;
+  if (!shown.length) {
+    listEl.replaceChildren(hint('No matching commands, templates, or projects.'));
+    return;
+  }
+  listEl.replaceChildren(...shown.map((cmd, idx) => h('button', {
+    type: 'button',
+    role: 'option',
+    class: `cmd-row${idx === state.cmdPalette.activeIndex ? ' active' : ''}`,
+    'aria-selected': String(idx === state.cmdPalette.activeIndex),
+    onmouseenter: () => {
+      if (state.cmdPalette.activeIndex !== idx) {
+        state.cmdPalette.activeIndex = idx;
+        for (let j = 0; j < listEl.children.length; j++) {
+          listEl.children[j].classList.toggle('active', j === idx);
+          listEl.children[j].setAttribute('aria-selected', String(j === idx));
+        }
+      }
+    },
+    onclick: guard(() => executeCommandPaletteItem(cmd)),
+  },
+    h('span', { class: 'cmd-cat' }, cmd.cat),
+    h('span', { class: 'cmd-label' }, cmd.label),
+    cmd.sub ? h('span', { class: 'cmd-sub' }, cmd.sub) : null,
+    cmd.kbd ? h('kbd', { class: 'cmd-kbd' }, cmd.kbd) : null)));
+}
+
+function executeCommandPaletteItem(cmd) {
+  if (!cmd) return;
+  closeCommandPalette();
+  recordCmdMru(cmd.id);
+  Promise.resolve(cmd.run?.()).catch((err) => toast(`Command failed: ${err.message}`, 3500));
+}
+
+function openCommandPalette() {
+  const dlg = $('cmdPaletteModal');
+  if (!dlg) return;
+  state.cmdPalette.query = '';
+  state.cmdPalette.activeIndex = 0;
+  const inp = $('cmdPaletteInput');
+  if (inp) inp.value = '';
+  renderCommandPaletteList();
+  if (!dlg.open) dlg.showModal();
+  setTimeout(() => inp?.focus(), 10);
+}
+
+function closeCommandPalette() {
+  const dlg = $('cmdPaletteModal');
+  if (dlg?.open) dlg.close();
+}
+
+function wireCommandPaletteUi() {
+  if ($('btnCloseCmdPalette')) $('btnCloseCmdPalette').onclick = closeCommandPalette;
+  const inp = $('cmdPaletteInput');
+  if (!inp) return;
+  let timer = 0;
+  inp.oninput = (e) => {
+    state.cmdPalette.query = e.target.value || '';
+    state.cmdPalette.activeIndex = 0;
+    clearTimeout(timer);
+    timer = setTimeout(renderCommandPaletteList, 25);
+  };
+  inp.onkeydown = (e) => {
+    const items = state.cmdPalette.items || [];
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!items.length) return;
+      state.cmdPalette.activeIndex = (state.cmdPalette.activeIndex + 1) % items.length;
+      renderCommandPaletteList();
+      $('cmdPaletteList')?.children[state.cmdPalette.activeIndex]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!items.length) return;
+      state.cmdPalette.activeIndex = (state.cmdPalette.activeIndex - 1 + items.length) % items.length;
+      renderCommandPaletteList();
+      $('cmdPaletteList')?.children[state.cmdPalette.activeIndex]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = items[state.cmdPalette.activeIndex] || items[0];
+      if (target) executeCommandPaletteItem(target);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCommandPalette();
+    }
+  };
 }
 
 boot();
