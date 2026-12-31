@@ -38,7 +38,7 @@ class TestRedstoneForge(unittest.TestCase):
         info = self.engine.ping()
         self.assertEqual(info["engine"], "rsforge")
         templates = self.engine.list_templates()
-        self.assertGreaterEqual(len(templates), 46)
+        self.assertGreaterEqual(len(templates), 50)
 
     def test_02_dsl_builder_and_formal_sat(self) -> None:
         # Build a custom 2-input NOR gate using fluent Python DSL!
@@ -1029,7 +1029,7 @@ result = {
             )
             self.assertFalse(leg["result"]["isError"])
             leg_tpls = json.loads(leg["result"]["content"][0]["text"])
-            self.assertGreaterEqual(len(leg_tpls), 46)
+            self.assertGreaterEqual(len(leg_tpls), 50)
         finally:
             srv.engine.close()
 

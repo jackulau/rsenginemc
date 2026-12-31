@@ -297,7 +297,7 @@ impl Material {
     }
 
     pub const fn is_conductor(self) -> bool {
-        !matches!(self, Material::Ice | Material::SeaLantern | Material::TintedGlass)
+        !matches!(self, Material::Ice | Material::TintedGlass)
     }
 
     pub const fn is_immovable(self) -> bool {
@@ -744,7 +744,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_NON_STICKY;
     }
 
-    // 5. Immovable special blocks & tile entities
+    // 5. Universally immovable special blocks (immovable on BOTH Java & Bedrock)
     if matches!(
         clean,
         "command_block"
@@ -769,12 +769,36 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
             | "budding_amethyst"
             | "sculk_shrieker"
             | "sculk_catalyst"
-            | "jukebox"
+    ) {
+        let non_solid = matches!(
+            clean,
+            "enchanting_table" | "beacon" | "ender_chest" | "end_portal_frame" | "end_portal" | "end_gateway" | "nether_portal" | "light"
+        );
+        let coll = !matches!(clean, "end_portal" | "end_gateway" | "nether_portal" | "light");
+        let mut f = MC_FLAG_IMMOVABLE;
+        if coll {
+            f |= MC_FLAG_COLLIDABLE;
+        }
+        if non_solid {
+            f |= MC_FLAG_TRANSPARENT;
+        } else {
+            f |= MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP;
+        }
+        return f;
+    }
+
+    // 5a. Tile-entity custom blocks: immovable on Java, MOVABLE on Bedrock (`is_piston_movable_in` checks `rules.movable_tile_entities`!)
+    if matches!(
+        clean,
+        "jukebox"
             | "chiseled_bookshelf"
             | "decorated_pot"
             | "beehive"
             | "bee_nest"
             | "brewing_stand"
+            | "blast_furnace"
+            | "smoker"
+            | "trapped_chest"
             | "campfire"
             | "soul_campfire"
             | "suspicious_sand"
@@ -782,13 +806,9 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     ) {
         let non_solid = matches!(
             clean,
-            "enchanting_table" | "beacon" | "ender_chest" | "end_portal_frame" | "brewing_stand" | "campfire" | "soul_campfire" | "decorated_pot" | "end_portal" | "end_gateway" | "nether_portal" | "light"
+            "brewing_stand" | "campfire" | "soul_campfire" | "decorated_pot" | "trapped_chest"
         );
-        let coll = !matches!(clean, "end_portal" | "end_gateway" | "nether_portal" | "light");
-        let mut f = MC_FLAG_IMMOVABLE;
-        if coll {
-            f |= MC_FLAG_COLLIDABLE;
-        }
+        let mut f = MC_FLAG_COLLIDABLE;
         if non_solid {
             f |= MC_FLAG_TRANSPARENT;
         } else {
@@ -1479,9 +1499,37 @@ impl Block {
                 if id.ends_with("_carpet") {
                     return Some((0.0, 0.0625));
                 }
+                match id.as_str() {
+                    "farmland" | "dirt_path" => return Some((0.0, 0.9375)),
+                    "enchanting_table" => return Some((0.0, 0.75)),
+                    "campfire" | "soul_campfire" => return Some((0.0, 0.4375)),
+                    "cake" => return Some((0.0, 0.5)),
+                    "sculk_sensor" | "calibrated_sculk_sensor" => return Some((0.0, 0.5)),
+                    "daylight_detector" => return Some((0.0, 0.375)),
+                    s if s.ends_with("_bed") => return Some((0.0, 0.5625)),
+                    _ => {}
+                }
                 Some((0.0, 1.0))
             }
+            Block::DaylightDetector { .. } => Some((0.0, 0.375)),
+            Block::SculkSensor { .. } => Some((0.0, 0.5)),
             _ => Some((0.0, 1.0)),
+        }
+    }
+
+    /// True if a landing `FallingBlock` replaces this block cleanly (air, fluids, grass, fire)
+    /// rather than shattering into a dropped item (slabs, torches, carpets, rails, buttons, dust, signs)!
+    pub fn is_replaceable_by_falling(&self) -> bool {
+        match self {
+            Block::Air | Block::Fluid { .. } | Block::BubbleColumn { .. } => true,
+            Block::Custom { id, props, .. } => {
+                matches!(
+                    id.as_str(),
+                    "short_grass" | "tall_grass" | "fern" | "large_fern" | "fire" | "soul_fire"
+                        | "dead_bush" | "vine" | "glow_lichen" | "seagrass" | "tall_seagrass"
+                ) || (id == "snow" && props.get("layers").map(String::as_str).unwrap_or("1") == "1")
+            }
+            _ => false,
         }
     }
 
@@ -1528,9 +1576,9 @@ impl Block {
             | Block::Lamp { .. }
             | Block::Dropper { .. }
             | Block::Dispenser { .. }
-            | Block::NoteBlock { .. }
-            | Block::Falling { .. }
-            | Block::Tnt => true,
+            | Block::NoteBlock { .. } => true,
+            Block::Falling { kind } => !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone),
+            Block::Tnt => false,
             Block::Container { kind, .. } => kind.is_conductor(),
             _ => false,
         }
@@ -1592,8 +1640,8 @@ impl Block {
             | Block::Observer { .. }
             | Block::Hopper { .. }
             | Block::Container { .. }
-            | Block::Falling { .. }
             | Block::Tnt => true,
+            Block::Falling { kind } => !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone),
             Block::Piston {
                 facing, extended, ..
             } => !*extended || (rules.version.is_bedrock() && !matches!(facing, Dir::Up)),
@@ -1627,8 +1675,8 @@ impl Block {
             | Block::NoteBlock { .. }
             | Block::Observer { .. }
             | Block::RedstoneBlock
-            | Block::Falling { .. }
             | Block::Tnt => true,
+            Block::Falling { kind } => !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone),
             Block::Container { kind, .. } => kind.is_conductor(),
             Block::Piston { extended, .. } => !*extended,
             _ => false,
@@ -1643,11 +1691,34 @@ impl Block {
     /// - SculkSensor is IMMOVABLE on BOTH Java and Bedrock!
     /// - NoteBlock was an immovable TileEntity in Java Beta 1.7.3 – 1.12.2, movable in Java 1.13+ & Bedrock!
     /// - Chest/Barrel/Hopper/Dropper/Dispenser/Furnace/Lectern/Crafter/DaylightDetector: immovable on Java, movable on Bedrock!
-    pub const fn is_piston_movable_in(&self, rules: VersionRules) -> bool {
+    pub fn is_piston_movable_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Air => true,
             Block::Solid { material } => !material.is_immovable(),
-            Block::Custom { flags, .. } => (*flags & MC_FLAG_IMMOVABLE) == 0,
+            Block::Custom { id, flags, .. } => {
+                if (*flags & MC_FLAG_IMMOVABLE) != 0 {
+                    false
+                } else if matches!(
+                    id.as_str(),
+                    "jukebox"
+                        | "chiseled_bookshelf"
+                        | "decorated_pot"
+                        | "beehive"
+                        | "bee_nest"
+                        | "brewing_stand"
+                        | "blast_furnace"
+                        | "smoker"
+                        | "trapped_chest"
+                        | "campfire"
+                        | "soul_campfire"
+                        | "suspicious_sand"
+                        | "suspicious_gravel"
+                ) {
+                    rules.movable_tile_entities
+                } else {
+                    true
+                }
+            }
             Block::Obsidian
             | Block::PistonHead { .. }
             | Block::MovingPiston { .. }
@@ -1668,7 +1739,7 @@ impl Block {
         }
     }
 
-    pub const fn is_piston_movable(&self) -> bool {
+    pub fn is_piston_movable(&self) -> bool {
         self.is_piston_movable_in(MinecraftVersion::Java1_21.rules())
     }
 
@@ -1697,6 +1768,10 @@ impl Block {
             | Block::Door { .. } => true,
             Block::Custom { id, flags, .. } => {
                 (*flags & MC_FLAG_WATER_BREAK) != 0
+                    || id.ends_with("_bed")
+                    || id.ends_with("_amethyst_bud")
+                    || id.ends_with("_candle_cake")
+                    || id.starts_with("potted_")
                     || matches!(
                         id.as_str(),
                         "bamboo"
@@ -1705,6 +1780,17 @@ impl Block {
                             | "pumpkin"
                             | "carved_pumpkin"
                             | "jack_o_lantern"
+                            | "pointed_dripstone"
+                            | "amethyst_cluster"
+                            | "cake"
+                            | "bell"
+                            | "lantern"
+                            | "soul_lantern"
+                            | "flower_pot"
+                            | "scaffolding"
+                            | "turtle_egg"
+                            | "dragon_egg"
+                            | "tripwire_hook"
                     )
             }
             _ => false,
@@ -1742,16 +1828,40 @@ impl Block {
     }
 
     /// True if this block is a low-height (< 1 full block) floor that normal Hoppers can suck items through
-    /// (Soul Sand, Farmland, Dirt Path, Mud, Bottom Slab, Honey Block).
+    /// (Soul Sand, Farmland, Dirt Path, Mud, Bottom Slab, Honey Block, Campfire, Carpet, DaylightDetector, Chest, EnchantingTable, Bed, Cake).
     pub fn hopper_can_pull_through(&self) -> bool {
         match self {
             Block::Solid {
                 material: Material::SoulSand,
             }
-            | Block::Honey => true,
+            | Block::Honey
+            | Block::DaylightDetector { .. }
+            | Block::SculkSensor { .. }
+            | Block::Container {
+                kind: ContainerKind::Chest | ContainerKind::CopperChest,
+                ..
+            } => true,
             Block::Custom { id, props, .. } => {
-                matches!(id.as_str(), "farmland" | "dirt_path" | "mud" | "soul_sand")
-                    || (id.ends_with("_slab") && props.get("type").map(|s| s.as_str()) != Some("double") && props.get("type").map(|s| s.as_str()) != Some("top"))
+                matches!(
+                    id.as_str(),
+                    "farmland"
+                        | "dirt_path"
+                        | "mud"
+                        | "soul_sand"
+                        | "campfire"
+                        | "soul_campfire"
+                        | "enchanting_table"
+                        | "daylight_detector"
+                        | "sculk_sensor"
+                        | "calibrated_sculk_sensor"
+                        | "trapped_chest"
+                        | "ender_chest"
+                        | "cake"
+                ) || id.ends_with("_carpet")
+                    || id.ends_with("_bed")
+                    || (id.ends_with("_slab")
+                        && props.get("type").map(|s| s.as_str()) != Some("double")
+                        && props.get("type").map(|s| s.as_str()) != Some("top"))
             }
             _ => false,
         }
@@ -2360,9 +2470,19 @@ pub enum MobKind {
     Blaze,
     WitherSkeleton,
     Slime,
+    MagmaCube,
     Shulker,
     Cat,
     SnowGolem,
+    Bee,
+    Endermite,
+    Frog,
+    Guardian,
+    Breeze,
+    Silverfish,
+    Hoglin,
+    Drowned,
+    Warden,
 }
 
 impl MobKind {
@@ -2388,9 +2508,19 @@ impl MobKind {
             MobKind::Blaze => "blaze",
             MobKind::WitherSkeleton => "wither_skeleton",
             MobKind::Slime => "slime",
+            MobKind::MagmaCube => "magma_cube",
             MobKind::Shulker => "shulker",
             MobKind::Cat => "cat",
             MobKind::SnowGolem => "snow_golem",
+            MobKind::Bee => "bee",
+            MobKind::Endermite => "endermite",
+            MobKind::Frog => "frog",
+            MobKind::Guardian => "guardian",
+            MobKind::Breeze => "breeze",
+            MobKind::Silverfish => "silverfish",
+            MobKind::Hoglin => "hoglin",
+            MobKind::Drowned => "drowned",
+            MobKind::Warden => "warden",
         }
     }
 
@@ -2402,7 +2532,8 @@ impl MobKind {
             "sheep" => Some(MobKind::Sheep),
             "chicken" => Some(MobKind::Chicken),
             "iron_golem" | "golem" => Some(MobKind::IronGolem),
-            "zombie" | "husk" | "drowned" => Some(MobKind::Zombie),
+            "zombie" | "husk" => Some(MobKind::Zombie),
+            "drowned" => Some(MobKind::Drowned),
             "skeleton" => Some(MobKind::Skeleton),
             "stray" => Some(MobKind::Stray),
             "wither_skeleton" => Some(MobKind::WitherSkeleton),
@@ -2418,10 +2549,19 @@ impl MobKind {
             "allay" => Some(MobKind::Allay),
             "copper_golem" => Some(MobKind::CopperGolem),
             "blaze" => Some(MobKind::Blaze),
-            "slime" | "magma_cube" => Some(MobKind::Slime),
+            "slime" => Some(MobKind::Slime),
+            "magma_cube" => Some(MobKind::MagmaCube),
             "shulker" => Some(MobKind::Shulker),
             "cat" | "ocelot" => Some(MobKind::Cat),
             "snow_golem" => Some(MobKind::SnowGolem),
+            "bee" => Some(MobKind::Bee),
+            "endermite" => Some(MobKind::Endermite),
+            "frog" => Some(MobKind::Frog),
+            "guardian" | "elder_guardian" => Some(MobKind::Guardian),
+            "breeze" => Some(MobKind::Breeze),
+            "silverfish" => Some(MobKind::Silverfish),
+            "hoglin" | "zoglin" => Some(MobKind::Hoglin),
+            "warden" => Some(MobKind::Warden),
             _ => None,
         }
     }
@@ -2429,11 +2569,12 @@ impl MobKind {
     pub const fn max_health(self) -> f32 {
         match self {
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
-            MobKind::Sheep => 8.0,
-            MobKind::Cow | MobKind::Pig | MobKind::Cat => 10.0,
+            MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish => 8.0,
+            MobKind::Cow | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog => 10.0,
             MobKind::CopperGolem => 12.0,
-            MobKind::Piglin | MobKind::Spider | MobKind::Slime => 16.0,
+            MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube => 16.0,
             MobKind::Zombie
+            | MobKind::Drowned
             | MobKind::Skeleton
             | MobKind::Stray
             | MobKind::WitherSkeleton
@@ -2443,21 +2584,24 @@ impl MobKind {
             | MobKind::Allay
             | MobKind::Blaze => 20.0,
             MobKind::Witch => 26.0,
-            MobKind::Shulker => 30.0,
-            MobKind::Enderman => 40.0,
+            MobKind::Shulker | MobKind::Guardian | MobKind::Breeze => 30.0,
+            MobKind::Enderman | MobKind::Hoglin => 40.0,
             MobKind::IronGolem => 100.0,
+            MobKind::Warden => 500.0,
         }
     }
 
     pub const fn half_width(self) -> f64 {
         match self {
-            MobKind::Chicken | MobKind::Allay => 0.2,
-            MobKind::CopperGolem => 0.25,
-            MobKind::SnowGolem => 0.35,
+            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish => 0.2,
+            MobKind::CopperGolem | MobKind::Frog => 0.25,
+            MobKind::SnowGolem | MobKind::Bee => 0.35,
+            MobKind::Guardian => 0.425,
+            MobKind::Warden => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::IronGolem => 0.65,
-            MobKind::Spider => 0.7,
-            MobKind::Slime => 0.52,
+            MobKind::Spider | MobKind::Hoglin => 0.7,
+            MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
             _ => 0.3,
         }
@@ -2465,16 +2609,21 @@ impl MobKind {
 
     pub const fn height(self) -> f64 {
         match self {
-            MobKind::Allay => 0.6,
+            MobKind::Endermite | MobKind::Silverfish => 0.3,
+            MobKind::Frog => 0.5,
+            MobKind::Allay | MobKind::Bee => 0.6,
             MobKind::Chicken | MobKind::Cat => 0.7,
+            MobKind::Guardian => 0.85,
             MobKind::Pig | MobKind::Spider => 0.9,
-            MobKind::CopperGolem | MobKind::Slime | MobKind::Shulker => 1.0,
+            MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
-            MobKind::Cow => 1.4,
+            MobKind::Cow | MobKind::Hoglin => 1.4,
             MobKind::Creeper => 1.7,
+            MobKind::Breeze => 1.77,
             MobKind::Blaze => 1.8,
             MobKind::SnowGolem => 1.9,
             MobKind::Zombie
+            | MobKind::Drowned
             | MobKind::Villager
             | MobKind::Witch
             | MobKind::Piglin
@@ -2482,7 +2631,7 @@ impl MobKind {
             MobKind::Skeleton | MobKind::Stray => 1.99,
             MobKind::WitherSkeleton => 2.4,
             MobKind::IronGolem => 2.7,
-            MobKind::Enderman => 2.9,
+            MobKind::Enderman | MobKind::Warden => 2.9,
         }
     }
 
@@ -2496,18 +2645,25 @@ impl MobKind {
                 | MobKind::CopperGolem
                 | MobKind::Cat
                 | MobKind::Shulker
+                | MobKind::Bee
+                | MobKind::MagmaCube
+                | MobKind::Breeze
         )
     }
 
     pub const fn immune_to_fire(self) -> bool {
         matches!(
             self,
-            MobKind::Blaze | MobKind::WitherSkeleton | MobKind::ZombifiedPiglin
+            MobKind::Blaze
+                | MobKind::WitherSkeleton
+                | MobKind::ZombifiedPiglin
+                | MobKind::MagmaCube
+                | MobKind::Warden
         )
     }
 
     pub const fn is_undead_sun_burn(self) -> bool {
-        matches!(self, MobKind::Zombie | MobKind::Skeleton | MobKind::Stray)
+        matches!(self, MobKind::Zombie | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray)
     }
 
     /// Authentic vanilla loot drops on death `(item_name, count)` (fire-cooked when `cooked == true`).
@@ -2530,7 +2686,12 @@ impl MobKind {
                 ("leather", 1),
             ],
             MobKind::Pig => vec![(if cooked { "cooked_porkchop" } else { "porkchop" }, 2)],
+            MobKind::Hoglin => vec![
+                (if cooked { "cooked_porkchop" } else { "porkchop" }, 3),
+                ("leather", 1),
+            ],
             MobKind::Zombie => vec![("rotten_flesh", 1)],
+            MobKind::Drowned => vec![("rotten_flesh", 1), ("copper_ingot", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
             MobKind::Stray => vec![("bone", 1), ("tipped_arrow", 1)],
             MobKind::WitherSkeleton => vec![("coal", 1), ("bone", 1)],
@@ -2542,10 +2703,19 @@ impl MobKind {
             MobKind::Enderman => vec![("ender_pearl", 1)],
             MobKind::Blaze => vec![("blaze_rod", 1)],
             MobKind::Slime => vec![("slime_ball", 2)],
+            MobKind::MagmaCube => vec![("magma_cream", 1)],
             MobKind::Shulker => vec![("shulker_shell", 1)],
             MobKind::SnowGolem => vec![("snowball", 4)],
             MobKind::CopperGolem => vec![("copper_ingot", 2)],
-            MobKind::Villager | MobKind::Allay => vec![],
+            MobKind::Guardian => vec![("prismarine_shard", 2), ("prismarine_crystals", 1)],
+            MobKind::Breeze => vec![("breeze_rod", 2)],
+            MobKind::Warden => vec![("sculk_catalyst", 1)],
+            MobKind::Villager
+            | MobKind::Allay
+            | MobKind::Bee
+            | MobKind::Endermite
+            | MobKind::Frog
+            | MobKind::Silverfish => vec![],
         }
     }
 
@@ -2556,8 +2726,15 @@ impl MobKind {
             | MobKind::Allay
             | MobKind::CopperGolem
             | MobKind::SnowGolem => 0,
-            MobKind::Sheep | MobKind::Chicken | MobKind::Cow | MobKind::Pig | MobKind::Cat => 2,
-            MobKind::Blaze => 10,
+            MobKind::Sheep
+            | MobKind::Chicken
+            | MobKind::Cow
+            | MobKind::Pig
+            | MobKind::Cat
+            | MobKind::Bee
+            | MobKind::Frog => 2,
+            MobKind::Endermite => 3,
+            MobKind::Blaze | MobKind::Guardian | MobKind::Breeze => 10,
             _ => 5,
         }
     }
@@ -2652,6 +2829,26 @@ pub struct EntityMeta {
     pub armor_toughness: f32,
     pub fall_distance: f32,
     pub owner: Option<String>,
+    /// Slime / MagmaCube size tier (`1` tiny, `2` medium, `4` large; `0` = default 2).
+    pub slime_size: u8,
+    /// Vehicle / passenger riding link (Minecart / Boat passenger system!).
+    pub passenger: Option<u32>,
+    pub vehicle: Option<u32>,
+    /// 1.21 Infested potion effect remaining ticks (10% chance per damage event -> 1-2 Silverfish!).
+    pub infested_ticks: u16,
+    /// Underwater drowning / Zombie->Drowned conversion counter (600 GT total).
+    pub drown_ticks: u16,
+    /// Nether mob Overworld zombification counter (Piglin->ZombifiedPiglin / Hoglin, 300 GT).
+    pub zombify_ticks: u16,
+    /// Frog variant (`0`=Temperate->Ochre, `1`=Cold->Verdant, `2`=Warm->Pearlescent Froglight!).
+    pub frog_variant: u8,
+    /// Allay 600-GT Note Block memory!
+    pub allay_note_pos: Option<Pos>,
+    pub allay_note_timer: u16,
+    /// Bee pollen / Beehive pollination state.
+    pub bee_pollen: bool,
+    /// Creeper charged/powered state (explosion power 6.0 vs 3.0).
+    pub charged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2764,7 +2961,10 @@ impl Entity {
             EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
             EntityKind::ArmorStand => 0.25,
             EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
-            EntityKind::Mob { mob_type, .. } => mob_type.half_width(),
+            EntityKind::Mob { mob_type, baby, .. } => {
+                let base = mob_type.half_width();
+                if *baby { base * 0.5 } else { base }
+            }
             _ => 0.15,
         }
     }
@@ -2775,7 +2975,10 @@ impl Entity {
             EntityKind::Minecart { .. } => 0.7,
             EntityKind::Boat { .. } => 0.5625,
             EntityKind::ArmorStand => 1.97,
-            EntityKind::Mob { mob_type, .. } => mob_type.height(),
+            EntityKind::Mob { mob_type, baby, .. } => {
+                let base = mob_type.height();
+                if *baby { base * 0.5 } else { base }
+            }
             _ => 0.25,
         }
     }

@@ -242,6 +242,7 @@ fn evaluate_candidate_ordered(
     let mut all_verified = true;
     let mut sum_acc = 0.0;
     let mut sum_mae = 0.0;
+    let mut sum_sens = 0.0;
     let mut max_drc_errs = 0usize;
     let mut max_lat = 0u64;
     let mut avg_lat = 0.0;
@@ -264,6 +265,7 @@ fn evaluate_candidate_ordered(
         all_verified &= r.verified;
         sum_acc += r.accuracy;
         sum_mae += r.analog_mae;
+        sum_sens += r.sensitivity_score;
         max_drc_errs = max_drc_errs.max(r.drc.error_count);
         max_lat = max_lat.max(r.worst_latency_gt);
         avg_lat += r.avg_latency_gt;
@@ -277,6 +279,7 @@ fn evaluate_candidate_ordered(
     let n_v = versions.len().max(1) as f64;
     let mean_acc = sum_acc / n_v;
     let mean_mae = sum_mae / n_v;
+    let mean_sens = sum_sens / n_v;
     let mean_avg_lat = avg_lat / n_v;
     let drc_errors = max_drc_errs;
     let volume = circuit.volume();
@@ -362,7 +365,7 @@ fn evaluate_candidate_ordered(
             1.0
         };
         let analog_closeness = (1.0 - (mean_mae / max_domain).min(1.0)) * 1200.0;
-        let sensitivity_bonus = compute_sensitivity_shaping(circuit, vectors, cfg.settle_ticks);
+        let sensitivity_bonus = mean_sens;
         let proximity_bonus = compute_proximity_shaping(circuit);
 
         let drc_pen = if cfg.enforce_drc {
@@ -402,54 +405,6 @@ fn evaluate_candidate_ordered(
         hazard_count,
         tileable,
     }
-}
-
-/// Rewards circuits whose outputs are non-constant and correlate with expected outputs!
-fn compute_sensitivity_shaping(circuit: &Circuit, vectors: &[TestVector], settle_ticks: u64) -> f64 {
-    if vectors.len() < 2 || circuit.outputs.is_empty() {
-        return 0.0;
-    }
-    let sample_n = vectors.len().min(8);
-    let mut distinct_per_out: BTreeMap<String, FastSet<u8>> = BTreeMap::new();
-    let mut bit_matches = 0usize;
-    let mut bit_total = 0usize;
-
-    for v in vectors.iter().take(sample_n) {
-        let mut sim = Simulator::from_circuit(circuit);
-        sim.run_until_settled(settle_ticks.min(16));
-        for (k, &val) in &v.inputs {
-            let _ = sim.set_input(k, val);
-        }
-        sim.run_until_settled(settle_ticks.min(16));
-        let outs = sim.read_outputs();
-        for (oname, &exp) in &v.expected {
-            let act = outs.get(oname).copied().unwrap_or(0);
-            distinct_per_out.entry(oname.clone()).or_default().insert(act);
-            if act == exp {
-                bit_matches += 1;
-            }
-            bit_total += 1;
-        }
-    }
-
-    let responsive_outs = distinct_per_out
-        .values()
-        .filter(|set| set.len() > 1)
-        .count();
-    let resp_score = (responsive_outs as f64 / circuit.outputs.len() as f64) * 1400.0;
-    let match_score = if bit_total > 0 {
-        let rate = bit_matches as f64 / bit_total as f64;
-        // Also reward strong anti-correlation when output is live (1 inverter away from exact match!)
-        let corr = if responsive_outs > 0 {
-            rate.max(1.0 - rate)
-        } else {
-            rate
-        };
-        corr * 600.0
-    } else {
-        0.0
-    };
-    resp_score + match_score
 }
 
 /// Small tie-breaking gradient rewarding active components that bridge inputs toward outputs.
@@ -1958,50 +1913,68 @@ pub fn optimize_world_logic(
         } else {
             &[&torch_blk, &bottom_slab, &carpet_blk]
         };
-        let mut chosen: Option<(Block, SpawnProofScore, MobFarmScore, f64)> = None;
+        let mut chosen: Option<(Block, Option<SpawnProofScore>, Option<MobFarmScore>, f64)> = None;
         for &cblk in candidates {
             best.blocks.insert(pos, cblk.clone());
-            let sp = evaluate_spawn_proof(&best.blocks, version, env);
-            let mf = evaluate_mob_farm(&best.blocks, version, env);
+            let (sp_opt, mf_opt, v) = if is_mob_farm {
+                let mf = evaluate_mob_farm(&best.blocks, version, env);
+                let val = scalar(&best_sp, &mf);
+                (None, Some(mf), val)
+            } else {
+                let sp = evaluate_spawn_proof(&best.blocks, version, env);
+                let val = scalar(&sp, &best_mf);
+                (Some(sp), None, val)
+            };
             evals += 1;
-            let v = scalar(&sp, &mf);
             if v > best_val + 1e-6 && chosen.as_ref().map(|c| v > c.3).unwrap_or(true) {
-                chosen = Some((cblk.clone(), sp, mf, v));
+                chosen = Some((cblk.clone(), sp_opt, mf_opt, v));
             }
             best.blocks.remove(&pos);
         }
-        if let Some((blk, sp, mf, v)) = chosen {
+        if let Some((blk, sp_opt, mf_opt, v)) = chosen {
             best.blocks.insert(pos, blk);
             added_proof.push(pos);
-            best_sp = sp;
-            best_mf = mf;
+            if let Some(sp) = sp_opt { best_sp = sp; }
+            if let Some(mf) = mf_opt { best_mf = mf; }
             best_val = v;
         }
     }
 
-    // Phase 2: Minimal-block pruning of added light/proof blocks (removes any redundant torches covered by later ones!)
+    // Phase 2: Minimal-block pruning of added light/proof blocks (single-BFS per candidate!)
     let mut kept = Vec::new();
     for pos in added_proof {
         let Some(old) = best.blocks.remove(&pos) else {
             continue;
         };
-        let sp = evaluate_spawn_proof(&best.blocks, version, env);
-        let mf = evaluate_mob_farm(&best.blocks, version, env);
         evals += 1;
-        let v = scalar(&sp, &mf);
-        let still_ok = if is_mob_farm {
-            mf.exterior_leak_cells <= best_mf.exterior_leak_cells && v >= best_val
+        if is_mob_farm {
+            let mf = evaluate_mob_farm(&best.blocks, version, env);
+            let v = scalar(&best_sp, &mf);
+            if mf.exterior_leak_cells <= best_mf.exterior_leak_cells && v >= best_val {
+                best_mf = mf;
+                best_val = v;
+            } else {
+                best.blocks.insert(pos, old);
+                kept.push(pos);
+            }
         } else {
-            sp.spawnable_dark_cells <= best_sp.spawnable_dark_cells && v >= best_val
-        };
-        if still_ok {
-            best_sp = sp;
-            best_mf = mf;
-            best_val = v;
-        } else {
-            best.blocks.insert(pos, old);
-            kept.push(pos);
+            let sp = evaluate_spawn_proof(&best.blocks, version, env);
+            let v = scalar(&sp, &best_mf);
+            if sp.spawnable_dark_cells <= best_sp.spawnable_dark_cells && v >= best_val {
+                best_sp = sp;
+                best_val = v;
+            } else {
+                best.blocks.insert(pos, old);
+                kept.push(pos);
+            }
         }
+    }
+
+    // Compute the complementary report once on the final best circuit
+    if is_mob_farm {
+        best_sp = evaluate_spawn_proof(&best.blocks, version, env);
+    } else {
+        best_mf = evaluate_mob_farm(&best.blocks, version, env);
     }
 
     let blocks_changed = kept.len();

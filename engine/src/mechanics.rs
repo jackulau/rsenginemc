@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::fast_hash::{fast_map_with_capacity, FastMap};
-use crate::storage::Inventory;
+use crate::storage::{double_chest_comparator_signal, Inventory};
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 
@@ -132,8 +132,15 @@ pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionR
         | Block::Button { .. }
         | Block::Comparator { .. }
         | Block::PressurePlate { .. }
-        | Block::SculkSensor { .. }
         | Block::DaylightDetector { .. } => true,
+        Block::SculkSensor {
+            calibrated, facing, ..
+        } => !(*calibrated && facing.opposite() == dir_from_dust.opposite()),
+        Block::Custom { id, .. }
+            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook") =>
+        {
+            true
+        }
         Block::Piston { .. } => rules.dust_redirects_into_pistons,
         Block::Repeater { facing, .. } => {
             *facing == dir_from_dust || *facing == dir_from_dust.opposite()
@@ -252,6 +259,26 @@ pub fn emitted_strong_power(blocks: &BTreeMap<Pos, Block>, src: Pos, toward: Dir
             powered: true,
             ..
         } if toward == Dir::Down => 15,
+        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. }
+            if id == "trapped_chest" && toward == Dir::Down =>
+        {
+            props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+        }
+        Block::Custom { id, props, .. }
+            if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") =>
+        {
+            let attached_dir = props
+                .get("facing")
+                .and_then(|s| Dir::from_str(s))
+                .map(Dir::opposite);
+            if attached_dir == Some(toward) { 15 } else { 0 }
+        }
+        Block::Custom { id, props, .. }
+            if id == "lectern" && toward == Dir::Down && props.get("powered").map(String::as_str) == Some("true") =>
+        {
+            15
+        }
         _ => 0,
     }
 }
@@ -333,8 +360,25 @@ pub fn dust_external_power_v(
             Block::Button { powered: true, .. } => 15,
             Block::PressurePlate { power, .. } => *power,
             Block::Tripwire { triggered: true } => 15,
-            Block::SculkSensor { power, .. } => *power,
+            Block::SculkSensor {
+                calibrated,
+                facing,
+                power,
+                ..
+            } => {
+                if *calibrated && facing.opposite() == d.opposite() {
+                    0
+                } else {
+                    *power
+                }
+            }
             Block::DaylightDetector { power, .. } => *power,
+            Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+            Block::Custom { id, props, .. } if id == "trapped_chest" => {
+                props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+            }
+            Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+            Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Repeater {
                 facing,
                 powered: true,
@@ -455,8 +499,25 @@ pub fn power_from_neighbor_to_component_v(
         Block::Button { powered: true, .. } => 15,
         Block::PressurePlate { power, .. } => *power,
         Block::Tripwire { triggered: true } => 15,
-        Block::SculkSensor { power, .. } => *power,
+        Block::SculkSensor {
+            calibrated,
+            facing,
+            power,
+            ..
+        } => {
+            if *calibrated && facing.opposite() == d.opposite() {
+                0
+            } else {
+                *power
+            }
+        }
         Block::DaylightDetector { power, .. } => *power,
+        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "trapped_chest" => {
+            props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+        }
+        Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Repeater {
             facing,
             powered: true,
@@ -573,8 +634,25 @@ pub fn diode_rear_signal_v(
         Block::Button { powered: true, .. } => 15,
         Block::PressurePlate { power, .. } => *power,
         Block::Tripwire { triggered: true } => 15,
-        Block::SculkSensor { power, .. } => *power,
+        Block::SculkSensor {
+            calibrated,
+            facing: sf,
+            power,
+            ..
+        } => {
+            if *calibrated && sf.opposite() == facing {
+                0
+            } else {
+                *power
+            }
+        }
         Block::DaylightDetector { power, .. } => *power,
+        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "trapped_chest" => {
+            props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+        }
+        Block::Custom { id, props, .. } if id == "tripwire_hook" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if id == "lectern" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Repeater {
             facing: f2,
             powered: true,
@@ -650,7 +728,17 @@ pub fn detector_rail_analog_signal(
     }
     let ents = entities?;
     for e in ents {
-        if !e.alive || e.block_pos() != pos {
+        if !e.alive {
+            continue;
+        }
+        let hw = e.half_width();
+        let on_rail = (e.pos[0] + hw) > (pos.x as f64 + 0.2)
+            && (e.pos[0] - hw) < (pos.x as f64 + 0.8)
+            && (e.pos[2] + hw) > (pos.z as f64 + 0.2)
+            && (e.pos[2] - hw) < (pos.z as f64 + 0.8)
+            && e.pos[1] >= (pos.y as f64 - 0.1)
+            && e.pos[1] <= (pos.y as f64 + 0.5);
+        if !on_rail {
             continue;
         }
         if let EntityKind::Minecart {
@@ -663,6 +751,61 @@ pub fn detector_rail_analog_signal(
         }
     }
     Some(0)
+}
+
+/// Find a paired adjacent Chest/TrappedChest half (Double Chest 54-slot partner).
+pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<Pos> {
+    let cur = get_block(blocks, pos);
+    let is_regular = matches!(
+        cur,
+        Block::Container {
+            kind: ContainerKind::Chest,
+            ..
+        }
+    );
+    let is_trapped = matches!(cur, Block::Custom { id, .. } if id == "trapped_chest");
+    if !is_regular && !is_trapped {
+        return None;
+    }
+    for d in Dir::HORIZONTAL {
+        let np = pos.offset(d);
+        let nb = get_block(blocks, np);
+        if is_regular
+            && matches!(
+                nb,
+                Block::Container {
+                    kind: ContainerKind::Chest,
+                    ..
+                }
+            )
+        {
+            return Some(np);
+        }
+        if is_trapped && matches!(nb, Block::Custom { id, .. } if id == "trapped_chest") {
+            return Some(np);
+        }
+    }
+    None
+}
+
+fn block_analog_with_double_chest(
+    blocks: &BTreeMap<Pos, Block>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
+    pos: Pos,
+) -> Option<u8> {
+    let blk = get_block(blocks, pos);
+    if let (Some(invs), Some(partner)) = (inventories, double_chest_partner(blocks, pos)) {
+        let inv_a = invs.get(&pos);
+        let inv_b = invs.get(&partner);
+        if inv_a.is_some() || inv_b.is_some() {
+            let empty = Inventory::new(27);
+            return Some(double_chest_comparator_signal(
+                inv_a.unwrap_or(&empty),
+                inv_b.unwrap_or(&empty),
+            ));
+        }
+    }
+    blk.analog_output_with_inv(inventories.and_then(|m| m.get(&pos)))
 }
 
 pub fn comparator_rear_signal_full_v(
@@ -680,8 +823,25 @@ pub fn comparator_rear_signal_full_v(
     if let Some(analog) = detector_rail_analog_signal(blocks, entities, rear_pos) {
         return analog;
     }
-    if let Some(analog) = rear_blk.analog_output_with_inv(inventories.and_then(|m| m.get(&rear_pos))) {
+    if let Some(analog) = block_analog_with_double_chest(blocks, inventories, rear_pos) {
         return analog;
+    }
+    // ItemFrame directly in `rear_pos` (1 block behind Comparator, facing back toward Comparator or wall!)
+    let direct_frame = entities.and_then(|ents| {
+        ents.iter().find_map(|e| match &e.kind {
+            EntityKind::ItemFrame {
+                facing: ff,
+                has_item,
+                rotation,
+                ..
+            } if e.alive && e.block_pos() == rear_pos && (*ff == facing || *ff == rear_dir) => {
+                Some(if *has_item { 1 + (*rotation % 8) } else { 0 })
+            }
+            _ => None,
+        })
+    });
+    if let Some(fs) = direct_frame {
+        return fs;
     }
 
     let direct = diode_rear_signal_v(blocks, pos, facing, rules);
@@ -706,10 +866,8 @@ pub fn comparator_rear_signal_full_v(
                     _ => None,
                 })
             });
-            let blk_sig = detector_rail_analog_signal(blocks, entities, behind_pos).or_else(|| {
-                get_block(blocks, behind_pos)
-                    .analog_output_with_inv(inventories.and_then(|m| m.get(&behind_pos)))
-            });
+            let blk_sig = detector_rail_analog_signal(blocks, entities, behind_pos)
+                .or_else(|| block_analog_with_double_chest(blocks, inventories, behind_pos));
             if let Some(best) = match (frame_sig, blk_sig) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) | (None, Some(a)) => Some(a),

@@ -88,6 +88,8 @@ pub struct WorldEnvironment {
     pub slime_chunk: bool,
     /// True if the build sits inside a Nether Fortress bounding box (Blazes & Wither Skeletons).
     pub nether_fortress: bool,
+    /// True if the build sits inside an Ocean Monument bounding box (Guardians in water, 95% sky failure!).
+    pub ocean_monument: bool,
     /// Optional solid ground floor Y level below which columns are considered solid ground
     /// (also used as the base Y for heightmap `LC` spawn-rate calculation; defaults to build `min_y`).
     pub light_floor_y: Option<i32>,
@@ -106,6 +108,7 @@ impl Default for WorldEnvironment {
             player_pos: None,
             slime_chunk: false,
             nether_fortress: false,
+            ocean_monument: false,
             light_floor_y: None,
             random_tick_speed: 3,
             minecart_max_speed: None,
@@ -425,7 +428,7 @@ pub fn block_light_opacity(block: &Block) -> u8 {
         },
 
         Block::Falling { kind } => match kind {
-            GravityKind::Anvil => 0,
+            GravityKind::Anvil | GravityKind::PointedDripstone => 0,
             _ => 15,
         },
 
@@ -1435,7 +1438,8 @@ pub fn spawn_classes_at(
             if bl <= 11 && clearance >= 1.95 {
                 classes.push("zombified_piglin".to_string());
             }
-            if bl <= 11 && clearance >= 2.04 && !spider_blocked {
+            // Exact Mojang rule: Magma Cubes spawn in the Nether at ANY light level!
+            if clearance >= 2.04 && !spider_blocked {
                 classes.push("magma_cube".to_string());
             }
             if !magma && bl <= 7 {
@@ -1452,6 +1456,11 @@ pub fn spawn_classes_at(
                 classes.push("enderman".to_string());
             }
         }
+    }
+
+    // Exact Mojang Wither Rose spawn filter: ONLY Wither Skeletons can spawn inside a Wither Rose!
+    if matches!(blocks.get(&pos), Some(Block::Custom { id, .. }) if clean_id(id) == "wither_rose") {
+        classes.retain(|c| c == "wither_skeleton");
     }
 
     (classes, clearance, !spider_blocked)
@@ -1525,6 +1534,7 @@ const CF_SPIDER_BLOCK: u8 = 1 << 2;
 const CF_NON_BLOCKING: u8 = 1 << 3;
 const CF_SPAWN_SURF: u8 = 1 << 4;
 const CF_MAGMA_SURF: u8 = 1 << 5;
+const CF_WITHER_ROSE: u8 = 1 << 6;
 const CF_AIR_DEFAULT: u8 = CF_NON_BLOCKING;
 
 #[inline]
@@ -1532,6 +1542,9 @@ fn encode_cell_flags(blk: &Block) -> u8 {
     let mut f = 0u8;
     if is_non_spawn_blocking_space(Some(blk)) {
         f |= CF_NON_BLOCKING;
+        if matches!(blk, Block::Custom { id, .. } if clean_id(id) == "wither_rose") {
+            f |= CF_WITHER_ROSE;
+        }
     } else {
         let oh = match overhead_bottom_offset(Some(blk)) {
             None => 0u8,
@@ -1612,7 +1625,8 @@ fn spawn_mask_from_params(
             if bl <= 11 && clearance >= 1.95 {
                 mask |= MOB_ZOMBIFIED_PIGLIN;
             }
-            if bl <= 11 && clearance >= 2.04 && !spider_blocked {
+            // Magma Cubes spawn in the Nether regardless of light level!
+            if clearance >= 2.04 && !spider_blocked {
                 mask |= MOB_MAGMA_CUBE;
             }
             if !magma && bl <= 7 {
@@ -1685,7 +1699,7 @@ fn evaluate_spawns_fast(
     version: MinecraftVersion,
     env: &WorldEnvironment,
 ) -> FastSpawnStats {
-    let light = compute_light_grid(blocks, env);
+    let light = compute_light_grid_with_water_opacity(blocks, env, version.rules().water_light_opacity);
     let sx = light.size_x;
     let sy = light.size_y;
     let sz = light.size_z;
@@ -1794,7 +1808,7 @@ fn evaluate_spawns_fast(
         let bl = light.block_light[idx0];
         let sl_raw = light.sky_light[idx0];
         let sl_spawn = sl_raw.saturating_sub(light.spawn_sky_darken);
-        let mask = spawn_mask_from_params(
+        let mut mask = spawn_mask_from_params(
             pos.y,
             magma,
             clearance,
@@ -1804,6 +1818,9 @@ fn evaluate_spawns_fast(
             max_bl,
             env,
         );
+        if (flags[idx0] & CF_WITHER_ROSE) != 0 {
+            mask &= MOB_WITHER_SKELETON;
+        }
         if mask == 0 {
             continue;
         }
@@ -1835,6 +1852,35 @@ fn evaluate_spawns_fast(
                 raw_total += cell_rate;
                 raw_creeper += cell_rate * creeper_weight_share_mask(mask);
             }
+        }
+    }
+
+    // Ocean Monument Guardian spawning inside water blocks (95% failure when open to sky!)
+    if env.ocean_monument && env.dimension == Dimension::Overworld {
+        for (&wpos, blk) in blocks {
+            if !blk.is_water() {
+                continue;
+            }
+            if !blocks.get(&wpos.offset(Dir::Up)).map(|b| b.is_water()).unwrap_or(false) {
+                continue;
+            }
+            let zf = spawn_sphere_zone(wpos, env.player_pos).rate_factor();
+            if zf <= 0.0 {
+                continue;
+            }
+            let open_sky = ((wpos.y + 1)..=light.max.y).all(|yy| {
+                blocks
+                    .get(&Pos::new(wpos.x, yy, wpos.z))
+                    .map(|b| b.is_air() || b.is_water())
+                    .unwrap_or(true)
+            });
+            let sky_mult = if open_sky { 0.05 } else { 1.0 }; // Exact Mojang Guardian.checkGuardianSpawnRules 95% sky-access failure!
+            let hm_y = light.heightmap_y(wpos.x, wpos.z);
+            let heightmap_span = (hm_y - light.floor_y + 1).max(1);
+            total_cells += 1;
+            interior_cells += 1;
+            hm_sum += heightmap_span as i64;
+            raw_total += BASE_FACTOR * zf * sky_mult / (heightmap_span as f64);
         }
     }
 
@@ -1943,6 +1989,39 @@ pub fn scan_spawn_cells(
             suggested_fix,
         });
     }
+    if env.ocean_monument && env.dimension == Dimension::Overworld {
+        for (&wpos, blk) in blocks {
+            if !blk.is_water() || !blocks.get(&wpos.offset(Dir::Up)).map(|b| b.is_water()).unwrap_or(false) {
+                continue;
+            }
+            let sl = light.sky_light_at(wpos);
+            let open_sky = ((wpos.y + 1)..=light.max.y).all(|yy| {
+                blocks
+                    .get(&Pos::new(wpos.x, yy, wpos.z))
+                    .map(|b| b.is_air() || b.is_water())
+                    .unwrap_or(true)
+            });
+            let hm_y = light.heightmap_y(wpos.x, wpos.z);
+            let heightmap_span = (hm_y - light.floor_y + 1).max(1);
+            out.push(SpawnCell {
+                pos: wpos,
+                block_light: light.block_light_at(wpos),
+                sky_light: sl,
+                internal_sky_light: light.internal_sky_light_at(wpos),
+                spawn_classes: vec!["guardian".to_string()],
+                clearance_h: 2.0,
+                spider_allowed: false,
+                zone: spawn_sphere_zone(wpos, env.player_pos),
+                is_leak: false,
+                heightmap_span,
+                suggested_fix: if open_sky {
+                    "Add solid roof above monument water to avoid 95% sky-access Guardian spawn failure".to_string()
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
     out
 }
 
@@ -1962,7 +2041,11 @@ pub fn estimate_spawns_per_hour(cells: &[SpawnCell], interior_only: bool) -> (f6
         if zf <= 0.0 {
             continue;
         }
-        let cell_rate = BASE_FACTOR * zf / (c.heightmap_span.max(1) as f64);
+        let open_guardian = c.spawn_classes.len() == 1
+            && c.spawn_classes[0] == "guardian"
+            && !c.suggested_fix.is_empty();
+        let sky_mult = if open_guardian { 0.05 } else { 1.0 };
+        let cell_rate = BASE_FACTOR * zf * sky_mult / (c.heightmap_span.max(1) as f64);
         raw_total += cell_rate;
         raw_creeper += cell_rate * creeper_weight_share(&c.spawn_classes);
     }
@@ -3206,6 +3289,9 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(nf) = j.get("nether_fortress").and_then(Json::as_bool) {
         env.nether_fortress = nf;
     }
+    if let Some(om) = j.get("ocean_monument").and_then(Json::as_bool) {
+        env.ocean_monument = om;
+    }
     if let Some(fy) = j.get("light_floor_y").and_then(Json::as_i64) {
         env.light_floor_y = Some(fy as i32);
     }
@@ -3232,6 +3318,7 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     );
     o.insert("slime_chunk", Json::Bool(env.slime_chunk));
     o.insert("nether_fortress", Json::Bool(env.nether_fortress));
+    o.insert("ocean_monument", Json::Bool(env.ocean_monument));
     o.insert(
         "light_floor_y",
         match env.light_floor_y {

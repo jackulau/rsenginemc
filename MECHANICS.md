@@ -1,6 +1,6 @@
 # RSEngineMC — Minecraft Redstone, World-Logic, Entity & 3D Physics Specification
 
-RSEngineMC (package `rsforge`) models **vanilla Minecraft Java Edition across 12 eras (`Beta 1.7.3` through `Java 26.1` "Copper Age / Tiny Takeover" + `Bedrock 1.21`)** at exact **Game-Tick (20 Hz)** granularity — coupling redstone, lighting, mob spawning, fluids, waterlogging, storage tech, combat/trap tactics, and 23 living mob types in one unified zero-dependency Rust + WebAssembly simulator.
+RSEngineMC (package `rsforge`) models **vanilla Minecraft Java Edition across 12 eras (`Beta 1.7.3` through `Java 26.1` "Copper Age / Tiny Takeover" + `Bedrock 1.21`)** at exact **Game-Tick (20 Hz)** granularity — coupling redstone, lighting, mob spawning, fluids, waterlogging, storage tech, combat/trap tactics, and 33 living mob types in one unified zero-dependency Rust + WebAssembly simulator.
 
 ## 1. 4-Phase Game-Tick Execution Order
 
@@ -91,11 +91,15 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 
 ## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
 
-- **23 Living Mob Types (`MobKind`)**:
-  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Creeper`, `Cow`, `Pig`, `Villager`, `Witch`, `Piglin`, `Enderman`, `Spider`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `Shulker`, `Cat`, `SnowGolem`, `ZombifiedPiglin`, `Stray`.
+- **33 Living Mob Types (`MobKind`)**:
+  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Drowned`, `Skeleton`, `Creeper`, `Cow`, `Pig`, `Villager`, `Witch`, `Piglin`, `Enderman`, `Endermite`, `Spider`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `ZombifiedPiglin`, `Hoglin`, `Stray`, `Bee`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Warden`.
   - **Technical Mob AI & Interactions**:
     - **Copper Golem**: Picks items from `CopperChest` and sorts into matching containers or open 3-slot `Shelf` blocks.
-    - **Allay**: Collects matching dropped items and delivers toward playing Note Blocks.
+    - **Allay**: Collects matching dropped items, remembers playing Note Blocks for 600 GT, and regenerates 2 HP every 40 GT.
+    - **Bee & Beehive**: Pollinates flowers and fills Beehives (`honey_level 0..5`); Dispenser with Shears harvests 3× Honeycomb without consuming Shears, Glass Bottle harvests Honey Bottle.
+    - **Frog & Slime/MagmaCube Splitting**: Large/Medium Slimes and Magma Cubes split on death (`4 -> 2 -> 1`); Frogs eat tiny Magma Cubes to drop variant Froglights (`ochre`/`verdant`/`pearlescent`).
+    - **Guardian, Breeze, Hoglin, Drowned, Endermite, Silverfish & Warden**: Ocean Monument underwater sky-access check (`95%` sky failure), Breeze projectile deflection, Hoglin Warped Fungus fear & Overworld zombification, 600-GT underwater Zombie → Drowned conversion, Enderman Endermite aggro & projectile dodge, Infested Silverfish spawning, and Sculk Shrieker 4-warning Warden summoning + Amethyst Sculk resonance.
+    - **0-GT Wallstone, 1-GT Leafstone & Scaffolding, Furnaces & Double Chests**: Instant vertical `*_wall` pillar `up` propagation, 1-GT `*_leaves` & `scaffolding` distance wires, slot-routed Furnace (200 GT) / Blast Furnace & Smoker (100 GT) smelting, 54-slot Double Chest hopper spillover & comparator readout, Composter hopper automation, Dripstone Lava/Water Cauldron & Mud→Clay dehydration, Budding Amethyst growth, and Soul Soil + Blue Ice Basalt generator.
     - **Villager Panic → Iron Golem Summoning**: Panicked Villager near hostile mob summons an Iron Golem on a 600-GT cooldown.
     - **Cat Fear / Turtle Egg Lure / Snow Golem & Iron Golem Bait / Piglin 120-GT Gold Bartering**.
     - **Shulker**: Anchored to block (`0` explosion/wind knockback) for shulker farms and bullet mechanics.
@@ -117,4 +121,4 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 - **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
-- **Automated Regression Suites**: **39/39 Rust release tests**, **10/10 WebAssembly + Browser NBT suites**, and **21/21 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Automated Regression Suites**: **40/40 Rust release tests**, **11/11 WebAssembly + Browser NBT suites**, and **21/21 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

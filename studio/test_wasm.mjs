@@ -29,7 +29,7 @@ async function main() {
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 47, `Expected >=47 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 50, `Expected >=50 templates, got ${tpls.length}`);
   const versions = eng.call('list_versions');
   assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
@@ -457,7 +457,39 @@ async function main() {
     }],
   });
   assert.equal(maceTrial.failed, 0, `mace_wind_cramming_trap trial failed: ${JSON.stringify(maceTrial)}`);
-  console.log(`[PASS] Suite 10: World-Logic Analysis (21 creeper-only, 0 leaks), SpawnProof Optimizer (${spOpt.blocks_changed} blk), Ender Pearl Chunk Loader (9 vs 0), 26.1 Wind/Shelf Sorter, Mace/Wind/Cramming Trap, Cobble Stacker, Daylight Lamp & Cactus Farm verified in WASM!`);
+
+  // 11. Wave 3 Flagship Templates (#48 Wallstone/Leafstone, #49 Dripstone/Basalt, #50 Beehive/Froglight/BlastFurnace) in WASM!
+  for (const [tname, ticks, actions, assertions] of [
+    ['instant_wallstone_leafstone', 38, [
+      { gt: 2, type: 'set_input', port: 'WALL_TRIG', value: 1 },
+      { gt: 6, type: 'set_input', port: 'LEAF_TRIG', value: 1 },
+    ], [
+      { at_gt: 35, type: 'output_equals', port: 'WALL_OUT', expected: 1 },
+      { at_gt: 35, type: 'output_equals', port: 'LEAF_OUT', expected: 1 },
+    ]],
+    ['dripstone_lava_basalt_farm', 42, [], [
+      { at_gt: 40, type: 'output_equals', port: 'LAVA_CAULDRON_SS', expected: 3 },
+      { at_gt: 40, type: 'block_kind_at', pos: [4, 4, 1], expected_kind: 'clay' },
+      { at_gt: 40, type: 'block_kind_at', pos: [7, 1, 2], expected_kind: 'basalt' },
+    ]],
+    ['beehive_froglight_smelter', 130, [
+      { gt: 4, type: 'set_input', port: 'HARVEST_HIVE', value: 1 },
+    ], [
+      { at_gt: 50, type: 'container_has_item', pos: [3, 1, 1], item: 'honeycomb', min_count: 3 },
+      { at_gt: 50, type: 'container_has_item', pos: [7, 1, 2], item: 'ochre_froglight', min_count: 1 },
+      { at_gt: 125, type: 'container_has_item', pos: [2, 1, 4], item: 'iron_ingot', min_count: 1 },
+      { type: 'no_item_loss' },
+    ]],
+  ]) {
+    const tc = eng.call('get_template', { name: tname });
+    const tr = eng.call('run_trials', {
+      circuit: tc,
+      max_threads: 1,
+      trials: [{ name: `${tname}_wasm`, total_ticks: ticks, actions, assertions }],
+    });
+    assert.equal(tr.failed, 0, `${tname} WASM trial failed: ${JSON.stringify(tr)}`);
+  }
+  console.log(`[PASS] Suite 10+11: World-Logic, SpawnProof (${spOpt.blocks_changed} blk), Pearl Loader, 26.1 Shelf Sorter, Mace Trap, Wallstone/Leafstone, Dripstone/Basalt & Beehive/Froglight/Smelter verified in WASM!`);
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

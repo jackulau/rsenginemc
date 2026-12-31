@@ -74,6 +74,9 @@ const TEMPLATE_LABELS = {
   ender_pearl_stasis_chamber: 'Ender Pearl Stasis Chunk Loader',
   copper_age_wind_shelf_sorter: '26.1 Wind Charge & Copper Shelf Sorter',
   mace_wind_cramming_trap: '1.21 Wind Charge & 24-Cart Cramming Trap',
+  instant_wallstone_leafstone: '0-GT Wallstone & 1-GT Leafstone Wires',
+  dripstone_lava_basalt_farm: 'Dripstone Lava Cauldron & Basalt Gen',
+  beehive_froglight_smelter: 'Beehive, Froglight & Blast Furnace Farm',
 };
 
 function formatTemplateName(name) {
@@ -125,6 +128,16 @@ function formatPortLabel(name) {
     WIND_FIRE: 'Fire Wind Charge',
     BULB: 'Copper Bulb',
     SHELF_BIN: 'Shelf 3-Bit',
+    WALL_TRIG: 'Wallstone Trigger',
+    LEAF_TRIG: 'Leafstone Trigger',
+    WALL_OUT: 'Wallstone Bulb',
+    LEAF_OUT: 'Leafstone Bulb',
+    LAVA_CAULDRON_SS: 'Lava Cauldron',
+    HARVEST_HIVE: 'Harvest Hive',
+    HIVE_SS: 'Hive Honey Level',
+    HONEY_BARREL: 'Honeycomb Barrel',
+    FROGLIGHT_SS: 'Froglight Barrel',
+    SMELT_SS: 'Smelted Iron',
   };
   return map[name] || name;
 }
@@ -242,6 +255,7 @@ const state = {
   originalCircuit: null,
   optimizedCircuit: null,
   showingBefore: false,
+  beforeAfterSource: null,
   version: 'java_1_21_4',
   timelineId: null,
   tlState: null,
@@ -284,7 +298,8 @@ const TRIALS_IDLE = $('trialResultsList').textContent;
 const WORLD_LOGIC_IDLE = $('worldLogicSummary')?.textContent || '';
 
 function isSidebarVisible() {
-  return !$('appShell').classList.contains('panel-hidden');
+  const shell = $('appShell');
+  return !shell.classList.contains('panel-hidden') && !shell.classList.contains('panel-collapsed');
 }
 
 function isInspectorVisible() {
@@ -414,6 +429,11 @@ function syncWorldEnvInputs(env) {
   weatherSel.value = ['clear', 'rain', 'thunder'].includes(w) ? w : 'clear';
   const d = env?.dimension || 'overworld';
   dimSel.value = ['overworld', 'nether', 'end'].includes(d) ? d : 'overworld';
+  const rtsSel = $('envRandomTickSpeed');
+  if (rtsSel) {
+    const rts = Number(env?.random_tick_speed ?? 3);
+    rtsSel.value = rts >= 4000 ? '4096' : (rts >= 30 ? '60' : '3');
+  }
 }
 
 function getSelectedWorldEnvironment() {
@@ -421,11 +441,13 @@ function getSelectedWorldEnvironment() {
   const timeSel = $('envTimeOfDay');
   const weatherSel = $('envWeather');
   const dimSel = $('envDimension');
+  const rtsSel = $('envRandomTickSpeed');
   return {
     ...base,
     time_of_day: timeSel ? Number(timeSel.value || 6000) : (base.time_of_day ?? 6000),
     weather: weatherSel ? (weatherSel.value || 'clear') : (base.weather || 'clear'),
     dimension: dimSel ? (dimSel.value || 'overworld') : (base.dimension || 'overworld'),
+    random_tick_speed: rtsSel ? Number(rtsSel.value || 3) : (base.random_tick_speed ?? 3),
   };
 }
 
@@ -494,7 +516,9 @@ function openFresh(circuit) {
   openCircuit(circuit, { resetCamera: true });
   if (DEFAULT_SPECS[circuit.name]) $('specInput').value = DEFAULT_SPECS[circuit.name];
   generatePresetTrials();
+  state.beforeAfterSource = null;
   $('btnToggleBeforeAfter').hidden = true;
+  if ($('btnToggleSpawnProofBefore')) $('btnToggleSpawnProofBefore').hidden = true;
   $('climbSummary').replaceChildren();
 }
 
@@ -556,7 +580,10 @@ function renderTimelineState(frameCam = false) {
 function renderPorts() {
   const st = state.tlState;
   const inputs = state.circuit.inputs || [];
-  const outputs = Object.entries(st.outputs || {});
+  const validOutputNames = Array.isArray(state.circuit?.outputs)
+    ? new Set(state.circuit.outputs.map((p) => p.name))
+    : null;
+  const outputs = Object.entries(st.outputs || {}).filter(([name]) => !validOutputNames || validOutputNames.has(name));
   const isAnalogIn = (p) => p.kind === 'analog' || p.analog === true;
   const isAnalogOut = (name) => {
     const portDef = (state.circuit.outputs || []).find((p) => p.name === name);
@@ -665,8 +692,21 @@ function refreshSubticks(gt, force = false) {
   if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
 }
 
+function pruneCircuitPortsAt(pos) {
+  if (!state.circuit || !Array.isArray(pos)) return;
+  if (Array.isArray(state.circuit.inputs)) {
+    state.circuit.inputs = state.circuit.inputs.filter((p) => !samePos(p.pos, pos));
+  }
+  if (Array.isArray(state.circuit.outputs)) {
+    state.circuit.outputs = state.circuit.outputs.filter((p) => !samePos(p.pos, pos));
+  }
+}
+
 function applyTimelineAction(action, gt = null) {
   if (state.timelineId === null) return;
+  if (action?.type === 'set_block' && action.block?.type === 'air' && Array.isArray(action.pos)) {
+    pruneCircuitPortsAt(action.pos);
+  }
   const targetGt = gt !== null ? gt : state.tlState.gt;
   const prevBranch = state.tlState.active_branch;
   const res = state.engine.call('timeline_edit_at', {
@@ -711,7 +751,7 @@ function setPlaying(playing) {
   }
 }
 
-function startPlayback() {
+function startPlayback(stopAtGt = null) {
   if (state.playing || state.timelineId === null) return;
   setPlaying(true);
   let last = performance.now();
@@ -722,15 +762,28 @@ function startPlayback() {
     last = now;
     const tps = Math.max(1, Number($('playSpeed').value || 20));
     const tickMs = 1000 / tps;
+    const maxPerFrame = Math.max(4, Math.min(32, Math.ceil(tps / 15)));
     accum += dt;
     let ticks = 0;
-    while (accum >= tickMs && ticks < 4) {
+    while (accum >= tickMs && ticks < maxPerFrame) {
       accum -= tickMs;
       ticks++;
+    }
+    if (stopAtGt !== null && state.tlState) {
+      const rem = stopAtGt - state.tlState.gt;
+      if (rem <= 0) {
+        stopPlayback();
+        return;
+      }
+      ticks = Math.min(ticks, rem);
     }
     if (ticks > 0) {
       try {
         stepTimeline(ticks);
+        if (stopAtGt !== null && state.tlState && state.tlState.gt >= stopAtGt) {
+          stopPlayback();
+          return;
+        }
       } catch (err) {
         stopPlayback();
         toast(`Playback stopped: ${err.message}`, 4000);
@@ -743,6 +796,10 @@ function startPlayback() {
   };
   try {
     stepTimeline(1);
+    if (stopAtGt !== null && state.tlState && state.tlState.gt >= stopAtGt) {
+      stopPlayback();
+      return;
+    }
   } catch (err) {
     stopPlayback();
     toast(`Playback stopped: ${err.message}`, 4000);
@@ -1143,7 +1200,7 @@ function updateInspector(pos, force = false) {
         title: `${s.count} × ${String(s.item).replace(/^minecraft:/, '').replace(/_/g, ' ')} (max stack ${s.max_stack})`,
       },
       h('img', { src: renderItemIcon(s.item), alt: s.item, draggable: 'false' }),
-      s.count > 1 ? h('span', { class: 'cnt' }, s.count) : h('span', { class: 'cnt' }, '1'))
+      s.count > 1 ? h('span', { class: 'cnt' }, s.count) : null)
     : h('div', { class: 'inv-slot', title: 'Empty slot' }))));
 }
 
@@ -1326,6 +1383,7 @@ function onBlockClick3D(blk, adjPos, normal) {
     return;
   }
   if (state.tool === 'erase') {
+    pruneCircuitPortsAt(blk.pos);
     applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { type: 'air' } });
     return;
   }
@@ -1391,7 +1449,7 @@ function makePaletteBlock(kind, normal = [0, 1, 0]) {
   if (kind === 'dropper' || kind === 'dispenser') return { type: kind, facing, triggered: false, items: 0 };
   if (kind === 'slime_block') return { type: 'slime' };
   if (kind === 'honey_block') return { type: 'honey' };
-  if (['barrel', 'chest', 'furnace', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box'].includes(kind)) {
+  if (['barrel', 'chest', 'copper_chest', 'furnace', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box', 'shelf'].includes(kind)) {
     return { type: 'container', kind, signal: kind === 'lectern' ? 1 : 0 };
   }
   if (kind.endsWith('_shulker_box')) return { type: kind, props: { facing: 'up' } };
@@ -2067,7 +2125,49 @@ function generatePresetTrials() {
           { at_gt: 25, type: 'output_equals', port: 'WIND_BULB', expected: 1 },
           { at_gt: 25, type: 'output_equals', port: 'WOOD_TRAPDOOR', expected: 1 },
           { at_gt: 25, type: 'output_equals', port: 'IRON_CTRL', expected: 0 },
-          { type: 'no_items_lost' },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'instant_wallstone_leafstone') {
+    trials = [
+      {
+        name: 'wallstone_0gt_and_leafstone_1gt_wires',
+        total_ticks: 40,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'WALL_TRIG', value: 1 },
+          { gt: 6, type: 'set_input', port: 'LEAF_TRIG', value: 1 },
+        ],
+        assertions: [
+          { at_gt: 35, type: 'output_equals', port: 'WALL_OUT', expected: 1 },
+          { at_gt: 35, type: 'output_equals', port: 'LEAF_OUT', expected: 1 },
+        ],
+      },
+    ];
+  } else if (cname === 'dripstone_lava_basalt_farm') {
+    trials = [
+      {
+        name: 'dripstone_fills_lava_cauldron_clay_and_basalt',
+        total_ticks: 45,
+        actions: [],
+        assertions: [
+          { at_gt: 40, type: 'output_equals', port: 'LAVA_CAULDRON_SS', expected: 3 },
+          { at_gt: 40, type: 'block_kind_at', pos: [4, 4, 1], expected_kind: 'clay' },
+          { at_gt: 40, type: 'block_kind_at', pos: [7, 1, 2], expected_kind: 'basalt' },
+        ],
+      },
+    ];
+  } else if (cname === 'beehive_froglight_smelter') {
+    trials = [
+      {
+        name: 'beehive_honeycomb_froglight_and_blast_furnace',
+        total_ticks: 130,
+        actions: [{ gt: 4, type: 'set_input', port: 'HARVEST_HIVE', value: 1 }],
+        assertions: [
+          { at_gt: 50, type: 'container_has_item', pos: [3, 1, 1], item: 'honeycomb', min_count: 3 },
+          { at_gt: 50, type: 'container_has_item', pos: [7, 1, 2], item: 'ochre_froglight', min_count: 1 },
+          { at_gt: 125, type: 'container_has_item', pos: [2, 1, 4], item: 'iron_ingot', min_count: 1 },
+          { type: 'no_item_loss' },
         ],
       },
     ];
@@ -2211,6 +2311,26 @@ function setTrialMode(mode) {
   $('btnTrialModeCode').setAttribute('aria-pressed', String(mode === 'code'));
   $('trialBlocksPane').hidden = mode !== 'blocks';
   $('trialCodePane').hidden = mode !== 'code';
+}
+
+function playTrialLiveIn3D() {
+  if (!state.circuit) return;
+  let baseTrials;
+  try {
+    baseTrials = state.trialMode === 'code' ? parseTrialJson() : state.visualTrials;
+  } catch (err) {
+    toast(`Invalid trial JSON: ${err.message}`, 4000);
+    return;
+  }
+  const trial = baseTrials[0];
+  if (!trial) return;
+  const totalGt = Math.max(1, Number(trial.total_ticks || 60));
+  openCircuit(state.circuit, { resetCamera: false, actions: trial.actions || [] });
+  if (totalGt >= 120 && Number($('playSpeed').value) < 60) {
+    $('playSpeed').value = '60';
+  }
+  toast(`Playing ${trial.name} live in 3D (${totalGt} GT)...`);
+  startPlayback(totalGt);
 }
 
 async function runParallelTrialsUI() {
@@ -2438,13 +2558,14 @@ async function runSpawnProofUI() {
       const proofed = !!res.best_spawn_proof?.is_spawn_proof;
       state.originalCircuit = original;
       state.optimizedCircuit = res.best_circuit;
+      state.beforeAfterSource = 'spawn_proof';
       showBeforeAfter(false);
       const rep = await refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true });
       const optNote = `${beforeDark} → ${afterDark} dark (${res.blocks_changed} blk, ${dt.toFixed(0)} ms${proofed ? ', proof' : ''})`;
       if (rep) renderWorldLogicSummary(rep, optNote);
       toast(proofed
-        ? `Spawn-proofed: ${beforeDark} → 0 dark cells (${plural(res.blocks_changed, 'block')} changed)`
-        : `Spawn-proof pass: ${beforeDark} → ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed)`);
+        ? `Spawn-proofed: ${beforeDark} → 0 dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`
+        : `Spawn-proof pass: ${beforeDark} → ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`, 3800);
     } catch (err) {
       $('worldLogicSummary').replaceChildren(hint(`Error: ${err.message}`));
     }
@@ -2475,6 +2596,7 @@ async function runHillClimbUI() {
         kvRow('Search', `${res.evaluations} evals, ${dt.toFixed(0)} ms`)));
       state.originalCircuit = original;
       state.optimizedCircuit = res.best_circuit;
+      state.beforeAfterSource = 'compactor';
       showBeforeAfter(false);
     } catch (err) {
       $('climbSummary').replaceChildren(hint(`Error: ${err.message}`));
@@ -2484,12 +2606,21 @@ async function runHillClimbUI() {
 
 function showBeforeAfter(before) {
   state.showingBefore = before;
+  const label = before ? 'Show after' : 'Show before';
   $('btnToggleBeforeAfter').hidden = false;
-  $('btnToggleBeforeAfter').textContent = before ? 'Show after' : 'Show before';
+  $('btnToggleBeforeAfter').textContent = label;
+  const spBtn = $('btnToggleSpawnProofBefore');
+  if (spBtn) {
+    spBtn.hidden = state.beforeAfterSource !== 'spawn_proof';
+    spBtn.textContent = label;
+  }
   openCircuit(before ? state.originalCircuit : state.optimizedCircuit, {
     resetCamera: true,
     preserveLightOverlay: state.lightOverlayActive,
   });
+  if (state.beforeAfterSource === 'spawn_proof' && !state.lightOverlayActive && state.worldLogicReport) {
+    refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
+  }
 }
 
 const BRIDGE_HINT = 'Start with "python cli.py studio" to use the Minecraft bridge.';
@@ -2621,7 +2752,9 @@ function selectTab(btn) {
 }
 
 function setPanelVisible(visible) {
-  $('appShell').classList.toggle('panel-hidden', !visible);
+  const shell = $('appShell');
+  shell.classList.toggle('panel-hidden', !visible);
+  shell.classList.toggle('panel-collapsed', !visible);
   $('btnTogglePanel').setAttribute('aria-pressed', String(visible));
   state.renderer?.resize();
   if (visible) flushVisibleTab();
@@ -2638,7 +2771,7 @@ function wireTopbar() {
   }
   const lightBtn = $('btnLightOverlay');
   if (lightBtn) lightBtn.onclick = guard(toggleLightOverlayUI);
-  $('btnTogglePanel').onclick = () => setPanelVisible($('appShell').classList.contains('panel-hidden'));
+  $('btnTogglePanel').onclick = () => setPanelVisible(!isSidebarVisible());
 
   $('templateSelect').onchange = guard(() => {
     const val = $('templateSelect').value;
@@ -2793,6 +2926,7 @@ function wireTimeline() {
   $('btnStepBack').onclick = guard(() => stepBy(-1));
   $('btnStepFwd').onclick = guard(() => stepBy(1));
   $('btnStep10').onclick = guard(() => stepBy(10));
+  if ($('btnStep100')) $('btnStep100').onclick = guard(() => stepBy(100));
   $('btnPlay').onclick = guard(togglePlayback);
   let scrubRaf = 0;
   let pendingScrubGt = null;
@@ -2943,6 +3077,7 @@ function wireInspector() {
     syncTrialJson();
     renderVisualTrialBlocks();
   });
+  if ($('btnPlayTrialLive')) $('btnPlayTrialLive').onclick = guard(playTrialLiveIn3D);
   $('btnRunTrials').onclick = guard(runParallelTrialsUI);
 
   // Verify, world-logic, compactor and headed Minecraft
@@ -2956,11 +3091,14 @@ function wireInspector() {
     $('btnAnalyzeWorldLogic').onclick = guard(() => withBusy('btnAnalyzeWorldLogic', 'Analyzing...', () => refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: false })));
   }
   if ($('btnSpawnProof')) $('btnSpawnProof').onclick = guard(runSpawnProofUI);
-  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension']) {
+  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed']) {
     if ($(id)) $(id).onchange = guard(applyWorldEnvironmentChange);
   }
   $('btnHillClimb').onclick = guard(runHillClimbUI);
   $('btnToggleBeforeAfter').onclick = guard(() => showBeforeAfter(!state.showingBefore));
+  if ($('btnToggleSpawnProofBefore')) {
+    $('btnToggleSpawnProofBefore').onclick = guard(() => showBeforeAfter(!state.showingBefore));
+  }
   $('btnMcStatus').onclick = guard(checkMcStatus);
   $('btnMcDeploy').onclick = guard(deployToMc);
   $('btnMcVerify').onclick = guard(verifyInHeadedMc);
@@ -3101,7 +3239,7 @@ function wireUI() {
   wireInspector();
   wireCamera();
   wireKeyboard();
-  if (window.matchMedia('(max-width: 900px)').matches) setPanelVisible(false);
+  if (window.innerWidth <= 768 || window.matchMedia('(max-width: 900px)').matches) setPanelVisible(false);
 }
 
 async function boot() {
@@ -3159,6 +3297,9 @@ async function boot() {
       'ender_pearl_stasis_chamber',
       'copper_age_wind_shelf_sorter',
       'mace_wind_cramming_trap',
+      'instant_wallstone_leafstone',
+      'dripstone_lava_basalt_farm',
+      'beehive_froglight_smelter',
       'cobblestone_generator',
       'daylight_sensor_lamp',
       'cactus_auto_farm',

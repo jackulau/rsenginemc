@@ -270,6 +270,7 @@
         </button>
         <button id="btnStepFwd" aria-label="Forward 1 game tick" title="Forward 1 GT (Right arrow)"><svg class="i"><use href="#i-forward" /></svg></button>
         <button id="btnStep10" aria-label="Forward 10 game ticks" title="Forward 10 GT"><svg class="i"><use href="#i-fast-forward" /></svg></button>
+        <button id="btnStep100" class="mono" aria-label="Forward 100 game ticks" title="Fast-forward 100 GT (5 seconds)">+100</button>
       </div>
 
       <select id="playSpeed" class="mono" title="Playback rate" aria-label="Playback rate">
@@ -277,6 +278,9 @@
         <option value="5">5 tps</option>
         <option value="10">10 tps</option>
         <option value="20" selected>20 tps</option>
+        <option value="60">60 tps</option>
+        <option value="200">200 tps</option>
+        <option value="400">400 tps</option>
       </select>
 
       <input type="range" id="tlScrubber" class="scrubber" min="0" max="20" value="0" aria-label="Timeline position in game ticks" />
@@ -406,6 +410,16 @@
               <option value="entity:pig">Pig</option>
               <option value="entity:villager">Villager</option>
               <option value="entity:enderman">Enderman</option>
+              <option value="entity:bee">Bee</option>
+              <option value="entity:frog">Frog</option>
+              <option value="entity:magma_cube">Magma Cube</option>
+              <option value="entity:breeze">Breeze</option>
+              <option value="entity:guardian">Guardian</option>
+              <option value="entity:hoglin">Hoglin</option>
+              <option value="entity:drowned">Drowned</option>
+              <option value="entity:silverfish">Silverfish</option>
+              <option value="entity:endermite">Endermite</option>
+              <option value="entity:warden">Warden</option>
             </optgroup>
             <optgroup label="Technical Entities">
               <option value="entity:wind_charge">Wind Charge</option>
@@ -534,6 +548,7 @@
 
         <div class="row">
           <label class="field"><span>Replicas</span><input type="number" id="trialReplicas" class="num" value="1" min="1" max="64" title="Repeat the suite with different seeds" /></label>
+          <button id="btnPlayTrialLive" title="Replay this scenario live in the 3D viewport from tick 0">Watch 3D</button>
           <button id="btnRunTrials" class="primary grow">Run trials</button>
         </div>
       </section>
@@ -585,9 +600,19 @@
           </select>
         </div>
         <div class="row">
+          <label class="field grow"><span>Random tick speed</span>
+            <select id="envRandomTickSpeed" class="grow" aria-label="Random tick speed" title="Crop/cactus/dripstone/grass growth rate (3 = vanilla, 4096 = instant farms)">
+              <option value="3" selected>3 (Vanilla)</option>
+              <option value="60">60 (20× Fast)</option>
+              <option value="4096">4096 (Instant)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
         </div>
+        <button id="btnToggleSpawnProofBefore" class="sm" hidden title="Toggle before and after auto spawn-proofing">Show before</button>
         <div id="worldLogicSummary"><p class="hint">Analyze light levels, mob-spawning cells, daylight sensors, and fluid generators, or auto spawn-proof dark areas.</p></div>
       </section>
 

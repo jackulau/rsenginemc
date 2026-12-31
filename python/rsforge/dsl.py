@@ -393,7 +393,7 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add a living Minecraft mob entity (sheep, iron_golem, chicken, zombie, skeleton, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, enderman, allay, copper_golem, blaze, slime)."""
+        """Add any of 33 living Minecraft mob entities (sheep, iron_golem, chicken, zombie, drowned, skeleton, stray, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, zombified_piglin, enderman, endermite, allay, copper_golem, blaze, slime, magma_cube, shulker, cat, snow_golem, bee, frog, guardian, breeze, silverfish, hoglin, warden)."""
         return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
 
     def minecart(self, variant: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), axis: str = "east_west", items: Optional[List[Dict[str, Any]]] = None) -> "CircuitBuilder":

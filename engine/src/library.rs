@@ -53,6 +53,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("ender_pearl_stasis_chamber", "Ender Pearl Stasis Chamber & Java 1.21.2+ Chunk Loader (Soul Sand Bubble Column + Trapdoor Trigger)"),
         ("copper_age_wind_shelf_sorter", "Java 1.21.9–26.1 Wind Charge Wireless Copper Bulb + Copper Golem & Shelf 3-Bit Binary Sorter"),
         ("mace_wind_cramming_trap", "Java 1.21+ Wind Charge + 24-Minecart Cramming Pit + Vine Anti-Cramming + Falling Anvil/Dripstone + Wither Rose Trap"),
+        ("instant_wallstone_leafstone", "0-GT Instant Vertical Wallstone + 1-GT Leafstone & Scaffolding Observer Wires"),
+        ("dripstone_lava_basalt_farm", "Dripstone Lava Cauldron Filling + Mud-to-Clay Dehydrator + Soul Soil/Blue Ice Basalt Generator"),
+        ("beehive_froglight_smelter", "Auto Beehive Honey Harvester + Frog/MagmaCube Froglight Farm + Blast Furnace 2x Smelter"),
     ]
 }
 
@@ -105,6 +108,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "ender_pearl_stasis_chamber" => Ok(build_ender_pearl_stasis_chamber()),
         "copper_age_wind_shelf_sorter" => Ok(build_copper_age_wind_shelf_sorter()),
         "mace_wind_cramming_trap" => Ok(build_mace_wind_cramming_trap()),
+        "instant_wallstone_leafstone" => Ok(build_instant_wallstone_leafstone()),
+        "dripstone_lava_basalt_farm" => Ok(build_dripstone_lava_basalt_farm()),
+        "beehive_froglight_smelter" => Ok(build_beehive_froglight_smelter()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1551,6 +1557,7 @@ pub fn build_creeper_trapdoor_farm() -> Circuit {
         player_pos: Some([30.5, 4.0, 3.5]),
         slime_chunk: false,
         nether_fortress: false,
+        ocean_monument: false,
         light_floor_y: Some(0),
         random_tick_speed: 3,
         minecart_max_speed: None,
@@ -1740,6 +1747,7 @@ pub fn build_cactus_auto_farm() -> Circuit {
         player_pos: None,
         slime_chunk: false,
         nether_fortress: false,
+        ocean_monument: false,
         light_floor_y: Some(0),
         random_tick_speed: 4096, // Deterministic fast growth for instant farm verification!
         minecart_max_speed: None,
@@ -2012,5 +2020,173 @@ pub fn build_mace_wind_cramming_trap() -> Circuit {
     c.add_output("WOOD_TRAPDOOR", Pos::new(5, 2, 1), PortKind::Digital);
     c.add_output("IRON_CTRL", Pos::new(5, 1, 0), PortKind::Digital);
     c.add_output("LOOT_SS", Pos::new(7, 0, 4), PortKind::Analog);
+    c
+}
+
+/// 0-GT Instant Vertical Wallstone + 1-GT Leafstone & Scaffolding Observer Wires!
+pub fn build_instant_wallstone_leafstone() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("instant_wallstone_leafstone");
+    fill_floor(&mut c, 0, 0, 8, 5);
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    let wall_flat = || {
+        let mut p = BTreeMap::new();
+        p.insert("up".into(), "false".into());
+        Block::custom("cobblestone_wall", p)
+    };
+
+    // 1. 0-GT Instant Vertical Wallstone Column at x=2, y=2..5, z=1
+    // Side anchors on North (z=0) & South (z=2) make wall straight (`up=false`);
+    // Top Sticky Piston pushes a block onto (2,6,1) -> ALL 4 wall blocks flip `up=true` in 0 GT -> bottom Observer fires Copper Bulb!
+    for y in 2..=5 {
+        c.set(Pos::new(2, y, 0), brick());
+        c.set(Pos::new(2, y, 2), brick());
+        c.set(Pos::new(2, y, 1), wall_flat());
+    }
+    c.set(Pos::new(2, 1, 1), Block::Observer { facing: Dir::Up, powered: false });
+    c.set(Pos::new(2, 0, 1), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(0, 6, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(0, 5, 1), brick());
+    c.set(Pos::new(1, 6, 1), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(2, 6, 0), brick()); // backing wall
+
+    // 2. 1-GT Leafstone Wire at z=4 (Oak Log pushed into oak_leaves row -> distance changes 7 -> 1..4 -> Observer toggles Copper Bulb!)
+    c.set(Pos::new(0, 1, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 4), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(2, 1, 4), Block::solid_mat(Material::OakLog));
+    for x in 4..=6 {
+        let mut lp = BTreeMap::new();
+        lp.insert("distance".into(), "7".into());
+        lp.insert("persistent".into(), "true".into());
+        c.set(Pos::new(x, 1, 4), Block::custom("oak_leaves", lp));
+    }
+    c.set(Pos::new(7, 1, 4), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(8, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    c.add_input("WALL_TRIG", Pos::new(0, 6, 1), PortKind::Digital);
+    c.add_input("LEAF_TRIG", Pos::new(0, 1, 4), PortKind::Digital);
+    c.add_output("WALL_OUT", Pos::new(2, 0, 1), PortKind::Digital);
+    c.add_output("LEAF_OUT", Pos::new(8, 1, 4), PortKind::Digital);
+    c
+}
+
+/// Dripstone Lava Cauldron Filling + Mud-to-Clay Dehydrator + Soul Soil/Blue Ice Basalt Generator!
+pub fn build_dripstone_lava_basalt_farm() -> Circuit {
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("dripstone_lava_basalt_farm");
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: None,
+        slime_chunk: false,
+        nether_fortress: false,
+        ocean_monument: false,
+        light_floor_y: Some(0),
+        random_tick_speed: 4096, // Deterministic fast dripstone & clay dehydration!
+        minecart_max_speed: None,
+    });
+    fill_floor(&mut c, 0, 0, 8, 4);
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+    let mut drip_down = BTreeMap::new();
+    drip_down.insert("vertical_direction".into(), "down".into());
+    drip_down.insert("thickness".into(), "tip".into());
+
+    // 1. Dripstone Lava Cauldron (x=1, z=1): Lava at y=5 -> Stone at y=4 -> Pointed Dripstone at y=3 -> Cauldron at y=1 -> Comparator at (2,1,1)!
+    for &(ox, oz) in &[(0, 1), (2, 1), (1, 0), (1, 2)] {
+        c.set(Pos::new(ox, 5, oz), Block::Glass);
+    }
+    c.set(Pos::new(1, 5, 1), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    c.set(Pos::new(1, 4, 1), Block::custom("dripstone_block", BTreeMap::new()));
+    c.set(Pos::new(1, 3, 1), Block::custom("pointed_dripstone", drip_down.clone()));
+    c.set(Pos::new(1, 1, 1), Block::custom("cauldron", BTreeMap::new()));
+    c.set(Pos::new(2, 1, 1), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+
+    // 2. Mud -> Clay Dehydrator (x=4, z=1): Mud at y=4 -> Pointed Dripstone at y=3!
+    c.set(Pos::new(4, 4, 1), Block::custom("mud", BTreeMap::new()));
+    c.set(Pos::new(4, 3, 1), Block::custom("pointed_dripstone", drip_down));
+
+    // 3. Soul Soil + Blue Ice Basalt Generator (x=6..8, y=1, z=2): Lava at (6,1,2) flows onto Soul Soil (7,1,2) beside Blue Ice (7,1,3)!
+    c.set(Pos::new(6, 1, 1), brick());
+    c.set(Pos::new(6, 1, 3), brick());
+    c.set(Pos::new(5, 1, 2), brick());
+    c.set(Pos::new(8, 1, 2), brick());
+    c.set(Pos::new(7, 0, 2), Block::custom("soul_soil", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 3), Block::solid_mat(Material::BlueIce));
+    c.set(Pos::new(7, 1, 1), brick());
+    c.set(Pos::new(6, 1, 2), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+
+    c.add_output("LAVA_CAULDRON_SS", Pos::new(2, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Auto Beehive Honey Harvester + Frog/MagmaCube Froglight Farm + Blast Furnace 2x Ore Smelter!
+pub fn build_beehive_froglight_smelter() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("beehive_froglight_smelter");
+    fill_floor(&mut c, 0, 0, 8, 5);
+    let brick = || Block::custom("stone_bricks", BTreeMap::new());
+
+    // 1. Auto Beehive Harvester (z=1): Beehive (honey_level=5) at (2,2,1), Dispenser with Shears at (1,2,1),
+    //    Hopper at (2,1,1) -> Barrel at (3,1,1), Comparator reading hive at (2,2,0), Poppy flower + live Bee!
+    let mut hive_p = BTreeMap::new();
+    hive_p.insert("honey_level".into(), "5".into());
+    hive_p.insert("facing".into(), "south".into());
+    c.set(Pos::new(2, 2, 1), Block::custom("beehive", hive_p));
+    c.set(Pos::new(2, 1, 1), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 1), Inventory::new(5));
+    c.set(Pos::new(3, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(3, 1, 1), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), brick());
+    c.set(Pos::new(1, 2, 1), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 1, triggered: false });
+    let mut shear_inv = Inventory::new(9);
+    shear_inv.set_slot(0, Some(ItemStack::new("shears", 1)));
+    c.set_inventory(Pos::new(1, 2, 1), shear_inv);
+    c.set(Pos::new(0, 1, 1), brick());
+    c.set(Pos::new(0, 2, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(2, 1, 0), brick());
+    c.set(Pos::new(2, 2, 0), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(3, 1, 2), Block::solid_mat(Material::GrassBlock));
+    c.set(Pos::new(3, 2, 2), Block::custom("poppy", BTreeMap::new()));
+
+    // 2. Frog + Tiny Magma Cube Froglight Pen (x=5..7, z=1..3): Hopper at (6,1,2) -> Barrel at (7,1,2)
+    for &(x, z) in &[(5, 1), (6, 1), (7, 1), (5, 2), (5, 3), (6, 3), (7, 3), (7, 2)] {
+        if !(x == 7 && z == 2) {
+            c.set(Pos::new(x, 2, z), Block::Glass);
+        }
+    }
+    c.set(Pos::new(6, 1, 2), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(6, 1, 2), Inventory::new(5));
+    c.set(Pos::new(7, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 1, 2), Inventory::new(27));
+
+    // 3. Blast Furnace 2x Ore Smelter (x=1..3, z=4): Blast Furnace at (1,2,4) loaded with raw_iron + coal -> Hopper at (1,1,4) -> Barrel at (2,1,4)!
+    c.set(Pos::new(1, 2, 4), Block::custom("blast_furnace", BTreeMap::new()));
+    let mut bf_inv = Inventory::new(3);
+    bf_inv.set_slot(0, Some(ItemStack::new("raw_iron", 4)));
+    bf_inv.set_slot(1, Some(ItemStack::new("coal", 2)));
+    c.set_inventory(Pos::new(1, 2, 4), bf_inv);
+    c.set(Pos::new(1, 1, 4), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 1, 4), Inventory::new(5));
+    c.set(Pos::new(2, 1, 4), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 4), Inventory::new(27));
+
+    // Entities: Bee, Frog, and Tiny Magma Cube (health = 1.0 -> Froglight!)
+    c.entities.push(Entity::new_mob(1, [3.5, 2.5, 2.5], [0.0, 0.0, 0.0], MobKind::Bee));
+    c.entities.push(Entity::new_mob(2, [6.2, 2.02, 2.2], [0.0, 0.0, 0.0], MobKind::Frog));
+    let mut tiny_mc = Entity::new_mob(3, [6.7, 2.02, 2.6], [0.0, 0.0, 0.0], MobKind::MagmaCube);
+    if let EntityKind::Mob { health, max_health, .. } = &mut tiny_mc.kind {
+        *health = 1.0;
+        *max_health = 1.0;
+    }
+    c.entities.push(tiny_mc);
+
+    c.add_input("HARVEST_HIVE", Pos::new(0, 2, 1), PortKind::Digital);
+    c.add_output("HIVE_SS", Pos::new(2, 2, 0), PortKind::Analog);
+    c.add_output("HONEY_BARREL", Pos::new(3, 1, 1), PortKind::Analog);
+    c.add_output("FROGLIGHT_SS", Pos::new(7, 1, 2), PortKind::Analog);
+    c.add_output("SMELT_SS", Pos::new(2, 1, 4), PortKind::Analog);
     c
 }

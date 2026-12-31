@@ -1881,4 +1881,198 @@ mod tests {
         assert_eq!(osim.read_output("BULB"), Some(1), "Observer 2-GT pulse into Comparator must NOT be dropped!");
         assert!(osim.blocks.get(&Pos::new(3, 1, 2)).is_none(), "Java waterlogged leaves must stay self-contained!");
     }
+
+    #[test]
+    fn test_wave3_all_p0_fixes_33_mobs_and_50_templates() {
+        use crate::library::*;
+        use crate::physics::VIB_NOTE_BLOCK;
+        use crate::storage::{default_max_stack, Inventory, ItemStack};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
+        use std::collections::BTreeMap;
+
+        // 1. All 50 built-in templates instantiate cleanly!
+        let tpls = list_templates();
+        assert_eq!(tpls.len(), 50, "Expected 50 verified templates, got {}", tpls.len());
+        for (name, _) in &tpls {
+            let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
+            assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
+        }
+
+        // 2. Template #48: 0-GT Wallstone + 1-GT Leafstone wires
+        let wl = build_instant_wallstone_leafstone();
+        let mut wsim = Simulator::from_circuit(&wl);
+        wsim.set_input("WALL_TRIG", 1).unwrap();
+        wsim.step_ticks(8);
+        assert_eq!(wsim.read_output("WALL_OUT"), Some(1), "0-GT Wallstone column must fire bottom Observer -> CopperBulb!");
+        wsim.set_input("LEAF_TRIG", 1).unwrap();
+        wsim.step_ticks(15);
+        assert_eq!(wsim.read_output("LEAF_OUT"), Some(1), "1-GT Leafstone wire must propagate log distance -> Observer -> CopperBulb!");
+
+        // 3. Template #49: Dripstone Lava Cauldron + Mud->Clay + Basalt Generator
+        let dr = build_dripstone_lava_basalt_farm();
+        let mut dsim = Simulator::from_circuit(&dr);
+        dsim.step_ticks(40);
+        assert_eq!(dsim.read_output("LAVA_CAULDRON_SS"), Some(3), "Dripstone must fill Lava Cauldron -> SS 3!");
+        assert_eq!(dsim.blocks.get(&Pos::new(4, 4, 1)).map(|b| b.kind_name()), Some("clay".to_string()), "Dripstone must dehydrate Mud -> Clay!");
+        assert_eq!(dsim.blocks.get(&Pos::new(7, 1, 2)).map(|b| b.kind_name()), Some("basalt".to_string()), "Lava + Soul Soil + Blue Ice must generate Basalt!");
+
+        // 4. Template #50: Auto Beehive Harvester + Froglight + Blast Furnace 2x Smelter
+        let bf = build_beehive_froglight_smelter();
+        let mut bsim = Simulator::from_circuit(&bf);
+        bsim.set_input("HARVEST_HIVE", 1).unwrap();
+        bsim.step_ticks(125);
+        assert!(bsim.inventories.get(&Pos::new(3, 1, 1)).map(|i| i.count_item("honeycomb")).unwrap_or(0) >= 3, "Shears Dispenser must harvest 3x honeycomb!");
+        assert_eq!(bsim.inventories.get(&Pos::new(1, 2, 1)).map(|i| i.count_item("shears")).unwrap_or(0), 1, "Shears must remain in Dispenser!");
+        assert!(bsim.inventories.get(&Pos::new(7, 1, 2)).map(|i| i.count_item("ochre_froglight")).unwrap_or(0) >= 1, "Frog must eat tiny MagmaCube -> ochre_froglight!");
+        assert!(bsim.inventories.get(&Pos::new(2, 1, 4)).map(|i| i.count_item("iron_ingot")).unwrap_or(0) >= 1, "Blast Furnace must smelt raw_iron -> iron_ingot in 100 GT!");
+        assert_eq!(bsim.items_lost, 0);
+
+        // 5. P0 Redstone Fixes: Custom iron_trapdoor power + Direct 1-block ItemFrame behind Comparator + Target auto-off + Stack-16 Dispenser Bucket preservation!
+        let mut p0 = Circuit::new("p0_redstone_checks");
+        for x in 0..=8 {
+            for z in 0..=4 {
+                p0.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        // Custom iron_trapdoor powered by lever
+        p0.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        let mut itd = BTreeMap::new();
+        itd.insert("open".into(), "false".into());
+        p0.set(Pos::new(1, 1, 0), Block::custom("iron_trapdoor", itd));
+        p0.add_input("TD_IN", Pos::new(0, 1, 0), PortKind::Digital);
+        p0.add_output("TD_OUT", Pos::new(1, 1, 0), PortKind::Digital);
+        // Direct ItemFrame 1 block behind Comparator (no solid block between!)
+        p0.set(Pos::new(4, 1, 0), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+        p0.entities.push(Entity {
+            id: 1,
+            pos: [3.5, 1.5, 0.5],
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::ItemFrame { facing: Dir::East, has_item: true, rotation: 3, glow: false }, // 1+3=4
+            age: 0,
+            on_ground: true,
+            alive: true,
+        });
+        // Target block hit by Arrow -> powers then resets to 0 after 20 GT!
+        p0.set(Pos::new(6, 1, 2), Block::Target { power: 0 });
+        p0.entities.push(Entity {
+            id: 2,
+            pos: [5.2, 1.5, 2.5],
+            vel: [0.9, 0.05, 0.0],
+            kind: EntityKind::Arrow { stuck: false },
+            age: 0,
+            on_ground: false,
+            alive: true,
+        });
+        // Dispenser with 16 empty buckets scooping water preserves 15 empty buckets!
+        p0.set(Pos::new(0, 1, 3), Block::Lever { attached: Dir::Down, powered: false });
+        p0.set(Pos::new(1, 1, 3), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 16, triggered: false });
+        let mut buck_inv = Inventory::new(9);
+        buck_inv.set_slot(0, Some(ItemStack::new("bucket", 16)));
+        p0.set_inventory(Pos::new(1, 1, 3), buck_inv);
+        p0.set(Pos::new(2, 1, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        p0.add_input("SCOOP", Pos::new(0, 1, 3), PortKind::Digital);
+        // Falling Sand onto bottom slab must NOT overwrite slab!
+        let mut bslab = BTreeMap::new();
+        bslab.insert("type".into(), "bottom".into());
+        p0.set(Pos::new(8, 1, 0), Block::custom("smooth_stone_slab", bslab));
+        p0.set(Pos::new(8, 3, 0), Block::Falling { kind: GravityKind::Sand });
+
+        let mut psim = Simulator::from_circuit(&p0);
+        psim.set_input("TD_IN", 1).unwrap();
+        psim.set_input("SCOOP", 1).unwrap();
+        psim.step_ticks(6);
+        assert_eq!(psim.read_output("TD_OUT"), Some(1), "Custom iron_trapdoor must open when powered!");
+        assert_eq!(
+            psim.blocks.get(&Pos::new(4, 1, 0)).and_then(|b| if let Block::Comparator { output, .. } = b { Some(*output) } else { None }),
+            Some(4),
+            "Direct ItemFrame 1 block behind Comparator must output 1 + rotation!"
+        );
+        let tgt_pwr = psim.blocks.get(&Pos::new(6, 1, 2)).and_then(|b| if let Block::Target { power } = b { Some(*power) } else { None }).unwrap_or(0);
+        assert!(tgt_pwr > 0, "Arrow must power Target block!");
+        assert_eq!(psim.inventories.get(&Pos::new(1, 1, 3)).map(|i| i.count_item("bucket")).unwrap_or(0), 15, "Dispenser must preserve 15 empty buckets!");
+        assert_eq!(psim.inventories.get(&Pos::new(1, 1, 3)).map(|i| i.count_item("water_bucket")).unwrap_or(0), 1, "Dispenser must insert 1 water_bucket!");
+        psim.step_ticks(26);
+        assert_eq!(
+            psim.blocks.get(&Pos::new(6, 1, 2)).and_then(|b| if let Block::Target { power } = b { Some(*power) } else { None }),
+            Some(0),
+            "Target block must reset to power 0 after 20 GT!"
+        );
+        assert_eq!(psim.blocks.get(&Pos::new(8, 1, 0)).map(|b| b.kind_name()), Some("smooth_stone_slab".to_string()), "Falling Sand must NOT delete bottom slab!");
+
+        // 6. Storage stack sizes + Breeze Rod -> 4x Wind Charge Crafter + Bedrock Movable Chest Inventory!
+        assert_eq!(default_max_stack("water_bottle"), 1);
+        assert_eq!(default_max_stack("written_book"), 16);
+        let mut cr_inv = Inventory::new(9);
+        cr_inv.set_slot(0, Some(ItemStack::new("breeze_rod", 1)));
+        assert_eq!(cr_inv.match_crafter_recipe(), Some(("wind_charge", 4)));
+
+        let mut bc = build_bedrock_movable_chest();
+        let mut cinv = Inventory::new(27);
+        cinv.set_slot(0, Some(ItemStack::new("diamond", 12)));
+        bc.set_inventory(Pos::new(2, 1, 0), cinv);
+        let mut bcsim = Simulator::from_circuit_version(&bc, MinecraftVersion::Bedrock1_21);
+        bcsim.set_input("PUSH", 1).unwrap();
+        bcsim.step_ticks(8);
+        assert_eq!(bcsim.inventories.get(&Pos::new(3, 1, 0)).map(|i| i.count_item("diamond")).unwrap_or(0), 12, "Bedrock movable Chest must preserve its inventory!");
+
+        // 7. Wither Rose spawn filter + Ocean Monument Guardian 95% sky penalty + Slime split + Sculk Amethyst Resonance + Warden summon!
+        let mut wr_blocks = BTreeMap::new();
+        wr_blocks.insert(Pos::new(0, 0, 0), Block::solid());
+        wr_blocks.insert(Pos::new(0, 1, 0), Block::custom("wither_rose", BTreeMap::new()));
+        let mut nf_env = WorldEnvironment::default();
+        nf_env.dimension = Dimension::Nether;
+        nf_env.nether_fortress = true;
+        let lg = compute_light_grid(&wr_blocks, &nf_env);
+        let (wr_classes, _, _) = spawn_classes_at(&wr_blocks, Pos::new(0, 1, 0), &lg, MinecraftVersion::Java1_21_4, &nf_env);
+        assert_eq!(wr_classes, vec!["wither_skeleton".to_string()], "Wither Rose must allow ONLY Wither Skeletons!");
+
+        let mut om_open = BTreeMap::new();
+        let mut om_roof = BTreeMap::new();
+        for x in 0..=2 {
+            for z in 0..=2 {
+                for y in 1..=3 {
+                    om_open.insert(Pos::new(x, y, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+                    om_roof.insert(Pos::new(x, y, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+                }
+                om_roof.insert(Pos::new(x, 4, z), Block::solid());
+            }
+        }
+        let mut om_env = WorldEnvironment::default();
+        om_env.ocean_monument = true;
+        om_env.player_pos = Some([30.0, 2.0, 1.0]);
+        let r_open = evaluate_mob_farm(&om_open, MinecraftVersion::Java1_21_4, &om_env).estimated_spawns_per_hour;
+        let r_roof = evaluate_mob_farm(&om_roof, MinecraftVersion::Java1_21_4, &om_env).estimated_spawns_per_hour;
+        assert!(r_roof > r_open * 5.0, "Roofed Ocean Monument must spawn >> 5x more Guardians than sky-exposed ({} vs {})!", r_roof, r_open);
+
+        // Slime split + Activator Rail passenger ejection + Sculk Shrieker Warden summon!
+        let mut mob_c = Circuit::new("mob_tech_verify");
+        for x in 0..=6 {
+            for z in 0..=4 {
+                mob_c.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        mob_c.set(Pos::new(1, 1, 0), Block::Rail { kind: RailKind::Activator, axis: RailAxis::EastWest, powered: true });
+        mob_c.set(Pos::new(1, 1, 1), Block::RedstoneBlock);
+        mob_c.entities.push(Entity::new_minecart(1, [1.5, 1.0625, 0.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+        mob_c.entities.push(Entity::new_mob(2, [1.5, 1.4, 0.5], [0.0, 0.0, 0.0], MobKind::Villager));
+        // Sculk Shrieker at (4,1,2)
+        mob_c.set(Pos::new(4, 1, 2), Block::custom("sculk_shrieker", BTreeMap::new()));
+        // Size-4 Slime at (5,1,0) killed to split into 2 size-2 slimes!
+        let mut big_slime = Entity::new_mob(3, [5.5, 1.05, 0.5], [0.0, 0.0, 0.0], MobKind::Slime);
+        if let EntityKind::Mob { health, .. } = &mut big_slime.kind {
+            *health = 0.0;
+        }
+        mob_c.entities.push(big_slime);
+        let mut msim = Simulator::from_circuit(&mob_c);
+        assert!(msim.mount_entity(2, 1));
+        msim.step_ticks(2);
+        assert!(msim.entity_meta.get(&1).and_then(|m| m.passenger).is_none(), "Powered Activator Rail must eject Minecart passenger!");
+        let slime_kids = msim.entities.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, .. })).count();
+        assert_eq!(slime_kids, 2, "Dying size-4 Slime must split into 2 children!");
+        for _ in 0..4 {
+            msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
+        }
+        assert!(msim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. })), "4th Sculk Shrieker warning must summon a Warden!");
+    }
 }

@@ -428,6 +428,7 @@ pub struct TruthTableReport {
     pub total: usize,
     pub accuracy: f64,
     pub analog_mae: f64,
+    pub sensitivity_score: f64,
     pub worst_latency_gt: u64,
     pub avg_latency_gt: f64,
     pub unsettled_count: usize,
@@ -602,6 +603,7 @@ pub fn verify_truth_table_ordered(
             total: vectors.len(),
             accuracy: 0.0,
             analog_mae: 15.0,
+            sensitivity_score: 0.0,
             worst_latency_gt: 0,
             avg_latency_gt: 0.0,
             unsettled_count: 0,
@@ -665,7 +667,7 @@ pub fn verify_truth_table_ordered(
             .min(vectors.len() / 4);
         if n_threads > 1 {
             let chunk_size = (vectors.len() + n_threads - 1) / n_threads;
-            let results: Vec<(usize, f64, usize, u64, u64, usize, u32, Vec<Counterexample>)> =
+            let results: Vec<(usize, f64, usize, u64, u64, usize, u32, Vec<Counterexample>, Vec<u16>, usize)> =
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(n_threads);
                     for t_id in 0..n_threads {
@@ -686,6 +688,8 @@ pub fn verify_truth_table_ordered(
                             let mut unsettled = 0usize;
                             let mut burnouts = 0u32;
                             let mut cex = Vec::new();
+                            let mut val_masks = vec![0u16; n_out];
+                            let mut bit_matches = 0usize;
                             for (local_i, vec) in vecs.iter().enumerate() {
                                 let (ref in_idx, ref exp_idx) = idxs[local_i];
                                 let mut sim = base.clone();
@@ -724,6 +728,12 @@ pub fn verify_truth_table_ordered(
                                 burnouts += sim.burnout_count;
                                 for &(oi, exp) in exp_idx {
                                     let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
+                                    if let Some(idx) = oi {
+                                        val_masks[idx] |= 1u16 << act.min(15);
+                                    }
+                                    if act == exp {
+                                        bit_matches += 1;
+                                    }
                                     abs_err += (act as f64 - exp as f64).abs();
                                     total_out += 1;
                                 }
@@ -747,7 +757,7 @@ pub fn verify_truth_table_ordered(
                                     });
                                 }
                             }
-                            (passed, abs_err, total_out, worst_lat, lat_sum, unsettled, burnouts, cex)
+                            (passed, abs_err, total_out, worst_lat, lat_sum, unsettled, burnouts, cex, val_masks, bit_matches)
                         }));
                     }
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -761,7 +771,9 @@ pub fn verify_truth_table_ordered(
             let mut unsettled_count = 0usize;
             let mut total_burnouts = 0u32;
             let mut counterexamples = Vec::new();
-            for (p, ae, to, wl, ls, us, bo, cx) in results {
+            let mut merged_masks = vec![0u16; n_out];
+            let mut total_bit_matches = 0usize;
+            for (p, ae, to, wl, ls, us, bo, cx, vm, bm) in results {
                 passed += p;
                 total_abs_err += ae;
                 total_outputs += to;
@@ -769,6 +781,10 @@ pub fn verify_truth_table_ordered(
                 latency_sum += ls;
                 unsettled_count += us;
                 total_burnouts += bo;
+                total_bit_matches += bm;
+                for (k, &m) in vm.iter().enumerate() {
+                    merged_masks[k] |= m;
+                }
                 for c in cx {
                     if counterexamples.len() < max_counterexamples {
                         counterexamples.push(c);
@@ -779,6 +795,7 @@ pub fn verify_truth_table_ordered(
             let accuracy = if total == 0 { 1.0 } else { passed as f64 / total as f64 };
             let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err / total_outputs as f64 };
             let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+            let sensitivity_score = compute_sensitivity_from_masks(&merged_masks, total_bit_matches, total_outputs);
             let verified = passed == total && total > 0 && unsettled_count == 0 && total_burnouts == 0 && (!require_drc || drc.valid);
             return TruthTableReport {
                 verified,
@@ -786,6 +803,7 @@ pub fn verify_truth_table_ordered(
                 total,
                 accuracy,
                 analog_mae,
+                sensitivity_score,
                 worst_latency_gt,
                 avg_latency_gt,
                 unsettled_count,
@@ -804,7 +822,8 @@ pub fn verify_truth_table_ordered(
     let mut unsettled_count = 0usize;
     let mut total_burnouts = 0u32;
     let mut counterexamples = Vec::new();
-    let _ = n_out;
+    let mut seq_val_masks = vec![0u16; n_out];
+    let mut seq_bit_matches = 0usize;
 
     // Determine vector traversal order (Move-to-Front killer-vector ordering in fail_fast mode!)
     let mut failed_slot: Option<usize> = None;
@@ -858,6 +877,12 @@ pub fn verify_truth_table_ordered(
 
         for &(oi, exp) in exp_idx {
             let act = oi.map(|idx| sim.read_output_idx(idx)).unwrap_or(0);
+            if let Some(idx) = oi {
+                seq_val_masks[idx] |= 1u16 << act.min(15);
+            }
+            if act == exp {
+                seq_bit_matches += 1;
+            }
             total_abs_err += (act as f64 - exp as f64).abs();
             total_outputs += 1;
         }
@@ -912,6 +937,7 @@ pub fn verify_truth_table_ordered(
     } else {
         latency_sum as f64 / passed as f64
     };
+    let sensitivity_score = compute_sensitivity_from_masks(&seq_val_masks, seq_bit_matches, total_outputs);
     let verified = passed == total
         && unsettled_count == 0
         && total_burnouts == 0
@@ -923,6 +949,7 @@ pub fn verify_truth_table_ordered(
         total,
         accuracy,
         analog_mae,
+        sensitivity_score,
         worst_latency_gt,
         avg_latency_gt,
         unsettled_count,
@@ -930,6 +957,22 @@ pub fn verify_truth_table_ordered(
         drc,
         counterexamples,
     }
+}
+
+#[inline]
+fn compute_sensitivity_from_masks(val_masks: &[u16], bit_matches: usize, bit_total: usize) -> f64 {
+    if val_masks.is_empty() || bit_total == 0 {
+        return 0.0;
+    }
+    let responsive_outs = val_masks.iter().filter(|&&m| m.count_ones() > 1).count();
+    let resp_score = (responsive_outs as f64 / val_masks.len() as f64) * 1400.0;
+    let rate = bit_matches as f64 / bit_total as f64;
+    let corr = if responsive_outs > 0 {
+        rate.max(1.0 - rate)
+    } else {
+        rate
+    };
+    resp_score + corr * 600.0
 }
 
 fn outputs_match(actual: &BTreeMap<String, u8>, expected: &BTreeMap<String, u8>) -> bool {

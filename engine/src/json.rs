@@ -82,12 +82,68 @@ impl Json {
     }
 
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(1024);
         self.write_to(&mut out);
         out
     }
 
+    fn write_escaped_str(s: &str, out: &mut String) {
+        use std::fmt::Write as _;
+        out.push('"');
+        // Fast path: scan bytes for any char requiring JSON escaping (`"`, `\`, or < 0x20)
+        let bytes = s.as_bytes();
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    c => {
+                        let _ = write!(out, "\\u{:04x}", c as u32);
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            out.push_str(&s[start..]);
+        }
+        out.push('"');
+    }
+
+    #[inline]
+    fn write_i64(v: i64, out: &mut String) {
+        if v == 0 {
+            out.push('0');
+            return;
+        }
+        let mut buf = [0u8; 24];
+        let mut i = buf.len();
+        let neg = v < 0;
+        let mut u: u64 = if neg { v.wrapping_neg() as u64 } else { v as u64 };
+        while u > 0 {
+            i -= 1;
+            buf[i] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+        let _ = v;
+        if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+            out.push_str(s);
+        }
+    }
+
     fn write_to(&self, out: &mut String) {
+        use std::fmt::Write as _;
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -95,28 +151,12 @@ impl Json {
                 if !n.is_finite() {
                     out.push_str("null");
                 } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                    out.push_str(&format!("{}", *n as i64));
+                    Self::write_i64(*n as i64, out);
                 } else {
-                    out.push_str(&format!("{}", n));
+                    let _ = write!(out, "{}", n);
                 }
             }
-            Json::Str(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if (c as u32) < 0x20 => {
-                            out.push_str(&format!("\\u{:04x}", c as u32));
-                        }
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
+            Json::Str(s) => Self::write_escaped_str(s, out),
             Json::Arr(v) => {
                 out.push('[');
                 for (i, item) in v.iter().enumerate() {
@@ -133,7 +173,7 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    Json::Str(k.clone()).write_to(out);
+                    Self::write_escaped_str(k, out);
                     out.push(':');
                     v.write_to(out);
                 }
@@ -661,7 +701,26 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
         });
     }
 
-    // Real Minecraft gravity blocks
+    // Real Minecraft gravity blocks (preserve pointed_dripstone vertical_direction/thickness props!)
+    if kind == "pointed_dripstone" {
+        let mut props = BTreeMap::new();
+        if let Some(pm) = j.get("props").and_then(Json::as_obj) {
+            for (k, v) in pm {
+                if let Some(s) = v.as_str() {
+                    props.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(vd) = j.get("vertical_direction").and_then(Json::as_str) {
+            props.entry("vertical_direction".into()).or_insert_with(|| vd.to_string());
+        }
+        if let Some(th) = j.get("thickness").and_then(Json::as_str) {
+            props.entry("thickness".into()).or_insert_with(|| th.to_string());
+        }
+        props.entry("vertical_direction".into()).or_insert_with(|| "up".into());
+        props.entry("thickness".into()).or_insert_with(|| "tip".into());
+        return Ok(Block::custom("pointed_dripstone", props));
+    }
     if let Some(gk) = GravityKind::from_str(kind) {
         return Ok(Block::Falling { kind: gk });
     }
@@ -687,7 +746,29 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
     match kind {
         "air" => Ok(Block::Air),
         "glass" => Ok(Block::Glass),
-        "top_slab" | "slab" | "smooth_stone_slab" => Ok(Block::TopSlab),
+        "top_slab" | "slab" => Ok(Block::TopSlab),
+        "smooth_stone_slab" => {
+            let slab_type = j
+                .get("props")
+                .and_then(|p| p.get("type"))
+                .and_then(Json::as_str)
+                .or_else(|| j.get("half").and_then(Json::as_str));
+            match slab_type {
+                Some("bottom") | Some("double") => {
+                    let mut props = BTreeMap::new();
+                    if let Some(pm) = j.get("props").and_then(Json::as_obj) {
+                        for (k, v) in pm {
+                            if let Some(s) = v.as_str() {
+                                props.insert(k.clone(), s.to_string());
+                            }
+                        }
+                    }
+                    props.insert("type".into(), slab_type.unwrap().to_string());
+                    Ok(Block::custom("smooth_stone_slab", props))
+                }
+                _ => Ok(Block::TopSlab),
+            }
+        }
         "glowstone" => Ok(Block::Glowstone),
         "target" => Ok(Block::Target {
             power: get_u8("power", 0),

@@ -106,7 +106,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
 
 NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
     "templates": {
-        "summary": "Built-in catalog of 46 verified Minecraft redstone, storage-tech, farm, and Copper-Age templates.",
+        "summary": "Built-in catalog of 50 verified Minecraft redstone, storage-tech, farm, contraption, and Copper-Age templates.",
         "example": "tpls = rs.templates.list()\nc = rs.templates.get('creeper_trapdoor_farm')",
     },
     "versions": {
@@ -164,7 +164,7 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "templates.list",
         "namespace": "templates",
-        "summary": "List all 46 built-in verified redstone, storage-tech, farm, and world-logic templates.",
+        "summary": "List all 50 built-in verified redstone, storage-tech, farm, and world-logic templates.",
         "signature": "rs.templates.list() -> list[dict]",
         "params": {},
         "returns": "List of {'name': str, 'description': str}.",
@@ -622,7 +622,22 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "allay", "hp": 20, "height": 0.6, "notes": "Fall-damage immune; collects dropped items & delivers near Note Blocks."},
         {"mob": "copper_golem", "hp": 12, "height": 1.0, "notes": "Java 1.21.9–26.1 Copper Age: sorts items from Copper Chests into matching Shelves/Chests."},
         {"mob": "blaze", "hp": 20, "height": 1.8, "notes": "Nether Fortress spawn (block_light <= 11); fire & fall immune; drops blaze_rod."},
-        {"mob": "slime", "hp": 16, "height": 1.0, "notes": "Spawns in Slime Chunks at y < 40 regardless of light; drops slime_ball."},
+        {"mob": "slime", "hp": 16, "height": 1.0, "notes": "Spawns in Slime Chunks at y < 40 regardless of light; splits 4->2->1 on death; drops slime_ball."},
+        {"mob": "magma_cube", "hp": 16, "height": 1.0, "notes": "Light-independent Nether spawn; splits on death; tiny size eaten by Frog -> Froglight."},
+        {"mob": "shulker", "hp": 30, "height": 1.0, "notes": "Zero gravity/knockback; drops shulker_shell."},
+        {"mob": "cat", "hp": 10, "height": 0.7, "notes": "Scares Creepers within 6 blocks (Creeper farm flusher)."},
+        {"mob": "snow_golem", "hp": 4, "height": 1.9, "notes": "Throws Snowballs at nearby hostiles (3 dmg to Blazes)."},
+        {"mob": "zombified_piglin", "hp": 20, "height": 1.95, "notes": "Lured by Turtle Eggs; drops gold_nugget + rotten_flesh."},
+        {"mob": "stray", "hp": 20, "height": 1.99, "notes": "Skeleton frozen 300 GT in Powder Snow converts to Stray."},
+        {"mob": "bee", "hp": 10, "height": 0.6, "notes": "Pollinates flowers and fills nearby Beehive/Bee Nest honey_level 0..5."},
+        {"mob": "endermite", "hp": 8, "height": 0.3, "notes": "Lures Endermen within 32 blocks (Enderman XP farms)."},
+        {"mob": "frog", "hp": 10, "height": 0.5, "notes": "Eats tiny Magma Cubes -> ochre/verdant/pearlescent_froglight."},
+        {"mob": "guardian", "hp": 30, "height": 0.85, "notes": "Ocean Monument water spawn (95% sky failure); drops prismarine."},
+        {"mob": "breeze", "hp": 30, "height": 1.77, "notes": "Deflects projectiles and fires Wind Charges; drops breeze_rod."},
+        {"mob": "silverfish", "hp": 8, "height": 0.3, "notes": "Spawned by Infested potion damage events (1.21 Infested XP farms)."},
+        {"mob": "hoglin", "hp": 40, "height": 1.4, "notes": "Flees Warped Fungus within 8 blocks; drops porkchop + leather."},
+        {"mob": "drowned", "hp": 20, "height": 1.95, "notes": "Zombie submerged 600 GT converts to Drowned; drops copper_ingot."},
+        {"mob": "warden", "hp": 500, "height": 2.9, "notes": "Summoned on 4th Sculk Shrieker warning; drops sculk_catalyst."},
     ],
     "redstone_storage_blocks": {
         "shelf": {
@@ -1038,7 +1053,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (mob: sheep/iron_golem/chicken/zombie/skeleton/wither_skeleton/creeper/spider/cow/pig/villager/witch/piglin/enderman/allay/copper_golem/blaze/slime, minecart/hopper_minecart/chest_minecart/tnt_minecart, ender_pearl, wind_charge, armor_stand, boat, trident, item, primed_tnt) to a workspace circuit.",
+        "description": "Add a Minecraft entity (33 mobs: sheep/iron_golem/chicken/zombie/drowned/skeleton/stray/wither_skeleton/creeper/spider/cow/pig/villager/witch/piglin/zombified_piglin/enderman/endermite/allay/copper_golem/blaze/slime/magma_cube/shulker/cat/snow_golem/bee/frog/guardian/breeze/silverfish/hoglin/warden, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
