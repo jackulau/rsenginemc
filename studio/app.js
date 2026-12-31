@@ -98,6 +98,9 @@ const TEMPLATE_LABELS = {
   analog_redcoder_16ch: '16-Channel Analog Redcoder',
   instant_vertical_droppervator: 'Instant Vertical Dropper Elevator',
   enderman_xp_farm_endermite: 'Enderman XP Farm (Endermite Lure)',
+  hopper_minecart_super_smelter: '8-Furnace Hopper Cart Super-Smelter',
+  auto_crafter_honey_recycler: 'Auto-Crafter Honey & Bottle Recycler',
+  slime_chunk_farm_lcg: 'Java-LCG Slime Chunk Farm & Crafter',
 };
 
 function formatTemplateName(name) {
@@ -265,8 +268,14 @@ function getBlockLabel(kind) {
   return kind.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-const CONTAINER_DIRECT_TYPES = new Set(['barrel', 'chest', 'copper_chest', 'furnace', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box', 'shelf']);
-const STORAGE_INV_TYPES = new Set(['hopper', 'dropper', 'dispenser', 'container', 'barrel', 'chest', 'copper_chest', 'furnace', 'crafter', 'shulker_box', 'shelf']);
+const CONTAINER_DIRECT_TYPES = new Set([
+  'barrel', 'chest', 'trapped_chest', 'copper_chest', 'furnace', 'blast_furnace', 'smoker',
+  'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box', 'shelf',
+]);
+const STORAGE_INV_TYPES = new Set([
+  'hopper', 'dropper', 'dispenser', 'container', 'barrel', 'chest', 'trapped_chest',
+  'copper_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'shulker_box', 'shelf',
+]);
 
 function isLecternBlock(blk) {
   return !!blk && (blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern'));
@@ -325,6 +334,9 @@ const state = {
   hotbar: BLOCK_KINDS.slice(0, HOTBAR_SIZE),
   slot: HOTBAR_SIZE - 1,
   selectedPos: null,
+  selectedInvSlot: null,
+  loadedTemplateId: null,
+  loadedTemplateClean: false,
   playing: false,
   playRaf: 0,
   visualTrials: [],
@@ -694,16 +706,27 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   }
 }
 
+function syncVersionUi() {
+  const verSel = $('versionSelect');
+  if (verSel && [...verSel.options].some((o) => o.value === state.version)) {
+    verSel.value = state.version;
+  }
+  const ml = $('mobileVersionLabel');
+  if (ml) ml.textContent = (VERSION_LABELS[state.version] || state.version).replace(/^Java\s+/, '');
+}
+
 /** Open an unrelated circuit: load its default spec and trials, and drop the last compaction. */
-function openFresh(circuit) {
+function openFresh(circuit, { templateId = null } = {}) {
+  state.loadedTemplateId = templateId;
+  state.loadedTemplateClean = !!templateId;
   // Auto-select specialized version rules when opening 26.1 Copper Age or Bedrock templates
   if (circuit?.version && (circuit.version === 'java_26_1' || circuit.version === 'bedrock_1_21')) {
     const verSel = $('versionSelect');
     if (verSel && [...verSel.options].some((o) => o.value === circuit.version)) {
       state.version = circuit.version;
-      verSel.value = circuit.version;
     }
   }
+  syncVersionUi();
   syncWorldEnvInputs(circuit?.environment);
   openCircuit(circuit, { resetCamera: true });
   if (DEFAULT_SPECS[circuit.name]) $('specInput').value = DEFAULT_SPECS[circuit.name];
@@ -944,6 +967,9 @@ function pruneCircuitPortsAt(pos) {
 
 function applyTimelineAction(action, gt = null) {
   if (state.timelineId === null) return;
+  if (action && ['set_block', 'insert_item', 'spawn_item', 'spawn_entity', 'set_environment'].includes(action.type)) {
+    state.loadedTemplateClean = false;
+  }
   if (action?.type === 'set_block' && action.block?.type === 'air' && Array.isArray(action.pos)) {
     pruneCircuitPortsAt(action.pos);
   }
@@ -1217,6 +1243,15 @@ const ruler = {
     }
     const mid = (gt) => (gt - this.start) * TICK_W + TICK_W / 2;
 
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const colHatch = isLight ? '#dde2ec' : '#181b21';
+    const colMajor = isLight ? '#b4bccb' : '#363b48';
+    const colMinor = isLight ? '#d1d6e2' : '#252832';
+    const colLabel = isLight ? '#555d6e' : '#8a909e';
+    const colBar = isLight ? '#7e889b' : '#595f6d';
+    const colEdit = isLight ? '#181b23' : '#e4e7ec';
+    const colPlayhead = isLight ? '#0b6bcb' : '#7cc4fa';
+
     // Hatch the ticks that have not been simulated yet
     const simEnd = Math.max(0, (st.max_gt + 1 - this.start) * TICK_W);
     if (simEnd < w) {
@@ -1224,7 +1259,7 @@ const ruler = {
       ctx.beginPath();
       ctx.rect(simEnd, 0, w - simEnd, hgt);
       ctx.clip();
-      ctx.strokeStyle = '#181b21';
+      ctx.strokeStyle = colHatch;
       ctx.lineWidth = 1;
       ctx.beginPath();
       for (let x = simEnd - (simEnd % 6) - hgt; x < w; x += 6) { ctx.moveTo(x, hgt); ctx.lineTo(x + hgt, 0); }
@@ -1237,28 +1272,28 @@ const ruler = {
     for (let gt = this.start; gt <= this.start + cols; gt++) {
       const x = Math.floor(mid(gt));
       const major = gt % 5 === 0;
-      ctx.fillStyle = major ? '#363b48' : '#252832';
+      ctx.fillStyle = major ? colMajor : colMinor;
       ctx.fillRect(x, 0, 1, major ? 10 : 4);
       if (major) {
-        ctx.fillStyle = '#8a909e';
+        ctx.fillStyle = colLabel;
         ctx.fillText(String(gt), x + 4, 7);
       }
       const count = this.activity.get(gt)?.count || 0;
       if (count) {
         const bar = Math.min(12, Math.round(2 + 2 * Math.log2(count)));
-        ctx.fillStyle = '#595f6d';
+        ctx.fillStyle = colBar;
         ctx.fillRect(x - 2, hgt - bar, 5, bar);
       }
     }
 
     // Ticks where an input or block was edited, and where this branch forked
-    ctx.fillStyle = '#e4e7ec';
+    ctx.fillStyle = colEdit;
     for (const gt of new Set(st.edit_ticks || [])) {
       if (gt >= this.start && gt <= this.start + cols) ctx.fillRect(Math.floor(mid(gt)) - 1, 0, 3, 3);
     }
     const branch = (st.branches || []).find((b) => b.id === st.active_branch);
     if (branch && branch.id > 0 && branch.forked_at_gt >= this.start) {
-      ctx.strokeStyle = '#8a909e';
+      ctx.strokeStyle = colLabel;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
       ctx.moveTo(Math.floor(mid(branch.forked_at_gt)) + 0.5, 0);
@@ -1268,7 +1303,7 @@ const ruler = {
     }
 
     const px = Math.floor(mid(st.gt));
-    ctx.fillStyle = '#7cc4fa';
+    ctx.fillStyle = colPlayhead;
     ctx.fillRect(px, 0, 1, hgt);
     ctx.fillRect(px - 3, 0, 7, 3);
     if (waveform.open) waveform.draw();
@@ -2141,7 +2176,95 @@ function renderBlockQuickActions(blk) {
   box.replaceChildren(...rows);
 }
 
+const COMMON_INV_ITEMS = [
+  'diamond', 'iron_ingot', 'gold_ingot', 'redstone', 'coal', 'charcoal', 'raw_iron', 'raw_gold',
+  'cobblestone', 'stone', 'smooth_stone', 'white_wool', 'bamboo', 'slime_ball', 'slime_block',
+  'honey_bottle', 'glass_bottle', 'honey_block', 'honeycomb', 'sugar_cane', 'gunpowder',
+  'bone_meal', 'bone', 'arrow', 'ender_pearl', 'blaze_rod', 'breeze_rod', 'wind_charge',
+  'shears', 'water_bucket', 'lava_bucket', 'bucket', 'tnt', 'egg', 'trident',
+  'diamond_sword', 'wooden_sword', 'shulker_box', 'hopper_minecart', 'chest_minecart',
+  'armor_stand', 'sheep_spawn_egg', 'iron_golem_spawn_egg', 'stick', 'oak_planks', 'glass',
+];
+
+function maxStackForItemUi(itemId) {
+  const s = String(itemId || '').toLowerCase().replace(/^minecraft:/, '');
+  if (/(sword|pickaxe|axe|shovel|hoe|bow|crossbow|trident|helmet|chestplate|leggings|boots|elytra|shield|minecart|boat|shulker_box|potion|totem|saddle|water_bucket|lava_bucket|milk_bucket|shears)/.test(s)) return 1;
+  if (/(ender_pearl|snowball|egg|bucket|sign|banner|honey_bottle|armor_stand)/.test(s)) return 16;
+  return 64;
+}
+
+function populateItemDatalist() {
+  const dl = $('itemCatalogList');
+  if (!dl) return;
+  const seen = new Set();
+  const opts = [];
+  const addItem = (id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    opts.push(h('option', { value: id }));
+  };
+  for (const id of COMMON_INV_ITEMS) addItem(id);
+  for (const entry of getBlockCatalog()) addItem(entry.id);
+  dl.replaceChildren(...opts);
+}
+
+function containerSlotCount(blk) {
+  if (!blk) return 27;
+  if (blk.type === 'hopper') return 5;
+  if (blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter') return 9;
+  if (blk.type === 'furnace' || blk.type === 'blast_furnace' || blk.type === 'smoker' || blk.type === 'shelf') return 3;
+  if (blk.type === 'container') {
+    if (blk.kind === 'crafter') return 9;
+    if (blk.kind === 'furnace' || blk.kind === 'blast_furnace' || blk.kind === 'smoker' || blk.kind === 'shelf') return 3;
+  }
+  return 27;
+}
+
+function mutateSelectedContainerInventory(mutator, toastMsg = '') {
+  if (!state.selectedPos || !state.circuit) return;
+  const pos = [...state.selectedPos];
+  const blk = state.blockByPos.get(posStr(pos));
+  if (!isStorageContainer(blk)) return;
+  const keepSlot = state.selectedInvSlot;
+  const invSize = containerSlotCount(blk);
+  const isShulker =
+    blk.type === 'shulker_box' ||
+    blk.type?.endsWith('_shulker_box') ||
+    (blk.type === 'container' && blk.kind === 'shulker_box');
+
+  const liveInvs = structuredClone(state.tlState?.inventories || state.circuit.inventories || []);
+  let entry = liveInvs.find((iv) => samePos(iv.pos, pos));
+  if (!entry) {
+    entry = { pos, size: invSize, is_shulker: isShulker, locked_slots: 0, slots: [] };
+    liveInvs.push(entry);
+  }
+  if (!Array.isArray(entry.slots)) entry.slots = [];
+  if (entry.size === undefined) entry.size = invSize;
+  if (entry.locked_slots === undefined) entry.locked_slots = 0;
+
+  mutator(entry, invSize);
+  entry.slots = entry.slots
+    .filter((s) => s && s.count > 0 && s.slot >= 0 && s.slot < entry.size)
+    .sort((a, b) => a.slot - b.slot);
+
+  const nextCircuit = {
+    ...state.circuit,
+    blocks: state.tlState ? getBlocksArray() : structuredClone(state.circuit.blocks || []),
+    entities: structuredClone(state.tlState?.entities || state.circuit.entities || []),
+    inventories: liveInvs,
+  };
+  state.loadedTemplateClean = false;
+  openCircuit(nextCircuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  state.selectedPos = pos;
+  state.selectedInvSlot = keepSlot;
+  state.renderer?.setSelectedPos(pos);
+  updateInspector(pos, true);
+  if (toastMsg) toast(toastMsg);
+}
+
 function updateInspector(pos, force = false) {
+  const posChanged = !state.selectedPos || !pos || !samePos(state.selectedPos, pos);
+  if (posChanged) state.selectedInvSlot = null;
   state.selectedPos = pos;
   waveform.syncPinButton();
   updateSelectionPill(pos);
@@ -2152,7 +2275,7 @@ function updateInspector(pos, force = false) {
   const blk = state.blockByPos.get(posStr(pos));
   const isStorage = isStorageContainer(blk);
   const inv = isStorage ? (state.tlState?.inventories || []).find((iv) => samePos(iv.pos, pos)) : null;
-  const sig = JSON.stringify([pos, blk || null, inv || null]);
+  const sig = JSON.stringify([pos, blk || null, inv || null, state.selectedInvSlot]);
   if (!force && sig === state._inspectorSig) return;
   state._inspectorSig = sig;
   state._inspectorDirty = false;
@@ -2165,28 +2288,145 @@ function updateInspector(pos, force = false) {
   );
   renderBlockQuickActions(blk);
 
-  // Containers, hoppers and droppers show authentic Minecraft pixel-art inventory slots
+  // Containers, hoppers, furnaces, crafters and shulkers show interactive slot-level inventory editor
   $('inventoryCard').hidden = !isStorage;
   if (!isStorage) return;
 
-  const invSize = inv?.size || (blk.type === 'hopper' ? 5 : ((blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter' || blk.kind === 'crafter') ? 9 : ((blk.type === 'furnace' || blk.kind === 'furnace' || blk.type === 'shelf' || blk.kind === 'shelf') ? 3 : 27)));
+  const invSize = inv?.size || containerSlotCount(blk);
+  const isCrafter = blk.type === 'crafter' || (blk.type === 'container' && blk.kind === 'crafter');
+  const lockedMask = isCrafter ? (inv?.locked_slots | 0) : 0;
+  if (state.selectedInvSlot !== null && state.selectedInvSlot >= invSize) state.selectedInvSlot = null;
+
   const dense = new Array(invSize).fill(null);
   for (const s of inv?.slots || []) {
     if (s && s.slot >= 0 && s.slot < invSize) dense[s.slot] = s;
   }
   const total = inv?.total_items ?? dense.reduce((acc, s) => acc + (s ? s.count : 0), 0);
-  const sigVal = inv?.signal ?? blk.signal ?? '-';
+  const sigVal = isCrafter
+    ? (blk.signal ?? dense.reduce((acc, s, idx) => acc + ((s || (((lockedMask >> idx) & 1) !== 0)) ? 1 : 0), 0))
+    : (inv?.signal ?? blk.signal ?? '-');
   $('invMeta').textContent = `${plural(total, 'item')} · SS ${sigVal}`;
+
   const grid = $('invGrid');
   grid.classList.toggle('slots-5', invSize === 5);
-  grid.replaceChildren(...dense.map((s) => (s
-    ? h('div', {
-        class: 'inv-slot filled',
-        title: `${s.count} × ${String(s.item).replace(/^minecraft:/, '').replace(/_/g, ' ')} (max stack ${s.max_stack})`,
+  grid.classList.toggle('slots-3', invSize === 3);
+  grid.classList.toggle('slots-9', invSize === 9);
+  grid.replaceChildren(...dense.map((s, slotIdx) => {
+    const isLocked = isCrafter && (((lockedMask >> slotIdx) & 1) !== 0);
+    const isSel = state.selectedInvSlot === slotIdx;
+    const cls = `inv-slot${s ? ' filled' : ''}${isLocked ? ' locked' : ''}${isSel ? ' selected' : ''}`;
+    const title = isLocked
+      ? `Slot ${slotIdx} (locked Crafter slot — click to select or unlock)`
+      : s
+        ? `Slot ${slotIdx}: ${s.count} x ${String(s.item).replace(/^minecraft:/, '').replace(/_/g, ' ')} (max ${s.max_stack})`
+        : `Slot ${slotIdx}: Empty — click to edit`;
+    return h('button', {
+      type: 'button',
+      class: cls,
+      title,
+      onclick: () => {
+        state.selectedInvSlot = (state.selectedInvSlot === slotIdx) ? null : slotIdx;
+        if (state.selectedInvSlot !== null && s) {
+          if ($('insertItemType')) $('insertItemType').value = String(s.item).replace(/^minecraft:/, '');
+          if ($('insertItemCount')) $('insertItemCount').value = String(s.count);
+        }
+        updateInspector(pos, true);
       },
-      h('img', { src: renderItemIcon(s.item), alt: s.item, draggable: 'false' }),
-      s.count > 1 ? h('span', { class: 'cnt' }, s.count) : null)
-    : h('div', { class: 'inv-slot', title: 'Empty slot' }))));
+    },
+    isLocked
+      ? h('span', { class: 'lock-mark' }, 'X')
+      : s
+        ? [
+            h('img', { src: renderItemIcon(s.item), alt: s.item, draggable: 'false' }),
+            s.count > 1 ? h('span', { class: 'cnt' }, s.count) : null,
+          ]
+        : null);
+  }));
+
+  const bar = $('invSlotBar');
+  if (bar) {
+    const selSlot = state.selectedInvSlot;
+    if (selSlot === null) {
+      bar.hidden = true;
+      bar.replaceChildren();
+    } else {
+      const curStack = dense[selSlot];
+      const isLocked = isCrafter && (((lockedMask >> selSlot) & 1) !== 0);
+      const itemInputVal = () => (String($('insertItemType')?.value || 'diamond').trim().toLowerCase().replace(/^minecraft:/, '') || 'diamond');
+      const countInputVal = () => Math.max(1, Math.min(64, Number($('insertItemCount')?.value || 1) | 0));
+      const btns = [
+        h('span', { class: 'slot-tag' }, isLocked ? `Slot ${selSlot} (locked)` : `Slot ${selSlot}`),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Decrease stack by 1',
+          disabled: !curStack || isLocked,
+          onclick: guard(() => mutateSelectedContainerInventory((entry) => {
+            const idx = entry.slots.findIndex((x) => x.slot === selSlot);
+            if (idx >= 0) {
+              entry.slots[idx].count -= 1;
+              if (entry.slots[idx].count <= 0) entry.slots.splice(idx, 1);
+            }
+          })),
+        }, '-1'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Increase stack by 1',
+          disabled: isLocked,
+          onclick: guard(() => mutateSelectedContainerInventory((entry) => {
+            const idx = entry.slots.findIndex((x) => x.slot === selSlot);
+            if (idx >= 0) {
+              const ms = entry.slots[idx].max_stack || maxStackForItemUi(entry.slots[idx].item);
+              entry.slots[idx].count = Math.min(ms, entry.slots[idx].count + 1);
+            } else {
+              const item = itemInputVal();
+              entry.slots.push({ slot: selSlot, item, count: 1, max_stack: maxStackForItemUi(item) });
+            }
+          })),
+        }, '+1'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Set selected slot to item & count below',
+          disabled: isLocked,
+          onclick: guard(() => {
+            const item = itemInputVal();
+            const ms = maxStackForItemUi(item);
+            const cnt = Math.min(ms, countInputVal());
+            mutateSelectedContainerInventory((entry) => {
+              entry.slots = entry.slots.filter((x) => x.slot !== selSlot);
+              entry.slots.push({ slot: selSlot, item, count: cnt, max_stack: ms });
+            }, `Set slot ${selSlot} to ${cnt}x ${item}`);
+          }),
+        }, 'Set'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Clear slot',
+          disabled: !curStack,
+          onclick: guard(() => mutateSelectedContainerInventory((entry) => {
+            entry.slots = entry.slots.filter((x) => x.slot !== selSlot);
+          }, `Cleared slot ${selSlot}`)),
+        }, 'Clear'),
+      ];
+      if (isCrafter) {
+        btns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Toggle disabled Crafter slot',
+          onclick: guard(() => mutateSelectedContainerInventory((entry) => {
+            const bit = 1 << selSlot;
+            const nowLocked = (entry.locked_slots & bit) === 0;
+            entry.locked_slots = nowLocked ? (entry.locked_slots | bit) : (entry.locked_slots & ~bit);
+            if (nowLocked) entry.slots = entry.slots.filter((x) => x.slot !== selSlot);
+          }, isLocked ? `Unlocked Crafter slot ${selSlot}` : `Locked Crafter slot ${selSlot}`)),
+        }, isLocked ? 'Unlock' : 'Lock'));
+      }
+      bar.hidden = false;
+      bar.replaceChildren(...btns);
+    }
+  }
 }
 
 function renderEntitiesList(entities, force = false) {
@@ -2218,7 +2458,8 @@ function renderEntitiesList(entities, force = false) {
   card.hidden = false;
   $('entitiesCount').textContent = String(len);
   list.replaceChildren(...slice.map((e) => {
-    const posStr = (e.pos || [0, 0, 0]).map((v) => v.toFixed(1)).join(', ');
+    const ePos = e.pos || [0, 0, 0];
+    const posStr = ePos.map((v) => v.toFixed(1)).join(', ');
     let label = e.type || 'entity';
     let meta = posStr;
     if (e.type === 'mob') {
@@ -2242,9 +2483,17 @@ function renderEntitiesList(entities, force = false) {
     } else {
       label = label.replace(/_/g, ' ');
     }
-    return h('div', { class: 'list-item' },
-      h('span', { class: 'gt' }, `#${e.id}`),
-      h('span', { class: 'main' }, label, h('span', { class: 'sub' }, meta)));
+    return h('button', {
+      type: 'button',
+      class: 'list-item',
+      title: 'Click to focus camera on entity',
+      onclick: () => {
+        state.renderer?.focusPoint([ePos[0], ePos[1] + 0.5, ePos[2]]);
+        toast(`Focused #${e.id} ${label}`);
+      },
+    },
+    h('span', { class: 'gt' }, `#${e.id}`),
+    h('span', { class: 'main' }, label, h('span', { class: 'sub' }, meta)));
   }));
 }
 
@@ -4170,6 +4419,31 @@ async function runHillClimbUI() {
   });
 }
 
+function computeCircuitDiffPositions(circA, circB) {
+  const mapA = new Map();
+  const mapB = new Map();
+  const blockKey = (b) => {
+    const rest = { ...b };
+    delete rest.pos;
+    return JSON.stringify(rest);
+  };
+  for (const b of circA?.blocks || []) {
+    if (b?.pos && b.type !== 'air') mapA.set(posStr(b.pos), { pos: b.pos, sig: blockKey(b) });
+  }
+  for (const b of circB?.blocks || []) {
+    if (b?.pos && b.type !== 'air') mapB.set(posStr(b.pos), { pos: b.pos, sig: blockKey(b) });
+  }
+  const diffs = [];
+  for (const [k, a] of mapA.entries()) {
+    const b = mapB.get(k);
+    if (!b || b.sig !== a.sig) diffs.push(a.pos);
+  }
+  for (const [k, b] of mapB.entries()) {
+    if (!mapA.has(k)) diffs.push(b.pos);
+  }
+  return diffs;
+}
+
 function showBeforeAfter(before) {
   state.showingBefore = before;
   const label = before ? 'Show after' : 'Show before';
@@ -4181,9 +4455,11 @@ function showBeforeAfter(before) {
     spBtn.textContent = label;
   }
   openCircuit(before ? state.originalCircuit : state.optimizedCircuit, {
-    resetCamera: true,
+    resetCamera: false,
     preserveLightOverlay: state.lightOverlayActive,
   });
+  const diffPositions = computeCircuitDiffPositions(state.originalCircuit, state.optimizedCircuit);
+  state.renderer?.setDiffHighlights(diffPositions);
   if (state.beforeAfterSource === 'spawn_proof' && !state.lightOverlayActive && state.worldLogicReport) {
     refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
   }
@@ -4274,12 +4550,101 @@ async function importSchematicFile(file, { merge = false } = {}) {
   }
 }
 
+function bytesToBase64Url(u8) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(b64) {
+  const norm = b64.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 ? '='.repeat(4 - (norm.length % 4)) : '';
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function compressCircuitToHash(payloadObj) {
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+  if (typeof CompressionStream !== 'undefined') {
+    const cs = new CompressionStream('deflate-raw');
+    const stream = new Blob([jsonBytes]).stream().pipeThrough(cs);
+    const buf = await new Response(stream).arrayBuffer();
+    return bytesToBase64Url(new Uint8Array(buf));
+  }
+  return `j:${bytesToBase64Url(jsonBytes)}`;
+}
+
+async function decompressCircuitFromHash(token) {
+  if (!token) return null;
+  if (token.startsWith('j:')) {
+    const u8 = base64UrlToBytes(token.slice(2));
+    return JSON.parse(new TextDecoder('utf-8').decode(u8));
+  }
+  const u8 = base64UrlToBytes(token);
+  if (typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('deflate-raw');
+    const stream = new Blob([u8]).stream().pipeThrough(ds);
+    const buf = await new Response(stream).arrayBuffer();
+    return JSON.parse(new TextDecoder('utf-8').decode(buf));
+  }
+  throw new Error('Browser does not support DecompressionStream deflate-raw');
+}
+
+async function buildShareUrl() {
+  const base = `${window.location.origin}${window.location.pathname}`;
+  if (state.loadedTemplateId && state.loadedTemplateClean && (state.tlState?.gt | 0) === 0) {
+    const qs = new URLSearchParams({ tpl: state.loadedTemplateId, v: state.version });
+    return `${base}?${qs.toString()}`;
+  }
+  const liveCircuit = {
+    ...state.circuit,
+    blocks: state.tlState ? getBlocksArray() : (state.circuit?.blocks || []),
+    inventories: state.tlState?.inventories || state.circuit?.inventories,
+    entities: state.tlState?.entities || state.circuit?.entities,
+  };
+  if (liveCircuit.inventories && !liveCircuit.inventories.length) delete liveCircuit.inventories;
+  if (liveCircuit.entities && !liveCircuit.entities.length) delete liveCircuit.entities;
+  const encoded = await compressCircuitToHash({ v: state.version, c: liveCircuit });
+  return `${base}#c=${encoded}`;
+}
+
+async function copyShareLink() {
+  if (!state.circuit) return;
+  try {
+    const url = await buildShareUrl();
+    if (url.length > 100000) {
+      toast('Circuit is too large for a URL permalink — use Export .litematic or .json instead.', 4500);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      toast(`Copied share link (${url.length.toLocaleString()} chars)`);
+    } catch {
+      window.history.replaceState(null, '', url);
+      toast('Share link written to browser address bar (clipboard unavailable)', 4000);
+    }
+  } catch (err) {
+    console.error(err);
+    toast(`Share link failed: ${err.message}`, 4000);
+  }
+}
+
 async function exportCurrentCircuit(fmt) {
   if (!state.circuit || !fmt) return;
+  if (fmt === 'share') {
+    await copyShareLink();
+    return;
+  }
   const liveCircuit = {
     ...state.circuit,
     blocks: state.tlState ? getBlocksArray() : state.circuit.blocks,
     inventories: state.tlState?.inventories || state.circuit.inventories,
+    entities: state.tlState?.entities || state.circuit.entities,
   };
   const filename = `${fileBase(liveCircuit.name)}.${fmt}`;
   if (fmt === 'litematic') {
@@ -4343,6 +4708,7 @@ function applyUiTheme(theme, persist = true) {
   if (persist) {
     try { localStorage.setItem('rsenginemc_theme', isLight ? 'light' : 'dark'); } catch {}
   }
+  ruler.draw();
   if (waveform.open) waveform.draw();
 }
 
@@ -4356,6 +4722,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler', 'slime_chunk_farm_lcg',
     'analog_redcoder_16ch', 'instant_vertical_droppervator',
     'flush_2x2_jeb_door', '3x3_spiral_piston_door', 'shulker_box_unloader_1wide', 'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
@@ -4375,13 +4742,14 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
-    'enderman_xp_farm_endermite',
+    'slime_chunk_farm_lcg', 'enderman_xp_farm_endermite',
     'qc_tree_farm_utf', 'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm',
     'auto_crafter_iron_blocks', 'creeper_trapdoor_farm', 'cactus_auto_farm',
     'beehive_froglight_smelter', 'villager_iron_farm', 'piglin_bartering_farm',
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler',
     'instant_vertical_droppervator', 'shulker_box_unloader_1wide',
     'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
     'dropper_item_elevator', 'chest_boat_4hopper_unloader', 'blue_ice_item_highway', 'minecart_station',
@@ -4680,6 +5048,7 @@ function wireTopbar() {
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
         else if (act === 'export-json') await exportCurrentCircuit('json');
+        else if (act === 'share') await copyShareLink();
         else if (act === 'version-cycle') {
           const sel = $('versionSelect');
           if (sel && sel.options.length) {
@@ -4774,15 +5143,15 @@ function wireTopbar() {
       toast('Blank 7×7 redstone platform ready. Press 1–9 to build, R to rotate.');
       return;
     }
-    openFresh(state.engine.call('get_template', { name: val }));
+    openFresh(state.engine.call('get_template', { name: val }), { templateId: val });
   });
   $('versionSelect').onchange = guard(() => {
     state.version = $('versionSelect').value;
-    const ml = $('mobileVersionLabel');
-    if (ml) ml.textContent = (VERSION_LABELS[state.version] || state.version).replace(/^Java\s+/, '');
+    syncVersionUi();
     if (state.circuit) openCircuit(state.circuit, { resetCamera: false });
     toast(`Using ${VERSION_LABELS[state.version] || state.version} rules`);
   });
+  if ($('btnShareLink')) $('btnShareLink').onclick = guard(copyShareLink);
 
   $('importMenu').addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'open') return;
@@ -5015,8 +5384,8 @@ function wireInspector() {
   });
   $('btnInsertItem').onclick = guard(() => {
     if (!state.selectedPos) return toast('Select a container first.');
-    const item = $('insertItemType').value;
-    const count = Number($('insertItemCount').value || 1);
+    const item = String($('insertItemType').value || 'diamond').trim().toLowerCase().replace(/^minecraft:/, '') || 'diamond';
+    const count = Math.max(1, Math.min(64, Number($('insertItemCount').value || 1) | 0));
     applyTimelineAction({ type: 'insert_item', pos: state.selectedPos, item, count });
     toast(`Inserted ${count} ${item} at ${fmtPos(state.selectedPos)}`);
   });
@@ -5163,10 +5532,20 @@ function wireInspector() {
 
 function wireCamera() {
   let xrayRaf = 0;
+  let lastCutEdited = null;
   const syncXray = () => {
     xrayRaf = 0;
-    const minY = Number($('cutMinY').value);
-    const maxY = Number($('cutMaxY').value);
+    let minY = Number($('cutMinY').value);
+    let maxY = Number($('cutMaxY').value);
+    if (minY > maxY) {
+      if (lastCutEdited === 'cutMinY') {
+        maxY = minY;
+        $('cutMaxY').value = String(maxY);
+      } else {
+        minY = maxY;
+        $('cutMinY').value = String(minY);
+      }
+    }
     const isAllMin = minY === Number($('cutMinY').min);
     const isAllMax = maxY === Number($('cutMaxY').max);
     const opacity = (id) => {
@@ -5185,7 +5564,8 @@ function wireCamera() {
       showSignalLabels: $('chkSignalLabels').checked,
     });
   };
-  const scheduleXray = () => {
+  const scheduleXray = (e) => {
+    if (e?.target?.id === 'cutMinY' || e?.target?.id === 'cutMaxY') lastCutEdited = e.target.id;
     if (!xrayRaf) xrayRaf = requestAnimationFrame(syncXray);
   };
   for (const id of ['cutMinY', 'cutMaxY', 'opSolid', 'opContainer', 'opRedstone']) {
@@ -5329,6 +5709,12 @@ function wireKeyboard() {
     } else if (e.code === 'KeyB') {
       e.preventDefault();
       $('blockMenu').togglePopover();
+    } else if (e.code === 'KeyC') {
+      e.preventDefault();
+      if (!state.renderer?.pickHoveredBlock() && state.selectedPos) {
+        const blk = state.blockByPos.get(posStr(state.selectedPos));
+        if (blk) onPickBlock3D(blk);
+      }
     } else {
       const digit = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
       if (digit) selectSlot(Number(digit[1]) - 1);
@@ -5399,6 +5785,7 @@ async function boot() {
     onAssetsUpdated(() => {
       refreshVisibleIcons();
       updateDynamicUiCounts();
+      populateItemDatalist();
       if (state.selectedPos) updateInspector(state.selectedPos, true);
     });
     const [, engine] = await Promise.all([
@@ -5408,6 +5795,7 @@ async function boot() {
     state.engine = engine;
     refreshVisibleIcons();
     updateDynamicUiCounts();
+    populateItemDatalist();
 
     // Detect optional native bridge non-blocking so initial circuit render is never delayed
     $('backendBadge').hidden = true;
@@ -5430,6 +5818,7 @@ async function boot() {
     }
     $('versionSelect').replaceChildren(...versions.map((v) =>
       h('option', { value: v.version, selected: v.version === state.version }, v.display_name || VERSION_LABELS[v.version] || v.version)));
+    syncVersionUi();
 
     // Populate templates with clean readable Minecraft names (Technical Benchmarks & Contraptions first!)
     const tpls = state.engine.call('list_templates');
@@ -5462,6 +5851,15 @@ async function boot() {
       'xor_gate',
       'xor_bulky',
     ];
+    const storageTransport = [
+      'hopper_minecart_super_smelter',
+      'auto_crafter_honey_recycler',
+      'minecart_unloader_station',
+      'chest_boat_4hopper_unloader',
+      'dropper_item_elevator',
+      'blue_ice_item_highway',
+      'minecart_station',
+    ];
     const worldLogic26 = [
       'creeper_trapdoor_farm',
       'ender_pearl_stasis_chamber',
@@ -5476,34 +5874,81 @@ async function boot() {
       'portal_chunk_loader_rollercoaster',
     ];
     const farms = [
+      'slime_chunk_farm_lcg',
       'enderman_xp_farm_endermite',
       'auto_wool_farm',
       'iron_golem_farm_killchamber',
       'villager_iron_farm',
       'piglin_bartering_farm',
-      'minecart_unloader_station',
-      'chest_boat_4hopper_unloader',
       'bonemeal_bamboo_farm',
-      'dropper_item_elevator',
       'auto_crafter_iron_blocks',
     ];
     const worldLogicList = worldLogic26.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
+    const storageList = storageTransport.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const farmList = farms.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const featuredList = featured.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
-    const grouped = new Set([...worldLogic26, ...farms, ...featured]);
+    const grouped = new Set([...worldLogic26, ...storageTransport, ...farms, ...featured]);
     const otherList = tpls.filter((t) => !grouped.has(t.name)).sort((a, b) => formatTemplateName(a.name).localeCompare(formatTemplateName(b.name)));
-    $('templateSelect').replaceChildren(
+    const optGroups = [
       h('optgroup', { label: 'Featured Contraptions & Slimestone' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
+      ...(storageList.length ? [h('optgroup', { label: 'Storage & Transport' }, ...storageList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name))))] : []),
       h('optgroup', { label: 'World Logic & Latest 26.1' }, ...worldLogicList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Farms & Entities' }, ...farmList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Create' }, h('option', { value: '__blank__' }, TEMPLATE_LABELS.__blank__)),
       h('optgroup', { label: 'Logic Gates & Primitives' }, ...otherList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
-    );
+    ];
+    $('templateSelect').replaceChildren(...optGroups);
 
-    // Open the flagship multi-block Minecraft 2x2 Piston Gatehouse (or xor_gate fallback)
-    const initialTpl = tpls.some((t) => t.name === 'minecraft_piston_door') ? 'minecraft_piston_door' : 'xor_gate';
-    $('templateSelect').value = initialTpl;
-    openFresh(state.engine.call('get_template', { name: initialTpl }));
+    // Hydrate shareable URL permalink (#c=<deflate-raw-base64url> or ?tpl=<id>&v=<ver>) if present!
+    const urlParams = new URLSearchParams(window.location.search);
+    const reqVer = urlParams.get('v');
+    if (reqVer && versions.some((v) => v.version === reqVer)) {
+      state.version = reqVer;
+      syncVersionUi();
+    }
+    const rawHash = window.location.hash || '';
+    const hashMatch = /^#c=([A-Za-z0-9_:-]+)$/.exec(rawHash);
+    let hydrated = false;
+    if (hashMatch) {
+      try {
+        const decoded = await decompressCircuitFromHash(hashMatch[1]);
+        const sharedCirc = decoded?.c || decoded;
+        if (sharedCirc && Array.isArray(sharedCirc.blocks)) {
+          if (decoded?.v && versions.some((v) => v.version === decoded.v)) {
+            state.version = decoded.v;
+            syncVersionUi();
+          }
+          openFresh(sharedCirc, { templateId: null });
+          const sel = $('templateSelect');
+          sel.querySelector('option[value=""]')?.remove();
+          sel.prepend(h('option', { value: '', hidden: true }, formatTemplateName(sharedCirc.name || 'shared_circuit')));
+          sel.value = '';
+          toast(`Loaded shared link (${plural(sharedCirc.blocks.length, 'block')})`, 3400);
+          hydrated = true;
+        }
+      } catch (shareErr) {
+        console.warn('Could not decode shared URL hash:', shareErr);
+        toast('Could not decode shared link — loading default template', 3600);
+      }
+    }
+    if (!hydrated) {
+      const reqTpl = urlParams.get('tpl');
+      if (reqTpl === '__blank__') {
+        $('templateSelect').value = '__blank__';
+        $('templateSelect').dispatchEvent(new Event('change'));
+        hydrated = true;
+      } else if (reqTpl && tpls.some((t) => t.name === reqTpl)) {
+        $('templateSelect').value = reqTpl;
+        openFresh(state.engine.call('get_template', { name: reqTpl }), { templateId: reqTpl });
+        hydrated = true;
+      }
+    }
+    if (!hydrated) {
+      // Open the flagship multi-block Minecraft 2x2 Piston Gatehouse (or xor_gate fallback)
+      const initialTpl = tpls.some((t) => t.name === 'minecraft_piston_door') ? 'minecraft_piston_door' : 'xor_gate';
+      $('templateSelect').value = initialTpl;
+      openFresh(state.engine.call('get_template', { name: initialTpl }), { templateId: initialTpl });
+    }
   } catch (err) {
     $('backendBadge').hidden = false;
     setStatus('backendBadge', 'Engine load failed', 'fail');

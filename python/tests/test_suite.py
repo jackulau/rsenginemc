@@ -251,10 +251,22 @@ class TestRedstoneForge(unittest.TestCase):
         versions = self.engine.list_versions()
         self.assertEqual(len(versions), 12)
 
-        # NOT gate verified across ALL 8 Minecraft versions (Beta 1.7.3 -> Java 1.21 Exp + Bedrock 1.21)!
+        # NOT gate with Redstone Lamp fails Beta 1.7.3 (added in Java 1.2.1) & passes Java 1.5..26.1 + Bedrock;
+        # replacing the Lamp output with Dust passes ALL 12 versions including Beta 1.7.3!
         not_g = self.engine.get_template("not_gate")
         cv = self.engine.verify_cross_version(not_g, spec="Y = !A")
-        self.assertTrue(cv["all_verified"], cv)
+        by_ver_not = {e["version"]: e for e in cv["entries"]}
+        self.assertFalse(by_ver_not["java_beta_1_7"]["verified"], cv)
+        self.assertTrue(all(e["verified"] for e in cv["entries"] if e["version"] != "java_beta_1_7"), cv)
+
+        beta_not = json.loads(json.dumps(not_g))
+        for blk in beta_not["blocks"]:
+            if blk.get("type") == "lamp":
+                blk["type"] = "dust"
+                blk.pop("lit", None)
+                blk["power"] = 0
+        cv_beta = self.engine.verify_cross_version(beta_not, spec="Y = !A")
+        self.assertTrue(cv_beta["all_verified"], cv_beta)
 
         # XOR gate fails Beta 1.7.3 (no comparators!) but passes Java 1.5..1.21 & Bedrock 1.21!
         xor_g = self.engine.get_template("xor_gate")
@@ -2918,6 +2930,552 @@ result = {
             )
             self.assertIn("best_circuit", cl_cli)
             self.assertTrue(Path(cl_nbt).exists() and Path(cl_svg).exists())
+
+    def test_30_wave9_lossless_schem_circuit_ns_dsl_and_cli(self) -> None:
+        import contextlib
+        import io
+        from rsforge import cli as rs_cli
+        from rsforge.export import export_mcfunction, export_sponge_schem, to_minecraft_blockstate
+        from rsforge.schematics import (
+            _tile_entity_id_for_block,
+            from_minecraft_blockstate,
+            inspect_schematic,
+            load_litematic,
+            load_schem,
+            load_structure_nbt,
+            read_nbt_bytes,
+            save_litematic,
+            save_structure_nbt,
+        )
+        from rsforge.visualizer import render_slice_ascii
+
+        # 1. _tile_entity_id_for_block: all 17 shulker box variants -> minecraft:shulker_box + all direct-typed containers
+        shulker_colors = [
+            "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+        ]
+        self.assertEqual(_tile_entity_id_for_block({"type": "shulker_box"}), "minecraft:shulker_box")
+        self.assertEqual(_tile_entity_id_for_block({"type": "container", "kind": "shulker_box"}), "minecraft:shulker_box")
+        for col in shulker_colors:
+            self.assertEqual(
+                _tile_entity_id_for_block({"type": f"{col}_shulker_box"}),
+                "minecraft:shulker_box",
+                col,
+            )
+            self.assertEqual(
+                _tile_entity_id_for_block({"type": "container", "kind": "shulker_box", "color": col, "_mc_id": f"{col}_shulker_box"}),
+                "minecraft:shulker_box",
+                col,
+            )
+
+        direct_te_cases = {
+            "chest": "minecraft:chest",
+            "trapped_chest": "minecraft:trapped_chest",
+            "furnace": "minecraft:furnace",
+            "blast_furnace": "minecraft:blast_furnace",
+            "smoker": "minecraft:smoker",
+            "crafter": "minecraft:crafter",
+            "shulker_box": "minecraft:shulker_box",
+            "shelf": "minecraft:shelf",
+            "copper_chest": "minecraft:copper_chest",
+            "hopper": "minecraft:hopper",
+            "dropper": "minecraft:dropper",
+            "dispenser": "minecraft:dispenser",
+            "barrel": "minecraft:barrel",
+            "lectern": "minecraft:lectern",
+            "chiseled_bookshelf": "minecraft:chiseled_bookshelf",
+            "jukebox": "minecraft:jukebox",
+            "decorated_pot": "minecraft:decorated_pot",
+            "beehive": "minecraft:beehive",
+            "bee_nest": "minecraft:beehive",
+            "brewing_stand": "minecraft:brewing_stand",
+        }
+        for btype, expected_te in direct_te_cases.items():
+            self.assertEqual(_tile_entity_id_for_block({"type": btype}), expected_te, btype)
+
+        # 2. Blockstate fidelity fixes: lava_cauldron, powder_snow_cauldron, floor/ceiling lever & button facing
+        lc = from_minecraft_blockstate("minecraft:lava_cauldron", {})
+        psc = from_minecraft_blockstate("minecraft:powder_snow_cauldron", {"level": "2"})
+        self.assertIsNotNone(lc)
+        self.assertEqual(lc["signal"], 3)
+        self.assertEqual(lc["_mc_id"], "lava_cauldron")
+        self.assertEqual(to_minecraft_blockstate(lc), "minecraft:lava_cauldron")
+        self.assertEqual(to_minecraft_blockstate({"type": "lava_cauldron"}), "minecraft:lava_cauldron")
+        self.assertIsNotNone(psc)
+        self.assertEqual(psc["signal"], 2)
+        self.assertEqual(psc["_mc_id"], "powder_snow_cauldron")
+        self.assertEqual(to_minecraft_blockstate(psc), "minecraft:powder_snow_cauldron[level=2]")
+        self.assertEqual(to_minecraft_blockstate({"type": "powder_snow_cauldron", "level": 3}), "minecraft:powder_snow_cauldron[level=3]")
+
+        lev_floor = from_minecraft_blockstate("minecraft:lever", {"face": "floor", "facing": "east", "powered": "true"})
+        btn_ceil = from_minecraft_blockstate("minecraft:oak_button", {"face": "ceiling", "facing": "south", "powered": "false"})
+        self.assertEqual(to_minecraft_blockstate(lev_floor), "minecraft:lever[face=floor,facing=east,powered=true]")
+        self.assertEqual(to_minecraft_blockstate(btn_ceil), "minecraft:oak_button[face=ceiling,facing=south,powered=false]")
+
+        # 3. Lossless round-trip across .schem v2, .schem v3, .litematic & .nbt
+        #    (dyed Shulker Box TE id=="minecraft:shulker_box", Lectern signal=11 Book/Page,
+        #     Crafter disabled_slots, direct-typed blast_furnace/trapped_chest, shorthand items, Entities)
+        w9_circuit: dict = {
+            "name": "wave9_lossless",
+            "version": "java_1_21_4",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "smooth_stone"},
+                {"pos": [1, 0, 0], "type": "smooth_stone"},
+                {"pos": [2, 0, 0], "type": "smooth_stone"},
+                {"pos": [3, 0, 0], "type": "smooth_stone"},
+                {"pos": [4, 0, 0], "type": "smooth_stone"},
+                {"pos": [5, 0, 0], "type": "smooth_stone"},
+                {"pos": [6, 0, 0], "type": "smooth_stone"},
+                {"pos": [7, 0, 0], "type": "smooth_stone"},
+                {"pos": [0, 1, 0], "type": "container", "kind": "shulker_box", "color": "red", "_mc_id": "red_shulker_box", "signal": 0, "props": {"facing": "up"}},
+                {"pos": [1, 1, 0], "type": "container", "kind": "lectern", "signal": 11, "props": {"facing": "east", "has_book": "true", "powered": "false"}},
+                {"pos": [2, 1, 0], "type": "container", "kind": "crafter", "signal": 0, "locked_slots": [0, 2, 8], "props": {"orientation": "north_up", "triggered": "false"}},
+                {"pos": [3, 1, 0], "type": "blast_furnace", "props": {"facing": "south", "lit": "true"}},
+                {"pos": [4, 1, 0], "type": "trapped_chest", "props": {"facing": "west", "type": "single"}},
+                {"pos": [5, 1, 0], "type": "hopper", "facing": "down", "items": 17},
+                {"pos": [6, 1, 0], "type": "lava_cauldron"},
+                {"pos": [7, 1, 0], "type": "powder_snow_cauldron", "level": 2},
+            ],
+            "inventories": [
+                {"pos": [0, 1, 0], "size": 27, "is_shulker": True, "slots": [{"slot": 0, "item": "diamond", "count": 9, "max_stack": 64}]},
+                {"pos": [2, 1, 0], "size": 9, "locked_slots": (1 << 0) | (1 << 2) | (1 << 8), "slots": [{"slot": 1, "item": "iron_ingot", "count": 3, "max_stack": 64}]},
+                {"pos": [3, 1, 0], "size": 3, "slots": [{"slot": 0, "item": "raw_iron", "count": 12, "max_stack": 64}]},
+                {"pos": [4, 1, 0], "size": 27, "slots": [{"slot": 0, "item": "emerald", "count": 5, "max_stack": 64}]},
+            ],
+            "entities": [
+                {"type": "hopper_minecart", "pos": [1.5, 2.1, 0.5], "vel": [0.15, 0.0, 0.0], "axis": "east_west", "items": [{"item": "gold_ingot", "count": 6}]},
+                {"type": "item", "pos": [3.5, 2.2, 0.5], "vel": [0.0, -0.04, 0.0], "item": "redstone", "count": 8},
+            ],
+            "inputs": [],
+            "outputs": [],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            schem2_p = Path(td) / "w9_v2.schem"
+            schem3_p = Path(td) / "w9_v3.schem"
+            lite_p = Path(td) / "w9.litematic"
+            nbt_p = Path(td) / "w9.nbt"
+            json_p = Path(td) / "w9.json"
+            export_sponge_schem(w9_circuit, schem2_p, version=2)
+            export_sponge_schem(w9_circuit, schem3_p, version=3)
+            save_litematic(w9_circuit, lite_p)
+            save_structure_nbt(w9_circuit, nbt_p)
+            json_p.write_text(json.dumps(w9_circuit), encoding="utf-8")
+
+            # Verify raw NBT DataVersion=4189 & exact BlockEntity IDs in Sponge v2 & v3
+            _, raw_v2 = read_nbt_bytes(schem2_p.read_bytes())
+            self.assertEqual(raw_v2["Version"], 2)
+            self.assertEqual(raw_v2["DataVersion"], 4189)
+            be_v2_by_pos = {tuple(be["Pos"]): be for be in raw_v2["BlockEntities"]}
+            self.assertEqual(be_v2_by_pos[(0, 1, 0)]["Id"], "minecraft:shulker_box")
+            self.assertEqual(be_v2_by_pos[(0, 1, 0)]["id"], "minecraft:shulker_box")
+            self.assertEqual(be_v2_by_pos[(1, 1, 0)]["Id"], "minecraft:lectern")
+            self.assertEqual(be_v2_by_pos[(1, 1, 0)]["Page"], 10)
+            self.assertIn("Book", be_v2_by_pos[(1, 1, 0)])
+            self.assertEqual(be_v2_by_pos[(2, 1, 0)]["Id"], "minecraft:crafter")
+            self.assertEqual(be_v2_by_pos[(2, 1, 0)]["disabled_slots"], [0, 2, 8])
+            self.assertEqual(be_v2_by_pos[(3, 1, 0)]["Id"], "minecraft:blast_furnace")
+            self.assertEqual(be_v2_by_pos[(4, 1, 0)]["Id"], "minecraft:trapped_chest")
+            self.assertEqual(be_v2_by_pos[(5, 1, 0)]["Id"], "minecraft:hopper")
+            self.assertEqual(len(raw_v2["Entities"]), 2)
+
+            _, raw_v3_wrap = read_nbt_bytes(schem3_p.read_bytes())
+            raw_v3 = raw_v3_wrap["Schematic"]
+            self.assertEqual(raw_v3["Version"], 3)
+            self.assertEqual(raw_v3["DataVersion"], 4189)
+            be_v3_by_pos = {tuple(be["Pos"]): be for be in raw_v3["Blocks"]["BlockEntities"]}
+            self.assertEqual(be_v3_by_pos[(0, 1, 0)]["Id"], "minecraft:shulker_box")
+            self.assertEqual(be_v3_by_pos[(1, 1, 0)]["Data"]["Page"], 10)
+            self.assertEqual(be_v3_by_pos[(2, 1, 0)]["Data"]["disabled_slots"], [0, 2, 8])
+            self.assertEqual(len(raw_v3["Entities"]), 2)
+
+            # Verify lossless reload across all 4 binary formats!
+            for label, reloaded in (
+                ("schem_v2", load_schem(schem2_p)),
+                ("schem_v3", load_schem(schem3_p)),
+                ("litematic", load_litematic(lite_p)),
+                ("structure_nbt", load_structure_nbt(nbt_p)),
+            ):
+                bmap = {tuple(b["pos"]): b for b in reloaded["blocks"]}
+                inv_map = {tuple(iv["pos"]): iv for iv in reloaded.get("inventories", [])}
+                self.assertEqual(bmap[(0, 1, 0)]["color"], "red", label)
+                self.assertEqual(inv_map[(0, 1, 0)]["slots"][0]["item"], "diamond", label)
+                self.assertEqual(inv_map[(0, 1, 0)]["slots"][0]["count"], 9, label)
+                self.assertEqual(bmap[(1, 1, 0)]["signal"], 11, label)  # Lectern signal=11 lossless!
+                self.assertEqual(bmap[(2, 1, 0)]["locked_slots"], [0, 2, 8], label)
+                self.assertEqual(inv_map[(2, 1, 0)]["locked_slots"], (1 << 0) | (1 << 2) | (1 << 8), label)
+                self.assertEqual(bmap[(3, 1, 0)]["_mc_id"], "blast_furnace", label)
+                self.assertEqual(inv_map[(3, 1, 0)]["slots"][0]["item"], "raw_iron", label)
+                self.assertEqual(bmap[(4, 1, 0)]["kind"], "trapped_chest", label)
+                self.assertEqual(inv_map[(4, 1, 0)]["slots"][0]["item"], "emerald", label)
+                # Shorthand hopper items=17 synthesized & reloaded losslessly!
+                self.assertEqual(bmap[(5, 1, 0)]["items"], 17, label)
+                self.assertEqual(inv_map[(5, 1, 0)]["slots"][0]["count"], 17, label)
+                # Cauldrons
+                self.assertEqual(bmap[(6, 1, 0)]["_mc_id"], "lava_cauldron", label)
+                self.assertEqual(bmap[(6, 1, 0)]["signal"], 3, label)
+                self.assertEqual(bmap[(7, 1, 0)]["_mc_id"], "powder_snow_cauldron", label)
+                self.assertEqual(bmap[(7, 1, 0)]["signal"], 2, label)
+                # Entities
+                self.assertEqual(len(reloaded.get("entities", [])), 2, label)
+                ent_by_t = {e["type"]: e for e in reloaded["entities"]}
+                self.assertEqual(ent_by_t["hopper_minecart"]["items"][0]["count"], 6, label)
+                self.assertEqual(ent_by_t["item"]["item"], "redstone", label)
+                self.assertEqual(ent_by_t["item"]["count"], 8, label)
+
+            # Verify Crafter with props["disabled_slots"] alone (no explicit inventories entry!) & Lectern live Rust comparator signal
+            cr_lec_c = (
+                CircuitBuilder("cr_lec_sim")
+                .floor(0, 0, 4, 2)
+                .lectern(0, 1, 0, signal=11, facing="east")
+                .comparator(1, 1, 0, facing="east")
+                .output_dust("LEC_OUT", 2, 1, 0, analog=True)
+                .set(0, 1, 2, {"type": "container", "kind": "crafter", "props": {"orientation": "north_up", "disabled_slots": [1, 3, 5, 7]}})
+                .comparator(1, 1, 2, facing="east")
+                .output_dust("CR_OUT", 2, 1, 2, analog=True)
+                .to_dict()
+            )
+            self.assertNotIn("disabled_slots", to_minecraft_blockstate(cr_lec_c["blocks"][-1]))
+            cl_p = Path(td) / "cr_lec_v3.schem"
+            export_sponge_schem(cr_lec_c, cl_p, version=3)
+            reloaded_cl = load_schem(cl_p)
+            reloaded_cl["outputs"] = cr_lec_c["outputs"]
+            sim_cl = self.engine.simulate(reloaded_cl, ticks=8, version="java_1_21_4")
+            self.assertEqual(sim_cl["outputs"]["LEC_OUT"], 11)
+            self.assertEqual(sim_cl["outputs"]["CR_OUT"], 4)
+
+            # Verify mcfunction include_nbt=False (default) vs include_nbt=True
+            mcf_plain = export_mcfunction(w9_circuit)
+            mcf_nbt = export_mcfunction(w9_circuit, include_nbt=True)
+            self.assertNotIn("summon ", mcf_plain)
+            self.assertNotIn("Items:[", mcf_plain)
+            self.assertIn("Items:[", mcf_nbt)
+            self.assertIn("disabled_slots:[I;0,2,8]", mcf_nbt)
+            self.assertIn("Page:10", mcf_nbt)
+            self.assertIn("summon minecraft:hopper_minecart", mcf_nbt)
+            self.assertIn("summon minecraft:item", mcf_nbt)
+
+            # Verify inspect_schematic across all 5 file types (fast summary, no raw blocks list!)
+            for p_file, exp_fmt in (
+                (schem2_p, "schem_v2"),
+                (schem3_p, "schem_v3"),
+                (lite_p, "litematic"),
+                (nbt_p, "structure_nbt"),
+                (json_p, "json"),
+            ):
+                info = inspect_schematic(p_file)
+                self.assertEqual(info["format"], exp_fmt, p_file)
+                self.assertNotIn("blocks", info)
+                self.assertGreaterEqual(info["block_count"], 16)
+                self.assertEqual(info["entity_count"], 2, exp_fmt)
+                if exp_fmt != "json":
+                    self.assertEqual(info["data_version"], 4189, exp_fmt)
+                    self.assertEqual(info["tile_entities"].get("minecraft:shulker_box"), 1, exp_fmt)
+
+            # 4. CircuitBuilder DSL ergonomics & default java_1_21_4
+            b_def = CircuitBuilder("dsl_wave9")
+            self.assertEqual(b_def.version, "java_1_21_4")
+            b_dsl = (
+                CircuitBuilder("dsl_fluent")
+                .floor(0, 0, 10, 2)
+                .barrel(0, 1, 0, facing="east", items=[{"slot": 0, "item": "iron_ingot", "count": 12}])
+                .furnace(1, 1, 0, facing="south", items=[{"slot": 0, "item": "coal", "count": 4}])
+                .blast_furnace(2, 1, 0, facing="west", lit=True)
+                .smoker(3, 1, 0, facing="north")
+                .shulker_box(4, 1, 0, color="cyan", facing="up", items=[{"slot": 0, "item": "diamond", "count": 3}])
+                .lectern(5, 1, 0, signal=11, facing="east")
+                .composter(6, 1, 0, level=5)
+                .cauldron(7, 1, 0, contents="lava")
+                .cauldron(8, 1, 0, level=2, contents="powder_snow")
+                .stairs(9, 1, 0, material="oak", facing="east", half="top", waterlogged=True)
+                .slab(10, 1, 0, material="stone_brick", half="top", waterlogged=True)
+                .wall(0, 1, 1, material="cobblestone", north="low")
+                .fence(1, 1, 1, material="spruce", east=True)
+                .door(2, 1, 1, material="iron", facing="south", open=True)
+                .fence_gate(3, 1, 1, material="oak", facing="west", open=True)
+                .scaffolding(4, 1, 1, distance=1, bottom=True)
+                .end_rod(5, 1, 1, facing="east")
+                .lightning_rod(6, 1, 1, facing="up", waterlogged=True)
+                .trapdoor(7, 1, 1, open=True, waterlogged=True, facing="west", half="top", wood="spruce")
+                .trapdoor(8, 1, 1, True, False)  # backward-compatible positional call!
+                .hopper(9, 1, 1, facing="down", items=[{"slot": 0, "item": "diamond", "count": 41}])
+                .dropper(10, 1, 1, facing="north", items=[{"slot": 0, "item": "stone", "count": 16}])
+                .dispenser(0, 1, 2, facing="east", items=[{"slot": 0, "item": "arrow", "count": 32}])
+                .item_frame((1.5, 2.5, 2.5), facing="north", item="compass", rotation=4, glow=True)
+            )
+            dsl_dict = b_dsl.to_dict()
+            dsl_bmap = {tuple(b["pos"]): b for b in dsl_dict["blocks"]}
+            dsl_imap = {tuple(iv["pos"]): iv for iv in dsl_dict["inventories"]}
+            self.assertEqual(dsl_bmap[(2, 1, 0)]["_mc_id"], "blast_furnace")
+            self.assertEqual(dsl_bmap[(4, 1, 0)]["color"], "cyan")
+            self.assertTrue(dsl_imap[(4, 1, 0)]["is_shulker"])
+            self.assertEqual(dsl_bmap[(5, 1, 0)]["signal"], 11)
+            self.assertEqual(dsl_bmap[(7, 1, 0)]["_mc_id"], "lava_cauldron")
+            self.assertEqual(dsl_bmap[(8, 1, 0)]["_mc_id"], "powder_snow_cauldron")
+            self.assertEqual(dsl_bmap[(7, 1, 1)]["_mc_id"], "spruce_trapdoor")
+            self.assertEqual(dsl_bmap[(7, 1, 1)]["props"]["half"], "top")
+            self.assertEqual(dsl_bmap[(7, 1, 1)]["props"]["facing"], "west")
+            self.assertEqual(dsl_imap[(9, 1, 1)]["size"], 5)
+            self.assertEqual(dsl_imap[(9, 1, 1)]["slots"][0]["count"], 41)
+            self.assertEqual(dsl_imap[(10, 1, 1)]["size"], 9)
+            self.assertEqual(dsl_imap[(0, 1, 2)]["size"], 9)
+            self.assertEqual(dsl_dict["entities"][0]["type"], "glow_item_frame")
+            self.assertEqual(dsl_dict["entities"][0]["rotation"], 4)
+
+            # CircuitBuilder.from_dict normalizes BOTH per-block waterlogged=True and top-level waterlogged
+            mixed_wl = {
+                "name": "wl_norm",
+                "blocks": [
+                    {"pos": [0, 1, 0], "type": "trapdoor", "open": False, "waterlogged": True},
+                    {"pos": [1, 1, 0], "type": "top_slab"},
+                ],
+                "waterlogged": [[1, 1, 0]],
+            }
+            rebuilt_wl = CircuitBuilder.from_dict(mixed_wl).to_dict()
+            self.assertEqual(rebuilt_wl["waterlogged"], [[0, 1, 0], [1, 1, 0]])
+            self.assertNotIn("waterlogged", rebuilt_wl["blocks"][0])
+
+            # Fluent rotate_y + mirror + translate on CircuitBuilder
+            rot_b = (
+                CircuitBuilder("rot_test")
+                .repeater(2, 1, 0, facing="east", delay=2, auto_support=False)
+                .rotate_y(90)
+                .translate(1, 0, 1)
+            )
+            rb_dict = rot_b.to_dict()
+            self.assertEqual(rb_dict["blocks"][0]["pos"], [1, 1, 3])
+            self.assertEqual(rb_dict["blocks"][0]["facing"], "south")
+
+            # 5. Code-Mode MCP Helpers: rs.circuit.*, rs.world.spawn_proof, rs.io.inspect / rs.schematics.inspect, recovery hints
+            srv = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                # Catalog & describe registration
+                srch = srv.call_tool("search", {"namespace": "circuit"})
+                self.assertEqual(srch["count"], 4, srch)
+                for mname in ("circuit", "circuit.patch_blocks", "circuit.lint", "circuit.transform", "circuit.stats", "world.spawn_proof", "io.inspect", "schematics.inspect"):
+                    d_info = srv.call_tool("describe", {"name": mname})
+                    self.assertIn("summary", d_info, mname)
+
+                # Execute pipeline exercising rs.circuit.*, rs.world.spawn_proof, rs.io.inspect, rs.schematics.inspect
+                xor = self.engine.get_template("xor_gate")
+                srv.circuits["w9_xor"] = xor
+
+                exec_res = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 301,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": (
+                                    f"insp_io = rs.io.inspect({str(schem3_p)!r})\n"
+                                    f"insp_sch = rs.schematics.inspect({str(lite_p)!r})\n"
+                                    "st = rs.circuit.stats('w9_xor')\n"
+                                    "pt = rs.circuit.patch_blocks('w9_xor', [{'pos': [9, 1, 9], 'type': 'glass'}], save_as='w9_xor_patched')\n"
+                                    "xf = rs.circuit.transform('w9_xor', rotate_y=90, translate=(3, 0, 2), save_as='w9_xor_rot')\n"
+                                    "vt_rot = rs.verify.truth_table('w9_xor_rot', 'Y = A ^ B')\n"
+                                    "dark = Circuit('w9_dark', version='java_1_21_4').set_environment(time_of_day=18000)\n"
+                                    "dark.fill_box((0, 0, 0), (4, 0, 4), 'stone').fill_box((0, 4, 0), (4, 4, 4), 'stone')\n"
+                                    "sp = rs.world.spawn_proof(dark, steps=140, save_as='w9_lit')\n"
+                                    "result = {\n"
+                                    "    'insp_v3': insp_io['format'],\n"
+                                    "    'insp_lite': insp_sch['format'],\n"
+                                    "    'stats_blocks': st['block_count'],\n"
+                                    "    'stats_vol': st['volume'],\n"
+                                    "    'patch_added': pt['counts']['added'],\n"
+                                    "    'rot_verified': vt_rot['verified'],\n"
+                                    "    'sp_before': sp['before']['total_spawnable_cells'],\n"
+                                    "    'sp_after': sp['after']['total_spawnable_cells'],\n"
+                                    "    'sp_proof': sp['is_spawn_proof'],\n"
+                                    "    'sp_diff': sp['diff']['counts'],\n"
+                                    "}\n"
+                                )
+                            },
+                        },
+                    }
+                )
+                self.assertFalse(exec_res["result"]["isError"], exec_res)
+                er = exec_res["result"]["structuredContent"]["result"]
+                self.assertEqual(er["insp_v3"], "schem_v3")
+                self.assertEqual(er["insp_lite"], "litematic")
+                self.assertEqual(er["stats_blocks"], len(xor["blocks"]))
+                self.assertGreater(er["stats_vol"], 0)
+                self.assertEqual(er["patch_added"], 1)
+                self.assertIn("w9_xor_patched", srv.circuits)
+                self.assertTrue(er["rot_verified"], "90-degree rotated XOR gate must remain formally verified!")
+                self.assertGreater(er["sp_before"], 0)
+                self.assertEqual(er["sp_after"], 0)
+                self.assertTrue(er["sp_proof"])
+                self.assertIn("w9_lit", srv.circuits)
+
+                # rs.circuit.transform full fidelity: 90° rotation + mirror + translate on props, rails, crafter, waterlogged, entity pos/vel
+                geo_c = (
+                    CircuitBuilder("geo_full")
+                    .repeater(2, 1, 0, facing="east", delay=2, auto_support=False)
+                    .torch(3, 1, 0, attached="west")
+                    .rail(4, 1, 0, kind="powered", axis="east_west", auto_support=False, waterlogged=True)
+                    .set(5, 1, 0, {"type": "container", "kind": "crafter", "props": {"orientation": "north_up"}})
+                    .set(6, 1, 0, {"type": "oak_log", "props": {"axis": "x"}})
+                    .set_inventory(5, 1, 0, [{"slot": 0, "item": "iron_ingot", "count": 2}])
+                    .input_port("IN", 2, 1, 0)
+                    .add_entity("minecart", (2.5, 1.1, 0.5), vel=(0.5, 0.0, 0.0), axis="east_west")
+                    .to_dict()
+                )
+                xf_full = srv._rs_api.circuit.transform(geo_c, rotate_y=90, mirror="x", translate=(10, 2, 5))
+                tc_xf = xf_full["circuit"]
+                xbm = {tuple(b["pos"]): b for b in tc_xf["blocks"]}
+                # (2,1,0) -> rot90: (0,1,2) -> mirror x: (0,1,2) -> translate (10,2,5): (10,3,7); east->south->south
+                self.assertEqual(xbm[(10, 3, 7)]["facing"], "south")
+                # (3,1,0) -> rot90: (0,1,3) -> mirror x: (0,1,3) -> translate: (10,3,8); west->north->north
+                self.assertEqual(xbm[(10, 3, 8)]["attached"], "north")
+                # rail (4,1,0) -> (10,3,9); east_west -> north_south; waterlogged preserved!
+                self.assertEqual(xbm[(10, 3, 9)]["axis"], "north_south")
+                self.assertEqual(tc_xf["waterlogged"], [[10, 3, 9]])
+                # crafter (5,1,0) -> (10,3,10); north_up -> rot90 east_up -> mirror x west_up
+                self.assertEqual(xbm[(10, 3, 10)]["props"]["orientation"], "west_up")
+                self.assertEqual(tc_xf["inventories"][0]["pos"], [10, 3, 10])
+                # oak_log (6,1,0) -> (10,3,11); axis x -> z
+                self.assertEqual(xbm[(10, 3, 11)]["props"]["axis"], "z")
+                # port & entity pos/vel
+                self.assertEqual(tc_xf["inputs"][0]["pos"], [10, 3, 7])
+                # entity pos (2.5, 1.1, 0.5) -> rot90 (0.5, 1.1, 2.5) -> mirror x (0.5, 1.1, 2.5) -> +(10,2,5) = (10.5, 3.1, 7.5)
+                self.assertEqual(tc_xf["entities"][0]["pos"], [10.5, 3.1, 7.5])
+                # entity vel (0.5, 0, 0) -> rot90 (0, 0, 0.5) -> mirror x (0, 0, 0.5)
+                self.assertEqual(tc_xf["entities"][0]["vel"], [0.0, 0.0, 0.5])
+
+                # rs.circuit.lint: disconnected ports, fluid/waterlog leak, QC, 1-tick spit, honey, version-gated block
+                lint_bad = (
+                    CircuitBuilder("lint_kitchen_sink", version="java_1_21_4")
+                    .floor(0, 0, 5, 2)
+                    .sticky_piston(1, 1, 1, facing="east")
+                    .observer(1, 2, 1, facing="down")  # QC + 1-tick spit!
+                    .honey(2, 1, 1)
+                    .shelf((3, 1, 1))  # version-gated in java_1_21_4 (requires java_26_1)!
+                    .water(4, 1, 1)
+                    .dust(5, 1, 1)  # washaway risk adjacent to water!
+                    .input_port("MISSING_PORT", 9, 9, 9)
+                    .to_dict()
+                )
+                lint_rep = srv._rs_api.circuit.lint(lint_bad, version="java_1_21_4")
+                self.assertFalse(lint_rep["valid"])
+                self.assertGreaterEqual(len(lint_rep["disconnected_ports"]), 1)
+                self.assertGreaterEqual(len(lint_rep["fluid_risks"]), 1)
+                port_codes = {w["code"] for w in lint_rep["portability_warnings"]}
+                self.assertIn("java_qc_dependency", port_codes)
+                self.assertIn("java_sticky_piston_spit", port_codes)
+                self.assertIn("honey_conductor_parity", port_codes)
+                self.assertIn("version_gated_block", port_codes)
+
+                # Expanded _format_recovery_hint: FileNotFoundError, invalid version (all 12 profiles + closest), invalid DSL facing/block
+                err_fnf = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 302,
+                        "method": "tools/call",
+                        "params": {"name": "execute", "arguments": {"code": f"rs.io.inspect({str(Path(td) / 'missing_w9.litematic')!r})"}},
+                    }
+                )
+                self.assertTrue(err_fnf["result"]["isError"])
+                sc_fnf = err_fnf["result"]["structuredContent"]
+                self.assertIn("File not found", sc_fnf["hint"])
+                self.assertTrue(len(sc_fnf.get("suggestions", [])) >= 1)
+
+                err_ver = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 303,
+                        "method": "tools/call",
+                        "params": {"name": "execute", "arguments": {"code": "rs.sim.run('w9_xor', version='java_1_21_99')"}},
+                    }
+                )
+                self.assertTrue(err_ver["result"]["isError"])
+                sc_ver = err_ver["result"]["structuredContent"]
+                self.assertIn("java_1_21_4", sc_ver["suggestions"])
+                self.assertIn("bedrock_1_21", sc_ver["hint"])
+                self.assertIn("java_26_1", sc_ver["hint"])
+
+                err_fac = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 304,
+                        "method": "tools/call",
+                        "params": {"name": "execute", "arguments": {"code": "Circuit('bad').repeater(0, 1, 0, facing='easst')"}},
+                    }
+                )
+                self.assertTrue(err_fac["result"]["isError"])
+                sc_fac = err_fac["result"]["structuredContent"]
+                self.assertIn("east", sc_fac["suggestions"])
+                self.assertIn("north", sc_fac["hint"])
+
+                err_blk = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 305,
+                        "method": "tools/call",
+                        "params": {"name": "execute", "arguments": {"code": "Circuit('bad').block(0, 1, 0, 'redstone block!')"}},
+                    }
+                )
+                self.assertTrue(err_blk["result"]["isError"])
+                self.assertIn("snake_case", err_blk["result"]["structuredContent"]["hint"])
+            finally:
+                srv.close()
+
+            # 6. client.py parity kwargs: sim_open(world_time, environment) & verify_physics(world_seed, environment)
+            dl_c = (
+                CircuitBuilder("dl_open_test")
+                .floor(0, 0, 2, 0)
+                .daylight_detector(0, 1, 0, inverted=True)
+                .dust(1, 1, 0)
+                .output_lamp("NIGHT", 2, 1, 0)
+                .to_dict()
+            )
+            sess = self.engine.sim_open(dl_c, settle_ticks=6, world_time=18000, environment={"time_of_day": 18000})
+            try:
+                self.assertEqual(sess["outputs"]["NIGHT"], 1)
+            finally:
+                self.engine.sim_close(sess["session_id"])
+
+            vp = self.engine.verify_physics(
+                dl_c,
+                assertions=[],
+                total_ticks=6,
+                version="java_1_21_4",
+                world_seed=12345,
+                environment={"time_of_day": 6000},
+            )
+            self.assertTrue(vp["verified"])
+
+            # 7. CLI Wave 9 subcommands: lint & inspect-schematic
+            def _run_cli(argv: list[str]) -> str:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rs_cli.main(argv)
+                return buf.getvalue()
+
+            lint_cli = json.loads(_run_cli(["lint", "sticky_piston_tff", "--version", "java_1_21_4", "--json"]))
+            self.assertEqual(lint_cli["version"], "java_1_21_4")
+            self.assertIn("summary", lint_cli)
+            lint_cli_txt = _run_cli(["lint", "xor_gate"])
+            self.assertIn("Lint [xor_gate]", lint_cli_txt)
+
+            insp_cli = json.loads(_run_cli(["inspect-schematic", str(schem3_p), "--json"]))
+            self.assertEqual(insp_cli["format"], "schem_v3")
+            self.assertEqual(insp_cli["data_version"], 4189)
+            self.assertEqual(insp_cli["tile_entities"]["minecraft:shulker_box"], 1)
+            insp_cli_txt = _run_cli(["inspect-schematic", str(lite_p)])
+            self.assertIn("format=litematic", insp_cli_txt)
+
+        # 8. visualizer.py B36 token unification (no shadowed 'MP' token)
+        b36_c = (
+            CircuitBuilder("b36_ascii_check")
+            .set(0, 1, 0, {"type": "moving_piston", "facing": "east"})
+            .set(1, 1, 0, {"type": "b36"})
+            .to_dict()
+        )
+        sl_b36 = render_slice_ascii(b36_c, axis="y", show_state=True)
+        self.assertIn("B36", sl_b36["ascii"])
+        self.assertNotIn("MP", sl_b36["ascii"])
 
 
 if __name__ == "__main__":

@@ -1786,8 +1786,8 @@ def _block_slice_token(blk: Dict[str, Any], *, waterlogged: bool = False, show_s
             desc = "piston (p<dir>)"
     elif t == "piston_head":
         tok, desc = "PH", "piston_head"
-    elif t == "moving_piston":
-        tok, desc = "MP", "moving_piston"
+    elif t in ("moving_piston", "b36"):
+        tok, desc = "B36", "moving_piston (Block 36)"
     elif t == "observer":
         tok = "O*" if (show_state and blk.get("powered")) else "OB"
         desc = "observer (OB / O* powered)"
@@ -1804,8 +1804,6 @@ def _block_slice_token(blk: Dict[str, Any], *, waterlogged: bool = False, show_s
     elif t == "lever":
         tok = "L*" if (show_state and blk.get("powered")) else "LV"
         desc = "lever (LV / L* on)"
-    elif t in ("moving_piston", "b36"):
-        tok, desc = "B36", "moving_piston (Block 36)"
     elif t == "button" or t.endswith("_button"):
         tok = "B*" if (show_state and blk.get("powered")) else "BT"
         desc = "button (BT / B* pressed)"

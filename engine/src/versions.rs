@@ -173,6 +173,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -218,6 +219,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -263,6 +265,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -308,6 +311,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -353,6 +357,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -398,6 +403,7 @@ impl MinecraftVersion {
                 has_chest_boat: false,
                 has_wallstone_pillar: true, // 1.16+ gapless vertical wallstone pillars!
                 waterloggable_rails: false, // Pre-1.17: water broke rails instead of waterlogging!
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
@@ -443,6 +449,7 @@ impl MinecraftVersion {
                 has_chest_boat: true, // 1.19+ Chest Boat!
                 has_wallstone_pillar: true,
                 waterloggable_rails: true, // 1.17+ waterloggable rails!
+                has_pale_garden: false,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
@@ -491,6 +498,7 @@ impl MinecraftVersion {
                 has_chest_boat: true,
                 has_wallstone_pillar: true,
                 waterloggable_rails: true,
+                has_pale_garden: !matches!(self, MinecraftVersion::Java1_21),
                 torch_burnout_recovery_gt: 160,
                 min_world_y: -64,
             },
@@ -536,6 +544,7 @@ impl MinecraftVersion {
                 has_chest_boat: true,
                 has_wallstone_pillar: true,
                 waterloggable_rails: true,
+                has_pale_garden: true,
                 torch_burnout_recovery_gt: 80, // Bedrock torch burnout recovers in 80 GT (Java = 160 GT)!
                 min_world_y: -64,
             },
@@ -617,6 +626,8 @@ pub struct VersionRules {
     pub has_wallstone_pillar: bool,
     /// True in Java 1.17+ (1.18+ bucket) & Bedrock: rails can be waterlogged instead of breaking in water.
     pub waterloggable_rails: bool,
+    /// True in Java 1.21.4+ ("The Garden Awakens") & Bedrock 1.21+: Creaking Heart, Pale Oak & Creaking mob.
+    pub has_pale_garden: bool,
     /// Torch burnout recovery cooldown in game ticks (160 GT Java, 80 GT Bedrock).
     pub torch_burnout_recovery_gt: u64,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).

@@ -11,7 +11,7 @@ from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
 from .export import export_mcfunction, export_sponge_schem
 from .mcp_server import RedstoneMcpServer, main as mcp_main
-from .schematics import export_litematic, load_any_schematic, save_structure_nbt
+from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
 from .visualizer import render_html_viewer, render_isometric_svg
 
 
@@ -282,11 +282,47 @@ def main(argv: list[str] | None = None) -> None:
     p_dec.add_argument("--version", default=None)
     p_dec.add_argument("--out")
 
+    p_lint = sub.add_parser(
+        "lint",
+        help="Run 1-call static audit (DRC + disconnected ports + fluid/waterlog leaks + Java/Bedrock portability)",
+    )
+    p_lint.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_lint.add_argument("--version", default="java_1_21_4")
+    p_lint.add_argument("--json", dest="as_json", action="store_true")
+
+    p_insp = sub.add_parser(
+        "inspect-schematic",
+        help="Fast header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.nbt/.json",
+    )
+    p_insp.add_argument("path", help="Path to .litematic, .schem, .nbt, or .json file")
+    p_insp.add_argument("--json", dest="as_json", action="store_true")
+
     p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server for AI agents (Code Mode or Full Legacy)")
     p_mcp.add_argument("--mode", default="code", choices=["code", "full"])
     p_mcp.add_argument("--http", default=None, metavar="HOST:PORT")
 
     args = parser.parse_args(argv)
+
+    if args.cmd == "inspect-schematic":
+        rep = inspect_schematic(args.path)
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        else:
+            sz = rep.get("size", [0, 0, 0])
+            print(
+                f"Schematic [{rep.get('name')}] format={rep.get('format')} "
+                f"size={sz[0]}x{sz[1]}x{sz[2]} volume={rep.get('volume')} "
+                f"blocks={rep.get('block_count')} palette={rep.get('palette_size')} "
+                f"tile_entities={rep.get('tile_entity_count')} entities={rep.get('entity_count')} "
+                f"bytes={rep.get('file_bytes')}"
+            )
+            if rep.get("data_version"):
+                print(f"  DataVersion: {rep['data_version']}")
+            if rep.get("tile_entities"):
+                print(f"  TileEntities: {rep['tile_entities']}")
+            if rep.get("entities"):
+                print(f"  Entities: {rep['entities']}")
+        return
 
     if args.cmd == "mcp":
         mcp_main(mode=args.mode, http=args.http)
@@ -826,6 +862,20 @@ def main(argv: list[str] | None = None) -> None:
                     f"Trials [{c.get('name', args.target)}]: {rep.get('passed', 0)}/{rep.get('total', 0)} passed "
                     f"(failed={rep.get('failed', 0)})"
                 )
+        elif args.cmd == "lint":
+            c = load_target(args.target)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            rep = mcp._rs_api.circuit.lint(c, version=args.version)
+            if args.as_json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(rep["summary"])
+                for e in rep.get("errors") or []:
+                    print(f"  ERROR [{e.get('code')}]: {e.get('message')}")
+                for w in rep.get("warnings") or []:
+                    print(f"  WARN  [{w.get('code')}]: {w.get('message')}")
+                for pw in rep.get("portability_warnings") or []:
+                    print(f"  PORT  [{pw.get('code')}]: {pw.get('message')}")
         elif args.cmd == "jit-bench":
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)

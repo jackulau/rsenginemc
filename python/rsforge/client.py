@@ -153,10 +153,23 @@ class RedstoneEngine:
         circuit: Dict[str, Any],
         version: Optional[str] = None,
         settle_ticks: int = 0,
+        world_time: Optional[int] = None,
+        environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"circuit": circuit, "settle_ticks": int(settle_ticks)}
+        c = _coerce_circuit(circuit)
+        if world_time is not None or environment is not None:
+            c = dict(c)
+            if world_time is not None:
+                c["world_time"] = int(world_time)
+            if environment is not None:
+                c["environment"] = dict(environment)
+        params: Dict[str, Any] = {"circuit": c, "settle_ticks": int(settle_ticks)}
         if version is not None:
             params["version"] = version
+        if world_time is not None:
+            params["world_time"] = int(world_time)
+        if environment is not None:
+            params["environment"] = dict(environment)
         return self.call("sim_open", params)
 
     def sim_step(
@@ -277,15 +290,25 @@ class RedstoneEngine:
         schedule: Optional[List[Dict[str, Any]]] = None,
         total_ticks: int = 120,
         version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        c = _coerce_circuit(circuit)
+        if environment is not None:
+            c = dict(c)
+            c["environment"] = dict(environment)
         params: Dict[str, Any] = {
-            "circuit": circuit,
+            "circuit": c,
             "schedule": schedule or [],
             "total_ticks": int(total_ticks),
             "assertions": assertions,
         }
         if version is not None:
             params["version"] = version
+        if world_seed is not None:
+            params["world_seed"] = int(world_seed)
+        if environment is not None:
+            params["environment"] = dict(environment)
         return self.call("verify_physics", params)
 
     def optimize_tnt_cannon(

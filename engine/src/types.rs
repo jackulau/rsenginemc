@@ -861,6 +861,11 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_TRANSPARENT | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE | MC_FLAG_UPWARD_DIODE;
     }
 
+    // 5e. Custom Daylight Detector: 6/16-tall transparent block entity (non-conductive, sky-light transparent)!
+    if clean == "daylight_detector" {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE;
+    }
+
     // 6. Non-collidable decorative, plants, torches, carpets, crops
     if clean.ends_with("_carpet")
         || clean.ends_with("_sapling")
@@ -1658,7 +1663,14 @@ impl Block {
         match self {
             Block::TopSlab => Some((0.5, 1.0)),
             Block::Trapdoor { open: false } => Some((0.0, 0.1875)),
+            Block::FenceGate { open: false } => Some((0.0, 1.5)),
             Block::Custom { id, props, .. } => {
+                if id.ends_with("_fence_gate") {
+                    if props.get("open").map(|s| s == "true").unwrap_or(false) {
+                        return None;
+                    }
+                    return Some((0.0, 1.5));
+                }
                 if id.ends_with("_trapdoor") {
                     if props.get("open").map(|s| s == "true").unwrap_or(false) {
                         return None;
@@ -2314,7 +2326,23 @@ impl Block {
 
     /// Check if this block exists in the given Minecraft version!
     pub fn check_version_support(&self, rules: VersionRules) -> Result<(), &'static str> {
+        let is_beta = matches!(rules.version, MinecraftVersion::JavaBeta1_7);
         match self {
+            Block::Lamp { .. } if is_beta => {
+                Err("Redstone Lamp requires Java 1.2.1+ (Java 1.5+ bucket) or Bedrock")
+            }
+            Block::Tripwire { .. } if is_beta => {
+                Err("Tripwire requires Java 1.3.1+ (Java 1.5+ bucket) or Bedrock")
+            }
+            Block::DaylightDetector { .. } if !rules.has_comparators => {
+                Err("Daylight Detector requires Java 1.5+ or Bedrock")
+            }
+            Block::PressurePlate {
+                kind: PlateKind::LightWeighted | PlateKind::HeavyWeighted,
+                ..
+            } if !rules.has_comparators => {
+                Err("Weighted Pressure Plate requires Java 1.5+ or Bedrock")
+            }
             Block::Comparator { .. } if !rules.has_comparators => {
                 Err("Comparator requires Java 1.5+ or Bedrock")
             }
@@ -2352,6 +2380,16 @@ impl Block {
                 Err("Bubble Columns require Java 1.13+ or Bedrock")
             }
             Block::Custom { id, .. } => match id.as_str() {
+                "creaking_heart" | "pale_moss_block" | "pale_moss_carpet" | "pale_hanging_moss"
+                | "open_eyeblossom" | "closed_eyeblossom" | "resin_clump" | "resin_block"
+                | "resin_bricks"
+                    if !rules.has_pale_garden =>
+                {
+                    Err("Pale Garden / Creaking Heart block requires Java 1.21.4+ or Bedrock")
+                }
+                s if s.starts_with("pale_oak_") && !rules.has_pale_garden => {
+                    Err("Pale Oak blocks require Java 1.21.4+ or Bedrock")
+                }
                 "crafter" if !rules.has_crafter => Err("Crafter requires Minecraft 1.21+"),
                 s if s.ends_with("copper_bulb") && !rules.has_copper_bulb => {
                     Err("Copper Bulb requires Minecraft 1.21+")
@@ -2653,6 +2691,14 @@ impl Block {
                         Some((1 + (frac * 14.0).floor() as u8).min(15))
                     }
                 }
+                "creaking_heart" => {
+                    if let Some(sig) = props.get("signal").and_then(|s| s.parse::<u8>().ok()) {
+                        return Some(sig.min(15));
+                    }
+                    let state = props.get("creaking_heart_state").map(String::as_str);
+                    let active = props.get("active").map(String::as_str) == Some("true");
+                    Some(if state == Some("awake") || active { 15 } else { 0 })
+                }
                 s if s.ends_with("copper_bulb") => {
                     Some(if props.get("lit").map(String::as_str) == Some("true") {
                         15
@@ -2913,6 +2959,8 @@ pub enum MobKind {
     Zoglin,
     Drowned,
     Warden,
+    Bogged,
+    Creaking,
 }
 
 impl MobKind {
@@ -2952,6 +3000,8 @@ impl MobKind {
             MobKind::Zoglin => "zoglin",
             MobKind::Drowned => "drowned",
             MobKind::Warden => "warden",
+            MobKind::Bogged => "bogged",
+            MobKind::Creaking => "creaking",
         }
     }
 
@@ -2994,6 +3044,8 @@ impl MobKind {
             "hoglin" => Some(MobKind::Hoglin),
             "zoglin" => Some(MobKind::Zoglin),
             "warden" => Some(MobKind::Warden),
+            "bogged" => Some(MobKind::Bogged),
+            "creaking" => Some(MobKind::Creaking),
             _ => None,
         }
     }
@@ -3004,7 +3056,8 @@ impl MobKind {
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish => 8.0,
             MobKind::Cow | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog => 10.0,
             MobKind::CopperGolem => 12.0,
-            MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube => 16.0,
+            MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
+            MobKind::Creaking => 1.0,
             MobKind::Zombie
             | MobKind::Drowned
             | MobKind::Skeleton
@@ -3030,8 +3083,9 @@ impl MobKind {
             MobKind::SnowGolem | MobKind::Bee => 0.35,
             MobKind::Guardian => 0.425,
             MobKind::Warden => 0.45,
+            MobKind::Creaking => 0.45,
             MobKind::Shulker => 0.5,
-            MobKind::IronGolem => 0.65,
+            MobKind::IronGolem => 0.7,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
@@ -3060,9 +3114,9 @@ impl MobKind {
             | MobKind::Witch
             | MobKind::Piglin
             | MobKind::ZombifiedPiglin => 1.95,
-            MobKind::Skeleton | MobKind::Stray => 1.99,
+            MobKind::Skeleton | MobKind::Stray | MobKind::Bogged => 1.99,
             MobKind::WitherSkeleton => 2.4,
-            MobKind::IronGolem => 2.7,
+            MobKind::IronGolem | MobKind::Creaking => 2.7,
             MobKind::Enderman | MobKind::Warden => 2.9,
         }
     }
@@ -3095,7 +3149,10 @@ impl MobKind {
     }
 
     pub const fn is_undead_sun_burn(self) -> bool {
-        matches!(self, MobKind::Zombie | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray)
+        matches!(
+            self,
+            MobKind::Zombie | MobKind::Drowned | MobKind::Skeleton | MobKind::Stray | MobKind::Bogged
+        )
     }
 
     /// Authentic vanilla loot drops on death `(item_name, count)` (fire-cooked when `cooked == true`).
@@ -3127,6 +3184,7 @@ impl MobKind {
             MobKind::Drowned => vec![("rotten_flesh", 1), ("copper_ingot", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
             MobKind::Stray => vec![("bone", 1), ("tipped_arrow", 1)],
+            MobKind::Bogged => vec![("bone", 1), ("tipped_arrow", 1)],
             MobKind::WitherSkeleton => vec![("coal", 1), ("bone", 1)],
             MobKind::Creeper => vec![("gunpowder", 1)],
             MobKind::Spider | MobKind::Cat => vec![("string", 1)],
@@ -3148,7 +3206,8 @@ impl MobKind {
             | MobKind::Bee
             | MobKind::Endermite
             | MobKind::Frog
-            | MobKind::Silverfish => vec![],
+            | MobKind::Silverfish
+            | MobKind::Creaking => vec![],
         }
     }
 

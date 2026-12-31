@@ -815,11 +815,11 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7: 70 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
-  //     plus Wave 8 #68 16-Channel Redcoder, #69 Instant Vertical Droppervator, #70 Enderman XP Farm),
+  // 18. Wave 7: 73 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
+  //     plus Wave 8 #68-#70 & Wave 9 #71-#73),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 70, `Expected 70 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 73, `Expected 73 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -890,7 +890,55 @@ async function main() {
     schedule: [{ gt: 90, port: 'AUTO_KILL', value: 1 }],
   });
   assert.ok(efSim.final_circuit.environment?.dimension === 'end', 'Enderman XP Farm must preserve dimension="end" in WASM');
-  console.log('[PASS] Suite 19: Wave 8 (70 Templates, 16-Channel 1-Hot Redcoder, Instant Vertical Droppervator Java-vs-Bedrock QC & Enderman XP Farm) verified in WASM!');
+  console.log('[PASS] Suite 19: Wave 8 (16-Channel 1-Hot Redcoder, Instant Vertical Droppervator Java-vs-Bedrock QC & Enderman XP Farm) verified in WASM!');
+
+  // 20. Wave 9: 73 Templates (#71 8-Furnace Hopper Minecart Super-Smelter, #72 Auto-Crafter Honey & Glass Bottle Recycler,
+  //     #73 Java-LCG Slime Chunk Farm with exact world_seed=7 vs seed=0) in WASM!
+  const smelter = eng.call('get_template', { name: 'hopper_minecart_super_smelter' });
+  const smTrial = eng.call('run_trials', {
+    circuit: smelter,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'super_smelter_wasm',
+      total_ticks: 320,
+      actions: [],
+      assertions: [
+        { at_gt: 318, type: 'container_has_item', pos: [1, 1, 1], item: 'iron_ingot', min_count: 1 },
+      ],
+    }],
+  });
+  assert.equal(smTrial.failed, 0, `hopper_minecart_super_smelter trial failed in WASM: ${JSON.stringify(smTrial)}`);
+
+  const honeyRec = eng.call('get_template', { name: 'auto_crafter_honey_recycler' });
+  const hrTrial = eng.call('run_trials', {
+    circuit: honeyRec,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'honey_recycler_wasm',
+      total_ticks: 120,
+      actions: [],
+      assertions: [
+        { at_gt: 118, type: 'container_has_item', pos: [2, 1, 0], item: 'honey_block', min_count: 1 },
+        { at_gt: 118, type: 'container_has_item', pos: [2, 1, 0], item: 'glass_bottle', min_count: 4 },
+      ],
+    }],
+  });
+  assert.equal(hrTrial.failed, 0, `auto_crafter_honey_recycler trial failed in WASM: ${JSON.stringify(hrTrial)}`);
+
+  const slimeFarm = eng.call('get_template', { name: 'slime_chunk_farm_lcg' });
+  const slRep7 = eng.call('analyze_world_logic', { circuit: slimeFarm, version: 'java_1_21_4' });
+  const slCells7 = (slRep7.spawn_cells || []).filter((c) => (c.spawn_classes || []).includes('slime')).length;
+  assert.ok(slCells7 > 0, `Slime Chunk Farm with seed=7 must have slime cells > 0, got ${slCells7}`);
+  const slRep0 = eng.call('analyze_world_logic', {
+    circuit: slimeFarm,
+    version: 'java_1_21_4',
+    environment: { ...slimeFarm.environment, world_seed: 0 },
+  });
+  const slCells0 = (slRep0.spawn_cells || []).filter((c) => (c.spawn_classes || []).includes('slime')).length;
+  assert.equal(slCells0, 0, `Slime Chunk Farm with seed=0 must have slime cells == 0, got ${slCells0}`);
+  console.log('[PASS] Suite 20: Wave 9 (73 Templates, Super-Smelter, Honey Crafter + Bottle Remainders & Java-LCG Slime Chunk Farm) verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

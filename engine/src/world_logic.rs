@@ -100,6 +100,9 @@ pub struct WorldEnvironment {
     /// Optional Carpet Mod `movableBlockEntities` rule override (`None` = inherit Minecraft version default:
     /// `false` on Java, `true` on Bedrock; `Some(true)` enables movable tile entities on Java WITH full QC + 1-tick spit!).
     pub movable_block_entities: Option<bool>,
+    /// Optional Minecraft world seed for exact Java LCG (`WorldgenRandom.seedSlimeChunk`) / Bedrock MT19937
+    /// chunk-coordinate Slime Chunk calculation (`None` falls back to `slime_chunk` boolean toggle).
+    pub world_seed: Option<i64>,
 }
 
 impl Default for WorldEnvironment {
@@ -116,6 +119,63 @@ impl Default for WorldEnvironment {
             random_tick_speed: 3,
             minecart_max_speed: None,
             movable_block_entities: None,
+            world_seed: None,
+        }
+    }
+}
+
+/// Exact Mojang Java (`WorldgenRandom.seedSlimeChunk`) & Bedrock Edition MT19937 Slime Chunk test!
+pub fn is_slime_chunk(cx: i32, cz: i32, seed: i64, version: MinecraftVersion) -> bool {
+    if version.is_bedrock() {
+        // Bedrock Edition uses seed-independent MT19937 seeded by (cx * 0x1f1f1f1f) ^ cz!
+        let s0 = (cx as u32).wrapping_mul(0x1f1f_1f1f) ^ (cz as u32);
+        let mut mt = [0u32; 624];
+        mt[0] = s0;
+        for i in 1..624usize {
+            mt[i] = 1812433253u32
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30))
+                .wrapping_add(i as u32);
+        }
+        // Twist index 0 only (we only need the first MT19937 output!)
+        let y = (mt[0] & 0x8000_0000) | (mt[1] & 0x7fff_ffff);
+        let mut x = mt[397] ^ (y >> 1) ^ if (y & 1) != 0 { 0x9908_b0df } else { 0 };
+        x ^= x >> 11;
+        x ^= (x << 7) & 0x9d2c_5680;
+        x ^= (x << 15) & 0xefc6_0000;
+        x ^= x >> 18;
+        (x % 10) == 0
+    } else {
+        // Exact Mojang Java `WorldgenRandom.seedSlimeChunk(cx, cz, seed, 987234911L).nextInt(10) == 0`!
+        let t1 = cx.wrapping_mul(cx).wrapping_mul(0x4c1906) as i64;
+        let t2 = cx.wrapping_mul(0x5ac0db) as i64;
+        let t3 = (cz.wrapping_mul(cz) as i64).wrapping_mul(0x4307a7);
+        let t4 = cz.wrapping_mul(0x5f24f) as i64;
+        let combined = seed
+            .wrapping_add(t1)
+            .wrapping_add(t2)
+            .wrapping_add(t3)
+            .wrapping_add(t4)
+            ^ 0x3ad8025f;
+        let mut rng = ((combined as u64) ^ 0x5DEE_CE66Du64) & ((1u64 << 48) - 1);
+        let val = loop {
+            rng = rng.wrapping_mul(0x5DEE_CE66Du64).wrapping_add(0xBu64) & ((1u64 << 48) - 1);
+            let bits = (rng >> 17) as i32;
+            let r = bits % 10;
+            if bits.wrapping_sub(r).wrapping_add(9) >= 0 {
+                break r;
+            }
+        };
+        val == 0
+    }
+}
+
+impl WorldEnvironment {
+    #[inline]
+    pub fn is_slime_chunk_at(&self, pos: Pos, version: MinecraftVersion) -> bool {
+        if let Some(seed) = self.world_seed {
+            is_slime_chunk(pos.x >> 4, pos.z >> 4, seed, version)
+        } else {
+            self.slime_chunk
         }
     }
 }
@@ -470,6 +530,7 @@ pub fn block_light_opacity(block: &Block) -> u8 {
                 return 15;
             }
             if clean == "glass"
+                || clean == "daylight_detector"
                 || clean.ends_with("_stained_glass")
                 || clean == "glass_pane"
                 || clean.ends_with("_glass_pane")
@@ -1595,9 +1656,18 @@ pub fn spawn_classes_at(
                         classes.push("spider");
                     }
                 }
-                // Slime chunk: y < 40 spawns regardless of light level (default Slime height = 2.04)
-                if env.slime_chunk && pos.y < 40 && clearance >= 2.04 && !spider_blocked {
-                    classes.push("slime");
+                // Slime chunk: y < 40 spawns regardless of light level (Large Slime requires 3x3x3 clearance!)
+                if env.is_slime_chunk_at(pos, version) && pos.y < 40 && clearance >= 2.04 && !spider_blocked {
+                    let slime_3x3x3_ok = (1..=2).all(|dy| {
+                        (-1..=1).all(|dx| {
+                            (-1..=1).all(|dz| {
+                                is_non_spawn_blocking_space(blocks.get(&pos.add(dx, dy, dz)))
+                            })
+                        })
+                    });
+                    if slime_3x3x3_ok {
+                        classes.push("slime");
+                    }
                 }
             }
         }
@@ -1775,15 +1845,68 @@ fn decode_overhead(code: u8) -> Option<f64> {
     }
 }
 
+/// Single-dispatch fused classifier for `analyze_world_logic` & `evaluate_spawns_fast`:
+/// fast-paths plain opaque solid cubes (`stone_bricks`, `cobblestone`, `netherrack`, `end_stone`,
+/// `oak_planks`, `obsidian`, `wool`, `concrete`, etc.) in ~5 ns instead of ~200 string checks!
+#[inline]
+fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
+    match blk {
+        Block::Solid { material } => match material {
+            Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF),
+            Material::Bedrock => (15, 0, 1 | CF_SPIDER_BLOCK),
+            Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK),
+            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK),
+            Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
+            _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
+        },
+        Block::Obsidian | Block::GlazedTerracotta | Block::Target { .. } => {
+            (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF)
+        }
+        Block::Custom { id, props, flags }
+            if (*flags & MC_FLAG_CONDUCTIVE) != 0
+                && (*flags & MC_FLAG_TRANSPARENT) == 0
+                && props.is_empty() =>
+        {
+            let clean = clean_id(id);
+            let op = 15u8;
+            let emit = match clean {
+                "glowstone" | "sea_lantern" | "shroomlight" | "jack_o_lantern" | "beacon"
+                | "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight"
+                | "lava" => 15,
+                "crying_obsidian" => 10,
+                "magma_block" => 3,
+                "brown_mushroom" => 1,
+                _ => 0,
+            };
+            let cf = match clean {
+                "bedrock" | "barrier" | "spawner" | "trial_spawner" | "packed_ice" | "blue_ice"
+                | "ice" | "frosted_ice" => 1 | CF_SPIDER_BLOCK,
+                "magma_block" => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF,
+                _ => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF,
+            };
+            (op, emit, cf)
+        }
+        _ => {
+            let mut op = block_light_opacity(blk);
+            if water_opacity > 1 && blk.is_water() && op < water_opacity {
+                op = water_opacity;
+            }
+            (op, block_light_emission(blk), encode_cell_flags(blk))
+        }
+    }
+}
+
 #[inline]
 fn spawn_mask_from_params(
-    pos_y: i32,
+    pos: Pos,
     magma: bool,
     clearance: f64,
     spider_blocked: bool,
+    slime_3x3x3_ok: bool,
     bl: u8,
     sl: u8,
     max_bl: u8,
+    version: MinecraftVersion,
     env: &WorldEnvironment,
 ) -> u16 {
     let mut mask = 0u16;
@@ -1807,7 +1930,7 @@ fn spawn_mask_from_params(
                         mask |= MOB_SPIDER;
                     }
                 }
-                if env.slime_chunk && pos_y < 40 && clearance >= 2.04 && !spider_blocked {
+                if pos.y < 40 && clearance >= 2.04 && !spider_blocked && slime_3x3x3_ok && env.is_slime_chunk_at(pos, version) {
                     mask |= MOB_SLIME;
                 }
             }
@@ -1974,8 +2097,10 @@ fn evaluate_spawns_fast(
     }
 
     let floor_y = env.light_floor_y.unwrap_or(bmin.y);
-    let min = Pos::new(bmin.x - 2, bmin.y.min(floor_y), bmin.z - 2);
-    let max = Pos::new(bmax.x + 2, bmax.y + 4, bmax.z + 2);
+    let pad_xz = if env.dimension == Dimension::Nether { 2 } else { 1 };
+    let pad_y = if env.dimension == Dimension::Nether { 4 } else { 3 };
+    let min = Pos::new(bmin.x - pad_xz, bmin.y.min(floor_y), bmin.z - pad_xz);
+    let max = Pos::new(bmax.x + pad_xz, bmax.y + pad_y, bmax.z + pad_xz);
     let sx = (max.x - min.x + 1) as usize;
     let sy = (max.y - min.y + 1) as usize;
     let sz = (max.z - min.z + 1) as usize;
@@ -2018,10 +2143,7 @@ fn evaluate_spawns_fast(
             let dz = (p.z - min.z) as usize;
             let idx = dy * stride_y + dz * stride_z + dx;
 
-            let mut op = block_light_opacity(blk);
-            if water_opacity > 1 && blk.is_water() && op < water_opacity {
-                op = water_opacity;
-            }
+            let (op, emit, cf) = classify_world_logic_block(blk, water_opacity);
             sc.opacity[idx] = op;
 
             let col = dz * sx + dx;
@@ -2030,7 +2152,6 @@ fn evaluate_spawns_fast(
                 sc.heightmap[col] = top_y;
             }
 
-            let emit = block_light_emission(blk);
             if emit > 0 {
                 sc.block_light[idx] = emit;
                 if emit > 1 {
@@ -2050,7 +2171,6 @@ fn evaluate_spawns_fast(
                 proof_blocks_used += 1;
             }
 
-            let cf = encode_cell_flags(blk);
             sc.flags[idx] = cf;
             if (cf & CF_SPAWN_SURF) != 0 {
                 sc.surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
@@ -2151,14 +2271,50 @@ fn evaluate_spawns_fast(
             let bl = block_light[idx0];
             let sl_raw = sky_light[idx0];
             let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
+            let slime_3x3x3_ok = if env.dimension == Dimension::Overworld
+                && !magma
+                && pos.y < 40
+                && clearance >= 2.04
+                && !spider_blocked
+                && (env.slime_chunk || env.world_seed.is_some())
+            {
+                let mut ok = true;
+                for sdy in 1..=2usize {
+                    if dy + sdy >= sy {
+                        continue;
+                    }
+                    let ybase = idx0 + sdy * stride_y;
+                    let any_blk = (flags[ybase]
+                        & flags[ybase - 1]
+                        & flags[ybase + 1]
+                        & flags[ybase - stride_z]
+                        & flags[ybase + stride_z]
+                        & flags[ybase - stride_z - 1]
+                        & flags[ybase - stride_z + 1]
+                        & flags[ybase + stride_z - 1]
+                        & flags[ybase + stride_z + 1])
+                        & CF_NON_BLOCKING
+                        == 0;
+                    if any_blk {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                true
+            };
+
             let mut mask = spawn_mask_from_params(
-                pos.y,
+                pos,
                 magma,
                 clearance,
                 spider_blocked,
+                slime_3x3x3_ok,
                 bl,
                 sl_spawn,
                 max_bl,
+                version,
                 env,
             );
             if env.dimension == Dimension::Nether && !magma && clearance >= 4.0 && !spider_blocked {
@@ -3062,7 +3218,8 @@ pub fn detect_fluid_generators(
             .unwrap_or(false);
         let adj_blue_ice = Dir::HORIZONTAL
             .iter()
-            .any(|&d| blocks.get(&p.offset(d)).map(is_blue_ice).unwrap_or(false));
+            .any(|&d| blocks.get(&p.offset(d)).map(is_blue_ice).unwrap_or(false))
+            || blocks.get(&p.offset(Dir::Up)).map(is_blue_ice).unwrap_or(false);
         let above_water = blocks
             .get(&p.offset(Dir::Up))
             .map(is_water_source_or_waterlogged)
@@ -3111,23 +3268,14 @@ pub fn detect_fluid_generators(
                     continue;
                 }
             } else {
-                // Flowing lava: water above -> Stone; horizontal water -> Cobblestone; soul_soil+blue_ice -> Basalt
-                if above_water {
-                    out.push(FluidGeneratorCheck {
-                        pos: p,
-                        product: FluidGeneratorKind::Stone,
-                        consumes_lava_source: false,
-                        note: "Water above flowing lava generates Stone".to_string(),
-                    });
-                    continue;
-                }
-                if horiz_water {
+                // Exact vanilla Mojang: Water touching flowing lava from ANY side (incl. above!) turns lava into Cobblestone!
+                // ONLY Lava flowing DOWN onto Water creates Stone (handled in Case 2 & Case 3 below)!
+                if above_water || horiz_water {
                     out.push(FluidGeneratorCheck {
                         pos: p,
                         product: FluidGeneratorKind::Cobblestone,
                         consumes_lava_source: false,
-                        note: "Horizontal water meeting flowing lava generates Cobblestone"
-                            .to_string(),
+                        note: "Water meeting flowing lava generates Cobblestone".to_string(),
                     });
                     continue;
                 }
@@ -3184,24 +3332,13 @@ pub fn detect_fluid_generators(
             continue;
         }
 
-        // Cobblestone generator gap: both flowable lava and water horizontally adjacent (or water above + lava side)
+        // Cobblestone generator gap: both flowable lava and water horizontally adjacent (or water above + flowing lava side)
         if horiz_flowing_lava_source && (horiz_water || above_water) {
-            let kind = if above_water && !horiz_water {
-                FluidGeneratorKind::Stone
-            } else {
-                FluidGeneratorKind::Cobblestone
-            };
-            let note = match kind {
-                FluidGeneratorKind::Stone => {
-                    "Water falling onto flowing lava gap generates Stone".to_string()
-                }
-                _ => "Water & lava meeting in air gap generates Cobblestone".to_string(),
-            };
             out.push(FluidGeneratorCheck {
                 pos: p,
-                product: kind,
+                product: FluidGeneratorKind::Cobblestone,
                 consumes_lava_source: false,
-                note,
+                note: "Water & flowing lava meeting in air gap generates Cobblestone".to_string(),
             });
         }
     }
@@ -3439,8 +3576,10 @@ pub fn analyze_world_logic(
     }
 
     let floor_y = env.light_floor_y.unwrap_or(bmin.y);
-    let min = Pos::new(bmin.x - 2, bmin.y.min(floor_y), bmin.z - 2);
-    let max = Pos::new(bmax.x + 2, bmax.y + 4, bmax.z + 2);
+    let pad_xz = if env.dimension == Dimension::Nether { 2 } else { 1 };
+    let pad_y = if env.dimension == Dimension::Nether { 4 } else { 3 };
+    let min = Pos::new(bmin.x - pad_xz, bmin.y.min(floor_y), bmin.z - pad_xz);
+    let max = Pos::new(bmax.x + pad_xz, bmax.y + pad_y, bmax.z + pad_xz);
     let sx = (max.x - min.x + 1) as usize;
     let sy = (max.y - min.y + 1) as usize;
     let sz = (max.z - min.z + 1) as usize;
@@ -3505,10 +3644,7 @@ pub fn analyze_world_logic(
             let dz = (p.z - min.z) as usize;
             let idx = dy * stride_y + dz * stride_z + dx;
 
-            let mut op = block_light_opacity(blk);
-            if water_opacity > 1 && blk.is_water() && op < water_opacity {
-                op = water_opacity;
-            }
+            let (op, emit, cf) = classify_world_logic_block(blk, water_opacity);
             sc.opacity[idx] = op;
 
             let col = dz * sx + dx;
@@ -3517,7 +3653,6 @@ pub fn analyze_world_logic(
                 sc.heightmap[col] = top_y;
             }
 
-            let emit = block_light_emission(blk);
             if emit > 0 {
                 sc.block_light[idx] = emit;
                 if emit > 1 {
@@ -3531,7 +3666,6 @@ pub fn analyze_world_logic(
                 }
             }
 
-            let cf = encode_cell_flags(blk);
             sc.flags[idx] = cf;
             if (cf & CF_SPAWN_SURF) != 0 {
                 sc.surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
@@ -3562,20 +3696,22 @@ pub fn analyze_world_logic(
                         has_copper = true;
                     }
                 }
-                Block::Custom { id, .. } => {
-                    let clean = clean_id(id);
-                    if !has_ice && clean == "ice" {
-                        has_ice = true;
-                    } else if !has_plants
-                        && matches!(clean, "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus")
-                    {
-                        has_plants = true;
-                    } else if !has_crops && crop_kind_id(blk).is_some() {
-                        has_crops = true;
-                    } else if !has_lava && clean == "lava" {
-                        has_lava = true;
-                    } else if !has_copper && clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
-                        has_copper = true;
+                Block::Custom { id, flags: cflags, .. } => {
+                    if (*cflags & MC_FLAG_TRANSPARENT) != 0 || id.contains("copper") || id.contains("ice") || id.contains("lava") {
+                        let clean = clean_id(id);
+                        if !has_ice && clean == "ice" {
+                            has_ice = true;
+                        } else if !has_plants
+                            && matches!(clean, "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus")
+                        {
+                            has_plants = true;
+                        } else if !has_crops && crop_kind_id(blk).is_some() {
+                            has_crops = true;
+                        } else if !has_lava && clean == "lava" {
+                            has_lava = true;
+                        } else if !has_copper && clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
+                            has_copper = true;
+                        }
                     }
                 }
                 _ => {}
@@ -3618,7 +3754,8 @@ pub fn analyze_world_logic(
 
         // Flat-grid spawn scan — checks light BEFORE spider/clearance on Overworld fast path!
         let mut spawn_cells = Vec::with_capacity(surfaces.len().min(64));
-        let is_overworld_std = env.dimension == Dimension::Overworld && !env.slime_chunk;
+        let is_overworld_std =
+            env.dimension == Dimension::Overworld && !env.slime_chunk && env.world_seed.is_none();
         for &(surf_pos, surf_idx, magma) in surfaces.iter() {
             let pos = surf_pos.offset(Dir::Up);
             let dy = (pos.y - min.y) as usize;
@@ -3669,14 +3806,50 @@ pub fn analyze_world_logic(
                 & CF_SPIDER_BLOCK
                 != 0;
 
+            let slime_3x3x3_ok = if env.dimension == Dimension::Overworld
+                && !magma
+                && pos.y < 40
+                && clearance >= 2.04
+                && !spider_blocked
+                && (env.slime_chunk || env.world_seed.is_some())
+            {
+                let mut ok = true;
+                for sdy in 1..=2usize {
+                    if dy + sdy >= sy {
+                        continue;
+                    }
+                    let ybase = idx0 + sdy * stride_y;
+                    let any_blk = (flags[ybase]
+                        & flags[ybase - 1]
+                        & flags[ybase + 1]
+                        & flags[ybase - stride_z]
+                        & flags[ybase + stride_z]
+                        & flags[ybase - stride_z - 1]
+                        & flags[ybase - stride_z + 1]
+                        & flags[ybase + stride_z - 1]
+                        & flags[ybase + stride_z + 1])
+                        & CF_NON_BLOCKING
+                        == 0;
+                    if any_blk {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                true
+            };
+
             let mut mask = spawn_mask_from_params(
-                pos.y,
+                pos,
                 magma,
                 clearance,
                 spider_blocked,
+                slime_3x3x3_ok,
                 bl,
                 sl_spawn,
                 max_bl,
+                version,
                 env,
             );
             let mut has_hoglin = false;
@@ -4180,6 +4353,13 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     {
         env.movable_block_entities = Some(mbe);
     }
+    if let Some(ws) = j
+        .get("world_seed")
+        .or_else(|| j.get("worldSeed"))
+        .and_then(Json::as_i64)
+    {
+        env.world_seed = Some(ws);
+    }
     env
 }
 
@@ -4211,6 +4391,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if let Some(mbe) = env.movable_block_entities {
         o.insert("movable_block_entities", Json::Bool(mbe));
+    }
+    if let Some(ws) = env.world_seed {
+        o.insert("world_seed", Json::Num(ws as f64));
     }
     o
 }

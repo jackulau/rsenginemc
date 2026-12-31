@@ -18,6 +18,7 @@ import base64
 import collections
 import copy
 import difflib
+import errno
 import io
 import itertools
 import json
@@ -36,9 +37,9 @@ from urllib.parse import urlparse
 
 from .bench import run_benchmarks
 from .client import RedstoneEngine
-from .dsl import CircuitBuilder
+from .dsl import CircuitBuilder, patch_circuit_blocks, transform_circuit_dict
 from .export import export_mcfunction, export_sponge_schem
-from .schematics import export_litematic, load_any_schematic, save_structure_nbt
+from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
@@ -52,6 +53,118 @@ from .visualizer import (
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024
+
+_VALID_VERSION_PROFILES: Tuple[str, ...] = (
+    "java_beta_1_7",
+    "java_1_5",
+    "java_1_8",
+    "java_1_11",
+    "java_1_13",
+    "java_1_16",
+    "java_1_18",
+    "java_1_21",
+    "java_1_21_4",
+    "java_1_21_exp",
+    "java_26_1",
+    "bedrock_1_21",
+)
+
+_VERSION_ALIAS_TO_CANONICAL: Dict[str, str] = {
+    "java_beta_1_7": "java_beta_1_7",
+    "beta_1_7_3": "java_beta_1_7",
+    "beta_1_7": "java_beta_1_7",
+    "b1_7_3": "java_beta_1_7",
+    "beta": "java_beta_1_7",
+    "java_1_5": "java_1_5",
+    "1_5": "java_1_5",
+    "1_6": "java_1_5",
+    "1_7": "java_1_5",
+    "1_7_10": "java_1_5",
+    "java_1_7": "java_1_5",
+    "java_1_8": "java_1_8",
+    "1_8": "java_1_8",
+    "1_8_9": "java_1_8",
+    "1_9": "java_1_8",
+    "1_10": "java_1_8",
+    "java_1_11": "java_1_11",
+    "1_11": "java_1_11",
+    "1_12": "java_1_11",
+    "1_12_2": "java_1_11",
+    "java_1_12": "java_1_11",
+    "java_1_13": "java_1_13",
+    "1_13": "java_1_13",
+    "1_14": "java_1_13",
+    "1_14_4": "java_1_13",
+    "1_15": "java_1_13",
+    "1_15_2": "java_1_13",
+    "java_1_14": "java_1_13",
+    "java_1_15": "java_1_13",
+    "java_1_16": "java_1_16",
+    "1_16": "java_1_16",
+    "1_16_5": "java_1_16",
+    "1_17": "java_1_16",
+    "1_17_1": "java_1_16",
+    "java_1_17": "java_1_16",
+    "java_1_18": "java_1_18",
+    "1_18": "java_1_18",
+    "1_18_2": "java_1_18",
+    "1_19": "java_1_18",
+    "1_19_4": "java_1_18",
+    "1_20": "java_1_18",
+    "1_20_4": "java_1_18",
+    "java_1_19": "java_1_18",
+    "java_1_20": "java_1_18",
+    "java_1_21": "java_1_21",
+    "1_21": "java_1_21",
+    "1_21_0": "java_1_21",
+    "1_21_1": "java_1_21",
+    "java_1_21_1": "java_1_21",
+    "java_1_21_4": "java_1_21_4",
+    "1_21_2": "java_1_21_4",
+    "1_21_3": "java_1_21_4",
+    "1_21_4": "java_1_21_4",
+    "1_21_5": "java_1_21_4",
+    "1_21_6": "java_1_21_4",
+    "1_21_7": "java_1_21_4",
+    "1_21_8": "java_1_21_4",
+    "java_1_21_2": "java_1_21_4",
+    "java_1_21_5": "java_1_21_4",
+    "java_1_21_6": "java_1_21_4",
+    "java_1_21_exp": "java_1_21_exp",
+    "java_1_21_experimental": "java_1_21_exp",
+    "experimental": "java_1_21_exp",
+    "redstone_experiments": "java_1_21_exp",
+    "java_26_1": "java_26_1",
+    "26_1": "java_26_1",
+    "26_2": "java_26_1",
+    "java_26": "java_26_1",
+    "1_21_9": "java_26_1",
+    "1_21_10": "java_26_1",
+    "1_21_11": "java_26_1",
+    "java_1_21_9": "java_26_1",
+    "java_1_21_11": "java_26_1",
+    "copper_age": "java_26_1",
+    "tiny_takeover": "java_26_1",
+    "java": "java_26_1",
+    "latest": "java_26_1",
+    "bedrock_1_21": "bedrock_1_21",
+    "bedrock": "bedrock_1_21",
+    "mcbe": "bedrock_1_21",
+    "pe": "bedrock_1_21",
+    "be": "bedrock_1_21",
+}
+
+
+def _validate_version_id(version: Optional[str]) -> Optional[str]:
+    if version is None:
+        return None
+    raw = str(version).strip()
+    norm = raw.lower().replace("-", "_").replace(".", "_")
+    if norm in _VERSION_ALIAS_TO_CANONICAL:
+        return _VERSION_ALIAS_TO_CANONICAL[norm]
+    raise ValueError(
+        f"Invalid version '{raw}'. Valid profiles ({len(_VALID_VERSION_PROFILES)}): {', '.join(_VALID_VERSION_PROFILES)}."
+    )
 
 
 class _ResourceNotFoundError(Exception):
@@ -67,7 +180,7 @@ CODE_MODE_TOOLS: List[Dict[str, Any]] = [
         "name": "search",
         "description": (
             "Progressive discovery across RSEngineMC namespaces "
-            "(templates, versions, sim, viz, verify, trials, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
+            "(templates, versions, circuit, sim, viz, verify, trials, world, optimize, timeline, jit, bench, io, mc, store, dsl). "
             "Returns matching methods with concise 1-line summaries."
         ),
         "annotations": {
@@ -160,6 +273,10 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "summary": "Inspect all 12 supported Minecraft eras (Beta 1.7.3 through Java 26.1 + Bedrock 1.21) and exact rule flags.",
         "example": "vers = rs.versions.list()\n[v['version'] for v in vers]",
     },
+    "circuit": {
+        "summary": "Direct 3D circuit manipulation & static audit: patch_blocks, 1-call static lint (DRC + ports + fluids + Java/Bedrock portability), exact 3D geometric transform (rotate/mirror/translate/crop), and compact stats.",
+        "example": "rs.circuit.lint(c, version='java_1_21_4')\nrs.circuit.transform(c, rotate_y=90, translate=(2, 0, 0), save_as='rot')",
+    },
     "sim": {
         "summary": "3D tick-exact Minecraft redstone + physics simulation, stateful sessions, circuit diffing, static DRC, SVG snapshots, and ASCII rendering.",
         "example": "out = rs.sim.run(c, ticks=40, inputs={'A': 1}, version='java_1_21_4')",
@@ -250,6 +367,61 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "List of 12 version rule dicts (java_beta_1_7 .. java_26_1 + bedrock_1_21).",
         "tags": ["editions", "java", "bedrock", "rules", "26.1"],
         "example": "rs.versions.list()",
+    },
+    # circuit
+    {
+        "name": "circuit.patch_blocks",
+        "namespace": "circuit",
+        "summary": "Incrementally patch or delete blocks on a circuit, returning updated circuit + concise added/modified/removed diff.",
+        "signature": "rs.circuit.patch_blocks(circuit, edits, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "edits": "List of edit dicts each with 'pos': [x,y,z] and block fields (use 'type': 'air' or 'delete': True to remove).",
+            "save_as": "Optional rs.store key to persist the updated circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, block_count, counts, added, modified, removed, summary.",
+        "tags": ["edit", "patch", "modify", "delete", "blocks", "diff"],
+        "example": "rs.circuit.patch_blocks('my_build', [{'pos': [1, 1, 0], 'type': 'glass'}, {'pos': [2, 1, 0], 'type': 'air'}], save_as='my_build_v2')",
+    },
+    {
+        "name": "circuit.lint",
+        "namespace": "circuit",
+        "summary": "1-call static audit combining engine DRC + disconnected ports + fluid/waterlog leak checks + Java/Bedrock portability warnings (QC, 1-tick sticky piston spit, honey/slime, version-gated blocks).",
+        "signature": "rs.circuit.lint(circuit, version='java_1_21_4') -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "version": "Target Minecraft version profile (default 'java_1_21_4').",
+        },
+        "returns": "Dict with valid, drc, error_count, warning_count, portability_warning_count, errors, warnings, portability_warnings, disconnected_ports, fluid_risks, summary.",
+        "tags": ["lint", "drc", "audit", "ports", "fluid", "waterlog", "portability", "qc", "bedrock"],
+        "example": "rs.circuit.lint(rs.templates.get('sticky_piston_tff'), version='java_1_21_4')",
+    },
+    {
+        "name": "circuit.transform",
+        "namespace": "circuit",
+        "summary": "Exact 3D geometric transforms (rotate_y, mirror, translate, crop_bounds) updating coords, facings, attached, axes, props, ports, inventories, waterlogged coords & entity positions/velocities.",
+        "signature": "rs.circuit.transform(circuit, rotate_y=0, mirror=None, translate=(0, 0, 0), crop_bounds=None, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "rotate_y": "Clockwise Y-axis rotation in degrees (multiple of 90: 0, 90, 180, 270).",
+            "mirror": "Optional mirror axis string ('x', 'y', 'z', 'xz').",
+            "translate": "Optional (dx, dy, dz) integer offset applied after rotation/mirror.",
+            "crop_bounds": "Optional ((x0,y0,z0), (x1,y1,z1)) or {'min':..., 'max':...} crop region.",
+            "save_as": "Optional rs.store key to persist the transformed circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, transform, block_count, bounds.",
+        "tags": ["rotate", "mirror", "translate", "crop", "geometry", "transform"],
+        "example": "rs.circuit.transform('xor', rotate_y=90, mirror='x', translate=(4, 0, 0), save_as='xor_rot')",
+    },
+    {
+        "name": "circuit.stats",
+        "namespace": "circuit",
+        "summary": "Return compact bounds, volume, block palette histogram, and component/entity/inventory/port/waterlogged counts.",
+        "signature": "rs.circuit.stats(circuit) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or rs.store key."},
+        "returns": "Dict with name, version, block_count, volume, bounds, unique_block_types, palette, component_count, ports, entity_count, entity_types, inventory_count, total_stored_items, waterlogged_count.",
+        "tags": ["stats", "bounds", "volume", "palette", "histogram", "counts"],
+        "example": "rs.circuit.stats(rs.templates.get('creeper_trapdoor_farm'))",
     },
     # sim
     {
@@ -595,10 +767,18 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "verify.physics",
         "namespace": "verify",
         "summary": "Verify 3D Minecraft physics assertions (gravity, fluids, TNT explosions, Sculk, items).",
-        "signature": "rs.verify.physics(circuit, assertions, schedule=None, total_ticks=120) -> dict",
-        "params": {"circuit": "Circuit.", "assertions": "Physics assertion list.", "schedule": "Optional input schedule.", "total_ticks": "Ticks."},
+        "signature": "rs.verify.physics(circuit, assertions, schedule=None, total_ticks=120, version=None, world_seed=None, environment=None) -> dict",
+        "params": {
+            "circuit": "Circuit.",
+            "assertions": "Physics assertion list.",
+            "schedule": "Optional input schedule.",
+            "total_ticks": "Ticks.",
+            "version": "Optional Minecraft version string.",
+            "world_seed": "Optional deterministic RNG seed.",
+            "environment": "Optional WorldEnvironment dict.",
+        },
         "returns": "Dict with verified, explosions, water_floods, results.",
-        "tags": ["tnt", "fluid", "gravity", "sculk"],
+        "tags": ["tnt", "fluid", "gravity", "sculk", "seed", "environment"],
         "example": "rs.verify.physics(c, [{'type': 'no_water_flood'}])",
     },
     # world
@@ -632,6 +812,22 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with objective, evaluations, blocks_changed, initial_spawn_proof, best_spawn_proof, initial_mob_farm, best_mob_farm, best_circuit.",
         "tags": ["spawn_proof", "lighting", "mob_farm", "hill_climb"],
         "example": "opt = rs.world.optimize(room, objective='spawn_proof', steps=160)\nrs.store['proofed'] = opt['best_circuit']\nopt['best_spawn_proof']",
+    },
+    {
+        "name": "world.spawn_proof",
+        "namespace": "world",
+        "summary": "1-call convenience wrapper combining world.analyze + world.optimize(objective='spawn_proof'), returning before/after hostile/leak counts + block diff + optional rs.store save.",
+        "signature": "rs.world.spawn_proof(circuit, steps=200, version=None, environment=None, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "steps": "Optimization steps (default 200).",
+            "version": "Optional Minecraft version string.",
+            "environment": "Optional WorldEnvironment dict.",
+            "save_as": "Optional rs.store key to persist the spawn-proofed circuit.",
+        },
+        "returns": "Dict with saved_as, is_spawn_proof, before, after, blocks_changed, evaluations, diff, best_spawn_proof, best_circuit.",
+        "tags": ["spawn_proof", "lighting", "world", "leaks", "optimize"],
+        "example": "rs.world.spawn_proof('dark_room', steps=160, save_as='lit_room')",
     },
     # optimize
     {
@@ -907,6 +1103,16 @@ API_CATALOG: List[Dict[str, Any]] = [
     },
     # io
     {
+        "name": "io.inspect",
+        "namespace": "io",
+        "summary": "Fast schematic header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.nbt/.json without dumping raw blocks (alias: rs.schematics.inspect).",
+        "signature": "rs.io.inspect(path: str) -> dict",
+        "params": {"path": "Path to .litematic, .schem, .nbt, or .json schematic file."},
+        "returns": "Dict with path, file_bytes, format, name, data_version, size, bounds, volume, block_count, palette_size, palette, tile_entity_count, tile_entities, entity_count, entities.",
+        "tags": ["inspect", "header", "schematic", "litematic", "schem", "nbt", "palette"],
+        "example": "rs.io.inspect('builds/sorter.litematic')",
+    },
+    {
         "name": "io.load",
         "namespace": "io",
         "summary": "Load any real Minecraft schematic (.litematic, .schem, .nbt, or .json) with full blockstates & inventories.",
@@ -1015,16 +1221,17 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "dsl",
         "namespace": "dsl",
         "summary": "Fluent 3D voxel, entity & environment CircuitBuilder (pre-bound as `Circuit`).",
-        "signature": "Circuit(name='circuit', version='java_1_21', world_time=6000)",
+        "signature": "Circuit(name='circuit', version='java_1_21_4', world_time=6000)",
         "params": {
-            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None)",
+            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding, .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None)",
+            "transforms": ".patch_blocks(edits), .translate(dx, dy, dz), .rotate_y(degrees=90), .mirror(axis='x')",
             "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
-            "entities": ".ender_pearl(pos, vel), .wind_charge(pos, vel), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
+            "entities": ".item_frame, .ender_pearl(pos, vel), .wind_charge(pos, vel), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
             "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None)",
             "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
         },
         "returns": "CircuitBuilder instance (chainable; call .to_dict() or .build() for JSON dict).",
-        "tags": ["builder", "circuit", "shelf", "copper_chest", "ender_pearl", "wind_charge", "environment"],
+        "tags": ["builder", "circuit", "shelf", "copper_chest", "ender_pearl", "wind_charge", "environment", "transform"],
         "example": (
             "b = Circuit('stasis', version='java_1_21_4').set_environment(time_of_day=18000)\n"
             "b.floor(0, 0, 4, 4).soul_sand(2, 1, 2).water(2, 2, 2).ender_pearl((2.5, 2.7, 2.5))\n"
@@ -1040,6 +1247,10 @@ _ALIAS_MAP: Dict[str, str] = {
     "opt.tnt_cannon": "optimize.tnt_cannon",
     "verify.bedrock": "verify.bedrock_determinism",
     "mc.verify": "mc.verify_ground_truth",
+    "schematics": "io",
+    "schematics.inspect": "io.inspect",
+    "schematics.load": "io.load",
+    "schematics.export": "io.export",
 }
 
 
@@ -2290,6 +2501,7 @@ def _extract_mcp_image_svgs(val: Any, attachments: List[Dict[str, Any]], depth: 
 _NS_CLASS_TO_PREFIX: Dict[str, str] = {
     "_RsTemplatesNs": "templates.",
     "_RsVersionsNs": "versions.",
+    "_RsCircuitNs": "circuit.",
     "_RsSimNs": "sim.",
     "_RsVizNs": "viz.",
     "_RsVerifyNs": "verify.",
@@ -2463,8 +2675,48 @@ def _format_recovery_hint(
                     top = close[0]
                     hint = f"Check signature for `rs.{top}`: {_CATALOG_BY_NAME[top]['signature']}"
 
-    elif isinstance(exc, (ValueError, KeyError)):
+    elif isinstance(exc, FileNotFoundError) or (
+        isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOENT
+    ):
+        missing_path = getattr(exc, "filename", None)
+        if not missing_path:
+            mp = re.search(r"not found:\s*(.+)$", msg, flags=re.IGNORECASE)
+            if mp:
+                missing_path = mp.group(1).strip().strip("'\"")
+        close_files: List[str] = []
+        if missing_path:
+            try:
+                p_obj = Path(str(missing_path))
+                if p_obj.parent.exists() and p_obj.parent.is_dir():
+                    siblings = sorted(entry.name for entry in p_obj.parent.iterdir() if entry.is_file())
+                    close_files = difflib.get_close_matches(p_obj.name, siblings, n=4, cutoff=0.35)
+                    if not close_files:
+                        schem_sibs = [
+                            s for s in siblings if Path(s).suffix.lower() in (".litematic", ".schem", ".nbt", ".json")
+                        ]
+                        close_files = schem_sibs[:4]
+            except Exception:
+                pass
+        suggestions = close_files[:5]
+        path_disp = f" '{missing_path}'" if missing_path else ""
+        hint = (
+            f"File not found:{path_disp}. Verify the file path exists, use `rs.io.inspect(path)` to check "
+            "`.litematic`/`.schem`/`.nbt`/`.json` headers, or use `rs.templates.list()` for built-in templates."
+        )
+        if close_files:
+            hint += f" Nearby matching files: {close_files}."
+
+    elif isinstance(exc, (ValueError, KeyError, RuntimeError)):
         mk = re.search(r"Unknown circuit_id '([^']+)'", msg)
+        mv = re.search(r"(?:Invalid|Unknown|Unsupported)\s+version\s+'([^']+)'", msg, flags=re.IGNORECASE)
+        md = re.search(
+            r"Invalid\s+(facing|attached|dir|wall side|fence side)\s+'([^']+)'",
+            msg,
+            flags=re.IGNORECASE,
+        )
+        mb = re.search(r"Invalid\s+block\s+type\s+'([^']*)'", msg, flags=re.IGNORECASE)
+        mm = re.search(r"Invalid\s+comparator\s+mode\s+'([^']*)'", msg, flags=re.IGNORECASE)
+        mr = re.search(r"Invalid\s+mirror\s+axis\s+'([^']*)'", msg, flags=re.IGNORECASE)
         if mk:
             missing_cid = mk.group(1)
             store_keys = sorted(srv.circuits.keys())
@@ -2484,6 +2736,62 @@ def _format_recovery_hint(
                 hint = f"Unknown circuit_id '{missing_cid}'. Current rs.store keys: {store_keys}."
                 if close_tpls:
                     hint += f" Similar built-in templates: {close_tpls} (load via rs.templates.get(...))."
+        elif mv:
+            bad_ver = mv.group(1)
+            norm_bad = bad_ver.strip().lower().replace("-", "_").replace(".", "_")
+            close_v = difflib.get_close_matches(norm_bad, list(_VALID_VERSION_PROFILES), n=4, cutoff=0.35)
+            if not close_v:
+                close_alias = difflib.get_close_matches(norm_bad, list(_VERSION_ALIAS_TO_CANONICAL.keys()), n=4, cutoff=0.35)
+                for a in close_alias:
+                    canon = _VERSION_ALIAS_TO_CANONICAL[a]
+                    if canon not in close_v:
+                        close_v.append(canon)
+            suggestions = close_v[:4] if close_v else ["java_1_21_4", "java_26_1", "bedrock_1_21"]
+            closest_str = f" Closest match: '{suggestions[0]}'." if suggestions else ""
+            hint = (
+                f"Invalid version '{bad_ver}'.{closest_str} "
+                f"All 12 valid version profiles: {', '.join(_VALID_VERSION_PROFILES)}."
+            )
+        elif md:
+            field_name, bad_dir = md.group(1).lower(), md.group(2)
+            valid_dirs = ["north", "south", "east", "west", "up", "down"]
+            close_d = difflib.get_close_matches(bad_dir.lower(), valid_dirs, n=3, cutoff=0.3)
+            suggestions = close_d if close_d else valid_dirs[:4]
+            hint = (
+                f"Invalid {field_name} '{bad_dir}'. Use cardinal directions: north, south, east, west "
+                "(plus up, down for 6-way components like pistons/observers/droppers/barrels/shulker_boxes)."
+            )
+            if close_d:
+                hint = f"Did you mean '{close_d[0]}'? " + hint
+        elif mb:
+            bad_blk = mb.group(1)
+            common_blks = [
+                "stone", "smooth_stone", "cobblestone", "oak_planks", "glass", "glowstone",
+                "obsidian", "redstone_block", "slime_block", "honey_block", "blue_ice", "tnt",
+                "water", "lava", "sand", "gravel", "barrel", "chest", "hopper", "dropper",
+                "dispenser", "crafter", "lectern", "shulker_box", "oak_stairs", "smooth_stone_slab",
+            ]
+            clean_q = bad_blk.strip().lower().replace(" ", "_").replace("-", "_")
+            close_b = difflib.get_close_matches(clean_q, common_blks, n=4, cutoff=0.35)
+            suggestions = close_b
+            hint = (
+                f"Invalid DSL block type '{bad_blk}'. Use snake_case Minecraft block IDs without spaces "
+                "(e.g. 'smooth_stone', 'oak_planks', 'redstone_block')."
+            )
+            if close_b:
+                hint += f" Did you mean: {', '.join(close_b)}?"
+        elif mm:
+            suggestions = ["compare", "subtract"]
+            hint = f"Invalid comparator mode '{mm.group(1)}'. Expected 'compare' or 'subtract'."
+        elif mr:
+            suggestions = ["x", "y", "z", "xz"]
+            hint = f"Invalid mirror axis '{mr.group(1)}'. Expected None or a combination of 'x', 'y', 'z'."
+        elif "rotate_y" in msg:
+            suggestions = ["0", "90", "180", "270"]
+            hint = "rotate_y must be a multiple of 90 degrees: 0, 90, 180, or 270."
+        elif "invalid rail" in msg.lower():
+            suggestions = ["east_west", "north_south", "ascending_north", "ascending_south", "ascending_east", "ascending_west"]
+            hint = "Invalid rail kind or shape. Kinds: normal, powered, activator, detector; shapes: east_west, north_south, ascending_*, north_east, etc."
 
     out: Dict[str, Any] = {}
     if line_no is not None:
@@ -2525,6 +2833,679 @@ _VERSION_RULE_DESCRIPTIONS: Dict[str, str] = {
 }
 
 
+_REDSTONE_COMPONENT_TYPES = frozenset(
+    {
+        "dust",
+        "torch",
+        "repeater",
+        "comparator",
+        "observer",
+        "piston",
+        "sticky_piston",
+        "piston_head",
+        "moving_piston",
+        "lamp",
+        "copper_bulb",
+        "lever",
+        "button",
+        "hopper",
+        "dropper",
+        "dispenser",
+        "container",
+        "barrel",
+        "chest",
+        "trapped_chest",
+        "copper_chest",
+        "furnace",
+        "blast_furnace",
+        "smoker",
+        "lectern",
+        "composter",
+        "cauldron",
+        "crafter",
+        "shulker_box",
+        "shelf",
+        "rail",
+        "note_block",
+        "target",
+        "redstone_block",
+        "slime",
+        "honey",
+        "trapdoor",
+        "iron_door",
+        "oak_door",
+        "oak_fence_gate",
+        "sculk_sensor",
+        "calibrated_sculk_sensor",
+        "daylight_detector",
+        "tripwire",
+        "oak_pressure_plate",
+        "stone_pressure_plate",
+        "light_weighted_pressure_plate",
+        "heavy_weighted_pressure_plate",
+        "tnt",
+        "lightning_rod",
+    }
+)
+
+_LINT_POWER_SOURCES = frozenset(
+    {
+        "dust",
+        "torch",
+        "repeater",
+        "comparator",
+        "lever",
+        "button",
+        "redstone_block",
+        "observer",
+        "target",
+        "daylight_detector",
+        "sculk_sensor",
+        "calibrated_sculk_sensor",
+        "oak_pressure_plate",
+        "stone_pressure_plate",
+        "light_weighted_pressure_plate",
+        "heavy_weighted_pressure_plate",
+    }
+)
+
+_LINT_WASH_AWAY_TYPES = frozenset(
+    {
+        "dust",
+        "torch",
+        "repeater",
+        "comparator",
+        "button",
+        "lever",
+        "oak_pressure_plate",
+        "stone_pressure_plate",
+        "light_weighted_pressure_plate",
+        "heavy_weighted_pressure_plate",
+        "tripwire",
+    }
+)
+
+_LINT_NON_WATERLOGGABLE_TYPES = frozenset(
+    {
+        "solid",
+        "stone",
+        "smooth_stone",
+        "cobblestone",
+        "deepslate",
+        "dirt",
+        "grass_block",
+        "oak_planks",
+        "glass",
+        "glowstone",
+        "obsidian",
+        "redstone_block",
+        "slime",
+        "honey",
+        "dust",
+        "torch",
+        "repeater",
+        "comparator",
+        "observer",
+        "piston",
+        "sticky_piston",
+        "lamp",
+        "copper_bulb",
+        "lever",
+        "button",
+        "tnt",
+        "sand",
+        "gravel",
+        "water",
+        "lava",
+        "barrel",
+        "furnace",
+        "blast_furnace",
+        "smoker",
+        "crafter",
+        "dropper",
+        "dispenser",
+        "hopper",
+        "target",
+        "note_block",
+    }
+)
+
+_LINT_CONTAINER_TYPES = frozenset(
+    {
+        "container",
+        "barrel",
+        "chest",
+        "trapped_chest",
+        "copper_chest",
+        "furnace",
+        "blast_furnace",
+        "smoker",
+        "lectern",
+        "crafter",
+        "shulker_box",
+        "shelf",
+        "hopper",
+        "dropper",
+        "dispenser",
+    }
+)
+
+_DIR_OFFSET = {
+    "north": (0, 0, -1),
+    "south": (0, 0, 1),
+    "east": (1, 0, 0),
+    "west": (-1, 0, 0),
+    "up": (0, 1, 0),
+    "down": (0, -1, 0),
+}
+
+
+class _RsCircuitNs:
+    """Direct 3D circuit editing, static lint auditing, geometric transforms, and compact stats."""
+
+    def __init__(self, srv: "RedstoneMcpServer") -> None:
+        self._srv = srv
+
+    def patch_blocks(
+        self,
+        circuit: Any,
+        edits: Sequence[Dict[str, Any]],
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        updated, diff = patch_circuit_blocks(c, edits)
+        if save_as:
+            updated["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = updated
+        added = diff["added"]
+        modified = diff["modified"]
+        removed = diff["removed"]
+        return {
+            "circuit": updated,
+            "saved_as": str(save_as) if save_as else None,
+            "block_count": len(updated.get("blocks") or []),
+            "counts": {
+                "added": len(added),
+                "modified": len(modified),
+                "removed": len(removed),
+            },
+            "added": added,
+            "modified": modified,
+            "removed": removed,
+            "summary": (
+                f"+{len(added)} added, ~{len(modified)} modified, -{len(removed)} removed "
+                f"(total={len(updated.get('blocks') or [])} blocks)"
+            ),
+        }
+
+    def transform(
+        self,
+        circuit: Any,
+        rotate_y: int = 0,
+        mirror: Optional[str] = None,
+        translate: Tuple[int, int, int] = (0, 0, 0),
+        crop_bounds: Optional[Any] = None,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        t_vec = (int(translate[0]), int(translate[1]), int(translate[2]))
+        transformed = transform_circuit_dict(
+            c,
+            rotate_y=int(rotate_y),
+            mirror=mirror,
+            translate=t_vec,
+            crop_bounds=crop_bounds,
+        )
+        if save_as:
+            transformed["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = transformed
+        blocks = transformed.get("blocks") or []
+        if blocks:
+            xs = [int(b["pos"][0]) for b in blocks]
+            ys = [int(b["pos"][1]) for b in blocks]
+            zs = [int(b["pos"][2]) for b in blocks]
+            bmin = [min(xs), min(ys), min(zs)]
+            bmax = [max(xs), max(ys), max(zs)]
+            bsize = [bmax[0] - bmin[0] + 1, bmax[1] - bmin[1] + 1, bmax[2] - bmin[2] + 1]
+        else:
+            bmin, bmax, bsize = [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        return {
+            "circuit": transformed,
+            "saved_as": str(save_as) if save_as else None,
+            "transform": {
+                "rotate_y": int(rotate_y),
+                "mirror": mirror,
+                "translate": list(t_vec),
+                "crop_bounds": crop_bounds,
+            },
+            "block_count": len(blocks),
+            "bounds": {"min": bmin, "max": bmax, "size": bsize},
+        }
+
+    def stats(self, circuit: Any) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        blocks = c.get("blocks") or []
+        palette: Dict[str, int] = {}
+        comp_count = 0
+        wl_set: set = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (c.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        xs: List[int] = []
+        ys: List[int] = []
+        zs: List[int] = []
+        for b in blocks:
+            pos = b.get("pos")
+            if pos and len(pos) >= 3:
+                px, py, pz = int(pos[0]), int(pos[1]), int(pos[2])
+                xs.append(px)
+                ys.append(py)
+                zs.append(pz)
+                if b.get("waterlogged") is True or (
+                    isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+                ):
+                    wl_set.add((px, py, pz))
+            bt = str(b.get("type") or "unknown")
+            key = str(b.get("_mc_id") or (b.get("kind") if bt == "container" else bt))
+            palette[key] = palette.get(key, 0) + 1
+            if bt in _REDSTONE_COMPONENT_TYPES or key in _REDSTONE_COMPONENT_TYPES:
+                comp_count += 1
+
+        if xs:
+            bmin = [min(xs), min(ys), min(zs)]
+            bmax = [max(xs), max(ys), max(zs)]
+            bsize = [bmax[0] - bmin[0] + 1, bmax[1] - bmin[1] + 1, bmax[2] - bmin[2] + 1]
+            vol = bsize[0] * bsize[1] * bsize[2]
+        else:
+            bmin, bmax, bsize, vol = [0, 0, 0], [0, 0, 0], [0, 0, 0], 0
+
+        ent_hist: Dict[str, int] = {}
+        ents = c.get("entities") or []
+        for e in ents:
+            if isinstance(e, dict):
+                ek = str(e.get("mob") if e.get("type") == "mob" else e.get("type") or "unknown")
+                ent_hist[ek] = ent_hist.get(ek, 0) + 1
+
+        invs = c.get("inventories") or []
+        total_items = 0
+        for inv in invs:
+            if isinstance(inv, dict):
+                for s in inv.get("slots") or []:
+                    if isinstance(s, dict):
+                        total_items += int(s.get("count", 0))
+
+        in_ports = c.get("inputs") or []
+        out_ports = c.get("outputs") or []
+        return {
+            "name": str(c.get("name") or "circuit"),
+            "version": str(c.get("version") or "java_1_21_4"),
+            "world_time": c.get("world_time"),
+            "has_environment": isinstance(c.get("environment"), dict),
+            "block_count": len(blocks),
+            "volume": vol,
+            "bounds": {"min": bmin, "max": bmax, "size": bsize},
+            "unique_block_types": len(palette),
+            "palette": dict(sorted(palette.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "component_count": comp_count,
+            "ports": {
+                "inputs": len(in_ports),
+                "outputs": len(out_ports),
+                "input_names": [str(p.get("name", "")) for p in in_ports if isinstance(p, dict)],
+                "output_names": [str(p.get("name", "")) for p in out_ports if isinstance(p, dict)],
+            },
+            "entity_count": len(ents),
+            "entity_types": dict(sorted(ent_hist.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "inventory_count": len(invs),
+            "total_stored_items": total_items,
+            "waterlogged_count": len(wl_set),
+        }
+
+    def lint(self, circuit: Any, version: str = "java_1_21_4") -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = _validate_version_id(version) if version is not None else _validate_version_id(c.get("version") or "java_1_21_4")
+        assert eff_ver is not None
+
+        # 1. Native Rust Engine DRC
+        drc_rep = self._srv.engine.drc(c, version=eff_ver)
+        errors: List[Dict[str, Any]] = []
+        warnings: List[Dict[str, Any]] = []
+        for iss in drc_rep.get("issues") or []:
+            if not isinstance(iss, dict):
+                continue
+            entry = {
+                "source": "drc",
+                "code": str(iss.get("code") or "drc_issue"),
+                "pos": iss.get("pos"),
+                "message": str(iss.get("message") or iss),
+            }
+            if str(iss.get("severity") or "error").lower() == "error":
+                errors.append(entry)
+            else:
+                warnings.append(entry)
+
+        blocks = c.get("blocks") or []
+        bmap: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        wl_set: set = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (c.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        for b in blocks:
+            pos = b.get("pos")
+            if not pos or len(pos) < 3:
+                continue
+            pt = (int(pos[0]), int(pos[1]), int(pos[2]))
+            bmap[pt] = b
+            if b.get("waterlogged") is True or (
+                isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl_set.add(pt)
+
+        # 2. Disconnected / Missing / Duplicate Ports
+        disconnected_ports: List[Dict[str, Any]] = []
+        for direction, plist in (("input", c.get("inputs") or []), ("output", c.get("outputs") or [])):
+            seen_names: set = set()
+            for port in plist:
+                if not isinstance(port, dict):
+                    continue
+                pname = str(port.get("name") or "")
+                if pname in seen_names:
+                    warnings.append(
+                        {
+                            "source": "ports",
+                            "code": "duplicate_port_name",
+                            "pos": port.get("pos"),
+                            "message": f"Duplicate {direction} port name '{pname}'.",
+                        }
+                    )
+                seen_names.add(pname)
+                pos = port.get("pos")
+                if not pos or len(pos) < 3:
+                    continue
+                pt = (int(pos[0]), int(pos[1]), int(pos[2]))
+                if pt not in bmap:
+                    issue = {
+                        "source": "ports",
+                        "code": "missing_port_block",
+                        "port": pname,
+                        "direction": direction,
+                        "pos": [pt[0], pt[1], pt[2]],
+                        "message": f"{direction.title()} port '{pname}' at {list(pt)} has no block at that coordinate.",
+                    }
+                    errors.append(issue)
+                    disconnected_ports.append(issue)
+                    continue
+                # Check if any other active redstone block exists within Manhattan distance <= 2
+                connected = False
+                for dx in range(-2, 3):
+                    rem1 = 2 - abs(dx)
+                    for dy in range(-rem1, rem1 + 1):
+                        rem2 = rem1 - abs(dy)
+                        for dz in range(-rem2, rem2 + 1):
+                            if dx == 0 and dy == 0 and dz == 0:
+                                continue
+                            nb = bmap.get((pt[0] + dx, pt[1] + dy, pt[2] + dz))
+                            if nb is None:
+                                continue
+                            nt = str(nb.get("type") or "")
+                            if nt in _REDSTONE_COMPONENT_TYPES:
+                                connected = True
+                                break
+                        if connected:
+                            break
+                    if connected:
+                        break
+                if not connected and len(bmap) > 1:
+                    issue = {
+                        "source": "ports",
+                        "code": "disconnected_port",
+                        "port": pname,
+                        "direction": direction,
+                        "pos": [pt[0], pt[1], pt[2]],
+                        "message": f"{direction.title()} port '{pname}' at {list(pt)} appears disconnected (no active redstone blocks within 2 blocks).",
+                    }
+                    warnings.append(issue)
+                    disconnected_ports.append(issue)
+
+        # 3. Fluid & Waterlog Leak Checks
+        fluid_risks: List[Dict[str, Any]] = []
+        horiz_offsets = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
+        for pt, blk in sorted(bmap.items()):
+            bt = str(blk.get("type") or "")
+            if bt in ("water", "lava"):
+                # Wash-away check against horizontal & below redstone neighbors
+                for dx, dy, dz in horiz_offsets + ((0, -1, 0),):
+                    npt = (pt[0] + dx, pt[1] + dy, pt[2] + dz)
+                    nb = bmap.get(npt)
+                    if nb is not None and str(nb.get("type") or "") in _LINT_WASH_AWAY_TYPES:
+                        risk = {
+                            "source": "fluid",
+                            "code": "fluid_washaway_risk",
+                            "pos": [pt[0], pt[1], pt[2]],
+                            "target_pos": [npt[0], npt[1], npt[2]],
+                            "message": f"{bt} at {list(pt)} is adjacent to delicate redstone component '{nb.get('type')}' at {list(npt)} and may wash it away.",
+                        }
+                        fluid_risks.append(risk)
+                        warnings.append(risk)
+                # Open floor leak directly underneath fluid
+                below = (pt[0], pt[1] - 1, pt[2])
+                if below not in bmap:
+                    risk = {
+                        "source": "fluid",
+                        "code": "uncontained_fluid_leak",
+                        "pos": [pt[0], pt[1], pt[2]],
+                        "message": f"{bt} at {list(pt)} has open air directly below at {list(below)} and will spill downward.",
+                    }
+                    fluid_risks.append(risk)
+                    warnings.append(risk)
+                else:
+                    # Horizontal spill over edge (air side neighbor with air underneath)
+                    for dx, dy, dz in horiz_offsets:
+                        side = (pt[0] + dx, pt[1], pt[2] + dz)
+                        side_below = (pt[0] + dx, pt[1] - 1, pt[2] + dz)
+                        if side not in bmap and side_below not in bmap:
+                            risk = {
+                                "source": "fluid",
+                                "code": "uncontained_fluid_leak",
+                                "pos": [pt[0], pt[1], pt[2]],
+                                "message": f"{bt} at {list(pt)} has an uncontained open edge toward {list(side)}.",
+                            }
+                            fluid_risks.append(risk)
+                            warnings.append(risk)
+                            break
+
+        for pt in sorted(wl_set):
+            blk = bmap.get(pt)
+            bt = str(blk.get("type") or "") if blk else ""
+            if blk is None or bt in _LINT_NON_WATERLOGGABLE_TYPES:
+                risk = {
+                    "source": "fluid",
+                    "code": "invalid_waterlog_block",
+                    "pos": [pt[0], pt[1], pt[2]],
+                    "message": f"Waterlogged coordinate {list(pt)} holds '{bt or 'air'}' which cannot be waterlogged in vanilla Minecraft.",
+                }
+                fluid_risks.append(risk)
+                warnings.append(risk)
+            for dx, dy, dz in horiz_offsets + ((0, -1, 0),):
+                npt = (pt[0] + dx, pt[1] + dy, pt[2] + dz)
+                nb = bmap.get(npt)
+                if nb is not None and str(nb.get("type") or "") in _LINT_WASH_AWAY_TYPES:
+                    risk = {
+                        "source": "fluid",
+                        "code": "waterlog_washaway_risk",
+                        "pos": [pt[0], pt[1], pt[2]],
+                        "target_pos": [npt[0], npt[1], npt[2]],
+                        "message": f"Waterlogged block at {list(pt)} can leak water onto '{nb.get('type')}' at {list(npt)}.",
+                    }
+                    fluid_risks.append(risk)
+                    warnings.append(risk)
+
+        # 4. Java / Bedrock Portability & Version-Gated Warnings
+        portability_warnings: List[Dict[str, Any]] = []
+        seen_port_keys: set = set()
+
+        def _add_port_warn(code: str, pos: Optional[List[int]], message: str) -> None:
+            dedup = (code, tuple(pos) if pos else None)
+            if dedup not in seen_port_keys:
+                seen_port_keys.add(dedup)
+                portability_warnings.append({"source": "portability", "code": code, "pos": pos, "message": message})
+
+        ver_rules: Dict[str, Any] = {}
+        try:
+            for vm in self._srv.engine.list_versions():
+                if str(vm.get("version") or "") == eff_ver:
+                    ver_rules = vm
+                    break
+        except Exception:
+            pass
+
+        qc_check_offsets = ((0, 1, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (0, 2, 0))
+        six_offsets = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+        for pt, blk in sorted(bmap.items()):
+            bt = str(blk.get("type") or "").lower()
+            ck = str(blk.get("kind") or "").lower() if bt == "container" else bt
+            pos_list = [pt[0], pt[1], pt[2]]
+
+            # QC dependency check (piston / sticky_piston / dropper / dispenser powered from Y+1 / Y+2)
+            if bt in ("piston", "sticky_piston", "dropper", "dispenser"):
+                for dx, dy, dz in qc_check_offsets:
+                    nb = bmap.get((pt[0] + dx, pt[1] + dy, pt[2] + dz))
+                    if nb is not None and str(nb.get("type") or "").lower() in _LINT_POWER_SOURCES:
+                        _add_port_warn(
+                            "java_qc_dependency",
+                            pos_list,
+                            f"{bt} at {pos_list} has power source '{nb.get('type')}' above at {[pt[0]+dx, pt[1]+dy, pt[2]+dz]}; Java Quasi-Connectivity (QC) does not work in Bedrock Edition.",
+                        )
+                        break
+
+            # 1-tick sticky piston spit check (sticky_piston triggered by observer 2-GT pulse)
+            if bt == "sticky_piston":
+                for dx, dy, dz in six_offsets + qc_check_offsets:
+                    nb = bmap.get((pt[0] + dx, pt[1] + dy, pt[2] + dz))
+                    if nb is not None and str(nb.get("type") or "").lower() == "observer":
+                        _add_port_warn(
+                            "java_sticky_piston_spit",
+                            pos_list,
+                            f"sticky_piston at {pos_list} is near observer at {[pt[0]+dx, pt[1]+dy, pt[2]+dz]}; 2-GT pulses cause block spitting in Java Edition but retract in Bedrock Edition.",
+                        )
+                        break
+
+            # Movable Tile Entities (piston pushing container)
+            if bt in ("piston", "sticky_piston"):
+                fdir = str(blk.get("facing") or "east").lower()
+                dx, dy, dz = _DIR_OFFSET.get(fdir, (1, 0, 0))
+                front = bmap.get((pt[0] + dx, pt[1] + dy, pt[2] + dz))
+                if front is not None and str(front.get("type") or "").lower() in _LINT_CONTAINER_TYPES:
+                    _add_port_warn(
+                        "movable_tile_entity_parity",
+                        pos_list,
+                        f"{bt} at {pos_list} faces container '{front.get('type')}' at {[pt[0]+dx, pt[1]+dy, pt[2]+dz]}; movable tile entities work in Bedrock/Carpet MBE only, not vanilla Java.",
+                    )
+
+            # Honey / Slime mechanics & version-gating
+            if bt in ("honey", "honey_block"):
+                _add_port_warn(
+                    "honey_conductor_parity",
+                    pos_list,
+                    f"Honey Block at {pos_list} is transparent (non-conductive) in Java Edition but conducts redstone power as an opaque block in Bedrock Edition.",
+                )
+            if bt in ("slime", "slime_block") and eff_ver in ("java_beta_1_7", "java_1_5"):
+                _add_port_warn(
+                    "version_gated_block",
+                    pos_list,
+                    f"Slime Block at {pos_list} requires Java 1.8+ (unavailable in {eff_ver}).",
+                )
+            if bt == "copper_bulb":
+                if ver_rules and not ver_rules.get("has_copper_bulb", True):
+                    _add_port_warn(
+                        "version_gated_block",
+                        pos_list,
+                        f"Copper Bulb at {pos_list} requires Minecraft 1.21+ (unavailable in {eff_ver}).",
+                    )
+                else:
+                    _add_port_warn(
+                        "copper_bulb_parity",
+                        pos_list,
+                        f"Copper Bulb at {pos_list} cuts adjacent dust wire in Bedrock Edition (unlike Java Edition).",
+                    )
+            if ck == "crafter" and ver_rules and not ver_rules.get("has_crafter", True):
+                _add_port_warn(
+                    "version_gated_block",
+                    pos_list,
+                    f"Crafter at {pos_list} requires Minecraft 1.21+ (unavailable in {eff_ver}).",
+                )
+            if ck in ("shelf", "copper_chest") or bt.endswith("_shelf") or bt.endswith("_copper_chest"):
+                if ver_rules and not ver_rules.get("has_shelf_and_copper_golem", False):
+                    _add_port_warn(
+                        "version_gated_block",
+                        pos_list,
+                        f"Copper-Age block '{ck}' at {pos_list} requires Java 26.1 / 1.21.9+ (`java_26_1`, unavailable in {eff_ver}).",
+                    )
+            if bt == "observer" and eff_ver in ("java_beta_1_7", "java_1_5", "java_1_8"):
+                _add_port_warn(
+                    "version_gated_block",
+                    pos_list,
+                    f"Observer at {pos_list} requires Minecraft 1.11+ (unavailable in {eff_ver}).",
+                )
+            if bt in ("sculk_sensor", "calibrated_sculk_sensor") and eff_ver in (
+                "java_beta_1_7",
+                "java_1_5",
+                "java_1_8",
+                "java_1_11",
+                "java_1_13",
+                "java_1_16",
+            ):
+                _add_port_warn(
+                    "version_gated_block",
+                    pos_list,
+                    f"{bt} at {pos_list} requires Minecraft 1.19+/1.20+ (unavailable in {eff_ver}).",
+                )
+
+        # Entity version-gated check (e.g. Ender Pearl chunk loading, Copper Golem)
+        for ent in c.get("entities") or []:
+            if not isinstance(ent, dict):
+                continue
+            et = str(ent.get("type") or "").lower()
+            mob = str(ent.get("mob") or "").lower()
+            if et == "ender_pearl" and ver_rules and not ver_rules.get("ender_pearl_loads_chunks", False):
+                _add_port_warn(
+                    "version_gated_entity",
+                    None,
+                    f"Ender Pearl chunk loading requires Java 1.21.2+ (`java_1_21_4`/`java_26_1`); disabled in {eff_ver}.",
+                )
+            if et == "mob" and mob == "copper_golem" and ver_rules and not ver_rules.get("has_shelf_and_copper_golem", False):
+                _add_port_warn(
+                    "version_gated_entity",
+                    None,
+                    f"Copper Golem entity requires Java 26.1 / 1.21.9+ (`java_26_1`); unavailable in {eff_ver}.",
+                )
+
+        valid = bool(drc_rep.get("valid", True)) and len(errors) == 0
+        summary = (
+            f"Lint [{c.get('name', 'circuit')}] ({eff_ver}): "
+            f"{'PASS' if valid else 'FAIL'} | "
+            f"{len(errors)} error(s), {len(warnings)} warning(s), "
+            f"{len(portability_warnings)} portability note(s), "
+            f"{len(disconnected_ports)} port issue(s), {len(fluid_risks)} fluid risk(s)."
+        )
+        return {
+            "circuit": str(c.get("name") or "circuit"),
+            "version": eff_ver,
+            "valid": valid,
+            "drc": drc_rep,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "portability_warning_count": len(portability_warnings),
+            "errors": errors,
+            "warnings": warnings,
+            "portability_warnings": portability_warnings,
+            "disconnected_ports": disconnected_ports,
+            "fluid_risks": fluid_risks,
+            "summary": summary,
+        }
+
+
 class _RsSimNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
@@ -2541,20 +3522,22 @@ class _RsSimNs:
         world_time: Optional[int] = None,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.simulate(
             self._srv._resolve_circuit(circuit),
             ticks=int(ticks),
             inputs=inputs,
             schedule=schedule,
             record_frames=bool(record_frames),
-            version=version,
+            version=eff_ver,
             world_time=world_time,
             environment=environment,
             world_seed=world_seed,
         )
 
     def drc(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
-        return self._srv.engine.drc(self._srv._resolve_circuit(circuit), version=version)
+        eff_ver = _validate_version_id(version)
+        return self._srv.engine.drc(self._srv._resolve_circuit(circuit), version=eff_ver)
 
     def ascii(self, circuit: Any) -> Dict[str, Any]:
         return self._srv.engine.render_ascii(self._srv._resolve_circuit(circuit))
@@ -2567,17 +3550,14 @@ class _RsSimNs:
         world_time: Optional[int] = None,
         environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         resolved = self._srv._resolve_circuit(circuit)
-        if world_time is not None or environment is not None:
-            resolved = dict(resolved)
-            if world_time is not None:
-                resolved["world_time"] = int(world_time)
-            if environment is not None:
-                resolved["environment"] = dict(environment)
         res = self._srv.engine.sim_open(
             resolved,
-            version=version,
+            version=eff_ver,
             settle_ticks=int(settle_ticks),
+            world_time=world_time,
+            environment=environment,
         )
         if isinstance(res, dict) and "session_id" in res:
             self._srv._track_handle("sim", int(res["session_id"]))
@@ -2615,7 +3595,7 @@ class _RsSimNs:
         light_overlay: Any = False,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
-        eff_ver = version or c.get("version") or "java_1_21_4"
+        eff_ver = _validate_version_id(version) or c.get("version") or "java_1_21_4"
         c_eff = dict(c)
         if version is not None:
             c_eff["version"] = version
@@ -2864,7 +3844,7 @@ class _RsVizNs:
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
-        eff_ver = str(version or c.get("version") or "java_1_21_4")
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
         live = gt is not None or bool(actions)
         effective_gt: Optional[int] = int(gt) if gt is not None else (0 if actions else None)
         live_outputs: Optional[Dict[str, Any]] = None
@@ -2973,7 +3953,7 @@ class _RsVizNs:
         output_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
-        eff_ver = str(version or c.get("version") or "java_1_21_4")
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
         c_eff = dict(c)
         c_eff["version"] = eff_ver
         live = gt is not None or bool(actions) or bool(show_subticks)
@@ -3144,10 +4124,11 @@ class _RsVerifyNs:
         require_drc: bool = True,
         vectors: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_truth_table(
             self._srv._resolve_circuit(circuit),
             spec=spec,
-            version=version,
+            version=eff_ver,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
             require_drc=bool(require_drc),
             vectors=vectors,
@@ -3160,10 +4141,11 @@ class _RsVerifyNs:
         version: Optional[str] = None,
         settle_ticks: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_symbolic_sat(
             self._srv._resolve_circuit(circuit),
             spec=spec,
-            version=version,
+            version=eff_ver,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
 
@@ -3265,13 +4247,18 @@ class _RsVerifyNs:
         schedule: Optional[List[Dict[str, Any]]] = None,
         total_ticks: int = 120,
         version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_physics(
             self._srv._resolve_circuit(circuit),
             assertions=assertions,
             schedule=schedule,
             total_ticks=int(total_ticks),
-            version=version,
+            version=eff_ver,
+            world_seed=world_seed,
+            environment=environment,
         )
 
     def bedrock_determinism(
@@ -3299,7 +4286,7 @@ class _RsVerifyNs:
         seed: int = 0,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
-        ver_list = [str(v) for v in (versions if versions else ["java_1_21_4", "java_26_1", "bedrock_1_21"])]
+        ver_list = [_validate_version_id(str(v)) or str(v) for v in (versions if versions else ["java_1_21_4", "java_26_1", "bedrock_1_21"])]
         if not ver_list:
             raise ValueError("diff_versions requires at least one Minecraft version.")
         total_ticks = max(0, int(ticks))
@@ -3619,9 +4606,10 @@ class _RsWorldNs:
         version: Optional[str] = None,
         environment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.analyze_world_logic(
             self._srv._resolve_circuit(circuit),
-            version=version,
+            version=eff_ver,
             environment=environment,
         )
 
@@ -3634,14 +4622,68 @@ class _RsWorldNs:
         steps: int = 200,
         seed: int = 42,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.optimize_world_logic(
             self._srv._resolve_circuit(circuit),
-            version=version,
+            version=eff_ver,
             environment=environment,
             objective=objective,
             steps=int(steps),
             seed=int(seed),
         )
+
+    def spawn_proof(
+        self,
+        circuit: Any,
+        steps: int = 200,
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """1-call convenience wrapper combining world.analyze + world.optimize(objective='spawn_proof')."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = _validate_version_id(version)
+        before_rep = self._srv.engine.analyze_world_logic(c, version=eff_ver, environment=environment)
+        opt_rep = self._srv.engine.optimize_world_logic(
+            c,
+            version=eff_ver,
+            environment=environment,
+            objective="spawn_proof",
+            steps=int(steps),
+        )
+        best = opt_rep["best_circuit"]
+        after_rep = self._srv.engine.analyze_world_logic(best, version=eff_ver, environment=environment)
+        diff = self._srv._rs_api.sim.diff_circuits(c, best)
+        if save_as:
+            best_saved = copy.deepcopy(best)
+            best_saved["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = best_saved
+            best = best_saved
+        return {
+            "saved_as": str(save_as) if save_as else None,
+            "is_spawn_proof": int(after_rep.get("total_spawnable_cells", 0)) == 0,
+            "before": {
+                "total_spawnable_cells": int(before_rep.get("total_spawnable_cells", 0)),
+                "interior_spawn_cells": int(before_rep.get("interior_spawn_cells", 0)),
+                "leak_spawn_cells": int(before_rep.get("leak_spawn_cells", 0)),
+            },
+            "after": {
+                "total_spawnable_cells": int(after_rep.get("total_spawnable_cells", 0)),
+                "interior_spawn_cells": int(after_rep.get("interior_spawn_cells", 0)),
+                "leak_spawn_cells": int(after_rep.get("leak_spawn_cells", 0)),
+            },
+            "blocks_changed": int(opt_rep.get("blocks_changed", 0)),
+            "evaluations": int(opt_rep.get("evaluations", 0)),
+            "diff": {
+                "counts": diff["counts"],
+                "added": diff["added"],
+                "modified": diff["modified"],
+                "removed": diff["removed"],
+                "summary": diff["summary"],
+            },
+            "best_spawn_proof": opt_rep.get("best_spawn_proof"),
+            "best_circuit": best,
+        }
 
 
 class _RsOptimizeNs:
@@ -3819,9 +4861,10 @@ class _RsTimelineNs:
         world_seed: Optional[int] = None,
         bedrock_seed: int = 0,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         res = self._srv.engine.timeline_open(
             self._srv._resolve_circuit(circuit),
-            version=version,
+            version=eff_ver,
             keyframe_interval=int(keyframe_interval),
             bedrock_seed=int(bedrock_seed),
             actions=actions,
@@ -3906,6 +4949,8 @@ class _RsTimelineNs:
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
+        eff_ver = _validate_version_id(version) or "java_1_21_4"
+        version = eff_ver
         tx, ty, tz = int(pos[0]), int(pos[1]), int(pos[2])
         target_pos = (tx, ty, tz)
         target_list = [tx, ty, tz]
@@ -4258,6 +5303,10 @@ class _RsIoNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
 
+    def inspect(self, path: str) -> Dict[str, Any]:
+        """Fast schematic header, bounds, palette, TileEntity & Entity summary without dumping raw blocks."""
+        return inspect_schematic(path)
+
     def load(self, path: str) -> Dict[str, Any]:
         return load_any_schematic(path)
 
@@ -4356,6 +5405,7 @@ class _RsApiRoot:
         self._srv = srv
         self.templates = _RsTemplatesNs(srv)
         self.versions = _RsVersionsNs(srv)
+        self.circuit = _RsCircuitNs(srv)
         self.sim = _RsSimNs(srv)
         self.viz = _RsVizNs(srv)
         self.verify = _RsVerifyNs(srv)
@@ -4367,6 +5417,7 @@ class _RsApiRoot:
         self.jit = _RsJitNs(srv)
         self.bench = _RsBenchNs(srv)
         self.io = _RsIoNs(srv)
+        self.schematics = self.io
         self.mc = _RsMcNs(srv)
         self.store = srv.circuits
 

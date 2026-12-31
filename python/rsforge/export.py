@@ -1,8 +1,10 @@
-"""Real Minecraft Java 1.21 Exporters: .mcfunction commands & Sponge Schematic v2 (.schem gzipped NBT)."""
+"""Real Minecraft Java 1.21.4 Exporters: .mcfunction commands & Sponge Schematic v2/v3 (.schem gzipped NBT)."""
 
 from __future__ import annotations
 import gzip
 import io
+import json
+import re
 import struct
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -72,7 +74,7 @@ def _merge_mc_state(
     if isinstance(extra_props, dict):
         for k, v in extra_props.items():
             ks = str(k)
-            if ks != "waterlogged":
+            if ks not in ("waterlogged", "disabled_slots"):
                 merged[ks] = str(v)
     for k, v in props.items():
         merged[str(k)] = str(v)
@@ -153,6 +155,14 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
                 if k in extra_props:
                     base_p[k] = str(extra_props[k])
         return _merge_mc_state(mc_id, base_p, extra_props=extra_props)
+    if t == "lava_cauldron":
+        return "minecraft:lava_cauldron"
+    if t == "powder_snow_cauldron":
+        lvl = max(0, min(3, int(blk.get("level", blk.get("signal", (extra_props or {}).get("level", 1))))))
+        return "minecraft:cauldron" if lvl == 0 else f"minecraft:powder_snow_cauldron[level={lvl}]"
+    if t == "water_cauldron":
+        lvl = max(0, min(3, int(blk.get("level", blk.get("signal", (extra_props or {}).get("level", 1))))))
+        return "minecraft:cauldron" if lvl == 0 else f"minecraft:water_cauldron[level={lvl}]"
     if t in (
         "barrel",
         "chest",
@@ -168,7 +178,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         "shulker_box",
         "shelf",
     ):
-        blk = dict(blk, kind=t, _mc_id=blk.get("_mc_id") or t)
+        blk = dict(blk, kind=t)
         t = "container"
     if t == "glass":
         return "minecraft:glass"
@@ -240,10 +250,13 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
     if t == "lever":
         att = blk.get("attached", "down")
         powered = "true" if blk.get("powered", False) else "false"
+        horiz_facing = str(blk.get("facing") or (extra_props or {}).get("facing") or "north").lower()
+        if horiz_facing not in ("north", "south", "east", "west"):
+            horiz_facing = "north"
         if att == "down":
-            return f"minecraft:lever[face=floor,facing=north,powered={powered}]"
+            return f"minecraft:lever[face=floor,facing={horiz_facing},powered={powered}]"
         if att == "up":
-            return f"minecraft:lever[face=ceiling,facing=north,powered={powered}]"
+            return f"minecraft:lever[face=ceiling,facing={horiz_facing},powered={powered}]"
         facing = OPPOSITE_DIR.get(att, "east")
         return f"minecraft:lever[face=wall,facing={facing},powered={powered}]"
     if t == "button":
@@ -251,19 +264,24 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         powered = "true" if blk.get("powered", False) else "false"
         default_mat = "oak_button" if blk.get("wood", False) else "stone_button"
         mc_id = _clean_mc_id(blk.get("_mc_id"), default_mat)
+        horiz_facing = str(blk.get("facing") or (extra_props or {}).get("facing") or "north").lower()
+        if horiz_facing not in ("north", "south", "east", "west"):
+            horiz_facing = "north"
         if att == "down":
-            return f"minecraft:{mc_id}[face=floor,facing=north,powered={powered}]"
+            return f"minecraft:{mc_id}[face=floor,facing={horiz_facing},powered={powered}]"
         if att == "up":
-            return f"minecraft:{mc_id}[face=ceiling,facing=north,powered={powered}]"
+            return f"minecraft:{mc_id}[face=ceiling,facing={horiz_facing},powered={powered}]"
         facing = OPPOSITE_DIR.get(att, "east")
         return f"minecraft:{mc_id}[face=wall,facing={facing},powered={powered}]"
     if t == "container":
         ck = str(blk.get("kind", "barrel"))
         raw_mc = blk.get("_mc_id")
         if ck == "lectern":
+            sig = int(blk.get("signal", 0))
+            has_book = "true" if sig > 0 else str((extra_props or {}).get("has_book", "false"))
             p_map = {
-                "facing": str((extra_props or {}).get("facing", "north")),
-                "has_book": str((extra_props or {}).get("has_book", "true" if int(blk.get("signal", 1)) > 0 else "false")),
+                "facing": str((extra_props or {}).get("facing", blk.get("facing", "north"))),
+                "has_book": has_book,
                 "powered": str((extra_props or {}).get("powered", "false")),
             }
             return _merge_mc_state(_clean_mc_id(raw_mc, "lectern"), p_map, extra_props=extra_props)
@@ -292,8 +310,16 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
             lvl = min(8, int(blk.get("signal", 0)))
             return f"minecraft:composter[level={lvl}]"
         if ck == "cauldron":
-            lvl = min(3, int(blk.get("signal", 0)))
-            return "minecraft:cauldron" if lvl == 0 else f"minecraft:water_cauldron[level={lvl}]"
+            mc_id = _clean_mc_id(raw_mc, "")
+            contents = str(blk.get("contents") or "").strip().lower()
+            if mc_id == "lava_cauldron" or contents == "lava":
+                return "minecraft:lava_cauldron"
+            lvl = max(0, min(3, int(blk.get("signal", blk.get("level", (extra_props or {}).get("level", 0))))))
+            if lvl == 0:
+                return "minecraft:cauldron"
+            if mc_id == "powder_snow_cauldron" or contents == "powder_snow":
+                return f"minecraft:powder_snow_cauldron[level={lvl}]"
+            return f"minecraft:water_cauldron[level={lvl}]"
         if ck == "crafter":
             p_map = {
                 "orientation": str((extra_props or {}).get("orientation", "north_up")),
@@ -360,8 +386,83 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
     return "minecraft:stone"
 
 
-def export_mcfunction(circuit: Dict[str, Any], origin: Tuple[int, int, int] = (0, 0, 0)) -> str:
-    """Export circuit as Minecraft Java 1.21 .mcfunction commands (structural blocks placed first!)."""
+_SNBT_SIMPLE_KEY_RE = re.compile(r"^[A-Za-z0-9_+.-]+$")
+
+
+def _snbt_key(k: str) -> str:
+    return k if _SNBT_SIMPLE_KEY_RE.match(k) else json.dumps(k)
+
+
+def _nbt_to_snbt(val: Any) -> str:
+    """Serialize typed NbtTag / dict NBT structures to valid Minecraft Java 1.21.4 SNBT."""
+    from .schematics import (
+        NbtTag,
+        TAG_BYTE,
+        TAG_BYTE_ARRAY,
+        TAG_COMPOUND,
+        TAG_DOUBLE,
+        TAG_FLOAT,
+        TAG_INT,
+        TAG_INT_ARRAY,
+        TAG_LIST,
+        TAG_LONG,
+        TAG_LONG_ARRAY,
+        TAG_SHORT,
+        TAG_STRING,
+    )
+
+    if isinstance(val, NbtTag):
+        tt, v = val.tag_type, val.value
+        if tt == TAG_BYTE:
+            return f"{int(v)}b"
+        if tt == TAG_SHORT:
+            return f"{int(v)}s"
+        if tt == TAG_INT:
+            return str(int(v))
+        if tt == TAG_LONG:
+            return f"{int(v)}L"
+        if tt == TAG_FLOAT:
+            return f"{float(v):g}f"
+        if tt == TAG_DOUBLE:
+            return f"{float(v):g}d"
+        if tt == TAG_STRING:
+            return json.dumps(str(v))
+        if tt == TAG_BYTE_ARRAY:
+            return "[B;" + ",".join(f"{int(b)}b" for b in bytes(v)) + "]"
+        if tt == TAG_INT_ARRAY:
+            return "[I;" + ",".join(str(int(x)) for x in v) + "]"
+        if tt == TAG_LONG_ARRAY:
+            return "[L;" + ",".join(f"{int(x)}L" for x in v) + "]"
+        if tt == TAG_LIST:
+            _, items = v
+            return "[" + ",".join(_nbt_to_snbt(it) for it in items) + "]"
+        if tt == TAG_COMPOUND:
+            return "{" + ",".join(f"{_snbt_key(str(k))}:{_nbt_to_snbt(vv)}" for k, vv in v.items()) + "}"
+    if isinstance(val, dict):
+        return "{" + ",".join(f"{_snbt_key(str(k))}:{_nbt_to_snbt(vv)}" for k, vv in val.items()) + "}"
+    if isinstance(val, bool):
+        return "1b" if val else "0b"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return f"{val:g}d"
+    if isinstance(val, str):
+        return json.dumps(val)
+    if isinstance(val, (list, tuple)):
+        return "[" + ",".join(_nbt_to_snbt(it) for it in val) + "]"
+    return json.dumps(str(val))
+
+
+def export_mcfunction(
+    circuit: Dict[str, Any],
+    origin: Tuple[int, int, int] = (0, 0, 0),
+    include_nbt: bool = False,
+) -> str:
+    """Export circuit as Minecraft Java 1.21.4 .mcfunction commands (structural blocks placed first!).
+
+    When `include_nbt=True`, appends BlockEntity SNBT (`{Items:[...]}`, Lectern `Book`/`Page`,
+    Crafter `disabled_slots`) to `setblock` commands and emits `summon` commands for entities.
+    """
     blocks = circuit.get("blocks", [])
     if not blocks:
         return f"# RedstoneForge empty circuit '{circuit.get('name', 'unnamed')}'\n"
@@ -390,19 +491,58 @@ def export_mcfunction(circuit: Dict[str, Any], origin: Tuple[int, int, int] = (0
         for p in (circuit.get("waterlogged") or [])
         if p and len(p) >= 3
     }
+
+    be_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    if include_nbt:
+        from .schematics import _collect_block_entities_nbt
+
+        pos_map = {
+            (int(b["pos"][0]) - min_x, int(b["pos"][1]) - min_y, int(b["pos"][2]) - min_z): b
+            for b in blocks
+        }
+        for rel_pos, te_comp in _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z):
+            be_by_rel[rel_pos] = te_comp
+
     for grp in (pass1, pass2):
         for b in sorted(grp, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
             x, y, z = b["pos"]
-            rx = ox + (x - min_x)
-            ry = oy + (y - min_y)
-            rz = oz + (z - min_z)
+            rx_rel, ry_rel, rz_rel = int(x) - min_x, int(y) - min_y, int(z) - min_z
+            rx = ox + rx_rel
+            ry = oy + ry_rel
+            rz = oz + rz_rel
             state = to_minecraft_blockstate(b, waterlogged=((int(x), int(y), int(z)) in wl_set))
-            lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}")
+            snbt_suffix = ""
+            if include_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
+                te_body = {
+                    k: v
+                    for k, v in be_by_rel[(rx_rel, ry_rel, rz_rel)].items()
+                    if k not in ("id", "Id", "x", "y", "z", "Pos")
+                }
+                if te_body:
+                    snbt_suffix = _nbt_to_snbt(te_body)
+            lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}{snbt_suffix}")
+
+    if include_nbt and circuit.get("entities"):
+        from .schematics import NbtTag, _serialize_entity_nbt
+
+        for ent in circuit.get("entities") or []:
+            if not isinstance(ent, dict):
+                continue
+            ent_comp = _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
+            id_tag = ent_comp.get("id")
+            mc_ent_id = str(id_tag.value if isinstance(id_tag, NbtTag) else id_tag or "minecraft:armor_stand")
+            pos_raw = ent.get("pos") or [min_x + 0.5, float(min_y), min_z + 0.5]
+            ex = ox + (float(pos_raw[0]) - min_x)
+            ey = oy + (float(pos_raw[1]) - min_y)
+            ez = oz + (float(pos_raw[2]) - min_z)
+            ent_body = {k: v for k, v in ent_comp.items() if k not in ("id", "Id", "Pos")}
+            snbt_ent = f" {_nbt_to_snbt(ent_body)}" if ent_body else ""
+            lines.append(f"summon {mc_ent_id} ~{ex:g} ~{ey:g} ~{ez:g}{snbt_ent}")
 
     return "\n".join(lines) + "\n"
 
 
-# --- Pure-Python Sponge Schematic v2 (.schem) Gzipped NBT Writer ---
+# --- Pure-Python Sponge Schematic v2 & v3 (.schem) Gzipped NBT Writer ---
 
 TAG_END = 0
 TAG_BYTE = 1
@@ -438,15 +578,40 @@ def _encode_varint(val: int) -> bytes:
     return bytes(out)
 
 
-def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
-    """Write a valid Sponge Schematic v2 (.schem) gzipped NBT file compatible with WorldEdit / Litematica."""
+def export_sponge_schem(
+    circuit: Dict[str, Any],
+    out_path: str | Path,
+    version: int = 2,
+) -> Path:
+    """Write a valid Sponge Schematic v2 or v3 (.schem) gzipped NBT file (Minecraft Java 1.21.4, DataVersion 4189).
+
+    Includes full BlockEntities (inventories, lecterns, crafters, furnaces, shulkers, hoppers,
+    droppers, dispensers, barrels, chests, shorthand `items`) AND Entities.
+    """
+    ver = int(version)
+    if ver not in (2, 3):
+        raise ValueError(f"Unsupported Sponge schematic version {version}; expected 2 or 3.")
+
+    from .schematics import (
+        TAG_COMPOUND as _TAG_COMPOUND,
+        _collect_block_entities_nbt,
+        _serialize_entity_nbt,
+        nbt_byte_array,
+        nbt_int,
+        nbt_int_array,
+        nbt_list,
+        nbt_short,
+        nbt_str,
+        write_nbt_bytes,
+    )
+
     blocks = circuit.get("blocks", [])
     if not blocks:
         min_x = max_x = min_y = max_y = min_z = max_z = 0
     else:
-        xs = [b["pos"][0] for b in blocks]
-        ys = [b["pos"][1] for b in blocks]
-        zs = [b["pos"][2] for b in blocks]
+        xs = [int(b["pos"][0]) for b in blocks]
+        ys = [int(b["pos"][1]) for b in blocks]
+        zs = [int(b["pos"][2]) for b in blocks]
         min_x, max_x = min(xs), max(xs)
         min_y, max_y = min(ys), max(ys)
         min_z, max_z = min(zs), max(zs)
@@ -455,7 +620,10 @@ def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
     height = max_y - min_y + 1
     length = max_z - min_z + 1
 
-    pos_map = {(b["pos"][0] - min_x, b["pos"][1] - min_y, b["pos"][2] - min_z): b for b in blocks}
+    pos_map = {
+        (int(b["pos"][0]) - min_x, int(b["pos"][1]) - min_y, int(b["pos"][2]) - min_z): b
+        for b in blocks
+    }
     wl_rel = {
         (int(p[0]) - min_x, int(p[1]) - min_y, int(p[2]) - min_z)
         for p in (circuit.get("waterlogged") or [])
@@ -465,7 +633,7 @@ def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
     palette: Dict[str, int] = {"minecraft:air": 0}
     block_data = bytearray()
 
-    # Sponge Schematic v2 order: index = (y * length + z) * width + x
+    # Sponge Schematic v2 & v3 order: index = (y * length + z) * width + x
     for y in range(height):
         for z in range(length):
             for x in range(width):
@@ -475,55 +643,84 @@ def export_sponge_schem(circuit: Dict[str, Any], out_path: str | Path) -> Path:
                     palette[state] = len(palette)
                 block_data.extend(_encode_varint(palette[state]))
 
-    buf = io.BytesIO()
-    # Root Compound "Schematic"
-    _write_tag_header(buf, TAG_COMPOUND, "Schematic")
+    palette_nbt = {state_str: nbt_int(pid) for state_str, pid in palette.items()}
+    collected_bes = _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z)
 
-    # Version = 2, DataVersion = 3953 (Minecraft 1.21.1)
-    _write_tag_header(buf, TAG_INT, "Version")
-    buf.write(struct.pack(">i", 2))
-    _write_tag_header(buf, TAG_INT, "DataVersion")
-    buf.write(struct.pack(">i", 3953))
+    schem_block_entities: List[Dict[str, Any]] = []
+    for (rx, ry, rz), te_comp in collected_bes:
+        te_id_tag = te_comp["id"]
+        inner_fields = {k: v for k, v in te_comp.items() if k not in ("id", "x", "y", "z")}
+        if ver == 2:
+            be_entry: Dict[str, Any] = {
+                "Id": te_id_tag,
+                "id": te_id_tag,
+                "Pos": nbt_int_array([rx, ry, rz]),
+                **inner_fields,
+            }
+        else:
+            be_entry = {
+                "Id": te_id_tag,
+                "Pos": nbt_int_array([rx, ry, rz]),
+                "Data": {"id": te_id_tag, **inner_fields},
+            }
+        schem_block_entities.append(be_entry)
 
-    # Dimensions
-    _write_tag_header(buf, TAG_SHORT, "Width")
-    buf.write(struct.pack(">h", width))
-    _write_tag_header(buf, TAG_SHORT, "Height")
-    buf.write(struct.pack(">h", height))
-    _write_tag_header(buf, TAG_SHORT, "Length")
-    buf.write(struct.pack(">h", length))
+    schem_entities: List[Dict[str, Any]] = []
+    for ent in circuit.get("entities") or []:
+        if not isinstance(ent, dict):
+            continue
+        ent_comp = _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
+        if ver == 2:
+            schem_entities.append({"Id": ent_comp["id"], **ent_comp})
+        else:
+            schem_entities.append(
+                {
+                    "Id": ent_comp["id"],
+                    "Pos": ent_comp["Pos"],
+                    "Data": ent_comp,
+                }
+            )
 
-    # Offset
-    _write_tag_header(buf, TAG_INT_ARRAY, "Offset")
-    buf.write(struct.pack(">i", 3))
-    buf.write(struct.pack(">iii", min_x, min_y, min_z))
+    meta_nbt = {
+        "Name": nbt_str(str(circuit.get("name", "redstoneforge"))),
+        "Author": nbt_str("RSEngineMC"),
+    }
 
-    # PaletteMax & Palette
-    _write_tag_header(buf, TAG_INT, "PaletteMax")
-    buf.write(struct.pack(">i", len(palette)))
-    _write_tag_header(buf, TAG_COMPOUND, "Palette")
-    for state_str, pid in palette.items():
-        _write_tag_header(buf, TAG_INT, state_str)
-        buf.write(struct.pack(">i", pid))
-    buf.write(struct.pack(">B", TAG_END))
-
-    # BlockData
-    _write_tag_header(buf, TAG_BYTE_ARRAY, "BlockData")
-    buf.write(struct.pack(">i", len(block_data)))
-    buf.write(block_data)
-
-    # Metadata
-    _write_tag_header(buf, TAG_COMPOUND, "Metadata")
-    _write_tag_header(buf, TAG_STRING, "Name")
-    _write_str(buf, str(circuit.get("name", "redstoneforge")))
-    _write_tag_header(buf, TAG_STRING, "Author")
-    _write_str(buf, "RedstoneForge")
-    buf.write(struct.pack(">B", TAG_END))
-
-    # End root compound
-    buf.write(struct.pack(">B", TAG_END))
+    if ver == 2:
+        root_v2: Dict[str, Any] = {
+            "Version": nbt_int(2),
+            "DataVersion": nbt_int(4189),
+            "Width": nbt_short(width),
+            "Height": nbt_short(height),
+            "Length": nbt_short(length),
+            "Offset": nbt_int_array([min_x, min_y, min_z]),
+            "PaletteMax": nbt_int(len(palette)),
+            "Palette": palette_nbt,
+            "BlockData": nbt_byte_array(bytes(block_data)),
+            "BlockEntities": nbt_list(_TAG_COMPOUND, schem_block_entities),
+            "Entities": nbt_list(_TAG_COMPOUND, schem_entities),
+            "Metadata": meta_nbt,
+        }
+        payload = write_nbt_bytes("Schematic", root_v2, compress=True)
+    else:
+        schem_v3: Dict[str, Any] = {
+            "Version": nbt_int(3),
+            "DataVersion": nbt_int(4189),
+            "Width": nbt_short(width),
+            "Height": nbt_short(height),
+            "Length": nbt_short(length),
+            "Offset": nbt_int_array([min_x, min_y, min_z]),
+            "Blocks": {
+                "Palette": palette_nbt,
+                "Data": nbt_byte_array(bytes(block_data)),
+                "BlockEntities": nbt_list(_TAG_COMPOUND, schem_block_entities),
+            },
+            "Entities": nbt_list(_TAG_COMPOUND, schem_entities),
+            "Metadata": meta_nbt,
+        }
+        payload = write_nbt_bytes("", {"Schematic": schem_v3}, compress=True)
 
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(gzip.compress(buf.getvalue()))
+    path.write_bytes(payload)
     return path

@@ -3022,7 +3022,68 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 2, 5, '#d4d8e0', 12, 2);
       return false;
     }
+    case 'mob_ghast_face': {
+      fillGrain(ctx, [238, 240, 244], 6, 268);
+      // Crying sad Minecraft Ghast face: dark closed eyes + grey tear streaks + downturned mouth
+      px(ctx, 2, 5, '#30343c', 4, 2); px(ctx, 10, 5, '#30343c', 4, 2);
+      px(ctx, 3, 7, '#a8b0be', 2, 5); px(ctx, 11, 7, '#a8b0be', 2, 5);
+      px(ctx, 4, 9, '#c4ccd8', 1, 5); px(ctx, 12, 9, '#c4ccd8', 1, 5);
+      px(ctx, 6, 10, '#30343c', 4, 3); px(ctx, 7, 11, '#583842', 2, 2);
+      return false;
+    }
+    case 'mob_ghast_shooting_face': {
+      fillGrain(ctx, [242, 242, 246], 6, 269);
+      // Firing Ghast face: glowing crimson wide eyes + fiery open mouth
+      px(ctx, 2, 4, '#241016', 4, 4); px(ctx, 3, 5, '#ff2626', 2, 2);
+      px(ctx, 10, 4, '#241016', 4, 4); px(ctx, 11, 5, '#ff2626', 2, 2);
+      px(ctx, 3, 8, '#a8b0be', 2, 4); px(ctx, 11, 8, '#a8b0be', 2, 4);
+      px(ctx, 5, 9, '#2c1014', 6, 5);
+      px(ctx, 6, 10, '#ff6b1a', 4, 3);
+      px(ctx, 7, 11, '#ffd166', 2, 1);
+      return false;
+    }
+    case 'mob_ghast_side':
+    case 'mob_ghast_top':
+    case 'mob_ghast_bottom': {
+      fillGrain(ctx, [236, 238, 242], 7, kind === 'mob_ghast_top' ? 270 : (kind === 'mob_ghast_bottom' ? 271 : 272));
+      px(ctx, 0, 14, '#cfd4de', 16, 2);
+      if (kind === 'mob_ghast_side') {
+        px(ctx, 3, 6, '#cfd4de', 3, 2); px(ctx, 10, 9, '#cfd4de', 3, 2);
+      }
+      return false;
+    }
+    case 'mob_ghast_tentacle': {
+      fillGrain(ctx, [224, 228, 234], 7, 273);
+      px(ctx, 0, 12, '#b4bcc8', 16, 4);
+      return false;
+    }
     default: {
+      // Seamless Double Chest halves (no dark 1px border down center join!)
+      const dcm = /^(chest|trapped_chest|copper_chest)_(front|side|top|bottom)_open_(left|right)$/.exec(kind);
+      if (dcm) {
+        const [, pfx, part, openSide] = dcm;
+        const isCopper = pfx === 'copper_chest';
+        const rgb = isCopper
+          ? [194, 108, 78]
+          : (part === 'top' || part === 'bottom' ? [172, 120, 46] : [166, 114, 42]);
+        const border = isCopper ? '#4a2210' : '#5e3c14';
+        const seam = isCopper ? '#261108' : '#2b1b0a';
+        fillGrain(ctx, rgb, 9, hashStr(kind), 4);
+        px(ctx, 0, 0, border, 16, 1);
+        px(ctx, 0, 15, border, 16, 1);
+        if (openSide !== 'left') px(ctx, 0, 0, border, 1, 16);
+        if (openSide !== 'right') px(ctx, 15, 0, border, 1, 16);
+        if (part === 'front' || part === 'side') {
+          px(ctx, 0, 5, seam, 16, 1);
+          if (isCopper) px(ctx, openSide === 'left' ? 0 : 1, 6, '#5cb29a', openSide ? 15 : 14, 1);
+        } else if (!isCopper) {
+          const ix = openSide === 'left' ? 0 : 2;
+          const iw = openSide === 'left' ? 14 : (openSide === 'right' ? 14 : 12);
+          px(ctx, ix, 2, '#9e6b22', iw, 1);
+          px(ctx, ix, 13, '#9e6b22', iw, 1);
+        }
+        return false;
+      }
       // Dynamic 6-bit Chiseled Bookshelf procedural fallback (`chiseled_bookshelf_slots_XXXXXX`)
       if (kind.startsWith('chiseled_bookshelf_slots_')) {
         const bits = kind.slice('chiseled_bookshelf_slots_'.length);
@@ -3638,6 +3699,12 @@ const OFFICIAL_TEX_SPEC = {
   mob_player_head: { path: 'entity/player/wide/steve', crop: [8, 0, 8, 8], sheet: [64, 64] },
   mob_dragon_face: { path: 'entity/enderdragon/dragon', overlay: 'entity/enderdragon/dragon_eyes', crop: [128, 46, 16, 16], sheet: [256, 256] },
   mob_dragon_head: { path: 'entity/enderdragon/dragon', crop: [112, 46, 16, 16], sheet: [256, 256] },
+  mob_ghast_face: { path: 'entity/ghast/ghast', crop: [16, 16, 16, 16], sheet: [64, 32] },
+  mob_ghast_shooting_face: { path: 'entity/ghast/ghast_shooting', crop: [16, 16, 16, 16], sheet: [64, 32] },
+  mob_ghast_side: { path: 'entity/ghast/ghast', crop: [0, 16, 16, 16], sheet: [64, 32] },
+  mob_ghast_top: { path: 'entity/ghast/ghast', crop: [16, 0, 16, 16], sheet: [64, 32] },
+  mob_ghast_bottom: { path: 'entity/ghast/ghast', crop: [32, 0, 16, 16], sheet: [64, 32] },
+  mob_ghast_tentacle: { path: 'entity/ghast/ghast', crop: [0, 0, 2, 12], sheet: [64, 32] },
   fire_0: { path: 'block/fire_0', transparent: true },
 };
 
@@ -3698,6 +3765,32 @@ function resolveOfficialSpec(kind) {
           { crop: [0, 16, 16, 12], dst: [0, 0, 16, 12] },
         ],
       };
+    }
+  }
+  const dcm = /^(chest|trapped_chest|copper_chest)_(front|side|top|bottom)_open_(left|right)$/.exec(kind);
+  if (dcm) {
+    const [, pfx, part, openSide] = dcm;
+    if (pfx === 'copper_chest') {
+      return { path: 'block/copper_block', copperChestPart: part, copperChestOpen: openSide };
+    }
+    const baseSpec = OFFICIAL_TEX_SPEC[`${pfx}_${part}`];
+    if (baseSpec) {
+      const dx = openSide === 'left' ? 1 : 0;
+      if (baseSpec.layers) {
+        return {
+          ...baseSpec,
+          layers: baseSpec.layers.map((lyr) => ({
+            ...lyr,
+            crop: [lyr.crop[0] + dx, lyr.crop[1], Math.max(1, lyr.crop[2] - 1), lyr.crop[3]],
+          })),
+        };
+      }
+      if (baseSpec.crop) {
+        return {
+          ...baseSpec,
+          crop: [baseSpec.crop[0] + dx, baseSpec.crop[1], Math.max(1, baseSpec.crop[2] - 1), baseSpec.crop[3]],
+        };
+      }
     }
   }
   if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
@@ -3916,16 +4009,17 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
       rect(0, 0, 16, 1, 'rgba(24, 58, 48, 0.72)');
       rect(0, 15, 16, 1, 'rgba(24, 58, 48, 0.72)');
     } else {
+      const openSide = spec.copperChestOpen || null;
       rect(0, 0, 16, 1, 'rgba(64, 30, 14, 0.82)');
       rect(0, 15, 16, 1, 'rgba(64, 30, 14, 0.82)');
-      rect(0, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
-      rect(15, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
-      rect(1, 1, 14, 1, 'rgba(255, 200, 165, 0.22)');
+      if (openSide !== 'left') rect(0, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
+      if (openSide !== 'right') rect(15, 0, 1, 16, 'rgba(64, 30, 14, 0.82)');
+      rect(openSide === 'left' ? 0 : 1, 1, openSide ? 15 : 14, 1, 'rgba(255, 200, 165, 0.22)');
       if (p === 'front' || p === 'side' || p === 'icon') {
         rect(0, 5, 16, 1, 'rgba(32, 14, 6, 0.90)');
-        rect(1, 6, 14, 1, 'rgba(92, 178, 154, 0.30)');
+        rect(openSide === 'left' ? 0 : 1, 6, openSide ? 15 : 14, 1, 'rgba(92, 178, 154, 0.30)');
       }
-      if (p === 'front' || p === 'icon') {
+      if ((p === 'front' && !openSide) || p === 'icon') {
         rect(6, 4, 4, 5, 'rgba(32, 14, 6, 0.45)');
         rect(7, 4, 2, 4, p === 'icon' ? '#58c0a2' : 'rgba(88, 192, 162, 0.85)');
         rect(7, 6, 2, 2, 'rgba(38, 104, 88, 0.90)');

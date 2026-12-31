@@ -93,6 +93,9 @@ pub const FC_TNT: u8 = 19;
 pub const FC_HOPPER: u8 = 20;
 pub const FC_DROPPER: u8 = 21;
 pub const FC_DISPENSER: u8 = 22;
+pub const FC_LEAVES: u8 = 23;
+pub const FC_LOG: u8 = 24;
+pub const FC_NOTEBLOCK: u8 = 25;
 pub const FC_FALLBACK: u8 = 31;
 
 const FC_BIT_COND: u64 = 1u64 << 24;
@@ -364,8 +367,14 @@ impl FastCell {
             Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => {
                 Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags)
             }
-            Block::Solid { .. }
-            | Block::Glass
+            Block::Solid { material } => {
+                if matches!(material, Material::OakLog) {
+                    Self::pack(FC_LOG, 0, 0, 0, 0, flags)
+                } else {
+                    Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
+                }
+            }
+            Block::Glass
             | Block::TopSlab
             | Block::Glowstone
             | Block::Obsidian
@@ -373,12 +382,14 @@ impl FastCell {
             | Block::Slime
             | Block::Honey
             | Block::PistonHead { .. }
-            | Block::NoteBlock { .. }
             | Block::Door { .. }
             | Block::Trapdoor { .. }
             | Block::FenceGate { .. }
             | Block::Container { .. }
             | Block::Falling { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, flags),
+            Block::NoteBlock { powered, .. } => {
+                Self::pack(FC_NOTEBLOCK, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
             Block::Dust { power, dot } => {
                 Self::pack(FC_DUST, 0, *power & 15, if *dot { FC_BIT_B0 } else { 0 }, 0, flags)
             }
@@ -519,10 +530,36 @@ impl FastCell {
                 0,
                 flags,
             ),
+            Block::Custom { id, props, .. } if id.ends_with("_leaves") => {
+                let dist = props
+                    .get("distance")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(7)
+                    .min(7);
+                let pers = props.get("persistent").map(String::as_str) == Some("true");
+                Self::pack(FC_LEAVES, 0, dist, if pers { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
+            Block::Custom { id, .. }
+                if id.ends_with("_log")
+                    || id.ends_with("_wood")
+                    || id.ends_with("_stem")
+                    || id.ends_with("_hyphae") =>
+            {
+                Self::pack(FC_LOG, 0, 0, 0, 0, flags)
+            }
+            Block::Custom { id, props, .. } if id == "daylight_detector" => {
+                let p = props
+                    .get("power")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0)
+                    .min(15);
+                let inv = props.get("inverted").map(String::as_str) == Some("true");
+                Self::pack(FC_DAYLIGHT, 0, p, if inv { FC_BIT_B0 } else { 0 }, 0, flags)
+            }
             Block::Custom { id, .. }
                 if !matches!(
                     id.as_str(),
-                    "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox"
+                    "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox" | "daylight_detector"
                 ) =>
             {
                 Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
@@ -728,7 +765,7 @@ fn is_potential_dust_direct_source_dir(b: &Block, dir_from_dust: Dir) -> bool {
         Block::Container { kind: ContainerKind::Lectern, .. } => true,
         Block::Custom { id, .. } => matches!(
             id.as_str(),
-            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox"
+            "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox" | "daylight_detector"
         ),
         _ => false,
     }
@@ -1083,6 +1120,11 @@ impl DustGraph {
                         }
                     }
                     Block::DaylightDetector { power, .. } => *power,
+                    Block::Custom { id, props, .. } if id == "daylight_detector" => props
+                        .get("power")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15),
                     Block::Custom { id, props, .. }
                         if id == "lightning_rod"
                             && props.get("powered").map(String::as_str) == Some("true") =>
@@ -1137,6 +1179,69 @@ impl DustGraph {
         }
 
         let exp_order = rules.experimental_wire_order;
+
+        // Ultra-fast O(1) path: single-dust touched component(s) with no wire neighbors (common in pipelines & clocks)!
+        if !force_all && !exp_order {
+            let mut all_singleton = true;
+            for &cid in &self.touched_comp_list {
+                let cu = cid as usize;
+                if self.comp_dust_offsets[cu + 1] - self.comp_dust_offsets[cu] != 1 {
+                    all_singleton = false;
+                    break;
+                }
+            }
+            if all_singleton {
+                for &cid in &self.touched_comp_list {
+                    let cu = cid as usize;
+                    let ds = self.comp_dust_offsets[cu] as usize;
+                    let i = self.comp_dust_nodes[ds] as usize;
+                    let es = self.comp_ext_offsets[cu] as usize;
+                    let ee = self.comp_ext_offsets[cu + 1] as usize;
+                    let mut pmax = 0u8;
+                    let grid_ref: Option<&DenseGrid3D<FastCell>> = fast_grid.as_deref();
+                    for &(_, src_pos, dir_arg, is_direct) in &self.comp_ext_sources[es..ee] {
+                        let p = eval_ext_source_fast(
+                            blocks,
+                            grid_ref,
+                            fast_grid_valid,
+                            src_pos,
+                            dir_arg,
+                            is_direct,
+                            rules,
+                        );
+                        if p > pmax {
+                            pmax = p;
+                            if pmax == 15 {
+                                break;
+                            }
+                        }
+                    }
+                    self.powers[i] = pmax;
+                    let old_p = self.prev_powers[i];
+                    if pmax != old_p {
+                        let pos = self.positions[i];
+                        self.prev_powers[i] = pmax;
+                        if let Some(Block::Dust { power, dot }) = blocks.get_mut(&pos) {
+                            let d_flag = *dot;
+                            if let Some(dmap) = dirty_orig.as_deref_mut() {
+                                dmap.entry(pos).or_insert(Some(Block::Dust {
+                                    power: old_p,
+                                    dot: d_flag,
+                                }));
+                            }
+                            *power = pmax;
+                            if let Some(g) = fast_grid.as_deref_mut() {
+                                g.set_if_in_bounds(pos, FastCell::dust(pmax, d_flag));
+                            }
+                            out_changed.push(pos);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        let mut active_buckets: u16 = 0;
         {
             let grid_ref: Option<&DenseGrid3D<FastCell>> = fast_grid.as_deref();
             if force_all {
@@ -1164,6 +1269,7 @@ impl DustGraph {
                     let ext = self.powers[idx_u32 as usize];
                     if ext > 0 {
                         self.buckets[ext as usize].push(idx_u32);
+                        active_buckets |= 1u16 << ext;
                     }
                 }
             } else {
@@ -1199,6 +1305,7 @@ impl DustGraph {
                         let ext = self.powers[d_u32 as usize];
                         if ext > 0 {
                             self.buckets[ext as usize].push(d_u32);
+                            active_buckets |= 1u16 << ext;
                         }
                     }
                 }
@@ -1237,7 +1344,10 @@ impl DustGraph {
                 // Vertical sub-order: Down -> Level -> Up
                 rank * 3 + if dy < 0 { 0 } else if dy == 0 { 1 } else { 2 }
             }
-            for level in (2..=15).rev() {
+            let mut rem = active_buckets & !0b11u16;
+            while rem != 0 {
+                let level = (15 - rem.leading_zeros()) as usize;
+                rem &= !(1u16 << level);
                 let mut idx = 0;
                 while idx < self.buckets[level].len() {
                     let u = self.buckets[level][idx] as usize;
@@ -1271,12 +1381,19 @@ impl DustGraph {
                             self.powers[v] = next_lvl;
                             self.dust_orient[v] = sd;
                             self.buckets[next_lvl as usize].push(v_u32);
+                            active_buckets |= 1u16 << next_lvl;
+                            if next_lvl >= 2 {
+                                rem |= 1u16 << next_lvl;
+                            }
                         }
                     }
                 }
             }
         } else {
-            for level in (2..=15).rev() {
+            let mut rem = active_buckets & !0b11u16;
+            while rem != 0 {
+                let level = (15 - rem.leading_zeros()) as usize;
+                rem &= !(1u16 << level);
                 let mut idx = 0;
                 while idx < self.buckets[level].len() {
                     let u = self.buckets[level][idx] as usize;
@@ -1292,6 +1409,10 @@ impl DustGraph {
                         if next_lvl > self.powers[v] {
                             self.powers[v] = next_lvl;
                             self.buckets[next_lvl as usize].push(v_u32);
+                            active_buckets |= 1u16 << next_lvl;
+                            if next_lvl >= 2 {
+                                rem |= 1u16 << next_lvl;
+                            }
                         }
                     }
                 }
@@ -1325,7 +1446,10 @@ impl DustGraph {
             }
         }
 
-        for level in (1..=15).rev() {
+        let mut emit_rem = active_buckets & !1u16;
+        while emit_rem != 0 {
+            let level = (15 - emit_rem.leading_zeros()) as usize;
+            emit_rem &= !(1u16 << level);
             for &idx_u32 in &self.buckets[level] {
                 let i = idx_u32 as usize;
                 let target_p = self.powers[i];
@@ -1398,7 +1522,7 @@ pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionR
         Block::SculkSensor { .. } => true,
         Block::Container { kind: ContainerKind::Lectern, .. } => true,
         Block::Custom { id, .. }
-            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox" | "lectern") =>
+            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox" | "lectern" | "daylight_detector") =>
         {
             true
         }
@@ -1981,6 +2105,9 @@ pub fn dust_external_power_v(
                 }
             }
             Block::DaylightDetector { power, .. } => *power,
+            Block::Custom { id, props, .. } if id == "daylight_detector" => {
+                props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+            }
             Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Custom { id, props, .. } if id == "trapped_chest" => {
                 props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
@@ -2121,6 +2248,9 @@ pub fn power_from_neighbor_to_component_v(
             }
         }
         Block::DaylightDetector { power, .. } => *power,
+        Block::Custom { id, props, .. } if id == "daylight_detector" => {
+            props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+        }
         Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Custom { id, props, .. } if id == "trapped_chest" => {
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
@@ -2276,6 +2406,9 @@ pub fn diode_rear_signal_v(
             }
         }
         Block::DaylightDetector { power, .. } => *power,
+        Block::Custom { id, props, .. } if id == "daylight_detector" => {
+            props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+        }
         Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Custom { id, props, .. } if id == "trapped_chest" => {
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
@@ -2366,8 +2499,8 @@ pub fn detector_rail_analog_signal(
             && (e.pos[0] - hw) < (pos.x as f64 + 0.8)
             && (e.pos[2] + hw) > (pos.z as f64 + 0.2)
             && (e.pos[2] - hw) < (pos.z as f64 + 0.8)
-            && e.pos[1] >= (pos.y as f64 - 0.1)
-            && e.pos[1] <= (pos.y as f64 + 0.5);
+            && e.pos[1] >= (pos.y as f64 - 0.25)
+            && e.pos[1] <= (pos.y as f64 + 1.25);
         if !on_rail {
             continue;
         }
@@ -2384,53 +2517,115 @@ pub fn detector_rail_analog_signal(
 }
 
 /// Find a paired adjacent Chest / TrappedChest / CopperChest half (Double Chest 54-slot partner).
+/// Supports BOTH `Block::Container { kind: Chest | CopperChest }` AND `Block::Custom("chest" | "trapped_chest")`,
+/// honors explicit `type=single|left|right` + `facing` blockstate properties, and uses deterministic
+/// non-overlapping pairwise grouping across rows of >= 3 untyped adjacent chests!
 pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<Pos> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChestFamily {
+        Regular,
+        Copper,
+        Trapped,
+    }
+    let family_of = |b: &Block| -> Option<ChestFamily> {
+        match b {
+            Block::Container {
+                kind: ContainerKind::Chest,
+                ..
+            } => Some(ChestFamily::Regular),
+            Block::Container {
+                kind: ContainerKind::CopperChest,
+                ..
+            } => Some(ChestFamily::Copper),
+            Block::Custom { id, .. } if id == "chest" => Some(ChestFamily::Regular),
+            Block::Custom { id, .. } if id == "trapped_chest" => Some(ChestFamily::Trapped),
+            _ => None,
+        }
+    };
     let cur = get_block(blocks, pos);
-    let is_regular = matches!(
-        cur,
-        Block::Container {
-            kind: ContainerKind::Chest,
-            ..
+    let fam = family_of(cur)?;
+
+    // 1. Explicit vanilla `type` property on Custom("chest"|"trapped_chest")!
+    if let Block::Custom { props, .. } = cur {
+        if let Some(ctype) = props.get("type").map(String::as_str) {
+            if ctype == "single" {
+                return None;
+            }
+            if matches!(ctype, "left" | "right") {
+                let facing = props
+                    .get("facing")
+                    .and_then(|s| Dir::from_str(s))
+                    .unwrap_or(Dir::North);
+                let seam = if ctype == "left" {
+                    facing.rotate_cw()
+                } else {
+                    facing.rotate_ccw()
+                };
+                let np = pos.offset(seam);
+                let nb = get_block(blocks, np);
+                if family_of(nb) == Some(fam) {
+                    if let Block::Custom { props: np_props, .. } = nb {
+                        let exp_type = if ctype == "left" { "right" } else { "left" };
+                        let ok_type = np_props
+                            .get("type")
+                            .map(String::as_str)
+                            .map(|t| t == exp_type)
+                            .unwrap_or(true);
+                        if !ok_type {
+                            return None;
+                        }
+                    }
+                    return Some(np);
+                }
+                return None;
+            }
         }
-    );
-    let is_copper = matches!(
-        cur,
-        Block::Container {
-            kind: ContainerKind::CopperChest,
-            ..
+    }
+
+    // 2. Implicit adjacent pairing with deterministic non-overlapping parity along X then Z!
+    let is_untyped_same = |p: Pos| -> bool {
+        let b = get_block(blocks, p);
+        if family_of(b) != Some(fam) {
+            return false;
         }
-    );
-    let is_trapped = matches!(cur, Block::Custom { id, .. } if id == "trapped_chest");
-    if !is_regular && !is_copper && !is_trapped {
+        if let Block::Custom { props, .. } = b {
+            if props.get("type").map(String::as_str).is_some() {
+                return false;
+            }
+        }
+        true
+    };
+    // Check X-axis run first: walk west to find run start so 3+ chests pair (0,1), (2,3)... cleanly!
+    if is_untyped_same(pos.offset(Dir::West)) || is_untyped_same(pos.offset(Dir::East)) {
+        let mut run_start = pos.x;
+        while is_untyped_same(Pos::new(run_start - 1, pos.y, pos.z)) {
+            run_start -= 1;
+        }
+        let idx = pos.x - run_start;
+        let cand = if idx % 2 == 0 {
+            pos.offset(Dir::East)
+        } else {
+            pos.offset(Dir::West)
+        };
+        if is_untyped_same(cand) {
+            return Some(cand);
+        }
         return None;
     }
-    for d in Dir::HORIZONTAL {
-        let np = pos.offset(d);
-        let nb = get_block(blocks, np);
-        if is_regular
-            && matches!(
-                nb,
-                Block::Container {
-                    kind: ContainerKind::Chest,
-                    ..
-                }
-            )
-        {
-            return Some(np);
+    // Check Z-axis run: walk north to find run start so 3+ chests pair (0,1), (2,3)... cleanly!
+    if is_untyped_same(pos.offset(Dir::North)) || is_untyped_same(pos.offset(Dir::South)) {
+        let mut run_start = pos.z;
+        while is_untyped_same(Pos::new(pos.x, pos.y, run_start - 1)) {
+            run_start -= 1;
         }
-        if is_copper
-            && matches!(
-                nb,
-                Block::Container {
-                    kind: ContainerKind::CopperChest,
-                    ..
-                }
-            )
-        {
-            return Some(np);
-        }
-        if is_trapped && matches!(nb, Block::Custom { id, .. } if id == "trapped_chest") {
-            return Some(np);
+        let idx = pos.z - run_start;
+        let cand = if idx % 2 == 0 {
+            pos.offset(Dir::South)
+        } else {
+            pos.offset(Dir::North)
+        };
+        if is_untyped_same(cand) {
+            return Some(cand);
         }
     }
     None
@@ -2447,7 +2642,7 @@ pub fn is_chest_blocked(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionR
             kind: ContainerKind::Chest | ContainerKind::CopperChest,
             ..
         }
-    ) || matches!(blk, Block::Custom { id, .. } if id == "trapped_chest");
+    ) || matches!(blk, Block::Custom { id, .. } if matches!(id.as_str(), "chest" | "trapped_chest"));
     if !is_chest {
         return false;
     }
@@ -2472,15 +2667,27 @@ fn block_analog_with_double_chest(
         return Some(0);
     }
     let blk = get_block(blocks, pos);
-    if let (Some(invs), Some(partner)) = (inventories, double_chest_partner(blocks, pos)) {
-        let inv_a = invs.get(&pos);
-        let inv_b = invs.get(&partner);
-        if inv_a.is_some() || inv_b.is_some() {
-            let empty = Inventory::new(27);
-            return Some(double_chest_comparator_signal(
-                inv_a.unwrap_or(&empty),
-                inv_b.unwrap_or(&empty),
-            ));
+    if let Some(partner) = double_chest_partner(blocks, pos) {
+        if let Some(invs) = inventories {
+            let inv_a = invs.get(&pos);
+            let inv_b = invs.get(&partner);
+            if inv_a.is_some() || inv_b.is_some() {
+                let empty = Inventory::new(27);
+                return Some(double_chest_comparator_signal(
+                    inv_a.unwrap_or(&empty),
+                    inv_b.unwrap_or(&empty),
+                ));
+            }
+        }
+        // Fallback for untyped Double Chests using shorthand `items` counts (54 slots total!)
+        if let (
+            Block::Container { items: ia, signal: sa, .. },
+            Block::Container { items: ib, signal: sb, .. },
+        ) = (blk, get_block(blocks, partner))
+        {
+            if (*ia > 0 || *ib > 0) && *sa == 0 && *sb == 0 {
+                return Some(container_items_to_signal(ia.saturating_add(*ib), 54));
+            }
         }
     }
     blk.analog_output_with_inv(inventories.and_then(|m| m.get(&pos)))
@@ -3140,14 +3347,27 @@ pub fn detect_t_junction_axes(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option
     if unpow != pow { Some((unpow, pow)) } else { None }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct PistonStructure {
-    pub to_move: Vec<Pos>,
-    pub to_destroy: Vec<Pos>,
+    pub to_move_arr: [Pos; 12],
+    pub to_move_len: u8,
+    pub to_destroy_arr: [Pos; 12],
+    pub to_destroy_len: u8,
+}
+
+impl PistonStructure {
+    #[inline]
+    pub fn to_move(&self) -> &[Pos] {
+        &self.to_move_arr[..self.to_move_len as usize]
+    }
+    #[inline]
+    pub fn to_destroy(&self) -> &[Pos] {
+        &self.to_destroy_arr[..self.to_destroy_len as usize]
+    }
 }
 
 /// Version-aware Piston Structure Resolver (12-block limit, Slime/Honey separation, Bedrock movable tile entities!).
-/// Uses zero-allocation stack `[Pos; 12]` buffers instead of SipHash `HashSet`/`VecDeque`!
+/// Uses 100% zero-allocation stack `[Pos; 12]` buffers!
 pub fn resolve_piston_structure_v(
     blocks: &BTreeMap<Pos, Block>,
     piston_pos: Pos,
@@ -3156,25 +3376,26 @@ pub fn resolve_piston_structure_v(
     rules: VersionRules,
 ) -> Option<PistonStructure> {
     let first_blk = get_block(blocks, start_pos);
+    let mut out = PistonStructure {
+        to_move_arr: [Pos::new(0, 0, 0); 12],
+        to_move_len: 0,
+        to_destroy_arr: [Pos::new(0, 0, 0); 12],
+        to_destroy_len: 0,
+    };
     if first_blk.is_air() {
-        return Some(PistonStructure {
-            to_move: Vec::new(),
-            to_destroy: Vec::new(),
-        });
+        return Some(out);
     }
     if first_blk.breaks_when_pushed_in(rules) {
-        return Some(PistonStructure {
-            to_move: Vec::new(),
-            to_destroy: vec![start_pos],
-        });
+        out.to_destroy_arr[0] = start_pos;
+        out.to_destroy_len = 1;
+        return Some(out);
     }
     if !first_blk.is_piston_movable_in(rules) {
         return None;
     }
 
-    let mut to_move_arr = [Pos::new(0, 0, 0); 12];
     let mut to_move_len = 0usize;
-    let mut to_destroy: Vec<Pos> = Vec::new();
+    let mut to_destroy_len = 0usize;
 
     if !add_branch_line_stack_v(
         blocks,
@@ -3182,17 +3403,18 @@ pub fn resolve_piston_structure_v(
         start_pos,
         move_dir,
         rules,
-        &mut to_move_arr,
+        &mut out.to_move_arr,
         &mut to_move_len,
-        &mut to_destroy,
+        &mut out.to_destroy_arr,
+        &mut to_destroy_len,
     ) {
         return None;
     }
 
-    // Notice `to_move_arr[0..to_move_len]` IS ALREADY our FIFO BFS queue!
+    // Notice `out.to_move_arr[0..to_move_len]` IS ALREADY our FIFO BFS queue!
     let mut q_head = 0usize;
     while q_head < to_move_len {
-        let cur = to_move_arr[q_head];
+        let cur = out.to_move_arr[q_head];
         q_head += 1;
         let cur_blk = get_block(blocks, cur);
         if !cur_blk.is_sticky_block() {
@@ -3200,7 +3422,7 @@ pub fn resolve_piston_structure_v(
         }
         for d in Dir::ALL {
             let adj = cur.offset(d);
-            if adj == piston_pos || to_move_arr[..to_move_len].contains(&adj) {
+            if adj == piston_pos || out.to_move_arr[..to_move_len].contains(&adj) {
                 continue;
             }
             let adj_blk = get_block(blocks, adj);
@@ -3211,9 +3433,10 @@ pub fn resolve_piston_structure_v(
                     adj,
                     move_dir,
                     rules,
-                    &mut to_move_arr,
+                    &mut out.to_move_arr,
                     &mut to_move_len,
-                    &mut to_destroy,
+                    &mut out.to_destroy_arr,
+                    &mut to_destroy_len,
                 ) {
                     return None;
                 }
@@ -3221,10 +3444,9 @@ pub fn resolve_piston_structure_v(
         }
     }
 
-    Some(PistonStructure {
-        to_move: to_move_arr[..to_move_len].to_vec(),
-        to_destroy,
-    })
+    out.to_move_len = to_move_len as u8;
+    out.to_destroy_len = to_destroy_len as u8;
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3236,15 +3458,17 @@ fn add_branch_line_stack_v(
     rules: VersionRules,
     to_move: &mut [Pos; 12],
     to_move_len: &mut usize,
-    to_destroy: &mut Vec<Pos>,
+    to_destroy: &mut [Pos; 12],
+    to_destroy_len: &mut usize,
 ) -> bool {
     let origin_blk = get_block(blocks, origin);
     if origin_blk.is_air() || to_move[..*to_move_len].contains(&origin) || origin == piston_pos {
         return true;
     }
     if origin_blk.breaks_when_pushed_in(rules) {
-        if !to_destroy.contains(&origin) {
-            to_destroy.push(origin);
+        if !to_destroy[..*to_destroy_len].contains(&origin) && *to_destroy_len < 12 {
+            to_destroy[*to_destroy_len] = origin;
+            *to_destroy_len += 1;
         }
         return true;
     }
@@ -3301,8 +3525,9 @@ fn add_branch_line_stack_v(
             return true;
         }
         if blk.breaks_when_pushed_in(rules) {
-            if !to_destroy.contains(&fwd) {
-                to_destroy.push(fwd);
+            if !to_destroy[..*to_destroy_len].contains(&fwd) && *to_destroy_len < 12 {
+                to_destroy[*to_destroy_len] = fwd;
+                *to_destroy_len += 1;
             }
             return true;
         }
@@ -3344,6 +3569,9 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
             Block::Tripwire { triggered } => if *triggered { 15 } else { 0 },
             Block::SculkSensor { power, .. } => *power,
             Block::DaylightDetector { power, .. } => *power,
+            Block::Custom { id, props, .. } if id == "daylight_detector" => {
+                props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+            }
             Block::RedstoneBlock => 15,
             Block::Piston { extended, .. } => if *extended { 15 } else { 0 },
             Block::NoteBlock { powered, .. } => if *powered { 15 } else { 0 },
@@ -3375,6 +3603,9 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
                 Block::Tripwire { triggered } => if *triggered { 1 } else { 0 },
                 Block::SculkSensor { power, .. } => *power,
                 Block::DaylightDetector { power, .. } => *power,
+                Block::Custom { id, props, .. } if id == "daylight_detector" => {
+                    props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+                }
                 Block::RedstoneBlock => 1,
                 Block::Piston { extended, .. } => if *extended { 1 } else { 0 },
                 Block::NoteBlock { powered, .. } => if *powered { 1 } else { 0 },

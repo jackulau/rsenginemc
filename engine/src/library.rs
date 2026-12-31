@@ -76,6 +76,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("analog_redcoder_16ch", "16-Channel 1-Hot Analog Redcoder (SS 0..15 -> Exactly 1 of 15 Lamps Lit, 1-Wide Tileable Zero-Crosstalk)"),
         ("instant_vertical_droppervator", "Java QC + Bottom-to-Top Update-Order Instant Vertical Dropper Elevator (4 Levels in 1 Pulse on Java; Fails on Bedrock)"),
         ("enderman_xp_farm_endermite", "End-Dimension Enderman XP & Pearl Farm (Endermite Minecart Lure, Open-Trapdoor Chute, 42-Block 1-HP Fall, Double-Carpet Anti-TP Deck)"),
+        ("hopper_minecart_super_smelter", "8-Furnace 20-Items/sec Hopper Minecart Super-Smelter (Dual Ore/Fuel Carts, Exact Bamboo/Coal Fuel & 54-Slot Double Chest)"),
+        ("auto_crafter_honey_recycler", "1.21 Auto-Crafter Honey Block Compactor & Empty Glass Bottle Remainder Recycler (Locked 2x2 Grid + Double Chest)"),
+        ("slime_chunk_farm_lcg", "Java-LCG Slime Chunk Farm & Auto-Crafter (Exact Seed=7 Chunk (0,0), 3x3x3 Clearance, Iron Golem Lure & Magma Sweeper)"),
     ]
 }
 
@@ -151,6 +154,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "analog_redcoder_16ch" => Ok(build_analog_redcoder_16ch()),
         "instant_vertical_droppervator" => Ok(build_instant_vertical_droppervator()),
         "enderman_xp_farm_endermite" => Ok(build_enderman_xp_farm_endermite()),
+        "hopper_minecart_super_smelter" => Ok(build_hopper_minecart_super_smelter()),
+        "auto_crafter_honey_recycler" => Ok(build_auto_crafter_honey_recycler()),
+        "slime_chunk_farm_lcg" => Ok(build_slime_chunk_farm_lcg()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1614,6 +1620,7 @@ pub fn build_creeper_trapdoor_farm() -> Circuit {
         random_tick_speed: 3,
         minecart_max_speed: None,
         movable_block_entities: None,
+        world_seed: None,
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     let mut td_props = BTreeMap::new();
@@ -1805,6 +1812,7 @@ pub fn build_cactus_auto_farm() -> Circuit {
         random_tick_speed: 4096, // Deterministic fast growth for instant farm verification!
         minecart_max_speed: None,
         movable_block_entities: None,
+        world_seed: None,
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     fill_floor(&mut c, 0, 0, 8, 4);
@@ -2150,6 +2158,7 @@ pub fn build_dripstone_lava_basalt_farm() -> Circuit {
         random_tick_speed: 4096, // Deterministic fast dripstone & clay dehydration!
         minecart_max_speed: None,
         movable_block_entities: None,
+        world_seed: None,
     });
     fill_floor(&mut c, 0, 0, 8, 4);
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
@@ -3991,5 +4000,433 @@ pub fn build_enderman_xp_farm_endermite() -> Circuit {
 
     c.add_input("AUTO_KILL", Pos::new(1, 2, 4), PortKind::Digital);
     c.add_output("PEARL_OUT", Pos::new(4, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Template #71: 8-Furnace 20-Items/sec Hopper Minecart Super-Smelter & 54-Slot Double Chest Output.
+/// Exercises dual Hopper Minecarts distributing `raw_iron` (top) and `coal` + `bamboo` (rear) into 8 Furnaces,
+/// exact furnace cook/fuel parity (1600 GT coal / 50 GT bamboo), and 54-slot Double Chest comparator readout!
+pub fn build_hopper_minecart_super_smelter() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("hopper_minecart_super_smelter");
+
+    // Stone-brick foundation floor (0..=11, 0, 0..=3)
+    for x in 0..=11 {
+        for z in 0..=3 {
+            let mat = if x == 0 || x == 11 || z == 0 || z == 3 {
+                "polished_deepslate"
+            } else {
+                "stone_bricks"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // 54-Slot Double Chest output at (1,1,1) + (1,1,2) with Comparator readout at (0,1,1)
+    c.set(Pos::new(1, 1, 1), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set(Pos::new(1, 1, 2), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(27));
+    c.set_inventory(Pos::new(1, 1, 2), Inventory::new(27));
+    c.set(
+        Pos::new(0, 1, 1),
+        Block::Comparator {
+            facing: Dir::West,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+    // Optional output hopper lock lever at (2,1,0)
+    c.set(Pos::new(2, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+
+    // 8 Furnaces (x=2..=9, y=2, z=1), bottom Output Hoppers (y=1, z=1 -> West into Double Chest),
+    // top Ore-Input Hoppers (y=3, z=1 -> Down), and rear Fuel-Input Hoppers (y=2, z=2 -> North)!
+    for x in 2..=9 {
+        c.set(
+            Pos::new(x, 1, 1),
+            Block::Hopper {
+                facing: Dir::West,
+                items: 0,
+                cooldown: 0,
+                locked: false,
+            },
+        );
+        c.set_inventory(Pos::new(x, 1, 1), Inventory::new(5));
+
+        c.set(
+            Pos::new(x, 2, 1),
+            Block::Container {
+                kind: ContainerKind::Furnace,
+                signal: 0,
+                items: 0,
+            },
+        );
+        let mut f_inv = Inventory::new(3);
+        if x == 2 {
+            // Pre-seed Furnace #1 with 1 coal + 1 raw_iron so smelting is active from GT 1 while carts distribute!
+            f_inv.set_slot(0, Some(ItemStack::new("raw_iron", 1)));
+            f_inv.set_slot(1, Some(ItemStack::new("coal", 1)));
+        }
+        c.set_inventory(Pos::new(x, 2, 1), f_inv);
+
+        c.set(
+            Pos::new(x, 3, 1),
+            Block::Hopper {
+                facing: Dir::Down,
+                items: 0,
+                cooldown: 0,
+                locked: false,
+            },
+        );
+        c.set_inventory(Pos::new(x, 3, 1), Inventory::new(5));
+
+        c.set(
+            Pos::new(x, 2, 2),
+            Block::Hopper {
+                facing: Dir::North,
+                items: 0,
+                cooldown: 0,
+                locked: false,
+            },
+        );
+        c.set_inventory(Pos::new(x, 2, 2), Inventory::new(5));
+    }
+
+    // End support pillars + bumper walls for both rail tracks (x=0,1 and x=10,11)
+    for y in 1..=3 {
+        c.set(Pos::new(1, y, 1), if y == 1 { Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 } } else { Block::custom("stone_bricks", BTreeMap::new()) });
+        c.set(Pos::new(10, y, 1), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    // Keep chest at (1,1,1) clean & unblocked (glass above (1,2,1) so Double Chest can always open!)
+    c.set(Pos::new(1, 2, 1), Block::Glass);
+    c.set(Pos::new(1, 3, 1), Block::Glass);
+    c.set(Pos::new(1, 2, 2), Block::Glass);
+    c.set(Pos::new(10, 1, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(10, 2, 2), Block::custom("stone_bricks", BTreeMap::new()));
+
+    // Bumper end blocks for top ore rail (y=4, z=1) and rear fuel rail (y=3, z=2)
+    c.set(Pos::new(0, 4, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(11, 4, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 3, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(11, 3, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+
+    // Powered Rail tracks: Top Ore Track (1..=10, 4, 1) and Rear Fuel Track (1..=10, 3, 2)
+    for x in 1..=10 {
+        c.set(
+            Pos::new(x, 4, 1),
+            Block::Rail {
+                kind: RailKind::Powered,
+                axis: RailAxis::EastWest,
+                powered: true,
+            },
+        );
+        c.set(
+            Pos::new(x, 3, 2),
+            Block::Rail {
+                kind: RailKind::Powered,
+                axis: RailAxis::EastWest,
+                powered: true,
+            },
+        );
+    }
+    // Non-locking center power blocks directly beside the middle rails (5,4,0) and (5,3,3) — diagonal to hoppers!
+    c.set(Pos::new(5, 4, 0), Block::RedstoneBlock);
+    c.set(Pos::new(5, 3, 3), Block::RedstoneBlock);
+
+    // Top Ore Hopper Minecart (64x raw_iron) gliding East across the 8 top input hoppers
+    let mut ore_cart_inv = Inventory::new(5);
+    ore_cart_inv.set_slot(0, Some(ItemStack::new("raw_iron", 64)));
+    c.add_entity(
+        [2.5, 4.0625, 1.5],
+        [0.4, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Hopper,
+            inventory: Some(ore_cart_inv),
+            fuse: None,
+        },
+    );
+
+    // Rear Fuel Hopper Minecart (32x coal + 64x bamboo) gliding East across the 8 fuel hoppers
+    let mut fuel_cart_inv = Inventory::new(5);
+    fuel_cart_inv.set_slot(0, Some(ItemStack::new("coal", 32)));
+    fuel_cart_inv.set_slot(1, Some(ItemStack::new("bamboo", 64)));
+    c.add_entity(
+        [2.5, 3.0625, 2.5],
+        [0.4, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Hopper,
+            inventory: Some(fuel_cart_inv),
+            fuse: None,
+        },
+    );
+
+    c.add_input("LOCK_OUT", Pos::new(2, 1, 0), PortKind::Digital);
+    c.add_output("OUTPUT_SS", Pos::new(0, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Template #72: 1.21 Auto-Crafter Honey Block Compactor & Empty Glass Bottle Remainder Recycler.
+/// Exercises `Custom("crafter")` even-slot distribution with 5 locked slots (2x2 active grid),
+/// Mojang SS=9 Comparator firing, `honey_block` crafting + `4x glass_bottle` container remainders,
+/// and 54-slot Double Chest spillover!
+pub fn build_auto_crafter_honey_recycler() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("auto_crafter_honey_recycler");
+    for x in 0..=4 {
+        for z in 0..=3 {
+            let mat = if (x + z) % 2 == 0 { "smooth_stone" } else { "cut_copper" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // Input Chest ABOVE Hopper at (1,2,1) holding 32x honey_bottle (max_stack 16) -> Hopper (1,1,1) -> Custom("crafter") (2,1,1)
+    c.set(Pos::new(1, 2, 1), Block::Container { kind: ContainerKind::Chest, signal: 1, items: 32 });
+    let mut in_chest = Inventory::new(27);
+    in_chest.set_slot(0, Some(ItemStack::with_max_stack("honey_bottle", 16, 16)));
+    in_chest.set_slot(1, Some(ItemStack::with_max_stack("honey_bottle", 16, 16)));
+    c.set_inventory(Pos::new(1, 2, 1), in_chest);
+
+    c.set(
+        Pos::new(1, 1, 1),
+        Block::Hopper {
+            facing: Dir::East,
+            items: 0,
+            cooldown: 0,
+            locked: false,
+        },
+    );
+    c.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+
+    // Custom("crafter") facing North into Double Chest (2,1,0) + (3,1,0), with 5 slots locked -> active 2x2 grid [0,1,3,4]!
+    let mut cr_props = BTreeMap::new();
+    cr_props.insert("orientation".into(), "north_up".into());
+    cr_props.insert("facing".into(), "north".into());
+    cr_props.insert("triggered".into(), "false".into());
+    cr_props.insert("crafting".into(), "false".into());
+    c.set(Pos::new(2, 1, 1), Block::custom("crafter", cr_props));
+    let mut cr_inv = Inventory::new(9);
+    // Lock slots 2, 5, 6, 7, 8 -> 5 locked slots + 4 honey_bottle slots = Comparator SS 9!
+    cr_inv.locked_slots = (1 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+    c.set_inventory(Pos::new(2, 1, 1), cr_inv);
+
+    // Output Double Chest at (2,1,0) + (3,1,0) collecting crafted honey_block + 4x glass_bottle remainders
+    c.set(Pos::new(2, 1, 0), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set(Pos::new(3, 1, 0), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(2, 1, 0), Inventory::new(27));
+    c.set_inventory(Pos::new(3, 1, 0), Inventory::new(27));
+
+    // SS=9 Reference Lectern -> Comparator(East) into West side of Crafter Comparator!
+    c.set(Pos::new(0, 1, 2), Block::Container { kind: ContainerKind::Lectern, signal: 9, items: 0 });
+    c.set(
+        Pos::new(1, 1, 2),
+        Block::Comparator {
+            facing: Dir::East,
+            mode: ComparatorMode::Compare,
+            output: 9,
+        },
+    );
+    // Crafter Monitor Comparator (South, Compare) -> fires ONLY when 4 bottles + 5 locked slots = SS 9!
+    c.set(
+        Pos::new(2, 1, 2),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+    c.set(Pos::new(2, 1, 3), Block::dust());
+    c.set(Pos::new(3, 1, 3), Block::dust());
+    c.set(
+        Pos::new(3, 1, 2),
+        Block::Repeater {
+            facing: Dir::North,
+            delay: 1,
+            powered: false,
+            locked: false,
+        },
+    );
+    c.set(Pos::new(3, 1, 1), Block::solid()); // Strongly powers Crafter (2,1,1)
+
+    // Pause Lever locking input Hopper (1,1,1)
+    c.set(Pos::new(1, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_input("PAUSE", Pos::new(1, 1, 0), PortKind::Digital);
+    c.add_output("HONEY_OUT", Pos::new(2, 1, 0), PortKind::Analog);
+    c.add_output("CRAFTER_SS", Pos::new(2, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Template #73: Java-LCG Slime Chunk Farm & Auto-Crafter (Exact Seed=7 Chunk (0,0), 3x3x3 Clearance,
+/// Iron Golem Lure, Jack o'Lantern Hostile-Proofing, Magma Kill Trench & Hopper Minecart Sweeper).
+pub fn build_slime_chunk_farm_lcg() -> Circuit {
+    use crate::storage::Inventory;
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("slime_chunk_farm_lcg");
+    // Pin world_seed = 7 where exact Mojang `WorldgenRandom.seedSlimeChunk(0, 0, 7, 987234911L)` == true!
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([28.5, 4.0, 4.5]),
+        slime_chunk: false,
+        nether_fortress: false,
+        ocean_monument: false,
+        light_floor_y: Some(2),
+        random_tick_speed: 3,
+        minecart_max_speed: None,
+        movable_block_entities: None,
+        world_seed: Some(7),
+    });
+
+    // Sub-floor bedrock / deepslate base at y=0 (x=0..=8, z=0..=8)
+    for x in 0..=8 {
+        for z in 0..=8 {
+            c.set(Pos::new(x, 0, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        }
+    }
+
+    // Collection trench rail bed at y=1 along x=1..=2, z=1..=7 under Magma Blocks at y=2!
+    for z in 1..=7 {
+        c.set(
+            Pos::new(1, 1, z),
+            Block::Rail {
+                kind: RailKind::Powered,
+                axis: RailAxis::NorthSouth,
+                powered: true,
+            },
+        );
+        c.set(Pos::new(1, 2, z), Block::custom("magma_block", BTreeMap::new()));
+        c.set(Pos::new(2, 1, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        c.set(Pos::new(2, 2, z), Block::custom("magma_block", BTreeMap::new()));
+    }
+    // Rail power + bumpers + unload station at (1,0,1) -> Barrel (1,0,0)
+    c.set(Pos::new(0, 1, 4), Block::RedstoneBlock);
+    c.set(Pos::new(1, 1, 0), Block::custom("deepslate_bricks", BTreeMap::new()));
+    c.set(Pos::new(1, 1, 8), Block::custom("deepslate_bricks", BTreeMap::new()));
+    c.set(
+        Pos::new(1, 0, 1),
+        Block::Hopper {
+            facing: Dir::North,
+            items: 0,
+            cooldown: 0,
+            locked: false,
+        },
+    );
+    c.set_inventory(Pos::new(1, 0, 1), Inventory::new(5));
+    c.set(Pos::new(1, 0, 0), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(1, 0, 0), Inventory::new(27));
+    c.set(
+        Pos::new(0, 0, 0),
+        Block::Comparator {
+            facing: Dir::West,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+
+    // 5x7 Slime Spawning Deck at y=3 (x=3..=7, z=1..=7) — open 3x3x3 air clearance above (y=4..=6) & lit by Jack o'Lanterns!
+    for x in 3..=7 {
+        for z in 1..=7 {
+            c.set(Pos::new(x, 1, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+            c.set(Pos::new(x, 2, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+            let is_light = (x == 3 || x == 7) && (z == 1 || z == 4 || z == 7);
+            if is_light {
+                c.set(Pos::new(x, 3, z), Block::custom("jack_o_lantern", BTreeMap::new()));
+            } else {
+                c.set(Pos::new(x, 3, z), Block::custom("stone_bricks", BTreeMap::new()));
+            }
+        }
+    }
+
+    // Perimeter glass curb walls along North (z=0), South (z=8), East (x=8) from y=1..=5
+    for x in 1..=8 {
+        for y in 1..=5 {
+            if !(x == 1 && y == 1) {
+                c.set(Pos::new(x, y, 0), Block::Glass);
+                c.set(Pos::new(x, y, 8), Block::Glass);
+            }
+        }
+    }
+    for z in 1..=7 {
+        for y in 1..=5 {
+            c.set(Pos::new(8, y, z), Block::Glass);
+        }
+    }
+
+    // Iron Golem Lure Alcove on West wall (x=0, y=3..=6, z=3..=5) behind Iron Bars at x=0? Put Golem at (0,4,4) with bars at (1,4,4)?
+    // Put Golem platform at (0, 3, 4) with protective stone backing and open iron_bars view at (1,4,4)/(1,5,4) — wait keep Magma trench (1..=2) open!
+    // Place Golem safely on a 1x1 platform at (0, 3, 4) with Iron Bars at (0, 4, 3), (0, 4, 5), and glass roof at (0, 7, 4):
+    c.set(Pos::new(0, 2, 4), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 3, 4), Block::custom("stone_bricks", BTreeMap::new()));
+    for y in 4..=6 {
+        c.set(Pos::new(0, y, 3), Block::custom("iron_bars", BTreeMap::new()));
+        c.set(Pos::new(0, y, 5), Block::custom("iron_bars", BTreeMap::new()));
+    }
+    c.set(Pos::new(0, 7, 4), Block::TopSlab);
+
+    // Entities: Iron Golem lure, 2 hopping Slimes on the spawning deck, and Hopper Minecart sweeper under Magma!
+    c.add_entity(
+        [0.5, 4.0, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::IronGolem,
+            health: 100.0,
+            max_health: 100.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 10,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    for &sz in &[2.5_f64, 5.5_f64] {
+        c.add_entity(
+            [5.5, 4.0, sz],
+            [0.0, 0.0, 0.0],
+            EntityKind::Mob {
+                mob_type: MobKind::Slime,
+                health: 4.0,
+                max_health: 4.0,
+                sheared: false,
+                baby: false,
+                ai_timer: 2,
+                fall_distance: 0.0,
+                hurt_cooldown: 0,
+                on_fire: 0,
+            },
+        );
+    }
+    c.add_entity(
+        [1.5, 1.0625, 4.5],
+        [0.0, 0.0, 0.4],
+        EntityKind::Minecart {
+            axis: RailAxis::NorthSouth,
+            variant: MinecartKind::Hopper,
+            inventory: Some(Inventory::new(5)),
+            fuse: None,
+        },
+    );
+    // Drop a starter slime_ball on the Magma trench so Hopper Minecart collection is testable immediately!
+    c.add_entity(
+        [1.5, 3.05, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Item {
+            name: "slime_ball".into(),
+            count: 4,
+        },
+    );
+
+    // Optional Pause Lever for rail sweeper unload hopper
+    c.set(Pos::new(2, 0, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_input("PAUSE_UNLOAD", Pos::new(2, 0, 1), PortKind::Digital);
+    c.add_output("SLIME_OUT", Pos::new(1, 0, 0), PortKind::Analog);
     c
 }

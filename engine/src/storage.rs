@@ -434,18 +434,42 @@ impl Inventory {
     }
 
     /// Match common Minecraft 1.21 Auto-Crafter recipes across the 9-slot crafting grid!
+    /// Uses both exact 3×3 trimmed bounding-box shaped matching AND authentic shapeless matching.
     /// Returns `(output_item, output_count)` if the occupied slots match a valid recipe.
     pub fn match_crafter_recipe(&self) -> Option<(&'static str, u16)> {
-        let occupied: Vec<(usize, &str)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .take(9)
-            .filter_map(|(i, s)| s.as_ref().filter(|st| st.count > 0).map(|st| (i, st.item.as_str())))
-            .collect();
+        let mut grid: [Option<&str>; 9] = [None; 9];
+        let mut occupied: Vec<(usize, &str)> = Vec::with_capacity(9);
+        let (mut rmin, mut rmax, mut cmin, mut cmax) = (3usize, 0usize, 3usize, 0usize);
+        for (i, s) in self.slots.iter().enumerate().take(9) {
+            if let Some(st) = s.as_ref().filter(|st| st.count > 0) {
+                let it = st.item.as_str();
+                grid[i] = Some(it);
+                occupied.push((i, it));
+                let r = i / 3;
+                let c = i % 3;
+                rmin = rmin.min(r);
+                rmax = rmax.max(r);
+                cmin = cmin.min(c);
+                cmax = cmax.max(c);
+            }
+        }
         if occupied.is_empty() {
             return None;
         }
+        let w = cmax - cmin + 1;
+        let h = rmax - rmin + 1;
+        let at = |r: usize, c: usize| -> Option<&str> { grid[(rmin + r) * 3 + (cmin + c)] };
+        let is_planks = |s: &str| s.ends_with("_planks") || s == "planks";
+        let is_log = |s: &str| {
+            s.ends_with("_log")
+                || s.ends_with("_wood")
+                || s.ends_with("_stem")
+                || s.ends_with("_hyphae")
+                || s == "bamboo_block"
+                || s == "stripped_bamboo_block"
+        };
+        let is_cobble = |s: &str| matches!(s, "cobblestone" | "cobbled_deepslate" | "blackstone");
+
         let first_item = occupied[0].1;
         let all_same = occupied.iter().all(|(_, it)| *it == first_item);
         if all_same {
@@ -462,50 +486,77 @@ impl Inventory {
                         "redstone" => Some(("redstone_block", 1)),
                         "lapis_lazuli" => Some(("lapis_block", 1)),
                         "copper_ingot" => Some(("copper_block", 1)),
+                        "raw_iron" => Some(("raw_iron_block", 1)),
+                        "raw_gold" => Some(("raw_gold_block", 1)),
+                        "raw_copper" => Some(("raw_copper_block", 1)),
                         "bamboo" => Some(("bamboo_block", 1)),
                         "wheat" => Some(("hay_block", 1)),
                         "melon_slice" => Some(("melon", 1)),
                         "slime_ball" => Some(("slime_block", 1)),
                         "bone_meal" => Some(("bone_block", 1)),
                         "dried_kelp" => Some(("dried_kelp_block", 1)),
+                        "nether_wart" => Some(("nether_wart_block", 1)),
+                        "ice" => Some(("packed_ice", 1)),
+                        "packed_ice" => Some(("blue_ice", 1)),
+                        "prismarine_shard" => Some(("prismarine_bricks", 1)),
                         _ => None,
                     };
                 }
-                4 => {
+                4 if w == 2 && h == 2 => {
                     return match first_item {
+                        "honey_bottle" => Some(("honey_block", 1)),
                         "quartz" => Some(("quartz_block", 1)),
                         "glowstone_dust" => Some(("glowstone", 1)),
-                        "oak_planks" => Some(("crafting_table", 1)),
+                        "magma_cream" => Some(("magma_block", 1)),
+                        "prismarine_shard" => Some(("prismarine", 1)),
                         "bamboo" => Some(("bamboo_planks", 2)),
                         "snowball" => Some(("snow_block", 1)),
                         "clay_ball" => Some(("clay", 1)),
                         "brick" => Some(("bricks", 1)),
+                        "nether_brick" => Some(("nether_bricks", 1)),
+                        "sand" => Some(("sandstone", 1)),
+                        "red_sand" => Some(("red_sandstone", 1)),
                         "string" => Some(("white_wool", 1)),
                         "honeycomb" => Some(("honeycomb_block", 1)),
+                        s if is_planks(s) => Some(("crafting_table", 1)),
                         _ => None,
                     };
                 }
-                8 => {
-                    return match first_item {
-                        "oak_planks" | "spruce_planks" | "birch_planks" | "dark_oak_planks" => Some(("chest", 1)),
-                        "cobblestone" | "cobbled_deepslate" => Some(("furnace", 1)),
-                        _ => None,
+                8 if w == 3 && h == 3 && at(1, 1).is_none() => {
+                    return if is_planks(first_item) {
+                        Some(("chest", 1))
+                    } else if is_cobble(first_item) {
+                        Some(("furnace", 1))
+                    } else {
+                        None
                     };
                 }
-                3 => {
+                5 if w == 3 && h == 2 && at(0, 1).is_none() && first_item == "iron_ingot" => {
+                    return Some(("minecart", 1));
+                }
+                3 if w == 3 && h == 1 => {
                     return match first_item {
                         "wheat" => Some(("bread", 1)),
                         "sugar_cane" => Some(("paper", 3)),
+                        "stone" => Some(("stone_slab", 6)),
+                        "smooth_stone" => Some(("smooth_stone_slab", 6)),
+                        "cobblestone" => Some(("cobblestone_slab", 6)),
+                        s if is_planks(s) => Some(("oak_slab", 6)),
                         _ => None,
                     };
                 }
                 2 => {
-                    return match first_item {
-                        "oak_planks" | "bamboo_planks" => Some(("stick", 4)),
-                        "bamboo" => Some(("stick", 1)),
-                        "iron_ingot" => Some(("shears", 1)),
-                        _ => None,
-                    };
+                    if h == 2 && w == 1 {
+                        if is_planks(first_item) {
+                            return Some(("stick", 4));
+                        }
+                        if first_item == "bamboo" {
+                            return Some(("stick", 1));
+                        }
+                    }
+                    if first_item == "iron_ingot" && w <= 2 && h <= 2 {
+                        return Some(("shears", 1));
+                    }
                 }
                 1 => {
                     return match first_item {
@@ -517,45 +568,127 @@ impl Inventory {
                         "emerald_block" => Some(("emerald", 9)),
                         "redstone_block" => Some(("redstone", 9)),
                         "copper_block" => Some(("copper_ingot", 9)),
+                        "raw_iron_block" => Some(("raw_iron", 9)),
+                        "raw_gold_block" => Some(("raw_gold", 9)),
+                        "raw_copper_block" => Some(("raw_copper", 9)),
                         "coal_block" => Some(("coal", 9)),
                         "lapis_block" => Some(("lapis_lazuli", 9)),
                         "hay_block" => Some(("wheat", 9)),
                         "slime_block" => Some(("slime_ball", 9)),
                         "dried_kelp_block" => Some(("dried_kelp", 9)),
                         "breeze_rod" => Some(("wind_charge", 4)),
+                        "blaze_rod" => Some(("blaze_powder", 2)),
                         "bone" => Some(("bone_meal", 3)),
                         "bone_block" => Some(("bone_meal", 9)),
-                        "oak_log" => Some(("oak_planks", 4)),
-                        "bamboo_block" => Some(("bamboo_planks", 2)),
                         "sugar_cane" => Some(("sugar", 1)),
+                        "bamboo_block" | "stripped_bamboo_block" => Some(("bamboo_planks", 2)),
+                        s if is_log(s) => {
+                            let wood = s
+                                .strip_prefix("stripped_")
+                                .unwrap_or(s)
+                                .trim_end_matches("_log")
+                                .trim_end_matches("_wood")
+                                .trim_end_matches("_stem")
+                                .trim_end_matches("_hyphae");
+                            match wood {
+                                "spruce" => Some(("spruce_planks", 4)),
+                                "birch" => Some(("birch_planks", 4)),
+                                "jungle" => Some(("jungle_planks", 4)),
+                                "acacia" => Some(("acacia_planks", 4)),
+                                "dark_oak" => Some(("dark_oak_planks", 4)),
+                                "mangrove" => Some(("mangrove_planks", 4)),
+                                "cherry" => Some(("cherry_planks", 4)),
+                                "crimson" => Some(("crimson_planks", 4)),
+                                "warped" => Some(("warped_planks", 4)),
+                                "pale_oak" => Some(("pale_oak_planks", 4)),
+                                _ => Some(("oak_planks", 4)),
+                            }
+                        }
                         _ => None,
                     };
                 }
                 _ => {}
             }
         }
-        // Multi-ingredient shaped & technical redstone Crafter recipes (exact ingredient multiset matching)
+        // Mixed-planks 2x2 Crafting Table / 3x3 ring Chest / 2x1 Sticks
+        if occupied.iter().all(|(_, it)| is_planks(it)) {
+            if occupied.len() == 4 && w == 2 && h == 2 {
+                return Some(("crafting_table", 1));
+            }
+            if occupied.len() == 8 && w == 3 && h == 3 && at(1, 1).is_none() {
+                return Some(("chest", 1));
+            }
+            if occupied.len() == 2 && w == 1 && h == 2 {
+                return Some(("stick", 4));
+            }
+        }
+        // Multi-ingredient shaped & shapeless Minecraft 1.21 Crafter recipes
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        let mut plank_cnt = 0usize;
+        let mut cobble_cnt = 0usize;
+        let mut sand_cnt = 0usize;
         for &(_, it) in &occupied {
             *counts.entry(it).or_insert(0) += 1;
+            if is_planks(it) {
+                plank_cnt += 1;
+            }
+            if is_cobble(it) {
+                cobble_cnt += 1;
+            }
+            if matches!(it, "sand" | "red_sand") {
+                sand_cnt += 1;
+            }
         }
         let has = |k: &str| counts.get(k).copied().unwrap_or(0);
         let total = occupied.len();
+        // Shapeless recipes (exact Mojang vanilla!)
+        if has("paper") == 1 && has("gunpowder") >= 1 && has("gunpowder") <= 3 && total == 1 + has("gunpowder") {
+            return Some(("firework_rocket", 3));
+        }
         if total == 2 {
-            if has("coal") == 1 && has("stick") == 1 {
-                return Some(("torch", 4));
+            if has("blaze_powder") == 1 && has("ender_pearl") == 1 {
+                return Some(("ender_eye", 1));
             }
-            if has("charcoal") == 1 && has("stick") == 1 {
+            if has("hopper") == 1 && has("minecart") == 1 {
+                return Some(("hopper_minecart", 1));
+            }
+            if has("chest") == 1 && has("minecart") == 1 {
+                return Some(("chest_minecart", 1));
+            }
+            if has("tnt") == 1 && has("minecart") == 1 {
+                return Some(("tnt_minecart", 1));
+            }
+            if has("furnace") == 1 && has("minecart") == 1 {
+                return Some(("furnace_minecart", 1));
+            }
+            if (has("coal") == 1 || has("charcoal") == 1) && has("stick") == 1 {
                 return Some(("torch", 4));
             }
             if has("redstone") == 1 && has("stick") == 1 {
                 return Some(("redstone_torch", 1));
             }
-            if has("cobblestone") == 1 && has("stick") == 1 {
+            if cobble_cnt == 1 && has("stick") == 1 {
                 return Some(("lever", 1));
             }
             if has("piston") == 1 && has("slime_ball") == 1 {
                 return Some(("sticky_piston", 1));
+            }
+            if has("flint") == 1 && has("iron_ingot") == 1 {
+                return Some(("flint_and_steel", 1));
+            }
+        } else if total == 3 {
+            if has("pumpkin") == 1 && has("sugar") == 1 && has("egg") == 1 {
+                return Some(("pumpkin_pie", 1));
+            }
+            if has("wheat") == 2 && has("cocoa_beans") == 1 && w == 3 && h == 1 {
+                return Some(("cookie", 8));
+            }
+            if has("shulker_shell") == 2 && has("chest") == 1 && w == 1 && h == 3 && at(1, 0) == Some("chest") {
+                return Some(("shulker_box", 1));
+            }
+        } else if total == 4 {
+            if has("paper") == 3 && has("leather") == 1 {
+                return Some(("book", 1));
             }
         } else if total == 5 {
             if has("redstone") == 4 && has("glowstone") == 1 {
@@ -563,6 +696,12 @@ impl Inventory {
             }
             if has("redstone") == 4 && has("hay_block") == 1 {
                 return Some(("target", 1));
+            }
+            if has("blaze_rod") == 1
+                && has("redstone") == 1
+                && (has("copper_block") == 3 || has("waxed_copper_block") == 3)
+            {
+                return Some(("copper_bulb", 4));
             }
         } else if total == 6 {
             if has("iron_ingot") == 5 && has("chest") == 1 {
@@ -575,22 +714,42 @@ impl Inventory {
             if has("stone") == 3 && has("redstone_torch") == 3 && has("quartz") == 1 {
                 return Some(("comparator", 1));
             }
+            if has("bamboo") == 6 && has("string") == 1 && w == 3 && h == 3 {
+                return Some(("scaffolding", 6));
+            }
         } else if total == 8 {
-            if has("cobblestone") == 7 && has("redstone") == 1 {
+            if cobble_cnt == 7 && has("redstone") == 1 {
                 return Some(("dropper", 1));
             }
         } else if total == 9 {
-            if has("cobblestone") == 7 && has("bow") == 1 && has("redstone") == 1 {
+            if has("gunpowder") == 5 && sand_cnt == 4 {
+                return Some(("tnt", 1));
+            }
+            if has("gold_nugget") == 8 && has("carrot") == 1 && at(1, 1) == Some("carrot") {
+                return Some(("golden_carrot", 1));
+            }
+            if has("gold_ingot") == 8 && has("apple") == 1 && at(1, 1) == Some("apple") {
+                return Some(("golden_apple", 1));
+            }
+            if has("milk_bucket") == 3 && has("sugar") == 2 && has("egg") == 1 && has("wheat") == 3 {
+                return Some(("cake", 1));
+            }
+            if has("prismarine_shard") == 4 && has("prismarine_crystals") == 5 {
+                return Some(("sea_lantern", 1));
+            }
+            if has("prismarine_shard") == 8 && has("black_dye") == 1 && at(1, 1) == Some("black_dye") {
+                return Some(("dark_prismarine", 1));
+            }
+            if plank_cnt == 6 && has("book") == 3 {
+                return Some(("bookshelf", 1));
+            }
+            if cobble_cnt == 7 && has("bow") == 1 && has("redstone") == 1 {
                 return Some(("dispenser", 1));
             }
-            if has("cobblestone") == 6 && has("redstone") == 2 && has("quartz") == 1 {
+            if cobble_cnt == 6 && has("redstone") == 2 && has("quartz") == 1 {
                 return Some(("observer", 1));
             }
-            if has("cobblestone") == 4
-                && (has("oak_planks") == 3 || has("spruce_planks") == 3)
-                && has("iron_ingot") == 1
-                && has("redstone") == 1
-            {
+            if cobble_cnt == 4 && plank_cnt == 3 && has("iron_ingot") == 1 && has("redstone") == 1 {
                 return Some(("piston", 1));
             }
             if has("iron_ingot") == 5
@@ -600,23 +759,45 @@ impl Inventory {
             {
                 return Some(("crafter", 1));
             }
-            if (has("oak_planks") == 6 || has("spruce_planks") == 6) && has("honeycomb") == 3 {
+            if plank_cnt == 6 && has("honeycomb") == 3 {
                 return Some(("beehive", 1));
             }
         }
         None
     }
 
-    /// Consume 1 ingredient from every occupied Crafter slot (slots 0..9).
-    pub fn consume_crafter_ingredients(&mut self) {
+    /// Consume 1 ingredient from every occupied Crafter slot (slots 0..9) AND return any vanilla container remainders!
+    /// (e.g., `honey_bottle` -> `glass_bottle`, `milk_bucket`/`water_bucket`/`lava_bucket` -> `bucket`!).
+    pub fn consume_crafter_ingredients_with_remainders(&mut self) -> Vec<(&'static str, u16)> {
+        let mut remainders: Vec<(&'static str, u16)> = Vec::new();
         for slot in self.slots.iter_mut().take(9) {
             if let Some(st) = slot {
+                let rem: Option<&'static str> = match st.item.as_str() {
+                    "honey_bottle" | "potion" | "dragon_breath" => Some("glass_bottle"),
+                    "milk_bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket" => {
+                        Some("bucket")
+                    }
+                    _ => None,
+                };
                 st.count = st.count.saturating_sub(1);
                 if st.count == 0 {
                     *slot = None;
                 }
+                if let Some(r) = rem {
+                    if let Some(entry) = remainders.iter_mut().find(|(n, _)| *n == r) {
+                        entry.1 += 1;
+                    } else {
+                        remainders.push((r, 1));
+                    }
+                }
             }
         }
+        remainders
+    }
+
+    /// Consume 1 ingredient from every occupied Crafter slot (slots 0..9).
+    pub fn consume_crafter_ingredients(&mut self) {
+        let _ = self.consume_crafter_ingredients_with_remainders();
     }
 
     /// Insert `count` items of `(item, max_stack)`, returning how many were actually inserted.
@@ -860,8 +1041,10 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
     }
 }
 
-/// Vanilla Minecraft Furnace fuel burn duration in Game Ticks (`200 GT` per item smelted).
-pub fn fuel_burn_ticks(item: &str) -> u16 {
+/// Exact version-aware vanilla Minecraft Furnace fuel burn duration in Game Ticks (`200 GT` per item smelted).
+/// Captures Java vs Bedrock differences (e.g. `scaffolding` = 50 GT Java vs 400 GT Bedrock!), plus exact
+/// 67 GT carpet, 50 GT bamboo, 150 GT wooden slabs, 200 GT doors/signs, 300 GT planks/fences/tables, 1200 GT boats!
+pub fn fuel_burn_ticks_in(item: &str, rules: crate::versions::VersionRules) -> u16 {
     let clean = normalize_item_cow(item);
     let clean = clean.as_ref();
     match clean {
@@ -870,13 +1053,75 @@ pub fn fuel_burn_ticks(item: &str) -> u16 {
         "dried_kelp_block" => 4_000,
         "blaze_rod" => 2_400,
         "coal" | "charcoal" => 1_600,
-        "oak_log" | "spruce_log" | "birch_log" | "dark_oak_log" | "oak_planks" | "spruce_planks"
-        | "bamboo_planks" | "chest" | "barrel" | "crafting_table" | "bamboo_block" => 300,
-        "stick" | "oak_sapling" | "bamboo" | "white_wool" | "white_carpet" | "scaffolding" => 100,
-        _ if clean.ends_with("_planks") || clean.ends_with("_log") || clean.ends_with("_wood") => 300,
-        _ if clean.ends_with("_carpet") || clean.ends_with("_wool") || clean.ends_with("_sapling") => 100,
+        "bamboo" => 50,
+        "scaffolding" => if rules.version.is_bedrock() { 400 } else { 50 },
+        "stick" | "bowl" | "wooden_button" | "azalea" | "flowering_azalea" | "dead_bush" => 100,
+        "chest" | "trapped_chest" | "barrel" | "crafting_table" | "bamboo_block"
+        | "stripped_bamboo_block" | "bookshelf" | "chiseled_bookshelf" | "lectern"
+        | "jukebox" | "note_block" | "composter" | "beehive" | "bee_nest"
+        | "daylight_detector" | "loom" | "cartography_table" | "fletching_table"
+        | "smithing_table" | "bamboo_mosaic" | "bow" | "crossbow" | "fishing_rod" | "ladder" => 300,
+        "wooden_sword" | "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_hoe" => 200,
+        _ if clean.ends_with("_boat") || clean.ends_with("_chest_boat") || clean.ends_with("_raft") => 1_200,
+        _ if clean.ends_with("_carpet") => 67,
+        _ if clean.ends_with("_wool") || clean.ends_with("_sapling") => 100,
+        _ if clean.ends_with("_button") && !clean.contains("stone") && !clean.contains("blackstone") => 100,
+        _ if clean.ends_with("_slab")
+            && (clean.starts_with("oak_")
+                || clean.starts_with("spruce_")
+                || clean.starts_with("birch_")
+                || clean.starts_with("jungle_")
+                || clean.starts_with("acacia_")
+                || clean.starts_with("dark_oak_")
+                || clean.starts_with("mangrove_")
+                || clean.starts_with("cherry_")
+                || clean.starts_with("bamboo_")
+                || clean.starts_with("pale_oak_")) =>
+        {
+            150
+        }
+        _ if (clean.ends_with("_sign") || clean.ends_with("_hanging_sign") || clean.ends_with("_door") || clean.ends_with("_trapdoor"))
+            && !clean.starts_with("iron_")
+            && !clean.starts_with("copper_")
+            && !clean.starts_with("exposed_")
+            && !clean.starts_with("weathered_")
+            && !clean.starts_with("oxidized_")
+            && !clean.starts_with("waxed_")
+            && !clean.starts_with("crimson_")
+            && !clean.starts_with("warped_") =>
+        {
+            if clean.ends_with("_trapdoor") { 300 } else { 200 }
+        }
+        _ if (clean.ends_with("_planks")
+            || clean.ends_with("_log")
+            || clean.ends_with("_wood")
+            || clean.ends_with("_fence")
+            || clean.ends_with("_fence_gate")
+            || clean.ends_with("_banner")
+            || (clean.ends_with("_stairs")
+                && (clean.starts_with("oak_")
+                    || clean.starts_with("spruce_")
+                    || clean.starts_with("birch_")
+                    || clean.starts_with("jungle_")
+                    || clean.starts_with("acacia_")
+                    || clean.starts_with("dark_oak_")
+                    || clean.starts_with("mangrove_")
+                    || clean.starts_with("cherry_")
+                    || clean.starts_with("bamboo_")
+                    || clean.starts_with("pale_oak_"))))
+            && !clean.starts_with("crimson_")
+            && !clean.starts_with("warped_")
+            && !clean.starts_with("nether_brick_") =>
+        {
+            300
+        }
         _ => 0,
     }
+}
+
+/// Vanilla Java Minecraft Furnace fuel burn duration in Game Ticks (`200 GT` per item smelted).
+pub fn fuel_burn_ticks(item: &str) -> u16 {
+    fuel_burn_ticks_in(item, crate::versions::MinecraftVersion::Java1_21_4.rules())
 }
 
 /// Exact vanilla Minecraft Composter fill probability (percentage `0..=100`).
@@ -952,22 +1197,32 @@ pub fn can_insert_worldly(
         Block::Container { kind: ContainerKind::Furnace, .. }
     ) || matches!(
         dst_blk,
-        Block::Custom { id, .. } if id == "blast_furnace" || id == "smoker"
+        Block::Custom { id, .. } if matches!(id.as_str(), "furnace" | "blast_furnace" | "smoker")
     );
     if is_furnace {
         if push_dir == Dir::Up {
             return false; // Cannot insert into a Furnace from below!
         }
         let slot_idx = if push_dir == Dir::Down { 0usize } else { 1usize };
-        if slot_idx == 1 && fuel_burn_ticks(&clean) == 0 {
-            return false;
+        if slot_idx == 1 {
+            // Exact vanilla: empty `bucket` is ALSO allowed into fuel slot 1 when empty (for wet_sponge -> water_bucket)!
+            let is_empty_bucket = clean == "bucket" && dst_inv.slots.get(1).map(|s| s.is_none()).unwrap_or(false);
+            if fuel_burn_ticks(&clean) == 0 && !is_empty_bucket {
+                return false;
+            }
         }
         return dst_inv
             .slots
             .get(slot_idx)
             .map(|slot| match slot {
                 None => true,
-                Some(cur) => cur.item == clean && cur.count < cur.max_stack.min(st.max_stack.clamp(1, 64)),
+                Some(cur) => {
+                    if slot_idx == 1 && clean == "bucket" {
+                        false
+                    } else {
+                        cur.item == clean && cur.count < cur.max_stack.min(st.max_stack.clamp(1, 64))
+                    }
+                }
             })
             .unwrap_or(false);
     }
@@ -1036,7 +1291,7 @@ pub fn insert_one_worldly(
         Block::Container { kind: ContainerKind::Furnace, .. }
     ) || matches!(
         dst_blk,
-        Block::Custom { id, .. } if id == "blast_furnace" || id == "smoker"
+        Block::Custom { id, .. } if matches!(id.as_str(), "furnace" | "blast_furnace" | "smoker")
     );
     if is_furnace {
         let slot_idx = if push_dir == Dir::Down { 0usize } else { 1usize };
@@ -1123,7 +1378,8 @@ pub fn insert_one_worldly(
     let ok = if matches!(
         dst_blk,
         Block::Container { kind: ContainerKind::Crafter, .. }
-    ) {
+    ) || matches!(dst_blk, Block::Custom { id, .. } if id == "crafter")
+    {
         dst_inv.insert_one_crafter(&clean, stack.max_stack)
     } else {
         dst_inv.insert_one_stack(stack)

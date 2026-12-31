@@ -191,9 +191,6 @@ fn run_single_trial_direct16(
     work: &mut DirectFlat16State,
     trial: &TrialCase,
 ) -> Option<TrialOutcome> {
-    work.reset_from(base_st, prog);
-    let mut gt = 0u64;
-
     // Zero-alloc stack buffer for up to 8 assertions (covers 99% of trials!)
     let mut stack_asrt = [FastAsrt::None; 8];
     let mut heap_asrt: Vec<FastAsrt> = Vec::new();
@@ -203,14 +200,20 @@ fn run_single_trial_direct16(
     }
     let mut stack_len = 0usize;
     let mut has_never = false;
+    let mut min_check_gt = u64::MAX;
     for (idx, a) in trial.assertions.iter().enumerate() {
         let fa = match a {
-            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => FastAsrt::OutEq {
-                idx: idx as u16,
-                oi: find_port_u8(&circuit.outputs, port),
-                expected: *expected,
-                at_gt: *at_gt,
-            },
+            TrialAssertion::OutputEquals { port, expected, at_gt, .. } => {
+                if *at_gt < min_check_gt {
+                    min_check_gt = *at_gt;
+                }
+                FastAsrt::OutEq {
+                    idx: idx as u16,
+                    oi: find_port_u8(&circuit.outputs, port),
+                    expected: *expected,
+                    at_gt: *at_gt,
+                }
+            }
             TrialAssertion::OutputNever { port, forbidden, .. } => {
                 has_never = true;
                 FastAsrt::OutNever {
@@ -219,10 +222,15 @@ fn run_single_trial_direct16(
                     forbidden: *forbidden,
                 }
             }
-            TrialAssertion::QuiescentBy { max_gt, .. } => FastAsrt::Quiescent {
-                idx: idx as u16,
-                max_gt: *max_gt,
-            },
+            TrialAssertion::QuiescentBy { max_gt, .. } => {
+                if *max_gt < min_check_gt {
+                    min_check_gt = *max_gt;
+                }
+                FastAsrt::Quiescent {
+                    idx: idx as u16,
+                    max_gt: *max_gt,
+                }
+            }
             _ => continue,
         };
         if use_heap {
@@ -233,6 +241,104 @@ fn run_single_trial_direct16(
         }
     }
     let fast_asrt: &[FastAsrt] = if use_heap { &heap_asrt } else { &stack_asrt[..stack_len] };
+
+    #[inline]
+    fn fast_pass_detail(n: usize) -> String {
+        match n {
+            0 => "all 0 assertions passed".to_owned(),
+            1 => "all 1 assertions passed".to_owned(),
+            2 => "all 2 assertions passed".to_owned(),
+            3 => "all 3 assertions passed".to_owned(),
+            4 => "all 4 assertions passed".to_owned(),
+            _ => format!("all {} assertions passed", n),
+        }
+    }
+
+    // Wave 9 Analytic DAG Steady-State Jump (~15 ns/trial instead of ~500 ns!):
+    // When `prog.dag_valid`, no `OutputNever` assertion, at most 1 action timestamp `t0`,
+    // and every assertion & `total_ticks` is past full DAG settling (`t0 + max_dag_delay + 4`),
+    // `eval_dag_steady_from` computes 100% bit-exact final outputs directly!
+    let settle_horizon = (prog.max_dag_delay as u64) + 4;
+    if prog.dag_valid
+        && !has_never
+        && trial.actions.len() <= 1
+        && trial.total_ticks >= settle_horizon
+    {
+        let (t0, single_set_inputs_ok) = match trial.actions.iter().next() {
+            None => (0u64, true),
+            Some((&ak, acts)) => (
+                ak,
+                ak + settle_horizon <= trial.total_ticks
+                    && (min_check_gt == u64::MAX || ak + settle_horizon <= min_check_gt)
+                    && acts.iter().all(|a| matches!(a, TimelineAction::SetInput { .. })),
+            ),
+        };
+        if single_set_inputs_ok && (min_check_gt == u64::MAX || t0 + settle_horizon <= min_check_gt) {
+            let mut in_buf = [(0usize, 0u8); 16];
+            let mut in_len = 0usize;
+            if let Some((_, acts)) = trial.actions.iter().next() {
+                for a in acts {
+                    if let TimelineAction::SetInput { port, value } = a {
+                        let ii = find_port_u8(&circuit.inputs, port);
+                        if ii != 0xFF && in_len < 16 {
+                            in_buf[in_len] = (ii as usize, *value);
+                            in_len += 1;
+                        }
+                    }
+                }
+            }
+            let mut cur_out = [0u8; 16];
+            let mut cur_state = [0u8; 16];
+            prog.eval_dag_steady_from(
+                &base_st.out_val,
+                &base_st.state_val,
+                &in_buf[..in_len],
+                &mut cur_out,
+                &mut cur_state,
+            );
+            let mut fail: Option<(u64, String, String)> = None;
+            for &fa in fast_asrt {
+                if let FastAsrt::OutEq { idx, oi, expected, at_gt } = fa {
+                    let got = if oi != 0xFF {
+                        prog.read_output_from_arrays(&cur_out, &cur_state, oi as usize)
+                    } else {
+                        0
+                    };
+                    if got != expected {
+                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx as usize] {
+                            fail = Some((at_gt, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, at_gt)));
+                        }
+                        break;
+                    }
+                }
+            }
+            let (passed, fail_gt, failed_assertion, detail) = match fail {
+                Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
+                None => (true, None, None, fast_pass_detail(trial.assertions.len())),
+            };
+            let mut final_outputs = BTreeMap::new();
+            for (oi, out) in circuit.outputs.iter().enumerate() {
+                final_outputs.insert(
+                    out.name.clone(),
+                    prog.read_output_from_arrays(&cur_out, &cur_state, oi),
+                );
+            }
+            return Some(TrialOutcome {
+                name: trial.name.clone(),
+                seed: trial.seed,
+                passed,
+                fail_gt,
+                failed_assertion,
+                detail,
+                final_outputs,
+                burnout_count: 0,
+                items_lost: 0,
+            });
+        }
+    }
+
+    work.reset_from(base_st, prog);
+    let mut gt = 0u64;
 
     // Single sorted cursor across `trial.actions` (eliminates O(log K) BTreeMap lookups every tick!)
     let mut act_iter = trial.actions.iter().peekable();
@@ -353,7 +459,7 @@ fn run_single_trial_direct16(
 
     let (passed, fail_gt, failed_assertion, detail) = match fail {
         Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
-        None => (true, None, None, format!("all {} assertions passed", trial.assertions.len())),
+        None => (true, None, None, fast_pass_detail(trial.assertions.len())),
     };
 
     let mut final_outputs = BTreeMap::new();

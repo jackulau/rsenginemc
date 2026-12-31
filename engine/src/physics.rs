@@ -40,6 +40,7 @@ pub struct PhysicsCaches<'a> {
     pub turtle_eggs: &'a [Pos],
     pub waterlogged: &'a BTreeSet<Pos>,
     pub fast_grid: Option<&'a DenseGrid3D<FastCell>>,
+    pub hoppers_eligible_suck: &'a [Pos],
 }
 
 /// Vibration frequencies matching vanilla Minecraft Java 1.20–1.21.11 `VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT`.
@@ -374,6 +375,7 @@ fn resolve_fluid_mixing_wl(
     blocks: &mut BTreeMap<Pos, Block>,
     waterlogged: &mut BTreeSet<Pos>,
     env: &WorldEnvironment,
+    lava_flow_tick: bool,
     changed: &mut Vec<Pos>,
     dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
 ) {
@@ -418,8 +420,11 @@ fn resolve_fluid_mixing_wl(
     for (lpos, llevel) in lava_positions {
         let down_pos = lpos.offset(Dir::Down);
         let down_blk = get_block(blocks, down_pos);
-        // Only replace pure Water/BubbleColumn below Lava with Stone — NEVER delete waterlogged stairs/slabs/signs!
-        if matches!(down_blk, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. }) {
+        // Exact Mojang `LavaFluid.spreadTo`: Lava flowing DOWN into Water converts the Water cell into Stone
+        // on Lava's flow tick (30 GT Overworld, 10 GT Nether), NEVER deleting waterlogged blocks!
+        if lava_flow_tick
+            && matches!(down_blk, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. })
+        {
             note_dirty_opt(dirty_orig, blocks, down_pos);
             blocks.insert(down_pos, Block::Solid { material: Material::Stone });
             changed.push(down_pos);
@@ -470,10 +475,13 @@ fn resolve_fluid_mixing_wl(
         })
         .collect();
     for (ppos, col) in powders {
-        if Dir::ALL.iter().any(|&d| {
-            let np = ppos.offset(d);
-            is_water_at(get_block(blocks, np), np, waterlogged)
-        }) {
+        if [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up]
+            .iter()
+            .any(|&d| {
+                let np = ppos.offset(d);
+                is_water_at(get_block(blocks, np), np, waterlogged)
+            })
+        {
             note_dirty_opt(dirty_orig, blocks, ppos);
             blocks.insert(
                 ppos,
@@ -529,13 +537,21 @@ pub fn tick_fluids_rules_wl(
     let mut changed = Vec::new();
     let mut floods = Vec::new();
 
-    resolve_fluid_mixing_wl(blocks, waterlogged, env, &mut changed, &mut dirty_orig);
-
     let (lava_interval, lava_max_lvl) = if env.dimension == Dimension::Nether {
         (10u64, 7u8)
     } else {
         (30u64, 3u8)
     };
+    let lava_flow_tick = gt % lava_interval == 0;
+
+    resolve_fluid_mixing_wl(
+        blocks,
+        waterlogged,
+        env,
+        lava_flow_tick,
+        &mut changed,
+        &mut dirty_orig,
+    );
 
     for (fkind, interval, max_lvl) in [
         (FluidKind::Water, 5u64, 7u8),
@@ -829,7 +845,7 @@ pub fn tick_fluids_rules_wl(
     }
 
     if !changed.is_empty() {
-        resolve_fluid_mixing_wl(blocks, waterlogged, env, &mut changed, &mut dirty_orig);
+        resolve_fluid_mixing_wl(blocks, waterlogged, env, lava_flow_tick, &mut changed, &mut dirty_orig);
     }
 
     (changed, floods)
@@ -1151,6 +1167,7 @@ pub struct WorldFastFlags {
     pub has_dirt: bool,
     pub has_cactus: bool,
     pub has_nether_portal: bool,
+    pub has_hoppers: bool,
 }
 
 impl Default for WorldFastFlags {
@@ -1160,6 +1177,7 @@ impl Default for WorldFastFlags {
             has_dirt: true,
             has_cactus: true,
             has_nether_portal: true,
+            has_hoppers: true,
         }
     }
 }
@@ -1486,10 +1504,13 @@ pub fn tick_entities_full_cached(
                             vibrations.push((land_pos, VIB_BLOCK_DESTROY));
                         } else {
                             let placed = if let GravityKind::ConcretePowder(col) = kind {
-                                if Dir::ALL.iter().any(|&d| {
-                                    let np = land_pos.offset(d);
-                                    is_water_at(get_block(blocks, np), np, waterlogged)
-                                }) {
+                                if [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up]
+                                    .iter()
+                                    .any(|&d| {
+                                        let np = land_pos.offset(d);
+                                        is_water_at(get_block(blocks, np), np, waterlogged)
+                                    })
+                                {
                                     Block::Solid { material: Material::Concrete(col) }
                                 } else {
                                     Block::Falling { kind }
@@ -1607,44 +1628,73 @@ pub fn tick_entities_full_cached(
 
                 // Unlocked Hopper AABB suction: covers directly underneath, through low blocks (SoulSand/Honey/Farmland/Slab),
                 // AND adjacent-seam overhang from 0.875 Honey/Chest edge item alignment on Blue Ice highways!
-                let ihw = entities[i].half_width();
-                let ix0 = (entities[i].pos[0] - ihw).floor() as i32;
-                let ix1 = (entities[i].pos[0] + ihw).floor() as i32;
-                let iz0 = (entities[i].pos[2] - ihw).floor() as i32;
-                let iz1 = (entities[i].pos[2] + ihw).floor() as i32;
-                let iy = entities[i].pos[1];
+                // Fast-skipped when world has zero hoppers OR L1 FastCell shows no nearby FC_HOPPER!
+                let eligible_suck = caches.map(|c| c.hoppers_eligible_suck).unwrap_or(&[]);
                 let mut hopper_target: Option<Pos> = None;
-                'hscan: for hx in ix0..=ix1 {
-                    for hz in iz0..=iz1 {
-                        let same_y = Pos::new(hx, cur_bp.y, hz);
-                        let cur_blk = get_block(blocks, same_y);
-                        let direct = Pos::new(hx, cur_bp.y - 1, hz);
-                        // Vanilla `HopperBlockEntity.suckInItems`: if ANY container sits at `same_y` (e.g. Chest with
-                        // 0.875 hitbox so items rest inside `same_y`), the hopper below CANNOT suck world items through it!
-                        let cur_allows_below_suck = Inventory::slot_spec_for_block(cur_blk).is_none()
-                            && (!cur_blk.is_collidable() || cur_blk.hopper_can_pull_through());
-                        if cur_allows_below_suck
-                            && matches!(blocks.get(&direct), Some(Block::Hopper { locked: false, cooldown: 0, .. }))
-                        {
-                            hopper_target = Some(direct);
-                            break 'hscan;
+                if fast_flags.has_hoppers {
+                    let ihw = entities[i].half_width();
+                    let ix0 = (entities[i].pos[0] - ihw).floor() as i32;
+                    let ix1 = (entities[i].pos[0] + ihw).floor() as i32;
+                    let iz0 = (entities[i].pos[2] - ihw).floor() as i32;
+                    let iz1 = (entities[i].pos[2] + ihw).floor() as i32;
+                    let iy = entities[i].pos[1];
+                    let fg_item = if changed.is_empty() { fg_opt } else { None };
+                    let is_hopper_ready = |p: Pos| -> bool {
+                        if let Some(fg) = fg_item {
+                            if let Some(&c) = fg.get(p) {
+                                if c.tag() != crate::mechanics::FC_HOPPER || c.b0() {
+                                    return false;
+                                }
+                            }
                         }
-                        if iy - (cur_bp.y as f64) <= 0.375 {
-                            if matches!(cur_blk, Block::Hopper { locked: false, cooldown: 0, .. }) {
+                        match blocks.get(&p) {
+                            Some(Block::Hopper {
+                                locked: false,
+                                cooldown,
+                                ..
+                            }) => *cooldown == 0 || eligible_suck.contains(&p),
+                            _ => false,
+                        }
+                    };
+                    'hscan: for hx in ix0..=ix1 {
+                        for hz in iz0..=iz1 {
+                            let same_y = Pos::new(hx, cur_bp.y, hz);
+                            let direct = Pos::new(hx, cur_bp.y - 1, hz);
+                            let below2 = Pos::new(hx, cur_bp.y - 2, hz);
+                            // Quick L1 FastCell pre-check: if none of {same_y, direct, below2} is an unlocked FC_HOPPER, skip BTreeMap!
+                            if let Some(fg) = fg_item {
+                                let c0 = fg.get(same_y).copied().unwrap_or(FastCell::AIR);
+                                let c1 = fg.get(direct).copied().unwrap_or(FastCell::AIR);
+                                let c2 = fg.get(below2).copied().unwrap_or(FastCell::AIR);
+                                let any_h = (c0.tag() == crate::mechanics::FC_HOPPER && !c0.b0())
+                                    || (c1.tag() == crate::mechanics::FC_HOPPER && !c1.b0())
+                                    || (c2.tag() == crate::mechanics::FC_HOPPER && !c2.b0());
+                                if !any_h {
+                                    continue;
+                                }
+                            }
+                            let cur_blk = get_block(blocks, same_y);
+                            // Vanilla `HopperBlockEntity.suckInItems`: if ANY container sits at `same_y` (e.g. Chest with
+                            // 0.875 hitbox so items rest inside `same_y`), the hopper below CANNOT suck world items through it!
+                            let cur_allows_below_suck = Inventory::slot_spec_for_block(cur_blk).is_none()
+                                && (!cur_blk.is_collidable() || cur_blk.hopper_can_pull_through());
+                            if cur_allows_below_suck && is_hopper_ready(direct) {
+                                hopper_target = Some(direct);
+                                break 'hscan;
+                            }
+                            if iy - (cur_bp.y as f64) <= 0.375 && is_hopper_ready(same_y) {
                                 hopper_target = Some(same_y);
                                 break 'hscan;
                             }
-                        }
-                        let below2 = Pos::new(hx, cur_bp.y - 2, hz);
-                        let direct_blk = get_block(blocks, direct);
-                        if iy <= (below2.y as f64) + 2.0
-                            && cur_allows_below_suck
-                            && direct_blk.hopper_can_pull_through()
-                            && Inventory::slot_spec_for_block(direct_blk).is_none()
-                            && matches!(blocks.get(&below2), Some(Block::Hopper { locked: false, cooldown: 0, .. }))
-                        {
-                            hopper_target = Some(below2);
-                            break 'hscan;
+                            if iy <= (below2.y as f64) + 2.0 && cur_allows_below_suck && is_hopper_ready(below2) {
+                                let direct_blk = get_block(blocks, direct);
+                                if direct_blk.hopper_can_pull_through()
+                                    && Inventory::slot_spec_for_block(direct_blk).is_none()
+                                {
+                                    hopper_target = Some(below2);
+                                    break 'hscan;
+                                }
+                            }
                         }
                     }
                 }
@@ -1738,15 +1788,35 @@ pub fn tick_entities_full_cached(
                     }
                 }
 
-                entities[i].vel[1] -= 0.04;
-                if fast_flags.has_fluids {
-                    let flow = fluid_flow_vector(blocks, cur_bp);
-                    entities[i].vel[0] += flow[0] * 1.4;
-                    entities[i].vel[1] = (entities[i].vel[1] + flow[1]).clamp(-0.6, 0.45);
-                    entities[i].vel[2] += flow[2] * 1.4;
-                }
+                // Fast resting-item short-circuit: stationary grounded item with no fluids and solid support below skips 3D collision sweep!
+                let item_resting_fast = entities[i].on_ground
+                    && !fast_flags.has_fluids
+                    && entities[i].vel[0].abs() < 1e-6
+                    && entities[i].vel[1].abs() < 1e-6
+                    && entities[i].vel[2].abs() < 1e-6
+                    && changed.is_empty()
+                    && fg_opt
+                        .and_then(|fg| {
+                            let below = Pos::new(
+                                entities[i].pos[0].floor() as i32,
+                                (entities[i].pos[1] - 0.05).floor() as i32,
+                                entities[i].pos[2].floor() as i32,
+                            );
+                            fg.get(below).copied()
+                        })
+                        .map(|c| c.is_full_cube() && !c.is_slime())
+                        .unwrap_or(false);
+                if !item_resting_fast {
+                    entities[i].vel[1] -= 0.04;
+                    if fast_flags.has_fluids {
+                        let flow = fluid_flow_vector(blocks, cur_bp);
+                        entities[i].vel[0] += flow[0] * 1.4;
+                        entities[i].vel[1] = (entities[i].vel[1] + flow[1]).clamp(-0.6, 0.45);
+                        entities[i].vel[2] += flow[2] * 1.4;
+                    }
 
-                move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
+                    move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
+                }
 
                 let ground_bp = Pos::new(
                     entities[i].pos[0].floor() as i32,
@@ -2182,7 +2252,7 @@ pub fn tick_entities_full_cached(
                             Block::Container { kind: ContainerKind::Furnace, .. }
                         ) || matches!(
                             above_ref,
-                            Block::Custom { id, .. } if id == "blast_furnace" || id == "smoker"
+                            Block::Custom { id, .. } if matches!(id.as_str(), "furnace" | "blast_furnace" | "smoker")
                         );
                         let brew = matches!(above_ref, Block::Custom { id, .. } if id == "brewing_stand");
                         let shelf = matches!(above_ref, Block::Custom { id, .. } if id == "chiseled_bookshelf");
@@ -2220,6 +2290,7 @@ pub fn tick_entities_full_cached(
                                 changed.push(above_bp);
                                 inv_dirty = true;
                             } else if !crate::mechanics::is_chest_blocked(blocks, above_bp, rules) {
+                                let mut pulled_from_above = false;
                                 if let Some(above_inv) = inventories.get_mut(&above_bp) {
                                     let mut bookshelf_slot: Option<usize> = None;
                                     let picked = if is_above_furnace {
@@ -2323,7 +2394,12 @@ pub fn tick_entities_full_cached(
                                             inv_changed.push(partner);
                                         }
                                         inv_dirty = true;
-                                    } else if let Some(partner) = crate::mechanics::double_chest_partner(blocks, above_bp) {
+                                        pulled_from_above = true;
+                                    }
+                                }
+                                // Independent Double Chest partner pull (works EVEN IF `above_bp` half is completely empty / not in `inventories`!)
+                                if !pulled_from_above {
+                                    if let Some(partner) = crate::mechanics::double_chest_partner(blocks, above_bp) {
                                         if let Some(pinv) = inventories.get_mut(&partner) {
                                             if let Some(st) = pinv.extract_one_where(|st| minv.can_insert_one(&st.item, st.max_stack)) {
                                                 minv.insert_one_stack(st);
@@ -3311,7 +3387,8 @@ pub fn tick_entities_full_cached(
                         MobKind::Allay => {
                             ai_timer = 10;
                             let mut target_note: Option<Pos> = None;
-                            let mut best_d2 = 65.0;
+                            // Exact vanilla 16-block Note Block hearing radius!
+                            let mut best_d2 = 256.0_f64;
                             for (&np, nb) in blocks.iter() {
                                 if matches!(nb, Block::NoteBlock { powered: true, .. }) {
                                     let nc = np.center();
@@ -3341,7 +3418,7 @@ pub fn tick_entities_full_cached(
                                         let d2 = (entities[j].pos[0] - entities[i].pos[0]).powi(2)
                                             + (entities[j].pos[1] - entities[i].pos[1]).powi(2)
                                             + (entities[j].pos[2] - entities[i].pos[2]).powi(2);
-                                        if d2 <= 12.25 {
+                                        if d2 <= 256.0 {
                                             entities[j].pos = dest;
                                             entities[j].vel = [0.0, -0.02, 0.0];
                                             break;
@@ -3574,7 +3651,9 @@ pub fn tick_entities_full_cached(
                             ai_timer = 20;
                             let mut src_pos: Option<Pos> = None;
                             for (&cp, cb) in blocks.iter() {
-                                if matches!(cb, Block::Container { kind: ContainerKind::CopperChest, .. }) {
+                                let is_copper_chest = matches!(cb, Block::Container { kind: ContainerKind::CopperChest, .. })
+                                    || matches!(cb, Block::Custom { id, .. } if id == "copper_chest" || id.ends_with("_copper_chest"));
+                                if is_copper_chest && !crate::mechanics::is_chest_blocked(blocks, cp, rules) {
                                     if (cp.x - feet_bp.x).abs() <= 4
                                         && (cp.y - feet_bp.y).abs() <= 2
                                         && (cp.z - feet_bp.z).abs() <= 4
@@ -3593,22 +3672,31 @@ pub fn tick_entities_full_cached(
                                     let mut match_dst: Option<Pos> = None;
                                     let mut empty_dst: Option<Pos> = None;
                                     for (&dp, db) in blocks.iter() {
-                                        if dp == sp {
+                                        if dp == sp || crate::mechanics::is_chest_blocked(blocks, dp, rules) {
                                             continue;
                                         }
-                                        if matches!(
+                                        let is_target_cont = matches!(
                                             db,
                                             Block::Container {
                                                 kind: ContainerKind::Chest | ContainerKind::Barrel | ContainerKind::Shelf,
                                                 ..
                                             }
-                                        ) && (dp.x - feet_bp.x).abs() <= 6
+                                        ) || matches!(
+                                            db,
+                                            Block::Custom { id, .. } if matches!(id.as_str(), "chest" | "trapped_chest" | "barrel")
+                                        );
+                                        if is_target_cont
+                                            && (dp.x - feet_bp.x).abs() <= 6
                                             && (dp.y - feet_bp.y).abs() <= 2
                                             && (dp.z - feet_bp.z).abs() <= 6
                                         {
                                             if let Some(dinv) = inventories.get(&dp) {
+                                                let partner_has_match = crate::mechanics::double_chest_partner(blocks, dp)
+                                                    .and_then(|pp| inventories.get(&pp))
+                                                    .map(|pinv| pinv.count_item(&iname) > 0)
+                                                    .unwrap_or(false);
                                                 if dinv.can_insert_one(&iname, ms) {
-                                                    if dinv.count_item(&iname) > 0 && match_dst.is_none() {
+                                                    if (dinv.count_item(&iname) > 0 || partner_has_match) && match_dst.is_none() {
                                                         match_dst = Some(dp);
                                                     } else if (dinv.total_items() == 0
                                                         || matches!(db, Block::Container { kind: ContainerKind::Shelf, .. }))
@@ -3621,25 +3709,41 @@ pub fn tick_entities_full_cached(
                                         }
                                     }
                                     if let Some(dp) = match_dst.or(empty_dst) {
-                                        let extracted = inventories
-                                            .get_mut(&sp)
-                                            .and_then(|sinv| sinv.extract_one_where(|s| s.item == iname));
-                                        if let Some(st) = extracted {
-                                            note_dirty_opt(&mut dirty_orig, blocks, sp);
-                                            if let Some(sb) = blocks.get_mut(&sp) {
-                                                if let Some(sinv) = inventories.get(&sp) {
-                                                    sync_block_from_inventory(sb, sinv);
-                                                }
+                                        // Exact Java 1.21.9+ / 26.1 Copper Golem: carries up to 16 matching items per trip!
+                                        let mut moved = 0u16;
+                                        for _ in 0..16 {
+                                            let can_put = inventories
+                                                .get(&dp)
+                                                .map(|dinv| dinv.can_insert_one(&iname, ms))
+                                                .unwrap_or(false);
+                                            if !can_put {
+                                                break;
                                             }
+                                            let extracted = inventories
+                                                .get_mut(&sp)
+                                                .and_then(|sinv| sinv.extract_one_where(|s| s.item == iname));
+                                            let Some(st) = extracted else {
+                                                break;
+                                            };
                                             if let Some(dinv) = inventories.get_mut(&dp) {
                                                 dinv.insert_one_stack(st);
-                                                note_dirty_opt(&mut dirty_orig, blocks, dp);
-                                                if let Some(db) = blocks.get_mut(&dp) {
-                                                    sync_block_from_inventory(db, dinv);
-                                                }
+                                                moved += 1;
+                                            }
+                                        }
+                                        if moved > 0 {
+                                            note_dirty_opt(&mut dirty_orig, blocks, sp);
+                                            if let (Some(sb), Some(sinv)) = (blocks.get_mut(&sp), inventories.get(&sp)) {
+                                                sync_block_from_inventory(sb, sinv);
+                                            }
+                                            note_dirty_opt(&mut dirty_orig, blocks, dp);
+                                            if let (Some(db), Some(dinv)) = (blocks.get_mut(&dp), inventories.get(&dp)) {
+                                                sync_block_from_inventory(db, dinv);
                                             }
                                             inv_changed.push(sp);
                                             inv_changed.push(dp);
+                                            if let Some(pp) = crate::mechanics::double_chest_partner(blocks, dp) {
+                                                inv_changed.push(pp);
+                                            }
                                             vibrations.push((dp, VIB_ACTIVATE));
                                         }
                                     }
@@ -3853,10 +3957,11 @@ pub fn tick_entities_full_cached(
                                 if j == i || !entities[j].alive {
                                     return false;
                                 }
+                                // Exact vanilla Java: Witches do NOT panic Villagers (Zombie, Drowned, Zoglin, Husk, Pillager, Vindicator, Evoker, Ravager, Vex)!
                                 if !matches!(
                                     entities[j].kind,
                                     EntityKind::Mob {
-                                        mob_type: MobKind::Zombie | MobKind::Drowned | MobKind::Witch | MobKind::Zoglin,
+                                        mob_type: MobKind::Zombie | MobKind::Drowned | MobKind::Zoglin,
                                         ..
                                     }
                                 ) {
@@ -3921,10 +4026,40 @@ pub fn tick_entities_full_cached(
                                             if !is_spawnable_surface(floor) {
                                                 continue;
                                             }
-                                            if !get_block(blocks, cand).is_collidable()
-                                                && !get_block(blocks, cand.add(0, 1, 0)).is_collidable()
-                                                && !get_block(blocks, cand.add(0, 2, 0)).is_collidable()
-                                            {
+                                            // Exact vanilla Iron Golem 1.4x2.7x1.4 bounding-box clearance check!
+                                            let gx0 = cand.x as f64 + 0.5 - 0.7;
+                                            let gx1 = cand.x as f64 + 0.5 + 0.7;
+                                            let gy0 = cand.y as f64;
+                                            let gy1 = cand.y as f64 + 2.7;
+                                            let gz0 = cand.z as f64 + 0.5 - 0.7;
+                                            let gz1 = cand.z as f64 + 0.5 + 0.7;
+                                            let mut golem_clear = true;
+                                            'gc: for oy in 0..=2 {
+                                                for ox in -1..=1 {
+                                                    for oz in -1..=1 {
+                                                        let cp = cand.add(ox, oy, oz);
+                                                        if let Some((bmin, bmax)) = get_block(blocks, cp).collision_aabb_in(blocks, cp) {
+                                                            let wx0 = cp.x as f64 + bmin[0];
+                                                            let wx1 = cp.x as f64 + bmax[0];
+                                                            let wy0 = cp.y as f64 + bmin[1];
+                                                            let wy1 = cp.y as f64 + bmax[1];
+                                                            let wz0 = cp.z as f64 + bmin[2];
+                                                            let wz1 = cp.z as f64 + bmax[2];
+                                                            if gx1 > wx0 + 1e-4
+                                                                && gx0 < wx1 - 1e-4
+                                                                && gy1 > wy0 + 1e-4
+                                                                && gy0 < wy1 - 1e-4
+                                                                && gz1 > wz0 + 1e-4
+                                                                && gz0 < wz1 - 1e-4
+                                                            {
+                                                                golem_clear = false;
+                                                                break 'gc;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if golem_clear {
                                                 let gid = *next_entity_id;
                                                 *next_entity_id += 1;
                                                 newly_spawned.push(Entity::new_mob(
@@ -4873,6 +5008,7 @@ pub fn tick_random_blocks_cached(
 ) -> (Vec<Pos>, Vec<(Pos, u8)>) {
     let mut dummy_lc: Option<crate::world_logic::LightGrid> = None;
     let mut dummy_dirty = true;
+    let empty_wl = BTreeSet::new();
     tick_random_blocks_dirty(
         gt,
         blocks,
@@ -4884,6 +5020,7 @@ pub fn tick_random_blocks_cached(
         cached_cacti,
         cached_spawners,
         cached_candidates,
+        &empty_wl,
         &mut dummy_lc,
         &mut dummy_dirty,
         None,
@@ -4902,6 +5039,7 @@ pub fn tick_random_blocks_dirty(
     cached_cacti: &[Pos],
     cached_spawners: &[(Pos, String)],
     cached_candidates: &[Pos],
+    waterlogged: &BTreeSet<Pos>,
     light_cache: &mut Option<crate::world_logic::LightGrid>,
     light_cache_dirty: &mut bool,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
@@ -5041,7 +5179,7 @@ pub fn tick_random_blocks_dirty(
         }
         let blk = get_block(blocks, pos).clone();
         let prev_ch = changed.len();
-        apply_random_tick_to_block(pos, blk, blocks, entities, next_entity_id, rng_state, env, water_op, rts, light_cache, &mut changed, &mut vibrations, &mut dirty_orig);
+        apply_random_tick_to_block(pos, blk, blocks, waterlogged, entities, next_entity_id, rng_state, env, water_op, rts, light_cache, &mut changed, &mut vibrations, &mut dirty_orig);
         if changed.len() != prev_ch {
             *light_cache = None;
             *light_cache_dirty = true;
@@ -5056,6 +5194,7 @@ fn apply_random_tick_to_block(
     pos: Pos,
     blk: Block,
     blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &BTreeSet<Pos>,
     entities: &mut Vec<Entity>,
     next_entity_id: &mut u32,
     rng_state: &mut u64,
@@ -5145,11 +5284,12 @@ fn apply_random_tick_to_block(
                     changed.push(ceiling_pos);
                 }
             } else {
-                let above_ceil = get_block(blocks, ceiling_pos.offset(Dir::Up));
+                let above_ceil_pos = ceiling_pos.offset(Dir::Up);
+                let above_ceil = get_block(blocks, above_ceil_pos);
                 let fluid_above = match above_ceil {
                     Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. } => Some(FluidKind::Water),
                     Block::Fluid { kind: FluidKind::Lava, level: 0 } => Some(FluidKind::Lava),
-                    b if b.is_waterlogged() => Some(FluidKind::Water),
+                    b if is_wl_at(b, above_ceil_pos, waterlogged) => Some(FluidKind::Water),
                     _ => None,
                 };
                 if let Some(fk) = fluid_above {
@@ -5405,6 +5545,48 @@ fn apply_random_tick_to_block(
                         on_ground: false,
                         alive: true,
                     });
+                }
+            }
+        }
+        // Vanilla open-sky Rain / Snow Cauldron filling (`handlePrecipitation`: 5% rain, 10% powder snow when biome is cold!)
+        Block::Container {
+            kind: ContainerKind::Cauldron,
+            signal,
+            ..
+        } if env.dimension.has_sky_light() && env.weather != Weather::Clear && signal < 3 => {
+            if can_see_sky(blocks, pos) && (rts >= 4096 || (splitmix64(rng_state) % 20) == 0) {
+                note_dirty_opt(dirty_orig, blocks, pos);
+                blocks.insert(
+                    pos,
+                    Block::Container {
+                        kind: ContainerKind::Cauldron,
+                        signal: signal + 1,
+                        items: 0,
+                    },
+                );
+                changed.push(pos);
+            }
+        }
+        Block::Custom { ref id, ref props, .. }
+            if env.dimension.has_sky_light()
+                && env.weather != Weather::Clear
+                && matches!(id.as_str(), "cauldron" | "water_cauldron" | "powder_snow_cauldron") =>
+        {
+            let is_snowy = id == "powder_snow_cauldron";
+            let want_id = if is_snowy { "powder_snow_cauldron" } else { "water_cauldron" };
+            let cur_lvl = if id == "cauldron" {
+                0u8
+            } else {
+                props.get("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1)
+            };
+            if cur_lvl < 3 && can_see_sky(blocks, pos) {
+                let denom = if is_snowy { 10 } else { 20 };
+                if rts >= 4096 || (splitmix64(rng_state) % denom) == 0 {
+                    note_dirty_opt(dirty_orig, blocks, pos);
+                    let mut np = props.clone();
+                    np.insert("level".into(), (cur_lvl + 1).to_string());
+                    blocks.insert(pos, Block::custom(want_id, np));
+                    changed.push(pos);
                 }
             }
         }
