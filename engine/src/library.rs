@@ -79,6 +79,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("hopper_minecart_super_smelter", "8-Furnace 20-Items/sec Hopper Minecart Super-Smelter (Dual Ore/Fuel Carts, Exact Bamboo/Coal Fuel & 54-Slot Double Chest)"),
         ("auto_crafter_honey_recycler", "1.21 Auto-Crafter Honey Block Compactor & Empty Glass Bottle Remainder Recycler (Locked 2x2 Grid + Double Chest)"),
         ("slime_chunk_farm_lcg", "Java-LCG Slime Chunk Farm & Auto-Crafter (Exact Seed=7 Chunk (0,0), 3x3x3 Clearance, Iron Golem Lure & Magma Sweeper)"),
+        ("auto_brewing_station", "Automatic Multi-Stage Brewing Stand Potion Brewer (400-GT Blaze-Fueled Brew Cycle, Sequenced Ingredients & Bottle Observer)"),
+        ("diagonal_piston_bolt_segment", "High-Speed Diagonal Piston Bolt (Sticky Piston Impulse Launch + Alternating Curved Rails >0.50 blk/GT Diagonal Travel)"),
+        ("multi_item_sorter_mis_1wide", "3-Slice 1-Wide Tileable Multi-Item Sorter (Overflow-Protected ImpulseSV Slices + Blue-Ice Water Stream + Overflow Barrel)"),
     ]
 }
 
@@ -157,6 +160,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "hopper_minecart_super_smelter" => Ok(build_hopper_minecart_super_smelter()),
         "auto_crafter_honey_recycler" => Ok(build_auto_crafter_honey_recycler()),
         "slime_chunk_farm_lcg" => Ok(build_slime_chunk_farm_lcg()),
+        "auto_brewing_station" => Ok(build_auto_brewing_station()),
+        "diagonal_piston_bolt_segment" => Ok(build_diagonal_piston_bolt_segment()),
+        "multi_item_sorter_mis_1wide" => Ok(build_multi_item_sorter_mis_1wide()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -4362,14 +4368,24 @@ pub fn build_slime_chunk_farm_lcg() -> Circuit {
 
     // Iron Golem Lure Alcove on West wall (x=0, y=3..=6, z=3..=5) behind Iron Bars at x=0? Put Golem at (0,4,4) with bars at (1,4,4)?
     // Put Golem platform at (0, 3, 4) with protective stone backing and open iron_bars view at (1,4,4)/(1,5,4) — wait keep Magma trench (1..=2) open!
-    // Place Golem safely on a 1x1 platform at (0, 3, 4) with Iron Bars at (0, 4, 3), (0, 4, 5), and glass roof at (0, 7, 4):
+    // Grounded Iron Golem Lure Alcove on West wall (x=0, y=1..=7, z=3..=5):
+    // Full pedestal columns under both Iron Bars posts + center pillar + flush 3-wide bottom stone_brick_slab canopy!
+    c.set(Pos::new(0, 1, 4), Block::custom("polished_deepslate", BTreeMap::new()));
     c.set(Pos::new(0, 2, 4), Block::custom("polished_deepslate", BTreeMap::new()));
     c.set(Pos::new(0, 3, 4), Block::custom("stone_bricks", BTreeMap::new()));
+    for y in 1..=3 {
+        c.set(Pos::new(0, y, 3), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(0, y, 5), Block::custom("polished_deepslate", BTreeMap::new()));
+    }
     for y in 4..=6 {
         c.set(Pos::new(0, y, 3), Block::custom("iron_bars", BTreeMap::new()));
         c.set(Pos::new(0, y, 5), Block::custom("iron_bars", BTreeMap::new()));
     }
-    c.set(Pos::new(0, 7, 4), Block::TopSlab);
+    let mut canopy_slab = BTreeMap::new();
+    canopy_slab.insert("type".into(), "bottom".into());
+    for z in 3..=5 {
+        c.set(Pos::new(0, 7, z), Block::custom("stone_brick_slab", canopy_slab.clone()));
+    }
 
     // Entities: Iron Golem lure, 2 hopping Slimes on the spawning deck, and Hopper Minecart sweeper under Magma!
     c.add_entity(
@@ -4428,5 +4444,288 @@ pub fn build_slime_chunk_farm_lcg() -> Circuit {
     c.set(Pos::new(2, 0, 1), Block::Lever { attached: Dir::Down, powered: false });
     c.add_input("PAUSE_UNLOAD", Pos::new(2, 0, 1), PortKind::Digital);
     c.add_output("SLIME_OUT", Pos::new(1, 0, 0), PortKind::Analog);
+    c
+}
+
+/// Template #74: Automatic Multi-Stage Brewing Stand Potion Brewer (`auto_brewing_station`):
+/// - Blaze-powered Brewing Stand at (3, 2, 2) preloaded with 3x `water_bottle`, Stage-1 `nether_wart`, and `blaze_powder`.
+/// - Top Hopper at (3, 3, 2) drops Stage-2 `sugar` as soon as Stage 1 (`awkward_potion`, 400 GT) finishes -> brews `swiftness_potion` (800+ GT)!
+/// - Side Hopper at (2, 2, 2) supplies extra `blaze_powder` fuel into slot 4.
+/// - Bottom Hopper at (3, 1, 2) is locked by Torch `(3, 1, 1)` until `DRAIN` is flipped ON, draining finished potions into Output Barrel `(4, 1, 2)`
+///   while pulsing Observer `(3, 2, 3)` as `has_bottle_0..2` transition `true -> false`!
+pub fn build_auto_brewing_station() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("auto_brewing_station");
+    c.version = MinecraftVersion::Java1_21_4;
+    for x in 0..=6 {
+        for z in 0..=4 {
+            let mat = if (x + z) % 2 == 0 { "stone_bricks" } else { "polished_deepslate" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // Grounded support plinths & decorative water cauldron / lantern
+    c.set(Pos::new(1, 1, 1), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(1, 2, 1), Block::custom("lantern", BTreeMap::new()));
+    c.set(Pos::new(1, 1, 2), Block::Container { kind: ContainerKind::Cauldron, signal: 3, items: 0 });
+    c.set(Pos::new(2, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(5, 1, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(3, 1, 3), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(3, 1, 4), Block::custom("stone_bricks", BTreeMap::new()));
+
+    // DRAIN control: Lever(2,1,0) -> Solid(2,1,1) -> WallTorch(3,1,1, West, lit=true) locking Bottom Hopper(3,1,2)!
+    c.set(Pos::new(2, 1, 0), Block::Lever { attached: Dir::South, powered: false });
+    c.set(Pos::new(2, 1, 1), Block::solid());
+    c.set(Pos::new(3, 1, 1), Block::Torch { attached: Dir::West, lit: true });
+
+    // Bottom Hopper (3,1,2) pointing East into Output Barrel (4,1,2)
+    c.set(Pos::new(3, 1, 2), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: true });
+    c.set_inventory(Pos::new(3, 1, 2), Inventory::new(5));
+    c.set(Pos::new(4, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(4, 1, 2), Inventory::new(27));
+    c.set(Pos::new(4, 1, 3), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+
+    // Brewing Stand at (3, 2, 2) with 3 water_bottles + nether_wart + blaze_powder
+    let mut bs_props = BTreeMap::new();
+    bs_props.insert("has_bottle_0".into(), "true".into());
+    bs_props.insert("has_bottle_1".into(), "true".into());
+    bs_props.insert("has_bottle_2".into(), "true".into());
+    c.set(Pos::new(3, 2, 2), Block::custom("brewing_stand", bs_props));
+    let mut b_inv = Inventory::new(5);
+    b_inv.set_slot(0, Some(ItemStack::with_max_stack("water_bottle", 1, 1)));
+    b_inv.set_slot(1, Some(ItemStack::with_max_stack("water_bottle", 1, 1)));
+    b_inv.set_slot(2, Some(ItemStack::with_max_stack("water_bottle", 1, 1)));
+    b_inv.set_slot(3, Some(ItemStack::new("nether_wart", 1)));
+    b_inv.set_slot(4, Some(ItemStack::new("blaze_powder", 4)));
+    c.set_inventory(Pos::new(3, 2, 2), b_inv);
+
+    // Top Hopper (3, 3, 2) holds Stage-2 ingredient (`sugar`), Side Hopper (2, 2, 2) holds extra `blaze_powder` fuel
+    c.set(Pos::new(3, 3, 2), Block::Hopper { facing: Dir::Down, items: 1, cooldown: 0, locked: false });
+    let mut top_inv = Inventory::new(5);
+    top_inv.set_slot(0, Some(ItemStack::new("sugar", 1)));
+    c.set_inventory(Pos::new(3, 3, 2), top_inv);
+
+    c.set(Pos::new(2, 2, 2), Block::Hopper { facing: Dir::East, items: 4, cooldown: 0, locked: false });
+    let mut fuel_inv = Inventory::new(5);
+    fuel_inv.set_slot(0, Some(ItemStack::new("blaze_powder", 4)));
+    c.set_inventory(Pos::new(2, 2, 2), fuel_inv);
+
+    // Analog Comparator (4, 2, 2) reading Brewing Stand -> Lamp (5, 2, 2)
+    c.set(Pos::new(4, 2, 2), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 10 });
+    c.set(Pos::new(5, 2, 2), Block::Lamp { lit: true });
+
+    // Observer (3, 2, 3) watching Brewing Stand `has_bottle_0..2` changes -> Lamp (3, 2, 4)
+    c.set(Pos::new(3, 2, 3), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(3, 2, 4), Block::Lamp { lit: false });
+
+    c.add_input("DRAIN", Pos::new(2, 1, 0), PortKind::Digital);
+    c.add_output("STAND_SS", Pos::new(4, 2, 2), PortKind::Analog);
+    c.add_output("BOTTLE_PULSE", Pos::new(3, 2, 4), PortKind::Digital);
+    c.add_output("POTIONS_OUT", Pos::new(4, 1, 3), PortKind::Analog);
+    c
+}
+
+/// Template #75: High-Speed Diagonal Piston Bolt Segment (`diagonal_piston_bolt_segment`):
+/// - Powered Rail launch at (1, 1, 1) pushes Minecart over Detector Rail (2, 1, 1) into Air impulse zone (3, 1, 1).
+/// - 1-RT Repeater (2, 1, 0) triggers Sticky Piston (3, 1, 0) facing South right as the cart reaches (3, 1, 1),
+///   giving it a full piston stroke + 0.85 blk/GT South impulse onto alternating diagonal curved rails (`NorthEast` <-> `SouthWest`)!
+/// - Curved-rail diagonal velocity cap (`0.4 * sqrt(2) = 0.5657 blk/GT`, `> 11 bps` in vanilla 1.21.4) carries the cart
+///   diagonally across 7 curves into Arrival Detector Rail (7, 1, 5) -> `ARRIVED` Lamp!
+pub fn build_diagonal_piston_bolt_segment() -> Circuit {
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("diagonal_piston_bolt_segment");
+    c.version = MinecraftVersion::Java1_21_4;
+    for x in 0..=9 {
+        for z in 0..=7 {
+            let mat = if (x + z) % 2 == 0 { "stone_bricks" } else { "smooth_stone" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // Launch bumper & Lever along z = 2
+    c.set(Pos::new(0, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 2), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(2, 1, 2), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+
+    // 4-RT synchronized Piston Impulse Booster:
+    // Detector(2,1,2) -> Repeater(2,1,1, North, delay=4) -> Solid(2,1,0) -> Dust(3,1,0) -> Sticky Piston(3,1,1, South)
+    // Extends into Air(3,1,2) right as the cart reaches (3.5, 1.0, 2.5), launching it South onto diagonal curved rails!
+    c.set(Pos::new(2, 1, 1), Block::Repeater { facing: Dir::North, delay: 4, powered: false, locked: false });
+    c.set(Pos::new(2, 1, 0), Block::solid());
+    c.set(Pos::new(3, 1, 0), Block::dust());
+    c.set(Pos::new(3, 1, 1), Block::Piston { facing: Dir::South, sticky: true, extended: false });
+    // East backstop block at (4, 1, 2) prevents cart overshoot past the piston stroke zone (3, 1, 2)
+    c.set(Pos::new(4, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+
+    // Alternating diagonal curved rail staircase (+X, +Z): NorthEast -> SouthWest -> ...
+    let diag_rails: [(i32, i32, RailAxis); 7] = [
+        (3, 3, RailAxis::NorthEast),
+        (4, 3, RailAxis::SouthWest),
+        (4, 4, RailAxis::NorthEast),
+        (5, 4, RailAxis::SouthWest),
+        (5, 5, RailAxis::NorthEast),
+        (6, 5, RailAxis::SouthWest),
+        (6, 6, RailAxis::NorthEast),
+    ];
+    for &(rx, rz, axis) in &diag_rails {
+        c.set(Pos::new(rx, 1, rz), Block::Rail { kind: RailKind::Normal, axis, powered: false });
+    }
+
+    // Arrival Detector Rail (7, 1, 6) -> Copper Bulb latch (7, 1, 7) + Comparator (8, 1, 7) + Lamp (9, 1, 7) + Brake rail (8, 1, 6) + End Bumper (9, 1, 6)
+    c.set(Pos::new(7, 1, 6), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(8, 1, 6), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(9, 1, 6), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 7), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(8, 1, 7), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(9, 1, 7), Block::Lamp { lit: false });
+
+    // Starter Minecart sitting at launch pad (1.5, 1.0625, 2.5)
+    c.add_entity(
+        [1.5, 1.0625, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Normal,
+            inventory: None,
+            fuse: None,
+        },
+    );
+
+    c.add_input("LAUNCH", Pos::new(0, 2, 2), PortKind::Digital);
+    c.add_output("ARRIVED", Pos::new(9, 1, 7), PortKind::Digital);
+    c
+}
+
+/// Template #76: 3-Slice 1-Wide Tileable Multi-Item Sorter (`multi_item_sorter_mis_1wide`):
+/// - 3 side-by-side 1-wide overflow-protected ImpulseSV slices (`z = 2, 3, 4`) sorting `diamond`, `iron_ingot`, and `redstone`
+///   with zero neighbor crosstalk!
+/// - Overhead contained Water-over-Blue-Ice item stream (`x = 1, y = 4, z = 1..=6`) carries mixed items across all 3 filter hoppers
+///   and routes unmatched items (`cobblestone`) cleanly into the Overflow Barrel at `(0, 3, 6)`!
+pub fn build_multi_item_sorter_mis_1wide() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("multi_item_sorter_mis_1wide");
+    c.version = MinecraftVersion::Java1_21_4;
+    for x in 0..=5 {
+        for z in 0..=7 {
+            let mat = if (x + z) % 2 == 0 { "smooth_stone" } else { "stone_bricks" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // 3 adjacent 1-wide slices at z = 2 (diamond), z = 3 (iron_ingot), z = 4 (redstone)
+    let slices: [(i32, &str, &str); 3] = [
+        (2, "diamond", "light_blue_concrete"),
+        (3, "iron_ingot", "light_gray_concrete"),
+        (4, "redstone", "red_concrete"),
+    ];
+    for &(z, item_name, accent) in &slices {
+        // Pedestal + Category Output Barrel at (0, 2, z)
+        c.set(Pos::new(0, 1, z), Block::custom(accent, BTreeMap::new()));
+        c.set(Pos::new(0, 2, z), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+        c.set_inventory(Pos::new(0, 2, z), Inventory::new(27));
+
+        // Grounded Lower Hopper (1, 2, z) pointing West into Category Barrel, locked by Torch (2, 1, z) -> Solid (2, 2, z)!
+        c.set(Pos::new(1, 1, z), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(1, 2, z), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: true });
+        c.set_inventory(Pos::new(1, 2, z), Inventory::new(5));
+
+        // Filter Hopper (1, 3, z) pointing East with exact 41 + 4 filler items (SS = 2 idle, SS = 3 on match -> zero crosstalk!)
+        c.set(Pos::new(1, 3, z), Block::Hopper { facing: Dir::East, items: 45, cooldown: 0, locked: false });
+        let mut finv = Inventory::new(5);
+        finv.set_slot(0, Some(ItemStack::new(item_name, 41)));
+        finv.set_slot(1, Some(ItemStack::new("stick", 1)));
+        finv.set_slot(2, Some(ItemStack::new("stick", 1)));
+        finv.set_slot(3, Some(ItemStack::new("stick", 1)));
+        finv.set_slot(4, Some(ItemStack::new("stick", 1)));
+        c.set_inventory(Pos::new(1, 3, z), finv);
+
+        // Classic 1-wide ImpulseSV slice:
+        // Comparator(2,3,z) -> Dust(3,3,z) -> Dust(4,3,z) -> Dust(5,2,z) -> Solid(5,1,z) -> Repeater(4,1,z, W) -> Solid(3,1,z) -> Torch(2,1,z) -> Solid(2,2,z)
+        c.set(Pos::new(2, 1, z), Block::Torch { attached: Dir::East, lit: true });
+        c.set(Pos::new(3, 1, z), Block::solid());
+        c.set(Pos::new(4, 1, z), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+        c.set(Pos::new(5, 1, z), Block::solid());
+
+        c.set(Pos::new(2, 2, z), Block::solid());
+        c.set(Pos::new(3, 2, z), Block::solid());
+        c.set(Pos::new(4, 2, z), Block::solid());
+        c.set(Pos::new(5, 2, z), Block::dust());
+
+        c.set(Pos::new(2, 3, z), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 2 });
+        c.set(Pos::new(3, 3, z), Block::dust());
+        c.set(Pos::new(4, 3, z), Block::dust());
+    }
+
+    // Blue Ice entry (1, 3, 1) & exit glide (1, 3, 5) with full grounded columns
+    for y in 1..=2 {
+        c.set(Pos::new(1, y, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(1, y, 5), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(1, y, 6), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(0, y, 6), Block::custom("polished_deepslate", BTreeMap::new()));
+    }
+    c.set(Pos::new(1, 3, 1), Block::Solid { material: Material::BlueIce });
+    c.set(Pos::new(1, 3, 5), Block::Solid { material: Material::BlueIce });
+
+    // Overflow Hopper (1, 3, 6) pointing West into Overflow Barrel (0, 3, 6)
+    c.set(Pos::new(1, 3, 6), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(1, 3, 6), Inventory::new(5));
+    c.set(Pos::new(0, 3, 6), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(0, 3, 6), Inventory::new(27));
+
+    // Contained Glass Water Channel along x=1, y=4, z=1..=6 (fully walled at z=0, z=7, x=0, x=2)
+    for y in 1..=4 {
+        c.set(Pos::new(1, y, 0), Block::Glass);
+        c.set(Pos::new(1, y, 7), Block::Glass);
+    }
+    for z in 1..=6 {
+        c.set(Pos::new(0, 4, z), Block::Glass);
+        c.set(Pos::new(2, 4, z), Block::Glass);
+        if z == 1 || z == 5 {
+            for y in 1..=3 {
+                c.set(Pos::new(0, y, z), Block::Glass);
+                c.set(Pos::new(2, y, z), Block::Glass);
+            }
+        }
+        if z == 6 {
+            c.set(Pos::new(2, 1, 6), Block::Glass);
+            c.set(Pos::new(2, 2, 6), Block::Glass);
+            c.set(Pos::new(2, 3, 6), Block::Glass);
+        }
+        if z == 2 || z == 3 || z == 4 {
+            c.set(Pos::new(0, 3, z), Block::Glass);
+        }
+    }
+    c.set(Pos::new(1, 4, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    for z in 2..=6 {
+        c.set(Pos::new(1, 4, z), Block::Fluid { kind: FluidKind::Water, level: (z - 1) as u8 });
+    }
+
+    // Input Dropper at (1, 5, 1) facing Down + DISPENSE Lever on (0, 5, 1)
+    c.set(Pos::new(1, 5, 1), Block::Dropper { facing: Dir::Down, items: 4, triggered: false });
+    let mut dinv = Inventory::new(9);
+    dinv.set_slot(0, Some(ItemStack::new("diamond", 1)));
+    dinv.set_slot(1, Some(ItemStack::new("iron_ingot", 1)));
+    dinv.set_slot(2, Some(ItemStack::new("redstone", 1)));
+    dinv.set_slot(3, Some(ItemStack::new("cobblestone", 1)));
+    c.set_inventory(Pos::new(1, 5, 1), dinv);
+    c.set(Pos::new(0, 5, 1), Block::Lever { attached: Dir::East, powered: false });
+
+    // Starter mixed items already riding the Blue-Ice water stream so hitting Play sorts immediately!
+    c.add_entity([1.5, 4.15, 1.35], [0.0, 0.0, 0.05], EntityKind::Item { name: "diamond".into(), count: 2 });
+    c.add_entity([1.5, 4.15, 1.55], [0.0, 0.0, 0.05], EntityKind::Item { name: "iron_ingot".into(), count: 2 });
+    c.add_entity([1.5, 4.15, 1.75], [0.0, 0.0, 0.05], EntityKind::Item { name: "redstone".into(), count: 2 });
+    c.add_entity([1.5, 4.15, 1.90], [0.0, 0.0, 0.05], EntityKind::Item { name: "cobblestone".into(), count: 2 });
+
+    c.add_input("DISPENSE", Pos::new(0, 5, 1), PortKind::Digital);
+    c.add_output("DIAMOND_OUT", Pos::new(0, 2, 2), PortKind::Analog);
+    c.add_output("IRON_OUT", Pos::new(0, 2, 3), PortKind::Analog);
+    c.add_output("REDSTONE_OUT", Pos::new(0, 2, 4), PortKind::Analog);
+    c.add_output("OVERFLOW_OUT", Pos::new(0, 3, 6), PortKind::Analog);
     c
 }

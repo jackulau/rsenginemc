@@ -413,6 +413,13 @@ fn resolve_fluid_mixing_wl(
                 kind: FluidKind::Lava,
                 level,
             } => Some((p, *level)),
+            Block::Custom { id, props, .. } if id == "lava" => {
+                let lvl = props
+                    .get("level")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0);
+                Some((p, lvl))
+            }
             _ => None,
         })
         .collect();
@@ -588,13 +595,10 @@ pub fn tick_fluids_rules_wl(
                 }
                 FluidKind::Lava => matches!(up_blk, Block::Fluid { kind: FluidKind::Lava, .. }),
             };
-            if lvl == 8 {
-                if !fed_from_above {
-                    decay_updates.push((pos, None));
-                }
+            if lvl == 8 && fed_from_above {
                 continue;
             }
-            // Check minimum horizontal feeder level
+            // Check minimum horizontal feeder level (falling water losing overhead feed falls back to min_feeder + 1!)
             let mut min_feeder = u8::MAX;
             for d in Dir::HORIZONTAL {
                 let npos = pos.offset(d);
@@ -622,6 +626,11 @@ pub fn tick_fluids_rules_wl(
             } else {
                 None
             };
+            if lvl == 8 {
+                // Falling fluid that lost its overhead source: either degrade to horizontal feeder or drain to air!
+                decay_updates.push((pos, desired));
+                continue;
+            }
             match desired {
                 None => {
                     let nl = lvl + 1;
@@ -669,16 +678,18 @@ pub fn tick_fluids_rules_wl(
                     placements.push((below_pos, 8));
                     continue;
                 }
-                if lvl > 0
-                    && matches!(below, Block::Fluid { kind: k2, level: 8 } if *k2 == fkind)
-                {
+                if matches!(below, Block::Fluid { kind: k2, level: 8 } if *k2 == fkind) {
                     continue;
                 }
             }
             let next_lvl = if lvl == 8 { 1 } else { lvl + 1 };
             if next_lvl <= max_lvl {
-                // Exact vanilla `FlowingFluid.getSlopeDistance`: seek shortest path (<= 4 blocks) to a 1-block dropoff!
-                let slope_search = if fkind == FluidKind::Water { 4 } else { 2 };
+                // Exact vanilla `FlowingFluid.getSlopeDistance`: Water & Nether Lava seek dropoffs up to 4 blocks, Overworld Lava 2!
+                let slope_search = if fkind == FluidKind::Water || env.dimension == Dimension::Nether {
+                    4
+                } else {
+                    2
+                };
                 let mut dir_dist = [99u8; 4];
                 let mut best_dist = 99u8;
                 for (di, &d) in Dir::HORIZONTAL.iter().enumerate() {
@@ -811,7 +822,7 @@ pub fn tick_fluids_rules_wl(
             let flowing_water: Vec<Pos> = blocks
                 .iter()
                 .filter_map(|(&p, b)| match b {
-                    Block::Fluid { kind: FluidKind::Water, level } if *level > 0 && *level < 8 => Some(p),
+                    Block::Fluid { kind: FluidKind::Water, level } if *level > 0 => Some(p),
                     _ => None,
                 })
                 .collect();
@@ -1160,6 +1171,66 @@ pub fn tick_entities_env(
     )
 }
 
+/// Bitmask flags summarizing active `EntityMeta` sidecar states so `tick_entities_full_cached`
+/// performs ZERO `entity_meta` hash probes per tick on normal farm simulations!
+pub const EM_HAS_STATUS: u8 = 1 << 0;
+pub const EM_HAS_PASSENGER: u8 = 1 << 1;
+pub const EM_HAS_PORTAL_CD: u8 = 1 << 2;
+
+#[inline]
+pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
+    let mut f = 0u8;
+    for m in meta.values() {
+        if m.freeze_ticks > 0
+            || m.wither_ticks > 0
+            || m.infested_ticks > 0
+            || m.wind_launch_y.is_some()
+        {
+            f |= EM_HAS_STATUS;
+        }
+        if m.passenger.is_some() || m.vehicle.is_some() {
+            f |= EM_HAS_PASSENGER;
+        }
+        if m.portal_cooldown > 0 {
+            f |= EM_HAS_PORTAL_CD;
+        }
+        if f == (EM_HAS_STATUS | EM_HAS_PASSENGER | EM_HAS_PORTAL_CD) {
+            break;
+        }
+    }
+    f
+}
+
+#[inline]
+fn stuck_projectile_still_supported(blocks: &BTreeMap<Pos, Block>, pos: [f64; 3]) -> bool {
+    let bp = Pos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+    for cand in [
+        bp,
+        bp.offset(Dir::Down),
+        bp.offset(Dir::Up),
+        bp.offset(Dir::North),
+        bp.offset(Dir::South),
+        bp.offset(Dir::East),
+        bp.offset(Dir::West),
+    ] {
+        if let Some((bmin, bmax)) = get_block(blocks, cand).collision_aabb_in(blocks, cand) {
+            let fx = pos[0] - (cand.x as f64);
+            let fy = pos[1] - (cand.y as f64);
+            let fz = pos[2] - (cand.z as f64);
+            if fx + 0.16 >= bmin[0]
+                && fx - 0.16 <= bmax[0]
+                && fy + 0.16 >= bmin[1]
+                && fy - 0.16 <= bmax[1]
+                && fz + 0.16 >= bmin[2]
+                && fz - 0.16 <= bmax[2]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Presence flags passed by `Simulator` so `tick_entities_full_fast` skips O(N) dirt/fluid/cactus checks when absent!
 #[derive(Debug, Clone, Copy)]
 pub struct WorldFastFlags {
@@ -1233,6 +1304,7 @@ pub fn tick_entities_full_fast(
     fast_flags: WorldFastFlags,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let empty_wl = BTreeSet::new();
+    let mut meta_flags = recompute_entity_meta_flags(entity_meta);
     tick_entities_full_cached(
         gt,
         blocks,
@@ -1250,6 +1322,7 @@ pub fn tick_entities_full_fast(
         None,
         &empty_wl,
         None,
+        &mut meta_flags,
     )
 }
 
@@ -1271,6 +1344,7 @@ pub fn tick_entities_full_cached(
     caches: Option<PhysicsCaches<'_>>,
     waterlogged: &BTreeSet<Pos>,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+    meta_flags: &mut u8,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let fg_opt = caches.and_then(|c| c.fast_grid);
     let rules = version.rules();
@@ -1816,101 +1890,163 @@ pub fn tick_entities_full_cached(
                     }
 
                     move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
+                    let ground_bp = Pos::new(
+                        entities[i].pos[0].floor() as i32,
+                        (entities[i].pos[1] - 0.05).floor() as i32,
+                        entities[i].pos[2].floor() as i32,
+                    );
+                    let slip = if entities[i].on_ground {
+                        get_block(blocks, ground_bp).slipperiness() as f64 * 0.91
+                    } else {
+                        0.98
+                    };
+                    entities[i].vel[0] *= slip;
+                    entities[i].vel[1] *= 0.98;
+                    entities[i].vel[2] *= slip;
                 }
-
-                let ground_bp = Pos::new(
-                    entities[i].pos[0].floor() as i32,
-                    (entities[i].pos[1] - 0.05).floor() as i32,
-                    entities[i].pos[2].floor() as i32,
-                );
-                let slip = if entities[i].on_ground {
-                    get_block(blocks, ground_bp).slipperiness() as f64 * 0.91
-                } else {
-                    0.98
-                };
-                entities[i].vel[0] *= slip;
-                entities[i].vel[1] *= 0.98;
-                entities[i].vel[2] *= slip;
             }
             EntityDispatch::Arrow(stuck) => {
                 if stuck {
+                    if !stuck_projectile_still_supported(blocks, entities[i].pos) {
+                        entities[i].kind = EntityKind::Arrow { stuck: false };
+                        entities[i].vel[1] = -0.05;
+                    }
                     continue;
                 }
                 entities[i].vel[1] -= 0.05;
-                let nx = entities[i].pos[0] + entities[i].vel[0];
-                let ny = entities[i].pos[1] + entities[i].vel[1];
-                let nz = entities[i].pos[2] + entities[i].vel[2];
-                // Hit check against alive Mobs
+                let p0 = entities[i].pos;
+                let ivx = entities[i].vel[0];
+                let ivy = entities[i].vel[1];
+                let ivz = entities[i].vel[2];
+                let speed = (ivx * ivx + ivy * ivy + ivz * ivz).sqrt();
+                let substeps = ((speed / 0.25).ceil() as usize).clamp(1, 32);
                 let mut hit_mob = false;
-                for j in 0..orig_len {
-                    if j == i || !entities[j].alive {
-                        continue;
-                    }
-                    let epos = entities[j].pos;
-                    let hw = entities[j].half_width() + 0.15;
-                    let h = entities[j].height();
-                    if (nx - epos[0]).abs() <= hw
-                        && (nz - epos[2]).abs() <= hw
-                        && ny >= epos[1]
-                        && ny <= epos[1] + h
-                    {
-                        if let EntityKind::Mob { mob_type, health, hurt_cooldown, .. } = &mut entities[j].kind {
-                            // Enderman dodges projectiles; Breeze deflects projectiles back!
-                            if *mob_type == MobKind::Enderman {
-                                let cand = Pos::new(
-                                    (entities[j].pos[0] + 1.0).floor() as i32,
-                                    entities[j].pos[1].floor() as i32,
-                                    entities[j].pos[2].floor() as i32,
-                                );
-                                if get_block(blocks, cand).is_air()
-                                    && get_block(blocks, cand.add(0, 1, 0)).is_air()
-                                    && get_block(blocks, cand.add(0, 2, 0)).is_air()
-                                {
-                                    entities[j].pos[0] += 1.0;
-                                }
-                                hit_mob = false;
+                let mut hit_block_pos: Option<(Pos, [f64; 3])> = None;
+
+                let fg_arrow = if changed.is_empty() { fg_opt } else { None };
+                'asweep: for step in 1..=substeps {
+                    let frac = (step as f64) / (substeps as f64);
+                    let sx = p0[0] + ivx * frac;
+                    let sy = p0[1] + ivy * frac;
+                    let sz = p0[2] + ivz * frac;
+
+                    if orig_len > 1 {
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive {
                                 continue;
                             }
-                            if *mob_type == MobKind::Breeze {
-                                entities[i].vel[0] = -entities[i].vel[0];
-                                entities[i].vel[1] = -entities[i].vel[1];
-                                entities[i].vel[2] = -entities[i].vel[2];
-                                hit_mob = true;
-                                break;
+                            let epos = entities[j].pos;
+                            let hw = entities[j].half_width() + 0.15;
+                            let h = entities[j].height();
+                            if (sx - epos[0]).abs() <= hw
+                                && (sz - epos[2]).abs() <= hw
+                                && sy >= epos[1]
+                                && sy <= epos[1] + h
+                            {
+                                if let EntityKind::Mob { mob_type, health, hurt_cooldown, .. } = &mut entities[j].kind {
+                                    if *mob_type == MobKind::Enderman {
+                                        let cand = Pos::new(
+                                            (entities[j].pos[0] + 1.0).floor() as i32,
+                                            entities[j].pos[1].floor() as i32,
+                                            entities[j].pos[2].floor() as i32,
+                                        );
+                                        if get_block(blocks, cand).is_air()
+                                            && get_block(blocks, cand.add(0, 1, 0)).is_air()
+                                            && get_block(blocks, cand.add(0, 2, 0)).is_air()
+                                        {
+                                            entities[j].pos[0] += 1.0;
+                                        }
+                                        continue;
+                                    }
+                                    if *mob_type == MobKind::Breeze {
+                                        entities[i].vel = [-ivx, -ivy, -ivz];
+                                        hit_mob = true;
+                                        break 'asweep;
+                                    }
+                                    if *hurt_cooldown == 0 {
+                                        *health -= 4.0;
+                                        *hurt_cooldown = 10;
+                                    }
+                                    entities[i].alive = false;
+                                    hit_mob = true;
+                                    break 'asweep;
+                                }
                             }
-                            if *hurt_cooldown == 0 {
-                                *health -= 4.0;
-                                *hurt_cooldown = 10;
-                            }
-                            entities[i].alive = false;
-                            hit_mob = true;
-                            break;
+                        }
+                    }
+
+                    let sbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
+                    // O(1) L1 FastCell air/out-of-bounds skip eliminates BTreeMap probes on open-air arrow flight!
+                    if let Some(fg) = fg_arrow {
+                        let fc = fg.get(sbp).copied().unwrap_or(crate::mechanics::FastCell::AIR);
+                        if fc.is_air() {
+                            continue;
+                        }
+                    }
+                    // Vanilla Arrow activates Wooden Buttons along its flight path!
+                    if matches!(get_block(blocks, sbp), Block::Button { wood: true, powered: false, .. }) {
+                        note_dirty_opt(&mut dirty_orig, blocks, sbp);
+                        if let Some(Block::Button { powered, .. }) = blocks.get_mut(&sbp) {
+                            *powered = true;
+                            changed.push(sbp);
+                            vibrations.push((sbp, VIB_ACTIVATE));
+                        }
+                    }
+                    let tblk = get_block(blocks, sbp);
+                    if let Some((bmin, bmax)) = tblk.collision_aabb_in(blocks, sbp) {
+                        let fx = sx - (sbp.x as f64);
+                        let fy = sy - (sbp.y as f64);
+                        let fz = sz - (sbp.z as f64);
+                        if fx + 0.08 >= bmin[0]
+                            && fx - 0.08 <= bmax[0]
+                            && fy + 0.08 >= bmin[1]
+                            && fy - 0.08 <= bmax[1]
+                            && fz + 0.08 >= bmin[2]
+                            && fz - 0.08 <= bmax[2]
+                        {
+                            hit_block_pos = Some((sbp, [sx, sy, sz]));
+                            break 'asweep;
                         }
                     }
                 }
                 if hit_mob {
                     continue;
                 }
-                let target_bp = Pos::new(nx.floor() as i32, ny.floor() as i32, nz.floor() as i32);
-                if get_block(blocks, target_bp).is_collidable() {
+                if let Some((target_bp, [hx, hy, hz])) = hit_block_pos {
+                    entities[i].pos = [hx, hy, hz];
                     entities[i].vel = [0.0, 0.0, 0.0];
                     entities[i].kind = EntityKind::Arrow { stuck: true };
                     note_dirty_opt(&mut dirty_orig, blocks, target_bp);
                     let hit_bell = matches!(get_block(blocks, target_bp), Block::Custom { id, .. } if id == "bell");
                     if let Some(Block::Target { power }) = blocks.get_mut(&target_bp) {
-                        *power = target_bullseye_power([nx, ny, nz], target_bp);
+                        *power = target_bullseye_power([hx, hy, hz], target_bp);
                         changed.push(target_bp);
                     }
                     vibrations.push((target_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                 } else {
+                    let nx = p0[0] + ivx;
+                    let ny = p0[1] + ivy;
+                    let nz = p0[2] + ivz;
                     entities[i].pos = [nx, ny, nz];
-                    entities[i].vel[0] *= 0.99;
-                    entities[i].vel[1] *= 0.99;
-                    entities[i].vel[2] *= 0.99;
+                    // Vanilla AbstractArrow.getWaterInertia() = 0.6 in water, 0.99 in air!
+                    let drag = if fast_flags.has_fluids
+                        && get_block(blocks, Pos::new(nx.floor() as i32, ny.floor() as i32, nz.floor() as i32)).is_water()
+                    {
+                        0.6
+                    } else {
+                        0.99
+                    };
+                    entities[i].vel[0] *= drag;
+                    entities[i].vel[1] *= drag;
+                    entities[i].vel[2] *= drag;
                 }
             }
             EntityDispatch::Projectile(pkind, stuck) => {
                 if stuck {
+                    if !stuck_projectile_still_supported(blocks, entities[i].pos) {
+                        entities[i].kind = EntityKind::Projectile { kind: pkind, stuck: false };
+                        entities[i].vel[1] = -0.05;
+                    }
                     continue;
                 }
                 if pkind == ProjectileKind::WindCharge && entities[i].age >= 200 {
@@ -2053,22 +2189,39 @@ pub fn tick_entities_full_cached(
                         }
                     }
 
-                    // 2. Check block AABB along segment
+                    // 2. Check block AABB along segment (Trident also presses Wooden Buttons!)
                     let sbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
-                    let tblk = get_block(blocks, sbp);
-                    if let Some((bmin, bmax)) = tblk.collision_aabb_in(blocks, sbp) {
-                        let fx = sx - (sbp.x as f64);
-                        let fy = sy - (sbp.y as f64);
-                        let fz = sz - (sbp.z as f64);
-                        if fx + 0.12 >= bmin[0]
-                            && fx - 0.12 <= bmax[0]
-                            && fy + 0.12 >= bmin[1]
-                            && fy - 0.12 <= bmax[1]
-                            && fz + 0.12 >= bmin[2]
-                            && fz - 0.12 <= bmax[2]
+                    let cell_air_fast = if changed.is_empty() {
+                        fg_opt.map(|fg| fg.get(sbp).copied().unwrap_or(crate::mechanics::FastCell::AIR).is_air()).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if !cell_air_fast {
+                        if pkind == ProjectileKind::Trident
+                            && matches!(get_block(blocks, sbp), Block::Button { wood: true, powered: false, .. })
                         {
-                            hit_block_pos = Some((sbp, [sx, sy, sz]));
-                            break 'sweep;
+                            note_dirty_opt(&mut dirty_orig, blocks, sbp);
+                            if let Some(Block::Button { powered, .. }) = blocks.get_mut(&sbp) {
+                                *powered = true;
+                                changed.push(sbp);
+                                vibrations.push((sbp, VIB_ACTIVATE));
+                            }
+                        }
+                        let tblk = get_block(blocks, sbp);
+                        if let Some((bmin, bmax)) = tblk.collision_aabb_in(blocks, sbp) {
+                            let fx = sx - (sbp.x as f64);
+                            let fy = sy - (sbp.y as f64);
+                            let fz = sz - (sbp.z as f64);
+                            if fx + 0.12 >= bmin[0]
+                                && fx - 0.12 <= bmax[0]
+                                && fy + 0.12 >= bmin[1]
+                                && fy - 0.12 <= bmax[1]
+                                && fz + 0.12 >= bmin[2]
+                                && fz - 0.12 <= bmax[2]
+                            {
+                                hit_block_pos = Some((sbp, [sx, sy, sz]));
+                                break 'sweep;
+                            }
                         }
                     }
                     // 3. Stasis trapdoor collision right above top bubble column (bottom-half closed trapdoor!)
@@ -2104,6 +2257,7 @@ pub fn tick_entities_full_cached(
                     match pkind {
                         ProjectileKind::Trident => {
                             vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
+                            entities[i].pos = [hx, hy, hz];
                             entities[i].vel = [0.0, 0.0, 0.0];
                             entities[i].kind = EntityKind::Projectile { kind: pkind, stuck: true };
                         }
@@ -2152,6 +2306,8 @@ pub fn tick_entities_full_cached(
                     // Vanilla ThrowableProjectile order: move -> drag -> gravity!
                     let drag = if pkind == ProjectileKind::WindCharge {
                         1.0 // Vanilla AbstractWindCharge.getInertia() = 1.0 in air & water!
+                    } else if pkind == ProjectileKind::Trident {
+                        0.99 // Vanilla ThrownTrident.getWaterInertia() = 0.99!
                     } else if get_block(blocks, target_bp).is_water() {
                         0.80
                     } else {
@@ -2327,7 +2483,7 @@ pub fn tick_entities_full_cached(
                                         }
                                         got
                                     } else if is_above_brewing {
-                                        // Brewing Stand bottom extraction: ONLY bottle slots 0..3 (never ingredient 3 or blaze powder 4)!
+                                        // Brewing Stand bottom extraction: bottle slots 0..3 OR spent `glass_bottle` from slot 3 (dragon_breath)!
                                         let mut got = None;
                                         for si in 0..above_inv.slots.len().min(3) {
                                             if let Some(st) = above_inv.slots[si].as_mut() {
@@ -2341,6 +2497,22 @@ pub fn tick_entities_full_cached(
                                                     st.count -= 1;
                                                     if st.count == 0 { above_inv.slots[si] = None; }
                                                     break;
+                                                }
+                                            }
+                                        }
+                                        if got.is_none() {
+                                            if let Some(slot3) = above_inv.slots.get_mut(3) {
+                                                if let Some(st) = slot3.as_mut() {
+                                                    if st.item == "glass_bottle" && st.count > 0 && minv.can_insert_one(&st.item, st.max_stack) {
+                                                        got = Some(crate::storage::ItemStack {
+                                                            item: st.item.clone(),
+                                                            count: 1,
+                                                            max_stack: st.max_stack,
+                                                            contents: None,
+                                                        });
+                                                        st.count -= 1;
+                                                        if st.count == 0 { *slot3 = None; }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2385,7 +2557,7 @@ pub fn tick_entities_full_cached(
                                                         changed.push(above_bp);
                                                     }
                                                 }
-                                            } else if is_above_jukebox {
+                                            } else if is_above_jukebox || is_above_brewing {
                                                 changed.push(above_bp);
                                             }
                                         }
@@ -2525,9 +2697,11 @@ pub fn tick_entities_full_cached(
                             };
                             let ux = tx * std::f64::consts::SQRT_2;
                             let uz = tz * std::f64::consts::SQRT_2;
+                            // Exact Mojang curved-rail diagonal cap: vx & vz clamped independently -> 0.4 * sqrt(2) = 0.5657 blk/GT!
+                            let diag_max = max_cart_speed * std::f64::consts::SQRT_2;
                             let spd = (entities[i].vel[0].powi(2) + entities[i].vel[2].powi(2))
                                 .sqrt()
-                                .min(max_cart_speed)
+                                .min(diag_max)
                                 * 0.995;
                             let t = (((entities[i].pos[0] - start[0]) * (end[0] - start[0])
                                 + (entities[i].pos[2] - start[1]) * (end[1] - start[1]))
@@ -2909,7 +3083,13 @@ pub fn tick_entities_full_cached(
                     entities[i].vel[1] *= 0.75;
                     entities[i].vel[2] *= 0.9;
                     fall_distance = 0.0;
-                    on_fire = 0;
+                    if on_fire > 0 {
+                        // Vanilla: burning mob extinguishes AND melts Powder Snow to Air!
+                        on_fire = 0;
+                        note_dirty_opt(&mut dirty_orig, blocks, feet_bp);
+                        blocks.remove(&feet_bp);
+                        changed.push(feet_bp);
+                    }
                 } else if in_cobweb_pre {
                     entities[i].vel[0] *= 0.25;
                     entities[i].vel[1] *= 0.05;
@@ -2937,31 +3117,40 @@ pub fn tick_entities_full_cached(
                 }
 
                 if mob_type != MobKind::Shulker {
-                    // O(1) L1 resting-mob collision short-circuit when stationary on a full non-slime cube!
-                    let resting_fast = was_on_ground
+                    // O(1) L1 resting-mob / hovering-flier collision short-circuit!
+                    let hovering_fast = matches!(mob_type, MobKind::Allay | MobKind::Bee)
+                        && pre_env_clean
                         && entities[i].vel[0].abs() < 1e-6
+                        && entities[i].vel[1].abs() < 1e-6
                         && entities[i].vel[2].abs() < 1e-6
-                        && entities[i].vel[1] <= 0.0
-                        && entities[i].vel[1] >= -0.10
-                        && fg_cur
-                            .and_then(|g| {
-                                let by = (entities[i].pos[1] - 0.05).floor() as i32;
-                                if (entities[i].pos[1] - (by as f64 + 1.0)).abs() < 1e-4 {
-                                    let bpos = Pos::new(
-                                        entities[i].pos[0].floor() as i32,
-                                        by,
-                                        entities[i].pos[2].floor() as i32,
-                                    );
-                                    g.get(bpos).copied()
-                                } else {
-                                    None
-                                }
-                            })
-                            .map(|c| c.is_full_cube() && !c.is_slime())
-                            .unwrap_or(false);
+                        && pre_feet_c.map(|c| !c.is_collidable()).unwrap_or(false);
+                    let resting_fast = hovering_fast
+                        || (was_on_ground
+                            && entities[i].vel[0].abs() < 1e-6
+                            && entities[i].vel[2].abs() < 1e-6
+                            && entities[i].vel[1] <= 0.0
+                            && entities[i].vel[1] >= -0.10
+                            && fg_cur
+                                .and_then(|g| {
+                                    let by = (entities[i].pos[1] - 0.05).floor() as i32;
+                                    if (entities[i].pos[1] - (by as f64 + 1.0)).abs() < 1e-4 {
+                                        let bpos = Pos::new(
+                                            entities[i].pos[0].floor() as i32,
+                                            by,
+                                            entities[i].pos[2].floor() as i32,
+                                        );
+                                        g.get(bpos).copied()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .map(|c| c.is_full_cube() && !c.is_slime())
+                                .unwrap_or(false));
                     if resting_fast {
                         entities[i].vel[1] = 0.0;
-                        entities[i].on_ground = true;
+                        if !hovering_fast {
+                            entities[i].on_ground = true;
+                        }
                     } else {
                         let pre_vy = entities[i].vel[1];
                         move_entity_with_collisions(&mut entities[i], blocks, fg_cur);
@@ -3005,14 +3194,20 @@ pub fn tick_entities_full_cached(
 
                 // Fall damage on landing (with Wind Charge altitude protection + Upward Pointed Dripstone 2*(d-1)!)
                 if entities[i].on_ground && !was_on_ground {
-                    let eff_fall = if let Some(ly) = entity_meta.get(&mob_id).and_then(|m| m.wind_launch_y) {
-                        (ly - entities[i].pos[1]).max(0.0) as f32
+                    let eff_fall = if (*meta_flags & EM_HAS_STATUS) != 0 {
+                        if let Some(m) = entity_meta.get_mut(&mob_id) {
+                            let ly = m.wind_launch_y.take();
+                            if let Some(ly_v) = ly {
+                                (ly_v - entities[i].pos[1]).max(0.0) as f32
+                            } else {
+                                fall_distance
+                            }
+                        } else {
+                            fall_distance
+                        }
                     } else {
                         fall_distance
                     };
-                    if let Some(m) = entity_meta.get_mut(&mob_id) {
-                        m.wind_launch_y = None;
-                    }
                     if !mob_type.immune_to_fall_damage() && eff_fall > 1.0 {
                         let landing_blk = get_block(blocks, below_bp);
                         let on_slime = matches!(landing_blk, Block::Slime);
@@ -3154,6 +3349,7 @@ pub fn tick_entities_full_cached(
                 }
                 if mob_type.is_undead_sun_burn()
                     && !in_water
+                    && !in_powder_snow_pre
                     && env.dimension.has_sky_light()
                     && env.weather == Weather::Clear
                     && sky_darken_for_time(env) < 4
@@ -3180,6 +3376,7 @@ pub fn tick_entities_full_cached(
                     if matches!(feet_blk, Block::Custom { id, .. } if id == "wither_rose")
                         && mob_type != MobKind::WitherSkeleton
                     {
+                        *meta_flags |= EM_HAS_STATUS;
                         let meta = entity_meta.entry(mob_id).or_default();
                         if meta.wither_ticks == 0 {
                             meta.wither_ticks = 40;
@@ -3190,6 +3387,7 @@ pub fn tick_entities_full_cached(
                     let in_powder_snow = matches!(feet_blk, Block::Custom { id, .. } if id == "powder_snow")
                         || matches!(get_block(blocks, mid_bp), Block::Custom { id, .. } if id == "powder_snow");
                     if in_powder_snow {
+                        *meta_flags |= EM_HAS_STATUS;
                         let meta = entity_meta.entry(mob_id).or_default();
                         meta.freeze_ticks = (meta.freeze_ticks + 1).min(140);
                         if meta.freeze_ticks >= 140 {
@@ -3200,14 +3398,20 @@ pub fn tick_entities_full_cached(
                                     meta.stray_convert_ticks = 0;
                                 }
                             } else if mob_type != MobKind::Stray && mob_type != MobKind::SnowGolem && gt % 40 == 0 {
-                                health -= if mob_type == MobKind::Blaze { 5.0 } else { 1.0 };
+                                health -= if matches!(mob_type, MobKind::Blaze | MobKind::MagmaCube) {
+                                    5.0
+                                } else {
+                                    1.0
+                                };
                             }
                         }
-                    } else if let Some(meta) = entity_meta.get_mut(&mob_id) {
-                        if meta.freeze_ticks > 0 {
-                            meta.freeze_ticks = meta.freeze_ticks.saturating_sub(2);
+                    } else if (*meta_flags & EM_HAS_STATUS) != 0 {
+                        if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                            if meta.freeze_ticks > 0 {
+                                meta.freeze_ticks = meta.freeze_ticks.saturating_sub(2);
+                            }
+                            meta.stray_convert_ticks = 0;
                         }
-                        meta.stray_convert_ticks = 0;
                     }
                     if hurt_cooldown == 0 {
                         if matches!(feet_blk, Block::Custom { id, .. } if id == "soul_campfire")
@@ -3238,11 +3442,13 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 } else {
-                    if let Some(meta) = entity_meta.get_mut(&mob_id) {
-                        if meta.freeze_ticks > 0 {
-                            meta.freeze_ticks = meta.freeze_ticks.saturating_sub(2);
+                    if (*meta_flags & EM_HAS_STATUS) != 0 {
+                        if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                            if meta.freeze_ticks > 0 {
+                                meta.freeze_ticks = meta.freeze_ticks.saturating_sub(2);
+                            }
+                            meta.stray_convert_ticks = 0;
                         }
-                        meta.stray_convert_ticks = 0;
                     }
                     if hurt_cooldown == 0 && fast_flags.has_cactus {
                         let near_cactus = Dir::HORIZONTAL.iter().any(|&d| {
@@ -3259,11 +3465,13 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
-                if let Some(meta) = entity_meta.get_mut(&mob_id) {
-                    if meta.wither_ticks > 0 {
-                        meta.wither_ticks -= 1;
-                        if meta.wither_ticks % 40 == 0 {
-                            health -= 1.0;
+                if (*meta_flags & EM_HAS_STATUS) != 0 {
+                    if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                        if meta.wither_ticks > 0 {
+                            meta.wither_ticks -= 1;
+                            if meta.wither_ticks % 40 == 0 {
+                                health -= 1.0;
+                            }
                         }
                     }
                 }
@@ -3336,18 +3544,20 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // 1.21 Infested potion effect: spawning Silverfish on damage events (Infested XP farm!)
-                if let Some(meta) = entity_meta.get_mut(&mob_id) {
-                    if meta.infested_ticks > 0 {
-                        meta.infested_ticks -= 1;
-                        if health < health_before_hazards && mob_type != MobKind::Silverfish {
-                            let sf_id = *next_entity_id;
-                            *next_entity_id += 1;
-                            newly_spawned.push(Entity::new_mob(
-                                sf_id,
-                                [entities[i].pos[0], entities[i].pos[1] + 0.1, entities[i].pos[2]],
-                                [0.08, 0.15, 0.0],
-                                MobKind::Silverfish,
-                            ));
+                if (*meta_flags & EM_HAS_STATUS) != 0 {
+                    if let Some(meta) = entity_meta.get_mut(&mob_id) {
+                        if meta.infested_ticks > 0 {
+                            meta.infested_ticks -= 1;
+                            if health < health_before_hazards && mob_type != MobKind::Silverfish {
+                                let sf_id = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(Entity::new_mob(
+                                    sf_id,
+                                    [entities[i].pos[0], entities[i].pos[1] + 0.1, entities[i].pos[2]],
+                                    [0.08, 0.15, 0.0],
+                                    MobKind::Silverfish,
+                                ));
+                            }
                         }
                     }
                 }
@@ -3428,8 +3638,16 @@ pub fn tick_entities_full_cached(
                             }
                         }
                         // Bee pollination -> increments beehive/bee_nest honey_level 0..5!
+                        // Vanilla: Overworld bees shelter during night (12000..23541) & Rain/Thunder; Nether/End bees pollinate 24/7!
                         MobKind::Bee => {
                             ai_timer = 15;
+                            let tod = env.time_of_day % 24000;
+                            let overworld_sheltered = env.dimension == Dimension::Overworld
+                                && (matches!(env.weather, Weather::Rain | Weather::Thunder)
+                                    || (12000..23541).contains(&tod));
+                            if overworld_sheltered {
+                                // Bees remain inside their hive during Overworld night or rain!
+                            } else {
                             let has_pollen = entity_meta.get(&mob_id).map(|m| m.bee_pollen).unwrap_or(false);
                             if !has_pollen {
                                 let flower = if let Some(ref c) = caches {
@@ -3493,10 +3711,15 @@ pub fn tick_entities_full_cached(
                                     let dz = (hp.z as f64 + 0.5) - entities[i].pos[2];
                                     let d = (dx * dx + dz * dz).sqrt();
                                     if d <= 2.2 {
-                                        note_dirty_opt(&mut dirty_orig, blocks, hp);
-                                        if let Some(Block::Custom { props, .. }) = blocks.get_mut(&hp) {
-                                            let cur = props.get("honey_level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
-                                            if cur < 5 {
+                                        let cur = match blocks.get(&hp) {
+                                            Some(Block::Custom { props, .. }) => {
+                                                props.get("honey_level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0)
+                                            }
+                                            _ => 5,
+                                        };
+                                        if cur < 5 {
+                                            note_dirty_opt(&mut dirty_orig, blocks, hp);
+                                            if let Some(Block::Custom { props, .. }) = blocks.get_mut(&hp) {
                                                 props.insert("honey_level".into(), (cur + 1).to_string());
                                                 changed.push(hp);
                                             }
@@ -3507,6 +3730,7 @@ pub fn tick_entities_full_cached(
                                         entities[i].vel[2] += (dz / d) * 0.14;
                                     }
                                 }
+                            }
                             }
                         }
                         // Frog eats tiny MagmaCube -> drops variant Froglight (ochre/verdant/pearlescent), or tiny Slime -> slime_ball!
@@ -4038,7 +4262,14 @@ pub fn tick_entities_full_cached(
                                                 for ox in -1..=1 {
                                                     for oz in -1..=1 {
                                                         let cp = cand.add(ox, oy, oz);
-                                                        if let Some((bmin, bmax)) = get_block(blocks, cp).collision_aabb_in(blocks, cp) {
+                                                        let cblk = get_block(blocks, cp);
+                                                        if matches!(cblk, Block::Fluid { kind: FluidKind::Lava, .. })
+                                                            || matches!(cblk, Block::Custom { id, .. } if id == "lava")
+                                                        {
+                                                            golem_clear = false;
+                                                            break 'gc;
+                                                        }
+                                                        if let Some((bmin, bmax)) = cblk.collision_aabb_in(blocks, cp) {
                                                             let wx0 = cp.x as f64 + bmin[0];
                                                             let wx1 = cp.x as f64 + bmax[0];
                                                             let wy0 = cp.y as f64 + bmin[1];
@@ -4411,8 +4642,8 @@ pub fn tick_entities_full_cached(
 
     entities.extend(newly_spawned);
 
-    // Sync riding passengers to their Minecart / Boat vehicle position (skip scan when entity_meta empty!)
-    if !entity_meta.is_empty() {
+    // Sync riding passengers to their Minecart / Boat vehicle position (O(1) bitmask skip when no passengers!)
+    if (*meta_flags & EM_HAS_PASSENGER) != 0 && !entity_meta.is_empty() {
         let vehicle_syncs: Vec<(u32, [f64; 3], [f64; 3])> = entities
             .iter()
             .filter_map(|v| {
@@ -4440,8 +4671,9 @@ pub fn tick_entities_full_cached(
         }
     }
 
-    // Nether Portal crossing & outside-only portal cooldown (gated on has_nether_portal or active cooldowns!)
-    if fast_flags.has_nether_portal || !entity_meta.is_empty() {
+    // Nether Portal crossing & outside-only portal cooldown (O(1) bitmask skip when no portals/cooldowns!)
+    if fast_flags.has_nether_portal || (*meta_flags & EM_HAS_PORTAL_CD) != 0 {
+        let mut any_cd = false;
         for e in entities.iter() {
             if !e.alive || matches!(e.kind, EntityKind::ItemFrame { .. }) {
                 continue;
@@ -4459,15 +4691,83 @@ pub fn tick_entities_full_cached(
                     meta.portal_cooldown = if matches!(e.kind, EntityKind::Mob { .. }) { 300 } else { 10 };
                     portal_triggers.push((bp, e.kind_name().to_string()));
                 }
+                any_cd = true;
             } else if let Some(meta) = entity_meta.get_mut(&e.id) {
                 if meta.portal_cooldown > 0 {
                     meta.portal_cooldown -= 1;
+                    if meta.portal_cooldown > 0 {
+                        any_cd = true;
+                    }
                 }
             }
         }
+        if any_cd {
+            *meta_flags |= EM_HAS_PORTAL_CD;
+        } else {
+            *meta_flags &= !EM_HAS_PORTAL_CD;
+        }
     }
 
-    for wpos in wind_bursts {
+    if !wind_bursts.is_empty() {
+        apply_wind_bursts(
+            &wind_bursts,
+            blocks,
+            inventories,
+            entities,
+            next_entity_id,
+            entity_meta,
+            meta_flags,
+            &mut changed,
+            &mut vibrations,
+            dirty_orig.as_deref_mut(),
+        );
+    }
+
+    // Execute queued TNT explosions (in deterministic order)
+    for center in explode_centers {
+        let (rec, ch) = execute_explosion_wl(
+            gt,
+            center,
+            4.0,
+            blocks,
+            waterlogged,
+            entities,
+            next_entity_id,
+            dirty_orig.as_deref_mut(),
+        );
+        let bp = Pos::new(center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
+        vibrations.push((bp, VIB_EXPLOSION));
+        explosions.push(rec);
+        changed.extend(ch);
+    }
+
+    // Prune metadata for dead entities & remove dead entities
+    for e in entities.iter() {
+        if !e.alive {
+            entity_meta.remove(&e.id);
+        }
+    }
+    entities.retain(|e| e.alive);
+
+    (changed, explosions, vibrations)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_wind_bursts(
+    wind_bursts: &[[f64; 3]],
+    blocks: &mut BTreeMap<Pos, Block>,
+    inventories: &mut BTreeMap<Pos, Inventory>,
+    entities: &mut Vec<Entity>,
+    next_entity_id: &mut u32,
+    entity_meta: &mut FastMap<u32, EntityMeta>,
+    meta_flags: &mut u8,
+    changed: &mut Vec<Pos>,
+    vibrations: &mut Vec<(Pos, u8)>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) {
+    for &wpos in wind_bursts {
         // Exact Java 1.21+ Wind Charge burst: entity reach 2.4 blocks, ~6-block vertical self-launch,
         // records wind_launch_y so landing at/above launch Y takes 0 fall damage while preserving Mace fall_distance!
         let entity_reach = 2.4_f64;
@@ -4489,6 +4789,7 @@ pub fn tick_entities_full_cached(
                 e.on_ground = false;
                 if let EntityKind::Mob { fall_distance, .. } = &mut e.kind {
                     *fall_distance = 0.0;
+                    *meta_flags |= EM_HAS_STATUS;
                     let meta = entity_meta.entry(e.id).or_default();
                     meta.wind_launch_y = Some(e.pos[1]);
                 }
@@ -4608,34 +4909,6 @@ pub fn tick_entities_full_cached(
             });
         }
     }
-
-    // Execute queued TNT explosions (in deterministic order)
-    for center in explode_centers {
-        let (rec, ch) = execute_explosion_wl(
-            gt,
-            center,
-            4.0,
-            blocks,
-            waterlogged,
-            entities,
-            next_entity_id,
-            dirty_orig.as_deref_mut(),
-        );
-        let bp = Pos::new(center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
-        vibrations.push((bp, VIB_EXPLOSION));
-        explosions.push(rec);
-        changed.extend(ch);
-    }
-
-    // Prune metadata for dead entities & remove dead entities
-    for e in entities.iter() {
-        if !e.alive {
-            entity_meta.remove(&e.id);
-        }
-    }
-    entities.retain(|e| e.alive);
-
-    (changed, explosions, vibrations)
 }
 
 #[inline(always)]

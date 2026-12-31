@@ -288,6 +288,10 @@ const LEGACY_RAIL_SHAPES = [
   'south_east', 'south_west', 'north_west', 'north_east',
 ];
 
+function getMcId(blk) {
+  return (blk?.props?._mc_id || blk?._mc_id || '');
+}
+
 function isWaterloggedBlock(blk) {
   return !!blk && (blk.waterlogged === true || blk.props?.waterlogged === 'true');
 }
@@ -369,7 +373,7 @@ export function toMinecraftBlockstate(blk) {
   }
   if (t === 'dispenser') return `minecraft:dispenser[facing=${blk.facing || 'east'},triggered=${blk.triggered ? 'true' : 'false'}]`;
   if (t === 'iron_door' || t === 'oak_door' || t.endsWith('_door')) {
-    const mcId = blk.props?._mc_id || t;
+    const mcId = getMcId(blk) || t;
     const op = (blk.open || blk.props?.open === 'true') ? 'true' : 'false';
     const facing = blk.facing || blk.props?.facing || 'north';
     const half = blk.props?.half || 'lower';
@@ -378,7 +382,7 @@ export function toMinecraftBlockstate(blk) {
     return formatBlockstate(mcId, { facing, half, hinge, open: op, powered });
   }
   if (t === 'oak_fence_gate' || t.endsWith('_fence_gate')) {
-    const mcId = blk.props?._mc_id || t;
+    const mcId = getMcId(blk) || t;
     const op = (blk.open || blk.props?.open === 'true') ? 'true' : 'false';
     const facing = blk.facing || blk.props?.facing || 'north';
     const inWall = blk.props?.in_wall === 'true' ? 'true' : 'false';
@@ -386,13 +390,14 @@ export function toMinecraftBlockstate(blk) {
     return formatBlockstate(mcId, { facing, in_wall: inWall, open: op, powered });
   }
   if (
-    ['barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'lectern', 'composter', 'cauldron', 'crafter', 'shulker_box'].includes(t) ||
+    ['barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'lectern', 'composter', 'cauldron', 'water_cauldron', 'lava_cauldron', 'powder_snow_cauldron', 'crafter', 'shulker_box'].includes(t) ||
     t.endsWith('_shulker_box')
   ) {
     const nextProps = blk.props ? { ...blk.props } : {};
-    if (!nextProps._mc_id) nextProps._mc_id = t;
+    if (!nextProps._mc_id) nextProps._mc_id = getMcId(blk) || t;
     const kind = (t === 'trapped_chest') ? 'chest'
       : (t === 'blast_furnace' || t === 'smoker') ? 'furnace'
+      : (t === 'water_cauldron' || t === 'lava_cauldron' || t === 'powder_snow_cauldron') ? 'cauldron'
       : t.endsWith('_shulker_box') ? 'shulker_box'
       : t;
     blk = { ...blk, kind, props: nextProps };
@@ -433,7 +438,13 @@ export function toMinecraftBlockstate(blk) {
   }
   if (t === 'piston_head') return `minecraft:piston_head[facing=${blk.facing || 'east'},type=${blk.sticky ? 'sticky' : 'normal'}]`;
   if (t === 'lamp') return `minecraft:redstone_lamp[lit=${blk.lit ? 'true' : 'false'}]`;
-  if (t === 'copper_bulb') return `minecraft:copper_bulb[lit=${blk.lit ? 'true' : 'false'},powered=${blk.powered ? 'true' : 'false'}]`;
+  if (t === 'copper_bulb' || t.endsWith('_copper_bulb')) {
+    const mcId = getMcId(blk) || t;
+    return formatBlockstate(mcId, {
+      lit: (blk.lit || blk.props?.lit === 'true') ? 'true' : 'false',
+      powered: (blk.powered || blk.props?.powered === 'true') ? 'true' : 'false',
+    });
+  }
   if (t === 'lever') {
     const att = blk.attached || 'down';
     const pw = blk.powered ? 'true' : 'false';
@@ -460,20 +471,25 @@ export function toMinecraftBlockstate(blk) {
       return formatBlockstate('lectern', { facing, has_book: hasBook, powered });
     }
     if (ck === 'chest' || ck === 'trapped_chest') {
-      const mcId = bp._mc_id || (ck === 'trapped_chest' ? 'trapped_chest' : 'chest');
+      const mcId = getMcId(blk) || (ck === 'trapped_chest' ? 'trapped_chest' : 'chest');
       const facing = blk.facing || bp.facing || 'north';
       const cType = bp.type || 'single';
       return formatBlockstate(mcId, { facing, type: cType, ...(wl ? { waterlogged: 'true' } : {}) });
     }
     if (ck === 'furnace' || ck === 'blast_furnace' || ck === 'smoker') {
-      const mcId = bp._mc_id || (ck === 'blast_furnace' || ck === 'smoker' ? ck : 'furnace');
+      const mcId = getMcId(blk) || (ck === 'blast_furnace' || ck === 'smoker' ? ck : 'furnace');
       const facing = blk.facing || bp.facing || 'north';
       const lit = (blk.lit === true || bp.lit === 'true') ? 'true' : 'false';
       return formatBlockstate(mcId, { facing, lit });
     }
-    if (ck === 'composter') return `minecraft:composter[level=${Math.min(8, blk.signal | 0)}]`;
+    if (ck === 'composter') return `minecraft:composter[level=${Math.min(8, Number(bp.level ?? blk.signal ?? 0))}]`;
     if (ck === 'cauldron') {
-      const lvl = Math.min(3, blk.signal | 0);
+      const mcId = getMcId(blk) || '';
+      if (mcId === 'lava_cauldron') return 'minecraft:lava_cauldron';
+      const lvl = Math.min(3, Math.max(0, Number(bp.level ?? blk.signal ?? 0)));
+      if (mcId === 'powder_snow_cauldron') {
+        return lvl === 0 ? 'minecraft:cauldron' : `minecraft:powder_snow_cauldron[level=${lvl}]`;
+      }
       return lvl === 0 ? 'minecraft:cauldron' : `minecraft:water_cauldron[level=${lvl}]`;
     }
     if (ck === 'crafter') {
@@ -483,7 +499,7 @@ export function toMinecraftBlockstate(blk) {
       return formatBlockstate('crafter', { orientation, triggered, ...(crafting ? { crafting } : {}) });
     }
     if (ck === 'shulker_box' || ck.endsWith('_shulker_box')) {
-      const mcId = bp._mc_id || (ck.endsWith('_shulker_box') ? ck : 'shulker_box');
+      const mcId = getMcId(blk) || (ck.endsWith('_shulker_box') ? ck : 'shulker_box');
       const facing = blk.facing || bp.facing || 'up';
       return formatBlockstate(mcId, { facing });
     }
@@ -506,7 +522,7 @@ export function toMinecraftBlockstate(blk) {
     return formatBlockstate(mcId, props);
   }
   if (t === 'trapdoor' || t.endsWith('_trapdoor')) {
-    const mcId = blk.props?._mc_id || (t === 'trapdoor' ? 'iron_trapdoor' : t);
+    const mcId = getMcId(blk) || (t === 'trapdoor' ? 'iron_trapdoor' : t);
     const op = (blk.open || blk.props?.open === 'true') ? 'true' : 'false';
     const facing = blk.facing || blk.props?.facing || 'north';
     const half = blk.props?.half || 'bottom';
@@ -514,9 +530,28 @@ export function toMinecraftBlockstate(blk) {
     const wl = isWaterloggedBlock(blk);
     return formatBlockstate(mcId, { facing, half, open: op, powered, ...(wl ? { waterlogged: 'true' } : {}) });
   }
+  if (t === 'chiseled_bookshelf') {
+    const facing = blk.facing || blk.props?.facing || 'north';
+    const props = { facing };
+    for (let i = 0; i < 6; i++) {
+      const occ = typeof blk.occupied_slots === 'number'
+        ? (((blk.occupied_slots >> i) & 1) !== 0)
+        : (blk.props?.[`slot_${i}_occupied`] === 'true' || blk.props?.[`slot_${i}_occupied`] === true);
+      props[`slot_${i}_occupied`] = occ ? 'true' : 'false';
+    }
+    return formatBlockstate('chiseled_bookshelf', props);
+  }
+  if (t === 'brewing_stand') {
+    const bp = blk.props || {};
+    return formatBlockstate('brewing_stand', {
+      has_bottle_0: bp.has_bottle_0 === 'true' ? 'true' : 'false',
+      has_bottle_1: bp.has_bottle_1 === 'true' ? 'true' : 'false',
+      has_bottle_2: bp.has_bottle_2 === 'true' ? 'true' : 'false',
+    });
+  }
   // Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate properties)
   if (/^[a-z0-9_]+$/.test(t)) {
-    const mcId = blk.props?._mc_id || t;
+    const mcId = getMcId(blk) || t;
     const props = blk.props && typeof blk.props === 'object' ? { ...blk.props } : {};
     if (blk.waterlogged === true) props.waterlogged = 'true';
     delete props._mc_id;
@@ -564,7 +599,11 @@ export function fromMinecraftBlockstate(name, props = {}) {
   }
   if (short === 'piston_head') return { type: 'piston_head', facing: props.facing || 'east', sticky: props.type === 'sticky' };
   if (short === 'redstone_lamp') return { type: 'lamp', lit: bProp('lit', false) };
-  if (short.endsWith('copper_bulb')) return { type: 'copper_bulb', lit: bProp('lit', false), powered: bProp('powered', false) };
+  if (short.endsWith('copper_bulb')) {
+    const out = { type: 'copper_bulb', lit: bProp('lit', false), powered: bProp('powered', false) };
+    if (short !== 'copper_bulb') out.props = { _mc_id: short };
+    return out;
+  }
   if (short === 'lever') {
     const face = props.face || 'floor';
     const att = face === 'floor' ? 'down' : face === 'ceiling' ? 'up' : (OPPOSITE_DIR[props.facing || 'east'] || 'west');
@@ -623,7 +662,37 @@ export function fromMinecraftBlockstate(name, props = {}) {
     };
   }
   if (short === 'composter') return { type: 'container', kind: 'composter', signal: iProp('level', 0) };
-  if (short === 'cauldron' || short === 'water_cauldron') return { type: 'container', kind: 'cauldron', signal: iProp('level', 0) };
+  if (short === 'cauldron' || short === 'water_cauldron') {
+    const lvl = iProp('level', 0);
+    return { type: 'container', kind: 'cauldron', signal: lvl, props: { _mc_id: short, ...(lvl > 0 ? { level: String(lvl) } : {}) } };
+  }
+  if (short === 'lava_cauldron') {
+    return { type: 'container', kind: 'cauldron', signal: 3, props: { _mc_id: 'lava_cauldron' } };
+  }
+  if (short === 'powder_snow_cauldron') {
+    const lvl = iProp('level', 1);
+    return { type: 'container', kind: 'cauldron', signal: lvl, props: { _mc_id: 'powder_snow_cauldron', level: String(lvl) } };
+  }
+  if (short === 'chiseled_bookshelf') {
+    let occ = 0;
+    const cleanProps = { facing: props.facing || 'north' };
+    for (let i = 0; i < 6; i++) {
+      const has = bProp(`slot_${i}_occupied`, false);
+      if (has) occ |= (1 << i);
+      cleanProps[`slot_${i}_occupied`] = has ? 'true' : 'false';
+    }
+    return { type: 'chiseled_bookshelf', facing: cleanProps.facing, occupied_slots: occ, props: cleanProps };
+  }
+  if (short === 'brewing_stand') {
+    return {
+      type: 'brewing_stand',
+      props: {
+        has_bottle_0: bProp('has_bottle_0', false) ? 'true' : 'false',
+        has_bottle_1: bProp('has_bottle_1', false) ? 'true' : 'false',
+        has_bottle_2: bProp('has_bottle_2', false) ? 'true' : 'false',
+      },
+    };
+  }
   if (short === 'crafter') {
     const orientation = props.orientation || 'north_up';
     const triggered = bProp('triggered', false);
@@ -731,17 +800,72 @@ function maxStackForItem(id) {
 }
 
 function defaultSlotsForBlock(blk) {
-  if (blk.type === 'hopper') return 5;
-  if (blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter') return 9;
-  if (blk.type === 'furnace' || blk.type === 'blast_furnace' || blk.type === 'smoker' || blk.type === 'shelf') return 3;
-  if (blk.type === 'container') {
+  const t = blk.type;
+  if (t === 'hopper' || t === 'brewing_stand') return 5;
+  if (t === 'chiseled_bookshelf') return 6;
+  if (t === 'dropper' || t === 'dispenser' || t === 'crafter') return 9;
+  if (t === 'furnace' || t === 'blast_furnace' || t === 'smoker' || t === 'shelf') return 3;
+  if (t === 'container') {
     if (blk.kind === 'crafter') return 9;
     if (blk.kind === 'furnace' || blk.kind === 'blast_furnace' || blk.kind === 'smoker' || blk.kind === 'shelf') return 3;
   }
   return 27;
 }
 
+function isSignBlock(blk) {
+  const id = getMcId(blk) || blk?.type || '';
+  return id.endsWith('_sign') || id.endsWith('_hanging_sign');
+}
+
+function extractNestedContainerItems(it) {
+  const out = [];
+  // Modern 1.20.5+ / 1.21.4 Data Components: components["minecraft:container"]
+  const compList = it?.components?.['minecraft:container'];
+  if (Array.isArray(compList)) {
+    for (const entry of compList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const itemObj = entry.item || entry;
+      const id = stripNs(String(itemObj.id || ''));
+      const count = Number(itemObj.count ?? itemObj.Count ?? 1);
+      if (id && count > 0) {
+        const ms = maxStackForItem(id);
+        out.push({ slot: Number(entry.slot ?? entry.Slot ?? out.length), item: id, count: Math.min(count, ms), max_stack: ms });
+      }
+    }
+  }
+  // Legacy <1.20.5 BlockEntityTag.Items
+  if (!out.length) {
+    const legacy = it?.tag?.BlockEntityTag?.Items;
+    if (Array.isArray(legacy)) {
+      for (const entry of legacy) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = stripNs(String(entry.id || ''));
+        const count = Number(entry.count ?? entry.Count ?? 1);
+        if (id && count > 0) {
+          const ms = maxStackForItem(id);
+          out.push({ slot: Number(entry.Slot ?? entry.slot ?? out.length), item: id, count: Math.min(count, ms), max_stack: ms });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function extractSignTextSide(rawSide) {
+  if (!rawSide || typeof rawSide !== 'object') return null;
+  const msgs = Array.isArray(rawSide.messages) ? rawSide.messages.map((m) => String(m ?? '')) : [];
+  return {
+    messages: msgs.slice(0, 4),
+    color: String(rawSide.color || 'black'),
+    has_glowing_text: !!rawSide.has_glowing_text,
+  };
+}
+
 function extractInventory(te, blk) {
+  if (!te || typeof te !== 'object') return null;
+  const mcId = getMcId(blk) || blk.type || '';
+
+  // 1. Lectern
   if (blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern')) {
     const page = Number(te.Page || 0);
     blk.signal = 'Book' in te ? Math.max(1, Math.min(15, page + 1)) : 0;
@@ -750,24 +874,127 @@ function extractInventory(te, blk) {
     }
     return null;
   }
+
+  // 2. Signs & Hanging Signs (front_text / back_text + legacy Text1..4)
+  if (isSignBlock(blk)) {
+    const front = extractSignTextSide(te.front_text);
+    const back = extractSignTextSide(te.back_text);
+    let legacyMsgs = null;
+    if (!front && ('Text1' in te || 'Text2' in te || 'Text3' in te || 'Text4' in te)) {
+      legacyMsgs = [te.Text1, te.Text2, te.Text3, te.Text4].map((s) => String(s ?? ''));
+    }
+    if (front || back || legacyMsgs) {
+      blk.block_entity = {
+        id: mcId.includes('hanging_sign') ? 'hanging_sign' : 'sign',
+        front_text: front || { messages: legacyMsgs || ['', '', '', ''], color: String(te.Color || 'black'), has_glowing_text: !!te.GlowingText },
+        ...(back ? { back_text: back } : {}),
+        is_waxed: !!te.is_waxed,
+      };
+    }
+    return null;
+  }
+
+  // 3. Jukebox
+  if (mcId === 'jukebox') {
+    if (te.RecordItem && typeof te.RecordItem === 'object') {
+      blk.block_entity = {
+        id: 'jukebox',
+        record_item: stripNs(String(te.RecordItem.id || 'music_disc_13')),
+        record_count: Number(te.RecordItem.count ?? te.RecordItem.Count ?? 1),
+        ticks_since_song_started: Number(te.ticks_since_song_started ?? 0),
+      };
+      blk.props = { ...(blk.props || {}), has_record: 'true' };
+    }
+    return null;
+  }
+
+  // 4. Decorated Pot
+  if (mcId === 'decorated_pot') {
+    const sherds = Array.isArray(te.sherds) ? te.sherds.map((s) => stripNs(String(s))) : [];
+    const item = te.item && typeof te.item === 'object'
+      ? { item: stripNs(String(te.item.id || 'brick')), count: Number(te.item.count ?? te.item.Count ?? 1) }
+      : null;
+    if (sherds.length || item) {
+      blk.block_entity = { id: 'decorated_pot', ...(sherds.length ? { sherds } : {}), ...(item ? { item } : {}) };
+    }
+    return null;
+  }
+
+  // 5. Beehive / Bee Nest
+  if (mcId === 'beehive' || mcId === 'bee_nest') {
+    const rawBees = Array.isArray(te.bees) ? te.bees : (Array.isArray(te.Bees) ? te.Bees : []);
+    if (rawBees.length) {
+      blk.block_entity = {
+        id: 'beehive',
+        bees: rawBees.map((bee) => ({
+          min_ticks_in_hive: Number(bee.min_ticks_in_hive ?? bee.MinOccupationTicks ?? 2400),
+          ticks_in_hive: Number(bee.ticks_in_hive ?? bee.TicksInHive ?? 0),
+          entity_id: stripNs(String(bee.entity_data?.id || bee.EntityData?.id || 'bee')),
+        })),
+      };
+    }
+    return null;
+  }
+
+  // 6. Standard Container / Brewing Stand / Chiseled Bookshelf / Shulker Box Inventories
   const nSlots = defaultSlotsForBlock(blk);
   const items = Array.isArray(te.Items) ? te.Items : [];
   const slots = [];
   let total = 0;
   for (const it of items) {
     if (!it || typeof it !== 'object') continue;
-    const slot = Number(it.Slot || 0);
+    const slot = Number(it.Slot ?? it.slot ?? 0);
     if (slot >= 0 && slot < nSlots) {
       const id = stripNs(String(it.id || 'stone'));
       const count = Number(it.count ?? it.Count ?? 1);
       if (count > 0) {
         const ms = maxStackForItem(id);
         const clamped = Math.min(count, ms);
-        slots.push({ slot, item: id, count: clamped, max_stack: ms });
+        const slotEntry = { slot, item: id, count: clamped, max_stack: ms };
+        const nested = extractNestedContainerItems(it);
+        if (nested.length) slotEntry.contents = nested;
+        slots.push(slotEntry);
         total += clamped;
       }
     }
   }
+
+  // Brewing Stand BE metadata + has_bottle_0..2 sync
+  if (mcId === 'brewing_stand') {
+    const brewTime = Number(te.BrewTime ?? 0);
+    const fuel = Number(te.Fuel ?? 0);
+    const nextProps = { ...(blk.props || {}) };
+    for (let bi = 0; bi < 3; bi++) {
+      if (slots.some((s) => s.slot === bi)) nextProps[`has_bottle_${bi}`] = 'true';
+    }
+    blk.props = nextProps;
+    if (total === 0 && brewTime === 0 && fuel === 0) return null;
+    const inv = { size: 5, is_shulker: false, slots };
+    if (brewTime) inv.brew_time = brewTime;
+    if (fuel) inv.fuel = fuel;
+    return inv;
+  }
+
+  // Chiseled Bookshelf BE metadata + occupied_slots sync
+  if (mcId === 'chiseled_bookshelf') {
+    let occ = typeof blk.occupied_slots === 'number' ? blk.occupied_slots : 0;
+    const nextProps = { ...(blk.props || {}) };
+    for (const s of slots) {
+      if (s.slot >= 0 && s.slot < 6) {
+        occ |= (1 << s.slot);
+        nextProps[`slot_${s.slot}_occupied`] = 'true';
+      }
+    }
+    blk.occupied_slots = occ;
+    blk.props = nextProps;
+    const lastSlot = te.last_interacted_slot !== undefined ? Number(te.last_interacted_slot) : -1;
+    if (lastSlot >= 0) blk.block_entity = { ...(blk.block_entity || {}), id: 'chiseled_bookshelf', last_interacted_slot: lastSlot };
+    if (total === 0) return null;
+    const inv = { size: 6, is_shulker: false, slots };
+    if (lastSlot >= 0) inv.last_interacted_slot = lastSlot;
+    return inv;
+  }
+
   let lockedSlots = 0;
   if (Array.isArray(te.disabled_slots)) {
     for (const ds of te.disabled_slots) {
@@ -781,23 +1008,29 @@ function extractInventory(te, blk) {
     blk.type === 'shulker_box' ||
     blk.type?.endsWith('_shulker_box') ||
     (blk.type === 'container' && blk.kind === 'shulker_box') ||
-    !!blk.props?._mc_id?.endsWith('_shulker_box');
+    mcId.endsWith('_shulker_box');
   const inv = { size: nSlots, is_shulker: isShulker, slots };
   if (lockedSlots) inv.locked_slots = lockedSlots;
   return inv;
 }
 
 function blockEntityIdForBlock(blk) {
-  const mcId = blk?.props?._mc_id;
+  const mcId = getMcId(blk);
   if (mcId) {
     if (mcId === 'shulker_box' || mcId.endsWith('_shulker_box')) return 'minecraft:shulker_box';
-    if (['chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'barrel', 'hopper', 'dropper', 'dispenser', 'crafter', 'lectern'].includes(mcId)) {
+    if (mcId.endsWith('_hanging_sign')) return 'minecraft:hanging_sign';
+    if (mcId.endsWith('_sign')) return 'minecraft:sign';
+    if (mcId === 'bee_nest' || mcId === 'beehive') return 'minecraft:beehive';
+    if (['chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'barrel', 'hopper', 'dropper', 'dispenser', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(mcId)) {
       return `minecraft:${mcId}`;
     }
   }
   if (blk?.type) {
     if (blk.type === 'shulker_box' || blk.type.endsWith('_shulker_box')) return 'minecraft:shulker_box';
-    if (['hopper', 'dropper', 'dispenser', 'barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'lectern'].includes(blk.type)) {
+    if (blk.type.endsWith('_hanging_sign')) return 'minecraft:hanging_sign';
+    if (blk.type.endsWith('_sign')) return 'minecraft:sign';
+    if (blk.type === 'bee_nest' || blk.type === 'beehive') return 'minecraft:beehive';
+    if (['hopper', 'dropper', 'dispenser', 'barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(blk.type)) {
       return `minecraft:${blk.type}`;
     }
     if (blk.type === 'container') {
@@ -815,18 +1048,49 @@ function buildItemsNbtList(slots) {
     if (!st) return;
     const slotNum = st.slot !== undefined ? Number(st.slot) : sIdx;
     const nm = String(st.item || 'stone');
-    items.push({
+    const itemTag = {
       Slot: tByte(slotNum),
       id: tStr(nm.includes(':') ? nm : `minecraft:${nm}`),
       count: tInt(st.count || 1),
-    });
+    };
+    // Modern 1.21.4 nested Shulker Box container data component
+    if (Array.isArray(st.contents) && st.contents.length) {
+      const containerEntries = st.contents.map((sub, subIdx) => {
+        const subName = String(sub.item || 'stone');
+        return {
+          slot: tInt(sub.slot !== undefined ? Number(sub.slot) : subIdx),
+          item: {
+            id: tStr(subName.includes(':') ? subName : `minecraft:${subName}`),
+            count: tInt(sub.count || 1),
+          },
+        };
+      });
+      itemTag.components = {
+        'minecraft:container': tList(TAG_COMPOUND, containerEntries),
+      };
+    }
+    items.push(itemTag);
   });
   return items;
+}
+
+function buildSignSideNbt(side) {
+  const msgs = Array.isArray(side?.messages) ? side.messages.slice(0, 4) : ['', '', '', ''];
+  while (msgs.length < 4) msgs.push('');
+  return {
+    messages: tList(TAG_STRING, msgs.map((m) => String(m ?? ''))),
+    color: tStr(String(side?.color || 'black')),
+    has_glowing_text: tByte(side?.has_glowing_text ? 1 : 0),
+  };
 }
 
 function buildBlockEntityPayload(blk, inv) {
   const teId = blockEntityIdForBlock(blk);
   const fields = {};
+  const mcId = getMcId(blk) || blk?.type || '';
+  const be = blk?.block_entity;
+
+  // 1. Lectern
   const isLectern = blk && (blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern'));
   if (isLectern) {
     const sig = blk.signal | 0;
@@ -836,9 +1100,72 @@ function buildBlockEntityPayload(blk, inv) {
     fields.Book = { id: tStr('minecraft:written_book'), count: tInt(1) };
     return { teId: 'minecraft:lectern', fields };
   }
+
+  // 2. Signs & Hanging Signs
+  if (isSignBlock(blk) && be) {
+    if (be.front_text) fields.front_text = buildSignSideNbt(be.front_text);
+    if (be.back_text) fields.back_text = buildSignSideNbt(be.back_text);
+    fields.is_waxed = tByte(be.is_waxed ? 1 : 0);
+    return { teId, fields };
+  }
+
+  // 3. Jukebox
+  if (mcId === 'jukebox' && be?.record_item) {
+    const rName = String(be.record_item);
+    fields.RecordItem = {
+      id: tStr(rName.includes(':') ? rName : `minecraft:${rName}`),
+      count: tInt(be.record_count || 1),
+    };
+    fields.ticks_since_song_started = tLong(BigInt(Math.max(0, Math.floor(Number(be.ticks_since_song_started || 0)))));
+    return { teId: 'minecraft:jukebox', fields };
+  }
+
+  // 4. Decorated Pot
+  if (mcId === 'decorated_pot' && be) {
+    if (Array.isArray(be.sherds) && be.sherds.length) {
+      fields.sherds = tList(TAG_STRING, be.sherds.map((s) => (s.includes(':') ? s : `minecraft:${s}`)));
+    }
+    if (be.item?.item) {
+      const iName = String(be.item.item);
+      fields.item = {
+        id: tStr(iName.includes(':') ? iName : `minecraft:${iName}`),
+        count: tInt(be.item.count || 1),
+      };
+    }
+    return { teId: 'minecraft:decorated_pot', fields };
+  }
+
+  // 5. Beehive / Bee Nest
+  if ((mcId === 'beehive' || mcId === 'bee_nest') && Array.isArray(be?.bees) && be.bees.length) {
+    fields.bees = tList(TAG_COMPOUND, be.bees.map((b) => {
+      const eid = String(b.entity_id || 'bee');
+      return {
+        min_ticks_in_hive: tInt(b.min_ticks_in_hive ?? 2400),
+        ticks_in_hive: tInt(b.ticks_in_hive ?? 0),
+        entity_data: { id: tStr(eid.includes(':') ? eid : `minecraft:${eid}`) },
+      };
+    }));
+    return { teId: 'minecraft:beehive', fields };
+  }
+
   if (!inv) return null;
   const items = buildItemsNbtList(inv.slots);
   fields.Items = tList(TAG_COMPOUND, items);
+
+  // 6. Brewing Stand BE fields
+  if (mcId === 'brewing_stand') {
+    fields.BrewTime = tShort(inv.brew_time ?? 0);
+    fields.Fuel = tByte(inv.fuel ?? 0);
+    return { teId: 'minecraft:brewing_stand', fields };
+  }
+
+  // 7. Chiseled Bookshelf BE fields
+  if (mcId === 'chiseled_bookshelf') {
+    const last = inv.last_interacted_slot ?? be?.last_interacted_slot;
+    if (last !== undefined && last !== null) fields.last_interacted_slot = tInt(Number(last));
+    return { teId: 'minecraft:chiseled_bookshelf', fields };
+  }
+
   const isCrafter = blk && (blk.type === 'crafter' || (blk.type === 'container' && blk.kind === 'crafter'));
   if (isCrafter && (inv.locked_slots | 0) !== 0) {
     const disabled = [];
@@ -870,7 +1197,8 @@ function collectBlockEntities(circuit, posMap, minX, minY, minZ) {
   for (const [k, blk] of posMap.entries()) {
     if (seen.has(k)) continue;
     const isLectern = blk.type === 'lectern' || (blk.type === 'container' && blk.kind === 'lectern');
-    if (isLectern && ((blk.signal | 0) > 0 || blk.props?.has_book === 'true')) {
+    const needsBe = !!blk.block_entity || (isLectern && ((blk.signal | 0) > 0 || blk.props?.has_book === 'true'));
+    if (needsBe) {
       const built = buildBlockEntityPayload(blk, null);
       if (built) {
         out.push({
@@ -1376,7 +1704,8 @@ export async function parseSchem(rawBytes, fallbackName = 'imported') {
   return out;
 }
 
-export async function exportSchemBytes(circuit) {
+export async function exportSchemBytes(circuit, { version = 2 } = {}) {
+  if (version === 3) return await exportSchemV3Bytes(circuit);
   const blocks = circuit.blocks || [];
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
@@ -1441,6 +1770,80 @@ export async function exportSchemBytes(circuit) {
   };
   const w = new NbtWriter();
   w.header(TAG_COMPOUND, 'Schematic');
+  w.payload(TAG_COMPOUND, root);
+  return await gzipBytes(w.finish());
+}
+
+/** Export official Sponge Schematic v3 (.schem) with nested Blocks compound + BlockEntities.Data + Entities.Data. */
+export async function exportSchemV3Bytes(circuit) {
+  const blocks = circuit.blocks || [];
+  let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+  if (blocks.length) {
+    minX = Math.min(...blocks.map((b) => b.pos[0]));
+    maxX = Math.max(...blocks.map((b) => b.pos[0]));
+    minY = Math.min(...blocks.map((b) => b.pos[1]));
+    maxY = Math.max(...blocks.map((b) => b.pos[1]));
+    minZ = Math.min(...blocks.map((b) => b.pos[2]));
+    maxZ = Math.max(...blocks.map((b) => b.pos[2]));
+  }
+  const width = maxX - minX + 1, height = maxY - minY + 1, length = maxZ - minZ + 1;
+  const posMap = new Map();
+  for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
+
+  const pal = { 'minecraft:air': tInt(0) };
+  let palCount = 1;
+  const blockData = [];
+  for (let y = 0; y < height; y++) {
+    for (let z = 0; z < length; z++) {
+      for (let x = 0; x < width; x++) {
+        const blk = posMap.get(`${x},${y},${z}`);
+        const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
+        if (!(st in pal)) pal[st] = tInt(palCount++);
+        encodeVarint(pal[st].value, blockData);
+      }
+    }
+  }
+
+  const blockEntities = collectBlockEntities(circuit, posMap, minX, minY, minZ).map(({ rx, ry, rz, teId, fields }) => ({
+    Id: tStr(teId),
+    Pos: tIntArr([rx, ry, rz]),
+    Data: fields,
+  }));
+  const schemEntities = [];
+  for (const ent of circuit.entities || []) {
+    const built = entityToNbtData(ent, minX, minY, minZ);
+    if (built) {
+      schemEntities.push({
+        Id: tStr(built.mcId),
+        Pos: tList(TAG_DOUBLE, built.pos),
+        Data: built.data,
+      });
+    }
+  }
+
+  const root = {
+    Schematic: {
+      Version: tInt(3),
+      DataVersion: tInt(4189),
+      Width: tShort(width),
+      Height: tShort(height),
+      Length: tShort(length),
+      Offset: tIntArr([minX, minY, minZ]),
+      Blocks: {
+        Palette: pal,
+        Data: tByteArr(new Uint8Array(blockData)),
+        ...(blockEntities.length ? { BlockEntities: tList(TAG_COMPOUND, blockEntities) } : {}),
+      },
+      ...(schemEntities.length ? { Entities: tList(TAG_COMPOUND, schemEntities) } : {}),
+      Metadata: {
+        Name: tStr(circuit.name || 'rsenginemc'),
+        Author: tStr('RSEngineMC Studio'),
+        Date: tLong(BigInt(Date.now())),
+      },
+    },
+  };
+  const w = new NbtWriter();
+  w.header(TAG_COMPOUND, '');
   w.payload(TAG_COMPOUND, root);
   return await gzipBytes(w.finish());
 }

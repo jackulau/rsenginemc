@@ -21,6 +21,7 @@ import {
   parseMcfunctionText,
   exportLitematicBytes,
   exportSchemBytes,
+  exportSchemV3Bytes,
   exportStructureNbtBytes,
   exportMcfunctionText,
   mergeCircuits,
@@ -101,6 +102,9 @@ const TEMPLATE_LABELS = {
   hopper_minecart_super_smelter: '8-Furnace Hopper Cart Super-Smelter',
   auto_crafter_honey_recycler: 'Auto-Crafter Honey & Bottle Recycler',
   slime_chunk_farm_lcg: 'Java-LCG Slime Chunk Farm & Crafter',
+  auto_brewing_station: 'Auto Multi-Stage Brewing Station',
+  diagonal_piston_bolt_segment: 'Diagonal Piston Bolt (20+ bps)',
+  multi_item_sorter_mis_1wide: '1-Wide Multi-Item Sorter (MIS)',
 };
 
 function formatTemplateName(name) {
@@ -363,6 +367,13 @@ const state = {
   _inspectorSig: '',
   undoStack: [],
   redoStack: [],
+  worldSeed64: 0n,
+  worldSeedRaw: '0',
+  chunkBordersVisible: false,
+  layerGuide: { active: false, y: 0, minY: 0, maxY: 0, ghostPrev: true },
+  bomScope: 'total',
+  bomHighlightKey: null,
+  measure: { a: null, b: null },
 };
 
 // --- DOM helpers ---
@@ -466,12 +477,20 @@ function applyDeltaState(delta) {
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const fileBase = (name) => (name || 'rsenginemc_circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
 
+function announceSr(msg) {
+  const sr = $('srAnnounce');
+  if (!sr) return;
+  sr.textContent = '';
+  requestAnimationFrame(() => { sr.textContent = String(msg || ''); });
+}
+
 function toast(msg, ms = 2600) {
   const el = $('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.remove('show'), ms);
+  announceSr(msg);
 }
 
 /** Status readouts are a small dot plus text; tone is 'pass' | 'warn' | 'fail' | ''. */
@@ -545,6 +564,132 @@ function getCurrentLiveCircuit() {
   };
 }
 
+// --- Deterministic 64-Bit World Seed & Exact Java-LCG / Bedrock-MT19937 Slime Chunk Oracle ---
+function javaStringHashCode(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) {
+    h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+  }
+  return BigInt(h);
+}
+
+function parseWorldSeedInput(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '0') {
+    return { seed64: 0n, numSeed: 0, timelineSeed: 0, rawText: '0', isText: false };
+  }
+  let seed64 = 0n;
+  let isText = false;
+  if (/^-?\d+$/.test(s)) {
+    try {
+      seed64 = BigInt.asIntN(64, BigInt(s));
+    } catch {
+      seed64 = javaStringHashCode(s);
+      isText = true;
+    }
+  } else {
+    seed64 = javaStringHashCode(s);
+    isText = true;
+  }
+  const numSeed = Number(BigInt.asIntN(53, seed64));
+  const timelineSeed = seed64 < 0n ? Number(BigInt.asUintN(53, seed64)) : Number(BigInt.asUintN(53, seed64));
+  return { seed64, numSeed, timelineSeed, rawText: isText ? s : seed64.toString(), isText };
+}
+
+/** Exact Minecraft Java Edition WorldgenRandom.seedSlimeChunk (BigInt 64-bit LCG). */
+function isJavaSlimeChunk(seed64, cx, cz) {
+  const bx = BigInt(cx | 0);
+  const bz = BigInt(cz | 0);
+  const s = BigInt.asIntN(64,
+    BigInt.asIntN(64, seed64)
+    + BigInt.asIntN(64, BigInt.asIntN(32, bx * bx * 0x4c1906n))
+    + BigInt.asIntN(64, BigInt.asIntN(32, bx * 0x5ac0dbn))
+    + BigInt.asIntN(64, BigInt.asIntN(32, bz * bz)) * 0x4307a7n
+    + BigInt.asIntN(64, BigInt.asIntN(32, bz * 0x5f24fn))
+  ) ^ 0x3ad8025fn;
+  const mask48 = (1n << 48n) - 1n;
+  let rng = (s ^ 0x5deece66dn) & mask48;
+  while (true) {
+    rng = (rng * 0x5deece66dn + 0xbn) & mask48;
+    const bits = Number(rng >> 17n);
+    const val = bits % 10;
+    if (bits - val + 9 >= 0) return val === 0;
+  }
+}
+
+/** Exact Minecraft Bedrock Edition MT19937 Slime Chunk algorithm (seed-independent). */
+function isBedrockSlimeChunk(cx, cz) {
+  const ucx = (cx | 0) >>> 0;
+  const ucz = (cz | 0) >>> 0;
+  const seed = (Math.imul(ucx, 0x1f1f1f1f) ^ ucz) >>> 0;
+  const mt = new Uint32Array(624);
+  mt[0] = seed;
+  for (let i = 1; i < 624; i++) {
+    mt[i] = (Math.imul(1812433253, mt[i - 1] ^ (mt[i - 1] >>> 30)) + i) >>> 0;
+  }
+  const y0 = (mt[0] & 0x80000000) | (mt[1] & 0x7fffffff);
+  let y = (mt[397] ^ (y0 >>> 1) ^ ((y0 & 1) ? 0x9908b0df : 0)) >>> 0;
+  y ^= y >>> 11;
+  y ^= (y << 7) & 0x9d2c5680;
+  y ^= (y << 15) & 0xefc60000;
+  y ^= y >>> 18;
+  return ((y >>> 0) % 10) === 0;
+}
+
+function getBuildOriginChunk() {
+  const blocks = state.tlState ? getBlocksArray() : (state.circuit?.blocks || []);
+  if (!blocks.length) return [0, 0];
+  let sumX = 0, sumZ = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    sumX += blocks[i].pos[0];
+    sumZ += blocks[i].pos[2];
+  }
+  return [Math.floor(sumX / blocks.length / 16), Math.floor(sumZ / blocks.length / 16)];
+}
+
+function isSlimeChunkAt(cx, cz) {
+  if ($('envSlimeChunk')?.checked) return true;
+  if (String(state.version || '').startsWith('bedrock')) return isBedrockSlimeChunk(cx, cz);
+  return isJavaSlimeChunk(state.worldSeed64, cx, cz);
+}
+
+function updateSlimeChunkOracleUI() {
+  const pill = $('slimeChunkPill');
+  if (!pill) return;
+  const [cx, cz] = getBuildOriginChunk();
+  const isBedrock = String(state.version || '').startsWith('bedrock');
+  const overrideOn = !!$('envSlimeChunk')?.checked;
+  const isSlime = overrideOn || (isBedrock ? isBedrockSlimeChunk(cx, cz) : isJavaSlimeChunk(state.worldSeed64, cx, cz));
+  pill.dataset.slime = String(isSlime);
+  const modeTag = overrideOn ? 'Override' : (isBedrock ? 'Bedrock MT' : 'Java LCG');
+  pill.textContent = `Chunk (${cx},${cz}): ${isSlime ? 'SLIME CHUNK' : 'Not slime chunk'} (${modeTag})`;
+  if (state.chunkBordersVisible) {
+    state.renderer?.setChunkBordersVisible(true, isSlimeChunkAt);
+  }
+}
+
+function findNextSlimeSeed() {
+  const [cx, cz] = getBuildOriginChunk();
+  let candidate = state.worldSeed64 + 1n;
+  for (let i = 0; i < 10000; i++) {
+    if (isJavaSlimeChunk(candidate, cx, cz)) break;
+    candidate += 1n;
+  }
+  const parsed = setWorldSeedInputs(candidate.toString());
+  if (state.circuit) {
+    state.circuit.environment = getSelectedWorldEnvironment();
+    openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: parsed.timelineSeed });
+  }
+  toast(`Found slime chunk seed ${parsed.seed64.toString()} for Chunk (${cx},${cz})`);
+}
+
+function setChunkBordersVisible(visible) {
+  state.chunkBordersVisible = !!visible;
+  if ($('chkChunkBorders')) $('chkChunkBorders').checked = state.chunkBordersVisible;
+  if ($('chkChunkBordersCam')) $('chkChunkBordersCam').checked = state.chunkBordersVisible;
+  state.renderer?.setChunkBordersVisible(state.chunkBordersVisible, isSlimeChunkAt);
+}
+
 function syncWorldEnvInputs(env) {
   const timeSel = $('envTimeOfDay');
   const weatherSel = $('envWeather');
@@ -569,6 +714,10 @@ function syncWorldEnvInputs(env) {
     else if (env?.movable_block_entities === false) mbeSel.value = 'off';
     else mbeSel.value = 'auto';
   }
+  if ($('envSlimeChunk')) $('envSlimeChunk').checked = !!env?.slime_chunk;
+  if ($('envNetherFortress')) $('envNetherFortress').checked = !!env?.nether_fortress;
+  if ($('envOceanMonument')) $('envOceanMonument').checked = !!env?.ocean_monument;
+  setWorldSeedInputs(env?.world_seed ?? 0);
 }
 
 function getSelectedWorldEnvironment() {
@@ -578,12 +727,17 @@ function getSelectedWorldEnvironment() {
   const dimSel = $('envDimension');
   const rtsSel = $('envRandomTickSpeed');
   const mbeSel = $('envMovableBE');
+  const parsedSeed = getSelectedWorldSeedParsed();
   const out = {
     ...base,
     time_of_day: timeSel ? Number(timeSel.value || 6000) : (base.time_of_day ?? 6000),
     weather: weatherSel ? (weatherSel.value || 'clear') : (base.weather || 'clear'),
     dimension: dimSel ? (dimSel.value || 'overworld') : (base.dimension || 'overworld'),
     random_tick_speed: rtsSel ? Number(rtsSel.value || 3) : (base.random_tick_speed ?? 3),
+    world_seed: parsedSeed.numSeed,
+    slime_chunk: $('envSlimeChunk') ? $('envSlimeChunk').checked : !!base.slime_chunk,
+    nether_fortress: $('envNetherFortress') ? $('envNetherFortress').checked : !!base.nether_fortress,
+    ocean_monument: $('envOceanMonument') ? $('envOceanMonument').checked : !!base.ocean_monument,
   };
   if (mbeSel) {
     if (mbeSel.value === 'on') out.movable_block_entities = true;
@@ -593,18 +747,23 @@ function getSelectedWorldEnvironment() {
   return out;
 }
 
-function getSelectedWorldSeed() {
+function getSelectedWorldSeedParsed() {
   const el = $('envWorldSeed') || $('trialWorldSeed');
-  const n = el ? Math.floor(Number(el.value || 0)) : 0;
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  return parseWorldSeedInput(el ? el.value : state.worldSeedRaw);
+}
+
+function getSelectedWorldSeed() {
+  return getSelectedWorldSeedParsed().timelineSeed;
 }
 
 function setWorldSeedInputs(val) {
-  const n = Math.floor(Number(val || 0));
-  const clean = Number.isFinite(n) && n > 0 ? n : 0;
-  if ($('envWorldSeed')) $('envWorldSeed').value = String(clean);
-  if ($('trialWorldSeed')) $('trialWorldSeed').value = String(clean);
-  return clean;
+  const parsed = parseWorldSeedInput(val);
+  state.worldSeed64 = parsed.seed64;
+  state.worldSeedRaw = parsed.rawText;
+  if ($('envWorldSeed')) $('envWorldSeed').value = parsed.rawText;
+  if ($('trialWorldSeed')) $('trialWorldSeed').value = parsed.rawText;
+  updateSlimeChunkOracleUI();
+  return parsed;
 }
 
 function syncUndoRedoButtons() {
@@ -689,17 +848,30 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   ruler.reset();
   waveform.reset(resetCamera);
 
-  // Update Y-slice range sliders (keep "All" unbounded so newly built blocks above flat floors never clip)
+  // Update Y-slice range sliders & Layer Guide bounds (keep "All" unbounded so newly built blocks never clip)
   const ys = (state.tlState.blocks || []).map((b) => b.pos[1]);
   const minY = ys.length ? Math.min(...ys) : 0;
   const maxY = ys.length ? Math.max(...ys) : 10;
   const sliderMaxY = maxY === minY ? minY + 10 : maxY;
   $('cutMinY').min = minY; $('cutMinY').max = sliderMaxY; $('cutMinY').value = minY; $('cutMinYVal').textContent = minY;
   $('cutMaxY').min = minY; $('cutMaxY').max = sliderMaxY; $('cutMaxY').value = sliderMaxY; $('cutMaxYVal').textContent = 'All';
+  state.layerGuide.minY = minY;
+  state.layerGuide.maxY = maxY;
+  if (resetCamera) {
+    state.layerGuide.active = false;
+    state.layerGuide.y = minY;
+    state.bomHighlightKey = null;
+    state.renderer.setBomHighlights([]);
+    clearMeasure(true);
+  }
   state.renderer.xray.minY = -Infinity;
   state.renderer.xray.maxY = Infinity;
+  state.renderer.xray.ghostY = null;
 
   renderTimelineState(resetCamera);
+  syncLayerGuideUi();
+  renderMaterialListBom();
+  updateSlimeChunkOracleUI();
   scheduleDecompile(true);
   if (state.lightOverlayActive) {
     refreshWorldLogic({ updateOverlay: true, silent: true }).catch(() => {});
@@ -815,7 +987,7 @@ function renderTimelineState(frameCam = false) {
   const blocks = getBlocksArray();
   const entities = st.entities || [];
 
-  state.renderer.updateScene(blocks, entities);
+  state.renderer.updateScene(blocks, entities, st.inventories || state.circuit?.inventories || null);
   if (frameCam) state.renderer.frameCircuit(blocks);
   _syncTimelineUi(st, blocks.length, entities);
 }
@@ -830,6 +1002,7 @@ function renderTimelineDelta(delta) {
     delta?.removed_positions || [],
     entities,
     getBlocksArray,
+    st.inventories || state.circuit?.inventories || null,
   );
   _syncTimelineUi(st, state.blockByPos.size, entities);
 }
@@ -1907,10 +2080,10 @@ const waveform = {
       }
     }
 
-    // Synchronized blue playhead
+    // Synchronized theme-aware playhead
     const playX = Math.floor(LABEL_W + (st.gt - startGt) * TICK_W + TICK_W / 2);
     if (playX >= LABEL_W && playX <= w) {
-      ctx.fillStyle = '#7cc4fa';
+      ctx.fillStyle = isLight ? '#0b6bcb' : '#7cc4fa';
       ctx.fillRect(playX, 0, 1, hgt);
       ctx.fillRect(playX - 3, 0, 7, 3);
     }
@@ -2648,7 +2821,242 @@ function rotatePlaceFacing() {
   updateBuildBanner();
 }
 
+// --- 3D Coordinate Ruler / Measure Tool (M) ---
+function clearMeasure(silent = false) {
+  const hadAny = !!(state.measure.a || state.measure.b);
+  state.measure.a = null;
+  state.measure.b = null;
+  if ($('measureChip')) $('measureChip').hidden = true;
+  state.renderer?.setMeasureOverlay(null, null);
+  if (hadAny && !silent) toast('Cleared measurement');
+}
+
+function updateMeasureChip() {
+  const chip = $('measureChip');
+  const txt = $('measureChipText');
+  if (!chip || !txt) return;
+  const { a, b } = state.measure;
+  if (!a) {
+    chip.hidden = state.tool !== 'measure';
+    txt.textContent = 'Measure: click Point A';
+    return;
+  }
+  chip.hidden = false;
+  if (!b) {
+    txt.textContent = `A (${a[0]}, ${a[1]}, ${a[2]}) — click Point B`;
+    return;
+  }
+  const dx = Math.abs(b[0] - a[0]);
+  const dy = Math.abs(b[1] - a[1]);
+  const dz = Math.abs(b[2] - a[2]);
+  const w = dx + 1, hSpan = dy + 1, d = dz + 1;
+  const vol = w * hSpan * d;
+  const euclid = Math.hypot(dx, dy, dz).toFixed(2);
+  const manh = dx + dy + dz;
+  const repeaters = Math.floor(manh / 15);
+  const chunkCrossings = Math.abs((b[0] >> 4) - (a[0] >> 4)) + Math.abs((b[2] >> 4) - (a[2] >> 4));
+  txt.textContent = `${w}×${hSpan}×${d} · Vol ${vol} · Dist ${euclid} (M:${manh}) · ${repeaters} rep · ${chunkCrossings} chunk${chunkCrossings === 1 ? '' : 's'}`;
+}
+
+function handleMeasureClick(pos) {
+  if (!pos) return;
+  if (!state.measure.a || state.measure.b) {
+    state.measure.a = [...pos];
+    state.measure.b = null;
+  } else {
+    state.measure.b = [...pos];
+  }
+  state.renderer?.setMeasureOverlay(state.measure.a, state.measure.b);
+  updateMeasureChip();
+}
+
+// --- Layer-by-Layer Survival Build Guide & Material List (BOM) ---
+function formatMinecraftStacks(count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n < 64) return String(n);
+  const stacks = Math.floor(n / 64);
+  const rem = n % 64;
+  return rem > 0 ? `${stacks}×64 + ${rem}` : `${stacks}×64`;
+}
+
+function syncLayerGuideUi() {
+  const lg = state.layerGuide;
+  const toggleBtn = $('btnLayerGuideToggle');
+  const valEl = $('layerGuideVal');
+  const pill = $('layerGuidePill');
+  const pillTxt = $('layerGuidePillText');
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-pressed', String(lg.active));
+    toggleBtn.textContent = lg.active ? 'Exit' : 'Enable';
+  }
+  if (valEl) {
+    valEl.textContent = lg.active ? `Y = ${lg.y} / ${lg.maxY}` : 'All layers';
+  }
+  if (pill) pill.hidden = !lg.active;
+  if (pillTxt && lg.active) {
+    pillTxt.textContent = `Y = ${lg.y} / ${lg.maxY}`;
+  }
+}
+
+function setLayerGuideActive(active, targetY = null) {
+  const lg = state.layerGuide;
+  lg.active = !!active;
+  if (lg.active) {
+    const blocks = getBlocksArray();
+    if (blocks.length) {
+      let minY = Infinity, maxY = -Infinity;
+      for (let i = 0; i < blocks.length; i++) {
+        const y = blocks[i].pos[1];
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      lg.minY = minY;
+      lg.maxY = maxY;
+    }
+    const y = targetY !== null && targetY !== undefined
+      ? Math.max(lg.minY, Math.min(lg.maxY, targetY))
+      : Math.max(lg.minY, Math.min(lg.maxY, lg.y));
+    lg.y = y;
+    const ghostY = (lg.ghostPrev && y > lg.minY) ? y - 1 : null;
+    if ($('cutMinY')) { $('cutMinY').value = String(ghostY !== null ? ghostY : y); $('cutMinYVal').textContent = String(ghostY !== null ? ghostY : y); }
+    if ($('cutMaxY')) { $('cutMaxY').value = String(y); $('cutMaxYVal').textContent = String(y); }
+    state.renderer?.setXray({
+      minY: ghostY !== null ? ghostY : y,
+      maxY: y,
+      ghostY,
+      ghostOpacity: 0.25,
+    });
+    // Auto-switch BOM scope to current layer when stepping layers
+    state.bomScope = 'layer';
+    if ($('bomScopeGroup')) {
+      setPressed($('bomScopeGroup').querySelectorAll('button'), (b) => b.dataset.scope === 'layer');
+    }
+  } else {
+    state.bomHighlightKey = null;
+    state.renderer?.setBomHighlights([]);
+    if ($('cutMinY')) { $('cutMinY').value = $('cutMinY').min; $('cutMinYVal').textContent = $('cutMinY').min; }
+    if ($('cutMaxY')) { $('cutMaxY').value = $('cutMaxY').max; $('cutMaxYVal').textContent = 'All'; }
+    state.renderer?.setXray({
+      minY: -Infinity,
+      maxY: Infinity,
+      ghostY: null,
+    });
+  }
+  syncLayerGuideUi();
+  renderMaterialListBom();
+}
+
+function stepLayerGuide(delta) {
+  const lg = state.layerGuide;
+  if (!lg.active) {
+    setLayerGuideActive(true, delta < 0 ? lg.maxY : lg.minY);
+    toast(`Layer guide: Y = ${lg.y} / ${lg.maxY}`);
+    return;
+  }
+  const nextY = Math.max(lg.minY, Math.min(lg.maxY, lg.y + delta));
+  setLayerGuideActive(true, nextY);
+  toast(`Layer Y = ${lg.y} / ${lg.maxY}`, 1500);
+}
+
+function getBomBlockKey(b) {
+  const mcId = b?.props?._mc_id || b?._mc_id;
+  if (mcId) return mcId;
+  if (b.type === 'container' && b.kind) return b.kind;
+  if (b.type === 'solid') return 'smooth_stone';
+  return b.type || 'air';
+}
+
+function computeBomEntries() {
+  const blocks = getBlocksArray();
+  const filterLayer = state.bomScope === 'layer' && state.layerGuide.active;
+  const counts = new Map();
+  let totalBlocks = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.type === 'air' || b.type === 'piston_head' || b.type === 'moving_piston') continue;
+    if (filterLayer && b.pos[1] !== state.layerGuide.y) continue;
+    const key = getBomBlockKey(b);
+    let rec = counts.get(key);
+    if (!rec) {
+      rec = { key, label: getBlockLabel(key), count: 0, positions: [] };
+      counts.set(key, rec);
+    }
+    rec.count++;
+    rec.positions.push(b.pos);
+    totalBlocks++;
+  }
+  const list = Array.from(counts.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  let totalStacks = 0;
+  for (const item of list) totalStacks += Math.ceil(item.count / 64);
+  const shulkers = Math.ceil(totalStacks / 27);
+  return { list, totalBlocks, totalStacks, shulkers, filterLayer };
+}
+
+function renderMaterialListBom() {
+  const listEl = $('bomList');
+  const sumEl = $('bomSummary');
+  if (!listEl || !sumEl) return;
+  const { list, totalBlocks, totalStacks, shulkers, filterLayer } = computeBomEntries();
+  const scopeTxt = filterLayer ? `Layer Y=${state.layerGuide.y}` : 'Total';
+  sumEl.textContent = `${scopeTxt}: ${totalBlocks.toLocaleString()} blocks · ${totalStacks} stack${totalStacks === 1 ? '' : 's'} · ${shulkers} shulker${shulkers === 1 ? '' : 's'}`;
+  if (!list.length) {
+    listEl.replaceChildren(hint('No blocks in this slice.'));
+    return;
+  }
+  // Keep highlight in sync if active
+  if (state.bomHighlightKey) {
+    const found = list.find((r) => r.key === state.bomHighlightKey);
+    state.renderer?.setBomHighlights(found ? found.positions : []);
+    if (!found) state.bomHighlightKey = null;
+  }
+  listEl.replaceChildren(...list.map((item) => {
+    const active = state.bomHighlightKey === item.key;
+    return h('button', {
+      class: 'bom-row',
+      'aria-pressed': String(active),
+      title: `Click to highlight all ${item.count} ${item.label} blocks in 3D`,
+      onclick: () => {
+        if (state.bomHighlightKey === item.key) {
+          state.bomHighlightKey = null;
+          state.renderer?.setBomHighlights([]);
+        } else {
+          state.bomHighlightKey = item.key;
+          state.renderer?.setBomHighlights(item.positions);
+          toast(`Highlighted ${item.count} × ${item.label}`, 1800);
+        }
+        renderMaterialListBom();
+      },
+    },
+      h('span', { class: 'bom-name' }, item.label),
+      h('span', { class: 'bom-qty mono' }, formatMinecraftStacks(item.count)));
+  }));
+}
+
+async function copyBomMarkdown() {
+  const { list, totalBlocks, totalStacks, shulkers, filterLayer } = computeBomEntries();
+  if (!list.length) return toast('No blocks to copy.');
+  const title = `${formatTemplateName(state.circuit?.name)} — ${filterLayer ? `Layer Y=${state.layerGuide.y}` : 'Full Build'} BOM`;
+  const md = [
+    `### ${title}`,
+    `Total: **${totalBlocks.toLocaleString()} blocks** (${totalStacks} stacks, ${shulkers} shulker box${shulkers === 1 ? '' : 'es'})`,
+    '',
+    '| Material | Count | Stacks |',
+    '|---|---:|---:|',
+    ...list.map((r) => `| ${r.label} | ${r.count} | ${formatMinecraftStacks(r.count)} |`),
+  ].join('\n');
+  try {
+    await navigator.clipboard.writeText(md);
+    toast(`Copied Markdown BOM (${list.length} materials)`);
+  } catch {
+    toast('Clipboard unavailable in this browser context');
+  }
+}
+
 function onBlockClick3D(blk, adjPos, normal) {
+  if (state.tool === 'measure') {
+    handleMeasureClick(blk.pos);
+    return;
+  }
   updateInspector(blk.pos);
 
   if (state.tool === 'causal') {
@@ -2705,6 +3113,10 @@ function onBlockClick3D(blk, adjPos, normal) {
 }
 
 function onFloorPlace3D(adjPos, normal) {
+  if (state.tool === 'measure') {
+    handleMeasureClick(adjPos);
+    return;
+  }
   if (state.tool !== 'place') return;
   const kind = state.hotbar[state.slot];
   const nextBlk = makePaletteBlock(kind, normal);
@@ -2780,6 +3192,7 @@ function setTool(tool) {
   $('viewportWrap').dataset.tool = tool;
   updateBuildBanner();
   updateSelectionPill();
+  updateMeasureChip();
 }
 
 function selectSlot(index) {
@@ -4597,20 +5010,25 @@ async function decompressCircuitFromHash(token) {
 
 async function buildShareUrl() {
   const base = `${window.location.origin}${window.location.pathname}`;
+  const seedRaw = state.worldSeedRaw && state.worldSeedRaw !== '0' ? state.worldSeedRaw : '';
   if (state.loadedTemplateId && state.loadedTemplateClean && (state.tlState?.gt | 0) === 0) {
     const qs = new URLSearchParams({ tpl: state.loadedTemplateId, v: state.version });
+    if (seedRaw) qs.set('seed', seedRaw);
     return `${base}?${qs.toString()}`;
   }
   const liveCircuit = {
     ...state.circuit,
+    environment: getSelectedWorldEnvironment(),
     blocks: state.tlState ? getBlocksArray() : (state.circuit?.blocks || []),
     inventories: state.tlState?.inventories || state.circuit?.inventories,
     entities: state.tlState?.entities || state.circuit?.entities,
   };
   if (liveCircuit.inventories && !liveCircuit.inventories.length) delete liveCircuit.inventories;
   if (liveCircuit.entities && !liveCircuit.entities.length) delete liveCircuit.entities;
-  const encoded = await compressCircuitToHash({ v: state.version, c: liveCircuit });
-  return `${base}#c=${encoded}`;
+  const payload = { v: state.version, c: liveCircuit };
+  if (seedRaw) payload.seed = seedRaw;
+  const encoded = await compressCircuitToHash(payload);
+  return seedRaw ? `${base}?seed=${encodeURIComponent(seedRaw)}#c=${encoded}` : `${base}#c=${encoded}`;
 }
 
 async function copyShareLink() {
@@ -4646,11 +5064,14 @@ async function exportCurrentCircuit(fmt) {
     inventories: state.tlState?.inventories || state.circuit.inventories,
     entities: state.tlState?.entities || state.circuit.entities,
   };
-  const filename = `${fileBase(liveCircuit.name)}.${fmt}`;
+  const ext = fmt === 'schem3' ? 'schem' : fmt;
+  const filename = `${fileBase(liveCircuit.name)}${fmt === 'schem3' ? '_v3' : ''}.${ext}`;
   if (fmt === 'litematic') {
     downloadBlob(new Blob([await exportLitematicBytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
   } else if (fmt === 'schem') {
     downloadBlob(new Blob([await exportSchemBytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
+  } else if (fmt === 'schem3') {
+    downloadBlob(new Blob([await exportSchemV3Bytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
   } else if (fmt === 'nbt') {
     downloadBlob(new Blob([await exportStructureNbtBytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
   } else if (fmt === 'mcfunction') {
@@ -4668,6 +5089,9 @@ function flushVisibleTab() {
   }
   if (isCodeTabVisible() && (state.decompileDirty || !state.decompileReport)) {
     refreshDecompileNow();
+  }
+  if (isSidebarVisible() && !$('tab-video').hidden) {
+    renderMaterialListBom();
   }
 }
 
@@ -4722,6 +5146,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'auto_brewing_station', 'diagonal_piston_bolt_segment', 'multi_item_sorter_mis_1wide',
     'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler', 'slime_chunk_farm_lcg',
     'analog_redcoder_16ch', 'instant_vertical_droppervator',
     'flush_2x2_jeb_door', '3x3_spiral_piston_door', 'shulker_box_unloader_1wide', 'calibrated_sculk_freq_decoder',
@@ -4732,6 +5157,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'diagonal_piston_bolt_segment',
     'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
     'slimestone_mbe_flying_machine', 'slimestone_interleaved_quarry',
@@ -4749,6 +5175,7 @@ const GALLERY_CATS = {
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'auto_brewing_station', 'multi_item_sorter_mis_1wide',
     'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler',
     'instant_vertical_droppervator', 'shulker_box_unloader_1wide',
     'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
@@ -5044,6 +5471,17 @@ function wireTopbar() {
         mobileMore.hidePopover();
         const act = btn.dataset.mobile;
         if (act === 'templates') openTemplateGallery();
+        else if (act === 'undo') undoBuildEdit();
+        else if (act === 'redo') redoBuildEdit();
+        else if (act === 'measure') { setTool('measure'); toast('Measure tool: click Point A then Point B'); }
+        else if (act === 'chunk-borders') {
+          setChunkBordersVisible(!state.chunkBordersVisible);
+          toast(state.chunkBordersVisible ? '16×16 chunk borders shown' : '16×16 chunk borders hidden');
+        }
+        else if (act === 'toggle-hud') {
+          const hidden = $('appShell').classList.toggle('hud-hidden');
+          toast(hidden ? 'HUD hidden (press H to restore)' : 'HUD visible');
+        }
         else if (act === 'import') openQuickDropModal();
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
@@ -5148,6 +5586,7 @@ function wireTopbar() {
   $('versionSelect').onchange = guard(() => {
     state.version = $('versionSelect').value;
     syncVersionUi();
+    updateSlimeChunkOracleUI();
     if (state.circuit) openCircuit(state.circuit, { resetCamera: false });
     toast(`Using ${VERSION_LABELS[state.version] || state.version} rules`);
   });
@@ -5508,18 +5947,37 @@ function wireInspector() {
     $('btnAnalyzeWorldLogic').onclick = guard(() => withBusy('btnAnalyzeWorldLogic', 'Analyzing...', () => refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: false })));
   }
   if ($('btnSpawnProof')) $('btnSpawnProof').onclick = guard(runSpawnProofUI);
-  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE']) {
-    if ($(id)) $(id).onchange = guard(applyWorldEnvironmentChange);
+  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE', 'envSlimeChunk', 'envNetherFortress', 'envOceanMonument']) {
+    if ($(id)) $(id).onchange = guard(() => {
+      applyWorldEnvironmentChange();
+      updateSlimeChunkOracleUI();
+    });
   }
   const onSeedInputChange = guard((e) => {
-    const s = setWorldSeedInputs(e.target.value);
+    const parsed = setWorldSeedInputs(e.target.value);
     if (state.circuit) {
-      openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: s });
+      state.circuit.environment = getSelectedWorldEnvironment();
+      openCircuit(state.circuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive, seed: parsed.timelineSeed });
     }
-    toast(s > 0 ? `World seed set to ${s}` : 'World seed reset to engine default');
+    const desc = parsed.isText ? `"${parsed.rawText}" -> ${parsed.seed64.toString()}` : parsed.seed64.toString();
+    toast(parsed.seed64 !== 0n ? `World seed set to ${desc}` : 'World seed set to 0');
   });
-  if ($('envWorldSeed')) $('envWorldSeed').onchange = onSeedInputChange;
+  if ($('envWorldSeed')) {
+    $('envWorldSeed').onchange = onSeedInputChange;
+    $('envWorldSeed').oninput = (e) => {
+      const parsed = parseWorldSeedInput(e.target.value);
+      state.worldSeed64 = parsed.seed64;
+      state.worldSeedRaw = parsed.rawText;
+      updateSlimeChunkOracleUI();
+    };
+  }
   if ($('trialWorldSeed')) $('trialWorldSeed').onchange = onSeedInputChange;
+  if ($('btnFindSlimeSeed')) $('btnFindSlimeSeed').onclick = guard(findNextSlimeSeed);
+  if ($('chkChunkBorders')) $('chkChunkBorders').onchange = (e) => setChunkBordersVisible(e.target.checked);
+  if ($('btnMeasureClear')) $('btnMeasureClear').onclick = () => clearMeasure();
+  if ($('btnPillLayerPrev')) $('btnPillLayerPrev').onclick = () => stepLayerGuide(-1);
+  if ($('btnPillLayerNext')) $('btnPillLayerNext').onclick = () => stepLayerGuide(1);
+  if ($('btnPillLayerExit')) $('btnPillLayerExit').onclick = () => setLayerGuideActive(false);
   $('btnHillClimb').onclick = guard(runHillClimbUI);
   $('btnToggleBeforeAfter').onclick = guard(() => showBeforeAfter(!state.showingBefore));
   if ($('btnToggleSpawnProofBefore')) {
@@ -5577,12 +6035,41 @@ function wireCamera() {
   }
   $('btnResetXray').onclick = () => {
     if (xrayRaf) { cancelAnimationFrame(xrayRaf); xrayRaf = 0; }
+    state.layerGuide.active = false;
+    state.bomHighlightKey = null;
+    state.renderer?.setBomHighlights([]);
     $('cutMinY').value = $('cutMinY').min;
     $('cutMaxY').value = $('cutMaxY').max;
     for (const id of ['opSolid', 'opContainer', 'opRedstone']) $(id).value = 100;
     $('chkSignalLabels').checked = false;
+    state.renderer.xray.ghostY = null;
+    syncLayerGuideUi();
     syncXray();
+    renderMaterialListBom();
   };
+  if ($('chkChunkBordersCam')) $('chkChunkBordersCam').onchange = (e) => setChunkBordersVisible(e.target.checked);
+  if ($('btnLayerGuideToggle')) {
+    $('btnLayerGuideToggle').onclick = () => setLayerGuideActive(!state.layerGuide.active);
+  }
+  if ($('btnLayerPrev')) $('btnLayerPrev').onclick = () => stepLayerGuide(-1);
+  if ($('btnLayerNext')) $('btnLayerNext').onclick = () => stepLayerGuide(1);
+  if ($('chkGhostPrevLayer')) {
+    $('chkGhostPrevLayer').onchange = (e) => {
+      state.layerGuide.ghostPrev = !!e.target.checked;
+      if (state.layerGuide.active) setLayerGuideActive(true, state.layerGuide.y);
+    };
+  }
+  if ($('bomScopeGroup')) {
+    const scopeBtns = $('bomScopeGroup').querySelectorAll('button');
+    for (const btn of scopeBtns) {
+      btn.onclick = () => {
+        state.bomScope = btn.dataset.scope === 'layer' ? 'layer' : 'total';
+        setPressed(scopeBtns, (b) => b === btn);
+        renderMaterialListBom();
+      };
+    }
+  }
+  if ($('btnCopyBomMd')) $('btnCopyBomMd').onclick = () => copyBomMarkdown();
 
   const renderKfList = () => {
     const kfs = state.renderer?.keyframes || [];
@@ -5657,8 +6144,13 @@ function wireKeyboard() {
 
     if (e.key === 'Escape') {
       if (openDialog || document.querySelector(':popover-open')) return; // the browser closes it
-      if (inField) el.blur();
-      else setTool('interact');
+      if (inField) {
+        el.blur();
+      } else {
+        clearMeasure(true);
+        clearSelection();
+        setTool('interact');
+      }
       return;
     }
     if (inField || openDialog) return;
@@ -5666,6 +6158,12 @@ function wireKeyboard() {
     if (e.key === '?') {
       e.preventDefault();
       openShortcutsModal();
+    } else if (e.key === '[') {
+      e.preventDefault();
+      stepLayerGuide(-1);
+    } else if (e.key === ']') {
+      e.preventDefault();
+      stepLayerGuide(1);
     } else if (e.code === 'Space') {
       if (el?.matches('button, input[type="checkbox"]')) return; // keyboard focus: Space presses the control
       e.preventDefault();
@@ -5691,6 +6189,14 @@ function wireKeyboard() {
     } else if (e.code === 'KeyX') {
       e.preventDefault();
       setTool('erase');
+    } else if (e.code === 'KeyM') {
+      e.preventDefault();
+      setTool('measure');
+      toast('Measure tool: click Point A then Point B', 1800);
+    } else if (e.code === 'KeyH') {
+      e.preventDefault();
+      const hidden = $('appShell').classList.toggle('hud-hidden');
+      toast(hidden ? 'HUD hidden (press H to restore)' : 'HUD visible', 1800);
     } else if (e.code === 'KeyF') {
       e.preventDefault();
       state.renderer?.frameCircuit(getBlocksArray());
@@ -5778,6 +6284,14 @@ async function boot() {
       updateDynamicUiCounts,
       updateSelectionPill,
       waveform,
+      isJavaSlimeChunk,
+      isBedrockSlimeChunk,
+      parseWorldSeedInput,
+      setLayerGuideActive,
+      stepLayerGuide,
+      clearMeasure,
+      renderMaterialListBom,
+      setChunkBordersVisible,
     };
     state.renderer.resize();
 
@@ -5825,6 +6339,7 @@ async function boot() {
     state.allTemplates = tpls;
     updateDynamicUiCounts();
     const featured = [
+      'diagonal_piston_bolt_segment',
       'minecraft_piston_door',
       'analog_redcoder_16ch',
       'instant_vertical_droppervator',
@@ -5852,6 +6367,8 @@ async function boot() {
       'xor_bulky',
     ];
     const storageTransport = [
+      'auto_brewing_station',
+      'multi_item_sorter_mis_1wide',
       'hopper_minecart_super_smelter',
       'auto_crafter_honey_recycler',
       'minecart_unloader_station',
@@ -5890,7 +6407,7 @@ async function boot() {
     const grouped = new Set([...worldLogic26, ...storageTransport, ...farms, ...featured]);
     const otherList = tpls.filter((t) => !grouped.has(t.name)).sort((a, b) => formatTemplateName(a.name).localeCompare(formatTemplateName(b.name)));
     const optGroups = [
-      h('optgroup', { label: 'Featured Contraptions & Slimestone' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
+      h('optgroup', { label: 'Pistons & Contraptions' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       ...(storageList.length ? [h('optgroup', { label: 'Storage & Transport' }, ...storageList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name))))] : []),
       h('optgroup', { label: 'World Logic & Latest 26.1' }, ...worldLogicList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Farms & Entities' }, ...farmList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
@@ -5899,9 +6416,10 @@ async function boot() {
     ];
     $('templateSelect').replaceChildren(...optGroups);
 
-    // Hydrate shareable URL permalink (#c=<deflate-raw-base64url> or ?tpl=<id>&v=<ver>) if present!
+    // Hydrate shareable URL permalink (#c=<deflate-raw-base64url> or ?tpl=<id>&v=<ver>&seed=<seed>) if present!
     const urlParams = new URLSearchParams(window.location.search);
     const reqVer = urlParams.get('v');
+    const reqSeed = urlParams.get('seed');
     if (reqVer && versions.some((v) => v.version === reqVer)) {
       state.version = reqVer;
       syncVersionUi();
@@ -5918,7 +6436,13 @@ async function boot() {
             state.version = decoded.v;
             syncVersionUi();
           }
+          const effSeedStr = reqSeed || decoded?.seed || null;
+          if (effSeedStr) {
+            const p = parseWorldSeedInput(effSeedStr);
+            sharedCirc.environment = { ...(sharedCirc.environment || {}), world_seed: p.numSeed };
+          }
           openFresh(sharedCirc, { templateId: null });
+          if (effSeedStr) setWorldSeedInputs(effSeedStr);
           const sel = $('templateSelect');
           sel.querySelector('option[value=""]')?.remove();
           sel.prepend(h('option', { value: '', hidden: true }, formatTemplateName(sharedCirc.name || 'shared_circuit')));
@@ -5936,10 +6460,17 @@ async function boot() {
       if (reqTpl === '__blank__') {
         $('templateSelect').value = '__blank__';
         $('templateSelect').dispatchEvent(new Event('change'));
+        if (reqSeed) setWorldSeedInputs(reqSeed);
         hydrated = true;
       } else if (reqTpl && tpls.some((t) => t.name === reqTpl)) {
         $('templateSelect').value = reqTpl;
-        openFresh(state.engine.call('get_template', { name: reqTpl }), { templateId: reqTpl });
+        const tplCirc = state.engine.call('get_template', { name: reqTpl });
+        if (reqSeed) {
+          const p = parseWorldSeedInput(reqSeed);
+          tplCirc.environment = { ...(tplCirc.environment || {}), world_seed: p.numSeed };
+        }
+        openFresh(tplCirc, { templateId: reqTpl });
+        if (reqSeed) setWorldSeedInputs(reqSeed);
         hydrated = true;
       }
     }

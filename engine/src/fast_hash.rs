@@ -278,6 +278,13 @@ pub struct DenseGrid3D<T> {
     data: Vec<T>,
 }
 
+impl<T> Default for DenseGrid3D<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl<T> DenseGrid3D<T> {
     /// Construct an empty grid with zero volume.
     #[inline]

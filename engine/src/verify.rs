@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::compiler::{
-    compile_bit64_direct, compile_circuit, compile_direct_flat16, compile_direct_flat64,
+    compile_bit64_direct, compile_circuit, compile_direct_flat16_lazy, compile_direct_flat64,
     BitJitState, CompiledPortRead, CompiledSim, DirectFlat16Program, DirectFlat16State,
     DirectFlat64Program, DirectFlat64State,
 };
@@ -1023,7 +1023,7 @@ fn try_verify_direct_flat16(
     mut killer_order: Option<&mut Vec<usize>>,
     mut hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
-    let prog = compile_direct_flat16(circuit, version)?;
+    let mut prog = compile_direct_flat16_lazy(circuit, version)?;
     let n_in = prog.input_count;
     let n_out = prog.output_count;
     let len = vectors.len();
@@ -1329,9 +1329,10 @@ fn try_verify_direct_flat16(
     }
 
     // Fast-path 1b: 16-lane SIMD-friendly multi-timestamp analytic timed DAG verifier!
+    // Lazily compiles timed DAG schedule ONLY after `fail_fast` steady-state rejection passes!
     // Accelerates unequal-delay acyclic circuits (`analog_subtractor`, `analog_compare`, `xor_bulky`) 5x-20x
     // with 100% bit-exact latency & output values!
-    if prog.dag_timed_valid && settle_ticks >= (prog.max_dag_delay as u64) + 4 && n_in > 0 && n_out > 0 {
+    if prog.ensure_dag_timed() && settle_ticks >= (prog.max_dag_delay as u64) + 4 && n_in > 0 && n_out > 0 {
         let mut base_out = [0u8; 16];
         let mut base_state = [0u8; 16];
         prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
@@ -1425,7 +1426,7 @@ fn try_verify_direct_flat16(
             let verified = passed == len && (!require_drc || drc.valid);
             if verified {
                 if let Some(hout) = hazards_out.as_deref_mut() {
-                    *hout = count_hazards_flat16(&prog, settle_ticks, false);
+                    *hout = count_hazards_flat16(&mut prog, settle_ticks, false);
                 }
             }
             return Some(TruthTableReport {
@@ -1583,7 +1584,7 @@ fn try_verify_direct_flat16(
     let verified = passed == len && (!require_drc || drc.valid);
     if verified {
         if let Some(hout) = hazards_out.as_deref_mut() {
-            *hout = count_hazards_flat16(&prog, settle_ticks, false);
+            *hout = count_hazards_flat16(&mut prog, settle_ticks, false);
         }
     }
 
@@ -3680,7 +3681,7 @@ pub struct HazardReport {
 /// - 16-lane SIMD `eval_dag_timed_hazards_x16` for unequal-delay acyclic DAGs (e.g. `xor_bulky` = 1 batch!),
 /// - Exact wheel-skipping scalar `DirectFlat16State` for cyclic/complex circuits!
 fn count_hazards_flat16(
-    prog: &DirectFlat16Program,
+    prog: &mut DirectFlat16Program,
     settle_ticks: u64,
     all_pairs: bool,
 ) -> Option<usize> {
@@ -3696,7 +3697,7 @@ fn count_hazards_flat16(
 
     // 16-lane SIMD timed DAG hazard scan (all 8 transitions of 2-input `xor_bulky` in ONE single batch!)
     // Stack-tiered to avoid 8 KB stack memset on 1..4 input circuits (`count <= 16` uses only 512 B)!
-    if prog.dag_timed_valid && settle_ticks >= (prog.max_dag_delay as u64) + 4 && count <= 256 {
+    if prog.ensure_dag_timed() && settle_ticks >= (prog.max_dag_delay as u64) + 4 && count <= 256 {
         let mut base_out = [0u8; 16];
         let mut base_state = [0u8; 16];
         prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
@@ -3887,8 +3888,8 @@ pub fn verify_hazards_count_only(
     }
 
     if n_in <= 8 && n_out <= 8 && circuit.blocks.len() <= 256 {
-        if let Some(prog) = compile_direct_flat16(circuit, version) {
-            if let Some(cnt) = count_hazards_flat16(&prog, settle_ticks, all_pairs) {
+        if let Some(mut prog) = compile_direct_flat16_lazy(circuit, version) {
+            if let Some(cnt) = count_hazards_flat16(&mut prog, settle_ticks, all_pairs) {
                 return cnt;
             }
         }
@@ -3930,7 +3931,7 @@ pub fn verify_hazards(
 
     // Ultra-fast DirectFlat16 hazard scan (0ns for equal-delay DAGs!)
     if settle_ticks <= 64 && n_in <= 8 && n_out <= 8 && circuit.blocks.len() <= 256 {
-        if let Some(prog) = compile_direct_flat16(circuit, circuit.version) {
+        if let Some(prog) = compile_direct_flat16_lazy(circuit, circuit.version) {
             if !all_pairs && prog.dag_valid && prog.dag_equal_delay && settle_ticks >= (prog.max_dag_delay as u64) + 4 {
                 return HazardReport {
                     glitch_free: true,

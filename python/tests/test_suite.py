@@ -3251,7 +3251,7 @@ result = {
             try:
                 # Catalog & describe registration
                 srch = srv.call_tool("search", {"namespace": "circuit"})
-                self.assertEqual(srch["count"], 4, srch)
+                self.assertGreaterEqual(srch["count"], 4, srch)
                 for mname in ("circuit", "circuit.patch_blocks", "circuit.lint", "circuit.transform", "circuit.stats", "world.spawn_proof", "io.inspect", "schematics.inspect"):
                     d_info = srv.call_tool("describe", {"name": mname})
                     self.assertIn("summary", d_info, mname)
@@ -3476,6 +3476,615 @@ result = {
         sl_b36 = render_slice_ascii(b36_c, axis="y", show_state=True)
         self.assertIn("B36", sl_b36["ascii"])
         self.assertNotIn("MP", sl_b36["ascii"])
+
+    def test_31_wave10_nested_shulkers_brewing_studio_url_bom_and_diff_svg(self) -> None:
+        import base64
+        import contextlib
+        import io
+        import xml.etree.ElementTree as ET
+        import zlib
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneMcpServer,
+            circuit_bom,
+            compose_circuits,
+            decode_studio_url,
+            find_slime_seeds,
+            is_slime_chunk,
+            render_diff_svg,
+            render_html_viewer,
+            render_isometric_svg,
+            studio_url,
+            tile_circuit,
+        )
+        from rsforge import cli as rs_cli
+        from rsforge.export import export_sponge_schem, to_minecraft_blockstate
+        from rsforge.schematics import (
+            TAG_COMPOUND,
+            TAG_STRING,
+            _extract_inventory_from_nbt,
+            from_minecraft_blockstate,
+            load_litematic,
+            load_schem,
+            load_structure_nbt,
+            nbt_byte,
+            nbt_byte_array,
+            nbt_double,
+            nbt_float,
+            nbt_int,
+            nbt_int_array,
+            nbt_list,
+            nbt_short,
+            nbt_str,
+            read_nbt_bytes,
+            save_litematic,
+            save_structure_nbt,
+            write_nbt_bytes,
+        )
+
+        # 1. _mc_id schema parity (top-level `_mc_id` AND `props._mc_id`) + Wave 10 DSL builders
+        b_dsl = (
+            CircuitBuilder("wave10_dsl_all", version="java_1_21_4")
+            .floor(0, 0, 12, 4)
+            .blast_furnace(0, 1, 0, facing="south", lit=True)
+            .smoker(1, 1, 0, facing="east")
+            .shulker_box(2, 1, 0, color="magenta", facing="up", items=[{"slot": 0, "item": "diamond", "count": 4}])
+            .cauldron(3, 1, 0, contents="lava")
+            .cauldron(4, 1, 0, level=2, contents="powder_snow")
+            .trapdoor(5, 1, 0, open=True, facing="west", half="top", wood="spruce")
+            .door(6, 1, 0, material="dark_oak", facing="north", half="lower")
+            .door(6, 2, 0, material="dark_oak", facing="north", half="upper")
+            .fence_gate(7, 1, 0, material="birch", facing="east")
+            .double_chest(8, 1, 0, facing="north", trapped=True, items={0: ("diamond", 5), 27: ("emerald", 7)})
+            .bed(0, 1, 2, color="cyan", facing="east")
+            .brewing_stand(
+                3, 1, 2,
+                items=[
+                    {"slot": 0, "item": "potion", "count": 1},
+                    {"slot": 2, "item": "potion", "count": 1},
+                    {"slot": 3, "item": "nether_wart", "count": 4},
+                    {"slot": 4, "item": "blaze_powder", "count": 2},
+                ],
+                brew_time=240,
+                fuel=18,
+            )
+            .chiseled_bookshelf(
+                4, 1, 2,
+                facing="south",
+                items=[{"slot": 0, "item": "book", "count": 1}, {"slot": 4, "item": "enchanted_book", "count": 1}],
+                last_interacted_slot=4,
+            )
+            .sign(5, 1, 2, text=["RSEngineMC", "Wave 10"], back_text=["Back Line"], wood="cherry", wall=True, facing="west", waxed=True)
+            .carpet(6, 1, 2, color="lime")
+            .stained_glass(7, 1, 2, color="light_blue")
+            .stained_glass(8, 1, 2, color="purple", pane=True)
+            .enderman((0.5, 2.0, 3.5))
+            .endermite((1.5, 2.0, 3.5))
+            .creeper((2.5, 2.0, 3.5))
+            .iron_golem((3.5, 2.0, 3.5))
+            .villager((4.5, 2.0, 3.5))
+            .zombie((5.5, 2.0, 3.5))
+            .skeleton((6.5, 2.0, 3.5))
+            .piglin((7.5, 2.0, 3.5))
+            .ghast((8.5, 2.0, 3.5))
+            .warden((9.5, 2.0, 3.5))
+            .frog((10.5, 2.0, 3.5))
+            .bee((11.5, 2.0, 3.5))
+            .bogged((0.5, 2.0, 4.5))
+            .creaking((1.5, 2.0, 4.5))
+        )
+        c_dsl = b_dsl.to_dict()
+        bm = {tuple(b["pos"]): b for b in c_dsl["blocks"]}
+        im = {tuple(iv["pos"]): iv for iv in c_dsl["inventories"]}
+
+        # Verify BOTH `_mc_id` AND `props._mc_id` on every specialized block, and NEVER leaked into blockstate strings!
+        for pos_check, exp_mc in (
+            ((0, 1, 0), "blast_furnace"),
+            ((1, 1, 0), "smoker"),
+            ((2, 1, 0), "magenta_shulker_box"),
+            ((3, 1, 0), "lava_cauldron"),
+            ((4, 1, 0), "powder_snow_cauldron"),
+            ((5, 1, 0), "spruce_trapdoor"),
+            ((6, 1, 0), "dark_oak_door"),
+            ((7, 1, 0), "birch_fence_gate"),
+            ((8, 1, 0), "trapped_chest"),
+            ((9, 1, 0), "trapped_chest"),
+            ((0, 1, 2), "cyan_bed"),
+            ((1, 1, 2), "cyan_bed"),
+            ((3, 1, 2), "brewing_stand"),
+            ((4, 1, 2), "chiseled_bookshelf"),
+            ((5, 1, 2), "cherry_wall_sign"),
+        ):
+            blk_c = bm[pos_check]
+            self.assertEqual(blk_c["_mc_id"], exp_mc, pos_check)
+            self.assertEqual(blk_c["props"]["_mc_id"], exp_mc, pos_check)
+            bs_str = to_minecraft_blockstate(blk_c)
+            self.assertTrue(bs_str.startswith(f"minecraft:{exp_mc}"), (pos_check, bs_str))
+            self.assertNotIn("_mc_id", bs_str, (pos_check, bs_str))
+
+        # Verify double_chest paired halves & split 54-slot inventory + bed foot/head + 14 mob helpers
+        self.assertEqual(bm[(8, 1, 0)]["props"]["type"], "left")
+        self.assertEqual(bm[(9, 1, 0)]["props"]["type"], "right")
+        self.assertEqual(im[(8, 1, 0)]["slots"][0]["item"], "diamond")
+        self.assertEqual(im[(9, 1, 0)]["slots"][0]["item"], "emerald")
+        self.assertEqual(bm[(0, 1, 2)]["props"]["part"], "foot")
+        self.assertEqual(bm[(1, 1, 2)]["props"]["part"], "head")
+        self.assertEqual(bm[(3, 1, 2)]["props"]["has_bottle_0"], "true")
+        self.assertEqual(bm[(3, 1, 2)]["props"]["has_bottle_1"], "false")
+        self.assertEqual(bm[(3, 1, 2)]["props"]["has_bottle_2"], "true")
+        self.assertEqual(bm[(4, 1, 2)]["props"]["slot_0_occupied"], "true")
+        self.assertEqual(bm[(4, 1, 2)]["props"]["slot_1_occupied"], "false")
+        self.assertEqual(bm[(4, 1, 2)]["props"]["slot_4_occupied"], "true")
+        self.assertEqual(bm[(6, 1, 2)]["type"], "lime_carpet")
+        self.assertEqual(bm[(7, 1, 2)]["type"], "light_blue_stained_glass")
+        self.assertEqual(bm[(8, 1, 2)]["type"], "purple_stained_glass_pane")
+        mob_names = {e["mob"] for e in c_dsl["entities"] if e.get("type") == "mob"}
+        self.assertEqual(
+            mob_names,
+            {"enderman", "endermite", "creeper", "iron_golem", "villager", "zombie", "skeleton", "piglin", "ghast", "warden", "frog", "bee", "bogged", "creaking"},
+        )
+
+        # Also check from_minecraft_blockstate sets props._mc_id cleanly
+        bf_parsed = from_minecraft_blockstate("minecraft:blast_furnace", {"facing": "south", "lit": "true"})
+        self.assertEqual(bf_parsed["props"]["_mc_id"], "blast_furnace")
+        sh_parsed = from_minecraft_blockstate("minecraft:red_shulker_box", {"facing": "up"})
+        self.assertEqual(sh_parsed["props"]["_mc_id"], "red_shulker_box")
+        lc_parsed = from_minecraft_blockstate("minecraft:lava_cauldron", {})
+        self.assertEqual(lc_parsed["props"]["_mc_id"], "lava_cauldron")
+
+        # 2. Nested Shulker Box contents + custom_name round-trip on Template #66 (shulker_box_unloader_1wide)
+        #    across .litematic, .schem v3, and .nbt!
+        tpl66 = self.engine.get_template("shulker_box_unloader_1wide")
+        # Enrich dispenser slot 0 shulker_box with nested emerald+named filler contents (matching library.rs #66 + ImpulseSV filler)
+        for inv in tpl66.get("inventories") or []:
+            if inv["pos"] == [2, 3, 1]:
+                inv["slots"][0]["contents"] = [
+                    {"slot": 0, "item": "emerald", "count": 3, "max_stack": 64},
+                    {"slot": 1, "item": "stick", "count": 1, "max_stack": 64, "custom_name": "ImpulseSV_Filler"},
+                ]
+                inv["slots"][0]["custom_name"] = "Bulk_Emerald_Box"
+
+        with tempfile.TemporaryDirectory() as td:
+            p66_lite = Path(td) / "tpl66.litematic"
+            p66_v3 = Path(td) / "tpl66_v3.schem"
+            p66_nbt = Path(td) / "tpl66.nbt"
+            save_litematic(tpl66, p66_lite)
+            export_sponge_schem(tpl66, p66_v3, version=3)
+            save_structure_nbt(tpl66, p66_nbt)
+
+            # Inspect raw NBT to verify 1.21.4 components["minecraft:container"] & components["minecraft:custom_name"]
+            _, raw_v3_66 = read_nbt_bytes(p66_v3.read_bytes())
+            bes_66 = raw_v3_66["Schematic"]["Blocks"]["BlockEntities"]
+            disp_be = [be for be in bes_66 if be["Id"] == "minecraft:dispenser"][0]
+            disp_item0 = disp_be["Data"]["Items"][0]
+            self.assertIn("components", disp_item0)
+            self.assertIn("minecraft:container", disp_item0["components"])
+            self.assertIn("minecraft:custom_name", disp_item0["components"])
+
+            for fmt_lbl, rel66 in (
+                ("litematic", load_litematic(p66_lite)),
+                ("schem_v3", load_schem(p66_v3)),
+                ("structure_nbt", load_structure_nbt(p66_nbt)),
+            ):
+                disp_invs = [
+                    iv for iv in rel66.get("inventories", [])
+                    if iv.get("slots") and iv["slots"][0]["item"] == "shulker_box"
+                ]
+                self.assertEqual(len(disp_invs), 1, fmt_lbl)
+                sh_slot = disp_invs[0]["slots"][0]
+                self.assertEqual(sh_slot.get("custom_name"), "Bulk_Emerald_Box", fmt_lbl)
+                self.assertEqual(len(sh_slot.get("contents", [])), 2, fmt_lbl)
+                self.assertEqual(sh_slot["contents"][0]["item"], "emerald", fmt_lbl)
+                self.assertEqual(sh_slot["contents"][0]["count"], 3, fmt_lbl)
+                self.assertEqual(sh_slot["contents"][1]["item"], "stick", fmt_lbl)
+                self.assertEqual(sh_slot["contents"][1]["custom_name"], "ImpulseSV_Filler", fmt_lbl)
+
+            # Also verify legacy pre-1.20.5 tag.BlockEntityTag.Items & tag.display.Name import!
+            legacy_te = {
+                "id": "minecraft:chest",
+                "Items": [
+                    {
+                        "Slot": 0,
+                        "id": "minecraft:red_shulker_box",
+                        "Count": 1,
+                        "tag": {
+                            "display": {"Name": '{"text":"LegacyBox"}'},
+                            "BlockEntityTag": {
+                                "Items": [
+                                    {"Slot": 2, "id": "minecraft:gold_ingot", "Count": 12},
+                                ]
+                            },
+                        },
+                    }
+                ],
+            }
+            leg_inv = _extract_inventory_from_nbt(legacy_te, {"type": "container", "kind": "chest"})
+            self.assertIsNotNone(leg_inv)
+            self.assertEqual(leg_inv["slots"][0]["custom_name"], "LegacyBox")
+            self.assertEqual(leg_inv["slots"][0]["contents"][0]["slot"], 2)
+            self.assertEqual(leg_inv["slots"][0]["contents"][0]["item"], "gold_ingot")
+            self.assertEqual(leg_inv["slots"][0]["contents"][0]["count"], 12)
+
+            # 3. Brewing Stand, Sign, Hanging Sign, Jukebox, Decorated Pot, Beehive & Chiseled Bookshelf round-trip!
+            be_rich = {
+                "name": "wave10_block_entities",
+                "version": "java_1_21_4",
+                "blocks": [
+                    {"pos": [0, 0, 0], "type": "smooth_stone"},
+                    {"pos": [1, 0, 0], "type": "smooth_stone"},
+                    {"pos": [2, 0, 0], "type": "smooth_stone"},
+                    {"pos": [3, 0, 0], "type": "smooth_stone"},
+                    {"pos": [4, 0, 0], "type": "smooth_stone"},
+                    {"pos": [5, 0, 0], "type": "smooth_stone"},
+                    {"pos": [6, 0, 0], "type": "smooth_stone"},
+                    # Brewing Stand with stale has_bottle props that MUST auto-sync from slots 0 & 2 on export/import!
+                    {"pos": [0, 1, 0], "type": "brewing_stand", "brew_time": 180, "fuel": 15, "props": {"has_bottle_0": "false", "has_bottle_1": "false", "has_bottle_2": "false"}},
+                    # Standing Sign with front + back + waxed
+                    {"pos": [1, 1, 0], "type": "oak_sign", "props": {"rotation": "4"}, "sign_text": {"front": ["Hello", "Redstone", "", ""], "back": ["Back1", "", "", ""], "waxed": True}},
+                    # Hanging Sign
+                    {"pos": [2, 1, 0], "type": "spruce_hanging_sign", "props": {"rotation": "0"}, "sign_text": {"front": ["Hang", "Sign", "", ""]}},
+                    # Jukebox with RecordItem
+                    {"pos": [3, 1, 0], "type": "jukebox", "record_item": {"item": "music_disc_pigstep", "count": 1}, "ticks_since_song_started": 420},
+                    # Decorated Pot with item + sherds
+                    {"pos": [4, 1, 0], "type": "decorated_pot", "props": {"facing": "north", "cracked": "false"}, "sherds": ["angler_pottery_sherd", "brick", "heart_pottery_sherd", "brick"]},
+                    # Beehive with bees + honey_level=4
+                    {"pos": [5, 1, 0], "type": "beehive", "props": {"facing": "south", "honey_level": "4"}, "honey_level": 4, "bees": [{"entity_data": {"id": "minecraft:bee", "HasNectar": True}, "min_ticks_in_hive": 600, "ticks_in_hive": 120}]},
+                    # Chiseled Bookshelf with last_interacted_slot=3 + auto-synced slot_0..5_occupied
+                    {"pos": [6, 1, 0], "type": "chiseled_bookshelf", "props": {"facing": "west"}, "last_interacted_slot": 3},
+                ],
+                "inventories": [
+                    {"pos": [0, 1, 0], "size": 5, "slots": [{"slot": 0, "item": "potion", "count": 1}, {"slot": 2, "item": "potion", "count": 1}, {"slot": 3, "item": "glowstone_dust", "count": 5}]},
+                    {"pos": [4, 1, 0], "size": 1, "slots": [{"slot": 0, "item": "diamond", "count": 16}]},
+                    {"pos": [6, 1, 0], "size": 6, "slots": [{"slot": 1, "item": "book", "count": 1}, {"slot": 3, "item": "written_book", "count": 1}]},
+                ],
+                "inputs": [],
+                "outputs": [],
+            }
+            be_lite = Path(td) / "be10.litematic"
+            be_v3 = Path(td) / "be10_v3.schem"
+            be_nbt = Path(td) / "be10.nbt"
+            save_litematic(be_rich, be_lite)
+            export_sponge_schem(be_rich, be_v3, version=3)
+            save_structure_nbt(be_rich, be_nbt)
+
+            for fmt_lbl, rel_be in (
+                ("litematic", load_litematic(be_lite)),
+                ("schem_v3", load_schem(be_v3)),
+                ("structure_nbt", load_structure_nbt(be_nbt)),
+            ):
+                rbm = {tuple(b["pos"]): b for b in rel_be["blocks"]}
+                rim = {tuple(iv["pos"]): iv for iv in rel_be.get("inventories", [])}
+                # Brewing Stand
+                bs_b = rbm[(0, 1, 0)]
+                self.assertEqual(bs_b["brew_time"], 180, fmt_lbl)
+                self.assertEqual(bs_b["fuel"], 15, fmt_lbl)
+                self.assertEqual(bs_b["props"]["has_bottle_0"], "true", fmt_lbl)
+                self.assertEqual(bs_b["props"]["has_bottle_1"], "false", fmt_lbl)
+                self.assertEqual(bs_b["props"]["has_bottle_2"], "true", fmt_lbl)
+                self.assertEqual(len(rim[(0, 1, 0)]["slots"]), 3, fmt_lbl)
+                # Sign & Hanging Sign
+                self.assertEqual(rbm[(1, 1, 0)]["sign_text"]["front"][:2], ["Hello", "Redstone"], fmt_lbl)
+                self.assertEqual(rbm[(1, 1, 0)]["sign_text"]["back"][0], "Back1", fmt_lbl)
+                self.assertTrue(rbm[(1, 1, 0)]["sign_text"]["waxed"], fmt_lbl)
+                self.assertEqual(rbm[(2, 1, 0)]["sign_text"]["front"][:2], ["Hang", "Sign"], fmt_lbl)
+                # Jukebox
+                self.assertEqual(rbm[(3, 1, 0)]["record_item"]["item"], "music_disc_pigstep", fmt_lbl)
+                self.assertEqual(rbm[(3, 1, 0)]["props"]["has_record"], "true", fmt_lbl)
+                self.assertEqual(rbm[(3, 1, 0)]["ticks_since_song_started"], 420, fmt_lbl)
+                # Decorated Pot
+                self.assertEqual(rbm[(4, 1, 0)]["sherds"], ["angler_pottery_sherd", "brick", "heart_pottery_sherd", "brick"], fmt_lbl)
+                self.assertEqual(rim[(4, 1, 0)]["slots"][0]["item"], "diamond", fmt_lbl)
+                self.assertEqual(rim[(4, 1, 0)]["slots"][0]["count"], 16, fmt_lbl)
+                # Beehive
+                self.assertEqual(rbm[(5, 1, 0)]["honey_level"], 4, fmt_lbl)
+                self.assertEqual(len(rbm[(5, 1, 0)]["bees"]), 1, fmt_lbl)
+                self.assertEqual(rbm[(5, 1, 0)]["bees"][0]["ticks_in_hive"], 120, fmt_lbl)
+                # Chiseled Bookshelf
+                self.assertEqual(rbm[(6, 1, 0)]["last_interacted_slot"], 3, fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["props"]["slot_0_occupied"], "false", fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["props"]["slot_1_occupied"], "true", fmt_lbl)
+                self.assertEqual(rbm[(6, 1, 0)]["props"]["slot_3_occupied"], "true", fmt_lbl)
+
+            # Legacy pre-1.20 sign Text1..4 import check
+            leg_sign_blk: dict = {"type": "oak_sign", "props": {"rotation": "0"}}
+            _extract_inventory_from_nbt({"Text1": '{"text":"Legacy"}', "Text2": '{"text":"Sign"}'}, leg_sign_blk)
+            self.assertEqual(leg_sign_blk["sign_text"]["front"][:2], ["Legacy", "Sign"])
+
+            # 4. Sponge .schem v3 Entity `Offset` normalization (offset-shifted world coords stay in schematic bounds!)
+            off_schem_p = Path(td) / "offset_entities_v3.schem"
+            raw_off_v3 = {
+                "Schematic": {
+                    "Version": nbt_int(3),
+                    "DataVersion": nbt_int(4189),
+                    "Width": nbt_short(4),
+                    "Height": nbt_short(3),
+                    "Length": nbt_short(4),
+                    "Offset": nbt_int_array([100, 64, -50]),
+                    "Blocks": {
+                        "Palette": {"minecraft:air": nbt_int(0), "minecraft:stone": nbt_int(1)},
+                        "Data": nbt_byte_array(bytes([1] * (4 * 3 * 4))),
+                        "BlockEntities": nbt_list(TAG_COMPOUND, []),
+                    },
+                    "Entities": nbt_list(
+                        TAG_COMPOUND,
+                        [
+                            {
+                                "Id": nbt_str("minecraft:minecart"),
+                                "Pos": nbt_list(6, [nbt_double(102.5), nbt_double(65.1), nbt_double(-48.5)]),
+                                "Data": {
+                                    "id": nbt_str("minecraft:minecart"),
+                                    "Pos": nbt_list(6, [nbt_double(102.5), nbt_double(65.1), nbt_double(-48.5)]),
+                                    "Motion": nbt_list(6, [nbt_double(0.0), nbt_double(0.0), nbt_double(0.0)]),
+                                    "Rotation": nbt_list(5, [nbt_float(0.0), nbt_float(0.0)]),
+                                },
+                            }
+                        ],
+                    ),
+                    "Metadata": {"Name": nbt_str("offset_ent_test")},
+                }
+            }
+            off_schem_p.write_bytes(write_nbt_bytes("", raw_off_v3, compress=True))
+            loaded_off = load_schem(off_schem_p)
+            self.assertEqual(len(loaded_off["entities"]), 1)
+            epos = loaded_off["entities"][0]["pos"]
+            self.assertAlmostEqual(epos[0], 2.5, places=4)
+            self.assertAlmostEqual(epos[1], 1.1, places=4)
+            self.assertAlmostEqual(epos[2], 1.5, places=4)
+
+        # 5. studio_url() raw-deflate round-trip & template URL + MCP rs.io.studio_url
+        xor = self.engine.get_template("xor_gate")
+        url_inline = studio_url(xor, version="java_1_21_4")
+        self.assertTrue(url_inline.startswith("https://jackulau.github.io/rsenginemc/#c="))
+        token = url_inline.split("#c=", 1)[1]
+        self.assertNotIn("=", token)
+        # Raw-deflate decode directly via stdlib zlib(-15) matching studio/app.js DecompressionStream('deflate-raw')!
+        pad = "=" * ((4 - len(token) % 4) % 4)
+        decoded_raw = json.loads(zlib.decompress(base64.urlsafe_b64decode(token + pad), -15).decode("utf-8"))
+        self.assertEqual(decoded_raw["v"], "java_1_21_4")
+        self.assertEqual(decoded_raw["c"], xor)
+        self.assertEqual(decode_studio_url(url_inline)["circuit"], xor)
+
+        url_tpl = studio_url(template="xor_gate", version="java_26_1")
+        self.assertEqual(url_tpl, "https://jackulau.github.io/rsenginemc/?tpl=xor_gate&v=java_26_1")
+        self.assertEqual(decode_studio_url(url_tpl)["template"], "xor_gate")
+        self.assertEqual(decode_studio_url(url_tpl)["version"], "java_26_1")
+
+        # 6. circuit_bom(), compose_circuits(), tile_circuit(), CircuitBuilder.merge(), render_diff_svg(), Slime Chunks
+        bom_rep = circuit_bom(c_dsl, by_layer=True)
+        self.assertGreater(bom_rep["total_blocks"], 50)
+        self.assertGreaterEqual(bom_rep["shulker_boxes"], 1)
+        self.assertIn("layers", bom_rep)
+        self.assertGreaterEqual(len(bom_rep["layers"]), 2)
+        self.assertIn("| Block | Count | Stack Size | Stacks |", bom_rep["markdown"])
+        bom_by_item = {r["item"]: r for r in bom_rep["items"]}
+        # 2-block bed & 2-tall door each count as 1 survival item, stack sizes 1 / 16 / 64 respected!
+        self.assertEqual(bom_by_item["cyan_bed"]["count"], 1)
+        self.assertEqual(bom_by_item["cyan_bed"]["max_stack"], 1)
+        self.assertEqual(bom_by_item["dark_oak_door"]["count"], 1)
+        self.assertEqual(bom_by_item["cherry_sign"]["max_stack"], 16)
+        self.assertEqual(bom_by_item["magenta_shulker_box"]["max_stack"], 1)
+        self.assertGreater(bom_rep["total_container_items"], 0)
+
+        # Compose & tile & CircuitBuilder.merge (disambiguating duplicate ports _1, _2)
+        composed = compose_circuits(xor, xor, offset=(12, 0, 0), name="dual_xor")
+        in_names_c = [p["name"] for p in composed["inputs"]]
+        out_names_c = [p["name"] for p in composed["outputs"]]
+        self.assertEqual(in_names_c, ["A", "B", "A_1", "B_1"])
+        self.assertEqual(out_names_c, ["Y", "Y_1"])
+        self.assertEqual(len(composed["blocks"]), len(xor["blocks"]) * 2)
+
+        not1 = self.engine.get_template("tileable_1wide_not")
+        tiled3 = tile_circuit(not1, count=3, stride=(0, 0, 1))
+        self.assertEqual(len(tiled3["blocks"]), len(not1["blocks"]) * 3)
+        self.assertEqual([p["name"] for p in tiled3["outputs"]], ["Y", "Y_1", "Y_2"])
+
+        merged_b = CircuitBuilder.from_dict(not1).merge(not1, offset=(0, 0, 2)).to_dict()
+        self.assertEqual(len(merged_b["blocks"]), len(not1["blocks"]) * 2)
+        self.assertEqual([p["name"] for p in merged_b["outputs"]], ["Y", "Y_1"])
+
+        # Slime chunk exact Java LCG & Bedrock MT19937 parity
+        self.assertTrue(is_slime_chunk(0, 0, 7, version="java_1_21_4"))
+        self.assertFalse(is_slime_chunk(0, 0, 0, version="java_1_21_4"))
+        seeds5 = find_slime_seeds(0, 0, start_seed=0, count=5, version="java_1_21_4")
+        self.assertEqual(len(seeds5), 5)
+        self.assertEqual(seeds5[0], 7)
+        self.assertTrue(all(is_slime_chunk(0, 0, s, version="java_1_21_4") for s in seeds5))
+        # Bedrock MT19937 is seed-independent: (3, 0) is a known Bedrock slime chunk, (0, 0) is not
+        self.assertTrue(is_slime_chunk(3, 0, 0, version="bedrock_1_21"))
+        self.assertTrue(is_slime_chunk(3, 0, 999999, version="bedrock_1_21"))
+        self.assertFalse(is_slime_chunk(0, 0, 7, version="bedrock_1_21"))
+        self.assertEqual(find_slime_seeds(0, 0, start_seed=0, count=3, version="bedrock_1_21"), [])
+
+        # 7. Visualizer P2: 16-dye SVG & HTML colors, rotated N/E/S/W compass rose, layer_min_y slice, and diff_svg!
+        dye_c = (
+            CircuitBuilder("dye_and_slice_test")
+            .block(0, 0, 0, "red_wool")
+            .block(1, 0, 0, "blue_wool")
+            .block(2, 0, 0, "yellow_concrete")
+            .block(3, 0, 0, "cyan_stained_glass")
+            .block(4, 0, 0, "lime_carpet")
+            .shulker_box(5, 0, 0, color="magenta")
+            .block(0, 1, 0, "orange_terracotta")
+            .block(0, 2, 0, "green_wool")
+            .to_dict()
+        )
+        svg_dye = render_isometric_svg(dye_c, rotation=1)
+        ET.fromstring(svg_dye)
+        # Distinct colors for red vs blue wool, translucent rgba for cyan stained glass, and compass rose!
+        self.assertIn("rgba(", svg_dye)
+        self.assertIn('class="compass"', svg_dye)
+        for cardinal in (">N<", ">E<", ">S<", ">W<"):
+            self.assertIn(cardinal, svg_dye)
+        # Top projection also gets compass rose
+        svg_top = render_isometric_svg(dye_c, projection="top")
+        ET.fromstring(svg_top)
+        self.assertIn('class="compass"', svg_top)
+        # Single-layer Y=1 slice using layer_min_y=1, layer_max_y=1 isolates ONLY the 1 block at Y=1!
+        svg_slice_y1 = render_isometric_svg(dye_c, layer_min_y=1, layer_max_y=1)
+        ET.fromstring(svg_slice_y1)
+        self.assertIn("1 blocks", svg_slice_y1)
+        self.assertIn("Y=1", svg_slice_y1)
+        # HTML viewer embeds 16-dye DYE_HEX table
+        html_dye = render_html_viewer(dye_c)
+        self.assertIn("DYE_HEX", html_dye)
+        self.assertIn("light_blue", html_dye)
+
+        # render_diff_svg: added (green), removed (translucent red ghost), modified (amber)
+        diff_b = CircuitBuilder.from_dict(dye_c).air(1, 0, 0).block(0, 0, 0, "green_wool").block(6, 0, 0, "gold_block").to_dict()
+        dsvg = render_diff_svg(dye_c, diff_b)
+        ET.fromstring(dsvg)
+        self.assertIn("+1 added | -1 removed | ~1 modified", dsvg)
+        self.assertIn('class="dadd"', dsvg)
+        self.assertIn('class="drem"', dsvg)
+        self.assertIn('class="dmod"', dsvg)
+        self.assertIn('class="compass"', dsvg)
+
+        # 8. MCP Wave 10: rs.io.studio_url, rs.circuit.{bom,compose,tile}, rs.viz.diff_svg, rs.world.{is_slime_chunk,find_slime_seeds},
+        #    consistent _validate_version_id across all methods, and 36 mob count!
+        srv = RedstoneMcpServer(mode="code", engine=self.engine)
+        try:
+            srv.circuits["w10_xor"] = xor
+            srv.circuits["w10_not"] = not1
+            srv.circuits["w10_dye_a"] = dye_c
+            srv.circuits["w10_dye_b"] = diff_b
+
+            # Check stale "33 supported mobs" updated to 36
+            ent_res = json.loads(srv.read_resource("rsenginemc://mechanics/entities")["contents"][0]["text"])
+            self.assertEqual(ent_res["mob_count"], 36)
+            self.assertEqual(len(ent_res["mobs_36"]), 36)
+
+            exec_w10 = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 401,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "u = rs.io.studio_url('w10_xor', version='java_1_21_4')\n"
+                                "ut = rs.io.studio_url('xor_gate', version='java_26_1')\n"
+                                "bom = rs.circuit.bom('w10_xor', by_layer=True)\n"
+                                "comp = rs.circuit.compose('w10_xor', 'w10_xor', offset=(12, 0, 0), save_as='w10_dual')\n"
+                                "tiled = rs.circuit.tile('w10_not', count=3, stride=(0, 0, 1), save_as='w10_not3')\n"
+                                "dsvg = rs.viz.diff_svg('w10_dye_a', 'w10_dye_b', attach=True)\n"
+                                "sl7 = rs.world.is_slime_chunk(0, 0, 7)\n"
+                                "sl0 = rs.world.is_slime_chunk(0, 0, 0)\n"
+                                "s5 = rs.world.find_slime_seeds(0, 0, 0, 5)\n"
+                                "result = {\n"
+                                "    'u': u, 'ut': ut, 'bom_blocks': bom['total_blocks'], 'bom_shulkers': bom['shulker_boxes'],\n"
+                                "    'comp_outs': comp['ports']['outputs'], 'tile_outs': tiled['ports']['outputs'],\n"
+                                "    'diff_counts': dsvg['counts'], 'diff_attached': dsvg['image_attached'],\n"
+                                "    'sl7': sl7, 'sl0': sl0, 's5': s5,\n"
+                                "}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(exec_w10["result"]["isError"], exec_w10)
+            r10 = exec_w10["result"]["structuredContent"]["result"]
+            self.assertEqual(decode_studio_url(r10["u"])["circuit"], xor)
+            self.assertIn("?tpl=xor_gate&v=java_26_1", r10["ut"])
+            self.assertGreater(r10["bom_blocks"], 0)
+            self.assertGreaterEqual(r10["bom_shulkers"], 1)
+            self.assertEqual(r10["comp_outs"], ["Y", "Y_1"])
+            self.assertEqual(r10["tile_outs"], ["Y", "Y_1", "Y_2"])
+            self.assertEqual(r10["diff_counts"]["added"], 1)
+            self.assertEqual(r10["diff_counts"]["removed"], 1)
+            self.assertEqual(r10["diff_counts"]["modified"], 1)
+            self.assertTrue(r10["diff_attached"])
+            self.assertTrue(r10["sl7"])
+            self.assertFalse(r10["sl0"])
+            self.assertEqual(r10["s5"][0], 7)
+            img_blocks = [b for b in exec_w10["result"]["content"] if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            ET.fromstring(base64.b64decode(img_blocks[0]["data"]).decode("utf-8"))
+
+            # Verify consistent _validate_version_id rejection across ALL newly routed methods!
+            bad_ver = "java_1_21_99"
+            for label_m, fn_call in (
+                ("verify.hazards", lambda: srv._rs_api.verify.hazards("w10_xor", version=bad_ver)),
+                ("verify.tileable", lambda: srv._rs_api.verify.tileable("w10_not", version=bad_ver)),
+                ("verify.cross_version", lambda: srv._rs_api.verify.cross_version("w10_xor", "Y = A ^ B", versions=[bad_ver])),
+                ("verify.trials", lambda: srv._rs_api.verify.trials("w10_xor", [], version=bad_ver)),
+                ("verify.fsm", lambda: srv._rs_api.verify.fsm("w10_xor", {}, version=bad_ver)),
+                ("verify.temporal", lambda: srv._rs_api.verify.temporal("w10_xor", [], 4, [], version=bad_ver)),
+                ("trials.run", lambda: srv._rs_api.trials.run("w10_xor", [], version=bad_ver)),
+                ("trials.sweep_seeds", lambda: srv._rs_api.trials.sweep_seeds("w10_xor", {"name": "t"}, [0], version=bad_ver)),
+                ("optimize.hill_climb", lambda: srv._rs_api.optimize.hill_climb("w10_xor", "Y = A ^ B", steps=1, version=bad_ver)),
+                ("jit.benchmark", lambda: srv._rs_api.jit.benchmark("w10_xor", ticks=10, version=bad_ver)),
+                ("timeline.causal_backtrace", lambda: srv._rs_api.timeline.causal_backtrace("w10_xor", (0, 1, 0), version=bad_ver)),
+                ("timeline.waveform", lambda: srv._rs_api.timeline.waveform("w10_xor", ticks=4, version=bad_ver)),
+            ):
+                with self.assertRaises(ValueError, msg=label_m) as ctx_v:
+                    fn_call()
+                self.assertIn("Invalid version", str(ctx_v.exception), label_m)
+                self.assertIn("java_1_21_4", str(ctx_v.exception), label_m)
+        finally:
+            srv.close()
+
+        # 9. CLI Wave 10 subcommands: bom, share-url, convert, world-logic --world-seed 7, simulate --out-schem --environment
+        def _run_cli(argv: list[str]) -> str:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rs_cli.main(argv)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            bom_json = json.loads(_run_cli(["bom", "xor_gate", "--by-layer", "--json"]))
+            self.assertGreater(bom_json["total_blocks"], 0)
+            self.assertIn("layers", bom_json)
+            bom_md = _run_cli(["bom", "xor_gate", "--markdown"])
+            self.assertIn("| Block | Count | Stack Size | Stacks |", bom_md)
+
+            share_tpl = _run_cli(["share-url", "xor_gate", "--version", "java_1_21_4"]).strip()
+            self.assertEqual(share_tpl, "https://jackulau.github.io/rsenginemc/?tpl=xor_gate&v=java_1_21_4")
+            share_inline = _run_cli(["share-url", "xor_gate", "--inline", "--version", "java_1_21_4"]).strip()
+            self.assertEqual(decode_studio_url(share_inline)["circuit"]["name"], "xor_gate")
+
+            conv_lite = str(Path(td) / "conv.litematic")
+            conv_schem = str(Path(td) / "conv_v3.schem")
+            conv_nbt = str(Path(td) / "conv.nbt")
+            c1 = json.loads(_run_cli(["convert", "xor_gate", conv_lite, "--json"]))
+            self.assertEqual(c1["format"], "litematic")
+            c2 = json.loads(_run_cli(["convert", conv_lite, conv_schem, "--schem-version", "3", "--json"]))
+            self.assertEqual(c2["format"], "schem_v3")
+            c3 = json.loads(_run_cli(["convert", conv_schem, conv_nbt, "--json"]))
+            self.assertEqual(c3["format"], "structure_nbt")
+            self.assertEqual(len(load_structure_nbt(conv_nbt)["blocks"]), len(xor["blocks"]))
+
+            # world-logic --world-seed 7 (slime chunk at chunk (0,0)!) vs --world-seed 0 (not slime chunk!)
+            slime_pad = Path(td) / "slime_pad.json"
+            slime_c = (
+                CircuitBuilder("slime_pad_w10")
+                .fill_box((0, 0, 0), (4, 0, 4), "stone")
+                .to_dict()
+            )
+            slime_pad.write_text(json.dumps(slime_c), encoding="utf-8")
+            wl_seed7 = json.loads(_run_cli(["world-logic", str(slime_pad), "--world-seed", "7", "--json"]))
+            wl_seed0 = json.loads(_run_cli(["world-logic", str(slime_pad), "--world-seed", "0", "--json"]))
+            self.assertEqual(wl_seed7["env"]["world_seed"], 7)
+            self.assertEqual(wl_seed0["env"]["world_seed"], 0)
+            slime_cells_7 = [cell for cell in wl_seed7["spawn_cells"] if "slime" in [s.lower() for s in (cell.get("spawn_classes") or [])]]
+            slime_cells_0 = [cell for cell in wl_seed0["spawn_cells"] if "slime" in [s.lower() for s in (cell.get("spawn_classes") or [])]]
+            self.assertGreater(len(slime_cells_7), 0)
+            self.assertEqual(len(slime_cells_0), 0)
+
+            # simulate --out-schem & --environment
+            sim_schem = str(Path(td) / "sim_out.schem")
+            sim_cli = json.loads(
+                _run_cli([
+                    "simulate", "xor_gate", "--ticks", "12",
+                    "--input", "A=1",
+                    "--environment", json.dumps({"time_of_day": 18000, "weather": "clear"}),
+                    "--out-schem", sim_schem,
+                    "--json",
+                ])
+            )
+            self.assertEqual(sim_cli["outputs"]["Y"], 1)
+            self.assertTrue(Path(sim_schem).exists())
+            self.assertEqual(len(load_schem(sim_schem)["blocks"]), len(xor["blocks"]))
 
 
 if __name__ == "__main__":

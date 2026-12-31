@@ -110,6 +110,12 @@ pub const FC_BIT_BUBBLE_DOWN: u64 = 1u64 << 32;
 pub const FC_BIT_SUFFOCATING: u64 = 1u64 << 33;
 pub const FC_BIT_HAZARD: u64 = 1u64 << 34;
 pub const FC_BIT_STURDY_TOP: u64 = 1u64 << 35;
+pub const FC_BIT_PISTON_MOVABLE: u64 = 1u64 << 36;
+pub const FC_BIT_PISTON_BREAKS: u64 = 1u64 << 37;
+pub const FC_BIT_PISTON_PULLABLE: u64 = 1u64 << 38;
+pub const FC_BIT_SLIME_STICKY: u64 = 1u64 << 39;
+pub const FC_BIT_HONEY_STICKY: u64 = 1u64 << 40;
+pub const FC_BIT_DEPENDENT: u64 = 1u64 << 41;
 pub const FC_ENV_CHECK_MASK: u64 = FC_BIT_SLIME
     | FC_BIT_WATER
     | FC_BIT_LAVA
@@ -176,6 +182,8 @@ pub fn is_reactive_target_block(b: &Block) -> bool {
                 || id == "scaffolding"
                 || id == "bell"
                 || id == "crafter"
+                || id == "tnt"
+                || id == "redstone_lamp"
         }
         _ => false,
     }
@@ -202,11 +210,21 @@ impl FastCell {
 
     #[inline(always)]
     pub const fn dust(power: u8, dot: bool) -> Self {
-        Self::pack(FC_DUST, 0, power & 15, if dot { FC_BIT_B0 } else { 0 }, 0, 0)
+        Self::pack(
+            FC_DUST,
+            0,
+            power & 15,
+            if dot { FC_BIT_B0 } else { 0 },
+            0,
+            FC_BIT_PISTON_MOVABLE | FC_BIT_PISTON_BREAKS | FC_BIT_DEPENDENT,
+        )
     }
 
     #[inline]
     pub fn from_block(blk: &Block, rules: VersionRules) -> Self {
+        if matches!(blk, Block::Air) {
+            return Self::AIR;
+        }
         let mut flags = 0u64;
         if blk.is_conductor_in(rules) {
             flags |= FC_BIT_COND;
@@ -219,6 +237,23 @@ impl FastCell {
         }
         if blk.has_sturdy_top_in(rules) {
             flags |= FC_BIT_STURDY_TOP;
+        }
+        if blk.is_piston_movable_in(rules) {
+            flags |= FC_BIT_PISTON_MOVABLE;
+        }
+        if blk.breaks_when_pushed_in(rules) {
+            flags |= FC_BIT_PISTON_BREAKS;
+        }
+        if blk.is_pullable_in(rules) {
+            flags |= FC_BIT_PISTON_PULLABLE;
+        }
+        if blk.is_slime_sticky() {
+            flags |= FC_BIT_SLIME_STICKY;
+        } else if blk.is_honey_sticky() {
+            flags |= FC_BIT_HONEY_STICKY;
+        }
+        if blk.support_dir().is_some() {
+            flags |= FC_BIT_DEPENDENT;
         }
         // Pack exact fast physics/collision flags into free bits 27..34 for zero-BTreeMap `physics.rs`!
         match blk {
@@ -667,6 +702,67 @@ impl FastCell {
     pub const fn is_qc_block(self) -> bool {
         matches!(self.tag(), FC_PISTON | FC_DROPPER | FC_DISPENSER)
     }
+
+    #[inline(always)]
+    pub const fn is_piston_movable(self) -> bool {
+        self.is_air() || (self.0 & FC_BIT_PISTON_MOVABLE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn breaks_when_pushed(self) -> bool {
+        (self.0 & FC_BIT_PISTON_BREAKS) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_pullable(self) -> bool {
+        (self.0 & FC_BIT_PISTON_PULLABLE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_slime_sticky(self) -> bool {
+        (self.0 & FC_BIT_SLIME_STICKY) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_honey_sticky(self) -> bool {
+        (self.0 & FC_BIT_HONEY_STICKY) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_sticky_block(self) -> bool {
+        (self.0 & (FC_BIT_SLIME_STICKY | FC_BIT_HONEY_STICKY)) != 0
+    }
+
+    #[inline(always)]
+    pub const fn sticks_to(self, other: FastCell) -> bool {
+        if self.is_slime_sticky() {
+            !other.is_honey_sticky() && other.is_pullable()
+        } else if self.is_honey_sticky() {
+            !other.is_slime_sticky() && other.is_pullable()
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_dependent(self) -> bool {
+        (self.0 & FC_BIT_DEPENDENT) != 0
+    }
+
+    #[inline(always)]
+    pub const fn with_b0(self, v: bool) -> Self {
+        Self(if v { self.0 | FC_BIT_B0 } else { self.0 & !FC_BIT_B0 })
+    }
+
+    #[inline(always)]
+    pub const fn with_b1(self, v: bool) -> Self {
+        Self(if v { self.0 | FC_BIT_B1 } else { self.0 & !FC_BIT_B1 })
+    }
+
+    #[inline(always)]
+    pub const fn with_sig(self, s: u8) -> Self {
+        Self((self.0 & !(0xFu64 << 10)) | (((s & 15) as u64) << 10))
+    }
 }
 
 /// Zero-hash L1-resident view of `blocks` backed by `DenseGrid3D<FastCell>` with transparent `BTreeMap` fallback.
@@ -722,7 +818,8 @@ pub struct DustGraph {
     pub comp_dust_nodes: Vec<u32>,
     pub comp_ext_offsets: Vec<u32>,
     pub comp_ext_sources: Vec<(u32, Pos, Dir, bool)>,
-    /// Reverse index: `emitter_pos -> (start, len)` into `emitter_comp_ids` (zero per-key heap allocs!).
+    /// Reverse index: `emitter_pos -> (start, len)` into `emitter_comp_ids` (O(1) flat grid + map fallback).
+    pub emitter_comp_grid: DenseGrid3D<(u32, u32)>,
     pub emitter_comp_ranges: FastMap<Pos, (u32, u32)>,
     pub emitter_comp_ids: Vec<u32>,
     pub pointing_masks: PointingCache,
@@ -817,6 +914,7 @@ impl DustGraph {
         self.comp_dust_nodes.clear();
         self.comp_ext_offsets.clear();
         self.comp_ext_sources.clear();
+        self.emitter_comp_grid = DenseGrid3D::empty();
         self.emitter_comp_ranges.clear();
         self.emitter_comp_ids.clear();
         self.pointing_masks.clear();
@@ -972,11 +1070,22 @@ impl DustGraph {
         }
         self.comp_ext_offsets.push(eoff);
 
+        let em_min = min_p.add(-3, -3, -3);
+        let em_max = max_p.add(3, 3, 3);
+        let em_sx = (em_max.x as i64 - em_min.x as i64 + 1).max(0) as u64;
+        let em_sy = (em_max.y as i64 - em_min.y as i64 + 1).max(0) as u64;
+        let em_sz = (em_max.z as i64 - em_min.z as i64 + 1).max(0) as u64;
+        let em_vol = em_sx.saturating_mul(em_sy).saturating_mul(em_sz);
+        if em_vol > 0 && em_vol <= 65_536 {
+            self.emitter_comp_grid = DenseGrid3D::new(em_min, em_max, (0, 0));
+        }
         for (epos, cids) in em_map {
             let start = self.emitter_comp_ids.len() as u32;
             let len = cids.len() as u32;
             self.emitter_comp_ids.extend(cids);
-            self.emitter_comp_ranges.insert(epos, (start, len));
+            if !self.emitter_comp_grid.set_if_in_bounds(epos, (start, len)) {
+                self.emitter_comp_ranges.insert(epos, (start, len));
+            }
         }
         self.prev_dust_shapes = new_shapes;
     }
@@ -1033,7 +1142,14 @@ impl DustGraph {
             }
             let stamp = self.touched_stamp_cur;
             for &cpos in newly_changed {
-                if let Some(&(start, len)) = self.emitter_comp_ranges.get(&cpos) {
+                let rng = if let Some(&(s, l)) = self.emitter_comp_grid.get(cpos) {
+                    if l > 0 { Some((s, l)) } else { None }
+                } else if !self.emitter_comp_ranges.is_empty() {
+                    self.emitter_comp_ranges.get(&cpos).copied()
+                } else {
+                    None
+                };
+                if let Some((start, len)) = rng {
                     let s = start as usize;
                     let e = s + len as usize;
                     for &cid in &self.emitter_comp_ids[s..e] {
@@ -1048,10 +1164,6 @@ impl DustGraph {
             if self.touched_comp_list.is_empty() {
                 return;
             }
-        }
-
-        for b in &mut self.buckets {
-            b.clear();
         }
 
         #[inline(always)]
@@ -1239,6 +1351,10 @@ impl DustGraph {
                 }
                 return;
             }
+        }
+
+        for b in &mut self.buckets {
+            b.clear();
         }
 
         let mut active_buckets: u16 = 0;
@@ -2904,19 +3020,99 @@ pub fn recompute_all_rails_ordered_cached_v(
     )
 }
 
+/// Precompute static 8-block reachability & 1-step adjacency `u64` bitmasks for `<= 64` powered/activator rails!
+pub fn precompute_rail_masks(rail_positions: &[(Pos, RailKind, RailAxis)]) -> ([u64; 64], [u64; 64]) {
+    let mut reach = [0u64; 64];
+    let mut adj = [0u64; 64];
+    let n = rail_positions.len();
+    if n == 0 || n > 64 {
+        return (reach, adj);
+    }
+    let find_rail_idx = |cand: Pos, kind: RailKind, axis: RailAxis| -> Option<usize> {
+        for (j, &(rp, rk, ra)) in rail_positions.iter().enumerate() {
+            if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
+                return Some(j);
+            }
+        }
+        None
+    };
+    for (i, &(start, kind, axis)) in rail_positions.iter().enumerate() {
+        let mut rmask = 1u64 << i;
+        let mut amask = 0u64;
+        for dir in axis.dirs() {
+            let mut cur = start;
+            for step in 1..=8 {
+                let base_next = cur.offset(dir);
+                let mut found: Option<(usize, Pos)> = None;
+                for dy in [0, 1, -1] {
+                    let cand = base_next.add(0, dy, 0);
+                    if let Some(j) = find_rail_idx(cand, kind, axis) {
+                        found = Some((j, cand));
+                        break;
+                    }
+                }
+                if let Some((j, next_p)) = found {
+                    rmask |= 1u64 << j;
+                    if step == 1 {
+                        amask |= 1u64 << j;
+                    }
+                    cur = next_p;
+                } else {
+                    break;
+                }
+            }
+        }
+        reach[i] = rmask;
+        adj[i] = amask;
+    }
+    (reach, adj)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn recompute_all_rails_ordered_fast_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    fast_grid: Option<&mut DenseGrid3D<FastCell>>,
+    fast_grid_valid: bool,
+    rules: VersionRules,
+    trigger_sources: &[Pos],
+    rail_positions: &[(Pos, RailKind, RailAxis)],
+    pointing_masks: Option<&PointingCache>,
+    dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Vec<Pos> {
+    let mut out = Vec::new();
+    recompute_all_rails_ordered_precomp_v(
+        blocks,
+        fast_grid,
+        fast_grid_valid,
+        rules,
+        trigger_sources,
+        rail_positions,
+        None,
+        None,
+        pointing_masks,
+        dirty_orig,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recompute_all_rails_ordered_precomp_v(
     blocks: &mut BTreeMap<Pos, Block>,
     mut fast_grid: Option<&mut DenseGrid3D<FastCell>>,
     fast_grid_valid: bool,
     rules: VersionRules,
     trigger_sources: &[Pos],
     rail_positions: &[(Pos, RailKind, RailAxis)],
+    rail_reach_mask: Option<&[u64; 64]>,
+    rail_adj_mask: Option<&[u64; 64]>,
     pointing_masks: Option<&PointingCache>,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
-) -> Vec<Pos> {
+    out: &mut Vec<Pos>,
+) {
+    out.clear();
     if rail_positions.is_empty() {
-        return Vec::new();
+        return;
     }
 
     let n_rails = rail_positions.len();
@@ -2938,37 +3134,46 @@ pub fn recompute_all_rails_ordered_fast_v(
         }
 
         let mut final_mask = direct_mask;
-        let find_rail_idx = |cand: Pos, kind: RailKind, axis: RailAxis| -> Option<usize> {
-            for (j, &(rp, rk, ra)) in rail_positions.iter().enumerate() {
-                if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
-                    return Some(j);
-                }
+        if let Some(rmasks) = rail_reach_mask {
+            let mut dm = direct_mask;
+            while dm != 0 {
+                let i = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                final_mask |= rmasks[i];
             }
-            None
-        };
+        } else {
+            let find_rail_idx = |cand: Pos, kind: RailKind, axis: RailAxis| -> Option<usize> {
+                for (j, &(rp, rk, ra)) in rail_positions.iter().enumerate() {
+                    if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
+                        return Some(j);
+                    }
+                }
+                None
+            };
 
-        let mut dm = direct_mask;
-        while dm != 0 {
-            let i = dm.trailing_zeros() as usize;
-            dm &= dm - 1;
-            let (start, kind, axis) = rail_positions[i];
-            for dir in axis.dirs() {
-                let mut cur = start;
-                for _step in 1..=8 {
-                    let base_next = cur.offset(dir);
-                    let mut found: Option<(usize, Pos)> = None;
-                    for dy in [0, 1, -1] {
-                        let cand = base_next.add(0, dy, 0);
-                        if let Some(j) = find_rail_idx(cand, kind, axis) {
-                            found = Some((j, cand));
+            let mut dm = direct_mask;
+            while dm != 0 {
+                let i = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                let (start, kind, axis) = rail_positions[i];
+                for dir in axis.dirs() {
+                    let mut cur = start;
+                    for _step in 1..=8 {
+                        let base_next = cur.offset(dir);
+                        let mut found: Option<(usize, Pos)> = None;
+                        for dy in [0, 1, -1] {
+                            let cand = base_next.add(0, dy, 0);
+                            if let Some(j) = find_rail_idx(cand, kind, axis) {
+                                found = Some((j, cand));
+                                break;
+                            }
+                        }
+                        if let Some((j, next_p)) = found {
+                            final_mask |= 1u64 << j;
+                            cur = next_p;
+                        } else {
                             break;
                         }
-                    }
-                    if let Some((j, next_p)) = found {
-                        final_mask |= 1u64 << j;
-                        cur = next_p;
-                    } else {
-                        break;
                     }
                 }
             }
@@ -2979,6 +3184,16 @@ pub fn recompute_all_rails_ordered_fast_v(
         let mut single_pos = Pos::new(0, 0, 0);
         for (i, &(p, kind, axis)) in rail_positions.iter().enumerate() {
             let want = ((final_mask >> i) & 1) != 0;
+            // Fast skip via L1 `FastCell` bit `b0` when rail powered state is unchanged!
+            if fast_grid_valid {
+                if let Some(g) = fast_grid.as_deref() {
+                    if let Some(&c) = g.get(p) {
+                        if c.tag() == FC_RAIL && c.b0() == want {
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
                 if *powered != want {
                     if let Some(dmap) = dirty_orig.as_deref_mut() {
@@ -2990,10 +3205,9 @@ pub fn recompute_all_rails_ordered_fast_v(
                     }
                     *powered = want;
                     if let Some(g) = fast_grid.as_deref_mut() {
-                        g.set_if_in_bounds(
-                            p,
-                            FastCell::from_block(&Block::Rail { kind, axis, powered: want }, rules),
-                        );
+                        if let Some(cell) = g.get_mut(p) {
+                            *cell = cell.with_b0(want);
+                        }
                     }
                     changed_mask |= 1u64 << i;
                     changed_count += 1;
@@ -3002,13 +3216,13 @@ pub fn recompute_all_rails_ordered_fast_v(
             }
         }
         if changed_count == 0 {
-            return Vec::new();
+            return;
         }
         if changed_count == 1 {
-            return vec![single_pos];
+            out.push(single_pos);
+            return;
         }
 
-        let mut ordered = Vec::with_capacity(changed_count);
         let mut visited_mask = 0u64;
         let mut queue = [0usize; 64];
         let mut qh = 0usize;
@@ -3080,21 +3294,32 @@ pub fn recompute_all_rails_ordered_fast_v(
                 let cur_idx = queue[qh];
                 qh += 1;
                 let (cur, kind, axis) = rail_positions[cur_idx];
-                ordered.push(cur);
-                for dir in axis.dirs() {
-                    let base = cur.offset(dir);
-                    for dy in [0, 1, -1] {
-                        let cand = base.add(0, dy, 0);
-                        let mut rem = changed_mask & !visited_mask;
-                        while rem != 0 {
-                            let j = rem.trailing_zeros() as usize;
-                            rem &= rem - 1;
-                            let (rp, rk, ra) = rail_positions[j];
-                            if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
-                                visited_mask |= 1u64 << j;
-                                queue[qt] = j;
-                                qt += 1;
-                                break;
+                out.push(cur);
+                if let Some(amasks) = rail_adj_mask {
+                    let mut nbrs = amasks[cur_idx] & changed_mask & !visited_mask;
+                    while nbrs != 0 {
+                        let j = nbrs.trailing_zeros() as usize;
+                        nbrs &= nbrs - 1;
+                        visited_mask |= 1u64 << j;
+                        queue[qt] = j;
+                        qt += 1;
+                    }
+                } else {
+                    for dir in axis.dirs() {
+                        let base = cur.offset(dir);
+                        for dy in [0, 1, -1] {
+                            let cand = base.add(0, dy, 0);
+                            let mut rem = changed_mask & !visited_mask;
+                            while rem != 0 {
+                                let j = rem.trailing_zeros() as usize;
+                                rem &= rem - 1;
+                                let (rp, rk, ra) = rail_positions[j];
+                                if rp == cand && rk == kind && axis.is_same_powered_line(ra) {
+                                    visited_mask |= 1u64 << j;
+                                    queue[qt] = j;
+                                    qt += 1;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3109,7 +3334,7 @@ pub fn recompute_all_rails_ordered_fast_v(
             queue[qt] = idx;
             qt += 1;
         }
-        return ordered;
+        return;
     }
 
     let mut direct_powered: FastSet<Pos> = fast_set_with_capacity(n_rails);
@@ -3184,11 +3409,12 @@ pub fn recompute_all_rails_ordered_fast_v(
         }
     }
     if changed_keys.len() <= 1 {
-        return changed_keys;
+        out.extend(changed_keys);
+        return;
     }
 
     // Order changed rails in exact BFS propagation wave starting from `trigger_sources`!
-    let mut ordered = Vec::with_capacity(changed_keys.len());
+    out.reserve(changed_keys.len());
     let mut visited: FastSet<Pos> = fast_set_with_capacity(changed_keys.len());
     let mut queue: VecDeque<Pos> = VecDeque::with_capacity(changed_keys.len());
 
@@ -3241,15 +3467,14 @@ pub fn recompute_all_rails_ordered_fast_v(
         }
     };
 
-    drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
+    drain_bfs(&mut queue, &mut visited, out, &changed_meta);
     // 3. Drain any disconnected changed rails remaining
     for &p in &changed_keys {
         if visited.insert(p) {
             queue.push_back(p);
-            drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
+            drain_bfs(&mut queue, &mut visited, out, &changed_meta);
         }
     }
-    ordered
 }
 
 /// Mojang `RailState.place` T-junction Normal rail shape switching:
@@ -3347,12 +3572,14 @@ pub fn detect_t_junction_axes(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option
     if unpow != pow { Some((unpow, pow)) } else { None }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PistonStructure {
     pub to_move_arr: [Pos; 12],
     pub to_move_len: u8,
     pub to_destroy_arr: [Pos; 12],
     pub to_destroy_len: u8,
+    /// Overflow storage when a slime/honey sweep breaks > 12 blocks (zero heap alloc for <= 12!).
+    pub to_destroy_extra: Vec<Pos>,
 }
 
 impl PistonStructure {
@@ -3364,10 +3591,34 @@ impl PistonStructure {
     pub fn to_destroy(&self) -> &[Pos] {
         &self.to_destroy_arr[..self.to_destroy_len as usize]
     }
+    #[inline]
+    pub fn destroy_iter(&self) -> impl Iterator<Item = Pos> + '_ {
+        self.to_destroy_arr[..self.to_destroy_len as usize]
+            .iter()
+            .copied()
+            .chain(self.to_destroy_extra.iter().copied())
+    }
+    #[inline]
+    pub fn destroy_count(&self) -> usize {
+        self.to_destroy_len as usize + self.to_destroy_extra.len()
+    }
+    #[inline]
+    fn push_destroy(&mut self, p: Pos) {
+        let len = self.to_destroy_len as usize;
+        if self.to_destroy_arr[..len].contains(&p) || self.to_destroy_extra.contains(&p) {
+            return;
+        }
+        if len < 12 {
+            self.to_destroy_arr[len] = p;
+            self.to_destroy_len += 1;
+        } else {
+            self.to_destroy_extra.push(p);
+        }
+    }
 }
 
-/// Version-aware Piston Structure Resolver (12-block limit, Slime/Honey separation, Bedrock movable tile entities!).
-/// Uses 100% zero-allocation stack `[Pos; 12]` buffers!
+/// Version-aware Piston Structure Resolver (12-block push limit, uncapped destroyed blocks, Slime/Honey separation,
+/// Bedrock movable tile entities). Zero heap allocation for `<= 12` destroyed blocks!
 pub fn resolve_piston_structure_v(
     blocks: &BTreeMap<Pos, Block>,
     piston_pos: Pos,
@@ -3381,13 +3632,13 @@ pub fn resolve_piston_structure_v(
         to_move_len: 0,
         to_destroy_arr: [Pos::new(0, 0, 0); 12],
         to_destroy_len: 0,
+        to_destroy_extra: Vec::new(),
     };
     if first_blk.is_air() {
         return Some(out);
     }
     if first_blk.breaks_when_pushed_in(rules) {
-        out.to_destroy_arr[0] = start_pos;
-        out.to_destroy_len = 1;
+        out.push_destroy(start_pos);
         return Some(out);
     }
     if !first_blk.is_piston_movable_in(rules) {
@@ -3395,7 +3646,6 @@ pub fn resolve_piston_structure_v(
     }
 
     let mut to_move_len = 0usize;
-    let mut to_destroy_len = 0usize;
 
     if !add_branch_line_stack_v(
         blocks,
@@ -3403,15 +3653,12 @@ pub fn resolve_piston_structure_v(
         start_pos,
         move_dir,
         rules,
-        &mut out.to_move_arr,
+        &mut out,
         &mut to_move_len,
-        &mut out.to_destroy_arr,
-        &mut to_destroy_len,
     ) {
         return None;
     }
 
-    // Notice `out.to_move_arr[0..to_move_len]` IS ALREADY our FIFO BFS queue!
     let mut q_head = 0usize;
     while q_head < to_move_len {
         let cur = out.to_move_arr[q_head];
@@ -3433,10 +3680,8 @@ pub fn resolve_piston_structure_v(
                     adj,
                     move_dir,
                     rules,
-                    &mut out.to_move_arr,
+                    &mut out,
                     &mut to_move_len,
-                    &mut out.to_destroy_arr,
-                    &mut to_destroy_len,
                 ) {
                     return None;
                 }
@@ -3445,7 +3690,6 @@ pub fn resolve_piston_structure_v(
     }
 
     out.to_move_len = to_move_len as u8;
-    out.to_destroy_len = to_destroy_len as u8;
     Some(out)
 }
 
@@ -3456,20 +3700,15 @@ fn add_branch_line_stack_v(
     origin: Pos,
     move_dir: Dir,
     rules: VersionRules,
-    to_move: &mut [Pos; 12],
+    out: &mut PistonStructure,
     to_move_len: &mut usize,
-    to_destroy: &mut [Pos; 12],
-    to_destroy_len: &mut usize,
 ) -> bool {
     let origin_blk = get_block(blocks, origin);
-    if origin_blk.is_air() || to_move[..*to_move_len].contains(&origin) || origin == piston_pos {
+    if origin_blk.is_air() || out.to_move_arr[..*to_move_len].contains(&origin) || origin == piston_pos {
         return true;
     }
     if origin_blk.breaks_when_pushed_in(rules) {
-        if !to_destroy[..*to_destroy_len].contains(&origin) && *to_destroy_len < 12 {
-            to_destroy[*to_destroy_len] = origin;
-            *to_destroy_len += 1;
-        }
+        out.push_destroy(origin);
         return true;
     }
     if !origin_blk.is_piston_movable_in(rules) {
@@ -3490,7 +3729,7 @@ fn add_branch_line_stack_v(
         if !back_blk.is_sticky_block() || !back_blk.sticks_to_in(prev_blk, rules) {
             break;
         }
-        if to_move[..*to_move_len].contains(&prev) {
+        if out.to_move_arr[..*to_move_len].contains(&prev) {
             break;
         }
         if *to_move_len + line_len >= 12 {
@@ -3503,11 +3742,11 @@ fn add_branch_line_stack_v(
 
     for idx in (0..line_len).rev() {
         let p = line[idx];
-        if !to_move[..*to_move_len].contains(&p) {
+        if !out.to_move_arr[..*to_move_len].contains(&p) {
             if *to_move_len >= 12 {
                 return false;
             }
-            to_move[*to_move_len] = p;
+            out.to_move_arr[*to_move_len] = p;
             *to_move_len += 1;
         }
     }
@@ -3517,7 +3756,7 @@ fn add_branch_line_stack_v(
         if fwd == piston_pos {
             return false;
         }
-        if to_move[..*to_move_len].contains(&fwd) {
+        if out.to_move_arr[..*to_move_len].contains(&fwd) {
             return true;
         }
         let blk = get_block(blocks, fwd);
@@ -3525,10 +3764,7 @@ fn add_branch_line_stack_v(
             return true;
         }
         if blk.breaks_when_pushed_in(rules) {
-            if !to_destroy[..*to_destroy_len].contains(&fwd) && *to_destroy_len < 12 {
-                to_destroy[*to_destroy_len] = fwd;
-                *to_destroy_len += 1;
-            }
+            out.push_destroy(fwd);
             return true;
         }
         if !blk.is_piston_movable_in(rules) {
@@ -3537,7 +3773,152 @@ fn add_branch_line_stack_v(
         if *to_move_len >= 12 {
             return false;
         }
-        to_move[*to_move_len] = fwd;
+        out.to_move_arr[*to_move_len] = fwd;
+        *to_move_len += 1;
+        fwd = fwd.offset(move_dir);
+    }
+}
+
+/// L1-resident zero-BTreeMap Piston Structure Resolver using `FastCell` bits 36..40!
+pub fn resolve_piston_structure_fast(
+    view: FastBlockView<'_>,
+    piston_pos: Pos,
+    move_dir: Dir,
+    start_pos: Pos,
+) -> Option<PistonStructure> {
+    if !view.grid_valid {
+        return resolve_piston_structure_v(view.blocks, piston_pos, move_dir, start_pos, view.rules);
+    }
+    let first_c = view.cell(start_pos);
+    let mut out = PistonStructure {
+        to_move_arr: [Pos::new(0, 0, 0); 12],
+        to_move_len: 0,
+        to_destroy_arr: [Pos::new(0, 0, 0); 12],
+        to_destroy_len: 0,
+        to_destroy_extra: Vec::new(),
+    };
+    if first_c.is_air() {
+        return Some(out);
+    }
+    if first_c.breaks_when_pushed() {
+        out.push_destroy(start_pos);
+        return Some(out);
+    }
+    if !first_c.is_piston_movable() {
+        return None;
+    }
+
+    let mut to_move_len = 0usize;
+    if !add_branch_line_fast(view, piston_pos, start_pos, move_dir, &mut out, &mut to_move_len) {
+        return None;
+    }
+
+    let mut q_head = 0usize;
+    while q_head < to_move_len {
+        let cur = out.to_move_arr[q_head];
+        q_head += 1;
+        let cur_c = view.cell(cur);
+        if !cur_c.is_sticky_block() {
+            continue;
+        }
+        for d in Dir::ALL {
+            let adj = cur.offset(d);
+            if adj == piston_pos || out.to_move_arr[..to_move_len].contains(&adj) {
+                continue;
+            }
+            let adj_c = view.cell(adj);
+            if cur_c.sticks_to(adj_c) {
+                if !add_branch_line_fast(view, piston_pos, adj, move_dir, &mut out, &mut to_move_len) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    out.to_move_len = to_move_len as u8;
+    Some(out)
+}
+
+#[inline]
+fn add_branch_line_fast(
+    view: FastBlockView<'_>,
+    piston_pos: Pos,
+    origin: Pos,
+    move_dir: Dir,
+    out: &mut PistonStructure,
+    to_move_len: &mut usize,
+) -> bool {
+    let origin_c = view.cell(origin);
+    if origin_c.is_air() || out.to_move_arr[..*to_move_len].contains(&origin) || origin == piston_pos {
+        return true;
+    }
+    if origin_c.breaks_when_pushed() {
+        out.push_destroy(origin);
+        return true;
+    }
+    if !origin_c.is_piston_movable() {
+        return false;
+    }
+
+    let mut line = [Pos::new(0, 0, 0); 12];
+    line[0] = origin;
+    let mut line_len = 1usize;
+    let mut back = origin;
+    loop {
+        let prev = back.offset(move_dir.opposite());
+        if prev == piston_pos {
+            break;
+        }
+        let back_c = view.cell(back);
+        let prev_c = view.cell(prev);
+        if !back_c.is_sticky_block() || !back_c.sticks_to(prev_c) {
+            break;
+        }
+        if out.to_move_arr[..*to_move_len].contains(&prev) {
+            break;
+        }
+        if *to_move_len + line_len >= 12 {
+            return false;
+        }
+        line[line_len] = prev;
+        line_len += 1;
+        back = prev;
+    }
+
+    for idx in (0..line_len).rev() {
+        let p = line[idx];
+        if !out.to_move_arr[..*to_move_len].contains(&p) {
+            if *to_move_len >= 12 {
+                return false;
+            }
+            out.to_move_arr[*to_move_len] = p;
+            *to_move_len += 1;
+        }
+    }
+
+    let mut fwd = origin.offset(move_dir);
+    loop {
+        if fwd == piston_pos {
+            return false;
+        }
+        if out.to_move_arr[..*to_move_len].contains(&fwd) {
+            return true;
+        }
+        let c = view.cell(fwd);
+        if c.is_air() {
+            return true;
+        }
+        if c.breaks_when_pushed() {
+            out.push_destroy(fwd);
+            return true;
+        }
+        if !c.is_piston_movable() {
+            return false;
+        }
+        if *to_move_len >= 12 {
+            return false;
+        }
+        out.to_move_arr[*to_move_len] = fwd;
         *to_move_len += 1;
         fwd = fwd.offset(move_dir);
     }

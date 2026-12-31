@@ -2042,9 +2042,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 73 built-in templates instantiate cleanly!
+        // 1. All 76 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 73, "Expected 73 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 76, "Expected 76 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2222,7 +2222,12 @@ mod tests {
         assert!(msim.entity_meta.get(&1).and_then(|m| m.passenger).is_none(), "Powered Activator Rail must eject Minecart passenger!");
         let slime_kids = msim.entities.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, .. })).count();
         assert_eq!(slime_kids, 2, "Dying size-4 Slime must split into 2 children!");
-        for _ in 0..4 {
+        // Rapid back-to-back vibrations inside 90-GT shriek cooldown count as 1 shriek; 4 spaced shrieks summon Warden!
+        msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
+        msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
+        assert_eq!(msim.shrieker_warnings, 1, "90-GT Sculk Shrieker cooldown must ignore duplicate same-tick vibrations!");
+        for _ in 0..3 {
+            msim.step_ticks(90);
             msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
         }
         assert!(msim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. })), "4th Sculk Shrieker warning must summon a Warden!");
@@ -3412,10 +3417,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 73 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 76 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 73, "Expected 73 built-in templates");
+        assert_eq!(all_templates.len(), 76, "Expected 76 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -4893,6 +4898,324 @@ mod tests {
             let mut ddsim = Simulator::from_circuit_version(&dd, MinecraftVersion::Java1_21_4);
             ddsim.step_ticks(2);
             assert_eq!(ddsim.read_output("DUST_SS"), Some(15), "Custom daylight_detector at noon must emit SS=15 into adjacent dust!");
+        }
+    }
+
+    #[test]
+    fn test_wave10_parity_and_3_new_templates() {
+        use crate::library::*;
+        use crate::sim::{SimEvent, Simulator};
+        use crate::storage::{brew_recipe, Inventory, ItemStack};
+        use crate::types::*;
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
+        use std::collections::BTreeMap;
+
+        // 1. Template #74: Automatic Multi-Stage Brewing Stand Potion Brewer (`auto_brewing_station`)
+        //    Stage 1 (400 GT): water_bottle + nether_wart -> awkward_potion
+        //    Stage 2 (800+ GT): awkward_potion + sugar -> swiftness_potion
+        //    DRAIN=1 unlocks bottom hopper -> drains 3x swiftness_potion into Barrel (4,1,2) & pulses Observer!
+        {
+            assert_eq!(brew_recipe("water_bottle", "nether_wart").as_deref(), Some("awkward_potion"));
+            assert_eq!(brew_recipe("awkward_potion", "sugar").as_deref(), Some("swiftness_potion"));
+            assert_eq!(brew_recipe("swiftness_potion", "gunpowder").as_deref(), Some("splash_swiftness_potion"));
+            assert_eq!(brew_recipe("splash_swiftness_potion", "dragon_breath").as_deref(), Some("lingering_swiftness_potion"));
+
+            let brewer = get_template("auto_brewing_station").unwrap();
+            let mut bsim = Simulator::from_circuit_version(&brewer, MinecraftVersion::Java1_21_4).with_events(true);
+            bsim.step_ticks(405);
+            let s1 = bsim.inventories.get(&Pos::new(3, 2, 2)).unwrap();
+            assert_eq!(
+                s1.slots[0].as_ref().map(|s| s.item.as_str()),
+                Some("awkward_potion"),
+                "Stage 1 (400 GT) must brew water_bottle + nether_wart -> awkward_potion! inv={:?}",
+                s1.slots
+            );
+            bsim.step_ticks(420);
+            let s2 = bsim.inventories.get(&Pos::new(3, 2, 2)).unwrap();
+            assert_eq!(
+                s2.slots[0].as_ref().map(|s| s.item.as_str()),
+                Some("swiftness_potion"),
+                "Stage 2 (800+ GT) must drop sugar from Top Hopper and brew swiftness_potion! inv={:?}",
+                s2.slots
+            );
+            bsim.set_input("DRAIN", 1).unwrap();
+            bsim.step_ticks(40);
+            let out_cnt = bsim.inventories.get(&Pos::new(4, 1, 2)).map(|i| i.count_item("swiftness_potion")).unwrap_or(0);
+            assert_eq!(out_cnt, 3, "DRAIN=1 must drain all 3 swiftness_potions into Output Barrel!");
+            assert!(
+                bsim.events.iter().any(|e| matches!(e, SimEvent::ObserverPulse { pos, .. } if *pos == Pos::new(3, 2, 3))),
+                "Observer watching Brewing Stand must pulse when has_bottle_0..2 flips true -> false!"
+            );
+
+            // Dragon's Breath leaves empty glass_bottle in slot 3 which bottom Hopper extracts!
+            let mut db = Circuit::new("dragon_breath_remainder");
+            db.set(Pos::new(1, 2, 1), Block::custom("brewing_stand", BTreeMap::new()));
+            let mut dinv = Inventory::new(5);
+            dinv.set_slot(0, Some(ItemStack::with_max_stack("splash_swiftness_potion", 1, 1)));
+            dinv.set_slot(3, Some(ItemStack::new("dragon_breath", 1)));
+            dinv.set_slot(4, Some(ItemStack::new("blaze_powder", 1)));
+            db.set_inventory(Pos::new(1, 2, 1), dinv);
+            db.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: true });
+            db.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+            db.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::East, powered: true });
+            db.add_input("LOCK", Pos::new(0, 1, 1), PortKind::Digital);
+            let mut dbsim = Simulator::from_circuit_version(&db, MinecraftVersion::Java1_21_4);
+            dbsim.step_ticks(405);
+            let bstand_inv = dbsim.inventories.get(&Pos::new(1, 2, 1)).unwrap();
+            assert_eq!(bstand_inv.slots[0].as_ref().map(|s| s.item.as_str()), Some("lingering_swiftness_potion"));
+            assert_eq!(bstand_inv.slots[3].as_ref().map(|s| s.item.as_str()), Some("glass_bottle"), "dragon_breath MUST leave glass_bottle in slot 3!");
+            dbsim.set_input("LOCK", 0).unwrap();
+            dbsim.step_ticks(30);
+            let h_inv = dbsim.inventories.get(&Pos::new(1, 1, 1)).unwrap();
+            assert_eq!(h_inv.count_item("lingering_swiftness_potion"), 1);
+            assert_eq!(h_inv.count_item("glass_bottle"), 1, "Bottom Hopper MUST extract spent glass_bottle from Brewing Stand slot 3!");
+        }
+
+        // 2. Template #75: High-Speed Diagonal Piston Bolt (`diagonal_piston_bolt_segment`) + Diagonal Speed > 0.50 blk/GT!
+        {
+            let bolt = get_template("diagonal_piston_bolt_segment").unwrap();
+            let mut psim = Simulator::from_circuit_version(&bolt, MinecraftVersion::Java1_21_4);
+            psim.set_input("LAUNCH", 1).unwrap();
+            let mut peak_diag_spd = 0.0_f64;
+            for _ in 0..45 {
+                psim.step_tick();
+                if let Some(cart) = psim.entities.first() {
+                    let spd = (cart.vel[0] * cart.vel[0] + cart.vel[2] * cart.vel[2]).sqrt();
+                    if cart.pos[0] >= 3.0 && cart.pos[2] >= 3.0 {
+                        peak_diag_spd = peak_diag_spd.max(spd);
+                    }
+                }
+            }
+            assert!(
+                peak_diag_spd > 0.50,
+                "Diagonal curved-rail piston bolt must exceed 0.50 blk/GT (>10 bps) in vanilla 1.21.4! peak={:.4} cart={:?}",
+                peak_diag_spd,
+                psim.entities.first(),
+            );
+            assert_eq!(
+                psim.read_output("ARRIVED"),
+                Some(1),
+                "Diagonal Piston Bolt Minecart must arrive at Detector Rail (7,1,5) and latch ARRIVED=1! cart={:?}",
+                psim.entities.first()
+            );
+        }
+
+        // 3. Template #76: 3-Slice 1-Wide Multi-Item Sorter (`multi_item_sorter_mis_1wide`)!
+        {
+            let mis = get_template("multi_item_sorter_mis_1wide").unwrap();
+            let mut msim = Simulator::from_circuit_version(&mis, MinecraftVersion::Java1_21_4);
+            msim.step_ticks(160);
+            // Classic ImpulseSV buffers up to 1 item in the locked lower hopper once the filter drops back to 45!
+            for &(z, item) in &[(2, "diamond"), (3, "iron_ingot"), (4, "redstone")] {
+                let in_barrel = msim.inventories.get(&Pos::new(0, 2, z)).map(|i| i.count_item(item)).unwrap_or(0);
+                let in_lower = msim.inventories.get(&Pos::new(1, 2, z)).map(|i| i.count_item(item)).unwrap_or(0);
+                assert!(in_barrel >= 1, "Slice z={} Barrel must receive >=1 {}! got {}", z, item, in_barrel);
+                assert_eq!(in_barrel + in_lower, 2, "Slice z={} Barrel+LowerHopper must capture all 2 {}!", z, item);
+            }
+            assert_eq!(msim.inventories.get(&Pos::new(0, 3, 6)).map(|i| i.count_item("cobblestone")), Some(2), "Overflow Barrel must collect 2 unmatched cobblestone!");
+            // Verify zero filter drain / crosstalk across all 3 slices
+            for z in 2..=4 {
+                assert_eq!(msim.inventories.get(&Pos::new(1, 3, z)).map(|i| i.total_items()), Some(45), "Filter hopper at z={} must stay locked at 45 items!", z);
+            }
+        }
+
+        // 4. Fluid Parity: Floating Water Vertical-Only Column + Falling Water Horizontal Fallback + 2x2 Infinite Source on level==8 + Nether Lava 4-Slope!
+        {
+            // 4a. Water source at (2, 4, 2) over Air -> flows DOWN only, NEVER spreads horizontally in mid-air at y=3!
+            let mut fw = Circuit::new("floating_water_column");
+            fw.set(Pos::new(2, 0, 2), Block::solid());
+            fw.set(Pos::new(2, 4, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            let mut fsim = Simulator::from_circuit_version(&fw, MinecraftVersion::Java1_21_4);
+            fsim.step_ticks(25);
+            assert!(matches!(fsim.blocks.get(&Pos::new(2, 3, 2)), Some(Block::Fluid { kind: FluidKind::Water, level: 8 })));
+            assert!(fsim.blocks.get(&Pos::new(3, 3, 2)).is_none(), "Floating falling water at y=3 must NOT spread sideways into mid-air!");
+
+            // 4b. 2x2 Infinite Water Source converting a falling water cell (`level==8`) over solid floor!
+            let mut iw = Circuit::new("inf_water_on_falling");
+            for x in 0..=3 {
+                for z in 0..=3 {
+                    iw.set(Pos::new(x, 0, z), Block::solid());
+                    iw.set(Pos::new(x, 1, z), Block::solid());
+                    if x == 0 || x == 3 || z == 0 || z == 3 {
+                        iw.set(Pos::new(x, 2, z), Block::solid());
+                    }
+                }
+            }
+            iw.set(Pos::new(1, 2, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            iw.set(Pos::new(2, 2, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            iw.set(Pos::new(1, 2, 2), Block::Fluid { kind: FluidKind::Water, level: 8 });
+            let mut isim = Simulator::from_circuit_version(&iw, MinecraftVersion::Java1_21_4);
+            isim.step_ticks(6);
+            assert!(
+                matches!(isim.blocks.get(&Pos::new(1, 2, 2)), Some(Block::Fluid { kind: FluidKind::Water, level: 0 })),
+                "2x2 Water source MUST convert falling water (level==8) on solid floor into source (level==0)! got {:?}",
+                isim.blocks.get(&Pos::new(1, 2, 2))
+            );
+        }
+
+        // 5. `pop_unsupported_dependents` on Custom carpet/lantern/wall_torch/button + `>12` piston `to_destroy` + Custom `slime_block` + Custom `copper_chest`/`shelf`!
+        {
+            let mut pc = Circuit::new("custom_dependents_and_slime");
+            for x in 0..=4 {
+                pc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            pc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+            pc.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: true, extended: true });
+            pc.set(Pos::new(2, 1, 0), Block::PistonHead { facing: Dir::East, sticky: true });
+            pc.set(Pos::new(3, 1, 0), Block::solid());
+            pc.set(Pos::new(3, 2, 0), Block::custom("red_carpet", BTreeMap::new()));
+            pc.add_input("HOLD", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut psim = Simulator::from_circuit_version(&pc, MinecraftVersion::Java1_21_4);
+            psim.set_input("HOLD", 0).unwrap();
+            psim.step_ticks(4);
+            assert!(
+                psim.blocks.get(&Pos::new(3, 2, 0)).is_none(),
+                "Custom red_carpet must pop when its supporting solid block is pulled away! got {:?}",
+                psim.blocks.get(&Pos::new(3, 2, 0))
+            );
+
+            // Custom slime_block stickiness + Custom copper_chest & oak_shelf analog output
+            let cslime = Block::custom("slime_block", BTreeMap::new());
+            assert!(cslime.is_slime_sticky() && cslime.is_sticky_block());
+            let mut cchest_inv = Inventory::new(27);
+            cchest_inv.set_slot(0, Some(ItemStack::new("copper_ingot", 64)));
+            assert!(Block::custom("copper_chest", BTreeMap::new()).analog_output_with_inv(Some(&cchest_inv)).unwrap_or(0) >= 1);
+            let mut sh_inv = Inventory::new(3);
+            sh_inv.set_slot(0, Some(ItemStack::new("diamond", 1)));
+            sh_inv.set_slot(2, Some(ItemStack::new("emerald", 1)));
+            assert_eq!(Block::custom("oak_shelf", BTreeMap::new()).analog_output_with_inv(Some(&sh_inv)), Some(5));
+        }
+
+        // 6. Arrow Swept Target + Wooden Button Press + Stuck Trident Falls When Trapdoor Opens!
+        {
+            let mut ac = Circuit::new("arrow_swept_and_trident_trapdoor");
+            for x in 0..=4 {
+                ac.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            ac.set(Pos::new(2, 1, 0), Block::Button { attached: Dir::Down, wood: true, powered: false });
+            ac.set(Pos::new(4, 1, 0), Block::Target { power: 0 });
+            ac.add_entity([0.5, 1.45, 0.5], [2.2, 0.0, 0.0], EntityKind::Arrow { stuck: false });
+            // Stuck Trident resting on closed Trapdoor at (1, 3, 2)
+            ac.set(Pos::new(1, 0, 2), Block::solid());
+            ac.set(Pos::new(1, 3, 2), Block::Trapdoor { open: false });
+            ac.set(Pos::new(0, 3, 2), Block::Lever { attached: Dir::East, powered: false });
+            ac.add_entity([1.5, 3.20, 2.5], [0.0, 0.0, 0.0], EntityKind::Projectile { kind: ProjectileKind::Trident, stuck: true });
+            ac.add_input("OPEN_TD", Pos::new(0, 3, 2), PortKind::Digital);
+
+            let mut asim = Simulator::from_circuit_version(&ac, MinecraftVersion::Java1_21_4);
+            asim.step_ticks(3);
+            assert!(
+                matches!(asim.blocks.get(&Pos::new(2, 1, 0)), Some(Block::Button { powered: true, .. })),
+                "Fast Arrow swept raycast must press Wooden Button!"
+            );
+            assert!(
+                matches!(asim.blocks.get(&Pos::new(4, 1, 0)), Some(Block::Target { power }) if *power > 0),
+                "Fast Arrow swept raycast must hit Target block without tunneling!"
+            );
+            asim.set_input("OPEN_TD", 1).unwrap();
+            asim.step_ticks(8);
+            let tr = asim.entities.iter().find(|e| matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::Trident, .. })).unwrap();
+            assert!(tr.pos[1] < 2.8, "Stuck Trident must unstick & fall when supporting Trapdoor opens! y={:.2}", tr.pos[1]);
+        }
+
+        // 7. World-Logic PackedIce/BlueIce Spawn + Custom DaylightDetector + Powder Snow MagmaCube 5x Freeze + Overworld Night Bee Shelter + Creaking Heart Distance SS + Witch Loot!
+        {
+            let mut ice_c = Circuit::new("ice_spawn_check");
+            ice_c.set(Pos::new(1, 0, 1), Block::Solid { material: Material::BlueIce });
+            let env = WorldEnvironment { time_of_day: 18000, ..WorldEnvironment::default() };
+            let wl = analyze_world_logic(&ice_c, MinecraftVersion::Java1_21_4, &env);
+            assert!(
+                wl.spawn_cells.iter().any(|c| c.pos == Pos::new(1, 1, 1)),
+                "BlueIce must be a valid mob-spawning surface in world_logic!"
+            );
+
+            // Creaking Heart distance-scaled Comparator output
+            let mut ch_near = BTreeMap::new();
+            ch_near.insert("creaking_heart_state".into(), "awake".into());
+            ch_near.insert("creaking_distance".into(), "0".into());
+            let mut ch_far = BTreeMap::new();
+            ch_far.insert("creaking_heart_state".into(), "awake".into());
+            ch_far.insert("creaking_distance".into(), "16".into());
+            assert_eq!(Block::custom("creaking_heart", ch_near).analog_output(), Some(15));
+            assert_eq!(Block::custom("creaking_heart", ch_far).analog_output(), Some(8));
+
+            // Witch 7-item loot table
+            let witch_drops = MobKind::Witch.death_loot(false, false);
+            assert_eq!(witch_drops.len(), 7, "Witch death drops must cover all 7 vanilla items!");
+
+            // MagmaCube 5x freeze damage in Powder Snow + Burning mob melts Powder Snow
+            let mut ps = Circuit::new("powder_snow_parity");
+            ps.set(Pos::new(1, 0, 1), Block::solid());
+            ps.set(Pos::new(1, 1, 1), Block::custom("powder_snow", BTreeMap::new()));
+            ps.add_entity([1.5, 1.1, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::MagmaCube, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            ps.set(Pos::new(4, 0, 1), Block::solid());
+            ps.set(Pos::new(4, 1, 1), Block::custom("powder_snow", BTreeMap::new()));
+            ps.add_entity([4.5, 1.1, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 40,
+            });
+            let mut pssim = Simulator::from_circuit_version(&ps, MinecraftVersion::Java1_21_4);
+            pssim.step_ticks(2);
+            assert!(pssim.blocks.get(&Pos::new(4, 1, 1)).is_none(), "Burning mob must melt powder_snow!");
+            pssim.step_ticks(190);
+            let mc_hp = match pssim.entities[0].kind { EntityKind::Mob { health, .. } => health, _ => 16.0 };
+            assert!(mc_hp <= 11.0, "MagmaCube must take 5x freeze damage (5 HP per 40 GT) in powder_snow! hp={}", mc_hp);
+
+            // Overworld night Bee does NOT pollinate; Nether Bee pollinates 24/7!
+            let mut bee_ow = Circuit::new("bee_night");
+            bee_ow.set_environment(WorldEnvironment { dimension: Dimension::Overworld, time_of_day: 16000, ..WorldEnvironment::default() });
+            bee_ow.set(Pos::new(1, 0, 1), Block::solid());
+            bee_ow.set(Pos::new(2, 0, 1), Block::custom("grass_block", BTreeMap::new()));
+            bee_ow.set(Pos::new(2, 1, 1), Block::custom("poppy", BTreeMap::new()));
+            let mut hp = BTreeMap::new();
+            hp.insert("honey_level".into(), "0".into());
+            bee_ow.set(Pos::new(1, 1, 1), Block::custom("beehive", hp.clone()));
+            bee_ow.add_entity([1.5, 2.2, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Bee, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut bee_ne = bee_ow.clone();
+            bee_ne.set_environment(WorldEnvironment { dimension: Dimension::Nether, time_of_day: 16000, ..WorldEnvironment::default() });
+            let mut sow = Simulator::from_circuit_version(&bee_ow, MinecraftVersion::Java1_21_4);
+            let mut sne = Simulator::from_circuit_version(&bee_ne, MinecraftVersion::Java1_21_4);
+            sow.step_ticks(120);
+            sne.step_ticks(120);
+            let hl_ow = match sow.blocks.get(&Pos::new(1, 1, 1)) {
+                Some(Block::Custom { props, .. }) => props.get("honey_level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+                _ => 0,
+            };
+            let hl_ne = match sne.blocks.get(&Pos::new(1, 1, 1)) {
+                Some(Block::Custom { props, .. }) => props.get("honey_level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+                _ => 0,
+            };
+            assert_eq!(hl_ow, 0, "Overworld Bee at night (time=16000) must shelter and NOT add honey!");
+            assert!(hl_ne >= 1, "Nether Bee must pollinate 24/7 regardless of time_of_day!");
+        }
+
+        // 8. Custom Sculk Sensor + Shrieker `can_summon=false` Guard & 90-GT Cooldown!
+        {
+            let mut sc = Circuit::new("custom_sculk_and_shrieker");
+            for x in 0..=4 {
+                sc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            sc.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            sc.set(Pos::new(1, 1, 0), Block::NoteBlock { note: 0, powered: false });
+            sc.set(Pos::new(3, 1, 0), Block::custom("sculk_sensor", BTreeMap::new()));
+            let mut sp = BTreeMap::new();
+            sp.insert("can_summon".into(), "false".into());
+            sc.set(Pos::new(4, 1, 0), Block::custom("sculk_shrieker", sp));
+            sc.add_input("RING", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut ssim = Simulator::from_circuit_version(&sc, MinecraftVersion::Java1_21_4);
+            ssim.set_input("RING", 1).unwrap();
+            ssim.step_ticks(8);
+            let sensor_pwr = match ssim.blocks.get(&Pos::new(3, 1, 0)) {
+                Some(Block::Custom { props, .. }) => props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+                _ => 0,
+            };
+            assert!(sensor_pwr > 0, "Custom sculk_sensor must receive vibrations and update power prop!");
+            let has_warden = ssim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. }));
+            assert!(!has_warden, "Sculk Shrieker with can_summon=false must NEVER spawn a Warden!");
         }
     }
 }

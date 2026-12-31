@@ -136,6 +136,9 @@
     <symbol id="i-link" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6.8 9.2l2.4-2.4M6 11.4l-.8.8a2.5 2.5 0 0 1-3.5-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0M10 4.6l.8-.8a2.5 2.5 0 0 1 3.5 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0" />
     </symbol>
+    <symbol id="i-ruler" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.2 10.6L10.6 2.2l3.2 3.2-8.4 8.4zM5.2 7.6l1.4 1.4M7.6 5.2l1.4 1.4M9.8 3l1 1" />
+    </symbol>
   </defs>
 </svg>
 
@@ -179,7 +182,8 @@
     <div id="exportMenu" class="menu" popover aria-label="Export format">
       <button data-export="share"><span>Copy share link</span><code>#url</code></button>
       <button data-export="litematic"><span>Litematica</span><code>.litematic</code></button>
-      <button data-export="schem"><span>WorldEdit</span><code>.schem</code></button>
+      <button data-export="schem"><span>WorldEdit v2</span><code>.schem</code></button>
+      <button data-export="schem3"><span>WorldEdit v3 (Sponge)</span><code>.schem</code></button>
       <button data-export="nbt"><span>Vanilla Structure</span><code>.nbt</code></button>
       <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
       <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
@@ -192,6 +196,7 @@
       <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it (T)"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
       <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (P or 1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
       <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it (X)"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
+      <button class="tool-btn" data-tool="measure" aria-pressed="false" aria-label="Measure" title="Measure 3D distance, volume, repeaters, and chunk crossings (M)"><svg class="i"><use href="#i-ruler" /></svg><span class="lbl">Measure</span></button>
     </div>
 
     <div class="segmented desktop-only" id="envGroup" role="group" aria-label="Lighting">
@@ -225,6 +230,10 @@
     </button>
     <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
+      <button data-mobile="undo"><span>Undo block edit</span><code>Ctrl+Z</code></button>
+      <button data-mobile="redo"><span>Redo block edit</span><code>Ctrl+Y</code></button>
+      <button data-mobile="measure"><span>3D Measure ruler</span><code>M</code></button>
+      <button data-mobile="chunk-borders"><span>16x16 chunk borders</span><code>F3+G</code></button>
       <button data-mobile="import"><span>Import / Quick drop</span><code>files</code></button>
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
@@ -237,6 +246,7 @@
       <button data-mobile="light-overlay"><span>3D light &amp; spawns</span><code>L</code></button>
       <button data-mobile="subtick-overlay"><span>3D order &amp; QC/BUD</span><code>O</code></button>
       <button data-mobile="waveform"><span>Logic waveform</span><code>G</code></button>
+      <button data-mobile="toggle-hud"><span>Toggle HUD overlay</span><code>H</code></button>
       <button data-mobile="bench"><span>Live WASM benchmarks</span><code>TPS</code></button>
       <button data-mobile="theme"><span>Toggle Light / Dark UI</span><code>Theme</code></button>
       <button data-mobile="shortcuts"><span>Shortcuts &amp; gestures</span><code>?</code></button>
@@ -293,6 +303,18 @@
       <button id="btnRotateBlock" class="sm" title="Rotate placement direction (R)">Rotate (R)</button>
       <button id="btnUndoBuild" class="sm" disabled title="Undo last block edit (Ctrl+Z)">Undo</button>
       <button id="btnRedoBuild" class="sm" disabled title="Redo block edit (Ctrl+Y / Ctrl+Shift+Z)">Redo</button>
+    </div>
+
+    <div class="layer-guide-pill" id="layerGuidePill" hidden role="region" aria-label="Layer build guide">
+      <button id="btnPillLayerPrev" class="sm" title="Previous layer ([)">[</button>
+      <span id="layerGuidePillText" class="mono">Y = 0 / 0</span>
+      <button id="btnPillLayerNext" class="sm" title="Next layer (])">]</button>
+      <button id="btnPillLayerExit" class="ghost icon-only sel-pill-close" aria-label="Exit layer guide" title="Exit layer guide"><svg class="i i-sm"><use href="#i-x" /></svg></button>
+    </div>
+
+    <div class="measure-chip" id="measureChip" hidden role="status" aria-live="polite">
+      <span id="measureChipText" class="mono">Measure: click Point A</span>
+      <button id="btnMeasureClear" class="sm" title="Clear measurement (Esc)">Clear</button>
     </div>
 
     <div class="selection-pill" id="selectionPill" hidden role="status" aria-live="polite">
@@ -509,6 +531,14 @@
               <option value="entity:silverfish">Silverfish</option>
               <option value="entity:endermite">Endermite</option>
               <option value="entity:warden">Warden</option>
+              <option value="entity:bogged">Bogged</option>
+              <option value="entity:creaking">Creaking</option>
+              <option value="entity:zoglin">Zoglin</option>
+              <option value="entity:husk">Husk</option>
+              <option value="entity:phantom">Phantom</option>
+              <option value="entity:pillager">Pillager</option>
+              <option value="entity:evoker">Evoker</option>
+              <option value="entity:vindicator">Vindicator</option>
             </optgroup>
             <optgroup label="Technical Entities">
               <option value="entity:wind_charge">Wind Charge</option>
@@ -637,7 +667,7 @@
 
         <div class="row between">
           <label class="field"><span>Replicas</span><input type="number" id="trialReplicas" class="num" value="1" min="1" max="64" title="Repeat the suite with different seeds" /></label>
-          <label class="field"><span>Seed</span><input type="number" id="trialWorldSeed" class="num mono" value="0" min="0" step="1" title="Deterministic world_seed synced with Environment Seed (0 = default)" /></label>
+          <label class="field"><span>Seed</span><input type="text" id="trialWorldSeed" class="num mono seed-input" value="0" spellcheck="false" autocomplete="off" title="Signed 64-bit integer or text seed (Java hashCode), synced with Environment Seed" /></label>
           <button id="btnPlayTrialLive" title="Replay this scenario live in the 3D viewport from tick 0">Watch 3D</button>
         </div>
         <div class="row equal">
@@ -720,9 +750,19 @@
         </div>
         <div class="row">
           <label class="field grow"><span>Seed</span>
-            <input type="number" id="envWorldSeed" class="num mono grow" value="0" min="0" step="1" aria-label="Deterministic world seed" title="Deterministic world RNG seed (0 = engine default). Applied to 3D timeline and trial runs." />
+            <input type="text" id="envWorldSeed" class="mono grow" value="0" placeholder="0, -12345, or text..." spellcheck="false" autocomplete="off" aria-label="Deterministic world seed" title="Signed 64-bit integer or text seed (Java String.hashCode). Synced with timeline, trials, and share URL." />
           </label>
+          <button id="btnFindSlimeSeed" class="sm" title="Find the next Java-LCG slime chunk seed for the build's origin chunk">Find slime seed</button>
         </div>
+        <div class="slime-oracle-row">
+          <span id="slimeChunkPill" class="slime-pill mono" data-slime="false">Chunk (0,0): Not slime chunk</span>
+        </div>
+        <div class="struct-flags-row" role="group" aria-label="World structure overrides">
+          <label class="check"><input type="checkbox" id="envSlimeChunk" /><span>Slime Chunk</span></label>
+          <label class="check"><input type="checkbox" id="envNetherFortress" /><span>Nether Fortress</span></label>
+          <label class="check"><input type="checkbox" id="envOceanMonument" /><span>Ocean Monument</span></label>
+        </div>
+        <label class="check"><input type="checkbox" id="chkChunkBorders" /><span>Show 16×16 chunk borders</span></label>
         <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
@@ -772,6 +812,35 @@
         </div>
         <div class="slider-row"><label for="cutMaxY">Max Y</label><input type="range" id="cutMaxY" min="0" max="20" value="20" /><output id="cutMaxYVal">All</output></div>
         <div class="slider-row"><label for="cutMinY">Min Y</label><input type="range" id="cutMinY" min="0" max="20" value="0" /><output id="cutMinYVal">0</output></div>
+        <label class="check"><input type="checkbox" id="chkChunkBordersCam" /><span>Show 16×16 chunk borders</span></label>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Build guide (Layers)</h2>
+          <button id="btnLayerGuideToggle" class="sm" aria-pressed="false" title="Toggle single-layer survival build guide ([ / ])">Enable</button>
+        </div>
+        <div class="row equal">
+          <button id="btnLayerPrev" class="sm" title="Step down 1 layer ([)">Prev ([)</button>
+          <span id="layerGuideVal" class="mono layer-val">All layers</span>
+          <button id="btnLayerNext" class="sm" title="Step up 1 layer (])">Next (])</button>
+        </div>
+        <label class="check"><input type="checkbox" id="chkGhostPrevLayer" checked /><span>Ghost layer Y−1 (25% opacity)</span></label>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Material list (BOM)</h2>
+          <div class="row compact">
+            <div class="segmented sm" id="bomScopeGroup" role="group" aria-label="Material list scope">
+              <button data-scope="layer" aria-pressed="false">Layer</button>
+              <button data-scope="total" aria-pressed="true">Total</button>
+            </div>
+            <button id="btnCopyBomMd" class="sm" title="Copy Markdown material list"><svg class="i i-sm"><use href="#i-copy" /></svg><span>Copy MD</span></button>
+          </div>
+        </div>
+        <div id="bomSummary" class="hint mono">0 blocks</div>
+        <div class="list-box bom-list" id="bomList"></div>
       </section>
 
       <section class="card">
@@ -904,7 +973,10 @@
       <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
-      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd></span></div>
+      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase / Measure</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd> <kbd>M</kbd></span></div>
+      <div class="sc-row"><span>Layer-by-layer build guide down / up</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div class="sc-row"><span>Toggle viewport HUD overlay</span><kbd>H</kbd></div>
+      <div class="sc-row"><span>Clear selection / measurement / Interact mode</span><kbd>Esc</kbd></div>
       <div class="sc-row"><span>Rotate placement direction</span><kbd>R</kbd></div>
       <div class="sc-row"><span>Frame circuit in camera</span><kbd>F</kbd></div>
       <div class="sc-row"><span>Toggle 3D light &amp; spawn overlay</span><kbd>L</kbd></div>
@@ -916,6 +988,8 @@
     </div>
   </div>
 </dialog>
+
+<div id="srAnnounce" class="sr-only" aria-live="polite"></div>
 
 <script type="module" src="./app.js"></script>
 </body>

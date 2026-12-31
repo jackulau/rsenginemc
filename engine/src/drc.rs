@@ -132,7 +132,7 @@ pub fn run_drc_for_version(circuit: &Circuit, version: MinecraftVersion) -> DrcR
                     let ok = if *attached == Dir::Down {
                         sup.has_sturdy_top_in(rules)
                     } else {
-                        sup.has_sturdy_face()
+                        sup.has_sturdy_face_in(attached.opposite(), rules)
                     };
                     if !ok {
                         issues.push(DrcIssue {

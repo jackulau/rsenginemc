@@ -307,8 +307,37 @@ let layerFilter = -1;
 let playing = false;
 let playTimer = null;
 
+const DYE_HEX = {{
+  white: "#f1f5f9", orange: "#f97316", magenta: "#d946ef", light_blue: "#38bdf8",
+  yellow: "#facc15", lime: "#84cc16", pink: "#f472b6", gray: "#4b5563",
+  light_gray: "#9ca3af", cyan: "#06b6d4", purple: "#9333ea", blue: "#2563eb",
+  brown: "#92400e", green: "#15803d", red: "#dc2626", black: "#1e293b",
+}};
+const DYE_KEYS = Object.keys(DYE_HEX).sort((a, b) => b.length - a.length);
+function shadeDye(hex, f, alpha) {{
+  const r = Math.min(255, Math.round(parseInt(hex.slice(1, 3), 16) * f));
+  const g = Math.min(255, Math.round(parseInt(hex.slice(3, 5), 16) * f));
+  const b = Math.min(255, Math.round(parseInt(hex.slice(5, 7), 16) * f));
+  return alpha !== undefined ? `rgba(${{r}},${{g}},${{b}},${{alpha}})` : `rgb(${{r}},${{g}},${{b}})`;
+}}
+function dyeFaces(dye, translucent) {{
+  const hex = DYE_HEX[dye];
+  if (!hex) return null;
+  if (translucent) return [shadeDye(hex, 1.05, 0.52), shadeDye(hex, 0.85, 0.44), shadeDye(hex, 0.70, 0.36)];
+  return [shadeDye(hex, 1.06), shadeDye(hex, 0.84), shadeDye(hex, 0.68)];
+}}
+function extractDye(name) {{
+  if (!name) return null;
+  const s = String(name).replace(/^minecraft:/, "").toLowerCase();
+  for (const k of DYE_KEYS) {{
+    if (s === k || s.startsWith(k + "_")) return k;
+  }}
+  return null;
+}}
+
 function blockColor(b) {{
   const t = b.type;
+  const mcId = b._mc_id || (b.props && b.props._mc_id) || "";
   if (t === "solid" || t === "smooth_stone" || t === "stone" || t === "cobblestone" || t === "deepslate") return ["#70798a", "#596273", "#444c5c"];
   if (t === "bedrock") return ["#334155", "#1e293b", "#0f172a"];
   if (t === "dirt" || t === "grass_block") return [t === "grass_block" ? "#4ade80" : "#92400e", "#78350f", "#5c2b0e"];
@@ -321,8 +350,19 @@ function blockColor(b) {{
   if (t === "blue_ice" || t === "packed_ice" || t === "ice") return ["#7dd3fc", "#38bdf8", "#0284c7"];
   if (t === "soul_sand") return ["#78350f", "#451a03", "#291002"];
   if (t === "magma_block") return ["#ea580c", "#7c2d12", "#431407"];
-  if (t && t.endsWith("_wool")) return ["#f8fafc", "#e2e8f0", "#cbd5e1"];
-  if (t && (t.endsWith("_concrete") || t.endsWith("_concrete_powder"))) return ["#f87171", "#ef4444", "#b91c1c"];
+  if (t && (t.endsWith("_stained_glass") || t.endsWith("_stained_glass_pane"))) {{
+    const d = dyeFaces(extractDye(t), true);
+    if (d) return d;
+  }}
+  if (t && (t.endsWith("_wool") || t.endsWith("_concrete") || t.endsWith("_concrete_powder") || t.endsWith("_terracotta") || t.endsWith("_carpet") || t.endsWith("_bed"))) {{
+    const d = dyeFaces(extractDye(t), false);
+    if (d) return d;
+  }}
+  if ((t && t.endsWith("_shulker_box")) || (t === "container" && b.kind === "shulker_box")) {{
+    const d = dyeFaces(extractDye(b.color || mcId || t), false);
+    if (d) return d;
+    return ["#a78bfa", "#7c3aed", "#5b21b6"];
+  }}
   if (t === "sculk_sensor" || t === "calibrated_sculk_sensor") return (b.power||0) > 0 ? ["#2dd4bf", "#0f766e", "#115e59"] : ["#14b8a6", "#134e4a", "#042f2e"];
   if (t === "daylight_detector") return ["#fef08a", "#94a3b8", "#64748b"];
   if (t === "glass" || t === "top_slab") return ["rgba(148,163,184,0.45)", "rgba(100,116,139,0.4)", "rgba(71,85,105,0.4)"];
@@ -673,6 +713,59 @@ _QC_SOURCE_TYPES = frozenset(
 )
 
 
+_DYE_HEX: Dict[str, str] = {
+    "white": "#f1f5f9",
+    "orange": "#f97316",
+    "magenta": "#d946ef",
+    "light_blue": "#38bdf8",
+    "yellow": "#facc15",
+    "lime": "#84cc16",
+    "pink": "#f472b6",
+    "gray": "#4b5563",
+    "light_gray": "#9ca3af",
+    "cyan": "#06b6d4",
+    "purple": "#9333ea",
+    "blue": "#2563eb",
+    "brown": "#92400e",
+    "green": "#15803d",
+    "red": "#dc2626",
+    "black": "#1e293b",
+}
+
+_DYE_KEYS_BY_LEN: Tuple[str, ...] = tuple(sorted(_DYE_HEX.keys(), key=len, reverse=True))
+
+
+def _shade_hex(hex_col: str, factor: float, alpha: Optional[float] = None) -> str:
+    h = hex_col.lstrip("#")
+    r = min(255, max(0, round(int(h[0:2], 16) * factor)))
+    g = min(255, max(0, round(int(h[2:4], 16) * factor)))
+    b = min(255, max(0, round(int(h[4:6], 16) * factor)))
+    if alpha is not None:
+        return f"rgba({r},{g},{b},{alpha:.2f})"
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _extract_dye_name(name: Any) -> Optional[str]:
+    if not name:
+        return None
+    s = str(name).strip().lower()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    for dye in _DYE_KEYS_BY_LEN:
+        if s == dye or s.startswith(f"{dye}_"):
+            return dye
+    return None
+
+
+def _dye_faces(dye: Optional[str], *, translucent: bool = False) -> Optional[Tuple[str, str, str]]:
+    if not dye or dye not in _DYE_HEX:
+        return None
+    hx = _DYE_HEX[dye]
+    if translucent:
+        return (_shade_hex(hx, 1.05, 0.52), _shade_hex(hx, 0.85, 0.44), _shade_hex(hx, 0.70, 0.36))
+    return (_shade_hex(hx, 1.06), _shade_hex(hx, 0.84), _shade_hex(hx, 0.68))
+
+
 def _fmt_num(v: float) -> str:
     """Format coordinate to max 1 decimal place without trailing .0."""
     s = f"{v:.1f}"
@@ -682,8 +775,10 @@ def _fmt_num(v: float) -> str:
 
 
 def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
-    """Port of the 3-face isometric block palette from render_html_viewer."""
+    """Port of the 3-face isometric block palette from render_html_viewer (with full 16-dye support)."""
     t = str(b.get("type") or "")
+    props = b.get("props") if isinstance(b.get("props"), dict) else {}
+    mc_id = str(b.get("_mc_id") or props.get("_mc_id") or "")
     if t in ("solid", "smooth_stone", "stone", "cobblestone", "deepslate", "stone_bricks"):
         return ("#70798a", "#596273", "#444c5c")
     if t == "bedrock":
@@ -708,10 +803,39 @@ def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
         return ("#78350f", "#451a03", "#291002")
     if t == "magma_block":
         return ("#ea580c", "#7c2d12", "#431407")
-    if t.endswith("_wool"):
-        return ("#f8fafc", "#e2e8f0", "#cbd5e1")
-    if t.endswith("_concrete") or t.endswith("_concrete_powder"):
-        return ("#f87171", "#ef4444", "#b91c1c")
+    if t.endswith("_stained_glass") or t.endswith("_stained_glass_pane"):
+        faces = _dye_faces(_extract_dye_name(t), translucent=True)
+        if faces is not None:
+            return faces
+    if (
+        t.endswith("_wool")
+        or t.endswith("_concrete")
+        or t.endswith("_concrete_powder")
+        or t.endswith("_terracotta")
+        or t.endswith("_carpet")
+        or t.endswith("_bed")
+    ):
+        faces = _dye_faces(_extract_dye_name(t), translucent=False)
+        if faces is not None:
+            return faces
+    if t.endswith("_shulker_box") or (t == "container" and str(b.get("kind") or "") == "shulker_box"):
+        dye = _extract_dye_name(b.get("color") or mc_id or t)
+        faces = _dye_faces(dye, translucent=False)
+        if faces is not None:
+            return faces
+        return ("#a78bfa", "#7c3aed", "#5b21b6")
+    if t == "brewing_stand":
+        return ("#fbbf24", "#78716c", "#57534e")
+    if t == "chiseled_bookshelf":
+        return ("#b45309", "#92400e", "#78350f")
+    if t == "jukebox":
+        return ("#9a3412", "#7c2d12", "#431407")
+    if t == "decorated_pot":
+        return ("#c2410c", "#9a3412", "#7c2d12")
+    if t in ("beehive", "bee_nest"):
+        return ("#eab308", "#ca8a04", "#a16207")
+    if t.endswith("_sign"):
+        return ("#d97706", "#b45309", "#92400e")
     if t in ("sculk_sensor", "calibrated_sculk_sensor"):
         return ("#2dd4bf", "#0f766e", "#115e59") if int(b.get("power") or 0) > 0 else ("#14b8a6", "#134e4a", "#042f2e")
     if t == "daylight_detector":
@@ -856,6 +980,50 @@ def _chevron_svg(cx: float, cy: float, vx: float, vy: float, size: float, cls: s
     )
 
 
+def _compass_rose_svg(
+    w: int,
+    h: int,
+    dir_screen_fn: Any,
+    proj: str,
+) -> str:
+    """Render a rotated N/E/S/W directional compass rose in the bottom-right corner for iso/top SVGs."""
+    if proj not in ("iso", "top"):
+        return ""
+    cx_c = float(w) - 34.0
+    cy_c = float(h) - 42.0
+    arm_r = 13.0
+    lbl_r = 21.0
+    elems: List[str] = [
+        f'<circle cx="{_fmt_num(cx_c)}" cy="{_fmt_num(cy_c)}" r="26" fill="#0f172a" fill-opacity="0.86" stroke="#334155" stroke-width="1"/>',
+        f'<circle cx="{_fmt_num(cx_c)}" cy="{_fmt_num(cy_c)}" r="2.2" fill="#94a3b8"/>',
+    ]
+    for dname, lbl, col, sw in (
+        ("north", "N", "#f43f5e", 2.0),
+        ("east", "E", "#cbd5e1", 1.2),
+        ("south", "S", "#94a3b8", 1.2),
+        ("west", "W", "#94a3b8", 1.2),
+    ):
+        vx, vy = dir_screen_fn(dname)
+        mag = math.hypot(vx, vy)
+        if mag < 1e-6:
+            continue
+        ux, uy = vx / mag, vy / mag
+        ax, ay = cx_c + ux * arm_r, cy_c + uy * arm_r
+        lx, ly = cx_c + ux * lbl_r, cy_c + uy * lbl_r + 3.0
+        elems.append(
+            f'<line x1="{_fmt_num(cx_c)}" y1="{_fmt_num(cy_c)}" x2="{_fmt_num(ax)}" y2="{_fmt_num(ay)}" stroke="{col}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+        if lbl == "N":
+            px, py = -uy, ux
+            bx, by = ax - ux * 4.5, ay - uy * 4.5
+            elems.append(
+                f'<polygon points="{_fmt_num(ax + ux * 1.5)},{_fmt_num(ay + uy * 1.5)} {_fmt_num(bx + px * 3.0)},{_fmt_num(by + py * 3.0)} {_fmt_num(bx - px * 3.0)},{_fmt_num(by - py * 3.0)}" fill="{col}"/>'
+            )
+        cls_c = "cmpn" if lbl == "N" else "cmp"
+        elems.append(f'<text class="{cls_c}" x="{_fmt_num(lx)}" y="{_fmt_num(ly)}">{lbl}</text>')
+    return '<g class="compass">' + "".join(elems) + "</g>"
+
+
 def render_isometric_svg(
     circuit: Dict[str, Any],
     *,
@@ -864,6 +1032,7 @@ def render_isometric_svg(
     subticks: Optional[List[Dict[str, Any]]] = None,
     qc_links: bool = True,
     rotation: int = 0,
+    layer_min_y: Optional[int] = None,
     layer_max_y: Optional[int] = None,
     width: int = 720,
     height: int = 460,
@@ -914,7 +1083,9 @@ def render_isometric_svg(
     visible_blocks = [
         b
         for b in all_blocks
-        if b.get("pos") and (layer_max_y is None or int(b["pos"][1]) <= int(layer_max_y))
+        if b.get("pos")
+        and (layer_min_y is None or int(b["pos"][1]) >= int(layer_min_y))
+        and (layer_max_y is None or int(b["pos"][1]) <= int(layer_max_y))
     ]
 
     def _rot_coords(px: float, py: float, pz: float) -> Tuple[float, float, float]:
@@ -1210,6 +1381,8 @@ def render_isometric_svg(
         if not cp or len(cp) < 3:
             continue
         cx0, cy0, cz0 = int(cp[0]), int(cp[1]), int(cp[2])
+        if layer_min_y is not None and cy0 < int(layer_min_y):
+            continue
         if layer_max_y is not None and cy0 > int(layer_max_y):
             continue
         ox_s, oy_s = _project_point(float(cx0), float(cy0), float(cz0), 0.25)
@@ -1246,6 +1419,8 @@ def render_isometric_svg(
                 if not pos or len(pos) < 3:
                     continue
                 ptup = (int(pos[0]), int(pos[1]), int(pos[2]))
+                if layer_min_y is not None and ptup[1] < int(layer_min_y):
+                    continue
                 if layer_max_y is not None and ptup[1] > int(layer_max_y):
                     continue
                 tc_pt = top_centers.get(ptup)
@@ -1268,6 +1443,8 @@ def render_isometric_svg(
         if not epos or len(epos) < 3:
             continue
         ex, ey, ez = float(epos[0]), float(epos[1]), float(epos[2])
+        if layer_min_y is not None and ey < float(layer_min_y):
+            continue
         if layer_max_y is not None and ey > float(layer_max_y) + 1.0:
             continue
         sx_e, ey_scr = _project_point(ex - 0.5, ey, ez - 0.5, 0.5)
@@ -1290,6 +1467,8 @@ def render_isometric_svg(
             if not ep or len(ep) < 3:
                 continue
             ptup = (int(ep[0]), int(ep[1]), int(ep[2]))
+            if layer_min_y is not None and ptup[1] < int(layer_min_y):
+                continue
             if layer_max_y is not None and ptup[1] > int(layer_max_y):
                 continue
             phase = int(ev.get("phase") or 1)
@@ -1327,6 +1506,8 @@ def render_isometric_svg(
         ".ent{fill:#f9a8d4;font:600 8.5px ui-monospace,monospace;text-anchor:middle}",
         ".qcl{fill:#22d3ee;font:700 8px ui-monospace,monospace;text-anchor:middle;stroke:none}",
         ".budl{fill:#94a3b8;font:700 7.5px ui-monospace,monospace;text-anchor:middle;stroke:none}",
+        ".cmp{fill:#cbd5e1;font:700 8.5px ui-monospace,monospace;text-anchor:middle}",
+        ".cmpn{fill:#fb7185;font:700 9.5px ui-monospace,monospace;text-anchor:middle}",
         ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}",
     ]
     for color, cname in color_classes.items():
@@ -1337,7 +1518,11 @@ def render_isometric_svg(
         meta_text += f" | {proj.upper()}"
     elif rot != 0:
         meta_text += f" | ROT {rot * 90}deg"
-    if layer_max_y is not None:
+    if layer_min_y is not None and layer_max_y is not None:
+        meta_text += f" | Y={int(layer_min_y)}" if int(layer_min_y) == int(layer_max_y) else f" | Y={int(layer_min_y)}..{int(layer_max_y)}"
+    elif layer_min_y is not None:
+        meta_text += f" | Y>={int(layer_min_y)}"
+    elif layer_max_y is not None:
         meta_text += f" | Y<={int(layer_max_y)}"
 
     # Compact footer legend
@@ -1412,6 +1597,295 @@ def render_isometric_svg(
         parts.append("<g>" + "".join(badge_elems) + "</g>")
     if subtick_elems:
         parts.append("<g>" + "".join(subtick_elems) + "</g>")
+    compass_svg = _compass_rose_svg(w, h, _dir_screen_vec, proj)
+    if compass_svg:
+        parts.append(compass_svg)
+    parts.append("<g>" + "".join(leg_items) + "</g>")
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def render_diff_svg(
+    circuit_a: Any,
+    circuit_b: Any,
+    *,
+    rotation: int = 0,
+    layer_min_y: Optional[int] = None,
+    layer_max_y: Optional[int] = None,
+    width: int = 760,
+    height: int = 480,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+    projection: str = "iso",
+) -> str:
+    """Render an isometric/ortho diff SVG highlighting added (green), removed (translucent red ghost) & modified (amber) blocks."""
+    ca = circuit_a.to_dict() if hasattr(circuit_a, "to_dict") and callable(circuit_a.to_dict) else dict(circuit_a or {})
+    cb = circuit_b.to_dict() if hasattr(circuit_b, "to_dict") and callable(circuit_b.to_dict) else dict(circuit_b or {})
+
+    w = max(220, int(width))
+    h = max(180, int(height))
+    rot = int(rotation) % 4
+    proj = str(projection or "iso").strip().lower()
+    if proj not in ("iso", "top", "front", "side"):
+        raise ValueError(f"Unsupported projection '{projection}'; expected 'iso', 'top', 'front', or 'side'.")
+
+    def _sig(blk: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in blk.items() if k != "pos"}
+
+    map_a: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    map_b: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for b in ca.get("blocks") or []:
+        p = b.get("pos")
+        if p and len(p) >= 3:
+            map_a[(int(p[0]), int(p[1]), int(p[2]))] = b
+    for b in cb.get("blocks") or []:
+        p = b.get("pos")
+        if p and len(p) >= 3:
+            map_b[(int(p[0]), int(p[1]), int(p[2]))] = b
+
+    all_coords = sorted(set(map_a.keys()) | set(map_b.keys()))
+    if all_coords:
+        min_x = min(p[0] for p in all_coords)
+        max_x = max(p[0] for p in all_coords)
+        min_y = min(p[1] for p in all_coords)
+        max_y = max(p[1] for p in all_coords)
+        min_z = min(p[2] for p in all_coords)
+        max_z = max(p[2] for p in all_coords)
+    else:
+        min_x = max_x = min_y = max_y = min_z = max_z = 0
+    span_x = max_x - min_x + 1
+    span_y = max_y - min_y + 1
+    span_z = max_z - min_z + 1
+
+    entries: List[Dict[str, Any]] = []
+    n_add = n_rem = n_mod = n_unch = 0
+    for pos in all_coords:
+        ba = map_a.get(pos)
+        bb = map_b.get(pos)
+        if ba is None and bb is not None:
+            status = "added"
+            blk = bb
+            n_add += 1
+        elif bb is None and ba is not None:
+            status = "removed"
+            blk = ba
+            n_rem += 1
+        elif ba is not None and bb is not None:
+            if _sig(ba) != _sig(bb):
+                status = "modified"
+                blk = bb
+                n_mod += 1
+            else:
+                status = "unchanged"
+                blk = bb
+                n_unch += 1
+        else:
+            continue
+        if layer_min_y is not None and pos[1] < int(layer_min_y):
+            continue
+        if layer_max_y is not None and pos[1] > int(layer_max_y):
+            continue
+        entries.append({"pos": pos, "b": blk, "status": status})
+
+    def _rot_coords(px: float, py: float, pz: float) -> Tuple[float, float, float]:
+        rx, ry, rz = px - min_x, py - min_y, pz - min_z
+        if rot == 1:
+            rx, rz = (span_z - 1) - rz, rx
+        elif rot == 2:
+            rx, rz = (span_x - 1) - rx, (span_z - 1) - rz
+        elif rot == 3:
+            rx, rz = rz, (span_x - 1) - rx
+        return rx, ry, rz
+
+    def _rot_dir_vec(dx: float, dy: float, dz: float) -> Tuple[float, float, float]:
+        if rot == 1:
+            return (-dz, dy, dx)
+        if rot == 2:
+            return (-dx, dy, -dz)
+        if rot == 3:
+            return (dz, dy, -dx)
+        return (dx, dy, dz)
+
+    unit_th = 0.52
+    unit_bh = 0.62
+    header_h = 40.0
+    footer_h = 24.0
+    pad_x = 24.0
+    pad_y = 20.0
+    avail_w = max(80.0, w - 2.0 * pad_x)
+    avail_h = max(80.0, h - header_h - footer_h - 2.0 * pad_y)
+
+    transformed: List[Dict[str, Any]] = []
+    ux_min = uy_min = float("inf")
+    ux_max = uy_max = float("-inf")
+    for item in entries:
+        px, py, pz = item["pos"]
+        rx, ry, rz = _rot_coords(float(px), float(py), float(pz))
+        hf = _block_height_factor(item["b"])
+        if proj == "iso":
+            ux = rx - rz
+            uy = (rx + rz) * unit_th - ry * unit_bh
+            ux_min = min(ux_min, ux - 1.0)
+            ux_max = max(ux_max, ux + 1.0)
+            uy_min = min(uy_min, uy - hf * unit_bh - 0.35)
+            uy_max = max(uy_max, uy + 2.0 * unit_th)
+        elif proj == "top":
+            ux, uy = rx, rz
+            ux_min, ux_max = min(ux_min, ux - 0.5), max(ux_max, ux + 0.5)
+            uy_min, uy_max = min(uy_min, uy - 0.5), max(uy_max, uy + 0.5)
+        elif proj == "front":
+            ux, uy = rx, -ry
+            ux_min, ux_max = min(ux_min, ux - 0.5), max(ux_max, ux + 0.5)
+            uy_min, uy_max = min(uy_min, uy - 0.5), max(uy_max, uy + 0.5)
+        else:
+            ux, uy = rz, -ry
+            ux_min, ux_max = min(ux_min, ux - 0.5), max(ux_max, ux + 0.5)
+            uy_min, uy_max = min(uy_min, uy - 0.5), max(uy_max, uy + 0.5)
+        transformed.append({**item, "rx": rx, "ry": ry, "rz": rz, "hf": hf})
+
+    if not transformed:
+        ux_min, ux_max, uy_min, uy_max = -2.0, 2.0, -2.0, 2.0
+
+    unit_w = max(2.0, ux_max - ux_min)
+    unit_h = max(2.0, uy_max - uy_min)
+    max_tw = 34.0 if proj == "iso" else 42.0
+    tile_w = max(4.0, min(max_tw, avail_w / unit_w, avail_h / unit_h))
+    tile_h = tile_w * unit_th
+    block_h = tile_w * unit_bh
+    cx = (w * 0.5) - ((ux_min + ux_max) * 0.5) * tile_w
+    cy = header_h + pad_y + (avail_h * 0.5) - ((uy_min + uy_max) * 0.5) * tile_w
+
+    def _dir_screen_vec(facing: str) -> Tuple[float, float]:
+        dv = _DIR_VECTORS.get(facing.lower())
+        if dv is None:
+            return (0.0, 0.0)
+        rdx, rdy, rdz = _rot_dir_vec(*dv)
+        if proj == "iso":
+            return ((rdx - rdz) * tile_w, (rdx + rdz) * tile_h - rdy * block_h)
+        if proj == "top":
+            return (rdx, rdz) if (abs(rdx) > 1e-6 or abs(rdz) > 1e-6) else (0.0, -rdy)
+        if proj == "front":
+            return (rdx, -rdy) if (abs(rdx) > 1e-6 or abs(rdy) > 1e-6) else (rdz * 0.5, rdz * 0.5)
+        return (rdz, -rdy) if (abs(rdz) > 1e-6 or abs(rdy) > 1e-6) else (rdx * 0.5, rdx * 0.5)
+
+    if proj == "iso":
+        transformed.sort(key=lambda it: (it["ry"], it["rx"] + it["rz"], it["rx"]))
+    elif proj == "top":
+        transformed.sort(key=lambda it: (it["ry"], it["rz"], it["rx"]))
+    elif proj == "front":
+        transformed.sort(key=lambda it: (it["rz"], it["ry"], it["rx"]))
+    else:
+        transformed.sort(key=lambda it: (it["rx"], it["ry"], it["rz"]))
+
+    tw_s = _fmt_num(tile_w)
+    th_s = _fmt_num(tile_h)
+    face_elems: List[str] = []
+    badge_elems: List[str] = []
+
+    _DIFF_PALETTE: Dict[str, Tuple[str, str, str, str]] = {
+        "added": ("#4ade80", "#22c55e", "#15803d", "dadd"),
+        "removed": ("rgba(248,113,113,0.44)", "rgba(239,68,68,0.36)", "rgba(185,28,28,0.32)", "drem"),
+        "modified": ("#fde047", "#f59e0b", "#d97706", "dmod"),
+        "unchanged": ("rgba(100,116,139,0.38)", "rgba(71,85,105,0.32)", "rgba(51,65,85,0.28)", "dunc"),
+    }
+
+    for it in transformed:
+        status = it["status"]
+        tc, lc, rc, cls = _DIFF_PALETTE[status]
+        bh_val = block_h * it["hf"]
+        bh_s = _fmt_num(bh_val)
+        if proj == "iso":
+            sx = cx + (it["rx"] - it["rz"]) * tile_w
+            sy = cy + (it["rx"] + it["rz"]) * tile_h - it["ry"] * block_h
+            ly_s = _fmt_num(tile_h - bh_val)
+            face_elems.append(
+                f'<g class="{cls}" transform="translate({_fmt_num(sx)},{_fmt_num(sy)})">'
+                f'<path fill="{tc}" d="M0 -{bh_s}l{tw_s} {th_s} -{tw_s} {th_s} -{tw_s} -{th_s}z"/>'
+                f'<path fill="{lc}" d="M-{tw_s} {ly_s}l{tw_s} {th_s}v{bh_s}l-{tw_s} -{th_s}z"/>'
+                f'<path fill="{rc}" d="M{tw_s} {ly_s}l-{tw_s} {th_s}v{bh_s}l{tw_s} -{th_s}z"/>'
+                "</g>"
+            )
+            top_cx, top_cy = sx, sy + tile_h - bh_val
+        else:
+            if proj == "top":
+                top_cx, top_cy = cx + it["rx"] * tile_w, cy + it["rz"] * tile_w
+            elif proj == "front":
+                top_cx, top_cy = cx + it["rx"] * tile_w, cy - it["ry"] * tile_w
+            else:
+                top_cx, top_cy = cx + it["rz"] * tile_w, cy - it["ry"] * tile_w
+            half_s = _fmt_num(tile_w * 0.48)
+            rect_s = _fmt_num(tile_w * 0.96)
+            fc = tc if proj == "top" else (lc if proj == "front" else rc)
+            face_elems.append(
+                f'<rect class="{cls}" fill="{fc}" x="{_fmt_num(top_cx - tile_w * 0.48)}" y="{_fmt_num(top_cy - tile_w * 0.48)}" width="{rect_s}" height="{rect_s}" rx="1.5"/>'
+            )
+
+        if show_labels and tile_w >= 8.0 and status != "unchanged":
+            sym = "+" if status == "added" else ("-" if status == "removed" else "~")
+            lcls = "lw" if status == "removed" else "ld"
+            badge_elems.append(
+                f'<text class="lbl {lcls}" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{sym}</text>'
+            )
+
+    name_a = str(ca.get("name") or "circuit_a")
+    name_b = str(cb.get("name") or "circuit_b")
+    hdr_title = str(title or f"Circuit Diff: {name_a} -> {name_b}")
+    meta_text = f"+{n_add} added | -{n_rem} removed | ~{n_mod} modified | {n_unch} unchanged | {span_x}x{span_y}x{span_z}"
+    if proj != "iso":
+        meta_text += f" | {proj.upper()}"
+    elif rot != 0:
+        meta_text += f" | ROT {rot * 90}deg"
+    if layer_min_y is not None and layer_max_y is not None:
+        meta_text += f" | Y={int(layer_min_y)}" if int(layer_min_y) == int(layer_max_y) else f" | Y={int(layer_min_y)}..{int(layer_max_y)}"
+    elif layer_min_y is not None:
+        meta_text += f" | Y>={int(layer_min_y)}"
+    elif layer_max_y is not None:
+        meta_text += f" | Y<={int(layer_max_y)}"
+
+    leg_items: List[str] = []
+    lx_cur = 12.0
+    ly_base = h - 8.0
+    for col, lab in (
+        ("#22c55e", f"Added (+{n_add})"),
+        ("#ef4444", f"Removed (-{n_rem})"),
+        ("#f59e0b", f"Modified (~{n_mod})"),
+        ("#64748b", f"Unchanged ({n_unch})"),
+    ):
+        leg_items.append(
+            f'<rect x="{_fmt_num(lx_cur)}" y="{_fmt_num(ly_base - 7)}" width="8" height="8" rx="1.5" fill="{col}"/>'
+            f'<text class="leg" x="{_fmt_num(lx_cur + 11)}" y="{_fmt_num(ly_base)}">{html.escape(lab)}</text>'
+        )
+        lx_cur += 20.0 + len(lab) * 5.8
+
+    css = (
+        ".bg{fill:#0b101b}.hdr{fill:#131a29;stroke:#1e293b}"
+        ".t1{fill:#f1f5f9;font:700 13px system-ui,sans-serif}"
+        ".t2{fill:#94a3b8;font:10.5px ui-monospace,monospace}"
+        ".dadd{stroke:#14532d;stroke-width:.9;stroke-linejoin:round}"
+        ".drem{stroke:#f87171;stroke-width:1.0;stroke-dasharray:3 2;stroke-linejoin:round}"
+        ".dmod{stroke:#78350f;stroke-width:.9;stroke-linejoin:round}"
+        ".dunc{stroke:rgba(15,23,42,.35);stroke-width:.6;stroke-linejoin:round}"
+        ".lbl{font:700 9.5px ui-monospace,monospace;text-anchor:middle}"
+        ".lw{fill:#fee2e2}.ld{fill:#0f172a}"
+        ".cmp{fill:#cbd5e1;font:700 8.5px ui-monospace,monospace;text-anchor:middle}"
+        ".cmpn{fill:#fb7185;font:700 9.5px ui-monospace,monospace;text-anchor:middle}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{h}" rx="8"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="38" rx="7"/>',
+        f'<text class="t1" x="14" y="18">{html.escape(hdr_title)}</text>',
+        f'<text class="t2" x="14" y="32">{html.escape(meta_text)}</text>',
+        "<g>" + "".join(face_elems) + "</g>",
+    ]
+    if badge_elems:
+        parts.append("<g>" + "".join(badge_elems) + "</g>")
+    compass_svg = _compass_rose_svg(w, h, _dir_screen_vec, proj)
+    if compass_svg:
+        parts.append(compass_svg)
     parts.append("<g>" + "".join(leg_items) + "</g>")
     parts.append("</svg>")
     return "\n".join(parts)
@@ -1426,6 +1900,7 @@ def render_contact_sheet_svg(
     qc_links: bool = True,
     angles: Sequence[int] = (0, 1, 2, 3),
     projections: Optional[Sequence[str]] = None,
+    layer_min_y: Optional[int] = None,
     layer_max_y: Optional[int] = None,
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
@@ -1479,6 +1954,7 @@ def render_contact_sheet_svg(
             subticks=subticks,
             qc_links=qc_links,
             rotation=rot_val,
+            layer_min_y=layer_min_y,
             layer_max_y=layer_max_y,
             width=cell_w,
             height=cell_h,

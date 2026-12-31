@@ -815,11 +815,11 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7: 73 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
-  //     plus Wave 8 #68-#70 & Wave 9 #71-#73),
+  // 18. Wave 7: 76 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
+  //     plus Wave 8 #68-#70, Wave 9 #71-#73 & Wave 10 #74-#76),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 73, `Expected 73 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 76, `Expected 76 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -938,7 +938,53 @@ async function main() {
   });
   const slCells0 = (slRep0.spawn_cells || []).filter((c) => (c.spawn_classes || []).includes('slime')).length;
   assert.equal(slCells0, 0, `Slime Chunk Farm with seed=0 must have slime cells == 0, got ${slCells0}`);
-  console.log('[PASS] Suite 20: Wave 9 (73 Templates, Super-Smelter, Honey Crafter + Bottle Remainders & Java-LCG Slime Chunk Farm) verified in WASM!');
+  console.log('[PASS] Suite 20: Wave 9 (Super-Smelter, Honey Crafter + Bottle Remainders & Java-LCG Slime Chunk Farm) verified in WASM!');
+
+  // 21. Wave 10: 76 Templates (#74 Auto Brewing Station, #75 Diagonal Piston Bolt, #76 3-Slice 1-Wide Multi-Item Sorter) in WASM!
+  const brewer = eng.call('get_template', { name: 'auto_brewing_station' });
+  const brewTrial = eng.call('run_trials', {
+    circuit: brewer,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'auto_brewer_2stage_wasm',
+      total_ticks: 860,
+      actions: [{ gt: 825, type: 'set_input', port: 'DRAIN', value: 1 }],
+      assertions: [
+        { at_gt: 858, type: 'container_has_item', pos: [4, 1, 2], item: 'swiftness_potion', min_count: 3 },
+      ],
+    }],
+  });
+  assert.equal(brewTrial.failed, 0, `auto_brewing_station trial failed in WASM: ${JSON.stringify(brewTrial)}`);
+
+  const pbolt = eng.call('get_template', { name: 'diagonal_piston_bolt_segment' });
+  const boltSim = eng.call('simulate', {
+    circuit: pbolt,
+    version: 'java_1_21_4',
+    ticks: 40,
+    schedule: [{ gt: 0, port: 'LAUNCH', value: 1 }],
+  });
+  assert.equal(boltSim.outputs.ARRIVED, 1, `diagonal_piston_bolt_segment must latch ARRIVED=1 in WASM, got ${JSON.stringify(boltSim.outputs)}`);
+
+  const mis = eng.call('get_template', { name: 'multi_item_sorter_mis_1wide' });
+  const misTrial = eng.call('run_trials', {
+    circuit: mis,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'mis_3slice_wasm',
+      total_ticks: 160,
+      actions: [],
+      assertions: [
+        { at_gt: 158, type: 'container_has_item', pos: [0, 2, 2], item: 'diamond', min_count: 1 },
+        { at_gt: 158, type: 'container_has_item', pos: [0, 2, 3], item: 'iron_ingot', min_count: 1 },
+        { at_gt: 158, type: 'container_has_item', pos: [0, 2, 4], item: 'redstone', min_count: 1 },
+        { at_gt: 158, type: 'container_has_item', pos: [0, 3, 6], item: 'cobblestone', min_count: 1 },
+      ],
+    }],
+  });
+  assert.equal(misTrial.failed, 0, `multi_item_sorter_mis_1wide trial failed in WASM: ${JSON.stringify(misTrial)}`);
+  console.log('[PASS] Suite 21: Wave 10 (76 Templates, 2-Stage Auto Brewing Station, Diagonal Piston Bolt & 3-Slice 1-Wide Multi-Item Sorter) verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

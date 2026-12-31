@@ -37,13 +37,23 @@ from urllib.parse import urlparse
 
 from .bench import run_benchmarks
 from .client import RedstoneEngine
-from .dsl import CircuitBuilder, patch_circuit_blocks, transform_circuit_dict
-from .export import export_mcfunction, export_sponge_schem
+from .dsl import (
+    CircuitBuilder,
+    circuit_bom,
+    compose_circuits,
+    find_slime_seeds,
+    is_slime_chunk,
+    patch_circuit_blocks,
+    tile_circuit,
+    transform_circuit_dict,
+)
+from .export import decode_studio_url, export_mcfunction, export_sponge_schem, studio_url
 from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
     render_contact_sheet_svg,
+    render_diff_svg,
     render_html_viewer,
     render_isometric_svg,
     render_slice_ascii,
@@ -162,8 +172,10 @@ def _validate_version_id(version: Optional[str]) -> Optional[str]:
     norm = raw.lower().replace("-", "_").replace(".", "_")
     if norm in _VERSION_ALIAS_TO_CANONICAL:
         return _VERSION_ALIAS_TO_CANONICAL[norm]
+    close = difflib.get_close_matches(norm, list(_VALID_VERSION_PROFILES), n=3, cutoff=0.4)
+    did_you_mean = f" Did you mean: {', '.join(close)}?" if close else ""
     raise ValueError(
-        f"Invalid version '{raw}'. Valid profiles ({len(_VALID_VERSION_PROFILES)}): {', '.join(_VALID_VERSION_PROFILES)}."
+        f"Invalid version '{raw}'.{did_you_mean} Valid profiles ({len(_VALID_VERSION_PROFILES)}): {', '.join(_VALID_VERSION_PROFILES)}."
     )
 
 
@@ -423,6 +435,49 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["stats", "bounds", "volume", "palette", "histogram", "counts"],
         "example": "rs.circuit.stats(rs.templates.get('creeper_trapdoor_farm'))",
     },
+    {
+        "name": "circuit.bom",
+        "namespace": "circuit",
+        "summary": "Compute Minecraft survival Bill of Materials: total & per-Y-layer stack-aware (64/16/1) block counts, Shulker Box count, container items, and Markdown table.",
+        "signature": "rs.circuit.bom(circuit, by_layer=True) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "by_layer": "Include per-Y-layer material breakdown (default True).",
+        },
+        "returns": "Dict with total_blocks, unique_blocks, total_stacks, shulker_boxes, items, container_items, layers, markdown.",
+        "tags": ["bom", "materials", "stacks", "shulker", "survival", "layers", "markdown"],
+        "example": "rs.circuit.bom(rs.templates.get('shulker_box_unloader_1wide'))['markdown']",
+    },
+    {
+        "name": "circuit.compose",
+        "namespace": "circuit",
+        "summary": "Compose an incoming circuit onto a base circuit at integer `(dx, dy, dz)` offset, shifting blocks, ports (disambiguated `_1`, `_2`), inventories, waterlogged coords & entities.",
+        "signature": "rs.circuit.compose(base, incoming, offset=(0, 0, 0), save_as=None) -> dict",
+        "params": {
+            "base": "Base circuit dict, CircuitBuilder, or rs.store key.",
+            "incoming": "Circuit dict, CircuitBuilder, or rs.store key to merge in.",
+            "offset": "3-tuple integer offset (dx, dy, dz) applied to incoming.",
+            "save_as": "Optional rs.store key to persist the composed circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, block_count, bounds, ports.",
+        "tags": ["compose", "merge", "combine", "module", "shift"],
+        "example": "rs.circuit.compose('xor_a', 'xor_b', offset=(8, 0, 0), save_as='dual_xor')",
+    },
+    {
+        "name": "circuit.tile",
+        "namespace": "circuit",
+        "summary": "Tile a circuit `count` times along `stride=(dx, dy, dz)` with automatic port disambiguation (`_1`, `_2`, ...).",
+        "signature": "rs.circuit.tile(circuit, count=2, stride=(0, 0, 1), save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "count": "Number of tiled copies (>= 1, default 2).",
+            "stride": "3-tuple integer stride (dx, dy, dz) between slices (default (0, 0, 1)).",
+            "save_as": "Optional rs.store key to persist the tiled circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, count, stride, block_count, bounds, ports.",
+        "tags": ["tile", "array", "1-wide", "slice", "repeat"],
+        "example": "rs.circuit.tile(rs.templates.get('tileable_1wide_not'), count=4, stride=(0, 0, 1), save_as='not_bus4')",
+    },
     # sim
     {
         "name": "sim.run",
@@ -610,6 +665,25 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Waveform dict with channels, transitions, subtick_phases, ascii, optional svg.",
         "tags": ["waveform", "svg", "attach", "timing"],
         "example": "rs.viz.waveform(c, ticks=20, svg=True, attach=True)",
+    },
+    {
+        "name": "viz.diff_svg",
+        "namespace": "viz",
+        "summary": "Render an isometric/ortho diff SVG highlighting added blocks (green), removed blocks (translucent red ghost), and modified blocks (amber) with summary counts.",
+        "signature": "rs.viz.diff_svg(circuit_a, circuit_b, rotation=0, layer_min_y=None, layer_max_y=None, projection='iso', width=760, height=480, show_labels=True, title=None, output_path=None, attach=False) -> dict",
+        "params": {
+            "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
+            "rotation": "Quarter-turn rotation 0..3 (default 0).",
+            "layer_min_y": "Optional minimum Y-slice filter.",
+            "layer_max_y": "Optional maximum Y-slice filter.",
+            "projection": "'iso' | 'top' | 'front' | 'side' (default 'iso').",
+            "output_path": "Optional destination .svg file path.",
+            "attach": "When True, attaches diff SVG as MCP image/svg+xml block.",
+        },
+        "returns": "Dict with identical, counts, summary, added, removed, modified, svg_bytes, saved_to, svg (or image_attached).",
+        "tags": ["diff", "svg", "visual", "compare", "added", "removed", "modified"],
+        "example": "rs.viz.diff_svg('before', 'after', attach=True)",
     },
     # verify
     {
@@ -828,6 +902,37 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with saved_as, is_spawn_proof, before, after, blocks_changed, evaluations, diff, best_spawn_proof, best_circuit.",
         "tags": ["spawn_proof", "lighting", "world", "leaks", "optimize"],
         "example": "rs.world.spawn_proof('dark_room', steps=160, save_as='lit_room')",
+    },
+    {
+        "name": "world.is_slime_chunk",
+        "namespace": "world",
+        "summary": "Exact Mojang Java (`WorldgenRandom.seedSlimeChunk` 48-bit LCG) & Bedrock MT19937 Slime Chunk test for chunk `(cx, cz)` and world `seed`.",
+        "signature": "rs.world.is_slime_chunk(cx: int, cz: int, seed: int = 0, version='java_1_21_4') -> bool",
+        "params": {
+            "cx": "Chunk X coordinate (`block_x >> 4`).",
+            "cz": "Chunk Z coordinate (`block_z >> 4`).",
+            "seed": "64-bit Minecraft world seed (ignored on Bedrock, which is seed-independent).",
+            "version": "Minecraft version profile (default 'java_1_21_4').",
+        },
+        "returns": "Boolean True if chunk (cx, cz) is a Slime Chunk, False otherwise.",
+        "tags": ["slime", "slime_chunk", "seed", "world", "chunk", "bedrock", "java"],
+        "example": "rs.world.is_slime_chunk(0, 0, 7)",
+    },
+    {
+        "name": "world.find_slime_seeds",
+        "namespace": "world",
+        "summary": "Find `count` Minecraft world seeds >= `start_seed` where chunk `(cx, cz)` is a Slime Chunk.",
+        "signature": "rs.world.find_slime_seeds(cx=0, cz=0, start_seed=0, count=5, version='java_1_21_4') -> list[int]",
+        "params": {
+            "cx": "Chunk X coordinate (default 0).",
+            "cz": "Chunk Z coordinate (default 0).",
+            "start_seed": "First seed to test (default 0).",
+            "count": "Number of matching seeds to return (default 5).",
+            "version": "Minecraft version profile (default 'java_1_21_4').",
+        },
+        "returns": "List of integer world seeds where (cx, cz) is a Slime Chunk.",
+        "tags": ["slime", "slime_chunk", "seed", "search", "world"],
+        "example": "rs.world.find_slime_seeds(0, 0, start_seed=0, count=5)",
     },
     # optimize
     {
@@ -1161,6 +1266,21 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["verilog", "python", "pseudocode", "reverse_engineer"],
         "example": "rs.io.decompile(rs.templates.get('half_adder'), lang='verilog')['code']",
     },
+    {
+        "name": "io.studio_url",
+        "namespace": "io",
+        "summary": "Generate a shareable RSEngineMC 3D Studio permalink (`#c=<deflate-raw-b64url>` or `?tpl=<name>&v=<ver>`), 100% compatible with studio/app.js.",
+        "signature": "rs.io.studio_url(circuit=None, version=None, base_url='https://jackulau.github.io/rsenginemc/', template=None) -> str",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, rs.store key, or template name string.",
+            "version": "Optional Minecraft version profile.",
+            "base_url": "Studio deployment base URL (default 'https://jackulau.github.io/rsenginemc/').",
+            "template": "Optional built-in template name to emit a clean `?tpl=<name>&v=<ver>` link.",
+        },
+        "returns": "Shareable Studio URL string.",
+        "tags": ["share", "url", "permalink", "studio", "deflate"],
+        "example": "rs.io.studio_url(rs.templates.get('xor_gate'), version='java_1_21_4')",
+    },
     # mc
     {
         "name": "mc.deploy",
@@ -1274,7 +1394,7 @@ MCP_RESOURCES: List[Dict[str, Any]] = [
     {
         "uri": "rsenginemc://mechanics/entities",
         "name": "Supported Minecraft Entities, Mobs & Copper-Age Blocks",
-        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 33 Mobs, Shelf, Copper Chest, and Crafter.",
+        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 36 Mobs, Shelf, Copper Chest, and Crafter.",
         "mimeType": "application/json",
     },
 ]
@@ -1406,8 +1526,8 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
             "mechanics": "3D water flow transport, Blue Ice 0.989 slipperiness, item merging, TNT blast raycasting & cannon momentum, Sand/Gravel/Concrete Powder -0.04/GT gravity.",
         },
     },
-    "mob_count": 33,
-    "mobs_33": [
+    "mob_count": 36,
+    "mobs_36": [
         {"mob": "sheep", "hp": 8, "height": 1.3, "notes": "Grazes Grass Block -> regrows wool; sheared by Dispenser shears."},
         {"mob": "chicken", "hp": 4, "height": 0.7, "notes": "Fall-damage immune; drops chicken + feather."},
         {"mob": "cow", "hp": 10, "height": 1.4, "notes": "Drops beef (cooked if on fire) + leather."},
@@ -1439,8 +1559,11 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "breeze", "hp": 30, "height": 1.77, "notes": "Deflects projectiles and fires Wind Charges; drops breeze_rod."},
         {"mob": "silverfish", "hp": 8, "height": 0.3, "notes": "Spawned by Infested potion damage events (1.21 Infested XP farms)."},
         {"mob": "hoglin", "hp": 40, "height": 1.4, "notes": "Flees Warped Fungus within 8 blocks; drops porkchop + leather."},
+        {"mob": "zoglin", "hp": 40, "height": 1.4, "notes": "Overworld zombified Hoglin; attacks nearby mobs; drops rotten_flesh."},
         {"mob": "drowned", "hp": 20, "height": 1.95, "notes": "Zombie submerged 600 GT converts to Drowned; drops copper_ingot."},
         {"mob": "warden", "hp": 500, "height": 2.9, "notes": "Summoned on 4th Sculk Shrieker warning; drops sculk_catalyst."},
+        {"mob": "bogged", "hp": 16, "height": 1.99, "notes": "1.21 Swamp/Trial Chamber skeleton variant; drops bone + poison arrows; shearable mushrooms."},
+        {"mob": "creaking", "hp": 1, "height": 2.7, "notes": "1.21.4 Pale Garden mob linked to a Creaking Heart block; freezes when watched."},
     ],
     "redstone_storage_blocks": {
         "shelf": {
@@ -2015,7 +2138,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (any of 33 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
+        "description": "Add a Minecraft entity (any of 36 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -3505,6 +3628,83 @@ class _RsCircuitNs:
             "summary": summary,
         }
 
+    def bom(self, circuit: Any, by_layer: bool = True) -> Dict[str, Any]:
+        """Compute Minecraft survival Bill of Materials (stack-aware 64/16/1 counts, Shulker Boxes, container items, per-Y layers & Markdown)."""
+        c = self._srv._resolve_circuit(circuit)
+        return circuit_bom(c, by_layer=bool(by_layer))
+
+    def compose(
+        self,
+        base: Any,
+        incoming: Any,
+        offset: Tuple[int, int, int] = (0, 0, 0),
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compose `incoming` onto `base` at integer `(dx, dy, dz)` offset with clean port disambiguation."""
+        c_base = self._srv._resolve_circuit(base)
+        c_inc = self._srv._resolve_circuit(incoming)
+        off = (int(offset[0]), int(offset[1]), int(offset[2]))
+        merged = compose_circuits(c_base, c_inc, offset=off, name=str(save_as) if save_as else None)
+        if save_as:
+            self._srv.circuits[str(save_as)] = merged
+        blocks = merged.get("blocks") or []
+        if blocks:
+            xs = [int(b["pos"][0]) for b in blocks]
+            ys = [int(b["pos"][1]) for b in blocks]
+            zs = [int(b["pos"][2]) for b in blocks]
+            bmin = [min(xs), min(ys), min(zs)]
+            bmax = [max(xs), max(ys), max(zs)]
+            bsize = [bmax[0] - bmin[0] + 1, bmax[1] - bmin[1] + 1, bmax[2] - bmin[2] + 1]
+        else:
+            bmin, bmax, bsize = [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        return {
+            "circuit": merged,
+            "saved_as": str(save_as) if save_as else None,
+            "offset": list(off),
+            "block_count": len(blocks),
+            "bounds": {"min": bmin, "max": bmax, "size": bsize},
+            "ports": {
+                "inputs": [str(p.get("name", "")) for p in (merged.get("inputs") or []) if isinstance(p, dict)],
+                "outputs": [str(p.get("name", "")) for p in (merged.get("outputs") or []) if isinstance(p, dict)],
+            },
+        }
+
+    def tile(
+        self,
+        circuit: Any,
+        count: int = 2,
+        stride: Tuple[int, int, int] = (0, 0, 1),
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Tile a circuit `count` times along `stride=(dx, dy, dz)` with automatic port disambiguation."""
+        c = self._srv._resolve_circuit(circuit)
+        st = (int(stride[0]), int(stride[1]), int(stride[2]))
+        tiled = tile_circuit(c, count=int(count), stride=st, name=str(save_as) if save_as else None)
+        if save_as:
+            self._srv.circuits[str(save_as)] = tiled
+        blocks = tiled.get("blocks") or []
+        if blocks:
+            xs = [int(b["pos"][0]) for b in blocks]
+            ys = [int(b["pos"][1]) for b in blocks]
+            zs = [int(b["pos"][2]) for b in blocks]
+            bmin = [min(xs), min(ys), min(zs)]
+            bmax = [max(xs), max(ys), max(zs)]
+            bsize = [bmax[0] - bmin[0] + 1, bmax[1] - bmin[1] + 1, bmax[2] - bmin[2] + 1]
+        else:
+            bmin, bmax, bsize = [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        return {
+            "circuit": tiled,
+            "saved_as": str(save_as) if save_as else None,
+            "count": int(count),
+            "stride": list(st),
+            "block_count": len(blocks),
+            "bounds": {"min": bmin, "max": bmax, "size": bsize},
+            "ports": {
+                "inputs": [str(p.get("name", "")) for p in (tiled.get("inputs") or []) if isinstance(p, dict)],
+                "outputs": [str(p.get("name", "")) for p in (tiled.get("outputs") or []) if isinstance(p, dict)],
+            },
+        }
+
 
 class _RsSimNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -3593,12 +3793,13 @@ class _RsSimNs:
         title: Optional[str] = None,
         projection: str = "iso",
         light_overlay: Any = False,
+        layer_min_y: Optional[int] = None,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
         eff_ver = _validate_version_id(version) or c.get("version") or "java_1_21_4"
         c_eff = dict(c)
         if version is not None:
-            c_eff["version"] = version
+            c_eff["version"] = eff_ver
         live_blocks: List[Dict[str, Any]] = list(c_eff.get("blocks") or [])
         live_entities: List[Dict[str, Any]] = list(c_eff.get("entities") or [])
         live_subticks: Optional[List[Dict[str, Any]]] = None
@@ -3607,7 +3808,7 @@ class _RsSimNs:
         if gt is not None or actions or show_subticks:
             tl = self._srv.engine.timeline_open(
                 c_eff,
-                version=version,
+                version=eff_ver if version is not None else None,
                 actions=actions or [],
                 world_seed=world_seed,
             )
@@ -3646,6 +3847,7 @@ class _RsSimNs:
             subticks=live_subticks,
             qc_links=bool(qc_links),
             rotation=int(rotation),
+            layer_min_y=int(layer_min_y) if layer_min_y is not None else None,
             layer_max_y=int(layer_max_y) if layer_max_y is not None else None,
             width=int(width),
             height=int(height),
@@ -3906,12 +4108,14 @@ class _RsVizNs:
         projection: str = "iso",
         light_overlay: Any = False,
         attach: bool = False,
+        layer_min_y: Optional[int] = None,
     ) -> Dict[str, Any]:
         res = self._srv._rs_api.sim.render_svg(
             circuit,
             gt=gt,
             actions=actions,
             rotation=rotation,
+            layer_min_y=layer_min_y,
             layer_max_y=layer_max_y,
             show_subticks=show_subticks,
             qc_links=qc_links,
@@ -4110,6 +4314,65 @@ class _RsVizNs:
             return out
         return res
 
+    def diff_svg(
+        self,
+        circuit_a: Any,
+        circuit_b: Any,
+        rotation: int = 0,
+        layer_min_y: Optional[int] = None,
+        layer_max_y: Optional[int] = None,
+        projection: str = "iso",
+        width: int = 760,
+        height: int = 480,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+        output_path: Optional[str] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        """Render an isometric/ortho diff SVG highlighting added (green), removed (translucent red) & modified (amber) blocks."""
+        ca = self._srv._resolve_circuit(circuit_a)
+        cb = self._srv._resolve_circuit(circuit_b)
+        diff_rep = self._srv._rs_api.sim.diff_circuits(ca, cb)
+        svg_text = render_diff_svg(
+            ca,
+            cb,
+            rotation=int(rotation),
+            layer_min_y=int(layer_min_y) if layer_min_y is not None else None,
+            layer_max_y=int(layer_max_y) if layer_max_y is not None else None,
+            width=int(width),
+            height=int(height),
+            show_labels=bool(show_labels),
+            title=title,
+            projection=str(projection or "iso"),
+        )
+        svg_bytes = len(svg_text.encode("utf-8"))
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        counts = dict(diff_rep.get("counts") or {})
+        out: Dict[str, Any] = {
+            "identical": bool(diff_rep.get("identical")),
+            "counts": counts,
+            "summary": str(diff_rep.get("summary") or ""),
+            "added": diff_rep.get("added") or [],
+            "removed": diff_rep.get("removed") or [],
+            "modified": diff_rep.get("modified") or [],
+            "projection": str(projection or "iso"),
+            "width": int(width),
+            "height": int(height),
+            "svg_bytes": svg_bytes,
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or "Circuit Diff")
+            out["image_attached"] = True
+        else:
+            out["svg"] = svg_text
+        return out
+
 
 class _RsVerifyNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -4156,9 +4419,10 @@ class _RsVerifyNs:
         settle_ticks: Optional[int] = None,
         all_pairs: bool = False,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_hazards(
             self._srv._resolve_circuit(circuit),
-            version=version,
+            version=eff_ver,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
             all_pairs=bool(all_pairs),
         )
@@ -4170,12 +4434,13 @@ class _RsVerifyNs:
         settle_ticks: int = 20,
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         st = (int(stride[0]), int(stride[1]), int(stride[2]))
         return self._srv.engine.verify_tileable(
             self._srv._resolve_circuit(circuit),
             stride=st,
             settle_ticks=int(settle_ticks),
-            version=version,
+            version=eff_ver,
         )
 
     def cross_version(
@@ -4186,10 +4451,15 @@ class _RsVerifyNs:
         settle_ticks: Optional[int] = None,
         require_drc: bool = True,
     ) -> Dict[str, Any]:
+        eff_vers = (
+            [_validate_version_id(str(v)) or str(v) for v in versions]
+            if versions is not None
+            else None
+        )
         return self._srv.engine.verify_cross_version(
             self._srv._resolve_circuit(circuit),
             spec=spec,
-            versions=versions,
+            versions=eff_vers,
             settle_ticks=settle_ticks,
             require_drc=bool(require_drc),
         )
@@ -4202,10 +4472,11 @@ class _RsVerifyNs:
         max_threads: Optional[int] = 16,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=trials,
-            version=version,
+            version=eff_ver,
             max_threads=int(max_threads) if max_threads is not None else 16,
             world_seed=world_seed,
         )
@@ -4217,11 +4488,12 @@ class _RsVerifyNs:
         max_states: int = 256,
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_fsm(
             self._srv._resolve_circuit(circuit),
             fsm=fsm,
             max_states=int(max_states),
-            version=version,
+            version=eff_ver,
         )
 
     def temporal(
@@ -4232,12 +4504,13 @@ class _RsVerifyNs:
         properties: List[Dict[str, Any]],
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.verify_temporal(
             self._srv._resolve_circuit(circuit),
             schedule=schedule,
             total_ticks=int(total_ticks),
             properties=properties,
-            version=version,
+            version=eff_ver,
         )
 
     def physics(
@@ -4536,10 +4809,11 @@ class _RsTrialsNs:
         max_threads: Optional[int] = 16,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=trials,
-            version=version,
+            version=eff_ver,
             max_threads=int(max_threads) if max_threads is not None else 16,
             world_seed=world_seed,
         )
@@ -4552,6 +4826,7 @@ class _RsTrialsNs:
         version: Optional[str] = "java_1_21_4",
         max_threads: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         seed_list = [int(s) for s in seeds]
         if not seed_list:
             return {
@@ -4573,7 +4848,7 @@ class _RsTrialsNs:
         rep = self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=replicas,
-            version=version,
+            version=eff_ver,
             max_threads=int(max_threads) if max_threads is not None else 16,
         )
         outcomes = list(rep.get("outcomes", []))
@@ -4685,6 +4960,29 @@ class _RsWorldNs:
             "best_circuit": best,
         }
 
+    def is_slime_chunk(
+        self,
+        cx: int,
+        cz: int,
+        seed: int = 0,
+        version: str = "java_1_21_4",
+    ) -> bool:
+        """Exact Mojang Java (`WorldgenRandom.seedSlimeChunk`) & Bedrock MT19937 Slime Chunk test."""
+        eff_ver = _validate_version_id(version) or "java_1_21_4"
+        return is_slime_chunk(int(cx), int(cz), int(seed), version=eff_ver)
+
+    def find_slime_seeds(
+        self,
+        cx: int = 0,
+        cz: int = 0,
+        start_seed: int = 0,
+        count: int = 5,
+        version: str = "java_1_21_4",
+    ) -> List[int]:
+        """Find `count` Minecraft world seeds >= `start_seed` where chunk `(cx, cz)` is a Slime Chunk."""
+        eff_ver = _validate_version_id(version) or "java_1_21_4"
+        return find_slime_seeds(int(cx), int(cz), start_seed=int(start_seed), count=int(count), version=eff_ver)
+
 
 class _RsOptimizeNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -4706,6 +5004,12 @@ class _RsOptimizeNs:
         vectors: Optional[List[Dict[str, Any]]] = None,
         settle_ticks: Optional[int] = 24,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
+        eff_vers = (
+            [_validate_version_id(str(v)) or str(v) for v in versions]
+            if versions is not None
+            else None
+        )
         ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
         eb = _normalize_bounds_pair(editable_bounds)
         return self._srv.engine.hill_climb(
@@ -4716,8 +5020,8 @@ class _RsOptimizeNs:
             steps=int(steps),
             restarts=int(restarts),
             seed=int(seed),
-            versions=versions,
-            version=version,
+            versions=eff_vers,
+            version=eff_ver,
             tile_stride=ts,
             editable_bounds=eb,
             vectors=vectors,
@@ -4749,20 +5053,22 @@ class _RsJitNs:
         self._srv = srv
 
     def benchmark(self, circuit: Any, ticks: int = 50000, version: Optional[str] = None) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         return self._srv.engine.jit_benchmark(
             self._srv._resolve_circuit(circuit),
-            version=version,
+            version=eff_ver,
             ticks=int(ticks),
         )
 
     def bench_active(self, circuit_or_jit_id: Any, ticks: int = 1000000, version: Optional[str] = None) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         if isinstance(circuit_or_jit_id, int) and not isinstance(circuit_or_jit_id, bool):
             t0 = time.perf_counter()
             res = self._srv.engine.jit_bench_active(circuit_or_jit_id, ticks=int(ticks))
             dt = max(1e-9, time.perf_counter() - t0)
             return {**res, "elapsed_ms": dt * 1000.0, "jit_tps": float(ticks) / dt}
         c = self._srv._resolve_circuit(circuit_or_jit_id)
-        comp = self._srv.engine.jit_compile(c, version=version)
+        comp = self._srv.engine.jit_compile(c, version=eff_ver)
         if not comp.get("compiled"):
             return comp
         jid = int(comp["jit_id"])
@@ -4785,7 +5091,8 @@ class _RsJitNs:
             self._srv.engine.jit_close(jid)
 
     def compile(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:
-        res = self._srv.engine.jit_compile(self._srv._resolve_circuit(circuit), version=version)
+        eff_ver = _validate_version_id(version)
+        res = self._srv.engine.jit_compile(self._srv._resolve_circuit(circuit), version=eff_ver)
         if isinstance(res, dict) and res.get("compiled") and "jit_id" in res:
             self._srv._track_handle("jit", int(res["jit_id"]))
         return res
@@ -4922,8 +5229,9 @@ class _RsTimelineNs:
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         c = self._srv._resolve_circuit(circuit)
-        tl = self._srv.engine.timeline_open(c, version=version, actions=actions or [], world_seed=world_seed)
+        tl = self._srv.engine.timeline_open(c, version=eff_ver, actions=actions or [], world_seed=world_seed)
         tid = int(tl["timeline_id"])
         try:
             self._srv.engine.timeline_seek(tid, int(gt))
@@ -5156,6 +5464,7 @@ class _RsTimelineNs:
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_ver = _validate_version_id(version)
         c = self._srv._resolve_circuit(circuit)
         total_ticks = max(0, int(ticks))
         port_filter = {str(p) for p in ports} if ports is not None else None
@@ -5212,7 +5521,7 @@ class _RsTimelineNs:
 
         tl = self._srv.engine.timeline_open(
             c,
-            version=version,
+            version=eff_ver,
             keyframe_interval=max(4, min(16, total_ticks or 4)),
             actions=actions or [],
             world_seed=world_seed,
@@ -5331,12 +5640,14 @@ class _RsIoNs:
         title: Optional[str] = None,
         projection: str = "iso",
         light_overlay: Any = False,
+        layer_min_y: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv._rs_api.sim.render_svg(
             circuit,
             gt=gt,
             actions=actions,
             rotation=rotation,
+            layer_min_y=layer_min_y,
             layer_max_y=layer_max_y,
             show_subticks=show_subticks,
             qc_links=qc_links,
@@ -5352,7 +5663,8 @@ class _RsIoNs:
         )
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
-        rep = self._srv.engine.decompile_circuit(self._srv._resolve_circuit(circuit), version=version)
+        eff_ver = _validate_version_id(version)
+        rep = self._srv.engine.decompile_circuit(self._srv._resolve_circuit(circuit), version=eff_ver)
         if lang != "all" and lang in rep.get("code", {}):
             return {
                 "name": rep["name"],
@@ -5365,6 +5677,27 @@ class _RsIoNs:
                 "code": rep["code"][lang],
             }
         return rep
+
+    def studio_url(
+        self,
+        circuit: Any = None,
+        version: Optional[str] = None,
+        base_url: str = "https://jackulau.github.io/rsenginemc/",
+        template: Optional[str] = None,
+    ) -> str:
+        """Encode a circuit (or built-in template name) into a shareable RSEngineMC 3D Studio permalink."""
+        eff_ver = _validate_version_id(version) if version is not None else None
+        if template is not None:
+            return studio_url(version=eff_ver, base_url=base_url, template=str(template))
+        if isinstance(circuit, str):
+            if circuit in self._srv.circuits:
+                return studio_url(self._srv.circuits[circuit], version=eff_ver, base_url=base_url)
+            return studio_url(version=eff_ver, base_url=base_url, template=circuit)
+        return studio_url(self._srv._resolve_circuit(circuit), version=eff_ver, base_url=base_url)
+
+    def decode_studio_url(self, url: str) -> Dict[str, Any]:
+        """Decode an RSEngineMC Studio permalink back to its circuit/template payload."""
+        return decode_studio_url(url)
 
 
 class _RsMcNs:

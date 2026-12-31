@@ -937,22 +937,39 @@ pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
         Block::Custom { id, props, .. } if id == "crafter" => {
             props.insert("signal".into(), inv.comparator_signal(true).to_string());
         }
+        Block::Custom { id, props, .. } if id == "shelf" || id.ends_with("_shelf") => {
+            let mut mask = 0u8;
+            for bit in 0..3 {
+                if inv.slots.get(bit).and_then(|s| s.as_ref()).map(|st| st.count > 0).unwrap_or(false) {
+                    mask |= 1 << bit;
+                }
+            }
+            props.insert("signal".into(), mask.to_string());
+        }
+        Block::Custom { id, props, .. } if id == "brewing_stand" => {
+            props.insert("signal".into(), inv.comparator_signal(false).to_string());
+            for bi in 0..3 {
+                let occ = inv.slots.get(bi).and_then(|s| s.as_ref()).map(|st| st.count > 0).unwrap_or(false);
+                props.insert(format!("has_bottle_{}", bi), if occ { "true" } else { "false" }.into());
+            }
+        }
         Block::Custom { id, props, .. }
             if matches!(
                 id.as_str(),
                 "decorated_pot"
-                    | "brewing_stand"
                     | "blast_furnace"
                     | "smoker"
                     | "furnace"
                     | "chest"
                     | "trapped_chest"
+                    | "copper_chest"
                     | "barrel"
                     | "hopper"
                     | "dropper"
                     | "dispenser"
                     | "shulker_box"
-            ) || id.ends_with("_shulker_box") =>
+            ) || id.ends_with("_shulker_box")
+                || id.ends_with("_copper_chest") =>
         {
             props.insert("signal".into(), inv.comparator_signal(false).to_string());
         }
@@ -1157,10 +1174,213 @@ pub fn is_bookshelf_book(item: &str) -> bool {
 #[inline]
 pub fn is_brewing_bottle(item: &str) -> bool {
     let clean = normalize_item_cow(item);
+    let s = clean.as_ref();
+    matches!(
+        s,
+        "glass_bottle"
+            | "water_bottle"
+            | "potion"
+            | "splash_potion"
+            | "lingering_potion"
+    ) || s.ends_with("_potion")
+        || s.starts_with("splash_")
+        || s.starts_with("lingering_")
+        || s.starts_with("potion_of_")
+}
+
+/// Exact Mojang `PotionBrewing.isIngredient` check for Brewing Stand top slot 3.
+#[inline]
+pub fn is_brewing_ingredient(item: &str) -> bool {
+    let clean = normalize_item_cow(item);
     matches!(
         clean.as_ref(),
-        "glass_bottle" | "potion" | "splash_potion" | "lingering_potion"
+        "nether_wart"
+            | "redstone"
+            | "glowstone_dust"
+            | "fermented_spider_eye"
+            | "gunpowder"
+            | "dragon_breath"
+            | "sugar"
+            | "rabbit_foot"
+            | "glistering_melon_slice"
+            | "spider_eye"
+            | "pufferfish"
+            | "magma_cream"
+            | "golden_carrot"
+            | "blaze_powder"
+            | "ghast_tear"
+            | "turtle_helmet"
+            | "phantom_membrane"
+            | "slime_block"
+            | "stone"
+            | "cobweb"
+            | "breeze_rod"
     )
+}
+
+/// Exact Mojang `PotionBrewing.mix(ingredient, bottle)` recipe table (400 GT brew cycle).
+/// Returns the resulting potion item ID if `(bottle, ingredient)` is a valid vanilla brew.
+pub fn brew_recipe(bottle: &str, ingredient: &str) -> Option<String> {
+    let b = normalize_item_cow(bottle);
+    let ing = normalize_item_cow(ingredient);
+    let b = b.as_ref();
+    let ing = ing.as_ref();
+    if b == "glass_bottle" || !is_brewing_bottle(b) || !is_brewing_ingredient(ing) {
+        return None;
+    }
+
+    // 1. Form modifiers: Gunpowder (-> splash_*) and Dragon's Breath (splash_* -> lingering_*)
+    if ing == "gunpowder" {
+        if b.starts_with("splash_") || b.starts_with("lingering_") {
+            return None;
+        }
+        return Some(format!("splash_{}", b));
+    }
+    if ing == "dragon_breath" {
+        if let Some(rest) = b.strip_prefix("splash_") {
+            return Some(format!("lingering_{}", rest));
+        }
+        return None;
+    }
+
+    // Preserve splash_ / lingering_ prefix when modifying potion effect
+    let (prefix, core) = if let Some(r) = b.strip_prefix("lingering_") {
+        ("lingering_", r)
+    } else if let Some(r) = b.strip_prefix("splash_") {
+        ("splash_", r)
+    } else {
+        ("", b)
+    };
+
+    // 2. Water bottle base brews
+    if core == "water_bottle" || core == "potion" {
+        let out_core = match ing {
+            "nether_wart" => "awkward_potion",
+            "fermented_spider_eye" => "weakness_potion",
+            "glowstone_dust" => "thick_potion",
+            "redstone"
+            | "sugar"
+            | "rabbit_foot"
+            | "glistering_melon_slice"
+            | "spider_eye"
+            | "pufferfish"
+            | "magma_cream"
+            | "blaze_powder"
+            | "ghast_tear" => "mundane_potion",
+            _ => return None,
+        };
+        return Some(format!("{}{}", prefix, out_core));
+    }
+
+    // 3. Awkward potion -> primary effect potions (incl. Java 1.21 trial-chamber potions!)
+    if core == "awkward_potion" {
+        let out_core = match ing {
+            "sugar" => "swiftness_potion",
+            "rabbit_foot" => "leaping_potion",
+            "glistering_melon_slice" => "healing_potion",
+            "spider_eye" => "poison_potion",
+            "pufferfish" => "water_breathing_potion",
+            "magma_cream" => "fire_resistance_potion",
+            "golden_carrot" => "night_vision_potion",
+            "blaze_powder" => "strength_potion",
+            "ghast_tear" => "regeneration_potion",
+            "turtle_helmet" => "turtle_master_potion",
+            "phantom_membrane" => "slow_falling_potion",
+            "slime_block" => "oozing_potion",
+            "stone" => "infested_potion",
+            "cobweb" => "weaving_potion",
+            "breeze_rod" => "wind_charged_potion",
+            _ => return None,
+        };
+        return Some(format!("{}{}", prefix, out_core));
+    }
+
+    // 4. Redstone duration extension (`long_*`)
+    if ing == "redstone" {
+        let extendable = matches!(
+            core,
+            "swiftness_potion"
+                | "slowness_potion"
+                | "leaping_potion"
+                | "poison_potion"
+                | "water_breathing_potion"
+                | "fire_resistance_potion"
+                | "night_vision_potion"
+                | "invisibility_potion"
+                | "strength_potion"
+                | "regeneration_potion"
+                | "weakness_potion"
+                | "turtle_master_potion"
+                | "slow_falling_potion"
+        );
+        if extendable {
+            return Some(format!("{}long_{}", prefix, core));
+        }
+        return None;
+    }
+
+    // 5. Glowstone Dust potency boost (`strong_*`)
+    if ing == "glowstone_dust" {
+        let strengthenable = matches!(
+            core,
+            "swiftness_potion"
+                | "slowness_potion"
+                | "leaping_potion"
+                | "healing_potion"
+                | "harming_potion"
+                | "poison_potion"
+                | "strength_potion"
+                | "regeneration_potion"
+                | "turtle_master_potion"
+        );
+        if strengthenable {
+            return Some(format!("{}strong_{}", prefix, core));
+        }
+        return None;
+    }
+
+    // 6. Fermented Spider Eye inversion
+    if ing == "fermented_spider_eye" {
+        let out_core = match core {
+            "swiftness_potion" | "leaping_potion" => "slowness_potion",
+            "long_swiftness_potion" | "long_leaping_potion" => "long_slowness_potion",
+            "strong_swiftness_potion" | "strong_leaping_potion" => "strong_slowness_potion",
+            "night_vision_potion" => "invisibility_potion",
+            "long_night_vision_potion" => "long_invisibility_potion",
+            "healing_potion" | "poison_potion" => "harming_potion",
+            "strong_healing_potion" | "strong_poison_potion" => "strong_harming_potion",
+            _ => return None,
+        };
+        return Some(format!("{}{}", prefix, out_core));
+    }
+
+    None
+}
+
+/// Sync `has_bottle_0..2` on a `Custom("brewing_stand")` from its inventory, returning `true` if any prop changed!
+pub fn sync_brewing_stand_bottle_props(blk: &mut Block, inv: &Inventory) -> bool {
+    let mut changed = false;
+    if let Block::Custom { id, props, .. } = blk {
+        if id == "brewing_stand" {
+            for bi in 0..3 {
+                let key = match bi {
+                    0 => "has_bottle_0",
+                    1 => "has_bottle_1",
+                    _ => "has_bottle_2",
+                };
+                let want = if inv.slots.get(bi).and_then(|s| s.as_ref()).map(|st| st.count > 0).unwrap_or(false) {
+                    "true"
+                } else {
+                    "false"
+                };
+                if props.get(key).map(String::as_str) != Some(want) {
+                    props.insert(key.into(), want.into());
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// True if `item` is a vanilla Music Disc accepted by Jukeboxes (Java 1.19.4+ hopper/dropper automation).
@@ -1231,7 +1451,10 @@ pub fn can_insert_worldly(
             return false;
         }
         if push_dir == Dir::Down {
-            // Top face -> slot 3 (brewing ingredient)
+            // Top face -> slot 3 (valid vanilla brewing ingredient only!)
+            if !is_brewing_ingredient(clean) {
+                return false;
+            }
             return dst_inv
                 .slots
                 .get(3)
@@ -1333,8 +1556,9 @@ pub fn insert_one_worldly(
                         });
                     }
                 }
+                let bs_ch = sync_brewing_stand_bottle_props(dst_blk, dst_inv);
                 sync_block_from_inventory(dst_blk, dst_inv);
-                return (true, false);
+                return (true, bs_ch);
             }
         }
         return (false, false);

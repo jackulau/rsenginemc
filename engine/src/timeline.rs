@@ -220,12 +220,15 @@ impl Timeline {
     /// Advance `n` game ticks from `current_gt`, replaying any scheduled actions at each tick
     /// and caching sparse keyframes every `keyframe_interval` ticks.
     pub fn step(&mut self, n: u64) {
+        let has_log = !self.input_log.is_empty();
         for _ in 0..n {
             self.sim.step_tick();
             self.current_gt = self.sim.gt;
-            if let Some(acts) = self.input_log.get(&self.current_gt).cloned() {
-                for a in &acts {
-                    Self::apply_action(&mut self.sim, a);
+            if has_log {
+                if let Some(acts) = self.input_log.get(&self.current_gt).cloned() {
+                    for a in &acts {
+                        Self::apply_action(&mut self.sim, a);
+                    }
                 }
             }
             if self.current_gt > self.max_gt {
@@ -282,25 +285,27 @@ impl Timeline {
         if n == 0 {
             return (Vec::new(), Vec::new());
         }
-        let has_future_act = self
-            .input_log
-            .range((self.current_gt + 1)..=(self.current_gt + n))
-            .next()
-            .is_some();
-        if !has_future_act
-            && self.sim.is_quiescent()
-            && !self.sim.has_fluids
-            && !self.sim.has_falling
-            && !self.sim.has_hoppers
-            && !self.sim.has_furnaces
-            && !self.sim.has_random_tickables
-            && !self.sim.has_daylight_detectors
-            && self.sim.cached_spawners.is_empty()
-            && self.sim.sensor_hold_until.is_empty()
-            && self.sim.entities.is_empty()
-            && self.sim.chunk_tickets.is_empty()
-        {
-            self.step(n);
+        let has_future_act = !self.input_log.is_empty()
+            && self
+                .input_log
+                .range((self.current_gt + 1)..=(self.current_gt + n))
+                .next()
+                .is_some();
+        if !has_future_act && self.sim.subtick_stage == crate::sim::SubTickStage::Idle && self.sim.is_completely_idle() {
+            // O(1) exact quiescent advance (zero redundant ticks!)
+            self.sim.gt += n;
+            self.current_gt = self.sim.gt;
+            if self.current_gt > self.max_gt {
+                self.max_gt = self.current_gt;
+            }
+            if self.current_gt % self.keyframe_interval == 0
+                && !self.keyframes.contains_key(&self.current_gt)
+            {
+                let gt = self.current_gt;
+                let sim_snap = self.sim.clone_snapshot();
+                self.store_keyframe(gt, sim_snap);
+            }
+            self.sync_active_branch_max_gt();
             return (Vec::new(), Vec::new());
         }
         let prev_wl = if self.sim.waterlogged.is_empty() {
@@ -308,7 +313,9 @@ impl Timeline {
         } else {
             Some(self.sim.waterlogged.clone())
         };
-        self.sim.dirty_orig.clear();
+        if !self.sim.dirty_orig.is_empty() {
+            self.sim.dirty_orig.clear();
+        }
         self.sim.track_dirty = true;
         self.step(n);
         self.sim.track_dirty = false;
@@ -320,26 +327,28 @@ impl Timeline {
         } else {
             None
         };
-        for (pos, orig) in self.sim.dirty_orig.drain() {
-            match (orig, self.sim.blocks.get(&pos)) {
-                (Some(old_b), Some(new_b)) => {
-                    if &old_b != new_b {
+        if !self.sim.dirty_orig.is_empty() {
+            for (pos, orig) in self.sim.dirty_orig.drain() {
+                match (orig, self.sim.blocks.get(&pos)) {
+                    (Some(old_b), Some(new_b)) => {
+                        if &old_b != new_b {
+                            if let Some(ec) = emitted_changed.as_mut() {
+                                ec.insert(pos);
+                            }
+                            changed.push((pos, new_b.clone()));
+                        }
+                    }
+                    (None, Some(new_b)) => {
                         if let Some(ec) = emitted_changed.as_mut() {
                             ec.insert(pos);
                         }
                         changed.push((pos, new_b.clone()));
                     }
-                }
-                (None, Some(new_b)) => {
-                    if let Some(ec) = emitted_changed.as_mut() {
-                        ec.insert(pos);
+                    (Some(_), None) => {
+                        removed.push(pos);
                     }
-                    changed.push((pos, new_b.clone()));
+                    (None, None) => {}
                 }
-                (Some(_), None) => {
-                    removed.push(pos);
-                }
-                (None, None) => {}
             }
         }
         if need_wl {
@@ -380,6 +389,7 @@ impl Timeline {
         }
 
         let mut sim = kf_sim.clone();
+        sim.restore_derived_caches();
         if kf_gt == 0 {
             if let Some(acts0) = self.input_log.get(&0) {
                 for a in acts0 {
@@ -387,17 +397,41 @@ impl Timeline {
                 }
             }
         }
+        let has_log = !self.input_log.is_empty();
         let mut cur = kf_gt;
         while cur < target_gt {
+            if sim.is_completely_idle() {
+                let next_act = if has_log {
+                    self.input_log
+                        .range((cur + 1)..=target_gt)
+                        .next()
+                        .map(|(&gt, _)| gt)
+                } else {
+                    None
+                };
+                match next_act {
+                    Some(agt) if agt > cur + 1 => {
+                        sim.gt = agt - 1;
+                    }
+                    None => {
+                        sim.gt = target_gt;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             sim.step_tick();
             cur = sim.gt;
-            if let Some(acts) = self.input_log.get(&cur) {
-                for a in acts {
-                    Self::apply_action(&mut sim, a);
+            if has_log {
+                if let Some(acts) = self.input_log.get(&cur) {
+                    for a in acts {
+                        Self::apply_action(&mut sim, a);
+                    }
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                self.store_keyframe(cur, sim.clone());
+                let snap = sim.clone_snapshot();
+                self.store_keyframe(cur, snap);
             }
         }
         self.sim = sim;
@@ -490,6 +524,7 @@ impl Timeline {
             .next_back()
             .expect("keyframe 0 exists");
         let mut sim = kf_sim.clone();
+        sim.restore_derived_caches();
         if kf_gt == 0 {
             if let Some(acts0) = self.input_log.get(&0) {
                 for a in acts0 {
@@ -497,17 +532,41 @@ impl Timeline {
                 }
             }
         }
+        let has_log = !self.input_log.is_empty();
         let mut cur = kf_gt;
         while cur < target_gt {
+            if sim.is_completely_idle() {
+                let next_act = if has_log {
+                    self.input_log
+                        .range((cur + 1)..=target_gt)
+                        .next()
+                        .map(|(&gt, _)| gt)
+                } else {
+                    None
+                };
+                match next_act {
+                    Some(agt) if agt > cur + 1 => {
+                        sim.gt = agt - 1;
+                    }
+                    None => {
+                        sim.gt = target_gt;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             sim.step_tick();
             cur = sim.gt;
-            if let Some(acts) = self.input_log.get(&cur) {
-                for a in acts {
-                    Self::apply_action(&mut sim, a);
+            if has_log {
+                if let Some(acts) = self.input_log.get(&cur) {
+                    for a in acts {
+                        Self::apply_action(&mut sim, a);
+                    }
                 }
             }
             if cur % self.keyframe_interval == 0 && !self.keyframes.contains_key(&cur) {
-                self.store_keyframe(cur, sim.clone());
+                let snap = sim.clone_snapshot();
+                self.store_keyframe(cur, snap);
             }
         }
         self.sim = sim;

@@ -1855,7 +1855,7 @@ fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
             Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF),
             Material::Bedrock => (15, 0, 1 | CF_SPIDER_BLOCK),
             Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK),
-            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK),
+            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
             Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
             _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
         },
@@ -1879,8 +1879,9 @@ fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
                 _ => 0,
             };
             let cf = match clean {
-                "bedrock" | "barrier" | "spawner" | "trial_spawner" | "packed_ice" | "blue_ice"
-                | "ice" | "frosted_ice" => 1 | CF_SPIDER_BLOCK,
+                "bedrock" | "barrier" | "spawner" | "trial_spawner" | "ice" | "frosted_ice" => {
+                    1 | CF_SPIDER_BLOCK
+                }
                 "magma_block" => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF,
                 _ => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF,
             };
@@ -3697,9 +3698,11 @@ pub fn analyze_world_logic(
                     }
                 }
                 Block::Custom { id, flags: cflags, .. } => {
-                    if (*cflags & MC_FLAG_TRANSPARENT) != 0 || id.contains("copper") || id.contains("ice") || id.contains("lava") {
+                    if (*cflags & MC_FLAG_TRANSPARENT) != 0 {
                         let clean = clean_id(id);
-                        if !has_ice && clean == "ice" {
+                        if !has_daylight && clean.len() == 17 && clean == "daylight_detector" {
+                            has_daylight = true;
+                        } else if !has_ice && clean == "ice" {
                             has_ice = true;
                         } else if !has_plants
                             && matches!(clean, "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus")
@@ -3712,6 +3715,8 @@ pub fn analyze_world_logic(
                         } else if !has_copper && clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
                             has_copper = true;
                         }
+                    } else if !has_copper && id.contains("copper") && unwaxed_copper_stage(blk).is_some() {
+                        has_copper = true;
                     }
                 }
                 _ => {}
@@ -4053,16 +4058,36 @@ pub fn analyze_world_logic(
     if let Some(ref light) = opt_light {
         if has_daylight {
             for (&pos, blk) in blocks {
-                if let Block::DaylightDetector { inverted, power } = blk {
-                    let sl = light.sky_light_at(pos);
-                    let expected = daylight_detector_signal(sl, env, *inverted);
-                    daylight_detectors.push(DaylightCheck {
-                        pos,
-                        inverted: *inverted,
-                        sky_light: sl,
-                        expected_signal: expected,
-                        current_power: *power,
-                    });
+                match blk {
+                    Block::DaylightDetector { inverted, power } => {
+                        let sl = light.sky_light_at(pos);
+                        let expected = daylight_detector_signal(sl, env, *inverted);
+                        daylight_detectors.push(DaylightCheck {
+                            pos,
+                            inverted: *inverted,
+                            sky_light: sl,
+                            expected_signal: expected,
+                            current_power: *power,
+                        });
+                    }
+                    Block::Custom { id, props, .. } if clean_id(id) == "daylight_detector" => {
+                        let inverted = props.get("inverted").map(String::as_str) == Some("true");
+                        let power = props
+                            .get("power")
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0)
+                            .min(15);
+                        let sl = light.sky_light_at(pos);
+                        let expected = daylight_detector_signal(sl, env, inverted);
+                        daylight_detectors.push(DaylightCheck {
+                            pos,
+                            inverted,
+                            sky_light: sl,
+                            expected_signal: expected,
+                            current_power: power,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }

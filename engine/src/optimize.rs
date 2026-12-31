@@ -578,9 +578,12 @@ fn build_protected_set(circuit: &Circuit) -> FastSet<Pos> {
 
 #[inline(always)]
 fn undo_set(circuit: &mut Circuit, undo: &mut Vec<(Pos, Option<Block>)>, pos: Pos, blk: Block) {
-    let prev = circuit.blocks.get(&pos).cloned();
+    let prev = if blk.is_air() {
+        circuit.blocks.remove(&pos)
+    } else {
+        circuit.blocks.insert(pos, blk)
+    };
     undo.push((pos, prev));
-    circuit.set(pos, blk);
 }
 
 #[inline(always)]
@@ -2192,6 +2195,7 @@ pub fn optimize_circuit(
 
     // If starting from a verified circuit, run an immediate baseline prune to see instant wins!
     let mut pruned_blocks = 0usize;
+    let mut best_already_pruned = false;
     if cfg.run_final_prune && global_best_eval.verified {
         let (pruned, pev, pcnt, pevals) =
             prune_and_simplify_with_eval(&global_best, global_best_eval.clone(), vectors, cfg);
@@ -2211,6 +2215,7 @@ pub fn optimize_circuit(
                 component_count: global_best_eval.component_count,
             });
         }
+        best_already_pruned = true;
     }
 
     let total_restarts = cfg.restarts.max(1);
@@ -2403,14 +2408,14 @@ pub fn optimize_circuit(
     let restart_outcomes: Vec<_> = if total_restarts > 1 {
         let base_best = global_best.clone();
         let base_best_eval = global_best_eval.clone();
-        let base_init = initial.clone();
-        let base_init_eval = initial_metrics.clone();
+        let base_init = if !base_best_eval.verified { Some(initial.clone()) } else { None };
+        let base_init_eval = if !base_best_eval.verified { Some(initial_metrics.clone()) } else { None };
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(total_restarts - 1);
             for restart in 1..total_restarts {
                 let start_from_best = base_best_eval.verified || restart % 2 == 0;
-                let sc = if start_from_best { base_best.clone() } else { base_init.clone() };
-                let se = if start_from_best { base_best_eval.clone() } else { base_init_eval.clone() };
+                let sc = if start_from_best { base_best.clone() } else { base_init.as_ref().unwrap().clone() };
+                let se = if start_from_best { base_best_eval.clone() } else { base_init_eval.as_ref().unwrap().clone() };
                 let runner = &run_one_restart;
                 handles.push(s.spawn(move || runner(restart, sc, se)));
             }
@@ -2451,6 +2456,7 @@ pub fn optimize_circuit(
         if beats_global {
             global_best = rb;
             global_best_eval = rbev;
+            best_already_pruned = false;
         }
         history.extend(rhist);
         for p in rpar {
@@ -2474,7 +2480,7 @@ pub fn optimize_circuit(
     let _ = rng;
 
     // Final deterministic greedy pruning & delay/repeater minimization pass!
-    if cfg.run_final_prune && global_best_eval.verified {
+    if cfg.run_final_prune && global_best_eval.verified && !best_already_pruned {
         let (pruned, pev, pcnt, pevals) =
             prune_and_simplify_with_eval(&global_best, global_best_eval.clone(), vectors, cfg);
         evaluations += pevals;

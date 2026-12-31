@@ -21,6 +21,7 @@
   --pass: #22c55e;
   --fail: #ef4444;
   --warn: #eab308;
+  --port-out-on-fg: #fbbf24;
 
   /* Sub-tick phases: desaturated, only ever used as a 2px edge */
   --phase-0: #8a909e;
@@ -53,6 +54,7 @@
   --text-3: #7d8696;
   --accent: #0284c7;
   --play: #0ea5e9;
+  --port-out-on-fg: #b45309;
 }
 
 [data-theme="light"] button.primary { background: #e2e8f0; border-color: #cbd5e1; color: #0f172a; }
@@ -259,15 +261,16 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 14px; background: va
 .hud-row { display: flex; flex-wrap: wrap; gap: 4px; max-height: 132px; overflow-y: auto; }
 .hud-row:empty { display: none; }
 .hud-chip, .port {
-  height: 26px; display: inline-flex; align-items: center; gap: 7px; padding: 0 9px;
+  min-height: 26px; display: inline-flex; align-items: center; gap: 7px; padding: 2px 9px;
   background: var(--overlay); color: var(--text);
   border: 1px solid var(--line); border-radius: 5px;
-  font: 11px/1 var(--sans); font-variant-numeric: tabular-nums; white-space: nowrap;
+  font: 11px/1.35 var(--sans); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .hud-chip { gap: 6px; max-width: 100%; min-width: 0; }
 .hud-name {
   font-weight: 600; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; min-width: 0; white-space: nowrap;
+  line-height: 1.35; padding: 1px 0;
 }
 .hud-chip > .dim { padding-left: 4px; font-family: var(--mono); flex: none; }
 .hud-branch { display: inline-flex; align-items: center; gap: 4px; flex: none; }
@@ -354,7 +357,7 @@ button.port { cursor: pointer; }
 button.port:hover { background: var(--raised); border-color: var(--line-strong); }
 button.port[data-on="true"] { border-color: var(--accent); }
 button.port[data-on="true"] .pval { background: var(--accent); color: var(--bg); }
-div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: var(--port-out-on-fg); }
 
 /* Build placement direction banner (only visible while Build tool is active) */
 .build-banner {
@@ -397,6 +400,118 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 }
 .selection-pill button.sm { height: 22px; padding: 0 7px; font-size: 10px; flex: none; }
 .sel-pill-close { width: 22px; height: 22px; padding: 0; flex: none; }
+
+/* Layer-by-layer build guide pill & 3D measure telemetry chip */
+.layer-guide-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: var(--overlay);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  font: 11px/1.1 var(--sans);
+  color: var(--text);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+.layer-guide-pill button.sm { height: 22px; padding: 0 7px; font-size: 11px; flex: none; }
+
+.measure-chip {
+  position: absolute;
+  left: 50%;
+  bottom: 104px;
+  transform: translateX(-50%);
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(620px, calc(100% - 20px));
+  padding: 5px 7px 5px 10px;
+  background: var(--overlay);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  font: 11px/1.25 var(--sans);
+  color: var(--text);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+}
+#measureChipText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.measure-chip button.sm { height: 22px; padding: 0 7px; font-size: 10px; flex: none; }
+
+/* Slime Chunk Oracle & Structure Flags */
+.slime-oracle-row { display: flex; align-items: center; gap: 6px; }
+.slime-pill {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-2);
+}
+.slime-pill[data-slime="true"] {
+  border-color: rgba(34, 197, 94, 0.55);
+  background: rgba(34, 197, 94, 0.14);
+  color: var(--pass);
+  font-weight: 600;
+}
+[data-theme="light"] .slime-pill[data-slime="true"] { color: #15803d; }
+.struct-flags-row { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.seed-input { width: 92px; min-width: 72px; }
+
+/* Build Guide Layer & BOM rows */
+.layer-val {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text);
+  padding: 0 4px;
+}
+.bom-list { max-height: 220px; }
+.bom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding: 4px 7px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 11px;
+}
+.bom-row:hover { background: var(--raised); border-color: var(--line); }
+.bom-row[aria-pressed="true"] {
+  background: rgba(124, 196, 250, 0.14);
+  border-color: var(--accent);
+}
+.bom-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bom-qty { flex: none; color: var(--text-2); font-size: 10.5px; }
+
+/* Screen reader live announcements & H-key HUD toggle */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.app-shell.hud-hidden .hud { display: none !important; }
 
 .diff-bar {
   display: flex;
@@ -1081,7 +1196,7 @@ kbd {
 
 /* ---------- Narrow & Mobile layouts ---------- */
 @container viewport (max-width: 840px) {
-  .toast { top: auto; right: auto; left: 10px; bottom: 70px; max-width: min(320px, calc(100% - 20px)); }
+  .toast { top: auto; right: auto; left: 10px; bottom: 108px; max-width: min(320px, calc(100% - 20px)); }
 }
 @container viewport (max-width: 770px) {
   .slot { width: 40px; height: 40px; }
@@ -1173,32 +1288,30 @@ kbd {
   .hud { top: 8px; left: 8px; right: 8px; max-width: calc(100% - 16px); gap: 5px; }
   .hud-row { min-width: 0; max-width: 100%; }
   #hudInputs, #hudOutputs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow: visible;
     max-width: 100%;
     max-height: none;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
+    gap: 4px;
   }
-  #hudInputs::-webkit-scrollbar, #hudOutputs::-webkit-scrollbar { display: none; }
-  #hudInputs > *, #hudOutputs > * { flex: 0 0 auto; white-space: nowrap; }
-  .hud-chip { font-size: 11px; padding: 3px 7px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #hudInputs > *, #hudOutputs > * { flex: 0 1 auto; white-space: nowrap; }
+  .hud-chip { font-size: 11px; padding: 3px 8px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .port { min-height: 24px; padding: 2px 7px; font-size: 10.5px; gap: 5px; }
   .quick-bar {
     gap: 4px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow: visible;
     max-width: 100%;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
   }
-  .quick-bar::-webkit-scrollbar { display: none; }
-  .quick-bar .hud-btn { flex: 0 0 auto; white-space: nowrap; }
-  .hud-btn { padding: 4px 8px; font-size: 11px; min-height: 32px; }
+  .quick-bar .hud-btn { flex: 0 1 auto; white-space: nowrap; padding: 3px 7px; font-size: 10.5px; min-height: 26px; }
+  .hud-btn { padding: 3px 7px; font-size: 10.5px; min-height: 26px; }
   .compass { right: 8px; bottom: 56px; transform: scale(0.72); transform-origin: bottom right; opacity: 0.92; }
   .build-banner { left: 8px; bottom: 58px; transform: none; max-width: calc(100% - 94px); padding: 4px 6px 4px 8px; }
   .selection-pill { left: 8px; right: 88px; bottom: 58px; transform: none; max-width: none; padding: 4px 4px 4px 8px; }
   .selection-pill button.sm { height: 26px; padding: 0 6px; }
   .toast { top: auto; left: 8px; right: 88px; bottom: 98px; max-width: none; }
+  .measure-chip { left: 8px; right: 88px; bottom: 96px; transform: none; max-width: none; }
+  .layer-guide-pill { top: auto; right: auto; left: 8px; bottom: 96px; }
   .hotbar {
     bottom: 8px;
     left: 8px;
@@ -1243,10 +1356,11 @@ kbd {
 
 @media (max-width: 420px) {
   #btnTemplates { display: none; }
-  #templateSelect { min-width: 70px; }
-  .topbar { gap: 3px; padding-left: 6px; padding-right: 6px; }
-  .topbar button.icon-only { width: 30px; }
-  .topbar .segmented button { padding: 0 5px; }
+  #templateSelect { min-width: 56px; flex: 1 1 72px; }
+  .topbar { gap: 2px; padding-left: 5px; padding-right: 5px; }
+  .topbar button.icon-only { width: 28px; }
+  .topbar .segmented button { padding: 0 4px; }
+  .topbar .segmented button .i { width: 14px; height: 14px; }
   .transport button { width: 26px; height: 28px; }
   .transport .play { width: 32px; }
   .transport #btnStep100 { display: none; }

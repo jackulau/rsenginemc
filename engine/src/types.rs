@@ -866,7 +866,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE;
     }
 
-    // 6. Non-collidable decorative, plants, torches, carpets, crops
+    // 6. Non-collidable decorative, plants, torches, carpets, crops, and custom redstone components
     if clean.ends_with("_carpet")
         || clean.ends_with("_sapling")
         || clean.ends_with("_tulip")
@@ -880,10 +880,24 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         || clean.ends_with("_roots")
         || clean.ends_with("_fungus")
         || clean.ends_with("_sprouts")
+        || clean.ends_with("_button")
+        || clean.ends_with("_pressure_plate")
+        || clean.ends_with("_amethyst_bud")
+        || clean.starts_with("potted_")
         || matches!(
             clean,
             "torch"
                 | "wall_torch"
+                | "redstone_wire"
+                | "redstone_torch"
+                | "redstone_wall_torch"
+                | "repeater"
+                | "comparator"
+                | "lever"
+                | "tripwire"
+                | "tripwire_hook"
+                | "flower_pot"
+                | "amethyst_cluster"
                 | "snow"
                 | "poppy"
                 | "dandelion"
@@ -2169,6 +2183,13 @@ impl Block {
                     || id == "redstone_torch"
                     || id == "torch"
                     || id == "soul_torch"
+                    || id == "redstone_wire"
+                    || id == "repeater"
+                    || id == "comparator"
+                    || id == "rail"
+                    || id == "powered_rail"
+                    || id == "detector_rail"
+                    || id == "activator_rail"
                     || (id.ends_with("_coral_fan") && !id.ends_with("_wall_fan"))
                 {
                     Some(Dir::Down)
@@ -2230,15 +2251,7 @@ impl Block {
         if self.is_waterlogged() {
             return false;
         }
-        let pre_1_17 = matches!(
-            rules.version,
-            MinecraftVersion::JavaBeta1_7
-                | MinecraftVersion::Java1_5
-                | MinecraftVersion::Java1_8
-                | MinecraftVersion::Java1_11
-                | MinecraftVersion::Java1_13
-        );
-        if pre_1_17
+        if !rules.waterloggable_rails
             && (matches!(self, Block::Rail { .. })
                 || matches!(self, Block::Custom { id, .. } if id == "rail" || id.ends_with("_rail")))
         {
@@ -2262,15 +2275,30 @@ impl Block {
         self.is_pullable_in(MinecraftVersion::Java1_21.rules())
     }
 
-    pub const fn is_sticky_block(&self) -> bool {
-        matches!(self, Block::Slime | Block::Honey)
+    #[inline]
+    pub fn is_slime_sticky(&self) -> bool {
+        matches!(self, Block::Slime)
+            || matches!(self, Block::Custom { id, .. } if id == "slime_block")
+    }
+
+    #[inline]
+    pub fn is_honey_sticky(&self) -> bool {
+        matches!(self, Block::Honey)
+            || matches!(self, Block::Custom { id, .. } if id == "honey_block")
+    }
+
+    #[inline]
+    pub fn is_sticky_block(&self) -> bool {
+        self.is_slime_sticky() || self.is_honey_sticky()
     }
 
     pub fn sticks_to_in(&self, other: &Block, rules: VersionRules) -> bool {
-        match (self, other) {
-            (Block::Slime, Block::Honey) | (Block::Honey, Block::Slime) => false,
-            (Block::Slime, o) | (Block::Honey, o) => o.is_pullable_in(rules),
-            _ => false,
+        if self.is_slime_sticky() {
+            !other.is_honey_sticky() && other.is_pullable_in(rules)
+        } else if self.is_honey_sticky() {
+            !other.is_slime_sticky() && other.is_pullable_in(rules)
+        } else {
+            false
         }
     }
 
@@ -2457,6 +2485,9 @@ impl Block {
                 {
                     return Some(iv.comparator_signal(matches!(kind, ContainerKind::Crafter)));
                 }
+                Block::Custom { id, .. } if id == "shelf" || id.ends_with("_shelf") => {
+                    return Some(iv.shelf_comparator_signal());
+                }
                 Block::Custom { id, .. }
                     if matches!(
                         id.as_str(),
@@ -2467,13 +2498,15 @@ impl Block {
                             | "furnace"
                             | "chest"
                             | "trapped_chest"
+                            | "copper_chest"
                             | "barrel"
                             | "hopper"
                             | "dropper"
                             | "dispenser"
                             | "crafter"
                             | "shulker_box"
-                    ) || id.ends_with("_shulker_box") =>
+                    ) || id.ends_with("_shulker_box")
+                        || id.ends_with("_copper_chest") =>
                 {
                     return Some(iv.comparator_signal(id == "crafter"));
                 }
@@ -2596,6 +2629,7 @@ impl Block {
                 | "brewing_stand"
                 | "chest"
                 | "trapped_chest"
+                | "copper_chest"
                 | "barrel"
                 | "hopper"
                 | "dropper"
@@ -2608,12 +2642,19 @@ impl Block {
                         .unwrap_or(0)
                         .min(15),
                 ),
-                s if s.ends_with("_shulker_box") => Some(
+                s if s.ends_with("_shulker_box") || s.ends_with("_copper_chest") => Some(
                     props
                         .get("signal")
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(0)
                         .min(15),
+                ),
+                s if s == "shelf" || s.ends_with("_shelf") => Some(
+                    props
+                        .get("signal")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(7),
                 ),
                 s if s.ends_with("copper_golem_statue") => {
                     let pose = props
@@ -2697,7 +2738,19 @@ impl Block {
                     }
                     let state = props.get("creaking_heart_state").map(String::as_str);
                     let active = props.get("active").map(String::as_str) == Some("true");
-                    Some(if state == Some("awake") || active { 15 } else { 0 })
+                    let awake = state == Some("awake") || active;
+                    if !awake {
+                        return Some(0);
+                    }
+                    if let Some(dist) = props
+                        .get("creaking_distance")
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        let clamped = dist.clamp(0.0, 32.0);
+                        let ss = 15.0 - (clamped / 32.0 * 15.0).floor();
+                        return Some((ss as i32).clamp(1, 15) as u8);
+                    }
+                    Some(15)
                 }
                 s if s.ends_with("copper_bulb") => {
                     Some(if props.get("lit").map(String::as_str) == Some("true") {
@@ -3188,7 +3241,15 @@ impl MobKind {
             MobKind::WitherSkeleton => vec![("coal", 1), ("bone", 1)],
             MobKind::Creeper => vec![("gunpowder", 1)],
             MobKind::Spider | MobKind::Cat => vec![("string", 1)],
-            MobKind::Witch => vec![("redstone", 1), ("glowstone_dust", 1)],
+            MobKind::Witch => vec![
+                ("redstone", 1),
+                ("glowstone_dust", 1),
+                ("sugar", 1),
+                ("gunpowder", 1),
+                ("glass_bottle", 1),
+                ("spider_eye", 1),
+                ("stick", 1),
+            ],
             MobKind::Piglin => vec![("gold_nugget", 2)],
             MobKind::ZombifiedPiglin => vec![("gold_nugget", 2), ("rotten_flesh", 1)],
             MobKind::Enderman => vec![("ender_pearl", 1)],

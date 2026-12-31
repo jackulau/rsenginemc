@@ -4926,6 +4926,7 @@ pub struct DirectFlat16Program {
     pub ov15_len: [u8; 16],
     pub lock_mask: [u16; 16],
     pub out_mask: [u16; 16],
+    pub pred_mask: [u16; 16],
     pub obs_direct_mask: [u16; 16],
     pub reactive_mask: u16,
     pub has_locking: bool,
@@ -4938,6 +4939,7 @@ pub struct DirectFlat16Program {
     pub output_count: usize,
     pub dag_valid: bool,
     pub dag_equal_delay: bool,
+    pub dag_timed_checked: bool,
     pub dag_timed_valid: bool,
     pub topo_order: [u8; 16],
     pub timed_order: [u8; 16],
@@ -5192,6 +5194,130 @@ impl DirectFlat16Program {
 
     /// 16-lane SIMD-friendly bit-exact multi-timestamp timed DAG evaluator for truth-table verification!
     /// Evaluates up to 16 input vectors simultaneously across ONLY the set bits of `active_times_mask`!
+    /// Lazily constructs the multi-timestamp timed DAG schedule (`node_times`, `active_times_mask`, `timed_order`).
+    /// Calling this lazily after `fail_fast` steady-state rejection avoids compiling timed schedules on broken mutations!
+    #[inline]
+    pub fn ensure_dag_timed(&mut self) -> bool {
+        if self.dag_timed_checked {
+            return self.dag_timed_valid;
+        }
+        self.dag_timed_checked = true;
+        if !self.dag_valid || self.dag_equal_delay || self.max_dag_delay > 56 {
+            return false;
+        }
+        let n_nodes = self.n;
+        let input_node_mask = self.input_node_mask;
+        let mut ntimes = [0u64; 16];
+        let mut timed_ok = true;
+        for k in 0..n_nodes {
+            let v = self.topo_order[k] as usize;
+            if (input_node_mask & (1u16 << v)) != 0 {
+                ntimes[v] = 1u64;
+                continue;
+            }
+            let mut pm = self.pred_mask[v];
+            let mut pt = 0u64;
+            while pm != 0 {
+                let u = (pm.trailing_zeros() as usize) & 15;
+                pm &= pm - 1;
+                pt |= ntimes[u];
+            }
+            if pt == 0 {
+                continue;
+            }
+            match self.kind[v] {
+                BK_REPEATER => {
+                    let d = self.delay[v] as u32;
+                    if d == 0 || d > 8 {
+                        timed_ok = false;
+                        break;
+                    }
+                    let mut gap = 1u32;
+                    while gap < d {
+                        if (pt & (pt << gap)) != 0 {
+                            timed_ok = false;
+                            break;
+                        }
+                        gap += 1;
+                    }
+                    if !timed_ok || (pt >> (63 - d)) != 0 {
+                        timed_ok = false;
+                        break;
+                    }
+                    ntimes[v] = pt << d;
+                }
+                BK_COMPARATOR | BK_TORCH => {
+                    if (pt & (pt << 1)) != 0 || (pt >> 61) != 0 {
+                        timed_ok = false;
+                        break;
+                    }
+                    ntimes[v] = pt << 2;
+                }
+                BK_LAMP => {
+                    if self.out_mask[v] != 0 || (pt >> 59) != 0 {
+                        timed_ok = false;
+                        break;
+                    }
+                    ntimes[v] = pt | (pt << 4);
+                }
+                _ => {
+                    timed_ok = false;
+                    break;
+                }
+            }
+        }
+        if !timed_ok {
+            return false;
+        }
+        let mut bucket_arr = [4u8; 16];
+        let mut b_cnt = [0u8; 5];
+        for k in 0..n_nodes {
+            let v = self.topo_order[k] as usize;
+            let b = match self.kind[v] {
+                BK_REPEATER | BK_COMPARATOR => if (self.flags[v] & 1) != 0 { 0 } else { 1 },
+                BK_TORCH => 2,
+                BK_LAMP => 3,
+                _ => 4,
+            };
+            bucket_arr[v] = b;
+            b_cnt[b as usize] += 1;
+        }
+        for v in 0..n_nodes {
+            if self.kind[v] == BK_LAMP {
+                continue;
+            }
+            let bv = bucket_arr[v];
+            let mut pm = self.pred_mask[v];
+            while pm != 0 {
+                let u = (pm.trailing_zeros() as usize) & 15;
+                pm &= pm - 1;
+                if (ntimes[u] & ntimes[v]) != 0 && bucket_arr[u] >= bv {
+                    return false;
+                }
+            }
+        }
+        let mut b_off = [0usize; 5];
+        let mut acc = 0usize;
+        for b in 0..5 {
+            b_off[b] = acc;
+            acc += b_cnt[b] as usize;
+        }
+        let mut t_ord = [0u8; 16];
+        let mut amask = 0u64;
+        for k in 0..n_nodes {
+            let v = self.topo_order[k] as usize;
+            let b = bucket_arr[v] as usize;
+            t_ord[b_off[b]] = v as u8;
+            b_off[b] += 1;
+            amask |= ntimes[v];
+        }
+        self.node_times = ntimes;
+        self.active_times_mask = amask & !1u64;
+        self.timed_order = t_ord;
+        self.dag_timed_valid = true;
+        true
+    }
+
     /// Returns `(final_outputs[out_idx][lane], latencies[lane])` (100% bit-exact with `DirectFlat16State`!).
     #[inline]
     pub fn eval_dag_timed_verify_x16(
@@ -5221,7 +5347,7 @@ impl DirectFlat16Program {
             let k = self.kind[ni];
             let max_s = self.delay[ni];
             let mut ch_m = 0u16;
-            for l in 0..lanes {
+            for l in 0..16 {
                 let raw = in_vals[ii][l];
                 let nv = match k {
                     BK_LEVER => if raw > 0 { 15 } else { 0 },
@@ -5234,6 +5360,7 @@ impl DirectFlat16Program {
                     ch_m |= 1u16 << l;
                 }
             }
+            ch_m &= lane_mask;
             if ch_m != 0 {
                 let mut om = self.out_mask[ni] & self.reactive_mask;
                 while om != 0 {
@@ -5244,7 +5371,7 @@ impl DirectFlat16Program {
             }
         }
 
-        // Helper closure: propagate dirty lanes at tick `t`
+        // Helper closure: propagate dirty lanes at tick `t` (branchless 16-lane SIMD auto-vectorizable!)
         let propagate_at = |t: usize,
                             out_val: &[[u8; 16]; 16],
                             state_val: &mut [[u8; 16]; 16],
@@ -5260,67 +5387,66 @@ impl DirectFlat16Program {
                 dirty_lanes[w] = 0;
                 match self.kind[w] {
                     BK_REPEATER => {
-                        let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (rear[l] > 0) != (out_val[w][l] > 0) {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= (((rear[l] > 0) != (cur[l] > 0)) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + self.delay[w] as usize) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + self.delay[w] as usize) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_COMPARATOR => {
-                        let des = self.compute_comparator_desired_x16(out_val, w);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if des[l] != out_val[w][l] {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let des = self.compute_comparator_desired_x16(out_val, w);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= ((des[l] != cur[l]) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + 2) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + 2) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_TORCH => {
-                        let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (rear[l] > 0) == (out_val[w][l] > 0) {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= (((rear[l] > 0) == (cur[l] > 0)) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + 2) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + 2) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                        let st = &mut state_val[w];
+                        let pend = pending[w];
                         let mut need_off = 0u16;
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
+                        for l in 0..16 {
+                            let active = ((dm >> l) & 1) != 0;
                             let pow = rear[l] > 0;
-                            let lit = (state_val[w][l] & 1) != 0;
-                            if pow && !lit {
-                                state_val[w][l] = 1;
-                            } else if !pow && lit && (pending[w] & (1u16 << l)) == 0 {
-                                need_off |= 1u16 << l;
+                            let lit = (st[l] & 1) != 0;
+                            if active && pow && !lit {
+                                st[l] = 1;
                             }
+                            need_off |= ((active && !pow && lit && ((pend >> l) & 1) == 0) as u16) << l;
                         }
                         if need_off != 0 {
                             pending[w] |= need_off;
@@ -5337,15 +5463,16 @@ impl DirectFlat16Program {
         let mut cur_match_mask: u16 = lane_mask;
         for oi in 0..self.output_count {
             let act = self.read_output_x16(&out_val, &state_val, oi);
-            for l in 0..lanes {
-                if act[l] != exp_vals[oi][l] {
-                    cur_match_mask &= !(1u16 << l);
-                }
+            let exp = &exp_vals[oi];
+            let mut neq = 0u16;
+            for l in 0..16 {
+                neq |= ((act[l] != exp[l]) as u16) << l;
             }
+            cur_match_mask &= !neq;
         }
         let mut last_mismatch = [255u8; 16];
-        for l in 0..lanes {
-            if (cur_match_mask & (1u16 << l)) == 0 {
+        for l in 0..16 {
+            if ((lane_mask & !cur_match_mask) >> l) & 1 != 0 {
                 last_mismatch[l] = 0;
             }
         }
@@ -5359,11 +5486,14 @@ impl DirectFlat16Program {
             }
             let slot = t & 15;
             // Any lane still mismatching before tick `t` was also mismatching at `t - 1`!
-            let mut mm = lane_mask & !cur_match_mask;
-            while mm != 0 {
-                let l = mm.trailing_zeros() as usize;
-                mm &= mm - 1;
-                last_mismatch[l] = (t - 1) as u8;
+            let mm = lane_mask & !cur_match_mask;
+            if mm != 0 {
+                let prev_t = (t - 1) as u8;
+                for l in 0..16 {
+                    if ((mm >> l) & 1) != 0 {
+                        last_mismatch[l] = prev_t;
+                    }
+                }
             }
 
             let tbit = 1u64 << t;
@@ -5384,50 +5514,40 @@ impl DirectFlat16Program {
                 match self.kind[v] {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let nv = if rear[l] > 0 { 15 } else { 0 };
-                            if nv != out_val[v][l] {
-                                out_val[v][l] = nv;
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { if rear[l] > 0 { 15 } else { 0 } } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_COMPARATOR => {
                         let des = self.compute_comparator_desired_x16(&out_val, v);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if des[l] != out_val[v][l] {
-                                out_val[v][l] = des[l];
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { des[l] } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let nv = if rear[l] > 0 { 0 } else { 15 };
-                            if nv != out_val[v][l] {
-                                out_val[v][l] = nv;
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { if rear[l] > 0 { 0 } else { 15 } } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (state_val[v][l] & 1) != 0 && rear[l] == 0 {
-                                state_val[v][l] = 0;
+                        let st = &mut state_val[v];
+                        for l in 0..16 {
+                            if ((dm >> l) & 1) != 0 && (st[l] & 1) != 0 && rear[l] == 0 {
+                                st[l] = 0;
                             }
                         }
                     }
@@ -5447,17 +5567,21 @@ impl DirectFlat16Program {
                 cur_match_mask = lane_mask;
                 for oi in 0..self.output_count {
                     let act = self.read_output_x16(&out_val, &state_val, oi);
-                    for l in 0..lanes {
-                        if act[l] != exp_vals[oi][l] {
-                            cur_match_mask &= !(1u16 << l);
+                    let exp = &exp_vals[oi];
+                    let mut neq = 0u16;
+                    for l in 0..16 {
+                        neq |= ((act[l] != exp[l]) as u16) << l;
+                    }
+                    cur_match_mask &= !neq;
+                }
+                let mm2 = lane_mask & !cur_match_mask;
+                if mm2 != 0 {
+                    let cur_t = t as u8;
+                    for l in 0..16 {
+                        if ((mm2 >> l) & 1) != 0 {
+                            last_mismatch[l] = cur_t;
                         }
                     }
-                }
-                let mut mm2 = lane_mask & !cur_match_mask;
-                while mm2 != 0 {
-                    let l = mm2.trailing_zeros() as usize;
-                    mm2 &= mm2 - 1;
-                    last_mismatch[l] = t as u8;
                 }
             }
         }
@@ -5506,7 +5630,7 @@ impl DirectFlat16Program {
             let k = self.kind[ni];
             let max_s = self.delay[ni];
             let mut ch_m = 0u16;
-            for l in 0..lanes {
+            for l in 0..16 {
                 let raw = to_in_vals[ii][l];
                 let nv = match k {
                     BK_LEVER => if raw > 0 { 15 } else { 0 },
@@ -5519,6 +5643,7 @@ impl DirectFlat16Program {
                     ch_m |= 1u16 << l;
                 }
             }
+            ch_m &= lane_mask;
             if ch_m != 0 {
                 let mut om = self.out_mask[ni] & self.reactive_mask;
                 while om != 0 {
@@ -5544,67 +5669,66 @@ impl DirectFlat16Program {
                 dirty_lanes[w] = 0;
                 match self.kind[w] {
                     BK_REPEATER => {
-                        let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (rear[l] > 0) != (out_val[w][l] > 0) {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= (((rear[l] > 0) != (cur[l] > 0)) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + self.delay[w] as usize) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + self.delay[w] as usize) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_COMPARATOR => {
-                        let des = self.compute_comparator_desired_x16(out_val, w);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if des[l] != out_val[w][l] {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let des = self.compute_comparator_desired_x16(out_val, w);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= ((des[l] != cur[l]) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + 2) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + 2) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_TORCH => {
-                        let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                        let mut need = 0u16;
-                        let mut m = dm & !pending[w];
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (rear[l] > 0) == (out_val[w][l] > 0) {
-                                need |= 1u16 << l;
+                        let mask = dm & !pending[w];
+                        if mask != 0 {
+                            let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                            let cur = &out_val[w];
+                            let mut diff = 0u16;
+                            for l in 0..16 {
+                                diff |= (((rear[l] > 0) == (cur[l] > 0)) as u16) << l;
                             }
-                        }
-                        if need != 0 {
-                            pending[w] |= need;
-                            due[(t + 2) & 15][w] |= need;
+                            let need = diff & mask;
+                            if need != 0 {
+                                pending[w] |= need;
+                                due[(t + 2) & 15][w] |= need;
+                            }
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
+                        let st = &mut state_val[w];
+                        let pend = pending[w];
                         let mut need_off = 0u16;
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
+                        for l in 0..16 {
+                            let active = ((dm >> l) & 1) != 0;
                             let pow = rear[l] > 0;
-                            let lit = (state_val[w][l] & 1) != 0;
-                            if pow && !lit {
-                                state_val[w][l] = 1;
-                            } else if !pow && lit && (pending[w] & (1u16 << l)) == 0 {
-                                need_off |= 1u16 << l;
+                            let lit = (st[l] & 1) != 0;
+                            if active && pow && !lit {
+                                st[l] = 1;
                             }
+                            need_off |= ((active && !pow && lit && ((pend >> l) & 1) == 0) as u16) << l;
                         }
                         if need_off != 0 {
                             pending[w] |= need_off;
@@ -5623,11 +5747,12 @@ impl DirectFlat16Program {
             saw_t1 = true;
             for oi in 0..self.output_count {
                 let v = self.read_output_x16(&out_val, &state_val, oi);
-                for l in 0..lanes {
-                    if v[l] != prev_v[oi][l] {
-                        changes[oi][l] = changes[oi][l].saturating_add(1);
-                        prev_v[oi][l] = v[l];
-                    }
+                let pv = &mut prev_v[oi];
+                let ch = &mut changes[oi];
+                for l in 0..16 {
+                    let d = (v[l] != pv[l]) as u8;
+                    ch[l] = ch[l].saturating_add(d);
+                    pv[l] = v[l];
                 }
             }
         }
@@ -5658,50 +5783,40 @@ impl DirectFlat16Program {
                 match self.kind[v] {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let nv = if rear[l] > 0 { 15 } else { 0 };
-                            if nv != out_val[v][l] {
-                                out_val[v][l] = nv;
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { if rear[l] > 0 { 15 } else { 0 } } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_COMPARATOR => {
                         let des = self.compute_comparator_desired_x16(&out_val, v);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if des[l] != out_val[v][l] {
-                                out_val[v][l] = des[l];
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { des[l] } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let nv = if rear[l] > 0 { 0 } else { 15 };
-                            if nv != out_val[v][l] {
-                                out_val[v][l] = nv;
-                                ch_m |= 1u16 << l;
-                            }
+                        let cur = &mut out_val[v];
+                        for l in 0..16 {
+                            let act = ((dm >> l) & 1) != 0;
+                            let nv = if act { if rear[l] > 0 { 0 } else { 15 } } else { cur[l] };
+                            ch_m |= ((nv != cur[l]) as u16) << l;
+                            cur[l] = nv;
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        let mut m = dm;
-                        while m != 0 {
-                            let l = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if (state_val[v][l] & 1) != 0 && rear[l] == 0 {
-                                state_val[v][l] = 0;
+                        let st = &mut state_val[v];
+                        for l in 0..16 {
+                            if ((dm >> l) & 1) != 0 && (st[l] & 1) != 0 && rear[l] == 0 {
+                                st[l] = 0;
                             }
                         }
                     }
@@ -5723,11 +5838,12 @@ impl DirectFlat16Program {
                 }
                 for oi in 0..self.output_count {
                     let v = self.read_output_x16(&out_val, &state_val, oi);
-                    for l in 0..lanes {
-                        if v[l] != prev_v[oi][l] {
-                            changes[oi][l] = changes[oi][l].saturating_add(1);
-                            prev_v[oi][l] = v[l];
-                        }
+                    let pv = &mut prev_v[oi];
+                    let ch = &mut changes[oi];
+                    for l in 0..16 {
+                        let d = (v[l] != pv[l]) as u8;
+                        ch[l] = ch[l].saturating_add(d);
+                        pv[l] = v[l];
                     }
                 }
             }
@@ -6368,7 +6484,16 @@ thread_local! {
 
 /// Ultra-compact zero-allocation compiler for small/medium static analog & digital circuits
 /// (`<= 16` nodes, `<= 32` dust, `<= 64` edges, `<= 8` I/O — 8x less stack memory than `DirectFlat64`!).
+/// Builds the multi-timestamp timed DAG schedule eagerly for backwards compatibility.
 pub fn compile_direct_flat16(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat16Program> {
+    let mut prog = compile_direct_flat16_lazy(circuit, version)?;
+    prog.ensure_dag_timed();
+    Some(prog)
+}
+
+/// Same as `compile_direct_flat16`, but defers timed-DAG construction until `ensure_dag_timed()` is called,
+/// so broken hill-climbing candidates rejected in 15 ns by `eval_dag_steady` skip timed-DAG compilation completely!
+pub fn compile_direct_flat16_lazy(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat16Program> {
     FLAT16_COMPILE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         let guard = Flat16GridGuard(&mut sc);
@@ -6519,6 +6644,7 @@ fn compile_direct_flat16_with_scratch(
         ov15_len: [0; 16],
         lock_mask: [0; 16],
         out_mask: [0; 16],
+        pred_mask: [0; 16],
         obs_direct_mask: [0; 16],
         reactive_mask: 0,
         has_locking: false,
@@ -6531,6 +6657,7 @@ fn compile_direct_flat16_with_scratch(
         output_count: circuit.outputs.len(),
         dag_valid: false,
         dag_equal_delay: false,
+        dag_timed_checked: false,
         dag_timed_valid: false,
         topo_order: [0; 16],
         timed_order: [0; 16],
@@ -7005,6 +7132,7 @@ fn compile_direct_flat16_with_scratch(
             pred_mask[v] |= 1u16 << u;
         }
     }
+    prog.pred_mask = pred_mask;
     prog.has_locking = rules.repeater_locking && any_lock;
 
     let mut input_node_mask = 0u16;
@@ -7209,123 +7337,6 @@ fn compile_direct_flat16_with_scratch(
                     }
                 }
                 prog.dag_equal_delay = all_out_eq;
-
-                // Multi-timestamp analytic timed DAG check (`eval_dag_timed_verify_x16` / `eval_dag_timed_hazards_x16`)!
-                // Skip when `dag_equal_delay == true` (already solved in 0 ticks by `eval_dag_steady` & 0-ns equal-delay hazard proof)!
-                if !prog.dag_equal_delay && prog.max_dag_delay <= 56 {
-                    let mut ntimes = [0u64; 16];
-                    let mut timed_ok = true;
-                    for k in 0..n_nodes {
-                        let v = prog.topo_order[k] as usize;
-                        if (input_node_mask & (1u16 << v)) != 0 {
-                            ntimes[v] = 1u64;
-                            continue;
-                        }
-                        let mut pm = pred_mask[v];
-                        let mut pt = 0u64;
-                        while pm != 0 {
-                            let u = (pm.trailing_zeros() as usize) & 15;
-                            pm &= pm - 1;
-                            pt |= ntimes[u];
-                        }
-                        if pt == 0 {
-                            continue;
-                        }
-                        match prog.kind[v] {
-                            BK_REPEATER => {
-                                let d = prog.delay[v] as u32;
-                                if d == 0 || d > 8 {
-                                    timed_ok = false;
-                                    break;
-                                }
-                                let mut gap = 1u32;
-                                while gap < d {
-                                    if (pt & (pt << gap)) != 0 {
-                                        timed_ok = false;
-                                        break;
-                                    }
-                                    gap += 1;
-                                }
-                                if !timed_ok || (pt >> (63 - d)) != 0 {
-                                    timed_ok = false;
-                                    break;
-                                }
-                                ntimes[v] = pt << d;
-                            }
-                            BK_COMPARATOR | BK_TORCH => {
-                                if (pt & (pt << 1)) != 0 || (pt >> 61) != 0 {
-                                    timed_ok = false;
-                                    break;
-                                }
-                                ntimes[v] = pt << 2;
-                            }
-                            BK_LAMP => {
-                                if prog.out_mask[v] != 0 || (pt >> 59) != 0 {
-                                    timed_ok = false;
-                                    break;
-                                }
-                                ntimes[v] = pt | (pt << 4);
-                            }
-                            _ => {
-                                timed_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if timed_ok {
-                        let mut bucket_arr = [4u8; 16];
-                        let mut b_cnt = [0u8; 5];
-                        for k in 0..n_nodes {
-                            let v = prog.topo_order[k] as usize;
-                            let b = match prog.kind[v] {
-                                BK_REPEATER | BK_COMPARATOR => if (prog.flags[v] & 1) != 0 { 0 } else { 1 },
-                                BK_TORCH => 2,
-                                BK_LAMP => 3,
-                                _ => 4,
-                            };
-                            bucket_arr[v] = b;
-                            b_cnt[b as usize] += 1;
-                        }
-                        // Verify Mojang priority-bucket safety: if `u -> v` share a tick, `u` must have strictly higher priority!
-                        'edge_chk: for v in 0..n_nodes {
-                            if prog.kind[v] == BK_LAMP {
-                                continue;
-                            }
-                            let bv = bucket_arr[v];
-                            let mut pm = pred_mask[v];
-                            while pm != 0 {
-                                let u = (pm.trailing_zeros() as usize) & 15;
-                                pm &= pm - 1;
-                                if (ntimes[u] & ntimes[v]) != 0 && bucket_arr[u] >= bv {
-                                    timed_ok = false;
-                                    break 'edge_chk;
-                                }
-                            }
-                        }
-                        if timed_ok {
-                            // O(N) counting-bucket sort into `(bucket, topo_idx)`!
-                            let mut b_off = [0usize; 5];
-                            let mut acc = 0usize;
-                            for b in 0..5 {
-                                b_off[b] = acc;
-                                acc += b_cnt[b] as usize;
-                            }
-                            let mut t_ord = [0u8; 16];
-                            let mut amask = 0u64;
-                            for k in 0..n_nodes {
-                                let v = prog.topo_order[k] as usize;
-                                let b = bucket_arr[v] as usize;
-                                t_ord[b_off[b]] = v as u8;
-                                b_off[b] += 1;
-                                amask |= ntimes[v];
-                            }
-                            prog.node_times = ntimes;
-                            prog.active_times_mask = amask & !1u64;
-                            prog.timed_order = t_ord;
-                            prog.dag_timed_valid = true;
-                        }
-                    }
-                }
             }
         }
     }

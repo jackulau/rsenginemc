@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import copy
+import math
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Any
 
@@ -10,6 +11,18 @@ Pos = Tuple[int, int, int]
 VALID_DIRS_6 = ("north", "south", "east", "west", "up", "down")
 VALID_DIRS_4 = ("north", "south", "east", "west")
 VALID_HOPPER_DIRS = ("down", "north", "south", "east", "west")
+_CW_OFFSET = {
+    "north": (1, 0),
+    "south": (-1, 0),
+    "east": (0, 1),
+    "west": (0, -1),
+}
+_FACING_OFFSET = {
+    "north": (0, -1),
+    "south": (0, 1),
+    "east": (1, 0),
+    "west": (-1, 0),
+}
 _ROT_CW = {
     "north": "east",
     "east": "south",
@@ -19,6 +32,30 @@ _ROT_CW = {
     "down": "down",
 }
 _BLOCK_ID_RE = re.compile(r"^[a-z0-9_]+(?::[a-z0-9_]+)?$")
+
+
+def _set_mc_id(blk: Dict[str, Any], mc_id: str) -> None:
+    """Write exact Minecraft block ID to both top-level `_mc_id` and `props._mc_id` for Python + Studio parity."""
+    blk["_mc_id"] = mc_id
+    props = blk.get("props")
+    if not isinstance(props, dict):
+        props = {}
+        blk["props"] = props
+    props["_mc_id"] = mc_id
+
+
+def _sync_mc_id_fields(blk: Dict[str, Any]) -> None:
+    """Keep top-level `_mc_id` and `props._mc_id` synchronized when either is set."""
+    top_id = blk.get("_mc_id")
+    props = blk.get("props")
+    prop_id = props.get("_mc_id") if isinstance(props, dict) else None
+    if isinstance(top_id, str) and top_id.strip():
+        if not isinstance(props, dict):
+            props = {}
+            blk["props"] = props
+        props.setdefault("_mc_id", top_id)
+    elif isinstance(prop_id, str) and prop_id.strip():
+        blk["_mc_id"] = prop_id
 
 
 def _validate_dir(value: str, allowed: Tuple[str, ...], field: str = "facing") -> str:
@@ -421,6 +458,7 @@ class CircuitBuilder:
                     is_wl = True
             if is_wl:
                 b._waterlogged.add(pos)
+            _sync_mc_id_fields(blk)
             b._blocks[pos] = blk
         for inv in data.get("inventories", []):
             pos = (int(inv["pos"][0]), int(inv["pos"][1]), int(inv["pos"][2]))
@@ -446,8 +484,9 @@ class CircuitBuilder:
         random_tick_speed: int = 3,
         minecart_max_speed: Optional[float] = None,
         movable_block_entities: Optional[bool] = None,
+        world_seed: Optional[int] = None,
     ) -> "CircuitBuilder":
-        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities)."""
+        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities, world_seed)."""
         tod = int(time_of_day) % 24000
         self.world_time = tod
         env: Dict[str, Any] = {
@@ -467,6 +506,8 @@ class CircuitBuilder:
             env["minecart_max_speed"] = float(minecart_max_speed)
         if movable_block_entities is not None:
             env["movable_block_entities"] = bool(movable_block_entities)
+        if world_seed is not None:
+            env["world_seed"] = int(world_seed)
         self._environment = env
         return self
 
@@ -512,6 +553,7 @@ class CircuitBuilder:
                 nb["props"] = dict(nb["props"])
                 if str(nb["props"].get("waterlogged", "")).lower() == "true":
                     self._waterlogged.add(pos)
+            _sync_mc_id_fields(nb)
             self._blocks[pos] = nb
         return self
 
@@ -563,6 +605,72 @@ class CircuitBuilder:
     def mirror(self, axis: str = "x") -> "CircuitBuilder":
         """Mirror circuit across the given axis ('x', 'y', 'z', or combinations like 'xz')."""
         return self._load_transformed(transform_circuit_dict(self.build(), mirror=axis))
+
+    def merge(self, other_dict: Any, offset: Tuple[int, int, int] = (0, 0, 0)) -> "CircuitBuilder":
+        """Merge another circuit dict or CircuitBuilder at `(dx, dy, dz)`, disambiguating duplicate port names."""
+        if hasattr(other_dict, "to_dict") and callable(other_dict.to_dict):
+            src = other_dict.to_dict()
+        elif isinstance(other_dict, dict):
+            src = other_dict
+        else:
+            raise TypeError(f"merge() expects a circuit dict or CircuitBuilder, got {type(other_dict).__name__}")
+        dx, dy, dz = int(offset[0]), int(offset[1]), int(offset[2])
+        shifted = transform_circuit_dict(src, translate=(dx, dy, dz))
+
+        shifted_wl: Set[Pos] = set()
+        for wp in shifted.get("waterlogged") or []:
+            if wp and len(wp) >= 3:
+                shifted_wl.add((int(wp[0]), int(wp[1]), int(wp[2])))
+
+        for entry in shifted.get("blocks") or []:
+            pos_raw = entry.get("pos")
+            if not pos_raw or len(pos_raw) < 3:
+                continue
+            pos = (int(pos_raw[0]), int(pos_raw[1]), int(pos_raw[2]))
+            blk = {k: copy.deepcopy(v) for k, v in entry.items() if k != "pos"}
+            is_wl = bool(blk.pop("waterlogged", False)) or (pos in shifted_wl)
+            if isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true":
+                is_wl = True
+            _sync_mc_id_fields(blk)
+            self._blocks[pos] = blk
+            if is_wl:
+                self._waterlogged.add(pos)
+            else:
+                self._waterlogged.discard(pos)
+
+        for wp in shifted_wl:
+            self._waterlogged.add(wp)
+
+        for inv in shifted.get("inventories") or []:
+            ip = inv.get("pos")
+            if ip and len(ip) >= 3:
+                self._inventories[(int(ip[0]), int(ip[1]), int(ip[2]))] = {
+                    k: copy.deepcopy(v) for k, v in inv.items() if k != "pos"
+                }
+
+        for ent in shifted.get("entities") or []:
+            if isinstance(ent, dict):
+                self._entities.append(copy.deepcopy(ent))
+
+        for attr, key in (("_inputs", "inputs"), ("_outputs", "outputs")):
+            existing_ports: List[Dict[str, Any]] = getattr(self, attr)
+            used_names: Set[str] = {str(p.get("name", "")) for p in existing_ports if isinstance(p, dict)}
+            for port in shifted.get(key) or []:
+                if not isinstance(port, dict):
+                    continue
+                np = copy.deepcopy(port)
+                base_name = str(np.get("name") or "PORT")
+                name = base_name
+                if name in used_names:
+                    idx = 1
+                    while f"{base_name}_{idx}" in used_names:
+                        idx += 1
+                    name = f"{base_name}_{idx}"
+                    np["name"] = name
+                used_names.add(name)
+                existing_ports.append(np)
+
+        return self
 
     def waterlog(self, x: int, y: int, z: int, waterlogged: bool = True) -> "CircuitBuilder":
         """Mark or unmark a block coordinate (x, y, z) as waterlogged."""
@@ -726,13 +834,13 @@ class CircuitBuilder:
             blk["props"] = props
         if kind is not None:
             k = _validate_block_type(str(kind))
-            blk["_mc_id"] = k if k.endswith("_trapdoor") else f"{k}_trapdoor"
+            _set_mc_id(blk, k if k.endswith("_trapdoor") else f"{k}_trapdoor")
         elif wood is not None:
             if isinstance(wood, bool):
-                blk["_mc_id"] = "oak_trapdoor" if wood else "iron_trapdoor"
+                _set_mc_id(blk, "oak_trapdoor" if wood else "iron_trapdoor")
             else:
                 w = _validate_block_type(str(wood))
-                blk["_mc_id"] = w if w.endswith("_trapdoor") else f"{w}_trapdoor"
+                _set_mc_id(blk, w if w.endswith("_trapdoor") else f"{w}_trapdoor")
         self.set(x, y, z, blk)
         if waterlogged:
             self.waterlog(x, y, z)
@@ -824,7 +932,7 @@ class CircuitBuilder:
             "props": {"facing": fac, "lit": "true" if lit else "false"},
         }
         if fk != "furnace":
-            blk["_mc_id"] = fk
+            _set_mc_id(blk, fk)
         self.set(x, y, z, blk)
         if not is_int_items:
             self._inventories[(int(x), int(y), int(z))] = {"size": 3, "locked_slots": 0, "slots": slots}
@@ -880,7 +988,7 @@ class CircuitBuilder:
             if col.endswith("_shulker_box"):
                 col = col[: -len("_shulker_box")]
             blk["color"] = col
-            blk["_mc_id"] = f"{col}_shulker_box"
+            _set_mc_id(blk, f"{col}_shulker_box")
         self.set(x, y, z, blk)
         if not is_int_items:
             self._inventories[(int(x), int(y), int(z))] = {
@@ -937,43 +1045,32 @@ class CircuitBuilder:
     ) -> "CircuitBuilder":
         c = str(contents).strip().lower()
         if c == "lava":
-            return self.set(
-                x,
-                y,
-                z,
-                {"type": "container", "kind": "cauldron", "_mc_id": "lava_cauldron", "signal": 3, "items": 0},
-            )
+            blk_l: Dict[str, Any] = {"type": "container", "kind": "cauldron", "signal": 3, "items": 0}
+            _set_mc_id(blk_l, "lava_cauldron")
+            return self.set(x, y, z, blk_l)
         lvl = max(0, min(3, int(level)))
         if c == "empty" or lvl == 0:
             return self.set(x, y, z, {"type": "container", "kind": "cauldron", "signal": 0, "items": 0})
         if c == "powder_snow":
-            return self.set(
-                x,
-                y,
-                z,
-                {
-                    "type": "container",
-                    "kind": "cauldron",
-                    "_mc_id": "powder_snow_cauldron",
-                    "signal": lvl,
-                    "items": 0,
-                    "props": {"level": str(lvl)},
-                },
-            )
+            blk_ps: Dict[str, Any] = {
+                "type": "container",
+                "kind": "cauldron",
+                "signal": lvl,
+                "items": 0,
+                "props": {"level": str(lvl)},
+            }
+            _set_mc_id(blk_ps, "powder_snow_cauldron")
+            return self.set(x, y, z, blk_ps)
         if c == "water":
-            return self.set(
-                x,
-                y,
-                z,
-                {
-                    "type": "container",
-                    "kind": "cauldron",
-                    "_mc_id": "water_cauldron",
-                    "signal": lvl,
-                    "items": 0,
-                    "props": {"level": str(lvl)},
-                },
-            )
+            blk_w: Dict[str, Any] = {
+                "type": "container",
+                "kind": "cauldron",
+                "signal": lvl,
+                "items": 0,
+                "props": {"level": str(lvl)},
+            }
+            _set_mc_id(blk_w, "water_cauldron")
+            return self.set(x, y, z, blk_w)
         raise ValueError(f"Invalid cauldron contents '{contents}'. Expected 'water', 'lava', 'powder_snow', or 'empty'.")
 
     def stairs(
@@ -1083,22 +1180,18 @@ class CircuitBuilder:
         mat = _validate_block_type(material)
         mc_id = mat if mat.endswith("_door") else f"{mat}_door"
         btype = "iron_door" if mc_id == "iron_door" else "oak_door"
-        return self.set(
-            x,
-            y,
-            z,
-            {
-                "type": btype,
-                "_mc_id": mc_id,
-                "open": bool(open),
-                "props": {
-                    "facing": fac,
-                    "half": h,
-                    "hinge": hg,
-                    "powered": "true" if powered else "false",
-                },
+        blk_d: Dict[str, Any] = {
+            "type": btype,
+            "open": bool(open),
+            "props": {
+                "facing": fac,
+                "half": h,
+                "hinge": hg,
+                "powered": "true" if powered else "false",
             },
-        )
+        }
+        _set_mc_id(blk_d, mc_id)
+        return self.set(x, y, z, blk_d)
 
     def fence_gate(
         self,
@@ -1114,21 +1207,17 @@ class CircuitBuilder:
         fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
         mat = _validate_block_type(material)
         mc_id = mat if mat.endswith("_fence_gate") else f"{mat}_fence_gate"
-        return self.set(
-            x,
-            y,
-            z,
-            {
-                "type": "oak_fence_gate",
-                "_mc_id": mc_id,
-                "open": bool(open),
-                "props": {
-                    "facing": fac,
-                    "in_wall": "true" if in_wall else "false",
-                    "powered": "true" if powered else "false",
-                },
+        blk_fg: Dict[str, Any] = {
+            "type": "oak_fence_gate",
+            "open": bool(open),
+            "props": {
+                "facing": fac,
+                "in_wall": "true" if in_wall else "false",
+                "powered": "true" if powered else "false",
             },
-        )
+        }
+        _set_mc_id(blk_fg, mc_id)
+        return self.set(x, y, z, blk_fg)
 
     def scaffolding(
         self,
@@ -1246,6 +1335,247 @@ class CircuitBuilder:
         if items is not None:
             self._inventories[(x, iy, iz)] = {"size": 27, "locked_slots": 0, "slots": slots}
         return self
+
+    def double_chest(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        trapped: bool = False,
+        items: Optional[Any] = None,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a paired Double Chest (auto-places `type=left` at `(x,y,z)` and `type=right` at CW neighbor)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        cdx, cdz = _CW_OFFSET[fac]
+        ix, iy, iz = int(x), int(y), int(z)
+        rx, ry, rz = ix + cdx, iy, iz + cdz
+        mc_id = "trapped_chest" if trapped else "chest"
+        left_slots: List[Dict[str, Any]] = []
+        right_slots: List[Dict[str, Any]] = []
+        left_total = 0
+        right_total = 0
+        if items is not None:
+            all_slots, _ = self._normalize_slots(items, size=54)
+            for st in all_slots:
+                sidx = int(st.get("slot", 0))
+                if 0 <= sidx < 27:
+                    left_slots.append(st)
+                    left_total += int(st.get("count", 0))
+                elif 27 <= sidx < 54:
+                    st2 = copy.deepcopy(st)
+                    st2["slot"] = sidx - 27
+                    right_slots.append(st2)
+                    right_total += int(st2.get("count", 0))
+        blk_left: Dict[str, Any] = {
+            "type": "container",
+            "kind": mc_id,
+            "signal": 0,
+            "items": left_total,
+            "props": {"facing": fac, "type": "left"},
+        }
+        _set_mc_id(blk_left, mc_id)
+        blk_right: Dict[str, Any] = {
+            "type": "container",
+            "kind": mc_id,
+            "signal": 0,
+            "items": right_total,
+            "props": {"facing": fac, "type": "right"},
+        }
+        _set_mc_id(blk_right, mc_id)
+        self.set(ix, iy, iz, blk_left)
+        self.set(rx, ry, rz, blk_right)
+        if waterlogged:
+            self.waterlog(ix, iy, iz)
+            self.waterlog(rx, ry, rz)
+        if items is not None:
+            self._inventories[(ix, iy, iz)] = {"size": 27, "locked_slots": 0, "slots": left_slots}
+            if right_slots:
+                self._inventories[(rx, ry, rz)] = {"size": 27, "locked_slots": 0, "slots": right_slots}
+        return self
+
+    def brewing_stand(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        items: Optional[Any] = None,
+        brew_time: int = 0,
+        fuel: int = 0,
+    ) -> "CircuitBuilder":
+        """Place a 5-slot Brewing Stand (slots 0..2 bottles auto-synced to `has_bottle_0..2`, 3 ingredient, 4 blaze powder)."""
+        slots, total = self._normalize_slots(items, size=5)
+        occ = {int(st["slot"]) for st in slots if int(st.get("count", 0)) > 0}
+        props: Dict[str, str] = {
+            "has_bottle_0": "true" if 0 in occ else "false",
+            "has_bottle_1": "true" if 1 in occ else "false",
+            "has_bottle_2": "true" if 2 in occ else "false",
+        }
+        blk: Dict[str, Any] = {"type": "brewing_stand", "props": props}
+        _set_mc_id(blk, "brewing_stand")
+        if total > 0:
+            blk["items"] = total
+        if int(brew_time) > 0:
+            blk["brew_time"] = int(brew_time)
+        if int(fuel) > 0:
+            blk["fuel"] = int(fuel)
+        self.set(x, y, z, blk)
+        if items is not None:
+            self._inventories[(int(x), int(y), int(z))] = {"size": 5, "locked_slots": 0, "slots": slots}
+        return self
+
+    def chiseled_bookshelf(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        items: Optional[Any] = None,
+        last_interacted_slot: int = -1,
+    ) -> "CircuitBuilder":
+        """Place a 6-slot Chiseled Bookshelf (auto-syncs `slot_0_occupied..slot_5_occupied` & `last_interacted_slot`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        slots, total = self._normalize_slots(items, size=6)
+        occ = {int(st["slot"]) for st in slots if int(st.get("count", 0)) > 0}
+        props: Dict[str, str] = {"facing": fac}
+        for i in range(6):
+            props[f"slot_{i}_occupied"] = "true" if i in occ else "false"
+        blk: Dict[str, Any] = {"type": "chiseled_bookshelf", "props": props}
+        _set_mc_id(blk, "chiseled_bookshelf")
+        if total > 0:
+            blk["items"] = total
+        if int(last_interacted_slot) >= 0:
+            blk["last_interacted_slot"] = int(last_interacted_slot)
+        self.set(x, y, z, blk)
+        if items is not None:
+            self._inventories[(int(x), int(y), int(z))] = {"size": 6, "locked_slots": 0, "slots": slots}
+        return self
+
+    def sign(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        text: Any = None,
+        wood: str = "oak",
+        facing: str = "north",
+        wall: bool = False,
+        hanging: bool = False,
+        rotation: int = 0,
+        back_text: Any = None,
+        waxed: bool = False,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a standing, wall, or hanging Sign with lossless 1.20+ `sign_text` front/back lines."""
+        w = _validate_block_type(wood)
+        for sfx in ("_wall_hanging_sign", "_hanging_sign", "_wall_sign", "_sign"):
+            if w.endswith(sfx):
+                w = w[: -len(sfx)]
+                break
+        if hanging and wall:
+            mc_id = f"{w}_wall_hanging_sign"
+        elif hanging:
+            mc_id = f"{w}_hanging_sign"
+        elif wall:
+            mc_id = f"{w}_wall_sign"
+        else:
+            mc_id = f"{w}_sign"
+
+        props: Dict[str, str] = {}
+        if wall:
+            props["facing"] = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        else:
+            props["rotation"] = str(int(rotation) % 16)
+
+        def _norm_lines(raw: Any) -> List[str]:
+            if raw is None:
+                return ["", "", "", ""]
+            if isinstance(raw, str):
+                parts = raw.splitlines()
+            elif isinstance(raw, (list, tuple)):
+                parts = [str(p) for p in raw]
+            else:
+                parts = [str(raw)]
+            return (parts + ["", "", "", ""])[:4]
+
+        sign_data: Dict[str, Any] = {}
+        if isinstance(text, dict):
+            sign_data["front"] = _norm_lines(text.get("front"))
+            if text.get("back") is not None:
+                sign_data["back"] = _norm_lines(text.get("back"))
+            if text.get("waxed") or waxed:
+                sign_data["waxed"] = True
+        else:
+            sign_data["front"] = _norm_lines(text)
+            if back_text is not None:
+                sign_data["back"] = _norm_lines(back_text)
+            if waxed:
+                sign_data["waxed"] = True
+
+        blk: Dict[str, Any] = {"type": mc_id, "props": props, "sign_text": sign_data}
+        _set_mc_id(blk, mc_id)
+        self.set(x, y, z, blk)
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
+
+    def bed(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        color: str = "red",
+        facing: str = "north",
+    ) -> "CircuitBuilder":
+        """Place a 2-block Minecraft Bed (auto-places `part=foot` at `(x,y,z)` and `part=head` toward `facing`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        col = _validate_block_type(color)
+        if col.endswith("_bed"):
+            col = col[: -len("_bed")]
+        mc_id = f"{col}_bed"
+        dx, dz = _FACING_OFFSET[fac]
+        ix, iy, iz = int(x), int(y), int(z)
+        foot_blk: Dict[str, Any] = {"type": mc_id, "props": {"facing": fac, "part": "foot", "occupied": "false"}}
+        _set_mc_id(foot_blk, mc_id)
+        head_blk: Dict[str, Any] = {"type": mc_id, "props": {"facing": fac, "part": "head", "occupied": "false"}}
+        _set_mc_id(head_blk, mc_id)
+        self.set(ix, iy, iz, foot_blk)
+        self.set(ix + dx, iy, iz + dz, head_blk)
+        return self
+
+    def carpet(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        color: str = "white",
+        auto_support: bool = False,
+    ) -> "CircuitBuilder":
+        """Place any of the 16 dyed Carpet blocks."""
+        col = _validate_block_type(color)
+        if col.endswith("_carpet"):
+            col = col[: -len("_carpet")]
+        if auto_support:
+            self._ensure_floor_support(x, y, z)
+        return self.block(x, y, z, f"{col}_carpet")
+
+    def stained_glass(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        color: str = "white",
+        pane: bool = False,
+    ) -> "CircuitBuilder":
+        """Place any of the 16 dyed Stained Glass blocks (or Stained Glass Panes when `pane=True`)."""
+        col = _validate_block_type(color)
+        for sfx in ("_stained_glass_pane", "_stained_glass"):
+            if col.endswith(sfx):
+                col = col[: -len(sfx)]
+                break
+        mc_id = f"{col}_stained_glass_pane" if pane else f"{col}_stained_glass"
+        return self.block(x, y, z, mc_id)
 
     def rail(
         self,
@@ -1379,6 +1709,20 @@ class CircuitBuilder:
 
     @staticmethod
     def _normalize_slots(items: Optional[Any], size: int) -> Tuple[List[Dict[str, Any]], int]:
+        def _copy_extra_item_fields(src: Dict[str, Any], dst: Dict[str, Any]) -> None:
+            if src.get("custom_name") is not None:
+                dst["custom_name"] = str(src["custom_name"])
+            if src.get("contents") is not None:
+                raw_c = src["contents"]
+                if isinstance(raw_c, dict) and isinstance(raw_c.get("slots"), list):
+                    nested_slots, _ = CircuitBuilder._normalize_slots(raw_c["slots"], size=27)
+                elif isinstance(raw_c, (list, tuple, dict)):
+                    nested_slots, _ = CircuitBuilder._normalize_slots(raw_c, size=27)
+                else:
+                    nested_slots = []
+                if nested_slots:
+                    dst["contents"] = nested_slots
+
         slots: List[Dict[str, Any]] = []
         total = 0
         if not items:
@@ -1400,6 +1744,8 @@ class CircuitBuilder:
                 slot_obj_d: Dict[str, Any] = {"slot": slot_idx, "item": it, "count": cnt}
                 if ms is not None:
                     slot_obj_d["max_stack"] = ms
+                if isinstance(val, dict):
+                    _copy_extra_item_fields(val, slot_obj_d)
                 slots.append(slot_obj_d)
                 total += cnt
             return slots, total
@@ -1415,6 +1761,7 @@ class CircuitBuilder:
                 slot_obj: Dict[str, Any] = {"slot": slot_idx, "item": it, "count": cnt}
                 if "max_stack" in entry and entry["max_stack"] is not None:
                     slot_obj["max_stack"] = int(entry["max_stack"])
+                _copy_extra_item_fields(entry, slot_obj)
                 slots.append(slot_obj)
                 total += cnt
             elif isinstance(entry, str):
@@ -1525,7 +1872,7 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add any of 33 living Minecraft mob entities (sheep, iron_golem, chicken, zombie, drowned, skeleton, stray, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, zombified_piglin, enderman, endermite, allay, copper_golem, blaze, slime, magma_cube, shulker, cat, snow_golem, bee, frog, guardian, breeze, silverfish, hoglin, warden)."""
+        """Add any of 36 living Minecraft mob entities (sheep, iron_golem, chicken, zombie, drowned, skeleton, stray, wither_skeleton, creeper, spider, cow, pig, villager, witch, piglin, zombified_piglin, enderman, endermite, allay, copper_golem, blaze, slime, magma_cube, shulker, cat, snow_golem, bee, frog, guardian, breeze, silverfish, hoglin, zoglin, warden, bogged, creaking)."""
         return self.add_entity("mob", pos, vel=vel, mob=mob_type, **props)
 
     def minecart(
@@ -1600,6 +1947,48 @@ class CircuitBuilder:
     def slime_mob(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("slime", pos, vel=vel, **props)
 
+    def enderman(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("enderman", pos, vel=vel, **props)
+
+    def endermite(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("endermite", pos, vel=vel, **props)
+
+    def creeper(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("creeper", pos, vel=vel, **props)
+
+    def iron_golem(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("iron_golem", pos, vel=vel, **props)
+
+    def villager(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("villager", pos, vel=vel, **props)
+
+    def zombie(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("zombie", pos, vel=vel, **props)
+
+    def skeleton(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("skeleton", pos, vel=vel, **props)
+
+    def piglin(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("piglin", pos, vel=vel, **props)
+
+    def ghast(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("ghast", pos, vel=vel, **props)
+
+    def warden(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("warden", pos, vel=vel, **props)
+
+    def frog(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("frog", pos, vel=vel, **props)
+
+    def bee(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("bee", pos, vel=vel, **props)
+
+    def bogged(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("bogged", pos, vel=vel, **props)
+
+    def creaking(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("creaking", pos, vel=vel, **props)
+
     def build(self) -> Dict[str, Any]:
         blocks_list = []
         for pos in sorted(self._blocks.keys()):
@@ -1632,3 +2021,428 @@ class CircuitBuilder:
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the circuit (including optional `environment`, `entities`, and `inventories`) to a JSON-ready dict."""
         return self.build()
+
+
+# =============================================================================
+# WAVE 10 CIRCUIT COMPOSITION, TILING, BILL OF MATERIALS & SLIME CHUNK HELPERS
+# =============================================================================
+
+_BOM_SOLID_COLORS: Tuple[str, ...] = (
+    "smooth_stone",
+    "white_wool",
+    "orange_wool",
+    "magenta_wool",
+    "light_blue_wool",
+    "yellow_wool",
+    "lime_wool",
+    "pink_wool",
+    "gray_wool",
+    "light_gray_wool",
+    "cyan_wool",
+    "purple_wool",
+    "blue_wool",
+    "brown_wool",
+    "green_wool",
+    "red_wool",
+    "black_wool",
+)
+
+_BOM_SKIP_TYPES = frozenset({"air", "cave_air", "void_air", "structure_void", "piston_head", "moving_piston", "b36"})
+
+
+def _bom_max_stack(item_id: str) -> int:
+    s = str(item_id).strip().lower()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    if (
+        s == "shulker_box"
+        or s.endswith("_shulker_box")
+        or s.endswith("_bed")
+        or s.startswith("music_disc_")
+        or s
+        in (
+            "potion",
+            "splash_potion",
+            "lingering_potion",
+            "water_bucket",
+            "lava_bucket",
+            "milk_bucket",
+            "powder_snow_bucket",
+            "enchanted_book",
+            "written_book",
+            "cake",
+            "flint_and_steel",
+            "shears",
+            "spyglass",
+            "brush",
+            "mace",
+            "saddle",
+            "totem_of_undying",
+            "elytra",
+            "shield",
+            "bow",
+            "crossbow",
+            "trident",
+        )
+        or any(
+            k in s
+            for k in (
+                "sword",
+                "pickaxe",
+                "axe",
+                "shovel",
+                "hoe",
+                "helmet",
+                "chestplate",
+                "leggings",
+                "boots",
+                "minecart",
+                "boat",
+            )
+        )
+    ):
+        return 1
+    if (
+        s.endswith("_sign")
+        or s.endswith("_banner")
+        or s in ("ender_pearl", "snowball", "egg", "bucket", "honey_bottle", "armor_stand", "writable_book")
+    ):
+        return 16
+    return 64
+
+
+def _format_mc_stacks(count: int, max_stack: int) -> str:
+    n = int(count)
+    ms = max(1, int(max_stack))
+    if ms == 1:
+        return f"{n}x1"
+    full, rem = divmod(n, ms)
+    if full == 0:
+        return str(rem)
+    if rem == 0:
+        return f"{full}x{ms}"
+    return f"{full}x{ms} + {rem}"
+
+
+def _bom_item_id_for_block(blk: Dict[str, Any]) -> Optional[str]:
+    t = str(blk.get("type") or "").strip().lower()
+    if not t or t in _BOM_SKIP_TYPES:
+        return None
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+    raw_mc = blk.get("_mc_id") or props.get("_mc_id")
+    if isinstance(raw_mc, str) and raw_mc.strip():
+        clean = raw_mc.strip().lower()
+        clean = clean.split(":", 1)[1] if ":" in clean else clean
+        if clean in ("water_cauldron", "lava_cauldron", "powder_snow_cauldron"):
+            return "cauldron"
+        if clean.endswith("_wall_sign"):
+            return clean.replace("_wall_sign", "_sign")
+        if clean.endswith("_wall_hanging_sign"):
+            return clean.replace("_wall_hanging_sign", "_hanging_sign")
+        return clean
+    if t == "solid":
+        col = int(blk.get("color", 0))
+        return _BOM_SOLID_COLORS[col % len(_BOM_SOLID_COLORS)]
+    if t == "dust":
+        return "redstone"
+    if t == "torch":
+        return "redstone_torch"
+    if t == "lamp":
+        return "redstone_lamp"
+    if t == "slime":
+        return "slime_block"
+    if t == "honey":
+        return "honey_block"
+    if t == "top_slab":
+        return "smooth_stone_slab"
+    if t == "trapdoor":
+        return "iron_trapdoor"
+    if t == "button":
+        return "oak_button" if blk.get("wood") else "stone_button"
+    if t == "rail":
+        rk = str(blk.get("kind") or "powered").lower()
+        return {"powered": "powered_rail", "activator": "activator_rail", "detector": "detector_rail"}.get(rk, "rail")
+    if t == "container":
+        ck = str(blk.get("kind") or "barrel").lower()
+        if ck in ("water_cauldron", "lava_cauldron", "powder_snow_cauldron"):
+            return "cauldron"
+        if ck == "shulker_box" and blk.get("color"):
+            return f"{str(blk['color']).lower()}_shulker_box"
+        if ck == "shelf":
+            return "oak_shelf"
+        return ck
+    if t in ("water_cauldron", "lava_cauldron", "powder_snow_cauldron"):
+        return "cauldron"
+    if t.endswith("_wall_sign"):
+        return t.replace("_wall_sign", "_sign")
+    if t.endswith("_wall_hanging_sign"):
+        return t.replace("_wall_hanging_sign", "_hanging_sign")
+    return t
+
+
+def _coerce_circuit_dict(obj: Any) -> Dict[str, Any]:
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return obj.to_dict()
+    if isinstance(obj, dict):
+        return obj
+    raise TypeError(f"Expected circuit dict or CircuitBuilder, got {type(obj).__name__}")
+
+
+def compose_circuits(
+    base: Any,
+    incoming: Any,
+    offset: Tuple[int, int, int] = (0, 0, 0),
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compose `incoming` onto `base` at integer `(dx, dy, dz)` offset (shifting blocks, ports, inventories, waterlogged coords & entities)."""
+    base_d = _coerce_circuit_dict(base)
+    inc_d = _coerce_circuit_dict(incoming)
+    b = CircuitBuilder.from_dict(base_d)
+    b.merge(inc_d, offset=offset)
+    if name:
+        b.name = str(name)
+    return b.build()
+
+
+def tile_circuit(
+    circuit: Any,
+    count: int = 2,
+    stride: Tuple[int, int, int] = (0, 0, 1),
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Tile a circuit `count` times along `stride=(dx, dy, dz)`, disambiguating ports cleanly (`_1`, `_2`, ...)."""
+    n = int(count)
+    if n < 1:
+        raise ValueError(f"tile_circuit count must be >= 1, got {count}")
+    src = _coerce_circuit_dict(circuit)
+    sx, sy, sz = int(stride[0]), int(stride[1]), int(stride[2])
+    b = CircuitBuilder.from_dict(src)
+    for i in range(1, n):
+        b.merge(src, offset=(sx * i, sy * i, sz * i))
+    b.name = str(name) if name else f"{src.get('name', 'circuit')}_x{n}"
+    return b.build()
+
+
+def circuit_bom(circuit: Any, by_layer: bool = True) -> Dict[str, Any]:
+    """Compute Minecraft survival Bill of Materials (stack-aware 64/16/1 counts, Shulker Box count, container items, per-Y layers & Markdown table)."""
+    c = _coerce_circuit_dict(circuit)
+    blocks = c.get("blocks") or []
+
+    # Build lookup so 2-block items (doors: upper+lower, beds: head+foot) don't double-count
+    pos_map: Dict[Pos, Dict[str, Any]] = {}
+    for b in blocks:
+        pos = b.get("pos")
+        if pos and len(pos) >= 3:
+            pos_map[(int(pos[0]), int(pos[1]), int(pos[2]))] = b
+
+    total_counts: Dict[str, int] = {}
+    layer_counts: Dict[int, Dict[str, int]] = {}
+
+    for pos, b in sorted(pos_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+        item_id = _bom_item_id_for_block(b)
+        if not item_id:
+            continue
+        props = b.get("props") if isinstance(b.get("props"), dict) else {}
+        # Skip upper half of a 2-tall door if its lower half exists directly underneath
+        if item_id.endswith("_door") and str(props.get("half", "")).lower() == "upper":
+            below = pos_map.get((pos[0], pos[1] - 1, pos[2]))
+            if below is not None and _bom_item_id_for_block(below) == item_id:
+                continue
+        # Skip head half of a 2-block bed if its foot half exists behind facing
+        if item_id.endswith("_bed") and str(props.get("part", "")).lower() == "head":
+            fac = str(props.get("facing", "north")).lower()
+            dx, dz = _FACING_OFFSET.get(fac, (0, -1))
+            foot = pos_map.get((pos[0] - dx, pos[1], pos[2] - dz))
+            if foot is not None and _bom_item_id_for_block(foot) == item_id:
+                continue
+        total_counts[item_id] = total_counts.get(item_id, 0) + 1
+        y = pos[1]
+        if y not in layer_counts:
+            layer_counts[y] = {}
+        layer_counts[y][item_id] = layer_counts[y].get(item_id, 0) + 1
+
+    def _build_rows(counts: Dict[str, int]) -> Tuple[List[Dict[str, Any]], int, int]:
+        rows: List[Dict[str, Any]] = []
+        tot_n = 0
+        tot_st = 0
+        for item_id, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            ms = _bom_max_stack(item_id)
+            st_cnt = math.ceil(cnt / ms)
+            rows.append(
+                {
+                    "item": item_id,
+                    "count": cnt,
+                    "max_stack": ms,
+                    "stacks": st_cnt,
+                    "formatted": _format_mc_stacks(cnt, ms),
+                }
+            )
+            tot_n += cnt
+            tot_st += st_cnt
+        return rows, tot_n, tot_st
+
+    block_rows, total_blocks, total_stacks = _build_rows(total_counts)
+    shulker_boxes = math.ceil(total_stacks / 27) if total_stacks > 0 else 0
+
+    # Container inventory items (including recursively nested Shulker Box `contents`!)
+    inv_counts: Dict[str, int] = {}
+
+    def _accum_slots(slot_list: Any) -> None:
+        if not isinstance(slot_list, list):
+            return
+        for st in slot_list:
+            if not isinstance(st, dict):
+                continue
+            iid = str(st.get("item") or "").strip().lower()
+            if ":" in iid:
+                iid = iid.split(":", 1)[1]
+            cnt = int(st.get("count", 0))
+            if iid and cnt > 0:
+                inv_counts[iid] = inv_counts.get(iid, 0) + cnt
+            nested = st.get("contents")
+            if isinstance(nested, list):
+                _accum_slots(nested)
+            elif isinstance(nested, dict) and isinstance(nested.get("slots"), list):
+                _accum_slots(nested["slots"])
+
+    for inv in c.get("inventories") or []:
+        if isinstance(inv, dict):
+            _accum_slots(inv.get("slots"))
+
+    container_rows, total_container_items, container_stacks = _build_rows(inv_counts)
+    combined_stacks = total_stacks + container_stacks
+    total_shulker_boxes = math.ceil(combined_stacks / 27) if combined_stacks > 0 else 0
+
+    layers_out: List[Dict[str, Any]] = []
+    if by_layer:
+        for y in sorted(layer_counts.keys()):
+            l_rows, l_tot, l_st = _build_rows(layer_counts[y])
+            layers_out.append({"y": y, "total_blocks": l_tot, "total_stacks": l_st, "items": l_rows})
+
+    cname = str(c.get("name") or "circuit")
+    md_lines: List[str] = [
+        f"### Bill of Materials — `{cname}`",
+        "",
+        (
+            f"**Total blocks:** {total_blocks} | **Unique types:** {len(block_rows)} | "
+            f"**Stacks:** {total_stacks} | **Shulker Boxes (blocks):** {shulker_boxes}"
+            + (
+                f" | **Container items:** {total_container_items} ({container_stacks} stacks, {total_shulker_boxes} total Shulker Boxes)"
+                if total_container_items > 0
+                else ""
+            )
+        ),
+        "",
+        "| Block | Count | Stack Size | Stacks |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for row in block_rows:
+        md_lines.append(f"| `{row['item']}` | {row['count']} | {row['max_stack']} | {row['formatted']} |")
+
+    if container_rows:
+        md_lines.extend(
+            [
+                "",
+                "#### Container Items",
+                "",
+                "| Item | Count | Stack Size | Stacks |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for row in container_rows:
+            md_lines.append(f"| `{row['item']}` | {row['count']} | {row['max_stack']} | {row['formatted']} |")
+
+    if by_layer and layers_out:
+        md_lines.extend(["", "#### By Y Layer"])
+        for layer in layers_out:
+            summary_str = ", ".join(f"`{r['item']}` x{r['count']}" for r in layer["items"])
+            md_lines.append(f"- **Y={layer['y']}** ({layer['total_blocks']} blocks): {summary_str}")
+
+    out: Dict[str, Any] = {
+        "name": cname,
+        "total_blocks": total_blocks,
+        "unique_blocks": len(block_rows),
+        "total_stacks": total_stacks,
+        "shulker_boxes": shulker_boxes,
+        "items": block_rows,
+        "container_items": container_rows,
+        "total_container_items": total_container_items,
+        "container_stacks": container_stacks,
+        "total_shulker_boxes": total_shulker_boxes,
+        "markdown": "\n".join(md_lines) + "\n",
+    }
+    if by_layer:
+        out["layers"] = layers_out
+    return out
+
+
+def _to_i32(val: int) -> int:
+    v = int(val) & 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _to_i64(val: int) -> int:
+    v = int(val) & 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def is_slime_chunk(cx: int, cz: int, seed: int = 0, version: str = "java_1_21_4") -> bool:
+    """Exact Mojang Java (`WorldgenRandom.seedSlimeChunk`) & Bedrock MT19937 Slime Chunk test."""
+    ver_s = str(version or "java_1_21_4").strip().lower()
+    is_bedrock = ver_s.startswith("bedrock") or ver_s in ("mcbe", "pe", "be")
+    cx_i = _to_i32(int(cx))
+    cz_i = _to_i32(int(cz))
+    if is_bedrock:
+        # Bedrock Edition uses seed-independent MT19937 seeded by (cx * 0x1f1f1f1f) ^ cz
+        s0 = (((cx_i & 0xFFFFFFFF) * 0x1F1F1F1F) & 0xFFFFFFFF) ^ (cz_i & 0xFFFFFFFF)
+        mt = [0] * 624
+        mt[0] = s0
+        for i in range(1, 624):
+            mt[i] = (1812433253 * (mt[i - 1] ^ (mt[i - 1] >> 30)) + i) & 0xFFFFFFFF
+        y = (mt[0] & 0x80000000) | (mt[1] & 0x7FFFFFFF)
+        x = mt[397] ^ (y >> 1) ^ (0x9908B0DF if (y & 1) else 0)
+        x ^= x >> 11
+        x ^= (x << 7) & 0x9D2C5680
+        x ^= (x << 15) & 0xEFC60000
+        x ^= x >> 18
+        return (x % 10) == 0
+
+    # Exact Mojang Java `WorldgenRandom.seedSlimeChunk(cx, cz, seed, 987234911L).nextInt(10) == 0`
+    t1 = _to_i32(_to_i32(cx_i * cx_i) * 0x4C1906)
+    t2 = _to_i32(cx_i * 0x5AC0DB)
+    t3 = _to_i64(_to_i32(cz_i * cz_i) * 0x4307A7)
+    t4 = _to_i32(cz_i * 0x5F24F)
+    combined = _to_i64(int(seed) + t1 + t2 + t3 + t4) ^ 0x3AD8025F
+    rng = ((combined & 0xFFFFFFFFFFFFFFFF) ^ 0x5DEECE66D) & ((1 << 48) - 1)
+    while True:
+        rng = (rng * 0x5DEECE66D + 0xB) & ((1 << 48) - 1)
+        bits = rng >> 17
+        r = bits % 10
+        if _to_i32(bits - r + 9) >= 0:
+            return r == 0
+
+
+def find_slime_seeds(
+    cx: int = 0,
+    cz: int = 0,
+    start_seed: int = 0,
+    count: int = 5,
+    version: str = "java_1_21_4",
+) -> List[int]:
+    """Find `count` Minecraft world seeds >= `start_seed` for which chunk `(cx, cz)` is a Slime Chunk."""
+    n = max(0, int(count))
+    if n == 0:
+        return []
+    ver_s = str(version or "java_1_21_4").strip().lower()
+    is_bedrock = ver_s.startswith("bedrock") or ver_s in ("mcbe", "pe", "be")
+    s0 = int(start_seed)
+    if is_bedrock:
+        return [s0 + i for i in range(n)] if is_slime_chunk(cx, cz, 0, version) else []
+    found: List[int] = []
+    cur = s0
+    limit = s0 + max(100000, n * 1000)
+    while len(found) < n and cur < limit:
+        if is_slime_chunk(cx, cz, cur, version):
+            found.append(cur)
+        cur += 1
+    return found

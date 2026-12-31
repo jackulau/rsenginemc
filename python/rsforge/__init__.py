@@ -2,9 +2,24 @@
 
 from .bench import compare_reports, format_bench_table, run_benchmarks
 from .client import RedstoneEngine, RedstoneEngineError
-from .dsl import CircuitBuilder
+from .dsl import (
+    CircuitBuilder,
+    circuit_bom,
+    compose_circuits,
+    find_slime_seeds,
+    is_slime_chunk,
+    patch_circuit_blocks,
+    tile_circuit,
+    transform_circuit_dict,
+)
 from .mcp_server import RedstoneMcpServer
-from .export import export_mcfunction, export_sponge_schem, to_minecraft_blockstate
+from .export import (
+    decode_studio_url,
+    export_mcfunction,
+    export_sponge_schem,
+    studio_url,
+    to_minecraft_blockstate,
+)
 from .schematics import (
     export_litematic,
     export_structure_nbt,
@@ -42,6 +57,7 @@ from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
     render_contact_sheet_svg,
+    render_diff_svg,
     render_html_viewer,
     render_isometric_svg,
     render_slice_ascii,
@@ -53,11 +69,20 @@ __all__ = [
     "RedstoneEngineError",
     "RedstoneMcpServer",
     "CircuitBuilder",
+    "circuit_bom",
+    "compose_circuits",
+    "tile_circuit",
+    "patch_circuit_blocks",
+    "transform_circuit_dict",
+    "is_slime_chunk",
+    "find_slime_seeds",
     "run_benchmarks",
     "compare_reports",
     "format_bench_table",
     "export_mcfunction",
     "export_sponge_schem",
+    "studio_url",
+    "decode_studio_url",
     "export_litematic",
     "save_litematic",
     "save_structure_nbt",
@@ -73,6 +98,7 @@ __all__ = [
     "render_html_viewer",
     "render_isometric_svg",
     "render_contact_sheet_svg",
+    "render_diff_svg",
     "render_slice_ascii",
     "render_waveform_svg",
     "format_waveform_ascii",

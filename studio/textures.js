@@ -604,26 +604,55 @@ function drawTextureToCanvas(kind, ctx) {
       }
       return false;
     }
-    case 'copper_bulb_off': {
-      fillGrain(ctx, [178, 96, 68], 10, 10);
-      px(ctx, 0, 0, '#6e3826', 16, 1); px(ctx, 0, 15, '#6e3826', 16, 1);
-      px(ctx, 0, 0, '#6e3826', 1, 16); px(ctx, 15, 0, '#6e3826', 1, 16);
-      px(ctx, 3, 3, '#4a2b20', 10, 10);
-      px(ctx, 4, 4, '#2f1c16', 8, 8);
-      px(ctx, 6, 6, '#5c382c', 4, 4);
-      px(ctx, 7, 3, '#884733', 2, 10);
-      px(ctx, 3, 7, '#884733', 10, 2);
-      return false;
-    }
-    case 'copper_bulb_on': {
-      fillGrain(ctx, [196, 108, 74], 10, 11);
-      px(ctx, 0, 0, '#7d3e28', 16, 1); px(ctx, 0, 15, '#7d3e28', 16, 1);
-      px(ctx, 0, 0, '#7d3e28', 1, 16); px(ctx, 15, 0, '#7d3e28', 1, 16);
-      px(ctx, 3, 3, '#e89535', 10, 10);
-      px(ctx, 4, 4, '#ffd264', 8, 8);
-      px(ctx, 6, 6, '#fff6cc', 4, 4);
-      px(ctx, 7, 3, '#c86f34', 2, 10);
-      px(ctx, 3, 7, '#c86f34', 10, 2);
+    case 'copper_bulb':
+    case 'copper_bulb_off':
+    case 'copper_bulb_lit':
+    case 'copper_bulb_on':
+    case 'copper_bulb_powered':
+    case 'copper_bulb_lit_powered':
+    case 'exposed_copper_bulb':
+    case 'exposed_copper_bulb_lit':
+    case 'exposed_copper_bulb_powered':
+    case 'exposed_copper_bulb_lit_powered':
+    case 'weathered_copper_bulb':
+    case 'weathered_copper_bulb_lit':
+    case 'weathered_copper_bulb_powered':
+    case 'weathered_copper_bulb_lit_powered':
+    case 'oxidized_copper_bulb':
+    case 'oxidized_copper_bulb_lit':
+    case 'oxidized_copper_bulb_powered':
+    case 'oxidized_copper_bulb_lit_powered': {
+      const lit = kind.endsWith('_on') || kind.includes('_lit');
+      const pow = kind.includes('_powered');
+      const stage = kind.startsWith('exposed_') ? 1
+        : kind.startsWith('weathered_') ? 2
+        : kind.startsWith('oxidized_') ? 3 : 0;
+      const baseRgb = [[186, 102, 70], [160, 126, 106], [108, 152, 114], [82, 162, 134]][stage];
+      const frameCol = ['#6e3826', '#6b5142', '#3f6a4d', '#2b6a58'][stage];
+      const barCol = ['#884733', '#7f6252', '#528062', '#3a8470'][stage];
+      const seed = 10 + stage * 4 + (lit ? 1 : 0) + (pow ? 2 : 0);
+      fillGrain(ctx, baseRgb, 10, seed);
+      px(ctx, 0, 0, frameCol, 16, 1); px(ctx, 0, 15, frameCol, 16, 1);
+      px(ctx, 0, 0, frameCol, 1, 16); px(ctx, 15, 0, frameCol, 1, 16);
+      if (lit) {
+        const glowOuter = ['#e89535', '#d98932', '#be7c34', '#9c6e38'][stage];
+        const glowMid = ['#ffd264', '#f2c15a', '#d6aa50', '#b59448'][stage];
+        const glowCore = ['#fff6cc', '#fcebb6', '#ebd698', '#d4be82'][stage];
+        px(ctx, 3, 3, glowOuter, 10, 10);
+        px(ctx, 4, 4, glowMid, 8, 8);
+        px(ctx, 6, 6, glowCore, 4, 4);
+      } else {
+        px(ctx, 3, 3, '#3b241c', 10, 10);
+        px(ctx, 4, 4, '#241612', 8, 8);
+        px(ctx, 6, 6, '#4d3026', 4, 4);
+      }
+      px(ctx, 7, 3, barCol, 2, 10);
+      px(ctx, 3, 7, barCol, 10, 2);
+      if (pow) {
+        // Authentic 1.21 Copper Bulb central redstone powered indicator dot
+        px(ctx, 6, 6, '#8b1010', 4, 4);
+        px(ctx, 7, 7, '#ff2620', 2, 2);
+      }
       return false;
     }
     case 'repeater_top_off':
@@ -2574,6 +2603,176 @@ function drawTextureToCanvas(kind, ctx) {
       fillGrain(ctx, [104, 228, 220], 9, 235);
       return false;
     }
+    case 'mob_allay_body': {
+      fillGrain(ctx, [64, 206, 224], 10, 236);
+      px(ctx, 0, 0, '#22b8cf', 16, 2);
+      px(ctx, 3, 4, '#a5f3fc', 10, 6);
+      px(ctx, 5, 11, '#1594b0', 6, 5);
+      return false;
+    }
+    case 'mob_iron_golem_nose': {
+      fillGrain(ctx, [202, 198, 190], 8, 229);
+      px(ctx, 0, 0, '#8d877e', 16, 1); px(ctx, 0, 15, '#7c766d', 16, 1);
+      px(ctx, 3, 4, '#c6bfb2', 10, 8);
+      return false;
+    }
+    case 'mob_frog_cold_face': {
+      fillGrain(ctx, [76, 138, 62], 10, 249);
+      px(ctx, 2, 2, '#18181b', 3, 3); px(ctx, 11, 2, '#18181b', 3, 3);
+      px(ctx, 3, 2, '#bef264', 1, 1); px(ctx, 12, 2, '#bef264', 1, 1);
+      px(ctx, 2, 10, '#d9f2cc', 12, 5);
+      return false;
+    }
+    case 'mob_frog_cold_body': {
+      fillGrain(ctx, [72, 132, 58], 10, 250);
+      px(ctx, 3, 3, '#3f7836', 3, 2); px(ctx, 10, 5, '#3f7836', 3, 2);
+      px(ctx, 0, 12, '#d4ecc6', 16, 4);
+      return false;
+    }
+    case 'mob_frog_warm_face': {
+      fillGrain(ctx, [226, 224, 218], 8, 251);
+      px(ctx, 2, 2, '#18181b', 3, 3); px(ctx, 11, 2, '#18181b', 3, 3);
+      px(ctx, 3, 2, '#fde68a', 1, 1); px(ctx, 12, 2, '#fde68a', 1, 1);
+      px(ctx, 2, 10, '#f5f2ea', 12, 5);
+      return false;
+    }
+    case 'mob_frog_warm_body': {
+      fillGrain(ctx, [218, 214, 206], 8, 252);
+      px(ctx, 3, 3, '#b8b2a6', 3, 2); px(ctx, 10, 5, '#b8b2a6', 3, 2);
+      px(ctx, 0, 12, '#edeae2', 16, 4);
+      return false;
+    }
+    case 'mob_bogged_body':
+    case 'mob_bogged_head':
+    case 'mob_bogged_limb': {
+      fillGrain(ctx, [166, 178, 152], 11, 253);
+      px(ctx, 2, 2, '#5c7c40', 4, 3); px(ctx, 10, 8, '#4a6832', 4, 4);
+      if (kind === 'mob_bogged_body') {
+        px(ctx, 2, 3, '#3b4a2e', 12, 2);
+        px(ctx, 2, 7, '#3b4a2e', 12, 2);
+        px(ctx, 2, 11, '#3b4a2e', 12, 2);
+      }
+      return false;
+    }
+    case 'mob_bogged_face': {
+      fillGrain(ctx, [168, 180, 154], 10, 254);
+      px(ctx, 1, 1, '#58783c', 5, 3); px(ctx, 11, 0, '#4a6832', 4, 3);
+      px(ctx, 2, 6, '#14221e', 4, 3); px(ctx, 10, 6, '#14221e', 4, 3);
+      px(ctx, 3, 7, '#67e8f9', 2, 1); px(ctx, 11, 7, '#67e8f9', 2, 1);
+      px(ctx, 6, 9, '#2a382c', 4, 2);
+      px(ctx, 3, 12, '#1f2b22', 10, 2);
+      return false;
+    }
+    case 'mob_creaking_bark': {
+      fillGrain(ctx, [98, 95, 92], 13, 255, 5);
+      px(ctx, 2, 0, '#5a5652', 2, 16); px(ctx, 8, 0, '#4a4744', 2, 16); px(ctx, 13, 0, '#6c6864', 2, 16);
+      px(ctx, 4, 4, '#363331', 1, 8); px(ctx, 11, 2, '#363331', 1, 10);
+      return false;
+    }
+    case 'mob_creaking_body': {
+      drawTextureToCanvas('mob_creaking_bark', ctx);
+      px(ctx, 6, 4, '#3a1a08', 4, 8);
+      px(ctx, 7, 5, '#ff7b1c', 2, 6);
+      px(ctx, 7, 7, '#fde047', 2, 2);
+      return false;
+    }
+    case 'mob_creaking_face': {
+      drawTextureToCanvas('mob_creaking_bark', ctx);
+      px(ctx, 2, 3, '#2c2826', 12, 10);
+      px(ctx, 3, 5, '#ff7b1c', 3, 2);
+      px(ctx, 10, 4, '#ff7b1c', 3, 2);
+      px(ctx, 7, 9, '#ff7b1c', 3, 2);
+      px(ctx, 4, 5, '#fde047', 1, 1);
+      px(ctx, 11, 4, '#fde047', 1, 1);
+      px(ctx, 8, 9, '#fde047', 1, 1);
+      return false;
+    }
+    case 'mob_zoglin_body': {
+      fillGrain(ctx, [150, 128, 124], 12, 256);
+      px(ctx, 2, 3, '#6b8e4e', 5, 5); px(ctx, 10, 7, '#587840', 5, 6);
+      px(ctx, 5, 10, '#d6d2c4', 4, 3);
+      return false;
+    }
+    case 'mob_zoglin_face': {
+      fillGrain(ctx, [164, 134, 126], 11, 257);
+      px(ctx, 0, 0, '#628448', 8, 10);
+      px(ctx, 9, 2, '#dad6c8', 6, 7);
+      px(ctx, 2, 5, '#f8fafc', 3, 2); px(ctx, 11, 5, '#1e1b18', 3, 2);
+      px(ctx, 4, 11, '#7a3c3c', 8, 4);
+      return false;
+    }
+    case 'mob_husk_head':
+    case 'mob_husk_arm': {
+      fillGrain(ctx, [142, 124, 96], 10, 258);
+      px(ctx, 2, 3, '#b8a074', 5, 4);
+      return false;
+    }
+    case 'mob_husk_face': {
+      fillGrain(ctx, [142, 124, 96], 10, 259);
+      px(ctx, 0, 0, '#78664a', 16, 3);
+      px(ctx, 2, 6, '#1f1a14', 4, 2); px(ctx, 10, 6, '#1f1a14', 4, 2);
+      px(ctx, 5, 10, '#5a4a34', 6, 3);
+      return false;
+    }
+    case 'mob_husk_body': {
+      fillGrain(ctx, [162, 144, 108], 10, 260);
+      px(ctx, 0, 4, '#9c865e', 16, 2); px(ctx, 0, 10, '#7e6a48', 16, 3);
+      return false;
+    }
+    case 'mob_husk_pants': {
+      fillGrain(ctx, [112, 98, 74], 9, 261);
+      return false;
+    }
+    case 'mob_phantom_body':
+    case 'mob_phantom_wing': {
+      fillGrain(ctx, [58, 74, 128], 11, 262);
+      px(ctx, 0, 0, '#2c3a6e', 16, 2);
+      px(ctx, 3, 5, '#b8c4d8', 10, 2); px(ctx, 4, 9, '#9aa8c0', 8, 2);
+      return false;
+    }
+    case 'mob_phantom_face': {
+      fillGrain(ctx, [56, 72, 126], 10, 263);
+      px(ctx, 2, 5, '#111827', 4, 3); px(ctx, 10, 5, '#111827', 4, 3);
+      px(ctx, 3, 6, '#22ff66', 2, 2); px(ctx, 11, 6, '#22ff66', 2, 2);
+      px(ctx, 4, 11, '#d8e0ec', 8, 2);
+      return false;
+    }
+    case 'mob_pillager_head':
+    case 'mob_evoker_head':
+    case 'mob_vindicator_head': {
+      fillGrain(ctx, [146, 152, 154], 8, 264);
+      px(ctx, 0, 0, '#3e4246', 16, 3);
+      return false;
+    }
+    case 'mob_pillager_face':
+    case 'mob_evoker_face':
+    case 'mob_vindicator_face': {
+      fillGrain(ctx, [148, 154, 156], 8, 265);
+      px(ctx, 1, 4, '#2d3136', 14, 2);
+      px(ctx, 2, 6, '#f8fafc', 4, 2); px(ctx, 4, 6, kind === 'mob_evoker_face' ? '#16a34a' : '#1e3a5f', 2, 2);
+      px(ctx, 10, 6, '#f8fafc', 4, 2); px(ctx, 10, 6, kind === 'mob_evoker_face' ? '#16a34a' : '#1e3a5f', 2, 2);
+      px(ctx, 6, 8, '#7a8084', 4, 5);
+      return false;
+    }
+    case 'mob_pillager_robe': {
+      fillGrain(ctx, [82, 42, 48], 10, 266);
+      px(ctx, 0, 0, '#3e3a3e', 16, 3);
+      px(ctx, 6, 3, '#a48a64', 4, 13);
+      return false;
+    }
+    case 'mob_evoker_robe': {
+      fillGrain(ctx, [36, 38, 44], 8, 267);
+      px(ctx, 0, 0, '#e0b034', 16, 2);
+      px(ctx, 6, 2, '#d4a024', 4, 14);
+      px(ctx, 0, 14, '#e0b034', 16, 2);
+      return false;
+    }
+    case 'mob_vindicator_robe': {
+      fillGrain(ctx, [58, 74, 84], 9, 268);
+      px(ctx, 0, 0, '#2c343a', 16, 3);
+      px(ctx, 6, 3, '#464e56', 4, 13);
+      return false;
+    }
     case 'mob_snow_golem_body': {
       fillGrain(ctx, [240, 246, 252], 6, 236);
       px(ctx, 7, 4, '#26262a', 2, 2); px(ctx, 7, 10, '#26262a', 2, 2); // coal buttons
@@ -3681,14 +3880,46 @@ const OFFICIAL_TEX_SPEC = {
   mob_cat_fur: { path: 'entity/cat/tabby', crop: [26, 6, 6, 16], sheet: [64, 32] },
   mob_allay_face: { path: 'entity/allay/allay', crop: [5, 5, 5, 5], sheet: [32, 32] },
   mob_allay_head: { path: 'entity/allay/allay', crop: [0, 5, 5, 5], sheet: [32, 32] },
+  mob_allay_body: { path: 'entity/allay/allay', crop: [4, 14, 4, 5], sheet: [32, 32] },
+  mob_iron_golem_nose: { path: 'entity/iron_golem/iron_golem', crop: [26, 2, 2, 4], sheet: [128, 128] },
   mob_snow_golem_body: { path: 'entity/snow_golem', crop: [12, 28, 12, 12], sheet: [64, 64] },
   mob_copper_golem_body: { path: 'block/copper_block' },
-  mob_copper_golem_face: { path: 'block/chiseled_copper' },
+  mob_copper_golem_face: { path: 'block/copper_block', copperGolemFace: true },
   mob_bee_face: { path: 'entity/bee/bee', crop: [10, 10, 7, 7], sheet: [64, 64] },
   mob_bee_side: { path: 'entity/bee/bee', crop: [0, 10, 10, 7], sheet: [64, 64] },
   mob_bee_body: { path: 'entity/bee/bee', crop: [10, 0, 7, 10], sheet: [64, 64] },
   mob_frog_face: { path: 'entity/frog/temperate_frog', crop: [19, 10, 9, 3], sheet: [48, 48] },
   mob_frog_body: { path: 'entity/frog/temperate_frog', crop: [19, 5, 9, 5], sheet: [48, 48] },
+  mob_frog_cold_face: { path: 'entity/frog/cold_frog', crop: [19, 10, 9, 3], sheet: [48, 48] },
+  mob_frog_cold_body: { path: 'entity/frog/cold_frog', crop: [19, 5, 9, 5], sheet: [48, 48] },
+  mob_frog_warm_face: { path: 'entity/frog/warm_frog', crop: [19, 10, 9, 3], sheet: [48, 48] },
+  mob_frog_warm_body: { path: 'entity/frog/warm_frog', crop: [19, 5, 9, 5], sheet: [48, 48] },
+  mob_bogged_face: { path: 'entity/skeleton/bogged', overlay: 'entity/skeleton/bogged_overlay', crop: [8, 8, 8, 8], sheet: [64, 32] },
+  mob_bogged_head: { path: 'entity/skeleton/bogged', overlay: 'entity/skeleton/bogged_overlay', crop: [0, 8, 8, 8], sheet: [64, 32] },
+  mob_bogged_limb: { path: 'entity/skeleton/bogged', overlay: 'entity/skeleton/bogged_overlay', crop: [0, 18, 2, 12], sheet: [64, 32] },
+  mob_bogged_body: { path: 'entity/skeleton/bogged', overlay: 'entity/skeleton/bogged_overlay', crop: [20, 20, 8, 12], sheet: [64, 32], transparent: true },
+  mob_creaking_face: { path: 'entity/creaking/creaking', overlay: 'entity/creaking/creaking_eyes', crop: [6, 6, 6, 10], sheet: [64, 64] },
+  mob_creaking_bark: { path: 'entity/creaking/creaking', crop: [0, 22, 6, 12], sheet: [64, 64] },
+  mob_creaking_body: { path: 'entity/creaking/creaking', overlay: 'entity/creaking/creaking_eyes', crop: [6, 22, 10, 12], sheet: [64, 64] },
+  mob_zoglin_face: { path: 'entity/hoglin/zoglin', crop: [80, 2, 24, 18], sheet: [128, 64] },
+  mob_zoglin_body: { path: 'entity/hoglin/zoglin', crop: [28, 28, 24, 12], sheet: [128, 64] },
+  mob_husk_face: { path: 'entity/zombie/husk', crop: [8, 8, 8, 8], sheet: [64, 64] },
+  mob_husk_head: { path: 'entity/zombie/husk', crop: [8, 0, 8, 8], sheet: [64, 64] },
+  mob_husk_arm: { path: 'entity/zombie/husk', crop: [44, 20, 4, 12], sheet: [64, 64] },
+  mob_husk_body: { path: 'entity/zombie/husk', crop: [20, 20, 8, 12], sheet: [64, 64] },
+  mob_husk_pants: { path: 'entity/zombie/husk', crop: [4, 20, 4, 12], sheet: [64, 64] },
+  mob_phantom_face: { path: 'entity/phantom', overlay: 'entity/phantom_eyes', crop: [5, 5, 7, 3], sheet: [64, 64] },
+  mob_phantom_body: { path: 'entity/phantom', crop: [8, 16, 5, 9], sheet: [64, 64] },
+  mob_phantom_wing: { path: 'entity/phantom', crop: [31, 20, 6, 9], sheet: [64, 64] },
+  mob_pillager_face: { path: 'entity/illager/pillager', crop: [8, 8, 8, 10], sheet: [64, 64] },
+  mob_pillager_head: { path: 'entity/illager/pillager', crop: [0, 8, 8, 10], sheet: [64, 64] },
+  mob_pillager_robe: { path: 'entity/illager/pillager', crop: [22, 26, 8, 12], sheet: [64, 64] },
+  mob_evoker_face: { path: 'entity/illager/evoker', crop: [8, 8, 8, 10], sheet: [64, 64] },
+  mob_evoker_head: { path: 'entity/illager/evoker', crop: [0, 8, 8, 10], sheet: [64, 64] },
+  mob_evoker_robe: { path: 'entity/illager/evoker', crop: [22, 26, 8, 12], sheet: [64, 64] },
+  mob_vindicator_face: { path: 'entity/illager/vindicator', crop: [8, 8, 8, 10], sheet: [64, 64] },
+  mob_vindicator_head: { path: 'entity/illager/vindicator', crop: [0, 8, 8, 10], sheet: [64, 64] },
+  mob_vindicator_robe: { path: 'entity/illager/vindicator', crop: [22, 26, 8, 12], sheet: [64, 64] },
   mob_breeze_face: { path: 'entity/breeze/breeze', overlay: 'entity/breeze/breeze_eyes', crop: [8, 8, 8, 8], sheet: [32, 32] },
   mob_breeze_head: { path: 'entity/breeze/breeze', crop: [0, 8, 8, 8], sheet: [32, 32] },
   mob_guardian_face: { path: 'entity/guardian', crop: [16, 16, 12, 12], sheet: [64, 64] },
@@ -3794,6 +4025,10 @@ function resolveOfficialSpec(kind) {
     }
   }
   if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
+  if (kind === 'shelf' || kind.endsWith('_shelf')) {
+    const wood = kind.endsWith('_shelf') ? kind.slice(0, -'_shelf'.length) : 'oak';
+    return { path: `block/${wood}_planks` };
+  }
   if (kind.startsWith('item_')) {
     const raw = kind.slice(5).replace(/^minecraft:/, '');
     const mapped = raw.includes('filter') ? 'stick' : raw;
@@ -4025,6 +4260,30 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
         rect(7, 6, 2, 2, 'rgba(38, 104, 88, 0.90)');
       }
     }
+  }
+
+  if (spec.copperGolemFace) {
+    const sx = dw / 16;
+    const sy = dh / 16;
+    const rect = (x, y, w, h, col) => {
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.round(x * sx), Math.round(y * sy), Math.max(1, Math.round(w * sx)), Math.max(1, Math.round(h * sy)));
+    };
+    // Carved dark copper brow ridge + riveted framing
+    rect(0, 0, 16, 1, 'rgba(64, 30, 14, 0.78)');
+    rect(0, 15, 16, 1, 'rgba(64, 30, 14, 0.78)');
+    rect(1, 3, 14, 2, 'rgba(58, 28, 14, 0.85)');
+    rect(2, 2, 3, 1, 'rgba(86, 168, 144, 0.65)');
+    rect(11, 2, 3, 1, 'rgba(86, 168, 144, 0.65)');
+    // Deep teal recessed sockets + glowing emerald eyes
+    rect(2, 5, 4, 3, '#134e4a');
+    rect(10, 5, 4, 3, '#134e4a');
+    rect(3, 6, 2, 2, '#34d399');
+    rect(11, 6, 2, 2, '#34d399');
+    rect(3, 6, 1, 1, '#a7f3d0');
+    rect(11, 6, 1, 1, '#a7f3d0');
+    // Subtle center nose bridge shadow
+    rect(6, 9, 4, 5, 'rgba(72, 34, 16, 0.55)');
   }
 }
 

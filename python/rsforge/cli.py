@@ -9,7 +9,8 @@ from pathlib import Path
 
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
-from .export import export_mcfunction, export_sponge_schem
+from .dsl import circuit_bom
+from .export import DEFAULT_STUDIO_URL, export_mcfunction, export_sponge_schem, studio_url
 from .mcp_server import RedstoneMcpServer, main as mcp_main
 from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
 from .visualizer import render_html_viewer, render_isometric_svg
@@ -164,6 +165,7 @@ def main(argv: list[str] | None = None) -> None:
     p_wl.add_argument("--light-floor-y", type=int, default=None)
     p_wl.add_argument("--random-tick-speed", type=int, default=None)
     p_wl.add_argument("--minecart-max-speed", type=float, default=None)
+    p_wl.add_argument("--world-seed", type=int, default=None)
     p_wl.add_argument("--player-pos", nargs=3, type=float, metavar=("X", "Y", "Z"))
     p_wl.add_argument("--json", dest="as_json", action="store_true")
 
@@ -195,10 +197,13 @@ def main(argv: list[str] | None = None) -> None:
     p_sim.add_argument("--input", dest="input_kv", action="append", help="Input assignment PORT=VAL (repeatable)")
     p_sim.add_argument("--inputs", default=None, help="JSON object or file of input port values")
     p_sim.add_argument("--schedule", default=None, help="JSON array or file of timed schedule events")
+    p_sim.add_argument("--environment", default=None, help="JSON object or file of WorldEnvironment overrides")
     p_sim.add_argument("--world-seed", type=int, default=None)
     p_sim.add_argument("--out-nbt", default=None)
     p_sim.add_argument("--out-svg", default=None)
     p_sim.add_argument("--out-litematic", default=None)
+    p_sim.add_argument("--out-schem", default=None)
+    p_sim.add_argument("--schem-version", type=int, default=3, choices=[2, 3])
     p_sim.add_argument("--json", dest="as_json", action="store_true")
 
     p_dv = sub.add_parser("diff-versions", help="Spec-free multi-version behavioral diff across Minecraft editions")
@@ -237,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
     p_svg.add_argument("--actions", default=None)
     p_svg.add_argument("--rotation", type=int, default=0)
     p_svg.add_argument("--projection", default="iso", choices=["iso", "top", "front", "side"])
+    p_svg.add_argument("--layer-min-y", type=int, default=None)
     p_svg.add_argument("--layer-max-y", type=int, default=None)
     p_svg.add_argument("--subticks", action="store_true")
     p_svg.add_argument("--no-qc", action="store_true")
@@ -296,6 +302,34 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_insp.add_argument("path", help="Path to .litematic, .schem, .nbt, or .json file")
     p_insp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_conv = sub.add_parser(
+        "convert",
+        help="Losslessly convert between .litematic, .schem (v2/v3), .nbt, .json, and .mcfunction (or export a template)",
+    )
+    p_conv.add_argument("input", help="Input schematic file path or built-in template name")
+    p_conv.add_argument("output", help="Output file path (.litematic, .schem, .nbt, .json, .mcfunction)")
+    p_conv.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
+    p_conv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_bom = sub.add_parser(
+        "bom",
+        help="Compute Minecraft survival Bill of Materials (64/16/1 stack-aware counts, Shulker Boxes, container items & per-Y layers)",
+    )
+    p_bom.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_bom.add_argument("--by-layer", action="store_true", help="Include per-Y-layer material breakdown")
+    p_bom.add_argument("--markdown", action="store_true", help="Print GitHub-flavored Markdown table")
+    p_bom.add_argument("--json", dest="as_json", action="store_true")
+
+    p_share = sub.add_parser(
+        "share-url",
+        help="Generate a shareable RSEngineMC 3D Studio permalink (#c=<deflate-raw-b64url> or ?tpl=<name>&v=<ver>)",
+    )
+    p_share.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_share.add_argument("--version", default=None, help="Target Minecraft version profile")
+    p_share.add_argument("--base-url", default=DEFAULT_STUDIO_URL, help="Base RSEngineMC Studio URL")
+    p_share.add_argument("--inline", action="store_true", help="Embed full circuit payload as #c=... even for built-in templates")
+    p_share.add_argument("--json", dest="as_json", action="store_true")
 
     p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server for AI agents (Code Mode or Full Legacy)")
     p_mcp.add_argument("--mode", default="code", choices=["code", "full"])
@@ -580,6 +614,7 @@ def main(argv: list[str] | None = None) -> None:
                     args.light_floor_y,
                     args.random_tick_speed,
                     args.minecart_max_speed,
+                    args.world_seed,
                     args.player_pos,
                 )
             ):
@@ -602,6 +637,8 @@ def main(argv: list[str] | None = None) -> None:
                     env["random_tick_speed"] = int(args.random_tick_speed)
                 if args.minecart_max_speed is not None:
                     env["minecart_max_speed"] = float(args.minecart_max_speed)
+                if args.world_seed is not None:
+                    env["world_seed"] = int(args.world_seed)
                 if args.player_pos is not None:
                     env["player_pos"] = list(args.player_pos)
             rep = eng.analyze_world_logic(c, version=args.version, environment=env)
@@ -690,12 +727,14 @@ def main(argv: list[str] | None = None) -> None:
             c = load_target(args.target)
             in_map = _parse_kv_inputs(args.input_kv, args.inputs)
             sched = _parse_json_arg(args.schedule, None)
+            env_arg = _parse_json_arg(args.environment, None)
             sim = eng.simulate(
                 c,
                 ticks=args.ticks,
                 inputs=in_map,
                 schedule=sched,
                 version=args.version,
+                environment=env_arg,
                 world_seed=args.world_seed,
             )
             fc = sim.get("final_circuit") or c
@@ -703,6 +742,8 @@ def main(argv: list[str] | None = None) -> None:
                 save_structure_nbt(fc, args.out_nbt)
             if args.out_litematic:
                 export_litematic(fc, args.out_litematic)
+            if args.out_schem:
+                export_sponge_schem(fc, args.out_schem, version=args.schem_version)
             if args.out_svg:
                 Path(args.out_svg).write_text(render_isometric_svg(fc, gt=args.ticks), encoding="utf-8")
             if args.as_json:
@@ -795,6 +836,7 @@ def main(argv: list[str] | None = None) -> None:
                     gt=args.gt,
                     actions=acts,
                     rotation=args.rotation,
+                    layer_min_y=args.layer_min_y,
                     layer_max_y=args.layer_max_y,
                     show_subticks=args.subticks,
                     qc_links=not args.no_qc,
@@ -876,6 +918,85 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"  WARN  [{w.get('code')}]: {w.get('message')}")
                 for pw in rep.get("portability_warnings") or []:
                     print(f"  PORT  [{pw.get('code')}]: {pw.get('message')}")
+        elif args.cmd == "convert":
+            c = load_target(args.input)
+            out_p = Path(args.output)
+            ext = out_p.suffix.lower()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if ext == ".litematic":
+                export_litematic(c, out_p)
+                fmt = "litematic"
+            elif ext == ".schem":
+                export_sponge_schem(c, out_p, version=args.schem_version)
+                fmt = f"schem_v{args.schem_version}"
+            elif ext == ".nbt":
+                save_structure_nbt(c, out_p)
+                fmt = "structure_nbt"
+            elif ext == ".json":
+                out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
+                fmt = "json"
+            elif ext == ".mcfunction":
+                out_p.write_text(export_mcfunction(c, include_nbt=True), encoding="utf-8")
+                fmt = "mcfunction"
+            else:
+                raise ValueError(
+                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .nbt, .json, or .mcfunction."
+                )
+            rep_conv = {
+                "input": str(args.input),
+                "output": str(out_p.resolve()),
+                "format": fmt,
+                "blocks": len(c.get("blocks") or []),
+                "bytes": out_p.stat().st_size,
+            }
+            if args.as_json:
+                print(json.dumps(rep_conv, indent=2))
+            else:
+                print(f"Converted {args.input} -> {out_p} ({fmt}, {rep_conv['blocks']} blocks, {rep_conv['bytes']} bytes)")
+        elif args.cmd == "bom":
+            c = load_target(args.target)
+            rep_bom = circuit_bom(c, by_layer=bool(args.by_layer))
+            if args.as_json:
+                print(json.dumps(rep_bom, indent=2))
+            elif args.markdown:
+                print(rep_bom["markdown"], end="")
+            else:
+                print(
+                    f"BOM [{rep_bom['name']}] | blocks={rep_bom['total_blocks']} "
+                    f"unique={rep_bom['unique_blocks']} stacks={rep_bom['total_stacks']} "
+                    f"shulker_boxes={rep_bom['shulker_boxes']}"
+                )
+                for row in rep_bom["items"]:
+                    print(f"  {row['item']:<28} {row['count']:>6}  ({row['formatted']})")
+                if rep_bom["container_items"]:
+                    print(f"  Container items ({rep_bom['total_container_items']} total, {rep_bom['container_stacks']} stacks):")
+                    for row in rep_bom["container_items"]:
+                        print(f"    {row['item']:<26} {row['count']:>6}  ({row['formatted']})")
+                if args.by_layer and rep_bom.get("layers"):
+                    print("  By Y Layer:")
+                    for layer in rep_bom["layers"]:
+                        lsum = ", ".join(f"{r['item']}x{r['count']}" for r in layer["items"])
+                        print(f"    Y={layer['y']:>3} ({layer['total_blocks']:>3}): {lsum}")
+        elif args.cmd == "share-url":
+            p_tgt = Path(args.target)
+            if p_tgt.exists() and p_tgt.is_file():
+                c = load_any_schematic(p_tgt)
+                url = studio_url(c, version=args.version, base_url=args.base_url)
+                mode = "inline"
+            elif args.inline:
+                c = eng.get_template(args.target)
+                url = studio_url(c, version=args.version, base_url=args.base_url)
+                mode = "inline"
+            else:
+                # Verify template exists before emitting clean ?tpl= permalink
+                c = eng.get_template(args.target)
+                ver = args.version or c.get("version") or "java_1_21_4"
+                url = studio_url(template=args.target, version=ver, base_url=args.base_url)
+                mode = "template"
+            if args.as_json:
+                print(json.dumps({"url": url, "length": len(url), "mode": mode}, indent=2))
+            else:
+                print(url)
         elif args.cmd == "jit-bench":
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)

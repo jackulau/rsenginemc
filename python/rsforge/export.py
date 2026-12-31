@@ -1,13 +1,16 @@
 """Real Minecraft Java 1.21.4 Exporters: .mcfunction commands & Sponge Schematic v2/v3 (.schem gzipped NBT)."""
 
 from __future__ import annotations
+import base64
 import gzip
 import io
 import json
 import re
 import struct
+import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlencode, urlparse
 
 OPPOSITE_DIR = {
     "north": "south",
@@ -63,6 +66,22 @@ DIRECT_MC_BLOCKS = {
 }
 
 
+_NON_BLOCKSTATE_PROPS = frozenset(
+    {
+        "waterlogged",
+        "disabled_slots",
+        "last_interacted_slot",
+        "record",
+        "brew_time",
+        "fuel",
+        "sherds",
+        "bees",
+        "ticks_since_song_started",
+    }
+)
+_DECORATED_POT_META_PROPS = frozenset({"signal", "count", "max_stack"})
+
+
 def _merge_mc_state(
     mc_id: str,
     props: Dict[str, str],
@@ -74,10 +93,15 @@ def _merge_mc_state(
     if isinstance(extra_props, dict):
         for k, v in extra_props.items():
             ks = str(k)
-            if ks not in ("waterlogged", "disabled_slots"):
-                merged[ks] = str(v)
+            if ks.startswith("_") or ks in _NON_BLOCKSTATE_PROPS:
+                continue
+            if mc_id == "decorated_pot" and ks in _DECORATED_POT_META_PROPS:
+                continue
+            merged[ks] = str(v)
     for k, v in props.items():
-        merged[str(k)] = str(v)
+        ks = str(k)
+        if not ks.startswith("_"):
+            merged[ks] = str(v)
     if allow_waterlogged and waterlogged:
         merged["waterlogged"] = "true"
     if merged:
@@ -91,6 +115,18 @@ def _clean_mc_id(raw: Any, default: str) -> str:
         s = raw.strip().lower()
         return s.split(":", 1)[1] if ":" in s else s
     return default
+
+
+def _get_mc_id(blk: Dict[str, Any]) -> Optional[str]:
+    raw = blk.get("_mc_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    props = blk.get("props")
+    if isinstance(props, dict):
+        p_id = props.get("_mc_id")
+        if isinstance(p_id, str) and p_id.strip():
+            return p_id
+    return None
 
 
 def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> str:
@@ -115,7 +151,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         drag = "false" if blk.get("upward", True) else "true"
         return f"minecraft:bubble_column[drag={drag}]"
     if t in ("oak_pressure_plate", "stone_pressure_plate"):
-        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
         pw = "true" if int(blk.get("power", 0)) > 0 else "false"
         return _merge_mc_state(mc_id, {"powered": pw}, extra_props=extra_props)
     if t in ("light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
@@ -138,7 +174,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         trig = "true" if blk.get("triggered", False) else "false"
         return f"minecraft:dispenser[facing={facing},triggered={trig}]"
     if t in ("iron_door", "oak_door"):
-        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
         op = "true" if blk.get("open", False) else "false"
         base_p = {"facing": "north", "half": "lower", "open": op, "powered": op}
         if extra_props:
@@ -147,7 +183,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
                     base_p[k] = str(extra_props[k])
         return _merge_mc_state(mc_id, base_p, extra_props=extra_props)
     if t == "oak_fence_gate":
-        mc_id = _clean_mc_id(blk.get("_mc_id"), t)
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
         op = "true" if blk.get("open", False) else "false"
         base_p = {"facing": "north", "open": op, "powered": op}
         if extra_props:
@@ -183,7 +219,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
     if t == "glass":
         return "minecraft:glass"
     if t == "top_slab":
-        mc_id = _clean_mc_id(blk.get("_mc_id"), "smooth_stone_slab")
+        mc_id = _clean_mc_id(_get_mc_id(blk), "smooth_stone_slab")
         slab_type = str(extra_props.get("type", "top")) if extra_props else "top"
         return _merge_mc_state(mc_id, {"type": slab_type}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     if t == "glowstone":
@@ -195,7 +231,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
     if t == "obsidian":
         return "minecraft:obsidian"
     if t == "glazed_terracotta":
-        mc_id = _clean_mc_id(blk.get("_mc_id"), "cyan_glazed_terracotta")
+        mc_id = _clean_mc_id(_get_mc_id(blk), "cyan_glazed_terracotta")
         return _merge_mc_state(mc_id, {}, extra_props=extra_props)
     if t == "slime":
         return "minecraft:slime_block"
@@ -243,7 +279,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         lit = "true" if blk.get("lit", False) else "false"
         return f"minecraft:redstone_lamp[lit={lit}]"
     if t == "copper_bulb":
-        mc_id = _clean_mc_id(blk.get("_mc_id"), "copper_bulb")
+        mc_id = _clean_mc_id(_get_mc_id(blk), "copper_bulb")
         lit = "true" if blk.get("lit", False) else "false"
         powered = "true" if blk.get("powered", False) else "false"
         return f"minecraft:{mc_id}[lit={lit},powered={powered}]"
@@ -263,7 +299,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         att = blk.get("attached", "down")
         powered = "true" if blk.get("powered", False) else "false"
         default_mat = "oak_button" if blk.get("wood", False) else "stone_button"
-        mc_id = _clean_mc_id(blk.get("_mc_id"), default_mat)
+        mc_id = _clean_mc_id(_get_mc_id(blk), default_mat)
         horiz_facing = str(blk.get("facing") or (extra_props or {}).get("facing") or "north").lower()
         if horiz_facing not in ("north", "south", "east", "west"):
             horiz_facing = "north"
@@ -275,7 +311,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         return f"minecraft:{mc_id}[face=wall,facing={facing},powered={powered}]"
     if t == "container":
         ck = str(blk.get("kind", "barrel"))
-        raw_mc = blk.get("_mc_id")
+        raw_mc = _get_mc_id(blk)
         if ck == "lectern":
             sig = int(blk.get("signal", 0))
             has_book = "true" if sig > 0 else str((extra_props or {}).get("has_book", "false"))
@@ -372,7 +408,7 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
             allow_waterlogged=True,
         )
     if t == "trapdoor":
-        mc_id = _clean_mc_id(blk.get("_mc_id"), "iron_trapdoor")
+        mc_id = _clean_mc_id(_get_mc_id(blk), "iron_trapdoor")
         op = "true" if blk.get("open", False) else "false"
         base_p = {"facing": "north", "half": "bottom", "open": op, "powered": op}
         if extra_props:
@@ -382,7 +418,8 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         return _merge_mc_state(mc_id, base_p, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
     if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
-        return _merge_mc_state(t, {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
+        return _merge_mc_state(mc_id, {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
     return "minecraft:stone"
 
 
@@ -493,6 +530,14 @@ def export_mcfunction(
     }
 
     be_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    inv_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for inv in circuit.get("inventories", []) or []:
+        ip = inv.get("pos")
+        if ip and len(ip) >= 3:
+            inv_by_rel[(int(ip[0]) - min_x, int(ip[1]) - min_y, int(ip[2]) - min_z)] = inv
+
+    from .schematics import _sync_blockstate_for_export
+
     if include_nbt:
         from .schematics import _collect_block_entities_nbt
 
@@ -510,7 +555,8 @@ def export_mcfunction(
             rx = ox + rx_rel
             ry = oy + ry_rel
             rz = oz + rz_rel
-            state = to_minecraft_blockstate(b, waterlogged=((int(x), int(y), int(z)) in wl_set))
+            eff_b = _sync_blockstate_for_export(b, inv_by_rel.get((rx_rel, ry_rel, rz_rel)))
+            state = to_minecraft_blockstate(eff_b, waterlogged=((int(x), int(y), int(z)) in wl_set))
             snbt_suffix = ""
             if include_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
                 te_body = {
@@ -596,6 +642,7 @@ def export_sponge_schem(
         TAG_COMPOUND as _TAG_COMPOUND,
         _collect_block_entities_nbt,
         _serialize_entity_nbt,
+        _sync_blockstate_for_export,
         nbt_byte_array,
         nbt_int,
         nbt_int_array,
@@ -624,6 +671,11 @@ def export_sponge_schem(
         (int(b["pos"][0]) - min_x, int(b["pos"][1]) - min_y, int(b["pos"][2]) - min_z): b
         for b in blocks
     }
+    inv_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for inv in circuit.get("inventories", []) or []:
+        ip = inv.get("pos")
+        if ip and len(ip) >= 3:
+            inv_by_rel[(int(ip[0]) - min_x, int(ip[1]) - min_y, int(ip[2]) - min_z)] = inv
     wl_rel = {
         (int(p[0]) - min_x, int(p[1]) - min_y, int(p[2]) - min_z)
         for p in (circuit.get("waterlogged") or [])
@@ -638,7 +690,11 @@ def export_sponge_schem(
         for z in range(length):
             for x in range(width):
                 blk = pos_map.get((x, y, z))
-                state = to_minecraft_blockstate(blk, waterlogged=((x, y, z) in wl_rel)) if blk else "minecraft:air"
+                if blk:
+                    eff_blk = _sync_blockstate_for_export(blk, inv_by_rel.get((x, y, z)))
+                    state = to_minecraft_blockstate(eff_blk, waterlogged=((x, y, z) in wl_rel))
+                else:
+                    state = "minecraft:air"
                 if state not in palette:
                     palette[state] = len(palette)
                 block_data.extend(_encode_varint(palette[state]))
@@ -724,3 +780,83 @@ def export_sponge_schem(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     return path
+
+
+# --- Shareable Studio Permalink URL Encoder / Decoder (100% compatible with studio/app.js) ---
+
+DEFAULT_STUDIO_URL = "https://jackulau.github.io/rsenginemc/"
+
+
+def studio_url(
+    circuit: Any = None,
+    version: Optional[str] = None,
+    base_url: str = DEFAULT_STUDIO_URL,
+    template: Optional[str] = None,
+) -> str:
+    """Encode a circuit (or built-in template name) into a shareable RSEngineMC 3D Studio permalink.
+
+    Produces:
+      - `<base_url>?tpl=<name>&v=<ver>` when `template` is passed (or `circuit` is a template name string)
+      - `<base_url>#c=<b64url>` using RFC 1951 raw deflate (`wbits=-15`) + unpadded URL-safe base64,
+        100% compatible with `studio/app.js` `decompressCircuitFromHash()`!
+    """
+    base = str(base_url or DEFAULT_STUDIO_URL)
+    if template is not None or isinstance(circuit, str):
+        tpl_name = str(template if template is not None else circuit).strip()
+        if not tpl_name:
+            raise ValueError("studio_url() requires a non-empty template name or circuit dict.")
+        ver = str(version or "java_1_21_4")
+        qs = urlencode({"tpl": tpl_name, "v": ver})
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}{qs}"
+
+    if hasattr(circuit, "to_dict") and callable(circuit.to_dict):
+        circ_dict = circuit.to_dict()
+    elif isinstance(circuit, dict):
+        circ_dict = circuit
+    else:
+        raise TypeError(f"studio_url() expects a circuit dict, CircuitBuilder, or template name string; got {type(circuit).__name__}")
+
+    eff_ver = str(version or circ_dict.get("version") or "java_1_21_4")
+    payload_obj = {"v": eff_ver, "c": circ_dict}
+    raw_json = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    comp = zlib.compressobj(9, zlib.DEFLATED, -15)
+    compressed = comp.compress(raw_json) + comp.flush()
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"{base}#c={b64}"
+
+
+def decode_studio_url(url: str) -> Dict[str, Any]:
+    """Decode an RSEngineMC Studio permalink (`#c=<b64url>` or `?tpl=<name>&v=<ver>`) back to its circuit/template payload."""
+    parsed = urlparse(str(url).strip())
+    frag = parsed.fragment or ""
+    if frag.startswith("c="):
+        token = frag[2:]
+        if token.startswith("j:"):
+            b64_part = token[2:]
+            pad = "=" * ((4 - (len(b64_part) % 4)) % 4)
+            raw = base64.urlsafe_b64decode(b64_part + pad)
+        else:
+            pad = "=" * ((4 - (len(token) % 4)) % 4)
+            compressed = base64.urlsafe_b64decode(token + pad)
+            raw = zlib.decompress(compressed, -15)
+        decoded = json.loads(raw.decode("utf-8"))
+        if isinstance(decoded, dict) and "c" in decoded and isinstance(decoded["c"], dict):
+            return {
+                "mode": "inline",
+                "version": decoded.get("v") or decoded["c"].get("version"),
+                "circuit": decoded["c"],
+                "template": None,
+            }
+        return {
+            "mode": "inline",
+            "version": decoded.get("version") if isinstance(decoded, dict) else None,
+            "circuit": decoded,
+            "template": None,
+        }
+    qs = parse_qs(parsed.query)
+    tpl = qs.get("tpl", [None])[0]
+    ver = qs.get("v", [None])[0]
+    if tpl is not None:
+        return {"mode": "template", "version": ver, "circuit": None, "template": tpl}
+    raise ValueError(f"Not a valid RSEngineMC Studio share URL (missing '#c=' or '?tpl='): {url}")
