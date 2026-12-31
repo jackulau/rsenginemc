@@ -314,11 +314,13 @@ impl Timeline {
             Some(self.sim.waterlogged.clone())
         };
         if !self.sim.dirty_orig.is_empty() {
+            self.sim.clear_timeline_dirty_bits();
             self.sim.dirty_orig.clear();
         }
         self.sim.track_dirty = true;
         self.step(n);
         self.sim.track_dirty = false;
+        self.sim.clear_timeline_dirty_bits();
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         let need_wl = prev_wl.is_some() || !self.sim.waterlogged.is_empty();

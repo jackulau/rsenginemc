@@ -696,6 +696,92 @@ class RedstoneEngine:
             params["gt"] = int(gt)
         return self.call("timeline_causal_trace", params)
 
+    def timeline_strike_lightning(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        """Strike lightning at integer voxel `pos` on an open timeline (redirects to lightning rods, charges creepers, de-oxidizes copper, transforms villagers/pigs/mooshrooms)."""
+        return self.call(
+            "timeline_strike_lightning",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_give_allay_item(
+        self, timeline_id: int, entity_id: int, item: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Give (or clear when `item=None`) an Allay's held filter item on an open timeline."""
+        return self.call(
+            "timeline_give_allay_item",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "item": str(item) if item is not None else None,
+            },
+        )
+
+    def timeline_detonate_creeper(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        """Trigger a Creeper (normal or charged) detonation on an open timeline."""
+        return self.call(
+            "timeline_detonate_creeper",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+            },
+        )
+
+    def timeline_interact_redstone_ore(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        """Interact with / step on Redstone Ore or Deepslate Redstone Ore at `pos` to light it and emit a block update."""
+        return self.call(
+            "timeline_interact_redstone_ore",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_interact_bed(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        """Interact with a Bed at `pos` on an open timeline (triggers Nether/End bed explosion or Overworld sleep/respawn check)."""
+        return self.call(
+            "timeline_interact_bed",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_interact_respawn_anchor(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        """Interact with a Respawn Anchor at `pos` on an open timeline (charges glowstone or detonates outside the Nether)."""
+        return self.call(
+            "timeline_interact_respawn_anchor",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_interact_dragon_egg(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        """Interact with a Dragon Egg at `pos` on an open timeline (teleports deterministically and triggers block updates)."""
+        return self.call(
+            "timeline_interact_dragon_egg",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_set_boat_input(
+        self, timeline_id: int, entity_id: int, thrust: Sequence[float]
+    ) -> Dict[str, Any]:
+        """Apply `[forward, strafe]` (or `[vx, vz]`) boat steering thrust to a Boat/Chest Boat entity on an open timeline."""
+        return self.call(
+            "timeline_set_boat_input",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "thrust": [float(thrust[0]), float(thrust[1])],
+            },
+        )
+
     def timeline_close(self, timeline_id: int) -> Dict[str, Any]:
         return self.call("timeline_close", {"timeline_id": int(timeline_id)})
 

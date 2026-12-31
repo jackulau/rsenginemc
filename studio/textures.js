@@ -382,6 +382,59 @@ function drawItemSprite(itemKey, ctx) {
   return true;
 }
 
+const CONCRETE_PALETTE = {
+  white: [207, 213, 214],
+  orange: [224, 97, 0],
+  magenta: [169, 48, 159],
+  light_blue: [35, 137, 198],
+  yellow: [240, 175, 21],
+  lime: [94, 168, 24],
+  pink: [213, 101, 142],
+  gray: [54, 57, 61],
+  light_gray: [125, 125, 115],
+  cyan: [21, 119, 136],
+  purple: [100, 31, 156],
+  blue: [44, 46, 143],
+  brown: [96, 59, 31],
+  green: [73, 91, 36],
+  red: [142, 32, 32],
+  black: [8, 10, 15],
+};
+
+const VILLAGER_PROF_STYLES = {
+  farmer:        { base: [130, 88, 52],  belt: '#9c783c', buckle: '#e5c158', apron: '#6b4928', accent: '#d8b454' },
+  librarian:     { base: [136, 94, 62],  belt: '#8a2222', buckle: '#f2c94c', apron: '#ece5d4', accent: '#b82a2a' },
+  cleric:        { base: [112, 42, 138], belt: '#521a6e', buckle: '#f2c94c', apron: '#8e2ea8', accent: '#e8c44e' },
+  armorer:       { base: [86, 62, 44],   belt: '#2f3238', buckle: '#b8c0cc', apron: '#434852', accent: '#7c8594' },
+  weaponsmith:   { base: [90, 64, 46],   belt: '#28282c', buckle: '#d4d8de', apron: '#38383d', accent: '#5a5d66' },
+  toolsmith:     { base: [96, 68, 48],   belt: '#342c28', buckle: '#c4cad4', apron: '#4c4644', accent: '#8c94a0' },
+  butcher:       { base: [122, 82, 54],  belt: '#992020', buckle: '#d4d8de', apron: '#eaece8', accent: '#c93434' },
+  cartographer:  { base: [126, 94, 60],  belt: '#4a321e', buckle: '#eab308', apron: '#5a8e9c', accent: '#78bfd0' },
+  fletcher:      { base: [118, 96, 62],  belt: '#543820', buckle: '#d8b048', apron: '#7c6e46', accent: '#e4dec8' },
+  fisherman:     { base: [104, 86, 64],  belt: '#3f5a78', buckle: '#c8a862', apron: '#566e80', accent: '#98b4c8' },
+  leatherworker: { base: [112, 68, 42],  belt: '#462614', buckle: '#d49a4a', apron: '#7a3e22', accent: '#a85a32' },
+  mason:         { base: [108, 76, 54],  belt: '#3c3e44', buckle: '#aeb4be', apron: '#5c5e64', accent: '#888c96' },
+  shepherd:      { base: [118, 86, 58],  belt: '#523822', buckle: '#e0c060', apron: '#dfd8ca', accent: '#f4f0e8' },
+  nitwit:        { base: [58, 122, 42],  belt: '#4a321e', buckle: '#8c6234', apron: '#4d9c38', accent: '#74bf56' },
+};
+
+const VILLAGER_BIOME_STYLES = {
+  plains:  { base: [116, 80, 54],  trim: '#4a321e', accent: '#eab308' },
+  desert:  { base: [204, 152, 92], trim: '#c86428', accent: '#28a09c' },
+  jungle:  { base: [168, 120, 52], trim: '#527828', accent: '#3d2814' },
+  savanna: { base: [188, 92, 44],  trim: '#e4d4a8', accent: '#9e381c' },
+  snow:    { base: [78, 146, 168], trim: '#eaf2f8', accent: '#3c7a94' },
+  swamp:   { base: [84, 72, 98],   trim: '#4a6e34', accent: '#769c4c' },
+  taiga:   { base: [118, 60, 44],  trim: '#8c8a86', accent: '#543228' },
+};
+
+const COPPER_GOLEM_STAGE_STYLES = {
+  unaffected: { base: [202, 112, 68],  seam: '#7c3c22', patina: '#56a890', patinaCount: 1, hi: '#e28f5e', eyeBg: '#134e4a', eye: '#34d399', eyeHi: '#a7f3d0', nose: '#9a4e2c' },
+  exposed:    { base: [162, 126, 102], seam: '#6a4432', patina: '#669e84', patinaCount: 2, hi: '#c89a7c', eyeBg: '#134e4a', eye: '#34d399', eyeHi: '#a7f3d0', nose: '#845842' },
+  weathered:  { base: [104, 156, 124], seam: '#3b644e', patina: '#8e6850', patinaCount: 2, hi: '#7ec09a', eyeBg: '#114440', eye: '#2dd4bf', eyeHi: '#99f6e4', nose: '#527a66' },
+  oxidized:   { base: [80, 162, 134],  seam: '#265c4c', patina: '#66c4a4', patinaCount: 3, hi: '#8ae0c2', eyeBg: '#0f3a36', eye: '#5eead4', eyeHi: '#ccfbf1', nose: '#3c7c68' },
+};
+
 function drawTextureToCanvas(kind, ctx) {
   ctx.clearRect(0, 0, 16, 16);
 
@@ -399,10 +452,154 @@ function drawTextureToCanvas(kind, ctx) {
     }
     return false;
   }
-  if (kind.endsWith('_concrete')) {
-    const w = kind.replace('_concrete', '_wool');
-    fillGrain(ctx, WOOL_PALETTE[w] || [130, 134, 140], 4, kind.length * 17);
+  if (kind.endsWith('_concrete_powder')) {
+    const col = kind.slice(0, -'_concrete_powder'.length);
+    const rgb = CONCRETE_PALETTE[col] || WOOL_PALETTE[`${col}_wool`] || [152, 156, 162];
+    const bright = [clampByte(rgb[0] * 1.07 + 6), clampByte(rgb[1] * 1.07 + 6), clampByte(rgb[2] * 1.07 + 6)];
+    fillGrain(ctx, bright, 16, hashStr(kind));
+    // Borderless fine sand-grain quartz speckles (zero dark border)
+    const lightSpec = `rgb(${clampByte(bright[0] + 24)},${clampByte(bright[1] + 24)},${clampByte(bright[2] + 24)})`;
+    const darkSpec = `rgb(${clampByte(bright[0] - 24)},${clampByte(bright[1] - 24)},${clampByte(bright[2] - 24)})`;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const h = hash2d(x, y, hashStr(kind) + 31);
+        if (h > 0.84) px(ctx, x, y, lightSpec);
+        else if (h < 0.14) px(ctx, x, y, darkSpec);
+      }
+    }
     return false;
+  }
+  if (kind.endsWith('_concrete')) {
+    const col = kind.slice(0, -'_concrete'.length);
+    const rgb = CONCRETE_PALETTE[col] || WOOL_PALETTE[`${col}_wool`] || [130, 134, 140];
+    // Borderless matte concrete (ultra-fine subtle matte variation, zero seam lines)
+    fillGrain(ctx, rgb, 2.2, hashStr(kind));
+    return false;
+  }
+  if (kind === 'dragon_egg') {
+    // Deep obsidian black egg with vibrant Ender magenta/violet speckles
+    fillGrain(ctx, [16, 12, 22], 6, 409);
+    const spots = [
+      [2, 2, '#4a1568'], [3, 2, '#7b1fa2'], [11, 3, '#5e1a80'], [12, 4, '#a832c4'],
+      [6, 5, '#3b1054'], [7, 6, '#8e24aa'], [1, 8, '#6a1b9a'], [13, 9, '#9c27b0'],
+      [4, 11, '#521470'], [5, 11, '#ba38d8'], [9, 12, '#7b1fa2'], [10, 13, '#4a1568'],
+      [2, 14, '#8e24aa'], [8, 2, '#3d1254'], [14, 13, '#6a1b9a'], [6, 9, '#a832c4'],
+    ];
+    for (const [sx, sy, sc] of spots) px(ctx, sx, sy, sc, 2, 1);
+    px(ctx, 4, 4, '#2a1238', 1, 1);
+    px(ctx, 10, 7, '#c842e8', 1, 1);
+    px(ctx, 3, 12, '#c842e8', 1, 1);
+    return false;
+  }
+  if (kind.startsWith('mob_villager_prof_')) {
+    const prof = kind.slice('mob_villager_prof_'.length);
+    const st = VILLAGER_PROF_STYLES[prof] || VILLAGER_PROF_STYLES.farmer;
+    fillGrain(ctx, st.base, 9, hashStr(kind));
+    // Profession apron / vest / sash
+    px(ctx, 2, 1, st.apron, 12, 13);
+    px(ctx, 4, 0, st.accent, 8, 2);
+    px(ctx, 0, 9, st.belt, 16, 2);
+    px(ctx, 6, 9, st.buckle, 4, 2);
+    if (prof === 'librarian' || prof === 'cleric' || prof === 'butcher') {
+      px(ctx, 7, 2, st.accent, 2, 7);
+    } else if (prof === 'cartographer' || prof === 'fletcher' || prof === 'fisherman') {
+      for (let i = 0; i < 8; i++) px(ctx, 2 + i, 1 + i, st.accent, 2, 1);
+    }
+    return false;
+  }
+  if (kind.startsWith('mob_villager_biome_') || kind.startsWith('mob_villager_legs_')) {
+    const isLegs = kind.startsWith('mob_villager_legs_');
+    const biome = kind.slice(isLegs ? 'mob_villager_legs_'.length : 'mob_villager_biome_'.length);
+    const st = VILLAGER_BIOME_STYLES[biome] || VILLAGER_BIOME_STYLES.plains;
+    fillGrain(ctx, st.base, 9, hashStr(kind));
+    px(ctx, 0, 12, st.trim, 16, 2);
+    if (!isLegs) {
+      px(ctx, 0, 10, st.trim, 16, 2);
+      px(ctx, 6, 10, st.accent, 4, 2);
+      px(ctx, 3, 2, st.accent, 10, 2);
+    }
+    return false;
+  }
+  if (kind === 'mob_villager_hat_straw') {
+    fillGrain(ctx, [218, 184, 92], 12, 701, 6);
+    px(ctx, 0, 12, '#9e3824', 16, 2);
+    px(ctx, 0, 0, '#a88438', 16, 1);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_book') {
+    fillGrain(ctx, [156, 36, 36], 8, 702);
+    px(ctx, 0, 0, '#e5c158', 16, 2);
+    px(ctx, 0, 14, '#e5c158', 16, 2);
+    px(ctx, 1, 12, '#f2ead8', 14, 2);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_fisherman') {
+    fillGrain(ctx, [168, 142, 98], 10, 703);
+    px(ctx, 0, 10, '#5a6e4a', 16, 2);
+    px(ctx, 4, 9, '#d8c89c', 2, 3);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_shepherd') {
+    fillGrain(ctx, [224, 214, 196], 11, 704);
+    px(ctx, 0, 11, '#7a5a3a', 16, 3);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_armorer') {
+    fillGrain(ctx, [82, 88, 96], 9, 705);
+    px(ctx, 2, 6, '#1e2228', 12, 4);
+    px(ctx, 0, 0, '#aeb6c2', 16, 2);
+    return false;
+  }
+  if (kind.startsWith('mob_copper_golem_') && (kind.endsWith('_body') || kind.endsWith('_face'))) {
+    const isFace = kind.endsWith('_face');
+    const stageRaw = kind.replace(/^mob_copper_golem_/, '').replace(/_(body|face)$/, '');
+    const stage = (stageRaw && stageRaw in COPPER_GOLEM_STAGE_STYLES) ? stageRaw : 'unaffected';
+    const st = COPPER_GOLEM_STAGE_STYLES[stage];
+    fillGrain(ctx, st.base, 10, hashStr(kind));
+    px(ctx, 0, 0, st.seam, 16, 1); px(ctx, 0, 15, st.seam, 16, 1);
+    px(ctx, 2, 2, st.patina, 4, 3);
+    if (st.patinaCount >= 2) px(ctx, 10, 9, st.patina, 4, 4);
+    if (st.patinaCount >= 3) { px(ctx, 8, 2, st.patina, 5, 3); px(ctx, 1, 10, st.patina, 5, 4); }
+    px(ctx, 6, 6, st.hi, 4, 3);
+    if (isFace) {
+      px(ctx, 1, 3, st.seam, 14, 2);
+      px(ctx, 2, 5, st.eyeBg, 4, 3); px(ctx, 10, 5, st.eyeBg, 4, 3);
+      px(ctx, 3, 6, st.eye, 2, 2); px(ctx, 11, 6, st.eye, 2, 2);
+      px(ctx, 3, 6, st.eyeHi, 1, 1); px(ctx, 11, 6, st.eyeHi, 1, 1);
+      px(ctx, 6, 9, st.nose, 4, 5);
+    }
+    return false;
+  }
+  if (kind === 'mob_breeze_wind') {
+    ctx.clearRect(0, 0, 16, 16);
+    // Seamless wrapping swirling cyan-white wind vortex ribbons with open alpha gaps
+    const bands = [
+      [0, 1, 9, 2, 'rgba(218, 240, 255, 0.85)'],
+      [6, 2, 10, 2, 'rgba(170, 212, 248, 0.68)'],
+      [11, 4, 5, 2, 'rgba(235, 248, 255, 0.82)'],
+      [0, 4, 4, 2, 'rgba(235, 248, 255, 0.82)'],
+      [2, 7, 11, 2, 'rgba(196, 228, 255, 0.78)'],
+      [9, 10, 7, 2, 'rgba(164, 198, 246, 0.65)'],
+      [0, 10, 5, 2, 'rgba(164, 198, 246, 0.65)'],
+      [4, 13, 10, 2, 'rgba(226, 244, 255, 0.88)'],
+    ];
+    for (const [bx, by, bw, bh, bc] of bands) px(ctx, bx, by, bc, bw, bh);
+    // Bright crisp wind highlights
+    px(ctx, 2, 1, 'rgba(255, 255, 255, 0.92)', 4, 1);
+    px(ctx, 5, 7, 'rgba(255, 255, 255, 0.90)', 5, 1);
+    px(ctx, 7, 13, 'rgba(255, 255, 255, 0.92)', 4, 1);
+    return true;
+  }
+  if (kind === 'mob_breeze_eyes') {
+    ctx.clearRect(0, 0, 16, 16);
+    // Fullbright golden-yellow Breeze eyes matching official 8x8 breeze_eyes UV layout
+    px(ctx, 2, 8, '#facc15', 4, 3);
+    px(ctx, 10, 8, '#facc15', 4, 3);
+    px(ctx, 3, 8, '#fef08a', 2, 2);
+    px(ctx, 11, 8, '#fef08a', 2, 2);
+    px(ctx, 3, 8, '#ffffff', 1, 1);
+    px(ctx, 11, 8, '#ffffff', 1, 1);
+    return true;
   }
 
   switch (kind) {
@@ -4269,6 +4466,12 @@ const OFFICIAL_TEX_SPEC = {
   mob_snow_golem_body: { path: 'entity/snow_golem', crop: [12, 28, 12, 12], sheet: [64, 64] },
   mob_copper_golem_body: { path: 'block/copper_block' },
   mob_copper_golem_face: { path: 'block/copper_block', copperGolemFace: true },
+  mob_copper_golem_exposed_body: { path: 'block/exposed_copper' },
+  mob_copper_golem_exposed_face: { path: 'block/exposed_copper', copperGolemFace: true },
+  mob_copper_golem_weathered_body: { path: 'block/weathered_copper' },
+  mob_copper_golem_weathered_face: { path: 'block/weathered_copper', copperGolemFace: true },
+  mob_copper_golem_oxidized_body: { path: 'block/oxidized_copper' },
+  mob_copper_golem_oxidized_face: { path: 'block/oxidized_copper', copperGolemFace: true },
   mob_bee_face: { path: 'entity/bee/bee', crop: [10, 10, 7, 7], sheet: [64, 64] },
   mob_bee_side: { path: 'entity/bee/bee', crop: [0, 10, 10, 7], sheet: [64, 64] },
   mob_bee_body: { path: 'entity/bee/bee', crop: [10, 0, 7, 10], sheet: [64, 64] },
@@ -4306,6 +4509,8 @@ const OFFICIAL_TEX_SPEC = {
   mob_vindicator_robe: { path: 'entity/illager/vindicator', crop: [22, 26, 8, 12], sheet: [64, 64] },
   mob_breeze_face: { path: 'entity/breeze/breeze', overlay: 'entity/breeze/breeze_eyes', crop: [8, 8, 8, 8], sheet: [32, 32] },
   mob_breeze_head: { path: 'entity/breeze/breeze', crop: [0, 8, 8, 8], sheet: [32, 32] },
+  mob_breeze_wind: { path: 'entity/breeze/breeze_wind', crop: [0, 0, 32, 16], sheet: [128, 32], transparent: true },
+  mob_breeze_eyes: { path: 'entity/breeze/breeze_eyes', crop: [8, 8, 8, 8], sheet: [32, 32], transparent: true },
   mob_guardian_face: { path: 'entity/guardian', crop: [16, 16, 12, 12], sheet: [64, 64] },
   mob_guardian_body: { path: 'entity/guardian', crop: [0, 16, 12, 12], sheet: [64, 64] },
   mob_warden_face: { path: 'entity/warden/warden', overlay: 'entity/warden/warden_bioluminescent_layer', crop: [10, 42, 16, 16], sheet: [128, 128] },
@@ -4416,7 +4621,61 @@ function resolveOfficialSpec(kind) {
       }
     }
   }
+  if (kind.startsWith('mob_villager_prof_')) {
+    const prof = kind.slice('mob_villager_prof_'.length);
+    if (prof in VILLAGER_PROF_STYLES) {
+      return { path: 'entity/villager/villager', overlay: `entity/villager/profession/${prof}`, crop: [22, 26, 8, 12], sheet: [64, 64] };
+    }
+  }
+  if (kind.startsWith('mob_villager_biome_')) {
+    const biome = kind.slice('mob_villager_biome_'.length);
+    if (biome in VILLAGER_BIOME_STYLES) {
+      return { path: 'entity/villager/villager', overlay: `entity/villager/type/${biome}`, crop: [22, 26, 8, 12], sheet: [64, 64] };
+    }
+  }
+  if (kind.startsWith('mob_villager_legs_')) {
+    const biome = kind.slice('mob_villager_legs_'.length);
+    if (biome in VILLAGER_BIOME_STYLES) {
+      return { path: 'entity/villager/villager', overlay: `entity/villager/type/${biome}`, crop: [4, 26, 4, 12], sheet: [64, 64] };
+    }
+  }
+  if (kind.startsWith('mob_villager_hat_')) {
+    return null;
+  }
   if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
+  // Java 1.21.9–26.1 Copper Age blocks (not yet in 1.21.4 CDN packs): map to real 1.21.4 copper textures so zero 404s occur!
+  const copperStatueM = /^(?:waxed_)?(?:(exposed|weathered|oxidized)_)?copper_golem_statue$/.exec(kind);
+  if (copperStatueM) {
+    const stage = copperStatueM[1];
+    return { path: stage ? `block/${stage}_copper` : 'block/copper_block' };
+  }
+  const copperChestM = /^(?:waxed_)?(?:(exposed|weathered|oxidized)_)?copper_chest(?:_(top|bottom|front|side|latch))?$/.exec(kind);
+  if (copperChestM) {
+    const stage = copperChestM[1];
+    const part = copperChestM[2] || 'icon';
+    if (part === 'latch') return { path: 'block/oxidized_copper', copperChestPart: 'latch' };
+    return { path: stage ? `block/${stage}_copper` : 'block/copper_block', copperChestPart: part };
+  }
+  const copperRodM = /^(?:waxed_)?(exposed|weathered|oxidized)_lightning_rod$/.exec(kind);
+  if (copperRodM) {
+    return { path: `block/${copperRodM[1]}_copper` };
+  }
+  if (kind === 'waxed_lightning_rod') {
+    return { path: 'block/lightning_rod' };
+  }
+  if (/^(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?copper_bars$/.test(kind)) {
+    const st = /(exposed|weathered|oxidized)/.exec(kind)?.[1];
+    return { path: st ? `block/${st}_copper_grate` : 'block/copper_grate', transparent: true };
+  }
+  if (/^(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?copper_chain$/.test(kind)) {
+    return { path: 'block/chain', transparent: true };
+  }
+  if (/^(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?copper_lantern$/.test(kind)) {
+    return { path: 'block/lantern', transparent: true };
+  }
+  if (kind === 'copper_torch' || kind === 'copper_wall_torch') {
+    return { path: 'block/torch', transparent: true };
+  }
   if (kind === 'shelf' || kind.endsWith('_shelf')) {
     const wood = kind.endsWith('_shelf') ? kind.slice(0, -'_shelf'.length) : 'oak';
     return { path: `block/${wood}_planks` };

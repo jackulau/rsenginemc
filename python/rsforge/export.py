@@ -78,6 +78,13 @@ _NON_BLOCKSTATE_PROPS = frozenset(
         "sherds",
         "bees",
         "ticks_since_song_started",
+        "patterns",
+        "primary_effect",
+        "secondary_effect",
+        "levels",
+        "command",
+        "auto",
+        "track_output",
     }
 )
 _DECORATED_POT_META_PROPS = frozenset({"signal", "count", "max_stack"})
@@ -447,6 +454,9 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
                 if k in extra_props:
                     base_p[k] = str(extra_props[k])
         return _merge_mc_state(mc_id, base_p, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=True)
+    if t == "beacon" or t == "banner" or t.endswith("_banner") or t in ("command_block", "repeating_command_block", "chain_command_block"):
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
+        return _merge_mc_state(mc_id, {}, extra_props=extra_props, waterlogged=False, allow_waterlogged=False)
     # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
     if isinstance(t, str) and t and all(ch.isalnum() or ch == "_" for ch in t):
         mc_id = _clean_mc_id(_get_mc_id(blk), t)
@@ -1197,3 +1207,76 @@ def decode_studio_url(url: str) -> Dict[str, Any]:
     if tpl is not None:
         return {"mode": "template", "version": ver, "circuit": None, "template": tpl}
     raise ValueError(f"Not a valid RSEngineMC Studio share URL (missing '#c=' or '?tpl='): {url}")
+
+
+def export_html_report(circuit: Any, path: str | Path, **kwargs: Any) -> Path:
+    """Export a standalone self-contained offline HTML engineering report to `path`."""
+    from .visualizer import render_html_report
+
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit)
+    html_text = render_html_report(c_dict, **kwargs)
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html_text, encoding="utf-8")
+    return out
+
+
+def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) -> Path:
+    """Unified exporter supporting litematic, schem/schem_v2/schem_v3, mcstructure, nbt, mcfunction, svg, html, report/html_report, and json."""
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit)
+    fmt_low = str(fmt or "").strip().lower()
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if fmt_low in ("report", "html_report"):
+        return export_html_report(c_dict, out, **kwargs)
+    if fmt_low == "litematic":
+        from .schematics import export_litematic
+
+        return export_litematic(c_dict, out, regions=kwargs.get("regions"))
+    if fmt_low in ("schem", "schem_v2", "schem_v3"):
+        sver = 2 if fmt_low == "schem_v2" else (3 if fmt_low == "schem_v3" else int(kwargs.get("version", 3)))
+        return export_sponge_schem(c_dict, out, version=sver, we_offset=kwargs.get("we_offset"))
+    if fmt_low in ("mcstructure", "bedrock"):
+        from .schematics import save_mcstructure
+
+        return save_mcstructure(c_dict, out)
+    if fmt_low in ("nbt", "structure_nbt"):
+        from .schematics import save_structure_nbt
+
+        return save_structure_nbt(c_dict, out)
+    if fmt_low == "mcfunction":
+        text = export_mcfunction(
+            c_dict,
+            origin=tuple(kwargs.get("origin", (0, 0, 0))),
+            include_nbt=bool(kwargs.get("include_nbt", True)),
+            compress_fill=bool(kwargs.get("compress_fill", False)),
+        )
+        out.write_text(text, encoding="utf-8")
+        return out
+    if fmt_low == "svg":
+        from .visualizer import render_isometric_svg
+
+        out.write_text(render_isometric_svg(c_dict), encoding="utf-8")
+        return out
+    if fmt_low == "html":
+        from .visualizer import render_html_viewer
+
+        out.write_text(
+            render_html_viewer(
+                c_dict,
+                frames=kwargs.get("frames"),
+                verification=kwargs.get("verification"),
+                optimization=kwargs.get("optimization"),
+                title=kwargs.get("title"),
+            ),
+            encoding="utf-8",
+        )
+        return out
+    if fmt_low == "json":
+        out.write_text(json.dumps(c_dict, indent=2), encoding="utf-8")
+        return out
+    raise ValueError(
+        f"Unsupported export format '{fmt}'. Expected one of: litematic, schem, schem_v2, schem_v3, "
+        "mcstructure, nbt, mcfunction, svg, html, report, html_report, json."
+    )

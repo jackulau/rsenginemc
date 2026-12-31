@@ -88,6 +88,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("allay_nonstackable_sorter", "Allay Non-Stackable Item Sorter (Held-Item Filter, Rising-Edge 600-GT Note Block Binding & Embedded Hopper-Minecart Chute)"),
         ("lightning_rod_storm_lab", "Lightning Rod 128-Block Storm Redirector, Copper De-Oxidizer & 4-Mob Converter Lab (Channeling Trident & Waxed Control)"),
         ("sponge_kelp_bud_lab", "Sponge 65-Block Drain, Kelp Bubble-Elevator Builder & Redstone-Ore / Splash-Water Campfire Lab"),
+        ("nether_blast_chamber_lab", "Nether Bed & Respawn Anchor Blast Chamber (Blast-Resistance Ring, Fire Ignition & Obsidian-Shielded Creeper Pen)"),
+        ("trial_potion_breeze_golem_lab", "1.21 Trial Potions (Oozing/Weaving/Wind-Charged/Infested), Breeze Deflector & Java 26.1 Copper Golem Lab"),
+        ("villager_rail_iceboat_cauldron_lab", "Villager Auto-Mount/Side-Dismount Bay, Minecart Drag Sorter, Blue-Ice 2-Seat Boat Highway, Cauldron Triad & Dragon Egg Lab"),
     ]
 }
 
@@ -175,6 +178,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "allay_nonstackable_sorter" => Ok(build_allay_nonstackable_sorter()),
         "lightning_rod_storm_lab" => Ok(build_lightning_rod_storm_lab()),
         "sponge_kelp_bud_lab" => Ok(build_sponge_kelp_bud_lab()),
+        "nether_blast_chamber_lab" => Ok(build_nether_blast_chamber_lab()),
+        "trial_potion_breeze_golem_lab" => Ok(build_trial_potion_breeze_golem_lab()),
+        "villager_rail_iceboat_cauldron_lab" => Ok(build_villager_rail_iceboat_cauldron_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -1639,6 +1645,7 @@ pub fn build_creeper_trapdoor_farm() -> Circuit {
         minecart_max_speed: None,
         movable_block_entities: None,
         world_seed: None,
+        snowy: false,
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     let mut td_props = BTreeMap::new();
@@ -1831,6 +1838,7 @@ pub fn build_cactus_auto_farm() -> Circuit {
         minecart_max_speed: None,
         movable_block_entities: None,
         world_seed: None,
+        snowy: false,
     });
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
     fill_floor(&mut c, 0, 0, 8, 4);
@@ -2177,6 +2185,7 @@ pub fn build_dripstone_lava_basalt_farm() -> Circuit {
         minecart_max_speed: None,
         movable_block_entities: None,
         world_seed: None,
+        snowy: false,
     });
     fill_floor(&mut c, 0, 0, 8, 4);
     let brick = || Block::custom("stone_bricks", BTreeMap::new());
@@ -4301,6 +4310,7 @@ pub fn build_slime_chunk_farm_lcg() -> Circuit {
         minecart_max_speed: None,
         movable_block_entities: None,
         world_seed: Some(7),
+        snowy: false,
     });
 
     // Sub-floor bedrock / deepslate base at y=0 (x=0..=8, z=0..=8)
@@ -5372,5 +5382,653 @@ pub fn build_sponge_kelp_bud_lab() -> Circuit {
     c.add_output("SPONGE_WET", Pos::new(2, 2, 0), PortKind::Digital);
     c.add_output("ORE_BUD", Pos::new(10, 1, 4), PortKind::Digital);
     c.add_output("CAMPFIRE_OUT", Pos::new(12, 1, 4), PortKind::Digital);
+    c
+}
+
+/// Template #83: Nether Bed & Respawn Anchor Blast Chamber (`nether_blast_chamber_lab`)
+/// Grounded 3-bay blast engineering showcase in `Dimension::Nether`:
+/// - Bay 1: Dispenser glowstone-charges `respawn_anchor` (0 -> 3 -> 7 -> 11 -> 15 analog comparator readout; detonates in Overworld/End!).
+/// - Bay 2: Nether `red_bed` blast chamber ringed by `ancient_debris`, `crying_obsidian`, `end_stone`, and sacrificial `oak_planks`,
+///   with obsidian-shielded Sculk & Calibrated-Sculk blast telemetry (`BLAST_LATCH`, `BED_DETONATED`).
+/// - Bay 3: Obsidian-shielded Charged Creeper pen proving multi-point AABB exposure (exposed Zombie dies & drops `zombie_head`,
+///   obsidian-shielded Villager takes 0 damage, slab-covered Skeleton takes reduced partial damage).
+pub fn build_nether_blast_chamber_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("nether_blast_chamber_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Nether,
+        player_pos: Some([6.5, 2.0, 2.5]),
+        random_tick_speed: 3,
+        snowy: false,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 base (x=0..=12, z=0..=5)
+    for x in 0..=12 {
+        for z in 0..=5 {
+            let blk = if (x >= 5 && x <= 8 && z >= 1 && z <= 3) || (x >= 9 && z >= 1 && z <= 4) {
+                Block::Obsidian
+            } else if (x + z) % 2 == 0 {
+                Block::custom("nether_bricks", BTreeMap::new())
+            } else {
+                Block::custom("polished_blackstone_bricks", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Bay 1: Respawn Anchor Auto-Charger & Analog Comparator Readout (x=0..=3) ===
+    c.set(Pos::new(0, 1, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(
+        Pos::new(1, 1, 2),
+        Block::Dispenser {
+            facing: Dir::East,
+            payload: DispenserPayload::Arrows,
+            items: 4,
+            triggered: false,
+        },
+    );
+    let mut ginv = Inventory::new(9);
+    ginv.set_slot(0, Some(ItemStack::new("glowstone", 4)));
+    c.set_inventory(Pos::new(1, 1, 2), ginv);
+
+    let mut rap = BTreeMap::new();
+    rap.insert("charges".into(), "0".into());
+    c.set(Pos::new(2, 1, 2), Block::custom("respawn_anchor", rap));
+    c.set(
+        Pos::new(2, 1, 3),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+    c.set(Pos::new(2, 1, 4), Block::dust());
+
+    // === Bay 2: Nether Bed Blast Resistance Ring & Blast-Proof Sculk Telemetry (x=4..=8) ===
+    let mut bfoot = BTreeMap::new();
+    bfoot.insert("facing".into(), "east".into());
+    bfoot.insert("part".into(), "foot".into());
+    let mut bhead = BTreeMap::new();
+    bhead.insert("facing".into(), "east".into());
+    bhead.insert("part".into(), "head".into());
+    c.set(Pos::new(6, 1, 2), Block::custom("red_bed", bfoot));
+    c.set(Pos::new(7, 1, 2), Block::custom("red_bed", bhead));
+
+    // Blast-resistance specimen ring around the bed
+    c.set(Pos::new(5, 1, 1), Block::custom("iron_block", BTreeMap::new()));
+    c.set(Pos::new(6, 1, 1), Block::custom("ancient_debris", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 1), Block::custom("crying_obsidian", BTreeMap::new()));
+    c.set(Pos::new(5, 1, 2), Block::custom("end_stone", BTreeMap::new()));
+    c.set(Pos::new(6, 1, 3), Block::custom("oak_planks", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 3), Block::custom("oak_planks", BTreeMap::new()));
+    // Grounded 2-tall Obsidian blast bulkhead at x=8 isolating Bay 2 Bed Blast from Bay 3 Creeper Pen!
+    for z in 1..=3 {
+        c.set(Pos::new(8, 1, z), Block::Obsidian);
+        c.set(Pos::new(8, 2, z), Block::Obsidian);
+    }
+
+    // Grounded 2-tall Obsidian blast wall at z=4 shielding telemetry row at z=5
+    for x in 4..=8 {
+        c.set(Pos::new(x, 1, 4), Block::Obsidian);
+        c.set(Pos::new(x, 2, 4), Block::Obsidian);
+    }
+    // General Sculk Sensor (detects any blast) -> BLAST_LATCH
+    c.set(
+        Pos::new(4, 1, 5),
+        Block::SculkSensor {
+            calibrated: false,
+            facing: Dir::North,
+            power: 0,
+            frequency: 0,
+            cooldown: 0,
+        },
+    );
+    c.set(Pos::new(3, 1, 5), Block::CopperBulb { lit: false, powered: false });
+    // Calibrated Sculk Sensor tuned to Freq 15 (VIB_EXPLOSION) via Redstone Block SS=15 -> BED_DETONATED
+    c.set(Pos::new(5, 1, 5), Block::RedstoneBlock);
+    c.set(
+        Pos::new(6, 1, 5),
+        Block::SculkSensor {
+            calibrated: true,
+            facing: Dir::East,
+            power: 0,
+            frequency: 0,
+            cooldown: 0,
+        },
+    );
+    c.set(Pos::new(7, 1, 5), Block::CopperBulb { lit: false, powered: false });
+
+    // === Bay 3: Obsidian-Shielded Charged Creeper Pen & Slab Exposure (x=9..=12) ===
+    for z in 1..=3 {
+        c.set(Pos::new(11, 1, z), Block::Obsidian);
+        c.set(Pos::new(11, 2, z), Block::Obsidian);
+    }
+    let mut slab_p = BTreeMap::new();
+    slab_p.insert("type".into(), "bottom".into());
+    c.set(Pos::new(10, 1, 3), Block::custom("stone_slab", slab_p));
+
+    // Charged Creeper at (10.5, 1.0, 2.5)
+    c.add_entity(
+        [10.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Creeper,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    let cid = c.entities.last().unwrap().id;
+    let mut cmeta = EntityMeta::default();
+    cmeta.charged = true;
+    c.set_entity_meta(cid, cmeta);
+
+    // Exposed Zombie at (9.5, 1.0, 2.5) -> dies & drops zombie_head!
+    c.add_entity(
+        [9.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Zombie,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    // Obsidian-shielded Villager at (12.5, 1.0, 2.5) -> 0.0 exposure, survives at full HP!
+    c.add_entity(
+        [12.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Villager,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    // Partial-cover Skeleton behind bottom slab at (10.5, 1.0, 4.5)
+    c.add_entity(
+        [10.5, 1.0, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Skeleton,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    c.add_input("CHARGE_ANCHOR", Pos::new(0, 1, 2), PortKind::Digital);
+    c.add_output("ANCHOR_SIGNAL", Pos::new(2, 1, 4), PortKind::Analog);
+    c.add_output("BLAST_LATCH", Pos::new(3, 1, 5), PortKind::Digital);
+    c.add_output("BED_DETONATED", Pos::new(7, 1, 5), PortKind::Digital);
+    c
+}
+
+/// Template #84: 1.21 Trial Chamber Potions, Breeze Deflector & Java 26.1 Copper Golem Lab (`trial_potion_breeze_golem_lab`)
+/// Grounded 3-bay showcase on `Java26_1`:
+/// - Bay 1: Dispenser splashes `splash_wind_charged_potion` on a caged Pig, then `splash_harming_potion` kills it ->
+///   death emits a 3.5-block Wind Burst that wirelessly toggles `WIND_DEATH_LATCH` Copper Bulb!
+/// - Bay 2: `Breeze` mob in glass chamber deflects fired `arrow` back onto Target (`DEFLECT_HIT`) and fires Wind Charge toggling `BREEZE_BULB`!
+/// - Bay 3: Java 26.1 Dispenser places `carved_pumpkin` atop `copper_block` -> transforms into `copper_chest` + spawns live `CopperGolem`,
+///   beside an `oxidized_copper_golem_statue` (`pose=star`) driving `STATUE_POSE` comparator output (SS=4)!
+pub fn build_trial_potion_breeze_golem_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("trial_potion_breeze_golem_lab");
+    c.version = MinecraftVersion::Java26_1;
+
+    // Continuous grounded y=0 Trial Chamber floor (x=0..=15, z=0..=5)
+    for x in 0..=15 {
+        for z in 0..=5 {
+            let id = if (x + z) % 2 == 0 { "tuff_bricks" } else { "oxidized_cut_copper" };
+            c.set(Pos::new(x, 0, z), Block::custom(id, BTreeMap::new()));
+        }
+    }
+
+    // === Bay 1: Trial Chamber Splash Potion + Wind-Charged Death Burst (x=0..=4) ===
+    c.set(Pos::new(0, 1, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(
+        Pos::new(1, 1, 2),
+        Block::Dispenser {
+            facing: Dir::East,
+            payload: DispenserPayload::Arrows,
+            items: 2,
+            triggered: false,
+        },
+    );
+    let mut wpinv = Inventory::new(9);
+    wpinv.set_slot(0, Some(ItemStack::with_max_stack("splash_wind_charged_potion", 2, 1)));
+    c.set_inventory(Pos::new(1, 1, 2), wpinv);
+
+    c.set(Pos::new(2, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(
+        Pos::new(2, 1, 1),
+        Block::Dispenser {
+            facing: Dir::South,
+            payload: DispenserPayload::Arrows,
+            items: 2,
+            triggered: false,
+        },
+    );
+    let mut hpinv = Inventory::new(9);
+    hpinv.set_slot(0, Some(ItemStack::with_max_stack("splash_harming_potion", 2, 1)));
+    c.set_inventory(Pos::new(2, 1, 1), hpinv);
+
+    // Glass cage walls around (2,1,2)
+    c.set(Pos::new(2, 1, 3), Block::Glass);
+    c.set(Pos::new(2, 2, 3), Block::Glass);
+    c.set(Pos::new(1, 2, 2), Block::Glass);
+    c.set(Pos::new(2, 2, 1), Block::Glass);
+    c.set(Pos::new(3, 1, 2), Block::Glass);
+    c.set(Pos::new(3, 2, 2), Block::Glass);
+    // Isolated Copper Bulb at (2,1,4) within 3.5-block Wind-Charged death burst radius (dist=2.0, zero adjacent levers!)
+    c.set(Pos::new(2, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    // Pig (6 HP so 1 splash_harming_potion kills cleanly after Wind Charged is applied!)
+    c.add_entity(
+        [2.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Pig,
+            health: 6.0,
+            max_health: 10.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    // === Bay 2: Breeze Arrow Deflector & Wind Charge Wall (x=6..=11) ===
+    c.set(Pos::new(6, 1, 2), Block::custom("tuff_bricks", BTreeMap::new()));
+    c.set(Pos::new(6, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(7, 1, 2), Block::Target { power: 0 });
+    c.set(Pos::new(7, 1, 3), Block::CopperBulb { lit: false, powered: false });
+    c.set(
+        Pos::new(7, 2, 2),
+        Block::Dispenser {
+            facing: Dir::East,
+            payload: DispenserPayload::Arrows,
+            items: 4,
+            triggered: false,
+        },
+    );
+    let mut ainv = Inventory::new(9);
+    ainv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(7, 2, 2), ainv);
+
+    // Grounded Breeze chamber walls (leaving corridor along z=2 open from x=8..=9)
+    for x in 8..=10 {
+        c.set(Pos::new(x, 1, 1), Block::Glass);
+        c.set(Pos::new(x, 2, 1), Block::Glass);
+        c.set(Pos::new(x, 1, 3), Block::Glass);
+        c.set(Pos::new(x, 2, 3), Block::Glass);
+    }
+    c.set(Pos::new(10, 1, 2), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(10, 2, 2), Block::Glass);
+    // Breeze at (9.5, 1.0, 2.5) + target Villager just East at (11.5, 1.0, 2.5) so Breeze fires Wind Charges at CopperBulb!
+    c.add_entity(
+        [9.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Breeze,
+            health: 30.0,
+            max_health: 30.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    c.add_entity(
+        [11.5, 1.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Villager,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    // === Bay 3: Java 26.1 Copper Golem Builder & Oxidized Statue Comparator (x=13..=15) ===
+    c.set(Pos::new(13, 1, 2), Block::custom("copper_block", BTreeMap::new()));
+    c.set(Pos::new(14, 1, 2), Block::custom("tuff_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 2), Block::custom("tuff_bricks", BTreeMap::new()));
+    c.set(
+        Pos::new(14, 2, 2),
+        Block::Dispenser {
+            facing: Dir::West,
+            payload: DispenserPayload::Arrows,
+            items: 1,
+            triggered: false,
+        },
+    );
+    let mut pinv = Inventory::new(9);
+    pinv.set_slot(0, Some(ItemStack::new("carved_pumpkin", 1)));
+    c.set_inventory(Pos::new(14, 2, 2), pinv);
+    c.set(Pos::new(15, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Oxidized Copper Golem Statue (pose=star -> SS=4!)
+    let mut sp = BTreeMap::new();
+    sp.insert("pose".into(), "star".into());
+    sp.insert("facing".into(), "north".into());
+    c.set(Pos::new(13, 1, 4), Block::custom("oxidized_copper_golem_statue", sp));
+    c.set(
+        Pos::new(14, 1, 4),
+        Block::Comparator {
+            facing: Dir::East,
+            mode: ComparatorMode::Compare,
+            output: 4,
+        },
+    );
+    c.set(Pos::new(15, 1, 4), Block::dust());
+
+    c.add_input("SPLASH_POTION", Pos::new(0, 1, 2), PortKind::Digital);
+    c.add_input("KILL_PULSE", Pos::new(2, 1, 0), PortKind::Digital);
+    c.add_input("FIRE_ARROW", Pos::new(6, 2, 2), PortKind::Digital);
+    c.add_input("BUILD_GOLEM", Pos::new(15, 2, 2), PortKind::Digital);
+    c.add_output("WIND_DEATH_LATCH", Pos::new(2, 1, 4), PortKind::Digital);
+    c.add_output("DEFLECT_HIT", Pos::new(7, 1, 3), PortKind::Digital);
+    c.add_output("BREEZE_BULB", Pos::new(10, 1, 2), PortKind::Digital);
+    c.add_output("STATUE_POSE", Pos::new(15, 1, 4), PortKind::Analog);
+    c
+}
+
+/// Template #85: Villager Auto-Mount/Side-Dismount Bay, Minecart Drag Sorter, Blue-Ice 2-Seat Boat Highway,
+/// Cauldron Triad & Dragon Egg Harvester (`villager_rail_iceboat_cauldron_lab`)
+pub fn build_villager_rail_iceboat_cauldron_lab() -> Circuit {
+    use crate::storage::Inventory;
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("villager_rail_iceboat_cauldron_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+
+    // Continuous grounded y=0 base (x=0..=15, z=0..=8) with 2-wide Blue Ice (z=5..=6) & 2-wide Packed Ice (z=7..=8) highways!
+    // (2-wide lanes match vanilla 1.375-wide Boat footprint so boats never scrape adjacent stone!)
+    for x in 0..=15 {
+        for z in 0..=8 {
+            let blk = if z == 5 || z == 6 {
+                Block::Solid { material: Material::BlueIce }
+            } else if z == 7 || z == 8 {
+                Block::Solid { material: Material::PackedIce }
+            } else if (x + z) % 2 == 0 {
+                Block::custom("polished_andesite", BTreeMap::new())
+            } else {
+                Block::custom("stone_bricks", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Lane 1: Villager Auto-Mount + Live Detector Rail + Activator Rail Safe Side-Dismount (z=1) ===
+    // Solid bumper block at (0,1,1) with Lever on top at (0,2,1) so Powered Rail launches cart East!
+    c.set(Pos::new(0, 1, 1), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(
+        Pos::new(1, 1, 1),
+        Block::Rail {
+            kind: RailKind::Powered,
+            axis: RailAxis::EastWest,
+            powered: false,
+        },
+    );
+    for x in [2, 3, 5, 7] {
+        c.set(
+            Pos::new(x, 1, 1),
+            Block::Rail {
+                kind: RailKind::Normal,
+                axis: RailAxis::EastWest,
+                powered: false,
+            },
+        );
+    }
+    c.set(
+        Pos::new(4, 1, 1),
+        Block::Rail {
+            kind: RailKind::Detector,
+            axis: RailAxis::EastWest,
+            powered: false,
+        },
+    );
+    c.set(Pos::new(4, 1, 0), Block::Lamp { lit: false });
+    c.set(
+        Pos::new(4, 1, 2),
+        Block::Comparator {
+            facing: Dir::South,
+            mode: ComparatorMode::Compare,
+            output: 0,
+        },
+    );
+    // Activator Rail at (6,1,1) permanently powered by collidable Redstone Block at (6,1,0) -> blocks North, side-dismounts Villager South onto bay plate (6,1,2)!
+    c.set(Pos::new(6, 1, 0), Block::RedstoneBlock);
+    c.set(
+        Pos::new(6, 1, 1),
+        Block::Rail {
+            kind: RailKind::Activator,
+            axis: RailAxis::EastWest,
+            powered: true,
+        },
+    );
+    c.set(
+        Pos::new(6, 1, 2),
+        Block::PressurePlate {
+            kind: PlateKind::Wood,
+            power: 0,
+        },
+    );
+    c.set(Pos::new(8, 1, 1), Block::custom("stone_bricks", BTreeMap::new()));
+
+    // Regular Minecart at (1.5, 1.0625, 1.5) + Villager waiting on track at (2.5, 1.0, 1.5)
+    c.add_entity(
+        [1.5, 1.0625, 1.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Normal,
+            inventory: None,
+            fuse: None,
+        },
+    );
+    c.add_entity(
+        [2.5, 1.0, 1.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Villager,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    // === Lane 2: Minecart Occupancy/Weight Drag Sorter (z=3) ===
+    c.set(Pos::new(0, 1, 3), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 3), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(
+        Pos::new(1, 1, 3),
+        Block::Rail {
+            kind: RailKind::Powered,
+            axis: RailAxis::EastWest,
+            powered: false,
+        },
+    );
+    for x in 2..=8 {
+        c.set(
+            Pos::new(x, 1, 3),
+            Block::Rail {
+                kind: RailKind::Normal,
+                axis: RailAxis::EastWest,
+                powered: false,
+            },
+        );
+    }
+    c.set(
+        Pos::new(9, 1, 3),
+        Block::Rail {
+            kind: RailKind::Detector,
+            axis: RailAxis::EastWest,
+            powered: false,
+        },
+    );
+    c.set(Pos::new(10, 1, 3), Block::CopperBulb { lit: false, powered: false });
+    // Chest Minecart with 64x iron_ingot (light payload -> low drag 0.994 -> coasts all the way to x=9!)
+    let mut cminv = Inventory::new(27);
+    cminv.insert_many("iron_ingot", 64, 64);
+    c.add_entity(
+        [1.5, 1.0625, 3.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Chest,
+            inventory: Some(cminv),
+            fuse: None,
+        },
+    );
+
+    // === Lane 3: Blue Ice (z=5..=6) vs Packed Ice (z=7..=8) 2-Passenger Boat Highway ===
+    c.set(Pos::new(14, 1, 6), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(15, 1, 6), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(14, 1, 8), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(15, 1, 8), Block::CopperBulb { lit: false, powered: false });
+
+    // Blue-Ice Boat centered at z=6.0 (footprint z=5.31..6.69 -> 100% pure Blue Ice!) + 2 Villager passengers!
+    c.add_entity(
+        [1.5, 1.0, 6.0],
+        [0.0, 0.0, 0.0],
+        EntityKind::Boat {
+            wood: "oak".into(),
+            inventory: None,
+        },
+    );
+    c.add_entity(
+        [1.6, 1.0, 6.0],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Villager,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    c.add_entity(
+        [1.8, 1.0, 6.0],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Villager,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    // Packed-Ice Boat centered at z=8.0 (footprint z=7.31..8.69 -> 100% pure Packed Ice!)
+    c.add_entity(
+        [1.5, 1.0, 8.0],
+        [0.0, 0.0, 0.0],
+        EntityKind::Boat {
+            wood: "oak".into(),
+            inventory: None,
+        },
+    );
+
+    // === Lane 4: Cauldron Triad & Dragon Egg Harvester (x=11..=15, z=1..=4) ===
+    let mut wcp = BTreeMap::new();
+    wcp.insert("level".into(), "3".into());
+    c.set(Pos::new(12, 1, 1), Block::custom("water_cauldron", wcp));
+    c.set(
+        Pos::new(13, 1, 1),
+        Block::Comparator {
+            facing: Dir::East,
+            mode: ComparatorMode::Compare,
+            output: 3,
+        },
+    );
+    c.set(Pos::new(14, 1, 1), Block::dust());
+    c.set(Pos::new(12, 1, 2), Block::custom("lava_cauldron", BTreeMap::new()));
+    let mut pscp = BTreeMap::new();
+    pscp.insert("level".into(), "3".into());
+    c.set(Pos::new(11, 1, 3), Block::custom("powder_snow_cauldron", pscp));
+
+    // Dragon Egg Harvester: Piston(West) pushes Dragon Egg (or click to teleport!) -> Observer(East) fires West into CopperBulb EGG_MOVED!
+    c.set(Pos::new(14, 1, 3), Block::Obsidian);
+    c.set(Pos::new(14, 2, 3), Block::custom("dragon_egg", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 3), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(
+        Pos::new(15, 2, 3),
+        Block::Piston {
+            facing: Dir::West,
+            sticky: false,
+            extended: false,
+        },
+    );
+    c.set(Pos::new(15, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(13, 1, 3), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(12, 1, 3), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(13, 2, 3), Block::Observer { facing: Dir::East, powered: false });
+    c.set(Pos::new(12, 2, 3), Block::CopperBulb { lit: false, powered: false });
+
+    c.add_input("LAUNCH_VILLAGER", Pos::new(0, 2, 1), PortKind::Digital);
+    c.add_input("LAUNCH_SORT", Pos::new(0, 2, 3), PortKind::Digital);
+    c.add_input("HARVEST_EGG", Pos::new(15, 2, 2), PortKind::Digital);
+    c.add_output("RAIL_DIGITAL", Pos::new(4, 1, 0), PortKind::Digital);
+    c.add_output("RAIL_ANALOG", Pos::new(4, 1, 2), PortKind::Analog);
+    c.add_output("BAY_OCCUPIED", Pos::new(6, 1, 2), PortKind::Digital);
+    c.add_output("LONG_COAST", Pos::new(10, 1, 3), PortKind::Digital);
+    c.add_output("BLUE_FINISH", Pos::new(15, 1, 6), PortKind::Digital);
+    c.add_output("PACKED_FINISH", Pos::new(15, 1, 8), PortKind::Digital);
+    c.add_output("CAULDRON_LVL", Pos::new(14, 1, 1), PortKind::Analog);
+    c.add_output("EGG_MOVED", Pos::new(12, 2, 3), PortKind::Digital);
     c
 }

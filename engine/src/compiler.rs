@@ -5397,6 +5397,66 @@ impl DirectFlat16Program {
         settle_ticks: u64,
     ) -> ([[u8; 16]; 8], [u8; 16]) {
         let lane_mask: u16 = if lanes >= 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+
+        // Register-only fast path for single-wave 2-GT circuits (e.g. `analog_subtractor`, 1-stage comparators/torches/repeaters):
+        // skips 512 bytes of `state_val` + `due` stack zeroing and executes in a single SIMD pass!
+        if self.active_times_mask == (1u64 << 2)
+            && settle_ticks >= 2
+            && (0..self.timed_reactive_n).all(|idx| self.kind[(self.timed_order[idx] as usize) & 15] != BK_LAMP)
+        {
+            let mut out_val = [[0u8; 16]; 16];
+            for i in 0..self.n {
+                out_val[i] = [base_out[i]; 16];
+            }
+            for ii in 0..self.input_count {
+                let ni = (self.input_nodes[ii] as usize) & 15;
+                let raw = in_vals[ii];
+                out_val[ni] = match self.kind[ni] {
+                    BK_LEVER => simd16::select_gt0(raw, 15, 0),
+                    BK_CONTAINER => simd16::min_u8_splat(raw, self.delay[ni]),
+                    BK_COMPARATOR => simd16::min_u8_splat(raw, 15),
+                    _ => simd16::select_gt0(raw, 15, 0),
+                };
+            }
+            let empty_state = [[0u8; 16]; 16];
+            let mut match0 = lane_mask;
+            for oi in 0..self.output_count {
+                let act0 = self.read_output_x16(&out_val, &empty_state, oi);
+                match0 &= !simd16::ne_mask(act0, exp_vals[oi]);
+            }
+            for idx in 0..self.timed_reactive_n {
+                let v = (self.timed_order[idx] as usize) & 15;
+                match self.kind[v] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        out_val[v] = simd16::select_gt0(rear, 15, 0);
+                    }
+                    BK_COMPARATOR => {
+                        out_val[v] = self.compute_comparator_desired_x16(&out_val, v);
+                    }
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        out_val[v] = simd16::select_gt0(rear, 0, 15);
+                    }
+                    _ => {}
+                }
+            }
+            let mut final_outs = [[0u8; 16]; 8];
+            let mut match2 = lane_mask;
+            for oi in 0..self.output_count {
+                let act2 = self.read_output_x16(&out_val, &empty_state, oi);
+                final_outs[oi] = act2;
+                match2 &= !simd16::ne_mask(act2, exp_vals[oi]);
+            }
+            let mut lats = [0u8; 16];
+            for l in 0..lanes {
+                let m0 = ((match0 >> l) & 1) != 0;
+                let m2 = ((match2 >> l) & 1) != 0;
+                lats[l] = if m0 && m2 { 0 } else if m2 { 2 } else { 3 };
+            }
+            return (final_outs, lats);
+        }
+
         let mut out_val = [[0u8; 16]; 16];
         let mut state_val = [[0u8; 16]; 16];
         for i in 0..self.n {
@@ -7433,32 +7493,48 @@ fn compile_direct_flat16_with_scratch(
 
     if n_dust > 1 {
         let mut next_frontier = [0u16; 32];
-        for hop in 1u8..=14u8 {
-            let mut any_new = false;
-            for d_i in 0..n_dust {
-                let mut acc = 0u16;
-                let cnt = dust_in_cnt[d_i] as usize;
-                let srcs = &dust_in_src[d_i];
-                for k in 0..cnt {
-                    acc |= frontier[srcs[k] as usize];
-                }
-                let new_m = acc & !reach[d_i];
-                next_frontier[d_i] = new_m;
-                if new_m != 0 {
-                    reach[d_i] |= new_m;
-                    any_new = true;
-                    let mut m = new_m;
-                    while m != 0 {
-                        let u = (m.trailing_zeros() as usize) & 15;
-                        m &= m - 1;
-                        atten[d_i][u] = hop;
+        let mut active_mask = 0u32;
+        for d_i in 0..n_dust {
+            if frontier[d_i] != 0 {
+                active_mask |= 1u32 << d_i;
+            }
+        }
+        if active_mask != 0 {
+            for hop in 1u8..=14u8 {
+                let mut next_active = 0u32;
+                for d_i in 0..n_dust {
+                    let cnt = dust_in_cnt[d_i] as usize;
+                    if cnt == 0 {
+                        next_frontier[d_i] = 0;
+                        continue;
+                    }
+                    let mut acc = 0u16;
+                    let srcs = &dust_in_src[d_i];
+                    for k in 0..cnt {
+                        let s = srcs[k] as usize;
+                        if (active_mask & (1u32 << s)) != 0 {
+                            acc |= frontier[s];
+                        }
+                    }
+                    let new_m = acc & !reach[d_i];
+                    next_frontier[d_i] = new_m;
+                    if new_m != 0 {
+                        reach[d_i] |= new_m;
+                        next_active |= 1u32 << d_i;
+                        let mut m = new_m;
+                        while m != 0 {
+                            let u = (m.trailing_zeros() as usize) & 15;
+                            m &= m - 1;
+                            atten[d_i][u] = hop;
+                        }
                     }
                 }
+                if next_active == 0 {
+                    break;
+                }
+                active_mask = next_active;
+                frontier[..n_dust].copy_from_slice(&next_frontier[..n_dust]);
             }
-            if !any_new {
-                break;
-            }
-            frontier[..n_dust].copy_from_slice(&next_frontier[..n_dust]);
         }
     }
 
@@ -8579,12 +8655,7 @@ pub fn verify_and_benchmark_jit(
         let has_in0 = !circuit.inputs.is_empty();
 
         let t0 = Instant::now();
-        for t in 0..voxel_ticks {
-            if has_in0 && (t & 7) == 0 {
-                vsim.set_input_idx(0, ((t >> 3) & 1) as u8);
-            }
-            vsim.step_tick();
-        }
+        let _ = vsim.bench_active_toggle(voxel_ticks);
         let dt_v = t0.elapsed().as_secs_f64().max(1e-9);
 
         let mut jsim = CompiledSim::from_compiled(prog);

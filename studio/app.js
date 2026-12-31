@@ -109,6 +109,9 @@ const TEMPLATE_LABELS = {
   allay_nonstackable_sorter: 'Allay Non-Stackable Item Sorter',
   lightning_rod_storm_lab: 'Lightning Rod & Copper Patina Storm Lab',
   sponge_kelp_bud_lab: 'Sponge Drain, Kelp & Redstone Ore BUD Lab',
+  nether_blast_chamber_lab: 'Nether Bed & Respawn Anchor Blast Lab',
+  trial_potion_breeze_golem_lab: 'Trial Potions, Breeze & Copper Golem Lab',
+  villager_rail_iceboat_cauldron_lab: 'Villager Rail, Ice Boat & Cauldron Lab',
 };
 
 function formatTemplateName(name) {
@@ -143,6 +146,41 @@ function formatPortLabel(name) {
       SPONGE_WET: 'Wet Sponge',
       ORE_BUD: 'Redstone Ore BUD',
       CAMPFIRE_OUT: 'Campfire Out',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'nether_blast_chamber_lab') {
+    const scoped = {
+      CHARGE_ANCHOR: 'Charge Anchor',
+      ANCHOR_SIGNAL: 'Anchor Signal',
+      BLAST_LATCH: 'Blast Latch',
+      BED_DETONATED: 'Bed Detonated',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'trial_potion_breeze_golem_lab') {
+    const scoped = {
+      SPLASH_POTION: 'Splash Potion',
+      KILL_PULSE: 'Kill Pulse',
+      FIRE_ARROW: 'Fire Arrow',
+      BUILD_GOLEM: 'Build Golem',
+      WIND_DEATH_LATCH: 'Wind Death Latch',
+      DEFLECT_HIT: 'Deflect Hit',
+      BREEZE_BULB: 'Breeze Bulb',
+      STATUE_POSE: 'Statue Pose',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'villager_rail_iceboat_cauldron_lab') {
+    const scoped = {
+      LAUNCH_VILLAGER: 'Launch Villager',
+      LAUNCH_SORT: 'Launch Sort',
+      HARVEST_EGG: 'Harvest Egg',
+      RAIL_DIGITAL: 'Rail Digital',
+      RAIL_ANALOG: 'Rail Analog',
+      BAY_OCCUPIED: 'Bay Occupied',
+      LONG_COAST: 'Long Coast',
+      BLUE_FINISH: 'Blue Ice Finish',
+      PACKED_FINISH: 'Packed Ice Finish',
+      CAULDRON_LVL: 'Cauldron Level',
+      EGG_MOVED: 'Dragon Egg Moved',
     };
     if (scoped[name]) return scoped[name];
   }
@@ -424,6 +462,30 @@ const state = {
   quickXrayPrevSolid: 100,
   heatmapMode: 'off',
   activityCounts: new Map(),
+  activeProjectId: null,
+  draftTimer: 0,
+  profiler: {
+    msptSamples: [],
+    peakMspt: 0,
+    phaseCounts: [0, 0, 0, 0, 0, 0],
+    lastPhaseGt: -1,
+    lastUiMs: 0,
+  },
+  ssCalc: {
+    mode: 'compare',
+    rear: 12,
+    side: 5,
+    container: 'chest',
+    target: 8,
+    stackSize: 64,
+  },
+  abCompare: {
+    circuitA: null,
+    labelA: 'Build A',
+    circuitB: null,
+    labelB: 'Build B',
+    overlayVisible: true,
+  },
 };
 
 // --- DOM helpers ---
@@ -894,6 +956,7 @@ function applyBatchBlockChanges(changes, label = 'region edit', { recordUndo = t
   };
   state.loadedTemplateClean = false;
   openCircuit(nextCircuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  scheduleDraftAutosave();
 }
 
 function applyInventoryUndoEntry(entry, isRedo) {
@@ -991,6 +1054,7 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
     state.diffBaseline = null;
     if ($('schematicDiffMeta')) $('schematicDiffMeta').textContent = 'No baseline';
     state.activityCounts.clear();
+  resetSimProfiler(true);
     if (!preserveLightOverlay) setLightOverlayActive(false);
   }
 
@@ -1174,6 +1238,7 @@ function renderTimelineState(frameCam = false) {
   if (frameCam) state.renderer.frameCircuit(blocks);
   _syncTimelineUi(st, blocks.length, entities);
   if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
+  refreshSimProfilerUi(false);
 }
 
 function renderTimelineDelta(delta) {
@@ -1190,6 +1255,7 @@ function renderTimelineDelta(delta) {
   );
   _syncTimelineUi(st, state.blockByPos.size, entities);
   if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
+  refreshSimProfilerUi(false);
 }
 
 /**
@@ -1280,6 +1346,7 @@ function refreshSubticks(gt, force = false) {
   state._subtickDirty = false;
   const evs = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt }).events || [];
   state.lastSubtickEvents = evs;
+  recordProfilerPhases(gt, evs);
   ruler.record(gt, evs.length);
   waveform.recordPhases(gt, evs);
   const summaryText = plural(evs.length, 'event');
@@ -1346,7 +1413,10 @@ function applyTimelineAction(action, gt = null) {
   renderTimelineState(false);
   if (action?.type === 'set_block') {
     scheduleDecompile(false);
+    scheduleDraftAutosave();
     if (state.lightOverlayActive) refreshWorldLogic({ updateOverlay: true, silent: true }).catch(() => {});
+  } else if (action?.type === 'insert_item') {
+    scheduleDraftAutosave();
   } else if (action?.type === 'set_environment') {
     if (state.lightOverlayActive || state.worldLogicReport) {
       refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true }).catch(() => {});
@@ -1356,15 +1426,20 @@ function applyTimelineAction(action, gt = null) {
 
 function _stepTimelineCore(ticks) {
   if (state.timelineId === null) return;
+  const t0 = performance.now();
   if (state.tlState && state.blockByPos.size > 0) {
     try {
       const delta = state.engine.call('timeline_step_delta', { timeline_id: state.timelineId, ticks });
+      const dt = Math.max(0.001, performance.now() - t0);
+      recordProfilerMspt(dt / Math.max(1, ticks));
       applyDeltaState(delta);
       renderTimelineDelta(delta);
       return;
     } catch {}
   }
   state.tlState = state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks });
+  const dt = Math.max(0.001, performance.now() - t0);
+  recordProfilerMspt(dt / Math.max(1, ticks));
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
 }
@@ -2574,6 +2649,58 @@ function renderBlockQuickActions(blk) {
       }, ax.toUpperCase())))));
   }
 
+  // Wave 12 & Wave 13 Live Engine Action Triggers
+  const bMcId = String(blk.props?._mc_id || blk._mc_id || blk.type || '').toLowerCase();
+  const triggerBtns = [];
+  if (
+    bMcId === 'lightning_rod' || bMcId.endsWith('_lightning_rod') ||
+    bMcId.includes('copper')
+  ) {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Strike lightning onto this block (redirected to nearby Lightning Rods, de-oxidizes unwaxed copper)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_strike_lightning', { pos: blk.pos }, `Struck lightning at (${fmtPos(blk.pos)})`)),
+    }, icon('bolt', 'i i-sm'), 'Strike Lightning'));
+  }
+  if (bMcId === 'redstone_ore' || bMcId === 'deepslate_redstone_ore') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Interact with Redstone Ore to light it and emit a block update (BUD)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_interact_redstone_ore', { pos: blk.pos }, `Triggered Redstone Ore BUD at (${fmtPos(blk.pos)})`)),
+    }, 'Trigger BUD'));
+  }
+  if (bMcId.endsWith('_bed')) {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Interact with Bed (explodes with power 5.0 in Nether / End dimensions!)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_interact_bed', { pos: blk.pos }, `Interacted with Bed at (${fmtPos(blk.pos)})`)),
+    }, 'Interact Bed'));
+  }
+  if (bMcId === 'respawn_anchor') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Trigger Respawn Anchor (explodes outside Nether when charged, or inspects charge state)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_interact_respawn_anchor', { pos: blk.pos }, `Triggered Respawn Anchor at (${fmtPos(blk.pos)})`)),
+    }, 'Trigger Anchor'));
+  }
+  if (bMcId === 'dragon_egg') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Interact with Dragon Egg to teleport it deterministically within 15x7x15',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_interact_dragon_egg', { pos: blk.pos }, `Teleported Dragon Egg from (${fmtPos(blk.pos)})`)),
+    }, 'Teleport Egg'));
+  }
+  if (triggerBtns.length) {
+    rows.push(h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'Trigger'),
+      h('div', { class: 'row compact' }, ...triggerBtns)));
+  }
+
   // Custom Port Binding UI for port-eligible blocks (Input/Output bind, rename, unbind)
   if (isPortEligibleBlock(blk)) {
     rows.push(buildPortBindingRow(blk));
@@ -2885,17 +3012,32 @@ function mutateSelectedContainerInventory(mutator, toastMsg = '', blockMutator =
   state.selectedInvSlot = keepSlot;
   state.renderer?.setSelectedPos(pos);
   updateInspector(pos, true);
+  scheduleDraftAutosave();
   if (toastMsg) toast(toastMsg);
 }
 
 /** Exact Mojang inverse comparator auto-fill for SS 0..15 across all container types! */
-function autoFillSelectedContainerForSS(targetSS) {
+function autoFillSelectedContainerForSS(targetSS, stackSize = 64) {
   if (!state.selectedPos) return toast('Select a container first.');
   const blk = state.blockByPos.get(posStr(state.selectedPos));
-  if (!isStorageContainer(blk)) return toast('Selected block does not support inventory auto-fill.');
   const ss = Math.max(0, Math.min(15, Number(targetSS) | 0));
+  const bType = blk?.type === 'container' ? (blk.kind || blk.type) : blk?.type;
+  if (bType === 'composter') {
+    const lvl = Math.min(8, ss);
+    applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, signal: lvl, props: { ...(blk.props || {}), level: String(lvl) } } });
+    toast(`Composter set to level ${lvl} (SS ${lvl})`);
+    return;
+  }
+  if (isLecternBlock(blk)) {
+    const port = (state.circuit.inputs || []).find((p) => samePos(p.pos, blk.pos));
+    if (port) applyTimelineAction({ type: 'set_input', port: port.name, value: ss });
+    else applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, signal: ss, has_book: ss > 0, props: { ...(blk.props || {}), has_book: ss > 0 ? 'true' : 'false' } } });
+    toast(`Lectern set to SS ${ss}`);
+    return;
+  }
+  if (!isStorageContainer(blk)) return toast('Selected block does not support inventory auto-fill.');
   const invSize = containerSlotCount(blk);
-  const t = blk.type === 'container' ? (blk.kind || blk.type) : blk.type;
+  const t = bType;
 
   if (t === 'jukebox') {
     const disc = JUKEBOX_SS_DISCS[ss];
@@ -2955,24 +3097,26 @@ function autoFillSelectedContainerForSS(targetSS) {
     return;
   }
 
-  // Exact Mojang comparator inverse formula for S slots of 64-stackable items:
-  // SS(n) = n === 0 ? 0 : floor(1 + (n / (S * 64)) * 14)
-  // => min n for SS >= 2 is ceil(((SS - 1) * S * 64) / 14), and 1 for SS == 1!
+  // Exact Mojang comparator inverse formula for S slots of stackSize-stackable items:
+  // SS(n) = n === 0 ? 0 : floor(1 + (n / (S * stackSize)) * 14)
+  // => min n for SS >= 2 is ceil(((SS - 1) * S * stackSize) / 14), and 1 for SS == 1!
+  const ms = (stackSize === 1 || stackSize === 16) ? stackSize : 64;
   const typedItem = String($('insertItemType')?.value || '').trim().toLowerCase().replace(/^minecraft:/, '');
-  const fillItem = (typedItem && maxStackForItemUi(typedItem) === 64) ? typedItem : 'cobblestone';
-  const needed = ss <= 0 ? 0 : (ss === 1 ? 1 : Math.ceil(((ss - 1) * invSize * 64) / 14));
+  const defaultByStack = ms === 1 ? 'diamond_sword' : (ms === 16 ? 'ender_pearl' : 'cobblestone');
+  const fillItem = (typedItem && maxStackForItemUi(typedItem) === ms) ? typedItem : defaultByStack;
+  const needed = ss <= 0 ? 0 : (ss === 1 ? 1 : Math.ceil(((ss - 1) * invSize * ms) / 14));
   mutateSelectedContainerInventory(
     (entry) => {
       entry.slots = [];
       let rem = needed;
       for (let slot = 0; slot < invSize && rem > 0; slot++) {
-        const take = Math.min(64, rem);
-        entry.slots.push({ slot, item: fillItem, count: take, max_stack: 64 });
+        const take = Math.min(ms, rem);
+        entry.slots.push({ slot, item: fillItem, count: take, max_stack: ms });
         rem -= take;
       }
     },
     needed > 0
-      ? `Auto-filled ${needed} × ${fillItem} for exact SS ${ss}`
+      ? `Auto-filled ${needed} × ${fillItem} (stack ${ms}) for exact SS ${ss}`
       : 'Emptied container (SS 0)',
     null,
     `Auto-fill SS ${ss}`,
@@ -3168,7 +3312,7 @@ function renderEntitiesList(entities, force = false) {
   const slice = entities.slice(0, 24);
   const sig = `${len}|${slice.map((e) => {
     const p = e.pos || [0, 0, 0];
-    return `${e.id}:${e.type}:${e.mob || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
+    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
   }).join(';')}`;
   if (!force && sig === state._entitiesSig) return;
   state._entitiesSig = sig;
@@ -3181,10 +3325,15 @@ function renderEntitiesList(entities, force = false) {
     const posStr = ePos.map((v) => v.toFixed(1)).join(', ');
     let label = e.type || 'entity';
     let meta = posStr;
+    const mobName = e.type === 'mob' ? String(e.mob || 'mob').toLowerCase() : '';
     if (e.type === 'mob') {
-      label = `${(e.mob || 'mob').replace(/_/g, ' ')}`;
+      label = `${mobName.replace(/_/g, ' ')}`;
       const hp = `${Math.max(0, Math.round(e.health ?? 0))}/${Math.round(e.max_health ?? 0)} HP`;
       const flags = [hp];
+      if (e.profession) flags.push(String(e.profession));
+      if (e.oxidation !== undefined || e.copper_oxidation !== undefined) flags.push(`ox:${e.oxidation ?? e.copper_oxidation}`);
+      if (e.charged || e.powered) flags.push('charged');
+      if (e.held_item || e.allay_held_item) flags.push(`item:${e.held_item || e.allay_held_item}`);
       if (e.sheared) flags.push('sheared');
       if (e.on_fire > 0) flags.push('burning');
       if (e.baby) flags.push('baby');
@@ -3202,7 +3351,7 @@ function renderEntitiesList(entities, force = false) {
     } else {
       label = label.replace(/_/g, ' ');
     }
-    return h('button', {
+    const focusBtn = h('button', {
       type: 'button',
       class: 'list-item',
       title: 'Click to focus camera on entity',
@@ -3213,6 +3362,36 @@ function renderEntitiesList(entities, force = false) {
     },
     h('span', { class: 'gt' }, `#${e.id}`),
     h('span', { class: 'main' }, label, h('span', { class: 'sub' }, meta)));
+
+    const actBtns = [];
+    if (mobName === 'creeper') {
+      actBtns.push(
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Strike lightning onto this Creeper to charge it',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_strike_lightning', { pos: ePos.map((v) => Math.floor(v)) }, `Struck lightning on Creeper #${e.id}`)),
+        }, 'Strike Lightning'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Detonate this Creeper immediately',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_detonate_creeper', { entity_id: e.id }, `Detonated Creeper #${e.id}`)),
+        }, 'Detonate'),
+      );
+    } else if (mobName === 'allay') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Give the currently selected item as Allay filter item',
+        onclick: guard(() => {
+          const rawItem = String($('insertItemType')?.value || $('dropItemType')?.value || 'diamond_sword').replace(/^entity:/, '').replace(/^minecraft:/, '').trim() || 'diamond_sword';
+          callTimelineTriggerRpc('timeline_give_allay_item', { entity_id: e.id, item: rawItem }, `Gave Allay #${e.id} filter item: ${rawItem}`);
+        }),
+      }, 'Give Filter Item'));
+    }
+    if (!actBtns.length) return focusBtn;
+    return h('div', { class: 'entity-item-wrap' }, focusBtn, h('div', { class: 'entity-quick-bar' }, ...actBtns));
   }));
 }
 
@@ -5937,17 +6116,30 @@ function renderSchematicDiffUi() {
 
 function applySchematicDiff(baseCirc, targetCirc, label = 'Diff') {
   const diff = computeDetailedSchematicDiff(baseCirc, targetCirc);
+  state.abCompare.circuitA = baseCirc ? structuredClone(baseCirc) : null;
+  state.abCompare.circuitB = targetCirc ? structuredClone(targetCirc) : null;
+  state.abCompare.labelA = baseCirc?.name ? formatTemplateName(baseCirc.name) : 'Build A';
+  state.abCompare.labelB = targetCirc?.name ? formatTemplateName(targetCirc.name) : 'Build B';
   state.schematicDiff = { ...diff, label };
-  state.renderer?.setSchematicDiffOverlay(diff);
+  if (state.abCompare.overlayVisible) {
+    state.renderer?.setSchematicDiffOverlay(diff);
+  } else {
+    state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
+  }
   renderSchematicDiffUi();
+  renderAbCompareGrid();
   return diff;
 }
 
 function clearSchematicDiff(silent = false) {
   const had = !!state.schematicDiff;
   state.schematicDiff = null;
+  state.abCompare.circuitA = null;
+  state.abCompare.circuitB = null;
+  state.abCompare.overlayVisible = true;
   state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
   renderSchematicDiffUi();
+  renderAbCompareGrid();
   if (had && !silent) toast('Cleared 3D schematic diff');
 }
 
@@ -5955,8 +6147,9 @@ function snapshotDiffBaseline() {
   const live = getCurrentLiveCircuit();
   if (!live) return;
   state.diffBaseline = structuredClone(live);
-  applySchematicDiff(state.diffBaseline, live, 'vs Baseline');
-  toast(`Baseline snapshotted (${plural(live.blocks?.length || 0, 'block')})`);
+  state.abCompare.overlayVisible = true;
+  applySchematicDiff(state.diffBaseline, live, 'A vs B');
+  toast(`Build A snapshotted (${plural(live.blocks?.length || 0, 'block')})`);
 }
 
 async function compareSchematicFile(file) {
@@ -5965,9 +6158,10 @@ async function compareSchematicFile(file) {
   if (!live) return;
   try {
     const parsed = await parseAnySchematicFile(file.name, await file.arrayBuffer());
+    state.abCompare.overlayVisible = true;
     const diff = applySchematicDiff(live, parsed, `vs ${file.name}`);
     const total = diff.added.length + diff.removed.length + diff.modified.length;
-    toast(`3D Diff vs ${file.name}: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length} (${plural(total, 'change')})`, 3600);
+    toast(`A/B Diff vs ${file.name}: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length} (${plural(total, 'change')})`, 3600);
   } catch (err) {
     toast(`Compare failed: ${err.message}`, 4200);
   }
@@ -6034,6 +6228,7 @@ function setHeatmapMode(mode) {
 
 function resetHeatmapActivity() {
   state.activityCounts.clear();
+  resetSimProfiler(true);
   refreshHeatmapOverlay();
   toast('Reset tick-activity counters');
 }
@@ -6403,6 +6598,8 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
+    'allay_nonstackable_sorter', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'auto_brewing_station', 'diagonal_piston_bolt_segment', 'multi_item_sorter_mis_1wide',
     'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler', 'slime_chunk_farm_lcg',
     'analog_redcoder_16ch', 'instant_vertical_droppervator',
@@ -6414,6 +6611,8 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
+    'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'diagonal_piston_bolt_segment',
     'calibrated_sculk_freq_decoder',
     'zero_tick_update_order', 'double_piston_extender', 'instant_repeater_wire', 'piston_feed_tape',
@@ -6425,6 +6624,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'trial_potion_breeze_golem_lab', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'slime_chunk_farm_lcg', 'enderman_xp_farm_endermite',
     'qc_tree_farm_utf', 'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm',
     'auto_crafter_iron_blocks', 'creeper_trapdoor_farm', 'cactus_auto_farm',
@@ -6432,6 +6632,7 @@ const GALLERY_CATS = {
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'villager_rail_iceboat_cauldron_lab', 'allay_nonstackable_sorter',
     'auto_brewing_station', 'multi_item_sorter_mis_1wide',
     'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler',
     'instant_vertical_droppervator', 'shulker_box_unloader_1wide',
@@ -6712,6 +6913,7 @@ function wireTopbar() {
 
   if ($('btnTemplates')) $('btnTemplates').onclick = () => openTemplateGallery();
   if ($('btnBenchModal')) $('btnBenchModal').onclick = () => openBenchModal();
+  if ($('btnProjects')) $('btnProjects').onclick = () => openProjectsModal();
   if ($('btnThemeToggle')) $('btnThemeToggle').onclick = () => toggleUiTheme();
   if ($('btnShortcuts')) $('btnShortcuts').onclick = () => openShortcutsModal();
 
@@ -6728,7 +6930,8 @@ function wireTopbar() {
       btn.onclick = guard(async () => {
         mobileMore.hidePopover();
         const act = btn.dataset.mobile;
-        if (act === 'templates') openTemplateGallery();
+        if (act === 'projects') openProjectsModal();
+        else if (act === 'templates') openTemplateGallery();
         else if (act === 'finder') openFinderModal();
         else if (act === 'breakpoints') openBreakpointsPanel();
         else if (act === 'undo') undoBuildEdit();
@@ -6783,11 +6986,14 @@ function wireTopbar() {
   }
 
   // Wire all modals cleanly
-  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal']) {
+  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal', 'projectsModal']) {
     wireModalBackdropClose($(id));
   }
   wireBreakpointsUi();
   wireFinderUi();
+  wireProjectsUi();
+  wireSimProfilerUi();
+  wireSsCalcUi();
   if ($('btnCloseTplGallery')) $('btnCloseTplGallery').onclick = () => $('templateGalleryModal').close();
   if ($('tplGallerySearch')) {
     let tgTimer = 0;
@@ -7276,11 +7482,14 @@ function wireInspector() {
   if ($('btnPillLayerExit')) $('btnPillLayerExit').onclick = () => setLayerGuideActive(false);
   if ($('btnDiffSnapshot')) $('btnDiffSnapshot').onclick = guard(snapshotDiffBaseline);
   if ($('btnDiffCompareFile')) $('btnDiffCompareFile').onclick = () => $('compareFileInput')?.click();
+  if ($('btnAbSwap')) $('btnAbSwap').onclick = guard(swapAbCompare);
+  if ($('btnAbToggle3d')) $('btnAbToggle3d').onclick = guard(toggleAbDiff3d);
   if ($('btnDiffRecompute')) {
     $('btnDiffRecompute').onclick = guard(() => {
-      if (!state.diffBaseline) return toast('Snapshot a baseline first.');
+      if (!state.diffBaseline && !state.abCompare.circuitA) return toast('Snapshot Build A first.');
+      const baseA = state.abCompare.circuitA || state.diffBaseline;
       const live = getCurrentLiveCircuit();
-      const diff = applySchematicDiff(state.diffBaseline, live, 'vs Baseline');
+      const diff = applySchematicDiff(baseA, live, 'A vs B');
       toast(`Diff refreshed: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length}`);
     });
   }
@@ -7446,6 +7655,11 @@ function wireKeyboard() {
       if (k === 'f') {
         e.preventDefault();
         openFinderModal();
+        return;
+      }
+      if (k === 's') {
+        e.preventDefault();
+        guard(quickSaveActiveProject)();
         return;
       }
       if (!inField && !openDialog) {
@@ -7661,6 +7875,13 @@ async function boot() {
       regionCrop,
       autoFillSelectedContainerForSS,
       applyBatchBlockChanges,
+      openProjectsModal,
+      quickSaveActiveProject,
+      refreshSimProfilerUi,
+      refreshSsCalcUi,
+      swapAbCompare,
+      toggleAbDiff3d,
+      callTimelineTriggerRpc,
     };
     state.renderer.resize();
 
@@ -7736,6 +7957,8 @@ async function boot() {
       'xor_bulky',
     ];
     const storageTransport = [
+      'villager_rail_iceboat_cauldron_lab',
+      'allay_nonstackable_sorter',
       'auto_brewing_station',
       'multi_item_sorter_mis_1wide',
       'hopper_minecart_super_smelter',
@@ -7747,6 +7970,10 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'nether_blast_chamber_lab',
+      'trial_potion_breeze_golem_lab',
+      'lightning_rod_storm_lab',
+      'sponge_kelp_bud_lab',
       'creeper_trapdoor_farm',
       'ender_pearl_stasis_chamber',
       'copper_age_wind_shelf_sorter',
@@ -7849,6 +8076,9 @@ async function boot() {
       $('templateSelect').value = initialTpl;
       openFresh(state.engine.call('get_template', { name: initialTpl }), { templateId: initialTpl });
     }
+    checkDraftRestoreBanner();
+    refreshSimProfilerUi(true);
+    refreshSsCalcUi();
   } catch (err) {
     $('backendBadge').hidden = false;
     setStatus('backendBadge', 'Engine load failed', 'fail');
@@ -8415,6 +8645,710 @@ function wireFinderUi() {
       };
     }
   }
+}
+
+// --- Wave 12 & Wave 13 Live Inspector RPC Triggers ---
+function callTimelineTriggerRpc(method, params = {}, okMsg = '') {
+  if (state.timelineId === null || !state.engine) {
+    toast('Open a circuit timeline first.');
+    return null;
+  }
+  stopPlayback();
+  try {
+    const res = state.engine.call(method, { timeline_id: state.timelineId, ...params });
+    const nextState = res?.state || (res && typeof res === 'object' && Array.isArray(res.blocks) ? res : null);
+    if (nextState) {
+      state.tlState = nextState;
+      rebuildBlockIndex(state.tlState.blocks);
+      ruler.reset();
+      renderTimelineState(false);
+      renderEntitiesList(state.tlState.entities || [], true);
+      if (state.selectedPos) updateInspector(state.selectedPos, true);
+    }
+    if (res && res.ok === false) {
+      toast(`${method}: no matching target or no effect at this tick.`);
+    } else if (okMsg) {
+      toast(okMsg);
+    }
+    return res;
+  } catch (err) {
+    toast(`Trigger ${method} failed: ${err.message}`, 3600);
+    return null;
+  }
+}
+
+// --- Local Project Library & Auto-Restore Draft (localStorage) ---
+const PROJECTS_STORAGE_KEY = 'rsenginemc_projects_v1';
+const AUTOSAVE_DRAFT_KEY = 'rsenginemc_autosave_draft_v1';
+
+function readLocalProjects() {
+  try {
+    const raw = localStorage.getItem(PROJECTS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalProjects(list) {
+  try {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(list));
+    return true;
+  } catch (err) {
+    toast(`Local storage full or unavailable: ${err.message}`, 3600);
+    return false;
+  }
+}
+
+function computeCircuitDimsLabel(circ) {
+  const blks = circ?.blocks || [];
+  if (!blks.length) return '0x0x0';
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < blks.length; i++) {
+    const p = blks[i]?.pos;
+    if (!p) continue;
+    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+    if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2];
+  }
+  if (!isFinite(minX)) return '0x0x0';
+  return `${maxX - minX + 1}x${maxY - minY + 1}x${maxZ - minZ + 1}`;
+}
+
+function scheduleDraftAutosave() {
+  clearTimeout(state.draftTimer);
+  state.draftTimer = setTimeout(() => {
+    try {
+      const live = getCurrentLiveCircuit();
+      if (!live || !Array.isArray(live.blocks) || !live.blocks.length) return;
+      const payload = {
+        version: 1,
+        savedAt: Date.now(),
+        name: live.name || 'untitled',
+        mcVersion: state.version,
+        circuit: live,
+      };
+      localStorage.setItem(AUTOSAVE_DRAFT_KEY, JSON.stringify(payload));
+    } catch {}
+  }, 2000);
+}
+
+function checkDraftRestoreBanner() {
+  const banner = $('draftRestoreBanner');
+  if (!banner) return;
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_DRAFT_KEY);
+    if (!raw) { banner.hidden = true; return; }
+    const draft = JSON.parse(raw);
+    if (!draft?.circuit?.blocks?.length) { banner.hidden = true; return; }
+    const ageMin = Math.max(0, Math.round((Date.now() - Number(draft.savedAt || Date.now())) / 60000));
+    const ageLbl = ageMin < 1 ? 'just now' : (ageMin < 60 ? `${ageMin}m ago` : `${Math.round(ageMin / 60)}h ago`);
+    $('draftRestoreText').textContent = `Draft "${formatTemplateName(draft.name)}" (${draft.circuit.blocks.length} blk · ${ageLbl})`;
+    banner.hidden = false;
+    $('btnDraftRestore').onclick = guard(() => {
+      banner.hidden = true;
+      if (draft.mcVersion && state.allVersions.some((v) => v.version === draft.mcVersion)) {
+        state.version = draft.mcVersion;
+        syncVersionUi();
+      }
+      openFresh(draft.circuit, { templateId: null });
+      toast(`Restored auto-saved draft "${formatTemplateName(draft.name)}"`);
+    });
+    $('btnDraftDismiss').onclick = () => {
+      banner.hidden = true;
+      try { localStorage.removeItem(AUTOSAVE_DRAFT_KEY); } catch {}
+    };
+  } catch {
+    banner.hidden = true;
+  }
+}
+
+function saveCurrentProject({ saveAsNew = false, explicitName = null } = {}) {
+  const live = getCurrentLiveCircuit();
+  if (!live) return toast('No circuit loaded.');
+  const projects = readLocalProjects();
+  const inputName = explicitName !== null ? explicitName : String($('projectSaveName')?.value || '').trim();
+  const existingIdx = (!saveAsNew && state.activeProjectId)
+    ? projects.findIndex((p) => p.id === state.activeProjectId)
+    : -1;
+  const fallbackName = existingIdx >= 0 ? projects[existingIdx].name : formatTemplateName(live.name || 'My Circuit');
+  const name = inputName || fallbackName || 'My Circuit';
+  const now = Date.now();
+  const entry = {
+    id: existingIdx >= 0 ? projects[existingIdx].id : `proj_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    name,
+    updatedAt: now,
+    blockCount: live.blocks?.length || 0,
+    dims: computeCircuitDimsLabel(live),
+    mcVersion: state.version,
+    circuit: { ...live, name },
+  };
+  if (existingIdx >= 0) projects[existingIdx] = entry;
+  else projects.unshift(entry);
+  if (!writeLocalProjects(projects)) return;
+  state.activeProjectId = entry.id;
+  try { localStorage.removeItem(AUTOSAVE_DRAFT_KEY); } catch {}
+  if ($('draftRestoreBanner')) $('draftRestoreBanner').hidden = true;
+  renderProjectsList();
+  toast(`${existingIdx >= 0 ? 'Saved' : 'Created'} project "${name}" (${entry.blockCount} blk)`);
+}
+
+function quickSaveActiveProject() {
+  const projects = readLocalProjects();
+  if (state.activeProjectId && projects.some((p) => p.id === state.activeProjectId)) {
+    const cur = projects.find((p) => p.id === state.activeProjectId);
+    saveCurrentProject({ saveAsNew: false, explicitName: cur.name });
+  } else {
+    openProjectsModal();
+  }
+}
+
+function renderProjectsList() {
+  const listEl = $('projectsList');
+  const cntEl = $('projectsCount');
+  const hintEl = $('projectActiveHint');
+  if (!listEl) return;
+  const projects = readLocalProjects();
+  if (cntEl) cntEl.textContent = `${projects.length} saved`;
+  const activeProj = projects.find((p) => p.id === state.activeProjectId);
+  if (hintEl) {
+    hintEl.textContent = activeProj ? `Active: ${activeProj.name} (Ctrl+S quick-saves)` : 'Stored locally in browser storage (Ctrl+S)';
+  }
+  if (!projects.length) {
+    listEl.replaceChildren(hint('No local projects saved yet. Enter a name above and click Save, or press Ctrl+S.'));
+    return;
+  }
+  listEl.replaceChildren(...projects.map((p) => {
+    const dt = new Date(p.updatedAt || Date.now());
+    const dateStr = `${dt.toLocaleDateString()} ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    return h('div', { class: `proj-row${p.id === state.activeProjectId ? ' active' : ''}` },
+      h('div', { class: 'proj-meta' },
+        h('span', { class: 'proj-name' }, p.name || 'Untitled'),
+        h('span', { class: 'proj-sub mono' }, `${p.blockCount || p.circuit?.blocks?.length || 0} blk · ${p.dims || computeCircuitDimsLabel(p.circuit)} · ${dateStr}`)),
+      h('div', { class: 'proj-actions' },
+        h('button', {
+          type: 'button',
+          class: 'sm primary',
+          onclick: guard(() => {
+            if (!p.circuit) return;
+            state.activeProjectId = p.id;
+            if (p.mcVersion && state.allVersions.some((v) => v.version === p.mcVersion)) {
+              state.version = p.mcVersion;
+              syncVersionUi();
+            }
+            openFresh(structuredClone(p.circuit), { templateId: null });
+            $('projectsModal')?.close();
+            toast(`Loaded project "${p.name}"`);
+          }),
+        }, 'Load'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          onclick: () => {
+            const all = readLocalProjects();
+            const copy = {
+              ...structuredClone(p),
+              id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              name: `${p.name} (Copy)`,
+              updatedAt: Date.now(),
+            };
+            all.unshift(copy);
+            if (writeLocalProjects(all)) {
+              renderProjectsList();
+              toast(`Duplicated "${p.name}"`);
+            }
+          },
+        }, 'Duplicate'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          onclick: () => {
+            const nextName = window.prompt('Rename project:', p.name || '');
+            if (!nextName || !nextName.trim()) return;
+            const all = readLocalProjects();
+            const idx = all.findIndex((x) => x.id === p.id);
+            if (idx >= 0) {
+              all[idx].name = nextName.trim();
+              if (all[idx].circuit) all[idx].circuit.name = nextName.trim();
+              all[idx].updatedAt = Date.now();
+              if (writeLocalProjects(all)) {
+                renderProjectsList();
+                toast(`Renamed to "${nextName.trim()}"`);
+              }
+            }
+          },
+        }, 'Rename'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          onclick: () => {
+            const all = readLocalProjects().filter((x) => x.id !== p.id);
+            if (state.activeProjectId === p.id) state.activeProjectId = null;
+            if (writeLocalProjects(all)) {
+              renderProjectsList();
+              toast(`Deleted "${p.name}"`);
+            }
+          },
+        }, 'Delete')));
+  }));
+}
+
+function openProjectsModal() {
+  const dlg = $('projectsModal');
+  if (!dlg) return;
+  const projects = readLocalProjects();
+  const activeProj = projects.find((p) => p.id === state.activeProjectId);
+  if ($('projectSaveName')) {
+    $('projectSaveName').value = activeProj ? activeProj.name : formatTemplateName(state.circuit?.name || 'My Circuit');
+  }
+  renderProjectsList();
+  if (!dlg.open) dlg.showModal();
+  $('projectSaveName')?.focus();
+  $('projectSaveName')?.select();
+}
+
+function wireProjectsUi() {
+  const dlg = $('projectsModal');
+  if (!dlg) return;
+  if ($('btnCloseProjects')) $('btnCloseProjects').onclick = () => dlg.close();
+  if ($('btnProjectSave')) $('btnProjectSave').onclick = guard(() => saveCurrentProject({ saveAsNew: false }));
+  if ($('btnProjectSaveAs')) $('btnProjectSaveAs').onclick = guard(() => saveCurrentProject({ saveAsNew: true }));
+  if ($('projectSaveName')) {
+    $('projectSaveName').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        guard(() => saveCurrentProject({ saveAsNew: false }))();
+      }
+    };
+  }
+  if ($('btnProjectsExportAll')) {
+    $('btnProjectsExportAll').onclick = () => {
+      const all = readLocalProjects();
+      const blob = new Blob([JSON.stringify({ format: 'rsenginemc_projects_v1', exportedAt: Date.now(), projects: all }, null, 2)], { type: 'application/json' });
+      downloadBlob(blob, 'rsenginemc_projects.json');
+      toast(`Exported ${plural(all.length, 'project')} to JSON`);
+    };
+  }
+  if ($('btnProjectsImportAll')) {
+    $('btnProjectsImportAll').onclick = () => $('projectsImportInput')?.click();
+  }
+  if ($('projectsImportInput')) {
+    $('projectsImportInput').onchange = async (e) => {
+      const f = e.target.files?.[0];
+      e.target.value = '';
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        const incoming = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.projects) ? parsed.projects : []);
+        if (!incoming.length) return toast('No valid projects found in JSON.');
+        const cur = readLocalProjects();
+        const ids = new Set(cur.map((p) => p.id));
+        let added = 0;
+        for (const item of incoming) {
+          if (!item?.circuit?.blocks) continue;
+          const id = (item.id && !ids.has(item.id)) ? item.id : `proj_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          ids.add(id);
+          cur.unshift({
+            id,
+            name: String(item.name || item.circuit.name || 'Imported Project'),
+            updatedAt: Number(item.updatedAt || Date.now()),
+            blockCount: item.circuit.blocks.length,
+            dims: item.dims || computeCircuitDimsLabel(item.circuit),
+            mcVersion: item.mcVersion || state.version,
+            circuit: item.circuit,
+          });
+          added++;
+        }
+        if (writeLocalProjects(cur)) {
+          renderProjectsList();
+          toast(`Imported ${plural(added, 'project')}`);
+        }
+      } catch (err) {
+        toast(`Import projects JSON failed: ${err.message}`, 3600);
+      }
+    };
+  }
+}
+
+// --- Live Simulation Profiler & Sub-Tick Phase Telemetry Card ---
+function recordProfilerMspt(mspt) {
+  const p = state.profiler;
+  const val = Math.max(0, Number(mspt) || 0);
+  p.msptSamples.push(val);
+  if (p.msptSamples.length > 60) p.msptSamples.shift();
+  if (val > p.peakMspt) p.peakMspt = val;
+}
+
+function recordProfilerPhases(gt, evs) {
+  const p = state.profiler;
+  if (gt === p.lastPhaseGt) return;
+  p.lastPhaseGt = gt;
+  if (!Array.isArray(evs)) return;
+  for (let i = 0; i < evs.length; i++) {
+    const ph = Math.max(0, Math.min(5, Number(evs[i]?.phase ?? 0) | 0));
+    p.phaseCounts[ph]++;
+  }
+}
+
+function resetSimProfiler(silent = false) {
+  const p = state.profiler;
+  p.msptSamples.length = 0;
+  p.peakMspt = 0;
+  p.phaseCounts = [0, 0, 0, 0, 0, 0];
+  p.lastPhaseGt = -1;
+  if (!silent) {
+    state.activityCounts.clear();
+    if (state.heatmapMode === 'activity') refreshHeatmapOverlay();
+    toast('Reset simulation profiler stats');
+  }
+  refreshSimProfilerUi(true);
+}
+
+function refreshSimProfilerUi(force = false) {
+  const card = $('simProfilerCard');
+  if (!card) return;
+  const now = performance.now();
+  const p = state.profiler;
+  const samples = p.msptSamples;
+  const avg = samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0;
+  if ($('profMsptBadge')) $('profMsptBadge').textContent = `${avg.toFixed(2)} ms`;
+  if (!card.open && !force) return;
+  if (!force && now - p.lastUiMs < 140) return;
+  p.lastUiMs = now;
+
+  const pct = Math.min(100, (avg / 50) * 100);
+  if ($('profBudgetText')) $('profBudgetText').textContent = `${avg.toFixed(2)} / 50 ms (${((avg / 50) * 100).toFixed(1)}%)`;
+  const fill = $('profBudgetFill');
+  if (fill) {
+    fill.style.width = `${pct.toFixed(1)}%`;
+    fill.classList.toggle('warn', avg >= 35 && avg < 50);
+    fill.classList.toggle('over', avg >= 50);
+  }
+
+  const rs = state.renderer?.getRenderStats ? state.renderer.getRenderStats() : { calls: 0, triangles: 0, fps: 0 };
+  if ($('profDrawCalls')) $('profDrawCalls').textContent = String(rs.calls);
+  if ($('profTriangles')) $('profTriangles').textContent = rs.triangles >= 1000 ? `${(rs.triangles / 1000).toFixed(1)}k` : String(rs.triangles);
+  if ($('profFps')) $('profFps').textContent = String(rs.fps);
+  if ($('profPeakMspt')) $('profPeakMspt').textContent = `${p.peakMspt.toFixed(2)}`;
+
+  // Stacked P0-P5 sub-tick phase bar
+  const phaseNames = ['P0 In', 'P1 Tile', 'P2 BlkEv', 'P3 BE', 'P4 Phys', 'P5 Inst'];
+  const phaseColors = ['var(--phase-0)', 'var(--phase-1)', 'var(--phase-2)', 'var(--phase-3)', 'var(--phase-4)', 'var(--phase-5)'];
+  const totalEv = p.phaseCounts.reduce((a, b) => a + b, 0);
+  if ($('profPhaseTotal')) $('profPhaseTotal').textContent = plural(totalEv, 'event');
+  const bar = $('profPhaseBar');
+  const leg = $('profPhaseLegend');
+  if (bar && leg) {
+    if (totalEv <= 0) {
+      bar.replaceChildren();
+      leg.replaceChildren(h('span', { class: 'dim' }, 'No sub-tick events sampled yet'));
+    } else {
+      const segs = [];
+      const chips = [];
+      for (let i = 0; i < 6; i++) {
+        const cnt = p.phaseCounts[i];
+        if (!cnt) continue;
+        const share = (cnt / totalEv) * 100;
+        segs.push(h('div', {
+          class: `prof-phase-seg p${i}`,
+          style: `width:${share.toFixed(1)}%`,
+          title: `${phaseNames[i]}: ${cnt} (${share.toFixed(0)}%)`,
+        }));
+        chips.push(h('span', { class: 'prof-phase-chip' },
+          h('i', { style: `background:${phaseColors[i]}` }),
+          `${phaseNames[i]}:${cnt}`));
+      }
+      bar.replaceChildren(...segs);
+      leg.replaceChildren(...chips);
+    }
+  }
+
+  // Top-5 Hot Coordinates with [Focus] and [Trace]
+  const hotEl = $('profHotList');
+  if (hotEl) {
+    const all = Array.from(state.activityCounts.values()).sort((a, b) => b.count - a.count).slice(0, 5);
+    if (!all.length) {
+      hotEl.replaceChildren(hint('Step or play simulation to profile hot coordinates.'));
+    } else {
+      hotEl.replaceChildren(...all.map((r, idx) => h('div', { class: 'prof-hot-row' },
+        h('div', { class: 'prof-hot-info' },
+          h('span', { class: 'mono' }, `#${idx + 1} (${fmtPos(r.pos)}) · ${r.count}x`),
+          h('span', { class: 'dim' }, getBlockLabel(r.type || 'block'))),
+        h('div', { class: 'prof-hot-actions' },
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            onclick: () => { state.renderer?.focusBlock(r.pos); updateInspector(r.pos, true); },
+          }, 'Focus'),
+          h('button', {
+            type: 'button',
+            class: 'sm',
+            onclick: guard(() => { state.renderer?.focusBlock(r.pos); traceCausalAt(r.pos); }),
+          }, 'Trace')))));
+    }
+  }
+}
+
+function wireSimProfilerUi() {
+  const card = $('simProfilerCard');
+  if (!card) return;
+  card.addEventListener('toggle', () => {
+    if (card.open) refreshSimProfilerUi(true);
+  });
+  if ($('btnProfReset')) {
+    $('btnProfReset').onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetSimProfiler(false);
+    };
+  }
+  setInterval(() => {
+    if (card.open && isInspectorVisible()) {
+      if (state.playing && state.timelineId !== null && state.engine && state.tlState) {
+        const gt = state.tlState.gt | 0;
+        if (gt !== state.profiler.lastPhaseGt) {
+          try {
+            const evs = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt });
+            recordProfilerPhases(gt, evs);
+          } catch {}
+        }
+      }
+      refreshSimProfilerUi(true);
+    }
+  }, 600);
+}
+
+// --- Interactive Comparator & Signal-Strength CAD Calculator ---
+const SSCALC_SLOTS = {
+  chest: 27,
+  hopper: 5,
+  dropper: 9,
+  furnace: 3,
+};
+
+function computeExactContainerSsInfo(container, targetSS, stackSize) {
+  const ss = Math.max(0, Math.min(15, targetSS | 0));
+  if (container === 'crafter') {
+    const slots = Math.min(9, ss);
+    return {
+      clampedSs: slots,
+      text: ss > 9 ? `Max SS 9 · ${slots}/9 occupied or locked slots` : `${slots}/9 occupied or locked slots => SS ${slots}`,
+    };
+  }
+  if (container === 'composter') {
+    const lvl = Math.min(8, ss);
+    return {
+      clampedSs: lvl,
+      text: ss > 8 ? `Max SS 8 · Composter level 8 (ready)` : `Composter level ${lvl} / 8 => SS ${lvl}`,
+    };
+  }
+  if (container === 'lectern') {
+    if (ss === 0) return { clampedSs: 0, text: 'No book placed => SS 0' };
+    return { clampedSs: ss, text: `15-page book on Page ${ss} / 15 => SS ${ss}` };
+  }
+  if (container === 'chiseled_bookshelf') {
+    const slot = Math.min(6, ss);
+    return {
+      clampedSs: slot,
+      text: slot === 0 ? 'No book interacted => SS 0' : `Last interacted slot #${slot} (max SS 6) => SS ${slot}`,
+    };
+  }
+  const S = SSCALC_SLOTS[container] || 27;
+  const ms = (stackSize === 1 || stackSize === 16) ? stackSize : 64;
+  if (ss <= 0) return { clampedSs: 0, text: `0 items (${S} slots, stack ${ms}) => SS 0` };
+  const minItems = ss === 1 ? 1 : Math.ceil(((ss - 1) * S * ms) / 14);
+  const fullStacks = Math.floor(minItems / ms);
+  const rem = minItems % ms;
+  const breakdown = ms === 1
+    ? `${minItems} unstackable${minItems === 1 ? '' : 's'}`
+    : (fullStacks > 0 ? `${fullStacks}×${ms}${rem > 0 ? ` + ${rem}` : ''}` : `${rem}`);
+  return {
+    clampedSs: ss,
+    text: `${minItems} items (${breakdown}) in ${S} slots => SS ${ss}`,
+  };
+}
+
+function refreshSsCalcUi() {
+  const c = state.ssCalc;
+  const out = c.mode === 'subtract'
+    ? Math.max(0, c.rear - c.side)
+    : (c.rear >= c.side ? c.rear : 0);
+  if ($('ssCalcOutBadge')) $('ssCalcOutBadge').textContent = `SS ${out}`;
+  if ($('ssCalcRearVal')) $('ssCalcRearVal').textContent = String(c.rear);
+  if ($('ssCalcSideVal')) $('ssCalcSideVal').textContent = String(c.side);
+  if ($('ssCalcFormula')) {
+    $('ssCalcFormula').textContent = c.mode === 'subtract'
+      ? `Subtract: max(0, A(${c.rear}) - B(${c.side})) => SS ${out}`
+      : `Compare: A(${c.rear}) >= B(${c.side}) ? A : 0 => SS ${out}`;
+  }
+  const bar = $('ssCalcBar');
+  if (bar) {
+    const segs = [];
+    for (let i = 0; i <= 15; i++) {
+      const cls = i === out && out > 0 ? 'sscalc-seg peak' : (i > 0 && i <= out ? 'sscalc-seg on' : 'sscalc-seg');
+      segs.push(h('span', { class: cls, title: `SS ${i}` }, String(i)));
+    }
+    bar.replaceChildren(...segs);
+  }
+  if ($('ssCalcTargetVal')) $('ssCalcTargetVal').textContent = String(c.target);
+  const info = computeExactContainerSsInfo(c.container, c.target, c.stackSize);
+  if ($('ssCalcResult')) $('ssCalcResult').textContent = info.text;
+}
+
+function wireSsCalcUi() {
+  const rear = $('ssCalcRear');
+  const side = $('ssCalcSide');
+  const tgt = $('ssCalcTarget');
+  const cont = $('ssCalcContainer');
+  if (rear) rear.oninput = (e) => { state.ssCalc.rear = Number(e.target.value) | 0; refreshSsCalcUi(); };
+  if (side) side.oninput = (e) => { state.ssCalc.side = Number(e.target.value) | 0; refreshSsCalcUi(); };
+  if (tgt) tgt.oninput = (e) => { state.ssCalc.target = Number(e.target.value) | 0; refreshSsCalcUi(); };
+  if (cont) cont.onchange = (e) => { state.ssCalc.container = e.target.value; refreshSsCalcUi(); };
+  if ($('ssCalcModeGroup')) {
+    const btns = $('ssCalcModeGroup').querySelectorAll('button');
+    for (const btn of btns) {
+      btn.onclick = () => {
+        state.ssCalc.mode = btn.dataset.mode === 'subtract' ? 'subtract' : 'compare';
+        setPressed(btns, (b) => b === btn);
+        refreshSsCalcUi();
+      };
+    }
+  }
+  if ($('ssCalcStackGroup')) {
+    const btns = $('ssCalcStackGroup').querySelectorAll('button');
+    for (const btn of btns) {
+      btn.onclick = () => {
+        state.ssCalc.stackSize = Number(btn.dataset.stack) || 64;
+        setPressed(btns, (b) => b === btn);
+        refreshSsCalcUi();
+      };
+    }
+  }
+  if ($('btnSsCalcApply')) {
+    $('btnSsCalcApply').onclick = guard(() => {
+      autoFillSelectedContainerForSS(state.ssCalc.target, state.ssCalc.stackSize);
+    });
+  }
+  refreshSsCalcUi();
+}
+
+// --- A/B Engineering Compare Drawer ---
+function computeCircuitEngineeringMetrics(circ) {
+  const blocks = (circ?.blocks || []).filter((b) => b?.pos && b.type !== 'air');
+  if (!blocks.length) {
+    return { w: 0, h: 0, l: 0, volume: 0, totalBlocks: 0, uniqueTypes: 0, drcWarnings: 0, version: circ?.version || state.version };
+  }
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  const types = new Set();
+  let drcWarnings = 0;
+  const byPos = new Map();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    const [x, y, z] = b.pos;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    types.add(b.kind || b.type);
+    byPos.set(posStr(b.pos), b);
+  }
+  // Lightweight structural DRC check (floating dust/repeaters/comparators/torches without support)
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.type === 'dust' || b.type === 'repeater' || b.type === 'comparator') {
+      const below = byPos.get(posStr([b.pos[0], b.pos[1] - 1, b.pos[2]]));
+      if (!below) drcWarnings++;
+    }
+  }
+  if (state.engine && blocks.length <= 2500) {
+    try {
+      const rep = state.engine.call('analyze_world_logic', { circuit: circ, version: circ.version || state.version });
+      if (Array.isArray(rep?.warnings)) drcWarnings += rep.warnings.length;
+    } catch {}
+  }
+  const w = maxX - minX + 1, hDim = maxY - minY + 1, l = maxZ - minZ + 1;
+  return {
+    w, h: hDim, l,
+    volume: w * hDim * l,
+    totalBlocks: blocks.length,
+    uniqueTypes: types.size,
+    drcWarnings,
+    version: VERSION_LABELS[circ?.version || state.version] || (circ?.version || state.version),
+  };
+}
+
+function renderAbCompareGrid() {
+  const grid = $('abCompareGrid');
+  const toggleBtn = $('btnAbToggle3d');
+  if (toggleBtn) toggleBtn.setAttribute('aria-pressed', String(!!state.abCompare.overlayVisible));
+  if (!grid) return;
+  const { circuitA, circuitB, labelA, labelB } = state.abCompare;
+  if (!circuitA || !circuitB) {
+    grid.hidden = true;
+    grid.replaceChildren();
+    return;
+  }
+  const mA = computeCircuitEngineeringMetrics(circuitA);
+  const mB = computeCircuitEngineeringMetrics(circuitB);
+  const fmtDelta = (d, lowerBetter = true) => {
+    if (d === 0) return h('td', { class: 'mono ab-delta-zero' }, '0');
+    const sign = d > 0 ? `+${d}` : String(d);
+    const good = lowerBetter ? d < 0 : d > 0;
+    return h('td', { class: `mono ${good ? 'ab-delta-pos' : 'ab-delta-neg'}` }, sign);
+  };
+  const table = h('table', { class: 'ab-table' },
+    h('thead', {}, h('tr', {},
+      h('th', {}, 'Metric'),
+      h('th', { title: labelA }, 'A'),
+      h('th', { title: labelB }, 'B'),
+      h('th', {}, 'Delta'))),
+    h('tbody', {},
+      h('tr', {},
+        h('td', {}, 'Volume'),
+        h('td', { class: 'mono' }, `${mA.volume} (${mA.w}x${mA.h}x${mA.l})`),
+        h('td', { class: 'mono' }, `${mB.volume} (${mB.w}x${mB.h}x${mB.l})`),
+        fmtDelta(mB.volume - mA.volume, true)),
+      h('tr', {},
+        h('td', {}, 'BOM Blocks'),
+        h('td', { class: 'mono' }, `${mA.totalBlocks} (${mA.uniqueTypes}t)`),
+        h('td', { class: 'mono' }, `${mB.totalBlocks} (${mB.uniqueTypes}t)`),
+        fmtDelta(mB.totalBlocks - mA.totalBlocks, true)),
+      h('tr', {},
+        h('td', {}, 'DRC Issues'),
+        h('td', { class: 'mono' }, String(mA.drcWarnings)),
+        h('td', { class: 'mono' }, String(mB.drcWarnings)),
+        fmtDelta(mB.drcWarnings - mA.drcWarnings, true)),
+      h('tr', {},
+        h('td', {}, 'Version'),
+        h('td', { class: 'mono' }, mA.version.replace(/^Java /, 'J')),
+        h('td', { class: 'mono' }, mB.version.replace(/^Java /, 'J')),
+        h('td', { class: 'mono ab-delta-zero' }, mA.version === mB.version ? 'Same' : 'Diff'))));
+  grid.replaceChildren(table);
+  grid.hidden = false;
+}
+
+function swapAbCompare() {
+  const ab = state.abCompare;
+  if (!ab.circuitA || !ab.circuitB) return toast('Snapshot Build A or compare a file first.');
+  const tmpA = ab.circuitA;
+  const tmpLbl = ab.labelA;
+  ab.circuitA = ab.circuitB;
+  ab.labelA = ab.labelB;
+  ab.circuitB = tmpA;
+  ab.labelB = tmpLbl;
+  applySchematicDiff(ab.circuitA, ab.circuitB, `${ab.labelA} -> ${ab.labelB}`);
+  toast('Swapped A/B compare baseline');
+}
+
+function toggleAbDiff3d() {
+  state.abCompare.overlayVisible = !state.abCompare.overlayVisible;
+  if (state.abCompare.overlayVisible && state.schematicDiff) {
+    state.renderer?.setSchematicDiffOverlay(state.schematicDiff);
+  } else {
+    state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
+  }
+  renderAbCompareGrid();
+  toast(state.abCompare.overlayVisible ? '3D Diff overlay visible' : '3D Diff overlay hidden');
 }
 
 boot();

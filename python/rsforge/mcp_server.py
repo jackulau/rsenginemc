@@ -19,6 +19,8 @@ import collections
 import copy
 import difflib
 import errno
+import fnmatch
+import glob as _glob
 import io
 import itertools
 import json
@@ -30,6 +32,7 @@ import threading
 import time
 import traceback
 import uuid
+import xml.etree.ElementTree as _ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -54,13 +57,14 @@ from .dsl import (
     tile_circuit,
     transform_circuit_dict,
 )
-from .export import decode_studio_url, export_mcfunction, export_sponge_schem, studio_url
+from .export import decode_studio_url, export_html_report, export_mcfunction, export_sponge_schem, studio_url
 from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_mcstructure, save_structure_nbt
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
     render_contact_sheet_svg,
     render_diff_svg,
+    render_html_report,
     render_html_viewer,
     render_isometric_svg,
     render_six_view_svg,
@@ -855,6 +859,26 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["wiring", "schematic", "eda", "2d", "diagram", "svg", "wires", "symbols"],
         "example": "rs.viz.wiring_schematic('xor', gt=6, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], attach=True)",
     },
+    {
+        "name": "viz.html_report",
+        "namespace": "viz",
+        "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG, 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Copy CSV, Timing Waveform SVG, and 12-Version Compatibility & DRC/Lint Matrix.",
+        "signature": "rs.viz.html_report(circuit, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, output_path=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "version": "Target Minecraft version profile (default 'java_1_21_4').",
+            "spec": "Optional formal Boolean/analog spec verified across selected versions.",
+            "ticks": "Game ticks for waveform & cross-version behavioral diff (default 20).",
+            "actions": "Optional timed timeline actions.",
+            "versions": "'all' (12 versions), 'core' (java_1_21_4/java_26_1/bedrock_1_21), 'none', or list/comma-str.",
+            "include_world_logic": "Include light/mob-spawning & Beacon/Conduit summary (default False).",
+            "title": "Optional custom report title.",
+            "output_path": "Optional destination .html file path.",
+        },
+        "returns": "Dict with circuit, version, title, html_bytes, saved_to, html (omitted only if include_html=False).",
+        "tags": ["html", "report", "datasheet", "cad", "offline", "print", "bom", "six_view", "wiring", "waveform", "matrix"],
+        "example": "rs.viz.html_report('xor', spec='Y = A ^ B', versions='all', output_path='out/xor_report.html')",
+    },
     # verify
     {
         "name": "verify.truth_table",
@@ -1003,6 +1027,26 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with total, passed, failed, pass_rate, failing_seeds, results.",
         "tags": ["rng", "seed", "sweep", "flakiness", "determinism", "trials", "parallel"],
         "example": "rs.trials.sweep_seeds(c, {'name': 'farm', 'total_ticks': 40, 'actions': [], 'assertions': [{'type': 'no_item_loss'}]}, range(1, 17))",
+    },
+    {
+        "name": "trials.batch_files",
+        "namespace": "trials",
+        "summary": "Batch CI test runner across a directory, glob, or list of schematic/circuit files (.litematic, .schem, .schematic, .mcstructure, .nbt, .mcfunction, .json) running DRC/lint, inline/sidecar specs & trials, and optional cross-version verification.",
+        "signature": "rs.trials.batch_files(paths_or_dir, pattern='*', recursive=True, version='java_1_21_4', run_lint=True, cross_version=False, trials_suffix='.trials.json', max_threads=8, fail_fast=False) -> dict",
+        "params": {
+            "paths_or_dir": "Directory path, file path, glob string, or sequence of paths.",
+            "pattern": "Filename glob filter when scanning directories (default '*').",
+            "recursive": "Recurse into subdirectories (default True).",
+            "version": "Default target Minecraft version profile (default 'java_1_21_4').",
+            "run_lint": "Run DRC/lint check on every file (default True).",
+            "cross_version": "Run cross-version verification/behavioral diff (default False).",
+            "trials_suffix": "Sidecar trials filename suffix (default '.trials.json').",
+            "max_threads": "Parallel worker thread cap per trial run (default 8).",
+            "fail_fast": "Stop immediately after the first failing file (default False).",
+        },
+        "returns": "CI report dict with passed, total, passed_count, failed_count, skipped_count, elapsed_ms, results, summary.",
+        "tags": ["batch", "ci", "directory", "junit", "schematics", "trials", "lint", "regression"],
+        "example": "rs.trials.batch_files('builds/', pattern='*.litematic', run_lint=True)",
     },
     {
         "name": "verify.fsm",
@@ -1331,6 +1375,94 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["time_travel", "cleanup"],
         "example": "rs.timeline.close(tid)",
     },
+    {
+        "name": "timeline.strike_lightning",
+        "namespace": "timeline",
+        "summary": "Strike lightning at integer voxel `pos` on an open timeline (redirects to lightning rods, charges creepers, de-oxidizes copper, transforms villagers/pigs/mooshrooms).",
+        "signature": "rs.timeline.strike_lightning(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "3-tuple/list integer [x, y, z] strike coordinate."},
+        "returns": "Updated TimelineState snapshot.",
+        "tags": ["lightning", "storm", "lightning_rod", "copper", "creeper", "timeline"],
+        "example": "rs.timeline.strike_lightning(tid, [5, 3, 2])",
+    },
+    {
+        "name": "timeline.give_allay_item",
+        "namespace": "timeline",
+        "summary": "Give (or clear with item=None) an Allay's held filter item on an open timeline.",
+        "signature": "rs.timeline.give_allay_item(timeline_id: int, entity_id: int, item: Optional[str] = None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the target Allay.",
+            "item": "Minecraft item ID string (e.g. 'diamond') or None to clear held item.",
+        },
+        "returns": "Dict with ok: bool and updated TimelineState under state.",
+        "tags": ["allay", "sorter", "nonstackable", "item", "entity", "timeline"],
+        "example": "rs.timeline.give_allay_item(tid, 1, 'iron_sword')",
+    },
+    {
+        "name": "timeline.detonate_creeper",
+        "namespace": "timeline",
+        "summary": "Detonate a Creeper entity (normal or charged) on an open timeline.",
+        "signature": "rs.timeline.detonate_creeper(timeline_id: int, entity_id: int) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "entity_id": "Entity ID of the target Creeper."},
+        "returns": "Dict with ok: bool and updated TimelineState under state.",
+        "tags": ["creeper", "explosion", "charged", "mob_head", "entity", "timeline"],
+        "example": "rs.timeline.detonate_creeper(tid, 1)",
+    },
+    {
+        "name": "timeline.interact_redstone_ore",
+        "namespace": "timeline",
+        "summary": "Interact with / step on Redstone Ore or Deepslate Redstone Ore at `pos`, lighting it and firing neighbor/observer updates.",
+        "signature": "rs.timeline.interact_redstone_ore(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "3-tuple/list integer [x, y, z] ore coordinate."},
+        "returns": "Dict with ok: bool and updated TimelineState under state.",
+        "tags": ["redstone_ore", "bud", "observer", "interact", "timeline"],
+        "example": "rs.timeline.interact_redstone_ore(tid, [2, 1, 2])",
+    },
+    {
+        "name": "timeline.interact_bed",
+        "namespace": "timeline",
+        "summary": "Interact with a Bed at `pos` on an open timeline (triggers Nether/End bed explosion or Overworld sleep/respawn interaction).",
+        "signature": "rs.timeline.interact_bed(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "3-tuple/list integer [x, y, z] bed coordinate."},
+        "returns": "Dict with interaction outcome and updated TimelineState.",
+        "tags": ["bed", "explosion", "nether", "end", "interact", "timeline"],
+        "example": "rs.timeline.interact_bed(tid, [2, 1, 2])",
+    },
+    {
+        "name": "timeline.interact_respawn_anchor",
+        "namespace": "timeline",
+        "summary": "Interact with a Respawn Anchor at `pos` on an open timeline (charges glowstone or detonates in Overworld/End).",
+        "signature": "rs.timeline.interact_respawn_anchor(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "3-tuple/list integer [x, y, z] anchor coordinate."},
+        "returns": "Dict with interaction outcome and updated TimelineState.",
+        "tags": ["respawn_anchor", "glowstone", "comparator", "explosion", "interact", "timeline"],
+        "example": "rs.timeline.interact_respawn_anchor(tid, [2, 1, 2])",
+    },
+    {
+        "name": "timeline.interact_dragon_egg",
+        "namespace": "timeline",
+        "summary": "Interact with a Dragon Egg at `pos` on an open timeline (teleports deterministically and triggers neighbor/observer updates).",
+        "signature": "rs.timeline.interact_dragon_egg(timeline_id: int, pos: Sequence[int]) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "3-tuple/list integer [x, y, z] dragon egg coordinate."},
+        "returns": "Dict with interaction outcome and updated TimelineState.",
+        "tags": ["dragon_egg", "teleport", "rng", "observer", "interact", "timeline"],
+        "example": "rs.timeline.interact_dragon_egg(tid, [2, 1, 2])",
+    },
+    {
+        "name": "timeline.set_boat_input",
+        "namespace": "timeline",
+        "summary": "Apply 2D steering thrust `[forward, strafe]` to a Boat or Chest Boat entity on an open timeline (ice highways, water elevators).",
+        "signature": "rs.timeline.set_boat_input(timeline_id: int, entity_id: int, thrust: Sequence[float]) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the Boat / Chest Boat.",
+            "thrust": "2-tuple/list of floats [tx, tz] steering thrust.",
+        },
+        "returns": "Dict with outcome and updated TimelineState.",
+        "tags": ["boat", "ice_highway", "blue_ice", "physics", "steering", "timeline"],
+        "example": "rs.timeline.set_boat_input(tid, 1, [1.0, 0.0])",
+    },
     # jit
     {
         "name": "jit.benchmark",
@@ -1445,19 +1577,39 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT + optional compress_fill), interactive .html, vector .svg, or .json.",
+        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT + optional compress_fill), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
         "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
-            "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'svg'|'json'.",
+            "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'report'|'html_report'|'svg'|'json'.",
             "output_path": "Destination path.",
             "version": "Optional Sponge schematic version (2 or 3) when fmt='schem'.",
             "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction (default True).",
             "compress_fill": "Merge identical NBT-free structural blocks into 3D fill commands in .mcfunction (default False).",
         },
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "schem_v3", "html", "svg"],
+        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "schem_v3", "html", "report", "svg"],
         "example": "rs.io.export('proofed', 'schem_v3', 'out/proofed.schem')",
+    },
+    {
+        "name": "io.export_html_report",
+        "namespace": "io",
+        "summary": "Write a standalone self-contained offline flat-CAD HTML engineering report (6-view blueprint, 2D wiring schematic, BOM, timing waveform, 12-version compatibility & DRC matrix) to disk.",
+        "signature": "rs.io.export_html_report(circuit, output_path: str, *, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "output_path": "Destination .html file path.",
+            "version": "Target Minecraft version profile (default 'java_1_21_4').",
+            "spec": "Optional Boolean/analog formal spec.",
+            "ticks": "Game ticks for waveform & cross-version diff (default 20).",
+            "actions": "Optional timed timeline actions.",
+            "versions": "'all' | 'core' | 'none' | list of version profiles.",
+            "include_world_logic": "Include world-logic light/spawning & Beacon/Conduit summary.",
+            "title": "Optional custom report title.",
+        },
+        "returns": "Dict with exported, format ('html_report'), bytes, circuit, version.",
+        "tags": ["export", "html", "report", "datasheet", "cad", "offline", "print"],
+        "example": "rs.io.export_html_report('xor', 'out/xor_report.html', spec='Y = A ^ B', versions='all')",
     },
     {
         "name": "io.render_svg",
@@ -2335,7 +2487,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "html", "svg", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "html", "report", "html_report", "svg", "json"]},
                 "output_path": {"type": "string"},
                 "version": {"type": "integer", "enum": [2, 3]},
                 "include_nbt": {"type": "boolean", "default": True},
@@ -4996,6 +5148,47 @@ class _RsVizNs:
 
     render_wiring_schematic_svg = wiring_schematic
 
+    def html_report(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        spec: Optional[str] = None,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        versions: Any = "all",
+        include_world_logic: bool = False,
+        title: Optional[str] = None,
+        output_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Generate a standalone self-contained offline flat-CAD HTML engineering report."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
+        html_text = render_html_report(
+            c,
+            engine=self._srv.engine,
+            version=eff_ver,
+            spec=spec,
+            ticks=int(ticks),
+            actions=actions,
+            versions=versions,
+            include_world_logic=bool(include_world_logic),
+            title=title,
+        )
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(html_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        return {
+            "circuit": str(c.get("name") or "circuit"),
+            "version": eff_ver,
+            "title": str(title or c.get("name") or "RSEngineMC Circuit"),
+            "html_bytes": len(html_text.encode("utf-8")),
+            "saved_to": saved_to,
+            "html": html_text,
+        }
+
 
 class _RsVerifyNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -5525,9 +5718,420 @@ class _RsVerifyNs:
         }
 
 
+_BATCH_SUPPORTED_EXTS = frozenset(
+    {".litematic", ".schem", ".schematic", ".mcstructure", ".nbt", ".mcfunction", ".json"}
+)
+
+
+def _discover_batch_files(
+    paths_or_dir: Any,
+    *,
+    pattern: str = "*",
+    recursive: bool = True,
+    trials_suffix: str = ".trials.json",
+) -> List[Path]:
+    """Discover supported schematic & circuit files, excluding sidecar `.trials.json` and `.spec.json` files."""
+    if isinstance(paths_or_dir, (str, Path)):
+        raw_items: List[Any] = [paths_or_dir]
+    elif isinstance(paths_or_dir, Iterable):
+        raw_items = list(paths_or_dir)
+    else:
+        raise TypeError(f"Expected path, directory, glob string, or sequence of paths; got {type(paths_or_dir).__name__}")
+
+    tsuf_low = str(trials_suffix or ".trials.json").lower()
+
+    def _is_circuit_candidate(p: Path) -> bool:
+        if not p.is_file():
+            return False
+        name_low = p.name.lower()
+        if tsuf_low and name_low.endswith(tsuf_low):
+            return False
+        if name_low.endswith(".spec.json"):
+            return False
+        return p.suffix.lower() in _BATCH_SUPPORTED_EXTS
+
+    discovered: List[Path] = []
+    seen: set = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen and _is_circuit_candidate(p):
+            seen.add(rp)
+            discovered.append(p)
+
+    pat = str(pattern or "*")
+    for item in raw_items:
+        s = str(item)
+        p = Path(s)
+        if any(ch in s for ch in ("*", "?", "[")) and not p.exists():
+            for match_s in sorted(_glob.glob(s, recursive=bool(recursive))):
+                mp = Path(match_s)
+                if mp.is_file():
+                    _add(mp)
+        elif p.is_file():
+            _add(p)
+        elif p.is_dir():
+            it = p.rglob("*") if recursive else p.glob("*")
+            for cand in sorted(it):
+                if cand.is_file() and fnmatch.fnmatch(cand.name, pat):
+                    _add(cand)
+        else:
+            raise FileNotFoundError(f"Batch test path not found: {item}")
+
+    discovered.sort(key=lambda x: str(x.resolve()).lower())
+    return discovered
+
+
+def _load_sidecar_test_config(fpath: Path, trials_suffix: str) -> Dict[str, Any]:
+    """Load optional sidecar `<stem>.trials.json` / `<stem>.spec.json` metadata alongside a schematic."""
+    out: Dict[str, Any] = {}
+    tsuf = str(trials_suffix or ".trials.json")
+    candidates_trials = [
+        fpath.with_name(fpath.stem + tsuf),
+        fpath.with_name(fpath.name + tsuf),
+    ]
+    for tp in candidates_trials:
+        if tp.exists() and tp.is_file():
+            raw = json.loads(tp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                out["trials"] = raw
+            elif isinstance(raw, dict):
+                if isinstance(raw.get("trials"), list):
+                    out["trials"] = raw["trials"]
+                if isinstance(raw.get("spec"), str) and raw["spec"].strip():
+                    out["spec"] = raw["spec"].strip()
+                if raw.get("version"):
+                    out["version"] = str(raw["version"])
+                if raw.get("settle_ticks") is not None:
+                    out["settle_ticks"] = int(raw["settle_ticks"])
+                if isinstance(raw.get("versions"), list):
+                    out["versions"] = [str(v) for v in raw["versions"]]
+                if raw.get("ticks") is not None:
+                    out["ticks"] = int(raw["ticks"])
+                if isinstance(raw.get("actions"), list):
+                    out["actions"] = raw["actions"]
+            out["trials_file"] = str(tp)
+            break
+
+    candidates_spec = [
+        fpath.with_name(fpath.stem + ".spec.json"),
+        fpath.with_name(fpath.name + ".spec.json"),
+    ]
+    for sp in candidates_spec:
+        if sp.exists() and sp.is_file():
+            raw_s = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(raw_s, dict):
+                if isinstance(raw_s.get("spec"), str) and raw_s["spec"].strip() and "spec" not in out:
+                    out["spec"] = raw_s["spec"].strip()
+                if isinstance(raw_s.get("trials"), list) and "trials" not in out:
+                    out["trials"] = raw_s["trials"]
+                if raw_s.get("version") and "version" not in out:
+                    out["version"] = str(raw_s["version"])
+                if raw_s.get("settle_ticks") is not None and "settle_ticks" not in out:
+                    out["settle_ticks"] = int(raw_s["settle_ticks"])
+                if isinstance(raw_s.get("versions"), list) and "versions" not in out:
+                    out["versions"] = [str(v) for v in raw_s["versions"]]
+                if raw_s.get("ticks") is not None and "ticks" not in out:
+                    out["ticks"] = int(raw_s["ticks"])
+                if isinstance(raw_s.get("actions"), list) and "actions" not in out:
+                    out["actions"] = raw_s["actions"]
+            elif isinstance(raw_s, str) and raw_s.strip() and "spec" not in out:
+                out["spec"] = raw_s.strip()
+            out["spec_file"] = str(sp)
+            break
+    return out
+
+
+def format_batch_junit_xml(report: Dict[str, Any]) -> str:
+    """Serialize a `batch_test_files` CI report dict to JUnit XML using stdlib `xml.etree.ElementTree`."""
+    results = list(report.get("results") or [])
+    total = int(report.get("total", len(results)))
+    failures = int(report.get("failed_count", sum(1 for r in results if not r.get("passed"))))
+    total_s = float(report.get("elapsed_ms", 0.0)) / 1000.0
+
+    root = _ET.Element(
+        "testsuites",
+        {
+            "name": "rsforge-batch-ci",
+            "tests": str(total),
+            "failures": str(failures),
+            "time": f"{total_s:.4f}",
+        },
+    )
+    suite = _ET.SubElement(
+        root,
+        "testsuite",
+        {
+            "name": "rsforge.batch",
+            "tests": str(total),
+            "failures": str(failures),
+            "time": f"{total_s:.4f}",
+        },
+    )
+    for r in results:
+        tc = _ET.SubElement(
+            suite,
+            "testcase",
+            {
+                "classname": "rsforge.batch",
+                "name": str(r.get("name") or r.get("file") or "unnamed"),
+                "time": f"{float(r.get('elapsed_ms', 0.0)) / 1000.0:.4f}",
+            },
+        )
+        if not r.get("passed"):
+            fail_msgs = [str(m) for m in (r.get("failures") or [])]
+            msg = fail_msgs[0] if fail_msgs else "Verification failed"
+            f_el = _ET.SubElement(tc, "failure", {"message": msg})
+            f_el.text = "\n".join(fail_msgs) if fail_msgs else msg
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + _ET.tostring(root, encoding="unicode")
+
+
+def batch_test_files(
+    paths_or_dir: Any,
+    *,
+    engine: Optional[RedstoneEngine] = None,
+    pattern: str = "*",
+    recursive: bool = True,
+    version: str = "java_1_21_4",
+    run_lint: bool = True,
+    cross_version: bool = False,
+    trials_suffix: str = ".trials.json",
+    max_threads: int = 8,
+    fail_fast: bool = False,
+) -> Dict[str, Any]:
+    """Discover and CI-test schematics/circuits across a directory, glob, or path list.
+
+    Loads each file via `load_any_schematic`, runs DRC/portability lint (when `run_lint=True`),
+    runs inline or sidecar (`<stem>.trials.json`, `<stem>.spec.json`) specs & parallel trials,
+    and optionally runs cross-version verification or behavioral diff.
+    """
+    t0 = time.perf_counter()
+    eff_default_ver = str(_validate_version_id(version) or "java_1_21_4")
+    files = _discover_batch_files(
+        paths_or_dir,
+        pattern=pattern,
+        recursive=recursive,
+        trials_suffix=trials_suffix,
+    )
+
+    results: List[Dict[str, Any]] = []
+    passed_count = 0
+    failed_count = 0
+    skipped_count = 0
+    stopped_early = False
+
+    srv = RedstoneMcpServer(mode="code", engine=engine)
+    try:
+        for fpath in files:
+            ft0 = time.perf_counter()
+            file_failures: List[str] = []
+            file_warnings: List[str] = []
+            checks: Dict[str, Any] = {}
+            circuit_name = fpath.stem
+            block_count = 0
+            file_ver = eff_default_ver
+
+            try:
+                circuit = load_any_schematic(fpath)
+                if not isinstance(circuit, dict) or not isinstance(circuit.get("blocks"), list):
+                    raise ValueError(f"Loaded object from {fpath.name} is not a valid circuit dict with 'blocks' list.")
+                circuit_name = str(circuit.get("name") or fpath.stem)
+                block_count = len(circuit.get("blocks") or [])
+                sidecar = _load_sidecar_test_config(fpath, trials_suffix)
+                file_ver = str(_validate_version_id(sidecar.get("version") or eff_default_ver) or eff_default_ver)
+
+                # 1. DRC / Portability lint
+                if run_lint:
+                    lint_rep = srv._rs_api.circuit.lint(circuit, version=file_ver)
+                    checks["lint"] = {
+                        "valid": bool(lint_rep.get("valid", True)),
+                        "error_count": int(lint_rep.get("error_count", 0)),
+                        "warning_count": int(lint_rep.get("warning_count", 0)),
+                        "portability_warning_count": int(lint_rep.get("portability_warning_count", 0)),
+                        "summary": str(lint_rep.get("summary") or ""),
+                    }
+                    if not lint_rep.get("valid", True):
+                        errs = lint_rep.get("errors") or []
+                        msg = errs[0].get("message") if errs and isinstance(errs[0], dict) else lint_rep.get("summary", "DRC lint failed")
+                        file_failures.append(f"lint: {msg}")
+                    for w in lint_rep.get("warnings") or []:
+                        if isinstance(w, dict) and w.get("message"):
+                            file_warnings.append(str(w["message"]))
+
+                # 2. Inline or sidecar spec
+                spec_str = sidecar.get("spec")
+                if not spec_str and isinstance(circuit.get("spec"), str) and circuit["spec"].strip():
+                    spec_str = circuit["spec"].strip()
+                settle_ticks = sidecar.get("settle_ticks", circuit.get("settle_ticks"))
+                cv_versions = sidecar.get("versions")
+
+                if spec_str:
+                    if cross_version:
+                        cv_rep = srv.engine.verify_cross_version(
+                            circuit,
+                            spec=spec_str,
+                            versions=cv_versions,
+                            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
+                            require_drc=bool(run_lint),
+                        )
+                        checks["cross_version"] = {
+                            "spec": spec_str,
+                            "all_verified": bool(cv_rep.get("all_verified")),
+                            "entries": len(cv_rep.get("entries") or []),
+                        }
+                        if not cv_rep.get("all_verified"):
+                            bad = [e["version"] for e in (cv_rep.get("entries") or []) if not e.get("verified")]
+                            file_failures.append(f"cross_version spec '{spec_str}' failed on: {', '.join(bad)}")
+                    else:
+                        tt_rep = srv.engine.verify_truth_table(
+                            circuit,
+                            spec=spec_str,
+                            settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
+                            require_drc=bool(run_lint),
+                            version=file_ver,
+                        )
+                        checks["spec"] = {
+                            "spec": spec_str,
+                            "verified": bool(tt_rep.get("verified")),
+                            "accuracy": tt_rep.get("accuracy"),
+                            "worst_latency_gt": tt_rep.get("worst_latency_gt"),
+                        }
+                        if not tt_rep.get("verified"):
+                            file_failures.append(f"spec '{spec_str}' failed: {tt_rep.get('counterexamples') or 'mismatch'}")
+
+                # 3. Inline or sidecar parallel trials
+                trials_list = sidecar.get("trials")
+                if not trials_list and isinstance(circuit.get("trials"), list):
+                    trials_list = circuit["trials"]
+                if trials_list:
+                    tr_rep = srv.engine.run_trials(
+                        circuit,
+                        trials=trials_list,
+                        version=file_ver,
+                        max_threads=int(max_threads),
+                    )
+                    checks["trials"] = {
+                        "total": int(tr_rep.get("total", len(trials_list))),
+                        "passed": int(tr_rep.get("passed", 0)),
+                        "failed": int(tr_rep.get("failed", 0)),
+                    }
+                    if int(tr_rep.get("failed", 0)) > 0:
+                        failed_names = [
+                            str(o.get("name") or "trial")
+                            for o in (tr_rep.get("outcomes") or [])
+                            if isinstance(o, dict) and not o.get("passed")
+                        ]
+                        file_failures.append(
+                            f"trials failed ({tr_rep.get('failed')}/{tr_rep.get('total')}): {', '.join(failed_names)}"
+                        )
+
+                # 4. Spec-free cross-version behavioral diff when cross_version=True and no spec given
+                if cross_version and not spec_str:
+                    diff_vers = cv_versions or ["java_1_21_4", "java_26_1", "bedrock_1_21"]
+                    dv_rep = srv._rs_api.verify.diff_versions(
+                        circuit,
+                        versions=diff_vers,
+                        ticks=int(sidecar.get("ticks", 20)),
+                        actions=sidecar.get("actions"),
+                    )
+                    checks["cross_version_diff"] = {
+                        "baseline": dv_rep.get("baseline"),
+                        "versions": dv_rep.get("versions"),
+                        "all_identical": bool(dv_rep.get("all_identical")),
+                        "summary": str(dv_rep.get("summary") or ""),
+                    }
+                    if not dv_rep.get("all_identical"):
+                        div_v = [
+                            f"{d['version']}@GT{d['first_diff_gt']}"
+                            for d in (dv_rep.get("diffs") or [])
+                            if not d.get("identical")
+                        ]
+                        file_failures.append(f"cross_version behavioral diff: {', '.join(div_v)}")
+
+            except Exception as exc:
+                file_failures.append(f"error: {exc}")
+
+            file_passed = len(file_failures) == 0
+            if file_passed:
+                passed_count += 1
+            else:
+                failed_count += 1
+
+            f_ms = (time.perf_counter() - ft0) * 1000.0
+            results.append(
+                {
+                    "file": str(fpath.resolve()),
+                    "name": fpath.name,
+                    "circuit_name": circuit_name,
+                    "format": fpath.suffix.lstrip(".").lower(),
+                    "version": file_ver,
+                    "passed": file_passed,
+                    "elapsed_ms": round(f_ms, 2),
+                    "block_count": block_count,
+                    "checks": checks,
+                    "failures": file_failures,
+                    "warnings": file_warnings,
+                }
+            )
+            if fail_fast and not file_passed:
+                stopped_early = True
+                skipped_count = max(0, len(files) - len(results))
+                break
+    finally:
+        srv.close()
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    all_passed = (failed_count == 0)
+    return {
+        "passed": all_passed,
+        "total": len(results),
+        "discovered": len(files),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "skipped_count": skipped_count,
+        "version": eff_default_ver,
+        "run_lint": bool(run_lint),
+        "cross_version": bool(cross_version),
+        "stopped_early": stopped_early,
+        "elapsed_ms": round(total_ms, 2),
+        "results": results,
+        "summary": (
+            f"Batch CI: {passed_count}/{len(results)} passed ({failed_count} failed"
+            + (f", {skipped_count} skipped" if skipped_count else "")
+            + f") in {total_ms:.1f} ms"
+        ),
+    }
+
+
 class _RsTrialsNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
+
+    def batch_files(
+        self,
+        paths_or_dir: Any,
+        pattern: str = "*",
+        recursive: bool = True,
+        version: str = "java_1_21_4",
+        run_lint: bool = True,
+        cross_version: bool = False,
+        trials_suffix: str = ".trials.json",
+        max_threads: int = 8,
+        fail_fast: bool = False,
+    ) -> Dict[str, Any]:
+        """Run batch schematic/circuit CI tests over a directory, glob, or file list."""
+        return batch_test_files(
+            paths_or_dir,
+            engine=self._srv.engine,
+            pattern=pattern,
+            recursive=bool(recursive),
+            version=version,
+            run_lint=bool(run_lint),
+            cross_version=bool(cross_version),
+            trials_suffix=trials_suffix,
+            max_threads=int(max_threads),
+            fail_fast=bool(fail_fast),
+        )
 
     def run(
         self,
@@ -6054,6 +6658,30 @@ class _RsTimelineNs:
         self._srv._untrack_handle("timeline", int(timeline_id))
         return self._srv.engine.timeline_close(int(timeline_id))
 
+    def strike_lightning(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_strike_lightning(int(timeline_id), pos)
+
+    def give_allay_item(self, timeline_id: int, entity_id: int, item: Optional[str] = None) -> Dict[str, Any]:
+        return self._srv.engine.timeline_give_allay_item(int(timeline_id), int(entity_id), item=item)
+
+    def detonate_creeper(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_detonate_creeper(int(timeline_id), int(entity_id))
+
+    def interact_redstone_ore(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_redstone_ore(int(timeline_id), pos)
+
+    def interact_bed(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_bed(int(timeline_id), pos)
+
+    def interact_respawn_anchor(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_respawn_anchor(int(timeline_id), pos)
+
+    def interact_dragon_egg(self, timeline_id: int, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_dragon_egg(int(timeline_id), pos)
+
+    def set_boat_input(self, timeline_id: int, entity_id: int, thrust: Sequence[float]) -> Dict[str, Any]:
+        return self._srv.engine.timeline_set_boat_input(int(timeline_id), int(entity_id), thrust)
+
     def causal_backtrace(
         self,
         circuit: Any,
@@ -6575,6 +7203,42 @@ class _RsIoNs:
         """Decode an RSEngineMC Studio permalink back to its circuit/template payload."""
         return decode_studio_url(url)
 
+    def export_html_report(
+        self,
+        circuit: Any,
+        output_path: str,
+        *,
+        version: Optional[str] = None,
+        spec: Optional[str] = None,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        versions: Any = "all",
+        include_world_logic: bool = False,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export a standalone self-contained offline flat-CAD HTML engineering report to `output_path`."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
+        out_p = export_html_report(
+            c,
+            output_path,
+            engine=self._srv.engine,
+            version=eff_ver,
+            spec=spec,
+            ticks=int(ticks),
+            actions=actions,
+            versions=versions,
+            include_world_logic=bool(include_world_logic),
+            title=title,
+        )
+        return {
+            "exported": str(out_p.resolve()),
+            "format": "html_report",
+            "bytes": out_p.stat().st_size,
+            "circuit": str(c.get("name") or "circuit"),
+            "version": eff_ver,
+        }
+
 
 class _RsMcNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -6741,6 +7405,13 @@ class RedstoneMcpServer:
             sim = self.engine.simulate(c, ticks=16, record_frames=True)
             html_out = render_html_viewer(c, frames=sim.get("frames"))
             out.write_text(html_out, encoding="utf-8")
+        elif fmt_low in ("report", "html_report"):
+            export_html_report(
+                c,
+                out,
+                engine=self.engine,
+                version=str(c.get("version") or "java_1_21_4"),
+            )
         elif fmt_low == "svg":
             svg_text = render_isometric_svg(c)
             out.write_text(svg_text, encoding="utf-8")

@@ -365,6 +365,7 @@ pub enum GravityKind {
     ConcretePowder(u8),
     Anvil,
     PointedDripstone,
+    DragonEgg,
 }
 
 impl GravityKind {
@@ -376,6 +377,7 @@ impl GravityKind {
             GravityKind::ConcretePowder(c) => format!("{}_concrete_powder", DYE_NAMES[(c as usize) % 16]),
             GravityKind::Anvil => "anvil".into(),
             GravityKind::PointedDripstone => "pointed_dripstone".into(),
+            GravityKind::DragonEgg => "dragon_egg".into(),
         }
     }
 
@@ -389,6 +391,7 @@ impl GravityKind {
             "concrete_powder" => Some(GravityKind::ConcretePowder(0)),
             "anvil" => Some(GravityKind::Anvil),
             "pointed_dripstone" => Some(GravityKind::PointedDripstone),
+            "dragon_egg" => Some(GravityKind::DragonEgg),
             _ => {
                 for (idx, dye) in DYE_NAMES.iter().enumerate() {
                     if clean == format!("{}_concrete_powder", dye) {
@@ -403,6 +406,7 @@ impl GravityKind {
     pub const fn blast_resistance(self) -> f32 {
         match self {
             GravityKind::Anvil => 1200.0,
+            GravityKind::DragonEgg => 9.0,
             GravityKind::PointedDripstone => 1.5,
             GravityKind::Gravel => 0.6,
             _ => 0.5,
@@ -1027,6 +1031,76 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE
 }
 
+/// Zero-allocation native leaf species enum (1 byte!) for `Block::Leaves`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LeafKind {
+    Oak,
+    Spruce,
+    Birch,
+    Jungle,
+    Acacia,
+    DarkOak,
+    Mangrove,
+    Cherry,
+    Azalea,
+    FloweringAzalea,
+    PaleOak,
+}
+
+impl LeafKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oak => "oak_leaves",
+            Self::Spruce => "spruce_leaves",
+            Self::Birch => "birch_leaves",
+            Self::Jungle => "jungle_leaves",
+            Self::Acacia => "acacia_leaves",
+            Self::DarkOak => "dark_oak_leaves",
+            Self::Mangrove => "mangrove_leaves",
+            Self::Cherry => "cherry_leaves",
+            Self::Azalea => "azalea_leaves",
+            Self::FloweringAzalea => "flowering_azalea_leaves",
+            Self::PaleOak => "pale_oak_leaves",
+        }
+    }
+
+    #[inline]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "oak_leaves" => Some(Self::Oak),
+            "spruce_leaves" => Some(Self::Spruce),
+            "birch_leaves" => Some(Self::Birch),
+            "jungle_leaves" => Some(Self::Jungle),
+            "acacia_leaves" => Some(Self::Acacia),
+            "dark_oak_leaves" => Some(Self::DarkOak),
+            "mangrove_leaves" => Some(Self::Mangrove),
+            "cherry_leaves" => Some(Self::Cherry),
+            "azalea_leaves" => Some(Self::Azalea),
+            "flowering_azalea_leaves" => Some(Self::FloweringAzalea),
+            "pale_oak_leaves" => Some(Self::PaleOak),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn sapling_drop(self) -> Option<&'static str> {
+        match self {
+            Self::Oak => Some("oak_sapling"),
+            Self::Spruce => Some("spruce_sapling"),
+            Self::Birch => Some("birch_sapling"),
+            Self::Jungle => Some("jungle_sapling"),
+            Self::Acacia => Some("acacia_sapling"),
+            Self::DarkOak => Some("dark_oak_sapling"),
+            Self::Mangrove => Some("mangrove_propagule"),
+            Self::Cherry => Some("cherry_sapling"),
+            Self::Azalea => Some("azalea"),
+            Self::FloweringAzalea => Some("flowering_azalea"),
+            Self::PaleOak => Some("pale_oak_sapling"),
+        }
+    }
+}
+
 /// Zero-allocation inline storage for blocks carried inside `Block::MovingPiston` (B36).
 /// Keeps `size_of::<Block>()` unchanged while eliminating `Box::new`/`drop` heap churn on every piston stroke!
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1058,6 +1132,7 @@ pub enum MovedBlock {
     Trapdoor { open: bool },
     FenceGate { open: bool },
     DaylightDetector { inverted: bool, power: u8 },
+    Leaves { kind: LeafKind, distance: u8, persistent: bool, waterlogged: bool },
     Boxed(Box<Block>),
 }
 
@@ -1092,6 +1167,7 @@ impl MovedBlock {
             Block::Trapdoor { open } => Self::Trapdoor { open },
             Block::FenceGate { open } => Self::FenceGate { open },
             Block::DaylightDetector { inverted, power } => Self::DaylightDetector { inverted, power },
+            Block::Leaves { kind, distance, persistent, waterlogged } => Self::Leaves { kind, distance, persistent, waterlogged },
             other => Self::Boxed(Box::new(other)),
         }
     }
@@ -1126,6 +1202,7 @@ impl MovedBlock {
             Self::Trapdoor { open } => Block::Trapdoor { open },
             Self::FenceGate { open } => Block::FenceGate { open },
             Self::DaylightDetector { inverted, power } => Block::DaylightDetector { inverted, power },
+            Self::Leaves { kind, distance, persistent, waterlogged } => Block::Leaves { kind, distance, persistent, waterlogged },
             Self::Boxed(b) => *b,
         }
     }
@@ -1314,6 +1391,13 @@ pub enum Block {
         inverted: bool,
         power: u8,
     },
+    /// Zero-allocation native Leaf block (Oak/Spruce/Birch/Jungle/Acacia/DarkOak/Mangrove/Cherry/Azalea/PaleOak).
+    Leaves {
+        kind: LeafKind,
+        distance: u8,
+        persistent: bool,
+        waterlogged: bool,
+    },
     /// Universal Minecraft block preserving exact vanilla ID, blockstate properties, and physics/redstone flags.
     Custom {
         id: String,
@@ -1326,11 +1410,38 @@ impl Block {
     pub fn custom(id: impl Into<String>, props: BTreeMap<String, String>) -> Self {
         let raw = id.into();
         let clean = raw.strip_prefix("minecraft:").unwrap_or(&raw).to_ascii_lowercase();
+        if let Some(lkind) = LeafKind::from_str(&clean) {
+            if props.keys().all(|k| matches!(k.as_str(), "distance" | "persistent" | "waterlogged")) {
+                let distance = props
+                    .get("distance")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(7)
+                    .clamp(1, 7);
+                let persistent = props.get("persistent").map(String::as_str) == Some("true");
+                let waterlogged = props.get("waterlogged").map(String::as_str) == Some("true");
+                return Block::Leaves {
+                    kind: lkind,
+                    distance,
+                    persistent,
+                    waterlogged,
+                };
+            }
+        }
         let flags = classify_mc_block_flags(&clean, &props);
         Block::Custom {
             id: clean,
             props,
             flags,
+        }
+    }
+
+    #[inline]
+    pub const fn leaves(kind: LeafKind, distance: u8, persistent: bool, waterlogged: bool) -> Self {
+        Block::Leaves {
+            kind,
+            distance,
+            persistent,
+            waterlogged,
         }
     }
     pub const fn solid() -> Self {
@@ -1359,10 +1470,11 @@ impl Block {
     }
 
     pub fn is_waterlogged(&self) -> bool {
-        matches!(
-            self,
-            Block::Custom { props, .. } if props.get("waterlogged").map(String::as_str) == Some("true")
-        )
+        match self {
+            Block::Leaves { waterlogged, .. } => *waterlogged,
+            Block::Custom { props, .. } => props.get("waterlogged").map(String::as_str) == Some("true"),
+            _ => false,
+        }
     }
 
     pub fn is_water(&self) -> bool {
@@ -1395,6 +1507,7 @@ impl Block {
             | Block::TopSlab
             | Block::Rail { .. }
             | Block::SculkSensor { .. }
+            | Block::Leaves { .. }
             | Block::Container {
                 kind: ContainerKind::Chest | ContainerKind::CopperChest,
                 ..
@@ -1440,6 +1553,7 @@ impl Block {
         match self {
             Block::TopSlab => return dir != Dir::Up,
             Block::Trapdoor { open, .. } => return if *open { true } else { dir != Dir::Down },
+            Block::Leaves { .. } => return rules.version.is_bedrock(),
             Block::Custom { id, props, .. } => {
                 if (id.ends_with("_leaves") || id == "mangrove_roots") && !rules.version.is_bedrock() {
                     return false; // Java 1.19+: waterlogged leaves/mangrove roots NEVER leak water out!
@@ -2126,7 +2240,8 @@ impl Block {
             | Block::BubbleColumn { .. }
             | Block::PressurePlate { .. }
             | Block::Tripwire { .. }
-            | Block::Door { .. } => true,
+            | Block::Door { .. }
+            | Block::Leaves { .. } => true,
             Block::Custom { id, flags, .. } => {
                 (*flags & MC_FLAG_WATER_BREAK) != 0
                     || id.ends_with("_leaves")
@@ -2205,6 +2320,7 @@ impl Block {
                 "mangrove_propagule" => Some(("mangrove_propagule", 1)),
                 "azalea" => Some(("azalea", 1)),
                 "flowering_azalea" => Some(("flowering_azalea", 1)),
+                "dragon_egg" => Some(("dragon_egg", 1)),
                 _ => None,
             },
             _ => None,
@@ -2214,6 +2330,7 @@ impl Block {
     /// Corresponding sapling drop item when a leaf block is crushed by a piston (vanilla ~5% rate).
     pub fn leaf_sapling_drop(&self) -> Option<&'static str> {
         match self {
+            Block::Leaves { kind, .. } => kind.sapling_drop(),
             Block::Custom { id, .. } => match id.as_str() {
                 "oak_leaves" => Some("oak_sapling"),
                 "birch_leaves" => Some("birch_sapling"),
@@ -2233,17 +2350,14 @@ impl Block {
     /// True if this block is a natural (non-persistent) leaf block at `distance >= 7` eligible for random-tick decay.
     #[inline]
     pub fn is_decaying_leaf(&self) -> bool {
-        matches!(
-            self,
-            Block::Custom { id, props, .. }
-                if id.ends_with("_leaves")
-                    && props.get("persistent").map(String::as_str) != Some("true")
-                    && props
-                        .get("distance")
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .unwrap_or(7)
-                        >= 7
-        )
+        match self {
+            Block::Leaves { distance, persistent, .. } => !*persistent && *distance >= 7,
+            Block::Custom { id, props, .. } if id.ends_with("_leaves") => {
+                props.get("persistent").map(String::as_str) != Some("true")
+                    && props.get("distance").and_then(|s| s.parse::<u8>().ok()).unwrap_or(7) >= 7
+            }
+            _ => false,
+        }
     }
 
     /// True if this block is a vertical-column plant that breaks upward when a lower segment breaks.
@@ -2449,35 +2563,65 @@ impl Block {
     }
 
     /// Vanilla blast resistance for explosion raycasting!
-    pub const fn blast_resistance(&self) -> f32 {
+    pub fn blast_resistance(&self) -> f32 {
         match self {
             Block::Air => 0.0,
             Block::Solid { material } => material.blast_resistance(),
             Block::Obsidian => 1200.0,
             Block::Fluid { .. } | Block::BubbleColumn { .. } => 100.0, // Water/Lava absorbs blasts!
             Block::Falling { kind } => kind.blast_resistance(),
-            Block::RedstoneBlock | Block::Hopper { .. } | Block::Door { iron: true, .. } => 6.0,
+            Block::RedstoneBlock | Block::TopSlab | Block::Door { iron: true, .. } => 6.0,
+            Block::Hopper { .. } => 4.8,
+            Block::Container { kind, .. } => match kind {
+                ContainerKind::Chest | ContainerKind::Barrel | ContainerKind::Lectern => 2.5,
+                ContainerKind::ShulkerBox | ContainerKind::Cauldron | ContainerKind::Shelf => 2.0,
+                ContainerKind::Composter => 0.6,
+                ContainerKind::CopperChest => 3.0,
+                ContainerKind::Furnace | ContainerKind::Crafter => 3.5,
+            },
             Block::Dropper { .. }
             | Block::Dispenser { .. }
             | Block::Observer { .. }
-            | Block::CopperBulb { .. }
-            | Block::Container { .. } => 3.5,
+            | Block::CopperBulb { .. } => 3.5,
             Block::GlazedTerracotta => 1.4,
-            Block::Piston { .. }
-            | Block::PistonHead { .. }
-            | Block::SculkSensor { .. }
-            | Block::TopSlab => 1.5,
+            Block::SculkSensor { .. } => 1.5,
+            Block::Piston { .. } | Block::PistonHead { .. } | Block::Target { .. } | Block::PressurePlate { .. } => 0.5,
             Block::NoteBlock { .. } | Block::Trapdoor { .. } | Block::FenceGate { .. } | Block::Door { iron: false, .. } => 3.0,
-            Block::Target { .. } | Block::PressurePlate { .. } => 0.5,
             Block::Glass | Block::Glowstone | Block::Lamp { .. } => 0.3,
+            Block::Leaves { .. } => 0.2,
             Block::Slime | Block::Honey | Block::Tnt => 0.0,
-            Block::Custom { flags, .. } => {
+            Block::Custom { id, flags, .. } => {
                 if (*flags & MC_FLAG_IMMOVABLE) != 0 {
-                    1200.0
-                } else if (*flags & MC_FLAG_CONDUCTIVE) != 0 {
-                    3.0
-                } else {
-                    0.5
+                    return 1200.0;
+                }
+                match id.as_str() {
+                    "ancient_debris" | "netherite_block" | "anvil" | "chipped_anvil" | "damaged_anvil" => 1200.0,
+                    "water" | "lava" | "bubble_column" => 100.0,
+                    "end_stone" | "end_stone_bricks" | "end_stone_brick_slab" | "end_stone_brick_stairs" | "end_stone_brick_wall" | "dragon_egg" => 9.0,
+                    "stone" | "cobblestone" | "mossy_cobblestone" | "deepslate" | "cobbled_deepslate"
+                    | "smooth_stone" | "iron_block" | "gold_block" | "emerald_block" | "diamond_block"
+                    | "iron_bars" | "chain" | "iron_trapdoor" | "iron_door" | "copper_block"
+                    | "exposed_copper" | "weathered_copper" | "oxidized_copper"
+                    | "waxed_copper_block" | "waxed_exposed_copper" | "waxed_weathered_copper" | "waxed_oxidized_copper"
+                    | "bricks" | "nether_bricks" | "red_nether_bricks" | "tuff" | "tuff_bricks"
+                    | "blackstone" | "polished_blackstone" | "polished_blackstone_bricks" | "basalt" | "polished_basalt" => 6.0,
+                    "piston" | "sticky_piston" | "dirt" | "grass_block" | "sand" | "gravel" => 0.5,
+                    "slime_block" | "honey_block" | "tnt" | "redstone_wire" | "fire" | "soul_fire" => 0.0,
+                    s if s.ends_with("_bricks") || s.ends_with("_deepslate") || s.ends_with("_copper")
+                        || s.ends_with("_copper_bulb") || s.ends_with("_lightning_rod") || s == "lightning_rod"
+                        || (s.ends_with("_slab") && !s.contains("oak") && !s.contains("spruce") && !s.contains("birch") && !s.contains("jungle") && !s.contains("acacia") && !s.contains("cherry") && !s.contains("mangrove") && !s.contains("bamboo") && !s.contains("crimson") && !s.contains("warped"))
+                        || (s.ends_with("_stairs") && !s.contains("oak") && !s.contains("spruce") && !s.contains("birch") && !s.contains("jungle") && !s.contains("acacia") && !s.contains("cherry") && !s.contains("mangrove") && !s.contains("bamboo") && !s.contains("crimson") && !s.contains("warped"))
+                        || s.ends_with("_wall") => 6.0,
+                    s if s.ends_with("_leaves") => 0.2,
+                    s if s.ends_with("_wool") || s.ends_with("_bed") => 0.8,
+                    s if s.ends_with("_planks") || s.ends_with("_log") || s.ends_with("_wood") || s.ends_with("_trapdoor") || s.ends_with("_door") || s.ends_with("_fence") || s.ends_with("_slab") || s.ends_with("_stairs") => 3.0,
+                    _ => {
+                        if (*flags & MC_FLAG_CONDUCTIVE) != 0 {
+                            3.0
+                        } else {
+                            0.5
+                        }
+                    }
                 }
             }
             _ => 0.1,
@@ -2960,6 +3104,7 @@ impl Block {
                 }
             }
             Block::DaylightDetector { .. } => "daylight_detector".into(),
+            Block::Leaves { kind, .. } => kind.as_str().into(),
             Block::Custom { id, .. } => id.clone(),
         }
     }
@@ -2976,7 +3121,8 @@ impl Block {
             | Block::Door { .. }
             | Block::FenceGate { .. }
             | Block::Falling { .. }
-            | Block::Tripwire { .. } => 1,
+            | Block::Tripwire { .. }
+            | Block::Leaves { .. } => 1,
             Block::Dust { .. } | Block::Lever { .. } | Block::Button { .. } | Block::PressurePlate { .. } => 2,
             Block::Torch { .. } | Block::Target { .. } | Block::Glowstone | Block::GlazedTerracotta => 3,
             Block::Repeater { .. } | Block::Lamp { .. } | Block::Rail { .. } | Block::Dropper { .. } | Block::Tnt => 4,
@@ -3059,6 +3205,7 @@ impl Block {
             Block::Tripwire { .. } => '-',
             Block::SculkSensor { .. } => 'Q',
             Block::DaylightDetector { .. } => 'Y',
+            Block::Leaves { .. } => 'g',
             Block::Custom { flags, .. } => {
                 if (*flags & MC_FLAG_CONDUCTIVE) != 0 {
                     '#'
@@ -3539,6 +3686,8 @@ pub struct EntityMeta {
     pub stray_convert_ticks: u16,
     pub barter_timer: u16,
     pub wind_launch_y: Option<f64>,
+    /// Optional override for Wind Charge burst block radius (`0.0` = default 2.5, Breeze sets `3.0`).
+    pub wind_burst_radius: f32,
     pub armor: f32,
     pub armor_toughness: f32,
     pub fall_distance: f32,
@@ -3548,8 +3697,27 @@ pub struct EntityMeta {
     /// Vehicle / passenger riding link (Minecart / Boat passenger system!).
     pub passenger: Option<u32>,
     pub vehicle: Option<u32>,
-    /// 1.21 Infested potion effect remaining ticks (10% chance per damage event -> 1-2 Silverfish!).
+    /// 1.21 Trial Chamber potion effects remaining ticks:
+    /// - `infested_ticks`: 10% chance per damage event -> 1-2 Silverfish (Silverfish immune!)
+    /// - `oozing_ticks`: on death -> 2 medium Slimes (size=2), capped at 24 in 5x5x5 (Slime immune!)
+    /// - `weaving_ticks`: 0.5x/0.25x cobweb speed; on death -> places 2-3 cobwebs!
+    /// - `wind_charged_ticks`: on death -> 3.5-block Wind Burst (knockback + wireless redstone toggle!)
     pub infested_ticks: u16,
+    pub oozing_ticks: u16,
+    pub weaving_ticks: u16,
+    pub wind_charged_ticks: u16,
+    /// Java 26.1 Copper Golem oxidation stage (`0=unaffected..=3=oxidized`), waxed flag & timer.
+    pub copper_oxidation: u8,
+    pub copper_waxed: bool,
+    pub copper_ox_timer: u32,
+    /// Post-dismount cooldown (`20 GT` after Activator Rail eject so minecart doesn't instantly re-mount!).
+    pub dismount_cooldown: u8,
+    /// 2nd passenger slot for vanilla 2-seat Boats (Chest Boats hold 1).
+    pub passenger2: Option<u32>,
+    /// Boat rowing thrust vector `[x, z]` (`0.04 blk/GT` -> 72.7 m/s on Blue Ice, 40 m/s on Packed Ice!).
+    pub boat_thrust: [f32; 2],
+    /// Boat bubble-column shake counter (60 GT on Magma column -> sink & eject passengers!).
+    pub boat_bubble_ticks: u16,
     /// Underwater drowning / Zombie->Drowned conversion counter (600 GT total).
     pub drown_ticks: u16,
     /// Nether mob Overworld zombification counter (Piglin->ZombifiedPiglin / Hoglin, 300 GT).

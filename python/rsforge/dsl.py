@@ -404,33 +404,46 @@ def transform_circuit_dict(
             out.pop("waterlogged", None)
 
     # Entities
+    def _xform_entity_rec(ent: Dict[str, Any], enforce_crop: bool = True) -> Optional[Dict[str, Any]]:
+        ne = copy.deepcopy(ent)
+        if isinstance(ent.get("pos"), (list, tuple)) and len(ent["pos"]) >= 3:
+            npos_e = _xform_entity_pos(ent["pos"], turns, mirror_axes, t_vec)
+            if enforce_crop and not _in_crop_entity(npos_e):
+                return None
+            ne["pos"] = npos_e
+        if isinstance(ent.get("vel"), (list, tuple)) and len(ent["vel"]) >= 3:
+            ne["vel"] = _xform_entity_vel(ent["vel"], turns, mirror_axes)
+        if isinstance(ent.get("facing"), str):
+            ne["facing"] = _xform_dir(ent["facing"], turns, mirror_axes)
+        if isinstance(ent.get("axis"), str):
+            ne["axis"] = _xform_axis_or_rail(ent["axis"], turns, mirror_axes)
+        rot = ent.get("rotation")
+        if isinstance(rot, (list, tuple)) and len(rot) >= 2:
+            yaw, pitch = float(rot[0]), float(rot[1])
+            yaw = (yaw + 90.0 * turns) % 360.0
+            if "x" in mirror_axes:
+                yaw = (-yaw) % 360.0
+            if "z" in mirror_axes:
+                yaw = (180.0 - yaw) % 360.0
+            ne["rotation"] = [round(yaw, 4), round(pitch, 4)]
+        if isinstance(ent.get("passengers"), list) and ent["passengers"]:
+            new_pax: List[Dict[str, Any]] = []
+            for pax in ent["passengers"]:
+                if isinstance(pax, dict):
+                    xp = _xform_entity_rec(pax, enforce_crop=False)
+                    if xp is not None:
+                        new_pax.append(xp)
+            ne["passengers"] = new_pax
+        return ne
+
     if "entities" in circuit:
         new_ents: List[Dict[str, Any]] = []
         for ent in circuit.get("entities") or []:
             if not isinstance(ent, dict):
                 continue
-            ne = copy.deepcopy(ent)
-            if isinstance(ent.get("pos"), (list, tuple)) and len(ent["pos"]) >= 3:
-                npos_e = _xform_entity_pos(ent["pos"], turns, mirror_axes, t_vec)
-                if not _in_crop_entity(npos_e):
-                    continue
-                ne["pos"] = npos_e
-            if isinstance(ent.get("vel"), (list, tuple)) and len(ent["vel"]) >= 3:
-                ne["vel"] = _xform_entity_vel(ent["vel"], turns, mirror_axes)
-            if isinstance(ent.get("facing"), str):
-                ne["facing"] = _xform_dir(ent["facing"], turns, mirror_axes)
-            if isinstance(ent.get("axis"), str):
-                ne["axis"] = _xform_axis_or_rail(ent["axis"], turns, mirror_axes)
-            rot = ent.get("rotation")
-            if isinstance(rot, (list, tuple)) and len(rot) >= 2:
-                yaw, pitch = float(rot[0]), float(rot[1])
-                yaw = (yaw + 90.0 * turns) % 360.0
-                if "x" in mirror_axes:
-                    yaw = (-yaw) % 360.0
-                if "z" in mirror_axes:
-                    yaw = (180.0 - yaw) % 360.0
-                ne["rotation"] = [round(yaw, 4), round(pitch, 4)]
-            new_ents.append(ne)
+            ne = _xform_entity_rec(ent, enforce_crop=True)
+            if ne is not None:
+                new_ents.append(ne)
         if new_ents:
             out["entities"] = new_ents
         else:
@@ -539,8 +552,9 @@ class CircuitBuilder:
         minecart_max_speed: Optional[float] = None,
         movable_block_entities: Optional[bool] = None,
         world_seed: Optional[int] = None,
+        snowy: Optional[bool] = None,
     ) -> "CircuitBuilder":
-        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities, world_seed)."""
+        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities, world_seed, snowy)."""
         tod = int(time_of_day) % 24000
         self.world_time = tod
         env: Dict[str, Any] = {
@@ -562,6 +576,8 @@ class CircuitBuilder:
             env["movable_block_entities"] = bool(movable_block_entities)
         if world_seed is not None:
             env["world_seed"] = int(world_seed)
+        if snowy is not None:
+            env["snowy"] = bool(snowy)
         self._environment = env
         return self
 
@@ -2065,6 +2081,19 @@ class CircuitBuilder:
 
     def creaking(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("creaking", pos, vel=vel, **props)
+
+    def mooshroom(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        variant: Optional[str] = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Add a Mooshroom mob (`variant='red'` or `'brown'`)."""
+        extra = dict(props)
+        if variant is not None:
+            extra["variant"] = str(variant).strip().lower()
+        return self.mob("mooshroom", pos, vel=vel, **extra)
 
     # --- Wave 11 Blocks & Entities ---
 

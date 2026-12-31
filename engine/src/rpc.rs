@@ -98,16 +98,11 @@ impl RpcState {
                 let sid = params.get("session_id").and_then(Json::as_u64).ok_or("missing session_id")?;
                 let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(2_000);
                 let sim = self.sessions.get_mut(&sid).ok_or("unknown session_id")?;
-                let has_in0 = !sim.inputs.is_empty();
-                for t in 0..ticks {
-                    if has_in0 && (t & 7) == 0 {
-                        sim.set_input_idx(0, ((t >> 3) & 1) as u8);
-                    }
-                    sim.step_tick();
-                }
+                let checksum = sim.bench_active_toggle(ticks);
                 let mut o = Json::obj();
                 o.insert("gt", Json::Num(sim.gt as f64));
                 o.insert("ticks", Json::Num(ticks as f64));
+                o.insert("checksum", Json::Num((checksum & 0x001F_FFFF_FFFF_FFFF) as f64));
                 o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
                 Ok(o)
             })(),
@@ -299,6 +294,66 @@ impl RpcState {
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
+            "timeline_interact_bed" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let exploded = tl.sim.interact_bed(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("exploded", Json::Bool(exploded));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_respawn_anchor" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let exploded = tl.sim.interact_respawn_anchor(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("exploded", Json::Bool(exploded));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_dragon_egg" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let dst = tl.sim.interact_dragon_egg(pos);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(dst.is_some()));
+                if let Some(dp) = dst {
+                    o.insert(
+                        "teleported_to",
+                        Json::Arr(vec![
+                            Json::Num(dp.x as f64),
+                            Json::Num(dp.y as f64),
+                            Json::Num(dp.z as f64),
+                        ]),
+                    );
+                } else {
+                    o.insert("teleported_to", Json::Null);
+                }
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_set_boat_input" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let thrust_arr = params
+                    .get("thrust")
+                    .and_then(Json::as_arr)
+                    .ok_or("missing 'thrust' [tx, tz]")?;
+                let tx = thrust_arr.first().and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                let tz = thrust_arr.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.sim.set_boat_input(eid, [tx, tz])?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
 
             // === Compiled Redstone JIT Engine ===
             "jit_compile" => (|| -> Result<Json, String> {
@@ -379,16 +434,11 @@ impl RpcState {
                     .unwrap_or(c.version);
                 let ticks = params.get("ticks").and_then(Json::as_u64).unwrap_or(2_000);
                 let mut vsim = Simulator::from_circuit_version(&c, ver);
-                let has_in0 = !c.inputs.is_empty();
-                for t in 0..ticks {
-                    if has_in0 && (t & 7) == 0 {
-                        vsim.set_input_idx(0, ((t >> 3) & 1) as u8);
-                    }
-                    vsim.step_tick();
-                }
+                let checksum = vsim.bench_active_toggle(ticks);
                 let mut o = Json::obj();
                 o.insert("gt", Json::Num(vsim.gt as f64));
                 o.insert("ticks", Json::Num(ticks as f64));
+                o.insert("checksum", Json::Num((checksum & 0x001F_FFFF_FFFF_FFFF) as f64));
                 o.insert("outputs", map_u8_to_json(&vsim.read_outputs()));
                 Ok(o)
             })(),

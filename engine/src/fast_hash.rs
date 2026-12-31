@@ -964,6 +964,8 @@ pub struct PowerScratch {
     pub cause_map: FastMap<Pos, Pos>,
     /// Reusable buffer for pending Sculk vibrations emitted during a propagation pass.
     pub pending_vibs: Vec<(Pos, u8)>,
+    /// Optional bounds for lazy `dirty_bits` allocation (deferred until `mark_target` spills past 8).
+    dirty_bounds: Option<Bounds>,
     /// True once `sorted_targets` spills past small inline dedup (`>= 8`) into `dirty_bits`.
     using_dirty_bits: bool,
 }
@@ -978,12 +980,12 @@ impl Default for PowerScratch {
 /// cloning a `Simulator` (e.g., per vector in `verify_truth_table`) never copies transient buffers.
 impl Clone for PowerScratch {
     fn clone(&self) -> Self {
-        if self.dirty_bits.bit_capacity() > 0 {
-            if self.visited_bits.bit_capacity() > 0 {
-                Self::with_bounds(self.dirty_bits.bounds())
-            } else {
-                Self::with_dirty_bounds(self.dirty_bits.bounds())
-            }
+        if self.visited_bits.bit_capacity() > 0 && self.dirty_bits.bit_capacity() > 0 {
+            Self::with_bounds(self.dirty_bits.bounds())
+        } else if let Some(b) = self.dirty_bounds {
+            Self::with_dirty_bounds(b)
+        } else if self.dirty_bits.bit_capacity() > 0 {
+            Self::with_dirty_bounds(self.dirty_bits.bounds())
         } else {
             Self::new()
         }
@@ -1009,6 +1011,7 @@ impl PowerScratch {
             power_map: fast_map(),
             cause_map: fast_map(),
             pending_vibs: Vec::new(),
+            dirty_bounds: None,
             using_dirty_bits: false,
         }
     }
@@ -1030,11 +1033,13 @@ impl PowerScratch {
             power_map: fast_map(),
             cause_map: fast_map(),
             pending_vibs: Vec::new(),
+            dirty_bounds: Some(bounds),
             using_dirty_bits: false,
         }
     }
 
-    /// Construct a scratch workspace allocating ONLY `dirty_bits` (leaves unused `visited_bits` empty!).
+    /// Construct a scratch workspace recording `bounds` lazily — allocates ZERO bitset memory
+    /// until `mark_target` actually spills past 8 targets!
     pub fn with_dirty_bounds(bounds: Bounds) -> Self {
         Self {
             wire_bfs_queue: VecDeque::new(),
@@ -1044,13 +1049,14 @@ impl PowerScratch {
             dust_positions: Vec::new(),
             sorted_targets: Vec::new(),
             visited_vec: Vec::new(),
-            dirty_bits: PosBitSet::from_bounds(bounds),
+            dirty_bits: PosBitSet::empty(),
             visited_bits: PosBitSet::empty(),
             dirty_overflow: fast_set(),
             visited_overflow: fast_set(),
             power_map: fast_map(),
             cause_map: fast_map(),
             pending_vibs: Vec::new(),
+            dirty_bounds: Some(bounds),
             using_dirty_bits: false,
         }
     }
@@ -1064,7 +1070,7 @@ impl PowerScratch {
         ))
     }
 
-    /// Construct a scratch workspace with padded `dirty_bits` only (lazy `visited_bits`).
+    /// Construct a scratch workspace with padded `dirty_bits` only (lazy `dirty_bits` & `visited_bits`).
     pub fn with_dirty_bounds_padded(bounds: Bounds, pad: i32) -> Self {
         let p = pad.max(0);
         Self::with_dirty_bounds(Bounds::new(
@@ -1075,7 +1081,10 @@ impl PowerScratch {
 
     /// Re-anchor bitsets to `bounds` while keeping all `Vec`/`FastMap` heap capacities intact.
     pub fn reset_bounds(&mut self, bounds: Bounds) {
-        self.dirty_bits.reset_bounds(bounds);
+        self.dirty_bounds = Some(bounds);
+        if self.dirty_bits.bit_capacity() > 0 {
+            self.dirty_bits.reset_bounds(bounds);
+        }
         if self.visited_bits.bit_capacity() > 0 {
             self.visited_bits.reset_bounds(bounds);
         }
@@ -1089,7 +1098,7 @@ impl PowerScratch {
     }
 
     /// Mark `pos` as dirty/targeted. Returns `true` and pushes to `sorted_targets` if newly seen.
-    /// Uses ultra-fast inline L1 linear scan while `< 8` targets, spilling into `dirty_bits` seamlessly!
+    /// Uses ultra-fast inline L1 linear scan while `< 8` targets, lazily allocating `dirty_bits` on spill!
     #[inline]
     pub fn mark_target(&mut self, pos: Pos) -> bool {
         if !self.using_dirty_bits {
@@ -1101,6 +1110,11 @@ impl PowerScratch {
                 return true;
             }
             self.using_dirty_bits = true;
+            if self.dirty_bits.bit_capacity() == 0 {
+                if let Some(b) = self.dirty_bounds {
+                    self.dirty_bits = PosBitSet::from_bounds(b);
+                }
+            }
             for &existing in &self.sorted_targets {
                 if self.dirty_bits.try_insert(existing).is_none() {
                     self.dirty_overflow.insert(existing);

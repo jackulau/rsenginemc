@@ -148,6 +148,15 @@
     <symbol id="i-diff" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.8 5h4.4M5 2.8v4.4M8.8 11h4.4M2.8 13.2L13.2 2.8" />
     </symbol>
+    <symbol id="i-save" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 2.4h7.8l2.2 2.2v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1z" /><path d="M5.2 2.4v3.4h4.8V2.4M4.8 13.6V9.2h6.4v4.4" />
+    </symbol>
+    <symbol id="i-bolt" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.2 1.8L3.8 9h4.1l-1.1 5.2L12.2 7H8.1z" />
+    </symbol>
+    <symbol id="i-calc" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2.6" y="1.8" width="10.8" height="12.4" rx="1.4" /><path d="M5 4.4h6M5.2 7.8h1.2M8.4 7.8h2.4M5.2 10.8h1.2M8.4 10.8h2.4" />
+    </symbol>
   </defs>
 </svg>
 
@@ -169,6 +178,9 @@
     </button>
     <select id="versionSelect" class="topbar-select desktop-only" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
 
+    <button id="btnProjects" class="ghost desktop-only" title="Local project library &amp; quick save (Ctrl+S)">
+      <svg class="i"><use href="#i-save" /></svg><span>Projects</span>
+    </button>
     <button id="btnOpenFile" class="ghost desktop-only" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcstructure, .mcfunction, .json) or load a texture pack">
       <svg class="i"><use href="#i-open" /></svg><span>Import</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
     </button>
@@ -246,6 +258,7 @@
       <svg class="i"><use href="#i-more" /></svg>
     </button>
     <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
+      <button data-mobile="projects"><span>Projects &amp; Save</span><code>Ctrl+S</code></button>
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
       <button data-mobile="finder"><span>Find (Ctrl+F)</span><code>Ctrl+F</code></button>
       <button data-mobile="breakpoints"><span>Breakpoints</span><code>Break</code></button>
@@ -283,6 +296,12 @@
   <!-- 3D VIEWPORT -->
   <main class="viewport-wrap" id="viewportWrap" data-tool="interact">
     <canvas id="viewport3d"></canvas>
+
+    <div class="draft-banner" id="draftRestoreBanner" hidden role="status" aria-live="polite">
+      <span id="draftRestoreText" class="mono">Unsaved draft found</span>
+      <button id="btnDraftRestore" class="sm primary" type="button">Restore</button>
+      <button id="btnDraftDismiss" class="sm" type="button">Dismiss</button>
+    </div>
 
     <div class="hud">
       <div class="hud-row">
@@ -608,6 +627,91 @@
         </div>
       </details>
 
+      <details class="card profiler-card" id="simProfilerCard">
+        <summary class="card-title bp-summary">
+          <h2>Simulation Profiler</h2>
+          <div class="row compact">
+            <span id="profMsptBadge" class="meta mono">0.00 ms</span>
+            <button type="button" id="btnProfReset" class="sm" title="Reset profiler statistics">Reset</button>
+          </div>
+        </summary>
+        <div class="prof-body">
+          <div class="prof-budget-row">
+            <div class="row between">
+              <span class="hint">Rolling 60-tick MSPT vs 50ms budget</span>
+              <span id="profBudgetText" class="mono prof-budget-val">0.00 / 50 ms</span>
+            </div>
+            <div class="prof-budget-track"><div id="profBudgetFill" class="prof-budget-fill" style="width:0%"></div></div>
+          </div>
+          <div class="prof-stats-grid mono">
+            <div class="prof-stat"><span>Calls</span><strong id="profDrawCalls">0</strong></div>
+            <div class="prof-stat"><span>Tris</span><strong id="profTriangles">0</strong></div>
+            <div class="prof-stat"><span>FPS</span><strong id="profFps">60</strong></div>
+            <div class="prof-stat"><span>Peak MSPT</span><strong id="profPeakMspt">0.00</strong></div>
+          </div>
+          <div class="prof-phase-wrap">
+            <div class="row between">
+              <span class="hint">Sub-tick Phase Split (P0-P5)</span>
+              <span id="profPhaseTotal" class="meta mono">0 events</span>
+            </div>
+            <div id="profPhaseBar" class="prof-phase-bar" aria-label="P0 to P5 sub-tick phase distribution"></div>
+            <div id="profPhaseLegend" class="prof-phase-legend mono"></div>
+          </div>
+          <div class="prof-hot-wrap">
+            <div class="row between">
+              <span class="hint">Top-5 Hot Coordinates</span>
+            </div>
+            <div id="profHotList" class="list-box short"><p class="hint">Step or play simulation to profile hot coordinates.</p></div>
+          </div>
+        </div>
+      </details>
+
+      <details class="card sscalc-card" id="ssCalcCard">
+        <summary class="card-title bp-summary">
+          <h2>Comparator &amp; SS Calculator</h2>
+          <span id="ssCalcOutBadge" class="meta mono">SS 0</span>
+        </summary>
+        <div class="sscalc-body">
+          <div class="sscalc-section">
+            <div class="row between">
+              <span class="sscalc-subhead">Comparator Logic</span>
+              <div class="segmented sm" id="ssCalcModeGroup" role="group" aria-label="Comparator mode">
+                <button type="button" data-mode="compare" aria-pressed="true">Compare</button>
+                <button type="button" data-mode="subtract" aria-pressed="false">Subtract</button>
+              </div>
+            </div>
+            <div class="slider-row"><label for="ssCalcRear">Rear (A)</label><input type="range" id="ssCalcRear" min="0" max="15" value="12" /><output id="ssCalcRearVal" class="mono">12</output></div>
+            <div class="slider-row"><label for="ssCalcSide">Side (B)</label><input type="range" id="ssCalcSide" min="0" max="15" value="5" /><output id="ssCalcSideVal" class="mono">5</output></div>
+            <div id="ssCalcFormula" class="sscalc-formula mono">Compare: A (12) &gt;= B (5) =&gt; SS 12</div>
+            <div id="ssCalcBar" class="sscalc-bar" aria-label="Signal strength 0 to 15 bar"></div>
+          </div>
+
+          <div class="sscalc-section">
+            <span class="sscalc-subhead">Container SS 0-15 Item Calculator</span>
+            <div class="row compact">
+              <select id="ssCalcContainer" class="grow" aria-label="Container type">
+                <option value="chest">Chest / Barrel (27 slots)</option>
+                <option value="hopper">Hopper (5 slots)</option>
+                <option value="dropper">Dropper / Dispenser (9 slots)</option>
+                <option value="furnace">Furnace / Smoker (3 slots)</option>
+                <option value="crafter">Crafter (9 slots)</option>
+                <option value="composter">Composter (0-8 layers)</option>
+                <option value="lectern">Lectern (1-15 pages)</option>
+                <option value="chiseled_bookshelf">Chiseled Bookshelf (0-6)</option>
+              </select>
+              <div class="segmented sm" id="ssCalcStackGroup" role="group" aria-label="Item stack size">
+                <button type="button" data-stack="64" aria-pressed="true">64</button>
+                <button type="button" data-stack="16" aria-pressed="false">16</button>
+                <button type="button" data-stack="1" aria-pressed="false">1</button>
+              </div>
+            </div>
+            <div class="slider-row"><label for="ssCalcTarget">Target SS</label><input type="range" id="ssCalcTarget" min="0" max="15" value="8" /><output id="ssCalcTargetVal" class="mono">8</output></div>
+            <div id="ssCalcResult" class="sscalc-result mono">864 items (13s + 32)</div>
+            <button type="button" id="btnSsCalcApply" class="sm primary">Apply to Selected Container</button>
+          </div>
+        </div>
+      </details>
+
       <section class="card">
         <div class="card-title"><h2>Spawn entity / item</h2></div>
         <div class="row">
@@ -907,20 +1011,23 @@
         <div id="worldBeaconConduitCard" class="wl-bc-card hidden" hidden></div>
       </section>
 
-      <section class="card">
+      <section class="card" id="abCompareCard">
         <div class="card-title">
-          <h2>Schematic Diff</h2>
+          <h2>A/B Engineering Compare</h2>
           <span id="schematicDiffMeta" class="meta mono">No baseline</span>
         </div>
         <div class="row equal">
-          <button id="btnDiffSnapshot" title="Snapshot current circuit as baseline to compare future edits in 3D">Snapshot baseline</button>
+          <button id="btnDiffSnapshot" title="Snapshot current circuit as Build A baseline to compare future edits in 3D">Snapshot A</button>
           <button id="btnDiffCompareFile" title="Compare a second schematic file against the current build in 3D without replacing it">Compare file...</button>
         </div>
-        <div class="row between" id="schematicDiffActions" hidden>
-          <button id="btnDiffRecompute" class="sm" title="Refresh diff against stored baseline">Refresh diff</button>
-          <button id="btnDiffClear" class="sm" title="Clear 3D schematic diff overlay">Clear diff</button>
+        <div class="row compact ab-actions" id="schematicDiffActions" hidden>
+          <button id="btnAbSwap" class="sm" type="button" title="Swap Build A and Build B roles">Swap A/B</button>
+          <button id="btnAbToggle3d" class="sm" type="button" aria-pressed="true" title="Show or hide 3D diff highlights">3D Diff</button>
+          <button id="btnDiffRecompute" class="sm" type="button" title="Refresh diff against stored baseline">Refresh</button>
+          <button id="btnDiffClear" class="sm" type="button" title="Clear 3D schematic diff overlay">Clear</button>
         </div>
-        <div class="list-box short" id="schematicDiffList"><p class="hint">Snapshot a baseline or pick a second schematic file to view +added, -removed, and ~modified blocks in 3D.</p></div>
+        <div id="abCompareGrid" class="ab-grid" hidden></div>
+        <div class="list-box short" id="schematicDiffList"><p class="hint">Snapshot Build A or pick a second schematic file to compare Volume, BOM, DRC, Version, and +added/-removed/~modified blocks in 3D.</p></div>
       </section>
 
       <section class="card">
@@ -1139,6 +1246,7 @@
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
       <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
       <div class="sc-row"><span id="scTemplatesRow">Browse all templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span>Quick-save to Local Projects</span><kbd>Ctrl+S</kbd></div>
       <div class="sc-row"><span>Find blocks, ports &amp; entities (Next / Prev)</span><span><kbd>Ctrl+F</kbd> <kbd>F3</kbd></span></div>
       <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
@@ -1189,6 +1297,33 @@
       <label class="check finder-keep"><input type="checkbox" id="chkFinderKeepHighlights" /><span>Keep 3D highlights</span></label>
     </div>
     <div id="finderResults" class="list-box finder-results"><p class="hint">Type a block type, port name, mob/entity kind, or coordinate like 4,1,4.</p></div>
+  </div>
+</dialog>
+
+<!-- LOCAL PROJECT LIBRARY MODAL (Ctrl+S) -->
+<dialog id="projectsModal" class="modal modal-wide" aria-label="Local project library">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Local Projects</h2>
+      <span id="projectsCount" class="meta mono">0 saved</span>
+    </div>
+    <button id="btnCloseProjects" class="ghost icon-only" aria-label="Close projects"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body projects-body">
+    <div class="row compact projects-save-row">
+      <input type="text" id="projectSaveName" class="grow mono" placeholder="Project name..." spellcheck="false" autocomplete="off" aria-label="Project name" />
+      <button type="button" id="btnProjectSave" class="sm primary">Save</button>
+      <button type="button" id="btnProjectSaveAs" class="sm">Save As</button>
+    </div>
+    <div class="row between projects-toolbar">
+      <span id="projectActiveHint" class="hint mono">Stored locally in browser storage</span>
+      <div class="row compact">
+        <button type="button" id="btnProjectsImportAll" class="sm">Import JSON</button>
+        <button type="button" id="btnProjectsExportAll" class="sm">Export All JSON</button>
+        <input type="file" id="projectsImportInput" accept=".json,application/json" hidden />
+      </div>
+    </div>
+    <div id="projectsList" class="list-box projects-list"><p class="hint">No local projects saved yet. Press Ctrl+S or click Save to store the current build.</p></div>
   </div>
 </dialog>
 

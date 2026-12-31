@@ -1672,6 +1672,7 @@ fn analyze_subtick_mechanics(c: &Circuit, version: MinecraftVersion, settle: u64
             Block::Piston { .. }
                 | Block::Rail { kind: RailKind::Powered | RailKind::Activator, .. }
                 | Block::CopperBulb { .. }
+                | Block::Leaves { .. }
         ) || matches!(
             b,
             Block::Custom { id, .. }

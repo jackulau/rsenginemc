@@ -5439,6 +5439,781 @@ result = {
             self.assertEqual(r_exp3["format"], "schem_v3")
             self.assertEqual(inspect_schematic(cli_exp_v3)["format"], "schem_v3")
 
+    def test_34_wave13_rpcs_html_report_batch_ci_and_schematics(self):
+        """Test #34: Wave 13 engine RPCs (Wave 12 live + Wave 13 wired/graceful), DSL mooshroom/snowy,
+        offline flat-CAD HTML engineering report, batch schematic CI test runner (+ JUnit XML),
+        and all 7 schematic & entity NBT parity edge cases."""
+        import contextlib
+        import io
+        import os
+        import subprocess
+        import sys
+        import xml.etree.ElementTree as ET
+
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneEngineError,
+            batch_test_files,
+            cli as rs_cli,
+            export_circuit,
+            export_html_report,
+            export_litematic,
+            export_mcfunction,
+            export_sponge_schem,
+            inspect_schematic,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            render_html_report,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+        )
+        from rsforge.mcp_server import API_CATALOG, LEGACY_TOOLS, RedstoneMcpServer
+        from rsforge.schematics import _extract_inventory_from_nbt, read_nbt_bytes
+
+        # ------------------------------------------------------------------
+        # 1. PILLAR 1: Wave 12 + Wave 13 RPCs in RedstoneEngine, MCP, Catalog & DSL
+        # ------------------------------------------------------------------
+        tpls = self.engine.list_templates()
+        self.assertGreaterEqual(len(tpls), 82)
+        has_w13_binary = len(tpls) >= 85
+
+        # DSL mooshroom() + set_environment(..., snowy=True)
+        dsl_c = (
+            CircuitBuilder("w13_dsl_check")
+            .set_environment(time_of_day=12000, weather="rain", dimension="overworld", snowy=True)
+            .floor(0, 0, 2, 2, y=0)
+            .mooshroom((1.5, 1.0, 1.5), variant="brown")
+            .to_dict()
+        )
+        self.assertIs(dsl_c["environment"]["snowy"], True)
+        self.assertEqual(dsl_c["entities"][0]["type"], "mob")
+        self.assertEqual(dsl_c["entities"][0]["mob"], "mooshroom")
+        self.assertEqual(dsl_c["entities"][0]["variant"], "brown")
+
+        # Catalog & attribute verification for all 8 RPCs + Wave 13 viz/io/trials methods
+        cat_by_name = {it["name"]: it for it in API_CATALOG}
+        for req_cat in (
+            "timeline.strike_lightning",
+            "timeline.give_allay_item",
+            "timeline.detonate_creeper",
+            "timeline.interact_redstone_ore",
+            "timeline.interact_bed",
+            "timeline.interact_respawn_anchor",
+            "timeline.interact_dragon_egg",
+            "timeline.set_boat_input",
+            "viz.html_report",
+            "io.export_html_report",
+            "trials.batch_files",
+        ):
+            self.assertIn(req_cat, cat_by_name, f"Missing API_CATALOG entry: {req_cat}")
+
+        leg_by_name = {t["name"]: t for t in LEGACY_TOOLS}
+        self.assertIn("report", leg_by_name["rs_export"]["inputSchema"]["properties"]["format"]["enum"])
+        self.assertIn("html_report", leg_by_name["rs_export"]["inputSchema"]["properties"]["format"]["enum"])
+
+        for eng_meth in (
+            "timeline_strike_lightning",
+            "timeline_give_allay_item",
+            "timeline_detonate_creeper",
+            "timeline_interact_redstone_ore",
+            "timeline_interact_bed",
+            "timeline_interact_respawn_anchor",
+            "timeline_interact_dragon_egg",
+            "timeline_set_boat_input",
+        ):
+            self.assertTrue(callable(getattr(self.engine, eng_meth, None)), eng_meth)
+
+        # Live Wave 12 RPC #1: timeline_strike_lightning (on lightning_rod_storm_lab)
+        lr_tpl = self.engine.get_template("lightning_rod_storm_lab")
+        tl_lr = self.engine.timeline_open(lr_tpl, version="java_1_21_4")
+        tid_lr = int(tl_lr["timeline_id"])
+        try:
+            rod_blks = [b for b in lr_tpl["blocks"] if "lightning_rod" in str(b.get("type", ""))]
+            self.assertTrue(len(rod_blks) >= 1)
+            rpos = rod_blks[0]["pos"]
+            st_struck = self.engine.timeline_strike_lightning(tid_lr, [rpos[0] + 1, rpos[1] + 2, rpos[2]])
+            self.assertIn("blocks", st_struck)
+            rod_after = [b for b in st_struck["blocks"] if b.get("pos") == rpos]
+            self.assertTrue(len(rod_after) == 1)
+            self.assertTrue(
+                bool(rod_after[0].get("powered"))
+                or str((rod_after[0].get("props") or {}).get("powered", "")).lower() == "true"
+            )
+        finally:
+            self.engine.timeline_close(tid_lr)
+
+        # Live Wave 12 RPC #2: timeline_give_allay_item (on allay_nonstackable_sorter)
+        allay_tpl = self.engine.get_template("allay_nonstackable_sorter")
+        tl_al = self.engine.timeline_open(allay_tpl, version="java_1_21_4")
+        tid_al = int(tl_al["timeline_id"])
+        try:
+            al_ents = [e for e in (tl_al["state"].get("entities") or []) if e.get("mob") == "allay"]
+            self.assertTrue(len(al_ents) >= 1)
+            al_id = int(al_ents[0]["id"])
+            g1 = self.engine.timeline_give_allay_item(tid_al, al_id, "diamond")
+            self.assertTrue(g1["ok"])
+            al_now = [e for e in (g1["state"].get("entities") or []) if int(e.get("id", -1)) == al_id][0]
+            self.assertEqual(al_now.get("allay_held_item") or al_now.get("held_item"), "diamond")
+            g2 = self.engine.timeline_give_allay_item(tid_al, al_id, None)
+            self.assertTrue(g2["ok"])
+            al_clr = [e for e in (g2["state"].get("entities") or []) if int(e.get("id", -1)) == al_id][0]
+            self.assertFalse(al_clr.get("allay_held_item"))
+        finally:
+            self.engine.timeline_close(tid_al)
+
+        # Live Wave 12 RPC #3: timeline_detonate_creeper
+        cr_c = (
+            CircuitBuilder("w13_creeper_det")
+            .fill_box((0, 0, 0), (4, 0, 4), "stone")
+            .creeper((2.5, 1.0, 2.5))
+            .to_dict()
+        )
+        tl_cr = self.engine.timeline_open(cr_c, version="java_1_21_4")
+        tid_cr = int(tl_cr["timeline_id"])
+        try:
+            cr_ents = [e for e in (tl_cr["state"].get("entities") or []) if e.get("mob") == "creeper"]
+            self.assertEqual(len(cr_ents), 1)
+            cr_id = int(cr_ents[0]["id"])
+            det = self.engine.timeline_detonate_creeper(tid_cr, cr_id)
+            self.assertTrue(det["ok"])
+            cr_rem = [
+                e
+                for e in (det["state"].get("entities") or [])
+                if int(e.get("id", -1)) == cr_id and e.get("alive", True)
+            ]
+            self.assertEqual(len(cr_rem), 0)
+        finally:
+            self.engine.timeline_close(tid_cr)
+
+        # Live Wave 12 RPC #4: timeline_interact_redstone_ore
+        ore_c = (
+            CircuitBuilder("w13_ore_interact")
+            .fill_box((0, 0, 0), (3, 0, 2), "stone")
+            .block(1, 1, 1, "redstone_ore")
+            .observer(2, 1, 1, facing="west")
+            .to_dict()
+        )
+        tl_ore = self.engine.timeline_open(ore_c, version="java_1_21_4")
+        tid_ore = int(tl_ore["timeline_id"])
+        try:
+            ires = self.engine.timeline_interact_redstone_ore(tid_ore, [1, 1, 1])
+            self.assertTrue(ires["ok"])
+            ore_b = [b for b in ires["state"]["blocks"] if b.get("pos") == [1, 1, 1]][0]
+            self.assertTrue(
+                bool(ore_b.get("lit")) or str((ore_b.get("props") or {}).get("lit", "")).lower() == "true"
+            )
+        finally:
+            self.engine.timeline_close(tid_ore)
+
+        # Wave 13 RPCs live check when binary has >= 85 templates (graceful otherwise)
+        if has_w13_binary:
+            w13_bed_c = (
+                CircuitBuilder("w13_bed_rpc")
+                .set_environment(dimension="nether")
+                .fill_box((0, 0, 0), (4, 0, 4), "obsidian")
+                .block(2, 1, 2, "red_bed", props={"facing": "north", "part": "foot"})
+                .block(1, 1, 1, "respawn_anchor", props={"charges": "0"})
+                .block(3, 1, 3, "dragon_egg")
+                .boat((2.5, 1.0, 0.5))
+                .to_dict()
+            )
+            tl_w13 = self.engine.timeline_open(w13_bed_c, version="java_1_21_4")
+            tid_w13 = int(tl_w13["timeline_id"])
+            try:
+                self.assertIsInstance(self.engine.timeline_interact_respawn_anchor(tid_w13, [1, 1, 1]), dict)
+                self.assertIsInstance(self.engine.timeline_interact_dragon_egg(tid_w13, [3, 1, 3]), dict)
+                boats = [e for e in (tl_w13["state"].get("entities") or []) if "boat" in str(e.get("type", ""))]
+                if boats:
+                    self.assertIsInstance(
+                        self.engine.timeline_set_boat_input(tid_w13, int(boats[0]["id"]), [1.0, 0.0]),
+                        dict,
+                    )
+                self.assertIsInstance(self.engine.timeline_interact_bed(tid_w13, [2, 1, 2]), dict)
+            finally:
+                self.engine.timeline_close(tid_w13)
+
+        # ------------------------------------------------------------------
+        # 2. PILLAR 2: Standalone Self-Contained Offline HTML Engineering Report
+        # ------------------------------------------------------------------
+        xor = self.engine.get_template("xor_gate")
+        not_g = self.engine.get_template("not_gate")
+
+        html_full = render_html_report(
+            xor,
+            engine=self.engine,
+            version="java_1_21_4",
+            spec="Y = A ^ B",
+            ticks=16,
+            versions="all",
+            include_world_logic=True,
+            title="XOR Gate Datasheet",
+        )
+        self.assertIn("<!DOCTYPE html>", html_full)
+        self.assertNotIn("http://", html_full.lower())
+        self.assertNotIn("https://", html_full.lower())
+        self.assertFalse(any(ord(ch) >= 0x1F300 for ch in html_full), "HTML report must contain zero emojis")
+        self.assertIn("XOR Gate Datasheet", html_full)
+        self.assertIn("UTC", html_full)
+        self.assertIn('data-theme="dark"', html_full)
+        self.assertIn('id="btn-theme"', html_full)
+        self.assertIn("@media print", html_full)
+        self.assertIn("page-break-before: always", html_full)
+        self.assertIn('id="svg-sixview"', html_full)
+        self.assertIn("6-View Verification Sheet", html_full)
+        self.assertIn('id="svg-wiring"', html_full)
+        self.assertIn("Wiring Schematic", html_full)
+        self.assertIn('id="bom-total"', html_full)
+        self.assertIn('id="bom-layers"', html_full)
+        self.assertIn('id="btn-copy-csv"', html_full)
+        self.assertIn('id="bom-csv-data"', html_full)
+        self.assertIn('id="svg-waveform"', html_full)
+        self.assertIn("Timing Waveform", html_full)
+        self.assertIn("MULTI-VERSION COMPATIBILITY", html_full)
+        self.assertIn("java_beta_1_7", html_full)
+        self.assertIn("java_1_21_4", html_full)
+        self.assertIn("java_26_1", html_full)
+        self.assertIn("bedrock_1_21", html_full)
+        self.assertIn("World-Logic Light, Spawning", html_full)
+
+        # Offline report (engine=None) also renders cleanly without external URLs
+        html_offline = render_html_report(xor, ticks=10)
+        self.assertIn("<!DOCTYPE html>", html_offline)
+        self.assertNotIn("http://", html_offline.lower())
+        self.assertNotIn("https://", html_offline.lower())
+        self.assertIn('id="svg-sixview"', html_offline)
+        self.assertIn('id="svg-wiring"', html_offline)
+        self.assertIn('id="svg-waveform"', html_offline)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rep_p1 = export_html_report(xor, td_p / "rep1.html", engine=self.engine, spec="Y = A ^ B", versions="core")
+            self.assertTrue(rep_p1.exists())
+            rep_p1_txt = rep_p1.read_text(encoding="utf-8")
+            self.assertNotIn("http://", rep_p1_txt.lower())
+            self.assertNotIn("https://", rep_p1_txt.lower())
+            self.assertIn("bedrock_1_21", rep_p1_txt)
+
+            rep_p2 = export_circuit(xor, "report", td_p / "rep2.html", engine=self.engine, versions="none")
+            rep_p3 = export_circuit(xor, "html_report", td_p / "rep3.html", versions="none")
+            self.assertTrue(rep_p2.exists())
+            self.assertTrue(rep_p3.exists())
+            self.assertIn("<!DOCTYPE html>", rep_p2.read_text(encoding="utf-8"))
+            self.assertIn("<!DOCTYPE html>", rep_p3.read_text(encoding="utf-8"))
+
+            # ------------------------------------------------------------------
+            # 3. PILLAR 3: Batch Schematic / Circuit CI Test Runner + CLI + MCP
+            # ------------------------------------------------------------------
+            ci_dir = td_p / "ci_builds"
+            ci_sub = ci_dir / "nested"
+            ci_sub.mkdir(parents=True, exist_ok=True)
+
+            # File 1: .litematic + sidecar .spec.json
+            save_litematic(xor, ci_dir / "xor_gate.litematic")
+            (ci_dir / "xor_gate.spec.json").write_text(json.dumps({"spec": "Y = A ^ B"}), encoding="utf-8")
+
+            # File 2: nested .schem + sidecar .trials.json
+            export_sponge_schem(not_g, ci_sub / "not_gate.schem", version=3)
+            (ci_sub / "not_gate.trials.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "not_zero_gives_one",
+                            "total_ticks": 16,
+                            "actions": [{"gt": 0, "type": "set_input", "port": "A", "value": 0}],
+                            "assertions": [{"at_gt": 16, "type": "output_equals", "port": "Y", "expected": 1}],
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # File 3: .json with inline spec
+            xor_inline = dict(xor)
+            xor_inline["spec"] = "Y = A ^ B"
+            (ci_dir / "inline_xor.json").write_text(json.dumps(xor_inline), encoding="utf-8")
+
+            ci_rep = batch_test_files(ci_dir, engine=self.engine, recursive=True, run_lint=True)
+            self.assertTrue(ci_rep["passed"], ci_rep)
+            self.assertEqual(ci_rep["total"], 3)
+            self.assertEqual(ci_rep["passed_count"], 3)
+            self.assertEqual(ci_rep["failed_count"], 0)
+            # Non-recursive should skip nested/not_gate.schem
+            ci_top = batch_test_files(ci_dir, engine=self.engine, recursive=False, run_lint=True)
+            self.assertTrue(ci_top["passed"])
+            self.assertEqual(ci_top["total"], 2)
+
+            # MCP Code-Mode test: Wave 12 RPCs + HTML report + batch_files
+            srv = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                srv.circuits["w13_xor"] = xor
+                srv.circuits["w13_lr"] = lr_tpl
+                srv.circuits["w13_allay"] = allay_tpl
+                srv.circuits["w13_cr"] = cr_c
+                srv.circuits["w13_ore"] = ore_c
+                mcp_rep_path = str(td_p / "mcp_report.html").replace("\\", "/")
+                mcp_rep_exp_path = str(td_p / "mcp_report_exp.html").replace("\\", "/")
+                ci_dir_s = str(ci_dir).replace("\\", "/")
+
+                exec_w13 = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 613,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": (
+                                    # Check all 8 timeline RPC methods are bound on rs.timeline
+                                    "w13_methods_ok = all(hasattr(rs.timeline, m) for m in ("
+                                    "'strike_lightning','give_allay_item','detonate_creeper','interact_redstone_ore',"
+                                    "'interact_bed','interact_respawn_anchor','interact_dragon_egg','set_boat_input'))\n"
+                                    # Live Wave 12 RPCs via Code-Mode MCP
+                                    "tl1 = rs.timeline.open('w13_lr')\n"
+                                    "rpos = [b['pos'] for b in rs.store['w13_lr']['blocks'] if 'lightning_rod' in str(b.get('type',''))][0]\n"
+                                    "st1 = rs.timeline.strike_lightning(tl1['timeline_id'], [rpos[0]+1, rpos[1]+2, rpos[2]])\n"
+                                    "rs.timeline.close(tl1['timeline_id'])\n"
+                                    "tl2 = rs.timeline.open('w13_allay')\n"
+                                    "al_id = [e['id'] for e in tl2['state']['entities'] if e.get('mob') == 'allay'][0]\n"
+                                    "al_r = rs.timeline.give_allay_item(tl2['timeline_id'], al_id, 'emerald')\n"
+                                    "rs.timeline.close(tl2['timeline_id'])\n"
+                                    "tl3 = rs.timeline.open('w13_cr')\n"
+                                    "cr_id = [e['id'] for e in tl3['state']['entities'] if e.get('mob') == 'creeper'][0]\n"
+                                    "cr_r = rs.timeline.detonate_creeper(tl3['timeline_id'], cr_id)\n"
+                                    "rs.timeline.close(tl3['timeline_id'])\n"
+                                    "tl4 = rs.timeline.open('w13_ore')\n"
+                                    "ore_r = rs.timeline.interact_redstone_ore(tl4['timeline_id'], [1, 1, 1])\n"
+                                    "rs.timeline.close(tl4['timeline_id'])\n"
+                                    # HTML report via viz.html_report, io.export_html_report, and io.export('report')
+                                    "hr = rs.viz.html_report('w13_xor', spec='Y = A ^ B', versions='core')\n"
+                                    f"hr_exp = rs.io.export_html_report('w13_xor', '{mcp_rep_path}', versions='core')\n"
+                                    f"hr_exp2 = rs.io.export('w13_xor', 'report', '{mcp_rep_exp_path}')\n"
+                                    # Batch CI via trials.batch_files
+                                    f"bf = rs.trials.batch_files('{ci_dir_s}', recursive=True, run_lint=True)\n"
+                                    "result = {\n"
+                                    "    'w13_methods_ok': w13_methods_ok,\n"
+                                    "    'lr_has_blocks': len(st1.get('blocks', [])) > 0,\n"
+                                    "    'allay_ok': al_r['ok'], 'creeper_ok': cr_r['ok'], 'ore_ok': ore_r['ok'],\n"
+                                    "    'hr_bytes': hr['html_bytes'], 'hr_no_http': ('http://' not in hr['html'].lower() and 'https://' not in hr['html'].lower()),\n"
+                                    "    'hr_exp_fmt': hr_exp['format'], 'hr_exp2_fmt': hr_exp2['format'],\n"
+                                    "    'bf_passed': bf['passed'], 'bf_total': bf['total'],\n"
+                                    "}\n"
+                                )
+                            },
+                        },
+                    }
+                )
+                self.assertFalse(exec_w13["result"]["isError"], exec_w13)
+                r13 = exec_w13["result"]["structuredContent"]["result"]
+                self.assertTrue(r13["w13_methods_ok"])
+                self.assertTrue(r13["lr_has_blocks"])
+                self.assertTrue(r13["allay_ok"])
+                self.assertTrue(r13["creeper_ok"])
+                self.assertTrue(r13["ore_ok"])
+                self.assertGreater(r13["hr_bytes"], 5000)
+                self.assertTrue(r13["hr_no_http"])
+                self.assertEqual(r13["hr_exp_fmt"], "html_report")
+                self.assertEqual(r13["hr_exp2_fmt"], "report")
+                self.assertTrue(r13["bf_passed"])
+                self.assertEqual(r13["bf_total"], 3)
+            finally:
+                srv.close()
+
+            # CLI tests: `report`, `export --format report`, and `test-dir` (pass exit 0 & fail exit 1 + JUnit XML)
+            def _run_cli(argv: list[str]) -> str:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rs_cli.main(argv)
+                return buf.getvalue()
+
+            cli_rep_path = td_p / "cli_report.html"
+            cli_rep_meta = json.loads(
+                _run_cli(
+                    [
+                        "report",
+                        "xor_gate",
+                        "--out",
+                        str(cli_rep_path),
+                        "--spec",
+                        "Y = A ^ B",
+                        "--ticks",
+                        "12",
+                        "--versions",
+                        "core",
+                        "--world-logic",
+                        "--json",
+                    ]
+                )
+            )
+            self.assertEqual(cli_rep_meta["circuit"], "xor_gate")
+            self.assertTrue(cli_rep_path.exists())
+            cli_rep_html = cli_rep_path.read_text(encoding="utf-8")
+            self.assertNotIn("http://", cli_rep_html.lower())
+            self.assertNotIn("https://", cli_rep_html.lower())
+            self.assertIn("World-Logic Light, Spawning", cli_rep_html)
+
+            cli_exp_rep = td_p / "cli_exp_report.html"
+            cli_exp_meta = json.loads(
+                _run_cli(["export", "xor_gate", "--format", "report", "-o", str(cli_exp_rep), "--json"])
+            )
+            self.assertEqual(cli_exp_meta["format"], "html_report")
+            self.assertTrue(cli_exp_rep.exists())
+
+            ci_json_out = td_p / "ci_report.json"
+            ci_xml_out = td_p / "ci_junit.xml"
+            _run_cli(["test-dir", str(ci_dir), "--json", str(ci_json_out), "--junit-xml", str(ci_xml_out)])
+            ci_json_data = json.loads(ci_json_out.read_text(encoding="utf-8"))
+            self.assertTrue(ci_json_data["passed"])
+            self.assertEqual(ci_json_data["total"], 3)
+            xml_root = ET.fromstring(ci_xml_out.read_text(encoding="utf-8"))
+            self.assertEqual(xml_root.attrib["tests"], "3")
+            self.assertEqual(xml_root.attrib["failures"], "0")
+
+            # Real subprocess exit code check (0 on pass)
+            sub_env = dict(os.environ)
+            py_dir = str(Path(__file__).resolve().parents[1])
+            sub_env["PYTHONPATH"] = py_dir + (os.pathsep + sub_env["PYTHONPATH"] if sub_env.get("PYTHONPATH") else "")
+            p_pass = subprocess.run(
+                [sys.executable, "-m", "rsforge.cli", "test-dir", str(ci_dir)],
+                capture_output=True,
+                text=True,
+                env=sub_env,
+            )
+            self.assertEqual(p_pass.returncode, 0, p_pass.stdout + p_pass.stderr)
+
+            # Add failing circuit -> fail_fast + exit code 1 + JUnit <failure>
+            bad_xor = dict(xor)
+            bad_xor["name"] = "bad_spec_xor"
+            bad_xor["spec"] = "Y = A & B"  # intentionally wrong for XOR!
+            (ci_dir / "z_bad.json").write_text(json.dumps(bad_xor), encoding="utf-8")
+
+            ci_fail_rep = batch_test_files(ci_dir, engine=self.engine, recursive=True, fail_fast=True)
+            self.assertFalse(ci_fail_rep["passed"])
+            self.assertGreaterEqual(ci_fail_rep["failed_count"], 1)
+
+            ci_xml_fail = td_p / "ci_junit_fail.xml"
+            with self.assertRaises(SystemExit) as cm_exit:
+                _run_cli(["test-dir", str(ci_dir), "--junit-xml", str(ci_xml_fail)])
+            self.assertEqual(cm_exit.exception.code, 1)
+            xml_fail = ET.fromstring(ci_xml_fail.read_text(encoding="utf-8"))
+            self.assertEqual(xml_fail.attrib["failures"], "1")
+            self.assertIsNotNone(xml_fail.find(".//failure"))
+
+            p_fail = subprocess.run(
+                [sys.executable, "-m", "rsforge.cli", "test-dir", str(ci_dir)],
+                capture_output=True,
+                text=True,
+                env=sub_env,
+            )
+            self.assertEqual(p_fail.returncode, 1)
+
+            # ------------------------------------------------------------------
+            # 4. PILLAR 4: All 7 Schematic & Entity NBT Parity Edge Cases
+            # ------------------------------------------------------------------
+            # Legacy Banner `Patterns` decode check
+            leg_banner_blk = {"type": "red_banner"}
+            _extract_inventory_from_nbt({"Patterns": [{"Pattern": "cr", "Color": 4}]}, leg_banner_blk)
+            self.assertEqual(leg_banner_blk["patterns"], [{"pattern": "cross", "color": "yellow"}])
+
+            nbt_circuit = {
+                "name": "wave13_nbt_parity",
+                "version": "java_1_21_4",
+                "blocks": [
+                    {"pos": [0, 0, 0], "type": "stone"},
+                    # Edge Case 6a: Banner with patterns
+                    {
+                        "pos": [1, 0, 0],
+                        "type": "red_banner",
+                        "props": {"rotation": "4"},
+                        "patterns": [
+                            {"pattern": "cross", "color": "yellow"},
+                            {"pattern": "border", "color": "black"},
+                        ],
+                    },
+                    # Edge Case 6b: Beacon with primary_effect, secondary_effect, Levels
+                    {
+                        "pos": [2, 0, 0],
+                        "type": "beacon",
+                        "primary_effect": "speed",
+                        "secondary_effect": "regeneration",
+                        "levels": 4,
+                    },
+                    # Edge Case 6c: CommandBlock with Command, auto, TrackOutput, powered
+                    {
+                        "pos": [3, 0, 0],
+                        "type": "repeating_command_block",
+                        "props": {"facing": "up", "conditional": "true"},
+                        "command": "say wave13_ok",
+                        "auto": True,
+                        "track_output": False,
+                        "powered": True,
+                    },
+                ],
+                "entities": [
+                    # Edge Case 1 + 2 + 3: Recursive Passengers (Villager -> Boat -> Minecart) + inventory.slots + common flags
+                    {
+                        "type": "hopper_minecart",
+                        "pos": [0.5, 1.1, 0.5],
+                        "custom_name": "Express Cart",
+                        "persistence_required": True,
+                        "silent": True,
+                        "invulnerable": True,
+                        "inventory": {
+                            "size": 5,
+                            "slots": [{"slot": 0, "item": "emerald", "count": 9}],
+                        },
+                        "passengers": [
+                            {
+                                "type": "chest_boat",
+                                "wood": "spruce",
+                                "pos": [0.5, 1.4, 0.5],
+                                "custom_name": "Deck Boat",
+                                "inventory": {
+                                    "size": 27,
+                                    "slots": [{"slot": 2, "item": "diamond", "count": 3}],
+                                },
+                                "passengers": [
+                                    {
+                                        "type": "mob",
+                                        "mob": "villager",
+                                        "pos": [0.5, 1.8, 0.5],
+                                        "custom_name": "Captain Lib",
+                                        "no_ai": True,
+                                        "villager_data": {
+                                            "profession": "librarian",
+                                            "level": 5,
+                                            "type": "taiga",
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    # Edge Case 4: Full ArmorStand (ArmorItems, HandItems, flags, Pose)
+                    {
+                        "type": "armor_stand",
+                        "pos": [1.5, 1.0, 0.5],
+                        "custom_name": "Sentinel",
+                        "armor_items": [
+                            {"item": "iron_boots", "count": 1},
+                            {"item": "diamond_leggings", "count": 1},
+                            {"item": "golden_chestplate", "count": 1},
+                            {"item": "turtle_helmet", "count": 1},
+                        ],
+                        "hand_items": [
+                            {"item": "diamond_sword", "count": 1},
+                            {"item": "shield", "count": 1},
+                        ],
+                        "show_arms": True,
+                        "no_base_plate": True,
+                        "small": True,
+                        "invisible": True,
+                        "marker": True,
+                        "pose": {
+                            "Head": [15.0, -30.0, 5.0],
+                            "RightArm": [-45.0, 0.0, 10.0],
+                        },
+                    },
+                    # Edge Case 5: All 7 Mob Variants
+                    {
+                        "type": "mob",
+                        "mob": "creeper",
+                        "pos": [2.5, 1.0, 0.5],
+                        "powered": True,
+                        "fuse": 45,
+                        "explosion_radius": 6,
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "sheep",
+                        "pos": [2.5, 1.0, 1.5],
+                        "color": 11,
+                        "sheared": True,
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "mooshroom",
+                        "pos": [3.5, 1.0, 0.5],
+                        "variant": "brown",
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "copper_golem",
+                        "pos": [3.5, 1.0, 1.5],
+                        "oxidation": "weathered",
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "slime",
+                        "pos": [0.5, 1.0, 1.5],
+                        "size": 3,
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "magma_cube",
+                        "pos": [1.5, 1.0, 1.5],
+                        "size": 2,
+                    },
+                    {
+                        "type": "mob",
+                        "mob": "frog",
+                        "pos": [2.5, 1.0, 2.5],
+                        "variant": "warm",
+                    },
+                ],
+                "inputs": [],
+                "outputs": [],
+            }
+
+            p_w13_lite = td_p / "w13_parity.litematic"
+            p_w13_v3 = td_p / "w13_parity.schem"
+            p_w13_nbt = td_p / "w13_parity.nbt"
+            p_w13_mcs = td_p / "w13_parity.mcstructure"
+            p_w13_mcf = td_p / "w13_parity.mcfunction"
+
+            save_litematic(nbt_circuit, p_w13_lite)
+            export_sponge_schem(nbt_circuit, p_w13_v3, version=3)
+            save_structure_nbt(nbt_circuit, p_w13_nbt)
+            save_mcstructure(nbt_circuit, p_w13_mcs)
+            p_w13_mcf.write_text(export_mcfunction(nbt_circuit, include_nbt=True), encoding="utf-8")
+
+            # Raw Java NBT check: JSON text CustomName & Passengers list
+            _, raw_lite13 = read_nbt_bytes(p_w13_lite.read_bytes())
+            reg0 = next(iter(raw_lite13["Regions"].values()))
+            raw_cart = [e for e in reg0["Entities"] if e["id"] == "minecraft:hopper_minecart"][0]
+            self.assertEqual(json.loads(raw_cart["CustomName"]), {"text": "Express Cart"})
+            self.assertEqual(raw_cart["PersistenceRequired"], 1)
+            self.assertEqual(raw_cart["Items"][0]["id"], "minecraft:emerald")
+            self.assertEqual(len(raw_cart["Passengers"]), 1)
+
+            # Raw Bedrock NBT check: Persistent + reversed Armor [head, chest, legs, feet]
+            _, raw_mcs13 = read_nbt_bytes(p_w13_mcs.read_bytes(), little_endian=True)
+            b_stand = [e for e in raw_mcs13["structure"]["entities"] if e["identifier"] == "minecraft:armor_stand"][0]
+            self.assertEqual(b_stand["Armor"][0]["Name"], "minecraft:turtle_helmet")
+            self.assertEqual(b_stand["Armor"][3]["Name"], "minecraft:iron_boots")
+            b_cart = [e for e in raw_mcs13["structure"]["entities"] if e["identifier"] == "minecraft:hopper_minecart"][0]
+            self.assertEqual(b_cart["CustomName"], "Express Cart")
+            self.assertEqual(b_cart["Persistent"], 1)
+
+            # Full round-trip assertions across ALL 5 formats!
+            for fmt_lbl, rel in (
+                ("litematic", load_litematic(p_w13_lite)),
+                ("schem_v3", load_schem(p_w13_v3)),
+                ("structure_nbt", load_structure_nbt(p_w13_nbt)),
+                ("mcstructure", load_mcstructure(p_w13_mcs)),
+                ("mcfunction", load_mcfunction(p_w13_mcf)),
+            ):
+                rbm = {tuple(b["pos"]): b for b in rel["blocks"]}
+                # Edge Case 6: Banner, Beacon, CommandBlock
+                self.assertEqual(
+                    rbm[(1, 0, 0)]["patterns"],
+                    [{"pattern": "cross", "color": "yellow"}, {"pattern": "border", "color": "black"}],
+                    fmt_lbl,
+                )
+                self.assertEqual(rbm[(2, 0, 0)]["primary_effect"], "speed", fmt_lbl)
+                self.assertEqual(rbm[(2, 0, 0)]["secondary_effect"], "regeneration", fmt_lbl)
+                self.assertEqual(rbm[(2, 0, 0)]["levels"], 4, fmt_lbl)
+                self.assertEqual(rbm[(3, 0, 0)]["command"], "say wave13_ok", fmt_lbl)
+                self.assertIs(rbm[(3, 0, 0)]["auto"], True, fmt_lbl)
+                self.assertIs(rbm[(3, 0, 0)]["track_output"], False, fmt_lbl)
+                self.assertIs(rbm[(3, 0, 0)]["powered"], True, fmt_lbl)
+
+                ents = rel.get("entities") or []
+                # Edge Case 1, 2, 3: Cart -> Boat -> Villager recursive passengers + inventory.slots + flags
+                cart_e = [e for e in ents if e.get("type") == "hopper_minecart"][0]
+                self.assertEqual(cart_e["custom_name"], "Express Cart", fmt_lbl)
+                self.assertTrue(cart_e["persistence_required"], fmt_lbl)
+                self.assertTrue(cart_e["silent"], fmt_lbl)
+                self.assertTrue(cart_e["invulnerable"], fmt_lbl)
+                self.assertEqual(cart_e["items"][0]["item"], "emerald", fmt_lbl)
+                self.assertEqual(cart_e["items"][0]["count"], 9, fmt_lbl)
+                self.assertEqual(len(cart_e["passengers"]), 1, fmt_lbl)
+                boat_p = cart_e["passengers"][0]
+                self.assertEqual(boat_p["type"], "chest_boat", fmt_lbl)
+                self.assertEqual(boat_p["custom_name"], "Deck Boat", fmt_lbl)
+                self.assertEqual(boat_p["items"][0]["item"], "diamond", fmt_lbl)
+                self.assertEqual(boat_p["items"][0]["count"], 3, fmt_lbl)
+                vil_p = boat_p["passengers"][0]
+                self.assertEqual(vil_p["mob"], "villager", fmt_lbl)
+                self.assertEqual(vil_p["custom_name"], "Captain Lib", fmt_lbl)
+                self.assertTrue(vil_p["no_ai"], fmt_lbl)
+                self.assertEqual(
+                    vil_p["villager_data"],
+                    {"profession": "librarian", "level": 5, "type": "taiga"},
+                    fmt_lbl,
+                )
+
+                # Edge Case 4: ArmorStand
+                as_e = [e for e in ents if e.get("type") == "armor_stand"][0]
+                self.assertEqual(as_e["custom_name"], "Sentinel", fmt_lbl)
+                self.assertEqual([s["item"] for s in as_e["armor_items"]], ["iron_boots", "diamond_leggings", "golden_chestplate", "turtle_helmet"], fmt_lbl)
+                self.assertEqual([s["item"] for s in as_e["hand_items"]], ["diamond_sword", "shield"], fmt_lbl)
+                self.assertTrue(as_e["show_arms"], fmt_lbl)
+                self.assertTrue(as_e["no_base_plate"], fmt_lbl)
+                self.assertTrue(as_e["small"], fmt_lbl)
+                self.assertTrue(as_e["invisible"], fmt_lbl)
+                self.assertTrue(as_e["marker"], fmt_lbl)
+                self.assertAlmostEqual(as_e["pose"]["Head"][0], 15.0, places=2, msg=fmt_lbl)
+                self.assertAlmostEqual(as_e["pose"]["RightArm"][0], -45.0, places=2, msg=fmt_lbl)
+
+                # Edge Case 5: All 7 Mob Variants
+                mobs_by_name = {e["mob"]: e for e in ents if e.get("type") == "mob"}
+                self.assertTrue(mobs_by_name["creeper"]["powered"], fmt_lbl)
+                self.assertEqual(mobs_by_name["creeper"]["fuse"], 45, fmt_lbl)
+                self.assertEqual(mobs_by_name["creeper"]["explosion_radius"], 6, fmt_lbl)
+                self.assertEqual(mobs_by_name["sheep"]["color"], 11, fmt_lbl)
+                self.assertTrue(mobs_by_name["sheep"]["sheared"], fmt_lbl)
+                self.assertEqual(mobs_by_name["mooshroom"]["variant"], "brown", fmt_lbl)
+                self.assertEqual(mobs_by_name["copper_golem"]["oxidation"], "weathered", fmt_lbl)
+                self.assertEqual(mobs_by_name["slime"]["size"], 3, fmt_lbl)
+                self.assertEqual(mobs_by_name["magma_cube"]["size"], 2, fmt_lbl)
+                self.assertEqual(mobs_by_name["frog"]["variant"], "warm", fmt_lbl)
+
+            # Edge Case 7: Multi-Region .litematic Metadata Preservation, Overlap Dedup & Export
+            mr_circuit = (
+                CircuitBuilder("multi_region_demo")
+                .fill_box((0, 0, 0), (4, 0, 1), "smooth_stone")
+                .chest(2, 1, 0, items=[{"slot": 0, "item": "gold_ingot", "count": 16}])
+                .lamp(0, 1, 0)
+                .lamp(4, 1, 1)
+                .to_dict()
+            )
+            mr_regions = [
+                {"name": "Alpha", "origin": [0, 0, 0], "size": [3, 2, 2]},
+                {"name": "Beta", "origin": [2, 0, 0], "size": [3, 2, 2]},
+            ]
+            p_mr = td_p / "multi_region.litematic"
+            export_litematic(mr_circuit, p_mr, regions=mr_regions)
+
+            _, raw_mr = read_nbt_bytes(p_mr.read_bytes())
+            self.assertEqual(raw_mr["Metadata"]["RegionCount"], 2)
+            self.assertEqual(raw_mr["Metadata"]["EnclosingSize"], {"x": 5, "y": 2, "z": 2})
+            self.assertEqual(raw_mr["Metadata"]["TotalVolume"], 24)
+            self.assertGreater(raw_mr["Metadata"]["TotalBlocks"], 0)
+            self.assertEqual(sorted(raw_mr["Regions"].keys()), ["Alpha", "Beta"])
+
+            insp_mr = inspect_schematic(p_mr)
+            self.assertEqual(insp_mr["region_count"], 2)
+            self.assertEqual(insp_mr["size"], [5, 2, 2])
+            self.assertEqual(insp_mr["volume"], 24)
+
+            loaded_mr = load_litematic(p_mr)
+            # Overlapping chest at (2, 1, 0) must be deduplicated to exactly 1 inventory!
+            self.assertEqual(len(loaded_mr["inventories"]), 1)
+            self.assertEqual(loaded_mr["inventories"][0]["pos"], [2, 1, 0])
+            self.assertEqual(loaded_mr["inventories"][0]["slots"][0]["item"], "gold_ingot")
+            self.assertEqual(loaded_mr["regions"], mr_regions)
+
+            # Re-export automatically preserves multi-region layout via loaded_mr["regions"]!
+            p_mr2 = td_p / "multi_region_reexport.litematic"
+            export_litematic(loaded_mr, p_mr2)
+            _, raw_mr2 = read_nbt_bytes(p_mr2.read_bytes())
+            self.assertEqual(raw_mr2["Metadata"]["RegionCount"], 2)
+            self.assertEqual(raw_mr2["Metadata"]["EnclosingSize"], {"x": 5, "y": 2, "z": 2})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

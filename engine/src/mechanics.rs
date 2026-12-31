@@ -27,7 +27,7 @@ impl Default for PointingCache {
 impl PointingCache {
     #[inline]
     pub fn clear(&mut self) {
-        self.grid = DenseGrid3D::empty();
+        self.grid.clear_fill(0xFF);
         self.overflow.clear();
     }
 
@@ -38,7 +38,7 @@ impl PointingCache {
         let sz = (max.z as i64 - min.z as i64 + 1).max(0) as u64;
         let vol = sx.saturating_mul(sy).saturating_mul(sz);
         if vol > 0 && vol <= 65_536 {
-            self.grid = DenseGrid3D::new(min, max, 0xFF);
+            self.grid.reset_bounds_fill(min, max, 0xFF);
         } else {
             self.grid = DenseGrid3D::empty();
         }
@@ -116,6 +116,9 @@ pub const FC_BIT_PISTON_PULLABLE: u64 = 1u64 << 38;
 pub const FC_BIT_SLIME_STICKY: u64 = 1u64 << 39;
 pub const FC_BIT_HONEY_STICKY: u64 = 1u64 << 40;
 pub const FC_BIT_DEPENDENT: u64 = 1u64 << 41;
+pub const FC_BIT_SYNC_DIRTY: u64 = 1u64 << 42;
+pub const FC_BIT_TIMELINE_DIRTY: u64 = 1u64 << 43;
+pub const FC_PRESERVE_META_MASK: u64 = FC_BIT_SYNC_DIRTY | FC_BIT_TIMELINE_DIRTY;
 pub const FC_ENV_CHECK_MASK: u64 = FC_BIT_SLIME
     | FC_BIT_WATER
     | FC_BIT_LAVA
@@ -171,7 +174,8 @@ pub fn is_reactive_target_block(b: &Block) -> bool {
         | Block::Door { .. }
         | Block::Trapdoor { .. }
         | Block::FenceGate { .. }
-        | Block::Target { .. } => true,
+        | Block::Target { .. }
+        | Block::Leaves { .. } => true,
         Block::Custom { id, .. } => {
             id.ends_with("_trapdoor")
                 || id.ends_with("_door")
@@ -582,6 +586,22 @@ impl FastCell {
                 };
                 Self::pack(tag, 0, 0, 0, 0, f)
             }
+            Block::Leaves {
+                distance,
+                persistent,
+                ..
+            } => Self::pack(
+                FC_LEAVES,
+                0,
+                (*distance).min(7),
+                if *persistent { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_REACTIVE
+                    | FC_BIT_COLLIDABLE
+                    | FC_BIT_FULL_CUBE
+                    | FC_BIT_PISTON_MOVABLE
+                    | FC_BIT_PISTON_BREAKS,
+            ),
             Block::Custom { id, props, .. } => {
                 let mut flags = 0u64;
                 if blk.is_conductor_in(rules) {
@@ -875,6 +895,31 @@ impl FastCell {
     pub const fn with_sig(self, s: u8) -> Self {
         Self((self.0 & !(0xFu64 << 10)) | (((s & 15) as u64) << 10))
     }
+
+    #[inline(always)]
+    pub const fn is_sync_dirty(self) -> bool {
+        (self.0 & FC_BIT_SYNC_DIRTY) != 0
+    }
+
+    #[inline(always)]
+    pub const fn with_sync_dirty(self, v: bool) -> Self {
+        Self(if v { self.0 | FC_BIT_SYNC_DIRTY } else { self.0 & !FC_BIT_SYNC_DIRTY })
+    }
+
+    #[inline(always)]
+    pub const fn is_timeline_dirty(self) -> bool {
+        (self.0 & FC_BIT_TIMELINE_DIRTY) != 0
+    }
+
+    #[inline(always)]
+    pub const fn with_timeline_dirty(self, v: bool) -> Self {
+        Self(if v { self.0 | FC_BIT_TIMELINE_DIRTY } else { self.0 & !FC_BIT_TIMELINE_DIRTY })
+    }
+
+    #[inline(always)]
+    pub const fn preserving_meta_from(self, prev: Self) -> Self {
+        Self((self.0 & !FC_PRESERVE_META_MASK) | (prev.0 & FC_PRESERVE_META_MASK))
+    }
 }
 
 /// Zero-hash L1-resident view of `blocks` backed by `DenseGrid3D<FastCell>` with transparent `BTreeMap` fallback.
@@ -962,6 +1007,7 @@ pub struct DustGraph {
     tmp_node_comp: Vec<u32>,
     tmp_stack: Vec<u32>,
     tmp_em_pairs: Vec<(Pos, u32)>,
+    tmp_new_shapes: FastMap<Pos, u8>,
 }
 
 #[inline]
@@ -1034,7 +1080,17 @@ impl DustGraph {
         }
     }
 
+    #[inline]
     pub fn rebuild(&mut self, blocks: &BTreeMap<Pos, Block>, rules: VersionRules) {
+        self.rebuild_with_fast(blocks, None, rules);
+    }
+
+    pub fn rebuild_with_fast(
+        &mut self,
+        blocks: &BTreeMap<Pos, Block>,
+        fast_grid: Option<&DenseGrid3D<FastCell>>,
+        rules: VersionRules,
+    ) {
         self.positions.clear();
         self.adj_offsets.clear();
         self.adj_targets.clear();
@@ -1045,10 +1101,8 @@ impl DustGraph {
         self.comp_dust_nodes.clear();
         self.comp_ext_offsets.clear();
         self.comp_ext_sources.clear();
-        self.emitter_comp_grid = DenseGrid3D::empty();
         self.emitter_comp_ranges.clear();
         self.emitter_comp_ids.clear();
-        self.pointing_masks.clear();
         self.last_shape_changed.clear();
         self.pos_to_idx.clear();
         self.prev_powers.clear();
@@ -1072,8 +1126,10 @@ impl DustGraph {
         if n == 0 {
             self.adj_offsets.push(0);
             self.prev_dust_shapes.clear();
+            self.pointing_masks.clear();
+            self.emitter_comp_grid.clear_fill((0, 0));
             self.has_bounds = false;
-            self.dust_adj = DenseGrid3D::empty();
+            self.dust_adj.clear_fill(0u8);
             return;
         }
         self.min_pad = min_p.add(-2, -2, -2);
@@ -1107,12 +1163,43 @@ impl DustGraph {
             self.pos_to_idx.insert(p, i as u32);
         }
         let had_prev_shapes = !self.prev_dust_shapes.is_empty();
-        let mut new_shapes: FastMap<Pos, u8> = fast_map_with_capacity(n);
+        self.tmp_new_shapes.clear();
+        if self.tmp_new_shapes.capacity() < n {
+            self.tmp_new_shapes.reserve(n - self.tmp_new_shapes.capacity());
+        }
         self.tmp_fwd_edges.clear();
         self.tmp_undir_edges.clear();
         self.tmp_counts.clear();
         self.tmp_counts.resize(n, 0);
         let mut buf = [Pos::new(0, 0, 0); 12];
+        #[inline(always)]
+        fn cell_potential_direct(c: FastCell, dir_from_dust: Dir) -> Option<bool> {
+            match c.tag() {
+                FC_AIR | FC_STATIC | FC_DUST | FC_LAMP | FC_BULB | FC_PISTON | FC_TRIPWIRE | FC_TNT
+                | FC_HOPPER | FC_DROPPER | FC_DISPENSER | FC_LEAVES | FC_LOG | FC_NOTEBLOCK => Some(false),
+                FC_RBLOCK | FC_TORCH | FC_LEVER | FC_BUTTON | FC_PLATE | FC_DAYLIGHT | FC_TARGET => Some(true),
+                FC_SCULK => Some(!(c.b0() && c.dir().opposite() == dir_from_dust.opposite())),
+                FC_REPEATER | FC_COMPARATOR => Some(c.dir() == dir_from_dust.opposite()),
+                FC_OBSERVER => Some(c.dir().opposite() == dir_from_dust.opposite()),
+                FC_RAIL => Some(c.sub() == 2),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        fn cell_potential_strong(c: FastCell, toward: Dir) -> Option<bool> {
+            match c.tag() {
+                FC_AIR | FC_STATIC | FC_DUST | FC_RBLOCK | FC_LAMP | FC_TARGET | FC_BULB | FC_PISTON
+                | FC_TRIPWIRE | FC_DAYLIGHT | FC_SCULK | FC_TNT | FC_HOPPER | FC_DROPPER | FC_DISPENSER
+                | FC_LEAVES | FC_LOG | FC_NOTEBLOCK => Some(false),
+                FC_REPEATER | FC_COMPARATOR => Some(c.dir() == toward),
+                FC_OBSERVER => Some(c.dir().opposite() == toward),
+                FC_TORCH => Some(toward == Dir::Up),
+                FC_LEVER | FC_BUTTON => Some(c.dir() == toward),
+                FC_PLATE => Some(toward == Dir::Down),
+                FC_RAIL => Some(c.sub() == 2 && toward == Dir::Down),
+                _ => None,
+            }
+        }
         for (dst_idx, &dst) in self.positions.iter().enumerate() {
             let cnt = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
             for &src in &buf[..cnt] {
@@ -1130,7 +1217,13 @@ impl DustGraph {
             let mut climb_mask = 0u8;
             if !above_cuts {
                 for d in Dir::HORIZONTAL {
-                    if matches!(get_block(blocks, dst.offset(d).offset(Dir::Up)), Block::Dust { .. }) {
+                    let up_p = dst.offset(d).offset(Dir::Up);
+                    let is_dust = if let Some(fg) = fast_grid {
+                        fg.get(up_p).map_or(false, |c| c.tag() == FC_DUST)
+                    } else {
+                        matches!(get_block(blocks, up_p), Block::Dust { .. })
+                    };
+                    if is_dust {
                         climb_mask |= dir_bit(d);
                     }
                 }
@@ -1143,22 +1236,36 @@ impl DustGraph {
                     }
                 }
             }
-            new_shapes.insert(dst, full_shape);
+            self.tmp_new_shapes.insert(dst, full_shape);
             // Pre-index exact direction-filtered external emitter positions feeding dust cell `dst_idx`!
             let mut has_ext = false;
             for d in Dir::ALL {
                 let npos = dst.offset(d);
-                let nblk = get_block(blocks, npos);
-                if is_potential_dust_direct_source_dir(nblk, d) {
+                let (is_direct, is_cond) = if let Some(fg) = fast_grid {
+                    let nc = fg.get(npos).copied().unwrap_or(FastCell::AIR);
+                    let dir_ok = cell_potential_direct(nc, d)
+                        .unwrap_or_else(|| is_potential_dust_direct_source_dir(get_block(blocks, npos), d));
+                    (dir_ok, nc.is_conductor())
+                } else {
+                    let nblk = get_block(blocks, npos);
+                    (is_potential_dust_direct_source_dir(nblk, d), nblk.is_conductor_in(rules))
+                };
+                if is_direct {
                     self.ext_sources.push((dst_idx as u32, npos, d, true));
                     has_ext = true;
                 }
-                if nblk.is_conductor_in(rules) {
+                if is_cond {
                     for d2 in Dir::ALL {
                         let cpos = npos.offset(d2);
-                        let cblk = get_block(blocks, cpos);
                         let toward = d2.opposite();
-                        if is_potential_strong_emitter_toward(cblk, toward) {
+                        let strong_ok = if let Some(fg) = fast_grid {
+                            let cc = fg.get(cpos).copied().unwrap_or(FastCell::AIR);
+                            cell_potential_strong(cc, toward)
+                                .unwrap_or_else(|| is_potential_strong_emitter_toward(get_block(blocks, cpos), toward))
+                        } else {
+                            is_potential_strong_emitter_toward(get_block(blocks, cpos), toward)
+                        };
+                        if strong_ok {
                             self.ext_sources.push((dst_idx as u32, cpos, toward, false));
                             has_ext = true;
                         }
@@ -1306,7 +1413,8 @@ impl DustGraph {
         self.tmp_node_comp.clear();
         self.tmp_stack.clear();
         self.tmp_em_pairs.clear();
-        self.prev_dust_shapes = new_shapes;
+        std::mem::swap(&mut self.prev_dust_shapes, &mut self.tmp_new_shapes);
+        self.tmp_new_shapes.clear();
     }
 
     #[inline]
@@ -1318,7 +1426,7 @@ impl DustGraph {
 
     #[inline]
     pub fn recompute(&mut self, blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules, out_changed: &mut Vec<Pos>) {
-        self.recompute_dirty_fast(blocks, None, false, rules, &[], true, out_changed, None);
+        self.recompute_dirty_fast(blocks, None, false, rules, &[], true, out_changed, None, None);
     }
 
     #[inline]
@@ -1330,11 +1438,12 @@ impl DustGraph {
         force_all: bool,
         out_changed: &mut Vec<Pos>,
     ) {
-        self.recompute_dirty_fast(blocks, None, false, rules, newly_changed, force_all, out_changed, None);
+        self.recompute_dirty_fast(blocks, None, false, rules, newly_changed, force_all, out_changed, None, None);
     }
 
     /// Incremental connected-component dust solver with L1 `FastCell` reads, Java 1.21.2+ orientation-relative
-    /// BFS order (`rules.experimental_wire_order`), and zero-cost `dirty_orig` tracking for O(K) `Timeline::step_delta`!
+    /// BFS order (`rules.experimental_wire_order`), optional deferred `blocks` sync (`defer_sync`), and
+    /// zero-cost `dirty_orig` tracking for O(K) `Timeline::step_delta`!
     #[allow(clippy::too_many_arguments)]
     pub fn recompute_dirty_fast(
         &mut self,
@@ -1346,6 +1455,7 @@ impl DustGraph {
         force_all: bool,
         out_changed: &mut Vec<Pos>,
         mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+        mut defer_sync: Option<&mut Vec<u32>>,
     ) {
         let n = self.positions.len();
         if n == 0 {
@@ -1552,6 +1662,21 @@ impl DustGraph {
                     if pmax != old_p {
                         let pos = self.positions[i];
                         self.prev_powers[i] = pmax;
+                        if fast_grid_valid && dirty_orig.is_none() {
+                            if let (Some(g), Some(slist)) = (fast_grid.as_deref_mut(), defer_sync.as_deref_mut()) {
+                                if let Some(idx) = g.index_of(pos) {
+                                    let prev_c = g.get_idx_copy(idx);
+                                    if prev_c.tag() == FC_DUST {
+                                        if !prev_c.is_sync_dirty() {
+                                            slist.push(idx as u32);
+                                        }
+                                        *g.get_idx_mut(idx) = prev_c.with_sig(pmax).with_sync_dirty(true);
+                                        out_changed.push(pos);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(Block::Dust { power, dot }) = blocks.get_mut(&pos) {
                             let d_flag = *dot;
                             if let Some(dmap) = dirty_orig.as_deref_mut() {
@@ -1562,7 +1687,9 @@ impl DustGraph {
                             }
                             *power = pmax;
                             if let Some(g) = fast_grid.as_deref_mut() {
-                                g.set_if_in_bounds(pos, FastCell::dust(pmax, d_flag));
+                                if let Some(c) = g.get_mut(pos) {
+                                    *c = FastCell::dust(pmax, d_flag).preserving_meta_from(*c);
+                                }
                             }
                             out_changed.push(pos);
                         }
@@ -1756,15 +1883,33 @@ impl DustGraph {
 
         // Emit changed dust in propagation order (high power -> low power along BFS buckets, then unpowered)!
         #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
         fn write_dust_power(
             blocks: &mut BTreeMap<Pos, Block>,
             fast_grid: &mut Option<&mut DenseGrid3D<FastCell>>,
+            fast_grid_valid: bool,
             dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+            defer_sync: &mut Option<&mut Vec<u32>>,
             p: Pos,
             old_p: u8,
             target_p: u8,
             out_changed: &mut Vec<Pos>,
         ) {
+            if fast_grid_valid && dirty_orig.is_none() {
+                if let (Some(g), Some(slist)) = (fast_grid.as_deref_mut(), defer_sync.as_deref_mut()) {
+                    if let Some(idx) = g.index_of(p) {
+                        let prev_c = g.get_idx_copy(idx);
+                        if prev_c.tag() == FC_DUST {
+                            if !prev_c.is_sync_dirty() {
+                                slist.push(idx as u32);
+                            }
+                            *g.get_idx_mut(idx) = prev_c.with_sig(target_p).with_sync_dirty(true);
+                            out_changed.push(p);
+                            return;
+                        }
+                    }
+                }
+            }
             if let Some(Block::Dust { power, dot }) = blocks.get_mut(&p) {
                 let d_flag = *dot;
                 if let Some(dmap) = dirty_orig.as_deref_mut() {
@@ -1775,7 +1920,9 @@ impl DustGraph {
                 }
                 *power = target_p;
                 if let Some(g) = fast_grid.as_deref_mut() {
-                    g.set_if_in_bounds(p, FastCell::dust(target_p, d_flag));
+                    if let Some(c) = g.get_mut(p) {
+                        *c = FastCell::dust(target_p, d_flag).preserving_meta_from(*c);
+                    }
                 }
                 out_changed.push(p);
             }
@@ -1792,7 +1939,7 @@ impl DustGraph {
                 if target_p == level as u8 && target_p != old_p {
                     let p = self.positions[i];
                     self.prev_powers[i] = target_p;
-                    write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
+                    write_dust_power(blocks, &mut fast_grid, fast_grid_valid, &mut dirty_orig, &mut defer_sync, p, old_p, target_p, out_changed);
                 }
             }
         }
@@ -1803,7 +1950,7 @@ impl DustGraph {
                 if target_p != old_p {
                     let p = self.positions[i];
                     self.prev_powers[i] = target_p;
-                    write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
+                    write_dust_power(blocks, &mut fast_grid, fast_grid_valid, &mut dirty_orig, &mut defer_sync, p, old_p, target_p, out_changed);
                 }
             }
         } else {
@@ -1818,7 +1965,7 @@ impl DustGraph {
                     if target_p != old_p {
                         let p = self.positions[i];
                         self.prev_powers[i] = target_p;
-                        write_dust_power(blocks, &mut fast_grid, &mut dirty_orig, p, old_p, target_p, out_changed);
+                        write_dust_power(blocks, &mut fast_grid, fast_grid_valid, &mut dirty_orig, &mut defer_sync, p, old_p, target_p, out_changed);
                     }
                 }
             }
@@ -2912,7 +3059,9 @@ pub fn detector_rail_analog_signal(
     ) {
         return None;
     }
-    let ents = entities?;
+    let Some(ents) = entities else {
+        return Some(0);
+    };
     for e in ents {
         if !e.alive {
             continue;
@@ -2962,6 +3111,9 @@ pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<P
             } => Some(ChestFamily::Copper),
             Block::Custom { id, .. } if id == "chest" => Some(ChestFamily::Regular),
             Block::Custom { id, .. } if id == "trapped_chest" => Some(ChestFamily::Trapped),
+            Block::Custom { id, .. } if id == "copper_chest" || id.ends_with("_copper_chest") => {
+                Some(ChestFamily::Copper)
+            }
             _ => None,
         }
     };
@@ -3065,7 +3217,7 @@ pub fn is_chest_blocked(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionR
             kind: ContainerKind::Chest | ContainerKind::CopperChest,
             ..
         }
-    ) || matches!(blk, Block::Custom { id, .. } if matches!(id.as_str(), "chest" | "trapped_chest"));
+    ) || matches!(blk, Block::Custom { id, .. } if matches!(id.as_str(), "chest" | "trapped_chest" | "copper_chest") || id.ends_with("_copper_chest"));
     if !is_chest {
         return false;
     }
@@ -3171,12 +3323,9 @@ pub fn comparator_rear_signal_full_v(
             });
             let blk_sig = detector_rail_analog_signal(blocks, entities, behind_pos)
                 .or_else(|| block_analog_with_double_chest(blocks, inventories, behind_pos, rules));
-            if let Some(best) = match (frame_sig, blk_sig) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            } {
-                return best;
+            // Exact Mojang ComparatorBlock.getInputSignal: block analog output takes precedence over ItemFrame!
+            if let Some(sig) = blk_sig.or(frame_sig) {
+                return sig;
             }
         }
     }
@@ -3225,6 +3374,27 @@ pub fn comparator_side_signal_v(
                 output,
                 ..
             } if *f2 == side_dir.opposite() => *output,
+            Block::Custom { id, props, .. } if id == "redstone_wire" => {
+                props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+            }
+            Block::Custom { id, .. }
+                if id == "redstone_block" && rules.comparator_side_redstone_block =>
+            {
+                15
+            }
+            Block::Custom { id, props, .. } if id == "repeater" => {
+                let f2 = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                let pow = props.get("powered").map(String::as_str) == Some("true");
+                if pow && f2 == side_dir.opposite() { 15 } else { 0 }
+            }
+            Block::Custom { id, props, .. } if id == "comparator" => {
+                let f2 = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                if f2 == side_dir.opposite() {
+                    props.get("output").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+                } else {
+                    0
+                }
+            }
             _ => 0,
         };
         best = best.max(p);
@@ -3328,12 +3498,13 @@ pub fn recompute_all_rails_ordered_cached_v(
 }
 
 /// Cache-line-packed powered/activator rail descriptor with inline `u64` reach & adjacency masks
-/// (eliminates separate `Box<([u64; 64], [u64; 64])>` heap allocs & keeps `Simulator` 8B smaller!).
+/// plus precomputed `fast_idx` into `fast_grid`!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedPoweredRail {
     pub pos: Pos,
     pub kind: RailKind,
     pub axis: RailAxis,
+    pub fast_idx: u32,
     pub reach_mask: u64,
     pub adj_mask: u64,
 }
@@ -3383,8 +3554,9 @@ pub fn precompute_rail_masks_inplace(rails: &mut [CachedPoweredRail]) {
     }
 }
 
-/// Zero-allocation powered/activator rail recomputation using inline `CachedPoweredRail` masks
-/// and L1 `FC_RAIL` guard in trigger-source discovery!
+/// Zero-allocation powered/activator rail recomputation using inline `CachedPoweredRail` masks,
+/// incremental `direct_mask` caching (only re-evaluates rails within Manhattan distance <= 2 of
+/// `trigger_sources`!), and L1 `FC_RAIL` guard in trigger-source discovery!
 #[allow(clippy::too_many_arguments)]
 pub fn recompute_all_rails_ordered_rails_v(
     blocks: &mut BTreeMap<Pos, Block>,
@@ -3395,6 +3567,7 @@ pub fn recompute_all_rails_ordered_rails_v(
     rails: &[CachedPoweredRail],
     pointing_masks: Option<&PointingCache>,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+    cached_direct_mask: Option<(&mut u64, &mut bool)>,
     out: &mut Vec<Pos>,
 ) {
     out.clear();
@@ -3403,8 +3576,30 @@ pub fn recompute_all_rails_ordered_rails_v(
         return;
     }
     if n_rails <= 64 {
-        let mut direct_mask = 0u64;
+        let incremental = !trigger_sources.is_empty()
+            && matches!(cached_direct_mask, Some((_, ref valid)) if **valid);
+        let mut direct_mask = if incremental {
+            match cached_direct_mask {
+                Some((ref m, _)) => **m,
+                None => 0u64,
+            }
+        } else {
+            0u64
+        };
         for (i, r) in rails.iter().enumerate() {
+            if incremental {
+                let mut near = false;
+                for &s in trigger_sources {
+                    let dist = (r.pos.x - s.x).abs() + (r.pos.y - s.y).abs() + (r.pos.z - s.z).abs();
+                    if dist <= 2 {
+                        near = true;
+                        break;
+                    }
+                }
+                if !near {
+                    continue;
+                }
+            }
             let pw = match (fast_grid.as_deref(), fast_grid_valid, pointing_masks) {
                 (Some(g), true, Some(pm)) => {
                     component_power_fast(FastBlockView::new(g, blocks, true, rules), r.pos, None, pm)
@@ -3414,7 +3609,13 @@ pub fn recompute_all_rails_ordered_rails_v(
             };
             if pw > 0 {
                 direct_mask |= 1u64 << i;
+            } else {
+                direct_mask &= !(1u64 << i);
             }
+        }
+        if let Some((m, valid)) = cached_direct_mask {
+            *m = direct_mask;
+            *valid = true;
         }
         let mut final_mask = direct_mask;
         let mut dm = direct_mask;
@@ -3430,7 +3631,12 @@ pub fn recompute_all_rails_ordered_rails_v(
             let want = ((final_mask >> i) & 1) != 0;
             if fast_grid_valid {
                 if let Some(g) = fast_grid.as_deref() {
-                    if let Some(&c) = g.get(r.pos) {
+                    let c_opt = if (r.fast_idx as usize) < g.len() {
+                        Some(g.get_idx_copy(r.fast_idx as usize))
+                    } else {
+                        g.get(r.pos).copied()
+                    };
+                    if let Some(c) = c_opt {
                         if c.tag() == FC_RAIL && c.b0() == want {
                             continue;
                         }
@@ -3448,7 +3654,10 @@ pub fn recompute_all_rails_ordered_rails_v(
                     }
                     *powered = want;
                     if let Some(g) = fast_grid.as_deref_mut() {
-                        if let Some(cell) = g.get_mut(r.pos) {
+                        if (r.fast_idx as usize) < g.len() {
+                            let cell = g.get_idx_mut(r.fast_idx as usize);
+                            *cell = cell.with_b0(want);
+                        } else if let Some(cell) = g.get_mut(r.pos) {
                             *cell = cell.with_b0(want);
                         }
                     }

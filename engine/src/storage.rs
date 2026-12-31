@@ -946,6 +946,12 @@ pub fn sync_block_from_inventory(blk: &mut Block, inv: &Inventory) {
             }
             props.insert("signal".into(), mask.to_string());
         }
+        Block::Custom { id, props, .. } if id == "chiseled_bookshelf" => {
+            for si in 0..6 {
+                let occ = inv.slots.get(si).and_then(|s| s.as_ref()).map(|st| st.count > 0).unwrap_or(false);
+                props.insert(format!("slot_{}_occupied", si), if occ { "true" } else { "false" }.into());
+            }
+        }
         Block::Custom { id, props, .. } if id == "brewing_stand" => {
             props.insert("signal".into(), inv.comparator_signal(false).to_string());
             for bi in 0..3 {
@@ -1221,6 +1227,10 @@ pub fn is_brewing_ingredient(item: &str) -> bool {
 /// Exact Mojang `PotionBrewing.mix(ingredient, bottle)` recipe table (400 GT brew cycle).
 /// Returns the resulting potion item ID if `(bottle, ingredient)` is a valid vanilla brew.
 pub fn brew_recipe(bottle: &str, ingredient: &str) -> Option<String> {
+    brew_recipe_v(bottle, ingredient, true)
+}
+
+pub fn brew_recipe_v(bottle: &str, ingredient: &str, has_trial_spawner: bool) -> Option<String> {
     let b = normalize_item_cow(bottle);
     let ing = normalize_item_cow(ingredient);
     let b = b.as_ref();
@@ -1286,10 +1296,10 @@ pub fn brew_recipe(bottle: &str, ingredient: &str) -> Option<String> {
             "ghast_tear" => "regeneration_potion",
             "turtle_helmet" => "turtle_master_potion",
             "phantom_membrane" => "slow_falling_potion",
-            "slime_block" => "oozing_potion",
-            "stone" => "infested_potion",
-            "cobweb" => "weaving_potion",
-            "breeze_rod" => "wind_charged_potion",
+            "slime_block" if has_trial_spawner => "oozing_potion",
+            "stone" if has_trial_spawner => "infested_potion",
+            "cobweb" if has_trial_spawner => "weaving_potion",
+            "breeze_rod" if has_trial_spawner => "wind_charged_potion",
             _ => return None,
         };
         return Some(format!("{}{}", prefix, out_core));

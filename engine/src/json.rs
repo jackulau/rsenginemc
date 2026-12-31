@@ -647,6 +647,20 @@ pub fn block_to_json(b: &Block) -> Json {
                 o.insert("power", Json::Num(*power as f64));
             }
         }
+        Block::Leaves {
+            distance,
+            persistent,
+            waterlogged,
+            ..
+        } => {
+            let mut pm = Json::obj();
+            pm.insert("distance", Json::Str(distance.to_string()));
+            pm.insert("persistent", Json::Str(if *persistent { "true" } else { "false" }.into()));
+            if *waterlogged {
+                pm.insert("waterlogged", Json::Str("true".into()));
+            }
+            o.insert("props", pm);
+        }
         Block::Custom { props, .. } => {
             if !props.is_empty() {
                 let mut pm = Json::obj();
@@ -1161,6 +1175,33 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.infested_ticks > 0 {
             o.insert("infested_ticks", Json::Num(m.infested_ticks as f64));
         }
+        if m.oozing_ticks > 0 {
+            o.insert("oozing_ticks", Json::Num(m.oozing_ticks as f64));
+        }
+        if m.weaving_ticks > 0 {
+            o.insert("weaving_ticks", Json::Num(m.weaving_ticks as f64));
+        }
+        if m.wind_charged_ticks > 0 {
+            o.insert("wind_charged_ticks", Json::Num(m.wind_charged_ticks as f64));
+        }
+        if m.copper_oxidation > 0 {
+            o.insert("copper_oxidation", Json::Num(m.copper_oxidation as f64));
+            let ox_str = match m.copper_oxidation {
+                1 => "exposed",
+                2 => "weathered",
+                _ => "oxidized",
+            };
+            o.insert("oxidation", Json::Str(ox_str.into()));
+        }
+        if m.copper_waxed {
+            o.insert("copper_waxed", Json::Bool(true));
+        }
+        if let Some(p1) = m.passenger {
+            o.insert("passenger", Json::Num(p1 as f64));
+        }
+        if let Some(p2) = m.passenger2 {
+            o.insert("passenger2", Json::Num(p2 as f64));
+        }
         if m.furnace_fuel > 0 {
             o.insert("furnace_fuel", Json::Num(m.furnace_fuel as f64));
         }
@@ -1230,6 +1271,42 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
             m.infested_ticks = it as u16;
             any = true;
         }
+    }
+    if let Some(ot) = j.get("oozing_ticks").and_then(Json::as_u64) {
+        if ot > 0 {
+            m.oozing_ticks = ot as u16;
+            any = true;
+        }
+    }
+    if let Some(wt) = j.get("weaving_ticks").and_then(Json::as_u64) {
+        if wt > 0 {
+            m.weaving_ticks = wt as u16;
+            any = true;
+        }
+    }
+    if let Some(wct) = j.get("wind_charged_ticks").and_then(Json::as_u64) {
+        if wct > 0 {
+            m.wind_charged_ticks = wct as u16;
+            any = true;
+        }
+    }
+    if let Some(co) = j.get("copper_oxidation").and_then(Json::as_u64) {
+        m.copper_oxidation = (co as u8).min(3);
+        any = true;
+    } else if let Some(os) = j.get("oxidation").and_then(Json::as_str) {
+        m.copper_oxidation = match os.to_ascii_lowercase().as_str() {
+            "exposed" => 1,
+            "weathered" => 2,
+            "oxidized" => 3,
+            _ => 0,
+        };
+        if m.copper_oxidation > 0 {
+            any = true;
+        }
+    }
+    if j.get("copper_waxed").and_then(Json::as_bool).unwrap_or(false) {
+        m.copper_waxed = true;
+        any = true;
     }
     if let Some(ff) = j.get("furnace_fuel").and_then(Json::as_u64) {
         if ff > 0 {

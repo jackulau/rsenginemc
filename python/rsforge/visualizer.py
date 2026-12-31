@@ -1,9 +1,13 @@
 """Self-contained interactive 2.5D Isometric + Layer Slicer + Waveform + Hill-Climb HTML & Vector SVG Visualizer."""
 
 from __future__ import annotations
+import csv
+from datetime import datetime, timezone
 import html
+import io
 import json
 import math
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
@@ -3617,3 +3621,1216 @@ def render_wiring_schematic_svg(
         "</svg>",
     ]
     return "\n".join(parts)
+
+
+# =============================================================================
+# WAVE 13 STANDALONE SELF-CONTAINED OFFLINE HTML ENGINEERING REPORT
+# =============================================================================
+
+_STYLE_BLOCK_RE = re.compile(r"<style>(.*?)</style>", re.DOTALL)
+_CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_SVG_XMLNS_RE = re.compile(r'\s+xmlns\s*=\s*["\']https?://[^"\']*["\']', re.IGNORECASE)
+
+
+def _embed_svg_scoped(svg_text: str, scope_id: str) -> str:
+    """Embed an SVG cleanly into HTML5 with zero `http://` xmlns URLs and scoped CSS selectors."""
+    cleaned = _SVG_XMLNS_RE.sub("", svg_text)
+
+    def _scope_style(match: re.Match[str]) -> str:
+        raw_css = match.group(1)
+
+        def _prefix_rule(rm: re.Match[str]) -> str:
+            sel_part = rm.group(1).strip()
+            body_part = rm.group(2)
+            if not sel_part or sel_part.startswith("@"):
+                return rm.group(0)
+            sels = [f"#{scope_id} {s.strip()}" for s in sel_part.split(",") if s.strip()]
+            return ",".join(sels) + "{" + body_part + "}"
+
+        return "<style>" + _CSS_RULE_RE.sub(_prefix_rule, raw_css) + "</style>"
+
+    cleaned = _STYLE_BLOCK_RE.sub(_scope_style, cleaned)
+    return f'<div id="{html.escape(scope_id)}" class="svg-frame">{cleaned}</div>'
+
+
+def _report_sample_block_signal(blk: Optional[Dict[str, Any]]) -> int:
+    if not isinstance(blk, dict):
+        return 0
+    t = str(blk.get("type") or "")
+    if t == "dust":
+        return int(blk.get("power") or 0)
+    if t == "comparator":
+        return int(blk.get("output") or 0)
+    if t in ("target", "sculk_sensor", "calibrated_sculk_sensor", "daylight_detector", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
+        return int(blk.get("power") or 0)
+    if t == "container":
+        return int(blk.get("signal") or 0)
+    if t == "torch":
+        return 15 if blk.get("lit", True) else 0
+    if t in ("lamp", "copper_bulb"):
+        return 15 if blk.get("lit") else 0
+    if t in ("lever", "button", "repeater", "observer", "rail") or t.endswith("_pressure_plate") or t.endswith("_button"):
+        return 15 if (blk.get("powered") or int(blk.get("power") or 0) > 0) else 0
+    if t in ("piston", "sticky_piston"):
+        return 15 if blk.get("extended") else 0
+    if t == "redstone_block":
+        return 15
+    return 0
+
+
+def _report_collect_waveform(
+    c_dict: Dict[str, Any],
+    *,
+    engine: Optional[Any],
+    version: str,
+    ticks: int,
+    actions: Optional[List[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """Collect real (via engine) or static preview waveform data when ports or actions exist."""
+    in_ports = [p for p in (c_dict.get("inputs") or []) if isinstance(p, dict) and p.get("name")]
+    out_ports = [p for p in (c_dict.get("outputs") or []) if isinstance(p, dict) and p.get("name")]
+    act_list = list(actions) if actions is not None else None
+    if not in_ports and not out_ports and not act_list:
+        return None
+
+    total_ticks = max(4, int(ticks))
+    in_names = {str(p["name"]) for p in in_ports}
+    out_names = {str(p["name"]) for p in out_ports}
+    colliding = in_names & out_names
+
+    channel_specs: List[Tuple[str, str, Any, bool]] = []
+    for p in in_ports:
+        pname = str(p["name"])
+        ch_name = f"IN:{pname}" if pname in colliding else pname
+        pos = p.get("pos")
+        ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+        channel_specs.append((ch_name, "input", (pname, ptup), str(p.get("kind", "")) == "analog"))
+    for p in out_ports:
+        pname = str(p["name"])
+        ch_name = f"OUT:{pname}" if pname in colliding else pname
+        pos = p.get("pos")
+        ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+        channel_specs.append((ch_name, "output", (pname, ptup), str(p.get("kind", "")) == "analog"))
+
+    if not channel_specs:
+        return None
+
+    eff_actions: List[Dict[str, Any]]
+    if act_list is not None:
+        eff_actions = act_list
+    elif in_ports:
+        p0 = in_ports[0]
+        p0_name = str(p0["name"])
+        p0_val = 15 if str(p0.get("kind", "")) == "analog" else 1
+        off_gt = max(2, total_ticks // 2)
+        eff_actions = [
+            {"gt": 1, "type": "set_input", "port": p0_name, "value": p0_val},
+            {"gt": off_gt, "type": "set_input", "port": p0_name, "value": 0},
+        ]
+    else:
+        eff_actions = []
+
+    channels: Dict[str, List[int]] = {spec[0]: [] for spec in channel_specs}
+    analog_set: Set[str] = {spec[0] for spec in channel_specs if spec[3]}
+    subtick_phases: Dict[str, Dict[str, int]] = {}
+
+    if engine is not None:
+        try:
+            tl = engine.timeline_open(
+                c_dict,
+                version=version,
+                keyframe_interval=max(4, min(16, total_ticks)),
+                actions=eff_actions,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                st0 = tl.get("state") or engine.timeline_state(tid)
+                block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+                for b in st0.get("blocks") or []:
+                    bp = b.get("pos")
+                    if bp and len(bp) >= 3:
+                        block_map[(int(bp[0]), int(bp[1]), int(bp[2]))] = b
+
+                def _rec(gt_v: int, outs: Dict[str, Any]) -> None:
+                    for ch_name, kind, ref, _hint in channel_specs:
+                        if kind == "output":
+                            pname, ptup = ref
+                            if pname in outs:
+                                val = int(outs[pname])
+                            else:
+                                val = _report_sample_block_signal(block_map.get(ptup) if ptup else None)
+                        else:
+                            _pname, ptup = ref
+                            val = _report_sample_block_signal(block_map.get(ptup) if ptup else None)
+                        channels[ch_name].append(val)
+                        if val > 1:
+                            analog_set.add(ch_name)
+                    sub_rep = engine.timeline_subticks(tid, gt_v)
+                    evs = sub_rep.get("events") or []
+                    if evs:
+                        counts: Dict[str, int] = {}
+                        for ev in evs:
+                            pk = str(int(ev.get("phase") or 1))
+                            counts[pk] = counts.get(pk, 0) + 1
+                        subtick_phases[str(gt_v)] = counts
+
+                _rec(0, st0.get("outputs") or {})
+                for gt_v in range(1, total_ticks + 1):
+                    delta = engine.timeline_step_delta(tid, 1)
+                    for rpos in delta.get("removed_positions") or []:
+                        if rpos and len(rpos) >= 3:
+                            block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                    for cb in delta.get("changed_blocks") or []:
+                        cp = cb.get("pos")
+                        if cp and len(cp) >= 3:
+                            block_map[(int(cp[0]), int(cp[1]), int(cp[2]))] = cb
+                    _rec(gt_v, delta.get("outputs") or {})
+            finally:
+                engine.timeline_close(tid)
+        except Exception:
+            for k in channels:
+                channels[k].clear()
+            subtick_phases.clear()
+
+    if not any(channels.values()):
+        bmap0 = {
+            (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])): b
+            for b in (c_dict.get("blocks") or [])
+            if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3
+        }
+        cur_vals: Dict[str, int] = {}
+        for ch_name, _kind, ref, _hint in channel_specs:
+            _pname, ptup = ref
+            cur_vals[ch_name] = _report_sample_block_signal(bmap0.get(ptup) if ptup else None)
+        by_gt: Dict[int, List[Dict[str, Any]]] = {}
+        for a in eff_actions:
+            if isinstance(a, dict) and str(a.get("type") or "") == "set_input":
+                by_gt.setdefault(int(a.get("gt", 0)), []).append(a)
+        for gt_v in range(total_ticks + 1):
+            for a in by_gt.get(gt_v, []):
+                ap = str(a.get("port") or "")
+                av = int(a.get("value", 0))
+                for ch_name, kind, ref, _hint in channel_specs:
+                    if kind == "input" and ref[0] == ap:
+                        cur_vals[ch_name] = av
+            for ch_name, _kind, _ref, _hint in channel_specs:
+                v = cur_vals[ch_name]
+                channels[ch_name].append(v)
+                if v > 1:
+                    analog_set.add(ch_name)
+
+    transitions: List[Dict[str, Any]] = []
+    for ch_name, vals in channels.items():
+        for i in range(1, len(vals)):
+            if vals[i] != vals[i - 1]:
+                transitions.append({"gt": i, "channel": ch_name, "from": vals[i - 1], "to": vals[i]})
+    transitions.sort(key=lambda t: (int(t["gt"]), str(t["channel"])))
+    return {
+        "ticks": total_ticks,
+        "gt_range": [0, total_ticks],
+        "channels": channels,
+        "analog_channels": sorted(analog_set),
+        "transitions": transitions,
+        "subtick_phases": subtick_phases,
+    }
+
+
+def _report_static_portability_checks(c_dict: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Lightweight static portability & port-wiring findings for the HTML report."""
+    findings: List[Dict[str, str]] = []
+    blocks = c_dict.get("blocks") or []
+    bmap: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for b in blocks:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            bmap[(int(bp[0]), int(bp[1]), int(bp[2]))] = b
+
+    for pkey, role in (("inputs", "input"), ("outputs", "output")):
+        for p in c_dict.get(pkey) or []:
+            if not isinstance(p, dict) or not p.get("pos") or len(p["pos"]) < 3:
+                continue
+            pt = (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+            if pt not in bmap:
+                findings.append(
+                    {
+                        "severity": "WARN",
+                        "code": "PORT_MISSING_BLOCK",
+                        "message": f"{role.upper()} port '{p.get('name', '?')}' at {list(pt)} has no block.",
+                    }
+                )
+
+    qc_count = 0
+    has_sticky = False
+    has_bulb = False
+    has_crafter = False
+    has_shelf = False
+    for (x, y, z), blk in bmap.items():
+        t = str(blk.get("type") or "").lower()
+        ck = str(blk.get("kind") or "").lower() if t == "container" else t
+        if t == "sticky_piston":
+            has_sticky = True
+        if t == "copper_bulb" or t.endswith("_copper_bulb"):
+            has_bulb = True
+        if ck == "crafter":
+            has_crafter = True
+        if ck == "shelf" or t.endswith("_shelf") or ck == "copper_chest" or t.endswith("_copper_chest"):
+            has_shelf = True
+        if t in _QC_TARGET_TYPES:
+            for ox, oy, oz in ((0, 1, 0), (0, 2, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1)):
+                nb = bmap.get((x + ox, y + oy, z + oz))
+                if nb is not None and str(nb.get("type") or "").lower() in _QC_SOURCE_TYPES:
+                    qc_count += 1
+                    break
+    if qc_count > 0:
+        findings.append(
+            {
+                "severity": "PORT",
+                "code": "JAVA_QUASI_CONNECTIVITY",
+                "message": f"{qc_count} piston/dropper/dispenser component(s) have adjacent/above QC-capable power sources (Java QC only; inactive on Bedrock).",
+            }
+        )
+    if has_sticky:
+        findings.append(
+            {
+                "severity": "PORT",
+                "code": "STICKY_PISTON_SPIT",
+                "message": "Uses sticky pistons; 1-tick block-dropping pulse behavior differs between Java and Bedrock/Beta.",
+            }
+        )
+    if has_bulb or has_crafter:
+        findings.append(
+            {
+                "severity": "PORT",
+                "code": "ERA_1_21_BLOCKS",
+                "message": "Uses 1.21+ Copper Bulb / Crafter blocks (unavailable on pre-1.21 Minecraft versions).",
+            }
+        )
+    if has_shelf:
+        findings.append(
+            {
+                "severity": "PORT",
+                "code": "ERA_26_1_BLOCKS",
+                "message": "Uses Copper Age Shelf / Copper Chest blocks (requires Java 26.1 / 1.21.9+).",
+            }
+        )
+    return findings
+
+
+def _report_run_version_matrix(
+    c_dict: Dict[str, Any],
+    *,
+    engine: Any,
+    baseline_version: str,
+    versions: Any,
+    spec: Optional[str],
+    ticks: int,
+    actions: Optional[List[Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Run DRC + multi-version compatibility matrix (behavioral diff + optional formal spec)."""
+    drc_rep = engine.drc(c_dict, version=baseline_version)
+    all_ver_meta: List[Dict[str, Any]] = engine.list_versions()
+    meta_by_ver = {str(v.get("version")): v for v in all_ver_meta if isinstance(v, dict) and v.get("version")}
+    all_ver_names = [str(v["version"]) for v in all_ver_meta if isinstance(v, dict) and v.get("version")]
+
+    ver_list: List[str] = []
+    if versions is None or versions == "none" or versions == "" or versions is False:
+        ver_list = []
+    elif versions == "all":
+        ver_list = list(all_ver_names)
+    elif versions == "core":
+        ver_list = [v for v in ("java_1_21_4", "java_26_1", "bedrock_1_21") if v in meta_by_ver]
+    elif isinstance(versions, str):
+        ver_list = [v.strip() for v in versions.split(",") if v.strip()]
+    elif isinstance(versions, (list, tuple)):
+        ver_list = [str(v).strip() for v in versions if str(v).strip()]
+
+    if not ver_list:
+        return [], drc_rep
+
+    spec_by_ver: Dict[str, Dict[str, Any]] = {}
+    if spec:
+        try:
+            cv = engine.verify_cross_version(c_dict, spec=spec, versions=ver_list, require_drc=False)
+            for entry in cv.get("entries") or []:
+                if isinstance(entry, dict) and entry.get("version"):
+                    spec_by_ver[str(entry["version"])] = entry
+        except Exception:
+            pass
+
+    base_ver = baseline_version if baseline_version in ver_list else ver_list[0]
+    diff_ticks = max(4, min(int(ticks), 40))
+    act_list = list(actions or [])
+
+    def _trace_ver(vname: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        try:
+            tl = engine.timeline_open(c_dict, version=vname, keyframe_interval=max(8, diff_ticks), actions=act_list)
+            tid = int(tl["timeline_id"])
+            try:
+                st0 = tl.get("state") or engine.timeline_state(tid)
+                bmap: Dict[Tuple[int, int, int], str] = {}
+                for b in st0.get("blocks") or []:
+                    bp = b.get("pos")
+                    if bp and len(bp) >= 3:
+                        bmap[(int(bp[0]), int(bp[1]), int(bp[2]))] = json.dumps(
+                            {k: val for k, val in b.items() if k != "pos"}, sort_keys=True
+                        )
+                snaps: List[Dict[str, Any]] = [
+                    {"outputs": dict(st0.get("outputs") or {}), "blocks": dict(bmap), "ents": len(st0.get("entities") or [])}
+                ]
+                for _t in range(1, diff_ticks + 1):
+                    d = engine.timeline_step_delta(tid, 1)
+                    for rpos in d.get("removed_positions") or []:
+                        if rpos and len(rpos) >= 3:
+                            bmap.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                    for cb in d.get("changed_blocks") or []:
+                        cp = cb.get("pos")
+                        if cp and len(cp) >= 3:
+                            bmap[(int(cp[0]), int(cp[1]), int(cp[2]))] = json.dumps(
+                                {k: val for k, val in cb.items() if k != "pos"}, sort_keys=True
+                            )
+                    snaps.append(
+                        {
+                            "outputs": dict(d.get("outputs") or {}),
+                            "blocks": dict(bmap),
+                            "ents": len(d.get("entities") or []) if "entities" in d else snaps[-1]["ents"],
+                        }
+                    )
+                return snaps, None
+            finally:
+                engine.timeline_close(tid)
+        except Exception as exc:
+            return None, str(exc)
+
+    base_trace, base_err = _trace_ver(base_ver)
+    base_meta = meta_by_ver.get(base_ver, {})
+    rows: List[Dict[str, Any]] = []
+    for vname in ver_list:
+        v_meta = meta_by_ver.get(vname, {})
+        v_drc = drc_rep if vname == baseline_version else engine.drc(c_dict, version=vname)
+        s_entry = spec_by_ver.get(vname)
+        if vname == base_ver:
+            identical = base_err is None
+            first_diff_gt: Optional[int] = None
+            note = "Baseline profile" if base_err is None else f"Sim error: {base_err}"
+        else:
+            tr, err = _trace_ver(vname)
+            if err is not None or base_trace is None or tr is None:
+                identical = False
+                first_diff_gt = 0
+                note = f"Sim error: {err or base_err}"
+            else:
+                first_diff_gt = None
+                for gt_i in range(min(len(base_trace), len(tr))):
+                    if base_trace[gt_i] != tr[gt_i]:
+                        first_diff_gt = gt_i
+                        break
+                identical = first_diff_gt is None
+                if identical:
+                    note = "Bit-identical to baseline"
+                else:
+                    diff_flags = [
+                        k
+                        for k in ("quasi_connectivity", "sticky_piston_spit", "movable_tile_entities", "has_copper_bulb", "has_shelf_and_copper_golem")
+                        if base_meta.get(k) != v_meta.get(k)
+                    ]
+                    flag_s = ", ".join(diff_flags[:3]) if diff_flags else "update-order/mechanics"
+                    note = f"Diverged at GT {first_diff_gt} ({flag_s})"
+
+        rows.append(
+            {
+                "version": vname,
+                "is_baseline": vname == base_ver,
+                "identical": identical,
+                "first_diff_gt": first_diff_gt,
+                "drc_valid": bool(v_drc.get("valid", True)),
+                "drc_errors": int(v_drc.get("error_count", 0)),
+                "spec_verified": s_entry.get("verified") if s_entry else None,
+                "worst_latency_gt": s_entry.get("worst_latency_gt") if s_entry else None,
+                "note": (s_entry.get("reason") if (s_entry and not s_entry.get("verified")) else note),
+            }
+        )
+    return rows, drc_rep
+
+
+def render_html_report(
+    circuit: Any,
+    *,
+    engine: Optional[Any] = None,
+    version: str = "java_1_21_4",
+    spec: Optional[str] = None,
+    ticks: int = 20,
+    actions: Optional[List[Dict[str, Any]]] = None,
+    versions: Any = "all",
+    include_world_logic: bool = False,
+    title: Optional[str] = None,
+) -> str:
+    """Render a standalone, 100% offline, self-contained flat-CAD HTML engineering report.
+
+    Zero external URLs/fonts/CDNs (`http://`/`https://` absent), zero emojis, dark/light theme toggle,
+    `@media print` pagination, embedding:
+      1. Engineering Title Block (bounds, volume, counts, ports, UTC timestamp)
+      2. 6-View Orthographic & Isometric Blueprint SVG (`render_six_view_svg`)
+      3. 2D EDA Redstone Wiring Schematic SVG (`render_wiring_schematic_svg`)
+      4. Survival BOM & Y-Layer Breakdown Table (`circuit_bom`, Total/By-Layer tabs, inline Copy CSV)
+      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg`, when ports or actions exist)
+      6. 12-Version Compatibility & DRC/Lint Matrix + optional World-Logic & Beacon/Conduit summary
+    """
+    from .dsl import circuit_bom
+
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    eff_ver = str(version or c_dict.get("version") or "java_1_21_4")
+    c_render = dict(c_dict)
+    c_render["version"] = eff_ver
+    report_title = str(title or c_dict.get("name") or "RSEngineMC Circuit")
+
+    blocks = list(c_dict.get("blocks") or [])
+    entities = list(c_dict.get("entities") or [])
+    in_ports = [p for p in (c_dict.get("inputs") or []) if isinstance(p, dict)]
+    out_ports = [p for p in (c_dict.get("outputs") or []) if isinstance(p, dict)]
+
+    if blocks:
+        xs = [int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        ys = [int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        zs = [int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+        span_x = (max(xs) - min(xs) + 1) if xs else 0
+        span_y = (max(ys) - min(ys) + 1) if ys else 0
+        span_z = (max(zs) - min(zs) + 1) if zs else 0
+    else:
+        span_x = span_y = span_z = 0
+    volume = span_x * span_y * span_z
+    ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    world_rep: Optional[Dict[str, Any]] = None
+    bc_rep: Optional[Dict[str, Any]] = None
+    if engine is not None and include_world_logic:
+        try:
+            world_rep = engine.analyze_world_logic(c_render, version=eff_ver)
+            bc_rep = engine.analyze_beacons_conduits(c_render, version=eff_ver)
+        except Exception:
+            world_rep = None
+            bc_rep = None
+
+    six_view_svg = render_six_view_svg(
+        c_render,
+        world_report=world_rep,
+        width=1140,
+        height=700,
+        title=report_title,
+    )
+    wiring_svg = render_wiring_schematic_svg(
+        c_render,
+        width=1060,
+        height=520,
+        title=report_title,
+        show_coords=True,
+    )
+
+    bom = circuit_bom(c_dict, by_layer=True)
+    csv_buf = io.StringIO()
+    csv_writer = csv.writer(csv_buf)
+    csv_writer.writerow(["category", "item", "count", "max_stack", "stacks", "formatted"])
+    for r in bom.get("items") or []:
+        csv_writer.writerow(["block", r["item"], r["count"], r["max_stack"], r["stacks"], r["formatted"]])
+    for r in bom.get("container_items") or []:
+        csv_writer.writerow(["container_cargo", r["item"], r["count"], r["max_stack"], r["stacks"], r["formatted"]])
+    bom_csv_json = json.dumps(csv_buf.getvalue()).replace("</", "<\\/")
+
+    wf_data = _report_collect_waveform(
+        c_render,
+        engine=engine,
+        version=eff_ver,
+        ticks=int(ticks),
+        actions=actions,
+    )
+    wf_svg: Optional[str] = None
+    if wf_data is not None:
+        wf_svg = render_waveform_svg(
+            wf_data,
+            width=1060,
+            row_height=28,
+            title=f"{report_title} Timing Waveform",
+        )
+
+    ver_rows: List[Dict[str, Any]] = []
+    drc_rep: Optional[Dict[str, Any]] = None
+    portability_findings = _report_static_portability_checks(c_dict)
+    if engine is not None:
+        ver_rows, drc_rep = _report_run_version_matrix(
+            c_render,
+            engine=engine,
+            baseline_version=eff_ver,
+            versions=versions,
+            spec=spec,
+            ticks=int(ticks),
+            actions=actions,
+        )
+
+    if drc_rep is not None:
+        drc_ok = bool(drc_rep.get("valid", True))
+        spec_ok = all(r["spec_verified"] is not False for r in ver_rows) if spec else True
+        if drc_ok and spec_ok:
+            hdr_badge_cls, hdr_badge_txt = "badge-ok", "DRC PASS" + (" / SPEC PASS" if spec else "")
+        else:
+            hdr_badge_cls, hdr_badge_txt = "badge-fail", "CHECK ISSUES"
+    else:
+        hdr_badge_cls, hdr_badge_txt = "badge-neutral", "STATIC SNAPSHOT"
+
+    in_names_s = ", ".join(str(p.get("name", "?")) for p in in_ports) or "none"
+    out_names_s = ", ".join(str(p.get("name", "?")) for p in out_ports) or "none"
+
+    bom_total_rows_html: List[str] = []
+    for r in bom.get("items") or []:
+        bom_total_rows_html.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(r['item']))}</code></td>"
+            f'<td class="num">{int(r["count"])}</td>'
+            f'<td class="num">{int(r["max_stack"])}</td>'
+            f'<td class="num">{int(r["stacks"])}</td>'
+            f'<td class="mono">{html.escape(str(r["formatted"]))}</td>'
+            "</tr>"
+        )
+    if not bom_total_rows_html:
+        bom_total_rows_html.append('<tr><td colspan="5" class="muted">No blocks in circuit.</td></tr>')
+
+    bom_cargo_rows_html: List[str] = []
+    for r in bom.get("container_items") or []:
+        bom_cargo_rows_html.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(r['item']))}</code></td>"
+            f'<td class="num">{int(r["count"])}</td>'
+            f'<td class="num">{int(r["max_stack"])}</td>'
+            f'<td class="num">{int(r["stacks"])}</td>'
+            f'<td class="mono">{html.escape(str(r["formatted"]))}</td>'
+            "</tr>"
+        )
+
+    bom_layer_rows_html: List[str] = []
+    for lay in bom.get("layers") or []:
+        mat_summary = ", ".join(f"{it['item']} x{it['count']}" for it in (lay.get("items") or []))
+        bom_layer_rows_html.append(
+            "<tr>"
+            f'<td class="mono">Y={int(lay["y"])}</td>'
+            f'<td class="num">{int(lay["total_blocks"])}</td>'
+            f'<td class="num">{int(lay["total_stacks"])}</td>'
+            f'<td class="mono">{html.escape(mat_summary)}</td>'
+            "</tr>"
+        )
+    if not bom_layer_rows_html:
+        bom_layer_rows_html.append('<tr><td colspan="4" class="muted">No Y layers.</td></tr>')
+
+    cargo_tab_btn = '<button type="button" class="tab-btn" data-tab="bom-cargo">Container Cargo</button>' if bom_cargo_rows_html else ""
+    cargo_panel_html = ""
+    if bom_cargo_rows_html:
+        cargo_panel_html = (
+            '<div class="tab-panel" id="bom-cargo" hidden>'
+            '<table class="cad-table"><thead><tr><th>Cargo Item</th><th class="num">Count</th>'
+            '<th class="num">Stack Size</th><th class="num">Stacks</th><th>Survival Stacks</th></tr></thead>'
+            f'<tbody>{"".join(bom_cargo_rows_html)}</tbody></table></div>'
+        )
+
+    waveform_section_html = ""
+    if wf_svg is not None and wf_data is not None:
+        trans = wf_data.get("transitions") or []
+        trans_rows: List[str] = []
+        for tr in trans[:16]:
+            trans_rows.append(
+                "<tr>"
+                f'<td class="num">GT {int(tr["gt"])}</td>'
+                f'<td class="mono">{html.escape(str(tr["channel"]))}</td>'
+                f'<td class="num">{int(tr["from"])} -&gt; {int(tr["to"])}</td>'
+                "</tr>"
+            )
+        trans_table = ""
+        if trans_rows:
+            trans_table = (
+                '<div class="sub-block"><div class="sub-title">Recorded Signal Transitions '
+                f'({len(trans)} total)</div><table class="cad-table compact"><thead><tr>'
+                '<th class="num">Tick</th><th>Channel</th><th class="num">Transition</th></tr></thead>'
+                f'<tbody>{"".join(trans_rows)}</tbody></table></div>'
+            )
+        waveform_section_html = (
+            '<section class="cad-section page-break" id="sec-waveform">'
+            '<div class="sec-hdr"><h2>05 // LOGIC-ANALYZER TIMING WAVEFORM</h2>'
+            f'<span class="sec-meta">GT 0..{int(wf_data["ticks"])} | {len(wf_data["channels"])} channels</span></div>'
+            f'{_embed_svg_scoped(wf_svg, "svg-waveform")}'
+            f"{trans_table}"
+            "</section>"
+        )
+
+    compat_section_html = ""
+    if engine is not None:
+        matrix_html = ""
+        if ver_rows:
+            m_rows: List[str] = []
+            for r in ver_rows:
+                if r["is_baseline"]:
+                    beh_badge = '<span class="badge badge-info">BASELINE</span>'
+                elif r["identical"]:
+                    beh_badge = '<span class="badge badge-ok">MATCH</span>'
+                else:
+                    beh_badge = '<span class="badge badge-warn">DIVERGED</span>'
+                fdiff = f'GT {r["first_diff_gt"]}' if r["first_diff_gt"] is not None else "--"
+                if r["spec_verified"] is True:
+                    sp_badge = '<span class="badge badge-ok">PASS</span>'
+                elif r["spec_verified"] is False:
+                    sp_badge = '<span class="badge badge-fail">FAIL</span>'
+                else:
+                    sp_badge = '<span class="muted">--</span>'
+                lat_s = f'{r["worst_latency_gt"]} GT' if r["worst_latency_gt"] is not None else "--"
+                drc_b = '<span class="badge badge-ok">OK</span>' if r["drc_valid"] else f'<span class="badge badge-fail">ERR({r["drc_errors"]})</span>'
+                m_rows.append(
+                    "<tr>"
+                    f'<td class="mono">{html.escape(str(r["version"]))}</td>'
+                    f"<td>{beh_badge}</td>"
+                    f'<td class="num">{fdiff}</td>'
+                    f"<td>{sp_badge}</td>"
+                    f'<td class="num">{lat_s}</td>'
+                    f"<td>{drc_b}</td>"
+                    f'<td class="mono">{html.escape(str(r["note"] or ""))}</td>'
+                    "</tr>"
+                )
+            matrix_html = (
+                '<table class="cad-table"><thead><tr>'
+                '<th>Minecraft Version</th><th>Behavior</th><th class="num">First Diff</th>'
+                '<th>Spec Proof</th><th class="num">Latency</th><th>DRC</th><th>Diagnostic Note</th>'
+                f'</tr></thead><tbody>{"".join(m_rows)}</tbody></table>'
+            )
+
+        findings_rows: List[str] = []
+        if isinstance(drc_rep, dict):
+            for iss in drc_rep.get("issues") or []:
+                if not isinstance(iss, dict):
+                    continue
+                sev = str(iss.get("severity") or "WARN").upper()
+                cls_f = "badge-fail" if sev == "ERROR" else "badge-warn"
+                pos_s = str(iss.get("pos") or "")
+                findings_rows.append(
+                    f'<li><span class="badge {cls_f}">{html.escape(sev)}</span> '
+                    f'<code>{html.escape(str(iss.get("code") or "DRC"))}</code> '
+                    f'{html.escape(str(iss.get("message") or ""))} '
+                    f'<span class="muted">{html.escape(pos_s)}</span></li>'
+                )
+        for pf in portability_findings:
+            cls_p = "badge-info" if pf["severity"] == "PORT" else "badge-warn"
+            findings_rows.append(
+                f'<li><span class="badge {cls_p}">{html.escape(pf["severity"])}</span> '
+                f'<code>{html.escape(pf["code"])}</code> {html.escape(pf["message"])}</li>'
+            )
+        findings_html = (
+            '<div class="sub-block"><div class="sub-title">DRC &amp; Portability Findings</div>'
+            + (
+                f'<ul class="findings-list">{"".join(findings_rows)}</ul>'
+                if findings_rows
+                else '<p class="muted">Zero DRC errors or portability warnings detected.</p>'
+            )
+            + "</div>"
+        )
+
+        wl_html = ""
+        if isinstance(world_rep, dict):
+            wl_kpis = (
+                '<div class="kpi-grid">'
+                f'<div class="kpi"><div class="kpi-k">Spawnable Cells</div><div class="kpi-v">{int(world_rep.get("total_spawnable_cells", 0))}</div></div>'
+                f'<div class="kpi"><div class="kpi-k">Interior / Leaks</div><div class="kpi-v">{int(world_rep.get("interior_spawn_cells", 0))} / {int(world_rep.get("leak_spawn_cells", 0))}</div></div>'
+                f'<div class="kpi"><div class="kpi-k">Creeper-Only Cells</div><div class="kpi-v">{int(world_rep.get("creeper_only_cells", 0))}</div></div>'
+                f'<div class="kpi"><div class="kpi-k">Est. Spawns/hr</div><div class="kpi-v">{float(world_rep.get("estimated_spawns_per_hour", 0.0)):.1f}</div></div>'
+                f'<div class="kpi"><div class="kpi-k">Avg LC Span</div><div class="kpi-v">{float(world_rep.get("avg_heightmap_span", 0.0)):.2f}</div></div>'
+                f'<div class="kpi"><div class="kpi-k">Ice-Melt Risks</div><div class="kpi-v">{len(world_rep.get("ice_melt_risks") or [])}</div></div>'
+                "</div>"
+            )
+            bc_html = ""
+            if isinstance(bc_rep, dict) and (bc_rep.get("beacon_count", 0) > 0 or bc_rep.get("conduit_count", 0) > 0):
+                bc_html = (
+                    '<div class="sub-block"><div class="sub-title">Beacons &amp; Conduits</div>'
+                    f'<p class="mono">{html.escape(str(bc_rep.get("summary") or ""))}</p></div>'
+                )
+            wl_html = (
+                '<div class="sub-block"><div class="sub-title">World-Logic Light, Spawning &amp; Mechanics Summary</div>'
+                f"{wl_kpis}{bc_html}</div>"
+            )
+
+        ver_meta_s = f"{len(ver_rows)} versions evaluated" if ver_rows else "DRC / Lint only"
+        if spec:
+            ver_meta_s += f" | Spec: {spec}"
+        compat_section_html = (
+            '<section class="cad-section page-break" id="sec-compat">'
+            '<div class="sec-hdr"><h2>06 // MULTI-VERSION COMPATIBILITY &amp; DRC MATRIX</h2>'
+            f'<span class="sec-meta">{html.escape(ver_meta_s)}</span></div>'
+            f"{matrix_html}{findings_html}{wl_html}"
+            "</section>"
+        )
+    elif portability_findings:
+        pf_items = "".join(
+            f'<li><span class="badge badge-info">{html.escape(pf["severity"])}</span> '
+            f'<code>{html.escape(pf["code"])}</code> {html.escape(pf["message"])}</li>'
+            for pf in portability_findings
+        )
+        compat_section_html = (
+            '<section class="cad-section" id="sec-compat">'
+            '<div class="sec-hdr"><h2>06 // STATIC PORTABILITY NOTES</h2>'
+            '<span class="sec-meta">Offline mode (pass engine=... for 12-version matrix)</span></div>'
+            f'<ul class="findings-list">{pf_items}</ul>'
+            "</section>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{html.escape(report_title)} - RSEngineMC Engineering Report</title>
+<style>
+  :root, [data-theme="dark"] {{
+    --bg: #0a0f1a;
+    --panel: #111827;
+    --panel-alt: #0d1422;
+    --fg: #e5edf8;
+    --muted: #8fa1ba;
+    --border: #253247;
+    --border-strong: #3a4f6e;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --fail: #ef4444;
+    --code-bg: #162033;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }}
+  [data-theme="light"] {{
+    --bg: #f4f6fa;
+    --panel: #ffffff;
+    --panel-alt: #f8fafc;
+    --fg: #0f172a;
+    --muted: #475569;
+    --border: #cbd5e1;
+    --border-strong: #64748b;
+    --accent: #0284c7;
+    --ok: #15803d;
+    --warn: #b45309;
+    --fail: #b91c1c;
+    --code-bg: #e2e8f0;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }}
+  .page {{
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 18px 20px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }}
+  .title-block {{
+    background: var(--panel);
+    border: 2px solid var(--border-strong);
+    padding: 0;
+  }}
+  .tb-top {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+  }}
+  .tb-kicker {{
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin-bottom: 3px;
+  }}
+  .tb-title {{
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }}
+  .tb-actions {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  .tb-grid {{
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    border-top: 0;
+  }}
+  .tb-cell {{
+    padding: 9px 12px;
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }}
+  .tb-cell:last-child {{ border-right: 0; }}
+  .tb-k {{
+    font-family: var(--mono);
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }}
+  .tb-v {{
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    margin-top: 2px;
+    word-break: break-word;
+  }}
+  .tb-ports {{
+    padding: 8px 14px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--panel-alt);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .cad-section {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 14px 16px;
+  }}
+  .sec-hdr {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    margin-bottom: 12px;
+  }}
+  .sec-hdr h2 {{
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }}
+  .sec-meta {{
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }}
+  .svg-frame {{
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    background: #070b14;
+  }}
+  .svg-frame svg {{
+    width: 100%;
+    height: auto;
+    display: block;
+  }}
+  .kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }}
+  .kpi {{
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    padding: 8px 10px;
+  }}
+  .kpi-k {{
+    font-family: var(--mono);
+    font-size: 9.5px;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .kpi-v {{
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 700;
+    margin-top: 2px;
+  }}
+  .toolbar-row {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }}
+  .tabs {{
+    display: flex;
+    gap: 6px;
+  }}
+  button {{
+    background: var(--panel-alt);
+    color: var(--fg);
+    border: 1px solid var(--border-strong);
+    padding: 5px 11px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  button:hover {{
+    border-color: var(--accent);
+    color: var(--accent);
+  }}
+  button.active {{
+    background: var(--accent);
+    color: #07101d;
+    border-color: var(--accent);
+  }}
+  .cad-table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }}
+  .cad-table th, .cad-table td {{
+    border: 1px solid var(--border);
+    padding: 6px 9px;
+    text-align: left;
+    vertical-align: top;
+  }}
+  .cad-table th {{
+    background: var(--panel-alt);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }}
+  .cad-table.compact td, .cad-table.compact th {{
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }}
+  .num {{
+    text-align: right;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }}
+  .mono {{ font-family: var(--mono); }}
+  .muted {{ color: var(--muted); }}
+  code {{
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--code-bg);
+    padding: 1px 5px;
+  }}
+  .badge {{
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border: 1px solid var(--border-strong);
+    letter-spacing: 0.04em;
+  }}
+  .badge-ok {{ color: var(--ok); border-color: var(--ok); }}
+  .badge-warn {{ color: var(--warn); border-color: var(--warn); }}
+  .badge-fail {{ color: var(--fail); border-color: var(--fail); }}
+  .badge-info {{ color: var(--accent); border-color: var(--accent); }}
+  .badge-neutral {{ color: var(--muted); border-color: var(--border-strong); }}
+  .sub-block {{ margin-top: 12px; }}
+  .sub-title {{
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }}
+  .findings-list {{
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+  }}
+  .report-footer {{
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    text-align: right;
+    padding-top: 4px;
+  }}
+  @media (max-width: 820px) {{
+    .tb-grid, .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }}
+  }}
+  @media print {{
+    :root, [data-theme="dark"], [data-theme="light"] {{
+      --bg: #ffffff;
+      --panel: #ffffff;
+      --panel-alt: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --border: #94a3b8;
+      --border-strong: #334155;
+      --code-bg: #e2e8f0;
+    }}
+    body {{ background: #ffffff; color: #0f172a; }}
+    .no-print {{ display: none !important; }}
+    .page {{ max-width: 100%; padding: 0; gap: 12px; }}
+    .cad-section, .title-block {{ break-inside: avoid; page-break-inside: avoid; }}
+    .page-break {{ break-before: page; page-break-before: always; }}
+  }}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="title-block">
+    <div class="tb-top">
+      <div>
+        <div class="tb-kicker">RSEngineMC // Offline CAD Engineering Datasheet</div>
+        <h1 class="tb-title">{html.escape(report_title)}</h1>
+      </div>
+      <div class="tb-actions">
+        <span class="badge badge-info">{html.escape(eff_ver)}</span>
+        <span class="badge {hdr_badge_cls}">{html.escape(hdr_badge_txt)}</span>
+        <button type="button" id="btn-theme" class="no-print">Light Theme</button>
+        <button type="button" id="btn-print" class="no-print">Print / PDF</button>
+      </div>
+    </div>
+    <div class="tb-grid">
+      <div class="tb-cell"><div class="tb-k">Dimensions (WxHxD)</div><div class="tb-v">{span_x}x{span_y}x{span_z}</div></div>
+      <div class="tb-cell"><div class="tb-k">Bounding Volume</div><div class="tb-v">{volume} b^3</div></div>
+      <div class="tb-cell"><div class="tb-k">Blocks</div><div class="tb-v">{len(blocks)}</div></div>
+      <div class="tb-cell"><div class="tb-k">Entities</div><div class="tb-v">{len(entities)}</div></div>
+      <div class="tb-cell"><div class="tb-k">Ports (IN / OUT)</div><div class="tb-v">{len(in_ports)} / {len(out_ports)}</div></div>
+      <div class="tb-cell"><div class="tb-k">Generated (UTC)</div><div class="tb-v">{html.escape(ts_utc)}</div></div>
+    </div>
+    <div class="tb-ports">
+      <span>INPUTS: {html.escape(in_names_s)}</span>
+      <span>OUTPUTS: {html.escape(out_names_s)}</span>
+    </div>
+  </header>
+
+  <section class="cad-section" id="sec-sixview">
+    <div class="sec-hdr">
+      <h2>02 // 6-VIEW ORTHOGRAPHIC &amp; ISOMETRIC BLUEPRINT</h2>
+      <span class="sec-meta">Top (+Y) | Front (South) | Right (East) | Left (West) | Iso NE | Iso SW</span>
+    </div>
+    {_embed_svg_scoped(six_view_svg, "svg-sixview")}
+  </section>
+
+  <section class="cad-section page-break" id="sec-wiring">
+    <div class="sec-hdr">
+      <h2>03 // 2D EDA REDSTONE WIRING SCHEMATIC</h2>
+      <span class="sec-meta">Vector Component Symbols | Manhattan Signal Nets (SS 0..15)</span>
+    </div>
+    {_embed_svg_scoped(wiring_svg, "svg-wiring")}
+  </section>
+
+  <section class="cad-section page-break" id="sec-bom">
+    <div class="sec-hdr">
+      <h2>04 // SURVIVAL BILL OF MATERIALS &amp; Y-LAYER BREAKDOWN</h2>
+      <span class="sec-meta">{int(bom["total_blocks"])} blocks | {int(bom["total_stacks"])} stacks | {int(bom["total_shulker_boxes"])} Shulker Box(es)</span>
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-k">Total Blocks</div><div class="kpi-v">{int(bom["total_blocks"])}</div></div>
+      <div class="kpi"><div class="kpi-k">Unique Types</div><div class="kpi-v">{int(bom["unique_blocks"])}</div></div>
+      <div class="kpi"><div class="kpi-k">Block Stacks</div><div class="kpi-v">{int(bom["total_stacks"])}</div></div>
+      <div class="kpi"><div class="kpi-k">Shulkers (Blocks)</div><div class="kpi-v">{int(bom["shulker_boxes"])}</div></div>
+      <div class="kpi"><div class="kpi-k">Container Cargo</div><div class="kpi-v">{int(bom["total_container_items"])}</div></div>
+      <div class="kpi"><div class="kpi-k">Total Shulkers</div><div class="kpi-v">{int(bom["total_shulker_boxes"])}</div></div>
+    </div>
+    <div class="toolbar-row no-print">
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-tab="bom-total">Total Materials</button>
+        <button type="button" class="tab-btn" data-tab="bom-layers">By Y-Layer</button>
+        {cargo_tab_btn}
+      </div>
+      <button type="button" id="btn-copy-csv">Copy CSV</button>
+    </div>
+    <div class="tab-panel" id="bom-total">
+      <table class="cad-table">
+        <thead><tr><th>Block</th><th class="num">Count</th><th class="num">Stack Size</th><th class="num">Stacks</th><th>Survival Format</th></tr></thead>
+        <tbody>{"".join(bom_total_rows_html)}</tbody>
+      </table>
+    </div>
+    <div class="tab-panel" id="bom-layers" hidden>
+      <table class="cad-table">
+        <thead><tr><th>Layer</th><th class="num">Blocks</th><th class="num">Stacks</th><th>Materials</th></tr></thead>
+        <tbody>{"".join(bom_layer_rows_html)}</tbody>
+      </table>
+    </div>
+    {cargo_panel_html}
+  </section>
+
+  {waveform_section_html}
+  {compat_section_html}
+
+  <footer class="report-footer">
+    RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}
+  </footer>
+</div>
+<script type="application/json" id="bom-csv-data">{bom_csv_json}</script>
+<script>
+(function() {{
+  var root = document.documentElement;
+  var themeBtn = document.getElementById("btn-theme");
+  if (themeBtn) {{
+    themeBtn.addEventListener("click", function() {{
+      var cur = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+      root.setAttribute("data-theme", cur);
+      themeBtn.textContent = cur === "light" ? "Dark Theme" : "Light Theme";
+    }});
+  }}
+  var printBtn = document.getElementById("btn-print");
+  if (printBtn) {{
+    printBtn.addEventListener("click", function() {{ window.print(); }});
+  }}
+  var tabBtns = document.querySelectorAll(".tab-btn");
+  var panels = document.querySelectorAll(".tab-panel");
+  tabBtns.forEach(function(btn) {{
+    btn.addEventListener("click", function() {{
+      var target = btn.getAttribute("data-tab");
+      tabBtns.forEach(function(b) {{ b.classList.toggle("active", b === btn); }});
+      panels.forEach(function(p) {{ p.hidden = (p.id !== target); }});
+    }});
+  }});
+  var csvBtn = document.getElementById("btn-copy-csv");
+  var csvEl = document.getElementById("bom-csv-data");
+  if (csvBtn && csvEl) {{
+    var csvText = JSON.parse(csvEl.textContent || '""');
+    csvBtn.addEventListener("click", function() {{
+      function done() {{
+        csvBtn.textContent = "Copied CSV";
+        setTimeout(function() {{ csvBtn.textContent = "Copy CSV"; }}, 1500);
+      }}
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(csvText).then(done, function() {{
+          var ta = document.createElement("textarea");
+          ta.value = csvText;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          done();
+        }});
+      }} else {{
+        var ta = document.createElement("textarea");
+        ta.value = csvText;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        done();
+      }}
+    }});
+  }}
+}})();
+</script>
+</body>
+</html>"""

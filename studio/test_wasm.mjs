@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-12: 82 Templates (#65-#82),
+  // 18. Wave 7-13: 85 Templates (#65-#85),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 82, `Expected 82 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 85, `Expected 85 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1068,6 +1068,55 @@ async function main() {
     );
     eng.call('timeline_close', { timeline_id: tl82.timeline_id });
     console.log('[PASS] Suite 23: Wave 12 (82 Templates, Allay Non-Stackable Sorter, Lightning Rod 4-Mob Storm Lab & Sponge/Kelp/Ore/Campfire Lab) verified in WASM!');
+  }
+
+  // 24. Wave 13: 85 Templates (#83 Nether Blast Chamber, #84 Trial Potions / Breeze / Copper Golem Lab,
+  //     #85 Villager Rail / Blue-Ice 2-Seat Boat / Cauldron / Dragon Egg Lab) + 4 Wave 13 RPCs in WASM!
+  {
+    const blast = eng.call('get_template', { name: 'nether_blast_chamber_lab' });
+    const tl83 = eng.call('timeline_open', { circuit: blast, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl83.timeline_id, gt: 0, action: { type: 'set_input', port: 'CHARGE_ANCHOR', value: 1 } });
+    eng.call('timeline_step', { timeline_id: tl83.timeline_id, ticks: 8 });
+    const bedRes = eng.call('timeline_interact_bed', { timeline_id: tl83.timeline_id, pos: [6, 1, 2] });
+    assert.equal(bedRes.exploded, true, 'WASM #83 Nether bed interaction must explode!');
+    const ancRes = eng.call('timeline_interact_respawn_anchor', { timeline_id: tl83.timeline_id, pos: [2, 1, 2] });
+    assert.equal(ancRes.exploded, false, 'WASM #83 Nether respawn_anchor interaction must NOT explode!');
+    const st83 = eng.call('timeline_step', { timeline_id: tl83.timeline_id, ticks: 12 });
+    assert.equal(st83.outputs?.ANCHOR_SIGNAL, 3, 'WASM #83 Anchor signal must be 3');
+    assert.equal(st83.outputs?.BLAST_LATCH, 1, 'WASM #83 BLAST_LATCH must latch to 1');
+    assert.equal(st83.outputs?.BED_DETONATED, 1, 'WASM #83 BED_DETONATED must latch to 1');
+    eng.call('timeline_close', { timeline_id: tl83.timeline_id });
+
+    const trial = eng.call('get_template', { name: 'trial_potion_breeze_golem_lab' });
+    const tl84 = eng.call('timeline_open', { circuit: trial, version: 'java_26_1' });
+    eng.call('timeline_edit_at', { timeline_id: tl84.timeline_id, gt: 0, action: { type: 'set_input', port: 'SPLASH_POTION', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl84.timeline_id, gt: 0, action: { type: 'set_input', port: 'BUILD_GOLEM', value: 1 } });
+    eng.call('timeline_step', { timeline_id: tl84.timeline_id, ticks: 6 });
+    eng.call('timeline_edit_at', { timeline_id: tl84.timeline_id, gt: 6, action: { type: 'set_input', port: 'KILL_PULSE', value: 1 } });
+    const st84 = eng.call('timeline_step', { timeline_id: tl84.timeline_id, ticks: 10 });
+    assert.equal(st84.outputs?.STATUE_POSE, 4, 'WASM #84 STATUE_POSE must be 4');
+    assert.equal(st84.outputs?.WIND_DEATH_LATCH, 1, 'WASM #84 WIND_DEATH_LATCH must latch to 1');
+    assert.equal(st84.outputs?.BREEZE_BULB, 1, 'WASM #84 BREEZE_BULB must latch to 1');
+    assert.ok((st84.entities || []).some(e => e.mob === 'copper_golem'), 'WASM #84 must spawn CopperGolem');
+    eng.call('timeline_close', { timeline_id: tl84.timeline_id });
+
+    const railLab = eng.call('get_template', { name: 'villager_rail_iceboat_cauldron_lab' });
+    const tl85 = eng.call('timeline_open', { circuit: railLab, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl85.timeline_id, gt: 0, action: { type: 'set_input', port: 'LAUNCH_VILLAGER', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl85.timeline_id, gt: 0, action: { type: 'set_input', port: 'LAUNCH_SORT', value: 1 } });
+    const init85 = eng.call('timeline_step', { timeline_id: tl85.timeline_id, ticks: 2 });
+    const blueBoat = (init85.entities || []).find(e => e.type === 'boat' && e.pos[2] < 7.0);
+    assert.ok(blueBoat, 'WASM #85 must have Blue-Ice Boat');
+    eng.call('timeline_set_boat_input', { timeline_id: tl85.timeline_id, entity_id: blueBoat.id, thrust: [1.0, 0.0] });
+    const eggRes = eng.call('timeline_interact_dragon_egg', { timeline_id: tl85.timeline_id, pos: [14, 2, 3] });
+    assert.equal(eggRes.ok, true, 'WASM #85 timeline_interact_dragon_egg must teleport Dragon Egg!');
+    const st85 = eng.call('timeline_step', { timeline_id: tl85.timeline_id, ticks: 45 });
+    assert.equal(st85.outputs?.BAY_OCCUPIED, 1, 'WASM #85 BAY_OCCUPIED must be 1');
+    assert.equal(st85.outputs?.LONG_COAST, 1, 'WASM #85 LONG_COAST must be 1');
+    assert.equal(st85.outputs?.EGG_MOVED, 1, 'WASM #85 EGG_MOVED must be 1');
+    assert.equal(st85.outputs?.CAULDRON_LVL, 3, 'WASM #85 CAULDRON_LVL must be 3');
+    eng.call('timeline_close', { timeline_id: tl85.timeline_id });
+    console.log('[PASS] Suite 24: Wave 13 (85 Templates, Nether Blast Chamber, Trial Potions/Breeze/Copper Golem & Villager Rail/Ice Boat/Cauldron/Dragon Egg Labs + 4 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

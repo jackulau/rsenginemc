@@ -727,6 +727,7 @@ _KNOWN_MOB_IDS = {
     "copper_golem", "blaze", "slime", "magma_cube", "shulker", "cat", "snow_golem",
     "zombified_piglin", "stray", "bee", "endermite", "frog", "guardian", "breeze",
     "silverfish", "hoglin", "zoglin", "drowned", "warden", "bogged", "creaking", "ghast",
+    "mooshroom",
 }
 
 
@@ -945,7 +946,163 @@ _LEGACY_ENTITY_ID_MAP: Dict[str, str] = {
     "snowman": "snow_golem",
     "pigzombie": "zombified_piglin",
     "lavaslime": "magma_cube",
+    "mushroomcow": "mooshroom",
 }
+
+_DYE_COLORS_16: Tuple[str, ...] = (
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+)
+_DYE_COLOR_TO_INT: Dict[str, int] = {c: i for i, c in enumerate(_DYE_COLORS_16)}
+
+_LEGACY_BANNER_CODE_TO_PATTERN: Dict[str, str] = {
+    "b": "base",
+    "bs": "stripe_bottom",
+    "ts": "stripe_top",
+    "ls": "stripe_left",
+    "rs": "stripe_right",
+    "cs": "stripe_center",
+    "ms": "stripe_middle",
+    "drs": "stripe_downright",
+    "dls": "stripe_downleft",
+    "ss": "small_stripes",
+    "cr": "cross",
+    "sc": "straight_cross",
+    "ld": "diagonal_left",
+    "rud": "diagonal_right",
+    "lud": "diagonal_up_left",
+    "rd": "diagonal_up_right",
+    "vh": "half_vertical",
+    "vhr": "half_vertical_right",
+    "hh": "half_horizontal",
+    "hhb": "half_horizontal_bottom",
+    "bl": "square_bottom_left",
+    "br": "square_bottom_right",
+    "tl": "square_top_left",
+    "tr": "square_top_right",
+    "bt": "triangle_bottom",
+    "tt": "triangle_top",
+    "bts": "triangles_bottom",
+    "tts": "triangles_top",
+    "mc": "circle",
+    "mr": "rhombus",
+    "bo": "border",
+    "cbo": "curly_border",
+    "bri": "bricks",
+    "gra": "gradient",
+    "gru": "gradient_up",
+    "cre": "creeper",
+    "sku": "skull",
+    "flo": "flower",
+    "moj": "mojang",
+    "glb": "globe",
+    "pig": "piglin",
+    "flw": "flow",
+    "gus": "guster",
+}
+_PATTERN_TO_LEGACY_BANNER_CODE: Dict[str, str] = {v: k for k, v in _LEGACY_BANNER_CODE_TO_PATTERN.items()}
+
+_BEACON_EFFECT_ID_TO_NAME: Dict[int, str] = {
+    1: "speed",
+    3: "haste",
+    5: "strength",
+    8: "jump_boost",
+    10: "regeneration",
+    11: "resistance",
+}
+_BEACON_EFFECT_NAME_TO_ID: Dict[str, int] = {v: k for k, v in _BEACON_EFFECT_ID_TO_NAME.items()}
+
+_ARMOR_STAND_POSE_KEYS: Dict[str, str] = {
+    "head": "Head",
+    "body": "Body",
+    "leftarm": "LeftArm",
+    "left_arm": "LeftArm",
+    "rightarm": "RightArm",
+    "right_arm": "RightArm",
+    "leftleg": "LeftLeg",
+    "left_leg": "LeftLeg",
+    "rightleg": "RightLeg",
+    "right_leg": "RightLeg",
+}
+
+_FROG_VARIANT_FROM_INT: Dict[int, str] = {0: "temperate", 1: "cold", 2: "warm"}
+_FROG_VARIANT_TO_INT: Dict[str, int] = {v: k for k, v in _FROG_VARIANT_FROM_INT.items()}
+
+
+def _extract_entity_items(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Extract normalized item slot dicts from either `ent['items']` or engine-format `ent['inventory']['slots']`."""
+    raw = ent.get("items")
+    if isinstance(raw, list) and raw:
+        return [st for st in raw if isinstance(st, dict)]
+    inv = ent.get("inventory")
+    if isinstance(inv, dict) and isinstance(inv.get("slots"), list):
+        return [st for st in inv["slots"] if isinstance(st, dict)]
+    if isinstance(inv, list) and inv:
+        return [st for st in inv if isinstance(st, dict)]
+    return []
+
+
+def _shift_entity_pos_recursive(ent: Dict[str, Any], dx: float, dy: float, dz: float) -> Dict[str, Any]:
+    """Return shallow copy of entity with `pos` (and nested `passengers`) shifted by `(dx, dy, dz)`."""
+    e_copy = dict(ent)
+    ep = ent.get("pos")
+    if isinstance(ep, (list, tuple)) and len(ep) >= 3:
+        e_copy["pos"] = [float(ep[0]) + dx, float(ep[1]) + dy, float(ep[2]) + dz]
+    pax = ent.get("passengers")
+    if isinstance(pax, list) and pax:
+        e_copy["passengers"] = [
+            _shift_entity_pos_recursive(p, dx, dy, dz) for p in pax if isinstance(p, dict)
+        ]
+    return e_copy
+
+
+def _coerce_armor_items_4(raw: Any) -> Optional[List[Optional[Dict[str, Any]]]]:
+    """Normalize ArmorItems to a 4-element `[feet, legs, chest, head]` list of stack dicts or None."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        slots_d = [
+            _coerce_hand_item_dict(raw.get("feet")),
+            _coerce_hand_item_dict(raw.get("legs")),
+            _coerce_hand_item_dict(raw.get("chest")),
+            _coerce_hand_item_dict(raw.get("head")),
+        ]
+        return slots_d if any(x is not None for x in slots_d) else None
+    if isinstance(raw, (list, tuple)):
+        out: List[Optional[Dict[str, Any]]] = []
+        for idx in range(4):
+            val = raw[idx] if idx < len(raw) else None
+            out.append(_coerce_hand_item_dict(val))
+        return out if any(x is not None for x in out) else None
+    return None
+
+
+def _coerce_hand_items_2(ent: Dict[str, Any]) -> Optional[List[Optional[Dict[str, Any]]]]:
+    """Normalize HandItems to a 2-element `[mainhand, offhand]` list of stack dicts or None."""
+    raw = ent.get("hand_items")
+    if isinstance(raw, (list, tuple)):
+        m0 = _coerce_hand_item_dict(raw[0] if len(raw) >= 1 else None)
+        m1 = _coerce_hand_item_dict(raw[1] if len(raw) >= 2 else None)
+        return [m0, m1] if (m0 is not None or m1 is not None) else None
+    if isinstance(raw, dict):
+        m0 = _coerce_hand_item_dict(raw.get("mainhand"))
+        m1 = _coerce_hand_item_dict(raw.get("offhand"))
+        return [m0, m1] if (m0 is not None or m1 is not None) else None
+    m0 = _coerce_hand_item_dict(ent.get("held_item"))
+    m1 = _coerce_hand_item_dict(ent.get("offhand_item"))
+    return [m0, m1] if (m0 is not None or m1 is not None) else None
+
+
+def _normalize_pose_dict(raw_pose: Any) -> Dict[str, List[float]]:
+    """Normalize ArmorStand Pose mapping to canonical Java keys (`Head`, `Body`, `LeftArm`, `RightArm`, `LeftLeg`, `RightLeg`)."""
+    out: Dict[str, List[float]] = {}
+    if not isinstance(raw_pose, dict):
+        return out
+    for k, v in raw_pose.items():
+        canon = _ARMOR_STAND_POSE_KEYS.get(str(k).strip().lower())
+        if canon and isinstance(v, (list, tuple)) and len(v) >= 3:
+            out[canon] = [float(v[0]), float(v[1]), float(v[2])]
+    return out
 
 
 def _coerce_hand_item_dict(raw: Any) -> Optional[Dict[str, Any]]:
@@ -968,7 +1125,11 @@ def _coerce_hand_item_dict(raw: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Optional[Dict[str, Any]]:
+def _parse_entity_nbt(
+    ent_nbt: Dict[str, Any],
+    origin_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    default_pos: Optional[List[float]] = None,
+) -> Optional[Dict[str, Any]]:
     """Convert a Minecraft Java, Legacy 1.12, or Bedrock entity NBT compound into an RSEngineMC entity dict."""
     if not isinstance(ent_nbt, dict):
         return None
@@ -978,10 +1139,13 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
     short = _strip_ns(raw_id).lower()
     short = _LEGACY_ENTITY_ID_MAP.get(short, short)
     pos_raw = ent_nbt.get("Pos")
-    if not isinstance(pos_raw, list) or len(pos_raw) < 3:
-        return None
     ox, oy, oz = origin_offset
-    pos = [float(pos_raw[0]) + ox, float(pos_raw[1]) + oy, float(pos_raw[2]) + oz]
+    if isinstance(pos_raw, list) and len(pos_raw) >= 3:
+        pos = [float(pos_raw[0]) + ox, float(pos_raw[1]) + oy, float(pos_raw[2]) + oz]
+    elif default_pos is not None and len(default_pos) >= 3:
+        pos = [float(default_pos[0]), float(default_pos[1]), float(default_pos[2])]
+    else:
+        return None
 
     mot_raw = ent_nbt.get("Motion")
     vel = (
@@ -1039,6 +1203,68 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
         ent = {"type": "armor_stand", "pos": pos, "vel": vel}
         if rot is not None:
             ent["rotation"] = rot
+        # ArmorItems (Java [feet, legs, chest, head]), equipment (Java 1.21.5+), or Armor (Bedrock [head, chest, legs, feet])
+        armor_slots: List[Optional[Dict[str, Any]]] = [None, None, None, None]
+        raw_armor_j = ent_nbt.get("ArmorItems")
+        if isinstance(raw_armor_j, list):
+            for idx_a in range(min(4, len(raw_armor_j))):
+                if isinstance(raw_armor_j[idx_a], dict):
+                    armor_slots[idx_a] = _parse_item_stack_nbt(raw_armor_j[idx_a], include_slot=False)
+        elif isinstance(ent_nbt.get("equipment"), dict):
+            eq_a = ent_nbt["equipment"]
+            for idx_a, eq_k in enumerate(("feet", "legs", "chest", "head")):
+                if isinstance(eq_a.get(eq_k), dict):
+                    armor_slots[idx_a] = _parse_item_stack_nbt(eq_a[eq_k], include_slot=False)
+        elif isinstance(ent_nbt.get("Armor"), list):
+            raw_armor_b = ent_nbt["Armor"]
+            # Bedrock order: [0]=head, [1]=chest, [2]=legs, [3]=feet -> reverse to Java [feet, legs, chest, head]
+            for b_idx, j_idx in ((0, 3), (1, 2), (2, 1), (3, 0)):
+                if b_idx < len(raw_armor_b) and isinstance(raw_armor_b[b_idx], dict):
+                    armor_slots[j_idx] = _parse_item_stack_nbt(raw_armor_b[b_idx], include_slot=False)
+        if any(s is not None for s in armor_slots):
+            ent["armor_items"] = armor_slots
+
+        # HandItems (Java [mainhand, offhand]), equipment, or Bedrock Mainhand/Offhand
+        hand_slots: List[Optional[Dict[str, Any]]] = [None, None]
+        raw_hand_j = ent_nbt.get("HandItems")
+        if isinstance(raw_hand_j, list):
+            if len(raw_hand_j) >= 1 and isinstance(raw_hand_j[0], dict):
+                hand_slots[0] = _parse_item_stack_nbt(raw_hand_j[0], include_slot=False)
+            if len(raw_hand_j) >= 2 and isinstance(raw_hand_j[1], dict):
+                hand_slots[1] = _parse_item_stack_nbt(raw_hand_j[1], include_slot=False)
+        else:
+            if isinstance(ent_nbt.get("equipment"), dict):
+                eq_h = ent_nbt["equipment"]
+                if isinstance(eq_h.get("mainhand"), dict):
+                    hand_slots[0] = _parse_item_stack_nbt(eq_h["mainhand"], include_slot=False)
+                if isinstance(eq_h.get("offhand"), dict):
+                    hand_slots[1] = _parse_item_stack_nbt(eq_h["offhand"], include_slot=False)
+            if hand_slots[0] is None and "Mainhand" in ent_nbt:
+                mh = ent_nbt["Mainhand"]
+                mh_d = mh[0] if isinstance(mh, list) and mh and isinstance(mh[0], dict) else (mh if isinstance(mh, dict) else None)
+                if mh_d is not None:
+                    hand_slots[0] = _parse_item_stack_nbt(mh_d, include_slot=False)
+            if hand_slots[1] is None and "Offhand" in ent_nbt:
+                oh = ent_nbt["Offhand"]
+                oh_d = oh[0] if isinstance(oh, list) and oh and isinstance(oh[0], dict) else (oh if isinstance(oh, dict) else None)
+                if oh_d is not None:
+                    hand_slots[1] = _parse_item_stack_nbt(oh_d, include_slot=False)
+        if any(s is not None for s in hand_slots):
+            ent["hand_items"] = hand_slots
+
+        if ent_nbt.get("ShowArms"):
+            ent["show_arms"] = True
+        if ent_nbt.get("NoBasePlate"):
+            ent["no_base_plate"] = True
+        if ent_nbt.get("Small"):
+            ent["small"] = True
+        if ent_nbt.get("Invisible"):
+            ent["invisible"] = True
+        if ent_nbt.get("Marker"):
+            ent["marker"] = True
+        pose_parsed = _normalize_pose_dict(ent_nbt.get("Pose"))
+        if pose_parsed:
+            ent["pose"] = pose_parsed
     elif short in ("tnt", "primed_tnt"):
         ent = {"type": "primed_tnt", "pos": pos, "vel": vel, "fuse": int(ent_nbt.get("fuse", ent_nbt.get("Fuse", 80)))}
     elif short == "falling_block":
@@ -1112,6 +1338,46 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
             ent["items"] = mob_inv
         if "Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0:
             ent["on_fire"] = True
+        # Mob variant NBT attributes (Creeper, Sheep, Mooshroom, Villager, Copper Golem, Slime/MagmaCube, Frog)
+        if short == "creeper":
+            if ent_nbt.get("powered") or ent_nbt.get("IsPowered"):
+                ent["powered"] = True
+            if "Fuse" in ent_nbt:
+                ent["fuse"] = int(ent_nbt["Fuse"])
+            if "ExplosionRadius" in ent_nbt:
+                ent["explosion_radius"] = int(ent_nbt["ExplosionRadius"])
+        elif short == "sheep":
+            if "Color" in ent_nbt:
+                ent["color"] = max(0, min(15, int(ent_nbt["Color"])))
+        elif short == "mooshroom":
+            if ent_nbt.get("Type") is not None:
+                ent["variant"] = _strip_ns(str(ent_nbt["Type"])).lower()
+            elif "Variant" in ent_nbt:
+                ent["variant"] = "brown" if int(ent_nbt["Variant"]) == 1 else "red"
+        elif short == "villager":
+            vd = ent_nbt.get("VillagerData")
+            if isinstance(vd, dict):
+                ent["villager_data"] = {
+                    "profession": _strip_ns(str(vd.get("profession") or "none")).lower(),
+                    "level": int(vd.get("level", 1)),
+                    "type": _strip_ns(str(vd.get("type") or "plains")).lower(),
+                }
+        elif short == "copper_golem":
+            ox_raw = ent_nbt.get("weather_state")
+            if ox_raw is None:
+                ox_raw = ent_nbt.get("oxidation")
+            if ox_raw is None:
+                ox_raw = ent_nbt.get("Oxidation")
+            if ox_raw is not None and str(ox_raw).strip():
+                ent["oxidation"] = _strip_ns(str(ox_raw)).lower()
+        elif short in ("slime", "magma_cube"):
+            if "Size" in ent_nbt:
+                ent["size"] = int(ent_nbt["Size"])
+        elif short == "frog":
+            if ent_nbt.get("variant") is not None:
+                ent["variant"] = _strip_ns(str(ent_nbt["variant"])).lower()
+            elif "Variant" in ent_nbt:
+                ent["variant"] = _FROG_VARIANT_FROM_INT.get(int(ent_nbt["Variant"]), "temperate")
         if rot is not None:
             ent["rotation"] = rot
     else:
@@ -1120,6 +1386,34 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
             ent["on_fire"] = True
         if rot is not None:
             ent["rotation"] = rot
+
+    # Common entity NBT metadata across Java & Bedrock
+    raw_cname = ent_nbt.get("CustomName")
+    if raw_cname is not None and raw_cname != "":
+        decoded_cn = _decode_text_component(raw_cname)
+        if decoded_cn != "":
+            ent["custom_name"] = decoded_cn
+    if ent_nbt.get("PersistenceRequired") or ent_nbt.get("Persistent"):
+        ent["persistence_required"] = True
+    if ent_nbt.get("NoAI"):
+        ent["no_ai"] = True
+    if ent_nbt.get("Silent"):
+        ent["silent"] = True
+    if ent_nbt.get("Invulnerable"):
+        ent["invulnerable"] = True
+
+    # Recursive Passengers
+    raw_pax = ent_nbt.get("Passengers")
+    if isinstance(raw_pax, list) and raw_pax:
+        parsed_pax: List[Dict[str, Any]] = []
+        for p_nbt in raw_pax:
+            if isinstance(p_nbt, dict):
+                p_ent = _parse_entity_nbt(p_nbt, origin_offset=origin_offset, default_pos=pos)
+                if p_ent is not None:
+                    parsed_pax.append(p_ent)
+        if parsed_pax:
+            ent["passengers"] = parsed_pax
+
     return ent
 
 
@@ -1162,8 +1456,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             "item": str(ent.get("item") or "stone"),
             "count": max(1, int(ent.get("count", 1))),
         }
-        if ent.get("custom_name") is not None:
-            item_st["custom_name"] = ent["custom_name"]
+        if ent.get("item_custom_name") is not None:
+            item_st["custom_name"] = ent["item_custom_name"]
         if ent.get("contents") is not None:
             item_st["contents"] = ent["contents"]
         comp["Item"] = _serialize_item_stack_nbt(item_st, slot_num=None)
@@ -1177,13 +1471,40 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             if ":" not in item_name:
                 item_name = f"minecraft:{item_name}"
             comp["Item"] = {"id": nbt_str(item_name), "count": nbt_int(1)}
+    elif etype == "armor_stand":
+        armor_4 = _coerce_armor_items_4(ent.get("armor_items"))
+        if armor_4 is not None:
+            comp["ArmorItems"] = nbt_list(
+                TAG_COMPOUND,
+                [_serialize_item_stack_nbt(st, slot_num=None) if st is not None else {} for st in armor_4],
+            )
+        hand_2 = _coerce_hand_items_2(ent)
+        if hand_2 is not None:
+            comp["HandItems"] = nbt_list(
+                TAG_COMPOUND,
+                [_serialize_item_stack_nbt(st, slot_num=None) if st is not None else {} for st in hand_2],
+            )
+        if ent.get("show_arms"):
+            comp["ShowArms"] = nbt_byte(1)
+        if ent.get("no_base_plate"):
+            comp["NoBasePlate"] = nbt_byte(1)
+        if ent.get("small"):
+            comp["Small"] = nbt_byte(1)
+        if ent.get("invisible"):
+            comp["Invisible"] = nbt_byte(1)
+        if ent.get("marker"):
+            comp["Marker"] = nbt_byte(1)
+        pose_map = _normalize_pose_dict(ent.get("pose"))
+        if pose_map:
+            comp["Pose"] = {
+                pk: nbt_list(TAG_FLOAT, [nbt_float(ang) for ang in angles])
+                for pk, angles in pose_map.items()
+            }
     elif etype in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "furnace_minecart", "boat", "chest_boat"):
-        items = ent.get("items") or []
-        if isinstance(items, list) and items:
+        items = _extract_entity_items(ent)
+        if items:
             nbt_items: List[Dict[str, Any]] = []
             for idx_i, st in enumerate(items):
-                if not isinstance(st, dict):
-                    continue
                 nbt_items.append(_serialize_item_stack_nbt(st, slot_num=int(st.get("slot", idx_i))))
             comp["Items"] = nbt_list(TAG_COMPOUND, nbt_items)
         if etype == "tnt_minecart" and ent.get("fuse") is not None:
@@ -1219,12 +1540,11 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             hand0 = _serialize_item_stack_nbt(main_st, slot_num=None) if main_st is not None else {}
             hand1 = _serialize_item_stack_nbt(off_st, slot_num=None) if off_st is not None else {}
             comp["HandItems"] = nbt_list(TAG_COMPOUND, [hand0, hand1])
-        mob_items = ent.get("items") or []
-        if isinstance(mob_items, list) and mob_items:
+        mob_items = _extract_entity_items(ent)
+        if mob_items:
             inv_nbt: List[Dict[str, Any]] = []
             for idx_i, st in enumerate(mob_items):
-                if isinstance(st, dict):
-                    inv_nbt.append(_serialize_item_stack_nbt(st, slot_num=int(st.get("slot", idx_i))))
+                inv_nbt.append(_serialize_item_stack_nbt(st, slot_num=int(st.get("slot", idx_i))))
             if inv_nbt:
                 comp["Inventory"] = nbt_list(TAG_COMPOUND, inv_nbt)
         fire_raw = ent.get("on_fire")
@@ -1232,8 +1552,77 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             fire_ticks = 100 if fire_raw is True else int(fire_raw)
             if fire_ticks > 0:
                 comp["Fire"] = nbt_short(fire_ticks)
+        # Mob variant NBT attributes
+        if mob_name == "creeper":
+            if ent.get("powered") or ent.get("charged"):
+                comp["powered"] = nbt_byte(1)
+            if ent.get("fuse") is not None:
+                comp["Fuse"] = nbt_short(int(ent["fuse"]))
+            if ent.get("explosion_radius") is not None:
+                comp["ExplosionRadius"] = nbt_byte(int(ent["explosion_radius"]))
+        elif mob_name == "sheep":
+            if ent.get("color") is not None:
+                raw_col = ent["color"]
+                col_i = _DYE_COLOR_TO_INT.get(str(raw_col).strip().lower(), 0) if isinstance(raw_col, str) else int(raw_col)
+                comp["Color"] = nbt_byte(max(0, min(15, col_i)))
+        elif mob_name == "mooshroom":
+            m_var = ent.get("variant") or ent.get("mooshroom_type")
+            if m_var is not None and str(m_var).strip():
+                comp["Type"] = nbt_str(_strip_ns(str(m_var)).lower())
+        elif mob_name == "villager":
+            vd = ent.get("villager_data") if isinstance(ent.get("villager_data"), dict) else None
+            if vd is not None or any(k in ent for k in ("profession", "level", "villager_type")):
+                prof = str((vd or {}).get("profession") or ent.get("profession") or "none").strip().lower()
+                if ":" not in prof:
+                    prof = f"minecraft:{prof}"
+                vtype = str((vd or {}).get("type") or ent.get("villager_type") or "plains").strip().lower()
+                if ":" not in vtype:
+                    vtype = f"minecraft:{vtype}"
+                vlvl = int((vd or {}).get("level", ent.get("level", 1)))
+                comp["VillagerData"] = {
+                    "profession": nbt_str(prof),
+                    "level": nbt_int(vlvl),
+                    "type": nbt_str(vtype),
+                }
+        elif mob_name == "copper_golem":
+            if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
+                comp["weather_state"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
+        elif mob_name in ("slime", "magma_cube"):
+            if ent.get("size") is not None:
+                comp["Size"] = nbt_int(int(ent["size"]))
+        elif mob_name == "frog":
+            if ent.get("variant") is not None and str(ent["variant"]).strip():
+                fv = str(ent["variant"]).strip().lower()
+                if ":" not in fv:
+                    fv = f"minecraft:{fv}"
+                comp["variant"] = nbt_str(fv)
     elif etype in ("arrow", "trident") and ent.get("stuck"):
         comp["inGround"] = nbt_byte(1)
+
+    # Common entity metadata
+    cname = ent.get("custom_name")
+    if cname is not None and str(cname) != "":
+        comp["CustomName"] = nbt_str(json.dumps({"text": str(cname)}))
+    if ent.get("persistence_required") or ent.get("persistent"):
+        comp["PersistenceRequired"] = nbt_byte(1)
+    if ent.get("no_ai"):
+        comp["NoAI"] = nbt_byte(1)
+    if ent.get("silent"):
+        comp["Silent"] = nbt_byte(1)
+    if ent.get("invulnerable"):
+        comp["Invulnerable"] = nbt_byte(1)
+
+    # Recursive Passengers
+    pax_list = ent.get("passengers")
+    if isinstance(pax_list, list) and pax_list:
+        pax_nbt: List[Dict[str, Any]] = []
+        for pax in pax_list:
+            if isinstance(pax, dict):
+                pax_in = pax if pax.get("pos") else {**pax, "pos": list(pos_raw)}
+                pax_nbt.append(_serialize_entity_nbt(pax_in, offset=offset))
+        if pax_nbt:
+            comp["Passengers"] = nbt_list(TAG_COMPOUND, pax_nbt)
+
     return comp
 
 
@@ -1258,6 +1647,11 @@ _DIRECT_TILE_ENTITY_IDS: Dict[str, str] = {
     "beehive": "minecraft:beehive",
     "bee_nest": "minecraft:beehive",
     "brewing_stand": "minecraft:brewing_stand",
+    "banner": "minecraft:banner",
+    "beacon": "minecraft:beacon",
+    "command_block": "minecraft:command_block",
+    "repeating_command_block": "minecraft:command_block",
+    "chain_command_block": "minecraft:command_block",
 }
 
 
@@ -1275,6 +1669,10 @@ def _resolve_te_name(raw: Any) -> Optional[str]:
         return "minecraft:hanging_sign"
     if s == "sign" or s.endswith("_sign"):
         return "minecraft:sign"
+    if s == "banner" or s.endswith("_banner"):
+        return "minecraft:banner"
+    if s == "command_block" or s.endswith("_command_block"):
+        return "minecraft:command_block"
     return _DIRECT_TILE_ENTITY_IDS.get(s)
 
 
@@ -1414,6 +1812,26 @@ def _is_hanging_sign_block(blk: Dict[str, Any]) -> bool:
     raw = str(blk.get("_mc_id") or (props.get("_mc_id") if props else None) or blk.get("type") or "").strip().lower()
     s = _strip_ns(raw)
     return s == "hanging_sign" or s.endswith("_hanging_sign")
+
+
+def _is_banner_block(blk: Dict[str, Any]) -> bool:
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else None
+    raw = str(blk.get("_mc_id") or (props.get("_mc_id") if props else None) or blk.get("type") or "").strip().lower()
+    s = _strip_ns(raw)
+    return s == "banner" or s.endswith("_banner")
+
+
+def _is_beacon_block(blk: Dict[str, Any]) -> bool:
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else None
+    raw = str(blk.get("_mc_id") or (props.get("_mc_id") if props else None) or blk.get("type") or "").strip().lower()
+    return _strip_ns(raw) == "beacon"
+
+
+def _is_command_block(blk: Dict[str, Any]) -> bool:
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else None
+    raw = str(blk.get("_mc_id") or (props.get("_mc_id") if props else None) or blk.get("type") or "").strip().lower()
+    s = _strip_ns(raw)
+    return s == "command_block" or s.endswith("_command_block")
 
 
 def _bookshelf_occupied_set(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> set:
@@ -1679,6 +2097,74 @@ def _build_beehive_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: in
     return te
 
 
+def _build_banner_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: int) -> Dict[str, Any]:
+    te: Dict[str, Any] = {
+        "id": nbt_str("minecraft:banner"),
+        "x": nbt_int(rx),
+        "y": nbt_int(ry),
+        "z": nbt_int(rz),
+    }
+    raw_pats = blk.get("patterns")
+    if isinstance(raw_pats, list):
+        pat_list: List[Dict[str, Any]] = []
+        for entry in raw_pats:
+            if not isinstance(entry, dict):
+                continue
+            pat_raw = str(entry.get("pattern") or entry.get("Pattern") or "base").strip().lower()
+            pat_short = _strip_ns(pat_raw)
+            pat_short = _LEGACY_BANNER_CODE_TO_PATTERN.get(pat_short, pat_short)
+            pat_id = pat_raw if ":" in pat_raw else f"minecraft:{pat_short}"
+            col_raw = entry.get("color", entry.get("Color", "white"))
+            if isinstance(col_raw, int) and not isinstance(col_raw, bool):
+                col_str = _DYE_COLORS_16[max(0, min(15, col_raw))]
+            else:
+                col_str = str(col_raw or "white").strip().lower()
+            pat_list.append({"pattern": nbt_str(pat_id), "color": nbt_str(col_str)})
+        te["patterns"] = nbt_list(TAG_COMPOUND, pat_list)
+    if blk.get("custom_name") is not None and str(blk["custom_name"]) != "":
+        te["CustomName"] = nbt_str(json.dumps({"text": str(blk["custom_name"])}))
+    return te
+
+
+def _build_beacon_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: int) -> Dict[str, Any]:
+    te: Dict[str, Any] = {
+        "id": nbt_str("minecraft:beacon"),
+        "x": nbt_int(rx),
+        "y": nbt_int(ry),
+        "z": nbt_int(rz),
+    }
+    pri = blk.get("primary_effect")
+    if pri is not None and str(pri).strip():
+        ps = str(pri).strip().lower()
+        te["primary_effect"] = nbt_str(ps if ":" in ps else f"minecraft:{ps}")
+    sec = blk.get("secondary_effect")
+    if sec is not None and str(sec).strip():
+        ss = str(sec).strip().lower()
+        te["secondary_effect"] = nbt_str(ss if ":" in ss else f"minecraft:{ss}")
+    if blk.get("levels") is not None:
+        te["Levels"] = nbt_int(int(blk["levels"]))
+    elif blk.get("Levels") is not None:
+        te["Levels"] = nbt_int(int(blk["Levels"]))
+    return te
+
+
+def _build_command_block_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: int) -> Dict[str, Any]:
+    cmd = blk.get("command") if "command" in blk else blk.get("Command", "")
+    auto_v = blk.get("auto", False)
+    track_v = blk.get("track_output") if "track_output" in blk else blk.get("TrackOutput", True)
+    pow_v = blk.get("powered", False)
+    return {
+        "id": nbt_str("minecraft:command_block"),
+        "x": nbt_int(rx),
+        "y": nbt_int(ry),
+        "z": nbt_int(rz),
+        "Command": nbt_str(str(cmd or "")),
+        "auto": nbt_byte(1 if auto_v else 0),
+        "TrackOutput": nbt_byte(1 if track_v else 0),
+        "powered": nbt_byte(1 if pow_v else 0),
+    }
+
+
 def _build_lectern_tile_entity_nbt(
     signal: int,
     rx: int,
@@ -1801,6 +2287,12 @@ def _build_tile_entity_nbt(inv: Optional[Dict[str, Any]], blk: Dict[str, Any], r
         return _build_decorated_pot_tile_entity_nbt(inv, blk, rx, ry, rz)
     if _is_beehive_block(blk):
         return _build_beehive_tile_entity_nbt(blk, rx, ry, rz)
+    if _is_banner_block(blk):
+        return _build_banner_tile_entity_nbt(blk, rx, ry, rz)
+    if _is_beacon_block(blk):
+        return _build_beacon_tile_entity_nbt(blk, rx, ry, rz)
+    if _is_command_block(blk):
+        return _build_command_block_tile_entity_nbt(blk, rx, ry, rz)
 
     te_id = _tile_entity_id_for_block(blk)
     items_list: List[Dict[str, Any]] = []
@@ -1899,6 +2391,29 @@ def _collect_block_entities_nbt(
         if _is_beehive_block(blk):
             if blk.get("bees") is not None:
                 collected.append((rel, _build_beehive_tile_entity_nbt(blk, rx, ry, rz)))
+            continue
+
+        # 5b. Banner with patterns or custom_name
+        if _is_banner_block(blk):
+            if blk.get("patterns") is not None or blk.get("custom_name") is not None:
+                collected.append((rel, _build_banner_tile_entity_nbt(blk, rx, ry, rz)))
+            continue
+
+        # 5c. Beacon with primary_effect / secondary_effect / levels
+        if _is_beacon_block(blk):
+            if (
+                blk.get("primary_effect") is not None
+                or blk.get("secondary_effect") is not None
+                or blk.get("levels") is not None
+                or blk.get("Levels") is not None
+            ):
+                collected.append((rel, _build_beacon_tile_entity_nbt(blk, rx, ry, rz)))
+            continue
+
+        # 5d. CommandBlock (Command / auto / TrackOutput / powered)
+        if _is_command_block(blk):
+            if any(k in blk for k in ("command", "Command", "auto", "track_output", "TrackOutput", "powered")):
+                collected.append((rel, _build_command_block_tile_entity_nbt(blk, rx, ry, rz)))
             continue
 
         # 6. Brewing Stand (Items / BrewTime / Fuel)
@@ -2109,6 +2624,73 @@ def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Opti
                 pass
         return None
 
+    # 5b. Banner (1.21+ `patterns` OR legacy/Bedrock `Patterns`)
+    if _is_banner_block(blk):
+        raw_pats = te.get("patterns") if isinstance(te.get("patterns"), list) else te.get("Patterns")
+        if isinstance(raw_pats, list):
+            norm_pats: List[Dict[str, str]] = []
+            for p_entry in raw_pats:
+                if not isinstance(p_entry, dict):
+                    continue
+                if "pattern" in p_entry:
+                    p_name = _strip_ns(str(p_entry["pattern"])).lower()
+                    p_name = _LEGACY_BANNER_CODE_TO_PATTERN.get(p_name, p_name)
+                elif "Pattern" in p_entry:
+                    raw_code = _strip_ns(str(p_entry["Pattern"])).lower()
+                    p_name = _LEGACY_BANNER_CODE_TO_PATTERN.get(raw_code, raw_code)
+                else:
+                    continue
+                if "color" in p_entry:
+                    c_raw = p_entry["color"]
+                    c_name = _DYE_COLORS_16[max(0, min(15, int(c_raw)))] if isinstance(c_raw, int) else str(c_raw).strip().lower()
+                elif "Color" in p_entry:
+                    c_raw = p_entry["Color"]
+                    c_name = _DYE_COLORS_16[max(0, min(15, int(c_raw)))] if isinstance(c_raw, int) else str(c_raw).strip().lower()
+                else:
+                    c_name = "white"
+                norm_pats.append({"pattern": p_name, "color": c_name})
+            blk["patterns"] = norm_pats
+        raw_bcn = te.get("CustomName")
+        if raw_bcn is not None and raw_bcn != "":
+            dec_bcn = _decode_text_component(raw_bcn)
+            if dec_bcn:
+                blk["custom_name"] = dec_bcn
+        return None
+
+    # 5c. Beacon (`primary_effect`, `secondary_effect`, `Levels` + legacy `Primary`/`Secondary`)
+    if _is_beacon_block(blk):
+        pri_raw = te.get("primary_effect")
+        if pri_raw is not None and str(pri_raw).strip():
+            blk["primary_effect"] = _strip_ns(str(pri_raw)).lower()
+        elif "Primary" in te or "primary" in te:
+            pid = int(te.get("Primary", te.get("primary", -1)))
+            if pid in _BEACON_EFFECT_ID_TO_NAME:
+                blk["primary_effect"] = _BEACON_EFFECT_ID_TO_NAME[pid]
+        sec_raw = te.get("secondary_effect")
+        if sec_raw is not None and str(sec_raw).strip():
+            blk["secondary_effect"] = _strip_ns(str(sec_raw)).lower()
+        elif "Secondary" in te or "secondary" in te:
+            sid = int(te.get("Secondary", te.get("secondary", -1)))
+            if sid in _BEACON_EFFECT_ID_TO_NAME:
+                blk["secondary_effect"] = _BEACON_EFFECT_ID_TO_NAME[sid]
+        if "Levels" in te:
+            blk["levels"] = int(te["Levels"])
+        elif "levels" in te:
+            blk["levels"] = int(te["levels"])
+        return None
+
+    # 5d. CommandBlock (`Command`, `auto`, `TrackOutput`, `powered`)
+    if _is_command_block(blk):
+        if "Command" in te:
+            blk["command"] = str(te["Command"])
+        if "auto" in te:
+            blk["auto"] = bool(te["auto"])
+        if "TrackOutput" in te:
+            blk["track_output"] = bool(te["TrackOutput"])
+        if "powered" in te:
+            blk["powered"] = bool(te["powered"])
+        return None
+
     # 6. Brewing Stand metadata (BrewTime + Fuel)
     is_brewing = _is_brewing_stand_block(blk)
     if is_brewing:
@@ -2249,12 +2831,13 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         raise ValueError(f"No Regions found in Litematica file: {p}")
 
     block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    inventories: List[Dict[str, Any]] = []
+    inventories_by_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     waterlogged_set: set = set()
     entities: List[Dict[str, Any]] = []
     region_origins: List[Tuple[int, int, int]] = []
+    region_meta: List[Tuple[str, int, int, int, int, int, int]] = []
 
-    for _reg_name, reg in regions.items():
+    for reg_name, reg in regions.items():
         if not isinstance(reg, dict):
             continue
         pos_nbt = reg.get("Position", {"x": 0, "y": 0, "z": 0})
@@ -2268,6 +2851,7 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         oy = py + (sy + 1 if sy < 0 else 0)
         oz = pz + (sz + 1 if sz < 0 else 0)
         region_origins.append((ox, oy, oz))
+        region_meta.append((str(reg_name), ox, oy, oz, ax, ay, az))
 
         palette = reg.get("BlockStatePalette", [])
         if ax > 0 and ay > 0 and az > 0 and palette:
@@ -2301,8 +2885,11 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
                                     blk["props"] = dict(blk["props"])
                                 blk["pos"] = [wx, wy, wz]
                                 block_map[(wx, wy, wz)] = blk
+                                inventories_by_pos.pop((wx, wy, wz), None)
                                 if blk.get("waterlogged") is True:
                                     waterlogged_set.add((wx, wy, wz))
+                                else:
+                                    waterlogged_set.discard((wx, wy, wz))
 
         def _in_reg_block(cx: int, cy: int, cz: int) -> bool:
             if ax == 0 or ay == 0 or az == 0:
@@ -2347,7 +2934,8 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
                     return (off_x, off_y, off_z)
             return (float(ox), float(oy), float(oz))
 
-        # Parse TileEntities (inventories, lectern pages, signs, etc.)
+        # Parse TileEntities (inventories, lectern pages, signs, banners, beacons, command_blocks, etc.)
+        # Deduplicate overlapping regions by world (tx, ty, tz) so later regions cleanly replace earlier ones
         for te in reg.get("TileEntities", []) or []:
             if not isinstance(te, dict):
                 continue
@@ -2356,7 +2944,9 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
             if blk is not None:
                 inv = _extract_inventory_from_nbt(te, blk)
                 if inv is not None:
-                    inventories.append({"pos": [tx, ty, tz], **inv})
+                    inventories_by_pos[(tx, ty, tz)] = {"pos": [tx, ty, tz], **inv}
+                else:
+                    inventories_by_pos.pop((tx, ty, tz), None)
 
         # Parse Entities (minecarts, items, item_frames, armor_stands, mobs, etc.)
         for ent_nbt in reg.get("Entities", []) or []:
@@ -2389,16 +2979,13 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         b["pos"] = [x - min_x, y - min_y, z - min_z]
         blocks.append(b)
     norm_invs = []
-    for inv in inventories:
-        ix, iy, iz = inv["pos"]
+    for (ix, iy, iz), inv in sorted(inventories_by_pos.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
         norm_invs.append({**inv, "pos": [ix - min_x, iy - min_y, iz - min_z]})
     norm_wl = sorted([x - min_x, y - min_y, z - min_z] for (x, y, z) in waterlogged_set)
-    norm_ents: List[Dict[str, Any]] = []
-    for ent in entities:
-        ep = ent["pos"]
-        e_copy = dict(ent)
-        e_copy["pos"] = [ep[0] - min_x, ep[1] - min_y, ep[2] - min_z]
-        norm_ents.append(e_copy)
+    norm_ents: List[Dict[str, Any]] = [
+        _shift_entity_pos_recursive(ent, -float(min_x), -float(min_y), -float(min_z))
+        for ent in entities
+    ]
 
     inputs, outputs = _auto_detect_ports(blocks)
     out: Dict[str, Any] = {
@@ -2413,42 +3000,44 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         out["waterlogged"] = norm_wl
     if norm_ents:
         out["entities"] = norm_ents
+    if len(region_meta) > 1:
+        out["regions"] = [
+            {
+                "name": r_name,
+                "origin": [rox - min_x, roy - min_y, roz - min_z],
+                "size": [rax, ray, raz],
+            }
+            for (r_name, rox, roy, roz, rax, ray, raz) in region_meta
+        ]
     return out
 
 
-def export_litematic(circuit: Dict[str, Any], out_path: str | Path) -> Path:
-    """Export an RSEngineMC circuit to a valid Litematica `.litematic` file (Minecraft Java 1.21.4)."""
-    blocks = circuit.get("blocks", [])
-    if not blocks:
-        min_x = max_x = min_y = max_y = min_z = max_z = 0
-    else:
-        xs = [b["pos"][0] for b in blocks]
-        ys = [b["pos"][1] for b in blocks]
-        zs = [b["pos"][2] for b in blocks]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        min_z, max_z = min(zs), max(zs)
-
-    sx = max_x - min_x + 1
-    sy = max_y - min_y + 1
-    sz = max_z - min_z + 1
-
-    pos_map = {(b["pos"][0] - min_x, b["pos"][1] - min_y, b["pos"][2] - min_z): b for b in blocks}
+def _pack_single_litematic_region(
+    circuit: Dict[str, Any],
+    abs_blocks: Dict[Tuple[int, int, int], Dict[str, Any]],
+    abs_invs: Dict[Tuple[int, int, int], Dict[str, Any]],
+    abs_wl: set,
+    region_entities: List[Dict[str, Any]],
+    ox: int,
+    oy: int,
+    oz: int,
+    sx: int,
+    sy: int,
+    sz: int,
+    rel_pos: Tuple[int, int, int],
+) -> Tuple[Dict[str, Any], int]:
+    """Pack one Litematica region compound and return `(region_nbt, non_air_count)`."""
+    pos_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     inv_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    for inv in circuit.get("inventories", []) or []:
-        ip = inv.get("pos")
-        if ip and len(ip) >= 3:
-            inv_by_rel[(int(ip[0]) - min_x, int(ip[1]) - min_y, int(ip[2]) - min_z)] = inv
-    wl_rel = {
-        (int(p[0]) - min_x, int(p[1]) - min_y, int(p[2]) - min_z)
-        for p in (circuit.get("waterlogged") or [])
-        if p and len(p) >= 3
-    }
-    for rel, blk in pos_map.items():
-        if blk.get("waterlogged") is True or (
-            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
-        ):
-            wl_rel.add(rel)
+    wl_rel: set = set()
+    for (bx, by, bz), blk in abs_blocks.items():
+        if ox <= bx < ox + sx and oy <= by < oy + sy and oz <= bz < oz + sz:
+            rel = (bx - ox, by - oy, bz - oz)
+            pos_map[rel] = blk
+            if (bx, by, bz) in abs_invs:
+                inv_by_rel[rel] = abs_invs[(bx, by, bz)]
+            if (bx, by, bz) in abs_wl:
+                wl_rel.add(rel)
 
     palette_index: Dict[str, int] = {"minecraft:air": 0}
     palette_entries: List[Dict[str, Any]] = [{"Name": nbt_str("minecraft:air")}]
@@ -2480,20 +3069,188 @@ def export_litematic(circuit: Dict[str, Any], out_path: str | Path) -> Path:
     bits = max(2, (len(palette_entries) - 1).bit_length())
     packed_longs = _pack_litematica_states(indices, bits)
 
-    # Convert RSEngineMC inventories, Lectern Books/Pages, Crafter disabled_slots & shorthand items to TileEntities
+    sub_invs = [
+        {**inv, "pos": [ox + rel[0], oy + rel[1], oz + rel[2]]}
+        for rel, inv in inv_by_rel.items()
+    ]
+    sub_circuit = {**circuit, "inventories": sub_invs}
     tile_entities: List[Dict[str, Any]] = [
-        te_comp for _, te_comp in _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z)
+        te_comp for _, te_comp in _collect_block_entities_nbt(sub_circuit, pos_map, ox, oy, oz)
     ]
 
-    # Convert RSEngineMC entities to Litematica Entities NBT
     nbt_entities: List[Dict[str, Any]] = [
-        _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
-        for ent in (circuit.get("entities") or [])
+        _serialize_entity_nbt(ent, offset=(float(ox), float(oy), float(oz)))
+        for ent in region_entities
         if isinstance(ent, dict)
     ]
 
-    now_ms = int(time.time() * 1000)
+    reg_nbt: Dict[str, Any] = {
+        "Position": {"x": nbt_int(rel_pos[0]), "y": nbt_int(rel_pos[1]), "z": nbt_int(rel_pos[2])},
+        "Size": {"x": nbt_int(sx), "y": nbt_int(sy), "z": nbt_int(sz)},
+        "BlockStatePalette": nbt_list(TAG_COMPOUND, palette_entries),
+        "BlockStates": nbt_long_array(packed_longs),
+        "TileEntities": nbt_list(TAG_COMPOUND, tile_entities),
+        "Entities": nbt_list(TAG_COMPOUND, nbt_entities),
+        "PendingBlockTicks": nbt_list(TAG_COMPOUND, []),
+        "PendingFluidTicks": nbt_list(TAG_COMPOUND, []),
+    }
+    return reg_nbt, total_non_air
+
+
+def export_litematic(
+    circuit: Dict[str, Any],
+    out_path: str | Path,
+    regions: Optional[List[Dict[str, Any]]] = None,
+) -> Path:
+    """Export an RSEngineMC circuit to a valid Litematica `.litematic` file (Minecraft Java 1.21.4).
+
+    Supports single-region AND multi-region export (either via explicit `regions=[{name, origin, size}]`
+    or `{name, min, max}`, or automatically when `circuit["regions"]` has > 1 regions).
+    Writes authentic `RegionCount`, `EnclosingSize`, `TotalBlocks`, and `TotalVolume`.
+    """
+    blocks = circuit.get("blocks", []) or []
+    abs_blocks: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for b in blocks:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            abs_blocks[(int(bp[0]), int(bp[1]), int(bp[2]))] = b
+
+    abs_invs: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for inv in circuit.get("inventories", []) or []:
+        ip = inv.get("pos")
+        if ip and len(ip) >= 3:
+            abs_invs[(int(ip[0]), int(ip[1]), int(ip[2]))] = inv
+
+    abs_wl: set = {
+        (int(p[0]), int(p[1]), int(p[2]))
+        for p in (circuit.get("waterlogged") or [])
+        if p and len(p) >= 3
+    }
+    for coord, blk in abs_blocks.items():
+        if blk.get("waterlogged") is True or (
+            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+        ):
+            abs_wl.add(coord)
+
+    all_entities: List[Dict[str, Any]] = [e for e in (circuit.get("entities") or []) if isinstance(e, dict)]
     cname = str(circuit.get("name", "rsenginemc_circuit"))
+
+    eff_regions: Optional[List[Dict[str, Any]]] = None
+    if regions is not None and len(regions) > 0:
+        eff_regions = list(regions)
+    elif isinstance(circuit.get("regions"), list) and len(circuit["regions"]) > 1:
+        eff_regions = list(circuit["regions"])
+
+    now_ms = int(time.time() * 1000)
+    regions_nbt: Dict[str, Any] = {}
+
+    if eff_regions:
+        parsed_specs: List[Tuple[str, int, int, int, int, int, int]] = []
+        used_names: set = set()
+        for r_idx, rspec in enumerate(eff_regions):
+            if not isinstance(rspec, dict):
+                continue
+            rname = str(rspec.get("name") or f"Region_{r_idx + 1}")
+            base_rname = rname
+            suffix_i = 2
+            while rname in used_names:
+                rname = f"{base_rname}_{suffix_i}"
+                suffix_i += 1
+            used_names.add(rname)
+
+            if "min" in rspec and "max" in rspec:
+                p0, p1 = rspec["min"], rspec["max"]
+                ox, oy, oz = min(int(p0[0]), int(p1[0])), min(int(p0[1]), int(p1[1])), min(int(p0[2]), int(p1[2]))
+                rsx = abs(int(p1[0]) - int(p0[0])) + 1
+                rsy = abs(int(p1[1]) - int(p0[1])) + 1
+                rsz = abs(int(p1[2]) - int(p0[2])) + 1
+            else:
+                orig = rspec.get("origin") or rspec.get("position") or [0, 0, 0]
+                sz_r = rspec.get("size") or [1, 1, 1]
+                ox, oy, oz = int(orig[0]), int(orig[1]), int(orig[2])
+                rsx, rsy, rsz = max(1, abs(int(sz_r[0]))), max(1, abs(int(sz_r[1]))), max(1, abs(int(sz_r[2])))
+            parsed_specs.append((rname, ox, oy, oz, rsx, rsy, rsz))
+
+        if not parsed_specs:
+            eff_regions = None
+
+    if eff_regions:
+        enc_min_x = min(s[1] for s in parsed_specs)
+        enc_min_y = min(s[2] for s in parsed_specs)
+        enc_min_z = min(s[3] for s in parsed_specs)
+        enc_max_x = max(s[1] + s[4] - 1 for s in parsed_specs)
+        enc_max_y = max(s[2] + s[5] - 1 for s in parsed_specs)
+        enc_max_z = max(s[3] + s[6] - 1 for s in parsed_specs)
+        enc_sx = max(1, enc_max_x - enc_min_x + 1)
+        enc_sy = max(1, enc_max_y - enc_min_y + 1)
+        enc_sz = max(1, enc_max_z - enc_min_z + 1)
+
+        # Assign each entity once to its containing region (or region 0 fallback)
+        reg_ent_buckets: List[List[Dict[str, Any]]] = [[] for _ in parsed_specs]
+        for ent in all_entities:
+            ep = ent.get("pos") or [0.5, 0.0, 0.5]
+            ex, ey, ez = float(ep[0]), float(ep[1]), float(ep[2])
+            placed = False
+            for r_i, (_rn, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
+                if rox <= ex <= rox + rsx and roy <= ey <= roy + rsy and roz <= ez <= roz + rsz:
+                    reg_ent_buckets[r_i].append(ent)
+                    placed = True
+                    break
+            if not placed:
+                reg_ent_buckets[0].append(ent)
+
+        total_non_air = 0
+        total_volume = 0
+        for r_i, (rname, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
+            reg_nbt, r_blocks = _pack_single_litematic_region(
+                circuit,
+                abs_blocks,
+                abs_invs,
+                abs_wl,
+                reg_ent_buckets[r_i],
+                rox,
+                roy,
+                roz,
+                rsx,
+                rsy,
+                rsz,
+                (rox - enc_min_x, roy - enc_min_y, roz - enc_min_z),
+            )
+            regions_nbt[rname] = reg_nbt
+            total_non_air += r_blocks
+            total_volume += rsx * rsy * rsz
+        region_count = len(parsed_specs)
+    else:
+        if not abs_blocks:
+            min_x = max_x = min_y = max_y = min_z = max_z = 0
+        else:
+            xs = [p[0] for p in abs_blocks]
+            ys = [p[1] for p in abs_blocks]
+            zs = [p[2] for p in abs_blocks]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            min_z, max_z = min(zs), max(zs)
+        enc_sx = max_x - min_x + 1
+        enc_sy = max_y - min_y + 1
+        enc_sz = max_z - min_z + 1
+        reg_nbt, total_non_air = _pack_single_litematic_region(
+            circuit,
+            abs_blocks,
+            abs_invs,
+            abs_wl,
+            all_entities,
+            min_x,
+            min_y,
+            min_z,
+            enc_sx,
+            enc_sy,
+            enc_sz,
+            (0, 0, 0),
+        )
+        regions_nbt[cname] = reg_nbt
+        total_volume = enc_sx * enc_sy * enc_sz
+        region_count = 1
+
     root: Dict[str, Any] = {
         "MinecraftDataVersion": nbt_int(4189),  # Minecraft Java 1.21.4
         "Version": nbt_int(7),
@@ -2501,26 +3258,15 @@ def export_litematic(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         "Metadata": {
             "Author": nbt_str("RSEngineMC"),
             "Description": nbt_str("Exported by RSEngineMC"),
-            "EnclosingSize": {"x": nbt_int(sx), "y": nbt_int(sy), "z": nbt_int(sz)},
+            "EnclosingSize": {"x": nbt_int(enc_sx), "y": nbt_int(enc_sy), "z": nbt_int(enc_sz)},
             "Name": nbt_str(cname),
-            "RegionCount": nbt_int(1),
+            "RegionCount": nbt_int(region_count),
             "TimeCreated": nbt_long(now_ms),
             "TimeModified": nbt_long(now_ms),
             "TotalBlocks": nbt_int(total_non_air),
-            "TotalVolume": nbt_int(sx * sy * sz),
+            "TotalVolume": nbt_int(total_volume),
         },
-        "Regions": {
-            cname: {
-                "Position": {"x": nbt_int(0), "y": nbt_int(0), "z": nbt_int(0)},
-                "Size": {"x": nbt_int(sx), "y": nbt_int(sy), "z": nbt_int(sz)},
-                "BlockStatePalette": nbt_list(TAG_COMPOUND, palette_entries),
-                "BlockStates": nbt_long_array(packed_longs),
-                "TileEntities": nbt_list(TAG_COMPOUND, tile_entities),
-                "Entities": nbt_list(TAG_COMPOUND, nbt_entities),
-                "PendingBlockTicks": nbt_list(TAG_COMPOUND, []),
-                "PendingFluidTicks": nbt_list(TAG_COMPOUND, []),
-            }
-        },
+        "Regions": regions_nbt,
     }
 
     path = Path(out_path)
@@ -3282,6 +4028,9 @@ _BEDROCK_TE_ID_FROM_JAVA: Dict[str, str] = {
     "minecraft:jukebox": "Jukebox",
     "minecraft:decorated_pot": "DecoratedPot",
     "minecraft:beehive": "Beehive",
+    "minecraft:banner": "Banner",
+    "minecraft:beacon": "Beacon",
+    "minecraft:command_block": "CommandBlock",
 }
 
 
@@ -3599,6 +4348,15 @@ def _from_bedrock_blockstate(name: str, states: Optional[Dict[str, Any]] = None)
         if blk_ore is not None and is_lit_ore:
             blk_ore["lit"] = True
         return blk_ore
+    # Command Blocks (Bedrock uses `facing_direction` + `conditional_bit`)
+    if short in ("command_block", "repeating_command_block", "chain_command_block"):
+        return from_minecraft_blockstate(
+            short,
+            {
+                "facing": _bedrock_facing6(states, default="north"),
+                "conditional": "true" if _bedrock_bool(states.get("conditional_bit"), False) else "false",
+            },
+        )
 
     # Generic fallback: convert states cleanly to strings
     clean_props: Dict[str, str] = {}
@@ -3854,6 +4612,13 @@ def _to_bedrock_blockstate(blk: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         return nm_ore, {}
     if short == "jukebox":
         return "minecraft:jukebox", {}
+    if short in ("command_block", "repeating_command_block", "chain_command_block"):
+        fac_cb = props.get("facing", "north")
+        cond_cb = _bool_prop(props, "conditional", False)
+        return f"minecraft:{short}", {
+            "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac_cb, 2)),
+            "conditional_bit": nbt_byte(1 if cond_cb else 0),
+        }
 
     # Generic state preservation
     out_states: Dict[str, Any] = {}
@@ -3967,6 +4732,51 @@ def _build_bedrock_be_nbt(
         if blk.get("ticks_since_song_started") is not None:
             be["ticks_since_song_started"] = nbt_long(int(blk["ticks_since_song_started"]))
         return be
+    if _is_banner_block(blk):
+        raw_pats = blk.get("patterns")
+        if isinstance(raw_pats, list):
+            b_pats: List[Dict[str, Any]] = []
+            for p_entry in raw_pats:
+                if not isinstance(p_entry, dict):
+                    continue
+                p_name = _strip_ns(str(p_entry.get("pattern") or p_entry.get("Pattern") or "base")).lower()
+                p_name = _LEGACY_BANNER_CODE_TO_PATTERN.get(p_name, p_name)
+                p_code = _PATTERN_TO_LEGACY_BANNER_CODE.get(p_name, p_name)
+                c_raw = p_entry.get("color", p_entry.get("Color", "white"))
+                if isinstance(c_raw, int) and not isinstance(c_raw, bool):
+                    j_col = max(0, min(15, c_raw))
+                else:
+                    j_col = _DYE_COLOR_TO_INT.get(str(c_raw or "white").strip().lower(), 0)
+                # Bedrock Banner Color uses 15 - java_dye_index (0=black..15=white)
+                b_pats.append({"Pattern": nbt_str(p_code), "Color": nbt_int(15 - j_col)})
+            be["Patterns"] = nbt_list(TAG_COMPOUND, b_pats)
+        if blk.get("custom_name") is not None and str(blk["custom_name"]) != "":
+            be["CustomName"] = nbt_str(str(blk["custom_name"]))
+        return be
+    if _is_beacon_block(blk):
+        pri = blk.get("primary_effect")
+        if pri is not None and str(pri).strip():
+            ps = _strip_ns(str(pri).strip().lower())
+            be["primary"] = nbt_int(_BEACON_EFFECT_NAME_TO_ID.get(ps, 0))
+            be["primary_effect"] = nbt_str(f"minecraft:{ps}")
+        sec = blk.get("secondary_effect")
+        if sec is not None and str(sec).strip():
+            ss = _strip_ns(str(sec).strip().lower())
+            be["secondary"] = nbt_int(_BEACON_EFFECT_NAME_TO_ID.get(ss, 0))
+            be["secondary_effect"] = nbt_str(f"minecraft:{ss}")
+        if blk.get("levels") is not None or blk.get("Levels") is not None:
+            be["Levels"] = nbt_int(int(blk.get("levels", blk.get("Levels", 0))))
+        return be
+    if _is_command_block(blk):
+        cmd = blk.get("command") if "command" in blk else blk.get("Command", "")
+        auto_v = blk.get("auto", False)
+        track_v = blk.get("track_output") if "track_output" in blk else blk.get("TrackOutput", True)
+        pow_v = blk.get("powered", False)
+        be["Command"] = nbt_str(str(cmd or ""))
+        be["auto"] = nbt_byte(1 if auto_v else 0)
+        be["TrackOutput"] = nbt_byte(1 if track_v else 0)
+        be["powered"] = nbt_byte(1 if pow_v else 0)
+        return be
 
     items_list: List[Dict[str, Any]] = []
     for s_idx, st in enumerate((inv or {}).get("slots", []) or []):
@@ -4013,6 +4823,22 @@ def _normalize_bedrock_be_for_extract(be_data: Dict[str, Any], blk: Dict[str, An
     elif _is_jukebox_block(blk):
         if "RecordItem" not in te and isinstance(be_data.get("recordItem"), dict):
             te["RecordItem"] = be_data["recordItem"]
+    elif _is_banner_block(blk):
+        if isinstance(be_data.get("Patterns"), list) and "patterns" not in be_data:
+            conv_pats: List[Dict[str, Any]] = []
+            for p_entry in be_data["Patterns"]:
+                if not isinstance(p_entry, dict):
+                    continue
+                p_code = _strip_ns(str(p_entry.get("Pattern") or p_entry.get("pattern") or "")).lower()
+                p_name = _LEGACY_BANNER_CODE_TO_PATTERN.get(p_code, p_code)
+                c_raw = p_entry.get("Color", p_entry.get("color", 15))
+                if isinstance(c_raw, int) and not isinstance(c_raw, bool):
+                    j_col = max(0, min(15, 15 - c_raw))
+                    c_name = _DYE_COLORS_16[j_col]
+                else:
+                    c_name = str(c_raw or "white").strip().lower()
+                conv_pats.append({"pattern": p_name, "color": c_name})
+            te["patterns"] = conv_pats
     return te
 
 
@@ -4051,12 +4877,46 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             {"item": str(ent.get("item") or "stone"), "count": max(1, int(ent.get("count", 1)))},
             slot_num=None,
         )
+    elif etype == "armor_stand":
+        empty_b_item = {"Name": nbt_str(""), "Count": nbt_byte(0), "Damage": nbt_short(0)}
+        armor_4 = _coerce_armor_items_4(ent.get("armor_items"))
+        if armor_4 is not None:
+            # Bedrock Armor order is [head, chest, legs, feet] (reverse of Java [feet, legs, chest, head])
+            comp["Armor"] = nbt_list(
+                TAG_COMPOUND,
+                [
+                    _serialize_bedrock_item_nbt(armor_4[j_idx], slot_num=None) if armor_4[j_idx] is not None else dict(empty_b_item)
+                    for j_idx in (3, 2, 1, 0)
+                ],
+            )
+        hand_2 = _coerce_hand_items_2(ent)
+        if hand_2 is not None:
+            if hand_2[0] is not None:
+                comp["Mainhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(hand_2[0], slot_num=None)])
+            if hand_2[1] is not None:
+                comp["Offhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(hand_2[1], slot_num=None)])
+        if ent.get("show_arms"):
+            comp["ShowArms"] = nbt_byte(1)
+        if ent.get("no_base_plate"):
+            comp["NoBasePlate"] = nbt_byte(1)
+        if ent.get("small"):
+            comp["Small"] = nbt_byte(1)
+        if ent.get("invisible"):
+            comp["Invisible"] = nbt_byte(1)
+        if ent.get("marker"):
+            comp["Marker"] = nbt_byte(1)
+        pose_map = _normalize_pose_dict(ent.get("pose"))
+        if pose_map:
+            comp["Pose"] = {
+                pk: nbt_list(TAG_FLOAT, [nbt_float(ang) for ang in angles])
+                for pk, angles in pose_map.items()
+            }
     elif etype in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "furnace_minecart", "boat", "chest_boat"):
-        items = ent.get("items") or []
-        if isinstance(items, list) and items:
+        items = _extract_entity_items(ent)
+        if items:
             comp["ChestItems"] = nbt_list(
                 TAG_COMPOUND,
-                [_serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i))) for i, st in enumerate(items) if isinstance(st, dict)],
+                [_serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i))) for i, st in enumerate(items)],
             )
         if etype == "tnt_minecart" and ent.get("fuse") is not None:
             comp["TNTFuse"] = nbt_int(int(ent["fuse"]))
@@ -4083,12 +4943,11 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             comp["Mainhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(main_st, slot_num=None)])
         if off_st is not None:
             comp["Offhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(off_st, slot_num=None)])
-        mob_items = ent.get("items") or []
-        if isinstance(mob_items, list) and mob_items:
+        mob_items = _extract_entity_items(ent)
+        if mob_items:
             inv_nbt_b = [
                 _serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i)))
                 for i, st in enumerate(mob_items)
-                if isinstance(st, dict)
             ]
             if inv_nbt_b:
                 comp["Inventory"] = nbt_list(TAG_COMPOUND, inv_nbt_b)
@@ -4097,8 +4956,79 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             fire_ticks = 100 if fire_raw is True else int(fire_raw)
             if fire_ticks > 0:
                 comp["Fire"] = nbt_short(fire_ticks)
+        # Mob variant NBT attributes
+        if mob_name == "creeper":
+            if ent.get("powered") or ent.get("charged"):
+                comp["IsPowered"] = nbt_byte(1)
+                comp["powered"] = nbt_byte(1)
+            if ent.get("fuse") is not None:
+                comp["Fuse"] = nbt_short(int(ent["fuse"]))
+            if ent.get("explosion_radius") is not None:
+                comp["ExplosionRadius"] = nbt_byte(int(ent["explosion_radius"]))
+        elif mob_name == "sheep":
+            if ent.get("color") is not None:
+                raw_col = ent["color"]
+                col_i = _DYE_COLOR_TO_INT.get(str(raw_col).strip().lower(), 0) if isinstance(raw_col, str) else int(raw_col)
+                comp["Color"] = nbt_byte(max(0, min(15, col_i)))
+        elif mob_name == "mooshroom":
+            m_var = ent.get("variant") or ent.get("mooshroom_type")
+            if m_var is not None and str(m_var).strip():
+                ms = _strip_ns(str(m_var)).lower()
+                comp["Variant"] = nbt_int(1 if ms == "brown" else 0)
+                comp["Type"] = nbt_str(ms)
+        elif mob_name == "villager":
+            vd = ent.get("villager_data") if isinstance(ent.get("villager_data"), dict) else None
+            if vd is not None or any(k in ent for k in ("profession", "level", "villager_type")):
+                prof = str((vd or {}).get("profession") or ent.get("profession") or "none").strip().lower()
+                if ":" not in prof:
+                    prof = f"minecraft:{prof}"
+                vtype = str((vd or {}).get("type") or ent.get("villager_type") or "plains").strip().lower()
+                if ":" not in vtype:
+                    vtype = f"minecraft:{vtype}"
+                vlvl = int((vd or {}).get("level", ent.get("level", 1)))
+                comp["VillagerData"] = {
+                    "profession": nbt_str(prof),
+                    "level": nbt_int(vlvl),
+                    "type": nbt_str(vtype),
+                }
+        elif mob_name == "copper_golem":
+            if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
+                comp["oxidation"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
+        elif mob_name in ("slime", "magma_cube"):
+            if ent.get("size") is not None:
+                comp["Size"] = nbt_int(int(ent["size"]))
+        elif mob_name == "frog":
+            if ent.get("variant") is not None and str(ent["variant"]).strip():
+                fv = _strip_ns(str(ent["variant"])).lower()
+                comp["Variant"] = nbt_int(_FROG_VARIANT_TO_INT.get(fv, 0))
+                comp["variant"] = nbt_str(f"minecraft:{fv}")
     elif etype == "end_crystal" and "show_bottom" in ent:
         comp["ShowBottom"] = nbt_byte(1 if ent["show_bottom"] else 0)
+
+    # Common entity metadata
+    cname = ent.get("custom_name")
+    if cname is not None and str(cname) != "":
+        comp["CustomName"] = nbt_str(str(cname))
+    if ent.get("persistence_required") or ent.get("persistent"):
+        comp["Persistent"] = nbt_byte(1)
+    if ent.get("no_ai"):
+        comp["NoAI"] = nbt_byte(1)
+    if ent.get("silent"):
+        comp["Silent"] = nbt_byte(1)
+    if ent.get("invulnerable"):
+        comp["Invulnerable"] = nbt_byte(1)
+
+    # Recursive Passengers
+    pax_list = ent.get("passengers")
+    if isinstance(pax_list, list) and pax_list:
+        pax_nbt: List[Dict[str, Any]] = []
+        for pax in pax_list:
+            if isinstance(pax, dict):
+                pax_in = pax if pax.get("pos") else {**pax, "pos": list(pos_raw)}
+                pax_nbt.append(_serialize_bedrock_entity_nbt(pax_in, offset=offset))
+        if pax_nbt:
+            comp["Passengers"] = nbt_list(TAG_COMPOUND, pax_nbt)
+
     return comp
 
 
@@ -4650,12 +5580,10 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
     for (x, y, z), inv in sorted(inv_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
         norm_invs.append({**inv, "pos": [x - min_x, y - min_y, z - min_z]})
     norm_wl = sorted([x - min_x, y - min_y, z - min_z] for (x, y, z) in waterlogged_set)
-    norm_ents: List[Dict[str, Any]] = []
-    for ent in entities:
-        ep = ent["pos"]
-        e_copy = dict(ent)
-        e_copy["pos"] = [float(ep[0]) - min_x, float(ep[1]) - min_y, float(ep[2]) - min_z]
-        norm_ents.append(e_copy)
+    norm_ents: List[Dict[str, Any]] = [
+        _shift_entity_pos_recursive(ent, -float(min_x), -float(min_y), -float(min_z))
+        for ent in entities
+    ]
 
     inputs, outputs = _auto_detect_ports(blocks)
     out: Dict[str, Any] = {
@@ -4755,6 +5683,9 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             if b.get("sign_text") is not None
             or b.get("record_item") is not None
             or b.get("bees") is not None
+            or b.get("patterns") is not None
+            or b.get("command") is not None
+            or b.get("primary_effect") is not None
             or (_is_lectern_block(b) and _lectern_has_book(b))
         )
         return {

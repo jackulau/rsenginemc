@@ -18,8 +18,8 @@ from .dsl import (
     rotate_circuit,
     translate_circuit,
 )
-from .export import DEFAULT_STUDIO_URL, export_mcfunction, export_sponge_schem, studio_url
-from .mcp_server import RedstoneMcpServer, main as mcp_main
+from .export import DEFAULT_STUDIO_URL, export_html_report, export_mcfunction, export_sponge_schem, studio_url
+from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_xml, main as mcp_main
 from .schematics import (
     export_litematic,
     inspect_schematic,
@@ -29,6 +29,7 @@ from .schematics import (
 )
 from .visualizer import (
     render_diff_svg,
+    render_html_report,
     render_html_viewer,
     render_isometric_svg,
     render_wiring_schematic_svg,
@@ -394,11 +395,16 @@ def main(argv: list[str] | None = None) -> None:
 
     p_export = sub.add_parser(
         "export",
-        help="Export a template or schematic to .litematic, .schem (v2/v3), .mcstructure, .nbt, .mcfunction, .svg, .html, or .json",
+        help="Export a template or schematic to .litematic, .schem (v2/v3), .mcstructure, .nbt, .mcfunction, .svg, .html, report, or .json",
     )
     p_export.add_argument("target", help="Template name or path to schematic/circuit")
     p_export.add_argument("-o", "--out", required=True, help="Output file path")
-    p_export.add_argument("--format", dest="fmt", default=None, choices=["litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "mcfunction", "svg", "html", "json"])
+    p_export.add_argument(
+        "--format",
+        dest="fmt",
+        default=None,
+        choices=["litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "mcfunction", "svg", "html", "report", "html_report", "json"],
+    )
     p_export.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version (2 or 3, default 3)")
     p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction export")
     p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
@@ -492,6 +498,39 @@ def main(argv: list[str] | None = None) -> None:
     p_share.add_argument("--base-url", default=DEFAULT_STUDIO_URL, help="Base RSEngineMC Studio URL")
     p_share.add_argument("--inline", action="store_true", help="Embed full circuit payload as #c=... even for built-in templates")
     p_share.add_argument("--json", dest="as_json", action="store_true")
+
+    p_rep = sub.add_parser(
+        "report",
+        help="Generate a standalone self-contained offline flat-CAD HTML engineering report",
+    )
+    p_rep.add_argument("target", help="Template name or path to schematic/circuit")
+    p_rep.add_argument("-o", "--out", default=None, help="Output .html report path (prints HTML to stdout if omitted)")
+    p_rep.add_argument("--version", default=None, help="Target Minecraft version profile (default java_1_21_4)")
+    p_rep.add_argument("--spec", default=None, help="Optional Boolean/analog formal spec to verify across versions")
+    p_rep.add_argument("--ticks", type=int, default=20, help="Ticks for waveform & version behavioral diff (default 20)")
+    p_rep.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_rep.add_argument("--versions", default="all", help="Version matrix scope: all, core, none, or comma-separated list (default all)")
+    p_rep.add_argument("--world-logic", dest="world_logic", action="store_true", help="Include world-logic light/spawning & Beacon/Conduit summary")
+    p_rep.add_argument("--title", default=None, help="Optional custom report title")
+    p_rep.add_argument("--json", dest="as_json", action="store_true")
+
+    p_tdir = sub.add_parser(
+        "test-dir",
+        help="Batch CI test runner for a directory or glob of schematics & circuits (with optional JSON & JUnit XML reports)",
+    )
+    p_tdir.add_argument("target", help="Directory path, file path, or glob pattern")
+    p_tdir.add_argument("--glob", default="*", help="Filename glob pattern when scanning directories (default '*')")
+    p_tdir.add_argument("--recursive", dest="recursive", action="store_true", default=True, help="Recurse into subdirectories (default True)")
+    p_tdir.add_argument("--no-recursive", dest="recursive", action="store_false", help="Only scan top-level directory")
+    p_tdir.add_argument("--version", default="java_1_21_4", help="Default target Minecraft version profile (default java_1_21_4)")
+    p_tdir.add_argument("--lint", dest="lint", action="store_true", default=True, help="Run DRC/portability lint on every file (default True)")
+    p_tdir.add_argument("--no-lint", dest="lint", action="store_false", help="Skip DRC/portability lint")
+    p_tdir.add_argument("--cross-version", dest="cross_version", action="store_true", help="Run cross-version verification or behavioral diff")
+    p_tdir.add_argument("--trials-suffix", default=".trials.json", help="Sidecar trials file suffix (default '.trials.json')")
+    p_tdir.add_argument("--max-threads", type=int, default=8, help="Parallel worker threads per trial batch (default 8)")
+    p_tdir.add_argument("--fail-fast", dest="fail_fast", action="store_true", help="Stop immediately on first failing file")
+    p_tdir.add_argument("--json", dest="out_json", nargs="?", const="-", default=None, metavar="OUT_JSON", help="Print JSON to stdout or write JSON report to OUT_JSON")
+    p_tdir.add_argument("--junit-xml", dest="junit_xml", default=None, metavar="OUT_XML", help="Write JUnit XML CI report to OUT_XML")
 
     p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server for AI agents (Code Mode or Full Legacy)")
     p_mcp.add_argument("--mode", default="code", choices=["code", "full"])
@@ -1225,6 +1264,14 @@ def main(argv: list[str] | None = None) -> None:
                 sim = eng.simulate(c, ticks=16, record_frames=True)
                 out_p.write_text(render_html_viewer(c, frames=sim.get("frames")), encoding="utf-8")
                 fmt_out = "html"
+            elif fmt_req in ("report", "html_report"):
+                export_html_report(
+                    c,
+                    out_p,
+                    engine=eng,
+                    version=str(c.get("version") or "java_1_21_4"),
+                )
+                fmt_out = "html_report"
             elif fmt_req == "json":
                 out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
                 fmt_out = "json"
@@ -1506,6 +1553,80 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps({"url": url, "length": len(url), "mode": mode}, indent=2))
             else:
                 print(url)
+        elif args.cmd == "report":
+            c = load_target(args.target)
+            eff_ver = str(args.version or c.get("version") or "java_1_21_4")
+            acts = _parse_json_arg(args.actions, None)
+            html_text = render_html_report(
+                c,
+                engine=eng,
+                version=eff_ver,
+                spec=args.spec,
+                ticks=int(args.ticks),
+                actions=acts,
+                versions=args.versions,
+                include_world_logic=bool(args.world_logic),
+                title=args.title,
+            )
+            saved_to = None
+            if args.out:
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(html_text, encoding="utf-8")
+                saved_to = str(out_p.resolve())
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "target": str(args.target),
+                            "circuit": str(c.get("name") or args.target),
+                            "version": eff_ver,
+                            "versions": args.versions,
+                            "spec": args.spec,
+                            "world_logic": bool(args.world_logic),
+                            "output": saved_to,
+                            "bytes": len(html_text.encode("utf-8")),
+                        },
+                        indent=2,
+                    )
+                )
+            elif saved_to:
+                print(f"Generated offline HTML engineering report ({len(html_text.encode('utf-8'))} bytes) -> {saved_to}")
+            else:
+                print(html_text, end="")
+        elif args.cmd == "test-dir":
+            rep = batch_test_files(
+                args.target,
+                engine=eng,
+                pattern=args.glob,
+                recursive=bool(args.recursive),
+                version=args.version,
+                run_lint=bool(args.lint),
+                cross_version=bool(args.cross_version),
+                trials_suffix=args.trials_suffix,
+                max_threads=int(args.max_threads),
+                fail_fast=bool(args.fail_fast),
+            )
+            if args.junit_xml:
+                xp = Path(args.junit_xml)
+                xp.parent.mkdir(parents=True, exist_ok=True)
+                xp.write_text(format_batch_junit_xml(rep), encoding="utf-8")
+            if args.out_json is not None:
+                if args.out_json == "-":
+                    print(json.dumps(rep, indent=2))
+                else:
+                    jp = Path(args.out_json)
+                    jp.parent.mkdir(parents=True, exist_ok=True)
+                    jp.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+                    print(rep["summary"])
+            else:
+                for item in rep["results"]:
+                    st = "PASS" if item["passed"] else "FAIL"
+                    extra = f" — {'; '.join(item['failures'])}" if item["failures"] else ""
+                    print(f"[{st}] {item['name']:<32} ({item['block_count']} blocks, {item['elapsed_ms']:.1f} ms){extra}")
+                print(rep["summary"])
+            if not rep["passed"]:
+                sys.exit(1)
         elif args.cmd == "jit-bench":
             c = load_target(args.target)
             rep = eng.jit_benchmark(c, ticks=args.ticks)

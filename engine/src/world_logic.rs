@@ -103,6 +103,8 @@ pub struct WorldEnvironment {
     /// Optional Minecraft world seed for exact Java LCG (`WorldgenRandom.seedSlimeChunk`) / Bedrock MT19937
     /// chunk-coordinate Slime Chunk calculation (`None` falls back to `slime_chunk` boolean toggle).
     pub world_seed: Option<i64>,
+    /// True in cold/snowy biomes: open-sky Cauldrons fill with Powder Snow during Rain/Thunder (10% chance/RT).
+    pub snowy: bool,
 }
 
 impl Default for WorldEnvironment {
@@ -120,6 +122,7 @@ impl Default for WorldEnvironment {
             minecart_max_speed: None,
             movable_block_entities: None,
             world_seed: None,
+            snowy: false,
         }
     }
 }
@@ -457,6 +460,7 @@ pub fn block_light_opacity(block: &Block) -> u8 {
             ..
         }
         | Block::BubbleColumn { .. }
+        | Block::Leaves { .. }
         | Block::Slime => 1,
 
         Block::Fluid {
@@ -878,7 +882,15 @@ fn run_light_bfs(
     let max_y = (size_y - 1) as u16;
     let max_z = (size_z - 1) as u16;
 
-    for level in (2usize..=15usize).rev() {
+    let mut active_mask: u16 = 0;
+    for lvl in 2usize..=15usize {
+        if !buckets[lvl].is_empty() {
+            active_mask |= 1u16 << lvl;
+        }
+    }
+    while active_mask != 0 {
+        let level = (15 - active_mask.leading_zeros()) as usize;
+        active_mask &= !(1u16 << level);
         let lvl_u8 = level as u8;
         while let Some(node) = buckets[level].pop() {
             let nidx = node.idx();
@@ -900,6 +912,7 @@ fn run_light_bfs(
                 light: &mut [u8],
                 opacity: &[u8],
                 buckets: &mut [Vec<LightNode>; 16],
+                active_mask: &mut u16,
             ) {
                 let vi = v as usize;
                 let op = opacity[vi];
@@ -912,27 +925,37 @@ fn run_light_bfs(
                     light[vi] = nl;
                     if nl > 1 {
                         buckets[nl as usize].push(LightNode::pack(v, nx, ny, nz));
+                        *active_mask |= 1u16 << nl;
                     }
                 }
             }
 
-            if x > 0 {
-                relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets);
-            }
-            if x < max_x {
-                relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets);
-            }
-            if z > 0 {
-                relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets);
-            }
-            if z < max_z {
-                relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets);
-            }
-            if y > 0 {
-                relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets);
-            }
-            if y < max_y {
-                relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets);
+            if x > 0 && x < max_x && z > 0 && z < max_z && y > 0 && y < max_y {
+                relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+                relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+                relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+            } else {
+                if x > 0 {
+                    relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
+                if x < max_x {
+                    relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
+                if z > 0 {
+                    relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
+                if z < max_z {
+                    relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
+                if y > 0 {
+                    relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
+                if y < max_y {
+                    relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets, &mut active_mask);
+                }
             }
         }
     }
@@ -1418,7 +1441,8 @@ pub fn is_spawnable_surface(block: &Block) -> bool {
         | Block::PressurePlate { .. }
         | Block::Tripwire { .. }
         | Block::SculkSensor { .. }
-        | Block::DaylightDetector { .. } => false,
+        | Block::DaylightDetector { .. }
+        | Block::Leaves { .. } => false,
 
         Block::Custom { id, props, flags } => {
             let clean = clean_id(id);
@@ -1786,7 +1810,7 @@ pub struct SpawnCell {
     pub block_light: u8,
     pub sky_light: u8,
     pub internal_sky_light: u8,
-    pub spawn_classes: Vec<&'static str>,
+    pub spawn_classes: std::borrow::Cow<'static, [&'static str]>,
     pub clearance_h: f64,
     pub spider_allowed: bool,
     pub zone: SpawnSphereZone,
@@ -1918,6 +1942,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
         Block::Obsidian | Block::GlazedTerracotta | Block::Target { .. } => {
             (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0)
         }
+        Block::Leaves { .. } => (1, 0, 1 | CF_SPIDER_BLOCK, 0),
         Block::DaylightDetector { .. } => (0, 0, encode_cell_flags(blk), PB_DAYLIGHT),
         Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, encode_cell_flags(blk), PB_LAVA),
         Block::CopperBulb { .. }
@@ -1931,6 +1956,13 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                 && props.is_empty() =>
         {
             let clean = clean_id(id);
+            let b0 = clean.as_bytes().first().copied().unwrap_or(0);
+            if !matches!(b0, b'b' | b'c' | b'e' | b'f' | b'g' | b'i' | b'j' | b'l' | b'm' | b'o' | b'p' | b's' | b't' | b'v' | b'w') {
+                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0);
+            }
+            if clean == "stone_bricks" || clean == "cobblestone" || clean == "deepslate_bricks" || clean == "polished_andesite" || clean == "netherrack" || clean == "stone" || clean == "dirt" {
+                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0);
+            }
             let op = 15u8;
             let mut pb = 0u16;
             let emit = match clean {
@@ -2641,7 +2673,7 @@ pub fn scan_spawn_cells(
             block_light: bl,
             sky_light: sl,
             internal_sky_light: isl,
-            spawn_classes: classes,
+            spawn_classes: std::borrow::Cow::Owned(classes),
             clearance_h,
             spider_allowed,
             zone,
@@ -2669,7 +2701,7 @@ pub fn scan_spawn_cells(
                 block_light: light.block_light_at(wpos),
                 sky_light: sl,
                 internal_sky_light: light.internal_sky_light_at(wpos),
-                spawn_classes: vec!["guardian"],
+                spawn_classes: std::borrow::Cow::Borrowed(&["guardian"]),
                 clearance_h: 2.0,
                 spider_allowed: false,
                 zone: spawn_sphere_zone(wpos, env.player_pos),
@@ -3925,18 +3957,38 @@ pub fn analyze_world_logic(
         let stride_z = sx;
         let stride_y = sx * sz;
 
-        sc.opacity.clear();
-        sc.opacity.resize(total, 0);
-        if any_block_emit {
-            sc.block_light.clear();
-            sc.block_light.resize(total, 0);
+        if sc.opacity.len() == total {
+            sc.opacity.fill(0);
+        } else {
+            sc.opacity.clear();
+            sc.opacity.resize(total, 0);
         }
-        sc.sky_light.clear();
-        sc.sky_light.resize(total, 0);
-        sc.heightmap.clear();
-        sc.heightmap.resize(sx * sz, floor_y);
-        sc.flags.clear();
-        sc.flags.resize(total, CF_AIR_DEFAULT);
+        if any_block_emit {
+            if sc.block_light.len() == total {
+                sc.block_light.fill(0);
+            } else {
+                sc.block_light.clear();
+                sc.block_light.resize(total, 0);
+            }
+        }
+        if sc.sky_light.len() == total {
+            sc.sky_light.fill(0);
+        } else {
+            sc.sky_light.clear();
+            sc.sky_light.resize(total, 0);
+        }
+        if sc.heightmap.len() == sx * sz {
+            sc.heightmap.fill(floor_y);
+        } else {
+            sc.heightmap.clear();
+            sc.heightmap.resize(sx * sz, floor_y);
+        }
+        if sc.flags.len() == total {
+            sc.flags.fill(CF_AIR_DEFAULT);
+        } else {
+            sc.flags.clear();
+            sc.flags.resize(total, CF_AIR_DEFAULT);
+        }
         for b in &mut sc.buckets {
             b.clear();
         }
@@ -4147,10 +4199,54 @@ pub fn analyze_world_logic(
                 continue;
             }
 
-            let classes: Vec<&'static str> = if mask == MOB_CREEPER && !has_hoglin {
-                vec!["creeper"]
+            const OW_NO_SPIDER: &[&str] = &["creeper", "zombie", "witch", "skeleton"];
+            const OW_STD: &[&str] = &["creeper", "zombie", "witch", "skeleton", "spider"];
+            const OW_ALL: &[&str] = &["creeper", "zombie", "witch", "skeleton", "enderman", "spider"];
+            const OW_TALL_NO_SPIDER: &[&str] = &["creeper", "zombie", "witch", "skeleton", "enderman"];
+            let classes: std::borrow::Cow<'static, [&'static str]> = if !has_hoglin {
+                match mask {
+                    MOB_CREEPER => std::borrow::Cow::Borrowed(&["creeper"]),
+                    m if m == (MOB_CREEPER | MOB_ZOMBIE | MOB_WITCH | MOB_SKELETON) => {
+                        std::borrow::Cow::Borrowed(OW_NO_SPIDER)
+                    }
+                    m if m == (MOB_CREEPER | MOB_ZOMBIE | MOB_WITCH | MOB_SKELETON | MOB_SPIDER) => {
+                        std::borrow::Cow::Borrowed(OW_STD)
+                    }
+                    m if m == (MOB_CREEPER | MOB_ZOMBIE | MOB_WITCH | MOB_SKELETON | MOB_ENDERMAN | MOB_SPIDER)
+                        && env.dimension == Dimension::Overworld =>
+                    {
+                        std::borrow::Cow::Borrowed(OW_ALL)
+                    }
+                    m if m == (MOB_CREEPER | MOB_ZOMBIE | MOB_WITCH | MOB_SKELETON | MOB_ENDERMAN)
+                        && env.dimension == Dimension::Overworld =>
+                    {
+                        std::borrow::Cow::Borrowed(OW_TALL_NO_SPIDER)
+                    }
+                    MOB_ENDERMAN => std::borrow::Cow::Borrowed(&["enderman"]),
+                    MOB_SLIME => std::borrow::Cow::Borrowed(&["slime"]),
+                    MOB_WITHER_SKELETON => std::borrow::Cow::Borrowed(&["wither_skeleton"]),
+                    MOB_BLAZE => std::borrow::Cow::Borrowed(&["blaze"]),
+                    _ => {
+                        let mut c = Vec::with_capacity(mask.count_ones() as usize);
+                        if (mask & MOB_CREEPER) != 0 { c.push("creeper"); }
+                        if (mask & MOB_ZOMBIE) != 0 { c.push("zombie"); }
+                        if (mask & MOB_WITCH) != 0 { c.push("witch"); }
+                        if (mask & MOB_SKELETON) != 0 { c.push("skeleton"); }
+                        if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { c.push("enderman"); }
+                        if (mask & MOB_SPIDER) != 0 { c.push("spider"); }
+                        if (mask & MOB_SLIME) != 0 { c.push("slime"); }
+                        if (mask & MOB_BLAZE) != 0 { c.push("blaze"); }
+                        if (mask & MOB_WITHER_SKELETON) != 0 { c.push("wither_skeleton"); }
+                        if (mask & MOB_ZOMBIFIED_PIGLIN) != 0 { c.push("zombified_piglin"); }
+                        if (mask & MOB_MAGMA_CUBE) != 0 { c.push("magma_cube"); }
+                        if (mask & MOB_PIGLIN) != 0 { c.push("piglin"); }
+                        if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { c.push("enderman"); }
+                        if (mask & MOB_GHAST) != 0 { c.push("ghast"); }
+                        std::borrow::Cow::Owned(c)
+                    }
+                }
             } else {
-                let mut c = Vec::with_capacity(mask.count_ones() as usize + has_hoglin as usize);
+                let mut c = Vec::with_capacity(mask.count_ones() as usize + 1);
                 if (mask & MOB_CREEPER) != 0 { c.push("creeper"); }
                 if (mask & MOB_ZOMBIE) != 0 { c.push("zombie"); }
                 if (mask & MOB_WITCH) != 0 { c.push("witch"); }
@@ -4164,9 +4260,9 @@ pub fn analyze_world_logic(
                 if (mask & MOB_MAGMA_CUBE) != 0 { c.push("magma_cube"); }
                 if (mask & MOB_PIGLIN) != 0 { c.push("piglin"); }
                 if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { c.push("enderman"); }
-                if has_hoglin { c.push("hoglin"); }
+                c.push("hoglin");
                 if (mask & MOB_GHAST) != 0 { c.push("ghast"); }
-                c
+                std::borrow::Cow::Owned(c)
             };
 
             let isl = sl_raw.saturating_sub(sky_darken);
@@ -4263,7 +4359,7 @@ pub fn analyze_world_logic(
                     block_light: bl,
                     sky_light: sl,
                     internal_sky_light: isl,
-                    spawn_classes: vec!["guardian"],
+                    spawn_classes: std::borrow::Cow::Borrowed(&["guardian"]),
                     clearance_h: 2.0,
                     spider_allowed: false,
                     zone,
@@ -4767,6 +4863,9 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     {
         env.world_seed = Some(ws);
     }
+    if let Some(sn) = j.get("snowy").and_then(Json::as_bool) {
+        env.snowy = sn;
+    }
     env
 }
 
@@ -4801,6 +4900,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if let Some(ws) = env.world_seed {
         o.insert("world_seed", Json::Num(ws as f64));
+    }
+    if env.snowy {
+        o.insert("snowy", Json::Bool(true));
     }
     o
 }

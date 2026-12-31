@@ -2042,9 +2042,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 82 built-in templates instantiate cleanly!
+        // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 82, "Expected 82 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 85, "Expected 85 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3417,10 +3417,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 82 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 82, "Expected 82 built-in templates");
+        assert_eq!(all_templates.len(), 85, "Expected 85 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -5710,6 +5710,324 @@ mod tests {
                 sim_121.blocks.get(&Pos::new(2, 2, 0)).is_none(),
                 "Java 1.21.4 (patched 20w12a) piston soil shift must break sugar_cane instead of 0-tick growing!"
             );
+        }
+    }
+
+    #[test]
+    fn test_wave13_blasts_trial_potions_breeze_golem_rails_iceboat_cauldron() {
+        use crate::storage::{Inventory, ItemStack};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+        use std::collections::BTreeMap;
+
+        // 0. Total template count == 85!
+        let tpls = list_templates();
+        assert_eq!(tpls.len(), 85, "Expected 85 templates in Wave 13, got {}", tpls.len());
+
+        // 1. Template #83 (`nether_blast_chamber_lab`) + Gaps 1 & 2:
+        //    Nether Bed Blast + Fire + Blast-Resistance Ring + Overworld Respawn Anchor Blast + Pre-1.16 gate + Obsidian-Shielded Creeper!
+        {
+            let lab = get_template("nether_blast_chamber_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.set_input("CHARGE_ANCHOR", 1).unwrap();
+            sim.step_ticks(8);
+            assert_eq!(sim.read_output("ANCHOR_SIGNAL"), Some(3), "1 glowstone charge -> Respawn Anchor comparator SS=3!");
+            // Respawn Anchor in Nether is SAFE (does not explode!)
+            assert_eq!(sim.interact_respawn_anchor(Pos::new(2, 1, 2)).unwrap(), false, "Respawn Anchor in Nether must NOT explode!");
+
+            // Bed in Nether explodes with power 5.0 + fire + destroys oak_planks + preserves ancient_debris & crying_obsidian!
+            assert_eq!(sim.interact_bed(Pos::new(6, 1, 2)).unwrap(), true, "Bed in Nether MUST explode!");
+            assert!(
+                !matches!(sim.blocks.get(&Pos::new(6, 1, 2)), Some(Block::Custom { id, .. }) if id.ends_with("_bed"))
+                    && !matches!(sim.blocks.get(&Pos::new(7, 1, 2)), Some(Block::Custom { id, .. }) if id.ends_with("_bed")),
+                "Both bed halves must be removed!"
+            );
+            assert!(matches!(sim.blocks.get(&Pos::new(6, 1, 1)), Some(Block::Custom { id, .. }) if id == "ancient_debris"), "ancient_debris (R=1200) must survive bed blast!");
+            assert!(matches!(sim.blocks.get(&Pos::new(7, 1, 1)), Some(Block::Custom { id, .. }) if id == "crying_obsidian"), "crying_obsidian (R=1200) must survive bed blast!");
+            assert!(!matches!(sim.blocks.get(&Pos::new(6, 1, 3)), Some(Block::Custom { id, .. }) if id == "oak_planks"), "oak_planks must be destroyed by Nether bed blast!");
+            assert!(sim.blocks.values().any(|b| matches!(b, Block::Custom { id, .. } if id == "fire")), "Nether bed blast must ignite fire on sturdy floor!");
+            sim.step_ticks(12);
+            assert_eq!(sim.read_output("BLAST_LATCH"), Some(1), "Obsidian-shielded Sculk Sensor must catch VIB_EXPLOSION and latch BLAST_LATCH!");
+            assert_eq!(sim.read_output("BED_DETONATED"), Some(1), "Freq-15 Calibrated Sculk Sensor must latch BED_DETONATED!");
+
+            // Obsidian-Shielded Charged Creeper pen: exposed Zombie dies & drops zombie_head, obsidian-shielded Villager keeps 20 HP!
+            let creeper_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creeper, .. })).unwrap().id;
+            assert!(sim.detonate_creeper(creeper_id));
+            let vill = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })).unwrap();
+            let vill_hp = match vill.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 };
+            assert!(vill.alive && (vill_hp - 20.0).abs() < 1e-3, "Obsidian-shielded Villager must take 0 blast damage! hp={}", vill_hp);
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "zombie_head")),
+                "Exposed Zombie killed by Charged Creeper must drop zombie_head!"
+            );
+
+            // Overworld Respawn Anchor explodes with fire; Pre-1.16 rejects respawn_anchor!
+            let mut ow_lab = lab.clone();
+            ow_lab.set_environment(WorldEnvironment { dimension: Dimension::Overworld, ..WorldEnvironment::default() });
+            let mut ow_sim = Simulator::from_circuit_version(&ow_lab, MinecraftVersion::Java1_21_4);
+            assert_eq!(ow_sim.interact_bed(Pos::new(6, 1, 2)).unwrap(), false, "Bed in Overworld must NOT explode!");
+            ow_sim.set_input("CHARGE_ANCHOR", 1).unwrap();
+            ow_sim.step_ticks(8);
+            assert_eq!(ow_sim.interact_respawn_anchor(Pos::new(2, 1, 2)).unwrap(), true, "Charged Respawn Anchor in Overworld MUST explode!");
+            let mut old_sim = Simulator::from_circuit_version(&ow_lab, MinecraftVersion::Java1_13);
+            assert!(old_sim.interact_respawn_anchor(Pos::new(2, 1, 2)).is_err(), "Java 1.13 must reject respawn_anchor!");
+        }
+
+        // 2. Template #84 (`trial_potion_breeze_golem_lab`) + Gaps 3, 4, 5:
+        //    Wind-Charged / Oozing / Weaving / Infested + Breeze Deflection & Wind Charge + Java 26.1 Copper Golem Construction & Oxidation -> Statue!
+        {
+            let lab = get_template("trial_potion_breeze_golem_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java26_1);
+            assert_eq!(sim.read_output("STATUE_POSE"), Some(4), "Oxidized Copper Golem Statue (pose=star) must output SS=4!");
+
+            // Splash Wind Charged -> then kill Pig with Splash Harming -> death Wind Burst toggles WIND_DEATH_LATCH!
+            // Breeze also fires its first Wind Charge at GT 1 -> toggles BREEZE_BULB = 1!
+            sim.set_input("SPLASH_POTION", 1).unwrap();
+            sim.step_ticks(6);
+            sim.set_input("KILL_PULSE", 1).unwrap();
+            sim.step_ticks(10);
+            assert_eq!(sim.read_output("WIND_DEATH_LATCH"), Some(1), "Wind-Charged mob death must emit 3.5-blk Wind Burst toggling WIND_DEATH_LATCH!");
+            assert_eq!(sim.read_output("BREEZE_BULB"), Some(1), "Breeze Wind Charge must toggle BREEZE_BULB!");
+
+            // Fire Arrow at Breeze -> Breeze deflects arrow without taking damage!
+            let breeze_hp_before = sim.entities.iter().find_map(|e| match e.kind {
+                EntityKind::Mob { mob_type: MobKind::Breeze, health, .. } => Some(health),
+                _ => None,
+            }).unwrap();
+            sim.set_input("FIRE_ARROW", 1).unwrap();
+            sim.step_ticks(20);
+            let breeze_hp_after = sim.entities.iter().find_map(|e| match e.kind {
+                EntityKind::Mob { mob_type: MobKind::Breeze, health, .. } => Some(health),
+                _ => None,
+            }).unwrap();
+            assert_eq!(breeze_hp_after, breeze_hp_before, "Breeze must deflect Arrows with 0 damage!");
+
+            // Java 26.1 Copper Golem construction from carved_pumpkin on copper_block!
+            sim.set_input("BUILD_GOLEM", 1).unwrap();
+            sim.step_ticks(8);
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(13, 1, 2)), Some(Block::Custom { id, .. }) if id == "copper_chest"),
+                "Building Copper Golem must transform copper_block into copper_chest!"
+            );
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::CopperGolem, .. })),
+                "Building Copper Golem must spawn alive CopperGolem entity!"
+            );
+
+            // Java 1.20.4 must NOT apply 1.21 Trial Chamber potions or build 26.1 Copper Golem!
+            let mut old_sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_18);
+            old_sim.set_input("BUILD_GOLEM", 1).unwrap();
+            old_sim.step_ticks(8);
+            assert!(
+                !old_sim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::CopperGolem, .. })),
+                "Java 1.20.4 must NOT build Java 26.1 Copper Golem!"
+            );
+
+            // Oozing + Weaving death hooks + Copper Golem oxidation freeze into statue + Lightning scrape!
+            let mut fx = Circuit::new("trial_fx_and_golem_ox");
+            fx.version = MinecraftVersion::Java26_1;
+            fx.set_environment(WorldEnvironment { random_tick_speed: 36_000, ..WorldEnvironment::default() });
+            for x in 0..=8 { for z in 0..=4 { fx.set(Pos::new(x, 0, z), Block::solid()); } }
+            fx.add_entity([1.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Pig, health: 0.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let ooze_id = fx.entities.last().unwrap().id;
+            let mut om = EntityMeta::default();
+            om.oozing_ticks = 200;
+            fx.set_entity_meta(ooze_id, om);
+
+            fx.add_entity([4.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Pig, health: 0.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let weave_id = fx.entities.last().unwrap().id;
+            let mut wm = EntityMeta::default();
+            wm.weaving_ticks = 200;
+            fx.set_entity_meta(weave_id, wm);
+
+            fx.add_entity([7.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::CopperGolem, health: 12.0, max_health: 12.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let cg_id = fx.entities.last().unwrap().id;
+            let mut cgm = EntityMeta::default();
+            cgm.copper_oxidation = 3;
+            cgm.copper_ox_timer = 35_999;
+            fx.set_entity_meta(cg_id, cgm);
+
+            let mut fxsim = Simulator::from_circuit_version(&fx, MinecraftVersion::Java26_1);
+            fxsim.step_ticks(3);
+            let slimes = fxsim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, .. })).count();
+            assert_eq!(slimes, 2, "Oozing mob death must spawn 2 medium Slimes!");
+            assert!(
+                fxsim.blocks.values().any(|b| matches!(b, Block::Custom { id, .. } if id == "cobweb")),
+                "Weaving mob death must place cobwebs!"
+            );
+            assert!(
+                matches!(fxsim.blocks.get(&Pos::new(7, 1, 2)), Some(Block::Custom { id, .. }) if id == "oxidized_copper_golem_statue"),
+                "Fully oxidized Copper Golem must freeze into oxidized_copper_golem_statue!"
+            );
+        }
+
+        // 3. Template #85 (`villager_rail_iceboat_cauldron_lab`) + Gaps 6, 7, 8, 9, 10:
+        //    Villager Auto-Mount & Side-Dismount + Live Detector Rail Analog + Minecart Weight Drag +
+        //    Blue-Ice vs Packed-Ice 2-Seat Boat + Cauldron Physics + Dragon Egg Teleport/Harvest + FastRepeaterPlan Bit-Identity!
+        {
+            let lab = get_template("villager_rail_iceboat_cauldron_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            assert_eq!(sim.read_output("CAULDRON_LVL"), Some(3), "Full water_cauldron must read SS=3!");
+
+            // Launch Villager Minecart: auto-mounts Villager, trips Detector Rail, Activator Rail side-dismounts onto BAY_OCCUPIED!
+            sim.set_input("LAUNCH_VILLAGER", 1).unwrap();
+            sim.set_input("LAUNCH_SORT", 1).unwrap();
+            sim.step_ticks(45);
+            assert_eq!(sim.read_output("BAY_OCCUPIED"), Some(1), "Activator Rail must safely side-dismount Villager onto BAY_OCCUPIED plate!");
+            assert_eq!(sim.read_output("LONG_COAST"), Some(1), "Chest Minecart with low drag must coast to LONG_COAST!");
+
+            // Blue-Ice Boat vs Packed-Ice Boat thrust on #85 (2-wide lanes -> Blue Ice strictly faster + 2 Villager seats!)
+            let boat_ids: Vec<(u32, f64)> = sim.entities.iter()
+                .filter(|e| e.alive && matches!(e.kind, EntityKind::Boat { .. }))
+                .map(|e| (e.id, e.pos[2]))
+                .collect();
+            let blue_id = boat_ids.iter().find(|&&(_, z)| z < 7.0).unwrap().0;
+            let packed_id = boat_ids.iter().find(|&&(_, z)| z >= 7.0).unwrap().0;
+            sim.set_boat_input(blue_id, [1.0, 0.0]).unwrap();
+            sim.set_boat_input(packed_id, [1.0, 0.0]).unwrap();
+            let mut blue_peak_vx = 0.0_f64;
+            let mut packed_peak_vx = 0.0_f64;
+            for _ in 0..30 {
+                sim.step_tick();
+                for e in &sim.entities {
+                    if e.id == blue_id { blue_peak_vx = blue_peak_vx.max(e.vel[0]); }
+                    if e.id == packed_id { packed_peak_vx = packed_peak_vx.max(e.vel[0]); }
+                }
+            }
+            assert!(
+                blue_peak_vx > packed_peak_vx && blue_peak_vx > 0.85,
+                "Blue Ice boat must outrun Packed Ice boat on 2-wide highway! blue={:.3} packed={:.3}",
+                blue_peak_vx,
+                packed_peak_vx
+            );
+            let bm = sim.entity_meta.get(&blue_id).unwrap();
+            assert!(bm.passenger.is_some() && bm.passenger2.is_some(), "Blue-Ice Boat must carry 2 Villager passengers!");
+
+            // Dedicated long-track terminal velocity check: Blue Ice approaches 72.7 m/s (>3.0 blk/GT) vs Packed Ice 40 m/s (~2.0 blk/GT)!
+            let mut hw = Circuit::new("ice_highway_terminal_speed");
+            for x in 0..=420 {
+                for z in 0..=1 {
+                    hw.set(Pos::new(x, 0, z), Block::Solid { material: Material::BlueIce });
+                    hw.set(Pos::new(x, 0, z + 3), Block::Solid { material: Material::PackedIce });
+                }
+            }
+            hw.add_entity([1.5, 1.0, 1.0], [0.0, 0.0, 0.0], EntityKind::Boat { wood: "oak".into(), inventory: None });
+            let b_id = hw.entities.last().unwrap().id;
+            hw.add_entity([1.5, 1.0, 4.0], [0.0, 0.0, 0.0], EntityKind::Boat { wood: "oak".into(), inventory: None });
+            let p_id = hw.entities.last().unwrap().id;
+            let mut hwsim = Simulator::from_circuit_version(&hw, MinecraftVersion::Java1_21_4);
+            hwsim.set_boat_input(b_id, [1.0, 0.0]).unwrap();
+            hwsim.set_boat_input(p_id, [1.0, 0.0]).unwrap();
+            hwsim.step_ticks(160);
+            let bv = hwsim.entities.iter().find(|e| e.id == b_id).unwrap().vel[0];
+            let pv = hwsim.entities.iter().find(|e| e.id == p_id).unwrap().vel[0];
+            assert!(bv > 2.95 && pv > 1.75 && pv <= 2.05, "Expected Blue Ice >2.95 blk/GT (~72.7 m/s) & Packed Ice ~1.96 blk/GT (40 m/s), got blue={:.3} packed={:.3}", bv, pv);
+
+            // Dragon Egg deterministic teleport triggers Observer -> EGG_MOVED = 1!
+            let egg_dst = sim.interact_dragon_egg(Pos::new(14, 2, 3));
+            assert!(egg_dst.is_some() && egg_dst != Some(Pos::new(14, 2, 3)), "Dragon Egg must teleport to a new Air coordinate!");
+            sim.step_ticks(4);
+            assert_eq!(sim.read_output("EGG_MOVED"), Some(1), "Dragon Egg teleport must trigger Observer & latch EGG_MOVED!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 4. Gap 6 (Live Detector Rail +2 GT analog drop during 20-GT hold + Comparator solid-block priority),
+        //    Gap 7 (Shulker/ItemFrame piston immunity + Snowy Cauldron + Burning mob cauldron extinguish),
+        //    Gap 10 (Decorated Pot projectile shatter + Stacked dragon_breath bottle drop + Wet sponge count==1)!
+        {
+            // Decorated Pot shatters on Snowball -> 4x brick + contents!
+            let mut dp = Circuit::new("pot_shatter_and_cauldron");
+            dp.set_environment(WorldEnvironment { weather: Weather::Rain, snowy: true, random_tick_speed: 4096, ..WorldEnvironment::default() });
+            for x in 0..=6 { dp.set(Pos::new(x, 0, 0), Block::solid()); }
+            dp.set(Pos::new(2, 1, 0), Block::custom("decorated_pot", BTreeMap::new()));
+            let mut pot_inv = Inventory::new(1);
+            pot_inv.set_slot(0, Some(ItemStack::new("emerald", 3)));
+            dp.set_inventory(Pos::new(2, 1, 0), pot_inv);
+            dp.add_entity([0.5, 1.5, 0.5], [0.9, 0.0, 0.0], EntityKind::Projectile { kind: ProjectileKind::Snowball, stuck: false });
+            // Empty cauldron under snowy sky -> fills with powder_snow_cauldron!
+            dp.set(Pos::new(4, 1, 0), Block::custom("cauldron", BTreeMap::new()));
+            // Water cauldron + burning Zombie -> extinguishes Zombie & decrements level 3 -> 2!
+            let mut wcp = BTreeMap::new();
+            wcp.insert("level".into(), "3".into());
+            dp.set(Pos::new(6, 1, 0), Block::custom("water_cauldron", wcp));
+            dp.add_entity([6.5, 1.2, 0.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 80,
+            });
+            let mut dpsim = Simulator::from_circuit_version(&dp, MinecraftVersion::Java1_21_4);
+            dpsim.step_ticks(20);
+            assert!(dpsim.blocks.get(&Pos::new(2, 1, 0)).is_none(), "Snowball must shatter decorated_pot!");
+            assert!(dpsim.entities.iter().any(|e| matches!(&e.kind, EntityKind::Item { name, count } if name == "brick" && *count == 4)), "Shattered decorated_pot must drop 4x brick!");
+            assert!(dpsim.entities.iter().any(|e| matches!(&e.kind, EntityKind::Item { name, count } if name == "emerald" && *count == 3)), "Shattered decorated_pot must drop stored emerald!");
+            assert!(
+                matches!(dpsim.blocks.get(&Pos::new(4, 1, 0)), Some(Block::Custom { id, .. }) if id == "powder_snow_cauldron"),
+                "Empty cauldron under snowy sky must fill into powder_snow_cauldron!"
+            );
+            assert!(
+                matches!(dpsim.blocks.get(&Pos::new(6, 1, 0)), Some(Block::Custom { id, props, .. }) if id == "water_cauldron" && props.get("level").map(String::as_str) == Some("2")),
+                "Burning Zombie in water_cauldron must extinguish and decrement level 3 -> 2!"
+            );
+            let z_fire = dpsim.entities.iter().find_map(|e| match e.kind { EntityKind::Mob { mob_type: MobKind::Zombie, on_fire, .. } => Some(on_fire), _ => None }).unwrap();
+            assert_eq!(z_fire, 0, "Burning Zombie in water_cauldron must be extinguished!");
+
+            // Stacked dragon_breath in Brewing Stand drops 1x glass_bottle item entity; 1.20.4 blocks 1.21 Trial potions!
+            let mut br = Circuit::new("brew_stacked_dragon");
+            br.set(Pos::new(0, 1, 0), Block::custom("brewing_stand", BTreeMap::new()));
+            let mut binv = Inventory::new(5);
+            binv.set_slot(0, Some(ItemStack::with_max_stack("splash_water_bottle", 1, 1)));
+            binv.set_slot(3, Some(ItemStack::new("dragon_breath", 2)));
+            binv.set_slot(4, Some(ItemStack::new("blaze_powder", 1)));
+            br.set_inventory(Pos::new(0, 1, 0), binv);
+            let mut bsim = Simulator::from_circuit_version(&br, MinecraftVersion::Java1_21_4);
+            bsim.step_ticks(402);
+            assert!(
+                bsim.entities.iter().any(|e| matches!(&e.kind, EntityKind::Item { name, .. } if name == "glass_bottle")),
+                "Brewing stacked dragon_breath (count=2 -> 1) must spawn 1x glass_bottle item entity!"
+            );
+        }
+
+        // 5. Perf P0: `FastRepeaterPlan` + `defer_block_sync` 100% BIT-EXACT verification against literal `step_tick()`!
+        for tpl_name in [
+            "cpu_pipeline_32",
+            "analog_subtractor",
+            "observer_clock",
+            "xor_gate",
+            "copper_bulb_tff",
+            "sticky_piston_tff",
+            "repeater_dlatch",
+            "not_gate",
+        ] {
+            let c = get_template(tpl_name).unwrap();
+            let mut s_ref = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            let mut s_fast = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            let has_in0 = !c.inputs.is_empty();
+            let has_out0 = !c.outputs.is_empty();
+            let mut ref_csum: u64 = 0;
+            for t in 0..400u64 {
+                if has_in0 && (t & 7) == 0 {
+                    s_ref.set_input_idx(0, ((t >> 3) & 1) as u8);
+                }
+                s_ref.step_tick();
+                if has_out0 {
+                    ref_csum = ref_csum.wrapping_mul(31).wrapping_add(s_ref.read_output_idx(0) as u64);
+                }
+            }
+            let fast_csum = s_fast.bench_active_toggle(400);
+            assert_eq!(fast_csum, ref_csum, "bench_active_toggle checksum diverged from step_tick on {}!", tpl_name);
+            assert_eq!(s_fast.gt, s_ref.gt, "gt mismatch on {}!", tpl_name);
+            assert_eq!(s_fast.read_outputs(), s_ref.read_outputs(), "outputs mismatch on {}!", tpl_name);
+            assert_eq!(s_fast.state_hash(), s_ref.state_hash(), "state_hash mismatch on {}!", tpl_name);
+            s_fast.assert_fast_grid_in_sync();
+            // Step 32 more normal ticks to verify pending wheel write-back is ALSO 100% bit-identical!
+            s_ref.step_ticks(32);
+            s_fast.step_ticks(32);
+            assert_eq!(s_fast.state_hash(), s_ref.state_hash(), "post-bench 32-tick state_hash mismatch on {}!", tpl_name);
+            s_fast.assert_fast_grid_in_sync();
         }
     }
 }

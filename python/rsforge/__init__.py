@@ -20,9 +20,11 @@ from .dsl import (
     transform_circuit_dict,
     translate_circuit,
 )
-from .mcp_server import RedstoneMcpServer
+from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_xml
 from .export import (
     decode_studio_url,
+    export_circuit,
+    export_html_report,
     export_mcfunction,
     export_sponge_schem,
     parse_snbt,
@@ -73,6 +75,7 @@ from .visualizer import (
     format_waveform_ascii,
     render_contact_sheet_svg,
     render_diff_svg,
+    render_html_report,
     render_html_viewer,
     render_isometric_svg,
     render_six_view_svg,
@@ -85,6 +88,8 @@ __all__ = [
     "RedstoneEngine",
     "RedstoneEngineError",
     "RedstoneMcpServer",
+    "batch_test_files",
+    "format_batch_junit_xml",
     "CircuitBuilder",
     "auto_ports",
     "find_blocks",
@@ -104,6 +109,8 @@ __all__ = [
     "run_benchmarks",
     "compare_reports",
     "format_bench_table",
+    "export_circuit",
+    "export_html_report",
     "export_mcfunction",
     "export_sponge_schem",
     "parse_snbt",
@@ -127,6 +134,7 @@ __all__ = [
     "from_minecraft_blockstate",
     "to_minecraft_blockstate",
     "PHASE_META",
+    "render_html_report",
     "render_html_viewer",
     "render_isometric_svg",
     "render_contact_sheet_svg",

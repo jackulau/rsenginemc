@@ -1529,11 +1529,10 @@ fn try_verify_direct_flat16_prog(
                 for l in 0..blen {
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
-                        if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
-                            v.inputs.first_key_value(),
-                            v.inputs.last_key_value(),
-                            v.expected.first_key_value(),
-                        ) {
+                        let mut it = v.inputs.iter();
+                        if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) =
+                            (it.next(), it.next(), v.expected.iter().next())
+                        {
                             if k0.len() == 1
                                 && k0.as_bytes()[0] == in_b0
                                 && k1.len() == 1
