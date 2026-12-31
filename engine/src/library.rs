@@ -85,6 +85,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("sculk_catalyst_xp_farm", "Sculk Catalyst XP & Block Converter Farm (Trident Killer XP Interception, 8-GT Bloom & 4-Block No-Growth Ring)"),
         ("dripleaf_redstone_trap_timer", "Big Dripleaf Tilt-Stage Trap & Redstone Head-Lock Showcase (10/10/100-GT Tilt Timer vs Powered Lock)"),
         ("beacon_pyramid_chime_sequencer", "Level-4 Full Beacon Pyramid & 4-Instrument Note Block Chime Sequencer (Haste II, Cyan Lens & Emerald Bit Chime)"),
+        ("allay_nonstackable_sorter", "Allay Non-Stackable Item Sorter (Held-Item Filter, Rising-Edge 600-GT Note Block Binding & Embedded Hopper-Minecart Chute)"),
+        ("lightning_rod_storm_lab", "Lightning Rod 128-Block Storm Redirector, Copper De-Oxidizer & 4-Mob Converter Lab (Channeling Trident & Waxed Control)"),
+        ("sponge_kelp_bud_lab", "Sponge 65-Block Drain, Kelp Bubble-Elevator Builder & Redstone-Ore / Splash-Water Campfire Lab"),
     ]
 }
 
@@ -169,6 +172,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "sculk_catalyst_xp_farm" => Ok(build_sculk_catalyst_xp_farm()),
         "dripleaf_redstone_trap_timer" => Ok(build_dripleaf_redstone_trap_timer()),
         "beacon_pyramid_chime_sequencer" => Ok(build_beacon_pyramid_chime_sequencer()),
+        "allay_nonstackable_sorter" => Ok(build_allay_nonstackable_sorter()),
+        "lightning_rod_storm_lab" => Ok(build_lightning_rod_storm_lab()),
+        "sponge_kelp_bud_lab" => Ok(build_sponge_kelp_bud_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -4983,5 +4989,388 @@ pub fn build_beacon_pyramid_chime_sequencer() -> Circuit {
 
     c.add_input("CHIME", Pos::new(0, 1, 11), PortKind::Digital);
     c.add_output("DONE", Pos::new(8, 1, 9), PortKind::Digital);
+    c
+}
+
+/// Template #80: Allay Non-Stackable Item Sorter (`allay_nonstackable_sorter`)
+/// Grounded Blue-Ice water stream carrying mixed non-stackables (`iron_sword`, `bow`, `saddle`),
+/// paired with a held-item-filtered Allay (`iron_sword`) bound via rising-edge `VIB_NOTE_BLOCK` (600 GT)
+/// to a Note Block over an embedded Hopper-Minecart collection chute -> Sorted Barrel vs Overflow Barrel!
+pub fn build_allay_nonstackable_sorter() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("allay_nonstackable_sorter");
+    c.version = MinecraftVersion::Java1_21_4;
+
+    // Continuous grounded y=0 base (x=0..=8, z=0..=5)
+    for x in 0..=8 {
+        for z in 0..=5 {
+            let mat = if (x + z) % 2 == 0 { "smooth_stone" } else { "polished_deepslate" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // Blue-Ice Water Stream (z=1, x=1..=7) + Overflow Hopper (7,1,1) -> Overflow Barrel (7,1,2)
+    for x in 1..=6 {
+        c.set(Pos::new(x, 1, 1), Block::Solid { material: Material::BlueIce });
+    }
+    c.set(Pos::new(7, 1, 1), Block::Hopper { facing: Dir::South, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(7, 1, 1), Inventory::new(5));
+    c.set(Pos::new(7, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 1, 2), Inventory::new(27));
+
+    c.set(Pos::new(1, 2, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    for x in 2..=7 {
+        c.set(Pos::new(x, 2, 1), Block::Fluid { kind: FluidKind::Water, level: (x - 1) as u8 });
+    }
+
+    // Grounded Glass & Polished Deepslate water stream containment (open top so Allay flies over cleanly!)
+    for x in 0..=8 {
+        c.set(Pos::new(x, 1, 0), Block::Glass);
+        c.set(Pos::new(x, 2, 0), Block::Glass);
+    }
+    c.set(Pos::new(8, 1, 1), Block::Glass);
+    c.set(Pos::new(8, 2, 1), Block::Glass);
+    for x in 1..=6 {
+        c.set(Pos::new(x, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(x, 2, 2), Block::Glass);
+    }
+    c.set(Pos::new(7, 2, 2), Block::Glass);
+
+    // Grounded Input Dropper pedestal at x=0, z=1
+    c.set(Pos::new(0, 1, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 3, 1), Block::Dropper { facing: Dir::East, items: 4, triggered: false });
+    let mut dinv = Inventory::new(9);
+    dinv.set_slot(0, Some(ItemStack::with_max_stack("iron_sword", 1, 1)));
+    dinv.set_slot(1, Some(ItemStack::with_max_stack("bow", 1, 1)));
+    dinv.set_slot(2, Some(ItemStack::with_max_stack("saddle", 1, 1)));
+    dinv.set_slot(3, Some(ItemStack::with_max_stack("iron_sword", 1, 1)));
+    c.set_inventory(Pos::new(0, 3, 1), dinv);
+    c.set(Pos::new(0, 4, 1), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Allay Note Block & Embedded Hopper-Minecart Drop Chute (x=2..=6, z=3..=5)
+    c.set(Pos::new(4, 1, 4), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(4, 1, 4), Inventory::new(5));
+    c.set(Pos::new(3, 1, 4), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(3, 1, 4), Inventory::new(27));
+    c.set(Pos::new(4, 2, 4), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+
+    // Grounded 4-sided collar supporting Note Block (4,3,4) flush from all 6 orthogonal views
+    c.set(Pos::new(3, 2, 4), Block::custom("polished_deepslate", BTreeMap::new()));
+    for &(cx, cz) in &[(5, 4), (4, 5), (4, 3)] {
+        c.set(Pos::new(cx, 1, cz), Block::custom("polished_deepslate", BTreeMap::new()));
+        c.set(Pos::new(cx, 2, cz), Block::custom("polished_deepslate", BTreeMap::new()));
+    }
+    c.set(Pos::new(4, 3, 4), Block::NoteBlock { note: 6, powered: false });
+
+    // CHIME trigger plinth + Repeater(West) -> NoteBlock(4,3,4)
+    c.set(Pos::new(6, 1, 4), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(6, 2, 4), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(6, 3, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(5, 3, 4), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+
+    // Analog Readout Comparators on y=0
+    c.set(Pos::new(2, 1, 4), Block::Comparator { facing: Dir::West, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(7, 1, 3), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+
+    // Allay holding `iron_sword` + Embedded Hopper Minecart + Starter mixed non-stackables in water stream
+    c.add_entity(
+        [4.5, 4.2, 3.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Allay,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    let allay_id = c.entities.last().unwrap().id;
+    let mut ameta = EntityMeta::default();
+    ameta.allay_held_item = Some("iron_sword".into());
+    c.set_entity_meta(allay_id, ameta);
+
+    c.add_entity(
+        [4.5, 2.0625, 4.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Minecart {
+            axis: RailAxis::EastWest,
+            variant: MinecartKind::Hopper,
+            inventory: Some(Inventory::new(5)),
+            fuse: None,
+        },
+    );
+    c.add_entity([1.5, 2.15, 1.5], [0.04, 0.0, 0.0], EntityKind::Item { name: "iron_sword".into(), count: 1 });
+    c.add_entity([1.7, 2.15, 1.5], [0.04, 0.0, 0.0], EntityKind::Item { name: "bow".into(), count: 1 });
+    c.add_entity([1.9, 2.15, 1.5], [0.04, 0.0, 0.0], EntityKind::Item { name: "saddle".into(), count: 1 });
+
+    c.add_input("CHIME", Pos::new(6, 3, 4), PortKind::Digital);
+    c.add_input("DISPENSE", Pos::new(0, 4, 1), PortKind::Digital);
+    c.add_output("SORTED_SWORD", Pos::new(2, 1, 4), PortKind::Analog);
+    c.add_output("OVERFLOW_OUT", Pos::new(7, 1, 3), PortKind::Analog);
+    c
+}
+
+/// Template #81: Lightning Rod 128-Block Storm Redirector, Copper De-Oxidizer & 4-Mob Converter Lab (`lightning_rod_storm_lab`)
+/// Sky-exposed Lightning Rod during Thunder with unwaxed oxidized copper strip, waxed immunity control,
+/// interactive Channeling Trident Dispenser, 8-GT pulse capture latch, and all 4 vanilla mob conversions
+/// (`Creeper -> Charged`, `Villager -> Witch`, `Pig -> ZombifiedPiglin`, `Mooshroom red -> brown`)!
+pub fn build_lightning_rod_storm_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("lightning_rod_storm_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        weather: Weather::Thunder,
+        time_of_day: 13000,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=10, z=0..=6)
+    for x in 0..=10 {
+        for z in 0..=6 {
+            let mat = if (x + z) % 2 == 0 { "deepslate_bricks" } else { "stone_bricks" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // Central Lightning Spire & Unwaxed/Waxed Copper De-Oxidation Strip (z=3)
+    c.set(Pos::new(5, 1, 3), Block::custom("oxidized_copper", BTreeMap::new()));
+    let mut rod_p = BTreeMap::new();
+    rod_p.insert("facing".into(), "up".into());
+    rod_p.insert("powered".into(), "false".into());
+    c.set(Pos::new(5, 2, 3), Block::custom("lightning_rod", rod_p));
+
+    c.set(Pos::new(6, 1, 3), Block::custom("oxidized_copper", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 3), Block::custom("weathered_copper", BTreeMap::new()));
+    c.set(Pos::new(8, 1, 3), Block::custom("exposed_copper", BTreeMap::new()));
+    c.set(Pos::new(5, 1, 2), Block::custom("waxed_oxidized_copper", BTreeMap::new()));
+    c.set(Pos::new(10, 1, 3), Block::custom("cut_copper", BTreeMap::new()));
+
+    // 8-GT SS=15 Pulse Capture & Copper Bulb Latch (West along z=3)
+    for x in 0..=4 {
+        c.set(Pos::new(x, 1, 3), Block::custom("polished_deepslate", BTreeMap::new()));
+    }
+    c.set(Pos::new(4, 2, 3), Block::dust());
+    c.set(Pos::new(3, 2, 3), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(2, 2, 3), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(1, 2, 3), Block::Comparator { facing: Dir::West, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(0, 2, 3), Block::Lamp { lit: false });
+
+    // Live 8-GT Pulse Monitor Lamp directly South of Lightning Rod
+    c.set(Pos::new(5, 1, 4), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(5, 2, 4), Block::Lamp { lit: false });
+
+    // Interactive Channeling Trident Launcher (North, z=0) aimed directly at sky-exposed Lightning Rod (5,2,3)
+    c.set(Pos::new(4, 1, 0), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(5, 1, 0), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(4, 2, 0), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(5, 2, 0), Block::Dispenser {
+        facing: Dir::South,
+        payload: DispenserPayload::Arrows,
+        items: 4,
+        triggered: false,
+    });
+    let mut tinv = Inventory::new(9);
+    tinv.set_slot(0, Some(ItemStack::with_max_stack("trident", 4, 1)));
+    c.set_inventory(Pos::new(5, 2, 0), tinv);
+
+    // 4 Grounded Glass Mob Conversion Pens (all within 3-block strike radius of (5,2,3), open sky above!)
+    let pens: [(i32, i32, MobKind); 4] = [
+        (3, 1, MobKind::Creeper),
+        (7, 1, MobKind::Villager),
+        (3, 5, MobKind::Pig),
+        (7, 5, MobKind::Mooshroom),
+    ];
+    for &(px, pz, mk) in &pens {
+        for &(dx, dz) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let wx = px + dx;
+            let wz = pz + dz;
+            // Do not overwrite central corridor, launcher, or copper strip
+            if (wx, wz) == (4, 0) || (wx, wz) == (5, 0) || wz == 3 || (wx, wz) == (5, 2) || (wx, wz) == (5, 4) {
+                continue;
+            }
+            c.set(Pos::new(wx, 1, wz), Block::Glass);
+            c.set(Pos::new(wx, 2, wz), Block::Glass);
+        }
+        c.add_entity(
+            [px as f64 + 0.5, 1.0, pz as f64 + 0.5],
+            [0.0, 0.0, 0.0],
+            EntityKind::Mob {
+                mob_type: mk,
+                health: mk.max_health(),
+                max_health: mk.max_health(),
+                sheared: false,
+                baby: false,
+                ai_timer: 0,
+                fall_distance: 0.0,
+                hurt_cooldown: 0,
+                on_fire: 0,
+            },
+        );
+    }
+
+    c.add_input("STRIKE_TRIG", Pos::new(4, 2, 0), PortKind::Digital);
+    c.add_output("STRIKE_LATCH", Pos::new(0, 2, 3), PortKind::Digital);
+    c.add_output("ROD_PULSE", Pos::new(5, 2, 4), PortKind::Digital);
+    c
+}
+
+/// Template #82: Sponge 65-Block Drain, Kelp Bubble-Elevator Builder & Redstone-Ore / Campfire Lab (`sponge_kelp_bud_lab`)
+/// Three grounded side-by-side interactive labs:
+/// - Bay 1: Sticky Piston pushes dry `sponge` over 3x2 water tank + waterlogged `oak_stairs` -> 65-block BFS drain + un-waterlog!
+/// - Bay 2: Dispenser bonemeals `kelp` up through falling water, then Piston harvests -> converts full shaft to Water Sources -> Soul Sand Bubble Elevator!
+/// - Bay 3: Zombie standing on `deepslate_redstone_ore` triggers silent BUD (`ORE_BUD`), and `splash_water_bottle` Dispenser extinguishes `campfire` over `hay_block` (`CAMPFIRE_OUT`)!
+pub fn build_sponge_kelp_bud_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("sponge_kelp_bud_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+
+    // Continuous grounded y=0 base (x=0..=12, z=0..=5)
+    for x in 0..=12 {
+        for z in 0..=5 {
+            let mat = if (x + z) % 2 == 0 { "stone_bricks" } else { "deepslate_bricks" };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+    // Flush Soul Sand (Bay 2) and Hay Block (Bay 3) in base
+    c.set(Pos::new(7, 0, 2), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(12, 0, 2), Block::Solid { material: Material::HayBlock });
+
+    // === Bay 1: Piston Sponge Water Drain (x=0..=4) ===
+    for x in 2..=4 {
+        c.set(Pos::new(x, 1, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    }
+    c.set(Pos::new(2, 1, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(3, 1, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    let mut st_p = BTreeMap::new();
+    st_p.insert("facing".into(), "north".into());
+    st_p.insert("half".into(), "bottom".into());
+    st_p.insert("waterlogged".into(), "true".into());
+    c.set(Pos::new(4, 1, 3), Block::custom("oak_stairs", st_p));
+
+    // Grounded Glass tank walls at y=1
+    for z in 2..=3 {
+        c.set(Pos::new(1, 1, z), Block::Glass);
+        c.set(Pos::new(5, 1, z), Block::Glass);
+    }
+    for x in 2..=4 {
+        c.set(Pos::new(x, 1, 1), Block::Glass);
+        c.set(Pos::new(x, 1, 4), Block::Glass);
+    }
+    // Dry Sponge pusher mounted on grounded y=1 pedestals
+    c.set(Pos::new(0, 1, 1), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 1, 2), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(0, 2, 1), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(0, 2, 2), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(1, 2, 2), Block::custom("sponge", BTreeMap::new()));
+    // Wet-Sponge Observer detector (sitting on tank wall (2,1,1)) -> Copper Bulb on plinth (2,1,0)
+    c.set(Pos::new(2, 1, 0), Block::custom("polished_deepslate", BTreeMap::new()));
+    c.set(Pos::new(2, 2, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(2, 2, 0), Block::CopperBulb { lit: false, powered: false });
+
+    // === Bay 2: Kelp Bubble-Elevator Builder (x=6..=8) ===
+    // Authentic vanilla design: Dispenser(South) bonemeals kelp up through falling water,
+    // Piston(North) harvests kelp converting y=2..=4 to Water(0), and enclosed side Water(0)
+    // refill pockets at (6,1,2) & (8,1,2) restore (7,1,2) to Water(0) via 2x2 infinite water on retract!
+    c.set(Pos::new(7, 1, 0), Block::Lever { attached: Dir::South, powered: false });
+    c.set(Pos::new(7, 1, 1), Block::Dispenser {
+        facing: Dir::South,
+        payload: DispenserPayload::Arrows,
+        items: 8,
+        triggered: false,
+    });
+    let mut bminv = Inventory::new(9);
+    bminv.set_slot(0, Some(ItemStack::new("bone_meal", 8)));
+    c.set_inventory(Pos::new(7, 1, 1), bminv);
+
+    c.set(Pos::new(7, 1, 4), Block::Lever { attached: Dir::North, powered: false });
+    c.set(Pos::new(7, 1, 3), Block::Piston { facing: Dir::North, sticky: false, extended: false });
+
+    // Enclosed side Water(0) refill pockets at (6,1,2) & (8,1,2)
+    c.set(Pos::new(6, 1, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(8, 1, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    for &(gx, gz) in &[(6, 1), (6, 3), (8, 1), (8, 3)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+    }
+    c.set(Pos::new(5, 2, 2), Block::Glass);
+
+    // Grounded Glass shaft (x=7, z=2, y=2..=4)
+    for y in 2..=4 {
+        c.set(Pos::new(7, y, 1), Block::Glass);
+        c.set(Pos::new(7, y, 3), Block::Glass);
+        c.set(Pos::new(6, y, 2), Block::Glass);
+        c.set(Pos::new(8, y, 2), Block::Glass);
+    }
+    // Shaft interior: top Water source + falling water + bottom Kelp
+    c.set(Pos::new(7, 4, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(7, 3, 2), Block::Fluid { kind: FluidKind::Water, level: 8 });
+    c.set(Pos::new(7, 2, 2), Block::Fluid { kind: FluidKind::Water, level: 8 });
+    let mut kp = BTreeMap::new();
+    kp.insert("age".into(), "0".into());
+    c.set(Pos::new(7, 1, 2), Block::custom("kelp", kp));
+
+    // === Bay 3: Redstone-Ore BUD Sensor & Splash-Water Campfire Extinguish (x=9..=12) ===
+    let mut orep = BTreeMap::new();
+    orep.insert("lit".into(), "false".into());
+    c.set(Pos::new(10, 1, 2), Block::custom("deepslate_redstone_ore", orep));
+    for &(gx, gz) in &[(9, 2), (11, 2), (10, 1)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    c.set(Pos::new(10, 1, 3), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(10, 2, 3), Block::Glass);
+    c.set(Pos::new(10, 1, 4), Block::CopperBulb { lit: false, powered: false });
+    c.add_entity(
+        [10.5, 2.0, 2.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Zombie,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    let mut camp = BTreeMap::new();
+    camp.insert("lit".into(), "true".into());
+    camp.insert("signal_fire".into(), "true".into());
+    camp.insert("facing".into(), "north".into());
+    c.set(Pos::new(12, 1, 2), Block::custom("campfire", camp));
+    c.set(Pos::new(12, 1, 0), Block::Lever { attached: Dir::South, powered: false });
+    c.set(Pos::new(12, 1, 1), Block::Dispenser {
+        facing: Dir::South,
+        payload: DispenserPayload::Arrows,
+        items: 4,
+        triggered: false,
+    });
+    let mut swinv = Inventory::new(9);
+    swinv.set_slot(0, Some(ItemStack::with_max_stack("splash_water_bottle", 4, 1)));
+    c.set_inventory(Pos::new(12, 1, 1), swinv);
+    c.set(Pos::new(12, 1, 3), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(12, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    c.add_input("PUSH_SPONGE", Pos::new(0, 2, 1), PortKind::Digital);
+    c.add_input("GROW_KELP", Pos::new(7, 1, 0), PortKind::Digital);
+    c.add_input("HARVEST_KELP", Pos::new(7, 1, 4), PortKind::Digital);
+    c.add_input("EXTINGUISH", Pos::new(12, 1, 0), PortKind::Digital);
+    c.add_output("SPONGE_WET", Pos::new(2, 2, 0), PortKind::Digital);
+    c.add_output("ORE_BUD", Pos::new(10, 1, 4), PortKind::Digital);
+    c.add_output("CAMPFIRE_OUT", Pos::new(12, 1, 4), PortKind::Digital);
     c
 }

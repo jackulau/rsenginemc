@@ -1501,42 +1501,120 @@ fn try_verify_direct_flat16_prog(
 
         let mut in_lanes = [[0u8; 16]; 8];
         let mut exp_lanes = [[0u8; 16]; 8];
+        let fast_2in_1out = fv_ok.is_none()
+            && killer_order.is_none()
+            && n_in == 2
+            && n_out == 1
+            && in_map[0].0.len() == 1
+            && in_map[1].0.len() == 1
+            && out_map[0].0.len() == 1
+            && out_map[0].1.is_some();
+        let (in_b0, in_i0, in_b1, in_i1, out_b0, out_i0) = if fast_2in_1out {
+            (
+                in_map[0].0.as_bytes()[0],
+                in_map[0].1,
+                in_map[1].0.as_bytes()[0],
+                in_map[1].1,
+                out_map[0].0.as_bytes()[0],
+                out_map[0].1.unwrap(),
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
         let mut base_slot = 0usize;
         'timed_batches: while base_slot < len {
             let blen = (len - base_slot).min(16);
-            for l in 0..blen {
-                let v_idx = match killer_order.as_deref() {
-                    Some(ord) if ord.len() == len => ord[base_slot + l],
-                    _ => base_slot + l,
-                };
-                if let Some(fv) = fv_ok {
-                    let (ref iv, ref ev) = fv.rows[v_idx];
-                    for ii in 0..n_in {
-                        in_lanes[ii][l] = iv[ii];
+            if fast_2in_1out {
+                let mut direct_ok = true;
+                for l in 0..blen {
+                    let v = &vectors[base_slot + l];
+                    if v.inputs.len() == 2 && v.expected.len() == 1 {
+                        if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
+                            v.inputs.first_key_value(),
+                            v.inputs.last_key_value(),
+                            v.expected.first_key_value(),
+                        ) {
+                            if k0.len() == 1
+                                && k0.as_bytes()[0] == in_b0
+                                && k1.len() == 1
+                                && k1.as_bytes()[0] == in_b1
+                                && ek.len() == 1
+                                && ek.as_bytes()[0] == out_b0
+                            {
+                                in_lanes[in_i0][l] = v0;
+                                in_lanes[in_i1][l] = v1;
+                                exp_lanes[out_i0][l] = ev;
+                                continue;
+                            }
+                        }
                     }
-                    for oi in 0..n_out {
-                        exp_lanes[oi][l] = ev[oi];
-                    }
-                } else {
-                    let Some((in_len, exp_len)) =
-                        extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
-                    else {
-                        batch_ok = false;
-                        break 'timed_batches;
-                    };
-                    if in_len != n_in || exp_len != n_out {
-                        batch_ok = false;
-                        break 'timed_batches;
-                    }
-                    for &(ii, v) in &in_buf[..in_len] {
-                        in_lanes[ii][l] = v;
-                    }
-                    for &(oi_opt, ev) in &exp_buf[..exp_len] {
-                        let Some(oi) = oi_opt else {
+                    direct_ok = false;
+                    break;
+                }
+                if !direct_ok {
+                    for l in 0..blen {
+                        let Some((in_len, exp_len)) = extract_io(
+                            circuit,
+                            in_map_slice,
+                            out_map_slice,
+                            &vectors[base_slot + l],
+                            &mut in_buf,
+                            &mut exp_buf,
+                        ) else {
                             batch_ok = false;
                             break 'timed_batches;
                         };
-                        exp_lanes[oi][l] = ev;
+                        if in_len != n_in || exp_len != n_out {
+                            batch_ok = false;
+                            break 'timed_batches;
+                        }
+                        for &(ii, v) in &in_buf[..in_len] {
+                            in_lanes[ii][l] = v;
+                        }
+                        for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                            let Some(oi) = oi_opt else {
+                                batch_ok = false;
+                                break 'timed_batches;
+                            };
+                            exp_lanes[oi][l] = ev;
+                        }
+                    }
+                }
+            } else {
+                for l in 0..blen {
+                    let v_idx = match killer_order.as_deref() {
+                        Some(ord) if ord.len() == len => ord[base_slot + l],
+                        _ => base_slot + l,
+                    };
+                    if let Some(fv) = fv_ok {
+                        let (ref iv, ref ev) = fv.rows[v_idx];
+                        for ii in 0..n_in {
+                            in_lanes[ii][l] = iv[ii];
+                        }
+                        for oi in 0..n_out {
+                            exp_lanes[oi][l] = ev[oi];
+                        }
+                    } else {
+                        let Some((in_len, exp_len)) =
+                            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
+                        else {
+                            batch_ok = false;
+                            break 'timed_batches;
+                        };
+                        if in_len != n_in || exp_len != n_out {
+                            batch_ok = false;
+                            break 'timed_batches;
+                        }
+                        for &(ii, v) in &in_buf[..in_len] {
+                            in_lanes[ii][l] = v;
+                        }
+                        for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                            let Some(oi) = oi_opt else {
+                                batch_ok = false;
+                                break 'timed_batches;
+                            };
+                            exp_lanes[oi][l] = ev;
+                        }
                     }
                 }
             }
@@ -1548,25 +1626,62 @@ fn try_verify_direct_flat16_prog(
                 &exp_lanes,
                 settle_ticks,
             );
-            for l in 0..blen {
-                let mut all_match = true;
-                for oi in 0..n_out {
-                    let act = final_outs[oi][l];
-                    let exp = exp_lanes[oi][l];
-                    val_masks[oi] |= 1u16 << act.min(15);
-                    if act == exp {
-                        bit_matches += 1;
-                    } else {
-                        all_match = false;
+            if blen == 16 && n_out == 1 {
+                let act = final_outs[0];
+                let exp = exp_lanes[0];
+                let ne = crate::compiler::simd16::ne_mask(act, exp);
+                if val_masks[0] != 0xFFFF {
+                    let mut om = val_masks[0];
+                    for l in 0..16 {
+                        om |= 1u16 << act[l].min(15);
                     }
-                    total_abs_err_u32 += act.abs_diff(exp) as u32;
-                    total_outputs += 1;
+                    val_masks[0] = om;
                 }
-                if all_match {
-                    passed += 1;
-                    let lat = lats[l] as u64;
-                    worst_latency_gt = worst_latency_gt.max(lat);
-                    latency_sum += lat;
+                total_outputs += 16;
+                if ne == 0 {
+                    passed += 16;
+                    bit_matches += 16;
+                    latency_sum += crate::compiler::simd16::sum_u8_x16(lats);
+                    let wmax = crate::compiler::simd16::hmax_u8_x16(lats) as u64;
+                    if wmax > worst_latency_gt {
+                        worst_latency_gt = wmax;
+                    }
+                } else {
+                    for l in 0..16 {
+                        if act[l] == exp[l] {
+                            bit_matches += 1;
+                            passed += 1;
+                            let lat = lats[l] as u64;
+                            if lat > worst_latency_gt {
+                                worst_latency_gt = lat;
+                            }
+                            latency_sum += lat;
+                        } else {
+                            total_abs_err_u32 += act[l].abs_diff(exp[l]) as u32;
+                        }
+                    }
+                }
+            } else {
+                for l in 0..blen {
+                    let mut all_match = true;
+                    for oi in 0..n_out {
+                        let act = final_outs[oi][l];
+                        let exp = exp_lanes[oi][l];
+                        val_masks[oi] |= 1u16 << act.min(15);
+                        if act == exp {
+                            bit_matches += 1;
+                        } else {
+                            all_match = false;
+                        }
+                        total_abs_err_u32 += act.abs_diff(exp) as u32;
+                        total_outputs += 1;
+                    }
+                    if all_match {
+                        passed += 1;
+                        let lat = lats[l] as u64;
+                        worst_latency_gt = worst_latency_gt.max(lat);
+                        latency_sum += lat;
+                    }
                 }
             }
             base_slot += blen;

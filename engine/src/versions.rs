@@ -182,6 +182,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 0,
+                zero_tick_crop_growth: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_5 => VersionRules {
@@ -235,6 +237,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 0,
+                zero_tick_crop_growth: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_8 => VersionRules {
@@ -288,6 +292,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 0,
+                zero_tick_crop_growth: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_11 => VersionRules {
@@ -341,6 +347,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 0,
+                zero_tick_crop_growth: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_13 => VersionRules {
@@ -394,6 +402,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 0,
+                zero_tick_crop_growth: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_16 => VersionRules {
@@ -447,6 +457,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 128, // Java 1.17+ (1.16–1.17 bucket): 128-block radius!
+                zero_tick_crop_growth: false, // Patched in Java 1.16 (20w12a)!
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
             MinecraftVersion::Java1_18 => VersionRules {
@@ -500,6 +512,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 128,
+                zero_tick_crop_growth: false,
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
             MinecraftVersion::Java1_21
@@ -556,6 +570,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 8,
                 hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
+                lightning_rod_radius: 128,
+                zero_tick_crop_growth: false,
                 min_world_y: -64,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
@@ -609,6 +625,8 @@ impl MinecraftVersion {
                 sculk_catalyst_radius: 10,   // Bedrock 10-block capture radius vs Java 8-block!
                 hopper_minecart_cooldown: 1, // Bedrock 2-GT (10 items/s) vs Java 1-GT (20 items/s)!
                 torch_burnout_recovery_gt: 80, // Bedrock torch burnout recovers in 80 GT (Java = 160 GT)!
+                lightning_rod_radius: 64,        // Bedrock 64-block lightning rod redirection vs Java 128-block!
+                zero_tick_crop_growth: false,
                 min_world_y: -64,
             },
         }
@@ -707,6 +725,10 @@ pub struct VersionRules {
     pub hopper_minecart_cooldown: u8,
     /// Torch burnout recovery cooldown in game ticks (160 GT Java, 80 GT Bedrock).
     pub torch_burnout_recovery_gt: u64,
+    /// Lightning Rod sky-exposed redirection radius in blocks (`128` Java 1.17+, `64` Bedrock, `0` pre-1.17).
+    pub lightning_rod_radius: i32,
+    /// Pre-1.16 Java 0-tick forced plant growth (`MC-113809`, patched in 20w12a / Java 1.16 and absent on Bedrock).
+    pub zero_tick_crop_growth: bool,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).
     pub min_world_y: i32,
 }

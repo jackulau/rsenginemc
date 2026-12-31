@@ -1068,12 +1068,11 @@ fn fill_sky_light_and_bfs(
                         continue;
                     }
                     let need = s - 1;
-                    let is_frontier = (opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                        || (opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                        || (opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                        || (opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                        || (opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                        || (opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                    let is_frontier = (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
+                        || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
+                        || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
+                        || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
+                        || (sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
                     if is_frontier {
                         has_sky_frontier = true;
                         buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
@@ -1101,12 +1100,11 @@ fn fill_sky_light_and_bfs(
                     let s = sky_light[idx];
                     if s > 1 {
                         let need = s - 1;
-                        let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                            || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                            || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                            || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                            || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                            || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                        let is_frontier = (dx > 0 && sky_light[idx - 1] < need && opacity[idx - 1] < 15)
+                            || (dx < max_x && sky_light[idx + 1] < need && opacity[idx + 1] < 15)
+                            || (dz > 0 && sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
+                            || (dz < max_z && sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
+                            || (dy > 0 && sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
                         if is_frontier {
                             has_sky_frontier = true;
                             buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
@@ -1964,7 +1962,40 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             };
             (op, emit, cf, pb)
         }
-        _ => {
+        Block::Custom { id, props, .. } => {
+            let clean = clean_id(id);
+            if clean == "carpet" || clean.ends_with("_carpet") {
+                return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+            }
+            if clean.ends_with("_trapdoor") {
+                let op = if props.get("waterlogged").map(String::as_str) == Some("true") { 1 } else { 0 };
+                let open = prop_is_true(props, "open", false);
+                let oh = if open || props.get("half").map(String::as_str) == Some("bottom") {
+                    1u8
+                } else {
+                    3u8
+                };
+                return (op, 0, oh | CF_SPIDER_BLOCK, 0);
+            }
+            if clean.ends_with("_slab") {
+                let ty = props.get("type").map(String::as_str);
+                let oh = if ty == Some("top") { 2u8 } else { 1u8 };
+                let surf = if matches!(ty, Some("top") | Some("double")) {
+                    CF_SPAWN_SURF
+                } else {
+                    0
+                };
+                return (15, 0, oh | CF_SPIDER_BLOCK | surf, 0);
+            }
+            if clean.ends_with("_leaves") {
+                return (1, 0, 1 | CF_SPIDER_BLOCK, 0);
+            }
+            if clean == "tinted_glass" {
+                return (15, 0, 1 | CF_SPIDER_BLOCK, 0);
+            }
+            if clean == "glass" || clean.ends_with("_stained_glass") {
+                return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+            }
             let mut op = block_light_opacity(blk);
             if water_opacity > 1 && blk.is_water() && op < water_opacity {
                 op = water_opacity;
@@ -1972,29 +2003,35 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             let emit = block_light_emission(blk);
             let cf = encode_cell_flags(blk);
             let mut pb = 0u16;
-            if let Block::Custom { id, .. } = blk {
-                let clean = clean_id(id);
-                if !(clean.ends_with("_slab") || clean.ends_with("_trapdoor") || clean.ends_with("_carpet") || clean.ends_with("_bricks")) {
-                    match clean {
-                        "grass_block" => pb |= PB_GRASS,
-                        "daylight_detector" => pb |= PB_DAYLIGHT,
-                        "ice" => pb |= PB_ICE,
-                        "lava" => pb |= PB_LAVA,
-                        "beacon" => pb |= PB_BEACON,
-                        "conduit" => pb |= PB_CONDUIT,
-                        "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus" => pb |= PB_PLANTS,
-                        "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem"
-                        | "pumpkin_stem" | "attached_melon_stem" | "attached_pumpkin_stem"
-                        | "torchflower_crop" | "pitcher_crop" | "nether_wart" => pb |= PB_CROPS,
-                        _ => {
-                            if clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
-                                pb |= PB_COPPER;
-                            }
+            if !clean.ends_with("_bricks") {
+                match clean {
+                    "grass_block" => pb |= PB_GRASS,
+                    "daylight_detector" => pb |= PB_DAYLIGHT,
+                    "ice" => pb |= PB_ICE,
+                    "lava" => pb |= PB_LAVA,
+                    "beacon" => pb |= PB_BEACON,
+                    "conduit" => pb |= PB_CONDUIT,
+                    "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus" => pb |= PB_PLANTS,
+                    "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem"
+                    | "pumpkin_stem" | "attached_melon_stem" | "attached_pumpkin_stem"
+                    | "torchflower_crop" | "pitcher_crop" | "nether_wart" => pb |= PB_CROPS,
+                    _ => {
+                        if clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
+                            pb |= PB_COPPER;
                         }
                     }
                 }
             }
             (op, emit, cf, pb)
+        }
+        _ => {
+            let mut op = block_light_opacity(blk);
+            if water_opacity > 1 && blk.is_water() && op < water_opacity {
+                op = water_opacity;
+            }
+            let emit = block_light_emission(blk);
+            let cf = encode_cell_flags(blk);
+            (op, emit, cf, 0)
         }
     }
 }
@@ -3851,6 +3888,7 @@ pub fn analyze_world_logic(
         sc.raw_blocks.clear();
         sc.water_positions.clear();
         let mut presence_bits = 0u16;
+        let mut any_block_emit = false;
         for (&p, blk) in blocks {
             if blk.is_air() {
                 continue;
@@ -3862,6 +3900,9 @@ pub fn analyze_world_logic(
             bmax.y = bmax.y.max(p.y);
             bmax.z = bmax.z.max(p.z);
             let (op, emit, cf, pb) = classify_world_logic_block_ex(blk, water_opacity);
+            if emit > 0 {
+                any_block_emit = true;
+            }
             presence_bits |= pb;
             sc.raw_blocks.push((p, op, emit, cf));
             if want_ocean && blk.is_water() {
@@ -3886,8 +3927,10 @@ pub fn analyze_world_logic(
 
         sc.opacity.clear();
         sc.opacity.resize(total, 0);
-        sc.block_light.clear();
-        sc.block_light.resize(total, 0);
+        if any_block_emit {
+            sc.block_light.clear();
+            sc.block_light.resize(total, 0);
+        }
         sc.sky_light.clear();
         sc.sky_light.resize(total, 0);
         sc.heightmap.clear();
@@ -3982,7 +4025,7 @@ pub fn analyze_world_logic(
             if (flags[idx0] & CF_NON_BLOCKING) == 0 {
                 continue;
             }
-            let bl = block_light[idx0];
+            let bl = if any_block_emit { block_light[idx0] } else { 0 };
             let sl_raw = sky_light[idx0];
             let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
             if is_overworld_std && (magma || bl > max_bl || sl_spawn > 7) {
@@ -4194,7 +4237,7 @@ pub fn analyze_world_logic(
                 let dy = (wpos.y - min.y) as usize;
                 let dz = (wpos.z - min.z) as usize;
                 let widx = dy * stride_y + dz * stride_z + dx;
-                let bl = block_light[widx];
+                let bl = if any_block_emit { block_light[widx] } else { 0 };
                 let sl = sky_light[widx];
                 let isl = sl.saturating_sub(sky_darken);
                 let open_sky = ((wpos.y + 1)..=max.y).all(|yy| {
@@ -4243,7 +4286,7 @@ pub fn analyze_world_logic(
                 size_x: sx,
                 size_y: sy,
                 size_z: sz,
-                block_light: block_light.clone(),
+                block_light: if any_block_emit { block_light.clone() } else { vec![0; total] },
                 sky_light: sky_light.clone(),
                 opacity: opacity.clone(),
                 heightmap: heightmap.clone(),

@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-11: 79 Templates (#65-#79),
+  // 18. Wave 7-12: 82 Templates (#65-#82),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 79, `Expected 79 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 82, `Expected 82 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1020,7 +1020,55 @@ async function main() {
     schedule: [{ gt: 0, port: 'CHIME', value: 1 }],
   });
   assert.equal(beaconSim.outputs.DONE, 1, `beacon_pyramid_chime_sequencer must reach DONE=1 in WASM`);
-  console.log('[PASS] Suite 22: Wave 11 (79 Templates, Sculk Catalyst Farm, Big Dripleaf Head-Lock & Level-4 Beacon Chime Sequencer) verified in WASM!');
+  console.log('[PASS] Suite 22: Wave 11 (Sculk Catalyst Farm, Big Dripleaf Head-Lock & Level-4 Beacon Chime Sequencer) verified in WASM!');
+
+  // 23. Wave 12: 82 Templates (#80 Allay Non-Stackable Item Sorter, #81 Lightning Rod Storm Redirector & 4-Mob Converter,
+  //     #82 Sponge 65-Block Drain / Kelp Bubble Elevator / Redstone-Ore BUD / Campfire Lab) in WASM!
+  {
+    const sorter = eng.call('get_template', { name: 'allay_nonstackable_sorter' });
+    const tl80 = eng.call('timeline_open', { circuit: sorter, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl80.timeline_id, gt: 0, action: { type: 'set_input', port: 'CHIME', value: 1 } });
+    const st80 = eng.call('timeline_step', { timeline_id: tl80.timeline_id, ticks: 120 });
+    assert.ok((st80.outputs?.SORTED_SWORD ?? 0) > 0, `WASM #80 SORTED_SWORD must be > 0, got ${st80.outputs?.SORTED_SWORD}`);
+    assert.ok((st80.outputs?.OVERFLOW_OUT ?? 0) > 0, `WASM #80 OVERFLOW_OUT must be > 0, got ${st80.outputs?.OVERFLOW_OUT}`);
+    const allayEnt = (st80.entities || []).find(e => e.mob === 'allay');
+    assert.ok(allayEnt && allayEnt.held_item === 'iron_sword', `WASM #80 Allay must expose held_item='iron_sword', got ${JSON.stringify(allayEnt)}`);
+    eng.call('timeline_close', { timeline_id: tl80.timeline_id });
+
+    const storm = eng.call('get_template', { name: 'lightning_rod_storm_lab' });
+    const tl81 = eng.call('timeline_open', { circuit: storm, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl81.timeline_id, gt: 0, action: { type: 'set_input', port: 'STRIKE_TRIG', value: 1 } });
+    const st81 = eng.call('timeline_step', { timeline_id: tl81.timeline_id, ticks: 20 });
+    assert.equal(st81.outputs?.STRIKE_LATCH, 1, 'WASM #81 Channeling Trident strike must latch STRIKE_LATCH=1');
+    assert.ok((st81.entities || []).some(e => e.mob === 'creeper' && e.charged === true), 'WASM #81 Creeper must become charged');
+    assert.ok((st81.entities || []).some(e => e.mob === 'witch'), 'WASM #81 Villager must convert to Witch');
+    assert.ok((st81.entities || []).some(e => e.mob === 'mooshroom' && e.mooshroom_brown === true), 'WASM #81 Mooshroom must convert to brown');
+    eng.call('timeline_close', { timeline_id: tl81.timeline_id });
+
+    const lab = eng.call('get_template', { name: 'sponge_kelp_bud_lab' });
+    const tl82 = eng.call('timeline_open', { circuit: lab, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 0, action: { type: 'set_input', port: 'PUSH_SPONGE', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 0, action: { type: 'set_input', port: 'EXTINGUISH', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 0, action: { type: 'set_input', port: 'GROW_KELP', value: 1 } });
+    eng.call('timeline_step', { timeline_id: tl82.timeline_id, ticks: 6 });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 6, action: { type: 'set_input', port: 'GROW_KELP', value: 0 } });
+    eng.call('timeline_step', { timeline_id: tl82.timeline_id, ticks: 2 });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 8, action: { type: 'set_input', port: 'GROW_KELP', value: 1 } });
+    eng.call('timeline_step', { timeline_id: tl82.timeline_id, ticks: 6 });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 14, action: { type: 'set_input', port: 'HARVEST_KELP', value: 1 } });
+    eng.call('timeline_step', { timeline_id: tl82.timeline_id, ticks: 4 });
+    eng.call('timeline_edit_at', { timeline_id: tl82.timeline_id, gt: 18, action: { type: 'set_input', port: 'HARVEST_KELP', value: 0 } });
+    const st82 = eng.call('timeline_step', { timeline_id: tl82.timeline_id, ticks: 16 });
+    assert.equal(st82.outputs?.ORE_BUD, 1, 'WASM #82 Zombie stepping on deepslate_redstone_ore must latch ORE_BUD=1');
+    assert.equal(st82.outputs?.SPONGE_WET, 1, 'WASM #82 Sponge BFS drain must latch SPONGE_WET=1');
+    assert.equal(st82.outputs?.CAMPFIRE_OUT, 1, 'WASM #82 Splash water bottle must latch CAMPFIRE_OUT=1');
+    assert.ok(
+      (st82.blocks || []).some(b => b.type === 'bubble_column' && b.pos?.[0] === 7 && b.pos?.[2] === 2),
+      'WASM #82 Harvested kelp shaft must form upward BubbleColumn!'
+    );
+    eng.call('timeline_close', { timeline_id: tl82.timeline_id });
+    console.log('[PASS] Suite 23: Wave 12 (82 Templates, Allay Non-Stackable Sorter, Lightning Rod 4-Mob Storm Lab & Sponge/Kelp/Ore/Campfire Lab) verified in WASM!');
+  }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

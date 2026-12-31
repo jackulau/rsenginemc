@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 import copy
+import fnmatch
 import math
 import re
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Any
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Any
 
 Pos = Tuple[int, int, int]
 
@@ -1061,28 +1062,51 @@ class CircuitBuilder:
         facing: str = "north",
         has_book: Optional[bool] = None,
         powered: bool = False,
+        page: Optional[int] = None,
+        pages: Optional[int] = None,
+        book_title: Optional[str] = None,
+        book_author: Optional[str] = None,
     ) -> "CircuitBuilder":
         fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
         sig = max(0, min(15, int(signal)))
-        book = (sig > 0) if has_book is None else bool(has_book)
-        if book and sig == 0:
-            sig = 1
-        return self.set(
-            x,
-            y,
-            z,
-            {
-                "type": "container",
-                "kind": "lectern",
-                "signal": sig,
-                "items": 0,
-                "props": {
-                    "facing": fac,
-                    "has_book": "true" if book else "false",
-                    "powered": "true" if powered else "false",
-                },
+        has_custom_book = (page is not None) or (pages is not None) or (book_title is not None) or (book_author is not None)
+        book = (sig > 0 or has_custom_book) if has_book is None else bool(has_book)
+        blk: Dict[str, Any] = {
+            "type": "container",
+            "kind": "lectern",
+            "signal": sig,
+            "items": 0,
+            "props": {
+                "facing": fac,
+                "has_book": "true" if book else "false",
+                "powered": "true" if powered else "false",
             },
-        )
+        }
+        if page is not None or pages is not None:
+            total_pages = max(1, int(pages)) if pages is not None else max(15, int(page or 0) + 1)
+            if page is not None:
+                page_idx = max(0, min(total_pages - 1, int(page)))
+            elif total_pages == 1:
+                page_idx = 0
+            elif sig > 0:
+                page_idx = min(total_pages - 1, max(0, math.ceil(((sig - 1) * (total_pages - 1)) / 14.0)))
+            else:
+                page_idx = 0
+            blk["page"] = page_idx
+            blk["pages"] = total_pages
+            if sig == 0 and book:
+                if total_pages == 1:
+                    sig = 15
+                else:
+                    sig = max(1, min(15, int(math.floor((page_idx / float(total_pages - 1)) * 14.0)) + 1))
+                blk["signal"] = sig
+        elif book and sig == 0:
+            blk["signal"] = 1
+        if book_title is not None:
+            blk["book_title"] = str(book_title)
+        if book_author is not None:
+            blk["book_author"] = str(book_author)
+        return self.set(x, y, z, blk)
 
     def composter(self, x: int, y: int, z: int, level: int = 0) -> "CircuitBuilder":
         lvl = max(0, min(8, int(level)))
@@ -2165,6 +2189,24 @@ class CircuitBuilder:
         """Spawn a Furnace Minecart entity at `(x, y, z)`."""
         return self.add_entity("furnace_minecart", pos, vel=vel, axis=axis, fuel=int(fuel), **props)
 
+    def auto_ports(
+        self,
+        *,
+        replace: bool = False,
+        include_containers: bool = False,
+        include_dust: bool = False,
+    ) -> "CircuitBuilder":
+        """Auto-detect Input and Output ports from placed blocks and register them on this CircuitBuilder."""
+        updated = auto_ports(
+            self.to_dict(),
+            replace=bool(replace),
+            include_containers=bool(include_containers),
+            include_dust=bool(include_dust),
+        )
+        self._inputs = list(updated.get("inputs") or [])
+        self._outputs = list(updated.get("outputs") or [])
+        return self
+
     def build(self) -> Dict[str, Any]:
         blocks_list = []
         for pos in sorted(self._blocks.keys()):
@@ -2844,3 +2886,314 @@ def items_for_signal_strength(
         "slots": n_slots,
         "slot_entries": slot_entries,
     }
+
+
+# =============================================================================
+# WAVE 12 BLOCK/ENTITY SEARCH (`find_blocks`) & AUTOMATIC PORT DETECTION (`auto_ports`)
+# =============================================================================
+
+def _normalize_search_bounds(bounds: Any) -> Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]:
+    if bounds is None:
+        return None
+    if isinstance(bounds, dict):
+        bmin = bounds.get("min")
+        bmax = bounds.get("max")
+        if bmin is None or bmax is None or len(bmin) < 3 or len(bmax) < 3:
+            raise ValueError(f"Invalid bounds dict: {bounds!r}")
+    elif isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+        bmin, bmax = bounds[0], bounds[1]
+        if len(bmin) < 3 or len(bmax) < 3:
+            raise ValueError(f"Invalid bounds tuple: {bounds!r}")
+    else:
+        raise ValueError(f"Invalid bounds: {bounds!r}; expected ((x0,y0,z0), (x1,y1,z1)) or {{'min':..., 'max':...}}")
+    lo = (min(int(bmin[0]), int(bmax[0])), min(int(bmin[1]), int(bmax[1])), min(int(bmin[2]), int(bmax[2])))
+    hi = (max(int(bmin[0]), int(bmax[0])), max(int(bmin[1]), int(bmax[1])), max(int(bmin[2]), int(bmax[2])))
+    return lo, hi
+
+
+def _strip_mc_prefix(s: str) -> str:
+    low = str(s).strip().lower()
+    return low.split(":", 1)[1] if ":" in low else low
+
+
+def _match_kind_patterns(candidates: Sequence[str], patterns: Optional[Sequence[str]]) -> bool:
+    if not patterns:
+        return True
+    clean_cands = [_strip_mc_prefix(c) for c in candidates if c]
+    if not clean_cands:
+        return False
+    for pat in patterns:
+        p = _strip_mc_prefix(pat)
+        has_glob = any(ch in p for ch in ("*", "?", "["))
+        for c in clean_cands:
+            if has_glob:
+                if fnmatch.fnmatchcase(c, p):
+                    return True
+            elif c == p:
+                return True
+    return False
+
+
+def _match_prop_value(actual: Any, expected: Any) -> bool:
+    if actual == expected:
+        return True
+    if actual is None:
+        return False
+    if isinstance(expected, bool):
+        if isinstance(actual, str):
+            return (actual.strip().lower() == "true") == expected
+        return bool(actual) == expected
+    if isinstance(actual, bool):
+        if isinstance(expected, str):
+            return actual == (expected.strip().lower() == "true")
+        return actual == bool(expected)
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        try:
+            return float(actual) == float(expected)
+        except (TypeError, ValueError):
+            return False
+    return str(actual).strip().lower() == str(expected).strip().lower()
+
+
+def _matches_props_subset(obj: Dict[str, Any], req_props: Optional[Dict[str, Any]]) -> bool:
+    if not req_props:
+        return True
+    nested = obj.get("props") if isinstance(obj.get("props"), dict) else {}
+    for k, expected in req_props.items():
+        if k in obj:
+            actual = obj[k]
+        elif k in nested:
+            actual = nested[k]
+        else:
+            return False
+        if not _match_prop_value(actual, expected):
+            return False
+    return True
+
+
+def find_blocks(
+    circuit: Any,
+    kind: Optional[Any] = None,
+    *,
+    props: Optional[Dict[str, Any]] = None,
+    bounds: Optional[Any] = None,
+    predicate: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    include_entities: bool = False,
+) -> Dict[str, Any]:
+    """Query blocks (and optionally entities) in a circuit by kind/glob, property subset, 3D bounds, or Python predicate.
+
+    `kind` matches against `type`, `_mc_id`, or `container.kind` (supporting exact match, list/set of kinds,
+    or `fnmatch` globs such as `'*piston*'` or `'*chest*'`).
+    Returns `{count, matches: [{pos, type, mc_id, kind, state}], types_found, bounds, entity_matches}`.
+    """
+    c = _coerce_circuit_dict(circuit)
+    if kind is None:
+        patterns: Optional[List[str]] = None
+    elif isinstance(kind, str):
+        patterns = [kind] if kind.strip() else None
+    elif isinstance(kind, (list, tuple, set, frozenset)):
+        patterns = [str(k) for k in kind if str(k).strip()]
+        if not patterns:
+            patterns = None
+    else:
+        raise TypeError(f"find_blocks 'kind' must be str, sequence of str, or None; got {type(kind).__name__}")
+
+    norm_bounds = _normalize_search_bounds(bounds)
+    matches: List[Dict[str, Any]] = []
+    types_seen: Set[str] = set()
+    xs: List[int] = []
+    ys: List[int] = []
+    zs: List[int] = []
+
+    for blk in c.get("blocks") or []:
+        if not isinstance(blk, dict):
+            continue
+        pos = blk.get("pos")
+        if not pos or len(pos) < 3:
+            continue
+        px, py, pz = int(pos[0]), int(pos[1]), int(pos[2])
+        if norm_bounds is not None:
+            (x0, y0, z0), (x1, y1, z1) = norm_bounds
+            if not (x0 <= px <= x1 and y0 <= py <= y1 and z0 <= pz <= z1):
+                continue
+        btype = _strip_mc_prefix(str(blk.get("type") or ""))
+        blk_props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        raw_mc = blk.get("_mc_id") or blk_props.get("_mc_id") or ""
+        mc_id = _strip_mc_prefix(str(raw_mc)) if raw_mc else ""
+        ckind = _strip_mc_prefix(str(blk.get("kind") or "")) if blk.get("kind") else ""
+
+        if not _match_kind_patterns((btype, mc_id, ckind), patterns):
+            continue
+        if not _matches_props_subset(blk, props):
+            continue
+        if predicate is not None and not bool(predicate(blk)):
+            continue
+
+        eff_mc = mc_id or (ckind if btype == "container" and ckind else btype)
+        state = {k: v for k, v in blk.items() if k != "pos"}
+        matches.append(
+            {
+                "pos": [px, py, pz],
+                "type": btype,
+                "mc_id": eff_mc,
+                "kind": ckind if ckind else None,
+                "state": state,
+            }
+        )
+        types_seen.add(eff_mc)
+        xs.append(px)
+        ys.append(py)
+        zs.append(pz)
+
+    matches.sort(key=lambda m: (m["pos"][1], m["pos"][2], m["pos"][0]))
+    found_bounds: Optional[Dict[str, List[int]]] = (
+        {"min": [min(xs), min(ys), min(zs)], "max": [max(xs), max(ys), max(zs)]} if matches else None
+    )
+
+    entity_matches: List[Dict[str, Any]] = []
+    if include_entities:
+        for ent in c.get("entities") or []:
+            if not isinstance(ent, dict):
+                continue
+            epos = ent.get("pos")
+            if epos and len(epos) >= 3 and norm_bounds is not None:
+                (x0, y0, z0), (x1, y1, z1) = norm_bounds
+                ex, ey, ez = float(epos[0]), float(epos[1]), float(epos[2])
+                if not (x0 <= ex <= x1 + 1.0 and y0 <= ey <= y1 + 1.0 and z0 <= ez <= z1 + 1.0):
+                    continue
+            etype = _strip_mc_prefix(str(ent.get("type") or ""))
+            emob = _strip_mc_prefix(str(ent.get("mob") or "")) if ent.get("mob") else ""
+            eitem = _strip_mc_prefix(str(ent.get("item") or "")) if isinstance(ent.get("item"), str) else ""
+            if not _match_kind_patterns((etype, emob, eitem), patterns):
+                continue
+            if not _matches_props_subset(ent, props):
+                continue
+            if predicate is not None:
+                try:
+                    if not bool(predicate(ent)):
+                        continue
+                except Exception:
+                    continue
+            entity_matches.append(copy.deepcopy(ent))
+
+    return {
+        "count": len(matches),
+        "matches": matches,
+        "types_found": sorted(types_seen),
+        "bounds": found_bounds,
+        "entity_matches": entity_matches,
+    }
+
+
+_AUTO_PORT_CONTAINER_TYPES = frozenset(
+    {
+        "hopper",
+        "dropper",
+        "dispenser",
+        "brewing_stand",
+        "chiseled_bookshelf",
+        "jukebox",
+        "decorated_pot",
+        "beehive",
+        "bee_nest",
+    }
+)
+
+
+def auto_ports(
+    circuit: Any,
+    *,
+    replace: bool = False,
+    include_containers: bool = False,
+    include_dust: bool = False,
+) -> Dict[str, Any]:
+    """Auto-detect Input & Output ports on a circuit without duplicating existing port positions when `replace=False`.
+
+    Inputs detected: `lever`, `button`, `lectern` (analog), pressure plates, `target` (analog), `daylight_detector` (analog).
+    Outputs detected: `lamp`, `copper_bulb`, `note_block`, and optionally containers (`include_containers=True`) or `dust` (`include_dust=True`).
+    """
+    c = copy.deepcopy(_coerce_circuit_dict(circuit))
+    inputs: List[Dict[str, Any]] = [] if replace else [dict(p) for p in (c.get("inputs") or []) if isinstance(p, dict)]
+    outputs: List[Dict[str, Any]] = [] if replace else [dict(p) for p in (c.get("outputs") or []) if isinstance(p, dict)]
+
+    in_pos_set: Set[Tuple[int, int, int]] = {
+        (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+        for p in inputs
+        if p.get("pos") and len(p["pos"]) >= 3
+    }
+    out_pos_set: Set[Tuple[int, int, int]] = {
+        (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+        for p in outputs
+        if p.get("pos") and len(p["pos"]) >= 3
+    }
+    used_in_names: Set[str] = {str(p.get("name") or "") for p in inputs}
+    used_out_names: Set[str] = {str(p.get("name") or "") for p in outputs}
+
+    in_counter = 0
+    out_counter = 0
+
+    def _next_in_name() -> str:
+        nonlocal in_counter
+        while True:
+            cand = chr(ord("A") + in_counter) if in_counter < 26 else f"IN{in_counter}"
+            in_counter += 1
+            if cand not in used_in_names:
+                used_in_names.add(cand)
+                return cand
+
+    def _next_out_name() -> str:
+        nonlocal out_counter
+        while True:
+            cand = "Y" if out_counter == 0 else f"Y{out_counter}"
+            out_counter += 1
+            if cand not in used_out_names:
+                used_out_names.add(cand)
+                return cand
+
+    sorted_blocks = sorted(
+        [b for b in (c.get("blocks") or []) if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3],
+        key=lambda b: (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])),
+    )
+
+    for b in sorted_blocks:
+        pos_t = (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))
+        btype = _strip_mc_prefix(str(b.get("type") or ""))
+        ckind = _strip_mc_prefix(str(b.get("kind") or "")) if b.get("kind") else ""
+
+        # Input port detection
+        in_kind: Optional[str] = None
+        if btype in ("lever", "button") or btype.endswith("_button"):
+            in_kind = "digital"
+        elif btype == "lectern" or (btype == "container" and ckind == "lectern"):
+            in_kind = "analog"
+        elif btype in ("light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
+            in_kind = "analog"
+        elif btype in ("oak_pressure_plate", "stone_pressure_plate") or btype.endswith("_pressure_plate"):
+            in_kind = "digital"
+        elif btype in ("target", "daylight_detector"):
+            in_kind = "analog"
+
+        if in_kind is not None:
+            if pos_t not in in_pos_set:
+                inputs.append({"name": _next_in_name(), "pos": list(pos_t), "kind": in_kind})
+                in_pos_set.add(pos_t)
+            continue
+
+        # Output port detection
+        out_kind: Optional[str] = None
+        if btype in ("lamp", "copper_bulb", "note_block"):
+            out_kind = "digital"
+        elif include_containers and (
+            (btype == "container" and ckind != "lectern") or btype in _AUTO_PORT_CONTAINER_TYPES
+        ):
+            out_kind = "analog"
+        elif include_dust and btype == "dust":
+            out_kind = "analog"
+
+        if out_kind is not None and pos_t not in out_pos_set and pos_t not in in_pos_set:
+            outputs.append({"name": _next_out_name(), "pos": list(pos_t), "kind": out_kind})
+            out_pos_set.add(pos_t)
+
+    c["inputs"] = inputs
+    c["outputs"] = outputs
+    return c

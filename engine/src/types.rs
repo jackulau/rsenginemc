@@ -1027,6 +1027,110 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE
 }
 
+/// Zero-allocation inline storage for blocks carried inside `Block::MovingPiston` (B36).
+/// Keeps `size_of::<Block>()` unchanged while eliminating `Box::new`/`drop` heap churn on every piston stroke!
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MovedBlock {
+    Air,
+    Solid(Material),
+    Glass,
+    TopSlab,
+    Glowstone,
+    Obsidian,
+    GlazedTerracotta,
+    Slime,
+    Honey,
+    RedstoneBlock,
+    Observer { facing: Dir, powered: bool },
+    Piston { facing: Dir, sticky: bool, extended: bool },
+    PistonHead { facing: Dir, sticky: bool },
+    Lamp { lit: bool },
+    CopperBulb { lit: bool, powered: bool },
+    Target { power: u8 },
+    NoteBlock { powered: bool, note: u8 },
+    Tnt,
+    Falling { kind: GravityKind },
+    Container { kind: ContainerKind, signal: u8, items: u16 },
+    Hopper { facing: Dir, items: u16, cooldown: u8, locked: bool },
+    Dropper { facing: Dir, items: u16, triggered: bool },
+    Dispenser { facing: Dir, payload: DispenserPayload, items: u16, triggered: bool },
+    Rail { kind: RailKind, axis: RailAxis, powered: bool },
+    Trapdoor { open: bool },
+    FenceGate { open: bool },
+    DaylightDetector { inverted: bool, power: u8 },
+    Boxed(Box<Block>),
+}
+
+impl MovedBlock {
+    #[inline]
+    pub fn from_block(blk: Block) -> Self {
+        match blk {
+            Block::Air => Self::Air,
+            Block::Solid { material } => Self::Solid(material),
+            Block::Glass => Self::Glass,
+            Block::TopSlab => Self::TopSlab,
+            Block::Glowstone => Self::Glowstone,
+            Block::Obsidian => Self::Obsidian,
+            Block::GlazedTerracotta => Self::GlazedTerracotta,
+            Block::Slime => Self::Slime,
+            Block::Honey => Self::Honey,
+            Block::RedstoneBlock => Self::RedstoneBlock,
+            Block::Observer { facing, powered } => Self::Observer { facing, powered },
+            Block::Piston { facing, sticky, extended } => Self::Piston { facing, sticky, extended },
+            Block::PistonHead { facing, sticky } => Self::PistonHead { facing, sticky },
+            Block::Lamp { lit } => Self::Lamp { lit },
+            Block::CopperBulb { lit, powered } => Self::CopperBulb { lit, powered },
+            Block::Target { power } => Self::Target { power },
+            Block::NoteBlock { powered, note } => Self::NoteBlock { powered, note },
+            Block::Tnt => Self::Tnt,
+            Block::Falling { kind } => Self::Falling { kind },
+            Block::Container { kind, signal, items } => Self::Container { kind, signal, items },
+            Block::Hopper { facing, items, cooldown, locked } => Self::Hopper { facing, items, cooldown, locked },
+            Block::Dropper { facing, items, triggered } => Self::Dropper { facing, items, triggered },
+            Block::Dispenser { facing, payload, items, triggered } => Self::Dispenser { facing, payload, items, triggered },
+            Block::Rail { kind, axis, powered } => Self::Rail { kind, axis, powered },
+            Block::Trapdoor { open } => Self::Trapdoor { open },
+            Block::FenceGate { open } => Self::FenceGate { open },
+            Block::DaylightDetector { inverted, power } => Self::DaylightDetector { inverted, power },
+            other => Self::Boxed(Box::new(other)),
+        }
+    }
+
+    #[inline]
+    pub fn into_block(self) -> Block {
+        match self {
+            Self::Air => Block::Air,
+            Self::Solid(material) => Block::Solid { material },
+            Self::Glass => Block::Glass,
+            Self::TopSlab => Block::TopSlab,
+            Self::Glowstone => Block::Glowstone,
+            Self::Obsidian => Block::Obsidian,
+            Self::GlazedTerracotta => Block::GlazedTerracotta,
+            Self::Slime => Block::Slime,
+            Self::Honey => Block::Honey,
+            Self::RedstoneBlock => Block::RedstoneBlock,
+            Self::Observer { facing, powered } => Block::Observer { facing, powered },
+            Self::Piston { facing, sticky, extended } => Block::Piston { facing, sticky, extended },
+            Self::PistonHead { facing, sticky } => Block::PistonHead { facing, sticky },
+            Self::Lamp { lit } => Block::Lamp { lit },
+            Self::CopperBulb { lit, powered } => Block::CopperBulb { lit, powered },
+            Self::Target { power } => Block::Target { power },
+            Self::NoteBlock { powered, note } => Block::NoteBlock { powered, note },
+            Self::Tnt => Block::Tnt,
+            Self::Falling { kind } => Block::Falling { kind },
+            Self::Container { kind, signal, items } => Block::Container { kind, signal, items },
+            Self::Hopper { facing, items, cooldown, locked } => Block::Hopper { facing, items, cooldown, locked },
+            Self::Dropper { facing, items, triggered } => Block::Dropper { facing, items, triggered },
+            Self::Dispenser { facing, payload, items, triggered } => Block::Dispenser { facing, payload, items, triggered },
+            Self::Rail { kind, axis, powered } => Block::Rail { kind, axis, powered },
+            Self::Trapdoor { open } => Block::Trapdoor { open },
+            Self::FenceGate { open } => Block::FenceGate { open },
+            Self::DaylightDetector { inverted, power } => Block::DaylightDetector { inverted, power },
+            Self::Boxed(b) => *b,
+        }
+    }
+}
+
 /// Complete Minecraft Block Catalog (Redstone + Real Materials + Physics + Fluids + Wireless Sensors + All 1,097 Vanilla Blocks).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Block {
@@ -1096,7 +1200,7 @@ pub enum Block {
     },
     /// Technical Block 36 (`minecraft:moving_piston`).
     MovingPiston {
-        moved: Box<Block>,
+        moved: MovedBlock,
         facing: Dir,
         extending: bool,
         progress: u8,
@@ -2042,6 +2146,10 @@ impl Block {
                     || matches!(
                         id.as_str(),
                         "decorated_pot"
+                            | "kelp"
+                            | "kelp_plant"
+                            | "seagrass"
+                            | "tall_seagrass"
                             | "bamboo"
                             | "cactus"
                             | "melon"
@@ -2145,6 +2253,24 @@ impl Block {
             Block::Custom { id, .. }
                 if matches!(id.as_str(), "bamboo" | "sugar_cane" | "cactus" | "kelp" | "kelp_plant")
         )
+    }
+
+    /// True if this block is a vanilla Lightning Rod (standard or Copper-Age oxidized/waxed variant).
+    #[inline]
+    pub fn is_lightning_rod(&self) -> bool {
+        matches!(self, Block::Custom { id, .. } if id == "lightning_rod" || id.ends_with("_lightning_rod"))
+    }
+
+    /// True if this block is Kelp or Kelp Plant (converts to Water Source `level = 0` when broken!).
+    #[inline]
+    pub fn is_kelp(&self) -> bool {
+        matches!(self, Block::Custom { id, .. } if id == "kelp" || id == "kelp_plant")
+    }
+
+    /// True if this block is Redstone Ore or Deepslate Redstone Ore.
+    #[inline]
+    pub fn is_redstone_ore(&self) -> bool {
+        matches!(self, Block::Custom { id, .. } if id == "redstone_ore" || id == "deepslate_redstone_ore")
     }
 
     /// True if this block is a low-height (< 1 full block) non-container floor that normal Hoppers can suck items through
@@ -3011,6 +3137,7 @@ pub enum MobKind {
     Creeper,
     Spider,
     Cow,
+    Mooshroom,
     Pig,
     Villager,
     Witch,
@@ -3052,6 +3179,7 @@ impl MobKind {
             MobKind::Creeper => "creeper",
             MobKind::Spider => "spider",
             MobKind::Cow => "cow",
+            MobKind::Mooshroom => "mooshroom",
             MobKind::Pig => "pig",
             MobKind::Villager => "villager",
             MobKind::Witch => "witch",
@@ -3097,7 +3225,8 @@ impl MobKind {
             "wither_skeleton" => Some(MobKind::WitherSkeleton),
             "creeper" => Some(MobKind::Creeper),
             "spider" | "cave_spider" => Some(MobKind::Spider),
-            "cow" | "mooshroom" => Some(MobKind::Cow),
+            "cow" => Some(MobKind::Cow),
+            "mooshroom" => Some(MobKind::Mooshroom),
             "pig" => Some(MobKind::Pig),
             "villager" => Some(MobKind::Villager),
             "witch" => Some(MobKind::Witch),
@@ -3131,7 +3260,7 @@ impl MobKind {
         match self {
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish => 8.0,
-            MobKind::Cow | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog => 10.0,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog => 10.0,
             MobKind::CopperGolem => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
@@ -3165,7 +3294,7 @@ impl MobKind {
             MobKind::IronGolem => 0.7,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
-            MobKind::Sheep | MobKind::Cow | MobKind::Pig => 0.42,
+            MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.42,
             _ => 0.3,
         }
     }
@@ -3180,7 +3309,7 @@ impl MobKind {
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
-            MobKind::Cow | MobKind::Hoglin | MobKind::Zoglin => 1.4,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
             MobKind::Creeper => 1.7,
             MobKind::Breeze => 1.77,
             MobKind::Blaze => 1.8,
@@ -3247,7 +3376,7 @@ impl MobKind {
                 (if cooked { "cooked_chicken" } else { "chicken" }, 1),
                 ("feather", 1),
             ],
-            MobKind::Cow => vec![
+            MobKind::Cow | MobKind::Mooshroom => vec![
                 (if cooked { "cooked_beef" } else { "beef" }, 2),
                 ("leather", 1),
             ],
@@ -3306,6 +3435,7 @@ impl MobKind {
             MobKind::Sheep
             | MobKind::Chicken
             | MobKind::Cow
+            | MobKind::Mooshroom
             | MobKind::Pig
             | MobKind::Cat
             | MobKind::Bee
@@ -3325,6 +3455,7 @@ pub enum ProjectileKind {
     Snowball,
     EnderPearl,
     WindCharge,
+    SmallFireball,
 }
 
 impl ProjectileKind {
@@ -3335,6 +3466,7 @@ impl ProjectileKind {
             ProjectileKind::Snowball => "snowball",
             ProjectileKind::EnderPearl => "ender_pearl",
             ProjectileKind::WindCharge => "wind_charge",
+            ProjectileKind::SmallFireball => "small_fireball",
         }
     }
 
@@ -3347,6 +3479,7 @@ impl ProjectileKind {
             "snowball" => Some(ProjectileKind::Snowball),
             "ender_pearl" => Some(ProjectileKind::EnderPearl),
             "wind_charge" => Some(ProjectileKind::WindCharge),
+            "small_fireball" | "fire_charge" => Some(ProjectileKind::SmallFireball),
             _ => None,
         }
     }
@@ -3423,9 +3556,14 @@ pub struct EntityMeta {
     pub zombify_ticks: u16,
     /// Frog variant (`0`=Temperate->Ochre, `1`=Cold->Verdant, `2`=Warm->Pearlescent Froglight!).
     pub frog_variant: u8,
-    /// Allay 600-GT Note Block memory!
+    /// Allay 600-GT Note Block memory, held-item non-stackable filter, carried pickup & 60-GT throw cooldown!
     pub allay_note_pos: Option<Pos>,
     pub allay_note_timer: u16,
+    pub allay_held_item: Option<String>,
+    pub allay_carrying: Option<(String, u16)>,
+    pub allay_throw_cooldown: u16,
+    /// Mooshroom variant (`false` = red, `true` = brown after lightning conversion!).
+    pub mooshroom_brown: bool,
     /// Bee pollen / Beehive pollination state.
     pub bee_pollen: bool,
     /// Creeper charged/powered state (explosion power 6.0 vs 3.0).
@@ -3697,6 +3835,7 @@ pub struct Circuit {
     pub waterlogged: std::collections::BTreeSet<Pos>,
     pub inventories: BTreeMap<Pos, Inventory>,
     pub entities: Vec<Entity>,
+    pub entity_meta: BTreeMap<u32, EntityMeta>,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
 }
@@ -3712,9 +3851,15 @@ impl Circuit {
             waterlogged: std::collections::BTreeSet::new(),
             inventories: BTreeMap::new(),
             entities: Vec::new(),
+            entity_meta: BTreeMap::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    pub fn set_entity_meta(&mut self, entity_id: u32, meta: EntityMeta) -> &mut Self {
+        self.entity_meta.insert(entity_id, meta);
+        self
     }
 
     pub fn waterlog(&mut self, pos: Pos) -> &mut Self {

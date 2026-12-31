@@ -13,6 +13,7 @@ from .dsl import (
     circuit_bom,
     crop_circuit,
     diff_bom,
+    find_blocks,
     mirror_circuit,
     rotate_circuit,
     translate_circuit,
@@ -26,7 +27,12 @@ from .schematics import (
     save_mcstructure,
     save_structure_nbt,
 )
-from .visualizer import render_diff_svg, render_html_viewer, render_isometric_svg
+from .visualizer import (
+    render_diff_svg,
+    render_html_viewer,
+    render_isometric_svg,
+    render_wiring_schematic_svg,
+)
 
 
 def _parse_json_arg(raw: str | None, default: object = None):
@@ -53,6 +59,53 @@ def _parse_kv_inputs(kv_list: list[str] | None, json_raw: str | None) -> dict[st
             k, v = item.split("=", 1)
             out[k.strip()] = int(v.strip())
     return out if out else None
+
+
+def _parse_xyz_arg(raw: str) -> tuple[int, int, int]:
+    parts = [p.strip() for p in str(raw).replace(" ", ",").split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 3 integer coordinates X,Y,Z; got {raw!r}")
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def _parse_scalar_val(raw: str):
+    s = str(raw).strip()
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _parse_cli_actions(action_specs: list[str] | None, json_actions: str | None) -> list[dict]:
+    out: list[dict] = []
+    if json_actions:
+        parsed = _parse_json_arg(json_actions, [])
+        if isinstance(parsed, list):
+            out.extend(parsed)
+    for spec in action_specs or []:
+        s = str(spec).strip()
+        if ":" not in s or "=" not in s:
+            raise ValueError(f"Invalid --action {spec!r}; expected GT:PORT=VAL (e.g. 0:A=1)")
+        gt_part, kv_part = s.split(":", 1)
+        port_part, val_part = kv_part.split("=", 1)
+        out.append(
+            {
+                "gt": int(gt_part.strip()),
+                "type": "set_input",
+                "port": port_part.strip(),
+                "value": int(val_part.strip()),
+            }
+        )
+    return out
 
 
 def _repo_root() -> Path:
@@ -263,6 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     p_svg.add_argument("--power-heatmap", action="store_true", help="Fade structural blocks and tint redstone along SS 0..15 cold-to-hot gradient")
     p_svg.add_argument("--bundle", action="store_true", help="Render a 2x2 multi-angle contact-sheet SVG")
     p_svg.add_argument("--six-view", action="store_true", help="Render a 3x2 6-view orthographic + isometric verification sheet SVG")
+    p_svg.add_argument("--wiring-schematic", action="store_true", help="Render an EDA-style 2D redstone wiring schematic SVG")
     p_svg.add_argument("--version", default=None)
     p_svg.add_argument("--world-seed", type=int, default=None)
     p_svg.add_argument("--width", type=int, default=720)
@@ -313,10 +367,19 @@ def main(argv: list[str] | None = None) -> None:
 
     p_insp = sub.add_parser(
         "inspect-schematic",
-        help="Fast header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.json",
+        aliases=["inspect"],
+        help="Fast header, bounds, palette, TileEntity, Entity & command summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.mcfunction/.json",
     )
-    p_insp.add_argument("path", help="Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json file")
+    p_insp.add_argument("path", help="Path to .litematic, .schem, .schematic, .mcstructure, .nbt, .mcfunction, or .json file")
     p_insp.add_argument("--json", dest="as_json", action="store_true")
+
+    p_load = sub.add_parser(
+        "load",
+        help="Load any schematic (.litematic/.schem/.schematic/.mcstructure/.nbt/.mcfunction/.json) into RSEngineMC JSON",
+    )
+    p_load.add_argument("path", help="Path to schematic or .mcfunction file")
+    p_load.add_argument("-o", "--out", default=None, help="Optional destination .json file path")
+    p_load.add_argument("--json", dest="as_json", action="store_true")
 
     p_conv = sub.add_parser(
         "convert",
@@ -325,7 +388,67 @@ def main(argv: list[str] | None = None) -> None:
     p_conv.add_argument("input", help="Input schematic file path or built-in template name")
     p_conv.add_argument("output", help="Output file path (.litematic, .schem, .mcstructure, .nbt, .json, .mcfunction)")
     p_conv.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
+    p_conv.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands when exporting .mcfunction")
+    p_conv.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands for .mcfunction")
     p_conv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_export = sub.add_parser(
+        "export",
+        help="Export a template or schematic to .litematic, .schem (v2/v3), .mcstructure, .nbt, .mcfunction, .svg, .html, or .json",
+    )
+    p_export.add_argument("target", help="Template name or path to schematic/circuit")
+    p_export.add_argument("-o", "--out", required=True, help="Output file path")
+    p_export.add_argument("--format", dest="fmt", default=None, choices=["litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "mcfunction", "svg", "html", "json"])
+    p_export.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version (2 or 3, default 3)")
+    p_export.add_argument("--origin", default="0,0,0", help="Origin X,Y,Z for .mcfunction export")
+    p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
+    p_export.add_argument("--compress-fill", action="store_true", help="Enable 3D RLE fill compression for .mcfunction export")
+    p_export.add_argument("--json", dest="as_json", action="store_true")
+
+    p_mcf = sub.add_parser(
+        "export-mcfunction",
+        help="Export a template or schematic to a Minecraft Java 1.21.4 .mcfunction script (NBT enabled by default)",
+    )
+    p_mcf.add_argument("target", help="Template name or path to schematic/circuit")
+    p_mcf.add_argument("-o", "--out", default=None, help="Output .mcfunction file path (prints to stdout if omitted)")
+    p_mcf.add_argument("--origin", default="0,0,0", help="Relative origin offset X,Y,Z (default 0,0,0)")
+    p_mcf.add_argument("--no-nbt", action="store_true", help="Disable BlockEntity SNBT and entity summon commands")
+    p_mcf.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands")
+    p_mcf.add_argument("--json", dest="as_json", action="store_true")
+
+    p_find = sub.add_parser(
+        "find",
+        help="Query blocks (and optionally entities) in a circuit or schematic by kind/glob and properties",
+    )
+    p_find.add_argument("target", help="Template name or path to schematic/circuit")
+    p_find.add_argument("--kind", action="append", default=None, help="Block/entity kind or fnmatch glob (repeatable, e.g. '*piston*')")
+    p_find.add_argument("--prop", action="append", default=None, help="Required property filter K=V (repeatable)")
+    p_find.add_argument("--include-entities", action="store_true", help="Also search circuit entities")
+    p_find.add_argument("--json", dest="as_json", action="store_true")
+
+    p_ru = sub.add_parser(
+        "run-until",
+        help="Conditional breakpoint simulation: step 1 GT at a time until a condition matches or max-ticks elapses",
+    )
+    p_ru.add_argument("target", help="Template name or path to schematic/circuit")
+    p_ru.add_argument("--port", default=None, help="Output port name to watch")
+    p_ru.add_argument("--op", default="==", choices=["==", "!=", ">", ">=", "<", "<="], help="Comparison operator (default ==)")
+    p_ru.add_argument("--value", default=None, help="Target value for --port or --block-state")
+    p_ru.add_argument("--block-change", default=None, metavar="X,Y,Z", help="Stop when block at X,Y,Z changes from GT 0")
+    p_ru.add_argument("--block-state", nargs=2, default=None, metavar=("X,Y,Z", "FIELD"), help="Stop when block field matches --op --value")
+    p_ru.add_argument("--container-items", default=None, metavar="X,Y,Z", help="Stop when container at X,Y,Z matches --op --count")
+    p_ru.add_argument("--count", type=int, default=None, help="Target item/entity count for --container-items or --entity-count")
+    p_ru.add_argument("--item", default=None, help="Optional item ID filter for --container-items")
+    p_ru.add_argument("--entity-count", type=int, default=None, help="Stop when entity count matches --op N")
+    p_ru.add_argument("--entity-type", default=None, help="Optional entity/mob type filter for --entity-count")
+    p_ru.add_argument("--condition", default=None, help="Raw JSON declarative condition dict")
+    p_ru.add_argument("--max-ticks", type=int, default=200, help="Maximum game ticks to run (default 200)")
+    p_ru.add_argument("--action", dest="action_specs", action="append", default=None, help="Timed input action GT:PORT=VAL (repeatable)")
+    p_ru.add_argument("--actions", default=None, help="JSON array or file of timed timeline actions")
+    p_ru.add_argument("--version", default=None)
+    p_ru.add_argument("--world-seed", type=int, default=None)
+    p_ru.add_argument("--no-subticks", action="store_true")
+    p_ru.add_argument("--json", dest="as_json", action="store_true")
 
     p_diff = sub.add_parser(
         "diff",
@@ -376,7 +499,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
 
-    if args.cmd == "inspect-schematic":
+    if args.cmd in ("inspect-schematic", "inspect"):
         rep = inspect_schematic(args.path)
         if args.as_json:
             print(json.dumps(rep, indent=2))
@@ -391,10 +514,29 @@ def main(argv: list[str] | None = None) -> None:
             )
             if rep.get("data_version"):
                 print(f"  DataVersion: {rep['data_version']}")
+            if rep.get("commands"):
+                print(f"  Commands: {rep['commands']}")
             if rep.get("tile_entities"):
                 print(f"  TileEntities: {rep['tile_entities']}")
             if rep.get("entities"):
                 print(f"  Entities: {rep['entities']}")
+        return
+
+    if args.cmd == "load":
+        c_loaded = load_any_schematic(args.path)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(c_loaded, indent=2), encoding="utf-8")
+        if args.as_json:
+            print(json.dumps(c_loaded, indent=2))
+        else:
+            print(
+                f"Loaded [{c_loaded.get('name')}] blocks={len(c_loaded.get('blocks') or [])} "
+                f"inputs={len(c_loaded.get('inputs') or [])} outputs={len(c_loaded.get('outputs') or [])} "
+                f"inventories={len(c_loaded.get('inventories') or [])} entities={len(c_loaded.get('entities') or [])}"
+                + (f" -> {args.out}" if args.out else "")
+            )
         return
 
     if args.cmd == "mcp":
@@ -629,7 +771,7 @@ def main(argv: list[str] | None = None) -> None:
             if args.out_nbt:
                 save_structure_nbt(best, args.out_nbt)
             if args.out_mcfunction:
-                Path(args.out_mcfunction).write_text(export_mcfunction(best), encoding="utf-8")
+                Path(args.out_mcfunction).write_text(export_mcfunction(best, include_nbt=True), encoding="utf-8")
             if args.out_html:
                 sim = eng.simulate(best, ticks=12, record_frames=True)
                 Path(args.out_html).write_text(
@@ -759,7 +901,7 @@ def main(argv: list[str] | None = None) -> None:
             if args.out_nbt:
                 save_structure_nbt(best, args.out_nbt)
             if args.out_mcfunction:
-                Path(args.out_mcfunction).write_text(export_mcfunction(best), encoding="utf-8")
+                Path(args.out_mcfunction).write_text(export_mcfunction(best, include_nbt=True), encoding="utf-8")
             if args.out_svg:
                 Path(args.out_svg).write_text(render_isometric_svg(best), encoding="utf-8")
         elif args.cmd == "simulate":
@@ -854,7 +996,19 @@ def main(argv: list[str] | None = None) -> None:
             c = load_target(args.target)
             mcp = RedstoneMcpServer(mode="code", engine=eng)
             acts = _parse_json_arg(args.actions, None)
-            if args.six_view:
+            if args.wiring_schematic:
+                rep = mcp._rs_api.viz.wiring_schematic(
+                    c,
+                    gt=args.gt,
+                    actions=acts,
+                    width=max(args.width, 960),
+                    height=max(args.height, 560),
+                    version=args.version,
+                    world_seed=args.world_seed,
+                    output_path=args.out_svg,
+                    attach=False,
+                )
+            elif args.six_view:
                 rep = mcp._rs_api.viz.six_view(
                     c,
                     gt=args.gt,
@@ -998,7 +1152,14 @@ def main(argv: list[str] | None = None) -> None:
                 out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
                 fmt = "json"
             elif ext == ".mcfunction":
-                out_p.write_text(export_mcfunction(c, include_nbt=True), encoding="utf-8")
+                out_p.write_text(
+                    export_mcfunction(
+                        c,
+                        include_nbt=not bool(args.no_nbt),
+                        compress_fill=bool(args.compress_fill),
+                    ),
+                    encoding="utf-8",
+                )
                 fmt = "mcfunction"
             else:
                 raise ValueError(
@@ -1015,6 +1176,193 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(rep_conv, indent=2))
             else:
                 print(f"Converted {args.input} -> {out_p} ({fmt}, {rep_conv['blocks']} blocks, {rep_conv['bytes']} bytes)")
+        elif args.cmd == "export":
+            c = load_target(args.target)
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            ext = out_p.suffix.lower()
+            fmt_req = (args.fmt or "").strip().lower()
+            if not fmt_req:
+                fmt_req = {
+                    ".litematic": "litematic",
+                    ".schem": f"schem_v{args.schem_version}",
+                    ".mcstructure": "mcstructure",
+                    ".nbt": "nbt",
+                    ".mcfunction": "mcfunction",
+                    ".svg": "svg",
+                    ".html": "html",
+                    ".json": "json",
+                }.get(ext, "")
+            if fmt_req == "litematic":
+                export_litematic(c, out_p)
+                fmt_out = "litematic"
+            elif fmt_req in ("schem", "schem_v2", "schem_v3"):
+                sver = 2 if fmt_req == "schem_v2" else (3 if fmt_req == "schem_v3" else int(args.schem_version))
+                export_sponge_schem(c, out_p, version=sver)
+                fmt_out = f"schem_v{sver}"
+            elif fmt_req == "mcstructure":
+                save_mcstructure(c, out_p)
+                fmt_out = "mcstructure"
+            elif fmt_req == "nbt":
+                save_structure_nbt(c, out_p)
+                fmt_out = "structure_nbt"
+            elif fmt_req == "mcfunction":
+                ox, oy, oz = _parse_xyz_arg(args.origin)
+                out_p.write_text(
+                    export_mcfunction(
+                        c,
+                        origin=(ox, oy, oz),
+                        include_nbt=not bool(args.no_nbt),
+                        compress_fill=bool(args.compress_fill),
+                    ),
+                    encoding="utf-8",
+                )
+                fmt_out = "mcfunction"
+            elif fmt_req == "svg":
+                out_p.write_text(render_isometric_svg(c), encoding="utf-8")
+                fmt_out = "svg"
+            elif fmt_req == "html":
+                sim = eng.simulate(c, ticks=16, record_frames=True)
+                out_p.write_text(render_html_viewer(c, frames=sim.get("frames")), encoding="utf-8")
+                fmt_out = "html"
+            elif fmt_req == "json":
+                out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
+                fmt_out = "json"
+            else:
+                raise ValueError(f"Unsupported export format/extension: {args.fmt or ext!r}")
+            rep_exp = {
+                "target": str(args.target),
+                "output": str(out_p.resolve()),
+                "format": fmt_out,
+                "blocks": len(c.get("blocks") or []),
+                "bytes": out_p.stat().st_size,
+            }
+            if args.as_json:
+                print(json.dumps(rep_exp, indent=2))
+            else:
+                print(f"Exported {args.target} -> {out_p} ({fmt_out}, {rep_exp['blocks']} blocks, {rep_exp['bytes']} bytes)")
+        elif args.cmd == "export-mcfunction":
+            c = load_target(args.target)
+            ox, oy, oz = _parse_xyz_arg(args.origin)
+            mcf_text = export_mcfunction(
+                c,
+                origin=(ox, oy, oz),
+                include_nbt=not bool(args.no_nbt),
+                compress_fill=bool(args.compress_fill),
+            )
+            cmd_lines = [ln for ln in mcf_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            saved_to = None
+            if args.out:
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(mcf_text, encoding="utf-8")
+                saved_to = str(out_p.resolve())
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "target": str(args.target),
+                            "output": saved_to,
+                            "origin": [ox, oy, oz],
+                            "include_nbt": not bool(args.no_nbt),
+                            "compress_fill": bool(args.compress_fill),
+                            "command_count": len(cmd_lines),
+                            "bytes": len(mcf_text.encode("utf-8")),
+                        },
+                        indent=2,
+                    )
+                )
+            elif saved_to:
+                print(
+                    f"Exported .mcfunction -> {saved_to} ({len(cmd_lines)} commands, "
+                    f"nbt={not bool(args.no_nbt)}, compress_fill={bool(args.compress_fill)})"
+                )
+            else:
+                print(mcf_text, end="")
+        elif args.cmd == "find":
+            c = load_target(args.target)
+            kind_arg = None
+            if args.kind:
+                kind_arg = args.kind[0] if len(args.kind) == 1 else list(args.kind)
+            props_arg: dict = {}
+            for kv in args.prop or []:
+                if "=" not in kv:
+                    raise ValueError(f"Invalid --prop {kv!r}; expected K=V")
+                pk, pv = kv.split("=", 1)
+                props_arg[pk.strip()] = _parse_scalar_val(pv)
+            rep_find = find_blocks(
+                c,
+                kind=kind_arg,
+                props=props_arg or None,
+                include_entities=bool(args.include_entities),
+            )
+            if args.as_json:
+                print(json.dumps(rep_find, indent=2))
+            else:
+                print(
+                    f"Found {rep_find['count']} matching blocks "
+                    f"(types={rep_find['types_found']}, entities={len(rep_find['entity_matches'])})"
+                )
+                for m in rep_find["matches"][:64]:
+                    print(f"  {m['pos']}  {m['mc_id']}  {m['state']}")
+                for em in rep_find["entity_matches"][:32]:
+                    print(f"  ENTITY {em.get('pos')}  {em.get('mob') or em.get('type')}  {em}")
+        elif args.cmd == "run-until":
+            c = load_target(args.target)
+            if args.condition:
+                cond = _parse_json_arg(args.condition, {})
+            elif args.port is not None:
+                val = _parse_scalar_val(args.value) if args.value is not None else 1
+                cond = {"type": "port", "port": str(args.port), "op": str(args.op), "value": val}
+            elif args.block_change is not None:
+                cond = {"type": "block_change", "pos": list(_parse_xyz_arg(args.block_change))}
+            elif args.block_state is not None:
+                pos_s, field_s = args.block_state
+                val = _parse_scalar_val(args.value) if args.value is not None else True
+                cond = {
+                    "type": "block_state",
+                    "pos": list(_parse_xyz_arg(pos_s)),
+                    "field": str(field_s),
+                    "op": str(args.op),
+                    "value": val,
+                }
+            elif args.container_items is not None:
+                cond = {
+                    "type": "container_items",
+                    "pos": list(_parse_xyz_arg(args.container_items)),
+                    "op": str(args.op),
+                    "count": int(args.count) if args.count is not None else 1,
+                    "item": args.item,
+                }
+            elif args.entity_count is not None:
+                cond = {
+                    "type": "entity_count",
+                    "entity_type": args.entity_type,
+                    "op": str(args.op),
+                    "count": int(args.entity_count),
+                }
+            else:
+                raise ValueError(
+                    "run-until requires one condition: --port, --block-change, --block-state, --container-items, --entity-count, or --condition"
+                )
+            acts = _parse_cli_actions(args.action_specs, args.actions)
+            rep_ru = eng.run_until(
+                c,
+                condition=cond,
+                max_ticks=int(args.max_ticks),
+                actions=acts,
+                version=args.version,
+                world_seed=args.world_seed,
+                include_subticks=not bool(args.no_subticks),
+            )
+            if args.as_json:
+                print(json.dumps(rep_ru, indent=2))
+            else:
+                status = f"MATCHED@GT{rep_ru['trigger_gt']}" if rep_ru["matched"] else f"TIMEOUT({rep_ru['max_ticks']}GT)"
+                print(
+                    f"run-until [{c.get('name', args.target)}] {status} | "
+                    f"outputs={rep_ru['outputs']} | subticks={len(rep_ru['subticks'])} | entities={rep_ru['entity_count']}"
+                )
         elif args.cmd == "diff":
             ca = load_target(args.target_a)
             cb = load_target(args.target_b)

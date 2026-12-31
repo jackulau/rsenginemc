@@ -224,78 +224,336 @@ impl FastCell {
 
     #[inline]
     pub fn from_block(blk: &Block, rules: VersionRules) -> Self {
-        if matches!(blk, Block::Air) {
-            return Self::AIR;
-        }
-        let mut flags = 0u64;
-        if blk.is_conductor_in(rules) {
-            flags |= FC_BIT_COND;
-        }
-        if is_reactive_target_block(blk) {
-            flags |= FC_BIT_REACTIVE;
-        }
-        if blk.is_collidable() {
-            flags |= FC_BIT_COLLIDABLE;
-        }
-        if blk.has_sturdy_top_in(rules) {
-            flags |= FC_BIT_STURDY_TOP;
-        }
-        if blk.is_piston_movable_in(rules) {
-            flags |= FC_BIT_PISTON_MOVABLE;
-        }
-        if blk.breaks_when_pushed_in(rules) {
-            flags |= FC_BIT_PISTON_BREAKS;
-        }
-        if blk.is_pullable_in(rules) {
-            flags |= FC_BIT_PISTON_PULLABLE;
-        }
-        if blk.is_slime_sticky() {
-            flags |= FC_BIT_SLIME_STICKY;
-        } else if blk.is_honey_sticky() {
-            flags |= FC_BIT_HONEY_STICKY;
-        }
-        if blk.support_dir().is_some() {
-            flags |= FC_BIT_DEPENDENT;
-        }
-        // Pack exact fast physics/collision flags into free bits 27..34 for zero-BTreeMap `physics.rs`!
+        const FULL_SOLID_BASE: u64 = FC_BIT_COLLIDABLE | FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING | FC_BIT_STURDY_TOP;
+        const MOVABLE_PULLABLE: u64 = FC_BIT_PISTON_MOVABLE | FC_BIT_PISTON_PULLABLE;
+        const BREAKABLE_DEP: u64 = FC_BIT_PISTON_MOVABLE | FC_BIT_PISTON_BREAKS | FC_BIT_DEPENDENT;
         match blk {
+            Block::Air => Self::AIR,
             Block::Solid { material } => {
+                let mut f = FC_BIT_COLLIDABLE | FC_BIT_STURDY_TOP;
+                if material.is_conductor() {
+                    f |= FC_BIT_COND;
+                }
+                if !material.is_immovable() {
+                    f |= MOVABLE_PULLABLE;
+                }
                 if !matches!(material, Material::SoulSand) {
-                    flags |= FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING;
+                    f |= FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING;
                 } else {
-                    flags |= FC_BIT_HAZARD;
+                    f |= FC_BIT_HAZARD;
                 }
                 if matches!(material, Material::MagmaBlock) {
-                    flags |= FC_BIT_HAZARD;
+                    f |= FC_BIT_HAZARD;
                 }
+                let tag = if matches!(material, Material::OakLog) { FC_LOG } else { FC_STATIC };
+                Self::pack(tag, 0, 0, 0, 0, f)
             }
-            Block::Glass | Block::Glowstone => {
-                flags |= FC_BIT_FULL_CUBE;
+            Block::Glass => {
+                let f = FC_BIT_COLLIDABLE
+                    | FC_BIT_FULL_CUBE
+                    | MOVABLE_PULLABLE
+                    | if rules.glass_supports_dust { FC_BIT_STURDY_TOP } else { 0 };
+                Self::pack(FC_STATIC, 0, 0, 0, 0, f)
             }
-            Block::Obsidian
-            | Block::GlazedTerracotta
-            | Block::RedstoneBlock
-            | Block::Lamp { .. }
-            | Block::CopperBulb { .. }
-            | Block::Target { .. }
-            | Block::Observer { .. }
-            | Block::Dropper { .. }
-            | Block::Dispenser { .. }
-            | Block::NoteBlock { .. }
-            | Block::Tnt
-            | Block::Falling { .. } => {
-                flags |= FC_BIT_FULL_CUBE | FC_BIT_SUFFOCATING;
+            Block::TopSlab => Self::pack(
+                FC_STATIC,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_COLLIDABLE | FC_BIT_STURDY_TOP | MOVABLE_PULLABLE,
+            ),
+            Block::Glowstone => Self::pack(
+                FC_STATIC,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_COLLIDABLE | FC_BIT_FULL_CUBE | FC_BIT_STURDY_TOP | MOVABLE_PULLABLE,
+            ),
+            Block::Obsidian => Self::pack(FC_STATIC, 0, 0, 0, 0, FC_BIT_COND | FULL_SOLID_BASE),
+            Block::GlazedTerracotta => {
+                Self::pack(FC_STATIC, 0, 0, 0, 0, FC_BIT_COND | FULL_SOLID_BASE | FC_BIT_PISTON_MOVABLE)
             }
-            Block::Piston { .. } => {
-                flags |= FC_BIT_FULL_CUBE;
-            }
-            Block::Slime => {
-                flags |= FC_BIT_FULL_CUBE | FC_BIT_SLIME;
-            }
+            Block::Slime => Self::pack(
+                FC_STATIC,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_COND | FC_BIT_COLLIDABLE | FC_BIT_FULL_CUBE | FC_BIT_SLIME | FC_BIT_STURDY_TOP | MOVABLE_PULLABLE | FC_BIT_SLIME_STICKY,
+            ),
             Block::Honey => {
-                flags |= FC_BIT_HAZARD;
+                let f = FC_BIT_COLLIDABLE
+                    | FC_BIT_HAZARD
+                    | MOVABLE_PULLABLE
+                    | FC_BIT_HONEY_STICKY
+                    | if rules.honey_is_conductor {
+                        FC_BIT_COND | FC_BIT_STURDY_TOP
+                    } else {
+                        0
+                    };
+                Self::pack(FC_STATIC, 0, 0, 0, 0, f)
             }
-            Block::Container { kind, .. } => {
+            Block::Dust { power, dot } => Self::dust(*power, *dot),
+            Block::Lever { attached, powered } => Self::pack(
+                FC_LEVER,
+                dir_to_u8(*attached),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                BREAKABLE_DEP,
+            ),
+            Block::Button { attached, powered, .. } => Self::pack(
+                FC_BUTTON,
+                dir_to_u8(*attached),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                BREAKABLE_DEP,
+            ),
+            Block::RedstoneBlock => Self::pack(FC_RBLOCK, 0, 15, 0, 0, FULL_SOLID_BASE | MOVABLE_PULLABLE),
+            Block::Repeater {
+                facing,
+                delay,
+                powered,
+                locked,
+            } => Self::pack(
+                FC_REPEATER,
+                dir_to_u8(*facing),
+                *delay & 7,
+                (if *powered { FC_BIT_B0 } else { 0 }) | (if *locked { FC_BIT_B1 } else { 0 }),
+                0,
+                FC_BIT_REACTIVE | BREAKABLE_DEP,
+            ),
+            Block::Comparator { facing, mode, output } => Self::pack(
+                FC_COMPARATOR,
+                dir_to_u8(*facing),
+                *output & 15,
+                if matches!(mode, ComparatorMode::Subtract) { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_REACTIVE | BREAKABLE_DEP,
+            ),
+            Block::Torch { attached, lit } => Self::pack(
+                FC_TORCH,
+                dir_to_u8(*attached),
+                0,
+                if *lit { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_REACTIVE | BREAKABLE_DEP,
+            ),
+            Block::Observer { facing, powered } => Self::pack(
+                FC_OBSERVER,
+                dir_to_u8(*facing),
+                0,
+                if *powered { FC_BIT_B0 } else { 0 },
+                0,
+                FULL_SOLID_BASE | MOVABLE_PULLABLE,
+            ),
+            Block::Lamp { lit } => Self::pack(
+                FC_LAMP,
+                0,
+                0,
+                if *lit { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_COND | FC_BIT_REACTIVE | FULL_SOLID_BASE | MOVABLE_PULLABLE,
+            ),
+            Block::Target { power } => Self::pack(
+                FC_TARGET,
+                0,
+                *power & 15,
+                0,
+                0,
+                FC_BIT_COND | FC_BIT_REACTIVE | FULL_SOLID_BASE | MOVABLE_PULLABLE,
+            ),
+            Block::CopperBulb { lit, powered } => Self::pack(
+                FC_BULB,
+                0,
+                0,
+                (if *lit { FC_BIT_B0 } else { 0 }) | (if *powered { FC_BIT_B1 } else { 0 }),
+                0,
+                FC_BIT_REACTIVE | FULL_SOLID_BASE | MOVABLE_PULLABLE,
+            ),
+            Block::Piston {
+                sticky,
+                facing,
+                extended,
+            } => {
+                let mut f = FC_BIT_REACTIVE | FC_BIT_COLLIDABLE | FC_BIT_FULL_CUBE;
+                if !*extended {
+                    f |= FC_BIT_STURDY_TOP | MOVABLE_PULLABLE;
+                } else if matches!(facing, Dir::Down) || (rules.version.is_bedrock() && !matches!(facing, Dir::Up)) {
+                    f |= FC_BIT_STURDY_TOP;
+                }
+                Self::pack(
+                    FC_PISTON,
+                    dir_to_u8(*facing),
+                    0,
+                    (if *sticky { FC_BIT_B0 } else { 0 }) | (if *extended { FC_BIT_B1 } else { 0 }),
+                    0,
+                    f,
+                )
+            }
+            Block::PistonHead { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, FC_BIT_COLLIDABLE),
+            Block::MovingPiston { .. } => Self::pack(FC_FALLBACK, 0, 0, 0, 0, 0),
+            Block::NoteBlock { powered, note } => {
+                let f = FC_BIT_COND
+                    | FC_BIT_REACTIVE
+                    | FULL_SOLID_BASE
+                    | if rules.movable_noteblock { MOVABLE_PULLABLE } else { 0 };
+                Self::pack(FC_NOTEBLOCK, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, (*note).min(24), f)
+            }
+            Block::Rail { kind, powered, .. } => {
+                let sub = match kind {
+                    RailKind::Normal => 0,
+                    RailKind::Powered => 1,
+                    RailKind::Detector => 2,
+                    RailKind::Activator => 3,
+                };
+                let brk = matches!(
+                    rules.version,
+                    MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8
+                );
+                let f = FC_BIT_PISTON_MOVABLE
+                    | FC_BIT_DEPENDENT
+                    | if brk { FC_BIT_PISTON_BREAKS } else { FC_BIT_PISTON_PULLABLE };
+                Self::pack(FC_RAIL, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, sub, f)
+            }
+            Block::PressurePlate { power, .. } => Self::pack(FC_PLATE, 0, *power & 15, 0, 0, BREAKABLE_DEP),
+            Block::Tripwire { triggered } => Self::pack(
+                FC_TRIPWIRE,
+                0,
+                0,
+                if *triggered { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_PISTON_MOVABLE | FC_BIT_PISTON_BREAKS,
+            ),
+            Block::DaylightDetector { inverted, power } => Self::pack(
+                FC_DAYLIGHT,
+                0,
+                *power & 15,
+                if *inverted { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_COLLIDABLE | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
+            ),
+            Block::SculkSensor {
+                calibrated,
+                facing,
+                power,
+                ..
+            } => Self::pack(
+                FC_SCULK,
+                dir_to_u8(*facing),
+                *power & 15,
+                if *calibrated { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_COLLIDABLE,
+            ),
+            Block::Tnt => Self::pack(FC_TNT, 0, 0, 0, 0, FC_BIT_REACTIVE | FULL_SOLID_BASE | MOVABLE_PULLABLE),
+            Block::Hopper { facing, locked, .. } => Self::pack(
+                FC_HOPPER,
+                dir_to_u8(*facing),
+                0,
+                if *locked { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_REACTIVE
+                    | FC_BIT_COLLIDABLE
+                    | FC_BIT_STURDY_TOP
+                    | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
+            ),
+            Block::Dropper { facing, triggered, .. } => Self::pack(
+                FC_DROPPER,
+                dir_to_u8(*facing),
+                0,
+                if *triggered { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_COND
+                    | FC_BIT_REACTIVE
+                    | FULL_SOLID_BASE
+                    | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
+            ),
+            Block::Dispenser { facing, triggered, .. } => Self::pack(
+                FC_DISPENSER,
+                dir_to_u8(*facing),
+                0,
+                if *triggered { FC_BIT_B0 } else { 0 },
+                0,
+                FC_BIT_COND
+                    | FC_BIT_REACTIVE
+                    | FULL_SOLID_BASE
+                    | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
+            ),
+            Block::Trapdoor { .. } => {
+                let f = FC_BIT_REACTIVE
+                    | FC_BIT_COLLIDABLE
+                    | FC_BIT_PISTON_MOVABLE
+                    | if rules.trapdoor_breaks_when_pushed {
+                        FC_BIT_PISTON_BREAKS
+                    } else {
+                        FC_BIT_PISTON_PULLABLE
+                    };
+                Self::pack(FC_STATIC, 0, 0, 0, 0, f)
+            }
+            Block::Door { open, .. } => Self::pack(
+                FC_STATIC,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_REACTIVE
+                    | FC_BIT_PISTON_MOVABLE
+                    | FC_BIT_PISTON_BREAKS
+                    | if !*open { FC_BIT_COLLIDABLE } else { 0 },
+            ),
+            Block::FenceGate { open } => Self::pack(
+                FC_STATIC,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_REACTIVE | MOVABLE_PULLABLE | if !*open { FC_BIT_COLLIDABLE } else { 0 },
+            ),
+            Block::Fluid { kind, .. } => Self::pack(
+                FC_FALLBACK,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_PISTON_MOVABLE
+                    | FC_BIT_PISTON_BREAKS
+                    | match kind {
+                        FluidKind::Water => FC_BIT_WATER,
+                        FluidKind::Lava => FC_BIT_LAVA | FC_BIT_HAZARD,
+                    },
+            ),
+            Block::BubbleColumn { upward } => Self::pack(
+                FC_FALLBACK,
+                0,
+                0,
+                0,
+                0,
+                FC_BIT_PISTON_MOVABLE
+                    | FC_BIT_PISTON_BREAKS
+                    | FC_BIT_WATER
+                    | if *upward { FC_BIT_BUBBLE_UP } else { FC_BIT_BUBBLE_DOWN },
+            ),
+            Block::Falling { kind } => {
+                let solid_f = !matches!(kind, GravityKind::Anvil | GravityKind::PointedDripstone);
+                let f = FC_BIT_COLLIDABLE
+                    | FC_BIT_FULL_CUBE
+                    | FC_BIT_SUFFOCATING
+                    | MOVABLE_PULLABLE
+                    | if solid_f { FC_BIT_COND | FC_BIT_STURDY_TOP } else { 0 };
+                Self::pack(FC_STATIC, 0, 0, 0, 0, f)
+            }
+            Block::Container { kind, items, .. } => {
+                let mut f = FC_BIT_COLLIDABLE | FC_BIT_STURDY_TOP;
+                if kind.is_conductor() {
+                    f |= FC_BIT_COND;
+                }
+                if matches!(kind, ContainerKind::Crafter) {
+                    f |= FC_BIT_REACTIVE;
+                }
                 if matches!(
                     kind,
                     ContainerKind::Barrel
@@ -307,32 +565,58 @@ impl FastCell {
                         | ContainerKind::Lectern
                         | ContainerKind::Shelf
                 ) {
-                    flags |= FC_BIT_FULL_CUBE;
+                    f |= FC_BIT_FULL_CUBE;
                     if matches!(kind, ContainerKind::Barrel | ContainerKind::Furnace | ContainerKind::Crafter) {
-                        flags |= FC_BIT_SUFFOCATING;
+                        f |= FC_BIT_SUFFOCATING;
                     }
                 }
-            }
-            Block::Fluid { kind: FluidKind::Water, .. } => {
-                flags |= FC_BIT_WATER;
-            }
-            Block::Fluid { kind: FluidKind::Lava, .. } => {
-                flags |= FC_BIT_LAVA | FC_BIT_HAZARD;
-            }
-            Block::BubbleColumn { upward } => {
-                flags |= FC_BIT_WATER | if *upward { FC_BIT_BUBBLE_UP } else { FC_BIT_BUBBLE_DOWN };
-            }
-            Block::Trapdoor { open: true } => {
-                flags |= FC_BIT_COLLIDABLE;
+                if matches!(kind, ContainerKind::ShulkerBox) {
+                    f |= FC_BIT_PISTON_MOVABLE | FC_BIT_PISTON_BREAKS;
+                } else if !kind.is_tile_entity() || rules.movable_tile_entities {
+                    f |= MOVABLE_PULLABLE;
+                }
+                let tag = if matches!(kind, ContainerKind::Lectern) && *items > 0 {
+                    FC_FALLBACK
+                } else {
+                    FC_STATIC
+                };
+                Self::pack(tag, 0, 0, 0, 0, f)
             }
             Block::Custom { id, props, .. } => {
+                let mut flags = 0u64;
+                if blk.is_conductor_in(rules) {
+                    flags |= FC_BIT_COND;
+                }
+                if is_reactive_target_block(blk) {
+                    flags |= FC_BIT_REACTIVE;
+                }
+                if blk.is_collidable() {
+                    flags |= FC_BIT_COLLIDABLE;
+                }
+                if blk.has_sturdy_top_in(rules) {
+                    flags |= FC_BIT_STURDY_TOP;
+                }
+                if blk.is_piston_movable_in(rules) {
+                    flags |= FC_BIT_PISTON_MOVABLE;
+                }
+                if blk.breaks_when_pushed_in(rules) {
+                    flags |= FC_BIT_PISTON_BREAKS;
+                }
+                if blk.is_pullable_in(rules) {
+                    flags |= FC_BIT_PISTON_PULLABLE;
+                }
+                if id == "slime_block" {
+                    flags |= FC_BIT_SLIME_STICKY | FC_BIT_SLIME;
+                } else if id == "honey_block" {
+                    flags |= FC_BIT_HONEY_STICKY;
+                }
+                if blk.support_dir().is_some() {
+                    flags |= FC_BIT_DEPENDENT;
+                }
                 let is_open_trap = id.ends_with("_trapdoor")
                     && props.get("open").map(String::as_str) == Some("true");
                 if is_open_trap {
                     flags |= FC_BIT_COLLIDABLE;
-                }
-                if id == "slime_block" {
-                    flags |= FC_BIT_SLIME;
                 }
                 let is_non_full_custom = is_open_trap
                     || id.ends_with("_trapdoor")
@@ -396,212 +680,38 @@ impl FastCell {
                 ) {
                     flags |= FC_BIT_HAZARD;
                 }
-            }
-            _ => {}
-        }
-        match blk {
-            Block::Air => Self::AIR,
-            Block::Container { kind: ContainerKind::Lectern, items, .. } if *items > 0 => {
-                Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags)
-            }
-            Block::Solid { material } => {
-                if matches!(material, Material::OakLog) {
-                    Self::pack(FC_LOG, 0, 0, 0, 0, flags)
-                } else {
-                    Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
-                }
-            }
-            Block::Glass
-            | Block::TopSlab
-            | Block::Glowstone
-            | Block::Obsidian
-            | Block::GlazedTerracotta
-            | Block::Slime
-            | Block::Honey
-            | Block::PistonHead { .. }
-            | Block::Door { .. }
-            | Block::Trapdoor { .. }
-            | Block::FenceGate { .. }
-            | Block::Container { .. }
-            | Block::Falling { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, flags),
-            Block::NoteBlock { powered, note } => {
-                Self::pack(FC_NOTEBLOCK, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, (*note).min(24), flags)
-            }
-            Block::Dust { power, dot } => {
-                Self::pack(FC_DUST, 0, *power & 15, if *dot { FC_BIT_B0 } else { 0 }, 0, flags)
-            }
-            Block::Lever { attached, powered } => Self::pack(
-                FC_LEVER,
-                dir_to_u8(*attached),
-                0,
-                if *powered { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Button { attached, powered, .. } => Self::pack(
-                FC_BUTTON,
-                dir_to_u8(*attached),
-                0,
-                if *powered { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::RedstoneBlock => Self::pack(FC_RBLOCK, 0, 15, 0, 0, flags),
-            Block::Repeater {
-                facing,
-                delay,
-                powered,
-                locked,
-            } => Self::pack(
-                FC_REPEATER,
-                dir_to_u8(*facing),
-                *delay & 7,
-                (if *powered { FC_BIT_B0 } else { 0 }) | (if *locked { FC_BIT_B1 } else { 0 }),
-                0,
-                flags,
-            ),
-            Block::Comparator { facing, mode, output } => Self::pack(
-                FC_COMPARATOR,
-                dir_to_u8(*facing),
-                *output & 15,
-                if matches!(mode, ComparatorMode::Subtract) { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Torch { attached, lit } => Self::pack(
-                FC_TORCH,
-                dir_to_u8(*attached),
-                0,
-                if *lit { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Observer { facing, powered } => Self::pack(
-                FC_OBSERVER,
-                dir_to_u8(*facing),
-                0,
-                if *powered { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Lamp { lit } => {
-                Self::pack(FC_LAMP, 0, 0, if *lit { FC_BIT_B0 } else { 0 }, 0, flags)
-            }
-            Block::Target { power } => Self::pack(FC_TARGET, 0, *power & 15, 0, 0, flags),
-            Block::CopperBulb { lit, powered } => Self::pack(
-                FC_BULB,
-                0,
-                0,
-                (if *lit { FC_BIT_B0 } else { 0 }) | (if *powered { FC_BIT_B1 } else { 0 }),
-                0,
-                flags,
-            ),
-            Block::Piston {
-                sticky,
-                facing,
-                extended,
-            } => Self::pack(
-                FC_PISTON,
-                dir_to_u8(*facing),
-                0,
-                (if *sticky { FC_BIT_B0 } else { 0 }) | (if *extended { FC_BIT_B1 } else { 0 }),
-                0,
-                flags,
-            ),
-            Block::Rail { kind, powered, .. } => {
-                let sub = match kind {
-                    RailKind::Normal => 0,
-                    RailKind::Powered => 1,
-                    RailKind::Detector => 2,
-                    RailKind::Activator => 3,
-                };
-                Self::pack(FC_RAIL, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, sub, flags)
-            }
-            Block::PressurePlate { power, .. } => Self::pack(FC_PLATE, 0, *power & 15, 0, 0, flags),
-            Block::Tripwire { triggered } => {
-                Self::pack(FC_TRIPWIRE, 0, 0, if *triggered { FC_BIT_B0 } else { 0 }, 0, flags)
-            }
-            Block::DaylightDetector { inverted, power } => Self::pack(
-                FC_DAYLIGHT,
-                0,
-                *power & 15,
-                if *inverted { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::SculkSensor {
-                calibrated,
-                facing,
-                power,
-                ..
-            } => Self::pack(
-                FC_SCULK,
-                dir_to_u8(*facing),
-                *power & 15,
-                if *calibrated { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Tnt => Self::pack(FC_TNT, 0, 0, 0, 0, flags),
-            Block::Hopper { facing, locked, .. } => Self::pack(
-                FC_HOPPER,
-                dir_to_u8(*facing),
-                0,
-                if *locked { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Dropper { facing, triggered, .. } => Self::pack(
-                FC_DROPPER,
-                dir_to_u8(*facing),
-                0,
-                if *triggered { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Dispenser { facing, triggered, .. } => Self::pack(
-                FC_DISPENSER,
-                dir_to_u8(*facing),
-                0,
-                if *triggered { FC_BIT_B0 } else { 0 },
-                0,
-                flags,
-            ),
-            Block::Custom { id, props, .. } if id.ends_with("_leaves") => {
-                let dist = props
-                    .get("distance")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(7)
-                    .min(7);
-                let pers = props.get("persistent").map(String::as_str) == Some("true");
-                Self::pack(FC_LEAVES, 0, dist, if pers { FC_BIT_B0 } else { 0 }, 0, flags)
-            }
-            Block::Custom { id, .. }
-                if id.ends_with("_log")
+                if id.ends_with("_leaves") {
+                    let dist = props
+                        .get("distance")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(7)
+                        .min(7);
+                    let pers = props.get("persistent").map(String::as_str) == Some("true");
+                    Self::pack(FC_LEAVES, 0, dist, if pers { FC_BIT_B0 } else { 0 }, 0, flags)
+                } else if id.ends_with("_log")
                     || id.ends_with("_wood")
                     || id.ends_with("_stem")
-                    || id.ends_with("_hyphae") =>
-            {
-                Self::pack(FC_LOG, 0, 0, 0, 0, flags)
-            }
-            Block::Custom { id, props, .. } if id == "daylight_detector" => {
-                let p = props
-                    .get("power")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(15);
-                let inv = props.get("inverted").map(String::as_str) == Some("true");
-                Self::pack(FC_DAYLIGHT, 0, p, if inv { FC_BIT_B0 } else { 0 }, 0, flags)
-            }
-            Block::Custom { id, .. }
-                if !matches!(
+                    || id.ends_with("_hyphae")
+                {
+                    Self::pack(FC_LOG, 0, 0, 0, 0, flags)
+                } else if id == "daylight_detector" {
+                    let p = props
+                        .get("power")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(15);
+                    let inv = props.get("inverted").map(String::as_str) == Some("true");
+                    Self::pack(FC_DAYLIGHT, 0, p, if inv { FC_BIT_B0 } else { 0 }, 0, flags)
+                } else if !matches!(
                     id.as_str(),
                     "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox" | "daylight_detector"
-                ) =>
-            {
-                Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
+                ) && !id.ends_with("_lightning_rod")
+                {
+                    Self::pack(FC_STATIC, 0, 0, 0, 0, flags)
+                } else {
+                    Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags)
+                }
             }
-            _ => Self::pack(FC_FALLBACK, 0, 0, 0, 0, flags),
         }
     }
 
@@ -834,10 +944,11 @@ pub struct DustGraph {
     pub prev_powers: Vec<u8>,
     pub powers: Vec<u8>,
     pub buckets: [Vec<u32>; 16],
-    /// Padded ±2 bounding box around all dust nodes for O(1) surgical `dust_graph_dirty` checks.
+    /// Padded ±2 bounding box + exact 33-cell neighborhood mask around all dust nodes for O(1) surgical `dust_graph_dirty` checks.
     pub min_pad: Pos,
     pub max_pad: Pos,
     pub has_bounds: bool,
+    pub dust_adj: DenseGrid3D<u8>,
     touched_comp_stamp: Vec<u32>,
     touched_comp_list: Vec<u32>,
     touched_stamp_cur: u32,
@@ -875,7 +986,7 @@ fn is_potential_dust_direct_source_dir(b: &Block, dir_from_dust: Dir) -> bool {
         Block::Custom { id, .. } => matches!(
             id.as_str(),
             "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern" | "jukebox" | "daylight_detector"
-        ),
+        ) || id.ends_with("_lightning_rod"),
         _ => false,
     }
 }
@@ -893,7 +1004,7 @@ fn is_potential_strong_emitter_toward(b: &Block, toward: Dir) -> bool {
         Block::Custom { id, .. } => matches!(
             id.as_str(),
             "lightning_rod" | "trapped_chest" | "tripwire_hook" | "lectern"
-        ),
+        ) || id.ends_with("_lightning_rod"),
         _ => false,
     }
 }
@@ -906,13 +1017,21 @@ impl DustGraph {
 
     #[inline(always)]
     pub fn pos_near_dust(&self, p: Pos) -> bool {
-        self.has_bounds
-            && p.x >= self.min_pad.x
-            && p.x <= self.max_pad.x
-            && p.y >= self.min_pad.y
-            && p.y <= self.max_pad.y
-            && p.z >= self.min_pad.z
-            && p.z <= self.max_pad.z
+        if !self.has_bounds
+            || p.x < self.min_pad.x
+            || p.x > self.max_pad.x
+            || p.y < self.min_pad.y
+            || p.y > self.max_pad.y
+            || p.z < self.min_pad.z
+            || p.z > self.max_pad.z
+        {
+            return false;
+        }
+        if !self.dust_adj.is_empty() {
+            self.dust_adj.get(p).copied().unwrap_or(0) != 0
+        } else {
+            true
+        }
     }
 
     pub fn rebuild(&mut self, blocks: &BTreeMap<Pos, Block>, rules: VersionRules) {
@@ -954,11 +1073,34 @@ impl DustGraph {
             self.adj_offsets.push(0);
             self.prev_dust_shapes.clear();
             self.has_bounds = false;
+            self.dust_adj = DenseGrid3D::empty();
             return;
         }
         self.min_pad = min_p.add(-2, -2, -2);
         self.max_pad = max_p.add(2, 2, 2);
         self.has_bounds = true;
+        let pad_vol = ((self.max_pad.x as i64 - self.min_pad.x as i64 + 1).max(0) as u64)
+            .saturating_mul((self.max_pad.y as i64 - self.min_pad.y as i64 + 1).max(0) as u64)
+            .saturating_mul((self.max_pad.z as i64 - self.min_pad.z as i64 + 1).max(0) as u64);
+        if pad_vol > 0 && pad_vol <= 65_536 {
+            self.dust_adj.reset_bounds_fill(self.min_pad, self.max_pad, 0u8);
+            for &dp in &self.positions {
+                for dy in -2..=2i32 {
+                    for dz in -2..=2i32 {
+                        for dx in -2..=2i32 {
+                            let adx = dx.abs();
+                            let ady = dy.abs();
+                            let adz = dz.abs();
+                            if (adx + ady + adz <= 2) || (adx <= 1 && ady <= 1 && adz <= 1) {
+                                self.dust_adj.set_if_in_bounds(dp.add(dx, dy, dz), 1u8);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.dust_adj = DenseGrid3D::empty();
+        }
         self.pointing_masks.init_bounds(min_p, max_p);
         self.pos_to_idx.reserve(n);
         for (i, &p) in self.positions.iter().enumerate() {
@@ -1315,7 +1457,7 @@ impl DustGraph {
                         .unwrap_or(0)
                         .min(15),
                     Block::Custom { id, props, .. }
-                        if id == "lightning_rod"
+                        if (id == "lightning_rod" || id.ends_with("_lightning_rod"))
                             && props.get("powered").map(String::as_str) == Some("true") =>
                     {
                         15
@@ -1715,7 +1857,8 @@ pub fn block_connects_to_dust_v(blk: &Block, dir_from_dust: Dir, rules: VersionR
         Block::SculkSensor { .. } => true,
         Block::Container { kind: ContainerKind::Lectern, .. } => true,
         Block::Custom { id, .. }
-            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox" | "lectern" | "daylight_detector") =>
+            if matches!(id.as_str(), "lightning_rod" | "trapped_chest" | "tripwire_hook" | "jukebox" | "lectern" | "daylight_detector")
+                || id.ends_with("_lightning_rod") =>
         {
             true
         }
@@ -1838,7 +1981,7 @@ pub fn emitted_strong_power(blocks: &BTreeMap<Pos, Block>, src: Pos, toward: Dir
             ..
         } if toward == Dir::Down => 15,
         Block::Custom { id, props, .. }
-            if id == "lightning_rod"
+            if (id == "lightning_rod" || id.ends_with("_lightning_rod"))
                 && props.get("powered").map(String::as_str) == Some("true") =>
         {
             // Exact vanilla: Lightning Rod strongly powers ONLY the block it is attached to (`facing.opposite()`, default Down)!
@@ -2383,7 +2526,7 @@ pub fn dust_external_power_v(
             Block::Custom { id, props, .. } if id == "daylight_detector" => {
                 props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
             }
-            Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+            Block::Custom { id, props, .. } if (id == "lightning_rod" || id.ends_with("_lightning_rod")) && props.get("powered").map(String::as_str) == Some("true") => 15,
             Block::Custom { id, props, .. } if id == "trapped_chest" => {
                 props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
             }
@@ -2526,7 +2669,7 @@ pub fn power_from_neighbor_to_component_v(
         Block::Custom { id, props, .. } if id == "daylight_detector" => {
             props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }
-        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if (id == "lightning_rod" || id.ends_with("_lightning_rod")) && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Custom { id, props, .. } if id == "trapped_chest" => {
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }
@@ -2689,7 +2832,7 @@ pub fn diode_rear_signal_v(
         Block::Custom { id, props, .. } if id == "daylight_detector" => {
             props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }
-        Block::Custom { id, props, .. } if id == "lightning_rod" && props.get("powered").map(String::as_str) == Some("true") => 15,
+        Block::Custom { id, props, .. } if (id == "lightning_rod" || id.ends_with("_lightning_rod")) && props.get("powered").map(String::as_str) == Some("true") => 15,
         Block::Custom { id, props, .. } if id == "trapped_chest" => {
             props.get("viewers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
         }

@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .export import DIRECT_MC_BLOCKS, OPPOSITE_DIR, to_minecraft_blockstate
+from .export import DIRECT_MC_BLOCKS, OPPOSITE_DIR, parse_snbt, parse_snbt_prefix, to_minecraft_blockstate
 
 # --- NBT Tag Constants ---
 TAG_END = 0
@@ -948,6 +948,26 @@ _LEGACY_ENTITY_ID_MAP: Dict[str, str] = {
 }
 
 
+def _coerce_hand_item_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    """Coerce an item name string or item-stack dict into a normalized stack dict for HandItems/Mainhand export."""
+    if isinstance(raw, dict):
+        it_id = raw.get("item") or raw.get("id") or raw.get("Name")
+        if not it_id:
+            return None
+        out: Dict[str, Any] = {
+            "item": str(it_id),
+            "count": max(1, int(raw.get("count", raw.get("Count", 1)))),
+        }
+        if raw.get("custom_name") is not None:
+            out["custom_name"] = raw["custom_name"]
+        if raw.get("contents") is not None:
+            out["contents"] = raw["contents"]
+        return out
+    if isinstance(raw, str) and raw.strip():
+        return {"item": raw.strip(), "count": 1}
+    return None
+
+
 def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Optional[Dict[str, Any]]:
     """Convert a Minecraft Java, Legacy 1.12, or Bedrock entity NBT compound into an RSEngineMC entity dict."""
     if not isinstance(ent_nbt, dict):
@@ -1050,10 +1070,54 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
             ent["sheared"] = True
         if "Age" in ent_nbt and int(ent_nbt["Age"]) < 0:
             ent["baby"] = True
+        # HandItems (Java), equipment (Java 1.21.5+), Mainhand/Offhand (Bedrock)
+        main_raw: Any = None
+        off_raw: Any = None
+        hand_items = ent_nbt.get("HandItems")
+        if isinstance(hand_items, list):
+            if len(hand_items) >= 1 and isinstance(hand_items[0], dict):
+                main_raw = hand_items[0]
+            if len(hand_items) >= 2 and isinstance(hand_items[1], dict):
+                off_raw = hand_items[1]
+        if main_raw is None and isinstance(ent_nbt.get("equipment"), dict):
+            eq = ent_nbt["equipment"]
+            if isinstance(eq.get("mainhand"), dict):
+                main_raw = eq["mainhand"]
+            if off_raw is None and isinstance(eq.get("offhand"), dict):
+                off_raw = eq["offhand"]
+        if main_raw is None and "Mainhand" in ent_nbt:
+            mh = ent_nbt["Mainhand"]
+            if isinstance(mh, list) and mh and isinstance(mh[0], dict):
+                main_raw = mh[0]
+            elif isinstance(mh, dict):
+                main_raw = mh
+        if off_raw is None and "Offhand" in ent_nbt:
+            oh = ent_nbt["Offhand"]
+            if isinstance(oh, list) and oh and isinstance(oh[0], dict):
+                off_raw = oh[0]
+            elif isinstance(oh, dict):
+                off_raw = oh
+        if isinstance(main_raw, dict):
+            parsed_main = _parse_item_stack_nbt(main_raw, include_slot=False)
+            if parsed_main is not None:
+                ent["held_item"] = parsed_main
+                if short == "allay":
+                    ent["allay_held_item"] = parsed_main["item"]
+        if isinstance(off_raw, dict):
+            parsed_off = _parse_item_stack_nbt(off_raw, include_slot=False)
+            if parsed_off is not None:
+                ent["offhand_item"] = parsed_off
+        mob_inv = _parse_nbt_items_list(ent_nbt.get("Inventory"))
+        if mob_inv:
+            ent["items"] = mob_inv
+        if "Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0:
+            ent["on_fire"] = True
         if rot is not None:
             ent["rotation"] = rot
     else:
         ent = {"type": short, "pos": pos, "vel": vel}
+        if "Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0:
+            ent["on_fire"] = True
         if rot is not None:
             ent["rotation"] = rot
     return ent
@@ -1137,12 +1201,37 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             bname = f"minecraft:{bname}"
         comp["BlockState"] = {"Name": nbt_str(bname)}
     elif etype == "mob":
+        mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
             comp["Health"] = nbt_float(float(ent["health"]))
         if ent.get("sheared"):
             comp["Sheared"] = nbt_byte(1)
         if ent.get("baby"):
             comp["Age"] = nbt_int(-24000)
+        main_raw = ent.get("held_item")
+        if main_raw is None:
+            main_raw = ent.get("allay_held_item")
+        if main_raw is None and mob_name == "allay":
+            main_raw = ent.get("item")
+        main_st = _coerce_hand_item_dict(main_raw)
+        off_st = _coerce_hand_item_dict(ent.get("offhand_item"))
+        if main_st is not None or off_st is not None:
+            hand0 = _serialize_item_stack_nbt(main_st, slot_num=None) if main_st is not None else {}
+            hand1 = _serialize_item_stack_nbt(off_st, slot_num=None) if off_st is not None else {}
+            comp["HandItems"] = nbt_list(TAG_COMPOUND, [hand0, hand1])
+        mob_items = ent.get("items") or []
+        if isinstance(mob_items, list) and mob_items:
+            inv_nbt: List[Dict[str, Any]] = []
+            for idx_i, st in enumerate(mob_items):
+                if isinstance(st, dict):
+                    inv_nbt.append(_serialize_item_stack_nbt(st, slot_num=int(st.get("slot", idx_i))))
+            if inv_nbt:
+                comp["Inventory"] = nbt_list(TAG_COMPOUND, inv_nbt)
+        fire_raw = ent.get("on_fire")
+        if fire_raw:
+            fire_ticks = 100 if fire_raw is True else int(fire_raw)
+            if fire_ticks > 0:
+                comp["Fire"] = nbt_short(fire_ticks)
     elif etype in ("arrow", "trident") and ent.get("stuck"):
         comp["inGround"] = nbt_byte(1)
     return comp
@@ -1327,6 +1416,90 @@ def _is_hanging_sign_block(blk: Dict[str, Any]) -> bool:
     return s == "hanging_sign" or s.endswith("_hanging_sign")
 
 
+def _bookshelf_occupied_set(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> set:
+    """Return occupied slot indices (0..5) for a chiseled_bookshelf from inventory, `occupied_slots`, or blockstate props."""
+    if isinstance(inv, dict) and inv.get("slots") is not None:
+        return {
+            int(st.get("slot", i))
+            for i, st in enumerate(inv.get("slots") or [])
+            if isinstance(st, dict) and int(st.get("count", 0)) > 0 and 0 <= int(st.get("slot", i)) < 6
+        }
+    raw_occ = blk.get("occupied_slots")
+    if raw_occ is not None:
+        if isinstance(raw_occ, int) and not isinstance(raw_occ, bool):
+            return {i for i in range(6) if (raw_occ >> i) & 1}
+        if isinstance(raw_occ, (list, tuple, set)):
+            return {int(i) for i in raw_occ if 0 <= int(i) < 6}
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+    return {i for i in range(6) if str(props.get(f"slot_{i}_occupied", "")).lower() == "true"}
+
+
+def _synthesize_bookshelf_inventory(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Ensure every occupied Chiseled Bookshelf slot has a book item stack so Java/WorldEdit/Litematica/Bedrock keep books."""
+    existing_slots: List[Dict[str, Any]] = []
+    covered: set = set()
+    if isinstance(inv, dict) and isinstance(inv.get("slots"), list):
+        for i, st in enumerate(inv["slots"]):
+            if isinstance(st, dict) and int(st.get("count", 0)) > 0:
+                s_idx = int(st.get("slot", i))
+                if 0 <= s_idx < 6:
+                    existing_slots.append(dict(st, slot=s_idx))
+                    covered.add(s_idx)
+    occ = set(covered)
+    raw_occ = blk.get("occupied_slots")
+    if raw_occ is not None:
+        if isinstance(raw_occ, int) and not isinstance(raw_occ, bool):
+            occ |= {i for i in range(6) if (raw_occ >> i) & 1}
+        elif isinstance(raw_occ, (list, tuple, set)):
+            occ |= {int(i) for i in raw_occ if 0 <= int(i) < 6}
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+    for i in range(6):
+        if str(props.get(f"slot_{i}_occupied", "")).lower() == "true":
+            occ.add(i)
+    if not occ:
+        return inv
+    merged_slots = list(existing_slots)
+    for i in sorted(occ - covered):
+        merged_slots.append({"slot": i, "item": "book", "count": 1, "max_stack": 64})
+    merged_slots.sort(key=lambda s: int(s.get("slot", 0)))
+    base = dict(inv) if isinstance(inv, dict) else {"size": 6, "is_shulker": False}
+    base["size"] = 6
+    base["slots"] = merged_slots
+    return base
+
+
+def _lectern_has_book(blk: Dict[str, Any]) -> bool:
+    if not _is_lectern_block(blk):
+        return False
+    if int(blk.get("signal", 0)) > 0:
+        return True
+    if blk.get("pages") is not None or blk.get("page") is not None:
+        return True
+    props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+    return str(props.get("has_book", "")).lower() == "true"
+
+
+def _resolve_lectern_page_and_total(blk: Dict[str, Any]) -> Tuple[int, int]:
+    """Resolve exact `(page_index, total_pages)` for a Lectern, preserving custom page counts or falling back to 15 pages."""
+    raw_pages = blk.get("pages")
+    raw_page = blk.get("page")
+    sig = max(1, min(15, int(blk.get("signal", 1) or 1)))
+    if raw_pages is not None:
+        total_pages = max(1, int(raw_pages))
+        if raw_page is not None:
+            page_idx = max(0, min(total_pages - 1, int(raw_page)))
+        elif total_pages == 1:
+            page_idx = 0
+        else:
+            page_idx = min(total_pages - 1, max(0, math.ceil(((sig - 1) * (total_pages - 1)) / 14.0)))
+        return page_idx, total_pages
+    if raw_page is not None:
+        page_idx = max(0, int(raw_page))
+        total_pages = max(15, page_idx + 1)
+        return page_idx, total_pages
+    return sig - 1, 15
+
+
 def _sync_blockstate_for_export(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return block copy with auto-synced blockstate props from inventory/BlockEntity metadata (brewing stand bottles, bookshelf slots, jukebox record, beehive honey_level)."""
     if _is_brewing_stand_block(blk):
@@ -1340,10 +1513,14 @@ def _sync_blockstate_for_export(blk: Dict[str, Any], inv: Optional[Dict[str, Any
             return nb
         return blk
     if _is_chiseled_bookshelf_block(blk):
-        if isinstance(inv, dict) and inv.get("slots") is not None:
+        has_inv = isinstance(inv, dict) and inv.get("slots") is not None
+        has_occ_mask = blk.get("occupied_slots") is not None
+        if has_inv or has_occ_mask:
             nb = dict(blk)
             props = dict(blk.get("props") or {}) if isinstance(blk.get("props"), dict) else {}
-            occ = {int(st.get("slot", i)) for i, st in enumerate(inv.get("slots") or []) if isinstance(st, dict) and int(st.get("count", 0)) > 0}
+            occ = _bookshelf_occupied_set(blk, inv if has_inv else None)
+            if blk.get("facing") and "facing" not in props:
+                props["facing"] = str(blk["facing"])
             for i in range(6):
                 props[f"slot_{i}_occupied"] = "true" if i in occ else "false"
             nb["props"] = props
@@ -1502,18 +1679,44 @@ def _build_beehive_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: in
     return te
 
 
-def _build_lectern_tile_entity_nbt(signal: int, rx: int, ry: int, rz: int) -> Dict[str, Any]:
-    """Build a valid Minecraft Java 1.21.4 Lectern BlockEntity with a 15-page written book & Page = signal - 1."""
-    sig = max(1, min(15, int(signal)))
-    pages = [{"raw": nbt_str(f"Page {i + 1}")} for i in range(15)]
+def _build_lectern_tile_entity_nbt(
+    signal: int,
+    rx: int,
+    ry: int,
+    rz: int,
+    *,
+    page: Optional[int] = None,
+    pages: Optional[int] = None,
+    book_title: Optional[str] = None,
+    book_author: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a valid Minecraft Java 1.21.4 Lectern BlockEntity preserving custom `page`/`pages` (or defaulting to 15 pages & Page = signal - 1)."""
+    sig = max(1, min(15, int(signal or 1)))
+    if pages is not None:
+        total_pages = max(1, int(pages))
+        if page is not None:
+            page_idx = max(0, min(total_pages - 1, int(page)))
+        elif total_pages == 1:
+            page_idx = 0
+        else:
+            page_idx = min(total_pages - 1, max(0, math.ceil(((sig - 1) * (total_pages - 1)) / 14.0)))
+    elif page is not None:
+        page_idx = max(0, int(page))
+        total_pages = max(15, page_idx + 1)
+    else:
+        total_pages = 15
+        page_idx = sig - 1
+    page_entries = [{"raw": nbt_str(f"Page {i + 1}")} for i in range(total_pages)]
+    title_str = str(book_title) if book_title else "Signal"
+    author_str = str(book_author) if book_author else "RSEngineMC"
     book_nbt: Dict[str, Any] = {
         "id": nbt_str("minecraft:written_book"),
         "count": nbt_int(1),
         "components": {
             "minecraft:written_book_content": {
-                "title": {"raw": nbt_str("Signal")},
-                "author": nbt_str("RSEngineMC"),
-                "pages": nbt_list(TAG_COMPOUND, pages),
+                "title": {"raw": nbt_str(title_str)},
+                "author": nbt_str(author_str),
+                "pages": nbt_list(TAG_COMPOUND, page_entries),
             }
         },
     }
@@ -1523,7 +1726,7 @@ def _build_lectern_tile_entity_nbt(signal: int, rx: int, ry: int, rz: int) -> Di
         "y": nbt_int(ry),
         "z": nbt_int(rz),
         "Book": book_nbt,
-        "Page": nbt_int(sig - 1),
+        "Page": nbt_int(page_idx),
     }
 
 
@@ -1578,8 +1781,18 @@ def _synthesize_shorthand_inventory(blk: Dict[str, Any]) -> Optional[Dict[str, A
 
 
 def _build_tile_entity_nbt(inv: Optional[Dict[str, Any]], blk: Dict[str, Any], rx: int, ry: int, rz: int) -> Dict[str, Any]:
-    if _is_lectern_block(blk) and int(blk.get("signal", 0)) > 0:
-        return _build_lectern_tile_entity_nbt(int(blk["signal"]), rx, ry, rz)
+    if _lectern_has_book(blk):
+        page_idx, total_pages = _resolve_lectern_page_and_total(blk)
+        return _build_lectern_tile_entity_nbt(
+            int(blk.get("signal", 1) or 1),
+            rx,
+            ry,
+            rz,
+            page=page_idx,
+            pages=total_pages,
+            book_title=blk.get("book_title"),
+            book_author=blk.get("book_author"),
+        )
     if _is_sign_block(blk):
         return _build_sign_tile_entity_nbt(blk, rx, ry, rz)
     if _is_jukebox_block(blk):
@@ -1642,11 +1855,25 @@ def _collect_block_entities_nbt(
         blk = pos_map.get(rel, {})
         inv = inv_by_rel.get(rel)
 
-        # 1. Lectern with signal > 0 always exports a 15-page Book + Page = signal - 1
+        # 1. Lectern with signal > 0, has_book=true, or explicit page/pages exports lossless Book + Page
         if _is_lectern_block(blk):
-            sig = int(blk.get("signal", 0))
-            if sig > 0:
-                collected.append((rel, _build_lectern_tile_entity_nbt(sig, rx, ry, rz)))
+            if _lectern_has_book(blk):
+                page_idx, total_pages = _resolve_lectern_page_and_total(blk)
+                collected.append(
+                    (
+                        rel,
+                        _build_lectern_tile_entity_nbt(
+                            int(blk.get("signal", 1) or 1),
+                            rx,
+                            ry,
+                            rz,
+                            page=page_idx,
+                            pages=total_pages,
+                            book_title=blk.get("book_title"),
+                            book_author=blk.get("book_author"),
+                        ),
+                    )
+                )
             continue
 
         # 2. Signs & Hanging Signs with text
@@ -1692,12 +1919,13 @@ def _collect_block_entities_nbt(
                 collected.append((rel, _build_tile_entity_nbt(eff_inv, blk, rx, ry, rz)))
             continue
 
-        # 7. Chiseled Bookshelf (Items / last_interacted_slot)
+        # 7. Chiseled Bookshelf (Items / occupied_slots placeholder books / last_interacted_slot)
         if _is_chiseled_bookshelf_block(blk):
             props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
             has_last = blk.get("last_interacted_slot") is not None or props.get("last_interacted_slot") is not None
-            if (inv is not None and inv.get("slots")) or has_last:
-                collected.append((rel, _build_tile_entity_nbt(inv, blk, rx, ry, rz)))
+            eff_inv = _synthesize_bookshelf_inventory(blk, inv)
+            if (eff_inv is not None and eff_inv.get("slots")) or has_last:
+                collected.append((rel, _build_tile_entity_nbt(eff_inv, blk, rx, ry, rz)))
             continue
 
         # 8. Crafter with explicit inventory, disabled_slots, or shorthand items
@@ -1733,29 +1961,54 @@ def _collect_block_entities_nbt(
 
 def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Extract RSEngineMC inventory dict & BlockEntity metadata (Lectern, Sign, Jukebox, Decorated Pot, Beehive, Brewing Stand, Chiseled Bookshelf, Crafter, nested Shulker Box contents)."""
-    # 1. Lectern page -> comparator signal (1..15)
+    # 1. Lectern page -> comparator signal (1..15) + lossless page/pages/title/author preservation
     if _is_lectern_block(blk):
         page = int(te.get("Page", 0))
         book = te.get("Book")
         if isinstance(book, dict):
-            # Support both 1.20.5+ components written_book_content and legacy tag.pages
+            # Support 1.20.5+ components written_book_content / writable_book_content AND legacy tag.pages
             pages_list = None
+            book_title = ""
+            book_author = ""
             comps = book.get("components")
             if isinstance(comps, dict):
-                wbc = comps.get("minecraft:written_book_content")
-                if isinstance(wbc, dict) and isinstance(wbc.get("pages"), list):
-                    pages_list = wbc["pages"]
-            if pages_list is None and isinstance(book.get("tag"), dict) and isinstance(book["tag"].get("pages"), list):
-                pages_list = book["tag"]["pages"]
-            if pages_list is not None and len(pages_list) > 1:
-                sig = int(math.floor((page / float(len(pages_list) - 1)) * 14.0)) + 1
-                blk["signal"] = max(1, min(15, sig))
-            elif pages_list is not None and len(pages_list) == 1:
-                blk["signal"] = 15
+                wbc = comps.get("minecraft:written_book_content") or comps.get("written_book_content")
+                if isinstance(wbc, dict):
+                    if isinstance(wbc.get("pages"), list):
+                        pages_list = wbc["pages"]
+                    if wbc.get("title") is not None:
+                        book_title = _decode_text_component(wbc.get("title"))
+                    if wbc.get("author") is not None:
+                        book_author = str(wbc.get("author"))
+                if pages_list is None:
+                    wrc = comps.get("minecraft:writable_book_content") or comps.get("writable_book_content")
+                    if isinstance(wrc, dict) and isinstance(wrc.get("pages"), list):
+                        pages_list = wrc["pages"]
+            if isinstance(book.get("tag"), dict):
+                btag = book["tag"]
+                if pages_list is None and isinstance(btag.get("pages"), list):
+                    pages_list = btag["pages"]
+                if not book_title and btag.get("title") is not None:
+                    book_title = _decode_text_component(btag.get("title"))
+                if not book_author and btag.get("author") is not None:
+                    book_author = str(btag.get("author"))
+            blk["page"] = page
+            if pages_list is not None:
+                total_pages = max(1, len(pages_list))
+                blk["pages"] = total_pages
+                if total_pages > 1:
+                    sig = int(math.floor((page / float(total_pages - 1)) * 14.0)) + 1
+                    blk["signal"] = max(1, min(15, sig))
+                else:
+                    blk["signal"] = 15
             else:
                 blk["signal"] = max(1, min(15, page + 1))
-            if isinstance(blk.get("props"), dict):
-                blk["props"]["has_book"] = "true"
+            if book_title:
+                blk["book_title"] = book_title
+            if book_author:
+                blk["book_author"] = book_author
+            props_l = blk.setdefault("props", {})
+            props_l["has_book"] = "true"
         else:
             blk["signal"] = 0
         return None
@@ -1906,6 +2159,7 @@ def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Opti
         props_s = blk.setdefault("props", {})
         for i in range(6):
             props_s[f"slot_{i}_occupied"] = "true" if i in occ_s else "false"
+        blk["occupied_slots"] = sum(1 << i for i in occ_s if 0 <= i < 6)
 
     if total_items == 0 and locked_mask == 0:
         return None
@@ -2190,6 +2444,11 @@ def export_litematic(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         for p in (circuit.get("waterlogged") or [])
         if p and len(p) >= 3
     }
+    for rel, blk in pos_map.items():
+        if blk.get("waterlogged") is True or (
+            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+        ):
+            wl_rel.add(rel)
 
     palette_index: Dict[str, int] = {"minecraft:air": 0}
     palette_entries: List[Dict[str, Any]] = [{"Name": nbt_str("minecraft:air")}]
@@ -2491,6 +2750,13 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         for p in (circuit.get("waterlogged") or [])
         if p and len(p) >= 3
     }
+    for b in blocks:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            if b.get("waterlogged") is True or (
+                isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl_set.add((int(bp[0]), int(bp[1]), int(bp[2])))
     pos_map = {
         (int(b["pos"][0]) - min_x, int(b["pos"][1]) - min_y, int(b["pos"][2]) - min_z): b
         for b in blocks
@@ -3304,6 +3570,35 @@ def _from_bedrock_blockstate(name: str, states: Optional[Dict[str, Any]] = None)
         if short == "wall_sign":
             return from_minecraft_blockstate(j_sign, {"facing": _bedrock_facing6(states, default="north")})
         return from_minecraft_blockstate(j_sign, {"rotation": str(int(states.get("ground_sign_direction", 0)) % 16)})
+    # Chiseled Bookshelf (Bedrock uses `books_stored` 0..63 bitmask + `direction` 0..3)
+    if short == "chiseled_bookshelf":
+        mask = max(0, min(63, int(states.get("books_stored", 0))))
+        bprops_bs: Dict[str, str] = {"facing": _bedrock_cardinal(states, default="north")}
+        for i in range(6):
+            bprops_bs[f"slot_{i}_occupied"] = "true" if ((mask >> i) & 1) else "false"
+        blk_bs = from_minecraft_blockstate("chiseled_bookshelf", bprops_bs)
+        if blk_bs is not None:
+            blk_bs["occupied_slots"] = mask
+        return blk_bs
+    # Lightning Rod & oxidized/waxed variants (Bedrock uses `facing_direction` 0..5 + `powered_bit`)
+    if short == "lightning_rod" or short.endswith("_lightning_rod"):
+        fac_lr = _bedrock_facing6(states, default="up")
+        pw_lr = "true" if _bedrock_bool(states.get("powered_bit"), False) else "false"
+        return from_minecraft_blockstate(short, {"facing": fac_lr, "powered": pw_lr})
+    # Sponge & Wet Sponge (Bedrock uses `sponge[sponge_type=dry|wet]` or `wet_sponge`)
+    if short == "sponge":
+        stype_sp = str(states.get("sponge_type", "dry")).strip().lower()
+        return from_minecraft_blockstate("wet_sponge" if stype_sp == "wet" else "sponge")
+    if short == "wet_sponge":
+        return from_minecraft_blockstate("wet_sponge")
+    # Redstone Ore & Deepslate Redstone Ore (Bedrock splits lit variants into `lit_*_redstone_ore`)
+    if short in ("redstone_ore", "lit_redstone_ore", "deepslate_redstone_ore", "lit_deepslate_redstone_ore"):
+        is_lit_ore = short.startswith("lit_")
+        base_ore = short[4:] if is_lit_ore else short
+        blk_ore = from_minecraft_blockstate(base_ore, {"lit": "true" if is_lit_ore else "false"})
+        if blk_ore is not None and is_lit_ore:
+            blk_ore["lit"] = True
+        return blk_ore
 
     # Generic fallback: convert states cleanly to strings
     clean_props: Dict[str, str] = {}
@@ -3524,6 +3819,41 @@ def _to_bedrock_blockstate(blk: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     if short == "oak_wall_sign":
         fac = props.get("facing", "north")
         return "minecraft:wall_sign", {"facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 2))}
+    if short == "chiseled_bookshelf":
+        fac = props.get("facing", "north")
+        mask = 0
+        for i in range(6):
+            if _bool_prop(props, f"slot_{i}_occupied", False):
+                mask |= (1 << i)
+        if mask == 0 and blk.get("occupied_slots") is not None:
+            raw_m = blk["occupied_slots"]
+            if isinstance(raw_m, int) and not isinstance(raw_m, bool):
+                mask = max(0, min(63, raw_m))
+            elif isinstance(raw_m, (list, tuple, set)):
+                for s_i in raw_m:
+                    if 0 <= int(s_i) < 6:
+                        mask |= (1 << int(s_i))
+        return "minecraft:chiseled_bookshelf", {
+            "books_stored": nbt_int(mask),
+            "direction": nbt_int(_BEDROCK_DIR_TO_INT.get(fac, 2)),
+        }
+    if short == "lightning_rod" or short.endswith("_lightning_rod"):
+        fac = props.get("facing", "up")
+        pw = _bool_prop(props, "powered", False)
+        return f"minecraft:{short}", {
+            "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 1)),
+            "powered_bit": nbt_byte(1 if pw else 0),
+        }
+    if short == "sponge":
+        return "minecraft:sponge", {"sponge_type": nbt_str("dry")}
+    if short == "wet_sponge":
+        return "minecraft:sponge", {"sponge_type": nbt_str("wet")}
+    if short in ("redstone_ore", "deepslate_redstone_ore"):
+        is_lit_ore = _bool_prop(props, "lit", False)
+        nm_ore = f"minecraft:lit_{short}" if is_lit_ore else f"minecraft:{short}"
+        return nm_ore, {}
+    if short == "jukebox":
+        return "minecraft:jukebox", {}
 
     # Generic state preservation
     out_states: Dict[str, Any] = {}
@@ -3603,12 +3933,39 @@ def _build_bedrock_be_nbt(
             be["BackText"] = {"Text": nbt_str(back_txt)}
         be["IsWaxed"] = nbt_byte(1 if waxed else 0)
         return be
-    if _is_lectern_block(blk) and int(blk.get("signal", 0)) > 0:
-        sig = max(1, min(15, int(blk["signal"])))
+    if _lectern_has_book(blk):
+        page_idx, total_pages = _resolve_lectern_page_and_total(blk)
         be["hasBook"] = nbt_byte(1)
-        be["page"] = nbt_int(sig - 1)
-        be["totalPages"] = nbt_int(15)
-        be["book"] = {"Name": nbt_str("minecraft:written_book"), "Count": nbt_byte(1), "Damage": nbt_short(0)}
+        be["page"] = nbt_int(page_idx)
+        be["totalPages"] = nbt_int(total_pages)
+        book_entry: Dict[str, Any] = {
+            "Name": nbt_str("minecraft:written_book"),
+            "Count": nbt_byte(1),
+            "Damage": nbt_short(0),
+        }
+        btag: Dict[str, Any] = {}
+        if blk.get("book_title"):
+            btag["title"] = nbt_str(str(blk["book_title"]))
+        if blk.get("book_author"):
+            btag["author"] = nbt_str(str(blk["book_author"]))
+        if btag:
+            book_entry["tag"] = btag
+        be["book"] = book_entry
+        return be
+    if _is_jukebox_block(blk):
+        rec = blk.get("record_item")
+        if not isinstance(rec, dict):
+            if isinstance(inv, dict) and inv.get("slots"):
+                rec = inv["slots"][0]
+            elif isinstance(blk.get("props"), dict) and blk["props"].get("record"):
+                rec_id = str(blk["props"]["record"])
+                if not rec_id.startswith("music_disc_") and ":" not in rec_id:
+                    rec_id = f"music_disc_{rec_id}"
+                rec = {"item": rec_id, "count": 1}
+        if isinstance(rec, dict) and rec.get("item"):
+            be["RecordItem"] = _serialize_bedrock_item_nbt(rec, slot_num=None)
+        if blk.get("ticks_since_song_started") is not None:
+            be["ticks_since_song_started"] = nbt_long(int(blk["ticks_since_song_started"]))
         return be
 
     items_list: List[Dict[str, Any]] = []
@@ -3642,10 +3999,20 @@ def _normalize_bedrock_be_for_extract(be_data: Dict[str, Any], blk: Dict[str, An
         if be_data.get("hasBook") or isinstance(be_data.get("book"), dict):
             total_pages = max(1, int(be_data.get("totalPages", 15)))
             te["Page"] = int(be_data.get("page", 0))
+            wbc: Dict[str, Any] = {"pages": [{"raw": f"p{i}"} for i in range(total_pages)]}
+            raw_book = be_data.get("book")
+            if isinstance(raw_book, dict) and isinstance(raw_book.get("tag"), dict):
+                if raw_book["tag"].get("title") is not None:
+                    wbc["title"] = {"raw": str(raw_book["tag"]["title"])}
+                if raw_book["tag"].get("author") is not None:
+                    wbc["author"] = str(raw_book["tag"]["author"])
             te["Book"] = {
                 "id": "minecraft:written_book",
-                "components": {"minecraft:written_book_content": {"pages": [{"raw": f"p{i}"} for i in range(total_pages)]}},
+                "components": {"minecraft:written_book_content": wbc},
             }
+    elif _is_jukebox_block(blk):
+        if "RecordItem" not in te and isinstance(be_data.get("recordItem"), dict):
+            te["RecordItem"] = be_data["recordItem"]
     return te
 
 
@@ -3698,12 +4065,38 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
     elif etype == "primed_tnt":
         comp["Fuse"] = nbt_byte(min(127, max(0, int(ent.get("fuse", 80)))))
     elif etype == "mob":
+        mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
             comp["Health"] = nbt_float(float(ent["health"]))
         if ent.get("sheared"):
             comp["Sheared"] = nbt_byte(1)
         if ent.get("baby"):
             comp["Age"] = nbt_int(-24000)
+        main_raw = ent.get("held_item")
+        if main_raw is None:
+            main_raw = ent.get("allay_held_item")
+        if main_raw is None and mob_name == "allay":
+            main_raw = ent.get("item")
+        main_st = _coerce_hand_item_dict(main_raw)
+        off_st = _coerce_hand_item_dict(ent.get("offhand_item"))
+        if main_st is not None:
+            comp["Mainhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(main_st, slot_num=None)])
+        if off_st is not None:
+            comp["Offhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(off_st, slot_num=None)])
+        mob_items = ent.get("items") or []
+        if isinstance(mob_items, list) and mob_items:
+            inv_nbt_b = [
+                _serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i)))
+                for i, st in enumerate(mob_items)
+                if isinstance(st, dict)
+            ]
+            if inv_nbt_b:
+                comp["Inventory"] = nbt_list(TAG_COMPOUND, inv_nbt_b)
+        fire_raw = ent.get("on_fire")
+        if fire_raw:
+            fire_ticks = 100 if fire_raw is True else int(fire_raw)
+            if fire_ticks > 0:
+                comp["Fire"] = nbt_short(fire_ticks)
     elif etype == "end_crystal" and "show_bottom" in ent:
         comp["ShowBottom"] = nbt_byte(1 if ent["show_bottom"] else 0)
     return comp
@@ -3798,7 +4191,9 @@ def save_mcstructure(circuit: Dict[str, Any], out_path: str | Path) -> Path:
             flat_idx = (rx * sy + ry) * sz + rz
             blk = pos_map.get((rx, ry, rz), {})
             eff_inv = inv_by_rel.get((rx, ry, rz))
-            if eff_inv is None or not eff_inv.get("slots"):
+            if _is_chiseled_bookshelf_block(blk):
+                eff_inv = _synthesize_bookshelf_inventory(blk, eff_inv)
+            elif eff_inv is None or not eff_inv.get("slots"):
                 synth = _synthesize_shorthand_inventory(blk)
                 if synth is not None:
                     eff_inv = {**(eff_inv or {}), **synth}
@@ -3971,6 +4366,344 @@ def load_mcstructure(path: str | Path) -> Dict[str, Any]:
     return out
 
 
+# --- Bidirectional Minecraft `.mcfunction` Parser (`setblock`, `fill`, `summon`, SNBT) ---
+_MCFUNC_MAX_FILL_VOLUME = 250_000
+
+
+def _mcfunc_skip_ws(line: str, idx: int) -> int:
+    n = len(line)
+    while idx < n and line[idx] in " \t":
+        idx += 1
+    return idx
+
+
+def _mcfunc_read_token(line: str, idx: int) -> Tuple[str, int]:
+    idx = _mcfunc_skip_ws(line, idx)
+    start = idx
+    n = len(line)
+    while idx < n and line[idx] not in " \t":
+        idx += 1
+    return line[start:idx], idx
+
+
+def _mcfunc_parse_coord(tok: str, as_float: bool = False) -> Tuple[Any, bool]:
+    s = tok.strip()
+    if not s:
+        raise ValueError("Empty coordinate token in .mcfunction")
+    is_rel = s[0] in ("~", "^")
+    num_str = s[1:] if is_rel else s
+    val = 0.0 if not num_str else float(num_str)
+    if as_float:
+        return val, is_rel
+    return int(math.floor(val)), is_rel
+
+
+def _mcfunc_parse_block_spec(
+    line: str, idx: int
+) -> Tuple[str, Dict[str, str], Optional[Dict[str, Any]], int]:
+    """Parse `<block_id>[prop=val,...][{snbt}]` starting at `idx`, preserving spaces inside SNBT."""
+    idx = _mcfunc_skip_ws(line, idx)
+    n = len(line)
+    start = idx
+    while idx < n and line[idx] not in " \t[{":
+        idx += 1
+    block_id = line[start:idx]
+    if not block_id:
+        raise ValueError(f"Expected block ID at pos {idx} in {line!r}")
+
+    props: Dict[str, str] = {}
+    if idx < n and line[idx] == "[":
+        close_br = line.find("]", idx + 1)
+        if close_br < 0:
+            raise ValueError(f"Unterminated blockstate '[' in {line!r}")
+        inner = line[idx + 1 : close_br]
+        for pair in inner.split(","):
+            if "=" in pair:
+                pk, pv = pair.split("=", 1)
+                props[pk.strip()] = pv.strip()
+        idx = close_br + 1
+
+    snbt_dict: Optional[Dict[str, Any]] = None
+    if idx < n and line[idx] == "{":
+        parsed_nbt, idx = parse_snbt_prefix(line, idx)
+        if isinstance(parsed_nbt, dict):
+            snbt_dict = parsed_nbt
+    return block_id, props, snbt_dict, idx
+
+
+def _mcfunc_block_matches_filter(
+    existing_blk: Optional[Dict[str, Any]],
+    filter_id: str,
+    filter_props: Dict[str, str],
+) -> bool:
+    f_short = _strip_ns(filter_id).lower()
+    if f_short in ("air", "cave_air", "void_air"):
+        return existing_blk is None
+    if existing_blk is None:
+        return False
+    state_str = to_minecraft_blockstate(existing_blk, waterlogged=bool(existing_blk.get("waterlogged")))
+    e_name, e_props = parse_blockstate_string(state_str)
+    if _strip_ns(e_name).lower() != f_short:
+        return False
+    for pk, pv in filter_props.items():
+        if e_props.get(pk) != pv:
+            return False
+    return True
+
+
+def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """Parse `.mcfunction` commands (`setblock`, `fill`, `summon` + SNBT) and return `(circuit_dict, stats)`."""
+    block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    inv_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    waterlogged_set: set = set()
+    entities: List[Dict[str, Any]] = []
+    stats = {
+        "setblock": 0,
+        "fill": 0,
+        "summon": 0,
+        "comments": 0,
+        "ignored": 0,
+        "total_commands": 0,
+    }
+
+    def _place_block(
+        pos: Tuple[int, int, int],
+        tpl: Optional[Dict[str, Any]],
+        snbt_dict: Optional[Dict[str, Any]],
+    ) -> None:
+        if tpl is None:
+            block_map.pop(pos, None)
+            inv_map.pop(pos, None)
+            waterlogged_set.discard(pos)
+            return
+        blk = dict(tpl)
+        if isinstance(blk.get("props"), dict):
+            blk["props"] = dict(blk["props"])
+        blk["pos"] = [pos[0], pos[1], pos[2]]
+        block_map[pos] = blk
+        if blk.get("waterlogged") is True:
+            waterlogged_set.add(pos)
+        else:
+            waterlogged_set.discard(pos)
+        inv_map.pop(pos, None)
+        if isinstance(snbt_dict, dict):
+            inv = _extract_inventory_from_nbt(snbt_dict, blk)
+            if inv is not None:
+                inv_map[pos] = {"pos": [pos[0], pos[1], pos[2]], **inv}
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            stats["comments"] += 1
+            continue
+        if line.startswith("/"):
+            line = line[1:].lstrip()
+            if not line:
+                continue
+
+        verb, idx = _mcfunc_read_token(line, 0)
+        verb_low = verb.lower()
+        if verb_low == "setblock":
+            stats["setblock"] += 1
+            stats["total_commands"] += 1
+            tx, idx = _mcfunc_read_token(line, idx)
+            ty, idx = _mcfunc_read_token(line, idx)
+            tz, idx = _mcfunc_read_token(line, idx)
+            x, _ = _mcfunc_parse_coord(tx, as_float=False)
+            y, _ = _mcfunc_parse_coord(ty, as_float=False)
+            z, _ = _mcfunc_parse_coord(tz, as_float=False)
+            block_id, bprops, snbt_dict, idx = _mcfunc_parse_block_spec(line, idx)
+            mode_tok, idx = _mcfunc_read_token(line, idx)
+            mode = mode_tok.lower() if mode_tok else "replace"
+            pos = (int(x), int(y), int(z))
+            if mode == "keep" and pos in block_map:
+                continue
+            tpl = from_minecraft_blockstate(block_id, bprops)
+            _place_block(pos, tpl, snbt_dict)
+
+        elif verb_low == "fill":
+            stats["fill"] += 1
+            stats["total_commands"] += 1
+            tx1, idx = _mcfunc_read_token(line, idx)
+            ty1, idx = _mcfunc_read_token(line, idx)
+            tz1, idx = _mcfunc_read_token(line, idx)
+            tx2, idx = _mcfunc_read_token(line, idx)
+            ty2, idx = _mcfunc_read_token(line, idx)
+            tz2, idx = _mcfunc_read_token(line, idx)
+            ax, _ = _mcfunc_parse_coord(tx1, as_float=False)
+            ay, _ = _mcfunc_parse_coord(ty1, as_float=False)
+            az, _ = _mcfunc_parse_coord(tz1, as_float=False)
+            bx, _ = _mcfunc_parse_coord(tx2, as_float=False)
+            by, _ = _mcfunc_parse_coord(ty2, as_float=False)
+            bz, _ = _mcfunc_parse_coord(tz2, as_float=False)
+            x0, x1 = min(int(ax), int(bx)), max(int(ax), int(bx))
+            y0, y1 = min(int(ay), int(by)), max(int(ay), int(by))
+            z0, z1 = min(int(az), int(bz)), max(int(az), int(bz))
+            vol = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+            if vol > _MCFUNC_MAX_FILL_VOLUME:
+                raise ValueError(
+                    f"fill volume {vol} exceeds safety limit of {_MCFUNC_MAX_FILL_VOLUME} blocks: {line!r}"
+                )
+            block_id, bprops, snbt_dict, idx = _mcfunc_parse_block_spec(line, idx)
+            mode_tok, idx = _mcfunc_read_token(line, idx)
+            mode = mode_tok.lower() if mode_tok else "replace"
+            filter_id: Optional[str] = None
+            filter_props: Dict[str, str] = {}
+            if mode == "replace":
+                idx_after = _mcfunc_skip_ws(line, idx)
+                if idx_after < len(line):
+                    filter_id, filter_props, _, idx = _mcfunc_parse_block_spec(line, idx_after)
+
+            tpl = from_minecraft_blockstate(block_id, bprops)
+            # Fast path for full-box air clear (e.g. header `fill ~0 ~0 ~0 ~W ~H ~L minecraft:air`)
+            if tpl is None and mode in ("replace", "destroy") and filter_id is None:
+                if block_map:
+                    to_del = [
+                        p
+                        for p in block_map.keys()
+                        if (x0 <= p[0] <= x1) and (y0 <= p[1] <= y1) and (z0 <= p[2] <= z1)
+                    ]
+                    for p in to_del:
+                        _place_block(p, None, None)
+                continue
+
+            for fy in range(y0, y1 + 1):
+                for fz in range(z0, z1 + 1):
+                    for fx in range(x0, x1 + 1):
+                        pos = (fx, fy, fz)
+                        if mode == "keep":
+                            if pos in block_map:
+                                continue
+                            _place_block(pos, tpl, snbt_dict)
+                        elif mode == "outline":
+                            is_shell = (fx in (x0, x1)) or (fy in (y0, y1)) or (fz in (z0, z1))
+                            if is_shell:
+                                _place_block(pos, tpl, snbt_dict)
+                        elif mode == "hollow":
+                            is_shell = (fx in (x0, x1)) or (fy in (y0, y1)) or (fz in (z0, z1))
+                            if is_shell:
+                                _place_block(pos, tpl, snbt_dict)
+                            else:
+                                _place_block(pos, None, None)
+                        elif mode == "replace" and filter_id is not None:
+                            if _mcfunc_block_matches_filter(block_map.get(pos), filter_id, filter_props):
+                                _place_block(pos, tpl, snbt_dict)
+                        else:
+                            _place_block(pos, tpl, snbt_dict)
+
+        elif verb_low == "summon":
+            stats["summon"] += 1
+            stats["total_commands"] += 1
+            ent_id, idx = _mcfunc_read_token(line, idx)
+            if not ent_id:
+                continue
+            idx = _mcfunc_skip_ws(line, idx)
+            ex = ey = ez = 0.0
+            ent_snbt: Dict[str, Any] = {}
+            if idx < len(line):
+                if line[idx] == "{":
+                    parsed_e, idx = parse_snbt_prefix(line, idx)
+                    if isinstance(parsed_e, dict):
+                        ent_snbt = parsed_e
+                else:
+                    tx, idx = _mcfunc_read_token(line, idx)
+                    ty, idx = _mcfunc_read_token(line, idx)
+                    tz, idx = _mcfunc_read_token(line, idx)
+                    ex_v, _ = _mcfunc_parse_coord(tx, as_float=True)
+                    ey_v, _ = _mcfunc_parse_coord(ty, as_float=True)
+                    ez_v, _ = _mcfunc_parse_coord(tz, as_float=True)
+                    ex, ey, ez = float(ex_v), float(ey_v), float(ez_v)
+                    idx = _mcfunc_skip_ws(line, idx)
+                    if idx < len(line) and line[idx] == "{":
+                        parsed_e, idx = parse_snbt_prefix(line, idx)
+                        if isinstance(parsed_e, dict):
+                            ent_snbt = parsed_e
+            ent_nbt = dict(ent_snbt)
+            ent_nbt["id"] = ent_id
+            ent_nbt["Pos"] = [ex, ey, ez]
+            parsed_ent = _parse_entity_nbt(ent_nbt)
+            if parsed_ent is not None:
+                entities.append(parsed_ent)
+        else:
+            stats["ignored"] += 1
+
+    # Normalize min-corner to (0, 0, 0)
+    if block_map:
+        min_x = min(p[0] for p in block_map)
+        min_y = min(p[1] for p in block_map)
+        min_z = min(p[2] for p in block_map)
+    elif entities:
+        min_x = math.floor(min(float(e["pos"][0]) for e in entities))
+        min_y = math.floor(min(float(e["pos"][1]) for e in entities))
+        min_z = math.floor(min(float(e["pos"][2]) for e in entities))
+    else:
+        min_x = min_y = min_z = 0
+
+    blocks: List[Dict[str, Any]] = []
+    for (x, y, z), blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+        b = dict(blk)
+        b["pos"] = [x - min_x, y - min_y, z - min_z]
+        blocks.append(b)
+    norm_invs: List[Dict[str, Any]] = []
+    for (x, y, z), inv in sorted(inv_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+        norm_invs.append({**inv, "pos": [x - min_x, y - min_y, z - min_z]})
+    norm_wl = sorted([x - min_x, y - min_y, z - min_z] for (x, y, z) in waterlogged_set)
+    norm_ents: List[Dict[str, Any]] = []
+    for ent in entities:
+        ep = ent["pos"]
+        e_copy = dict(ent)
+        e_copy["pos"] = [float(ep[0]) - min_x, float(ep[1]) - min_y, float(ep[2]) - min_z]
+        norm_ents.append(e_copy)
+
+    inputs, outputs = _auto_detect_ports(blocks)
+    out: Dict[str, Any] = {
+        "name": str(name or "mcfunction"),
+        "blocks": blocks,
+        "inputs": inputs,
+        "outputs": outputs,
+    }
+    if norm_invs:
+        out["inventories"] = norm_invs
+    if norm_wl:
+        out["waterlogged"] = norm_wl
+    if norm_ents:
+        out["entities"] = norm_ents
+    return out, stats
+
+
+def parse_mcfunction(text: str, name: str = "mcfunction") -> Dict[str, Any]:
+    """Parse Minecraft `.mcfunction` command text (`setblock`, `fill`, `summon`, SNBT) into an RSEngineMC circuit dict."""
+    circuit, _ = _parse_mcfunction_with_stats(text, name=name)
+    return circuit
+
+
+def load_mcfunction(path: str | Path) -> Dict[str, Any]:
+    """Load a `.mcfunction` file into an RSEngineMC circuit dictionary."""
+    p = Path(path)
+    return parse_mcfunction(p.read_text(encoding="utf-8"), name=p.stem)
+
+
+def _looks_like_mcfunction(raw: bytes) -> bool:
+    if not raw or raw[:2] == b"\x1f\x8b":
+        return False
+    try:
+        head = raw[:4096].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    for line in head.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("/"):
+            s = s[1:].lstrip()
+        verb = s.split(None, 1)[0].lower() if s else ""
+        if verb in ("setblock", "fill", "summon"):
+            return True
+    return False
+
+
 def _read_nbt_auto_endian(raw: bytes, prefer_little: bool = False) -> Tuple[str, Dict[str, Any], bool]:
     """Read binary NBT automatically handling big-endian Java and little-endian Bedrock `.mcstructure`."""
     order = (True, False) if prefer_little else (False, True)
@@ -3986,13 +4719,66 @@ def _read_nbt_auto_endian(raw: bytes, prefer_little: bool = False) -> Tuple[str,
 
 
 def inspect_schematic(path: str | Path) -> Dict[str, Any]:
-    """Fast header/bounds/palette/TileEntity/Entity summary for `.litematic`, `.schem`, `.schematic`, `.mcstructure`, `.nbt`, or `.json`."""
+    """Fast header/bounds/palette/TileEntity/Entity summary for `.litematic`, `.schem`, `.schematic`, `.mcstructure`, `.nbt`, `.mcfunction`, or `.json`."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Schematic file not found: {p}")
     raw = p.read_bytes()
     file_bytes = len(raw)
     ext = p.suffix.lower()
+
+    # `.mcfunction` command format
+    if ext == ".mcfunction" or (ext not in (".json", ".litematic", ".schem", ".schematic", ".mcstructure", ".nbt") and _looks_like_mcfunction(raw)):
+        data, cmd_stats = _parse_mcfunction_with_stats(raw.decode("utf-8"), name=p.stem)
+        blocks = data.get("blocks") or []
+        palette_counts: Dict[str, int] = {}
+        if blocks:
+            xs = [int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            ys = [int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            zs = [int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            min_b = [min(xs), min(ys), min(zs)] if xs else [0, 0, 0]
+            max_b = [max(xs), max(ys), max(zs)] if xs else [0, 0, 0]
+            size = [max_b[0] - min_b[0] + 1, max_b[1] - min_b[1] + 1, max_b[2] - min_b[2] + 1] if xs else [0, 0, 0]
+        else:
+            min_b, max_b, size = [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        for b in blocks:
+            bt = str(b.get("_mc_id") or (b.get("kind") if b.get("type") == "container" else b.get("type")) or "unknown")
+            palette_counts[bt] = palette_counts.get(bt, 0) + 1
+        ent_counts: Dict[str, int] = {}
+        for e in data.get("entities") or []:
+            if isinstance(e, dict):
+                ek = str(e.get("mob") if e.get("type") == "mob" else e.get("type") or "unknown")
+                ent_counts[ek] = ent_counts.get(ek, 0) + 1
+        te_count = len(data.get("inventories") or []) + sum(
+            1
+            for b in blocks
+            if b.get("sign_text") is not None
+            or b.get("record_item") is not None
+            or b.get("bees") is not None
+            or (_is_lectern_block(b) and _lectern_has_book(b))
+        )
+        return {
+            "path": str(p.resolve()),
+            "file_bytes": file_bytes,
+            "format": "mcfunction",
+            "name": str(data.get("name") or p.stem),
+            "size": size,
+            "bounds": {"min": min_b, "max": max_b},
+            "volume": size[0] * size[1] * size[2],
+            "block_count": len(blocks),
+            "palette_size": len(palette_counts),
+            "palette": dict(sorted(palette_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:64]),
+            "tile_entity_count": te_count,
+            "tile_entities": {},
+            "entity_count": len(data.get("entities") or []),
+            "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "waterlogged_count": len(data.get("waterlogged") or []),
+            "commands": cmd_stats,
+            "ports": {
+                "inputs": [pt.get("name") for pt in (data.get("inputs") or []) if isinstance(pt, dict)],
+                "outputs": [pt.get("name") for pt in (data.get("outputs") or []) if isinstance(pt, dict)],
+            },
+        }
 
     # JSON format
     if ext == ".json" or raw.lstrip().startswith(b"{"):
@@ -4356,7 +5142,7 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
 
 
 def load_any_schematic(path: str | Path) -> Dict[str, Any]:
-    """Auto-detect and load `.litematic`, `.schem`, `.schematic` (legacy 1.12), `.mcstructure` (Bedrock), `.nbt`, or `.json` circuit files."""
+    """Auto-detect and load `.litematic`, `.schem`, `.schematic` (legacy 1.12), `.mcstructure` (Bedrock), `.nbt`, `.mcfunction`, or `.json` circuit files."""
     p = Path(path)
     ext = p.suffix.lower()
     if ext == ".litematic":
@@ -4370,12 +5156,16 @@ def load_any_schematic(path: str | Path) -> Dict[str, Any]:
         return load_schem(p)
     if ext == ".nbt":
         return load_structure_nbt(p)
+    if ext == ".mcfunction":
+        return load_mcfunction(p)
     if ext == ".json":
         return json.loads(p.read_text(encoding="utf-8"))
-    # Fallback sniff: JSON vs big-endian NBT vs little-endian Bedrock NBT
+    # Fallback sniff: JSON vs .mcfunction vs big-endian NBT vs little-endian Bedrock NBT
     raw = p.read_bytes()
     if raw.lstrip().startswith(b"{"):
         return json.loads(raw.decode("utf-8"))
+    if _looks_like_mcfunction(raw):
+        return parse_mcfunction(raw.decode("utf-8"), name=p.stem)
     _, root, _is_le = _read_nbt_auto_endian(raw, prefer_little=False)
     if "structure" in root and isinstance(root["structure"], dict):
         return load_mcstructure(p)

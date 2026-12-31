@@ -261,6 +261,44 @@ impl RpcState {
                 o.insert("closed", Json::Bool(true));
                 Ok(o)
             })(),
+            "timeline_strike_lightning" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.sim.strike_lightning(pos);
+                Ok(timeline_state_to_json(tl))
+            })(),
+            "timeline_give_allay_item" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let item = params.get("item").and_then(Json::as_str);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let ok = tl.sim.give_allay_item(eid, item);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(ok));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_detonate_creeper" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let ok = tl.sim.detonate_creeper(eid);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(ok));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_redstone_ore" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let ok = tl.sim.interact_redstone_ore(pos);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(ok));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
 
             // === Compiled Redstone JIT Engine ===
             "jit_compile" => (|| -> Result<Json, String> {
@@ -685,6 +723,7 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             final_circuit.waterlogged = sim.waterlogged.clone();
             final_circuit.inventories = sim.inventories.clone();
             final_circuit.entities = sim.entities.clone();
+            final_circuit.entity_meta = sim.entity_meta.iter().map(|(&k, v)| (k, v.clone())).collect();
 
             let mut o = Json::obj();
             o.insert("gt", Json::Num(sim.gt as f64));
@@ -702,7 +741,12 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             o.insert("trace", Json::Arr(trace));
             o.insert(
                 "entities",
-                Json::Arr(sim.entities.iter().map(entity_to_json).collect()),
+                Json::Arr(
+                    sim.entities
+                        .iter()
+                        .map(|e| entity_to_json_with_meta(e, sim.entity_meta.get(&e.id)))
+                        .collect(),
+                ),
             );
             o.insert(
                 "explosions",
@@ -1275,7 +1319,13 @@ fn timeline_delta_to_json(
     );
     o.insert(
         "entities",
-        Json::Arr(tl.sim.entities.iter().map(entity_to_json).collect()),
+        Json::Arr(
+            tl.sim
+                .entities
+                .iter()
+                .map(|e| entity_to_json_with_meta(e, tl.sim.entity_meta.get(&e.id)))
+                .collect(),
+        ),
     );
     let invs: Vec<Json> = tl
         .sim
@@ -1774,7 +1824,13 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("blocks", Json::Arr(blocks));
     o.insert(
         "entities",
-        Json::Arr(tl.sim.entities.iter().map(entity_to_json).collect()),
+        Json::Arr(
+            tl.sim
+                .entities
+                .iter()
+                .map(|e| entity_to_json_with_meta(e, tl.sim.entity_meta.get(&e.id)))
+                .collect(),
+        ),
     );
     let invs: Vec<Json> = tl
         .sim
@@ -2250,7 +2306,15 @@ fn frame_to_json(gt: u64, sim: &Simulator) -> Json {
     }
     o.insert("blocks", Json::Arr(blocks));
     if !sim.entities.is_empty() {
-        o.insert("entities", Json::Arr(sim.entities.iter().map(entity_to_json).collect()));
+        o.insert(
+            "entities",
+            Json::Arr(
+                sim.entities
+                    .iter()
+                    .map(|e| entity_to_json_with_meta(e, sim.entity_meta.get(&e.id)))
+                    .collect(),
+            ),
+        );
     }
     o
 }

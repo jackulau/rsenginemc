@@ -63,6 +63,7 @@ DIRECT_MC_BLOCKS = {
     "amethyst_block", "hay_block", "bedrock", "crying_obsidian",
     "ice", "packed_ice", "blue_ice", "soul_sand", "magma_block",
     "sea_lantern", "tinted_glass", "sand", "red_sand", "gravel", "anvil", "tnt",
+    "sponge", "wet_sponge",
 }
 
 
@@ -145,6 +146,31 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         return WOOL_COLORS[col % len(WOOL_COLORS)]
     if t in DIRECT_MC_BLOCKS or t.endswith("_wool") or t.endswith("_concrete") or t.endswith("_concrete_powder"):
         return _merge_mc_state(t, {}, extra_props=extra_props, waterlogged=is_wl, allow_waterlogged=False)
+    if t in ("redstone_ore", "deepslate_redstone_ore"):
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
+        if "lit" in blk:
+            lit_v = "true" if (blk["lit"] is True or str(blk["lit"]).lower() == "true") else "false"
+        elif extra_props and "lit" in extra_props:
+            lit_v = "true" if str(extra_props["lit"]).lower() == "true" else "false"
+        else:
+            lit_v = "false"
+        return _merge_mc_state(mc_id, {"lit": lit_v}, extra_props=extra_props, waterlogged=False, allow_waterlogged=False)
+    if t == "lightning_rod" or t.endswith("_lightning_rod"):
+        mc_id = _clean_mc_id(_get_mc_id(blk), t)
+        facing = str(blk.get("facing") or (extra_props or {}).get("facing") or "up").lower()
+        if "powered" in blk:
+            pw_v = "true" if (blk["powered"] is True or str(blk["powered"]).lower() == "true") else "false"
+        elif extra_props and "powered" in extra_props:
+            pw_v = "true" if str(extra_props["powered"]).lower() == "true" else "false"
+        else:
+            pw_v = "false"
+        return _merge_mc_state(
+            mc_id,
+            {"facing": facing, "powered": pw_v},
+            extra_props=extra_props,
+            waterlogged=is_wl,
+            allow_waterlogged=True,
+        )
     if t in ("water", "lava"):
         return f"minecraft:{t}[level={int(blk.get('level', 0))}]"
     if t == "bubble_column":
@@ -314,7 +340,12 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         raw_mc = _get_mc_id(blk)
         if ck == "lectern":
             sig = int(blk.get("signal", 0))
-            has_book = "true" if sig > 0 else str((extra_props or {}).get("has_book", "false"))
+            has_pages = blk.get("pages") is not None or blk.get("page") is not None
+            has_book = (
+                "true"
+                if (sig > 0 or has_pages or str((extra_props or {}).get("has_book", "")).lower() == "true")
+                else "false"
+            )
             p_map = {
                 "facing": str((extra_props or {}).get("facing", blk.get("facing", "north"))),
                 "has_book": has_book,
@@ -490,28 +521,286 @@ def _nbt_to_snbt(val: Any) -> str:
     return json.dumps(str(val))
 
 
+_SNBT_INT_RE = re.compile(r"^[+-]?\d+(?:[bBsSlLiI])?$")
+_SNBT_FLOAT_RE = re.compile(
+    r"^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)[fFdD]?$|^[+-]?\d+[fFdD]$"
+)
+_SNBT_ARRAY_PREFIX_RE = re.compile(r"^([BILbil])\s*;")
+
+
+class _SnbtParser:
+    """Pure-Python recursive-descent parser for Minecraft Java SNBT (1.13..1.21.5+)."""
+
+    __slots__ = ("text", "pos", "n")
+
+    def __init__(self, text: str, pos: int = 0) -> None:
+        self.text = text
+        self.pos = pos
+        self.n = len(text)
+
+    def _skip_ws(self) -> None:
+        t = self.text
+        p = self.pos
+        n = self.n
+        while p < n and t[p] in " \t\r\n":
+            p += 1
+        self.pos = p
+
+    def _peek(self) -> str:
+        return self.text[self.pos] if self.pos < self.n else ""
+
+    def parse_value(self) -> Any:
+        self._skip_ws()
+        if self.pos >= self.n:
+            raise ValueError(f"Unexpected end of SNBT input at pos {self.pos}")
+        ch = self.text[self.pos]
+        if ch == "{":
+            return self._parse_compound()
+        if ch == "[":
+            return self._parse_list_or_array()
+        if ch in ('"', "'"):
+            return self._parse_quoted_string()
+        return self._parse_unquoted_scalar()
+
+    def _parse_compound(self) -> Dict[str, Any]:
+        assert self.text[self.pos] == "{"
+        self.pos += 1
+        out: Dict[str, Any] = {}
+        self._skip_ws()
+        if self._peek() == "}":
+            self.pos += 1
+            return out
+        while self.pos < self.n:
+            self._skip_ws()
+            if self._peek() == "}":
+                self.pos += 1
+                return out
+            key = self._parse_key()
+            self._skip_ws()
+            if self._peek() != ":":
+                raise ValueError(f"Expected ':' after SNBT key {key!r} at pos {self.pos}")
+            self.pos += 1
+            val = self.parse_value()
+            out[key] = val
+            self._skip_ws()
+            nxt = self._peek()
+            if nxt == ",":
+                self.pos += 1
+                self._skip_ws()
+                if self._peek() == "}":
+                    self.pos += 1
+                    return out
+            elif nxt == "}":
+                self.pos += 1
+                return out
+            else:
+                raise ValueError(f"Expected ',' or '}}' in SNBT compound at pos {self.pos}, got {nxt!r}")
+        raise ValueError("Unterminated SNBT compound (missing '}')")
+
+    def _parse_key(self) -> str:
+        self._skip_ws()
+        ch = self._peek()
+        if ch in ('"', "'"):
+            return self._parse_quoted_string()
+        start = self.pos
+        t = self.text
+        n = self.n
+        while self.pos < n and t[self.pos] not in " \t\r\n:,{}[]":
+            self.pos += 1
+        if self.pos == start:
+            raise ValueError(f"Empty SNBT compound key at pos {self.pos}")
+        return t[start : self.pos]
+
+    def _parse_list_or_array(self) -> List[Any]:
+        assert self.text[self.pos] == "["
+        self.pos += 1
+        self._skip_ws()
+        if self._peek() == "]":
+            self.pos += 1
+            return []
+        # Check typed arrays: [B; ...], [I; ...], [L; ...]
+        m = _SNBT_ARRAY_PREFIX_RE.match(self.text[self.pos : self.pos + 8])
+        if m:
+            self.pos += m.end()
+            self._skip_ws()
+            if self._peek() == "]":
+                self.pos += 1
+                return []
+        items: List[Any] = []
+        while self.pos < self.n:
+            self._skip_ws()
+            if self._peek() == "]":
+                self.pos += 1
+                return items
+            items.append(self.parse_value())
+            self._skip_ws()
+            nxt = self._peek()
+            if nxt == ",":
+                self.pos += 1
+                self._skip_ws()
+                if self._peek() == "]":
+                    self.pos += 1
+                    return items
+            elif nxt == "]":
+                self.pos += 1
+                return items
+            else:
+                raise ValueError(f"Expected ',' or ']' in SNBT list at pos {self.pos}, got {nxt!r}")
+        raise ValueError("Unterminated SNBT list (missing ']')")
+
+    def _parse_quoted_string(self) -> str:
+        quote = self.text[self.pos]
+        self.pos += 1
+        chars: List[str] = []
+        t = self.text
+        n = self.n
+        while self.pos < n:
+            ch = t[self.pos]
+            self.pos += 1
+            if ch == quote:
+                return "".join(chars)
+            if ch == "\\":
+                if self.pos >= n:
+                    raise ValueError("Unterminated escape sequence in SNBT string")
+                esc = t[self.pos]
+                self.pos += 1
+                if esc == "n":
+                    chars.append("\n")
+                elif esc == "r":
+                    chars.append("\r")
+                elif esc == "t":
+                    chars.append("\t")
+                elif esc == "b":
+                    chars.append("\b")
+                elif esc == "f":
+                    chars.append("\f")
+                elif esc in ('"', "'", "\\", "/"):
+                    chars.append(esc)
+                elif esc == "u" and self.pos + 4 <= n:
+                    hex_str = t[self.pos : self.pos + 4]
+                    try:
+                        chars.append(chr(int(hex_str, 16)))
+                        self.pos += 4
+                    except ValueError:
+                        chars.append("u")
+                else:
+                    chars.append(esc)
+            else:
+                chars.append(ch)
+        raise ValueError(f"Unterminated SNBT string (missing {quote!r})")
+
+    def _parse_unquoted_scalar(self) -> Any:
+        start = self.pos
+        t = self.text
+        n = self.n
+        while self.pos < n and t[self.pos] not in " \t\r\n,{}[]":
+            self.pos += 1
+        tok = t[start : self.pos]
+        if not tok:
+            raise ValueError(f"Unexpected token {self._peek()!r} in SNBT at pos {self.pos}")
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if _SNBT_INT_RE.match(tok):
+            raw_num = tok[:-1] if tok[-1] in "bBsSlLiI" else tok
+            return int(raw_num)
+        if _SNBT_FLOAT_RE.match(tok):
+            raw_flt = tok[:-1] if tok[-1] in "fFdD" else tok
+            return float(raw_flt)
+        return tok
+
+
+def parse_snbt_prefix(text: str, pos: int = 0) -> Tuple[Any, int]:
+    """Parse one SNBT value starting at `pos` in `text`, returning `(value, end_pos)`."""
+    parser = _SnbtParser(text, pos=pos)
+    val = parser.parse_value()
+    return val, parser.pos
+
+
+def parse_snbt(text: str) -> Any:
+    """Parse a Minecraft Java SNBT string into Python dict/list/int/float/bool/str values.
+
+    Supports compounds `{k: v}`, lists `[...]`, typed arrays `[B; ...]`, `[I; ...]`, `[L; ...]`,
+    typed numeric scalars (`12b`, `3s`, `42`, `100L`, `1.5f`, `2.5d`), booleans (`true`/`false`),
+    single/double-quoted strings with escapes, unquoted strings, and nested NBT components.
+    """
+    if not isinstance(text, str):
+        raise TypeError(f"parse_snbt expects str, got {type(text).__name__}")
+    parser = _SnbtParser(text, pos=0)
+    val = parser.parse_value()
+    parser._skip_ws()
+    if parser.pos != parser.n:
+        raise ValueError(
+            f"Unexpected trailing SNBT content at pos {parser.pos}: {text[parser.pos : parser.pos + 24]!r}"
+        )
+    return val
+
+
+def _greedy_fill_boxes(
+    state_grid: Dict[Tuple[int, int, int], str],
+) -> List[Tuple[Tuple[int, int, int], Tuple[int, int, int], str]]:
+    """Greedy 3D box-merging (1D/2D/3D RLE) of identical NBT-free structural blocks into minimal fill/setblock regions."""
+    consumed: set = set()
+    boxes: List[Tuple[Tuple[int, int, int], Tuple[int, int, int], str]] = []
+    for pos in sorted(state_grid.keys(), key=lambda p: (p[1], p[2], p[0])):
+        if pos in consumed:
+            continue
+        x0, y0, z0 = pos
+        st = state_grid[pos]
+        # 1. Expand along +X
+        x1 = x0
+        while (x1 + 1, y0, z0) not in consumed and state_grid.get((x1 + 1, y0, z0)) == st:
+            x1 += 1
+        # 2. Expand along +Z
+        z1 = z0
+        while all(
+            (x, y0, z1 + 1) not in consumed and state_grid.get((x, y0, z1 + 1)) == st
+            for x in range(x0, x1 + 1)
+        ):
+            z1 += 1
+        # 3. Expand along +Y
+        y1 = y0
+        while all(
+            (x, y1 + 1, z) not in consumed and state_grid.get((x, y1 + 1, z)) == st
+            for z in range(z0, z1 + 1)
+            for x in range(x0, x1 + 1)
+        ):
+            y1 += 1
+        for y in range(y0, y1 + 1):
+            for z in range(z0, z1 + 1):
+                for x in range(x0, x1 + 1):
+                    consumed.add((x, y, z))
+        boxes.append(((x0, y0, z0), (x1, y1, z1), st))
+    return boxes
+
+
 def export_mcfunction(
     circuit: Dict[str, Any],
     origin: Tuple[int, int, int] = (0, 0, 0),
     include_nbt: bool = False,
+    compress_fill: bool = False,
 ) -> str:
     """Export circuit as Minecraft Java 1.21.4 .mcfunction commands (structural blocks placed first!).
 
     When `include_nbt=True`, appends BlockEntity SNBT (`{Items:[...]}`, Lectern `Book`/`Page`,
-    Crafter `disabled_slots`) to `setblock` commands and emits `summon` commands for entities.
+    Crafter `disabled_slots`, signs, jukeboxes, bookshelves) to `setblock` commands and emits
+    `summon` commands for entities.
+    When `compress_fill=True`, merges identical NBT-free structural blocks in pass 1 into greedy
+    1D/3D `fill` regions to dramatically reduce command count on large builds.
     """
     blocks = circuit.get("blocks", [])
     if not blocks:
         return f"# RedstoneForge empty circuit '{circuit.get('name', 'unnamed')}'\n"
 
-    xs = [b["pos"][0] for b in blocks]
-    ys = [b["pos"][1] for b in blocks]
-    zs = [b["pos"][2] for b in blocks]
+    xs = [int(b["pos"][0]) for b in blocks]
+    ys = [int(b["pos"][1]) for b in blocks]
+    zs = [int(b["pos"][2]) for b in blocks]
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
     min_z, max_z = min(zs), max(zs)
 
-    ox, oy, oz = origin
+    ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
     lines = [
         f"# RedstoneForge export: {circuit.get('name', 'unnamed')}",
         f"# Size: {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} ({len(blocks)} blocks)",
@@ -528,6 +817,13 @@ def export_mcfunction(
         for p in (circuit.get("waterlogged") or [])
         if p and len(p) >= 3
     }
+    for b in blocks:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            if b.get("waterlogged") is True or (
+                isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl_set.add((int(bp[0]), int(bp[1]), int(bp[2])))
 
     be_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     inv_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
@@ -548,25 +844,52 @@ def export_mcfunction(
         for rel_pos, te_comp in _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z):
             be_by_rel[rel_pos] = te_comp
 
-    for grp in (pass1, pass2):
-        for b in sorted(grp, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
-            x, y, z = b["pos"]
-            rx_rel, ry_rel, rz_rel = int(x) - min_x, int(y) - min_y, int(z) - min_z
-            rx = ox + rx_rel
-            ry = oy + ry_rel
-            rz = oz + rz_rel
-            eff_b = _sync_blockstate_for_export(b, inv_by_rel.get((rx_rel, ry_rel, rz_rel)))
-            state = to_minecraft_blockstate(eff_b, waterlogged=((int(x), int(y), int(z)) in wl_set))
-            snbt_suffix = ""
-            if include_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
-                te_body = {
-                    k: v
-                    for k, v in be_by_rel[(rx_rel, ry_rel, rz_rel)].items()
-                    if k not in ("id", "Id", "x", "y", "z", "Pos")
-                }
-                if te_body:
-                    snbt_suffix = _nbt_to_snbt(te_body)
-            lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}{snbt_suffix}")
+    def _emit_setblock(b: Dict[str, Any]) -> None:
+        x, y, z = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
+        rx_rel, ry_rel, rz_rel = x - min_x, y - min_y, z - min_z
+        rx, ry, rz = ox + rx_rel, oy + ry_rel, oz + rz_rel
+        eff_b = _sync_blockstate_for_export(b, inv_by_rel.get((rx_rel, ry_rel, rz_rel)))
+        state = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
+        snbt_suffix = ""
+        if include_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
+            te_body = {
+                k: v
+                for k, v in be_by_rel[(rx_rel, ry_rel, rz_rel)].items()
+                if k not in ("id", "Id", "x", "y", "z", "Pos")
+            }
+            if te_body:
+                snbt_suffix = _nbt_to_snbt(te_body)
+        lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}{snbt_suffix}")
+
+    if compress_fill:
+        mergeable: Dict[Tuple[int, int, int], str] = {}
+        nbt_pass1: List[Dict[str, Any]] = []
+        for b in sorted(pass1, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
+            x, y, z = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
+            rel = (x - min_x, y - min_y, z - min_z)
+            has_nbt = include_nbt and rel in be_by_rel and any(
+                k not in ("id", "Id", "x", "y", "z", "Pos") for k in be_by_rel[rel]
+            )
+            if has_nbt:
+                nbt_pass1.append(b)
+            else:
+                eff_b = _sync_blockstate_for_export(b, inv_by_rel.get(rel))
+                mergeable[rel] = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
+        for (x0, y0, z0), (x1, y1, z1), st in _greedy_fill_boxes(mergeable):
+            if x0 == x1 and y0 == y1 and z0 == z1:
+                lines.append(f"setblock ~{ox + x0} ~{oy + y0} ~{oz + z0} {st}")
+            else:
+                lines.append(
+                    f"fill ~{ox + x0} ~{oy + y0} ~{oz + z0} ~{ox + x1} ~{oy + y1} ~{oz + z1} {st}"
+                )
+        for b in nbt_pass1:
+            _emit_setblock(b)
+        for b in sorted(pass2, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
+            _emit_setblock(b)
+    else:
+        for grp in (pass1, pass2):
+            for b in sorted(grp, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
+                _emit_setblock(b)
 
     if include_nbt and circuit.get("entities"):
         from .schematics import NbtTag, _serialize_entity_nbt
@@ -628,6 +951,7 @@ def export_sponge_schem(
     circuit: Dict[str, Any],
     out_path: str | Path,
     version: int = 2,
+    we_offset: Optional[Tuple[int, int, int]] = None,
 ) -> Path:
     """Write a valid Sponge Schematic v2 or v3 (.schem) gzipped NBT file (Minecraft Java 1.21.4, DataVersion 4189).
 
@@ -681,6 +1005,11 @@ def export_sponge_schem(
         for p in (circuit.get("waterlogged") or [])
         if p and len(p) >= 3
     }
+    for rel, blk in pos_map.items():
+        if blk.get("waterlogged") is True or (
+            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+        ):
+            wl_rel.add(rel)
 
     palette: Dict[str, int] = {"minecraft:air": 0}
     block_data = bytearray()
@@ -742,6 +1071,14 @@ def export_sponge_schem(
         "Author": nbt_str("RSEngineMC"),
     }
 
+    if we_offset is not None:
+        schem_offset = [int(we_offset[0]), int(we_offset[1]), int(we_offset[2])]
+    elif isinstance(circuit.get("we_offset"), (list, tuple)) and len(circuit["we_offset"]) >= 3:
+        raw_off = circuit["we_offset"]
+        schem_offset = [int(raw_off[0]), int(raw_off[1]), int(raw_off[2])]
+    else:
+        schem_offset = [0, 0, 0]
+
     if ver == 2:
         root_v2: Dict[str, Any] = {
             "Version": nbt_int(2),
@@ -749,7 +1086,7 @@ def export_sponge_schem(
             "Width": nbt_short(width),
             "Height": nbt_short(height),
             "Length": nbt_short(length),
-            "Offset": nbt_int_array([min_x, min_y, min_z]),
+            "Offset": nbt_int_array(schem_offset),
             "PaletteMax": nbt_int(len(palette)),
             "Palette": palette_nbt,
             "BlockData": nbt_byte_array(bytes(block_data)),
@@ -765,7 +1102,7 @@ def export_sponge_schem(
             "Width": nbt_short(width),
             "Height": nbt_short(height),
             "Length": nbt_short(length),
-            "Offset": nbt_int_array([min_x, min_y, min_z]),
+            "Offset": nbt_int_array(schem_offset),
             "Blocks": {
                 "Palette": palette_nbt,
                 "Data": nbt_byte_array(bytes(block_data)),

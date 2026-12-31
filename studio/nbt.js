@@ -1249,6 +1249,16 @@ function entityToNbtData(ent, minX, minY, minZ) {
     if (ent.sheared) data.Sheared = tByte(1);
     if (ent.baby) data.Age = tInt(-24000);
     if ((ent.on_fire | 0) > 0) data.Fire = tShort(ent.on_fire | 0);
+    if (ent.charged) data.powered = tByte(1);
+    if (ent.mooshroom_brown) data.Type = tStr('brown');
+    const held = ent.held_item || ent.allay_held_item || ent.hand_item || '';
+    if (held) {
+      const heldId = String(held).includes(':') ? String(held) : `minecraft:${held}`;
+      data.HandItems = tList(TAG_COMPOUND, [{ id: tStr(heldId), count: tInt(1) }, {}]);
+    }
+    if (ent.inventory?.slots?.length) {
+      data.Inventory = tList(TAG_COMPOUND, buildItemsNbtList(ent.inventory.slots));
+    }
   } else if (et === 'item') {
     mcId = 'minecraft:item';
     const nm = String(ent.item || 'stone');
@@ -1374,6 +1384,20 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0) {
     if (Number(nbt.Sheared || 0) !== 0) ent.sheared = true;
     if (Number(nbt.Age || 0) < 0) ent.baby = true;
     if (Number(nbt.Fire || 0) > 0) ent.on_fire = Number(nbt.Fire);
+    if (Number(nbt.powered || 0) !== 0) ent.charged = true;
+    if (String(nbt.Type || '').toLowerCase() === 'brown') ent.mooshroom_brown = true;
+    if (Array.isArray(nbt.HandItems)) {
+      const hand0 = nbt.HandItems.find((it) => it && typeof it === 'object' && it.id);
+      if (hand0 && hand0.id) ent.held_item = stripNs(String(hand0.id));
+    }
+    if (Array.isArray(nbt.Inventory) && nbt.Inventory.length) {
+      const inv = extractInventory({ Items: nbt.Inventory }, { type: 'hopper' });
+      if (inv) ent.inventory = inv;
+      if (!ent.held_item) {
+        const inv0 = nbt.Inventory.find((it) => it && typeof it === 'object' && it.id);
+        if (inv0 && inv0.id) ent.held_item = stripNs(String(inv0.id));
+      }
+    }
     return ent;
   }
   return null;

@@ -2278,7 +2278,6 @@ pub fn optimize_circuit(
         for local_step in 0..steps_per_restart {
             let step_num = restart * steps_per_restart + local_step + 1;
             let progress = local_step as f64 / steps_per_restart as f64;
-            let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
 
             undo.clear();
             let op = mutate_circuit_inplace(
@@ -2371,10 +2370,16 @@ pub fn optimize_circuit(
                 }
                 SearchStrategy::SimulatedAnnealing => {
                     if cur_eval.verified && !cand_eval.verified {
-                        progress < 0.3 && r_rng.chance((-5.0 / temp.max(1.0)).exp() * 0.05)
+                        if progress < 0.3 {
+                            let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
+                            r_rng.chance((-5.0 / temp.max(1.0)).exp() * 0.05)
+                        } else {
+                            false
+                        }
                     } else if delta >= 0.0 {
                         true
                     } else {
+                        let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
                         r_rng.chance((delta / temp.max(1e-6)).exp())
                     }
                 }
@@ -2384,6 +2389,7 @@ pub fn optimize_circuit(
                     } else if delta >= 0.0 {
                         true
                     } else {
+                        let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
                         r_rng.chance((delta / temp.max(1e-6)).exp())
                     }
                 }

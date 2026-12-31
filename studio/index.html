@@ -198,6 +198,7 @@
       <button data-export="nbt"><span>Vanilla Structure</span><code>.nbt</code></button>
       <button data-export="mcstructure"><span>Bedrock Structure</span><code>.mcstructure</code></button>
       <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
+      <button data-export="blueprint_png"><span>6-Angle Blueprint</span><code>.png</code></button>
       <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
     </div>
 
@@ -246,6 +247,8 @@
     </button>
     <div id="mobileMoreMenu" class="menu" popover aria-label="More options">
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
+      <button data-mobile="finder"><span>Find (Ctrl+F)</span><code>Ctrl+F</code></button>
+      <button data-mobile="breakpoints"><span>Breakpoints</span><code>Break</code></button>
       <button data-mobile="undo"><span>Undo block edit</span><code>Ctrl+Z</code></button>
       <button data-mobile="redo"><span>Redo block edit</span><code>Ctrl+Y</code></button>
       <button data-mobile="select"><span>Region select</span><code>S</code></button>
@@ -257,6 +260,7 @@
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
       <button data-mobile="export-mcstructure"><span>Export .mcstructure</span><code>Bedrock</code></button>
+      <button data-mobile="export-blueprint"><span>6-Angle Blueprint (.png)</span><code>PNG</code></button>
       <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
       <button data-mobile="share"><span>Copy share link</span><code>URL</code></button>
       <button data-mobile="version-cycle"><span>Switch MC version</span><code id="mobileVersionLabel">1.21.4</code></button>
@@ -458,6 +462,7 @@
 
       <button id="btnForkBranch" class="ghost" hidden aria-label="Fork timeline branch" title="Fork a new Git-style timeline branch from the current tick"><svg class="i"><use href="#i-branch" /></svg><span class="lbl">Fork</span></button>
       <button id="btnClearCausal" class="ghost" aria-label="Clear traces" title="Clear trace lines from the viewport"><svg class="i"><use href="#i-x" /></svg><span class="lbl">Clear traces</span></button>
+      <button id="btnBreakpoints" class="ghost" aria-pressed="false" aria-label="Conditional breakpoints" title="Conditional simulation breakpoints (pause on port, block, or container condition)"><svg class="i"><use href="#i-record" /></svg><span class="lbl">Break</span><span id="bpBadge" class="bp-badge mono" hidden>0</span></button>
       <button id="btnWaveform" class="ghost" aria-pressed="false" aria-label="Logic Analyzer waveform" title="Toggle Logic Analyzer waveform (G)"><svg class="i"><use href="#i-wave" /></svg><span class="lbl">Wave</span></button>
     </div>
 
@@ -547,6 +552,61 @@
           <button id="btnInvAutoFill" class="sm primary" title="Fill container with exact Mojang item count for target comparator signal strength">Auto-fill SS</button>
         </div>
       </section>
+
+      <details class="card bp-card" id="breakpointsCard">
+        <summary class="card-title bp-summary">
+          <h2>Breakpoints</h2>
+          <div class="row compact">
+            <span id="bpCountMeta" class="meta mono">0 armed</span>
+            <button type="button" id="btnClearBreakpoints" class="sm" title="Clear all breakpoints" hidden>Clear</button>
+          </div>
+        </summary>
+        <div class="bp-body">
+          <div id="bpHitBanner" class="bp-hit-banner" hidden role="status" aria-live="polite">
+            <div class="bp-hit-head">
+              <strong id="bpHitTitle" class="mono">Breakpoint hit</strong>
+              <button type="button" id="btnBpDismiss" class="ghost icon-only sm" aria-label="Dismiss breakpoint banner"><svg class="i i-sm"><use href="#i-x" /></svg></button>
+            </div>
+            <div id="bpHitDetail" class="bp-hit-detail mono"></div>
+            <div id="bpHitPhase" class="bp-hit-phase mono"></div>
+            <div class="row compact bp-hit-actions">
+              <button type="button" id="btnBpTraceCause" class="sm primary">Trace Cause</button>
+              <button type="button" id="btnBpViewSubticks" class="sm">View Sub-ticks</button>
+            </div>
+          </div>
+          <div class="bp-form">
+            <div class="row compact">
+              <select id="bpTypeSelect" class="grow" aria-label="Breakpoint condition type">
+                <option value="port">Output port</option>
+                <option value="block">Block changes</option>
+                <option value="container">Container items</option>
+              </select>
+              <button type="button" id="btnBpPickSelected" class="sm" hidden title="Use currently selected block coordinate">Pick selected</button>
+            </div>
+            <div class="row compact" id="bpPortRow">
+              <select id="bpPortSelect" class="mono grow" aria-label="Output port"></select>
+              <select id="bpPortOp" class="mono bp-op" aria-label="Comparison operator">
+                <option value="==">==</option>
+                <option value="!=">!=</option>
+                <option value=">=">&gt;=</option>
+                <option value="<=">&lt;=</option>
+              </select>
+              <input type="number" id="bpPortVal" class="num mono" value="1" min="0" max="15" aria-label="Target signal value" />
+            </div>
+            <div class="row compact" id="bpPosRow" hidden>
+              <input type="text" id="bpPosInput" class="mono grow" placeholder="x,y,z" spellcheck="false" autocomplete="off" aria-label="Target block coordinate" />
+              <select id="bpContOp" class="mono bp-op" hidden aria-label="Container comparison operator">
+                <option value=">=">&gt;=</option>
+                <option value="==">==</option>
+                <option value="<=">&lt;=</option>
+              </select>
+              <input type="number" id="bpContVal" class="num mono" value="1" min="0" max="3456" hidden aria-label="Target item count" />
+            </div>
+            <button type="button" id="btnAddBreakpoint" class="sm primary">Add &amp; Arm Breakpoint</button>
+          </div>
+          <div id="bpList" class="bp-list"><p class="hint">Arm a condition to step 1 GT at a time and pause on the exact tick it triggers.</p></div>
+        </div>
+      </details>
 
       <section class="card">
         <div class="card-title"><h2>Spawn entity / item</h2></div>
@@ -844,6 +904,7 @@
         </div>
         <button id="btnToggleSpawnProofBefore" class="sm" hidden title="Toggle before and after auto spawn-proofing">Show before</button>
         <div id="worldLogicSummary"><p class="hint">Analyze light levels, mob-spawning cells, daylight sensors, and fluid generators, or auto spawn-proof dark areas.</p></div>
+        <div id="worldBeaconConduitCard" class="wl-bc-card hidden" hidden></div>
       </section>
 
       <section class="card">
@@ -1078,6 +1139,7 @@
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
       <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
       <div class="sc-row"><span id="scTemplatesRow">Browse all templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span>Find blocks, ports &amp; entities (Next / Prev)</span><span><kbd>Ctrl+F</kbd> <kbd>F3</kbd></span></div>
       <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
@@ -1096,6 +1158,37 @@
       <div class="sc-row"><span>Pick block from viewport</span><span><kbd>Middle Click</kbd> <kbd>Alt+Click</kbd> <kbd>C</kbd></span></div>
       <div class="sc-row"><span>Mobile: Orbit / Pinch zoom &amp; pan / Long-press Pick</span><span><kbd>1 / 2 Fingers</kbd> <kbd>Hold 450ms</kbd></span></div>
     </div>
+  </div>
+</dialog>
+
+<!-- INTERACTIVE BLOCK / PORT / ENTITY FINDER MODAL (Ctrl+F) -->
+<dialog id="finderModal" class="modal" aria-label="Find blocks, ports, and entities">
+  <div class="modal-head">
+    <div class="modal-title-wrap">
+      <h2>Find in circuit</h2>
+      <span id="finderCount" class="meta mono">0 / 0</span>
+    </div>
+    <button id="btnCloseFinder" class="ghost icon-only" aria-label="Close finder"><svg class="i"><use href="#i-x" /></svg></button>
+  </div>
+  <div class="modal-body finder-body">
+    <div class="row compact">
+      <div class="bb-search-wrap grow">
+        <svg class="i i-sm"><use href="#i-search" /></svg>
+        <input type="text" id="finderInput" class="bb-search" placeholder="Search blocks, ports, entities, or x,y,z..." spellcheck="false" autocomplete="off" aria-label="Search blocks, ports, and entities" />
+      </div>
+      <button type="button" id="btnFinderPrev" class="sm" title="Previous match (Shift+F3)">Prev</button>
+      <button type="button" id="btnFinderNext" class="sm" title="Next match (F3)">Next</button>
+    </div>
+    <div class="row between finder-toolbar">
+      <div class="bb-cats" id="finderFilters" role="tablist" aria-label="Finder category filter">
+        <button type="button" data-filter="all" aria-selected="true">All</button>
+        <button type="button" data-filter="blocks" aria-selected="false">Blocks</button>
+        <button type="button" data-filter="ports" aria-selected="false">Ports</button>
+        <button type="button" data-filter="entities" aria-selected="false">Entities</button>
+      </div>
+      <label class="check finder-keep"><input type="checkbox" id="chkFinderKeepHighlights" /><span>Keep 3D highlights</span></label>
+    </div>
+    <div id="finderResults" class="list-box finder-results"><p class="hint">Type a block type, port name, mob/entity kind, or coordinate like 4,1,4.</p></div>
   </div>
 </dialog>
 

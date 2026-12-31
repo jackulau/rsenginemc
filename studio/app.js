@@ -106,6 +106,9 @@ const TEMPLATE_LABELS = {
   auto_brewing_station: 'Auto Multi-Stage Brewing Station',
   diagonal_piston_bolt_segment: 'Diagonal Piston Bolt (20+ bps)',
   multi_item_sorter_mis_1wide: '1-Wide Multi-Item Sorter (MIS)',
+  allay_nonstackable_sorter: 'Allay Non-Stackable Item Sorter',
+  lightning_rod_storm_lab: 'Lightning Rod & Copper Patina Storm Lab',
+  sponge_kelp_bud_lab: 'Sponge Drain, Kelp & Redstone Ore BUD Lab',
 };
 
 function formatTemplateName(name) {
@@ -115,6 +118,34 @@ function formatTemplateName(name) {
 }
 
 function formatPortLabel(name) {
+  const cname = state?.circuit?.name || '';
+  if (cname === 'allay_nonstackable_sorter') {
+    const scoped = {
+      CHIME: 'Note Block Chime',
+      DISPENSE: 'Dispense Items',
+      SORTED_SWORD: 'Sorted Sword',
+      OVERFLOW_OUT: 'Overflow Out',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'lightning_rod_storm_lab') {
+    const scoped = {
+      STRIKE_TRIG: 'Lightning Strike',
+      STRIKE_LATCH: 'Strike Latch',
+      ROD_PULSE: 'Rod Pulse',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'sponge_kelp_bud_lab') {
+    const scoped = {
+      PUSH_SPONGE: 'Push Sponge',
+      GROW_KELP: 'Grow Kelp',
+      HARVEST_KELP: 'Harvest Kelp',
+      EXTINGUISH: 'Extinguish Fire',
+      SPONGE_WET: 'Wet Sponge',
+      ORE_BUD: 'Redstone Ore BUD',
+      CAMPFIRE_OUT: 'Campfire Out',
+    };
+    if (scoped[name]) return scoped[name];
+  }
   const map = {
     FILTER_SS: 'Filter Signal',
     SORTED_SS: 'Sorted Signal',
@@ -343,6 +374,10 @@ const state = {
   tool: 'interact',
   placeFacing: 'east',
   manualFacing: false,
+  breakpoints: [],
+  lastBreakpointHit: null,
+  _nextBpId: 1,
+  finder: { query: '', filter: 'all', matches: [], index: -1, keepHighlights: false },
   hotbar: BLOCK_KINDS.slice(0, HOTBAR_SIZE),
   slot: HOTBAR_SIZE - 1,
   selectedPos: null,
@@ -1000,6 +1035,13 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   state.renderer.xray.ghostY = null;
 
   renderTimelineState(resetCamera);
+  if (resetCamera) {
+    state.breakpoints = [];
+    state.lastBreakpointHit = null;
+    hideBreakpointHitBanner();
+  }
+  refreshBreakpointPortSelect();
+  renderBreakpointsList();
   syncLayerGuideUi();
   renderMaterialListBom();
   updateSlimeChunkOracleUI();
@@ -1007,6 +1049,9 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   scheduleDecompile(true);
   if (state.lightOverlayActive) {
     refreshWorldLogic({ updateOverlay: true, silent: true }).catch(() => {});
+  } else if ((state.tlState?.blocks || []).some((b) => b.type === 'beacon' || b.type === 'conduit')) {
+    // Lazily populate Beacon & Conduit World-Logic inspector card on load
+    refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
   }
 }
 
@@ -1052,6 +1097,12 @@ function clearResults() {
   $('trialResultsList').replaceChildren(hint(TRIALS_IDLE));
   state.worldLogicReport = null;
   if ($('worldLogicSummary')) $('worldLogicSummary').replaceChildren(hint(WORLD_LOGIC_IDLE));
+  const bcCard = $('worldBeaconConduitCard');
+  if (bcCard) {
+    bcCard.hidden = true;
+    bcCard.classList.add('hidden');
+    bcCard.replaceChildren();
+  }
   const qt = $('btnQuickTest');
   if (qt) {
     qt.dataset.tone = '';
@@ -1303,7 +1354,7 @@ function applyTimelineAction(action, gt = null) {
   }
 }
 
-function stepTimeline(ticks) {
+function _stepTimelineCore(ticks) {
   if (state.timelineId === null) return;
   if (state.tlState && state.blockByPos.size > 0) {
     try {
@@ -1316,6 +1367,25 @@ function stepTimeline(ticks) {
   state.tlState = state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks });
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
+}
+
+function stepTimeline(ticks) {
+  if (state.timelineId === null) return false;
+  const n = Math.max(1, ticks | 0);
+  if (hasArmedBreakpoints()) {
+    // Step strictly 1 GT per evaluation so a breakpoint NEVER overshoots its exact trigger tick!
+    for (let s = 0; s < n; s++) {
+      _stepTimelineCore(1);
+      const hit = evaluateBreakpoints();
+      if (hit) {
+        handleBreakpointHit(hit);
+        return true;
+      }
+    }
+    return false;
+  }
+  _stepTimelineCore(n);
+  return false;
 }
 
 function stepSubtick() {
@@ -1410,7 +1480,8 @@ function startPlayback(stopAtGt = null) {
     }
     if (ticks > 0) {
       try {
-        stepTimeline(ticks);
+        const hitBp = stepTimeline(ticks);
+        if (hitBp) return;
         if (stopAtGt !== null && state.tlState && state.tlState.gt >= stopAtGt) {
           stopPlayback();
           return;
@@ -1428,7 +1499,8 @@ function startPlayback(stopAtGt = null) {
     }
   };
   try {
-    stepTimeline(1);
+    const hitBp = stepTimeline(1);
+    if (hitBp) return;
     if (stopAtGt !== null && state.tlState && state.tlState.gt >= stopAtGt) {
       stopPlayback();
       return;
@@ -2502,8 +2574,196 @@ function renderBlockQuickActions(blk) {
       }, ax.toUpperCase())))));
   }
 
+  // Custom Port Binding UI for port-eligible blocks (Input/Output bind, rename, unbind)
+  if (isPortEligibleBlock(blk)) {
+    rows.push(buildPortBindingRow(blk));
+  }
+
   box.hidden = rows.length === 0;
   box.replaceChildren(...rows);
+}
+
+const PORT_ELIGIBLE_TYPES = new Set([
+  'lever', 'button', 'lectern', 'lamp', 'copper_bulb', 'note_block', 'dust',
+  'comparator', 'repeater', 'piston', 'sticky_piston', 'container', 'hopper',
+  'dropper', 'dispenser', 'rail', 'pressure_plate', 'target',
+  'sculk_sensor', 'calibrated_sculk_sensor', 'daylight_detector',
+]);
+
+function isPortEligibleBlock(blk) {
+  if (!blk || !blk.type) return false;
+  const t = blk.type;
+  if (PORT_ELIGIBLE_TYPES.has(t) || CONTAINER_DIRECT_TYPES.has(t)) return true;
+  if (t.endsWith('_button') || t.endsWith('_pressure_plate') || t.endsWith('_copper_bulb') || t.endsWith('_rail') || t.endsWith('_shulker_box')) {
+    return true;
+  }
+  return false;
+}
+
+function mutatePortBindings(mutator, toastMsg) {
+  const live = getCurrentLiveCircuit();
+  if (!live) return;
+  const selPos = state.selectedPos ? [...state.selectedPos] : null;
+  live.inputs = (live.inputs || []).map((p) => ({ ...p, pos: [...p.pos] }));
+  live.outputs = (live.outputs || []).map((p) => ({ ...p, pos: [...p.pos] }));
+  mutator(live);
+  openCircuit(live, { resetCamera: false });
+  if (selPos) {
+    state.selectedPos = selPos;
+    state.renderer?.setSelectedPos(selPos);
+    updateInspector(selPos, true);
+  }
+  renderPorts();
+  waveform.reset(false);
+  if (waveform.open) waveform.draw();
+  refreshBreakpointPortSelect();
+  generatePresetTrials();
+  if (toastMsg) toast(toastMsg);
+}
+
+function buildPortBindingRow(blk) {
+  const inputs = state.circuit?.inputs || [];
+  const outputs = state.circuit?.outputs || [];
+  const inIdx = inputs.findIndex((p) => samePos(p.pos, blk.pos));
+  const outIdx = outputs.findIndex((p) => samePos(p.pos, blk.pos));
+  const existing = inIdx >= 0
+    ? { role: 'input', idx: inIdx, port: inputs[inIdx] }
+    : (outIdx >= 0 ? { role: 'output', idx: outIdx, port: outputs[outIdx] } : null);
+
+  if (existing) {
+    const p = existing.port;
+    const isInput = existing.role === 'input';
+    const kind = p.kind || (p.analog ? 'analog' : 'digital');
+    const renameInput = h('input', {
+      type: 'text',
+      class: 'mono port-bind-name grow',
+      value: p.name,
+      spellcheck: 'false',
+      autocomplete: 'off',
+      'aria-label': 'Port name',
+      hidden: true,
+    });
+    const pill = h('span', { class: `port-bind-pill mono ${isInput ? 'role-in' : 'role-out'}` },
+      `${isInput ? 'IN' : 'OUT'}: ${p.name} (${kind})`);
+    const btnRename = h('button', { class: 'sm', type: 'button' }, 'Rename');
+    const btnSave = h('button', { class: 'sm primary', type: 'button', hidden: true }, 'Save');
+    const btnUnbind = h('button', {
+      class: 'sm',
+      type: 'button',
+      onclick: guard(() => {
+        mutatePortBindings((live) => {
+          if (isInput) live.inputs = live.inputs.filter((x) => !samePos(x.pos, blk.pos));
+          else live.outputs = live.outputs.filter((x) => !samePos(x.pos, blk.pos));
+        }, `Unbound ${isInput ? 'input' : 'output'} port ${p.name}`);
+      }),
+    }, 'Unbind');
+
+    const commitRename = guard(() => {
+      const nextName = renameInput.value.trim().replace(/\s+/g, '_');
+      if (!nextName) { toast('Enter a non-empty port name.'); return; }
+      if (nextName === p.name) {
+        renameInput.hidden = true;
+        btnSave.hidden = true;
+        pill.hidden = false;
+        btnRename.hidden = false;
+        return;
+      }
+      mutatePortBindings((live) => {
+        const arr = isInput ? live.inputs : live.outputs;
+        const target = arr.find((x) => samePos(x.pos, blk.pos));
+        if (target) target.name = nextName;
+      }, `Renamed port ${p.name} -> ${nextName}`);
+    });
+
+    btnRename.onclick = () => {
+      pill.hidden = true;
+      btnRename.hidden = true;
+      renameInput.hidden = false;
+      btnSave.hidden = false;
+      renameInput.focus();
+      renameInput.select();
+    };
+    btnSave.onclick = commitRename;
+    renameInput.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
+      else if (e.key === 'Escape') {
+        renameInput.value = p.name;
+        renameInput.hidden = true;
+        btnSave.hidden = true;
+        pill.hidden = false;
+        btnRename.hidden = false;
+      }
+    };
+
+    return h('div', { class: 'port-bind-box' },
+      h('div', { class: 'action-row' },
+        h('span', { class: 'action-label' }, 'Port'),
+        pill,
+        renameInput,
+        btnRename,
+        btnSave,
+        btnUnbind));
+  }
+
+  // Unbound port-eligible block: inline Bind controls
+  const defaultIsInput = blk.type === 'lever' || blk.type === 'button' || blk.type.endsWith('_button') || isLecternBlock(blk);
+  const defaultIsAnalog = isLecternBlock(blk) || blk.type === 'comparator' || blk.type === 'container' ||
+    CONTAINER_DIRECT_TYPES.has(blk.type) || blk.type === 'hopper' || blk.type === 'target' ||
+    blk.type === 'daylight_detector' || blk.type === 'sculk_sensor' || blk.type === 'calibrated_sculk_sensor';
+  const usedNames = new Set([...inputs.map((p) => p.name), ...outputs.map((p) => p.name)]);
+  const makeDefaultName = (role) => {
+    const pfx = role === 'input' ? 'IN' : 'OUT';
+    let idx = 1;
+    while (usedNames.has(`${pfx}_${idx}`)) idx++;
+    return `${pfx}_${idx}`;
+  };
+  const nameInput = h('input', {
+    type: 'text',
+    class: 'mono port-bind-name grow',
+    value: makeDefaultName(defaultIsInput ? 'input' : 'output'),
+    placeholder: 'Port name',
+    spellcheck: 'false',
+    autocomplete: 'off',
+    'aria-label': 'New port name',
+  });
+  const roleSel = h('select', { 'aria-label': 'Port role' },
+    h('option', { value: 'input', selected: defaultIsInput }, 'Input'),
+    h('option', { value: 'output', selected: !defaultIsInput }, 'Output'));
+  const kindSel = h('select', { 'aria-label': 'Port signal kind' },
+    h('option', { value: 'digital', selected: !defaultIsAnalog }, 'digital'),
+    h('option', { value: 'analog', selected: defaultIsAnalog }, 'analog'));
+  roleSel.onchange = () => {
+    if (/^(IN|OUT)_\d+$/.test(nameInput.value.trim())) {
+      nameInput.value = makeDefaultName(roleSel.value);
+    }
+  };
+  const btnBind = h('button', {
+    class: 'sm primary',
+    type: 'button',
+    onclick: guard(() => {
+      const pname = nameInput.value.trim().replace(/\s+/g, '_');
+      if (!pname) { toast('Enter a port name.'); return; }
+      const role = roleSel.value;
+      const kind = kindSel.value;
+      mutatePortBindings((live) => {
+        live.inputs = live.inputs.filter((x) => !samePos(x.pos, blk.pos) && x.name !== pname);
+        live.outputs = live.outputs.filter((x) => !samePos(x.pos, blk.pos) && x.name !== pname);
+        const entry = { name: pname, pos: [...blk.pos], kind };
+        if (role === 'input') live.inputs.push(entry);
+        else live.outputs.push(entry);
+      }, `Bound ${role} port ${pname} (${kind}) at ${fmtPos(blk.pos)}`);
+    }),
+  }, 'Bind Port');
+
+  return h('div', { class: 'port-bind-box' },
+    h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'Port'),
+      nameInput,
+      roleSel),
+    h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, 'Kind'),
+      kindSel,
+      btnBind));
 }
 
 const COMMON_INV_ITEMS = [
@@ -5310,11 +5570,24 @@ function setLightOverlayActive(active) {
   }
 }
 
+const BEACON_TINT_HEX = {
+  white: '#f9fffe', orange: '#f9801d', magenta: '#c74ebd', light_blue: '#3ab3da',
+  yellow: '#fed83d', lime: '#80c71f', pink: '#f38baa', gray: '#474f52',
+  light_gray: '#9d9d97', cyan: '#169c9c', purple: '#8932b8', blue: '#3c44aa',
+  brown: '#835432', green: '#5e7c16', red: '#b02e26', black: '#1d1d21',
+};
+
 function renderWorldLogicSummary(rep, optMeta = null) {
   const box = $('worldLogicSummary');
   if (!box) return;
+  const bcCard = $('worldBeaconConduitCard');
   if (!rep) {
     box.replaceChildren(hint(WORLD_LOGIC_IDLE));
+    if (bcCard) {
+      bcCard.hidden = true;
+      bcCard.classList.add('hidden');
+      bcCard.replaceChildren();
+    }
     return;
   }
   const detectors = rep.daylight_detectors || [];
@@ -5337,6 +5610,91 @@ function renderWorldLogicSummary(rep, optMeta = null) {
     rows.push(kvRow('Spawn-proof', optMeta));
   }
   box.replaceChildren(h('dl', { class: 'kv' }, ...rows));
+
+  // Live World-Logic Beacon & Conduit Inspector Card
+  if (bcCard) {
+    const beacons = Array.isArray(rep.beacons) ? rep.beacons : [];
+    const conduits = Array.isArray(rep.conduits) ? rep.conduits : [];
+    if (!beacons.length && !conduits.length) {
+      bcCard.hidden = true;
+      bcCard.classList.add('hidden');
+      bcCard.replaceChildren();
+    } else {
+      const cards = [];
+      for (const b of beacons) {
+        const lvl = Number(b.level || 0);
+        const active = lvl > 0 && !!b.beam_clear;
+        const baseTarget = lvl < 1 ? 9 : (lvl < 2 ? 34 : (lvl < 3 ? 83 : 164));
+        const durGt = Number(b.effect_duration_gt || 0);
+        const durSec = (durGt / 20).toFixed(1);
+        const tintKey = b.tint ? String(b.tint).toLowerCase() : null;
+        const tintHex = tintKey ? (BEACON_TINT_HEX[tintKey] || '#7dd3fc') : null;
+        const badges = [
+          h('span', { class: `wl-bc-badge mono ${active ? 'active' : ''}` }, lvl > 0 ? `Tier ${lvl}` : 'Inactive'),
+          h('span', { class: `wl-bc-badge mono ${b.beam_clear ? 'accent' : 'warn'}` }, b.beam_clear ? 'Beam Clear' : 'Beam Blocked'),
+        ];
+        if (lvl >= 4 && b.beam_clear) {
+          badges.push(h('span', { class: 'wl-bc-badge mono active' }, 'Haste II'));
+        }
+        const metaItems = [
+          h('span', { class: 'mono' }, `(${fmtPos(b.pos)})`),
+          h('span', { class: 'mono' }, `Base ${b.valid_base_blocks ?? 0}/${baseTarget}`),
+          h('span', { class: 'mono' }, `Range ${b.range ?? 0}m`),
+          h('span', { class: 'mono' }, `${durGt} GT (${durSec}s)`),
+        ];
+        if (tintKey) {
+          metaItems.push(h('span', { class: 'mono' },
+            h('span', { class: 'wl-bc-swatch', style: `background:${tintHex}` }),
+            tintKey));
+        }
+        cards.push(h('button', {
+          type: 'button',
+          class: 'wl-bc-item',
+          title: `Focus Beacon at (${fmtPos(b.pos)})`,
+          onclick: () => {
+            state.renderer?.focusBlock(b.pos);
+            updateInspector(b.pos, true);
+          },
+        },
+        h('div', { class: 'wl-bc-head' },
+          h('span', { class: 'wl-bc-title' }, 'Beacon'),
+          h('div', { class: 'wl-bc-badges' }, ...badges)),
+        h('div', { class: 'wl-bc-meta' }, ...metaItems)));
+      }
+      for (const c of conduits) {
+        const fb = Number(c.frame_blocks || 0);
+        const pct = Math.max(0, Math.min(100, Math.round((fb / 42) * 100)));
+        const badges = [
+          h('span', { class: `wl-bc-badge mono ${c.active ? 'active' : ''}` }, c.active ? 'Active' : 'Inactive'),
+          h('span', { class: `wl-bc-badge mono ${c.water_cube_ok ? 'accent' : 'warn'}` }, c.water_cube_ok ? '3x3x3 Water OK' : 'Needs 3x3x3 Water'),
+        ];
+        if (c.attacks_hostiles) {
+          badges.push(h('span', { class: 'wl-bc-badge mono active' }, 'Attacks Hostiles'));
+        }
+        cards.push(h('button', {
+          type: 'button',
+          class: 'wl-bc-item',
+          title: `Focus Conduit at (${fmtPos(c.pos)})`,
+          onclick: () => {
+            state.renderer?.focusBlock(c.pos);
+            updateInspector(c.pos, true);
+          },
+        },
+        h('div', { class: 'wl-bc-head' },
+          h('span', { class: 'wl-bc-title' }, 'Conduit'),
+          h('div', { class: 'wl-bc-badges' }, ...badges)),
+        h('div', { class: 'wl-bc-bar', title: `${fb}/42 activating prismarine blocks` },
+          h('div', { class: 'wl-bc-bar-fill', style: `width:${pct}%` })),
+        h('div', { class: 'wl-bc-meta' },
+          h('span', { class: 'mono' }, `(${fmtPos(c.pos)})`),
+          h('span', { class: 'mono' }, `Frame ${fb}/42`),
+          h('span', { class: 'mono' }, `Range ${c.range ?? 0}m`))));
+      }
+      bcCard.replaceChildren(...cards);
+      bcCard.hidden = false;
+      bcCard.classList.remove('hidden');
+    }
+  }
 }
 
 async function refreshWorldLogic({ updateOverlay = state.lightOverlayActive, silent = false } = {}) {
@@ -5941,6 +6299,26 @@ async function exportCurrentCircuit(fmt) {
     inventories: state.tlState?.inventories || state.circuit.inventories,
     entities: state.tlState?.entities || state.circuit.entities,
   };
+  if (fmt === 'blueprint_png') {
+    if (!state.renderer?.renderSixAngleBlueprintPng) {
+      toast('3D renderer not ready for blueprint capture.', 3000);
+      return;
+    }
+    toast('Rendering 6-angle blueprint PNG...', 2000);
+    const blob = await state.renderer.renderSixAngleBlueprintPng({
+      name: formatTemplateName(liveCircuit.name),
+      version: VERSION_LABELS[state.version] || state.version,
+      blockCount: liveCircuit.blocks?.length || 0,
+      entityCount: liveCircuit.entities?.length || 0,
+      gt: state.tlState?.gt || 0,
+      inputs: liveCircuit.inputs || [],
+      outputs: liveCircuit.outputs || [],
+    });
+    const bpName = `${fileBase(liveCircuit.name)}_blueprint.png`;
+    downloadBlob(blob, bpName);
+    toast(`Exported ${bpName}`);
+    return;
+  }
   const ext = fmt === 'schem3' ? 'schem' : fmt;
   const filename = `${fileBase(liveCircuit.name)}${fmt === 'schem3' ? '_v3' : ''}.${ext}`;
   if (fmt === 'litematic') {
@@ -6351,6 +6729,8 @@ function wireTopbar() {
         mobileMore.hidePopover();
         const act = btn.dataset.mobile;
         if (act === 'templates') openTemplateGallery();
+        else if (act === 'finder') openFinderModal();
+        else if (act === 'breakpoints') openBreakpointsPanel();
         else if (act === 'undo') undoBuildEdit();
         else if (act === 'redo') redoBuildEdit();
         else if (act === 'select') { setTool('select'); toast('Select region: click Corner A then Corner B'); }
@@ -6369,6 +6749,7 @@ function wireTopbar() {
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
         else if (act === 'export-mcstructure') await exportCurrentCircuit('mcstructure');
+        else if (act === 'export-blueprint') await exportCurrentCircuit('blueprint_png');
         else if (act === 'export-json') await exportCurrentCircuit('json');
         else if (act === 'share') await copyShareLink();
         else if (act === 'version-cycle') {
@@ -6401,10 +6782,12 @@ function wireTopbar() {
     }
   }
 
-  // Wire all 4 modals cleanly
-  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal']) {
+  // Wire all modals cleanly
+  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal']) {
     wireModalBackdropClose($(id));
   }
+  wireBreakpointsUi();
+  wireFinderUi();
   if ($('btnCloseTplGallery')) $('btnCloseTplGallery').onclick = () => $('templateGalleryModal').close();
   if ($('tplGallerySearch')) {
     let tgTimer = 0;
@@ -7060,6 +7443,11 @@ function wireKeyboard() {
         openTemplateGallery();
         return;
       }
+      if (k === 'f') {
+        e.preventDefault();
+        openFinderModal();
+        return;
+      }
       if (!inField && !openDialog) {
         if (k === 'z' && !e.shiftKey) {
           e.preventDefault();
@@ -7084,6 +7472,16 @@ function wireKeyboard() {
       }
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+    if (e.key === 'F3') {
+      e.preventDefault();
+      if (state.finder.matches.length) {
+        stepFinderMatch(e.shiftKey ? -1 : 1);
+      } else {
+        openFinderModal();
+      }
+      return;
+    }
 
     if (e.key === 'Escape') {
       if (openDialog || document.querySelector(':popover-open')) return; // the browser closes it
@@ -7456,6 +7854,566 @@ async function boot() {
     setStatus('backendBadge', 'Engine load failed', 'fail');
     toast(`Startup error: ${err.message}`, 6000);
     console.error(err);
+  }
+}
+
+// --- Conditional Simulation Breakpoints (Port / Block / Container) ---
+function hasArmedBreakpoints() {
+  return state.breakpoints.some((bp) => bp.armed);
+}
+
+function bpBlockSig(blk) {
+  if (!blk) return 'air';
+  const p = blk.props ? Object.keys(blk.props).sort().map((k) => `${k}=${blk.props[k]}`).join(',') : '';
+  return `${blk.type}|${blk.powered ? 1 : 0}|${blk.power ?? ''}|${blk.lit ? 1 : 0}|${blk.output ?? ''}|${blk.extended ? 1 : 0}|${blk.open ? 1 : 0}|${blk.signal ?? ''}|${blk.locked ? 1 : 0}|${blk.mode ?? ''}|${blk.delay ?? ''}|${blk.occupied_slots ?? ''}|${blk.has_book ? 1 : 0}|${p}`;
+}
+
+function parsePosInput(raw) {
+  const parts = String(raw || '').trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  return [Math.trunc(parts[0]), Math.trunc(parts[1]), Math.trunc(parts[2])];
+}
+
+function compareBpOp(actual, op, target) {
+  if (op === '==') return actual === target;
+  if (op === '!=') return actual !== target;
+  if (op === '>=') return actual >= target;
+  if (op === '<=') return actual <= target;
+  return false;
+}
+
+function getContainerTotalItemsAt(pos) {
+  const invs = state.tlState?.inventories || state.circuit?.inventories || [];
+  for (let i = 0; i < invs.length; i++) {
+    const inv = invs[i];
+    if (inv?.pos && samePos(inv.pos, pos)) {
+      if (typeof inv.total_items === 'number') return inv.total_items;
+      if (Array.isArray(inv.slots)) {
+        return inv.slots.reduce((acc, s) => acc + (Number(s?.count) || 0), 0);
+      }
+    }
+  }
+  const blk = state.blockByPos.get(posStr(pos));
+  return Number(blk?.items ?? 0);
+}
+
+function formatBreakpointLabel(bp) {
+  if (bp.type === 'port') return `Port ${bp.port} ${bp.op} ${bp.value}`;
+  if (bp.type === 'block') return `Block (${fmtPos(bp.pos)}) changes`;
+  if (bp.type === 'container') return `Items (${fmtPos(bp.pos)}) ${bp.op} ${bp.target}`;
+  return 'Breakpoint';
+}
+
+function evaluateBreakpoints() {
+  if (!state.tlState || !state.breakpoints.length) return null;
+  const gt = state.tlState.gt | 0;
+  for (let i = 0; i < state.breakpoints.length; i++) {
+    const bp = state.breakpoints[i];
+    if (!bp.armed) continue;
+    if (bp.type === 'port') {
+      const actual = Number(state.tlState.outputs?.[bp.port] ?? 0);
+      if (compareBpOp(actual, bp.op, bp.value)) {
+        const portDef = (state.circuit?.outputs || []).find((p) => p.name === bp.port);
+        return { bp, gt, pos: portDef?.pos || null, actualText: `${bp.port} = ${actual}` };
+      }
+    } else if (bp.type === 'block') {
+      const blk = state.blockByPos.get(posStr(bp.pos));
+      const curSig = bpBlockSig(blk);
+      if (curSig !== bp.initialSig) {
+        return { bp, gt, pos: bp.pos, actualText: `${getBlockLabel(blk?.type || 'air')} changed` };
+      }
+    } else if (bp.type === 'container') {
+      const total = getContainerTotalItemsAt(bp.pos);
+      if (compareBpOp(total, bp.op, bp.target)) {
+        return { bp, gt, pos: bp.pos, actualText: `total_items = ${total}` };
+      }
+    }
+  }
+  return null;
+}
+
+function hideBreakpointHitBanner() {
+  const banner = $('bpHitBanner');
+  if (banner) banner.hidden = true;
+}
+
+function handleBreakpointHit(hit) {
+  stopPlayback();
+  state.lastBreakpointHit = hit;
+  hit.bp.lastHitGt = hit.gt;
+  if (hit.bp.type === 'block') {
+    hit.bp.initialSig = bpBlockSig(state.blockByPos.get(posStr(hit.bp.pos)));
+  }
+
+  refreshSubticks(hit.gt, true);
+  if (state.subtickOverlayActive) syncSubtickOverlay();
+
+  if (hit.pos) {
+    state.selectedPos = [...hit.pos];
+    state.renderer?.focusBlock(hit.pos);
+    updateInspector(hit.pos, true);
+  }
+
+  const evs = state.lastSubtickEvents || [];
+  const phaseCounts = new Map();
+  for (let i = 0; i < evs.length; i++) {
+    const p = evs[i]?.phase ?? 0;
+    phaseCounts.set(p, (phaseCounts.get(p) || 0) + 1);
+  }
+  const phaseSummary = phaseCounts.size
+    ? [...phaseCounts.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([p, cnt]) => `P${p} ${PHASE_NAMES[p] || 'Phase'}: ${cnt}`)
+        .join(' · ')
+    : `${evs.length} sub-tick events`;
+
+  setPanelVisible(true);
+  selectTab($('tabbtn-inspector'));
+  const card = $('breakpointsCard');
+  if (card) card.open = true;
+
+  const banner = $('bpHitBanner');
+  if (banner) {
+    $('bpHitTitle').textContent = `Breakpoint hit at GT ${hit.gt}`;
+    $('bpHitDetail').textContent = `${formatBreakpointLabel(hit.bp)} (${hit.actualText})`;
+    $('bpHitPhase').textContent = phaseSummary;
+    const btnTrace = $('btnBpTraceCause');
+    if (btnTrace) btnTrace.disabled = !hit.pos;
+    banner.hidden = false;
+  }
+
+  renderBreakpointsList();
+  toast(`Breakpoint hit at GT ${hit.gt}: ${formatBreakpointLabel(hit.bp)}`, 3600);
+}
+
+function refreshBreakpointPortSelect() {
+  const sel = $('bpPortSelect');
+  if (!sel) return;
+  const outputs = state.circuit?.outputs || [];
+  const prev = sel.value;
+  if (!outputs.length) {
+    sel.replaceChildren(h('option', { value: '' }, '(No output ports)'));
+    return;
+  }
+  sel.replaceChildren(...outputs.map((p) => h('option', { value: p.name }, `${p.name} (${formatPortLabel(p.name)})`)));
+  if (outputs.some((p) => p.name === prev)) sel.value = prev;
+}
+
+function syncBreakpointBadge() {
+  const armed = state.breakpoints.filter((bp) => bp.armed).length;
+  const badge = $('bpBadge');
+  const btn = $('btnBreakpoints');
+  const meta = $('bpCountMeta');
+  const clr = $('btnClearBreakpoints');
+  if (badge) {
+    badge.textContent = String(armed);
+    badge.hidden = armed === 0;
+  }
+  if (btn) btn.setAttribute('aria-pressed', String(armed > 0));
+  if (meta) meta.textContent = `${armed} armed`;
+  if (clr) clr.hidden = state.breakpoints.length === 0;
+}
+
+function renderBreakpointsList() {
+  syncBreakpointBadge();
+  const list = $('bpList');
+  if (!list) return;
+  if (!state.breakpoints.length) {
+    list.replaceChildren(hint('Arm a condition to step 1 GT at a time and pause on the exact tick it triggers.'));
+    return;
+  }
+  const hitId = state.lastBreakpointHit?.bp?.id ?? null;
+  list.replaceChildren(...state.breakpoints.map((bp) => {
+    const chk = h('input', {
+      type: 'checkbox',
+      checked: bp.armed,
+      'aria-label': `Arm ${formatBreakpointLabel(bp)}`,
+      onchange: () => {
+        bp.armed = chk.checked;
+        if (bp.armed && bp.type === 'block') {
+          bp.initialSig = bpBlockSig(state.blockByPos.get(posStr(bp.pos)));
+        }
+        syncBreakpointBadge();
+      },
+    });
+    const labelText = formatBreakpointLabel(bp) + (bp.lastHitGt !== undefined ? ` [GT ${bp.lastHitGt}]` : '');
+    return h('div', { class: `bp-item${bp.id === hitId ? ' hit' : ''}` },
+      h('label', { class: 'bp-item-left' },
+        chk,
+        h('span', { class: 'bp-item-label mono', title: labelText }, labelText)),
+      h('button', {
+        type: 'button',
+        class: 'ghost icon-only sm',
+        title: 'Delete breakpoint',
+        'aria-label': 'Delete breakpoint',
+        onclick: () => {
+          state.breakpoints = state.breakpoints.filter((x) => x.id !== bp.id);
+          if (state.lastBreakpointHit?.bp?.id === bp.id) {
+            state.lastBreakpointHit = null;
+            hideBreakpointHitBanner();
+          }
+          renderBreakpointsList();
+        },
+      }, icon('x', 'i i-sm')));
+  }));
+}
+
+function openBreakpointsPanel() {
+  setPanelVisible(true);
+  selectTab($('tabbtn-inspector'));
+  const card = $('breakpointsCard');
+  if (card) {
+    card.open = true;
+    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+function wireBreakpointsUi() {
+  const typeSel = $('bpTypeSelect');
+  const syncFormRows = () => {
+    const kind = typeSel?.value || 'port';
+    if ($('bpPortRow')) $('bpPortRow').hidden = kind !== 'port';
+    if ($('bpPosRow')) $('bpPosRow').hidden = kind === 'port';
+    if ($('btnBpPickSelected')) $('btnBpPickSelected').hidden = kind === 'port';
+    if ($('bpContOp')) $('bpContOp').hidden = kind !== 'container';
+    if ($('bpContVal')) $('bpContVal').hidden = kind !== 'container';
+  };
+  if (typeSel) {
+    typeSel.onchange = syncFormRows;
+    syncFormRows();
+  }
+
+  if ($('btnBreakpoints')) {
+    $('btnBreakpoints').onclick = () => openBreakpointsPanel();
+  }
+  if ($('btnBpPickSelected')) {
+    $('btnBpPickSelected').onclick = () => {
+      if (!state.selectedPos) {
+        toast('Select a block in the 3D viewport first.');
+        return;
+      }
+      $('bpPosInput').value = state.selectedPos.join(',');
+    };
+  }
+  if ($('btnAddBreakpoint')) {
+    $('btnAddBreakpoint').onclick = guard(() => {
+      const kind = $('bpTypeSelect')?.value || 'port';
+      if (kind === 'port') {
+        const port = $('bpPortSelect')?.value;
+        if (!port) { toast('No output ports in this circuit. Bind one in the Block Inspector first.'); return; }
+        const op = $('bpPortOp')?.value || '==';
+        const val = Math.max(0, Math.min(15, Number($('bpPortVal')?.value ?? 1) | 0));
+        state.breakpoints.push({ id: state._nextBpId++, type: 'port', port, op, value: val, armed: true });
+        toast(`Armed breakpoint: ${port} ${op} ${val}`);
+      } else if (kind === 'block') {
+        const pos = parsePosInput($('bpPosInput')?.value) || (state.selectedPos ? [...state.selectedPos] : null);
+        if (!pos) { toast('Enter a coordinate (x,y,z) or click Pick selected.'); return; }
+        $('bpPosInput').value = pos.join(',');
+        const initialSig = bpBlockSig(state.blockByPos.get(posStr(pos)));
+        state.breakpoints.push({ id: state._nextBpId++, type: 'block', pos, initialSig, armed: true });
+        toast(`Armed breakpoint: Block (${fmtPos(pos)}) changes`);
+      } else if (kind === 'container') {
+        const pos = parsePosInput($('bpPosInput')?.value) || (state.selectedPos ? [...state.selectedPos] : null);
+        if (!pos) { toast('Enter a container coordinate (x,y,z) or click Pick selected.'); return; }
+        $('bpPosInput').value = pos.join(',');
+        const op = $('bpContOp')?.value || '>=';
+        const target = Math.max(0, Number($('bpContVal')?.value ?? 1) | 0);
+        state.breakpoints.push({ id: state._nextBpId++, type: 'container', pos, op, target, armed: true });
+        toast(`Armed breakpoint: Items (${fmtPos(pos)}) ${op} ${target}`);
+      }
+      renderBreakpointsList();
+    });
+  }
+  if ($('btnClearBreakpoints')) {
+    $('btnClearBreakpoints').onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.breakpoints = [];
+      state.lastBreakpointHit = null;
+      hideBreakpointHitBanner();
+      renderBreakpointsList();
+      toast('Cleared all breakpoints');
+    };
+  }
+  if ($('btnBpDismiss')) {
+    $('btnBpDismiss').onclick = () => hideBreakpointHitBanner();
+  }
+  if ($('btnBpTraceCause')) {
+    $('btnBpTraceCause').onclick = guard(() => {
+      const pos = state.lastBreakpointHit?.pos;
+      if (!pos) { toast('No trigger coordinate to trace.'); return; }
+      traceCausalAt(pos);
+    });
+  }
+  if ($('btnBpViewSubticks')) {
+    $('btnBpViewSubticks').onclick = guard(() => {
+      if (state.tlState) refreshSubticks(state.tlState.gt, true);
+      if (!state.subtickOverlayActive) toggleSubtickOverlayUI();
+      $('subtickStrip')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+}
+
+// --- Interactive Block / Port / Entity Finder (Ctrl+F, F3 / Shift+F3) ---
+function finderBlockSwatch(type) {
+  const cat = getCatalogEntry(type);
+  if (cat?.c) return cat.c;
+  if (type === 'dust' || type === 'torch' || type === 'repeater' || type === 'comparator') return '#dc2626';
+  if (type === 'piston' || type === 'sticky_piston') return '#a3a378';
+  if (type === 'observer') return '#64748b';
+  if (type === 'hopper' || type === 'dropper' || type === 'dispenser') return '#71717a';
+  if (type === 'lamp' || type === 'copper_bulb') return '#d97706';
+  return '#7cc4fa';
+}
+
+function summarizeFinderBlockState(b) {
+  const parts = [];
+  if (b.power !== undefined) parts.push(`P=${b.power}`);
+  if (b.powered) parts.push('ON');
+  if (b.lit) parts.push('LIT');
+  if (b.output !== undefined) parts.push(`out=${b.output}`);
+  if (b.signal !== undefined && b.signal > 0) parts.push(`SS=${b.signal}`);
+  if (b.extended) parts.push('EXT');
+  if (b.open) parts.push('OPEN');
+  if (b.locked) parts.push('LOCK');
+  return parts.join(' ');
+}
+
+function computeFinderMatches() {
+  const q = (state.finder.query || '').trim().toLowerCase();
+  const filter = state.finder.filter || 'all';
+  const matches = [];
+
+  if (filter === 'all' || filter === 'ports') {
+    for (const p of (state.circuit?.inputs || [])) {
+      const label = formatPortLabel(p.name);
+      const coord = p.pos.join(',');
+      const hay = `in input port ${p.name} ${label} ${coord} ${p.pos.join(' ')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        const blk = state.blockByPos.get(posStr(p.pos));
+        const val = p.kind === 'analog' ? `${blk?.signal ?? 0}/15` : ((blk?.powered || (blk?.signal | 0) > 0) ? 'ON' : 'OFF');
+        matches.push({
+          kind: 'port',
+          tag: 'IN',
+          name: `${p.name}${label !== p.name ? ` · ${label}` : ''}`,
+          pos: p.pos,
+          stateText: val,
+          swatch: '#38bdf8',
+        });
+      }
+    }
+    for (const p of (state.circuit?.outputs || [])) {
+      const label = formatPortLabel(p.name);
+      const coord = p.pos.join(',');
+      const hay = `out output port ${p.name} ${label} ${coord} ${p.pos.join(' ')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        const val = state.tlState?.outputs?.[p.name];
+        const stTxt = val !== undefined ? (p.kind === 'analog' ? `${val}/15` : (val > 0 ? 'ON' : 'OFF')) : '';
+        matches.push({
+          kind: 'port',
+          tag: 'OUT',
+          name: `${p.name}${label !== p.name ? ` · ${label}` : ''}`,
+          pos: p.pos,
+          stateText: stTxt,
+          swatch: '#4ade80',
+        });
+      }
+    }
+  }
+
+  if (filter === 'all' || filter === 'entities') {
+    const ents = state.tlState?.entities || state.circuit?.entities || [];
+    for (let i = 0; i < ents.length; i++) {
+      const e = ents[i];
+      if (!e?.pos) continue;
+      const et = e.type || e.kind || 'entity';
+      const sub = e.mob || e.item || e.block || e.variant || '';
+      const held = e.held_item || e.allay_held_item || '';
+      const pFmt = e.pos.map((v) => Number(v).toFixed(1)).join(',');
+      const pInt = e.pos.map((v) => Math.floor(v)).join(',');
+      const hay = `entity ${et} ${sub} ${held} ${pFmt} ${pInt} ${e.id ?? ''}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        const stParts = [];
+        if (e.health !== undefined) stParts.push(`HP ${Number(e.health).toFixed(0)}`);
+        if (held) stParts.push(`held:${held}`);
+        if (e.charged) stParts.push('charged');
+        if (e.mooshroom_brown) stParts.push('brown');
+        if (e.count > 1) stParts.push(`x${e.count}`);
+        matches.push({
+          kind: 'entity',
+          tag: 'ENT',
+          name: sub ? `${et}: ${sub}` : et,
+          pos: e.pos,
+          stateText: stParts.join(' '),
+          swatch: '#f59e0b',
+        });
+      }
+    }
+  }
+
+  if (filter === 'all' || filter === 'blocks') {
+    const blocks = getBlocksArray();
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b?.pos || b.type === 'air') continue;
+      const label = getBlockLabel(b.type);
+      const coord = b.pos.join(',');
+      const hay = `${b.type} ${b.kind || ''} ${b._mc_id || ''} ${label} ${coord} ${b.pos.join(' ')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        matches.push({
+          kind: 'block',
+          tag: 'BLK',
+          name: b.kind ? `${label} (${b.kind})` : label,
+          pos: b.pos,
+          stateText: summarizeFinderBlockState(b),
+          swatch: finderBlockSwatch(b.type),
+        });
+        if (matches.length >= 400) break;
+      }
+    }
+  }
+
+  state.finder.matches = matches;
+  if (!matches.length) state.finder.index = -1;
+  else if (state.finder.index < 0 || state.finder.index >= matches.length) state.finder.index = 0;
+
+  // Highlight all matching block & port coordinates in 3D via existing BOM highlighter
+  const highlightPos = [];
+  const seen = new Set();
+  for (let i = 0; i < matches.length && highlightPos.length < 400; i++) {
+    const m = matches[i];
+    const p = m.kind === 'entity'
+      ? [Math.floor(m.pos[0]), Math.floor(m.pos[1]), Math.floor(m.pos[2])]
+      : m.pos;
+    const pk = posStr(p);
+    if (!seen.has(pk)) {
+      seen.add(pk);
+      highlightPos.push(p);
+    }
+  }
+  state.renderer?.setBomHighlights(q || filter !== 'all' ? highlightPos : []);
+  renderFinderResults();
+}
+
+function renderFinderResults() {
+  const list = $('finderResults');
+  const cnt = $('finderCount');
+  const matches = state.finder.matches;
+  const idx = state.finder.index;
+  if (cnt) {
+    cnt.textContent = matches.length ? `${idx + 1} / ${matches.length}` : '0 / 0';
+  }
+  if (!list) return;
+  if (!matches.length) {
+    list.replaceChildren(hint('No matching blocks, ports, or entities.'));
+    return;
+  }
+  const visible = matches.slice(0, 180);
+  list.replaceChildren(...visible.map((m, i) => {
+    const posLabel = m.kind === 'entity'
+      ? m.pos.map((v) => Number(v).toFixed(1)).join(',')
+      : m.pos.join(',');
+    return h('button', {
+      type: 'button',
+      class: `finder-item${i === idx ? ' active' : ''}`,
+      'data-idx': String(i),
+      onclick: () => focusFinderMatch(i),
+    },
+    h('span', { class: 'finder-item-left' },
+      h('span', { class: 'finder-swatch', style: `background:${m.swatch}` }),
+      h('span', { class: 'finder-tag mono' }, m.tag),
+      h('span', { class: 'finder-name' }, m.name)),
+    m.stateText ? h('span', { class: 'finder-state mono' }, m.stateText) : null,
+    h('span', { class: 'finder-pos mono' }, `(${posLabel})`));
+  }));
+}
+
+function focusFinderMatch(idx) {
+  const matches = state.finder.matches;
+  if (!matches.length) return;
+  const wrapped = ((idx % matches.length) + matches.length) % matches.length;
+  state.finder.index = wrapped;
+  const m = matches[wrapped];
+  if (m.kind === 'entity') {
+    state.renderer?.focusPoint([m.pos[0], m.pos[1] + 0.5, m.pos[2]]);
+  } else {
+    state.selectedPos = [...m.pos];
+    state.renderer?.focusBlock(m.pos);
+    updateInspector(m.pos, true);
+  }
+  renderFinderResults();
+  const activeBtn = $('finderResults')?.querySelector('.finder-item.active');
+  if (activeBtn) activeBtn.scrollIntoView({ block: 'nearest' });
+}
+
+function stepFinderMatch(delta) {
+  if (!state.finder.matches.length) return;
+  focusFinderMatch(state.finder.index + delta);
+}
+
+function openFinderModal() {
+  const dlg = $('finderModal');
+  if (!dlg) return;
+  if (!dlg.open) dlg.showModal();
+  const inp = $('finderInput');
+  if (inp) {
+    inp.value = state.finder.query || '';
+    inp.focus();
+    inp.select();
+  }
+  computeFinderMatches();
+}
+
+function wireFinderUi() {
+  const dlg = $('finderModal');
+  if (!dlg) return;
+  if ($('btnCloseFinder')) $('btnCloseFinder').onclick = () => dlg.close();
+  dlg.addEventListener('close', () => {
+    if (!$('chkFinderKeepHighlights')?.checked) {
+      state.renderer?.setBomHighlights([]);
+    }
+  });
+  if ($('chkFinderKeepHighlights')) {
+    $('chkFinderKeepHighlights').onchange = (e) => {
+      state.finder.keepHighlights = !!e.target.checked;
+    };
+  }
+  if ($('finderInput')) {
+    let fTimer = 0;
+    $('finderInput').oninput = (e) => {
+      state.finder.query = e.target.value || '';
+      clearTimeout(fTimer);
+      fTimer = setTimeout(computeFinderMatches, 40);
+    };
+    $('finderInput').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!state.finder.matches.length) computeFinderMatches();
+        if (state.finder.matches.length) {
+          if (e.shiftKey) stepFinderMatch(-1);
+          else focusFinderMatch(state.finder.index >= 0 ? state.finder.index : 0);
+        }
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        stepFinderMatch(1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        stepFinderMatch(-1);
+      }
+    };
+  }
+  if ($('btnFinderPrev')) $('btnFinderPrev').onclick = () => stepFinderMatch(-1);
+  if ($('btnFinderNext')) $('btnFinderNext').onclick = () => stepFinderMatch(1);
+  if ($('finderFilters')) {
+    for (const btn of $('finderFilters').querySelectorAll('button')) {
+      btn.onclick = () => {
+        state.finder.filter = btn.dataset.filter || 'all';
+        for (const b of $('finderFilters').querySelectorAll('button')) {
+          b.setAttribute('aria-selected', String(b === btn));
+        }
+        computeFinderMatches();
+      };
+    }
   }
 }
 

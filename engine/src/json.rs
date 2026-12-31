@@ -492,7 +492,7 @@ pub fn block_to_json(b: &Block) -> Json {
             extending,
             progress,
         } => {
-            o.insert("moved", block_to_json(moved));
+            o.insert("moved", block_to_json(&moved.clone().into_block()));
             o.insert("facing", Json::Str(facing.as_str().into()));
             o.insert("extending", Json::Bool(*extending));
             o.insert("progress", Json::Num(*progress as f64));
@@ -832,7 +832,7 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
                 .transpose()?
                 .unwrap_or(Block::solid());
             Ok(Block::MovingPiston {
-                moved: Box::new(moved),
+                moved: MovedBlock::from_block(moved),
                 facing: get_dir("facing", Dir::East)?,
                 extending: get_bool("extending", true),
                 progress: get_u8("progress", 0),
@@ -1032,6 +1032,10 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
 }
 
 pub fn entity_to_json(e: &Entity) -> Json {
+    entity_to_json_with_meta(e, None)
+}
+
+pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
     let mut o = Json::obj();
     o.insert("id", Json::Num(e.id as f64));
     o.insert("type", Json::Str(e.kind_name().into()));
@@ -1122,7 +1126,118 @@ pub fn entity_to_json(e: &Entity) -> Json {
             }
         }
     }
+    if let Some(m) = meta {
+        if let Some(ref hi) = m.allay_held_item {
+            o.insert("held_item", Json::Str(hi.clone()));
+            o.insert("allay_held_item", Json::Str(hi.clone()));
+        }
+        if let Some((ref ci, cnt)) = m.allay_carrying {
+            let mut co = Json::obj();
+            co.insert("item", Json::Str(ci.clone()));
+            co.insert("count", Json::Num(cnt as f64));
+            o.insert("allay_carrying", co);
+        }
+        if let Some(np) = m.allay_note_pos {
+            o.insert("allay_note_pos", pos_to_json(np));
+        }
+        if m.allay_note_timer > 0 {
+            o.insert("allay_note_timer", Json::Num(m.allay_note_timer as f64));
+        }
+        if m.allay_throw_cooldown > 0 {
+            o.insert("allay_throw_cooldown", Json::Num(m.allay_throw_cooldown as f64));
+        }
+        if m.charged {
+            o.insert("charged", Json::Bool(true));
+        }
+        if m.mooshroom_brown {
+            o.insert("mooshroom_brown", Json::Bool(true));
+        }
+        if m.armor > 0.0 {
+            o.insert("armor", Json::Num(m.armor as f64));
+        }
+        if m.armor_toughness > 0.0 {
+            o.insert("armor_toughness", Json::Num(m.armor_toughness as f64));
+        }
+        if m.infested_ticks > 0 {
+            o.insert("infested_ticks", Json::Num(m.infested_ticks as f64));
+        }
+        if m.furnace_fuel > 0 {
+            o.insert("furnace_fuel", Json::Num(m.furnace_fuel as f64));
+        }
+    }
     o
+}
+
+pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
+    let mut m = EntityMeta::default();
+    let mut any = false;
+    if let Some(s) = j
+        .get("allay_held_item")
+        .or_else(|| j.get("held_item"))
+        .and_then(Json::as_str)
+    {
+        let clean = s.strip_prefix("minecraft:").unwrap_or(s).to_ascii_lowercase();
+        if !clean.is_empty() {
+            m.allay_held_item = Some(clean);
+            any = true;
+        }
+    }
+    if let Some(co) = j.get("allay_carrying") {
+        if let Some(it) = co.get("item").and_then(Json::as_str) {
+            let cnt = co.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+            m.allay_carrying = Some((it.strip_prefix("minecraft:").unwrap_or(it).to_ascii_lowercase(), cnt));
+            any = true;
+        }
+    }
+    if let Some(np) = j.get("allay_note_pos").and_then(|v| pos_from_json(v).ok()) {
+        m.allay_note_pos = Some(np);
+        any = true;
+    }
+    if let Some(nt) = j.get("allay_note_timer").and_then(Json::as_u64) {
+        if nt > 0 {
+            m.allay_note_timer = nt as u16;
+            any = true;
+        }
+    }
+    if let Some(cd) = j.get("allay_throw_cooldown").and_then(Json::as_u64) {
+        if cd > 0 {
+            m.allay_throw_cooldown = cd as u16;
+            any = true;
+        }
+    }
+    if j.get("charged").and_then(Json::as_bool).unwrap_or(false) {
+        m.charged = true;
+        any = true;
+    }
+    if j.get("mooshroom_brown").and_then(Json::as_bool).unwrap_or(false) {
+        m.mooshroom_brown = true;
+        any = true;
+    }
+    if let Some(a) = j.get("armor").and_then(Json::as_f64) {
+        if a > 0.0 {
+            m.armor = a as f32;
+            any = true;
+        }
+    }
+    if let Some(at) = j.get("armor_toughness").and_then(Json::as_f64) {
+        if at > 0.0 {
+            m.armor_toughness = at as f32;
+            any = true;
+        }
+    }
+    if let Some(it) = j.get("infested_ticks").and_then(Json::as_u64) {
+        if it > 0 {
+            m.infested_ticks = it as u16;
+            any = true;
+        }
+    }
+    if let Some(ff) = j.get("furnace_fuel").and_then(Json::as_u64) {
+        if ff > 0 {
+            m.furnace_fuel = ff as u32;
+            any = true;
+        }
+    }
+    if any { Some(m) } else { None }
 }
 
 pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
@@ -1228,7 +1343,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
@@ -1347,7 +1462,12 @@ pub fn circuit_to_json(c: &Circuit) -> Json {
     if !c.entities.is_empty() {
         o.insert(
             "entities",
-            Json::Arr(c.entities.iter().map(entity_to_json).collect()),
+            Json::Arr(
+                c.entities
+                    .iter()
+                    .map(|e| entity_to_json_with_meta(e, c.entity_meta.get(&e.id)))
+                    .collect(),
+            ),
         );
     }
     if !c.inventories.is_empty() {
@@ -1420,7 +1540,11 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
     }
     if let Some(arr) = j.get("entities").and_then(Json::as_arr) {
         for (i, item) in arr.iter().enumerate() {
-            c.entities.push(entity_from_json(item, (i + 1) as u32)?);
+            let ent = entity_from_json(item, (i + 1) as u32)?;
+            if let Some(meta) = entity_meta_from_json(item) {
+                c.entity_meta.insert(ent.id, meta);
+            }
+            c.entities.push(ent);
         }
     }
     if let Some(arr) = j.get("inventories").and_then(Json::as_arr) {

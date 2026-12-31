@@ -39,10 +39,12 @@ from .bench import run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
     CircuitBuilder,
+    auto_ports,
     circuit_bom,
     compose_circuits,
     crop_circuit,
     diff_bom,
+    find_blocks,
     find_slime_seeds,
     is_slime_chunk,
     items_for_signal_strength,
@@ -64,6 +66,7 @@ from .visualizer import (
     render_six_view_svg,
     render_slice_ascii,
     render_waveform_svg,
+    render_wiring_schematic_svg,
 )
 
 
@@ -556,7 +559,58 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["comparator", "signal_strength", "ss", "container", "inventory", "items"],
         "example": "rs.circuit.items_for_ss(11, slots=5)",
     },
+    {
+        "name": "circuit.find_blocks",
+        "namespace": "circuit",
+        "summary": "Query blocks (and optionally entities) by kind/glob (`'*piston*'`, `'*chest*'`), property subset, 3D bounds, or Python predicate.",
+        "signature": "rs.circuit.find_blocks(circuit, kind=None, props=None, bounds=None, predicate=None, include_entities=False) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "kind": "Exact kind, list/set of kinds, or fnmatch glob matching type/_mc_id/container.kind.",
+            "props": "Optional dict of required block/props fields.",
+            "bounds": "Optional ((x0,y0,z0), (x1,y1,z1)) or {min, max} inclusive 3D filter.",
+            "predicate": "Optional callable predicate(blk) -> bool.",
+            "include_entities": "When True, also searches entities and returns entity_matches.",
+        },
+        "returns": "Dict with count, matches ([{pos, type, mc_id, kind, state}]), types_found, bounds, entity_matches.",
+        "tags": ["find", "search", "query", "blocks", "entities", "glob", "inspect"],
+        "example": "rs.circuit.find_blocks('my_build', kind='*piston*', props={'facing': 'east'})",
+    },
+    {
+        "name": "circuit.auto_ports",
+        "namespace": "circuit",
+        "summary": "Auto-detect Input (lever, button, lectern, pressure plate, target, daylight_detector) and Output (lamp, copper_bulb, note_block, optional containers/dust) ports on a circuit.",
+        "signature": "rs.circuit.auto_ports(circuit, replace=False, include_containers=False, include_dust=False, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "replace": "When True, replace existing ports instead of merging.",
+            "include_containers": "Also register non-lectern containers as analog outputs.",
+            "include_dust": "Also register redstone dust as analog outputs.",
+            "save_as": "Optional rs.store key to persist the updated circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, inputs, outputs, added_inputs, added_outputs.",
+        "tags": ["ports", "inputs", "outputs", "auto_ports", "detect"],
+        "example": "rs.circuit.auto_ports('imported', save_as='imported_ports')",
+    },
     # sim
+    {
+        "name": "sim.run_until",
+        "namespace": "sim",
+        "summary": "Conditional breakpoint runner: steps 1 GT at a time via timeline_step_delta until a callable predicate or declarative condition dict matches (or max_ticks elapses), capturing trigger sub-ticks.",
+        "signature": "rs.sim.run_until(circuit, condition, max_ticks=200, actions=None, version=None, world_seed=None, include_subticks=True) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "condition": "Callable condition(snapshot)->bool OR declarative dict ({type: 'port'|'block_change'|'block_state'|'container_items'|'entity_count', ...}).",
+            "max_ticks": "Maximum game ticks to run (default 200).",
+            "actions": "Optional timed timeline actions.",
+            "version": "Optional Minecraft version string.",
+            "world_seed": "Optional deterministic world RNG seed.",
+            "include_subticks": "Capture P0-P5 sub-tick events at trigger_gt (default True).",
+        },
+        "returns": "Dict with matched, trigger_gt, ticks_run, max_ticks, reason, outputs, matched_detail, subticks, entity_count.",
+        "tags": ["breakpoint", "run_until", "condition", "watch", "debug", "timeline", "subticks"],
+        "example": "rs.sim.run_until('xor', {'type': 'port', 'port': 'Y', 'op': '==', 'value': 1}, max_ticks=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
+    },
     {
         "name": "sim.run",
         "namespace": "sim",
@@ -766,20 +820,40 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "viz.six_view",
         "namespace": "viz",
-        "summary": "Render a crisp 3x2 6-view orthographic + isometric verification sheet SVG (Top, Front, Right, Left, Iso NE, Iso SW) with optional power_heatmap, light_overlay, qc_links & subticks.",
+        "summary": "Render a crisp 3x2 6-view orthographic + isometric verification sheet SVG (Top, Front, Right, Left, Iso NE, Iso SW) with optional power_heatmap, light_overlay, Beacon/Conduit annotations, qc_links & subticks.",
         "signature": "rs.viz.six_view(circuit, gt=None, actions=None, light_overlay=False, power_heatmap=False, attach=True, output_path=None, version=None, world_seed=None, qc_links=True, show_subticks=False) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
             "gt": "Optional target game tick to simulate before rendering.",
             "actions": "Optional timed timeline actions.",
-            "light_overlay": "When True, runs world.analyze and overlays spawn/leak cells.",
+            "light_overlay": "When True, runs world.analyze and overlays spawn/leak cells plus Beacon/Conduit beams & rings.",
             "power_heatmap": "When True, fades structural blocks to muted slate and tints redstone along SS 0..15 cold-to-hot gradient.",
             "attach": "When True (default), attaches 6-view SVG as MCP image/svg+xml block.",
             "output_path": "Optional destination .svg file path.",
         },
         "returns": "Dict with views, block_count, entity_count, power_heatmap, svg_bytes, saved_to, image_attached (or svg).",
-        "tags": ["six_view", "6view", "ortho", "isometric", "heatmap", "power_heatmap", "svg", "verify", "sheet"],
+        "tags": ["six_view", "6view", "ortho", "isometric", "heatmap", "power_heatmap", "beacon", "conduit", "svg", "verify", "sheet"],
         "example": "rs.viz.six_view('xor', gt=6, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], power_heatmap=True, attach=True)",
+    },
+    {
+        "name": "viz.wiring_schematic",
+        "namespace": "viz",
+        "summary": "Render a pure-Python EDA-style 2D redstone wiring schematic SVG with crisp vector component symbols, signal-colored Manhattan wires (SS 0..15), coordinates, and legend (alias: rs.viz.render_wiring_schematic_svg).",
+        "signature": "rs.viz.wiring_schematic(circuit, gt=None, actions=None, width=960, height=560, title=None, show_coords=True, version=None, world_seed=None, output_path=None, attach=True) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "gt": "Optional target game tick to simulate before drawing live wire signals.",
+            "actions": "Optional timed timeline actions.",
+            "width": "SVG width in px (default 960).",
+            "height": "SVG height in px (default 560).",
+            "title": "Optional custom diagram title.",
+            "show_coords": "Annotate (x,y,z) coordinates beneath key components (default True).",
+            "output_path": "Optional destination .svg file path.",
+            "attach": "When True (default), attaches schematic SVG as MCP image/svg+xml block.",
+        },
+        "returns": "Dict with circuit, gt, block_count, width, height, svg_bytes, saved_to, image_attached (or svg).",
+        "tags": ["wiring", "schematic", "eda", "2d", "diagram", "svg", "wires", "symbols"],
+        "example": "rs.viz.wiring_schematic('xor', gt=6, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], attach=True)",
     },
     # verify
     {
@@ -972,16 +1046,30 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "world.analyze",
         "namespace": "world",
-        "summary": "Run Mojang-exact light BFS, hostile/creeper/spider spawning, heightmap LC rates, crops, fluids & copper oxidation analysis.",
+        "summary": "Run Mojang-exact light BFS, hostile/creeper/spider spawning, heightmap LC rates, crops, fluids, copper oxidation, Beacon pyramids & Conduit frame analysis.",
         "signature": "rs.world.analyze(circuit, version=None, environment=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
             "version": "Optional Minecraft version (e.g. 'java_1_16' uses block_light<=7; 'java_1_18'+ uses block_light==0).",
             "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, light_floor_y).",
         },
-        "returns": "WorldLogicReport with total_spawnable_cells, interior_spawn_cells, leak_spawn_cells, creeper_only_cells, spider_allowed_cells, estimated_spawns_per_hour, spawn_cells, daylight_detectors, crops, plants, fluid_generators, ice_melt_risks, copper_oxidation, warnings.",
-        "tags": ["light", "spawning", "creeper", "mob_farm", "spawn_proof", "crops", "daylight", "copper"],
+        "returns": "WorldLogicReport with total_spawnable_cells, interior_spawn_cells, leak_spawn_cells, creeper_only_cells, spider_allowed_cells, estimated_spawns_per_hour, spawn_cells, daylight_detectors, crops, plants, fluid_generators, ice_melt_risks, copper_oxidation, beacons, conduits, warnings.",
+        "tags": ["light", "spawning", "creeper", "mob_farm", "spawn_proof", "crops", "daylight", "copper", "beacons", "conduits"],
         "example": "rep = rs.world.analyze(rs.templates.get('creeper_trapdoor_farm'))\n{'creeper': rep['creeper_only_cells'], 'leaks': rep['leak_spawn_cells']}",
+    },
+    {
+        "name": "world.analyze_beacons_conduits",
+        "namespace": "world",
+        "summary": "Summarize Beacon pyramids (level 0..4, sky beam clearance, stained-glass tint, range, effect duration) and Conduit frames (3x3x3 water cube, frame blocks, active/hostile-attack status, range).",
+        "signature": "rs.world.analyze_beacons_conduits(circuit, version=None, environment=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "version": "Optional Minecraft version string.",
+            "environment": "Optional WorldEnvironment dict.",
+        },
+        "returns": "Dict with beacon_count, active_beacons, max_beacon_level, beacons, conduit_count, active_conduits, attacking_conduits, conduits, warnings, summary.",
+        "tags": ["beacon", "conduit", "pyramid", "prismarine", "beam", "world", "analyze"],
+        "example": "rs.world.analyze_beacons_conduits('beacon_pyramid')",
     },
     {
         "name": "world.optimize",
@@ -1337,32 +1425,39 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.inspect",
         "namespace": "io",
-        "summary": "Fast schematic header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.json without dumping raw blocks (alias: rs.schematics.inspect).",
+        "summary": "Fast schematic header, bounds, palette, TileEntity, Entity & command summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.mcfunction/.json without dumping raw blocks (alias: rs.schematics.inspect).",
         "signature": "rs.io.inspect(path: str) -> dict",
-        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json schematic file."},
-        "returns": "Dict with path, file_bytes, format, name, data_version, size, bounds, volume, block_count, palette_size, palette, tile_entity_count, tile_entities, entity_count, entities.",
-        "tags": ["inspect", "header", "schematic", "litematic", "schem", "mcstructure", "nbt", "palette"],
+        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, .mcfunction, or .json file."},
+        "returns": "Dict with path, file_bytes, format, name, data_version, size, bounds, volume, block_count, palette_size, palette, tile_entity_count, tile_entities, entity_count, entities, optional commands.",
+        "tags": ["inspect", "header", "schematic", "litematic", "schem", "mcstructure", "mcfunction", "nbt", "palette"],
         "example": "rs.io.inspect('builds/sorter.litematic')",
     },
     {
         "name": "io.load",
         "namespace": "io",
-        "summary": "Load any real Minecraft schematic (.litematic, .schem, legacy .schematic, Bedrock .mcstructure, .nbt, or .json) with full blockstates, waterlogging & inventories.",
+        "summary": "Load any real Minecraft schematic (.litematic, .schem, legacy .schematic, Bedrock .mcstructure, .nbt, .mcfunction, or .json) with full blockstates, waterlogging, SNBT/inventories & entities.",
         "signature": "rs.io.load(path: str) -> dict",
-        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json file."},
+        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, .mcfunction, or .json file."},
         "returns": "Circuit dict ready for simulation, analysis, or storing in rs.store.",
-        "tags": ["litematic", "schem", "schematic", "mcstructure", "bedrock", "import", "file"],
-        "example": "rs.store['imported'] = rs.io.load('builds/sorter.mcstructure')",
+        "tags": ["litematic", "schem", "schematic", "mcstructure", "mcfunction", "bedrock", "import", "file"],
+        "example": "rs.store['imported'] = rs.io.load('builds/sorter.mcfunction')",
     },
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem, Bedrock .mcstructure, vanilla structure .nbt, .mcfunction, interactive .html, vector .svg, or .json.",
-        "signature": "rs.io.export(circuit, fmt: str, output_path: str) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcstructure'|'nbt'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
+        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT + optional compress_fill), interactive .html, vector .svg, or .json.",
+        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False) -> dict",
+        "params": {
+            "circuit": "Circuit dict/builder/store key.",
+            "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'svg'|'json'.",
+            "output_path": "Destination path.",
+            "version": "Optional Sponge schematic version (2 or 3) when fmt='schem'.",
+            "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction (default True).",
+            "compress_fill": "Merge identical NBT-free structural blocks into 3D fill commands in .mcfunction (default False).",
+        },
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "html", "svg"],
-        "example": "rs.io.export('proofed', 'mcstructure', 'out/proofed.mcstructure')",
+        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "schem_v3", "html", "svg"],
+        "example": "rs.io.export('proofed', 'schem_v3', 'out/proofed.schem')",
     },
     {
         "name": "io.render_svg",
@@ -2234,14 +2329,17 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_export",
-        "description": "Export a workspace circuit to .mcfunction, .litematic, .schem, Bedrock .mcstructure, vanilla structure .nbt, HTML viewer, vector SVG, or JSON.",
+        "description": "Export a workspace circuit to .mcfunction (with NBT), .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, HTML viewer, vector SVG, or JSON.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "mcstructure", "nbt", "html", "svg", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "schem_v2", "schem_v3", "mcstructure", "nbt", "html", "svg", "json"]},
                 "output_path": {"type": "string"},
+                "version": {"type": "integer", "enum": [2, 3]},
+                "include_nbt": {"type": "boolean", "default": True},
+                "compress_fill": {"type": "boolean", "default": False},
             },
         },
     },
@@ -3966,6 +4064,58 @@ class _RsCircuitNs:
         """Compute exact Mojang inverse-comparator item counts & `set_inventory` slot_entries for signal strength `ss` (0..15)."""
         return items_for_signal_strength(int(ss), slots=int(slots), max_stack=int(max_stack), item=str(item))
 
+    def find_blocks(
+        self,
+        circuit: Any,
+        kind: Optional[Any] = None,
+        props: Optional[Dict[str, Any]] = None,
+        bounds: Optional[Any] = None,
+        predicate: Optional[Any] = None,
+        include_entities: bool = False,
+    ) -> Dict[str, Any]:
+        """Query blocks (and optionally entities) by kind/glob, property subset, 3D bounds, or predicate."""
+        c = self._srv._resolve_circuit(circuit)
+        return find_blocks(
+            c,
+            kind=kind,
+            props=props,
+            bounds=bounds,
+            predicate=predicate,
+            include_entities=bool(include_entities),
+        )
+
+    def auto_ports(
+        self,
+        circuit: Any,
+        replace: bool = False,
+        include_containers: bool = False,
+        include_dust: bool = False,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Auto-detect Input and Output ports on a circuit, optionally persisting to `rs.store[save_as]`."""
+        c = self._srv._resolve_circuit(circuit)
+        before_in = len(c.get("inputs") or [])
+        before_out = len(c.get("outputs") or [])
+        updated = auto_ports(
+            c,
+            replace=bool(replace),
+            include_containers=bool(include_containers),
+            include_dust=bool(include_dust),
+        )
+        if save_as:
+            updated["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = updated
+        ins = list(updated.get("inputs") or [])
+        outs = list(updated.get("outputs") or [])
+        return {
+            "circuit": updated,
+            "saved_as": str(save_as) if save_as else None,
+            "inputs": ins,
+            "outputs": outs,
+            "added_inputs": len(ins) if replace else max(0, len(ins) - before_in),
+            "added_outputs": len(outs) if replace else max(0, len(outs) - before_out),
+        }
+
 
 class _RsSimNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -4274,6 +4424,28 @@ class _RsSimNs:
             "summary": summary,
         }
 
+    def run_until(
+        self,
+        circuit: Any,
+        condition: Any,
+        max_ticks: int = 200,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        include_subticks: bool = True,
+    ) -> Dict[str, Any]:
+        """Step a timeline until a callable predicate or declarative condition dict matches, capturing trigger sub-ticks."""
+        eff_ver = _validate_version_id(version)
+        return self._srv.engine.run_until(
+            self._srv._resolve_circuit(circuit),
+            condition=condition,
+            max_ticks=int(max_ticks),
+            actions=actions,
+            version=eff_ver,
+            world_seed=world_seed,
+            include_subticks=bool(include_subticks),
+        )
+
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
         return self._srv._rs_api.io.decompile(circuit, version=version, lang=lang)
 
@@ -4539,6 +4711,8 @@ class _RsVizNs:
                 "leak_spawn_cells": world_rep.get("leak_spawn_cells"),
                 "creeper_only_cells": world_rep.get("creeper_only_cells"),
                 "estimated_spawns_per_hour": world_rep.get("estimated_spawns_per_hour"),
+                "beacon_count": len(world_rep.get("beacons") or []),
+                "conduit_count": len(world_rep.get("conduits") or []),
             }
         if attach:
             self.attach_svg(svg_text, title=f"{c_eff.get('name', 'circuit')} Inspect Bundle")
@@ -4749,6 +4923,78 @@ class _RsVizNs:
         else:
             res["svg"] = svg_text
         return res
+
+    def wiring_schematic(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        width: int = 960,
+        height: int = 560,
+        title: Optional[str] = None,
+        show_coords: bool = True,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        output_path: Optional[str] = None,
+        attach: bool = True,
+    ) -> Dict[str, Any]:
+        """Render a crisp EDA-style 2D redstone wiring schematic SVG with optional live GT state & MCP image attachment."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
+        c_eff = dict(c)
+        c_eff["version"] = eff_ver
+        live = gt is not None or bool(actions)
+        effective_gt = int(gt) if gt is not None else 0
+        if live:
+            tl = self._srv.engine.timeline_open(
+                c_eff,
+                version=eff_ver,
+                actions=actions or [],
+                world_seed=world_seed,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if effective_gt > 0:
+                    st = self._srv.engine.timeline_seek(tid, effective_gt)
+                else:
+                    st = tl.get("state") or self._srv.engine.timeline_state(tid)
+                c_eff["blocks"] = list(st.get("blocks") or [])
+                c_eff["entities"] = list(st.get("entities") or [])
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        svg_text = render_wiring_schematic_svg(
+            c_eff,
+            width=int(width),
+            height=int(height),
+            title=title or str(c_eff.get("name") or "Circuit"),
+            show_coords=bool(show_coords),
+        )
+        svg_bytes = len(svg_text.encode("utf-8"))
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        res: Dict[str, Any] = {
+            "circuit": c_eff.get("name", "circuit"),
+            "version": eff_ver,
+            "gt": effective_gt if live else None,
+            "block_count": len(c_eff.get("blocks") or []),
+            "width": int(width),
+            "height": int(height),
+            "svg_bytes": svg_bytes,
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or f"{c_eff.get('name', 'circuit')} Wiring Schematic")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
+
+    render_wiring_schematic_svg = wiring_schematic
 
 
 class _RsVerifyNs:
@@ -5464,6 +5710,20 @@ class _RsWorldNs:
         """Find `count` Minecraft world seeds >= `start_seed` where chunk `(cx, cz)` is a Slime Chunk."""
         eff_ver = _validate_version_id(version) or "java_1_21_4"
         return find_slime_seeds(int(cx), int(cz), start_seed=int(start_seed), count=int(count), version=eff_ver)
+
+    def analyze_beacons_conduits(
+        self,
+        circuit: Any,
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Analyze Beacon pyramids (level 0..4, sky beam, tint, range) and Conduit frames (water cube, frame blocks, range, hostile attack)."""
+        eff_ver = _validate_version_id(version)
+        return self._srv.engine.analyze_beacons_conduits(
+            self._srv._resolve_circuit(circuit),
+            version=eff_ver,
+            environment=environment,
+        )
 
 
 class _RsOptimizeNs:
@@ -6195,8 +6455,24 @@ class _RsIoNs:
     def load(self, path: str) -> Dict[str, Any]:
         return load_any_schematic(path)
 
-    def export(self, circuit: Any, fmt: str, output_path: str) -> Dict[str, Any]:
-        return self._srv._export_circuit(self._srv._resolve_circuit(circuit), fmt, output_path)
+    def export(
+        self,
+        circuit: Any,
+        fmt: str,
+        output_path: str,
+        *,
+        version: Optional[int] = None,
+        include_nbt: bool = True,
+        compress_fill: bool = False,
+    ) -> Dict[str, Any]:
+        return self._srv._export_circuit(
+            self._srv._resolve_circuit(circuit),
+            fmt,
+            output_path,
+            version=version,
+            include_nbt=bool(include_nbt),
+            compress_fill=bool(compress_fill),
+        )
 
     def render_svg(
         self,
@@ -6238,6 +6514,28 @@ class _RsIoNs:
             projection=projection,
             light_overlay=light_overlay,
             power_heatmap=power_heatmap,
+        )
+
+    def run_until(
+        self,
+        circuit: Any,
+        condition: Any,
+        max_ticks: int = 200,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        include_subticks: bool = True,
+    ) -> Dict[str, Any]:
+        """Step a timeline until a callable predicate or declarative condition dict matches, capturing trigger sub-ticks."""
+        eff_ver = _validate_version_id(version)
+        return self._srv.engine.run_until(
+            self._srv._resolve_circuit(circuit),
+            condition=condition,
+            max_ticks=int(max_ticks),
+            actions=actions,
+            version=eff_ver,
+            world_seed=world_seed,
+            include_subticks=bool(include_subticks),
         )
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
@@ -6410,32 +6708,47 @@ class RedstoneMcpServer:
             return circuit
         raise TypeError(f"Expected circuit dict, CircuitBuilder, or circuit_id string; got {type(circuit).__name__}")
 
-    def _export_circuit(self, c: Dict[str, Any], fmt: str, output_path: str) -> Dict[str, Any]:
+    def _export_circuit(
+        self,
+        c: Dict[str, Any],
+        fmt: str,
+        output_path: str,
+        *,
+        version: Optional[int] = None,
+        include_nbt: bool = True,
+        compress_fill: bool = False,
+    ) -> Dict[str, Any]:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        if fmt == "mcfunction":
-            text = export_mcfunction(c)
+        fmt_low = str(fmt).strip().lower()
+        if fmt_low == "mcfunction":
+            text = export_mcfunction(c, include_nbt=bool(include_nbt), compress_fill=bool(compress_fill))
             out.write_text(text, encoding="utf-8")
-        elif fmt == "litematic":
+        elif fmt_low == "litematic":
             export_litematic(c, out)
-        elif fmt == "schem":
-            export_sponge_schem(c, out)
-        elif fmt in ("mcstructure", "bedrock"):
+        elif fmt_low == "schem_v3":
+            export_sponge_schem(c, out, version=3)
+        elif fmt_low == "schem_v2":
+            export_sponge_schem(c, out, version=2)
+        elif fmt_low == "schem":
+            ver = int(version) if version in (2, 3) else 2
+            export_sponge_schem(c, out, version=ver)
+        elif fmt_low in ("mcstructure", "bedrock"):
             save_mcstructure(c, out)
-        elif fmt == "nbt":
+        elif fmt_low == "nbt":
             save_structure_nbt(c, out)
-        elif fmt == "html":
+        elif fmt_low == "html":
             sim = self.engine.simulate(c, ticks=16, record_frames=True)
-            html = render_html_viewer(c, frames=sim.get("frames"))
-            out.write_text(html, encoding="utf-8")
-        elif fmt == "svg":
+            html_out = render_html_viewer(c, frames=sim.get("frames"))
+            out.write_text(html_out, encoding="utf-8")
+        elif fmt_low == "svg":
             svg_text = render_isometric_svg(c)
             out.write_text(svg_text, encoding="utf-8")
-        elif fmt == "json":
+        elif fmt_low == "json":
             out.write_text(json.dumps(c, indent=2), encoding="utf-8")
         else:
             raise ValueError(f"Unsupported format: {fmt}")
-        return {"exported": str(out.resolve()), "format": fmt, "bytes": out.stat().st_size}
+        return {"exported": str(out.resolve()), "format": fmt_low, "bytes": out.stat().st_size}
 
     def _run_mc_verify_ground_truth(self, c: Dict[str, Any], spec: str, **args: Any) -> Dict[str, Any]:
         import time as _time
@@ -7280,6 +7593,9 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 args["format"],
                 args["output_path"],
+                version=int(args["version"]) if args.get("version") is not None else None,
+                include_nbt=bool(args.get("include_nbt", True)),
+                compress_fill=bool(args.get("compress_fill", False)),
             )
 
         if name == "rs_decompile_circuit":

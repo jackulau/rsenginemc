@@ -4,10 +4,12 @@ from .bench import compare_reports, format_bench_table, run_benchmarks
 from .client import RedstoneEngine, RedstoneEngineError
 from .dsl import (
     CircuitBuilder,
+    auto_ports,
     circuit_bom,
     compose_circuits,
     crop_circuit,
     diff_bom,
+    find_blocks,
     find_slime_seeds,
     is_slime_chunk,
     items_for_signal_strength,
@@ -23,6 +25,7 @@ from .export import (
     decode_studio_url,
     export_mcfunction,
     export_sponge_schem,
+    parse_snbt,
     studio_url,
     to_minecraft_blockstate,
 )
@@ -35,9 +38,11 @@ from .schematics import (
     load_any_schematic,
     load_legacy_schematic,
     load_litematic,
+    load_mcfunction,
     load_mcstructure,
     load_schem,
     load_structure_nbt,
+    parse_mcfunction,
     save_litematic,
     save_mcstructure,
     save_structure_nbt,
@@ -73,6 +78,7 @@ from .visualizer import (
     render_six_view_svg,
     render_slice_ascii,
     render_waveform_svg,
+    render_wiring_schematic_svg,
 )
 
 __all__ = [
@@ -80,6 +86,8 @@ __all__ = [
     "RedstoneEngineError",
     "RedstoneMcpServer",
     "CircuitBuilder",
+    "auto_ports",
+    "find_blocks",
     "circuit_bom",
     "diff_bom",
     "compose_circuits",
@@ -98,6 +106,9 @@ __all__ = [
     "format_bench_table",
     "export_mcfunction",
     "export_sponge_schem",
+    "parse_snbt",
+    "parse_mcfunction",
+    "load_mcfunction",
     "studio_url",
     "decode_studio_url",
     "export_litematic",
@@ -123,6 +134,7 @@ __all__ = [
     "render_diff_svg",
     "render_slice_ascii",
     "render_waveform_svg",
+    "render_wiring_schematic_svg",
     "format_waveform_ascii",
     "HeadedVerificationRequiredError",
     "MinecraftServer",

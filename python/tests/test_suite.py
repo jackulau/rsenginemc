@@ -4771,6 +4771,674 @@ result = {
             self.assertIn("6-View Verification Sheet", cli_6v_xml)
             self.assertIn("POWER HEATMAP", cli_6v_xml)
 
+    def test_33_wave12_mcfunction_schematics_sdk_visualizer_cli(self):
+        """Test #33: Wave 12 SNBT & bidirectional .mcfunction, 8 schematic parity fixes,
+        beacons/conduits analysis, run_until breakpoints, find_blocks/auto_ports,
+        wiring schematic & beacon/conduit visualizer, MCP & CLI upgrades."""
+        import base64
+        import contextlib
+        import io
+        import xml.etree.ElementTree as ET
+
+        from rsforge import (
+            CircuitBuilder,
+            auto_ports,
+            cli as rs_cli,
+            export_mcfunction,
+            export_sponge_schem,
+            find_blocks,
+            inspect_schematic,
+            load_any_schematic,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            parse_mcfunction,
+            parse_snbt,
+            render_isometric_svg,
+            render_six_view_svg,
+            render_wiring_schematic_svg,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            to_minecraft_blockstate,
+        )
+        from rsforge.mcp_server import API_CATALOG, LEGACY_TOOLS, RedstoneMcpServer
+        from rsforge.schematics import read_nbt_bytes
+
+        # ------------------------------------------------------------------
+        # 1. Pure-Python Recursive-Descent parse_snbt
+        # ------------------------------------------------------------------
+        snbt_sample = (
+            '{ByteVal:12b, ShortVal:-3s, IntVal:42, LongVal:100L, FltVal:1.5f, DblVal:2.5d, '
+            'FlagT:true, FlagF:false, SingleQ:\'hello\\\'world\', DoubleQ:"line1\\n\\"quoted\\"\\u0041", '
+            'Unquoted:oak_planks, ByteArr:[B; 1b, 0b, -1b], IntArr:[I; 10, -20, 30], LongArr:[L; 1L, 9999999999L], '
+            'EmptyArr:[I;], '
+            'Items:[{Slot:0b,id:"minecraft:diamond",count:64,components:{"minecraft:custom_name":"\\"Gem\\""}}], '
+            'Book:{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:{raw:"Tome"},author:"Arch",pages:[{raw:"P1"},{raw:"P2"}]}}}, '
+            'RecordItem:{id:"minecraft:music_disc_pigstep",count:1}, '
+            'HandItems:[{id:"minecraft:emerald",count:1},{}], '
+            'front_text:{color:"black",has_glowing_text:0b,messages:["\\"Line 1\\"","\\"Line 2\\"","\\"\\"","\\"\\""]}}'
+        )
+        parsed = parse_snbt(snbt_sample)
+        self.assertEqual(parsed["ByteVal"], 12)
+        self.assertEqual(parsed["ShortVal"], -3)
+        self.assertEqual(parsed["IntVal"], 42)
+        self.assertEqual(parsed["LongVal"], 100)
+        self.assertAlmostEqual(parsed["FltVal"], 1.5)
+        self.assertAlmostEqual(parsed["DblVal"], 2.5)
+        self.assertIs(parsed["FlagT"], True)
+        self.assertIs(parsed["FlagF"], False)
+        self.assertEqual(parsed["SingleQ"], "hello'world")
+        self.assertEqual(parsed["DoubleQ"], 'line1\n"quoted"A')
+        self.assertEqual(parsed["Unquoted"], "oak_planks")
+        self.assertEqual(parsed["ByteArr"], [1, 0, -1])
+        self.assertEqual(parsed["IntArr"], [10, -20, 30])
+        self.assertEqual(parsed["LongArr"], [1, 9999999999])
+        self.assertEqual(parsed["EmptyArr"], [])
+        self.assertEqual(parsed["Items"][0]["id"], "minecraft:diamond")
+        self.assertEqual(parsed["Items"][0]["components"]["minecraft:custom_name"], '"Gem"')
+        self.assertEqual(parsed["Book"]["components"]["minecraft:written_book_content"]["author"], "Arch")
+        self.assertEqual(parsed["RecordItem"]["id"], "minecraft:music_disc_pigstep")
+        self.assertEqual(parsed["HandItems"][0]["id"], "minecraft:emerald")
+        self.assertEqual(parsed["HandItems"][1], {})
+        self.assertEqual(len(parsed["front_text"]["messages"]), 4)
+
+        # ------------------------------------------------------------------
+        # 2. Bidirectional .mcfunction Parser, compress_fill, inspect & safety guard
+        # ------------------------------------------------------------------
+        mcf_src = (
+            CircuitBuilder("mcf_roundtrip")
+            .fill_box((0, 0, 0), (5, 0, 2), "smooth_stone")
+            .lever(0, 1, 0, powered=True)
+            .dust(1, 1, 0)
+            .lamp(2, 1, 0, lit=True)
+            .chest(3, 1, 0, items=[{"slot": 0, "item": "diamond", "count": 12, "custom_name": "Star"}])
+            .lectern(4, 1, 0, page=2, pages=7, book_title="Spec", book_author="Dev")
+            .sign(5, 1, 0, text=["Hello World", "Wave 12"], back_text=["Back"], wood="oak", waxed=True)
+            .rail(0, 1, 2, kind="powered", axis="east_west", waterlogged=True)
+            .allay((2.5, 2.0, 1.5), allay_held_item="amethyst_shard", items=[{"slot": 0, "item": "gold_ingot", "count": 3}], on_fire=40)
+            .minecart("hopper_minecart", (0.5, 1.2, 2.5), items=[{"slot": 0, "item": "redstone", "count": 7}])
+            .to_dict()
+        )
+        mcf_plain = export_mcfunction(mcf_src, include_nbt=True, compress_fill=False)
+        mcf_comp = export_mcfunction(mcf_src, include_nbt=True, compress_fill=True)
+        plain_cmds = [ln for ln in mcf_plain.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        comp_cmds = [ln for ln in mcf_comp.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertLess(len(comp_cmds), len(plain_cmds))
+        self.assertTrue(any(ln.startswith("fill ") and "smooth_stone" in ln for ln in comp_cmds))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mcf_path = td_p / "roundtrip.mcfunction"
+            mcf_path.write_text(mcf_comp, encoding="utf-8")
+
+            insp_mcf = inspect_schematic(mcf_path)
+            self.assertEqual(insp_mcf["format"], "mcfunction")
+            self.assertEqual(insp_mcf["block_count"], len(mcf_src["blocks"]))
+            self.assertEqual(insp_mcf["entity_count"], 2)
+            self.assertGreaterEqual(insp_mcf["commands"]["fill"], 2)
+            self.assertGreaterEqual(insp_mcf["commands"]["setblock"], 5)
+            self.assertEqual(insp_mcf["commands"]["summon"], 2)
+
+            loaded_mcf = load_any_schematic(mcf_path)
+            loaded_mcf2 = load_mcfunction(mcf_path)
+            self.assertEqual(len(loaded_mcf["blocks"]), len(mcf_src["blocks"]))
+            self.assertEqual(len(loaded_mcf2["blocks"]), len(mcf_src["blocks"]))
+            bm_mcf = {tuple(b["pos"]): b for b in loaded_mcf["blocks"]}
+            im_mcf = {tuple(iv["pos"]): iv for iv in loaded_mcf.get("inventories", [])}
+            self.assertEqual(im_mcf[(3, 1, 0)]["slots"][0]["item"], "diamond")
+            self.assertEqual(im_mcf[(3, 1, 0)]["slots"][0]["custom_name"], "Star")
+            self.assertEqual(bm_mcf[(4, 1, 0)]["page"], 2)
+            self.assertEqual(bm_mcf[(4, 1, 0)]["pages"], 7)
+            self.assertEqual(bm_mcf[(4, 1, 0)]["book_title"], "Spec")
+            self.assertEqual(bm_mcf[(5, 1, 0)]["sign_text"]["front"][:2], ["Hello World", "Wave 12"])
+            self.assertIn([0, 1, 2], loaded_mcf.get("waterlogged", []))
+            self.assertEqual(len(loaded_mcf["inputs"]), 1)
+            self.assertEqual(len(loaded_mcf["outputs"]), 1)
+            ents_mcf = loaded_mcf.get("entities", [])
+            allay_m = [e for e in ents_mcf if e.get("mob") == "allay"][0]
+            self.assertEqual(allay_m["held_item"]["item"], "amethyst_shard")
+            self.assertEqual(allay_m["items"][0]["item"], "gold_ingot")
+            self.assertTrue(allay_m["on_fire"])
+            cart_m = [e for e in ents_mcf if e.get("type") == "hopper_minecart"][0]
+            self.assertEqual(cart_m["items"][0]["item"], "redstone")
+
+            # Hand-written .mcfunction: comments, leading '/', relative & absolute coords, keep/hollow/outline/replace filter
+            custom_mcf = "\n".join(
+                [
+                    "# Custom test script",
+                    "",
+                    "/fill 10 20 30 12 22 32 minecraft:stone hollow",
+                    "/setblock 11 21 31 minecraft:gold_block keep",
+                    "/setblock 11 21 31 minecraft:diamond_block keep",  # must be skipped by keep!
+                    "fill 10 20 30 12 20 32 minecraft:iron_block replace minecraft:stone",
+                    "/summon minecraft:allay 11.5 21.5 31.5 {HandItems:[{id:\"minecraft:emerald\",count:1},{}]}",
+                ]
+            )
+            c_custom = parse_mcfunction(custom_mcf, name="custom_mcf")
+            bm_c = {tuple(b["pos"]): b for b in c_custom["blocks"]}
+            # Hollow 3x3x3 = 26 shell blocks + 1 gold_block inside = 27 total, min-corner normalized to (0,0,0)
+            self.assertEqual(len(bm_c), 27)
+            self.assertEqual(bm_c[(1, 1, 1)]["type"], "gold_block")
+            self.assertEqual(bm_c[(0, 0, 0)]["type"], "iron_block")
+            self.assertEqual(bm_c[(0, 2, 0)]["type"], "stone")
+            self.assertAlmostEqual(c_custom["entities"][0]["pos"][0], 1.5)
+            self.assertEqual(c_custom["entities"][0]["held_item"]["item"], "emerald")
+
+            # Safety volume guard (> 250,000 blocks rejected)
+            with self.assertRaises(ValueError):
+                parse_mcfunction("fill 0 0 0 100 100 100 minecraft:stone")
+
+            # ------------------------------------------------------------------
+            # 3. All 8 Schematic Parity Fixes (.schem v3 / .litematic / .nbt / .mcstructure)
+            # ------------------------------------------------------------------
+            # Check to_minecraft_blockstate for Bugs 2, 3, 4
+            self.assertEqual(
+                to_minecraft_blockstate({"type": "sponge"}, waterlogged=True),
+                "minecraft:sponge",
+            )
+            self.assertEqual(
+                to_minecraft_blockstate({"type": "wet_sponge"}, waterlogged=True),
+                "minecraft:wet_sponge",
+            )
+            self.assertEqual(
+                to_minecraft_blockstate({"type": "redstone_ore", "lit": True}, waterlogged=True),
+                "minecraft:redstone_ore[lit=true]",
+            )
+            self.assertEqual(
+                to_minecraft_blockstate({"type": "deepslate_redstone_ore", "props": {"lit": "true"}}, waterlogged=True),
+                "minecraft:deepslate_redstone_ore[lit=true]",
+            )
+            self.assertEqual(
+                to_minecraft_blockstate({"type": "oxidized_lightning_rod", "facing": "north", "powered": True}, waterlogged=True),
+                "minecraft:oxidized_lightning_rod[facing=north,powered=true,waterlogged=true]",
+            )
+
+            # Build unified parity test circuit at shifted world coords (100, 64, -50) with per-block waterlogged ONLY!
+            bx0, by0, bz0 = 100, 64, -50
+            parity_circuit = {
+                "name": "wave12_parity",
+                "version": "java_1_21_4",
+                "blocks": [
+                    # Bug 1: chiseled_bookshelf with occupied_slots bitmask (slots 0, 2, 5 -> 1+4+32 = 37) and NO inv!
+                    {"pos": [bx0 + 0, by0, bz0], "type": "chiseled_bookshelf", "facing": "east", "occupied_slots": 37, "last_interacted_slot": 5},
+                    # Bug 2: lightning_rod & oxidized_lightning_rod (per-block waterlogged only!)
+                    {"pos": [bx0 + 1, by0, bz0], "type": "lightning_rod", "facing": "north", "powered": True, "waterlogged": True},
+                    {"pos": [bx0 + 2, by0, bz0], "type": "oxidized_lightning_rod", "facing": "down", "powered": False},
+                    # Bug 3: sponge & wet_sponge
+                    {"pos": [bx0 + 3, by0, bz0], "type": "sponge"},
+                    {"pos": [bx0 + 4, by0, bz0], "type": "wet_sponge"},
+                    # Bug 4: redstone_ore (lit via top-level) & deepslate_redstone_ore (lit via props)
+                    {"pos": [bx0 + 5, by0, bz0], "type": "redstone_ore", "lit": True},
+                    {"pos": [bx0 + 6, by0, bz0], "type": "deepslate_redstone_ore", "props": {"lit": "true"}},
+                    # Bug 6: jukebox with RecordItem
+                    {"pos": [bx0 + 7, by0, bz0], "type": "jukebox", "record_item": {"item": "music_disc_pigstep", "count": 1}, "ticks_since_song_started": 300},
+                    # Bug 7: lectern with non-15-page book (page=2, pages=7) + second lectern with has_book=true & signal=0
+                    {"pos": [bx0 + 8, by0, bz0], "type": "container", "kind": "lectern", "signal": 5, "page": 2, "pages": 7, "book_title": "Manual", "book_author": "Eng", "props": {"facing": "south", "has_book": "true", "powered": "false"}},
+                    {"pos": [bx0 + 9, by0, bz0], "type": "container", "kind": "lectern", "signal": 0, "props": {"facing": "west", "has_book": "true", "powered": "false"}},
+                ],
+                "entities": [
+                    # Bug 5 & 8: Allay using allay_held_item fallback + offhand_item + items + on_fire at shifted coords!
+                    {
+                        "type": "mob",
+                        "mob": "allay",
+                        "pos": [bx0 + 2.5, by0 + 1.0, bz0 + 0.5],
+                        "allay_held_item": "diamond",
+                        "offhand_item": {"item": "emerald", "count": 2},
+                        "items": [{"slot": 0, "item": "gold_ingot", "count": 4}],
+                        "on_fire": 60,
+                    }
+                ],
+                "inputs": [],
+                "outputs": [],
+            }
+
+            p_v3 = td_p / "parity_v3.schem"
+            p_lite = td_p / "parity.litematic"
+            p_nbt = td_p / "parity.nbt"
+            p_mcs = td_p / "parity.mcstructure"
+            export_sponge_schem(parity_circuit, p_v3, version=3)
+            save_litematic(parity_circuit, p_lite)
+            save_structure_nbt(parity_circuit, p_nbt)
+            save_mcstructure(parity_circuit, p_mcs)
+
+            # Inspect raw Sponge v3 NBT: Offset must be [0, 0, 0] (Bug 8)
+            _, raw_v3 = read_nbt_bytes(p_v3.read_bytes())
+            self.assertEqual(raw_v3["Schematic"]["Offset"], [0, 0, 0])
+
+            # Inspect raw Bedrock .mcstructure NBT for Bugs 1, 2, 3, 4, 5, 6
+            _, raw_mcs = read_nbt_bytes(p_mcs.read_bytes(), little_endian=True)
+            mcs_pal = raw_mcs["structure"]["palette"]["default"]["block_palette"]
+            pal_by_name = {}
+            for pe in mcs_pal:
+                pal_by_name.setdefault(pe["name"], []).append(pe.get("states") or {})
+            self.assertIn("minecraft:chiseled_bookshelf", pal_by_name)
+            self.assertEqual(pal_by_name["minecraft:chiseled_bookshelf"][0]["books_stored"], 37)
+            self.assertEqual(pal_by_name["minecraft:chiseled_bookshelf"][0]["direction"], 3)  # east=3
+            self.assertIn("minecraft:lightning_rod", pal_by_name)
+            self.assertEqual(pal_by_name["minecraft:lightning_rod"][0]["facing_direction"], 2)  # north=2
+            self.assertEqual(pal_by_name["minecraft:lightning_rod"][0]["powered_bit"], 1)
+            self.assertNotIn("facing", pal_by_name["minecraft:lightning_rod"][0])
+            self.assertIn("minecraft:oxidized_lightning_rod", pal_by_name)
+            self.assertEqual(pal_by_name["minecraft:oxidized_lightning_rod"][0]["facing_direction"], 0)  # down=0
+            sponge_types = {st.get("sponge_type") for st in pal_by_name.get("minecraft:sponge", [])}
+            self.assertEqual(sponge_types, {"dry", "wet"})
+            self.assertIn("minecraft:lit_redstone_ore", pal_by_name)
+            self.assertIn("minecraft:lit_deepslate_redstone_ore", pal_by_name)
+            # Check Bedrock Jukebox BE has RecordItem (NOT Items)
+            mcs_bpd = raw_mcs["structure"]["palette"]["default"]["block_position_data"]
+            juke_bes = [
+                v["block_entity_data"]
+                for v in mcs_bpd.values()
+                if v["block_entity_data"].get("id") == "Jukebox"
+            ]
+            self.assertEqual(len(juke_bes), 1)
+            self.assertIn("RecordItem", juke_bes[0])
+            self.assertNotIn("Items", juke_bes[0])
+            self.assertEqual(juke_bes[0]["RecordItem"]["Name"], "minecraft:music_disc_pigstep")
+
+            # Verify full round-trip across ALL 4 binary formats!
+            for fmt_lbl, rel in (
+                ("schem_v3", load_schem(p_v3)),
+                ("litematic", load_litematic(p_lite)),
+                ("structure_nbt", load_structure_nbt(p_nbt)),
+                ("mcstructure", load_mcstructure(p_mcs)),
+            ):
+                rbm = {tuple(b["pos"]): b for b in rel["blocks"]}
+                rim = {tuple(iv["pos"]): iv for iv in rel.get("inventories", [])}
+                # Bug 1: chiseled_bookshelf slots 0, 2, 5 + synthesized book items
+                bs_blk = rbm[(0, 0, 0)]
+                self.assertEqual(bs_blk["props"]["facing"], "east", fmt_lbl)
+                self.assertEqual(bs_blk["props"]["slot_0_occupied"], "true", fmt_lbl)
+                self.assertEqual(bs_blk["props"]["slot_1_occupied"], "false", fmt_lbl)
+                self.assertEqual(bs_blk["props"]["slot_2_occupied"], "true", fmt_lbl)
+                self.assertEqual(bs_blk["props"]["slot_5_occupied"], "true", fmt_lbl)
+                self.assertEqual({s["slot"] for s in rim[(0, 0, 0)]["slots"]}, {0, 2, 5}, fmt_lbl)
+                # Bug 2 & 8: lightning_rod facing/powered/waterlogged (from per-block waterlogged union!)
+                lr_blk = rbm[(1, 0, 0)]
+                self.assertEqual(lr_blk["props"]["facing"], "north", fmt_lbl)
+                self.assertEqual(lr_blk["props"]["powered"], "true", fmt_lbl)
+                self.assertIn([1, 0, 0], rel.get("waterlogged", []), fmt_lbl)
+                self.assertEqual(rbm[(2, 0, 0)]["type"], "oxidized_lightning_rod", fmt_lbl)
+                self.assertEqual(rbm[(2, 0, 0)]["props"]["facing"], "down", fmt_lbl)
+                # Bug 3: sponge & wet_sponge
+                self.assertEqual(rbm[(3, 0, 0)]["type"], "sponge", fmt_lbl)
+                self.assertEqual(rbm[(4, 0, 0)]["type"], "wet_sponge", fmt_lbl)
+                # Bug 4: redstone_ore & deepslate_redstone_ore lit preserved
+                self.assertEqual(rbm[(5, 0, 0)]["type"], "redstone_ore", fmt_lbl)
+                self.assertEqual(rbm[(5, 0, 0)]["props"]["lit"], "true", fmt_lbl)
+                self.assertEqual(rbm[(6, 0, 0)]["type"], "deepslate_redstone_ore", fmt_lbl)
+                self.assertEqual(rbm[(6, 0, 0)]["props"]["lit"], "true", fmt_lbl)
+                # Bug 6: jukebox RecordItem
+                self.assertEqual(rbm[(7, 0, 0)]["record_item"]["item"], "music_disc_pigstep", fmt_lbl)
+                self.assertEqual(rbm[(7, 0, 0)]["props"]["has_record"], "true", fmt_lbl)
+                # Bug 7: lectern lossless page/pages + has_book=true TE emitted even when signal=0
+                lec1 = rbm[(8, 0, 0)]
+                self.assertEqual(lec1["page"], 2, fmt_lbl)
+                self.assertEqual(lec1["pages"], 7, fmt_lbl)
+                self.assertEqual(lec1["signal"], 5, fmt_lbl)
+                self.assertEqual(lec1.get("book_title"), "Manual", fmt_lbl)
+                self.assertEqual(lec1.get("book_author"), "Eng", fmt_lbl)
+                lec2 = rbm[(9, 0, 0)]
+                self.assertEqual(lec2["props"]["has_book"], "true", fmt_lbl)
+                self.assertEqual(lec2["pages"], 15, fmt_lbl)
+                # Bug 5 & 8: Allay HandItems/Mainhand/Offhand/Inventory/Fire & exact non-shifted entity pos!
+                self.assertEqual(len(rel.get("entities", [])), 1, fmt_lbl)
+                al = rel["entities"][0]
+                self.assertAlmostEqual(al["pos"][0], 2.5, places=3, msg=fmt_lbl)
+                self.assertAlmostEqual(al["pos"][1], 1.0, places=3, msg=fmt_lbl)
+                self.assertAlmostEqual(al["pos"][2], 0.5, places=3, msg=fmt_lbl)
+                self.assertEqual(al["held_item"]["item"], "diamond", fmt_lbl)
+                self.assertEqual(al["allay_held_item"], "diamond", fmt_lbl)
+                self.assertEqual(al["offhand_item"]["item"], "emerald", fmt_lbl)
+                self.assertEqual(al["offhand_item"]["count"], 2, fmt_lbl)
+                self.assertEqual(al["items"][0]["item"], "gold_ingot", fmt_lbl)
+                self.assertEqual(al["items"][0]["count"], 4, fmt_lbl)
+                self.assertTrue(al["on_fire"], fmt_lbl)
+
+            # ------------------------------------------------------------------
+            # 4. SDK: analyze_beacons_conduits, run_until (callable + 5 declarative), find_blocks, auto_ports
+            # ------------------------------------------------------------------
+            # Build Beacon (active L1 cyan + blocked L1) + Conduit (full 42-block attacking prismarine frame!)
+            bc_b = (
+                CircuitBuilder("beacons_conduits_w12")
+                .fill_box((0, 0, 0), (2, 0, 2), "iron_block")
+                .block(1, 1, 1, "beacon")
+                .block(1, 3, 1, "cyan_stained_glass")
+                .fill_box((4, 0, 0), (6, 0, 2), "gold_block")
+                .block(5, 1, 1, "beacon")
+                .block(5, 3, 1, "stone")  # blocks sky beam!
+                .fill_box((10, 1, 1), (12, 3, 3), "water")
+                .conduit(11, 2, 2, waterlogged=True)
+            )
+            # Complete 3 orthogonal 5x5 prismarine rings around (11,2,2) -> 42 frame blocks -> attacks_hostiles=True!
+            cx_c, cy_c, cz_c = 11, 2, 2
+            for dx in range(-2, 3):
+                for dy in range(-2, 3):
+                    if abs(dx) == 2 or abs(dy) == 2:
+                        bc_b.block(cx_c + dx, cy_c + dy, cz_c, "prismarine")
+            for dz in range(-2, 3):
+                for dy in range(-2, 3):
+                    if abs(dz) == 2 or abs(dy) == 2:
+                        bc_b.block(cx_c, cy_c + dy, cz_c + dz, "prismarine")
+            for dx in range(-2, 3):
+                for dz in range(-2, 3):
+                    if abs(dx) == 2 or abs(dz) == 2:
+                        bc_b.block(cx_c + dx, cy_c, cz_c + dz, "prismarine")
+            bc_circuit = bc_b.to_dict()
+
+            bc_rep = self.engine.analyze_beacons_conduits(bc_circuit)
+            self.assertEqual(bc_rep["beacon_count"], 2)
+            self.assertEqual(bc_rep["active_beacons"], 1)
+            self.assertEqual(bc_rep["max_beacon_level"], 1)
+            self.assertEqual(bc_rep["conduit_count"], 1)
+            self.assertEqual(bc_rep["active_conduits"], 1)
+            self.assertEqual(bc_rep["attacking_conduits"], 1)
+            self.assertTrue(any("blocked" in w.lower() for w in bc_rep["warnings"]))
+
+            # run_until: callable + port + block_change + block_state + container_items + entity_count + timeout
+            xor = self.engine.get_template("xor_gate")
+            ru_port = self.engine.run_until(
+                xor,
+                {"type": "port", "port": "Y", "op": "==", "value": 1},
+                max_ticks=25,
+                actions=[{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+            )
+            self.assertTrue(ru_port["matched"])
+            self.assertIsNotNone(ru_port["trigger_gt"])
+            self.assertGreater(ru_port["trigger_gt"], 0)
+            self.assertEqual(ru_port["outputs"]["Y"], 1)
+            self.assertIsInstance(ru_port["subticks"], list)
+
+            ru_fn = self.engine.run_until(
+                xor,
+                lambda s: s["outputs"].get("Y") == 1,
+                max_ticks=25,
+                actions=[{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+            )
+            self.assertTrue(ru_fn["matched"])
+            self.assertEqual(ru_fn["trigger_gt"], ru_port["trigger_gt"])
+
+            lamp_pos = xor["outputs"][0]["pos"]
+            ru_bc = self.engine.run_until(
+                xor,
+                {"type": "block_change", "pos": lamp_pos},
+                max_ticks=25,
+                actions=[{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+            )
+            self.assertTrue(ru_bc["matched"])
+            self.assertEqual(ru_bc["trigger_gt"], ru_port["trigger_gt"])
+
+            ru_bs = self.engine.run_until(
+                xor,
+                {"type": "block_state", "pos": lamp_pos, "field": "lit", "op": "==", "value": True},
+                max_ticks=25,
+                actions=[{"gt": 0, "type": "set_input", "port": "A", "value": 1}],
+            )
+            self.assertTrue(ru_bs["matched"])
+            self.assertEqual(ru_bs["trigger_gt"], ru_port["trigger_gt"])
+
+            hop_c = (
+                CircuitBuilder("hop_ru")
+                .hopper(0, 1, 0, facing="down", items=[{"slot": 0, "item": "diamond", "count": 4}])
+                .chest(0, 0, 0)
+                .to_dict()
+            )
+            ru_ci = self.engine.run_until(
+                hop_c,
+                {"type": "container_items", "pos": [0, 0, 0], "op": ">=", "count": 2, "item": "diamond"},
+                max_ticks=30,
+            )
+            self.assertTrue(ru_ci["matched"])
+            self.assertEqual(ru_ci["matched_detail"]["actual"], 2)
+
+            ru_ent = self.engine.run_until(
+                xor,
+                {"type": "entity_count", "entity_type": None, "op": "==", "count": 0},
+                max_ticks=5,
+            )
+            self.assertTrue(ru_ent["matched"])
+            self.assertEqual(ru_ent["trigger_gt"], 0)
+
+            ru_timeout = self.engine.run_until(
+                xor,
+                {"type": "port", "port": "Y", "op": "==", "value": 1},
+                max_ticks=4,
+            )
+            self.assertFalse(ru_timeout["matched"])
+            self.assertIsNone(ru_timeout["trigger_gt"])
+            self.assertEqual(ru_timeout["ticks_run"], 4)
+
+            # find_blocks & auto_ports (including CircuitBuilder.auto_ports)
+            fb_b = (
+                CircuitBuilder("find_auto_test")
+                .piston(0, 1, 0, facing="east", sticky=True)
+                .piston(2, 1, 0, facing="west", sticky=False)
+                .chest(4, 1, 0, items=[{"slot": 0, "item": "stone", "count": 8}])
+                .lever(0, 1, 2)
+                .lectern(1, 1, 2, signal=7)
+                .lamp(3, 1, 2)
+                .copper_bulb(4, 1, 2)
+                .dust(2, 1, 2)
+                .allay((1.5, 2.0, 1.5), allay_held_item="diamond")
+                .auto_ports()
+            )
+            fb_c = fb_b.to_dict()
+            self.assertEqual(len(fb_c["inputs"]), 2)
+            self.assertEqual(fb_c["inputs"][1]["kind"], "analog")  # lectern
+            self.assertEqual(len(fb_c["outputs"]), 2)
+
+            # Merge without duplicating existing ports; include_containers + include_dust
+            ap_ext = auto_ports(fb_c, replace=False, include_containers=True, include_dust=True)
+            self.assertEqual(len(ap_ext["inputs"]), 2)
+            self.assertEqual(len(ap_ext["outputs"]), 4)  # lamp + copper_bulb + chest + dust
+
+            fb_pistons = find_blocks(fb_c, kind="*piston*")
+            self.assertEqual(fb_pistons["count"], 2)
+            self.assertEqual(fb_pistons["types_found"], ["piston", "sticky_piston"])
+
+            fb_east = find_blocks(fb_c, kind="*piston*", props={"facing": "east"})
+            self.assertEqual(fb_east["count"], 1)
+            self.assertEqual(fb_east["matches"][0]["pos"], [0, 1, 0])
+
+            fb_chest = find_blocks(fb_c, kind="*chest*")
+            self.assertEqual(fb_chest["count"], 1)
+            self.assertEqual(fb_chest["matches"][0]["kind"], "chest")
+
+            fb_ent = find_blocks(fb_c, kind="allay", include_entities=True)
+            self.assertEqual(fb_ent["count"], 0)
+            self.assertEqual(len(fb_ent["entity_matches"]), 1)
+
+            # ------------------------------------------------------------------
+            # 5. Visualizer: Beacon/Conduit annotations + render_wiring_schematic_svg
+            # ------------------------------------------------------------------
+            wl_bc = self.engine.analyze_world_logic(bc_circuit)
+            svg_iso_bc = render_isometric_svg(bc_circuit, world_report=wl_bc)
+            ET.fromstring(svg_iso_bc)
+            self.assertIn('class="bbeam"', svg_iso_bc)
+            self.assertIn('class="bblocked"', svg_iso_bc)
+            self.assertIn('class="cring"', svg_iso_bc)
+            self.assertIn("B1 r20", svg_iso_bc)
+            self.assertIn("BLK", svg_iso_bc)
+            self.assertIn("C42/42 r96 ATK", svg_iso_bc)
+
+            svg_6v_bc = render_six_view_svg(bc_circuit, world_report=wl_bc)
+            ET.fromstring(svg_6v_bc)
+            self.assertIn("Beacons: 1/2", svg_6v_bc)
+            self.assertIn("Conduits: 1/1", svg_6v_bc)
+
+            # Wiring schematic SVG on simulated XOR gate (live active signals + symbols + coords + legend)
+            sim_xor = self.engine.simulate(xor, ticks=10, inputs={"A": 1, "B": 0})
+            wsvg = render_wiring_schematic_svg(sim_xor["final_circuit"], show_coords=True)
+            ET.fromstring(wsvg)
+            self.assertIn("Wiring Schematic", wsvg)
+            self.assertIn('class="wires"', wsvg)
+            self.assertIn('class="symbols"', wsvg)
+            self.assertIn('class="port-in"', wsvg)
+            self.assertIn('class="port-out"', wsvg)
+            self.assertIn('class="coords"', wsvg)
+            self.assertIn("IN:A", wsvg)
+            self.assertIn("OUT:Y", wsvg)
+
+            # ------------------------------------------------------------------
+            # 6. MCP Wave 12: catalog + world.analyze_beacons_conduits + sim.run_until
+            #    + circuit.{find_blocks,auto_ports} + viz.wiring_schematic + io.export (schem_v3 & mcfunction NBT)
+            # ------------------------------------------------------------------
+            cat_by_name = {it["name"]: it for it in API_CATALOG}
+            for req_cat in (
+                "world.analyze_beacons_conduits",
+                "sim.run_until",
+                "circuit.find_blocks",
+                "circuit.auto_ports",
+                "viz.wiring_schematic",
+            ):
+                self.assertIn(req_cat, cat_by_name)
+            self.assertIn("beacons", cat_by_name["world.analyze"]["returns"])
+            self.assertIn("conduits", cat_by_name["world.analyze"]["returns"])
+            leg_by_name = {t["name"]: t for t in LEGACY_TOOLS}
+            self.assertIn("schem_v3", leg_by_name["rs_export"]["inputSchema"]["properties"]["format"]["enum"])
+
+            srv = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                srv.circuits["w12_bc"] = bc_circuit
+                srv.circuits["w12_xor"] = xor
+                srv.circuits["w12_fb"] = fb_c
+                srv.circuits["w12_mcf"] = mcf_src
+                mcp_v3_out = str(td_p / "mcp_w12_v3.schem").replace("\\", "/")
+                mcp_mcf_out = str(td_p / "mcp_w12.mcfunction").replace("\\", "/")
+
+                exec_w12 = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 612,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": (
+                                    "bc = rs.world.analyze_beacons_conduits('w12_bc')\n"
+                                    "bnd = rs.viz.inspect_bundle('w12_bc', light_overlay=True, attach=False)\n"
+                                    "ru1 = rs.sim.run_until('w12_xor', lambda s: s['outputs'].get('Y') == 1, max_ticks=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])\n"
+                                    "ru2 = rs.sim.run_until('w12_xor', {'type': 'port', 'port': 'Y', 'op': '==', 'value': 1}, max_ticks=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'B', 'value': 1}])\n"
+                                    "fb = rs.circuit.find_blocks('w12_fb', kind='*piston*')\n"
+                                    "ap = rs.circuit.auto_ports('w12_fb', include_containers=True, save_as='w12_fb_ports')\n"
+                                    "ws = rs.viz.wiring_schematic('w12_xor', gt=8, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], attach=True)\n"
+                                    "ws_alias_ok = (rs.viz.render_wiring_schematic_svg == rs.viz.wiring_schematic)\n"
+                                    f"exp_v3 = rs.io.export('w12_xor', 'schem_v3', '{mcp_v3_out}')\n"
+                                    f"exp_mcf = rs.io.export('w12_mcf', 'mcfunction', '{mcp_mcf_out}', compress_fill=True)\n"
+                                    f"insp_mcf_mcp = rs.io.inspect('{mcp_mcf_out}')\n"
+                                    f"load_mcf_mcp = rs.io.load('{mcp_mcf_out}')\n"
+                                    "result = {\n"
+                                    "    'bc_active': bc['active_beacons'], 'bc_atk': bc['attacking_conduits'],\n"
+                                    "    'ws_bc': bnd['world_summary']['beacon_count'], 'ws_cd': bnd['world_summary']['conduit_count'],\n"
+                                    "    'ru1_ok': ru1['matched'], 'ru2_ok': ru2['matched'],\n"
+                                    "    'fb_cnt': fb['count'], 'ap_outs': len(ap['outputs']),\n"
+                                    "    'ws_attached': ws['image_attached'], 'ws_alias_ok': ws_alias_ok,\n"
+                                    "    'exp_v3_fmt': exp_v3['format'], 'exp_mcf_fmt': exp_mcf['format'],\n"
+                                    "    'insp_mcf_fmt': insp_mcf_mcp['format'], 'mcf_ents': len(load_mcf_mcp.get('entities', [])),\n"
+                                    "    'mcf_invs': len(load_mcf_mcp.get('inventories', [])),\n"
+                                    "}\n"
+                                )
+                            },
+                        },
+                    }
+                )
+                self.assertFalse(exec_w12["result"]["isError"], exec_w12)
+                r12 = exec_w12["result"]["structuredContent"]["result"]
+                self.assertEqual(r12["bc_active"], 1)
+                self.assertEqual(r12["bc_atk"], 1)
+                self.assertEqual(r12["ws_bc"], 2)
+                self.assertEqual(r12["ws_cd"], 1)
+                self.assertTrue(r12["ru1_ok"])
+                self.assertTrue(r12["ru2_ok"])
+                self.assertEqual(r12["fb_cnt"], 2)
+                self.assertEqual(r12["ap_outs"], 3)
+                self.assertTrue(r12["ws_attached"])
+                self.assertTrue(r12["ws_alias_ok"])
+                self.assertEqual(r12["exp_v3_fmt"], "schem_v3")
+                self.assertEqual(inspect_schematic(mcp_v3_out)["format"], "schem_v3")
+                self.assertEqual(r12["exp_mcf_fmt"], "mcfunction")
+                self.assertEqual(r12["insp_mcf_fmt"], "mcfunction")
+                # Default include_nbt=True in MCP preserves inventories & entities!
+                self.assertEqual(r12["mcf_ents"], 2)
+                self.assertEqual(r12["mcf_invs"], 1)
+                imgs12 = [b for b in exec_w12["result"]["content"] if b.get("type") == "image"]
+                self.assertEqual(len(imgs12), 1)
+                ET.fromstring(base64.b64decode(imgs12[0]["data"]).decode("utf-8"))
+            finally:
+                srv.close()
+
+            # ------------------------------------------------------------------
+            # 7. CLI Wave 12: find, run-until, export-mcfunction (--compress-fill, --no-nbt),
+            #    inspect/load/export (.mcfunction & --schem-version 3)
+            # ------------------------------------------------------------------
+            def _run_cli(argv: list[str]) -> str:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rs_cli.main(argv)
+                return buf.getvalue()
+
+            fb_json_p = td_p / "cli_fb.json"
+            fb_json_p.write_text(json.dumps(fb_c), encoding="utf-8")
+            mcf_src_p = td_p / "cli_mcf_src.json"
+            mcf_src_p.write_text(json.dumps(mcf_src), encoding="utf-8")
+
+            # rsforge find
+            cli_find = json.loads(_run_cli(["find", str(fb_json_p), "--kind", "*piston*", "--prop", "facing=east", "--json"]))
+            self.assertEqual(cli_find["count"], 1)
+            self.assertEqual(cli_find["matches"][0]["type"], "sticky_piston")
+
+            cli_find_ent = json.loads(_run_cli(["find", str(fb_json_p), "--kind", "allay", "--include-entities", "--json"]))
+            self.assertEqual(len(cli_find_ent["entity_matches"]), 1)
+
+            # rsforge run-until (--port + --action, --block-change, --container-items)
+            cli_ru_port = json.loads(
+                _run_cli(["run-until", "xor_gate", "--port", "Y", "--op", "==", "--value", "1", "--action", "0:A=1", "--max-ticks", "25", "--json"])
+            )
+            self.assertTrue(cli_ru_port["matched"])
+            self.assertEqual(cli_ru_port["outputs"]["Y"], 1)
+
+            hop_json_p = td_p / "cli_hop.json"
+            hop_json_p.write_text(json.dumps(hop_c), encoding="utf-8")
+            cli_ru_ci = json.loads(
+                _run_cli(["run-until", str(hop_json_p), "--container-items", "0,0,0", "--op", ">=", "--count", "2", "--max-ticks", "30", "--json"])
+            )
+            self.assertTrue(cli_ru_ci["matched"])
+
+            # rsforge export-mcfunction (default NBT + --compress-fill vs --no-nbt)
+            cli_mcf_nbt = td_p / "cli_nbt.mcfunction"
+            cli_mcf_nonbt = td_p / "cli_nonbt.mcfunction"
+            r_mcf1 = json.loads(
+                _run_cli(["export-mcfunction", str(mcf_src_p), "-o", str(cli_mcf_nbt), "--compress-fill", "--json"])
+            )
+            self.assertTrue(r_mcf1["include_nbt"])
+            self.assertTrue(r_mcf1["compress_fill"])
+            self.assertIn("summon ", cli_mcf_nbt.read_text(encoding="utf-8"))
+
+            r_mcf2 = json.loads(
+                _run_cli(["export-mcfunction", str(mcf_src_p), "-o", str(cli_mcf_nonbt), "--no-nbt", "--json"])
+            )
+            self.assertFalse(r_mcf2["include_nbt"])
+            self.assertNotIn("summon ", cli_mcf_nonbt.read_text(encoding="utf-8"))
+
+            # rsforge inspect & load on .mcfunction + rsforge export --schem-version 3
+            cli_insp_mcf = json.loads(_run_cli(["inspect", str(cli_mcf_nbt), "--json"]))
+            self.assertEqual(cli_insp_mcf["format"], "mcfunction")
+            self.assertEqual(cli_insp_mcf["entity_count"], 2)
+
+            cli_load_mcf = json.loads(_run_cli(["load", str(cli_mcf_nbt), "--json"]))
+            self.assertEqual(len(cli_load_mcf["blocks"]), len(mcf_src["blocks"]))
+            self.assertEqual(len(cli_load_mcf["entities"]), 2)
+
+            cli_exp_v3 = td_p / "cli_exp_v3.schem"
+            r_exp3 = json.loads(
+                _run_cli(["export", "xor_gate", "-o", str(cli_exp_v3), "--schem-version", "3", "--json"])
+            )
+            self.assertEqual(r_exp3["format"], "schem_v3")
+            self.assertEqual(inspect_schematic(cli_exp_v3)["format"], "schem_v3")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

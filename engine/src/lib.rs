@@ -2042,9 +2042,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 79 built-in templates instantiate cleanly!
+        // 1. All 82 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 79, "Expected 79 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 82, "Expected 82 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3417,10 +3417,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 79 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 82 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 79, "Expected 79 built-in templates");
+        assert_eq!(all_templates.len(), 82, "Expected 82 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -5475,6 +5475,241 @@ mod tests {
             wl_c.waterlog(Pos::new(1, 1, 1));
             let shifted = wl_c.translated(5, 2, 3);
             assert!(shifted.waterlogged.contains(&Pos::new(6, 3, 4)), "Circuit::translated must preserve & shift waterlogged set!");
+        }
+    }
+
+    #[test]
+    fn test_wave12_allay_lightning_sponge_dispenser_kelp_ore_campfire_0tick() {
+        use crate::library::*;
+        use crate::sim::Simulator;
+        use crate::storage::{Inventory, ItemStack};
+        use crate::types::*;
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{Dimension, WorldEnvironment};
+        use std::collections::BTreeMap;
+
+        // 1. Template #80: Allay Non-Stackable Item Sorter (exact held-item filter + rising-edge 600-GT Note Block binding!)
+        {
+            let sorter = get_template("allay_nonstackable_sorter").unwrap();
+            let mut sim = Simulator::from_circuit_version(&sorter, MinecraftVersion::Java1_21_4);
+            sim.set_input("CHIME", 1).unwrap();
+            sim.step_ticks(120);
+            let allay_id = sim
+                .entities
+                .iter()
+                .find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Allay, .. }))
+                .unwrap()
+                .id;
+            let ameta = sim.entity_meta.get(&allay_id).unwrap();
+            assert_eq!(ameta.allay_note_pos, Some(Pos::new(4, 3, 4)), "Allay must bind to Note Block (4,3,4) on rising edge!");
+            assert!(ameta.allay_note_timer > 0, "Allay 600-GT memory timer must remain active!");
+            let sorted_inv = sim.inventories.get(&Pos::new(3, 1, 4)).unwrap();
+            let overflow_inv = sim.inventories.get(&Pos::new(7, 1, 2)).unwrap();
+            assert_eq!(sorted_inv.count_item("iron_sword"), 1, "Allay must sort iron_sword into Sorted Barrel!");
+            assert_eq!(sorted_inv.count_item("bow"), 0, "Allay must NOT sort unmatched bow!");
+            assert_eq!(sorted_inv.count_item("saddle"), 0, "Allay must NOT sort unmatched saddle!");
+            assert_eq!(overflow_inv.count_item("bow"), 1, "Unmatched bow must reach Overflow Barrel!");
+            assert_eq!(overflow_inv.count_item("saddle"), 1, "Unmatched saddle must reach Overflow Barrel!");
+            assert_eq!(overflow_inv.count_item("iron_sword"), 0, "iron_sword must NOT leak into Overflow Barrel!");
+            assert!(sim.read_output("SORTED_SWORD").unwrap_or(0) > 0);
+            assert!(sim.read_output("OVERFLOW_OUT").unwrap_or(0) > 0);
+        }
+
+        // 2. Template #81: Lightning Rod 128-blk Java / 64-blk Bedrock Redirector, Copper De-Oxidation, 4 Mob Conversions & Charged Creeper Head Drop!
+        {
+            let lab = get_template("lightning_rod_storm_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.set_input("STRIKE_TRIG", 1).unwrap();
+            sim.step_ticks(8);
+            assert_eq!(sim.read_output("ROD_PULSE"), Some(1), "Channeling Trident hitting sky-exposed rod in Thunder must power ROD_PULSE!");
+            sim.step_ticks(12);
+            assert_eq!(sim.read_output("ROD_PULSE"), Some(0), "Lightning Rod pulse must expire after exact 8 GT!");
+            assert_eq!(sim.read_output("STRIKE_LATCH"), Some(1), "8-GT pulse must latch STRIKE_LATCH!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(5, 1, 3)), Some(Block::Custom { id, .. }) if id == "copper_block"),
+                "Anchor copper beneath struck rod must fully de-oxidize to copper_block! got {:?}",
+                sim.blocks.get(&Pos::new(5, 1, 3))
+            );
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(5, 1, 2)), Some(Block::Custom { id, .. }) if id == "waxed_oxidized_copper"),
+                "waxed_oxidized_copper must remain strictly immune to lightning de-oxidation!"
+            );
+            let creeper = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creeper, .. })).unwrap();
+            assert!(sim.entity_meta.get(&creeper.id).map(|m| m.charged).unwrap_or(false), "Creeper must become charged!");
+            assert!(sim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Witch, .. })), "Villager must convert to Witch!");
+            assert!(sim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombifiedPiglin, .. })), "Pig must convert to ZombifiedPiglin!");
+            let moosh = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Mooshroom, .. })).unwrap();
+            assert!(sim.entity_meta.get(&moosh.id).map(|m| m.mooshroom_brown).unwrap_or(false), "Red Mooshroom must convert to Brown Mooshroom!");
+
+            // Java 128-blk vs Bedrock 64-blk Lightning Rod redirection!
+            let mut s_java = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut s_bed = Simulator::from_circuit_version(&lab, MinecraftVersion::Bedrock1_21);
+            s_java.strike_lightning(Pos::new(80, 1, 3));
+            s_bed.strike_lightning(Pos::new(80, 1, 3));
+            assert_eq!(s_java.read_output("ROD_PULSE"), Some(1), "Java 128-blk radius MUST redirect strike 75 blocks away!");
+            assert_eq!(s_bed.read_output("ROD_PULSE"), Some(0), "Bedrock 64-blk radius must NOT redirect strike 75 blocks away!");
+
+            // Charged Creeper power-6.0 detonation drops Zombie Head!
+            let mut cc = Circuit::new("charged_creeper_head");
+            for x in 0..=4 { for z in 0..=4 { cc.set(Pos::new(x, 0, z), Block::Obsidian); } }
+            cc.add_entity([2.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Creeper, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let cid = cc.entities.last().unwrap().id;
+            let mut cm = EntityMeta::default();
+            cm.charged = true;
+            cc.set_entity_meta(cid, cm);
+            cc.add_entity([3.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut csim = Simulator::from_circuit_version(&cc, MinecraftVersion::Java1_21_4);
+            assert!(csim.detonate_creeper(cid));
+            assert!(
+                csim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "zombie_head")),
+                "Charged Creeper killing Zombie must drop zombie_head!"
+            );
+        }
+
+        // 3. Template #82: Sponge 65-Block Drain + Un-Waterlog, Kelp Bubble-Elevator Builder, Redstone Ore Silent BUD & Splash-Water Campfire!
+        {
+            let lab = get_template("sponge_kelp_bud_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.step_ticks(6);
+            assert_eq!(sim.read_output("ORE_BUD"), Some(1), "Zombie stepping on deepslate_redstone_ore must latch ORE_BUD!");
+            sim.set_input("EXTINGUISH", 1).unwrap();
+            sim.step_ticks(8);
+            assert_eq!(sim.read_output("CAMPFIRE_OUT"), Some(1), "splash_water_bottle must extinguish campfire and latch CAMPFIRE_OUT!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(12, 1, 2)), Some(Block::Custom { id, props, .. })
+                    if id == "campfire" && props.get("lit").map(String::as_str) == Some("false") && props.get("signal_fire").map(String::as_str) == Some("true")),
+                "Extinguished campfire over hay_block must stay lit=false & signal_fire=true! got {:?}",
+                sim.blocks.get(&Pos::new(12, 1, 2))
+            );
+            sim.set_input("PUSH_SPONGE", 1).unwrap();
+            sim.step_ticks(10);
+            assert_eq!(sim.read_output("SPONGE_WET"), Some(1), "Absorbing sponge must turn wet_sponge and latch SPONGE_WET!");
+            assert!(matches!(sim.blocks.get(&Pos::new(2, 2, 2)), Some(Block::Custom { id, .. }) if id == "wet_sponge"));
+            assert!(sim.blocks.get(&Pos::new(2, 1, 2)).is_none(), "Tank water (2,1,2) must be absorbed!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(4, 1, 3)), Some(Block::Custom { id, props, .. }) if id == "oak_stairs" && props.get("waterlogged").map(String::as_str) == Some("false")),
+                "Waterlogged oak_stairs must be un-waterlogged WITHOUT destroying the stairs! got {:?}",
+                sim.blocks.get(&Pos::new(4, 1, 3))
+            );
+            sim.set_input("GROW_KELP", 1).unwrap();
+            sim.step_ticks(6);
+            sim.set_input("GROW_KELP", 0).unwrap();
+            sim.step_ticks(2);
+            sim.set_input("GROW_KELP", 1).unwrap();
+            sim.step_ticks(6);
+            sim.set_input("HARVEST_KELP", 1).unwrap();
+            sim.step_ticks(4);
+            sim.set_input("HARVEST_KELP", 0).unwrap();
+            sim.step_ticks(16);
+            for y in 1..=4 {
+                assert!(
+                    matches!(sim.blocks.get(&Pos::new(7, y, 2)), Some(Block::BubbleColumn { upward: true })),
+                    "Harvested kelp shaft cell (7,{},2) must become upward BubbleColumn above SoulSand! got {:?}",
+                    y,
+                    sim.blocks.get(&Pos::new(7, y, 2))
+                );
+            }
+        }
+
+        // 4. Nether Instant Wet-Sponge Drying + Furnace `water_bucket` Extraction + Stacked Carts + Dispenser Parity + Pre-1.16 0-Tick Crops!
+        {
+            let mut ns = Circuit::new("nether_sponge");
+            ns.set_environment(WorldEnvironment { dimension: Dimension::Nether, ..WorldEnvironment::default() });
+            ns.set(Pos::new(0, 0, 0), Block::solid());
+            ns.set(Pos::new(0, 1, 0), Block::custom("wet_sponge", BTreeMap::new()));
+            let nsim = Simulator::from_circuit_version(&ns, MinecraftVersion::Java1_21_4);
+            assert!(matches!(nsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Custom { id, .. }) if id == "sponge"), "Wet sponge must dry instantly in Nether!");
+
+            let mut fw = Circuit::new("furnace_water_bucket_extract");
+            fw.set(Pos::new(0, 2, 0), Block::Container { kind: ContainerKind::Furnace, signal: 0, items: 0 });
+            let mut finv = Inventory::new(3);
+            finv.set_slot(0, Some(ItemStack::new("wet_sponge", 1)));
+            finv.set_slot(1, Some(ItemStack::new("lava_bucket", 1)));
+            fw.set_inventory(Pos::new(0, 2, 0), finv);
+            fw.set(Pos::new(0, 1, 0), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            fw.set_inventory(Pos::new(0, 1, 0), Inventory::new(5));
+            // Lock hopper while smelting so empty bucket stays in slot 1 until wet_sponge fills it (vanilla Minecraft behavior!)
+            fw.set(Pos::new(1, 0, 0), Block::solid());
+            fw.set(Pos::new(1, 1, 0), Block::Lever { attached: Dir::Down, powered: true });
+            fw.add_input("LOCK", Pos::new(1, 1, 0), PortKind::Digital);
+            let mut fsim = Simulator::from_circuit_version(&fw, MinecraftVersion::Java1_21_4);
+            fsim.step_ticks(205);
+            assert_eq!(
+                fsim.inventories.get(&Pos::new(0, 2, 0)).unwrap().slots[1].as_ref().map(|s| s.item.as_str()),
+                Some("water_bucket"),
+                "Smelting wet_sponge with empty bucket in slot 1 must fill it into water_bucket!"
+            );
+            fsim.set_input("LOCK", 0).unwrap();
+            fsim.step_ticks(24);
+            let hinv = fsim.inventories.get(&Pos::new(0, 1, 0)).unwrap();
+            assert_eq!(hinv.count_item("sponge"), 1, "Hopper must extract smelted sponge!");
+            assert_eq!(hinv.count_item("water_bucket"), 1, "Hopper MUST extract filled water_bucket from furnace slot 1!");
+
+            let mut sc = Circuit::new("stacked_carts");
+            sc.set(Pos::new(1, 0, 1), Block::solid());
+            sc.set(Pos::new(1, 1, 1), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+            sc.set_inventory(Pos::new(1, 1, 1), Inventory::new(5));
+            sc.add_entity([1.5, 2.0625, 1.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+                axis: RailAxis::EastWest, variant: MinecartKind::Chest, inventory: Some(Inventory::new(27)), fuse: None,
+            });
+            let mut c2_inv = Inventory::new(27);
+            c2_inv.insert_many("diamond", 4, 64);
+            sc.add_entity([1.5, 2.0625, 1.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+                axis: RailAxis::EastWest, variant: MinecartKind::Chest, inventory: Some(c2_inv), fuse: None,
+            });
+            let mut scsim = Simulator::from_circuit_version(&sc, MinecraftVersion::Java1_21_4);
+            scsim.step_ticks(12);
+            assert!(scsim.inventories.get(&Pos::new(1, 1, 1)).unwrap().count_item("diamond") >= 1, "Hopper must pull from 2nd stacked Chest Minecart when 1st is empty!");
+
+            let mut dp = Circuit::new("dispenser_wave12_parity");
+            for x in 0..=4 { dp.set(Pos::new(x, 0, 0), Block::solid()); }
+            dp.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            dp.set(Pos::new(1, 1, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 1, triggered: false });
+            let mut dinv = Inventory::new(9);
+            dinv.set_slot(0, Some(ItemStack::new("glowstone", 1)));
+            dp.set_inventory(Pos::new(1, 1, 0), dinv);
+            let mut rap = BTreeMap::new();
+            rap.insert("charges".into(), "0".into());
+            dp.set(Pos::new(2, 1, 0), Block::custom("respawn_anchor", rap));
+            let mut unlit_c = BTreeMap::new();
+            unlit_c.insert("lit".into(), "false".into());
+            dp.set(Pos::new(4, 1, 0), Block::custom("campfire", unlit_c));
+            dp.add_entity([4.5, 2.0, 0.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            dp.add_input("FIRE", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut dsim = Simulator::from_circuit_version(&dp, MinecraftVersion::Java1_21_4);
+            dsim.set_input("FIRE", 1).unwrap();
+            dsim.step_ticks(20);
+            assert_eq!(dsim.blocks.get(&Pos::new(2, 1, 0)).unwrap().analog_output(), Some(3), "Glowstone dispenser must charge respawn_anchor to 1 (SS=3)!");
+            let z_hp = match dsim.entities[0].kind { EntityKind::Mob { health, .. } => health, _ => 0.0 };
+            assert_eq!(z_hp, 20.0, "Unlit campfire (lit=false) must NEVER damage mobs!");
+
+            let mut zt = Circuit::new("zero_tick_sugarcane");
+            for x in 0..=4 { zt.set(Pos::new(x, 0, 0), Block::solid()); }
+            zt.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            zt.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+            zt.set(Pos::new(2, 1, 0), Block::Solid { material: Material::Dirt });
+            zt.set(Pos::new(2, 2, 0), Block::custom("sugar_cane", BTreeMap::new()));
+            zt.add_input("PULSE", Pos::new(0, 1, 0), PortKind::Digital);
+            let mut sim_113 = Simulator::from_circuit_version(&zt, MinecraftVersion::Java1_13);
+            let mut sim_121 = Simulator::from_circuit_version(&zt, MinecraftVersion::Java1_21_4);
+            sim_113.set_input("PULSE", 1).unwrap();
+            sim_121.set_input("PULSE", 1).unwrap();
+            sim_113.step_ticks(6);
+            sim_121.step_ticks(6);
+            assert!(
+                matches!(sim_113.blocks.get(&Pos::new(2, 3, 0)), Some(Block::Custom { id, .. }) if id == "sugar_cane"),
+                "Pre-1.16 Java (Java1_13) piston soil shift must trigger 0-tick forced sugar_cane growth!"
+            );
+            assert!(
+                sim_121.blocks.get(&Pos::new(2, 2, 0)).is_none(),
+                "Java 1.21.4 (patched 20w12a) piston soil shift must break sugar_cane instead of 0-tick growing!"
+            );
         }
     }
 }

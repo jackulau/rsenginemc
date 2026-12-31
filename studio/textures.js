@@ -1533,6 +1533,24 @@ function drawTextureToCanvas(kind, ctx) {
       if (lit) px(ctx, 7, 6, '#ffaa99', 2, 4);
       return true;
     }
+    case 'powered_rail_on_emissive': {
+      px(ctx, 0, 0, '#000000', 16, 16);
+      px(ctx, 7, 1, '#ff2618', 2, 14);
+      px(ctx, 7, 3, '#ff8e7a', 2, 10);
+      return false;
+    }
+    case 'detector_rail_on_emissive': {
+      px(ctx, 0, 0, '#000000', 16, 16);
+      px(ctx, 6, 6, '#ff2a1c', 4, 4);
+      px(ctx, 7, 7, '#ff9884', 2, 2);
+      return false;
+    }
+    case 'activator_rail_on_emissive': {
+      px(ctx, 0, 0, '#000000', 16, 16);
+      px(ctx, 7, 3, '#ff2618', 2, 10);
+      px(ctx, 7, 6, '#ff9e8a', 2, 4);
+      return false;
+    }
     // --- Full Sculk Sensor & Calibrated Sculk Sensor Textures ---
     case 'sculk_sensor':
     case 'sculk_sensor_side': {
@@ -1658,11 +1676,166 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 0, 14, '#a474a6', 16, 2);
       return false;
     }
-    case 'lightning_rod': {
-      fillGrain(ctx, [198, 108, 76], 9, 188);
-      px(ctx, 0, 0, '#7a3c24', 16, 1); px(ctx, 0, 15, '#7a3c24', 16, 1);
-      px(ctx, 2, 2, '#eba07d', 4, 12);
-      px(ctx, 11, 2, '#8c462b', 3, 12);
+    case 'lightning_rod':
+    case 'lightning_rod_on':
+    case 'waxed_lightning_rod':
+    case 'exposed_lightning_rod':
+    case 'waxed_exposed_lightning_rod':
+    case 'weathered_lightning_rod':
+    case 'waxed_weathered_lightning_rod':
+    case 'oxidized_lightning_rod':
+    case 'waxed_oxidized_lightning_rod': {
+      const isOn = kind === 'lightning_rod_on';
+      const clean = kind.replace(/^waxed_/, '');
+      const pal = isOn
+        ? { base: [228, 250, 255], hi: '#ffffff', mid: '#d8f8ff', dark: '#98d8ec', accent: '#ffffff' }
+        : clean === 'exposed_lightning_rod'
+          ? { base: [162, 126, 102], hi: '#cfa284', mid: '#a47d64', dark: '#6d5242', accent: '#6fa088' }
+          : clean === 'weathered_lightning_rod'
+            ? { base: [108, 152, 114], hi: '#8cc494', mid: '#6c9872', dark: '#46684e', accent: '#98725a' }
+            : clean === 'oxidized_lightning_rod'
+              ? { base: [82, 162, 132], hi: '#7ed4b4', mid: '#52a284', dark: '#326a56', accent: '#9ee8cc' }
+              : { base: [198, 108, 76], hi: '#f0a682', mid: '#c66c4c', dark: '#7c3e26', accent: '#5ca88e' };
+      // Base canvas fill (useful if sampled outside UV region) + exact Mojang UV regions:
+      // [0,0,4,4] = 4x4 cap bulb, [0,4,2,16] = 2px-wide shaft (height 12 from y=4..15)
+      fillGrain(ctx, pal.base, isOn ? 3 : 8, 188 + hashStr(kind));
+      // 4x4 Cap at [0,0,4,4]
+      px(ctx, 0, 0, pal.dark, 4, 4);
+      px(ctx, 0, 0, pal.mid, 3, 3);
+      px(ctx, 0, 0, pal.hi, 2, 2);
+      px(ctx, 2, 2, pal.accent, 1, 1);
+      px(ctx, 3, 3, pal.dark, 1, 1);
+      // 2x12 Shaft at [0,4,2,12]
+      px(ctx, 0, 4, pal.hi, 1, 12);
+      px(ctx, 1, 4, pal.dark, 1, 12);
+      px(ctx, 0, 7, pal.mid, 1, 1);
+      px(ctx, 1, 7, pal.accent, 1, 1);
+      px(ctx, 0, 12, pal.mid, 1, 1);
+      px(ctx, 1, 14, pal.mid, 1, 1);
+      return false;
+    }
+    case 'sponge':
+    case 'wet_sponge': {
+      const wet = kind === 'wet_sponge';
+      fillGrain(ctx, wet ? [159, 168, 60] : [195, 192, 74], 10, wet ? 1891 : 1890, 4);
+      const poreOuter = wet ? '#526425' : '#8a7d20';
+      const poreDeep = wet ? '#364616' : '#6b5e14';
+      const hi = wet ? '#bac856' : '#e4e070';
+      const pores = [
+        [1, 1, 3, 2], [7, 2, 2, 3], [12, 1, 3, 2],
+        [3, 6, 3, 3], [9, 7, 2, 2], [13, 6, 2, 3],
+        [1, 11, 2, 3], [6, 12, 3, 2], [11, 11, 3, 3],
+      ];
+      for (const [x, y, w, h] of pores) {
+        px(ctx, x, y, poreOuter, w, h);
+        px(ctx, x + (w > 2 ? 1 : 0), y + (h > 2 ? 1 : 0), poreDeep, Math.max(1, w - 1), Math.max(1, h - 1));
+        if (x > 0) px(ctx, x - 1, y, hi, 1, 1);
+      }
+      px(ctx, 5, 4, hi, 2, 1); px(ctx, 10, 10, hi, 2, 1); px(ctx, 4, 14, hi, 2, 1);
+      return false;
+    }
+    case 'redstone_ore':
+    case 'deepslate_redstone_ore': {
+      const deep = kind === 'deepslate_redstone_ore';
+      fillGrain(ctx, deep ? [74, 74, 80] : [126, 126, 126], deep ? 9 : 11, deep ? 1893 : 1892, 6);
+      const seam = deep ? '#323238' : '#666668';
+      const hi = deep ? '#5f5f68' : '#949498';
+      px(ctx, 1, 3, seam, 6, 1); px(ctx, 9, 8, seam, 6, 1); px(ctx, 2, 13, seam, 8, 1);
+      px(ctx, 2, 2, hi, 4, 1); px(ctx, 10, 7, hi, 4, 1);
+      const flecks = [
+        [2, 2, 2, 2], [9, 1, 3, 2], [5, 6, 2, 2],
+        [12, 5, 2, 2], [1, 9, 2, 2], [8, 10, 3, 2],
+        [4, 13, 2, 2], [12, 12, 2, 2],
+      ];
+      for (const [fx, fy, fw, fh] of flecks) {
+        px(ctx, fx, fy, '#a81414', fw, fh);
+        px(ctx, fx, fy, '#e11d1d', Math.max(1, fw - 1), Math.max(1, fh - 1));
+        px(ctx, fx, fy, '#ff5448', 1, 1);
+      }
+      return false;
+    }
+    case 'kelp':
+    case 'kelp_plant': {
+      ctx.clearRect(0, 0, 16, 16);
+      const isTop = kind === 'kelp';
+      const yStart = isTop ? 3 : 0;
+      for (let y = yStart; y < 16; y++) {
+        const wave = Math.round(Math.sin(y * 0.65) * 1.4);
+        const cx = 6 + wave;
+        px(ctx, cx, y, '#2a5f22', 4, 1);
+        px(ctx, cx + 1, y, '#4a8f34', 2, 1);
+        if ((y & 1) === 0) px(ctx, cx + 1, y, '#6cb848', 1, 1);
+        if (y % 4 === 1) {
+          px(ctx, cx - 2, y, '#38762c', 2, 2);
+          px(ctx, cx + 4, y + 1, '#38762c', 2, 2);
+        }
+      }
+      if (isTop) {
+        px(ctx, 6, 2, '#4a8f34', 4, 2);
+        px(ctx, 7, 1, '#6cb848', 2, 2);
+      }
+      return true;
+    }
+    case 'seagrass':
+    case 'tall_seagrass_bottom':
+    case 'tall_seagrass_top': {
+      ctx.clearRect(0, 0, 16, 16);
+      const isTop = kind === 'tall_seagrass_top';
+      const isBot = kind === 'tall_seagrass_bottom';
+      const blades = [
+        { x: 3, top: isTop ? 4 : (isBot ? 0 : 5), dir: 1 },
+        { x: 6, top: isTop ? 2 : (isBot ? 0 : 3), dir: -1 },
+        { x: 9, top: isTop ? 5 : (isBot ? 0 : 4), dir: 1 },
+        { x: 12, top: isTop ? 6 : (isBot ? 0 : 6), dir: -1 },
+      ];
+      for (const b of blades) {
+        for (let y = b.top; y < 16; y++) {
+          const dx = Math.round(Math.sin((y + b.x) * 0.5) * 0.8 * b.dir);
+          const bx = Math.max(0, Math.min(14, b.x + dx));
+          px(ctx, bx, y, y < b.top + 3 ? '#5ec248' : '#358832', 2, 1);
+          px(ctx, bx, y, y < b.top + 4 ? '#7ee060' : '#4aa640', 1, 1);
+        }
+      }
+      return true;
+    }
+    case 'red_mushroom':
+    case 'brown_mushroom': {
+      ctx.clearRect(0, 0, 16, 16);
+      const isRed = kind === 'red_mushroom';
+      // Stem
+      px(ctx, 6, 10, '#d8ccb8', 4, 6);
+      px(ctx, 9, 10, '#b8aa94', 1, 6);
+      // Cap
+      const capMain = isRed ? '#c82020' : '#8d6644';
+      const capDark = isRed ? '#8f1212' : '#64462c';
+      px(ctx, 3, 6, capDark, 10, 5);
+      px(ctx, 4, 5, capMain, 8, 5);
+      px(ctx, 5, 4, capMain, 6, 2);
+      if (isRed) {
+        px(ctx, 5, 6, '#f4f0e8', 2, 2);
+        px(ctx, 9, 5, '#f4f0e8', 2, 2);
+        px(ctx, 10, 8, '#f4f0e8', 2, 1);
+      } else {
+        px(ctx, 5, 6, '#a9805a', 3, 1);
+        px(ctx, 9, 7, '#a9805a', 2, 1);
+      }
+      return true;
+    }
+    case 'lectern_book_cover': {
+      fillGrain(ctx, [118, 44, 24], 7, 1895);
+      px(ctx, 0, 0, '#4f1b0d', 16, 1); px(ctx, 0, 15, '#4f1b0d', 16, 1);
+      px(ctx, 0, 0, '#4f1b0d', 1, 16); px(ctx, 15, 0, '#4f1b0d', 1, 16);
+      px(ctx, 2, 2, '#d6a432', 12, 1); px(ctx, 2, 13, '#d6a432', 12, 1);
+      px(ctx, 2, 2, '#d6a432', 1, 12); px(ctx, 13, 2, '#d6a432', 1, 12);
+      return false;
+    }
+    case 'lectern_book_page': {
+      fillGrain(ctx, [242, 232, 206], 5, 1896);
+      px(ctx, 0, 0, '#cfc09b', 16, 1); px(ctx, 0, 15, '#cfc09b', 16, 1);
+      px(ctx, 0, 0, '#d8cab0', 1, 16); px(ctx, 15, 0, '#cfc09b', 1, 16);
+      for (const y of [3, 5, 7, 9, 11, 13]) {
+        px(ctx, 2, y, '#6e604a', y === 13 ? 7 : 11, 1);
+      }
       return false;
     }
     case 'decorated_pot': {
@@ -2535,6 +2708,36 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 12, 5, '#ffffff', 3, 2); px(ctx, 12, 5, '#18181b', 2, 2);
       px(ctx, 3, 9, '#b8b0a8', 10, 6);
       px(ctx, 5, 10, '#3a3430', 2, 2); px(ctx, 9, 10, '#3a3430', 2, 2);
+      return false;
+    }
+    case 'mob_mooshroom_red_hide': {
+      fillGrain(ctx, [160, 16, 16], 10, 2271);
+      px(ctx, 2, 2, '#e6e2dc', 5, 4); px(ctx, 10, 8, '#e6e2dc', 5, 5);
+      px(ctx, 1, 11, '#d6d2cc', 4, 4);
+      return false;
+    }
+    case 'mob_mooshroom_red_face': {
+      fillGrain(ctx, [160, 16, 16], 10, 2272);
+      px(ctx, 4, 1, '#e6e2dc', 8, 3);
+      px(ctx, 1, 5, '#18181b', 3, 2);
+      px(ctx, 12, 5, '#18181b', 3, 2);
+      px(ctx, 3, 9, '#c89b96', 10, 6);
+      px(ctx, 5, 10, '#462220', 2, 2); px(ctx, 9, 10, '#462220', 2, 2);
+      return false;
+    }
+    case 'mob_mooshroom_brown_hide': {
+      fillGrain(ctx, [111, 75, 50], 10, 2273);
+      px(ctx, 2, 2, '#c8b8a4', 5, 4); px(ctx, 10, 8, '#c8b8a4', 5, 5);
+      px(ctx, 1, 11, '#b6a48e', 4, 4);
+      return false;
+    }
+    case 'mob_mooshroom_brown_face': {
+      fillGrain(ctx, [111, 75, 50], 10, 2274);
+      px(ctx, 4, 1, '#c8b8a4', 8, 3);
+      px(ctx, 1, 5, '#18181b', 3, 2);
+      px(ctx, 12, 5, '#18181b', 3, 2);
+      px(ctx, 3, 9, '#a68d78', 10, 6);
+      px(ctx, 5, 10, '#3a2c22', 2, 2); px(ctx, 9, 10, '#3a2c22', 2, 2);
       return false;
     }
     case 'mob_pig_skin': {
@@ -4046,6 +4249,12 @@ const OFFICIAL_TEX_SPEC = {
   mob_hoglin_body: { path: 'entity/hoglin/hoglin', crop: [28, 28, 24, 12], sheet: [128, 64] },
   mob_cow_face: { path: 'entity/cow/cow', crop: [6, 6, 8, 8], sheet: [64, 32] },
   mob_cow_hide: { path: 'entity/cow/cow', crop: [28, 14, 12, 18], sheet: [64, 32] },
+  mob_mooshroom_red_face: { path: 'entity/cow/red_mooshroom', crop: [6, 6, 8, 8], sheet: [64, 32] },
+  mob_mooshroom_red_hide: { path: 'entity/cow/red_mooshroom', crop: [28, 14, 12, 18], sheet: [64, 32] },
+  mob_mooshroom_brown_face: { path: 'entity/cow/brown_mooshroom', crop: [6, 6, 8, 8], sheet: [64, 32] },
+  mob_mooshroom_brown_hide: { path: 'entity/cow/brown_mooshroom', crop: [28, 14, 12, 18], sheet: [64, 32] },
+  waxed_lightning_rod: { path: 'block/lightning_rod' },
+  lightning_rod_on: { path: 'block/lightning_rod_on' },
   mob_pig_face: { path: 'entity/pig/pig', crop: [8, 8, 8, 8], sheet: [64, 32] },
   mob_pig_snout: { path: 'entity/pig/pig', crop: [17, 17, 4, 3], sheet: [64, 32] },
   mob_pig_skin: { path: 'entity/pig/pig', crop: [36, 16, 10, 16], sheet: [64, 32] },
@@ -4123,18 +4332,23 @@ const GRASS_TINT_TEX = new Set([
 
 // Exact Minecraft 1.21.4 Chiseled Bookshelf 6-slot pixel rectangles on the 16x16 front face
 const CHISELED_BOOKSHELF_SLOTS = [
-  [0, 0, 6, 8],   // slot 0: top_left
-  [6, 0, 5, 8],   // slot 1: top_mid
-  [11, 0, 5, 8],  // slot 2: top_right
-  [0, 8, 6, 8],   // slot 3: bottom_left
-  [6, 8, 5, 8],   // slot 4: bottom_mid
-  [11, 8, 5, 8],  // slot 5: bottom_right
+  [1, 1, 4, 6],   // slot 0: top_left
+  [6, 1, 4, 6],   // slot 1: top_mid
+  [11, 1, 4, 6],  // slot 2: top_right
+  [1, 9, 4, 6],   // slot 3: bottom_left
+  [6, 9, 4, 6],   // slot 4: bottom_mid
+  [11, 9, 4, 6],  // slot 5: bottom_right
 ];
 
 function resolveOfficialSpec(kind) {
   if (
     !kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off' ||
-    kind === 'conduit_cage' || kind === 'conduit_eye'
+    kind === 'conduit_cage' || kind === 'conduit_eye' ||
+    kind === 'powered_rail_on_emissive' || kind === 'detector_rail_on_emissive' || kind === 'activator_rail_on_emissive' ||
+    kind === 'lectern_book_cover' || kind === 'lectern_book_page' ||
+    kind === 'exposed_lightning_rod' || kind === 'waxed_exposed_lightning_rod' ||
+    kind === 'weathered_lightning_rod' || kind === 'waxed_weathered_lightning_rod' ||
+    kind === 'oxidized_lightning_rod' || kind === 'waxed_oxidized_lightning_rod'
   ) {
     return null; // Keep crisp dedicated procedural textures (zero network 404s)
   }
@@ -4230,7 +4444,8 @@ function resolveOfficialSpec(kind) {
       kind.includes('frogspawn') || kind.includes('resin_clump') || kind.includes('brewing_stand') ||
       kind.includes('campfire_fire') || kind.includes('ladder') || kind === 'ice' || kind === 'nether_portal' ||
       kind === 'wither_rose' || kind.includes('pointed_dripstone') || kind.includes('sweet_berry_bush') ||
-      kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots')
+      kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots') ||
+      kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom'
     ) {
       spec.transparent = true;
     }
@@ -4808,7 +5023,9 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
     const py0 = tile.row * TILE_SIZE;
     ctx.clearRect(px0, py0, TILE_SIZE, TILE_SIZE);
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(tile.entry.canvas, 0, 0, TILE_SIZE, TILE_SIZE, px0, py0, TILE_SIZE, TILE_SIZE);
+    const cw = tile.entry.canvas.width || TILE_SIZE;
+    const ch = tile.entry.canvas.height || TILE_SIZE;
+    ctx.drawImage(tile.entry.canvas, 0, 0, cw, ch, px0, py0, TILE_SIZE, TILE_SIZE);
   }
 
   function getTile(texKey) {
@@ -4817,7 +5034,11 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
     if (existing) return existing;
     if (tiles.size >= MAX_TILES) return null;
     const entry = blockTextures.getTexture(texKey);
-    if (!entry?.canvas || entry.canvas.width !== TILE_SIZE || entry.canvas.height !== TILE_SIZE) {
+    if (
+      !entry?.canvas ||
+      entry.canvas.width < 1 || entry.canvas.height < 1 ||
+      entry.canvas.width > TILE_SIZE || entry.canvas.height > TILE_SIZE
+    ) {
       return null;
     }
     const idx = tiles.size;

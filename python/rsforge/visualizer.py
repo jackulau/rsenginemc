@@ -824,6 +824,31 @@ def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
         if faces is not None:
             return faces
         return ("#a78bfa", "#7c3aed", "#5b21b6")
+    if t == "beacon":
+        return ("#67e8f9", "#22d3ee", "#0e7490")
+    if t == "conduit":
+        return ("#5eead4", "#0d9488", "#115e59")
+    if t == "lightning_rod" or t.endswith("_lightning_rod"):
+        is_pw = bool(b.get("powered")) or str(props.get("powered", "")).lower() == "true"
+        if is_pw:
+            return ("#fef08a", "#fb923c", "#ea580c")
+        if "oxidized" in t:
+            return ("#5eead4", "#14b8a6", "#0f766e")
+        if "weathered" in t:
+            return ("#6ee7b7", "#10b981", "#047857")
+        if "exposed" in t:
+            return ("#d69e7a", "#b07655", "#8a563b")
+        return ("#f59e0b", "#d97706", "#b45309")
+    if t == "sponge":
+        return ("#fde047", "#eab308", "#ca8a04")
+    if t == "wet_sponge":
+        return ("#a3e635", "#84cc16", "#4d7c0f")
+    if t == "redstone_ore":
+        is_lit = bool(b.get("lit")) or str(props.get("lit", "")).lower() == "true"
+        return ("#f87171", "#dc2626", "#7f1d1d") if is_lit else ("#94a3b8", "#991b1b", "#475569")
+    if t == "deepslate_redstone_ore":
+        is_lit = bool(b.get("lit")) or str(props.get("lit", "")).lower() == "true"
+        return ("#f87171", "#b91c1c", "#450a0a") if is_lit else ("#64748b", "#7f1d1d", "#1e293b")
     if t == "brewing_stand":
         return ("#fbbf24", "#78716c", "#57534e")
     if t == "chiseled_bookshelf":
@@ -951,8 +976,14 @@ def _block_heatmap_signal(blk: Dict[str, Any]) -> Optional[int]:
         return 15 if (blk.get("extended") or t in ("piston_head", "moving_piston", "b36")) else 0
     if t == "rail" or t.endswith("_rail"):
         return 15 if blk.get("powered") else 0
-    if t in ("note_block", "tripwire", "lightning_rod"):
-        return 15 if (blk.get("powered") or blk.get("triggered")) else 0
+    if t in ("note_block", "tripwire", "lightning_rod") or t.endswith("_lightning_rod"):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        is_pw = bool(blk.get("powered")) or bool(blk.get("triggered")) or str(props.get("powered", "")).lower() == "true"
+        return 15 if is_pw else 0
+    if t in ("redstone_ore", "deepslate_redstone_ore"):
+        props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        is_lit = bool(blk.get("lit")) or str(props.get("lit", "")).lower() == "true"
+        return 9 if is_lit else 0
     if t in ("trapdoor", "iron_door", "oak_door", "oak_fence_gate") or t.endswith(("_trapdoor", "_door", "_fence_gate")):
         return 15 if blk.get("open") else 0
     if t in ("hopper", "dropper", "dispenser"):
@@ -1100,6 +1131,79 @@ def _compass_rose_svg(
     return '<g class="compass">' + "".join(elems) + "</g>"
 
 
+def _extract_beacons_conduits(
+    world_report: Optional[Dict[str, Any]],
+    light_overlay: Any,
+    visible_blocks: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Collect Beacon & Conduit descriptors from `world_report` / `light_overlay` with fallback scan over `visible_blocks`."""
+    rep = world_report if isinstance(world_report, dict) else (light_overlay if isinstance(light_overlay, dict) else {})
+    beacons: List[Dict[str, Any]] = []
+    conduits: List[Dict[str, Any]] = []
+    seen_b: Set[Tuple[int, int, int]] = set()
+    seen_c: Set[Tuple[int, int, int]] = set()
+
+    for b in rep.get("beacons") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pt = (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))
+            seen_b.add(pt)
+            beacons.append(dict(b))
+    for c in rep.get("conduits") or []:
+        if isinstance(c, dict) and c.get("pos") and len(c["pos"]) >= 3:
+            pt = (int(c["pos"][0]), int(c["pos"][1]), int(c["pos"][2]))
+            seen_c.add(pt)
+            conduits.append(dict(c))
+
+    # Index stained glass / opaque blocks by column for fallback beacon tint & beam_clear inference
+    col_blocks: Dict[Tuple[int, int], List[Tuple[int, str]]] = {}
+    for blk in visible_blocks:
+        bp = blk.get("pos")
+        if not bp or len(bp) < 3:
+            continue
+        bx, by, bz = int(bp[0]), int(bp[1]), int(bp[2])
+        bt = str(blk.get("type") or "").lower()
+        col_blocks.setdefault((bx, bz), []).append((by, bt))
+
+    for blk in visible_blocks:
+        bp = blk.get("pos")
+        if not bp or len(bp) < 3:
+            continue
+        pt = (int(bp[0]), int(bp[1]), int(bp[2]))
+        bt = str(blk.get("type") or "").lower()
+        if bt == "beacon" and pt not in seen_b:
+            seen_b.add(pt)
+            above = sorted((y, t) for y, t in col_blocks.get((pt[0], pt[2]), []) if y > pt[1])
+            tint: Optional[str] = None
+            beam_clear = True
+            for _ay, at in above:
+                if at.endswith("_stained_glass") or at.endswith("_stained_glass_pane"):
+                    tint = _extract_dye_name(at)
+                elif at not in ("air", "glass", "tinted_glass", "bedrock", "water", "beacon", "glass_pane"):
+                    beam_clear = False
+            beacons.append(
+                {
+                    "pos": [pt[0], pt[1], pt[2]],
+                    "level": 0,
+                    "beam_clear": beam_clear,
+                    "tint": tint,
+                    "range": 0,
+                }
+            )
+        elif bt == "conduit" and pt not in seen_c:
+            seen_c.add(pt)
+            conduits.append(
+                {
+                    "pos": [pt[0], pt[1], pt[2]],
+                    "water_cube_ok": False,
+                    "frame_blocks": 0,
+                    "active": False,
+                    "range": 0,
+                    "attacks_hostiles": False,
+                }
+            )
+    return beacons, conduits
+
+
 def render_isometric_svg(
     circuit: Dict[str, Any],
     *,
@@ -1119,6 +1223,7 @@ def render_isometric_svg(
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
     power_heatmap: bool = False,
+    world_report: Optional[Dict[str, Any]] = None,
     id_prefix: str = "",
 ) -> str:
     """Render a compact, zero-dependency 2.5D isometric or orthographic ('top'|'front'|'side') vector SVG."""
@@ -1487,6 +1592,96 @@ def render_isometric_svg(
                 f'<text class="ovl" x="{_fmt_num(ox_s)}" y="{_fmt_num(oy_s + 2.5)}">{html.escape(tag_o)}</text>'
             )
 
+    # Beacon beams & Conduit activation rings (from world_report, light_overlay, or visible blocks)
+    beacon_conduit_elems: List[str] = []
+    bc_beacons, bc_conduits = _extract_beacons_conduits(world_report, light_overlay, visible_blocks)
+    for b_info in bc_beacons:
+        bp = b_info.get("pos")
+        if not bp or len(bp) < 3:
+            continue
+        bx0, by0, bz0 = int(bp[0]), int(bp[1]), int(bp[2])
+        if layer_min_y is not None and by0 < int(layer_min_y):
+            continue
+        if layer_max_y is not None and by0 > int(layer_max_y):
+            continue
+        b_level = int(b_info.get("level") or 0)
+        b_range = int(b_info.get("range") or 0)
+        beam_clear = bool(b_info.get("beam_clear", True))
+        tint_raw = b_info.get("tint")
+        tint_dye = _extract_dye_name(tint_raw) if tint_raw else None
+        beam_col = _DYE_HEX.get(tint_dye, "#e0f2fe") if tint_dye else "#e0f2fe"
+        base_pt = top_centers.get((bx0, by0, bz0)) or _project_point(float(bx0), float(by0), float(bz0), 1.0)
+        top_y_world = float(max(max_y + 2, by0 + 3))
+        top_pt = _project_point(float(bx0), top_y_world, float(bz0), 1.0)
+        if beam_clear:
+            if proj == "top":
+                r_beam = max(5.0, min(11.0, tile_w * 0.42))
+                beacon_conduit_elems.append(
+                    f'<circle class="bbeam" cx="{_fmt_num(base_pt[0])}" cy="{_fmt_num(base_pt[1])}" '
+                    f'r="{_fmt_num(r_beam)}" fill="{beam_col}" fill-opacity="0.34" stroke="{beam_col}" stroke-width="2"/>'
+                )
+            else:
+                ty_clamped = max(header_h + 6.0, min(base_pt[1] - 18.0, top_pt[1]))
+                beacon_conduit_elems.append(
+                    f'<line class="bbeam" x1="{_fmt_num(base_pt[0])}" y1="{_fmt_num(base_pt[1])}" '
+                    f'x2="{_fmt_num(top_pt[0])}" y2="{_fmt_num(ty_clamped)}" '
+                    f'stroke="{beam_col}" stroke-width="7" stroke-opacity="0.26" stroke-linecap="round"/>'
+                    f'<line class="bbeam" x1="{_fmt_num(base_pt[0])}" y1="{_fmt_num(base_pt[1])}" '
+                    f'x2="{_fmt_num(top_pt[0])}" y2="{_fmt_num(ty_clamped)}" '
+                    f'stroke="{beam_col}" stroke-width="2.4" stroke-opacity="0.88" stroke-linecap="round"/>'
+                )
+        else:
+            cx_x, cy_x = base_pt[0], base_pt[1] - (10.0 if proj != "top" else 0.0)
+            beacon_conduit_elems.append(
+                f'<g class="bblocked" stroke="#ef4444" stroke-dasharray="3 2" stroke-width="1.8" stroke-linecap="round">'
+                f'<line x1="{_fmt_num(cx_x - 7)}" y1="{_fmt_num(cy_x - 7)}" x2="{_fmt_num(cx_x + 7)}" y2="{_fmt_num(cy_x + 7)}"/>'
+                f'<line x1="{_fmt_num(cx_x + 7)}" y1="{_fmt_num(cy_x - 7)}" x2="{_fmt_num(cx_x - 7)}" y2="{_fmt_num(cy_x + 7)}"/>'
+                "</g>"
+            )
+        if show_labels:
+            b_tag = f"B{b_level} r{b_range}" if beam_clear else f"B{b_level} BLK"
+            bw_b = max(32.0, len(b_tag) * 5.2 + 8.0)
+            by_b = max(header_h + 14.0, base_pt[1] - 18.0)
+            fill_b = "#0e7490" if beam_clear else "#991b1b"
+            beacon_conduit_elems.append(
+                f'<rect x="{_fmt_num(base_pt[0] - bw_b * 0.5)}" y="{_fmt_num(by_b - 8)}" '
+                f'width="{_fmt_num(bw_b)}" height="12" rx="3" fill="{fill_b}" stroke="#0b101b" stroke-width="0.8"/>'
+                f'<text class="pb" x="{_fmt_num(base_pt[0])}" y="{_fmt_num(by_b + 1)}">{html.escape(b_tag)}</text>'
+            )
+
+    for c_info in bc_conduits:
+        cp = c_info.get("pos")
+        if not cp or len(cp) < 3:
+            continue
+        cx0, cy0, cz0 = int(cp[0]), int(cp[1]), int(cp[2])
+        if layer_min_y is not None and cy0 < int(layer_min_y):
+            continue
+        if layer_max_y is not None and cy0 > int(layer_max_y):
+            continue
+        c_frames = int(c_info.get("frame_blocks") or 0)
+        c_range = int(c_info.get("range") or 0)
+        c_active = bool(c_info.get("active", False))
+        c_atk = bool(c_info.get("attacks_hostiles", False))
+        cpt = top_centers.get((cx0, cy0, cz0)) or _project_point(float(cx0), float(cy0), float(cz0), 0.7)
+        r_ring = max(9.0, min(20.0, tile_w * 0.72))
+        ring_col = "#22d3ee" if c_active else "#64748b"
+        fill_op = "0.18" if c_active else "0.06"
+        beacon_conduit_elems.append(
+            f'<circle class="cring" cx="{_fmt_num(cpt[0])}" cy="{_fmt_num(cpt[1])}" '
+            f'r="{_fmt_num(r_ring)}" fill="{ring_col}" fill-opacity="{fill_op}" '
+            f'stroke="{ring_col}" stroke-dasharray="4 2.5" stroke-width="1.6"/>'
+        )
+        if show_labels:
+            c_tag = f"C{c_frames}/42 r{c_range}" + (" ATK" if c_atk else "")
+            cw_b = max(36.0, len(c_tag) * 5.0 + 8.0)
+            cy_b = max(header_h + 14.0, cpt[1] - r_ring - 6.0)
+            fill_c = "#0f766e" if c_active else "#334155"
+            beacon_conduit_elems.append(
+                f'<rect x="{_fmt_num(cpt[0] - cw_b * 0.5)}" y="{_fmt_num(cy_b - 8)}" '
+                f'width="{_fmt_num(cw_b)}" height="12" rx="3" fill="{fill_c}" stroke="#0b101b" stroke-width="0.8"/>'
+                f'<text class="pb" x="{_fmt_num(cpt[0])}" y="{_fmt_num(cy_b + 1)}">{html.escape(c_tag)}</text>'
+            )
+
     # Port badges (IN / OUT)
     badge_elems: List[str] = []
     if show_labels:
@@ -1635,6 +1830,10 @@ def render_isometric_svg(
         legend_swatches.append(("#ef4444", "Leak"))
     if has_spawn_overlay:
         legend_swatches.append(("#f59e0b", "Spawn"))
+    if bc_beacons:
+        legend_swatches.append(("#67e8f9", "Beacon"))
+    if bc_conduits:
+        legend_swatches.append(("#22d3ee", "Conduit"))
     for pnum in sorted(used_phases):
         legend_swatches.append((_PHASE_COLORS.get(pnum, "#38bdf8"), _PHASE_LABELS.get(pnum, f"P{pnum}")))
 
@@ -1668,6 +1867,8 @@ def render_isometric_svg(
         parts.append("<g>" + "".join(label_elems) + "</g>")
     if overlay_elems:
         parts.append("<g>" + "".join(overlay_elems) + "</g>")
+    if beacon_conduit_elems:
+        parts.append('<g class="beacons-conduits">' + "".join(beacon_conduit_elems) + "</g>")
     if qc_bud_elems:
         parts.append(
             '<g stroke="#64748b" stroke-dasharray="3 3" stroke-width="1.1" opacity="0.72" fill="none" stroke-linecap="round">'
@@ -1994,6 +2195,7 @@ def render_contact_sheet_svg(
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
     power_heatmap: bool = False,
+    world_report: Optional[Dict[str, Any]] = None,
     width: int = 960,
     height: int = 640,
     show_labels: bool = True,
@@ -2055,6 +2257,7 @@ def render_contact_sheet_svg(
             light_overlay=light_overlay,
             spawn_cells=spawn_cells,
             power_heatmap=power_heatmap,
+            world_report=world_report,
             id_prefix=f"p{idx}_",
         )
         inner = panel_svg.replace(
@@ -2089,6 +2292,7 @@ def render_six_view_svg(
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
     power_heatmap: bool = False,
+    world_report: Optional[Dict[str, Any]] = None,
     width: int = 1200,
     height: int = 760,
     show_labels: bool = True,
@@ -2178,6 +2382,7 @@ def render_six_view_svg(
             light_overlay=light_overlay,
             spawn_cells=spawn_cells,
             power_heatmap=power_heatmap,
+            world_report=world_report,
             id_prefix=f"sv{idx}_",
         )
         inner = panel_svg.replace(
@@ -2218,6 +2423,25 @@ def render_six_view_svg(
             f'<text x="{_fmt_num(lx)}" y="{_fmt_num(ly)}" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5">Ports: none</text>'
         )
         lx += 90.0
+    sv_beacons, sv_conduits = _extract_beacons_conduits(world_report, light_overlay, all_blocks)
+    if sv_beacons and lx < total_w - 220:
+        act_b = sum(1 for b in sv_beacons if int(b.get("level") or 0) > 0 and bool(b.get("beam_clear", False)))
+        b_lbl = f"Beacons: {act_b}/{len(sv_beacons)}"
+        bw_p = 18.0 + len(b_lbl) * 5.6
+        legend_elems.append(
+            f'<rect x="{_fmt_num(lx)}" y="{_fmt_num(ly - 9)}" width="{_fmt_num(bw_p)}" height="12" rx="3" fill="#0e7490" stroke="#22d3ee" stroke-width="0.7"/>'
+            f'<text x="{_fmt_num(lx + 6)}" y="{_fmt_num(ly)}" fill="#ecfeff" font-family="ui-monospace,monospace" font-size="9">{html.escape(b_lbl)}</text>'
+        )
+        lx += bw_p + 10.0
+    if sv_conduits and lx < total_w - 220:
+        act_c = sum(1 for c in sv_conduits if bool(c.get("active", False)))
+        c_lbl = f"Conduits: {act_c}/{len(sv_conduits)}"
+        cw_p = 18.0 + len(c_lbl) * 5.6
+        legend_elems.append(
+            f'<rect x="{_fmt_num(lx)}" y="{_fmt_num(ly - 9)}" width="{_fmt_num(cw_p)}" height="12" rx="3" fill="#0f766e" stroke="#2dd4bf" stroke-width="0.7"/>'
+            f'<text x="{_fmt_num(lx + 6)}" y="{_fmt_num(ly)}" fill="#f0fdfa" font-family="ui-monospace,monospace" font-size="9">{html.escape(c_lbl)}</text>'
+        )
+        lx += cw_p + 10.0
     if power_heatmap and lx < total_w - 180:
         hx_start = float(total_w - 178)
         legend_elems.append(
@@ -2786,3 +3010,610 @@ def render_slice_ascii(
         "cells": cells,
         "ascii": "\n".join(out_lines),
     }
+
+
+# =============================================================================
+# WAVE 12 EDA-STYLE 2D WIRING SCHEMATIC DIAGRAM (`render_wiring_schematic_svg`)
+# =============================================================================
+
+_SCHEM_ACTIVE_TYPES: Set[str] = {
+    "dust",
+    "torch",
+    "repeater",
+    "comparator",
+    "observer",
+    "piston",
+    "sticky_piston",
+    "piston_head",
+    "moving_piston",
+    "b36",
+    "lamp",
+    "copper_bulb",
+    "lever",
+    "button",
+    "note_block",
+    "rail",
+    "hopper",
+    "dropper",
+    "dispenser",
+    "container",
+    "chest",
+    "trapped_chest",
+    "barrel",
+    "lectern",
+    "composter",
+    "cauldron",
+    "water_cauldron",
+    "lava_cauldron",
+    "powder_snow_cauldron",
+    "crafter",
+    "shulker_box",
+    "furnace",
+    "blast_furnace",
+    "smoker",
+    "brewing_stand",
+    "chiseled_bookshelf",
+    "jukebox",
+    "decorated_pot",
+    "beehive",
+    "bee_nest",
+    "target",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "daylight_detector",
+    "tripwire",
+    "oak_pressure_plate",
+    "stone_pressure_plate",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+    "redstone_block",
+    "slime",
+    "honey",
+    "trapdoor",
+    "iron_door",
+    "oak_door",
+    "oak_fence_gate",
+    "lightning_rod",
+    "beacon",
+    "conduit",
+    "tnt",
+}
+
+_SCHEM_WIRE_HEX: Tuple[str, ...] = (
+    "#475569",  # SS 0 (off)
+    "#7f1d1d",
+    "#991b1b",
+    "#b91c1c",
+    "#dc2626",
+    "#ef4444",
+    "#f87171",
+    "#f97316",
+    "#fb923c",
+    "#f59e0b",
+    "#eab308",
+    "#facc15",
+    "#fde047",
+    "#bef264",
+    "#4ade80",
+    "#ff3b30",  # SS 15 (full power)
+)
+
+_SCHEM_FACING_ANGLE: Dict[str, float] = {
+    "east": 0.0,
+    "south": 90.0,
+    "west": 180.0,
+    "north": 270.0,
+    "up": 270.0,
+    "down": 90.0,
+}
+
+
+def _is_schem_active_block(blk: Dict[str, Any]) -> bool:
+    t = str(blk.get("type") or "").lower()
+    if t in _SCHEM_ACTIVE_TYPES:
+        return True
+    if t.endswith(("_button", "_pressure_plate", "_trapdoor", "_door", "_fence_gate", "_shulker_box", "_rail", "_lightning_rod", "_copper_bulb", "_shelf", "_copper_chest")):
+        return True
+    return False
+
+
+def _schem_wire_color(ss: int) -> str:
+    return _SCHEM_WIRE_HEX[max(0, min(15, int(ss)))]
+
+
+def _schem_container_abbr(blk: Dict[str, Any]) -> str:
+    t = str(blk.get("type") or "").lower()
+    ck = str(blk.get("kind") or "").lower() if t == "container" else t
+    return {
+        "hopper": "HOP",
+        "dropper": "DRP",
+        "dispenser": "DSP",
+        "chest": "CH",
+        "trapped_chest": "TCH",
+        "copper_chest": "CCH",
+        "barrel": "BAR",
+        "lectern": "LEC",
+        "composter": "CMP",
+        "cauldron": "CLD",
+        "crafter": "CRF",
+        "furnace": "FRN",
+        "blast_furnace": "BFR",
+        "smoker": "SMK",
+        "shulker_box": "SHK",
+        "brewing_stand": "BRW",
+        "chiseled_bookshelf": "BKS",
+        "jukebox": "JUK",
+        "decorated_pot": "POT",
+        "beehive": "HIV",
+        "bee_nest": "HIV",
+        "shelf": "SHF",
+    }.get(ck, ck[:3].upper() or "CNT")
+
+
+def render_wiring_schematic_svg(
+    circuit: Any,
+    *,
+    width: int = 960,
+    height: int = 560,
+    title: Optional[str] = None,
+    show_coords: bool = True,
+) -> str:
+    """Render a pure-Python EDA-style 2D redstone wiring schematic diagram as crisp vector SVG.
+
+    Projects active redstone components & ports (dimming conductive solid bridges and omitting
+    non-conducting structural clutter), draws standard EDA vector symbols (inputs, outputs,
+    repeater diodes + delay ticks, comparator op-amps `=`/`-`, torch inverter bubbles, pistons,
+    observers, lamps, containers), routes signal-colored Manhattan wires (`SS 0..15`), annotates
+    `(x,y,z)` coordinates, and renders a clean symbol legend.
+    """
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    w = max(360, int(width))
+    h = max(240, int(height))
+    name = str(title or c_dict.get("name") or "Redstone Wiring Schematic")
+    version = str(c_dict.get("version") or "java_1_21_4")
+
+    all_blocks: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for b in c_dict.get("blocks") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pt = (int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))
+            all_blocks[pt] = b
+
+    in_by_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    out_by_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for p in c_dict.get("inputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            in_by_pos[(int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))] = p
+    for p in c_dict.get("outputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            out_by_pos[(int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))] = p
+
+    port_positions = set(in_by_pos.keys()) | set(out_by_pos.keys())
+
+    # Identify active redstone components + conductive solid bridges touching active components
+    active_nodes: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for pos, blk in all_blocks.items():
+        if _is_schem_active_block(blk) or pos in port_positions:
+            active_nodes[pos] = blk
+
+    adj6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+    bridge_nodes: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    if active_nodes:
+        for pos, blk in all_blocks.items():
+            if pos in active_nodes:
+                continue
+            bt = str(blk.get("type") or "").lower()
+            if bt in ("air", "glass", "tinted_glass", "water", "lava", "top_slab", "slab"):
+                continue
+            # Keep solid block if it touches >= 2 active components OR holds a torch/dust/diode directly above
+            touch_cnt = 0
+            above_blk = active_nodes.get((pos[0], pos[1] + 1, pos[2]))
+            has_top_comp = above_blk is not None and str(above_blk.get("type") or "") in ("torch", "lever", "button", "lamp", "copper_bulb", "dust", "repeater", "comparator")
+            for dx, dy, dz in adj6:
+                if (pos[0] + dx, pos[1] + dy, pos[2] + dz) in active_nodes:
+                    touch_cnt += 1
+            if touch_cnt >= 2 or (touch_cnt >= 1 and has_top_comp):
+                bridge_nodes[pos] = blk
+    else:
+        # Fallback if build has no redstone components at all
+        active_nodes = dict(all_blocks)
+
+    drawn_nodes: Dict[Tuple[int, int, int], Tuple[Dict[str, Any], bool]] = {}
+    for pos, blk in bridge_nodes.items():
+        drawn_nodes[pos] = (blk, True)  # is_bridge=True
+    for pos, blk in active_nodes.items():
+        drawn_nodes[pos] = (blk, False)
+
+    # Group by (X, Z) column to compute multi-Y stagger offsets cleanly
+    col_ys: Dict[Tuple[int, int], List[int]] = {}
+    for px, py, pz in drawn_nodes:
+        col_ys.setdefault((px, pz), []).append(py)
+    for ys_list in col_ys.values():
+        ys_list.sort()
+
+    header_h = 44.0
+    footer_h = 34.0
+    pad_x = 64.0
+    pad_y = 40.0
+    avail_w = max(120.0, w - 2.0 * pad_x)
+    avail_h = max(100.0, h - header_h - footer_h - 2.0 * pad_y)
+
+    if drawn_nodes:
+        xs = [p[0] for p in drawn_nodes]
+        zs = [p[2] for p in drawn_nodes]
+        min_x, max_x = min(xs), max(xs)
+        min_z, max_z = min(zs), max(zs)
+    else:
+        min_x = max_x = min_z = max_z = 0
+
+    span_x = max(1, max_x - min_x + 1)
+    span_z = max(1, max_z - min_z + 1)
+    cell = max(24.0, min(68.0, avail_w / max(1.0, float(span_x)), avail_h / max(1.0, float(span_z))))
+    origin_x = (w * 0.5) - ((max_x - min_x) * 0.5) * cell
+    origin_z = header_h + pad_y + (avail_h * 0.5) - ((max_z - min_z) * 0.5) * cell
+
+    node_xy: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
+    node_sig: Dict[Tuple[int, int, int], int] = {}
+    for pos, (blk, is_bridge) in drawn_nodes.items():
+        px, py, pz = pos
+        ys_col = col_ys[(px, pz)]
+        rank = ys_col.index(py)
+        mid = (len(ys_col) - 1) * 0.5
+        stagger = (rank - mid) * min(12.0, cell * 0.22)
+        sx = origin_x + (px - min_x) * cell + stagger
+        sy = origin_z + (pz - min_z) * cell - stagger
+        node_xy[pos] = (sx, sy)
+        ss = _block_heatmap_signal(blk)
+        node_sig[pos] = int(ss) if ss is not None else 0
+
+    # Background schematic grid lines
+    grid_elems: List[str] = []
+    gx0 = origin_x - cell * 0.5
+    gz0 = origin_z - cell * 0.5
+    for ix in range(span_x + 1):
+        gx = gx0 + ix * cell
+        grid_elems.append(
+            f'<line x1="{_fmt_num(gx)}" y1="{_fmt_num(gz0)}" x2="{_fmt_num(gx)}" y2="{_fmt_num(gz0 + span_z * cell)}"/>'
+        )
+    for iz in range(span_z + 1):
+        gz = gz0 + iz * cell
+        grid_elems.append(
+            f'<line x1="{_fmt_num(gx0)}" y1="{_fmt_num(gz)}" x2="{_fmt_num(gx0 + span_x * cell)}" y2="{_fmt_num(gz)}"/>'
+        )
+
+    # Route Manhattan wires between adjacent nodes (horizontal +-1 with |dy|<=1, or vertical |dy|==1)
+    wire_elems: List[str] = []
+    junction_pts: Set[Tuple[float, float, str]] = set()
+    seen_edges: Set[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = set()
+    sorted_positions = sorted(drawn_nodes.keys(), key=lambda p: (p[1], p[2], p[0]))
+
+    for pos in sorted_positions:
+        blk_a, br_a = drawn_nodes[pos]
+        ax, ay = node_xy[pos]
+        sig_a = node_sig[pos]
+        px, py, pz = pos
+        neighbors: List[Tuple[int, int, int]] = [
+            (px + 1, py, pz),
+            (px - 1, py, pz),
+            (px, py, pz + 1),
+            (px, py, pz - 1),
+            (px, py + 1, pz),
+            (px, py - 1, pz),
+            (px + 1, py + 1, pz),
+            (px - 1, py + 1, pz),
+            (px, py + 1, pz + 1),
+            (px, py + 1, pz - 1),
+        ]
+        for nb in neighbors:
+            if nb not in drawn_nodes:
+                continue
+            edge = (pos, nb) if pos < nb else (nb, pos)
+            if edge in seen_edges:
+                continue
+            blk_b, br_b = drawn_nodes[nb]
+            # Do not connect two bridges directly to each other
+            if br_a and br_b:
+                continue
+            # Diagonal step-up only applies to dust / rails climbing blocks
+            if nb[1] != py and (nb[0] != px or nb[2] != pz):
+                ta = str(blk_a.get("type") or "").lower()
+                tb = str(blk_b.get("type") or "").lower()
+                if not (ta in ("dust", "rail") and tb in ("dust", "rail")):
+                    continue
+            seen_edges.add(edge)
+            bx, by = node_xy[nb]
+            edge_ss = max(sig_a, node_sig[nb])
+            wcol = _schem_wire_color(edge_ss)
+            sw = "2.6" if edge_ss > 0 else "1.5"
+            dash = ' stroke-dasharray="3 2"' if (br_a or br_b or nb[1] != py) else ""
+            if abs(ax - bx) < 0.5 or abs(ay - by) < 0.5:
+                wire_elems.append(
+                    f'<line x1="{_fmt_num(ax)}" y1="{_fmt_num(ay)}" x2="{_fmt_num(bx)}" y2="{_fmt_num(by)}" '
+                    f'stroke="{wcol}" stroke-width="{sw}"{dash} stroke-linecap="round"/>'
+                )
+            else:
+                mx = bx
+                my = ay
+                wire_elems.append(
+                    f'<path d="M{_fmt_num(ax)} {_fmt_num(ay)} L{_fmt_num(mx)} {_fmt_num(my)} L{_fmt_num(bx)} {_fmt_num(by)}" '
+                    f'fill="none" stroke="{wcol}" stroke-width="{sw}"{dash} stroke-linecap="round" stroke-linejoin="round"/>'
+                )
+            if not br_a and str(blk_a.get("type") or "") == "dust":
+                junction_pts.add((ax, ay, wcol))
+            if not br_b and str(blk_b.get("type") or "") == "dust":
+                junction_pts.add((bx, by, wcol))
+
+    # Draw dimmed conductive bridges first, then crisp EDA component symbols
+    bridge_elems: List[str] = []
+    symbol_elems: List[str] = []
+    coord_elems: List[str] = []
+    port_elems: List[str] = []
+    sym_r = max(8.5, min(16.0, cell * 0.30))
+
+    for pos in sorted_positions:
+        blk, is_bridge = drawn_nodes[pos]
+        sx, sy = node_xy[pos]
+        btype = str(blk.get("type") or "").lower()
+        ss = node_sig[pos]
+        scol = _schem_wire_color(ss)
+        active = ss > 0
+
+        if is_bridge:
+            bsz = sym_r * 1.15
+            bridge_elems.append(
+                f'<rect x="{_fmt_num(sx - bsz * 0.5)}" y="{_fmt_num(sy - bsz * 0.5)}" '
+                f'width="{_fmt_num(bsz)}" height="{_fmt_num(bsz)}" rx="2" '
+                f'fill="#1e293b" fill-opacity="0.55" stroke="#475569" stroke-width="0.9" stroke-dasharray="2 2"/>'
+            )
+            continue
+
+        need_coord = False
+        if btype == "dust":
+            r_dot = 4.2 if active else 3.2
+            symbol_elems.append(
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(r_dot)}" '
+                f'fill="{scol}" stroke="#0b101b" stroke-width="1"/>'
+            )
+            if active:
+                symbol_elems.append(
+                    f'<text class="val" x="{_fmt_num(sx)}" y="{_fmt_num(sy - 6.5)}">{ss}</text>'
+                )
+        elif btype == "torch":
+            lit = bool(blk.get("lit", True))
+            fill_t = "#ef4444" if lit else "#334155"
+            ring_t = "#fca5a5" if lit else "#64748b"
+            symbol_elems.append(
+                f'<g class="sym-torch">'
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(sym_r * 0.62)}" '
+                f'fill="#0f172a" stroke="{ring_t}" stroke-width="2"/>'
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(sym_r * 0.32)}" fill="{fill_t}"/>'
+                f'<circle cx="{_fmt_num(sx + sym_r * 0.72)}" cy="{_fmt_num(sy)}" r="2.6" fill="#0f172a" stroke="{ring_t}" stroke-width="1.3"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "repeater":
+            ang = _SCHEM_FACING_ANGLE.get(str(blk.get("facing") or "east").lower(), 0.0)
+            delay = int(blk.get("delay") or 1)
+            locked = bool(blk.get("locked", False))
+            fill_r = "#fb923c" if active else "#1e293b"
+            stroke_r = "#fed7aa" if active else "#94a3b8"
+            r_tri = sym_r * 0.85
+            lock_svg = (
+                f'<line x1="-{_fmt_num(r_tri * 0.4)}" y1="-{_fmt_num(r_tri * 0.75)}" x2="-{_fmt_num(r_tri * 0.4)}" y2="{_fmt_num(r_tri * 0.75)}" stroke="#38bdf8" stroke-width="2.4"/>'
+                if locked
+                else ""
+            )
+            symbol_elems.append(
+                f'<g class="sym-repeater" transform="translate({_fmt_num(sx)},{_fmt_num(sy)}) rotate({_fmt_num(ang)})">'
+                f'<polygon points="-{_fmt_num(r_tri)},-{_fmt_num(r_tri * 0.72)} {_fmt_num(r_tri * 0.85)},0 -{_fmt_num(r_tri)},{_fmt_num(r_tri * 0.72)}" '
+                f'fill="{fill_r}" stroke="{stroke_r}" stroke-width="1.6" stroke-linejoin="round"/>'
+                f'<line x1="{_fmt_num(r_tri * 0.88)}" y1="-{_fmt_num(r_tri * 0.72)}" x2="{_fmt_num(r_tri * 0.88)}" y2="{_fmt_num(r_tri * 0.72)}" stroke="{stroke_r}" stroke-width="2"/>'
+                f"{lock_svg}</g>"
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">R{delay}</text>'
+            )
+            need_coord = True
+        elif btype == "comparator":
+            ang = _SCHEM_FACING_ANGLE.get(str(blk.get("facing") or "east").lower(), 0.0)
+            is_sub = str(blk.get("mode") or "compare").lower() == "subtract"
+            fill_c = "#0284c7" if active else "#1e293b"
+            stroke_c = "#7dd3fc" if active else "#94a3b8"
+            r_tri = sym_r * 0.90
+            sym_ch = "-" if is_sub else "="
+            symbol_elems.append(
+                f'<g class="sym-comparator" transform="translate({_fmt_num(sx)},{_fmt_num(sy)}) rotate({_fmt_num(ang)})">'
+                f'<polygon points="-{_fmt_num(r_tri)},-{_fmt_num(r_tri * 0.8)} {_fmt_num(r_tri)},0 -{_fmt_num(r_tri)},{_fmt_num(r_tri * 0.8)}" '
+                f'fill="{fill_c}" stroke="{stroke_c}" stroke-width="1.6" stroke-linejoin="round"/>'
+                "</g>"
+                f'<text class="ic" x="{_fmt_num(sx)}" y="{_fmt_num(sy + 3.2)}">{sym_ch}</text>'
+                f'<text class="slbl" x="{_fmt_num(sx)}" y="{_fmt_num(sy - sym_r - 2)}">C{sym_ch}{ss if active else ""}</text>'
+            )
+            need_coord = True
+        elif btype in ("piston", "sticky_piston", "piston_head"):
+            ang = _SCHEM_FACING_ANGLE.get(str(blk.get("facing") or "east").lower(), 0.0)
+            is_sticky = btype == "sticky_piston" or bool(blk.get("sticky"))
+            head_c = "#4ade80" if is_sticky else "#e2e8f0"
+            body_c = "#b45309" if active else "#475569"
+            r_p = sym_r * 0.82
+            symbol_elems.append(
+                f'<g class="sym-piston" transform="translate({_fmt_num(sx)},{_fmt_num(sy)}) rotate({_fmt_num(ang)})">'
+                f'<rect x="-{_fmt_num(r_p)}" y="-{_fmt_num(r_p * 0.72)}" width="{_fmt_num(r_p * 1.25)}" height="{_fmt_num(r_p * 1.44)}" rx="2" '
+                f'fill="{body_c}" stroke="#cbd5e1" stroke-width="1.3"/>'
+                f'<line x1="{_fmt_num(r_p * 0.25)}" y1="0" x2="{_fmt_num(r_p * 0.95)}" y2="0" stroke="{head_c}" stroke-width="2.4"/>'
+                f'<line x1="{_fmt_num(r_p * 0.95)}" y1="-{_fmt_num(r_p * 0.78)}" x2="{_fmt_num(r_p * 0.95)}" y2="{_fmt_num(r_p * 0.78)}" stroke="{head_c}" stroke-width="3"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "observer":
+            ang = _SCHEM_FACING_ANGLE.get(str(blk.get("facing") or "west").lower(), 180.0)
+            r_o = sym_r * 0.78
+            symbol_elems.append(
+                f'<g class="sym-observer" transform="translate({_fmt_num(sx)},{_fmt_num(sy)}) rotate({_fmt_num(ang)})">'
+                f'<rect x="-{_fmt_num(r_o)}" y="-{_fmt_num(r_o)}" width="{_fmt_num(r_o * 2)}" height="{_fmt_num(r_o * 2)}" rx="2.5" '
+                f'fill="#334155" stroke="{"#f43f5e" if active else "#94a3b8"}" stroke-width="1.6"/>'
+                f'<polygon points="-{_fmt_num(r_o * 0.45)},-{_fmt_num(r_o * 0.45)} {_fmt_num(r_o * 0.55)},0 -{_fmt_num(r_o * 0.45)},{_fmt_num(r_o * 0.45)}" fill="#e2e8f0"/>'
+                f'<circle cx="-{_fmt_num(r_o * 0.72)}" cy="0" r="2.2" fill="{"#ff3b30" if active else "#991b1b"}"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype in ("lamp", "copper_bulb"):
+            lit = bool(blk.get("lit"))
+            fill_l = "#fde047" if lit else "#3f2e1d"
+            stroke_l = "#fef08a" if lit else "#a16207"
+            r_l = sym_r * 0.78
+            d = r_l * 0.62
+            symbol_elems.append(
+                f'<g class="sym-lamp">'
+                f'<circle cx="{_fmt_num(sx)}" cy="{_fmt_num(sy)}" r="{_fmt_num(r_l)}" fill="{fill_l}" stroke="{stroke_l}" stroke-width="1.8"/>'
+                f'<line x1="{_fmt_num(sx - d)}" y1="{_fmt_num(sy - d)}" x2="{_fmt_num(sx + d)}" y2="{_fmt_num(sy + d)}" stroke="#0f172a" stroke-width="1.2"/>'
+                f'<line x1="{_fmt_num(sx + d)}" y1="{_fmt_num(sy - d)}" x2="{_fmt_num(sx - d)}" y2="{_fmt_num(sy + d)}" stroke="#0f172a" stroke-width="1.2"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype in ("lever", "button") or btype.endswith("_button") or btype.endswith("_pressure_plate"):
+            col_sw = "#34d399" if active else "#94a3b8"
+            r_sw = sym_r * 0.72
+            symbol_elems.append(
+                f'<g class="sym-switch">'
+                f'<circle cx="{_fmt_num(sx - r_sw * 0.6)}" cy="{_fmt_num(sy)}" r="2.6" fill="{col_sw}"/>'
+                f'<circle cx="{_fmt_num(sx + r_sw * 0.6)}" cy="{_fmt_num(sy)}" r="2.6" fill="{col_sw}"/>'
+                f'<line x1="{_fmt_num(sx - r_sw * 0.6)}" y1="{_fmt_num(sy)}" '
+                f'x2="{_fmt_num(sx + r_sw * 0.6)}" y2="{_fmt_num(sy if active else sy - r_sw * 0.75)}" '
+                f'stroke="{col_sw}" stroke-width="2.2" stroke-linecap="round"/>'
+                "</g>"
+            )
+            need_coord = True
+        elif btype == "redstone_block":
+            r_rb = sym_r * 0.78
+            symbol_elems.append(
+                f'<g class="sym-vcc">'
+                f'<polygon points="{_fmt_num(sx)},{_fmt_num(sy - r_rb)} {_fmt_num(sx + r_rb)},{_fmt_num(sy)} '
+                f'{_fmt_num(sx)},{_fmt_num(sy + r_rb)} {_fmt_num(sx - r_rb)},{_fmt_num(sy)}" '
+                f'fill="#dc2626" stroke="#fca5a5" stroke-width="1.5"/>'
+                f'<text class="ic" x="{_fmt_num(sx)}" y="{_fmt_num(sy + 3)}">15</text>'
+                "</g>"
+            )
+            need_coord = True
+        else:
+            # Containers, hoppers, droppers, dispensers, beacons, conduits, note blocks, rails, etc.
+            abbr = _schem_container_abbr(blk)
+            bw = sym_r * 1.8
+            bh = sym_r * 1.4
+            fill_ic = "#4c1d95" if btype in ("hopper", "dropper", "dispenser", "container") else (
+                "#0e7490" if btype == "beacon" else ("#0f766e" if btype == "conduit" else "#1e293b")
+            )
+            stroke_ic = "#c4b5fd" if btype in ("hopper", "dropper", "dispenser", "container") else (
+                "#67e8f9" if btype in ("beacon", "conduit") else "#94a3b8"
+            )
+            symbol_elems.append(
+                f'<g class="sym-container">'
+                f'<rect x="{_fmt_num(sx - bw * 0.5)}" y="{_fmt_num(sy - bh * 0.5)}" '
+                f'width="{_fmt_num(bw)}" height="{_fmt_num(bh)}" rx="3" '
+                f'fill="{fill_ic}" stroke="{stroke_ic}" stroke-width="1.4"/>'
+                f'<text class="ic" x="{_fmt_num(sx)}" y="{_fmt_num(sy + 3)}">{html.escape(abbr)}</text>'
+                "</g>"
+            )
+            need_coord = True
+
+        # Port flags (IN / OUT)
+        if pos in in_by_pos:
+            pname = str(in_by_pos[pos].get("name") or "IN")
+            tag = f"IN:{pname}"
+            fw = max(34.0, len(tag) * 5.6 + 10.0)
+            fx = sx - sym_r - fw - 4.0
+            fy = sy - 7.0
+            port_elems.append(
+                f'<g class="port-in">'
+                f'<polygon points="{_fmt_num(fx)},{_fmt_num(fy)} {_fmt_num(fx + fw - 5)},{_fmt_num(fy)} '
+                f'{_fmt_num(fx + fw)},{_fmt_num(sy)} {_fmt_num(fx + fw - 5)},{_fmt_num(fy + 14)} {_fmt_num(fx)},{_fmt_num(fy + 14)}" '
+                f'fill="#059669" stroke="#6ee7b7" stroke-width="1"/>'
+                f'<text class="pt" x="{_fmt_num(fx + (fw - 4) * 0.5)}" y="{_fmt_num(sy + 3)}">{html.escape(tag)}</text>'
+                "</g>"
+            )
+            need_coord = True
+        if pos in out_by_pos:
+            pname = str(out_by_pos[pos].get("name") or "OUT")
+            tag = f"OUT:{pname}"
+            fw = max(38.0, len(tag) * 5.6 + 10.0)
+            fx = sx + sym_r + 4.0
+            fy = sy - 7.0
+            port_elems.append(
+                f'<g class="port-out">'
+                f'<polygon points="{_fmt_num(fx + 5)},{_fmt_num(fy)} {_fmt_num(fx + fw)},{_fmt_num(fy)} '
+                f'{_fmt_num(fx + fw)},{_fmt_num(fy + 14)} {_fmt_num(fx + 5)},{_fmt_num(fy + 14)} {_fmt_num(fx)},{_fmt_num(sy)}" '
+                f'fill="#d97706" stroke="#fde68a" stroke-width="1"/>'
+                f'<text class="pt" x="{_fmt_num(fx + 4 + (fw - 4) * 0.5)}" y="{_fmt_num(sy + 3)}">{html.escape(tag)}</text>'
+                "</g>"
+            )
+            need_coord = True
+
+        if show_coords and need_coord:
+            coord_elems.append(
+                f'<text class="crd" x="{_fmt_num(sx)}" y="{_fmt_num(sy + sym_r + 9.5)}">({pos[0]},{pos[1]},{pos[2]})</text>'
+            )
+
+    # Solder junction dots
+    junc_elems = [
+        f'<circle cx="{_fmt_num(jx)}" cy="{_fmt_num(jy)}" r="2.2" fill="{jc}"/>'
+        for jx, jy, jc in sorted(junction_pts)
+    ]
+
+    # Bottom EDA symbol legend
+    leg_y = h - 12.0
+    lx = 16.0
+    leg_elems: List[str] = []
+    for col, lab in (
+        ("#059669", "Input"),
+        ("#d97706", "Output"),
+        ("#fb923c", "Repeater"),
+        ("#0284c7", "Comparator"),
+        ("#ef4444", "Torch/Wire"),
+        ("#4ade80", "Piston"),
+        ("#f43f5e", "Observer"),
+        ("#7c3aed", "Container"),
+        ("#475569", "SS 0"),
+        ("#ff3b30", "SS 15"),
+    ):
+        if lx > w - 68:
+            break
+        leg_elems.append(
+            f'<rect x="{_fmt_num(lx)}" y="{_fmt_num(leg_y - 8)}" width="9" height="9" rx="2" fill="{col}"/>'
+            f'<text class="leg" x="{_fmt_num(lx + 13)}" y="{_fmt_num(leg_y)}">{html.escape(lab)}</text>'
+        )
+        lx += 22.0 + len(lab) * 5.6
+
+    meta = (
+        f"{len(active_nodes)} redstone nodes | {len(bridge_nodes)} conductive bridges | "
+        f"{len(seen_edges)} wires | IN={len(in_by_pos)} OUT={len(out_by_pos)} | {version}"
+    )
+
+    css = (
+        ".bg{fill:#090e1a}.hdr{fill:#111827;stroke:#1e293b}.ftr{fill:#111827;stroke:#1e293b}"
+        ".grd{stroke:#162033;stroke-width:.8}"
+        ".t1{fill:#f1f5f9;font:700 13.5px system-ui,sans-serif}"
+        ".t2{fill:#94a3b8;font:10.5px ui-monospace,monospace}"
+        ".ic{fill:#f8fafc;font:700 8.5px ui-monospace,monospace;text-anchor:middle}"
+        ".slbl{fill:#cbd5e1;font:700 8px ui-monospace,monospace;text-anchor:middle}"
+        ".val{fill:#fca5a5;font:700 8px ui-monospace,monospace;text-anchor:middle}"
+        ".crd{fill:#64748b;font:7.5px ui-monospace,monospace;text-anchor:middle}"
+        ".pt{fill:#fff;font:700 8.5px ui-monospace,monospace;text-anchor:middle}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{h}" rx="8"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="40" rx="7"/>',
+        f'<text class="t1" x="14" y="18">{html.escape(name)} — Wiring Schematic</text>',
+        f'<text class="t2" x="14" y="33">{html.escape(meta)}</text>',
+        '<g class="grd">' + "".join(grid_elems) + "</g>",
+        '<g class="bridges">' + "".join(bridge_elems) + "</g>",
+        '<g class="wires">' + "".join(wire_elems) + "</g>",
+        '<g class="junctions">' + "".join(junc_elems) + "</g>",
+        '<g class="symbols">' + "".join(symbol_elems) + "</g>",
+        '<g class="ports">' + "".join(port_elems) + "</g>",
+        '<g class="coords">' + "".join(coord_elems) + "</g>",
+        f'<rect class="ftr" x="0.5" y="{h - 28.5}" width="{w - 1}" height="28" rx="6"/>',
+        '<g class="legend">' + "".join(leg_elems) + "</g>",
+        "</svg>",
+    ]
+    return "\n".join(parts)

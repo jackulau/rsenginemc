@@ -40,6 +40,169 @@ def _coerce_circuit(circuit: Any) -> Dict[str, Any]:
     return circuit
 
 
+def _compare_cond_op(actual: Any, op: str, expected: Any) -> bool:
+    op_c = str(op or "==").strip().lower()
+    alias = {"eq": "==", "ne": "!=", "gt": ">", "ge": ">=", "gte": ">=", "lt": "<", "le": "<=", "lte": "<="}
+    op_c = alias.get(op_c, op_c)
+
+    lhs, rhs = actual, expected
+    if isinstance(rhs, bool) and isinstance(lhs, str) and lhs.strip().lower() in ("true", "false"):
+        lhs = lhs.strip().lower() == "true"
+    elif isinstance(rhs, (int, float)) and not isinstance(rhs, bool) and isinstance(lhs, str):
+        try:
+            lhs = float(lhs)
+        except ValueError:
+            pass
+
+    if op_c == "==":
+        return bool(lhs == rhs)
+    if op_c == "!=":
+        return bool(lhs != rhs)
+    if lhs is None or rhs is None:
+        return False
+    if op_c == ">":
+        return bool(lhs > rhs)
+    if op_c == ">=":
+        return bool(lhs >= rhs)
+    if op_c == "<":
+        return bool(lhs < rhs)
+    if op_c == "<=":
+        return bool(lhs <= rhs)
+    raise ValueError(f"Unsupported run_until comparison operator {op!r}; expected one of ==, !=, >, >=, <, <=")
+
+
+def _eval_declarative_condition(
+    cond: Dict[str, Any],
+    snapshot: Dict[str, Any],
+) -> Tuple[bool, Dict[str, Any]]:
+    ctype = str(cond.get("type") or "").strip().lower()
+    if ctype == "port":
+        port = str(cond.get("port") or "")
+        op = str(cond.get("op") or "==")
+        expected = cond.get("value", 1)
+        outputs = snapshot["outputs"]
+        actual = outputs.get(port, 0)
+        matched = _compare_cond_op(actual, op, expected)
+        return matched, {"type": "port", "port": port, "op": op, "expected": expected, "actual": actual}
+
+    if ctype == "block_change":
+        raw_pos = cond.get("pos")
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+            raise ValueError("block_change condition requires 'pos': [x, y, z]")
+        ptup = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
+        before = snapshot["initial_blocks"].get(ptup)
+        after = snapshot["blocks"].get(ptup)
+        matched = before != after
+        return matched, {"type": "block_change", "pos": list(ptup), "before": before, "after": after}
+
+    if ctype == "block_state":
+        raw_pos = cond.get("pos")
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+            raise ValueError("block_state condition requires 'pos': [x, y, z]")
+        ptup = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
+        field = str(cond.get("field") or "")
+        op = str(cond.get("op") or "==")
+        expected = cond.get("value")
+        blk = snapshot["blocks"].get(ptup)
+        if blk is None:
+            actual = "air" if field == "type" else None
+        elif field in blk:
+            actual = blk[field]
+        elif isinstance(blk.get("props"), dict) and field in blk["props"]:
+            actual = blk["props"][field]
+        else:
+            actual = None
+        matched = _compare_cond_op(actual, op, expected)
+        return matched, {
+            "type": "block_state",
+            "pos": list(ptup),
+            "field": field,
+            "op": op,
+            "expected": expected,
+            "actual": actual,
+        }
+
+    if ctype == "container_items":
+        raw_pos = cond.get("pos")
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+            raise ValueError("container_items condition requires 'pos': [x, y, z]")
+        ptup = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
+        op = str(cond.get("op") or ">=")
+        target_count = int(cond.get("count", 1))
+        raw_item = cond.get("item")
+        item_filter = None
+        if raw_item is not None and str(raw_item).strip():
+            s = str(raw_item).strip().lower()
+            item_filter = s.split(":", 1)[1] if ":" in s else s
+        inv = snapshot["inventories"].get(ptup)
+        total = 0
+        if isinstance(inv, dict) and isinstance(inv.get("slots"), list):
+            for st in inv["slots"]:
+                if not isinstance(st, dict):
+                    continue
+                if item_filter is not None:
+                    sname = str(st.get("item") or "").strip().lower()
+                    sname = sname.split(":", 1)[1] if ":" in sname else sname
+                    if sname != item_filter:
+                        continue
+                total += int(st.get("count", 0))
+        elif item_filter is None:
+            blk = snapshot["blocks"].get(ptup)
+            if isinstance(blk, dict) and isinstance(blk.get("items"), (int, float)) and not isinstance(blk.get("items"), bool):
+                total = int(blk["items"])
+        matched = _compare_cond_op(total, op, target_count)
+        return matched, {
+            "type": "container_items",
+            "pos": list(ptup),
+            "item": item_filter,
+            "op": op,
+            "expected": target_count,
+            "actual": total,
+        }
+
+    if ctype == "entity_count":
+        op = str(cond.get("op") or "==")
+        target_count = int(cond.get("count", 0))
+        raw_et = cond.get("entity_type")
+        et_filter = None
+        if raw_et is not None and str(raw_et).strip():
+            s = str(raw_et).strip().lower()
+            et_filter = s.split(":", 1)[1] if ":" in s else s
+        ents = snapshot["entities"]
+        if et_filter is None:
+            cnt = len(ents)
+        else:
+            cnt = 0
+            for e in ents:
+                if not isinstance(e, dict):
+                    continue
+                et = str(e.get("type") or "").strip().lower()
+                em = str(e.get("mob") or "").strip().lower()
+                if et == et_filter or em == et_filter:
+                    cnt += 1
+        matched = _compare_cond_op(cnt, op, target_count)
+        return matched, {
+            "type": "entity_count",
+            "entity_type": et_filter,
+            "op": op,
+            "expected": target_count,
+            "actual": cnt,
+        }
+
+    if ctype in ("all", "any"):
+        subs = cond.get("conditions") or []
+        if not isinstance(subs, list) or not subs:
+            raise ValueError(f"'{ctype}' condition requires a non-empty 'conditions' list")
+        results = [_eval_declarative_condition(sub, snapshot) for sub in subs]
+        matched = all(r[0] for r in results) if ctype == "all" else any(r[0] for r in results)
+        return matched, {"type": ctype, "sub_results": [r[1] for r in results]}
+
+    raise ValueError(
+        f"Unsupported declarative run_until condition type {ctype!r}; "
+        "expected 'port', 'block_change', 'block_state', 'container_items', 'entity_count', 'all', or 'any'."
+    )
+
+
 class RedstoneEngineError(RuntimeError):
     pass
 
@@ -673,3 +836,211 @@ class RedstoneEngine:
         if environment is not None:
             params["environment"] = environment
         return self.call("optimize_world_logic", params)
+
+    def analyze_beacons_conduits(
+        self,
+        circuit: Dict[str, Any],
+        version: Optional[str] = None,
+        environment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Analyze Beacon pyramids (level 0..4, sky beam clearance, stained-glass tint, range, effect duration)
+        and Conduit prismarine frames (3x3x3 water cube, frame block count, active/hostile-attack status, range)."""
+        rep = self.analyze_world_logic(circuit, version=version, environment=environment)
+        beacons = list(rep.get("beacons") or [])
+        conduits = list(rep.get("conduits") or [])
+        beacon_count = len(beacons)
+        active_beacons = sum(
+            1 for b in beacons if int(b.get("level", 0)) > 0 and bool(b.get("beam_clear", False))
+        )
+        max_beacon_level = max((int(b.get("level", 0)) for b in beacons), default=0)
+        conduit_count = len(conduits)
+        active_conduits = sum(1 for c in conduits if bool(c.get("active", False)))
+        attacking_conduits = sum(1 for c in conduits if bool(c.get("attacks_hostiles", False)))
+
+        bc_warnings: List[str] = []
+        for w in rep.get("warnings") or []:
+            ws = str(w)
+            low = ws.lower()
+            if "beacon" in low or "conduit" in low or "pyramid" in low or "prismarine" in low:
+                bc_warnings.append(ws)
+        for b in beacons:
+            pos = b.get("pos")
+            if not bool(b.get("beam_clear", False)):
+                msg = f"Beacon at {pos} has a blocked sky beam."
+                if msg not in bc_warnings:
+                    bc_warnings.append(msg)
+            elif int(b.get("level", 0)) == 0:
+                msg = f"Beacon at {pos} has an incomplete pyramid base (level 0)."
+                if msg not in bc_warnings:
+                    bc_warnings.append(msg)
+        for c in conduits:
+            pos = c.get("pos")
+            if not bool(c.get("water_cube_ok", False)):
+                msg = f"Conduit at {pos} is missing a complete 3x3x3 water cube."
+                if msg not in bc_warnings:
+                    bc_warnings.append(msg)
+            elif int(c.get("frame_blocks", 0)) < 16:
+                msg = f"Conduit at {pos} needs >= 16 prismarine/sea_lantern frame blocks (found {int(c.get('frame_blocks', 0))})."
+                if msg not in bc_warnings:
+                    bc_warnings.append(msg)
+
+        summary = (
+            f"Beacons: {active_beacons}/{beacon_count} active (max L{max_beacon_level}); "
+            f"Conduits: {active_conduits}/{conduit_count} active ({attacking_conduits} attacking)"
+        )
+        return {
+            "version": rep.get("version"),
+            "beacon_count": beacon_count,
+            "active_beacons": active_beacons,
+            "max_beacon_level": max_beacon_level,
+            "beacons": beacons,
+            "conduit_count": conduit_count,
+            "active_conduits": active_conduits,
+            "attacking_conduits": attacking_conduits,
+            "conduits": conduits,
+            "warnings": bc_warnings,
+            "summary": summary,
+        }
+
+    def run_until(
+        self,
+        circuit: Dict[str, Any],
+        condition: Any,
+        max_ticks: int = 200,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        include_subticks: bool = True,
+    ) -> Dict[str, Any]:
+        """Step a timeline 1 GT at a time via `timeline_step_delta` until `condition` matches or `max_ticks` elapses.
+
+        `condition` accepts EITHER:
+          - A Python callable `condition(snapshot) -> bool`, OR
+          - A declarative dict:
+            - `{"type": "port", "port": "Y", "op": "==", "value": 1}`
+            - `{"type": "block_change", "pos": [x, y, z]}`
+            - `{"type": "block_state", "pos": [x, y, z], "field": "lit", "op": "==", "value": True}`
+            - `{"type": "container_items", "pos": [x, y, z], "op": ">=", "count": 64, "item": None}`
+            - `{"type": "entity_count", "entity_type": None, "op": "==", "count": 0}`
+        """
+        is_fn = callable(condition)
+        if not is_fn and not isinstance(condition, dict):
+            raise TypeError(
+                f"run_until 'condition' must be a callable or declarative condition dict; got {type(condition).__name__}"
+            )
+        max_t = max(0, int(max_ticks))
+        c_dict = _coerce_circuit(circuit)
+
+        tl = self.timeline_open(
+            c_dict,
+            version=version,
+            keyframe_interval=max(8, min(32, max_t or 8)),
+            actions=actions or [],
+            world_seed=world_seed,
+        )
+        tid = int(tl["timeline_id"])
+        try:
+            st0 = tl.get("state") or self.timeline_state(tid)
+            block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+            for b in st0.get("blocks") or []:
+                bp = b.get("pos")
+                if bp and len(bp) >= 3:
+                    block_map[(int(bp[0]), int(bp[1]), int(bp[2]))] = dict(b)
+            initial_block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {
+                k: dict(v) for k, v in block_map.items()
+            }
+
+            def _index_invs(inv_list: Any) -> Dict[Tuple[int, int, int], Dict[str, Any]]:
+                out: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+                for iv in inv_list or []:
+                    if isinstance(iv, dict) and iv.get("pos") and len(iv["pos"]) >= 3:
+                        ip = iv["pos"]
+                        out[(int(ip[0]), int(ip[1]), int(ip[2]))] = iv
+                return out
+
+            cur_gt = int(st0.get("gt", 0))
+            cur_outputs: Dict[str, Any] = dict(st0.get("outputs") or {})
+            cur_invs_list: List[Dict[str, Any]] = list(st0.get("inventories") or [])
+            inv_map = _index_invs(cur_invs_list)
+            cur_entities: List[Dict[str, Any]] = list(st0.get("entities") or [])
+            cur_quiescent = bool(st0.get("quiescent", False))
+            cur_burnout = int(st0.get("burnout_count", 0))
+            cur_items_lost = int(st0.get("items_lost", 0))
+            last_changed: List[Dict[str, Any]] = []
+            last_removed: List[List[int]] = []
+
+            def _make_snapshot() -> Dict[str, Any]:
+                return {
+                    "gt": cur_gt,
+                    "outputs": dict(cur_outputs),
+                    "blocks": block_map,
+                    "block_list": list(block_map.values()),
+                    "initial_blocks": initial_block_map,
+                    "inventories": inv_map,
+                    "inventory_list": list(cur_invs_list),
+                    "entities": list(cur_entities),
+                    "entity_count": len(cur_entities),
+                    "changed_blocks": list(last_changed),
+                    "removed_positions": list(last_removed),
+                    "quiescent": cur_quiescent,
+                    "burnout_count": cur_burnout,
+                    "items_lost": cur_items_lost,
+                }
+
+            def _check() -> Tuple[bool, Dict[str, Any]]:
+                snap = _make_snapshot()
+                if is_fn:
+                    ok = bool(condition(snap))
+                    return ok, {"type": "callable", "gt": cur_gt, "matched": ok}
+                return _eval_declarative_condition(condition, snap)
+
+            matched, matched_detail = _check()
+            if not matched:
+                for step_i in range(1, max_t + 1):
+                    delta = self.timeline_step_delta(tid, 1)
+                    last_removed = list(delta.get("removed_positions") or [])
+                    last_changed = list(delta.get("changed_blocks") or [])
+                    for rpos in last_removed:
+                        if rpos and len(rpos) >= 3:
+                            block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                    for cb in last_changed:
+                        cp = cb.get("pos")
+                        if cp and len(cp) >= 3:
+                            block_map[(int(cp[0]), int(cp[1]), int(cp[2]))] = dict(cb)
+                    cur_gt = int(delta.get("gt", step_i))
+                    cur_outputs = dict(delta.get("outputs") or {})
+                    if "inventories" in delta:
+                        cur_invs_list = list(delta.get("inventories") or [])
+                        inv_map = _index_invs(cur_invs_list)
+                    if "entities" in delta:
+                        cur_entities = list(delta.get("entities") or [])
+                    cur_quiescent = bool(delta.get("quiescent", False))
+                    cur_burnout = int(delta.get("burnout_count", 0))
+                    cur_items_lost = int(delta.get("items_lost", 0))
+                    matched, matched_detail = _check()
+                    if matched:
+                        break
+
+            subticks: List[Dict[str, Any]] = []
+            if matched and include_subticks:
+                sub_rep = self.timeline_subticks(tid, cur_gt)
+                subticks = list(sub_rep.get("events") or [])
+        finally:
+            self.timeline_close(tid)
+
+        reason = (
+            f"Condition matched at GT {cur_gt}"
+            if matched
+            else f"Condition not met within max_ticks={max_t}"
+        )
+        return {
+            "matched": matched,
+            "trigger_gt": cur_gt if matched else None,
+            "ticks_run": cur_gt,
+            "max_ticks": max_t,
+            "reason": reason,
+            "outputs": dict(cur_outputs),
+            "matched_detail": matched_detail,
+            "subticks": subticks,
+            "entity_count": len(cur_entities),
+        }
