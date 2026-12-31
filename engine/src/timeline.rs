@@ -62,7 +62,8 @@ pub struct Timeline {
     pub bedrock_seed: u64,
     pub world_seed: Option<u64>,
     pub keyframe_interval: u64,
-    pub keyframes: BTreeMap<u64, Simulator>,
+    pub keyframes: BTreeMap<u64, std::sync::Arc<Simulator>>,
+    last_idle_kf: Option<std::sync::Arc<Simulator>>,
     pub input_log: BTreeMap<u64, Vec<TimelineAction>>,
     pub branches: Vec<TimelineBranch>,
     pub active_branch: usize,
@@ -76,7 +77,7 @@ impl Timeline {
         let interval = keyframe_interval.max(1);
         let sim = Simulator::from_circuit_version(&circuit, version).with_events(true);
         let mut keyframes = BTreeMap::new();
-        keyframes.insert(0, sim.clone());
+        keyframes.insert(0, std::sync::Arc::new(sim.clone()));
         let main_branch = TimelineBranch {
             id: 0,
             name: "main".into(),
@@ -92,6 +93,7 @@ impl Timeline {
             world_seed: None,
             keyframe_interval: interval,
             keyframes,
+            last_idle_kf: None,
             input_log: BTreeMap::new(),
             branches: vec![main_branch],
             active_branch: 0,
@@ -122,7 +124,8 @@ impl Timeline {
         }
         self.sim = sim;
         self.keyframes.clear();
-        self.keyframes.insert(0, self.sim.clone());
+        self.keyframes.insert(0, std::sync::Arc::new(self.sim.clone()));
+        self.last_idle_kf = None;
     }
 
     fn apply_action(sim: &mut Simulator, action: &TimelineAction) {
@@ -186,16 +189,10 @@ impl Timeline {
         }
     }
 
-    fn store_keyframe(&mut self, gt: u64, mut kf: Simulator) {
+    fn store_keyframe_arc(&mut self, gt: u64, kf: std::sync::Arc<Simulator>) {
         if self.keyframes.contains_key(&gt) {
             return;
         }
-        kf.record_trace = false;
-        kf.trace.clear();
-        // Prevent O(T^2) memory growth by stripping historical event logs and transient dirty tracking from cached keyframes!
-        kf.events.clear();
-        kf.track_dirty = false;
-        kf.dirty_orig.clear();
         self.keyframes.insert(gt, kf);
         // Cap cached keyframes at <= 128 by thinning older intermediate keyframes (always keep 0 and most recent 32)
         if self.keyframes.len() > 128 {
@@ -217,9 +214,23 @@ impl Timeline {
         }
     }
 
+    fn store_keyframe(&mut self, gt: u64, mut kf: Simulator) {
+        if self.keyframes.contains_key(&gt) {
+            return;
+        }
+        kf.record_trace = false;
+        kf.trace.clear();
+        // Prevent O(T^2) memory growth by stripping historical event logs and transient dirty tracking from cached keyframes!
+        kf.events.clear();
+        kf.track_dirty = false;
+        kf.dirty_orig.clear();
+        self.store_keyframe_arc(gt, std::sync::Arc::new(kf));
+    }
+
     /// Advance `n` game ticks from `current_gt`, replaying any scheduled actions at each tick
     /// and caching sparse keyframes every `keyframe_interval` ticks.
     pub fn step(&mut self, n: u64) {
+        self.last_idle_kf = None;
         let has_log = !self.input_log.is_empty();
         for _ in 0..n {
             self.sim.step_tick();
@@ -253,6 +264,7 @@ impl Timeline {
     /// Advance ONE micro sub-tick (Phase 1 single TileTick -> Phase 2 single Piston BlockEvent -> Phase 3 BlockEntity -> Phase 4 Physics)
     /// so Studio / MCP users can inspect mid-tick 0-tick pistons, rail update waves, and B36 MovingPistons live in 3D!
     pub fn step_subtick(&mut self) -> SubTickStepOutcome {
+        self.last_idle_kf = None;
         let out = self.sim.step_subtick();
         self.current_gt = self.sim.gt;
         if out.finished_gt {
@@ -292,7 +304,7 @@ impl Timeline {
                 .next()
                 .is_some();
         if !has_future_act && self.sim.subtick_stage == crate::sim::SubTickStage::Idle && self.sim.is_completely_idle() {
-            // O(1) exact quiescent advance (zero redundant ticks!)
+            // O(1) exact quiescent advance + Wave 16 P6 Arc keyframe aliasing (zero redundant Simulator clones!)
             self.sim.gt += n;
             self.current_gt = self.sim.gt;
             if self.current_gt > self.max_gt {
@@ -302,12 +314,25 @@ impl Timeline {
                 && !self.keyframes.contains_key(&self.current_gt)
             {
                 let gt = self.current_gt;
-                let sim_snap = self.sim.clone_snapshot();
-                self.store_keyframe(gt, sim_snap);
+                let arc = if let Some(ref existing) = self.last_idle_kf {
+                    std::sync::Arc::clone(existing)
+                } else {
+                    let mut snap = self.sim.clone_snapshot();
+                    snap.record_trace = false;
+                    snap.trace.clear();
+                    snap.events.clear();
+                    snap.track_dirty = false;
+                    snap.dirty_orig.clear();
+                    let a = std::sync::Arc::new(snap);
+                    self.last_idle_kf = Some(std::sync::Arc::clone(&a));
+                    a
+                };
+                self.store_keyframe_arc(gt, arc);
             }
             self.sync_active_branch_max_gt();
             return (Vec::new(), Vec::new());
         }
+        self.last_idle_kf = None;
         let prev_wl = if self.sim.waterlogged.is_empty() {
             None
         } else {
@@ -390,8 +415,10 @@ impl Timeline {
             return;
         }
 
-        let mut sim = kf_sim.clone();
+        let mut sim = (**kf_sim).clone();
+        sim.gt = kf_gt;
         sim.restore_derived_caches();
+        self.last_idle_kf = None;
         if kf_gt == 0 {
             if let Some(acts0) = self.input_log.get(&0) {
                 for a in acts0 {
@@ -473,6 +500,7 @@ impl Timeline {
             // Drop invalidated keyframes > target_gt (and at target_gt if target_gt > 0)
             let split_at = if target_gt == 0 { 1 } else { target_gt };
             self.keyframes.split_off(&split_at);
+            self.last_idle_kf = None;
             self.max_gt = target_gt;
             // Rebuild state at target_gt including the new edit!
             self.replay_exact_to(target_gt);
@@ -486,6 +514,7 @@ impl Timeline {
         }
         self.input_log.entry(target_gt).or_default().push(action.clone());
         Self::apply_action(&mut self.sim, &action);
+        self.last_idle_kf = None;
         // Update keyframe if we happened to land on a keyframe boundary
         if target_gt > 0 && target_gt % self.keyframe_interval == 0 {
             self.keyframes.remove(&target_gt);
@@ -508,12 +537,15 @@ impl Timeline {
         self.max_gt = br.max_gt;
         // Reset keyframes except gt=0 (rebuilt lazily on demand)
         let kf0 = self.keyframes.get(&0).cloned().unwrap_or_else(|| {
-            Simulator::from_circuit_version(&self.initial_circuit, self.version)
-                .with_events(true)
-                .with_bedrock_seed(self.bedrock_seed)
+            std::sync::Arc::new(
+                Simulator::from_circuit_version(&self.initial_circuit, self.version)
+                    .with_events(true)
+                    .with_bedrock_seed(self.bedrock_seed),
+            )
         });
         self.keyframes.clear();
         self.keyframes.insert(0, kf0);
+        self.last_idle_kf = None;
         let tgt = target_gt.unwrap_or(self.max_gt).min(self.max_gt);
         self.replay_exact_to(tgt);
         Ok(())
@@ -525,7 +557,8 @@ impl Timeline {
             .range(..=target_gt)
             .next_back()
             .expect("keyframe 0 exists");
-        let mut sim = kf_sim.clone();
+        let mut sim = (**kf_sim).clone();
+        sim.gt = kf_gt;
         sim.restore_derived_caches();
         if kf_gt == 0 {
             if let Some(acts0) = self.input_log.get(&0) {
@@ -583,7 +616,9 @@ impl Timeline {
             .range(..=start)
             .next_back()
             .expect("keyframe 0 exists");
-        let mut sim = kf_sim.clone();
+        let mut sim = (**kf_sim).clone();
+        sim.gt = kf_gt;
+        sim.restore_derived_caches();
         sim.record_trace = false;
         sim.trace.clear();
         if kf_gt == 0 {
@@ -610,7 +645,7 @@ impl Timeline {
                 }
             }
         }
-        sim.trace
+        std::mem::take(&mut sim.trace)
             .into_iter()
             .filter(|ev| ev.gt >= start && ev.gt <= end_gt)
             .collect()

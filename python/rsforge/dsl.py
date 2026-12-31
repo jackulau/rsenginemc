@@ -3,6 +3,7 @@
 from __future__ import annotations
 import copy
 import fnmatch
+import itertools
 import math
 import re
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Any
@@ -450,6 +451,8 @@ def transform_circuit_dict(
             ne["facing"] = _xform_dir(ent["facing"], turns, mirror_axes)
         if isinstance(ent.get("axis"), str):
             ne["axis"] = _xform_axis_or_rail(ent["axis"], turns, mirror_axes)
+        if isinstance(ent.get("workstation_pos"), (list, tuple)) and len(ent["workstation_pos"]) >= 3:
+            ne["workstation_pos"] = _xform_block_pos(ent["workstation_pos"], turns, mirror_axes, t_vec)
         rot = ent.get("rotation")
         if isinstance(rot, (list, tuple)) and len(rot) >= 2:
             yaw, pitch = float(rot[0]), float(rot[1])
@@ -539,6 +542,7 @@ class CircuitBuilder:
         self._waterlogged: Set[Pos] = set()
         self._pending_block_ticks: List[Dict[str, Any]] = []
         self._pending_fluid_ticks: List[Dict[str, Any]] = []
+        self._we_offset: Optional[List[int]] = None
         self._inputs: List[Dict[str, Any]] = []
         self._outputs: List[Dict[str, Any]] = []
 
@@ -571,6 +575,8 @@ class CircuitBuilder:
         b._entities = [copy.deepcopy(e) for e in data.get("entities", [])]
         b._pending_block_ticks = [copy.deepcopy(t) for t in data.get("pending_block_ticks", []) if isinstance(t, dict)]
         b._pending_fluid_ticks = [copy.deepcopy(t) for t in data.get("pending_fluid_ticks", []) if isinstance(t, dict)]
+        if isinstance(data.get("we_offset"), (list, tuple)) and len(data["we_offset"]) >= 3:
+            b._we_offset = [int(data["we_offset"][0]), int(data["we_offset"][1]), int(data["we_offset"][2])]
         b._inputs = [copy.deepcopy(p) for p in data.get("inputs", [])]
         b._outputs = [copy.deepcopy(p) for p in data.get("outputs", [])]
         return b
@@ -699,6 +705,7 @@ class CircuitBuilder:
         self._waterlogged = rebuilt._waterlogged
         self._pending_block_ticks = rebuilt._pending_block_ticks
         self._pending_fluid_ticks = rebuilt._pending_fluid_ticks
+        self._we_offset = rebuilt._we_offset
         self._inputs = rebuilt._inputs
         self._outputs = rebuilt._outputs
         return self
@@ -2474,6 +2481,199 @@ class CircuitBuilder:
         """Place an Enchanting Table block."""
         return self.block(x, y, z, "enchanting_table")
 
+    # --- Wave 16 Blocks & Farm Mechanics ---
+
+    def campfire(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        soul: bool = False,
+        lit: bool = True,
+        signal_fire: bool = False,
+        facing: str = "north",
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a Campfire or Soul Campfire (`lit`, `signal_fire`, `facing`, `waterlogged`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        btype = "soul_campfire" if soul else "campfire"
+        blk: Dict[str, Any] = {
+            "type": btype,
+            "props": {
+                "facing": fac,
+                "lit": "true" if (lit and not waterlogged) else "false",
+                "signal_fire": "true" if signal_fire else "false",
+            },
+        }
+        if waterlogged:
+            blk["waterlogged"] = True
+        return self.set(x, y, z, blk)
+
+    def end_portal_frame(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        facing: str = "north",
+        eye: bool = False,
+    ) -> "CircuitBuilder":
+        """Place an End Portal Frame (`facing`, `eye=True|False`, comparator output 15 when eye inserted)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        return self.set(
+            x,
+            y,
+            z,
+            {"type": "end_portal_frame", "props": {"eye": "true" if eye else "false", "facing": fac}},
+        )
+
+    def melon_stem(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        age: int = 0,
+        attached_facing: Optional[str] = None,
+    ) -> "CircuitBuilder":
+        """Place a Melon Stem (`age=0..7`) or `attached_melon_stem` when `attached_facing` is set."""
+        if attached_facing is not None:
+            fac = _validate_dir(attached_facing, VALID_DIRS_4, field="attached_facing")
+            return self.set(x, y, z, {"type": "attached_melon_stem", "props": {"facing": fac}})
+        a_val = max(0, min(7, int(age)))
+        return self.set(x, y, z, {"type": "melon_stem", "props": {"age": str(a_val)}})
+
+    def pumpkin_stem(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        age: int = 0,
+        attached_facing: Optional[str] = None,
+    ) -> "CircuitBuilder":
+        """Place a Pumpkin Stem (`age=0..7`) or `attached_pumpkin_stem` when `attached_facing` is set."""
+        if attached_facing is not None:
+            fac = _validate_dir(attached_facing, VALID_DIRS_4, field="attached_facing")
+            return self.set(x, y, z, {"type": "attached_pumpkin_stem", "props": {"facing": fac}})
+        a_val = max(0, min(7, int(age)))
+        return self.set(x, y, z, {"type": "pumpkin_stem", "props": {"age": str(a_val)}})
+
+    def moss_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place a Moss Block (bone-meal spreadable organic stone converter)."""
+        return self.block(x, y, z, "moss_block")
+
+    def snow_layers(self, x: int, y: int, z: int, layers: int = 1) -> "CircuitBuilder":
+        """Place layered Snow (`minecraft:snow[layers=1..8]`)."""
+        n = max(1, min(8, int(layers)))
+        return self.set(x, y, z, {"type": "snow", "props": {"layers": str(n)}})
+
+    def amethyst_cluster(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        facing: str = "up",
+        stage: int = 3,
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place an Amethyst bud/cluster (`stage=0..3`: small/medium/large bud or full `amethyst_cluster`)."""
+        fac = _validate_dir(facing, VALID_DIRS_6, field="facing")
+        st = max(0, min(3, int(stage)))
+        btype = ("small_amethyst_bud", "medium_amethyst_bud", "large_amethyst_bud", "amethyst_cluster")[st]
+        blk: Dict[str, Any] = {"type": btype, "props": {"facing": fac}}
+        if waterlogged:
+            blk["waterlogged"] = True
+        return self.set(x, y, z, blk)
+
+    def budding_amethyst(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place an immovable Budding Amethyst block."""
+        return self.block(x, y, z, "budding_amethyst")
+
+    def powder_snow(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place a Powder Snow block (freezes non-leather-armored mobs; walkable with leather boots)."""
+        return self.block(x, y, z, "powder_snow")
+
+    def pointed_dripstone(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        vertical_direction: str = "down",
+        thickness: str = "tip",
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a Pointed Dripstone stalactite/stalagmite (`vertical_direction='down'|'up'`, `thickness`)."""
+        vd = str(vertical_direction or "down").strip().lower()
+        if vd not in ("up", "down"):
+            raise ValueError(f"Invalid vertical_direction '{vertical_direction}'. Expected 'up' or 'down'.")
+        th = str(thickness or "tip").strip().lower()
+        if th not in ("tip_merge", "tip", "frustum", "middle", "base"):
+            raise ValueError(f"Invalid pointed_dripstone thickness '{thickness}'.")
+        blk: Dict[str, Any] = {"type": "pointed_dripstone", "props": {"thickness": th, "vertical_direction": vd}}
+        if waterlogged:
+            blk["waterlogged"] = True
+        return self.set(x, y, z, blk)
+
+    def hay_block(self, x: int, y: int, z: int, *, axis: str = "y") -> "CircuitBuilder":
+        """Place a Hay Bale (`axis='x'|'y'|'z'`; boosts Campfire smoke height beneath a campfire)."""
+        ax = str(axis or "y").strip().lower()
+        if ax not in ("x", "y", "z"):
+            raise ValueError(f"Invalid hay_block axis '{axis}'. Expected 'x', 'y', or 'z'.")
+        return self.set(x, y, z, {"type": "hay_block", "props": {"axis": ax}})
+
+    def tripwire_hook(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        facing: str = "north",
+        attached: bool = False,
+        powered: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a Tripwire Hook (`facing`, `attached`, `powered`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        return self.set(
+            x,
+            y,
+            z,
+            {
+                "type": "tripwire_hook",
+                "props": {
+                    "attached": "true" if attached else "false",
+                    "facing": fac,
+                    "powered": "true" if powered else "false",
+                },
+            },
+        )
+
+    def replace_blocks(
+        self,
+        mapping_or_old: Any,
+        new_type: Optional[str] = None,
+        *,
+        bounds: Optional[Any] = None,
+        preserve_props: bool = True,
+    ) -> "CircuitBuilder":
+        """In-place palette swap on this CircuitBuilder."""
+        return self._load_transformed(
+            replace_blocks(
+                self.build(),
+                mapping_or_old,
+                new_type,
+                bounds=bounds,
+                preserve_props=bool(preserve_props),
+            )
+        )
+
+    def normalize_origin(self, target: Sequence[int] = (0, 0, 0)) -> "CircuitBuilder":
+        """Translate this CircuitBuilder's bounding-box min corner to `target` and update `we_offset`."""
+        return self._load_transformed(normalize_origin(self.build(), target=target))
+
     def schedule_block_tick(
         self,
         x: int,
@@ -2679,6 +2879,8 @@ class CircuitBuilder:
             out["pending_block_ticks"] = [copy.deepcopy(t) for t in self._pending_block_ticks]
         if self._pending_fluid_ticks:
             out["pending_fluid_ticks"] = [copy.deepcopy(t) for t in self._pending_fluid_ticks]
+        if self._we_offset is not None:
+            out["we_offset"] = list(self._we_offset)
         return out
 
     def to_dict(self) -> Dict[str, Any]:
@@ -3655,18 +3857,30 @@ def diff_mcfunction_patch(
     include_nbt: bool = True,
     data_merge: bool = False,
     include_entities: bool = False,
+    compress_fill: bool = False,
+    remove_entities: bool = False,
 ) -> str:
     """Emit minimal `.mcfunction` commands transforming `circuit_a` into `circuit_b`.
 
     Emits commands ONLY for:
-      - `-removed` blocks -> `setblock ~x ~y ~z minecraft:air` (dependent blocks cleared before support blocks)
-      - `+added` & `~modified` blocks -> `setblock ~x ~y ~z <blockstate>[<snbt>]` (structural before dependent)
+      - `-removed` blocks -> `setblock`/`fill ... minecraft:air` (dependent blocks cleared before support blocks)
+      - `+added` & `~modified` blocks -> `setblock`/`fill ... <blockstate>[<snbt>]` (structural before dependent)
+      - When `compress_fill=True`: applies 3D greedy cuboid `/fill` compression with `<= 32,768`-block chunking
+        for removed blocks and NBT-free structural placements.
       - When `data_merge=True` (with `include_nbt=True`): emits `data merge block ~x ~y ~z <snbt>` when ONLY
         BlockEntity/container NBT changed (and separates `setblock` + `data merge block` for new/changed BE blocks).
       - When `include_entities=True`: emits `summon` commands for newly added entities present in `circuit_b`.
+      - When `remove_entities=True`: emits targeted `execute positioned ~x ~y ~z run kill @e[type=...,distance=..0.5,limit=1]`
+        commands for entities present in `circuit_a` that were deleted in `circuit_b`.
     Unchanged blocks emit zero commands.
     """
-    from .export import DEPENDENT_TYPES, _nbt_to_snbt, to_minecraft_blockstate
+    from .export import (
+        DEPENDENT_TYPES,
+        _greedy_fill_boxes,
+        _nbt_to_snbt,
+        _split_fill_box,
+        to_minecraft_blockstate,
+    )
     from .schematics import (
         NbtTag,
         _collect_block_entities_nbt,
@@ -3801,8 +4015,9 @@ def diff_mcfunction_patch(
                 n_unch += 1
 
     summon_lines: List[str] = []
-    if include_entities:
-        def _ent_sig_and_cmd(ent: Dict[str, Any]) -> Tuple[Tuple[str, Tuple[float, float, float], str], str]:
+    kill_lines: List[str] = []
+    if include_entities or remove_entities:
+        def _ent_sig_and_cmds(ent: Dict[str, Any]) -> Tuple[Tuple[str, Tuple[float, float, float], str], str, str]:
             ent_comp = _serialize_entity_nbt(ent, offset=(0.0, 0.0, 0.0))
             id_tag = ent_comp.get("id")
             mc_ent_id = str(id_tag.value if isinstance(id_tag, NbtTag) else id_tag or "minecraft:armor_stand")
@@ -3812,21 +4027,29 @@ def diff_mcfunction_patch(
             snbt_str = _nbt_to_snbt(ent_body) if ent_body else ""
             sig = (mc_ent_id, (round(px, 4), round(py, 4), round(pz, 4)), snbt_str)
             snbt_part = f" {snbt_str}" if snbt_str else ""
-            cmd = f"summon {mc_ent_id} ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g}{snbt_part}"
-            return sig, cmd
+            summon_cmd = f"summon {mc_ent_id} ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g}{snbt_part}"
+            kill_cmd = (
+                f"execute positioned ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g} "
+                f"run kill @e[type={mc_ent_id},distance=..0.5,limit=1]"
+            )
+            return sig, summon_cmd, kill_cmd
 
-        a_ent_counts: Dict[Tuple[str, Tuple[float, float, float], str], int] = {}
+        a_ent_buckets: Dict[Tuple[str, Tuple[float, float, float], str], List[str]] = {}
         for ea in ca.get("entities") or []:
             if isinstance(ea, dict):
-                sig_a, _ = _ent_sig_and_cmd(ea)
-                a_ent_counts[sig_a] = a_ent_counts.get(sig_a, 0) + 1
+                sig_a, _, kill_a = _ent_sig_and_cmds(ea)
+                a_ent_buckets.setdefault(sig_a, []).append(kill_a)
         for eb in cb.get("entities") or []:
             if isinstance(eb, dict):
-                sig_b, cmd_b = _ent_sig_and_cmd(eb)
-                if a_ent_counts.get(sig_b, 0) > 0:
-                    a_ent_counts[sig_b] -= 1
-                else:
-                    summon_lines.append(cmd_b)
+                sig_b, summon_b, _ = _ent_sig_and_cmds(eb)
+                bucket = a_ent_buckets.get(sig_b)
+                if bucket:
+                    bucket.pop()
+                elif include_entities:
+                    summon_lines.append(summon_b)
+        if remove_entities:
+            for rem_kills in a_ent_buckets.values():
+                kill_lines.extend(rem_kills)
 
     name_a = str(ca.get("name") or "circuit_a")
     name_b = str(cb.get("name") or "circuit_b")
@@ -3835,16 +4058,45 @@ def diff_mcfunction_patch(
         f"# Changes: +{n_add} added, -{n_rem} removed, ~{n_mod} modified ({n_unch} unchanged)",
     ]
 
-    for rx, ry, rz in removed_dep:
-        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
-    for rx, ry, rz in removed_struct:
-        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
-    for (rx, ry, rz), state, snbt in place_struct:
-        lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+    def _emit_compressed_grid(grid: Dict[Pos, str]) -> None:
+        for (x0, y0, z0), (x1, y1, z1), st in _greedy_fill_boxes(grid):
+            for (sx0, sy0, sz0), (sx1, sy1, sz1) in _split_fill_box(x0, y0, z0, x1, y1, z1):
+                if sx0 == sx1 and sy0 == sy1 and sz0 == sz1:
+                    lines.append(f"setblock ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} {st}")
+                else:
+                    lines.append(
+                        f"fill ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} ~{ox + sx1} ~{oy + sy1} ~{oz + sz1} {st}"
+                    )
+
+    if compress_fill:
+        if removed_dep:
+            _emit_compressed_grid({p: "minecraft:air" for p in removed_dep})
+        if removed_struct:
+            _emit_compressed_grid({p: "minecraft:air" for p in removed_struct})
+        struct_mergeable: Dict[Pos, str] = {}
+        struct_nbt: List[Tuple[Pos, str, str]] = []
+        for pos, state, snbt in place_struct:
+            if snbt:
+                struct_nbt.append((pos, state, snbt))
+            else:
+                struct_mergeable[pos] = state
+        if struct_mergeable:
+            _emit_compressed_grid(struct_mergeable)
+        for (rx, ry, rz), state, snbt in struct_nbt:
+            lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+    else:
+        for rx, ry, rz in removed_dep:
+            lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
+        for rx, ry, rz in removed_struct:
+            lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} minecraft:air")
+        for (rx, ry, rz), state, snbt in place_struct:
+            lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+
     for (rx, ry, rz), state, snbt in place_dep:
         lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
     for (rx, ry, rz), snbt in merge_cmds:
         lines.append(f"data merge block ~{ox + rx} ~{oy + ry} ~{oz + rz} {snbt}")
+    lines.extend(kill_lines)
     lines.extend(summon_lines)
 
     return "\n".join(lines) + "\n"
@@ -4126,6 +4378,61 @@ def apply_mcfunction_patch(
             if parsed_ent is not None:
                 entities.append(parsed_ent)
 
+        elif verb_low == "kill":
+            sel_tok, idx = _mcfunc_read_token(line, idx)
+            if sel_tok.startswith("@e"):
+                from .schematics import NbtTag, _serialize_entity_nbt
+
+                sel_args: Dict[str, str] = {}
+                if "[" in sel_tok and "]" in sel_tok:
+                    inner_s = sel_tok[sel_tok.index("[") + 1 : sel_tok.rindex("]")]
+                    for pair in inner_s.split(","):
+                        if "=" in pair:
+                            sk, sv = pair.split("=", 1)
+                            sel_args[sk.strip().lower()] = sv.strip()
+                want_type = sel_args.get("type")
+                if want_type:
+                    want_type = want_type.strip().lower()
+                    if ":" not in want_type:
+                        want_type = f"minecraft:{want_type}"
+                tx_k = float(sel_args["x"]) - float(ox) if "x" in sel_args else (exec_ox - float(ox))
+                ty_k = float(sel_args["y"]) - float(oy) if "y" in sel_args else (exec_oy - float(oy))
+                tz_k = float(sel_args["z"]) - float(oz) if "z" in sel_args else (exec_oz - float(oz))
+                max_dist: Optional[float] = None
+                if "distance" in sel_args:
+                    ds = sel_args["distance"]
+                    if ".." in ds:
+                        hi_s = ds.split("..", 1)[1].strip()
+                        if hi_s:
+                            max_dist = float(hi_s)
+                    elif ds:
+                        max_dist = float(ds)
+                lim_k = int(sel_args["limit"]) if "limit" in sel_args else None
+                removed_cnt = 0
+                kept_entities: List[Dict[str, Any]] = []
+                for e_item in entities:
+                    if lim_k is not None and removed_cnt >= lim_k:
+                        kept_entities.append(e_item)
+                        continue
+                    e_comp = _serialize_entity_nbt(e_item, offset=(0.0, 0.0, 0.0))
+                    eid_tag = e_comp.get("id")
+                    e_mc_id = str(eid_tag.value if isinstance(eid_tag, NbtTag) else eid_tag or "").lower()
+                    type_ok = (want_type is None) or (e_mc_id == want_type)
+                    ep = e_item.get("pos") or [0.5, 0.0, 0.5]
+                    dist_ok = True
+                    if max_dist is not None:
+                        d_val = math.sqrt(
+                            (float(ep[0]) - tx_k) ** 2
+                            + (float(ep[1]) - ty_k) ** 2
+                            + (float(ep[2]) - tz_k) ** 2
+                        )
+                        dist_ok = d_val <= max_dist + 1e-6
+                    if type_ok and dist_ok:
+                        removed_cnt += 1
+                    else:
+                        kept_entities.append(e_item)
+                entities = kept_entities
+
     base["blocks"] = [
         blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))
     ]
@@ -4156,3 +4463,516 @@ def apply_mcfunction_patch(
                 )
             ]
     return base
+
+
+# =============================================================================
+# WAVE 16 PALETTE SWAP (`replace_blocks`), ORIGIN NORMALIZATION (`normalize_origin`),
+# & EXHAUSTIVE PROPAGATION-DELAY MATRIX (`measure_propagation_matrix`)
+# =============================================================================
+
+_PROP_FAMILY_SUFFIXES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("_stairs", ("facing", "half", "shape", "waterlogged")),
+    ("_slab", ("type", "waterlogged")),
+    ("_trapdoor", ("facing", "half", "open", "powered", "waterlogged")),
+    ("_door", ("facing", "half", "hinge", "open", "powered")),
+    ("_fence_gate", ("facing", "in_wall", "open", "powered")),
+    ("_button", ("face", "facing", "powered")),
+    ("_pressure_plate", ("powered", "power")),
+    ("_wall", ("east", "north", "south", "up", "west", "waterlogged")),
+    ("_fence", ("east", "north", "south", "west", "waterlogged")),
+    ("_pane", ("east", "north", "south", "west", "waterlogged")),
+    ("_bars", ("east", "north", "south", "west", "waterlogged")),
+    ("_hanging_sign", ("attached", "rotation", "facing", "waterlogged")),
+    ("_sign", ("rotation", "facing", "waterlogged")),
+    ("_banner", ("rotation", "facing")),
+    ("_bed", ("facing", "occupied", "part")),
+    ("_glazed_terracotta", ("facing",)),
+    ("_log", ("axis",)),
+    ("_wood", ("axis",)),
+    ("_stem", ("axis", "age", "facing")),
+    ("_hyphae", ("axis",)),
+    ("_pillar", ("axis",)),
+    ("_campfire", ("facing", "lit", "signal_fire", "waterlogged")),
+    ("_lantern", ("hanging", "waterlogged")),
+    ("_shulker_box", ("facing",)),
+    ("_shelf", ("facing", "powered", "side_chain", "waterlogged")),
+    ("_copper_chest", ("facing", "type", "waterlogged")),
+    ("_copper_bulb", ("lit", "powered")),
+    ("_lightning_rod", ("facing", "powered", "waterlogged")),
+    ("_amethyst_bud", ("facing", "waterlogged")),
+    ("_candle", ("candles", "lit", "waterlogged")),
+    ("_rail", ("shape", "powered", "waterlogged")),
+    ("_ore", ("lit",)),
+)
+
+_EXACT_ALLOWED_PROPS: Dict[str, Tuple[str, ...]] = {
+    "campfire": ("facing", "lit", "signal_fire", "waterlogged"),
+    "soul_campfire": ("facing", "lit", "signal_fire", "waterlogged"),
+    "lantern": ("hanging", "waterlogged"),
+    "soul_lantern": ("hanging", "waterlogged"),
+    "piston": ("facing", "extended"),
+    "sticky_piston": ("facing", "extended"),
+    "observer": ("facing", "powered"),
+    "repeater": ("facing", "delay", "locked", "powered"),
+    "comparator": ("facing", "mode", "powered"),
+    "hopper": ("facing", "enabled"),
+    "dropper": ("facing", "triggered"),
+    "dispenser": ("facing", "triggered"),
+    "chest": ("facing", "type", "waterlogged"),
+    "trapped_chest": ("facing", "type", "waterlogged"),
+    "copper_chest": ("facing", "type", "waterlogged"),
+    "barrel": ("facing", "open"),
+    "furnace": ("facing", "lit"),
+    "blast_furnace": ("facing", "lit"),
+    "smoker": ("facing", "lit"),
+    "lectern": ("facing", "has_book", "powered"),
+    "crafter": ("orientation", "crafting", "triggered"),
+    "composter": ("level",),
+    "lever": ("face", "facing", "powered"),
+    "redstone_lamp": ("lit",),
+    "copper_bulb": ("lit", "powered"),
+    "redstone_torch": ("lit",),
+    "redstone_wall_torch": ("facing", "lit"),
+    "redstone_wire": ("power", "north", "south", "east", "west"),
+    "note_block": ("instrument", "note", "powered"),
+    "rail": ("shape", "waterlogged"),
+    "target": ("power",),
+    "daylight_detector": ("inverted", "power"),
+    "sculk_sensor": ("power", "sculk_sensor_phase", "waterlogged"),
+    "calibrated_sculk_sensor": ("facing", "power", "sculk_sensor_phase", "waterlogged"),
+    "tripwire": ("attached", "disarmed", "powered", "north", "south", "east", "west"),
+    "tripwire_hook": ("attached", "facing", "powered"),
+    "end_portal_frame": ("eye", "facing"),
+    "amethyst_cluster": ("facing", "waterlogged"),
+    "pointed_dripstone": ("thickness", "vertical_direction", "waterlogged"),
+    "snow": ("layers",),
+    "hay_block": ("axis",),
+    "bone_block": ("axis",),
+    "basalt": ("axis",),
+    "polished_basalt": ("axis",),
+    "deepslate": ("axis",),
+    "nether_portal": ("axis",),
+    "lightning_rod": ("facing", "powered", "waterlogged"),
+    "creaking_heart": ("axis", "creaking_heart_state", "natural"),
+    "pale_hanging_moss": ("tip",),
+    "trial_spawner": ("ominous", "trial_spawner_state"),
+    "vault": ("facing", "ominous", "vault_state"),
+    "scaffolding": ("bottom", "distance", "waterlogged"),
+    "anvil": ("facing",),
+    "chipped_anvil": ("facing",),
+    "damaged_anvil": ("facing",),
+    "bell": ("attachment", "facing", "powered"),
+    "respawn_anchor": ("charges",),
+    "turtle_egg": ("eggs", "hatch"),
+    "sea_pickle": ("pickles", "waterlogged"),
+    "water": ("level",),
+    "lava": ("level",),
+    "bubble_column": ("drag",),
+    "fire": ("age",),
+    "chain": ("axis", "waterlogged"),
+    "end_rod": ("facing",),
+    "ladder": ("facing", "waterlogged"),
+}
+
+
+def _compatible_mc_props(old_short: str, old_props: Dict[str, str], new_short: str) -> Dict[str, str]:
+    """Filter `old_props` to only properties compatible with target block `new_short`."""
+    if not old_props:
+        return {}
+    allowed: Optional[Tuple[str, ...]] = _EXACT_ALLOWED_PROPS.get(new_short)
+    if allowed is None:
+        for sfx, keys in _PROP_FAMILY_SUFFIXES:
+            if new_short.endswith(sfx):
+                allowed = keys
+                break
+    if allowed is None:
+        # Unknown/plain full-cube block (e.g. stone, wool, concrete, planks, moss_block) -> no directional/slab/waterlog props
+        if old_short == new_short:
+            return dict(old_props)
+        return {}
+    allowed_set = set(allowed)
+    return {k: v for k, v in old_props.items() if k in allowed_set}
+
+
+def replace_blocks(
+    circuit: Any,
+    mapping_or_old: Any,
+    new_type: Optional[str] = None,
+    *,
+    bounds: Optional[Any] = None,
+    preserve_props: bool = True,
+) -> Dict[str, Any]:
+    """Bounded or whole-circuit palette swap preserving compatible props, inventories, entities, ports & pending ticks.
+
+    Accepts either:
+      - `replace_blocks(circuit, {"stone": "deepslate", "white_wool": "red_wool"}, bounds=...)`
+      - `replace_blocks(circuit, "stone", "deepslate", bounds=...)`
+    """
+    from .export import to_minecraft_blockstate
+    from .schematics import from_minecraft_blockstate, parse_blockstate_string
+
+    if isinstance(mapping_or_old, dict):
+        if new_type is not None:
+            raise ValueError("Pass either a mapping dict OR (old_type, new_type), not both.")
+        raw_map = mapping_or_old
+    elif isinstance(mapping_or_old, str):
+        if new_type is None:
+            raise ValueError("replace_blocks(circuit, old_type, new_type) requires new_type when old_type is a str.")
+        raw_map = {mapping_or_old: str(new_type)}
+    else:
+        raise TypeError(f"replace_blocks expects mapping dict or str, got {type(mapping_or_old).__name__}")
+
+    exact_map: Dict[str, str] = {}
+    glob_rules: List[Tuple[str, str]] = []
+    for k, v in raw_map.items():
+        ks = _strip_mc_prefix(str(k))
+        vs = _strip_mc_prefix(str(v))
+        if not ks or not vs:
+            continue
+        if any(ch in ks for ch in ("*", "?", "[")):
+            glob_rules.append((ks, vs))
+        else:
+            exact_map[ks] = vs
+
+    out = copy.deepcopy(_coerce_circuit_dict(circuit))
+    if not exact_map and not glob_rules:
+        return out
+
+    norm_bounds = _normalize_search_bounds(bounds)
+
+    def _in_bounds(px: int, py: int, pz: int) -> bool:
+        if norm_bounds is None:
+            return True
+        (x0, y0, z0), (x1, y1, z1) = norm_bounds
+        return x0 <= px <= x1 and y0 <= py <= y1 and z0 <= pz <= z1
+
+    def _lookup_target(cands: Sequence[str]) -> Optional[str]:
+        for c_id in cands:
+            if c_id and c_id in exact_map:
+                return exact_map[c_id]
+        for pat, tgt in glob_rules:
+            for c_id in cands:
+                if c_id and fnmatch.fnmatchcase(c_id, pat):
+                    return tgt
+        return None
+
+    wl_set: Set[Pos] = {
+        (int(p[0]), int(p[1]), int(p[2]))
+        for p in (out.get("waterlogged") or [])
+        if isinstance(p, (list, tuple)) and len(p) >= 3
+    }
+    for b in out.get("blocks") or []:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            pt = (int(bp[0]), int(bp[1]), int(bp[2]))
+            if b.get("waterlogged") is True or (
+                isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl_set.add(pt)
+
+    replaced_pos_to_new: Dict[Pos, str] = {}
+    removed_positions: Set[Pos] = set()
+    new_blocks: List[Dict[str, Any]] = []
+
+    for blk in out.get("blocks") or []:
+        if not isinstance(blk, dict):
+            continue
+        bp = blk.get("pos")
+        if not bp or len(bp) < 3:
+            new_blocks.append(blk)
+            continue
+        px, py, pz = int(bp[0]), int(bp[1]), int(bp[2])
+        pt = (px, py, pz)
+        if not _in_bounds(px, py, pz):
+            new_blocks.append(blk)
+            continue
+
+        btype = _strip_mc_prefix(str(blk.get("type") or ""))
+        blk_props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+        raw_mc = blk.get("_mc_id") or blk_props.get("_mc_id") or ""
+        mc_id = _strip_mc_prefix(str(raw_mc)) if raw_mc else ""
+        ckind = _strip_mc_prefix(str(blk.get("kind") or "")) if btype == "container" and blk.get("kind") else ""
+        mc_state_str = to_minecraft_blockstate(blk, waterlogged=(pt in wl_set))
+        mc_name_full, mc_props = parse_blockstate_string(mc_state_str)
+        mc_short = _strip_mc_prefix(mc_name_full)
+
+        target_id = _lookup_target((mc_id, ckind, btype, mc_short))
+        if target_id is None:
+            new_blocks.append(blk)
+            continue
+
+        if target_id in ("air", "cave_air", "void_air"):
+            removed_positions.add(pt)
+            wl_set.discard(pt)
+            continue
+
+        compat_props = _compatible_mc_props(mc_short, mc_props, target_id) if preserve_props else {}
+        rebuilt = from_minecraft_blockstate(target_id, compat_props)
+        if rebuilt is None:
+            removed_positions.add(pt)
+            wl_set.discard(pt)
+            continue
+        rebuilt["pos"] = [px, py, pz]
+        _sync_mc_id_fields(rebuilt)
+        if rebuilt.get("waterlogged") is True:
+            wl_set.add(pt)
+        else:
+            wl_set.discard(pt)
+        replaced_pos_to_new[pt] = target_id
+        new_blocks.append(rebuilt)
+
+    out["blocks"] = new_blocks
+
+    if wl_set:
+        out["waterlogged"] = sorted([x, y, z] for (x, y, z) in wl_set)
+    else:
+        out.pop("waterlogged", None)
+
+    if removed_positions:
+        for be_key in ("inventories", "block_entities"):
+            if isinstance(out.get(be_key), list):
+                kept_be = [
+                    iv
+                    for iv in out[be_key]
+                    if not (
+                        isinstance(iv, dict)
+                        and isinstance(iv.get("pos"), (list, tuple))
+                        and len(iv["pos"]) >= 3
+                        and (int(iv["pos"][0]), int(iv["pos"][1]), int(iv["pos"][2])) in removed_positions
+                    )
+                ]
+                if kept_be:
+                    out[be_key] = kept_be
+                else:
+                    out.pop(be_key, None)
+
+    if isinstance(out.get("pending_block_ticks"), list):
+        new_pbt: List[Dict[str, Any]] = []
+        for tick in out["pending_block_ticks"]:
+            if not isinstance(tick, dict):
+                continue
+            tp = tick.get("pos")
+            if isinstance(tp, (list, tuple)) and len(tp) >= 3:
+                tpt = (int(tp[0]), int(tp[1]), int(tp[2]))
+                if tpt in removed_positions:
+                    continue
+                if tpt in replaced_pos_to_new:
+                    nt = copy.deepcopy(tick)
+                    nt["block"] = replaced_pos_to_new[tpt]
+                    new_pbt.append(nt)
+                    continue
+            new_pbt.append(tick)
+        if new_pbt:
+            out["pending_block_ticks"] = new_pbt
+        else:
+            out.pop("pending_block_ticks", None)
+
+    return out
+
+
+def normalize_origin(
+    circuit: Any,
+    target: Sequence[int] = (0, 0, 0),
+) -> Dict[str, Any]:
+    """Translate a circuit's bounding-box min corner to `target` (default `(0, 0, 0)`),
+    shifting blocks, inventories, waterlogged coords, entities, ports, pending ticks, regions,
+    and updating `we_offset` so world placement (`local_pos + we_offset`) remains invariant.
+    """
+    c = _coerce_circuit_dict(circuit)
+    tx, ty, tz = int(target[0]), int(target[1]), int(target[2])
+
+    blocks = [b for b in (c.get("blocks") or []) if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3]
+    entities = [e for e in (c.get("entities") or []) if isinstance(e, dict) and e.get("pos") and len(e["pos"]) >= 3]
+    if blocks:
+        min_x = min(int(b["pos"][0]) for b in blocks)
+        min_y = min(int(b["pos"][1]) for b in blocks)
+        min_z = min(int(b["pos"][2]) for b in blocks)
+    elif entities:
+        min_x = math.floor(min(float(e["pos"][0]) for e in entities))
+        min_y = math.floor(min(float(e["pos"][1]) for e in entities))
+        min_z = math.floor(min(float(e["pos"][2]) for e in entities))
+    else:
+        min_x = min_y = min_z = 0
+
+    dx, dy, dz = tx - min_x, ty - min_y, tz - min_z
+    out = transform_circuit_dict(c, translate=(dx, dy, dz))
+
+    # Shift multi-region metadata origins if present
+    if isinstance(out.get("regions"), list):
+        new_regs: List[Dict[str, Any]] = []
+        for reg in out["regions"]:
+            if isinstance(reg, dict):
+                nr = copy.deepcopy(reg)
+                orig = nr.get("origin")
+                if isinstance(orig, (list, tuple)) and len(orig) >= 3:
+                    nr["origin"] = [int(orig[0]) + dx, int(orig[1]) + dy, int(orig[2]) + dz]
+                new_regs.append(nr)
+        out["regions"] = new_regs
+
+    # Update `we_offset` so `we_offset' + local_pos' == we_offset + local_pos`
+    raw_old_off = c.get("we_offset")
+    has_old_off = isinstance(raw_old_off, (list, tuple)) and len(raw_old_off) >= 3
+    old_ox, old_oy, old_oz = (
+        (int(raw_old_off[0]), int(raw_old_off[1]), int(raw_old_off[2])) if has_old_off else (0, 0, 0)
+    )
+    new_off = [old_ox - dx, old_oy - dy, old_oz - dz]
+    if has_old_off or any(v != 0 for v in new_off):
+        out["we_offset"] = new_off
+    else:
+        out.pop("we_offset", None)
+
+    return out
+
+
+def measure_propagation_matrix(
+    engine: Any,
+    circuit: Any,
+    *,
+    max_inputs: int = 6,
+    settle_ticks: int = 32,
+    version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Exhaustively simulate all `2^N` input combinations on `circuit`, measuring steady-state truth table,
+    exact per-vector propagation settle latency (`settle_gt`), critical path, and combinational hazards/glitches.
+    """
+    c = _coerce_circuit_dict(circuit)
+    in_ports = [p for p in (c.get("inputs") or []) if isinstance(p, dict) and p.get("name")]
+    out_ports = [p for p in (c.get("outputs") or []) if isinstance(p, dict) and p.get("name")]
+
+    n_in = len(in_ports)
+    max_in = max(0, int(max_inputs))
+    if n_in > max_in:
+        raise ValueError(
+            f"Circuit '{c.get('name', 'circuit')}' has {n_in} input ports, exceeding max_inputs={max_in}."
+        )
+
+    settle_t = max(1, int(settle_ticks))
+    in_names = [str(p["name"]) for p in in_ports]
+    out_names = [str(p["name"]) for p in out_ports]
+    eff_ver = str(version or c.get("version") or "java_1_21_4")
+
+    vectors: List[Dict[str, Any]] = []
+    for bits in itertools.product((0, 1), repeat=n_in):
+        in_map: Dict[str, int] = {}
+        for p, bit in zip(in_ports, bits):
+            pname = str(p["name"])
+            hi_v = 15 if str(p.get("kind") or "").lower() == "analog" else 1
+            in_map[pname] = hi_v if bit else 0
+
+        sim = engine.simulate(
+            c,
+            ticks=settle_t,
+            inputs=in_map,
+            record_frames=True,
+            version=version,
+        )
+        frames = sim.get("frames") or []
+        final_outputs: Dict[str, int] = {}
+        raw_fin = frames[-1].get("outputs") if frames else sim.get("outputs")
+        if isinstance(raw_fin, dict):
+            for k, v in raw_fin.items():
+                final_outputs[str(k)] = int(v)
+        for oname in out_names:
+            final_outputs.setdefault(oname, 0)
+
+        eval_out_names = list(out_names) if out_names else sorted(final_outputs.keys())
+        per_out_settle: Dict[str, int] = {}
+        hazards: List[Dict[str, Any]] = []
+        vec_settle_gt = 0
+
+        for oname in eval_out_names:
+            if frames:
+                series = [int((f.get("outputs") or {}).get(oname, 0)) for f in frames]
+                gts = [int(f.get("gt", idx)) for idx, f in enumerate(frames)]
+            else:
+                series = [final_outputs.get(oname, 0)]
+                gts = [0]
+
+            fin_v = series[-1]
+            last_diff_idx = -1
+            for idx_s in range(len(series) - 1, -1, -1):
+                if series[idx_s] != fin_v:
+                    last_diff_idx = idx_s
+                    break
+            if last_diff_idx >= 0 and last_diff_idx + 1 < len(gts):
+                p_settle = gts[last_diff_idx + 1]
+            else:
+                p_settle = 0
+            per_out_settle[oname] = p_settle
+            if p_settle > vec_settle_gt:
+                vec_settle_gt = p_settle
+
+            transitions: List[Dict[str, int]] = []
+            for idx_s in range(1, len(series)):
+                if series[idx_s] != series[idx_s - 1]:
+                    transitions.append(
+                        {"gt": gts[idx_s], "from": series[idx_s - 1], "to": series[idx_s]}
+                    )
+            if len(transitions) >= 2:
+                if series[0] == 0 and fin_v == 0:
+                    h_kind = "static_0"
+                elif series[0] > 0 and fin_v > 0:
+                    h_kind = "static_1"
+                else:
+                    h_kind = "dynamic"
+                hazards.append(
+                    {
+                        "port": oname,
+                        "kind": h_kind,
+                        "transition_count": len(transitions),
+                        "transitions": transitions,
+                    }
+                )
+
+        vectors.append(
+            {
+                "inputs": in_map,
+                "outputs": final_outputs,
+                "settle_gt": vec_settle_gt,
+                "per_output_settle_gt": per_out_settle,
+                "quiescent": bool(sim.get("quiescent", True)),
+                "hazards": hazards,
+            }
+        )
+
+    all_settles = [int(v["settle_gt"]) for v in vectors]
+    pos_settles = [s for s in all_settles if s > 0]
+    critical_path_gt = max(all_settles) if all_settles else 0
+    min_latency_gt = min(pos_settles) if pos_settles else 0
+    glitch_vectors = sum(1 for v in vectors if v["hazards"])
+
+    # Build clean ASCII/GitHub-flavored Markdown table (zero emojis)
+    cname = str(c.get("name") or "circuit")
+    cols = in_names + out_names + ["Settle (GT)", "Hazards"]
+    md_lines: List[str] = [
+        f"### Propagation-Delay Matrix - `{cname}` ({eff_ver})",
+        "",
+        (
+            f"**Vectors:** {len(vectors)} | **Critical Path:** {critical_path_gt} GT | "
+            f"**Min Latency:** {min_latency_gt} GT | **Glitch Vectors:** {glitch_vectors}"
+        ),
+        "",
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join("---:" for _ in cols) + " |",
+    ]
+    for vec in vectors:
+        row_cells = [str(vec["inputs"].get(k, 0)) for k in in_names]
+        row_cells.extend(str(vec["outputs"].get(k, 0)) for k in out_names)
+        row_cells.append(str(vec["settle_gt"]))
+        row_cells.append("CLEAN" if not vec["hazards"] else f"GLITCH({len(vec['hazards'])})")
+        md_lines.append("| " + " | ".join(row_cells) + " |")
+
+    return {
+        "circuit": cname,
+        "version": eff_ver,
+        "input_names": in_names,
+        "output_names": out_names,
+        "settle_ticks": settle_t,
+        "total_vectors": len(vectors),
+        "critical_path_gt": critical_path_gt,
+        "min_latency_gt": min_latency_gt,
+        "glitch_vectors": glitch_vectors,
+        "hazard_free": glitch_vectors == 0,
+        "vectors": vectors,
+        "markdown": "\n".join(md_lines) + "\n",
+    }

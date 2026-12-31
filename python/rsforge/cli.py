@@ -17,6 +17,8 @@ from .dsl import (
     diff_mcfunction_patch,
     find_blocks,
     mirror_circuit,
+    normalize_origin,
+    replace_blocks,
     rotate_circuit,
     translate_circuit,
 )
@@ -413,6 +415,9 @@ def main(argv: list[str] | None = None) -> None:
     p_export.add_argument("--no-nbt", action="store_true", help="Omit SNBT/entities for .mcfunction export")
     p_export.add_argument("--compress-fill", action="store_true", help="Enable 3D RLE fill compression for .mcfunction export")
     p_export.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
+    p_export.add_argument("--absolute", action="store_true", help="Emit integer absolute x y z coords instead of ~x ~y ~z for .mcfunction export")
+    p_export.add_argument("--positioned-origin", default=None, metavar="X,Y,Z", help="Prefix .mcfunction commands with `execute positioned X Y Z run `")
+    p_export.add_argument("--no-clear", action="store_true", help="Skip air-clearing `/fill` lines in .mcfunction export")
     p_export.add_argument("--json", dest="as_json", action="store_true")
 
     p_mcf = sub.add_parser(
@@ -425,6 +430,9 @@ def main(argv: list[str] | None = None) -> None:
     p_mcf.add_argument("--no-nbt", action="store_true", help="Disable BlockEntity SNBT and entity summon commands")
     p_mcf.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands")
     p_mcf.add_argument("--data-merge", action="store_true", help="Emit clean setblock/fill geometry first, then `data merge block` lines for BlockEntities")
+    p_mcf.add_argument("--absolute", action="store_true", help="Emit integer absolute x y z coords instead of ~x ~y ~z")
+    p_mcf.add_argument("--positioned-origin", default=None, metavar="X,Y,Z", help="Prefix commands with `execute positioned X Y Z run `")
+    p_mcf.add_argument("--no-clear", action="store_true", help="Skip initial air-clearing `/fill` lines")
     p_mcf.add_argument("--json", dest="as_json", action="store_true")
 
     p_find = sub.add_parser(
@@ -483,12 +491,36 @@ def main(argv: list[str] | None = None) -> None:
     p_patch.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT from patch commands")
     p_patch.add_argument("--data-merge", action="store_true", help="Emit `data merge block` when only container/BlockEntity NBT changed")
     p_patch.add_argument("--include-entities", action="store_true", help="Include `summon` commands for newly added entities")
+    p_patch.add_argument("--remove-entities", action="store_true", help="Include targeted `kill @e[...]` commands for deleted entities")
+    p_patch.add_argument("--compress-fill", action="store_true", help="Apply 3D greedy cuboid `/fill` compression (<= 32,768 blocks per command)")
     p_patch.add_argument("--apply-to", default=None, help="Apply the generated patch onto circuit_a and save result to this output path (.json/.litematic/.schem/.mcstructure/.nbt)")
     p_patch.add_argument("--json", dest="as_json", action="store_true")
 
+    p_ap = sub.add_parser(
+        "apply-patch",
+        help="Apply a .mcfunction patch file onto a base schematic/circuit and write the patched output",
+    )
+    p_ap.add_argument("base", help="Baseline template name or schematic/circuit path")
+    p_ap.add_argument("patch_file", help="Path to .mcfunction patch file")
+    p_ap.add_argument("-o", "--out", required=True, help="Output file path (.litematic, .schem, .mcstructure, .nbt, .mcfunction, .json)")
+    p_ap.add_argument("--origin", default="0,0,0", help="Origin offset X,Y,Z matching patch generation (default 0,0,0)")
+    p_ap.add_argument("--schem-version", type=int, default=3, choices=[2, 3])
+    p_ap.add_argument("--json", dest="as_json", action="store_true")
+
+    p_dm = sub.add_parser(
+        "delay-matrix",
+        help="Exhaustively simulate all 2^N input vectors to measure truth table, critical-path GT latency, and hazards",
+    )
+    p_dm.add_argument("target", help="Template name or path to schematic/circuit")
+    p_dm.add_argument("--settle", type=int, default=32, help="Settle window in game ticks (default 32)")
+    p_dm.add_argument("--max-inputs", type=int, default=6, help="Maximum input ports allowed (default 6)")
+    p_dm.add_argument("--version", default=None, help="Target Minecraft version profile")
+    p_dm.add_argument("--markdown", action="store_true", help="Print GitHub-flavored Markdown truth/delay table")
+    p_dm.add_argument("--json", dest="as_json", action="store_true")
+
     p_xf = sub.add_parser(
         "transform",
-        help="Apply 3D geometric transforms (rotate/mirror/translate/crop) and export to any schematic format",
+        help="Apply 3D geometric transforms (rotate/mirror/translate/crop/replace/normalize-origin) and export to any schematic format",
     )
     p_xf.add_argument("target", help="Template name or schematic/circuit path")
     p_xf.add_argument("--out", required=True, help="Output path (.json, .litematic, .schem, .mcstructure, .nbt, .mcfunction)")
@@ -496,7 +528,8 @@ def main(argv: list[str] | None = None) -> None:
     p_xf.add_argument("--mirror", default=None, choices=["x", "y", "z", "xz"], help="Mirror axis")
     p_xf.add_argument("--translate", nargs=3, type=int, default=None, metavar=("DX", "DY", "DZ"), help="Integer translation vector")
     p_xf.add_argument("--crop", nargs=6, type=int, default=None, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"), help="Inclusive 3D crop bounding box")
-    p_xf.add_argument("--normalize-origin", action="store_true", help="Shift minimum block coordinate to (0, 0, 0)")
+    p_xf.add_argument("--replace", dest="replace_specs", action="append", default=None, metavar="OLD=NEW", help="Replace block type OLD with NEW (repeatable, e.g. --replace stone=deepslate)")
+    p_xf.add_argument("--normalize-origin", nargs="?", const="0,0,0", default=None, metavar="X,Y,Z", help="Shift minimum block coordinate to target X,Y,Z (default 0,0,0) and update we_offset")
     p_xf.add_argument("--schem-version", type=int, default=3, choices=[2, 3])
     p_xf.add_argument("--data-merge", action="store_true", help="Emit SNBT-free setblock/fill geometry followed by `data merge block` lines for .mcfunction")
     p_xf.add_argument("--json", dest="as_json", action="store_true")
@@ -536,6 +569,7 @@ def main(argv: list[str] | None = None) -> None:
     p_rep.add_argument("--compare", default=None, help="Optional second circuit/template for Section 07 A/B Schematic & BOM Diff")
     p_rep.add_argument("--heatmap", action="store_true", help="Include offline 6-View Power Heatmap (SS 0..15) tab")
     p_rep.add_argument("--bookmarks", default=None, help="Waveform bookmarks JSON array or path (e.g. '[{\"gt\":4,\"label\":\"Edge\"}]')")
+    p_rep.add_argument("--delay-matrix", dest="delay_matrix", action="store_true", help="Include Section 08 Truth-Table & Propagation-Delay Matrix (for <= 4 inputs)")
     p_rep.add_argument("--json", dest="as_json", action="store_true")
 
     p_tdir = sub.add_parser(
@@ -1272,6 +1306,7 @@ def main(argv: list[str] | None = None) -> None:
                 fmt_out = "structure_nbt"
             elif fmt_req == "mcfunction":
                 ox, oy, oz = _parse_xyz_arg(args.origin)
+                pos_orig = _parse_xyz_arg(args.positioned_origin) if args.positioned_origin else None
                 out_p.write_text(
                     export_mcfunction(
                         c,
@@ -1279,6 +1314,9 @@ def main(argv: list[str] | None = None) -> None:
                         include_nbt=not bool(args.no_nbt),
                         compress_fill=bool(args.compress_fill),
                         data_merge=bool(args.data_merge),
+                        absolute=bool(args.absolute),
+                        positioned_origin=pos_orig,
+                        clear_area=not bool(args.no_clear),
                     ),
                     encoding="utf-8",
                 )
@@ -1317,12 +1355,16 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "export-mcfunction":
             c = load_target(args.target)
             ox, oy, oz = _parse_xyz_arg(args.origin)
+            pos_orig = _parse_xyz_arg(args.positioned_origin) if args.positioned_origin else None
             mcf_text = export_mcfunction(
                 c,
                 origin=(ox, oy, oz),
                 include_nbt=not bool(args.no_nbt),
                 compress_fill=bool(args.compress_fill),
                 data_merge=bool(args.data_merge),
+                absolute=bool(args.absolute),
+                positioned_origin=pos_orig,
+                clear_area=not bool(args.no_clear),
             )
             cmd_lines = [ln for ln in mcf_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
             saved_to = None
@@ -1341,6 +1383,9 @@ def main(argv: list[str] | None = None) -> None:
                             "include_nbt": not bool(args.no_nbt),
                             "compress_fill": bool(args.compress_fill),
                             "data_merge": bool(args.data_merge),
+                            "absolute": bool(args.absolute),
+                            "positioned_origin": list(pos_orig) if pos_orig is not None else None,
+                            "clear_area": not bool(args.no_clear),
                             "command_count": len(cmd_lines),
                             "bytes": len(mcf_text.encode("utf-8")),
                         },
@@ -1482,6 +1527,14 @@ def main(argv: list[str] | None = None) -> None:
                     )
         elif args.cmd == "transform":
             c = load_target(args.target)
+            replace_map: dict[str, str] = {}
+            for spec in args.replace_specs or []:
+                if "=" not in spec:
+                    raise ValueError(f"Invalid --replace {spec!r}; expected OLD=NEW")
+                old_k, new_v = spec.split("=", 1)
+                replace_map[old_k.strip()] = new_v.strip()
+            if replace_map:
+                c = replace_blocks(c, replace_map)
             if args.rotate:
                 c = rotate_circuit(c, degrees=args.rotate)
             if args.mirror:
@@ -1490,15 +1543,11 @@ def main(argv: list[str] | None = None) -> None:
                 c = translate_circuit(c, args.translate[0], args.translate[1], args.translate[2])
             if args.crop:
                 x0, y0, z0, x1, y1, z1 = args.crop
-                c = crop_circuit(c, (x0, y0, z0), (x1, y1, z1), normalize_origin=bool(args.normalize_origin))
-            elif args.normalize_origin:
-                blks = c.get("blocks") or []
-                if blks:
-                    ox = min(int(b["pos"][0]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
-                    oy = min(int(b["pos"][1]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
-                    oz = min(int(b["pos"][2]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
-                    if ox != 0 or oy != 0 or oz != 0:
-                        c = translate_circuit(c, -ox, -oy, -oz)
+                c = crop_circuit(c, (x0, y0, z0), (x1, y1, z1), normalize_origin=False)
+            norm_target: tuple[int, int, int] | None = None
+            if args.normalize_origin is not None:
+                norm_target = _parse_xyz_arg(args.normalize_origin)
+                c = normalize_origin(c, target=norm_target)
             out_p = Path(args.out)
             ext = out_p.suffix.lower()
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1543,7 +1592,9 @@ def main(argv: list[str] | None = None) -> None:
                 "mirror": args.mirror,
                 "translate": args.translate,
                 "crop": args.crop,
-                "normalize_origin": bool(args.normalize_origin),
+                "replace": replace_map,
+                "normalize_origin": list(norm_target) if norm_target is not None else False,
+                "we_offset": c.get("we_offset"),
                 "blocks": len(blks),
                 "bounds": b_bounds,
                 "bytes": out_p.stat().st_size,
@@ -1610,6 +1661,8 @@ def main(argv: list[str] | None = None) -> None:
                 include_nbt=not bool(args.no_nbt),
                 data_merge=bool(args.data_merge),
                 include_entities=bool(args.include_entities),
+                compress_fill=bool(args.compress_fill),
+                remove_entities=bool(args.remove_entities),
             )
             cmd_lines = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
             saved_patch: str | None = None
@@ -1651,6 +1704,8 @@ def main(argv: list[str] | None = None) -> None:
                             "origin": [ox, oy, oz],
                             "data_merge": bool(args.data_merge),
                             "include_entities": bool(args.include_entities),
+                            "remove_entities": bool(args.remove_entities),
+                            "compress_fill": bool(args.compress_fill),
                             "command_count": len(cmd_lines),
                             "bytes": len(patch_text.encode("utf-8")),
                             "output": saved_patch,
@@ -1670,6 +1725,83 @@ def main(argv: list[str] | None = None) -> None:
                 print(msg)
             else:
                 print(patch_text, end="")
+        elif args.cmd == "apply-patch":
+            base_c = load_target(args.base)
+            p_pf = Path(args.patch_file)
+            if not p_pf.exists():
+                raise FileNotFoundError(f"Patch file not found: {p_pf}")
+            ox, oy, oz = _parse_xyz_arg(args.origin)
+            patched = apply_mcfunction_patch(base_c, p_pf.read_text(encoding="utf-8"), origin=(ox, oy, oz))
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            ext = out_p.suffix.lower()
+            if ext == ".litematic":
+                export_litematic(patched, out_p)
+                fmt = "litematic"
+            elif ext == ".schem":
+                export_sponge_schem(patched, out_p, version=args.schem_version)
+                fmt = f"schem_v{args.schem_version}"
+            elif ext == ".mcstructure":
+                save_mcstructure(patched, out_p)
+                fmt = "mcstructure"
+            elif ext == ".nbt":
+                save_structure_nbt(patched, out_p)
+                fmt = "structure_nbt"
+            elif ext == ".mcfunction":
+                out_p.write_text(export_mcfunction(patched, include_nbt=True), encoding="utf-8")
+                fmt = "mcfunction"
+            elif ext == ".json":
+                out_p.write_text(json.dumps(patched, indent=2), encoding="utf-8")
+                fmt = "json"
+            else:
+                raise ValueError(
+                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .mcstructure, .nbt, .mcfunction, or .json."
+                )
+            rep_ap = {
+                "base": str(args.base),
+                "patch_file": str(p_pf.resolve()),
+                "output": str(out_p.resolve()),
+                "format": fmt,
+                "origin": [ox, oy, oz],
+                "blocks": len(patched.get("blocks") or []),
+                "entities": len(patched.get("entities") or []),
+                "inventories": len(patched.get("inventories") or []),
+                "bytes": out_p.stat().st_size,
+            }
+            if args.as_json:
+                print(json.dumps(rep_ap, indent=2))
+            else:
+                print(
+                    f"Applied patch {p_pf.name} onto {args.base} -> {out_p} "
+                    f"({fmt}, {rep_ap['blocks']} blocks, {rep_ap['bytes']} bytes)"
+                )
+        elif args.cmd == "delay-matrix":
+            c = load_target(args.target)
+            rep_dm = eng.propagation_matrix(
+                c,
+                max_inputs=int(args.max_inputs),
+                settle_ticks=int(args.settle),
+                version=args.version,
+            )
+            if args.as_json:
+                print(json.dumps(rep_dm, indent=2))
+            elif args.markdown:
+                print(rep_dm["markdown"], end="")
+            else:
+                in_ns = rep_dm["input_names"]
+                out_ns = rep_dm["output_names"]
+                print(
+                    f"Delay Matrix [{rep_dm['circuit']}] ({rep_dm['version']}) | "
+                    f"vectors={rep_dm['total_vectors']} critical_path={rep_dm['critical_path_gt']} GT "
+                    f"min_latency={rep_dm['min_latency_gt']} GT glitches={rep_dm['glitch_vectors']}"
+                )
+                hdr = "  " + "  ".join(f"{n:>4}" for n in in_ns) + "  |  " + "  ".join(f"{n:>4}" for n in out_ns) + "  | Settle  Status"
+                print(hdr)
+                for vec in rep_dm["vectors"]:
+                    ins_s = "  ".join(f"{int(vec['inputs'].get(n, 0)):>4}" for n in in_ns)
+                    outs_s = "  ".join(f"{int(vec['outputs'].get(n, 0)):>4}" for n in out_ns)
+                    st_s = "CLEAN" if not vec["hazards"] else f"GLITCH({len(vec['hazards'])})"
+                    print(f"  {ins_s}  |  {outs_s}  | {int(vec['settle_gt']):>3} GT  {st_s}")
         elif args.cmd == "report":
             c = load_target(args.target)
             cb = load_target(args.compare) if args.compare else None
@@ -1689,6 +1821,7 @@ def main(argv: list[str] | None = None) -> None:
                 circuit_b=cb,
                 power_heatmap=bool(args.heatmap),
                 bookmarks=bms if isinstance(bms, list) else None,
+                include_delay_matrix=bool(args.delay_matrix),
             )
             saved_to = None
             if args.out:
@@ -1708,6 +1841,7 @@ def main(argv: list[str] | None = None) -> None:
                             "spec": args.spec,
                             "world_logic": bool(args.world_logic),
                             "power_heatmap": bool(args.heatmap),
+                            "delay_matrix": bool(args.delay_matrix),
                             "bookmarks": len(bms) if isinstance(bms, list) else 0,
                             "output": saved_to,
                             "bytes": len(html_text.encode("utf-8")),

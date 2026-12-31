@@ -640,6 +640,7 @@ impl FastCell {
                     flags |= FC_BIT_COLLIDABLE;
                 }
                 let is_non_full_custom = is_open_trap
+                    || (id == "snow" && props.get("layers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1) < 8)
                     || id.ends_with("_trapdoor")
                     || id.ends_with("_slab")
                     || id.ends_with("_carpet")

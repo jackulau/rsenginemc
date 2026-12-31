@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 91, "Expected 91 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 94, "Expected 94 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 91, "Expected 91 built-in templates");
+        assert_eq!(all_templates.len(), 94, "Expected 94 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6043,9 +6043,9 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 0. Total template count == 91!
+        // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 91, "Expected 91 templates in Wave 15, got {}", tpls.len());
+        assert_eq!(tpls.len(), 94, "Expected 94 templates in Wave 16, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6250,8 +6250,8 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
-        // 0. Total template count == 91!
-        assert_eq!(list_templates().len(), 91, "Expected 91 templates in Wave 15");
+        // 0. Total template count == 94!
+        assert_eq!(list_templates().len(), 94, "Expected 94 templates in Wave 16");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6519,6 +6519,233 @@ mod tests {
             let (_, eg_died, thorns) = sim.damage_mob_ex(eg_id, 100.0);
             assert!(eg_died && thorns >= 2.0, "Elder Guardian melee must deal thorns recoil >= 2.0 and die on 100 dmg!");
             assert!(sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "wet_sponge")), "Dead Elder Guardian must drop wet_sponge!");
+            sim.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave16_melon_moss_campfire_end_portal_villager_frost_honey_flaming_tripwire_and_perf_parity() {
+        use crate::library::{get_template, list_templates};
+        use crate::versions::MinecraftVersion;
+
+        // 0. Total template count == 94!
+        assert_eq!(list_templates().len(), 94, "Expected 94 templates in Wave 16");
+
+        // 1. Template #92 (`auto_melon_moss_campfire_farm`):
+        //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
+        //    Moss 7x5x7 Bonemeal + Water washout + Signal-Fire Hay-Bale Campfire (24 vs 10 smoke, 4-slot 600-GT cook, -2/GT unlit cooldown) +
+        //    Bamboo Sapling, Nether Wart, Glow Lichen bonemeal!
+        {
+            let lab = get_template("auto_melon_moss_campfire_farm").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            // Smoke height parity: Hay-bale signal campfire = 24, normal campfire = 10
+            assert_eq!(sim.campfire_smoke_height(Pos::new(12, 2, 2)), 24);
+            assert_eq!(sim.campfire_smoke_height(Pos::new(14, 2, 2)), 10);
+
+            // Load 4 raw beef onto cooking campfire (14,2,2), 5th slot must reject!
+            for s in 0..4usize {
+                let (slot, occ, smk) = sim.campfire_add_item(Pos::new(14, 2, 2), "beef").unwrap();
+                assert_eq!(slot, s);
+                assert_eq!(occ, s + 1);
+                assert_eq!(smk, 10);
+            }
+            assert!(sim.campfire_add_item(Pos::new(14, 2, 2), "beef").is_err(), "5th campfire slot must error");
+
+            // Load 1 raw chicken onto signal campfire (12,2,2), cook 100 GT, then extinguish & verify -2/GT cooldown!
+            sim.campfire_add_item(Pos::new(12, 2, 2), "chicken").unwrap();
+
+            // Trigger Moss Bonemeal!
+            sim.set_input("BONEMEAL_MOSS", 1).unwrap();
+            sim.step_ticks(100);
+
+            // Melon must have fruited, been smashed by Piston, detached back to melon_stem[age=7], and collected!
+            assert!(
+                sim.read_output("MELON_HARVESTED").unwrap_or(0) > 0,
+                "Auto Melon Harvester must collect melon_slice into Barrel! stem={:?} fruit={:?} obs={:?} pist={:?} barrel={:?} h3={:?} h2={:?} items={:?}",
+                sim.blocks.get(&Pos::new(2, 4, 2)),
+                sim.blocks.get(&Pos::new(3, 4, 2)),
+                sim.blocks.get(&Pos::new(2, 4, 1)),
+                sim.blocks.get(&Pos::new(3, 4, 1)),
+                sim.inventories.get(&Pos::new(1, 1, 2)),
+                sim.inventories.get(&Pos::new(3, 1, 2)),
+                sim.inventories.get(&Pos::new(2, 1, 2)),
+                sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Item { .. } | EntityKind::Minecart { .. })).collect::<Vec<_>>(),
+            );
+            // Moss Bonemeal must convert surrounding Stone into moss_block!
+            let moss_cnt = sim.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "moss_block")).count();
+            assert!(moss_cnt >= 5, "Moss Block 7x5x7 bonemeal must convert >= 5 stone blocks to moss_block! got {}", moss_cnt);
+            // Bamboo Sapling & Nether Wart must have grown!
+            assert!(matches!(sim.blocks.get(&Pos::new(2, 2, 6)), Some(Block::Custom { id, .. }) if id == "bamboo"), "bamboo_sapling must grow into bamboo!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(4, 2, 6)), Some(Block::Custom { id, props, .. }) if id == "nether_wart" && props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) > 0),
+                "nether_wart must advance age via random ticks!"
+            );
+
+            // Extinguish signal campfire (12,2,2) -> Observer latches CAMPFIRE_TOGGLED=1, smoke=0, cook progress cools at -2/GT!
+            let (was_lit, occ, smk0) = sim.extinguish_campfire(Pos::new(12, 2, 2)).unwrap();
+            assert!(was_lit && occ == 1 && smk0 == 0);
+            let prog_before = sim.campfire_state.get(&Pos::new(12, 2, 2)).unwrap()[0].as_ref().unwrap().1;
+            assert_eq!(prog_before, 100);
+
+            // Step 520 GT (total 620 GT): cooking campfire (14,2,2) pops 4 cooked_beef; extinguished campfire cools to 0!
+            sim.set_input("FLUSH_MOSS", 1).unwrap();
+            sim.step_ticks(520);
+            assert_eq!(sim.read_output("CAMPFIRE_TOGGLED"), Some(1), "Extinguishing campfire must trigger Observer -> CAMPFIRE_TOGGLED=1!");
+            let prog_after = sim.campfire_state.get(&Pos::new(12, 2, 2)).unwrap()[0].as_ref().unwrap().1;
+            assert_eq!(prog_after, 0, "Extinguished campfire must cool down at -2/GT to 0!");
+            let cooked_beef_in_world: u32 = sim.entities.iter().filter_map(|e| match &e.kind {
+                EntityKind::Item { name, count } if e.alive && name == "cooked_beef" => Some(*count as u32),
+                _ => None,
+            }).sum();
+            let cooked_beef_in_barrel: u32 = sim.inventories.get(&Pos::new(15, 1, 2))
+                .map(|inv| inv.slots.iter().flatten().filter(|st| st.item == "cooked_beef").map(|st| st.count as u32).sum())
+                .unwrap_or(0);
+            let cooked_beef_in_hopper: u32 = sim.inventories.get(&Pos::new(14, 1, 2))
+                .map(|inv| inv.slots.iter().flatten().filter(|st| st.item == "cooked_beef").map(|st| st.count as u32).sum())
+                .unwrap_or(0);
+            assert_eq!(cooked_beef_in_world + cooked_beef_in_barrel + cooked_beef_in_hopper, 4, "All 4 raw beef must finish cooking into 4 cooked_beef after 600 GT!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #93 (`end_portal_stronghold_trading_hall`):
+        //    12th Eye activates 9 end_portal tiles + Comparator 0->15 + Item End Portal transfer +
+        //    Villager Workstation Claiming, Version-Aware Curing Discount (1.19 stack vs 1.21 cap), Work-Hours Restock (2/day) +
+        //    4-Crystal End Exit Portal 200-GT Dragon Respawn Ritual!
+        {
+            let lab = get_template("end_portal_stronghold_trading_hall").unwrap();
+            let mut sim21 = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut sim19 = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_18);
+            sim21.step_ticks(4);
+            sim19.step_ticks(4);
+            assert_eq!(sim21.read_output("FRAME_SIGNAL"), Some(0), "Open end_portal_frame must read Comparator 0!");
+
+            // Insert 12th Eye of Ender at (3,2,5) -> activates 3x3 End Portal (9 blocks) & FRAME_SIGNAL -> 15!
+            let (act, created, sig) = sim21.insert_ender_eye(Pos::new(3, 2, 5)).unwrap();
+            assert!(act && created == 9 && sig == 15);
+            sim21.step_ticks(4);
+            assert_eq!(sim21.read_output("FRAME_SIGNAL"), Some(15), "Eyed end_portal_frame must read Comparator 15!");
+            let ep_cnt = sim21.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "end_portal")).count();
+            assert_eq!(ep_cnt, 9);
+
+            // Drop item into active End Portal -> increments end_portal_transfers!
+            sim21.set_input("DROP_INTO_PORTAL", 1).unwrap();
+            sim21.step_ticks(20);
+            assert!(!sim21.end_portal_transfers.is_empty(), "Item entering End Portal must record end_portal_transfers! got {:?}", sim21.end_portal_transfers);
+
+            // Villager workstation claiming & version-aware curing discount (cured_count=3, base=32, mult=0.05):
+            // Java 1.21.4 caps at 1 cure (major=20 -> discount=6 -> price=26); Java 1.19 stacks 3 cures (major=60 -> discount=18 -> price=14)!
+            let v1_21 = sim21.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. }) && e.pos[0] < 8.0).unwrap().id;
+            let v1_19 = sim19.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. }) && e.pos[0] < 8.0).unwrap().id;
+            let q21 = sim21.villager_trade(v1_21, 32, 0.05, false).unwrap();
+            let q19 = sim19.villager_trade(v1_19, 32, 0.05, false).unwrap();
+            assert_eq!(q21.profession.as_deref(), Some("librarian"), "Villager next to Lectern must claim librarian!");
+            assert_eq!(q21.effective_price, 26, "Java 1.21.4 must cap curing discount at 1 cure (32-6=26)! got {}", q21.effective_price);
+            assert_eq!(q19.effective_price, 14, "Java 1.19 must stack 3 cures (32-18=14)! got {}", q19.effective_price);
+
+            // Exhaust 4 trade uses -> locked_out=true -> work-hours restock resets trade_uses=0 & increments restocks_today!
+            for _ in 0..4 {
+                sim21.villager_trade(v1_21, 32, 0.05, true).unwrap();
+            }
+            assert!(sim21.villager_trade(v1_21, 32, 0.05, true).is_err(), "Exhausted villager must lock out until restock!");
+            sim21.step_ticks(25);
+            let after_restock = sim21.villager_trade(v1_21, 32, 0.05, false).unwrap();
+            assert_eq!(after_restock.trade_uses, 0, "Villager at Lectern during work hours must restock trade_uses to 0!");
+            assert_eq!(after_restock.restocks_today, 1);
+            assert_eq!(sim21.read_output("RESTOCK_PULSE"), Some(1), "Workstation restock must trigger Sculk -> RESTOCK_PULSE=1!");
+
+            // Finish 200-GT 4-crystal Dragon Respawn Ritual!
+            sim21.step_ticks(175);
+            assert_eq!(sim21.dragon_respawns, 1, "4 cardinal End Crystals on Bedrock Exit Portal must complete 200-GT Dragon respawn!");
+            let alive_crystals = sim21.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::EndCrystal { .. })).count();
+            assert_eq!(alive_crystals, 0, "Completed Dragon respawn ritual must consume all 4 End Crystals!");
+            sim21.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #94 (`frost_honey_flaming_tripwire_lab`):
+        //    Powder Snow Leather-Boots vs Bare Freeze + Snow Light-12 Melt (Java remove vs Bedrock decrement) +
+        //    Honey Block Wall-Slide 0 Fall-Dmg + Red Bed 0.66x Bounce & 50% Fall-Dmg +
+        //    Flaming Arrow (Lava->TNT & Fire->Campfire) + Tripwire Shears Disarm vs Non-Shears 10-GT Pulse +
+        //    TNT Minecart Speed-Scaled Power!
+        {
+            let lab = get_template("frost_honey_flaming_tripwire_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let mut sim_be = Simulator::from_circuit_version(&lab, MinecraftVersion::Bedrock1_21);
+
+            // Tripwire shears disarm: with_shears=true produces 0 pulse!
+            let mut sim_shears = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let (disarmed, pulsed0) = sim_shears.break_tripwire(Pos::new(13, 1, 7), true).unwrap();
+            assert!(disarmed && pulsed0 == 0);
+            sim_shears.step_ticks(6);
+            assert_eq!(sim_shears.read_output("TRIPWIRE_TRIPPED"), Some(0), "Shearing tripwire must disarm with ZERO pulse!");
+
+            // Non-shears tripwire break: produces 10-GT pulse -> latches TRIPWIRE_TRIPPED=1!
+            let (disarmed_f, pulsed2) = sim.break_tripwire(Pos::new(13, 1, 7), false).unwrap();
+            assert!(!disarmed_f && pulsed2 >= 1);
+
+            // Trigger Snow melt + Flaming Arrows!
+            sim.set_input("MELT_SNOW", 1).unwrap();
+            sim.set_input("FIRE_TNT_ARROW", 1).unwrap();
+            sim.set_input("FIRE_CAMPFIRE_ARROW", 1).unwrap();
+            sim_be.set_input("MELT_SNOW", 1).unwrap();
+
+            // Check Bed Pig bounce velocity & Honey Pig gentle slide during fall!
+            let mut bed_bounced = false;
+            for _ in 0..45 {
+                sim.step_tick();
+                if let Some(p) = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pig, .. }) && e.pos[0] > 8.5) {
+                    if p.vel[1] > 0.15 {
+                        bed_bounced = true;
+                    }
+                }
+            }
+            assert!(bed_bounced, "Pig falling onto Red Bed must bounce upward (0.66x restitution)!");
+            let honey_pig_hp = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pig, .. }) && e.pos[0] < 7.5)
+                .map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert_eq!(honey_pig_hp, 10.0, "Pig sliding down Honey Block wall must take ZERO fall damage! hp={}", honey_pig_hp);
+
+            // Java snow[layers=4] melted completely under Lamp (light 14 >= 12); Bedrock decrements 1 layer at a time!
+            assert_eq!(sim.read_output("SNOW_MELTED"), Some(1), "Melting snow layer must trigger Observer -> SNOW_MELTED=1!");
+            assert!(sim.blocks.get(&Pos::new(3, 1, 5)).is_none(), "Java 1.21.4 must remove entire snow stack on light>=12 melt!");
+            sim_be.step_ticks(3);
+            assert!(
+                matches!(sim_be.blocks.get(&Pos::new(3, 1, 5)), Some(Block::Custom { id, props, .. }) if id == "snow" && props.get("layers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) < 4),
+                "Bedrock 1.21 must decrement snow layers gradually instead of instant full-stack removal!"
+            );
+
+            // Flaming arrows: Lava->TNT primed TNT at (15,2,2); Fire->Campfire lit campfire at (14,2,4) -> CAMPFIRE_LIT=1!
+            assert!(!matches!(sim.blocks.get(&Pos::new(15, 2, 2)), Some(Block::Tnt)), "Flaming arrow through Lava must prime TNT at (15,2,2)!");
+            assert_eq!(sim.read_output("CAMPFIRE_LIT"), Some(1), "Flaming arrow through Fire must relight Campfire -> CAMPFIRE_LIT=1!");
+            assert_eq!(sim.read_output("TRIPWIRE_TRIPPED"), Some(1), "Breaking tripwire without shears must latch TRIPWIRE_TRIPPED=1!");
+
+            // Leather-boots Zombie stands atop powder_snow (y >= 1.95) with freeze_ticks == 0; bare Zombie sinks & freezes!
+            sim.step_ticks(160);
+            let bare_z = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. }) && e.pos[0] < 3.0).unwrap();
+            let boot_z = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. }) && e.pos[0] > 3.5).unwrap();
+            assert!(boot_z.pos[1] >= 1.95, "Leather-boots Zombie must walk ON TOP of powder_snow! y={}", boot_z.pos[1]);
+            assert_eq!(sim.entity_meta.get(&boot_z.id).map(|m| m.freeze_ticks).unwrap_or(99), 0, "Leather-armor Zombie must have 0 freeze_ticks!");
+            assert!(bare_z.pos[1] < 1.5, "Bare Zombie must sink into powder_snow! y={}", bare_z.pos[1]);
+            assert!(sim.entity_meta.get(&bare_z.id).map(|m| m.freeze_ticks).unwrap_or(0) >= 140, "Bare Zombie must reach full powder-snow freezing!");
+
+            // Equip boots dynamically via Simulator::equip_mob!
+            let (_, _, _, boots, lcnt) = sim.equip_mob(bare_z.id, "leather_boots").unwrap();
+            assert_eq!(boots.as_deref(), Some("leather_boots"));
+            assert_eq!(lcnt, 1);
+
+            // Bit-exact step_ticks(N) == N * step_tick() parity check for P0/P5 optimizations!
+            for tpl_name in ["auto_wool_farm", "qc_tree_farm_utf", "flying_machine_2way", "double_piston_extender"] {
+                let tc = get_template(tpl_name).unwrap();
+                let mut s_batch = Simulator::from_circuit_version(&tc, MinecraftVersion::Java1_21_4);
+                let mut s_single = Simulator::from_circuit_version(&tc, MinecraftVersion::Java1_21_4);
+                s_batch.step_ticks(40);
+                for _ in 0..40 {
+                    s_single.step_tick();
+                }
+                assert_eq!(s_batch.gt, s_single.gt, "P0/P5 gt parity mismatch on {}", tpl_name);
+                assert_eq!(s_batch.blocks, s_single.blocks, "P0/P5 blocks parity mismatch on {}", tpl_name);
+                assert_eq!(s_batch.read_outputs(), s_single.read_outputs(), "P0/P5 outputs parity mismatch on {}", tpl_name);
+                assert_eq!(s_batch.entities.len(), s_single.entities.len(), "P0/P5 entities len mismatch on {}", tpl_name);
+            }
             sim.assert_fast_grid_in_sync();
         }
     }

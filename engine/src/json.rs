@@ -1266,6 +1266,27 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if let Some(gtgt) = m.guardian_target {
             o.insert("guardian_target", Json::Num(gtgt as f64));
         }
+        if let Some(wp) = m.workstation_pos {
+            o.insert("workstation_pos", pos_to_json(wp));
+        }
+        if m.restocks_today > 0 {
+            o.insert("restocks_today", Json::Num(m.restocks_today as f64));
+        }
+        if m.trade_uses > 0 {
+            o.insert("trade_uses", Json::Num(m.trade_uses as f64));
+        }
+        if m.total_trades > 0 {
+            o.insert("total_trades", Json::Num(m.total_trades as f64));
+        }
+        if let Some(ref b) = m.boots {
+            o.insert("boots", Json::Str(b.clone()));
+        }
+        if m.leather_armor_pieces > 0 {
+            o.insert("leather_armor_pieces", Json::Num(m.leather_armor_pieces as f64));
+        }
+        if m.arrow_on_fire {
+            o.insert("arrow_on_fire", Json::Bool(true));
+        }
     }
     o
 }
@@ -1455,6 +1476,36 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     }
     if let Some(ss) = j.get("slime_size").or_else(|| j.get("size")).and_then(Json::as_u64) {
         if ss > 0 { m.slime_size = (ss as u8).min(4); any = true; }
+    }
+    if let Some(wp) = j.get("workstation_pos").and_then(|v| pos_from_json(v).ok()) {
+        m.workstation_pos = Some(wp);
+        any = true;
+    }
+    if let Some(rt) = j.get("restocks_today").and_then(Json::as_u64) {
+        if rt > 0 { m.restocks_today = rt.min(255) as u8; any = true; }
+    }
+    if let Some(tu) = j.get("trade_uses").and_then(Json::as_u64) {
+        if tu > 0 { m.trade_uses = tu.min(255) as u8; any = true; }
+    }
+    if let Some(tt) = j.get("total_trades").and_then(Json::as_u64) {
+        if tt > 0 { m.total_trades = tt.min(65535) as u16; any = true; }
+    }
+    if let Some(bs) = j.get("boots").and_then(Json::as_str) {
+        let clean = bs.strip_prefix("minecraft:").unwrap_or(bs).to_ascii_lowercase();
+        if !clean.is_empty() {
+            if clean == "leather_boots" && m.leather_armor_pieces == 0 {
+                m.leather_armor_pieces = 1;
+            }
+            m.boots = Some(clean);
+            any = true;
+        }
+    }
+    if let Some(lp) = j.get("leather_armor_pieces").and_then(Json::as_u64) {
+        if lp > 0 { m.leather_armor_pieces = lp.min(4) as u8; any = true; }
+    }
+    if j.get("arrow_on_fire").and_then(Json::as_bool).unwrap_or(false) {
+        m.arrow_on_fire = true;
+        any = true;
     }
     if any { Some(m) } else { None }
 }

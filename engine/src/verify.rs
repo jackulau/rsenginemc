@@ -1578,10 +1578,9 @@ fn try_verify_direct_flat16_prog(
                 for l in 0..blen {
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
-                        let mut it = v.inputs.iter();
                         if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
-                            it.next(),
-                            it.next(),
+                            v.inputs.first_key_value(),
+                            v.inputs.last_key_value(),
                             v.expected.first_key_value(),
                         ) {
                             if k0.len() == 1
@@ -1668,6 +1667,38 @@ fn try_verify_direct_flat16_prog(
                     }
                 }
             }
+            if blen == 16 && n_out == 1 && prog.can_eval_dag_timed_verify_x16_1out(settle_ticks) {
+                let (act, match_mask, batch_lat_sum, batch_worst) = prog.eval_dag_timed_verify_x16_1out(
+                    &base_out,
+                    16,
+                    &in_lanes,
+                    exp_lanes[0],
+                );
+                if val_masks[0] != 0xFFFF {
+                    let mut om = val_masks[0];
+                    for l in 0..16 {
+                        om |= 1u16 << act[l].min(15);
+                    }
+                    val_masks[0] = om;
+                }
+                total_outputs += 16;
+                let n_pass = match_mask.count_ones() as usize;
+                passed += n_pass;
+                bit_matches += n_pass;
+                latency_sum += batch_lat_sum;
+                if batch_worst > worst_latency_gt {
+                    worst_latency_gt = batch_worst;
+                }
+                if match_mask != u16::MAX {
+                    let mut miss = !match_mask;
+                    let exp = exp_lanes[0];
+                    while miss != 0 {
+                        let l = miss.trailing_zeros() as usize;
+                        miss &= miss - 1;
+                        total_abs_err_u32 += act[l].abs_diff(exp[l]) as u32;
+                    }
+                }
+            } else {
             let (final_outs, lats) = prog.eval_dag_timed_verify_x16(
                 &base_out,
                 &base_state,
@@ -1733,6 +1764,7 @@ fn try_verify_direct_flat16_prog(
                         latency_sum += lat;
                     }
                 }
+            }
             }
             base_slot += blen;
         }
@@ -1934,12 +1966,13 @@ fn try_verify_truth_table_compiled(
     max_counterexamples: usize,
     require_drc: bool,
     fail_fast: bool,
+    skip_flat16: bool,
     drc: &DrcReport,
     mut killer_order: Option<&mut Vec<usize>>,
     mut hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
     if max_counterexamples == 0 {
-        if circuit.inputs.len() <= 8 && circuit.outputs.len() <= 8 && circuit.blocks.len() <= 256 {
+        if !skip_flat16 && circuit.inputs.len() <= 8 && circuit.outputs.len() <= 8 && circuit.blocks.len() <= 256 {
             if let Some(rep) = try_verify_direct_flat16(
                 circuit,
                 version,
@@ -2212,14 +2245,16 @@ pub fn verify_truth_table_and_hazards_flat(
 ) -> (TruthTableReport, Option<usize>) {
     // Fused single-pass DirectFlat16 + flat-grid DRC check when `max_counterexamples == 0 && bedrock_seed == 0`:
     // Eliminates the separate `run_drc_fast` BTreeMap traversal on `xor_verify`, `analog_verify`, and hill-climbing!
+    let mut tried_flat16 = false;
     if max_counterexamples == 0
         && bedrock_seed == 0
         && circuit.inputs.len() <= 8
         && circuit.outputs.len() <= 8
         && circuit.blocks.len() <= 256
     {
+        tried_flat16 = true;
         let need_drc = require_drc && !drc_known_valid;
-        let early_out = with_compiled_flat16_lazy_with_drc(circuit, version, need_drc, |res| match res {
+        let early_out = crate::compiler::with_compiled_flat16_lazy_with_drc_cached(circuit, version, need_drc, !fail_fast, |res| match res {
             Flat16DrcCompileRef::DrcInvalid if fail_fast => Some((
                 TruthTableReport {
                     verified: false,
@@ -2319,6 +2354,7 @@ pub fn verify_truth_table_and_hazards_flat(
             max_counterexamples,
             require_drc,
             fail_fast,
+            tried_flat16,
             &drc,
             killer_order.as_deref_mut(),
             if want_hazards { Some(&mut hz_opt) } else { None },
@@ -4105,7 +4141,41 @@ fn count_hazards_flat16_with_base(
         let mut in_buf = [(0usize, 0u8); 8];
         let has_lamps = prog.dag_has_lamps;
 
-        if count <= 16 {
+        if count <= 4 {
+            let mut u_outs = [[0u8; 16]; 4];
+            let mut u_states = [[0u8; 16]; 4];
+            for u in 0..count {
+                for i in 0..n_in {
+                    in_buf[i] = (i, ((u >> i) & 1) as u8);
+                }
+                prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut u_outs[u], &mut u_states[u]);
+            }
+            for u in 0..count {
+                for v in 0..count {
+                    if u == v || (!all_pairs && (u ^ v).count_ones() != 1) {
+                        continue;
+                    }
+                    if has_lamps {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                            init_state[ni][lane] = u_states[u][ni];
+                        }
+                    } else {
+                        for ni in 0..prog.n {
+                            init_out[ni][lane] = u_outs[u][ni];
+                        }
+                    }
+                    for ii in 0..n_in {
+                        to_in[ii][lane] = ((v >> ii) & 1) as u8;
+                    }
+                    lane += 1;
+                    if lane == 16 {
+                        total_hz += prog.eval_dag_timed_hazards_x16(&init_out, &init_state, 16, &to_in, settle_ticks);
+                        lane = 0;
+                    }
+                }
+            }
+        } else if count <= 16 {
             let mut u_outs = [[0u8; 16]; 16];
             let mut u_states = [[0u8; 16]; 16];
             for u in 0..count {
@@ -5408,7 +5478,7 @@ pub fn verify_physics(
     PhysicsReport {
         verified,
         total_ticks,
-        explosions: sim.explosions,
+        explosions: std::mem::take(&mut sim.explosions),
         water_floods,
         results,
         final_outputs,

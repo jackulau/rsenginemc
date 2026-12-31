@@ -119,6 +119,9 @@ const TEMPLATE_LABELS = {
   nether_portal_fire_anvil_lab: 'Nether Portal, Soul Fire, Anvil Chip & Scaffolding Lab',
   enchanting_turtle_enderman_lab: 'Level-30 Enchanting, Turtle Hatchery & Enderman Dodge Lab',
   slime_fox_guardian_crystal_lab: 'Slime Split, Fox Berry, Guardian Laser & End Crystal Lab',
+  auto_melon_moss_campfire_farm: 'Auto Melon/Pumpkin, 7×5×7 Moss & 4-Slot Campfire Farm',
+  end_portal_stronghold_trading_hall: 'Stronghold 12-Eye End Portal, Exit Shrine & Trading Hall',
+  frost_honey_flaming_tripwire_lab: 'Snow Layers, Honey Slide, Flame-Arrow TNT-Cart & Tripwire Lab',
 };
 
 function formatTemplateName(name) {
@@ -249,6 +252,37 @@ function formatPortLabel(name) {
       FIRE_CRYSTAL: 'Fire End Crystal',
       BERRY_HARVESTED: 'Berry Harvested',
       SKELE_FLED: 'Skeleton Fled Wolf',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'auto_melon_moss_campfire_farm') {
+    const scoped = {
+      BONEMEAL_MOSS: 'Bonemeal 7×5×7 Moss',
+      HARVEST_MELON: 'Harvest Melon/Pumpkin',
+      COOK_CAMPFIRE: 'Campfire Cook',
+      EXTINGUISH_CAMPFIRE: 'Extinguish Campfire',
+      MOSS_SPREAD: 'Moss Spread Count',
+      MELON_HARVESTED: 'Melon/Pumpkin Barrel',
+      CAMPFIRE_COOKED: 'Campfire Food Cooked',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'end_portal_stronghold_trading_hall') {
+    const scoped = {
+      INSERT_EYE: 'Insert 12th Ender Eye',
+      RING_TRADE: 'Villager Trade Restock',
+      PORTAL_LIT: 'End Portal Activated',
+      FRAME_SS: 'Portal Frame Signal',
+      TRADE_DISCOUNT: 'Cured Trade Discount',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'frost_honey_flaming_tripwire_lab') {
+    const scoped = {
+      FIRE_FLAME_ARROW: 'Fire Flaming Arrow',
+      LAUNCH_TNT_CART: 'Launch TNT Minecart',
+      TEST_TRIPWIRE: 'Tripwire Test',
+      SHEARS_DISARM: 'Shears Disarm Wire',
+      HOOK_PULSE: 'Tripwire Hook Pulse',
+      HONEY_SLIDE: 'Honey Slide Detected',
+      SNOW_FREEZE: 'Powder Snow Freeze',
     };
     if (scoped[name]) return scoped[name];
   }
@@ -573,6 +607,9 @@ const state = {
     items: [],
     activeIndex: 0,
   },
+  cameraViewpoints: [],
+  activeCameraPreset: null,
+  lastDelayMatrix: null,
 };
 
 // --- DOM helpers ---
@@ -1312,10 +1349,13 @@ function syncVersionUi() {
 }
 
 /** Open an unrelated circuit: load its default spec and trials, and drop the last compaction. */
-function openFresh(circuit, { templateId = null, bookmarks = null } = {}) {
+function openFresh(circuit, { templateId = null, bookmarks = null, viewpoints = null } = {}) {
   state.loadedTemplateId = templateId;
   state.loadedTemplateClean = !!templateId;
   state.bookmarks = normalizeBookmarks(bookmarks || []);
+  state.cameraViewpoints = normalizeCameraViewpoints(viewpoints || circuit?.camera_viewpoints || []);
+  state.activeCameraPreset = null;
+  state.lastDelayMatrix = null;
   // Auto-select specialized version rules when opening 26.1 Copper Age or Bedrock templates
   if (circuit?.version && (circuit.version === 'java_26_1' || circuit.version === 'bedrock_1_21')) {
     const verSel = $('versionSelect');
@@ -1326,6 +1366,9 @@ function openFresh(circuit, { templateId = null, bookmarks = null } = {}) {
   syncVersionUi();
   syncWorldEnvInputs(circuit?.environment);
   openCircuit(circuit, { resetCamera: true });
+  syncWeOffsetInputs();
+  renderCameraViewpointsUi();
+  syncCameraPresetStripUi();
   renderBookmarksUi();
   if (DEFAULT_SPECS[circuit.name]) $('specInput').value = DEFAULT_SPECS[circuit.name];
   generatePresetTrials();
@@ -1341,6 +1384,12 @@ function clearResults() {
   if (vdb) {
     vdb.hidden = true;
     vdb.replaceChildren();
+  }
+  state.lastDelayMatrix = null;
+  const dmb = $('delayMatrixBox');
+  if (dmb) {
+    dmb.hidden = true;
+    dmb.replaceChildren();
   }
   $('trialStats').textContent = '';
   $('trialResultsList').replaceChildren(hint(TRIALS_IDLE));
@@ -2935,9 +2984,28 @@ function renderBlockQuickActions(blk) {
 
   const rows = [];
   const setProp = (patch, msg) => {
-    applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, ...patch } });
+    const nextBlk = { ...structuredClone(blk), ...patch };
+    applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: nextBlk }], msg || `Edit ${getBlockLabel(blk.type)}`);
     if (msg) toast(msg);
   };
+  const setBlockStateProp = (key, val, msg, topPatch = {}) => {
+    const nextProps = { ...(blk.props || {}), [key]: String(val) };
+    setProp({ ...topPatch, props: nextProps }, msg);
+  };
+  const makeStepperRow = (label, cur, minVal, maxVal, onChange) => {
+    const v = Math.max(minVal, Math.min(maxVal, Number(cur) | 0));
+    return h('div', { class: 'action-row' },
+      h('span', { class: 'action-label' }, label),
+      h('div', { class: 'prop-stepper' },
+        h('button', { type: 'button', disabled: v <= minVal, title: `Decrease ${label}`, onclick: guard(() => onChange(v - 1)) }, '-'),
+        h('span', { class: 'stepper-val' }, `${v}/${maxVal}`),
+        h('button', { type: 'button', disabled: v >= maxVal, title: `Increase ${label}`, onclick: guard(() => onChange(v + 1)) }, '+')));
+  };
+  const makeBoolRow = (label, isOn, onLabel, offLabel, onToggle) => h('div', { class: 'action-row' },
+    h('span', { class: 'action-label' }, label),
+    h('div', { class: 'segmented sm' },
+      h('button', { type: 'button', 'aria-pressed': String(!isOn), onclick: guard(() => onToggle(false)) }, offLabel),
+      h('button', { type: 'button', 'aria-pressed': String(isOn), onclick: guard(() => onToggle(true)) }, onLabel)));
 
   if (blk.type === 'repeater') {
     const cur = blk.delay || 1;
@@ -3087,9 +3155,170 @@ function renderBlockQuickActions(blk) {
       }, ax.toUpperCase())))));
   }
 
-  // Wave 12 & Wave 13 Live Engine Action Triggers
-  const bMcId = String(blk.props?._mc_id || blk._mc_id || blk.type || '').toLowerCase();
+  // Wave 16 UX Superpower 1: Universal Inspector Blockstate Quick-Toggles (Undo-tracked via applyBatchBlockChanges!)
+  const bMcId = String(blk.props?._mc_id || blk._mc_id || blk.type || '').toLowerCase().replace(/^minecraft:/, '');
+  const props = blk.props || {};
+  const isWaterloggable =
+    props.waterlogged !== undefined || blk.waterlogged !== undefined ||
+    cat?.shape === 'slab' || cat?.shape === 'stairs' || cat?.shape === 'fence' || cat?.shape === 'wall' ||
+    bMcId === 'chest' || bMcId === 'trapped_chest' || bMcId === 'ender_chest' || bMcId === 'campfire' || bMcId === 'soul_campfire' ||
+    bMcId === 'rail' || bMcId.endsWith('_rail') || bMcId.endsWith('_trapdoor') || bMcId === 'trapdoor' ||
+    bMcId === 'chain' || bMcId === 'lantern' || bMcId === 'soul_lantern' || bMcId === 'scaffolding' ||
+    bMcId === 'conduit' || bMcId === 'heavy_core' || bMcId === 'amethyst_cluster' || bMcId.endsWith('_amethyst_bud') ||
+    bMcId === 'lightning_rod' || bMcId.endsWith('_lightning_rod') || bMcId === 'pointed_dripstone' ||
+    bMcId === 'sculk_sensor' || bMcId === 'calibrated_sculk_sensor' || bMcId === 'sculk_shrieker' ||
+    bMcId.endsWith('_leaves') || bMcId.endsWith('_sign') || bMcId === 'candle' || bMcId.endsWith('_candle');
+  if (isWaterloggable) {
+    const isWl = blk.waterlogged === true || props.waterlogged === 'true';
+    rows.push(makeBoolRow('Waterlogged', isWl, 'Wet', 'Dry', (v) =>
+      setBlockStateProp('waterlogged', v ? 'true' : 'false', `Waterlogged: ${v ? 'true' : 'false'}`, { waterlogged: v })));
+  }
+
+  const isLitBlock =
+    props.lit !== undefined || blk.lit !== undefined ||
+    bMcId === 'lamp' || bMcId === 'redstone_lamp' || bMcId === 'copper_bulb' || bMcId.endsWith('_copper_bulb') ||
+    bMcId === 'campfire' || bMcId === 'soul_campfire' || bMcId === 'furnace' || bMcId === 'blast_furnace' || bMcId === 'smoker' ||
+    bMcId === 'candle' || bMcId.endsWith('_candle') || bMcId === 'redstone_ore' || bMcId === 'deepslate_redstone_ore';
+  if (isLitBlock && blk.type !== 'lever' && blk.type !== 'button') {
+    const isLit = blk.lit === true || props.lit === 'true';
+    rows.push(makeBoolRow('Lit', isLit, 'Lit', 'Off', (v) =>
+      setBlockStateProp('lit', v ? 'true' : 'false', `${getBlockLabel(blk.type)} lit: ${v ? 'ON' : 'OFF'}`, { lit: v })));
+  } else if (
+    blk.type !== 'lever' && blk.type !== 'button' &&
+    (props.powered !== undefined || bMcId === 'copper_bulb' || bMcId.endsWith('_copper_bulb') || bMcId === 'tripwire' || bMcId === 'tripwire_hook')
+  ) {
+    const isPow = blk.powered === true || props.powered === 'true';
+    rows.push(makeBoolRow('Powered', isPow, 'ON', 'OFF', (v) =>
+      setBlockStateProp('powered', v ? 'true' : 'false', `${getBlockLabel(blk.type)} powered: ${v ? 'ON' : 'OFF'}`, { powered: v })));
+  }
+
+  const AGE_MAX_MAP = {
+    wheat: 7, carrots: 7, potatoes: 7, melon_stem: 7, pumpkin_stem: 7,
+    beetroots: 3, nether_wart: 3, sweet_berry_bush: 3, cocoa: 2,
+    chorus_flower: 5, bamboo: 1, cactus: 15, sugar_cane: 15, kelp: 25,
+    torchflower_crop: 1, pitcher_crop: 4,
+  };
+  if (AGE_MAX_MAP[bMcId] !== undefined || props.age !== undefined) {
+    const maxAge = AGE_MAX_MAP[bMcId] ?? 7;
+    const curAge = Number(props.age ?? blk.age ?? 0) | 0;
+    rows.push(makeStepperRow('Age', curAge, 0, maxAge, (nv) =>
+      setBlockStateProp('age', nv, `${getBlockLabel(blk.type)} age: ${nv}/${maxAge}`, { age: nv })));
+  }
+  if (bMcId === 'farmland' || props.moisture !== undefined) {
+    const curM = Number(props.moisture ?? 0) | 0;
+    rows.push(makeStepperRow('Moisture', curM, 0, 7, (nv) =>
+      setBlockStateProp('moisture', nv, `Farmland moisture: ${nv}/7`)));
+  }
+  if (bMcId === 'turtle_egg' || props.eggs !== undefined) {
+    const curEggs = Number(props.eggs ?? 1) | 0;
+    const curHatch = Number(props.hatch ?? 0) | 0;
+    rows.push(makeStepperRow('Eggs', curEggs, 1, 4, (nv) =>
+      setBlockStateProp('eggs', nv, `Turtle eggs: ${nv}/4`)));
+    rows.push(makeStepperRow('Hatch', curHatch, 0, 2, (nv) =>
+      setBlockStateProp('hatch', nv, `Turtle egg hatch: ${nv}/2`)));
+  }
+  if (bMcId === 'snow' || props.layers !== undefined) {
+    const curL = Number(props.layers ?? 1) | 0;
+    rows.push(makeStepperRow('Layers', curL, 1, 8, (nv) =>
+      setBlockStateProp('layers', nv, `Snow layers: ${nv}/8`)));
+  }
+  if (bMcId === 'respawn_anchor' || props.charges !== undefined) {
+    const curCh = Number(props.charges ?? 0) | 0;
+    rows.push(makeStepperRow('Charges', curCh, 0, 4, (nv) =>
+      setBlockStateProp('charges', nv, `Respawn Anchor charges: ${nv}/4`)));
+  }
+  if (bMcId === 'cake' || props.bites !== undefined) {
+    const curB = Number(props.bites ?? 0) | 0;
+    rows.push(makeStepperRow('Bites', curB, 0, 6, (nv) =>
+      setBlockStateProp('bites', nv, `Cake bites: ${nv}/6`)));
+  }
+  if (bMcId === 'beehive' || bMcId === 'bee_nest' || props.honey_level !== undefined) {
+    const curH = Number(props.honey_level ?? 0) | 0;
+    rows.push(makeStepperRow('Honey', curH, 0, 5, (nv) =>
+      setBlockStateProp('honey_level', nv, `Honey level: ${nv}/5`)));
+  }
+  if (bMcId === 'candle' || bMcId.endsWith('_candle') || props.candles !== undefined) {
+    const curC = Number(props.candles ?? 1) | 0;
+    rows.push(makeStepperRow('Candles', curC, 1, 4, (nv) =>
+      setBlockStateProp('candles', nv, `Candles: ${nv}/4`)));
+  }
+  if (blk.type === 'dust' || bMcId === 'redstone_wire') {
+    const isDot = blk.dot === true || props.dot === 'true' ||
+      (props.north === 'none' && props.south === 'none' && props.east === 'none' && props.west === 'none');
+    rows.push(makeBoolRow('Wire shape', isDot, 'Dot', 'Cross', (v) => {
+      const sideVal = v ? 'none' : 'side';
+      const nextProps = { ...props, dot: v ? 'true' : 'false', north: sideVal, south: sideVal, east: sideVal, west: sideVal };
+      setProp({ dot: v, props: nextProps }, `Redstone wire: ${v ? 'Dot' : 'Cross'}`);
+    }));
+  }
+  if (blk.type === 'hopper' || bMcId === 'hopper') {
+    const isLocked = blk.locked === true || props.enabled === 'false';
+    rows.push(makeBoolRow('Hopper', isLocked, 'Locked', 'Enabled', (v) =>
+      setBlockStateProp('enabled', v ? 'false' : 'true', `Hopper ${v ? 'locked' : 'enabled'}`, { locked: v })));
+  }
+
+  // Block-specific Live Engine Action Triggers (Waves 12-16)
   const triggerBtns = [];
+  if (bMcId === 'campfire' || bMcId === 'soul_campfire') {
+    triggerBtns.push(
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Place raw food item onto this Campfire to cook (up to 4 slots)',
+        onclick: guard(() => {
+          const rawItem = String($('insertItemType')?.value || 'beef').replace(/^entity:/, '').replace(/^minecraft:/, '').trim() || 'beef';
+          const res = callTimelineTriggerRpc('timeline_campfire_add_item', { pos: blk.pos, item: rawItem }, '');
+          if (res?.ok) toast(`Campfire slot ${(res.slot ?? 0) + 1}: cooking ${rawItem} (${res.cooking_slots ?? 1}/4 slots)`);
+        }),
+      }, 'Add Food'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Extinguish Campfire (drops cooking items)',
+        onclick: guard(() => {
+          const res = callTimelineTriggerRpc('timeline_extinguish_campfire', { pos: blk.pos }, '');
+          if (res?.ok) toast(res.was_lit ? `Extinguished Campfire at (${fmtPos(blk.pos)})` : `Campfire was already extinguished`);
+        }),
+      }, 'Extinguish'),
+    );
+  }
+  if (bMcId === 'end_portal_frame') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Insert Eye of Ender into this End Portal Frame (activates 3x3 End Portal when all 12 frames have eyes!)',
+      onclick: guard(() => {
+        const res = callTimelineTriggerRpc('timeline_insert_ender_eye', { pos: blk.pos }, '');
+        if (res?.ok) {
+          toast(res.portal_activated
+            ? `End Portal ACTIVATED! (${res.portal_blocks_created ?? 9} portal blocks, SS ${res.comparator_signal ?? 15})`
+            : `Inserted Eye of Ender (SS ${res.comparator_signal ?? 15})`);
+        }
+      }),
+    }, 'Insert Eye'));
+  }
+  if (bMcId === 'tripwire') {
+    triggerBtns.push(
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Disarm Tripwire silently with Shears (breaks without pulsing attached hooks)',
+        onclick: guard(() => {
+          const res = callTimelineTriggerRpc('timeline_break_tripwire', { pos: blk.pos, with_shears: true }, '');
+          if (res?.ok) toast(`Disarmed Tripwire with Shears (${res.hooks_pulsed ?? 0} hooks pulsed)`);
+        }),
+      }, 'Shears Disarm'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Break Tripwire without Shears (triggers attached Tripwire Hooks!)',
+        onclick: guard(() => {
+          const res = callTimelineTriggerRpc('timeline_break_tripwire', { pos: blk.pos, with_shears: false }, '');
+          if (res?.ok) toast(`Broke Tripwire (${res.hooks_pulsed ?? 0} hooks pulsed)`);
+        }),
+      }, 'Break Wire'),
+    );
+  }
   if (
     bMcId === 'lightning_rod' || bMcId.endsWith('_lightning_rod') ||
     bMcId.includes('copper')
@@ -3165,32 +3394,34 @@ function renderBlockQuickActions(blk) {
       onclick: guard(() => callTimelineTriggerRpc('timeline_ring_bell', { pos: blk.pos }, `Rang Bell at (${fmtPos(blk.pos)})`)),
     }, 'Ring Bell'));
   }
-  // Wave 15 Live Engine Block Actions: Ignite (flint & steel) & Throw Splash Potion
-  triggerBtns.push(
-    h('button', {
-      type: 'button',
-      class: 'sm',
-      title: 'Ignite block / light Nether portal, TNT, campfire, or fire/soul fire above',
-      onclick: guard(() => callTimelineTriggerRpc('timeline_ignite_block', { pos: blk.pos }, `Ignited at (${fmtPos(blk.pos)})`)),
-    }, 'Ignite'),
-    h('button', {
-      type: 'button',
-      class: 'sm',
-      title: 'Throw Splash Water Potion at this block (extinguishes fire/campfires & damages Endermen/Blazes)',
-      onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'water', effect: 'water' }, `Threw Splash Water Potion at (${fmtPos(blk.pos)})`)),
-    }, 'Splash Water'),
-    h('button', {
-      type: 'button',
-      class: 'sm',
-      title: 'Throw Splash Weakness Potion at this block (prepares Zombie Villagers for Golden Apple cure)',
-      onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'weakness', effect: 'weakness' }, `Threw Splash Weakness Potion at (${fmtPos(blk.pos)})`)),
-    }, 'Splash Weakness'),
-  );
   if (triggerBtns.length) {
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Trigger'),
       h('div', { class: 'row compact' }, ...triggerBtns)));
   }
+
+  // Generic World Triggers neatly tucked into a collapsible row so block-specific controls stay uncluttered
+  rows.push(h('details', { class: 'world-triggers-details' },
+    h('summary', { class: 'world-triggers-summary' }, 'World triggers'),
+    h('div', { class: 'world-triggers-body' },
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Ignite block / light Nether portal, TNT, campfire, or fire/soul fire above',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_ignite_block', { pos: blk.pos }, `Ignited at (${fmtPos(blk.pos)})`)),
+      }, 'Ignite'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Throw Splash Water Potion at this block (extinguishes fire/campfires & damages Endermen/Blazes)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'water', effect: 'water' }, `Threw Splash Water Potion at (${fmtPos(blk.pos)})`)),
+      }, 'Splash Water'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Throw Splash Weakness Potion at this block (prepares Zombie Villagers for Golden Apple cure)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'weakness', effect: 'weakness' }, `Threw Splash Weakness Potion at (${fmtPos(blk.pos)})`)),
+      }, 'Splash Weakness'))));
 
   // Custom Port Binding UI for port-eligible blocks (Input/Output bind, rename, unbind)
   if (isPortEligibleBlock(blk)) {
@@ -3803,7 +4034,7 @@ function renderEntitiesList(entities, force = false) {
   const slice = entities.slice(0, 24);
   const sig = `${len}|${slice.map((e) => {
     const p = e.pos || [0, 0, 0];
-    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
+    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.variant || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.boots || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
   }).join(';')}`;
   if (!force && sig === state._entitiesSig) return;
   state._entitiesSig = sig;
@@ -3870,6 +4101,8 @@ function renderEntitiesList(entities, force = false) {
       if (e.oxidation !== undefined || e.copper_oxidation !== undefined) flags.push(`ox:${e.oxidation ?? e.copper_oxidation}`);
       if (e.charged || e.powered) flags.push('charged');
       if (e.helmet) flags.push(`helm:${String(e.helmet).replace(/^minecraft:/, '')}`);
+      if (e.boots) flags.push(`boots:${String(e.boots).replace(/^minecraft:/, '')}`);
+      if (e.variant) flags.push(String(e.variant));
       if (e.held_item || e.allay_held_item) flags.push(`item:${e.held_item || e.allay_held_item}`);
       if (e.fire_immune || e.immune) flags.push('immune');
       if (e.sheared) flags.push('sheared');
@@ -3937,6 +4170,35 @@ function renderEntitiesList(entities, force = false) {
           callTimelineTriggerRpc('timeline_give_allay_item', { entity_id: e.id, item: rawItem }, `Gave Allay #${e.id} filter item: ${rawItem}`);
         }),
       }, 'Filter Item'));
+    } else if (mobName === 'villager') {
+      actBtns.push(
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Inspect Villager cured discount, profession workstation, and effective trade price',
+          onclick: guard(() => {
+            const res = callTimelineTriggerRpc('timeline_villager_trade', {
+              entity_id: e.id, base_price: 32, price_multiplier: 0.05, execute: false,
+            }, '');
+            if (res?.ok) {
+              toast(`Villager #${e.id} (${res.profession || 'unemployed'}): price ${res.effective_price} (cured ${res.cured_count}x, uses ${res.trade_uses}/${res.max_trade_uses})`);
+            }
+          }),
+        }, 'Inspect Trade'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Execute a trade with this Villager (increments uses; locks out at max uses until workstation restock)',
+          onclick: guard(() => {
+            const res = callTimelineTriggerRpc('timeline_villager_trade', {
+              entity_id: e.id, base_price: 32, price_multiplier: 0.05, execute: true,
+            }, '');
+            if (res?.ok) {
+              toast(`Traded with Villager #${e.id}: price ${res.effective_price}, uses ${res.trade_uses}/${res.max_trade_uses}${res.locked_out ? ' (LOCKED)' : ''}`);
+            }
+          }),
+        }, 'Trade'),
+      );
     } else if (mobName === 'zombie_villager') {
       actBtns.push(h('button', {
         type: 'button',
@@ -3977,9 +4239,22 @@ function renderEntitiesList(entities, force = false) {
             entity_id: e.id,
             slot: 'head',
             helmet: nextHelmet || null,
-            item: nextHelmet || null,
+            item: nextHelmet || 'none',
           }, nextHelmet ? `Equipped ${nextHelmet} on ${label} #${e.id}` : `Removed helmet on ${label} #${e.id}`)),
         }, e.helmet ? 'Swap Helm' : 'Equip Helmet'));
+      }
+      if (HELMET_MOBS.has(mobName) || mobName === 'villager') {
+        const hasBoots = !!e.boots;
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: hasBoots ? `Remove boots from ${label} #${e.id}` : `Equip leather_boots on ${label} #${e.id} (prevents powder snow freeze & sinking)`,
+          onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+            entity_id: e.id,
+            slot: 'feet',
+            item: hasBoots ? 'none_boots' : 'leather_boots',
+          }, hasBoots ? `Removed boots on ${label} #${e.id}` : `Equipped leather_boots on ${label} #${e.id}`)),
+        }, hasBoots ? 'Remove Boots' : 'Equip Boots'));
       }
       const nextImm = !(e.fire_immune || e.immune);
       actBtns.push(h('button', {
@@ -4332,12 +4607,210 @@ function updateRegionBar() {
     const bb = getRegionBounds();
     chip.textContent = `${bb.sx}×${bb.sy}×${bb.sz} (${bb.sx * bb.sy * bb.sz})`;
   }
-  for (const id of ['btnRegCopy', 'btnRegRotY', 'btnRegMirrorX', 'btnRegMirrorZ', 'btnRegFill', 'btnRegClear', 'btnRegCrop']) {
+  for (const id of ['btnRegCopy', 'btnRegRotY', 'btnRegMirrorX', 'btnRegMirrorZ', 'btnRegFill', 'btnRegClear', 'btnRegCrop', 'btnRegExport']) {
     if ($(id)) $(id).disabled = !hasBox;
   }
+  if ($('regExportFmt')) $('regExportFmt').disabled = !hasBox;
   for (const btn of actions.querySelectorAll('[data-nudge]')) btn.disabled = !hasBox;
   if ($('btnRegPaste')) $('btnRegPaste').disabled = !clipboard || !clipboard.blocks.length;
   updateSelectionPill();
+}
+
+function getNormalizedWeOffset() {
+  const cur = state.circuit?.we_offset;
+  if (Array.isArray(cur) && cur.length >= 3) {
+    return [Math.trunc(Number(cur[0]) || 0), Math.trunc(Number(cur[1]) || 0), Math.trunc(Number(cur[2]) || 0)];
+  }
+  return [0, 0, 0];
+}
+
+function syncWeOffsetInputs() {
+  const [ox, oy, oz] = getNormalizedWeOffset();
+  if ($('weOffsetX')) $('weOffsetX').value = String(ox);
+  if ($('weOffsetY')) $('weOffsetY').value = String(oy);
+  if ($('weOffsetZ')) $('weOffsetZ').value = String(oz);
+}
+
+function applyWeOffsetInputs() {
+  if (!state.circuit) return;
+  const ox = Math.trunc(Number($('weOffsetX')?.value || 0) || 0);
+  const oy = Math.trunc(Number($('weOffsetY')?.value || 0) || 0);
+  const oz = Math.trunc(Number($('weOffsetZ')?.value || 0) || 0);
+  state.circuit.we_offset = [ox, oy, oz];
+  state.loadedTemplateClean = false;
+  toast(`WorldEdit origin offset set to [${ox}, ${oy}, ${oz}]`, 1800);
+}
+
+function getEffectiveBlockId(b) {
+  return String(b?.props?._mc_id || b?._mc_id || b?.type || '').toLowerCase().replace(/^minecraft:/, '');
+}
+
+/**
+ * UX Superpower 3: Palette Block-Swap (region OR entire circuit), Undo-tracked via applyBatchBlockChanges!
+ */
+function replaceBlocksInCircuit(fromBlock, toBlock, { regionOnly = false, preserveProps = true } = {}) {
+  const fromId = String(fromBlock || '').trim().toLowerCase().replace(/^minecraft:/, '');
+  const toId = String(toBlock || '').trim().toLowerCase().replace(/^minecraft:/, '');
+  if (!fromId || !toId) {
+    toast('Specify both source and target block types.');
+    return { replaced: 0, scope: 'none' };
+  }
+  const bb = regionOnly ? getRegionBounds() : null;
+  const scopeLabel = bb ? 'region' : 'circuit';
+  const blocks = getBlocksArray();
+  const tpl = makePaletteBlock(toId, [0, 1, 0]);
+  const changes = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b?.pos || b.type === 'air') continue;
+    if (bb) {
+      const [x, y, z] = b.pos;
+      if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY || z < bb.minZ || z > bb.maxZ) continue;
+    }
+    const curId = getEffectiveBlockId(b);
+    if (curId !== fromId && String(b.type || '').toLowerCase() !== fromId) continue;
+    let nextBlk;
+    if (toId === 'air') {
+      nextBlk = { pos: [...b.pos], type: 'air' };
+    } else {
+      nextBlk = { ...structuredClone(tpl), pos: [...b.pos] };
+      if (preserveProps) {
+        if (b.facing && !nextBlk.facing) nextBlk.facing = b.facing;
+        if (b.facing && DIRECTIONAL_KINDS.has(nextBlk.type)) nextBlk.facing = b.facing;
+        if (b.waterlogged !== undefined) nextBlk.waterlogged = b.waterlogged;
+        if (b.props && typeof b.props === 'object') {
+          const mergedProps = { ...(nextBlk.props || {}) };
+          for (const [pk, pv] of Object.entries(b.props)) {
+            if (pk === '_mc_id') continue;
+            mergedProps[pk] = pv;
+          }
+          if (Object.keys(mergedProps).length) nextBlk.props = mergedProps;
+        }
+        if (b.block_entity && toId === fromId) nextBlk.block_entity = structuredClone(b.block_entity);
+      }
+      if (nextBlk.props?._mc_id && nextBlk.type !== 'solid') {
+        delete nextBlk.props._mc_id;
+      }
+    }
+    changes.push({ pos: [...b.pos], prev: structuredClone(b), next: nextBlk });
+  }
+  if (!changes.length) {
+    toast(`No "${fromId}" blocks found in ${scopeLabel}.`);
+    return { replaced: 0, scope: scopeLabel };
+  }
+  applyBatchBlockChanges(changes, `Replace ${fromId} -> ${toId} (${scopeLabel})`);
+  toast(`Replaced ${plural(changes.length, 'block')} (${fromId} -> ${toId}) in ${scopeLabel}`);
+  return { replaced: changes.length, scope: scopeLabel, from: fromId, to: toId };
+}
+
+function openBlockSwapModal({ regionOnly = null } = {}) {
+  const dlg = $('blockSwapModal');
+  if (!dlg) return;
+  const bb = regionOnly === false ? null : getRegionBounds();
+  const useRegion = regionOnly === null ? !!bb : (regionOnly && !!bb);
+  dlg.dataset.regionOnly = useRegion ? '1' : '0';
+  if ($('blockSwapScope')) {
+    $('blockSwapScope').textContent = useRegion
+      ? `Region ${bb.sx}×${bb.sy}×${bb.sz}`
+      : 'Entire circuit';
+  }
+  const counts = new Map();
+  for (const b of getBlocksArray()) {
+    if (!b?.pos || b.type === 'air') continue;
+    if (useRegion) {
+      const [x, y, z] = b.pos;
+      if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY || z < bb.minZ || z > bb.maxZ) continue;
+    }
+    const id = getEffectiveBlockId(b);
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const sel = $('blockSwapFrom');
+  if (sel) {
+    sel.replaceChildren(...(sorted.length
+      ? sorted.map(([id, cnt]) => h('option', { value: id }, `${id} (${cnt})`))
+      : [h('option', { value: '' }, 'No blocks in scope')]));
+    if (state.selectedPos) {
+      const selBlk = state.blockByPos.get(posStr(state.selectedPos));
+      const selId = selBlk ? getEffectiveBlockId(selBlk) : '';
+      if (selId && counts.has(selId)) sel.value = selId;
+    }
+  }
+  const dl = $('blockSwapCatalogList');
+  if (dl && !dl.children.length) {
+    const ids = new Set(['air', ...BLOCK_KINDS, ...getBlockCatalog().map((c) => c.id)]);
+    dl.replaceChildren(...Array.from(ids).sort().map((id) => h('option', { value: id })));
+  }
+  const toInp = $('blockSwapTo');
+  if (toInp && !toInp.value) {
+    toInp.value = state.hotbar[state.slot] || 'smooth_stone';
+  }
+  if (!dlg.open) dlg.showModal();
+  toInp?.focus();
+  toInp?.select();
+}
+
+/**
+ * UX Superpower 3: Export selected 3D region (or full circuit fallback) to .litematic / .schem v3 / .mcfunction.
+ */
+async function exportRegionSchematic(fmt = 'litematic', { download = true, useFullIfNoRegion = false } = {}) {
+  const bb = getRegionBounds();
+  if (!bb && !useFullIfNoRegion) {
+    toast('Select a 3D region (Corner A & B) first.');
+    return null;
+  }
+  const live = getCurrentLiveCircuit();
+  if (!live) return null;
+  let subCircuit;
+  if (bb) {
+    const blocks = collectRegionBlocks(bb).map((b) => ({
+      ...b,
+      pos: [b.pos[0] - bb.minX, b.pos[1] - bb.minY, b.pos[2] - bb.minZ],
+    }));
+    const inventories = (live.inventories || [])
+      .filter((inv) => {
+        const p = inv?.pos;
+        return p && p[0] >= bb.minX && p[0] <= bb.maxX && p[1] >= bb.minY && p[1] <= bb.maxY && p[2] >= bb.minZ && p[2] <= bb.maxZ;
+      })
+      .map((inv) => ({ ...structuredClone(inv), pos: [inv.pos[0] - bb.minX, inv.pos[1] - bb.minY, inv.pos[2] - bb.minZ] }));
+    const entities = (live.entities || [])
+      .filter((e) => {
+        const p = e?.pos;
+        return p && p[0] >= bb.minX && p[0] <= bb.maxX + 1 && p[1] >= bb.minY && p[1] <= bb.maxY + 1 && p[2] >= bb.minZ && p[2] <= bb.maxZ + 1;
+      })
+      .map((e) => ({ ...structuredClone(e), pos: [e.pos[0] - bb.minX, e.pos[1] - bb.minY, e.pos[2] - bb.minZ] }));
+    const [ox, oy, oz] = getNormalizedWeOffset();
+    subCircuit = {
+      name: `${fileBase(live.name)}_region`,
+      blocks,
+      inventories,
+      entities,
+      we_offset: [ox, oy, oz],
+    };
+  } else {
+    subCircuit = { ...live, we_offset: getNormalizedWeOffset() };
+  }
+  const normFmt = String(fmt || 'litematic').toLowerCase();
+  const baseName = fileBase(subCircuit.name);
+  let filename;
+  let bytes = null;
+  let text = null;
+  if (normFmt === 'schem3' || normFmt === 'schem_v3' || normFmt === 'schem') {
+    filename = `${baseName}${normFmt === 'schem' ? '' : '_v3'}.schem`;
+    bytes = normFmt === 'schem' ? await exportSchemBytes(subCircuit) : await exportSchemV3Bytes(subCircuit);
+    if (download) downloadBlob(new Blob([bytes], { type: 'application/octet-stream' }), filename);
+  } else if (normFmt === 'mcfunction') {
+    filename = `${baseName}.mcfunction`;
+    text = exportMcfunctionText(subCircuit, { compressFill: true, includeNbt: true });
+    if (download) downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), filename);
+  } else {
+    filename = `${baseName}.litematic`;
+    bytes = await exportLitematicBytes(subCircuit);
+    if (download) downloadBlob(new Blob([bytes], { type: 'application/octet-stream' }), filename);
+  }
+  const size = bytes ? bytes.length : (text ? text.length : 0);
+  if (download) toast(`Exported region ${filename} (${plural(subCircuit.blocks.length, 'block')})`);
+  return { filename, format: normFmt, blockCount: subCircuit.blocks.length, size, bytes, text };
 }
 
 function handleRegionClick(pos) {
@@ -5814,6 +6287,33 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'auto_melon_moss_campfire_farm') {
+    trials = [
+      {
+        name: 'melon_moss_campfire_cycle',
+        total_ticks: 80,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
+  } else if (cname === 'end_portal_stronghold_trading_hall') {
+    trials = [
+      {
+        name: 'stronghold_portal_and_trading_hall',
+        total_ticks: 60,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
+  } else if (cname === 'frost_honey_flaming_tripwire_lab') {
+    trials = [
+      {
+        name: 'frost_honey_flaming_tripwire_cycle',
+        total_ticks: 80,
+        actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
+        assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -6460,6 +6960,226 @@ async function runFormalCheck(kind) {
   } catch (err) {
     $('verifyOutput').textContent = `Error: ${err.message}`;
   }
+}
+
+// --- Wave 16 UX Superpower 2: Multi-Port Truth-Table & Propagation-Delay Matrix ---
+function delayMatrixToMarkdown(dm) {
+  if (!dm || !dm.rows?.length) return '';
+  const headers = [...dm.inputs, ...dm.outputs, 'Settle GT', 'Hazards'];
+  const lines = [
+    `| ${headers.join(' | ')} |`,
+    `| ${headers.map(() => '---').join(' | ')} |`,
+  ];
+  for (const r of dm.rows) {
+    const vals = [
+      ...dm.inputs.map((n) => String(r.inVals[n] ?? 0)),
+      ...dm.outputs.map((n) => String(r.outVals[n] ?? 0)),
+      String(r.settleGt),
+      r.hazards > 0 ? `${r.hazards}` : '0',
+    ];
+    lines.push(`| ${vals.join(' | ')} |`);
+  }
+  return lines.join('\n');
+}
+
+function delayMatrixToCsv(dm) {
+  if (!dm || !dm.rows?.length) return '';
+  const esc = (v) => {
+    const s = String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const headers = [...dm.inputs, ...dm.outputs, 'settle_gt', 'hazards'];
+  const lines = [headers.map(esc).join(',')];
+  for (const r of dm.rows) {
+    lines.push([
+      ...dm.inputs.map((n) => r.inVals[n] ?? 0),
+      ...dm.outputs.map((n) => r.outVals[n] ?? 0),
+      r.settleGt,
+      r.hazards,
+    ].map(esc).join(','));
+  }
+  return lines.join('\n');
+}
+
+function injectDelayMatrixRow(dm, rowIdx) {
+  const r = dm?.rows?.[rowIdx];
+  if (!r || !state.circuit) return;
+  stopPlayback();
+  const actions = dm.inputs.map((port) => ({ gt: 0, type: 'set_input', port, value: r.inVals[port] ? 1 : 0 }));
+  openCircuit(state.circuit, { resetCamera: false, actions, preserveLightOverlay: state.lightOverlayActive });
+  const targetGt = Math.max(1, Math.min(dm.maxGt || 60, (r.settleGt | 0) + 2));
+  seekTimeline(targetGt);
+  const tbody = $('delayMatrixBox')?.querySelector('tbody');
+  if (tbody) {
+    for (let i = 0; i < tbody.children.length; i++) {
+      tbody.children[i].classList.toggle('is-active', i === rowIdx);
+    }
+  }
+  const vecStr = dm.inputs.map((n) => `${n}=${r.inVals[n]}`).join(' ');
+  toast(`Injected [${vecStr}] and sought to GT ${targetGt} (settled @ ${r.settleGt} GT)`);
+}
+
+function renderDelayMatrixUi(dm) {
+  const box = $('delayMatrixBox');
+  if (!box) return;
+  if (!dm || !dm.rows?.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const worstGt = dm.worstSettleGt ?? 0;
+  const hazCount = dm.totalHazards ?? 0;
+  const metaTxt = `${dm.rows.length} vectors · worst ${worstGt} GT · ${hazCount ? `${hazCount} hazards` : 'glitch-free'}${dm.truncated ? ' (first 6 inputs)' : ''}`;
+  const head = h('div', { class: 'delay-matrix-head' },
+    h('span', { class: 'delay-matrix-meta' }, metaTxt),
+    h('div', { class: 'row compact' },
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Copy Delay Matrix as Markdown table',
+        onclick: async () => {
+          const md = delayMatrixToMarkdown(dm);
+          try {
+            await navigator.clipboard.writeText(md);
+            toast('Copied Delay Matrix Markdown');
+          } catch {
+            toast('Clipboard unavailable', 2500);
+          }
+        },
+      }, 'Copy MD'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Download Delay Matrix as CSV',
+        onclick: () => {
+          const csv = delayMatrixToCsv(dm);
+          const fn = `${fileBase(state.circuit?.name)}_delay_matrix.csv`;
+          downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), fn);
+          toast(`Exported ${fn}`);
+        },
+      }, 'Export CSV')));
+
+  const thead = h('thead', {},
+    h('tr', {},
+      ...dm.inputs.map((n) => h('th', { title: `Input ${n}` }, n)),
+      ...dm.outputs.map((n) => h('th', { title: `Output ${n}` }, n)),
+      h('th', { class: 'dm-num' }, 'Settle'),
+      h('th', { class: 'dm-num' }, 'Haz')));
+
+  const tbody = h('tbody', {}, ...dm.rows.map((r, idx) => h('tr', {
+    title: 'Click row to inject this vector and seek to settle GT',
+    onclick: guard(() => injectDelayMatrixRow(dm, idx)),
+  },
+    ...dm.inputs.map((n) => h('td', {}, String(r.inVals[n] ?? 0))),
+    ...dm.outputs.map((n) => h('td', {}, String(r.outVals[n] ?? 0))),
+    h('td', { class: 'dm-num' }, `${r.settleGt} GT`),
+    h('td', { class: `dm-num ${r.hazards > 0 ? 'dm-haz-warn' : 'dm-haz-ok'}` }, r.hazards > 0 ? `${r.hazards}` : '0'))));
+
+  box.replaceChildren(head, h('div', { class: 'delay-matrix-wrap' }, h('table', { class: 'delay-matrix-table' }, thead, tbody)));
+  box.hidden = false;
+}
+
+function runDelayMatrix({ maxGt = 50, maxInputs = 6 } = {}) {
+  if (!state.circuit || !state.engine) {
+    toast('Load a circuit first.');
+    return null;
+  }
+  const allIn = Array.isArray(state.circuit.inputs) ? state.circuit.inputs : [];
+  const allOut = Array.isArray(state.circuit.outputs) ? state.circuit.outputs : [];
+  if (!allIn.length) {
+    toast('Circuit has no Input ports for Delay Matrix.');
+    return null;
+  }
+  const cappedInputs = allIn.slice(0, Math.max(1, Math.min(6, maxInputs)));
+  const inNames = cappedInputs.map((p) => p.name);
+  const outNames = allOut.map((p) => p.name);
+  const numVec = 1 << inNames.length;
+  const rows = [];
+  let worstSettleGt = 0;
+  let totalHazards = 0;
+  const simTicks = Math.max(4, Math.min(120, Number(maxGt) || 50));
+
+  for (let mask = 0; mask < numVec; mask++) {
+    const inVals = {};
+    const actions = [];
+    for (let bi = 0; bi < inNames.length; bi++) {
+      const bit = (mask >> (inNames.length - 1 - bi)) & 1;
+      inVals[inNames[bi]] = bit;
+      actions.push({ gt: 0, type: 'set_input', port: inNames[bi], value: bit });
+    }
+    let tid = null;
+    try {
+      const opened = state.engine.call('timeline_open', {
+        circuit: state.circuit,
+        version: state.version,
+        keyframe_interval: 64,
+        actions,
+      });
+      tid = opened.timeline_id;
+      let curOut = opened.state?.outputs || {};
+      const prevOut = {};
+      const transitions = {};
+      for (const on of outNames) {
+        prevOut[on] = Number(curOut[on] ?? 0);
+        transitions[on] = 0;
+      }
+      let settleGt = 0;
+      let stableStreak = 0;
+      for (let gt = 1; gt <= simTicks; gt++) {
+        const st = state.engine.call('timeline_step', { timeline_id: tid, ticks: 1 });
+        curOut = st?.outputs || {};
+        let changed = false;
+        for (const on of outNames) {
+          const nv = Number(curOut[on] ?? 0);
+          if (nv !== prevOut[on]) {
+            prevOut[on] = nv;
+            transitions[on]++;
+            changed = true;
+          }
+        }
+        if (changed) {
+          settleGt = gt;
+          stableStreak = 0;
+        } else {
+          stableStreak++;
+          if (stableStreak >= 12 && gt >= 16) break;
+        }
+      }
+      let hazards = 0;
+      for (const on of outNames) {
+        if (transitions[on] >= 2) hazards += transitions[on] - 1;
+      }
+      const outVals = {};
+      for (const on of outNames) outVals[on] = prevOut[on];
+      if (settleGt > worstSettleGt) worstSettleGt = settleGt;
+      totalHazards += hazards;
+      rows.push({ mask, inVals, outVals, settleGt, hazards });
+    } finally {
+      if (tid !== null) {
+        try { state.engine.call('timeline_close', { timeline_id: tid }); } catch {}
+      }
+    }
+  }
+
+  const dm = {
+    circuit: state.circuit.name || 'circuit',
+    version: state.version,
+    inputs: inNames,
+    outputs: outNames,
+    maxGt: simTicks,
+    truncated: allIn.length > inNames.length,
+    worstSettleGt,
+    totalHazards,
+    rows,
+  };
+  state.lastDelayMatrix = dm;
+  renderDelayMatrixUi(dm);
+  showVerdict(totalHazards === 0,
+    `Delay Matrix: ${rows.length} vectors (${inNames.length} in -> ${outNames.length} out)`,
+    `Worst settle   ${worstSettleGt} GT`,
+    `Glitch hazards ${totalHazards === 0 ? '0 (glitch-free)' : `${totalHazards} detected`}`,
+    'Click any row above to inject inputs & seek viewport.');
+  return dm;
 }
 
 function setLightOverlayActive(active) {
@@ -7383,12 +8103,138 @@ async function decompressCircuitFromHash(token) {
   throw new Error('Browser does not support DecompressionStream deflate-raw');
 }
 
+function normalizeCameraViewpoints(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (let i = 0; i < list.length && out.length < 16; i++) {
+    const v = list[i];
+    if (!v || !Array.isArray(v.pos) || !Array.isArray(v.target) || v.pos.length < 3 || v.target.length < 3) continue;
+    const name = String(v.name || `View ${out.length + 1}`).trim().slice(0, 32) || `View ${out.length + 1}`;
+    out.push({
+      name,
+      pos: [Number(v.pos[0]) || 0, Number(v.pos[1]) || 0, Number(v.pos[2]) || 0],
+      target: [Number(v.target[0]) || 0, Number(v.target[1]) || 0, Number(v.target[2]) || 0],
+    });
+  }
+  return out;
+}
+
+function syncCameraPresetStripUi() {
+  const strip = $('camPresetStrip');
+  if (!strip) return;
+  for (const btn of strip.querySelectorAll('[data-campreset]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.campreset === state.activeCameraPreset));
+  }
+}
+
+function setCameraPreset(preset) {
+  const p = String(preset || 'ne').toLowerCase();
+  if (!state.renderer?.setCameraPreset) return false;
+  const ok = state.renderer.setCameraPreset(p, getBlocksArray());
+  if (ok) {
+    state.activeCameraPreset = p;
+    syncCameraPresetStripUi();
+    const names = { ne: 'Isometric NE', nw: 'Isometric NW', sw: 'Isometric SW', se: 'Isometric SE', top: 'Top', front: 'Front' };
+    toast(`Camera: ${names[p] || p.toUpperCase()}`, 1400);
+  }
+  return ok;
+}
+
+function renderCameraViewpointsUi() {
+  const listEl = $('viewpointsList');
+  if (!listEl) return;
+  const vps = state.cameraViewpoints || [];
+  if (!vps.length) {
+    listEl.replaceChildren(hint('Save named camera viewpoints to jump back instantly (saved in Local Projects & Share URLs).'));
+    return;
+  }
+  listEl.replaceChildren(...vps.map((vp, idx) => h('div', { class: 'viewpoint-row' },
+    h('button', {
+      type: 'button',
+      class: 'sm vp-jump',
+      title: `Jump to camera viewpoint "${vp.name}"`,
+      onclick: () => jumpCameraViewpoint(idx),
+    }, vp.name),
+    h('button', {
+      type: 'button',
+      class: 'sm',
+      title: `Delete viewpoint "${vp.name}"`,
+      onclick: () => deleteCameraViewpoint(idx),
+    }, 'Del'))));
+}
+
+function saveCameraViewpoint(explicitName = null) {
+  const camState = state.renderer?.getCameraState?.();
+  if (!camState) return null;
+  const inp = $('viewpointNameInput');
+  const rawName = explicitName !== null ? String(explicitName) : String(inp?.value || '');
+  const name = rawName.trim().slice(0, 32) || `View ${(state.cameraViewpoints?.length || 0) + 1}`;
+  const entry = { name, pos: camState.pos, target: camState.target };
+  const idx = state.cameraViewpoints.findIndex((v) => v.name.toLowerCase() === name.toLowerCase());
+  if (idx >= 0) state.cameraViewpoints[idx] = entry;
+  else state.cameraViewpoints.push(entry);
+  if (inp && explicitName === null) inp.value = '';
+  renderCameraViewpointsUi();
+  toast(`Saved viewpoint "${name}"`, 1800);
+  return entry;
+}
+
+function jumpCameraViewpoint(idxOrName) {
+  const vps = state.cameraViewpoints || [];
+  const vp = typeof idxOrName === 'number'
+    ? vps[idxOrName]
+    : vps.find((v) => v.name.toLowerCase() === String(idxOrName || '').toLowerCase());
+  if (!vp || !state.renderer?.setCameraState) return false;
+  state.activeCameraPreset = null;
+  syncCameraPresetStripUi();
+  state.renderer.setCameraState(vp);
+  toast(`Viewpoint: ${vp.name}`, 1400);
+  return true;
+}
+
+function deleteCameraViewpoint(idx) {
+  if (!state.cameraViewpoints?.[idx]) return;
+  const [rem] = state.cameraViewpoints.splice(idx, 1);
+  renderCameraViewpointsUi();
+  toast(`Deleted viewpoint "${rem.name}"`, 1500);
+}
+
+function parseUrlBookmarksParam(urlParams, decodedPayload = null) {
+  const rawQ = urlParams.get('bm') || urlParams.get('bookmarks');
+  if (rawQ) {
+    try {
+      const parsed = JSON.parse(rawQ);
+      if (Array.isArray(parsed)) return normalizeBookmarks(parsed);
+    } catch {}
+  }
+  const fromPayload = decodedPayload?.bookmarks || decodedPayload?.bm;
+  if (Array.isArray(fromPayload)) return normalizeBookmarks(fromPayload);
+  return [];
+}
+
+function parseUrlViewpointsParam(urlParams, decodedPayload = null) {
+  const rawQ = urlParams.get('vp') || urlParams.get('viewpoints');
+  if (rawQ) {
+    try {
+      const parsed = JSON.parse(rawQ);
+      if (Array.isArray(parsed)) return normalizeCameraViewpoints(parsed);
+    } catch {}
+  }
+  const fromPayload = decodedPayload?.viewpoints || decodedPayload?.vp;
+  if (Array.isArray(fromPayload)) return normalizeCameraViewpoints(fromPayload);
+  return [];
+}
+
 async function buildShareUrl() {
   const base = `${window.location.origin}${window.location.pathname}`;
   const seedRaw = state.worldSeedRaw && state.worldSeedRaw !== '0' ? state.worldSeedRaw : '';
+  const bms = (state.bookmarks || []).map((b) => ({ gt: b.gt, label: b.label }));
+  const vps = (state.cameraViewpoints || []).map((v) => ({ name: v.name, pos: v.pos, target: v.target }));
   if (state.loadedTemplateId && state.loadedTemplateClean && (state.tlState?.gt | 0) === 0) {
     const qs = new URLSearchParams({ tpl: state.loadedTemplateId, v: state.version });
     if (seedRaw) qs.set('seed', seedRaw);
+    if (bms.length) qs.set('bm', JSON.stringify(bms));
+    if (vps.length) qs.set('vp', JSON.stringify(vps));
     return `${base}?${qs.toString()}`;
   }
   const liveCircuit = {
@@ -7402,8 +8248,13 @@ async function buildShareUrl() {
   if (liveCircuit.entities && !liveCircuit.entities.length) delete liveCircuit.entities;
   const payload = { v: state.version, c: liveCircuit };
   if (seedRaw) payload.seed = seedRaw;
+  if (bms.length) payload.bookmarks = bms;
+  if (vps.length) payload.viewpoints = vps;
   const encoded = await compressCircuitToHash(payload);
-  return seedRaw ? `${base}?seed=${encodeURIComponent(seedRaw)}#c=${encoded}` : `${base}#c=${encoded}`;
+  const qs = new URLSearchParams();
+  if (seedRaw) qs.set('seed', seedRaw);
+  const qStr = qs.toString();
+  return qStr ? `${base}?${qStr}#c=${encoded}` : `${base}#c=${encoded}`;
 }
 
 async function copyShareLink() {
@@ -7550,6 +8401,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
@@ -7565,6 +8417,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
     'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
@@ -7580,6 +8433,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall',
     'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'trial_potion_breeze_golem_lab', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
@@ -8068,15 +8922,23 @@ function wireTopbar() {
   });
   $('exportMenu').addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'open') return;
+    syncWeOffsetInputs();
     const r = $('btnExport').getBoundingClientRect();
     $('exportMenu').style.top = `${r.bottom + 6}px`;
-    $('exportMenu').style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 216))}px`;
+    $('exportMenu').style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 236))}px`;
   });
   for (const btn of $('exportMenu').querySelectorAll('button')) {
     btn.onclick = guard(async () => {
       $('exportMenu').hidePopover();
-      await exportCurrentCircuit(btn.dataset.export);
+      if (btn.dataset.action === 'replace-block') {
+        openBlockSwapModal({ regionOnly: false });
+        return;
+      }
+      if (btn.dataset.export) await exportCurrentCircuit(btn.dataset.export);
     });
+  }
+  for (const id of ['weOffsetX', 'weOffsetY', 'weOffsetZ']) {
+    if ($(id)) $(id).onchange = applyWeOffsetInputs;
   }
 }
 
@@ -8172,9 +9034,29 @@ function wireViewport() {
   if ($('btnRegMirrorX')) $('btnRegMirrorX').onclick = guard(() => regionMirror('x'));
   if ($('btnRegMirrorZ')) $('btnRegMirrorZ').onclick = guard(() => regionMirror('z'));
   if ($('btnRegFill')) $('btnRegFill').onclick = guard(regionFill);
+  if ($('btnRegReplace')) $('btnRegReplace').onclick = () => openBlockSwapModal({ regionOnly: null });
   if ($('btnRegClear')) $('btnRegClear').onclick = guard(regionClear);
   if ($('btnRegCrop')) $('btnRegCrop').onclick = guard(regionCrop);
+  if ($('btnRegExport')) {
+    $('btnRegExport').onclick = guard(async () => {
+      const fmt = $('regExportFmt')?.value || 'litematic';
+      await exportRegionSchematic(fmt, { download: true });
+    });
+  }
   if ($('btnRegClose')) $('btnRegClose').onclick = () => clearRegionSelection();
+  if ($('btnCloseBlockSwap')) $('btnCloseBlockSwap').onclick = () => $('blockSwapModal')?.close();
+  if ($('btnBlockSwapCancel')) $('btnBlockSwapCancel').onclick = () => $('blockSwapModal')?.close();
+  if ($('btnBlockSwapApply')) {
+    $('btnBlockSwapApply').onclick = guard(() => {
+      const dlg = $('blockSwapModal');
+      const fromId = $('blockSwapFrom')?.value || '';
+      const toId = $('blockSwapTo')?.value || '';
+      const preserveProps = !!$('blockSwapPreserveProps')?.checked;
+      const regionOnly = dlg?.dataset.regionOnly === '1';
+      const res = replaceBlocksInCircuit(fromId, toId, { regionOnly, preserveProps });
+      if (res.replaced > 0 && dlg?.open) dlg.close();
+    });
+  }
   if ($('regionActions')) {
     for (const btn of $('regionActions').querySelectorAll('[data-nudge]')) {
       const [dx, dy, dz] = btn.dataset.nudge.split(',').map(Number);
@@ -8386,7 +9268,7 @@ function wireInspector() {
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
     shulker: { label: 'Shell Color', opts: ['default', ...WOOL_COLORS] },
-    wolf: { label: 'Collar Color', opts: ['none', ...WOOL_COLORS] },
+    wolf: { label: 'Wolf Coat', opts: ['pale', 'woods', 'ashen', 'black', 'chestnut', 'rusty', 'snowy', 'spotted', 'striped'] },
     frog: { label: 'Frog Variant', opts: ['temperate', 'warm', 'cold'] },
     fox: { label: 'Fox Variant', opts: ['red', 'snow'] },
     axolotl: { label: 'Axolotl Variant', opts: ['lucy', 'wild', 'gold', 'cyan', 'blue'] },
@@ -8485,7 +9367,7 @@ function wireInspector() {
       if (COLOR_MOBS[et] && $('spawnMetaColor')) {
         const cv = $('spawnMetaColor').value;
         if (cv && cv !== 'none' && cv !== 'default') {
-          if (et === 'sheep' || et === 'shulker' || et === 'wolf') entObj.color = cv;
+          if (et === 'sheep' || et === 'shulker') entObj.color = cv;
           else entObj.variant = cv;
         }
       }
@@ -8578,6 +9460,9 @@ function wireInspector() {
   $('btnVerifySat').onclick = guard(() => runFormalCheck('sat'));
   $('btnVerifyHazards').onclick = guard(() => runFormalCheck('hazards'));
   $('btnVerifyTile').onclick = guard(() => runFormalCheck('tile'));
+  if ($('btnVerifyDelayMatrix')) {
+    $('btnVerifyDelayMatrix').onclick = guard(() => withBusy('btnVerifyDelayMatrix', 'Simulating...', () => runDelayMatrix()));
+  }
   if ($('btnDiffVersions')) $('btnDiffVersions').onclick = guard(() => runVersionDiff());
   if ($('diffScopeGroup')) {
     const scopeBtns = $('diffScopeGroup').querySelectorAll('button');
@@ -8651,6 +9536,24 @@ function wireInspector() {
 }
 
 function wireCamera() {
+  if ($('camPresetStrip')) {
+    for (const btn of $('camPresetStrip').querySelectorAll('[data-campreset]')) {
+      btn.onclick = () => setCameraPreset(btn.dataset.campreset);
+    }
+  }
+  if ($('btnSaveViewpoint')) {
+    $('btnSaveViewpoint').onclick = () => saveCameraViewpoint();
+  }
+  if ($('viewpointNameInput')) {
+    $('viewpointNameInput').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveCameraViewpoint();
+      }
+    };
+  }
+  renderCameraViewpointsUi();
+
   let xrayRaf = 0;
   let lastCutEdited = null;
   const syncXray = () => {
@@ -8844,6 +9747,22 @@ function wireKeyboard() {
           guard(regionPaste)();
           return;
         }
+      }
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !inField && !openDialog) {
+      const altPresetMap = {
+        Digit1: 'ne', Numpad1: 'ne',
+        Digit2: 'nw', Numpad2: 'nw',
+        Digit3: 'sw', Numpad3: 'sw',
+        Digit4: 'se', Numpad4: 'se',
+        Digit5: 'top', Numpad5: 'top',
+        Digit6: 'front', Numpad6: 'front',
+      };
+      const preset = altPresetMap[e.code];
+      if (preset) {
+        e.preventDefault();
+        setCameraPreset(preset);
+        return;
       }
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -9068,6 +9987,14 @@ async function boot() {
       buildOfflineHtmlReport,
       jumpHistoryTo,
       callTimelineTriggerRpc,
+      runDelayMatrix,
+      replaceBlocksInCircuit,
+      exportRegionSchematic,
+      openBlockSwapModal,
+      setCameraPreset,
+      saveCameraViewpoint,
+      jumpCameraViewpoint,
+      buildShareUrl,
     };
     state.renderer.resize();
 
@@ -9156,6 +10083,9 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'auto_melon_moss_campfire_farm',
+      'end_portal_stronghold_trading_hall',
+      'frost_honey_flaming_tripwire_lab',
       'nether_portal_fire_anvil_lab',
       'enchanting_turtle_enderman_lab',
       'slime_fox_guardian_crystal_lab',
@@ -9229,7 +10159,9 @@ async function boot() {
             const p = parseWorldSeedInput(effSeedStr);
             sharedCirc.environment = { ...(sharedCirc.environment || {}), world_seed: p.numSeed };
           }
-          openFresh(sharedCirc, { templateId: null });
+          const urlBookmarks = parseUrlBookmarksParam(urlParams, decoded);
+          const urlViewpoints = parseUrlViewpointsParam(urlParams, decoded);
+          openFresh(sharedCirc, { templateId: null, bookmarks: urlBookmarks, viewpoints: urlViewpoints });
           if (effSeedStr) setWorldSeedInputs(effSeedStr);
           const sel = $('templateSelect');
           sel.querySelector('option[value=""]')?.remove();
@@ -9245,9 +10177,19 @@ async function boot() {
     }
     if (!hydrated) {
       const reqTpl = urlParams.get('tpl');
+      const urlBookmarks = parseUrlBookmarksParam(urlParams, null);
+      const urlViewpoints = parseUrlViewpointsParam(urlParams, null);
       if (reqTpl === '__blank__') {
         $('templateSelect').value = '__blank__';
         $('templateSelect').dispatchEvent(new Event('change'));
+        if (urlBookmarks.length) {
+          state.bookmarks = urlBookmarks;
+          renderBookmarksUi();
+        }
+        if (urlViewpoints.length) {
+          state.cameraViewpoints = urlViewpoints;
+          renderCameraViewpointsUi();
+        }
         if (reqSeed) setWorldSeedInputs(reqSeed);
         hydrated = true;
       } else if (reqTpl && tpls.some((t) => t.name === reqTpl)) {
@@ -9257,7 +10199,7 @@ async function boot() {
           const p = parseWorldSeedInput(reqSeed);
           tplCirc.environment = { ...(tplCirc.environment || {}), world_seed: p.numSeed };
         }
-        openFresh(tplCirc, { templateId: reqTpl });
+        openFresh(tplCirc, { templateId: reqTpl, bookmarks: urlBookmarks, viewpoints: urlViewpoints });
         if (reqSeed) setWorldSeedInputs(reqSeed);
         hydrated = true;
       }
@@ -9980,6 +10922,7 @@ function saveCurrentProject({ saveAsNew = false, explicitName = null } = {}) {
     dims: computeCircuitDimsLabel(live),
     mcVersion: state.version,
     bookmarks: structuredClone(state.bookmarks || []),
+    viewpoints: structuredClone(state.cameraViewpoints || []),
     circuit: { ...live, name },
   };
   if (existingIdx >= 0) projects[existingIdx] = entry;
@@ -10035,7 +10978,7 @@ function renderProjectsList() {
               state.version = p.mcVersion;
               syncVersionUi();
             }
-            openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [] });
+            openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [], viewpoints: p.viewpoints || [] });
             $('projectsModal')?.close();
             toast(`Loaded project "${p.name}"`);
           }),
@@ -10981,6 +11924,11 @@ async function buildOfflineHtmlReport(opts = {}) {
     <table><thead><tr><th>Dir</th><th>Port ID</th><th>Label</th><th>Coord</th><th>State</th></tr></thead><tbody>${portRowsHtml}</tbody></table>
   </section>` : ''}
 
+  ${(state.lastDelayMatrix && state.lastDelayMatrix.rows?.length) ? `<section class="card">
+    <h2>Truth-Table &amp; Propagation-Delay Matrix (${state.lastDelayMatrix.rows.length} Vectors &middot; Worst ${state.lastDelayMatrix.worstSettleGt} GT)</h2>
+    <table><thead><tr>${state.lastDelayMatrix.inputs.map((n) => `<th>${escHtml(n)}</th>`).join('')}${state.lastDelayMatrix.outputs.map((n) => `<th>${escHtml(n)}</th>`).join('')}<th class="num">Settle GT</th><th class="num">Hazards</th></tr></thead><tbody>${state.lastDelayMatrix.rows.map((r) => `<tr>${state.lastDelayMatrix.inputs.map((n) => `<td class="mono">${r.inVals[n] ?? 0}</td>`).join('')}${state.lastDelayMatrix.outputs.map((n) => `<td class="mono">${r.outVals[n] ?? 0}</td>`).join('')}<td class="num">${r.settleGt}</td><td class="num">${r.hazards}</td></tr>`).join('')}</tbody></table>
+  </section>` : ''}
+
   ${(state.bookmarks && state.bookmarks.length) ? `<section class="card">
     <h2>Timeline Tick Bookmarks (${state.bookmarks.length})</h2>
     <table><thead><tr><th class="num">GT</th><th>Label</th></tr></thead><tbody>${state.bookmarks.map((bm) => `<tr><td class="num">GT ${bm.gt}</td><td>${escHtml(bm.label)}</td></tr>`).join('')}</tbody></table>
@@ -11094,7 +12042,31 @@ function buildCommandPaletteCatalog() {
   add('view:panel', 'View', 'Toggle Right Inspector Panel', 'Expand or collapse sidebar', '', () => setPanelVisible(!isSidebarVisible()));
   add('view:hud', 'View', 'Toggle Viewport HUD Visibility', 'Clean full-screen viewport mode', 'H', () => $('appShell').classList.toggle('hud-hidden'));
 
-  // Camera Snap & Lighting Modes
+  // Camera Snap, 4-Corner Iso Presets (Alt+1..6), Saved Viewpoints & Lighting Modes
+  for (const [pId, pName, pKbd] of [
+    ['ne', 'Isometric NE', 'Alt+1'],
+    ['nw', 'Isometric NW', 'Alt+2'],
+    ['sw', 'Isometric SW', 'Alt+3'],
+    ['se', 'Isometric SE', 'Alt+4'],
+    ['top', 'Top (+Y)', 'Alt+5'],
+    ['front', 'Front Elevation', 'Alt+6'],
+  ]) {
+    add(`cam:preset:${pId}`, 'Cam', `Camera Preset: ${pName}`, `4-corner isometric / ortho camera snap`, pKbd, () => setCameraPreset(pId));
+  }
+  add('cam:saveVp', 'Cam', 'Save Current Camera Viewpoint', 'Store named camera angle in project & share URL', '', () => saveCameraViewpoint());
+  for (let vi = 0; vi < (state.cameraViewpoints || []).length; vi++) {
+    const vp = state.cameraViewpoints[vi];
+    add(`cam:vp:${vi}`, 'Cam', `Jump Viewpoint: ${vp.name}`, 'Restore saved 3D camera viewpoint', '', () => jumpCameraViewpoint(vi));
+  }
+  add('verify:delayMatrix', 'Verify', 'Run Propagation Delay Matrix (2^N)', 'Simulate all input vectors and measure settle GT & hazards', '', () => {
+    setPanelVisible(true);
+    const btn = $('tabbtn-ai');
+    if (btn) selectTab(btn);
+    runDelayMatrix();
+  });
+  add('edit:replaceBlock', 'Edit', 'Replace Block in Region / Circuit...', 'Palette block-swap preserving properties (Undo-tracked)', '', () => openBlockSwapModal({ regionOnly: null }));
+  add('exp:regionLitematic', 'Export', 'Export Selected Region (.litematic)', 'Export active 3D region selection to Litematica', '', () => exportRegionSchematic('litematic', { download: true }));
+  add('exp:regionSchem3', 'Export', 'Export Selected Region (.schem v3)', 'Export active 3D region selection to Sponge v3', '', () => exportRegionSchematic('schem3', { download: true }));
   for (const [vId, vName] of [['iso', 'Isometric'], ['top', 'Top (+Y)'], ['bottom', 'Bottom (-Y)'], ['north', 'North (-Z)'], ['south', 'South (+Z)'], ['east', 'East (+X)'], ['west', 'West (-X)']]) {
     add(`cam:${vId}`, 'Cam', `Camera View: ${vName}`, `Snap 3D camera to ${vName}`, '', () => state.renderer?.snapView(vId));
   }

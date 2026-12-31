@@ -5413,8 +5413,133 @@ impl DirectFlat16Program {
         true
     }
 
-    /// Returns `(final_outputs[out_idx][lane], latencies[lane])` (100% bit-exact with `DirectFlat16State`!).
+    /// Ultra-compact 1-output delay-2 DAG evaluator (`n <= 8`, `!dag_has_lamps`, `active_times subset {2,4}`):
+    /// uses 256B stack (`[[u8; 16]; 8]`) and 3-instruction bitmask latency (`count_ones`) instead of 640B + 16-lane loop!
     #[inline]
+    pub fn can_eval_dag_timed_verify_x16_1out(&self, settle_ticks: u64) -> bool {
+        self.n <= 8
+            && self.output_count == 1
+            && !self.dag_has_lamps
+            && self.dag_all_delay2
+            && (self.active_times_mask & !((1u64 << 2) | (1u64 << 4))) == 0
+            && settle_ticks >= 4
+    }
+
+    #[inline]
+    pub fn eval_dag_timed_verify_x16_1out(
+        &self,
+        base_out: &[u8; 16],
+        lanes: usize,
+        in_vals: &[[u8; 16]; 8],
+        exp_val: [u8; 16],
+    ) -> ([u8; 16], u16, u64, u64) {
+        let lane_mask: u16 = if lanes >= 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+        let mut out_val = [[0u8; 16]; 16];
+        for i in 0..self.n {
+            out_val[i] = [base_out[i]; 16];
+        }
+        for ii in 0..self.input_count {
+            let ni = (self.input_nodes[ii] as usize) & 15;
+            let raw = in_vals[ii];
+            out_val[ni] = match self.kind[ni] {
+                BK_LEVER => simd16::select_gt0(raw, 15, 0),
+                BK_CONTAINER => simd16::min_u8_splat(raw, self.delay[ni]),
+                BK_COMPARATOR => simd16::min_u8_splat(raw, 15),
+                _ => simd16::select_gt0(raw, 15, 0),
+            };
+        }
+        let act0 = self.read_output_nolamp_x16(&out_val, 0);
+        let match0 = lane_mask & !simd16::ne_mask(act0, exp_val);
+        let has_t4 = (self.active_times_mask & (1u64 << 4)) != 0;
+
+        let mut due2 = [0u16; 8];
+        let mut des0 = [[0u8; 16]; 8];
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 7;
+            if (self.node_times[v] & (1u64 << 2)) == 0 {
+                continue;
+            }
+            let (d0, diff) = match self.kind[v] {
+                BK_REPEATER => {
+                    let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                    let d = simd16::select_gt0(rear, 15, 0);
+                    (d, simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v]))
+                }
+                BK_COMPARATOR => {
+                    let d = self.compute_comparator_desired_x16(&out_val, v);
+                    (d, simd16::ne_mask(d, out_val[v]))
+                }
+                BK_TORCH => {
+                    let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                    let d = simd16::select_gt0(rear, 0, 15);
+                    (d, !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v])))
+                }
+                _ => (out_val[v], 0),
+            };
+            des0[v] = d0;
+            due2[v] = diff & lane_mask;
+        }
+        let mut updated_w2 = false;
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 7;
+            let dm = due2[v];
+            if dm == 0 {
+                continue;
+            }
+            let des = if !updated_w2 {
+                des0[v]
+            } else {
+                match self.kind[v] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v],
+                }
+            };
+            out_val[v] = simd16::blend_u16(out_val[v], des, dm);
+            updated_w2 = true;
+        }
+        let act2 = self.read_output_nolamp_x16(&out_val, 0);
+        let match2 = lane_mask & !simd16::ne_mask(act2, exp_val);
+        if !has_t4 {
+            let lat2_m = (!match0) & match2;
+            let lat_sum = 2 * (lat2_m.count_ones() as u64);
+            let worst = if lat2_m != 0 { 2 } else { 0 };
+            return (act2, match2, lat_sum, worst);
+        }
+        for idx in 0..self.timed_reactive_n {
+            let v = (self.timed_order[idx] as usize) & 7;
+            if (self.node_times[v] & (1u64 << 4)) == 0 {
+                continue;
+            }
+            out_val[v] = match self.kind[v] {
+                BK_REPEATER => {
+                    let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                    simd16::select_gt0(rear, 15, 0)
+                }
+                BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
+                BK_TORCH => {
+                    let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                    simd16::select_gt0(rear, 0, 15)
+                }
+                _ => out_val[v],
+            };
+        }
+        let act4 = self.read_output_nolamp_x16(&out_val, 0);
+        let match4 = lane_mask & !simd16::ne_mask(act4, exp_val);
+        let lat2_m = (!match0) & match2 & match4;
+        let lat4_m = (!match2) & match4;
+        let lat_sum = 2 * (lat2_m.count_ones() as u64) + 4 * (lat4_m.count_ones() as u64);
+        let worst = if lat4_m != 0 { 4 } else if lat2_m != 0 { 2 } else { 0 };
+        (act4, match4, lat_sum, worst)
+    }
+
     pub fn eval_dag_timed_verify_x16(
         &self,
         base_out: &[u8; 16],
@@ -7091,17 +7216,20 @@ struct Flat16CompileScratch {
     dust_in_src: [[u8; 12]; 32],
     atten: [[u8; 16]; 32],
     prog: DirectFlat16Program,
+    // Wave 16 P1: Collision-free 1-slot content-verified TLS cache (only used when `use_cache == true`, zero overhead on hill-climbing!).
+    cached_valid: bool,
+    cached_ver: MinecraftVersion,
+    cached_check_drc: bool,
+    cached_status: CompileInPlaceStatus,
+    cached_blocks: Vec<(Pos, Block)>,
+    cached_inputs: Vec<Port>,
+    cached_outputs: Vec<Port>,
+    cached_prog: DirectFlat16Program,
 }
 
 impl Default for Flat16CompileScratch {
     fn default() -> Self {
-        Self {
-            grid: [0u32; 1024],
-            touched: Vec::with_capacity(128),
-            raw_entries: Vec::with_capacity(128),
-            dust_in_src: [[0u8; 12]; 32],
-            atten: [[0u8; 16]; 32],
-            prog: DirectFlat16Program {
+        let empty_prog = DirectFlat16Program {
                 n: 0,
                 rules: MinecraftVersion::Java1_21_4.rules(),
                 kind: [0; 16],
@@ -7145,7 +7273,22 @@ impl Default for Flat16CompileScratch {
                 out_port_delay: [0; 8],
                 out_port_is_lamp: [false; 8],
                 max_dag_delay: 0,
-            },
+            };
+        Self {
+            grid: [0u32; 1024],
+            touched: Vec::with_capacity(128),
+            raw_entries: Vec::with_capacity(128),
+            dust_in_src: [[0u8; 12]; 32],
+            atten: [[0u8; 16]; 32],
+            cached_prog: empty_prog.clone(),
+            prog: empty_prog,
+            cached_valid: false,
+            cached_ver: MinecraftVersion::Java1_21_4,
+            cached_check_drc: false,
+            cached_status: CompileInPlaceStatus::Unsupported,
+            cached_blocks: Vec::new(),
+            cached_inputs: Vec::new(),
+            cached_outputs: Vec::new(),
         }
     }
 }
@@ -7230,13 +7373,68 @@ pub fn with_compiled_flat16_lazy_with_drc<R>(
     check_drc: bool,
     f: impl FnOnce(Flat16DrcCompileRef<'_>) -> R,
 ) -> R {
+    with_compiled_flat16_lazy_with_drc_cached(circuit, version, check_drc, false, f)
+}
+
+/// Wave 16 P1: Content-verified 1-slot TLS cache when `use_cache == true` (e.g. repeated `verify_truth_table` calls),
+/// zero overhead when `use_cache == false` (single-use hill-climbing mutations!).
+#[inline]
+pub fn with_compiled_flat16_lazy_with_drc_cached<R>(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    check_drc: bool,
+    use_cache: bool,
+    f: impl FnOnce(Flat16DrcCompileRef<'_>) -> R,
+) -> R {
     FLAT16_COMPILE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
-        let guard = Flat16GridGuard(&mut sc);
-        match compile_direct_flat16_into_scratch(circuit, version, guard.0, check_drc) {
+        if use_cache
+            && sc.cached_valid
+            && circuit.entities.is_empty()
+            && circuit.inventories.is_empty()
+            && version == sc.cached_ver
+            && (!check_drc || sc.cached_check_drc)
+            && circuit.inputs == sc.cached_inputs
+            && circuit.outputs == sc.cached_outputs
+            && circuit.blocks.len() == sc.cached_blocks.len()
+            && circuit
+                .blocks
+                .iter()
+                .zip(sc.cached_blocks.iter())
+                .all(|((p, b), (cp, cb))| p == cp && b == cb)
+        {
+            return match sc.cached_status {
+                CompileInPlaceStatus::DrcInvalid => f(Flat16DrcCompileRef::DrcInvalid),
+                CompileInPlaceStatus::Unsupported => f(Flat16DrcCompileRef::Unsupported),
+                CompileInPlaceStatus::Ok => f(Flat16DrcCompileRef::Ok(&mut sc.cached_prog)),
+            };
+        }
+        let status = {
+            let guard = Flat16GridGuard(&mut sc);
+            compile_direct_flat16_into_scratch(circuit, version, guard.0, check_drc)
+        };
+        if use_cache && circuit.entities.is_empty() && circuit.inventories.is_empty() {
+            sc.cached_ver = version;
+            sc.cached_check_drc = check_drc;
+            sc.cached_status = status;
+            sc.cached_blocks.clear();
+            sc.cached_blocks.extend(circuit.blocks.iter().map(|(&p, b)| (p, b.clone())));
+            sc.cached_inputs.clone_from(&circuit.inputs);
+            sc.cached_outputs.clone_from(&circuit.outputs);
+            if status == CompileInPlaceStatus::Ok {
+                sc.cached_prog = sc.prog.clone();
+            }
+            sc.cached_valid = true;
+            return match status {
+                CompileInPlaceStatus::DrcInvalid => f(Flat16DrcCompileRef::DrcInvalid),
+                CompileInPlaceStatus::Unsupported => f(Flat16DrcCompileRef::Unsupported),
+                CompileInPlaceStatus::Ok => f(Flat16DrcCompileRef::Ok(&mut sc.cached_prog)),
+            };
+        }
+        match status {
             CompileInPlaceStatus::DrcInvalid => f(Flat16DrcCompileRef::DrcInvalid),
             CompileInPlaceStatus::Unsupported => f(Flat16DrcCompileRef::Unsupported),
-            CompileInPlaceStatus::Ok => f(Flat16DrcCompileRef::Ok(&mut guard.0.prog)),
+            CompileInPlaceStatus::Ok => f(Flat16DrcCompileRef::Ok(&mut sc.prog)),
         }
     })
 }

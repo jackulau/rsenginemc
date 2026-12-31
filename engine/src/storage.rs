@@ -1038,6 +1038,7 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
         "porkchop" => Some("cooked_porkchop"),
         "chicken" => Some("cooked_chicken"),
         "mutton" => Some("cooked_mutton"),
+        "rabbit" => Some("cooked_rabbit"),
         "potato" => Some("baked_potato"),
         "cod" => Some("cooked_cod"),
         "salmon" => Some("cooked_salmon"),
@@ -1060,6 +1061,23 @@ pub fn smelt_recipe(item: &str, blast_only: bool, smoker_only: bool) -> Option<&
         "cactus" => Some("green_dye"),
         "wet_sponge" => Some("sponge"),
         "cobbled_deepslate" => Some("deepslate"),
+        _ => None,
+    }
+}
+
+/// Exact vanilla Campfire / Soul Campfire fuel-free 600-GT cooking recipes (9 foods).
+pub fn campfire_cook_recipe(item: &str) -> Option<&'static str> {
+    let clean = normalize_item_cow(item);
+    match clean.as_ref() {
+        "beef" => Some("cooked_beef"),
+        "porkchop" => Some("cooked_porkchop"),
+        "chicken" => Some("cooked_chicken"),
+        "mutton" => Some("cooked_mutton"),
+        "rabbit" => Some("cooked_rabbit"),
+        "cod" => Some("cooked_cod"),
+        "salmon" => Some("cooked_salmon"),
+        "potato" => Some("baked_potato"),
+        "kelp" => Some("dried_kelp"),
         _ => None,
     }
 }
@@ -1154,10 +1172,11 @@ pub fn composter_fill_percent(item: &str) -> Option<u8> {
     let clean = clean.as_ref();
     match clean {
         "wheat_seeds" | "beetroot_seeds" | "melon_seeds" | "pumpkin_seeds" | "kelp" | "dried_kelp"
-        | "short_grass" | "oak_leaves" | "oak_sapling" | "sweet_berries" | "glow_berries" | "moss_carpet" => Some(30),
+        | "short_grass" | "oak_leaves" | "oak_sapling" | "sweet_berries" | "glow_berries" | "moss_carpet"
+        | "pale_moss_carpet" | "pale_hanging_moss" => Some(30),
         "cactus" | "melon_slice" | "vine" | "dried_kelp_block" | "tall_grass" => Some(50),
         "wheat" | "carrot" | "potato" | "beetroot" | "apple" | "melon" | "pumpkin" | "carved_pumpkin"
-        | "moss_block" | "poppy" | "dandelion" | "fern" | "lily_pad" | "nether_wart" | "cocoa_beans"
+        | "moss_block" | "pale_moss_block" | "azalea" | "poppy" | "dandelion" | "fern" | "lily_pad" | "nether_wart" | "cocoa_beans"
         | "shroomlight" | "crimson_fungus" | "warped_fungus" => Some(65),
         "hay_block" | "bread" | "baked_potato" | "cookie" | "flowering_azalea" => Some(85),
         "cake" | "pumpkin_pie" => Some(100),

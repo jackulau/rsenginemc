@@ -898,6 +898,16 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         };
     }
 
+    // 5g. Snow layers (`layers=1..8`): 1=non-collidable, 2..7=collidable partial height, 8=full conductive cube!
+    if clean == "snow" {
+        let layers = props.get("layers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).clamp(1, 8);
+        return match layers {
+            1 => MC_FLAG_TRANSPARENT | MC_FLAG_WATER_BREAK,
+            2..=7 => MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE | MC_FLAG_WATER_BREAK,
+            _ => MC_FLAG_CONDUCTIVE | MC_FLAG_STURDY_TOP | MC_FLAG_COLLIDABLE,
+        };
+    }
+
     // 6. Non-collidable decorative, plants, torches, carpets, crops, and custom redstone components
     if clean.ends_with("_carpet")
         || clean.ends_with("_sapling")
@@ -1964,6 +1974,14 @@ impl Block {
                             _ => Some((0.6875, 0.9375)),
                         };
                     }
+                    "snow" => {
+                        let layers = props.get("layers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).clamp(1, 8);
+                        return if layers <= 1 {
+                            None
+                        } else {
+                            Some((0.0, (layers - 1) as f64 * 0.125))
+                        };
+                    }
                     s if s.ends_with("_bed") => return Some((0.0, 0.5625)),
                     _ => {}
                 }
@@ -2312,7 +2330,7 @@ impl Block {
     /// Authentic vanilla item drop when harvested by a piston or crop break!
     pub fn harvest_item_drop(&self) -> Option<(&'static str, u16)> {
         match self {
-            Block::Custom { id, .. } => match id.as_str() {
+            Block::Custom { id, props, .. } => match id.as_str() {
                 "bamboo" | "bamboo_sapling" => Some(("bamboo", 1)),
                 "sugar_cane" => Some(("sugar_cane", 1)),
                 "melon" => Some(("melon_slice", 4)),
@@ -2334,6 +2352,14 @@ impl Block {
                 "mangrove_propagule" => Some(("mangrove_propagule", 1)),
                 "azalea" => Some(("azalea", 1)),
                 "flowering_azalea" => Some(("flowering_azalea", 1)),
+                "moss_carpet" => Some(("moss_carpet", 1)),
+                "pale_moss_carpet" => Some(("pale_moss_carpet", 1)),
+                "short_grass" | "tall_grass" => Some(("wheat_seeds", 1)),
+                "amethyst_cluster" => Some(("amethyst_shard", 2)),
+                "snow" => {
+                    let layers = props.get("layers").and_then(|s| s.parse::<u16>().ok()).unwrap_or(1).clamp(1, 8);
+                    Some(("snowball", layers))
+                }
                 "dragon_egg" => Some(("dragon_egg", 1)),
                 "scaffolding" => Some(("scaffolding", 1)),
                 _ => None,
@@ -4093,6 +4119,19 @@ pub struct EntityMeta {
     /// Wave 15: Guardian / Elder Guardian 80/60-GT 3D-LOS laser charge counter & locked target entity ID.
     pub guardian_beam_ticks: u8,
     pub guardian_target: Option<u32>,
+    /// Wave 16: Villager Job-Site Workstation claiming, daily restocks (`max 2/day` during `2000..=9000` GT) & trade uses/demand.
+    pub workstation_pos: Option<Pos>,
+    pub restocks_today: u8,
+    pub last_restock_day: u32,
+    pub trade_uses: u8,
+    pub max_trade_uses: u8,
+    pub total_trades: u16,
+    pub trade_demand: i16,
+    /// Wave 16: Equipped boots (`leather_boots` grants powder-snow walkability) & leather armor piece count (freeze immunity).
+    pub boots: Option<String>,
+    pub leather_armor_pieces: u8,
+    /// Wave 16: Flaming Arrow state (ignited passing through Lava/Fire; extinguishes in Water).
+    pub arrow_on_fire: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4560,6 +4599,9 @@ impl Circuit {
             }
             if let Some(p) = nm.creaking_heart_pos {
                 nm.creaking_heart_pos = Some(p.add(dx, dy, dz));
+            }
+            if let Some(p) = nm.workstation_pos {
+                nm.workstation_pos = Some(p.add(dx, dy, dz));
             }
             if let Some(wy) = nm.wind_launch_y {
                 nm.wind_launch_y = Some(wy + dy as f64);

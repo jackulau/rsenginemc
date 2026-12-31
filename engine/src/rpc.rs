@@ -466,7 +466,7 @@ impl RpcState {
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
-                let (helmet, helmet_durability, armor) = tl.sim.equip_mob(eid, item)?;
+                let (helmet, helmet_durability, armor, boots, leather_armor_pieces) = tl.sim.equip_mob(eid, item)?;
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert(
@@ -478,6 +478,101 @@ impl RpcState {
                 );
                 o.insert("helmet_durability", Json::Num(helmet_durability as f64));
                 o.insert("armor", Json::Num(armor as f64));
+                o.insert(
+                    "boots",
+                    match boots {
+                        Some(b) => Json::Str(b),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("leather_armor_pieces", Json::Num(leather_armor_pieces as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_campfire_add_item" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (slot, cooking_slots, smoke_height) = tl.sim.campfire_add_item(pos, item)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("slot", Json::Num(slot as f64));
+                o.insert("cooking_slots", Json::Num(cooking_slots as f64));
+                o.insert("smoke_height", Json::Num(smoke_height as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_extinguish_campfire" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (was_lit, cooking_slots, smoke_height) = tl.sim.extinguish_campfire(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("was_lit", Json::Bool(was_lit));
+                o.insert("cooking_slots", Json::Num(cooking_slots as f64));
+                o.insert("smoke_height", Json::Num(smoke_height as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_insert_ender_eye" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (portal_activated, portal_blocks_created, comparator_signal) = tl.sim.insert_ender_eye(pos)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("portal_activated", Json::Bool(portal_activated));
+                o.insert("portal_blocks_created", Json::Num(portal_blocks_created as f64));
+                o.insert("comparator_signal", Json::Num(comparator_signal as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_break_tripwire" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let with_shears = params.get("with_shears").and_then(Json::as_bool).unwrap_or(false);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (disarmed, hooks_pulsed) = tl.sim.break_tripwire(pos, with_shears)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("disarmed", Json::Bool(disarmed));
+                o.insert("hooks_pulsed", Json::Num(hooks_pulsed as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_villager_trade" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let base_price = params.get("base_price").and_then(Json::as_u64).unwrap_or(32).min(64) as u8;
+                let price_multiplier = params.get("price_multiplier").and_then(Json::as_f64).unwrap_or(0.05) as f32;
+                let execute = params.get("execute").and_then(Json::as_bool).unwrap_or(false);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let res = tl.sim.villager_trade(eid, base_price, price_multiplier, execute)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert(
+                    "profession",
+                    match res.profession {
+                        Some(p) => Json::Str(p),
+                        None => Json::Null,
+                    },
+                );
+                o.insert(
+                    "workstation_pos",
+                    match res.workstation_pos {
+                        Some(wp) => pos_to_json(wp),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("effective_price", Json::Num(res.effective_price as f64));
+                o.insert("cured_count", Json::Num(res.cured_count as f64));
+                o.insert("major_positive", Json::Num(res.major_positive as f64));
+                o.insert("trade_uses", Json::Num(res.trade_uses as f64));
+                o.insert("max_trade_uses", Json::Num(res.max_trade_uses as f64));
+                o.insert("restocks_today", Json::Num(res.restocks_today as f64));
+                o.insert("locked_out", Json::Bool(res.locked_out));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -957,6 +1052,21 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                 "pearl_teleports",
                 Json::Arr(sim.pearl_teleports.iter().copied().map(vec3_to_json).collect()),
             );
+            o.insert(
+                "end_portal_transfers",
+                Json::Arr(
+                    sim.end_portal_transfers
+                        .iter()
+                        .map(|(p, k)| {
+                            let mut eo = Json::obj();
+                            eo.insert("pos", pos_to_json(*p));
+                            eo.insert("entity_kind", Json::Str(k.clone()));
+                            eo
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert("dragon_respawns", Json::Num(sim.dragon_respawns as f64));
             o.insert("loaded_chunks_count", Json::Num(sim.loaded_chunks.len() as f64));
             o.insert("outputs", map_u8_to_json(&sim.read_outputs()));
             o.insert("trace", Json::Arr(trace));
@@ -1521,6 +1631,22 @@ fn timeline_delta_to_json(
     o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
     o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
     o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
+    o.insert("dragon_respawns", Json::Num(tl.sim.dragon_respawns as f64));
+    o.insert(
+        "end_portal_transfers",
+        Json::Arr(
+            tl.sim
+                .end_portal_transfers
+                .iter()
+                .map(|(p, k)| {
+                    let mut eo = Json::obj();
+                    eo.insert("pos", pos_to_json(*p));
+                    eo.insert("entity_kind", Json::Str(k.clone()));
+                    eo
+                })
+                .collect(),
+        ),
+    );
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
     o.insert("delta", Json::Bool(true));
 
@@ -2031,6 +2157,22 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
     o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
     o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
+    o.insert("dragon_respawns", Json::Num(tl.sim.dragon_respawns as f64));
+    o.insert(
+        "end_portal_transfers",
+        Json::Arr(
+            tl.sim
+                .end_portal_transfers
+                .iter()
+                .map(|(p, k)| {
+                    let mut eo = Json::obj();
+                    eo.insert("pos", pos_to_json(*p));
+                    eo.insert("entity_kind", Json::Str(k.clone()));
+                    eo
+                })
+                .collect(),
+        ),
+    );
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
 
     let mut blocks = Vec::with_capacity(tl.sim.blocks.len());

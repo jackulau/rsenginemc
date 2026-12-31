@@ -97,6 +97,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("nether_portal_fire_anvil_lab", "Flicker-Ready 4x5 Nether Portal Cascade, Soul Fire & Piglin Immunity, Falling Anvil Chipping/Helmet/Stalagmite Impale, 900-GT Drowned & Falling Scaffolding Lab"),
         ("enchanting_turtle_enderman_lab", "Piston-Adjustable Level-30 Enchanting Library (15-Bookshelf LOS), Sand/Dawn Turtle Egg Hatchery & Zombie Stomper, Enderman +-32 Dodge & Splash-Water Lab"),
         ("slime_fox_guardian_crystal_lab", "Fox Sweet-Berry Harvester, Wolf Skeleton-Flee, Iron Golem Repair & 1.0 KB-Res, Guardian Laser & Elder Guardian Mining Fatigue, Slime/Magma Split, End Crystal Beam & Horizontal Basalt Lab"),
+        ("auto_melon_moss_campfire_farm", "Observer+Piston Melon Harvester (Stem Fruiting & Detach), 7x5x7 Moss Block Bonemeal & Water-Flush Converter, Signal-Fire Hay-Bale Campfire Kitchen & Bamboo/Nether-Wart Growth Lab"),
+        ("end_portal_stronghold_trading_hall", "Stronghold 12-Frame End Portal (Comparator 0->15 & Entity Transfer), Cured Villager Trading Hall (1.19 Stack vs 1.21 Cap & Work-Hours Restock) & 4-Crystal End Exit Portal Dragon Respawn Ritual"),
+        ("frost_honey_flaming_tripwire_lab", "Powder Snow Leather-Boots vs Freeze Trap, Light-12 Snow Layer Melt (Java vs Bedrock), Honey Wall-Slide & Red Bed 0.66x Bounce, Flaming Arrow Lava/Fire Ignition & Tripwire Shears Disarm Lab"),
     ]
 }
 
@@ -193,6 +196,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "nether_portal_fire_anvil_lab" => Ok(build_nether_portal_fire_anvil_lab()),
         "enchanting_turtle_enderman_lab" => Ok(build_enchanting_turtle_enderman_lab()),
         "slime_fox_guardian_crystal_lab" => Ok(build_slime_fox_guardian_crystal_lab()),
+        "auto_melon_moss_campfire_farm" => Ok(build_auto_melon_moss_campfire_farm()),
+        "end_portal_stronghold_trading_hall" => Ok(build_end_portal_stronghold_trading_hall()),
+        "frost_honey_flaming_tripwire_lab" => Ok(build_frost_honey_flaming_tripwire_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -7002,5 +7008,463 @@ pub fn build_slime_fox_guardian_crystal_lab() -> Circuit {
     c.add_input("FIRE_CRYSTAL", Pos::new(15, 3, 4), PortKind::Digital);
     c.add_output("BERRY_HARVESTED", Pos::new(1, 1, 1), PortKind::Analog);
     c.add_output("SKELE_FLED", Pos::new(5, 1, 5), PortKind::Digital);
+    c
+}
+
+/// Template #92: Automatic Observer+Piston Melon Harvester (Stem Fruiting & Detach),
+/// 7x5x7 Moss Block Bonemeal & Water-Flush Converter, Signal-Fire Hay-Bale Campfire Kitchen & Bamboo/Nether-Wart Growth Lab!
+pub fn build_auto_melon_moss_campfire_farm() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("auto_melon_moss_campfire_farm");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 4096,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 5 {
+                Block::Solid { material: Material::OakPlanks }
+            } else if x <= 10 {
+                Block::custom("deepslate_bricks", BTreeMap::new())
+            } else {
+                Block::Solid { material: Material::Cobblestone }
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=1..=5): Automatic Observer+Piston Melon Harvester & Collection ===
+    c.set(Pos::new(1, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(1, 1, 2), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(2, 1, 2), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 2), Inventory::new(5));
+    c.set(Pos::new(3, 1, 2), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(3, 1, 2), Inventory::new(5));
+
+    // Grounded Oak Planks housing for HopperMinecart (y=2) and Farm Deck (y=3)
+    for y in 2..=3 {
+        c.set(Pos::new(1, y, 2), Block::Solid { material: Material::OakPlanks });
+    }
+    for y in 1..=3 {
+        c.set(Pos::new(4, y, 2), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(2, y, 1), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(3, y, 1), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(1, y, 3), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(3, y, 3), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(2, y, 4), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(2, y, 0), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(3, y, 0), Block::Solid { material: Material::OakPlanks });
+    }
+    // Support under water cell (2,3,3)
+    for y in 1..=2 {
+        c.set(Pos::new(2, y, 3), Block::Solid { material: Material::OakPlanks });
+    }
+    c.set(Pos::new(2, 2, 2), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(3, 2, 2), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+    c.add_entity([3.5, 2.0625, 2.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+        axis: RailAxis::EastWest,
+        variant: MinecartKind::Hopper,
+        inventory: Some(Inventory::new(5)),
+        fuse: None,
+    });
+    let mut farm_p = BTreeMap::new();
+    farm_p.insert("moisture".into(), "7".into());
+    c.set(Pos::new(2, 3, 2), Block::custom("farmland", farm_p));
+    c.set(Pos::new(3, 3, 2), Block::Solid { material: Material::GrassBlock });
+    c.set(Pos::new(2, 3, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+
+    // Mature Melon Stem (age=7) at (2,4,2) — only (3,4,2) is open soil, so fruit ALWAYS spawns at (3,4,2)!
+    let mut stem_p = BTreeMap::new();
+    stem_p.insert("age".into(), "7".into());
+    c.set(Pos::new(2, 4, 2), Block::custom("melon_stem", stem_p));
+    c.set(Pos::new(2, 4, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(2, 4, 0), Block::Solid { material: Material::SmoothStone });
+    c.set(Pos::new(3, 4, 0), Block::dust());
+    c.set(Pos::new(3, 4, 1), Block::Piston { facing: Dir::South, sticky: false, extended: false });
+    for &(gx, gz) in &[(1, 2), (2, 3), (3, 3), (4, 2)] {
+        c.set(Pos::new(gx, 4, gz), Block::Glass);
+    }
+
+    // Bonus random-tick crop strip on z=6 (Bamboo Sapling, Nether Wart, Glow Lichen)
+    c.set(Pos::new(2, 1, 6), Block::Solid { material: Material::GrassBlock });
+    c.set(Pos::new(2, 2, 6), Block::custom("bamboo_sapling", BTreeMap::new()));
+    c.set(Pos::new(4, 1, 6), Block::Solid { material: Material::SoulSand });
+    let mut nw_p = BTreeMap::new();
+    nw_p.insert("age".into(), "0".into());
+    c.set(Pos::new(4, 2, 6), Block::custom("nether_wart", nw_p));
+    c.set(Pos::new(5, 1, 6), Block::Solid { material: Material::Stone });
+    let mut gl_p = BTreeMap::new();
+    gl_p.insert("down".into(), "true".into());
+    c.set(Pos::new(5, 2, 6), Block::custom("glow_lichen", gl_p));
+
+    // === Zone 2 (x=6..=10): 7x5x7 Moss Block Bonemeal & Water-Flush Converter ===
+    for x in 6..=10 {
+        for z in 1..=4 {
+            if x == 8 && z == 3 {
+                c.set(Pos::new(8, 1, 3), Block::Dispenser { facing: Dir::Up, payload: DispenserPayload::Items, items: 16, triggered: false });
+                let mut bm_inv = Inventory::new(9);
+                bm_inv.set_slot(0, Some(ItemStack::new("bone_meal", 16)));
+                c.set_inventory(Pos::new(8, 1, 3), bm_inv);
+            } else if x == 8 && z == 4 {
+                c.set(Pos::new(8, 1, 4), Block::Solid { material: Material::Stone });
+            } else if x == 10 && z == 2 {
+                c.set(Pos::new(10, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+                c.set_inventory(Pos::new(10, 1, 2), Inventory::new(27));
+            } else {
+                c.set(Pos::new(x, 1, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+            }
+            if x == 8 && z == 3 {
+                c.set(Pos::new(8, 2, 3), Block::custom("moss_block", BTreeMap::new()));
+            } else if x == 10 && z == 2 {
+                c.set(Pos::new(10, 2, 2), Block::Hopper { facing: Dir::Down, items: 0, cooldown: 0, locked: false });
+                c.set_inventory(Pos::new(10, 2, 2), Inventory::new(5));
+            } else {
+                c.set(Pos::new(x, 2, z), Block::Solid { material: Material::Stone });
+            }
+        }
+    }
+    c.set(Pos::new(8, 1, 5), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(8, 1, 6), Block::Lever { attached: Dir::Down, powered: false });
+    // Water-flush Dispenser on West edge of moss platform
+    c.set(Pos::new(6, 3, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::WaterBucket, items: 1, triggered: false });
+    let mut wb_inv = Inventory::new(9);
+    wb_inv.set_slot(0, Some(ItemStack::with_max_stack("water_bucket", 1, 1)));
+    c.set_inventory(Pos::new(6, 3, 2), wb_inv);
+    c.set(Pos::new(6, 4, 2), Block::Lever { attached: Dir::Down, powered: false });
+
+    // === Zone 3 (x=11..=15): Signal-Fire Hay-Bale Campfire Kitchen ===
+    c.set(Pos::new(12, 1, 2), Block::Solid { material: Material::HayBlock });
+    let mut sig_cf = BTreeMap::new();
+    sig_cf.insert("lit".into(), "true".into());
+    sig_cf.insert("signal_fire".into(), "true".into());
+    sig_cf.insert("facing".into(), "south".into());
+    c.set(Pos::new(12, 2, 2), Block::custom("campfire", sig_cf));
+    c.set(Pos::new(12, 1, 1), Block::Solid { material: Material::Cobblestone });
+    c.set(Pos::new(12, 2, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(12, 1, 0), Block::Solid { material: Material::Cobblestone });
+    c.set(Pos::new(12, 2, 0), Block::CopperBulb { lit: false, powered: false });
+
+    // Cooking Campfire over Hopper -> Barrel -> Comparator
+    c.set(Pos::new(14, 1, 2), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(14, 1, 2), Inventory::new(5));
+    c.set(Pos::new(15, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(15, 1, 2), Inventory::new(27));
+    c.set(Pos::new(15, 1, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 0 });
+    let mut cook_cf = BTreeMap::new();
+    cook_cf.insert("lit".into(), "true".into());
+    cook_cf.insert("signal_fire".into(), "false".into());
+    cook_cf.insert("facing".into(), "south".into());
+    c.set(Pos::new(14, 2, 2), Block::custom("campfire", cook_cf));
+
+    // Soul Campfire display bay on z=5
+    c.set(Pos::new(12, 1, 5), Block::Solid { material: Material::SoulSand });
+    let mut soul_cf = BTreeMap::new();
+    soul_cf.insert("lit".into(), "true".into());
+    soul_cf.insert("signal_fire".into(), "false".into());
+    soul_cf.insert("facing".into(), "north".into());
+    c.set(Pos::new(12, 2, 5), Block::custom("soul_campfire", soul_cf));
+
+    c.add_input("BONEMEAL_MOSS", Pos::new(8, 1, 6), PortKind::Digital);
+    c.add_input("FLUSH_MOSS", Pos::new(6, 4, 2), PortKind::Digital);
+    c.add_output("MELON_HARVESTED", Pos::new(1, 1, 1), PortKind::Analog);
+    c.add_output("CAMPFIRE_TOGGLED", Pos::new(12, 2, 0), PortKind::Digital);
+    c.add_output("FOOD_COOKED", Pos::new(15, 1, 1), PortKind::Analog);
+    c
+}
+
+/// Template #93: Stronghold 12-Frame End Portal (Comparator 0->15 & Entity Transfer),
+/// Cured Villager Trading Hall (1.19 Stack vs 1.21 Cap & Work-Hours Restock) & 4-Crystal End Exit Portal Dragon Respawn Ritual!
+pub fn build_end_portal_stronghold_trading_hall() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("end_portal_stronghold_trading_hall");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 3000, // Overworld work hours (2000..=9000) for Villager restocking!
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 5 {
+                Block::custom("stone_bricks", BTreeMap::new())
+            } else if x <= 9 {
+                Block::Solid { material: Material::OakPlanks }
+            } else {
+                Block::custom("end_stone", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=1..=5): Stronghold 12-Frame End Portal Room ===
+    for x in 1..=5 {
+        for z in 1..=5 {
+            if (2..=4).contains(&x) && (2..=4).contains(&z) {
+                c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+            } else {
+                c.set(Pos::new(x, 1, z), Block::custom("stone_bricks", BTreeMap::new()));
+            }
+        }
+    }
+    let place_frame = |c: &mut Circuit, x: i32, z: i32, facing: &str, eye: bool| {
+        let mut p = BTreeMap::new();
+        p.insert("facing".into(), facing.into());
+        p.insert("eye".into(), if eye { "true" } else { "false" }.into());
+        c.set(Pos::new(x, 2, z), Block::custom("end_portal_frame", p));
+    };
+    for x in 2..=4 {
+        place_frame(&mut c, x, 1, "south", true);
+        place_frame(&mut c, x, 5, "north", x != 3); // (3,2,5) is the 12th open slot!
+    }
+    for z in 2..=4 {
+        place_frame(&mut c, 1, z, "east", true);
+        place_frame(&mut c, 5, z, "west", true);
+    }
+    // Comparator reading open frame (3,2,5) -> 0 before Eye, 15 after Eye!
+    c.set(Pos::new(3, 1, 6), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(3, 1, 7), Block::custom("stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(3, 2, 6), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(3, 2, 7), Block::dust());
+
+    // Grounded Dropper launching items into the 3x3 End Portal interior
+    for y in 1..=2 {
+        c.set(Pos::new(3, y, 0), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(4, y, 0), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(3, 3, 0), Block::Dropper { facing: Dir::South, items: 4, triggered: false });
+    let mut dr_inv = Inventory::new(9);
+    dr_inv.set_slot(0, Some(ItemStack::new("ender_pearl", 4)));
+    c.set_inventory(Pos::new(3, 3, 0), dr_inv);
+    c.set(Pos::new(4, 3, 0), Block::Lever { attached: Dir::Down, powered: false });
+
+    // === Zone 2 (x=6..=9): Cured Villager Trading Hall & Work-Hours Restock Bay ===
+    let mut lec_p = BTreeMap::new();
+    lec_p.insert("facing".into(), "south".into());
+    lec_p.insert("has_book".into(), "true".into());
+    c.set(Pos::new(7, 1, 2), Block::custom("lectern", lec_p));
+    for y in 1..=2 {
+        c.set(Pos::new(6, y, 3), Block::Glass);
+        c.set(Pos::new(8, y, 3), Block::Glass);
+        c.set(Pos::new(7, y, 4), Block::Solid { material: Material::OakPlanks });
+    }
+    let v1_id = c.add_entity([7.5, 1.05, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut v1_meta = EntityMeta::default();
+    v1_meta.cured_count = 3;
+    v1_meta.max_trade_uses = 4;
+    c.set_entity_meta(v1_id, v1_meta);
+
+    // Sculk Sensor listening for workstation restock vibration -> RESTOCK_PULSE
+    c.set(Pos::new(7, 1, 1), Block::SculkSensor { calibrated: false, power: 0, cooldown: 0, facing: Dir::North, frequency: 0 });
+    c.set(Pos::new(7, 1, 0), Block::CopperBulb { lit: false, powered: false });
+
+    // Second trading booth: Blast Furnace -> Armorer
+    let mut bf_p = BTreeMap::new();
+    bf_p.insert("facing".into(), "north".into());
+    bf_p.insert("lit".into(), "false".into());
+    c.set(Pos::new(8, 1, 6), Block::custom("blast_furnace", bf_p));
+    for y in 1..=2 {
+        c.set(Pos::new(7, y, 5), Block::Glass);
+        c.set(Pos::new(9, y, 5), Block::Glass);
+        c.set(Pos::new(8, y, 4), Block::Solid { material: Material::OakPlanks });
+    }
+    c.add_entity([8.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=10..=15): End Exit Portal 4-Crystal Dragon Respawn Ritual ===
+    for &(bx, bz) in &[
+        (15, 4), (11, 4), (13, 2), (13, 6),
+        (14, 3), (14, 5), (12, 3), (12, 5),
+        (13, 4),
+    ] {
+        c.set(Pos::new(bx, 1, bz), Block::Solid { material: Material::Bedrock });
+    }
+    c.set(Pos::new(13, 2, 4), Block::Solid { material: Material::Bedrock });
+    c.set(Pos::new(13, 3, 4), Block::Solid { material: Material::Bedrock });
+    c.set(Pos::new(13, 4, 4), Block::custom("dragon_egg", BTreeMap::new()));
+    for &[cx, cz] in &[[15.5, 4.5], [11.5, 4.5], [13.5, 2.5], [13.5, 6.5]] {
+        c.add_entity([cx, 2.0, cz], [0.0, 0.0, 0.0], EntityKind::EndCrystal { show_bottom: true, beam_target: None });
+    }
+
+    c.add_input("DROP_INTO_PORTAL", Pos::new(4, 3, 0), PortKind::Digital);
+    c.add_output("FRAME_SIGNAL", Pos::new(3, 2, 7), PortKind::Analog);
+    c.add_output("RESTOCK_PULSE", Pos::new(7, 1, 0), PortKind::Digital);
+    c
+}
+
+/// Template #94: Powder Snow Leather-Boots vs Freeze Trap, Light-12 Snow Layer Melt (Java vs Bedrock),
+/// Honey Wall-Slide & Red Bed 0.66x Bounce, Flaming Arrow Lava/Fire Ignition & Tripwire Shears Disarm Lab!
+pub fn build_frost_honey_flaming_tripwire_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("frost_honey_flaming_tripwire_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 4096,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 5 {
+                Block::Solid { material: Material::PackedIce }
+            } else if x <= 10 {
+                Block::Solid { material: Material::SmoothStone }
+            } else {
+                Block::custom("deepslate_tiles", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=1..=5): Powder Snow Freeze vs Leather Boots + Light-12 Snow Layer Melt ===
+    // Stall A: Bare-footed Zombie sinks into powder_snow and freezes
+    c.set(Pos::new(2, 1, 2), Block::custom("powder_snow", BTreeMap::new()));
+    for &(gx, gz) in &[(1, 2), (3, 2), (2, 1), (2, 3), (5, 2), (4, 1), (4, 3)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    let bare_z = c.add_entity([2.5, 1.5, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut bare_m = EntityMeta::default();
+    bare_m.helmet = Some("carved_pumpkin".into());
+    bare_m.helmet_durability = u16::MAX;
+    c.set_entity_meta(bare_z, bare_m);
+
+    // Stall B: Leather-Boots Zombie stands solidly on top of powder_snow with 0 freeze_ticks!
+    c.set(Pos::new(4, 1, 2), Block::custom("powder_snow", BTreeMap::new()));
+    let boot_z = c.add_entity([4.5, 2.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut boot_m = EntityMeta::default();
+    boot_m.helmet = Some("carved_pumpkin".into());
+    boot_m.helmet_durability = u16::MAX;
+    boot_m.boots = Some("leather_boots".into());
+    boot_m.leather_armor_pieces = 1;
+    boot_m.armor = 1.0;
+    c.set_entity_meta(boot_z, boot_m);
+
+    // Snow Layer Melt Bay (z=5): Redstone Lamp (light 15 -> 14 >= 12) melts snow[layers=4]
+    c.set(Pos::new(1, 1, 5), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(2, 1, 5), Block::Lamp { lit: false });
+    let mut snow_p = BTreeMap::new();
+    snow_p.insert("layers".into(), "4".into());
+    c.set(Pos::new(3, 1, 5), Block::custom("snow", snow_p));
+    c.set(Pos::new(4, 1, 5), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(5, 1, 5), Block::CopperBulb { lit: false, powered: false });
+
+    // === Zone 2 (x=6..=10): Honey Block Wall-Slide & Red Bed 0.66x Bounce ===
+    for y in 1..=5 {
+        c.set(Pos::new(7, y, 2), Block::Honey);
+        c.set(Pos::new(6, y, 1), Block::Glass);
+        c.set(Pos::new(6, y, 3), Block::Glass);
+    }
+    c.add_entity([6.5, 5.2, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Pig, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    let mut bed_head = BTreeMap::new();
+    bed_head.insert("part".into(), "head".into());
+    bed_head.insert("facing".into(), "south".into());
+    c.set(Pos::new(9, 1, 2), Block::custom("red_bed", bed_head));
+    let mut bed_foot = BTreeMap::new();
+    bed_foot.insert("part".into(), "foot".into());
+    bed_foot.insert("facing".into(), "south".into());
+    c.set(Pos::new(9, 1, 3), Block::custom("red_bed", bed_foot));
+    for y in 1..=5 {
+        c.set(Pos::new(8, y, 2), Block::Glass);
+        c.set(Pos::new(10, y, 2), Block::Glass);
+        c.set(Pos::new(9, y, 1), Block::Glass);
+    }
+    c.add_entity([9.5, 6.2, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Pig, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Flaming Arrow (Lava->TNT & Fire->Campfire) + Tripwire Disarm Bay ===
+    // Bay A (z=2): Dispenser -> Lava curtain -> Oak Sign -> TNT
+    c.set(Pos::new(11, 1, 2), Block::custom("deepslate_tiles", BTreeMap::new()));
+    c.set(Pos::new(11, 2, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut a1_inv = Inventory::new(9);
+    a1_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(11, 2, 2), a1_inv);
+    c.set(Pos::new(11, 3, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(12, 1, 2), Block::Obsidian);
+    c.set(Pos::new(12, 2, 2), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    c.set(Pos::new(12, 1, 1), Block::Obsidian);
+    c.set(Pos::new(12, 2, 1), Block::Obsidian);
+    c.set(Pos::new(12, 1, 3), Block::Obsidian);
+    c.set(Pos::new(12, 2, 3), Block::Glass);
+    c.set(Pos::new(13, 1, 2), Block::Obsidian);
+    c.set(Pos::new(13, 2, 2), Block::custom("oak_sign", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 2), Block::Obsidian);
+    c.set(Pos::new(15, 2, 2), Block::Tnt);
+
+    // Bay B (z=4): Dispenser -> Fire on Netherrack -> Unlit Campfire (15,2,4) -> Observer(North) (15,2,5) -> CAMPFIRE_LIT (15,2,6)
+    c.set(Pos::new(11, 1, 4), Block::custom("deepslate_tiles", BTreeMap::new()));
+    c.set(Pos::new(11, 2, 4), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut a2_inv = Inventory::new(9);
+    a2_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(11, 2, 4), a2_inv);
+    c.set(Pos::new(11, 3, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(12, 1, 4), Block::custom("netherrack", BTreeMap::new()));
+    c.set(Pos::new(12, 2, 4), Block::custom("fire", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 4), Block::custom("deepslate_tiles", BTreeMap::new()));
+    let mut unlit_cf = BTreeMap::new();
+    unlit_cf.insert("lit".into(), "false".into());
+    unlit_cf.insert("signal_fire".into(), "false".into());
+    unlit_cf.insert("facing".into(), "south".into());
+    c.set(Pos::new(15, 2, 4), Block::custom("campfire", unlit_cf));
+    c.set(Pos::new(15, 1, 5), Block::custom("deepslate_tiles", BTreeMap::new()));
+    c.set(Pos::new(15, 2, 5), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(15, 1, 6), Block::custom("deepslate_tiles", BTreeMap::new()));
+    c.set(Pos::new(15, 2, 6), Block::CopperBulb { lit: false, powered: false });
+
+    // Bay C (z=7): Tripwire Hook Disarm (with_shears) vs 10-GT Break-Pulse
+    c.set(Pos::new(11, 1, 7), Block::custom("deepslate_tiles", BTreeMap::new()));
+    c.set(Pos::new(15, 1, 7), Block::custom("deepslate_tiles", BTreeMap::new()));
+    let mut hk_e = BTreeMap::new();
+    hk_e.insert("facing".into(), "east".into());
+    hk_e.insert("attached".into(), "true".into());
+    hk_e.insert("powered".into(), "false".into());
+    c.set(Pos::new(12, 1, 7), Block::custom("tripwire_hook", hk_e));
+    c.set(Pos::new(13, 1, 7), Block::Tripwire { triggered: false });
+    let mut hk_w = BTreeMap::new();
+    hk_w.insert("facing".into(), "west".into());
+    hk_w.insert("attached".into(), "true".into());
+    hk_w.insert("powered".into(), "false".into());
+    c.set(Pos::new(14, 1, 7), Block::custom("tripwire_hook", hk_w));
+    c.set(Pos::new(11, 2, 7), Block::CopperBulb { lit: false, powered: false });
+
+    c.add_input("MELT_SNOW", Pos::new(1, 1, 5), PortKind::Digital);
+    c.add_input("FIRE_TNT_ARROW", Pos::new(11, 3, 2), PortKind::Digital);
+    c.add_input("FIRE_CAMPFIRE_ARROW", Pos::new(11, 3, 4), PortKind::Digital);
+    c.add_output("SNOW_MELTED", Pos::new(5, 1, 5), PortKind::Digital);
+    c.add_output("CAMPFIRE_LIT", Pos::new(15, 2, 6), PortKind::Digital);
+    c.add_output("TRIPWIRE_TRIPPED", Pos::new(11, 2, 7), PortKind::Digital);
     c
 }

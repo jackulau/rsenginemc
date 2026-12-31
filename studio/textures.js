@@ -428,6 +428,66 @@ const VILLAGER_BIOME_STYLES = {
   taiga:   { base: [118, 60, 44],  trim: '#8c8a86', accent: '#543228' },
 };
 
+const VILLAGER_LEVEL_BADGE_HEX = {
+  stone: '#9ca3af',
+  iron: '#e2e8f0',
+  gold: '#facc15',
+  emerald: '#10b981',
+  diamond: '#38bdf8',
+};
+
+const WOLF_COAT_STYLES = {
+  pale:     { fur: [202, 198, 194], mane: [176, 172, 168], snout: '#d6d2cc' },
+  woods:    { fur: [148, 108, 72],  mane: [116, 82, 54],   snout: '#c4986c' },
+  ashen:    { fur: [144, 152, 162], mane: [112, 120, 130], snout: '#b8c0ca' },
+  black:    { fur: [44, 44, 52],    mane: [30, 30, 38],    snout: '#52525b' },
+  chestnut: { fur: [126, 76, 48],   mane: [94, 54, 34],    snout: '#9a6242' },
+  rusty:    { fur: [176, 98, 52],   mane: [144, 72, 36],   snout: '#d48a54' },
+  snowy:    { fur: [232, 238, 244], mane: [208, 218, 228], snout: '#f1f5f9' },
+  spotted:  { fur: [188, 152, 106], mane: [132, 92, 56],   snout: '#d4b484' },
+  striped:  { fur: [174, 134, 78],  mane: [124, 88, 46],   snout: '#cfa468' },
+};
+
+const AXOLOTL_COAT_STYLES = {
+  lucy: { body: [242, 174, 202], belly: '#fce7f3', stripe: '#ec4899', mouth: '#be185d' },
+  wild: { body: [132, 98, 72],   belly: '#c4a484', stripe: '#6b4c32', mouth: '#4a321e' },
+  gold: { body: [246, 206, 82],  belly: '#fef3c7', stripe: '#d97706', mouth: '#b45309' },
+  cyan: { body: [192, 230, 238], belly: '#ecfeff', stripe: '#38bdf8', mouth: '#0284c7' },
+  blue: { body: [96, 108, 206],  belly: '#c7d2fe', stripe: '#ea580c', mouth: '#4338ca' },
+};
+
+function drawEndPortalVoidFrame(ctx, frameIdx = 0, dw = 16, dh = 16) {
+  ctx.clearRect(0, 0, dw, dh);
+  ctx.fillStyle = '#040d12';
+  ctx.fillRect(0, 0, dw, dh);
+  const f = (frameIdx | 0);
+  // Subtle swirling teal-indigo void nebula bands
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const h = hash2d((x + f) & 15, (y + (f >> 1)) & 15, 911);
+      if (h > 0.78) {
+        ctx.fillStyle = h > 0.90 ? '#0c2330' : '#071822';
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+  // Twinkling cyan / violet / emerald / gold End stars
+  const stars = [
+    [2, 3, '#22d3ee', 0], [11, 2, '#a855f7', 2], [6, 7, '#34d399', 4],
+    [13, 9, '#facc15', 1], [4, 12, '#38bdf8', 3], [9, 14, '#c084fc', 5],
+    [14, 5, '#67e8f9', 6], [1, 9, '#e879f9', 7], [8, 4, '#5eead4', 2],
+    [12, 13, '#fde047', 4],
+  ];
+  for (let i = 0; i < stars.length; i++) {
+    const [sx0, sy0, col, ph] = stars[i];
+    const sx = (sx0 + ((f + ph) >> 2)) % dw;
+    const sy = (sy0 + ((f + ph) >> 3)) % dh;
+    const twinkle = ((f + ph) % 6) < 4;
+    ctx.fillStyle = twinkle ? col : '#0f3848';
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+}
+
 const COPPER_GOLEM_STAGE_STYLES = {
   unaffected: { base: [202, 112, 68],  seam: '#7c3c22', patina: '#56a890', patinaCount: 1, hi: '#e28f5e', eyeBg: '#134e4a', eye: '#34d399', eyeHi: '#a7f3d0', nose: '#9a4e2c' },
   exposed:    { base: [162, 126, 102], seam: '#6a4432', patina: '#669e84', patinaCount: 2, hi: '#c89a7c', eyeBg: '#134e4a', eye: '#34d399', eyeHi: '#a7f3d0', nose: '#845842' },
@@ -491,33 +551,48 @@ function drawTextureToCanvas(kind, ctx) {
     px(ctx, 3, 12, '#c842e8', 1, 1);
     return false;
   }
-  if (kind.startsWith('mob_villager_prof_')) {
-    const prof = kind.slice('mob_villager_prof_'.length);
+  if (kind.startsWith('mob_villager_prof_') || kind.startsWith('mob_zombie_villager_prof_')) {
+    const isZomb = kind.startsWith('mob_zombie_villager_prof_');
+    const rest = kind.slice(isZomb ? 'mob_zombie_villager_prof_'.length : 'mob_villager_prof_'.length);
+    const lvlM = /^(.*)_lvl_(stone|iron|gold|emerald|diamond)$/.exec(rest);
+    const prof = lvlM ? lvlM[1] : rest;
+    const lvl = lvlM ? lvlM[2] : '';
     const st = VILLAGER_PROF_STYLES[prof] || VILLAGER_PROF_STYLES.farmer;
-    fillGrain(ctx, st.base, 9, hashStr(kind));
+    const baseRgb = isZomb ? [Math.max(40, st.base[0] - 26), Math.min(220, st.base[1] + 18), Math.max(30, st.base[2] - 12)] : st.base;
+    fillGrain(ctx, baseRgb, 9, hashStr(kind));
     // Profession apron / vest / sash
     px(ctx, 2, 1, st.apron, 12, 13);
     px(ctx, 4, 0, st.accent, 8, 2);
     px(ctx, 0, 9, st.belt, 16, 2);
-    px(ctx, 6, 9, st.buckle, 4, 2);
+    px(ctx, 6, 9, lvl ? (VILLAGER_LEVEL_BADGE_HEX[lvl] || st.buckle) : st.buckle, 4, 2);
     if (prof === 'librarian' || prof === 'cleric' || prof === 'butcher') {
       px(ctx, 7, 2, st.accent, 2, 7);
     } else if (prof === 'cartographer' || prof === 'fletcher' || prof === 'fisherman') {
       for (let i = 0; i < 8; i++) px(ctx, 2 + i, 1 + i, st.accent, 2, 1);
     }
+    if (isZomb) {
+      px(ctx, 2, 5, '#567844', 3, 3);
+      px(ctx, 11, 11, '#567844', 3, 3);
+    }
     return false;
   }
-  if (kind.startsWith('mob_villager_biome_') || kind.startsWith('mob_villager_legs_')) {
-    const isLegs = kind.startsWith('mob_villager_legs_');
-    const biome = kind.slice(isLegs ? 'mob_villager_legs_'.length : 'mob_villager_biome_'.length);
+  if (
+    kind.startsWith('mob_villager_biome_') || kind.startsWith('mob_villager_legs_') ||
+    kind.startsWith('mob_zombie_villager_biome_') || kind.startsWith('mob_zombie_villager_legs_')
+  ) {
+    const isZomb = kind.startsWith('mob_zombie_villager_');
+    const isLegs = kind.includes('_legs_');
+    const biome = kind.replace(/^mob_(?:zombie_)?villager_(?:biome|legs)_/, '');
     const st = VILLAGER_BIOME_STYLES[biome] || VILLAGER_BIOME_STYLES.plains;
-    fillGrain(ctx, st.base, 9, hashStr(kind));
+    const baseRgb = isZomb ? [Math.max(40, st.base[0] - 24), Math.min(220, st.base[1] + 16), Math.max(30, st.base[2] - 10)] : st.base;
+    fillGrain(ctx, baseRgb, 9, hashStr(kind));
     px(ctx, 0, 12, st.trim, 16, 2);
     if (!isLegs) {
       px(ctx, 0, 10, st.trim, 16, 2);
       px(ctx, 6, 10, st.accent, 4, 2);
       px(ctx, 3, 2, st.accent, 10, 2);
     }
+    if (isZomb) px(ctx, 3, 4, '#567844', 3, 3);
     return false;
   }
   if (kind === 'mob_villager_hat_straw') {
@@ -548,6 +623,127 @@ function drawTextureToCanvas(kind, ctx) {
     fillGrain(ctx, [82, 88, 96], 9, 705);
     px(ctx, 2, 6, '#1e2228', 12, 4);
     px(ctx, 0, 0, '#aeb6c2', 16, 2);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_desert') {
+    fillGrain(ctx, [232, 216, 178], 8, 706, 4);
+    px(ctx, 0, 11, '#28a09c', 16, 3);
+    px(ctx, 6, 10, '#eab308', 4, 3);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_swamp') {
+    fillGrain(ctx, [72, 118, 46], 12, 707);
+    px(ctx, 2, 2, '#528a34', 12, 12);
+    px(ctx, 7, 0, '#3a6624', 2, 16);
+    px(ctx, 0, 7, '#3a6624', 16, 2);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_butcher') {
+    fillGrain(ctx, [178, 34, 34], 8, 708);
+    px(ctx, 0, 11, '#f1f5f9', 16, 2);
+    px(ctx, 6, 5, '#fca5a5', 4, 4);
+    return false;
+  }
+  if (kind === 'mob_villager_hat_fletcher') {
+    fillGrain(ctx, [122, 92, 54], 10, 709);
+    px(ctx, 0, 12, '#6b4c28', 16, 3);
+    px(ctx, 11, 2, '#e2e8f0', 2, 8);
+    px(ctx, 12, 1, '#dc2626', 2, 3);
+    return false;
+  }
+  if (kind === 'end_portal_void') {
+    drawEndPortalVoidFrame(ctx, 0, 16, 16);
+    return false;
+  }
+  if (kind === 'end_crystal_glass') {
+    ctx.clearRect(0, 0, 16, 16);
+    px(ctx, 0, 0, 'rgba(248, 224, 255, 0.88)', 16, 2);
+    px(ctx, 0, 14, 'rgba(248, 224, 255, 0.88)', 16, 2);
+    px(ctx, 0, 2, 'rgba(244, 180, 248, 0.84)', 2, 12);
+    px(ctx, 14, 2, 'rgba(244, 180, 248, 0.84)', 2, 12);
+    px(ctx, 2, 2, 'rgba(217, 70, 239, 0.16)', 12, 12);
+    px(ctx, 2, 2, 'rgba(255, 255, 255, 0.72)', 3, 1);
+    return true;
+  }
+  if (kind === 'end_crystal_core') {
+    fillGrain(ctx, [186, 34, 198], 18, 712);
+    px(ctx, 0, 0, '#701a75', 16, 1); px(ctx, 0, 15, '#701a75', 16, 1);
+    px(ctx, 0, 0, '#701a75', 1, 16); px(ctx, 15, 0, '#701a75', 1, 16);
+    px(ctx, 4, 4, '#f0abfc', 8, 8);
+    px(ctx, 6, 6, '#ffffff', 4, 4);
+    return false;
+  }
+  if (kind === 'mob_slime_outer') {
+    ctx.clearRect(0, 0, 16, 16);
+    px(ctx, 0, 0, 'rgba(128, 206, 94, 0.62)', 16, 16);
+    px(ctx, 1, 1, 'rgba(156, 226, 120, 0.56)', 14, 14);
+    px(ctx, 2, 2, 'rgba(196, 248, 164, 0.42)', 4, 3);
+    return true;
+  }
+  if (kind === 'mob_slime_inner') {
+    fillGrain(ctx, [98, 184, 72], 12, 714);
+    px(ctx, 2, 2, '#78c858', 5, 4);
+    return false;
+  }
+  if (/^(?:attached_)?(melon|pumpkin)_stem(?:_age(\d))?$/.test(kind)) {
+    const sm = /^(attached_)?(melon|pumpkin)_stem(?:_age(\d))?$/.exec(kind);
+    const isAtt = !!sm[1];
+    const age = sm[3] !== undefined ? Math.max(0, Math.min(7, Number(sm[3]))) : (isAtt ? 7 : 5);
+    const tr = Math.min(255, age * 32);
+    const tg = Math.max(0, 255 - age * 8);
+    const tb = Math.min(255, age * 4);
+    const colMain = `rgb(${tr},${tg},${tb})`;
+    const colDark = `rgb(${Math.round(tr * 0.72)},${Math.round(tg * 0.72)},${Math.round(tb * 0.72)})`;
+    ctx.clearRect(0, 0, 16, 16);
+    if (isAtt) {
+      px(ctx, 7, 7, colMain, 2, 9);
+      px(ctx, 7, 6, colMain, 9, 2);
+      px(ctx, 5, 10, colDark, 2, 2);
+      px(ctx, 9, 4, colDark, 3, 2);
+    } else {
+      const h = (age + 1) * 2;
+      px(ctx, 7, 16 - h, colMain, 2, h);
+      if (age >= 2) { px(ctx, 4, 16 - Math.floor(h * 0.65), colDark, 3, 2); px(ctx, 9, 16 - Math.floor(h * 0.45), colDark, 3, 2); }
+      if (age >= 5) { px(ctx, 5, 16 - Math.floor(h * 0.9), colMain, 6, 2); }
+    }
+    return true;
+  }
+  const wolfDynM = /^mob_wolf(?:_(woods|ashen|black|chestnut|rusty|snowy|spotted|striped))?(?:_(tame|angry))?_(face|fur|mane)$/.exec(kind);
+  if (wolfDynM) {
+    const [, vName, mood, part] = wolfDynM;
+    const st = WOLF_COAT_STYLES[vName || 'pale'] || WOLF_COAT_STYLES.pale;
+    if (part === 'mane') {
+      fillGrain(ctx, st.mane, 12, hashStr(kind));
+      px(ctx, 0, 12, st.snout, 16, 4);
+      return false;
+    }
+    fillGrain(ctx, st.fur, 10, hashStr(kind));
+    if (vName === 'spotted') {
+      px(ctx, 2, 3, '#4a321e', 4, 3); px(ctx, 10, 9, '#4a321e', 4, 4);
+    } else if (vName === 'striped') {
+      px(ctx, 0, 4, '#5c3c1e', 16, 2); px(ctx, 0, 10, '#5c3c1e', 16, 2);
+    }
+    if (part === 'face') {
+      const eyeBg = mood === 'angry' ? '#ef4444' : '#f8fafc';
+      const pupil = mood === 'angry' ? '#7f1d1d' : '#18181b';
+      px(ctx, 2, 5, eyeBg, 3, 2); px(ctx, 3, 5, pupil, 2, 2);
+      px(ctx, 11, 5, eyeBg, 3, 2); px(ctx, 11, 5, pupil, 2, 2);
+      px(ctx, 5, 9, st.snout, 6, 5); px(ctx, 6, 10, '#27272a', 4, 2);
+    }
+    return false;
+  }
+  const axoDynM = /^mob_axolotl_(lucy|wild|gold|cyan|blue)_(face|body)$/.exec(kind);
+  if (axoDynM) {
+    const [, vName, part] = axoDynM;
+    const st = AXOLOTL_COAT_STYLES[vName] || AXOLOTL_COAT_STYLES.lucy;
+    fillGrain(ctx, st.body, 8, hashStr(kind));
+    if (part === 'body') {
+      px(ctx, 0, 11, st.belly, 16, 5);
+      px(ctx, 5, 2, st.stripe, 6, 2);
+    } else {
+      px(ctx, 3, 6, '#1e1b2e', 2, 2); px(ctx, 11, 6, '#1e1b2e', 2, 2);
+      px(ctx, 5, 10, st.mouth, 6, 1);
+    }
     return false;
   }
   if (kind.startsWith('mob_copper_golem_') && (kind.endsWith('_body') || kind.endsWith('_face'))) {
@@ -4813,6 +5009,10 @@ const OFFICIAL_TEX_SPEC = {
   mob_silverfish_body: { path: 'entity/silverfish', crop: [3, 3, 3, 2], sheet: [64, 32] },
   mob_blaze_face: { path: 'entity/blaze', crop: [8, 8, 8, 8], sheet: [64, 32] },
   mob_blaze_head: { path: 'entity/blaze', crop: [0, 8, 8, 8], sheet: [64, 32] },
+  mob_slime_outer: { path: 'entity/slime/slime', crop: [8, 8, 8, 8], sheet: [64, 32], transparent: true },
+  mob_slime_inner: { path: 'entity/slime/slime', crop: [6, 22, 6, 6], sheet: [64, 32] },
+  end_crystal_glass: { path: 'entity/end_crystal/end_crystal', crop: [8, 8, 8, 8], sheet: [64, 32], transparent: true },
+  end_crystal_core: { path: 'entity/end_crystal/end_crystal', crop: [40, 8, 8, 8], sheet: [64, 32] },
   mob_slime_face: {
     path: 'entity/slime/slime',
     sheet: [64, 32],
@@ -5008,9 +5208,37 @@ function resolveOfficialSpec(kind) {
     kind === 'lectern_book_cover' || kind === 'lectern_book_page' ||
     kind === 'exposed_lightning_rod' || kind === 'waxed_exposed_lightning_rod' ||
     kind === 'weathered_lightning_rod' || kind === 'waxed_weathered_lightning_rod' ||
-    kind === 'oxidized_lightning_rod' || kind === 'waxed_oxidized_lightning_rod'
+    kind === 'oxidized_lightning_rod' || kind === 'waxed_oxidized_lightning_rod' ||
+    kind === 'end_portal_void'
   ) {
     return null; // Keep crisp dedicated procedural textures (zero network 404s)
+  }
+  const stemM = /^(attached_)?(melon|pumpkin)_stem(?:_age(\d))?$/.exec(kind);
+  if (stemM) {
+    const isAtt = !!stemM[1];
+    const plant = stemM[2];
+    const age = stemM[3] !== undefined ? Math.max(0, Math.min(7, Number(stemM[3]))) : (isAtt ? 7 : 5);
+    return {
+      path: `block/${isAtt ? 'attached_' : ''}${plant}_stem`,
+      tint: [Math.min(255, age * 32), Math.max(0, 255 - age * 8), Math.min(255, age * 4)],
+      transparent: true,
+    };
+  }
+  const wolfSpecM = /^mob_wolf(?:_(woods|ashen|black|chestnut|rusty|snowy|spotted|striped))?(?:_(tame|angry))?_(face|fur|mane)$/.exec(kind);
+  if (wolfSpecM) {
+    const [, vName, mood, part] = wolfSpecM;
+    const path = `entity/wolf/wolf${vName ? `_${vName}` : ''}${mood ? `_${mood}` : ''}`;
+    const crop = part === 'face' ? [4, 4, 6, 6] : (part === 'mane' ? [28, 7, 8, 6] : [24, 20, 6, 9]);
+    return { path, crop, sheet: [64, 32] };
+  }
+  const axoSpecM = /^mob_axolotl_(lucy|wild|gold|cyan|blue)_(face|body)$/.exec(kind);
+  if (axoSpecM) {
+    const [, vName, part] = axoSpecM;
+    return {
+      path: `entity/axolotl/axolotl_${vName}`,
+      crop: part === 'face' ? [5, 6, 8, 5] : [10, 11, 8, 10],
+      sheet: [64, 64],
+    };
   }
   if (kind.startsWith('chiseled_bookshelf_slots_')) {
     const bits = kind.slice('chiseled_bookshelf_slots_'.length);
@@ -5076,22 +5304,40 @@ function resolveOfficialSpec(kind) {
       }
     }
   }
-  if (kind.startsWith('mob_villager_prof_')) {
-    const prof = kind.slice('mob_villager_prof_'.length);
+  if (kind.startsWith('mob_villager_prof_') || kind.startsWith('mob_zombie_villager_prof_')) {
+    const isZomb = kind.startsWith('mob_zombie_villager_prof_');
+    const rest = kind.slice(isZomb ? 'mob_zombie_villager_prof_'.length : 'mob_villager_prof_'.length);
+    const lvlM = /^(.*)_lvl_(stone|iron|gold|emerald|diamond)$/.exec(rest);
+    const prof = lvlM ? lvlM[1] : rest;
+    const lvl = lvlM ? lvlM[2] : '';
+    const baseDir = isZomb ? 'entity/zombie_villager' : 'entity/villager';
+    const baseTex = isZomb ? 'entity/zombie_villager/zombie_villager' : 'entity/villager/villager';
     if (prof in VILLAGER_PROF_STYLES) {
-      return { path: 'entity/villager/villager', overlay: `entity/villager/profession/${prof}`, crop: [22, 26, 8, 12], sheet: [64, 64] };
+      return {
+        path: baseTex,
+        overlay: `${baseDir}/profession/${prof}`,
+        ...(lvl ? { overlay2: `${baseDir}/profession_level/${lvl}` } : {}),
+        crop: [22, 26, 8, 12],
+        sheet: [64, 64],
+      };
     }
   }
-  if (kind.startsWith('mob_villager_biome_')) {
-    const biome = kind.slice('mob_villager_biome_'.length);
+  if (kind.startsWith('mob_villager_biome_') || kind.startsWith('mob_zombie_villager_biome_')) {
+    const isZomb = kind.startsWith('mob_zombie_villager_biome_');
+    const biome = kind.slice(isZomb ? 'mob_zombie_villager_biome_'.length : 'mob_villager_biome_'.length);
+    const baseDir = isZomb ? 'entity/zombie_villager' : 'entity/villager';
+    const baseTex = isZomb ? 'entity/zombie_villager/zombie_villager' : 'entity/villager/villager';
     if (biome in VILLAGER_BIOME_STYLES) {
-      return { path: 'entity/villager/villager', overlay: `entity/villager/type/${biome}`, crop: [22, 26, 8, 12], sheet: [64, 64] };
+      return { path: baseTex, overlay: `${baseDir}/type/${biome}`, crop: [22, 26, 8, 12], sheet: [64, 64] };
     }
   }
-  if (kind.startsWith('mob_villager_legs_')) {
-    const biome = kind.slice('mob_villager_legs_'.length);
+  if (kind.startsWith('mob_villager_legs_') || kind.startsWith('mob_zombie_villager_legs_')) {
+    const isZomb = kind.startsWith('mob_zombie_villager_legs_');
+    const biome = kind.slice(isZomb ? 'mob_zombie_villager_legs_'.length : 'mob_villager_legs_'.length);
+    const baseDir = isZomb ? 'entity/zombie_villager' : 'entity/villager';
+    const baseTex = isZomb ? 'entity/zombie_villager/zombie_villager' : 'entity/villager/villager';
     if (biome in VILLAGER_BIOME_STYLES) {
-      return { path: 'entity/villager/villager', overlay: `entity/villager/type/${biome}`, crop: [4, 26, 4, 12], sheet: [64, 64] };
+      return { path: baseTex, overlay: `${baseDir}/type/${biome}`, crop: [4, 26, 4, 12], sheet: [64, 64] };
     }
   }
   if (kind.startsWith('mob_villager_hat_')) {
@@ -5231,7 +5477,7 @@ function drawProceduralFit(kind, ctx) {
   return trans;
 }
 
-function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
+function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null, overlayImg2 = null) {
   const sw = img.naturalWidth || img.width || 16;
   const sh = img.naturalHeight || img.height || 16;
   const dw = ctx.canvas.width || 16;
@@ -5335,6 +5581,27 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null) {
         d[i + 2] = (d[i + 2] * tb) >> 8;
       }
       tctx.putImageData(id, 0, 0);
+    }
+    ctx.drawImage(_overlayScratchCanvas, 0, 0);
+  }
+  if (overlayImg2) {
+    const tctx = getOverlayScratchCtx(dw, dh);
+    const ow = overlayImg2.naturalWidth || overlayImg2.width || 16;
+    const oh = overlayImg2.naturalHeight || overlayImg2.height || 16;
+    if (spec.crop) {
+      const [cx, cy, cw, ch] = spec.crop;
+      const isEntity = (spec.overlay2 && spec.overlay2.startsWith('entity/')) || (spec.path && spec.path.startsWith('entity/'));
+      const [baseW, baseH] = spec.sheet || (isEntity ? [64, 64] : [16, 16]);
+      tctx.drawImage(
+        overlayImg2,
+        (cx * ow) / baseW,
+        (cy * (isEntity ? oh : Math.min(oh, ow))) / baseH,
+        (cw * ow) / baseW,
+        (ch * (isEntity ? oh : Math.min(oh, ow))) / baseH,
+        0, 0, dw, dh,
+      );
+    } else {
+      tctx.drawImage(overlayImg2, 0, 0, ow, oh > ow ? ow : oh, 0, 0, dw, dh);
     }
     ctx.drawImage(_overlayScratchCanvas, 0, 0);
   }
@@ -5442,24 +5709,37 @@ function applyOfficialTextureIfAvailable(kind, ctx, tex = null, onAsyncApplied =
   const urls = getOfficialUrls(spec.path);
   if (!urls || !urls.length) return false;
   const overlayUrls = spec.overlay ? getOfficialUrls(spec.overlay) : null;
+  const overlay2Urls = spec.overlay2 ? getOfficialUrls(spec.overlay2) : null;
 
-  const paintBoth = (mainImg, ovImg, isAsync) => {
-    drawOfficialImageToCanvas(ctx, mainImg, spec, ovImg || null);
+  const paintAll = (mainImg, ovImg, ovImg2, isAsync) => {
+    drawOfficialImageToCanvas(ctx, mainImg, spec, ovImg || null, ovImg2 || null);
     if (tex) tex.needsUpdate = true;
     if (isAsync && onAsyncApplied) onAsyncApplied(kind);
   };
 
-  const mainImg = fetchImageCached(urls, (loadedMain) => {
+  const resolveOverlaysAndPaint = (mainImg, isAsync) => {
+    let curOv1 = null;
+    let curOv2 = null;
     if (overlayUrls) {
-      const ov = fetchImageCached(overlayUrls, (loadedOv) => paintBoth(loadedMain, loadedOv, true));
-      paintBoth(loadedMain, ov, true);
-    } else {
-      paintBoth(loadedMain, null, true);
+      curOv1 = fetchImageCached(overlayUrls, (loadedOv1) => {
+        curOv1 = loadedOv1;
+        paintAll(mainImg, curOv1, curOv2, true);
+      });
     }
+    if (overlay2Urls) {
+      curOv2 = fetchImageCached(overlay2Urls, (loadedOv2) => {
+        curOv2 = loadedOv2;
+        paintAll(mainImg, curOv1, curOv2, true);
+      });
+    }
+    paintAll(mainImg, curOv1, curOv2, isAsync);
+  };
+
+  const mainImg = fetchImageCached(urls, (loadedMain) => {
+    resolveOverlaysAndPaint(loadedMain, true);
   });
   if (mainImg) {
-    const ovImg = overlayUrls ? fetchImageCached(overlayUrls, (loadedOv) => paintBoth(mainImg, loadedOv, true)) : null;
-    paintBoth(mainImg, ovImg, false);
+    resolveOverlaysAndPaint(mainImg, false);
     return true;
   }
   return false;
@@ -5709,13 +5989,18 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
   function animateStripTile(kind, frameIdx) {
     const entry = cache.get(kind);
     if (!entry?.canvas || !entry?.ctx) return false;
-    const spec = resolveOfficialSpec(kind);
-    const urls = spec ? getOfficialUrls(spec.path) : null;
-    const img = urls?.length ? mcAssetState.imageCache.get(urls[0]) : null;
     const dw = entry.canvas.width || 16;
     const dh = entry.canvas.height || 16;
     const ctx = entry.ctx;
     ctx.imageSmoothingEnabled = false;
+    if (kind === 'end_portal_void') {
+      drawEndPortalVoidFrame(ctx, frameIdx, dw, dh);
+      entry.tex.needsUpdate = true;
+      return true;
+    }
+    const spec = resolveOfficialSpec(kind);
+    const urls = spec ? getOfficialUrls(spec.path) : null;
+    const img = urls?.length ? mcAssetState.imageCache.get(urls[0]) : null;
     if (img && img !== 'loading' && img !== 'failed') {
       const sw = img.naturalWidth || img.width || 16;
       const sh = img.naturalHeight || img.height || 16;
@@ -5724,6 +6009,19 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
         const fy = (((frameIdx | 0) % frames) + frames) % frames * sw;
         ctx.clearRect(0, 0, dw, dh);
         ctx.drawImage(img, 0, fy, sw, sw, 0, 0, dw, dh);
+        if (spec?.tint || spec?.alpha !== undefined) {
+          const id = ctx.getImageData(0, 0, dw, dh);
+          const d = id.data;
+          const [tr, tg, tb] = spec.tint || [255, 255, 255];
+          const alphaMul = spec.alpha !== undefined ? spec.alpha : 1;
+          for (let i = 0; i < d.length; i += 4) {
+            d[i] = (d[i] * tr) >> 8;
+            d[i + 1] = (d[i + 1] * tg) >> 8;
+            d[i + 2] = (d[i + 2] * tb) >> 8;
+            d[i + 3] = Math.round(d[i + 3] * alphaMul);
+          }
+          ctx.putImageData(id, 0, 0);
+        }
         entry.tex.needsUpdate = true;
         return true;
       }

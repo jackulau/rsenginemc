@@ -186,6 +186,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
                 tnt_explosion_drop_decay: true, // Pre-1.14 Java: TNT explosions decayed drops by 1/power!
+                villager_cure_discount_stacks: false,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_5 => VersionRules {
@@ -243,6 +244,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
                 tnt_explosion_drop_decay: true,
+                villager_cure_discount_stacks: false,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_8 => VersionRules {
@@ -300,6 +302,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
                 tnt_explosion_drop_decay: true,
+                villager_cure_discount_stacks: false,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_11 => VersionRules {
@@ -357,6 +360,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
                 tnt_explosion_drop_decay: true,
+                villager_cure_discount_stacks: false,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_13 => VersionRules {
@@ -414,6 +418,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 0,
                 zero_tick_crop_growth: true,
                 tnt_explosion_drop_decay: true, // Java 1.13 pre-1.14 TNT drop decay!
+                villager_cure_discount_stacks: true,
                 min_world_y: 0,
             },
             MinecraftVersion::Java1_16 => VersionRules {
@@ -471,6 +476,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 128, // Java 1.17+ (1.16–1.17 bucket): 128-block radius!
                 zero_tick_crop_growth: false, // Patched in Java 1.16 (20w12a)!
                 tnt_explosion_drop_decay: false, // Java 1.14+: TNT drops 100% of destroyed blocks!
+                villager_cure_discount_stacks: true, // Pre-1.20.2 MC-181190: up to 5 stacked curing discounts!
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
             MinecraftVersion::Java1_18 => VersionRules {
@@ -528,6 +534,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 128,
                 zero_tick_crop_growth: false,
                 tnt_explosion_drop_decay: false,
+                villager_cure_discount_stacks: true, // Pre-1.20.2 (1.18–1.20.1) MC-181190: stacked curing discounts!
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
             MinecraftVersion::Java1_21
@@ -588,6 +595,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 128,
                 zero_tick_crop_growth: false,
                 tnt_explosion_drop_decay: false,
+                villager_cure_discount_stacks: false, // Java 1.20.2+ (MC-181190 fix): curing discount capped at 1 cure!
                 min_world_y: -64,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
@@ -645,6 +653,7 @@ impl MinecraftVersion {
                 lightning_rod_radius: 64,        // Bedrock 64-block lightning rod redirection vs Java 128-block!
                 zero_tick_crop_growth: false,
                 tnt_explosion_drop_decay: false, // Bedrock 1.21+: TNT drops 100% of destroyed blocks!
+                villager_cure_discount_stacks: false,
                 min_world_y: -64,
             },
         }
@@ -751,6 +760,8 @@ pub struct VersionRules {
     pub zero_tick_crop_growth: bool,
     /// Pre-1.14 Java TNT explosion drop decay (`1 / power`); FALSE in Java 1.14+ (`Java1_16+`) & Bedrock 1.21+ (100% block drops!).
     pub tnt_explosion_drop_decay: bool,
+    /// Pre-1.20.2 Java (`MC-181190`): Villager zombie-curing gossip discounts stack up to 5×; FALSE in Java 1.20.2+ (`Java1_21+`) & Bedrock (capped at 1 cure).
+    pub villager_cure_discount_stacks: bool,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).
     pub min_world_y: i32,
 }

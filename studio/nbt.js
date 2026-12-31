@@ -1339,6 +1339,15 @@ function buildBlockEntityPayload(blk, inv) {
     return { teId: 'minecraft:command_block', fields };
   }
 
+  if (!inv && be && Array.isArray(be.Items) && be.Items.length) {
+    const slots = be.Items.map((it, idx) => ({
+      slot: it.Slot ?? it.slot ?? idx,
+      item: String(it.id || it.item || 'stone').replace(/^minecraft:/, ''),
+      count: Number(it.Count ?? it.count ?? 1),
+    }));
+    fields.Items = tList(TAG_COMPOUND, buildItemsNbtList(slots));
+    return { teId: be.id || teId, fields };
+  }
   if (!inv) return null;
   const items = buildItemsNbtList(inv.slots);
   fields.Items = tList(TAG_COMPOUND, items);
@@ -2233,16 +2242,58 @@ export async function parseSchem(rawBytes, fallbackName = 'imported') {
     const ent = extractEntityFromNbt(re, 0, 0, 0);
     if (ent) entities.push(ent);
   }
+  const pendingBlockTicks = [];
+  for (const pt of bsec.BlockTicks || []) {
+    if (!pt || typeof pt !== 'object') continue;
+    const p = Array.isArray(pt.Pos) ? pt.Pos : [pt.x || 0, pt.y || 0, pt.z || 0];
+    const entry = {
+      pos: [Number(p[0] || 0), Number(p[1] || 0), Number(p[2] || 0)],
+      block: stripNs(String(pt.Id || pt.Block || pt.i || 'stone')),
+      time: Number(pt.Ticks ?? pt.Time ?? pt.t ?? 0),
+      priority: Number(pt.Priority ?? pt.p ?? 0),
+    };
+    if (pt.SubTick !== undefined) entry.sub_tick = Number(pt.SubTick);
+    pendingBlockTicks.push(entry);
+  }
+  const pendingFluidTicks = [];
+  for (const ft of bsec.FluidTicks || []) {
+    if (!ft || typeof ft !== 'object') continue;
+    const p = Array.isArray(ft.Pos) ? ft.Pos : [ft.x || 0, ft.y || 0, ft.z || 0];
+    const entry = {
+      pos: [Number(p[0] || 0), Number(p[1] || 0), Number(p[2] || 0)],
+      fluid: stripNs(String(ft.Id || ft.Fluid || ft.Block || ft.i || 'water')),
+      time: Number(ft.Ticks ?? ft.Time ?? ft.t ?? 0),
+      priority: Number(ft.Priority ?? ft.p ?? 0),
+    };
+    if (ft.SubTick !== undefined) entry.sub_tick = Number(ft.SubTick);
+    pendingFluidTicks.push(entry);
+  }
   const blocks = Array.from(blockMap.values());
   const { inputs, outputs } = autoDetectPorts(blocks);
   const out = { name: String(root.Metadata?.Name || fallbackName), blocks, inputs, outputs };
   if (inventories.length) out.inventories = inventories;
   if (entities.length) out.entities = entities;
+  if (pendingBlockTicks.length) out.pending_block_ticks = pendingBlockTicks;
+  if (pendingFluidTicks.length) out.pending_fluid_ticks = pendingFluidTicks;
+  if (Array.isArray(root.Offset) && root.Offset.length >= 3) {
+    const off = [Math.trunc(Number(root.Offset[0]) || 0), Math.trunc(Number(root.Offset[1]) || 0), Math.trunc(Number(root.Offset[2]) || 0)];
+    if (off[0] !== 0 || off[1] !== 0 || off[2] !== 0) out.we_offset = off;
+  }
   return out;
 }
 
-export async function exportSchemBytes(circuit, { version = 2 } = {}) {
-  if (version === 3) return await exportSchemV3Bytes(circuit);
+function resolveSchemOffset(circuit, weOffset, fallback) {
+  if (Array.isArray(weOffset) && weOffset.length >= 3) {
+    return [Math.trunc(Number(weOffset[0]) || 0), Math.trunc(Number(weOffset[1]) || 0), Math.trunc(Number(weOffset[2]) || 0)];
+  }
+  if (Array.isArray(circuit?.we_offset) && circuit.we_offset.length >= 3) {
+    return [Math.trunc(Number(circuit.we_offset[0]) || 0), Math.trunc(Number(circuit.we_offset[1]) || 0), Math.trunc(Number(circuit.we_offset[2]) || 0)];
+  }
+  return fallback;
+}
+
+export async function exportSchemBytes(circuit, { version = 2, weOffset = null } = {}) {
+  if (version === 3) return await exportSchemV3Bytes(circuit, { weOffset });
   const blocks = circuit.blocks || [];
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
@@ -2288,13 +2339,14 @@ export async function exportSchemBytes(circuit, { version = 2 } = {}) {
     }
   }
 
+  const schemOffset = resolveSchemOffset(circuit, weOffset, [minX, minY, minZ]);
   const root = {
     Version: tInt(2),
     DataVersion: tInt(4189),
     Width: tShort(width),
     Height: tShort(height),
     Length: tShort(length),
-    Offset: tIntArr([minX, minY, minZ]),
+    Offset: tIntArr(schemOffset),
     PaletteMax: tInt(palCount),
     Palette: pal,
     BlockData: tByteArr(new Uint8Array(blockData)),
@@ -2311,8 +2363,8 @@ export async function exportSchemBytes(circuit, { version = 2 } = {}) {
   return await gzipBytes(w.finish());
 }
 
-/** Export official Sponge Schematic v3 (.schem) with nested Blocks compound + BlockEntities.Data + Entities.Data. */
-export async function exportSchemV3Bytes(circuit) {
+/** Export official Sponge Schematic v3 (.schem) with nested Blocks compound + BlockEntities.Data + Entities.Data + BlockTicks/FluidTicks. */
+export async function exportSchemV3Bytes(circuit, { weOffset = null } = {}) {
   const blocks = circuit.blocks || [];
   let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
   if (blocks.length) {
@@ -2358,6 +2410,44 @@ export async function exportSchemV3Bytes(circuit) {
     }
   }
 
+  const blockTicks = [];
+  const seenBt = new Set();
+  for (const pt of circuit.pending_block_ticks || []) {
+    if (!pt || !Array.isArray(pt.pos) || pt.pos.length < 3) continue;
+    const rx = Math.trunc(Number(pt.pos[0]) || 0) - minX;
+    const ry = Math.trunc(Number(pt.pos[1]) || 0) - minY;
+    const rz = Math.trunc(Number(pt.pos[2]) || 0) - minZ;
+    let blkId = String(pt.block || pt.id || 'stone').trim();
+    if (!blkId.includes(':')) blkId = `minecraft:${blkId}`;
+    const tVal = Math.trunc(Number(pt.time ?? pt.delay ?? 1) || 0);
+    const pVal = Math.trunc(Number(pt.priority ?? 0) || 0);
+    const dkey = `${rx},${ry},${rz}|${tVal}|${pVal}|${blkId}`;
+    if (seenBt.has(dkey)) continue;
+    seenBt.add(dkey);
+    const entry = { Pos: tIntArr([rx, ry, rz]), Id: tStr(blkId), Ticks: tInt(tVal), Priority: tInt(pVal) };
+    if (pt.sub_tick !== undefined) entry.SubTick = tInt(Math.trunc(Number(pt.sub_tick) || 0));
+    blockTicks.push(entry);
+  }
+  const fluidTicks = [];
+  const seenFt = new Set();
+  for (const ft of circuit.pending_fluid_ticks || []) {
+    if (!ft || !Array.isArray(ft.pos) || ft.pos.length < 3) continue;
+    const rx = Math.trunc(Number(ft.pos[0]) || 0) - minX;
+    const ry = Math.trunc(Number(ft.pos[1]) || 0) - minY;
+    const rz = Math.trunc(Number(ft.pos[2]) || 0) - minZ;
+    let flId = String(ft.fluid || ft.id || 'water').trim();
+    if (!flId.includes(':')) flId = `minecraft:${flId}`;
+    const tVal = Math.trunc(Number(ft.time ?? ft.delay ?? 1) || 0);
+    const pVal = Math.trunc(Number(ft.priority ?? 0) || 0);
+    const dkey = `${rx},${ry},${rz}|${tVal}|${pVal}|${flId}`;
+    if (seenFt.has(dkey)) continue;
+    seenFt.add(dkey);
+    const entry = { Pos: tIntArr([rx, ry, rz]), Id: tStr(flId), Ticks: tInt(tVal), Priority: tInt(pVal) };
+    if (ft.sub_tick !== undefined) entry.SubTick = tInt(Math.trunc(Number(ft.sub_tick) || 0));
+    fluidTicks.push(entry);
+  }
+
+  const schemOffset = resolveSchemOffset(circuit, weOffset, [minX, minY, minZ]);
   const root = {
     Schematic: {
       Version: tInt(3),
@@ -2365,11 +2455,13 @@ export async function exportSchemV3Bytes(circuit) {
       Width: tShort(width),
       Height: tShort(height),
       Length: tShort(length),
-      Offset: tIntArr([minX, minY, minZ]),
+      Offset: tIntArr(schemOffset),
       Blocks: {
         Palette: pal,
         Data: tByteArr(new Uint8Array(blockData)),
         ...(blockEntities.length ? { BlockEntities: tList(TAG_COMPOUND, blockEntities) } : {}),
+        ...(blockTicks.length ? { BlockTicks: tList(TAG_COMPOUND, blockTicks) } : {}),
+        ...(fluidTicks.length ? { FluidTicks: tList(TAG_COMPOUND, fluidTicks) } : {}),
       },
       ...(schemEntities.length ? { Entities: tList(TAG_COMPOUND, schemEntities) } : {}),
       Metadata: {
@@ -2413,9 +2505,152 @@ export async function parseStructureNbt(rawBytes, fallbackName = 'imported') {
   return out;
 }
 
-export function exportMcfunctionText(circuit) {
+function formatSnbtKey(k) {
+  return /^[A-Za-z0-9_.+-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+function nbtToSnbt(val) {
+  if (val === null || val === undefined) return '""';
+  if (typeof val === 'object' && '__nbtType' in val) {
+    const t = val.__nbtType;
+    const v = val.value;
+    switch (t) {
+      case TAG_BYTE: return `${Math.trunc(Number(v) || 0)}b`;
+      case TAG_SHORT: return `${Math.trunc(Number(v) || 0)}s`;
+      case TAG_INT: return `${Math.trunc(Number(v) || 0)}`;
+      case TAG_LONG: return `${BigInt(v).toString()}L`;
+      case TAG_FLOAT: {
+        const n = Number(v) || 0;
+        return `${Number.isInteger(n) ? `${n}.0` : n}f`;
+      }
+      case TAG_DOUBLE: {
+        const n = Number(v) || 0;
+        return `${Number.isInteger(n) ? `${n}.0` : n}d`;
+      }
+      case TAG_STRING: return JSON.stringify(String(v ?? ''));
+      case TAG_BYTE_ARRAY: return `[B;${Array.from(v || [], (x) => `${Math.trunc(Number(x) || 0)}b`).join(',')}]`;
+      case TAG_INT_ARRAY: return `[I;${Array.from(v || [], (x) => `${Math.trunc(Number(x) || 0)}`).join(',')}]`;
+      case TAG_LONG_ARRAY: return `[L;${Array.from(v || [], (x) => `${BigInt(x).toString()}L`).join(',')}]`;
+      case TAG_LIST: {
+        const items = (v?.items || []).map((it) => nbtToSnbt({ __nbtType: v.elemType, value: it }));
+        return `[${items.join(',')}]`;
+      }
+      case TAG_COMPOUND: return nbtToSnbt(v);
+      default: return JSON.stringify(String(v ?? ''));
+    }
+  }
+  if (typeof val === 'string') return JSON.stringify(val);
+  if (typeof val === 'boolean') return val ? '1b' : '0b';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '0';
+  if (typeof val === 'bigint') return `${val.toString()}L`;
+  if (Array.isArray(val)) return `[${val.map((it) => nbtToSnbt(it)).join(',')}]`;
+  if (typeof val === 'object') {
+    const entries = Object.entries(val).filter(([, v]) => v !== undefined && v !== null);
+    return `{${entries.map(([k, v]) => `${formatSnbtKey(k)}:${nbtToSnbt(v)}`).join(',')}}`;
+  }
+  return '""';
+}
+
+function splitFillBox(x0, y0, z0, x1, y1, z1, maxVol = 32768) {
+  const ax0 = Math.min(x0, x1), ax1 = Math.max(x0, x1);
+  const ay0 = Math.min(y0, y1), ay1 = Math.max(y0, y1);
+  const az0 = Math.min(z0, z1), az1 = Math.max(z0, z1);
+  const limit = Math.max(1, Math.trunc(maxVol));
+  const out = [];
+  const stack = [[ax0, ay0, az0, ax1, ay1, az1]];
+  while (stack.length) {
+    const [bx0, by0, bz0, bx1, by1, bz1] = stack.pop();
+    const dx = bx1 - bx0 + 1;
+    const dy = by1 - by0 + 1;
+    const dz = bz1 - bz0 + 1;
+    if (dx * dy * dz <= limit) {
+      out.push([[bx0, by0, bz0], [bx1, by1, bz1]]);
+      continue;
+    }
+    if (dx >= dy && dx >= dz && dx > 1) {
+      const mid = bx0 + Math.floor(dx / 2) - 1;
+      stack.push([mid + 1, by0, bz0, bx1, by1, bz1]);
+      stack.push([bx0, by0, bz0, mid, by1, bz1]);
+    } else if (dz >= dy && dz > 1) {
+      const mid = bz0 + Math.floor(dz / 2) - 1;
+      stack.push([bx0, by0, mid + 1, bx1, by1, bz1]);
+      stack.push([bx0, by0, bz0, bx1, by1, mid]);
+    } else if (dy > 1) {
+      const mid = by0 + Math.floor(dy / 2) - 1;
+      stack.push([bx0, mid + 1, bz0, bx1, by1, bz1]);
+      stack.push([bx0, by0, bz0, bx1, mid, bz1]);
+    } else {
+      out.push([[bx0, by0, bz0], [bx1, by1, bz1]]);
+    }
+  }
+  return out;
+}
+
+function greedyFillBoxes(stateGrid) {
+  const consumed = new Set();
+  const boxes = [];
+  const coords = Array.from(stateGrid.keys())
+    .map((k) => {
+      const [x, y, z] = k.split(',').map(Number);
+      return { k, x, y, z };
+    })
+    .sort((a, b) => (a.y - b.y) || (a.z - b.z) || (a.x - b.x));
+
+  for (const { k, x: x0, y: y0, z: z0 } of coords) {
+    if (consumed.has(k)) continue;
+    const st = stateGrid.get(k);
+    let x1 = x0;
+    while (true) {
+      const nk = `${x1 + 1},${y0},${z0}`;
+      if (consumed.has(nk) || stateGrid.get(nk) !== st) break;
+      x1++;
+    }
+    let z1 = z0;
+    while (true) {
+      let ok = true;
+      for (let x = x0; x <= x1; x++) {
+        const nk = `${x},${y0},${z1 + 1}`;
+        if (consumed.has(nk) || stateGrid.get(nk) !== st) { ok = false; break; }
+      }
+      if (!ok) break;
+      z1++;
+    }
+    let y1 = y0;
+    while (true) {
+      let ok = true;
+      for (let z = z0; z <= z1 && ok; z++) {
+        for (let x = x0; x <= x1; x++) {
+          const nk = `${x},${y1 + 1},${z}`;
+          if (consumed.has(nk) || stateGrid.get(nk) !== st) { ok = false; break; }
+        }
+      }
+      if (!ok) break;
+      y1++;
+    }
+    for (let y = y0; y <= y1; y++) {
+      for (let z = z0; z <= z1; z++) {
+        for (let x = x0; x <= x1; x++) {
+          consumed.add(`${x},${y},${z}`);
+        }
+      }
+    }
+    boxes.push([[x0, y0, z0], [x1, y1, z1], st]);
+  }
+  return boxes;
+}
+
+export function exportMcfunctionText(circuit, opts = {}) {
   const blocks = circuit.blocks || [];
   if (!blocks.length) return `# RSEngineMC empty circuit\n`;
+  const compressFill = Boolean(opts.compressFill ?? opts.compress_fill ?? false);
+  const includeNbt = opts.includeNbt !== undefined ? Boolean(opts.includeNbt)
+    : (opts.include_nbt !== undefined ? Boolean(opts.include_nbt) : true);
+  const dataMerge = Boolean(opts.dataMerge ?? opts.data_merge ?? false);
+  const origin = Array.isArray(opts.origin) && opts.origin.length >= 3
+    ? opts.origin.map((v) => Math.trunc(Number(v) || 0))
+    : [0, 0, 0];
+  const [ox, oy, oz] = origin;
+
   const minX = Math.min(...blocks.map((b) => b.pos[0]));
   const maxX = Math.max(...blocks.map((b) => b.pos[0]));
   const minY = Math.min(...blocks.map((b) => b.pos[1]));
@@ -2426,36 +2661,98 @@ export function exportMcfunctionText(circuit) {
   const dx = maxX - minX;
   const dy = maxY - minY;
   const dz = maxZ - minZ;
-  const lines = [`# RSEngineMC Studio export: ${circuit.name || 'circuit'}`];
+  const lines = [
+    `# RSEngineMC Studio export: ${circuit.name || 'circuit'}`,
+    `# Size: ${dx + 1}x${dy + 1}x${dz + 1} (${blocks.length} blocks)`,
+  ];
 
   // Chunk /fill commands so every fill region strictly satisfies Minecraft's <= 32,768 block limit!
-  const MAX_FILL_VOL = 32768;
-  const totalVol = (dx + 1) * (dy + 1) * (dz + 1);
-  if (totalVol <= MAX_FILL_VOL) {
-    lines.push(`fill ~0 ~0 ~0 ~${dx} ~${dy} ~${dz} minecraft:air`);
-  } else {
-    const stepX = Math.min(dx + 1, 32);
-    const stepY = Math.min(dy + 1, 32);
-    const stepZ = Math.min(dz + 1, Math.max(1, Math.floor(MAX_FILL_VOL / (stepX * stepY))));
-    for (let x0 = 0; x0 <= dx; x0 += stepX) {
-      const x1 = Math.min(dx, x0 + stepX - 1);
-      for (let y0 = 0; y0 <= dy; y0 += stepY) {
-        const y1 = Math.min(dy, y0 + stepY - 1);
-        for (let z0 = 0; z0 <= dz; z0 += stepZ) {
-          const z1 = Math.min(dz, z0 + stepZ - 1);
-          lines.push(`fill ~${x0} ~${y0} ~${z0} ~${x1} ~${y1} ~${z1} minecraft:air`);
+  for (const [[cx0, cy0, cz0], [cx1, cy1, cz1]] of splitFillBox(ox, oy, oz, ox + dx, oy + dy, oz + dz, 32768)) {
+    lines.push(`fill ~${cx0} ~${cy0} ~${cz0} ~${cx1} ~${cy1} ~${cz1} minecraft:air`);
+  }
+
+  const posMap = new Map();
+  for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
+
+  const beByRel = new Map();
+  if (includeNbt) {
+    for (const be of collectBlockEntities(circuit, posMap, minX, minY, minZ)) {
+      const body = {};
+      for (const [k, v] of Object.entries(be.fields || {})) {
+        if (k !== 'id' && k !== 'Id' && k !== 'x' && k !== 'y' && k !== 'z' && k !== 'Pos') {
+          body[k] = v;
+        }
+      }
+      if (Object.keys(body).length) beByRel.set(be.key, { rx: be.rx, ry: be.ry, rz: be.rz, body });
+    }
+  }
+
+  const emitInlineNbt = includeNbt && !dataMerge;
+  const sortYzx = (a, b) => (a.pos[1] - b.pos[1]) || (a.pos[2] - b.pos[2]) || (a.pos[0] - b.pos[0]);
+  const pass1 = blocks.filter((b) => !DEPENDENT_TYPES.has(b.type)).sort(sortYzx);
+  const pass2 = blocks.filter((b) => DEPENDENT_TYPES.has(b.type)).sort(sortYzx);
+
+  const emitSetblock = (b) => {
+    const rxRel = b.pos[0] - minX, ryRel = b.pos[1] - minY, rzRel = b.pos[2] - minZ;
+    const relKey = `${rxRel},${ryRel},${rzRel}`;
+    const state = toMinecraftBlockstate(b);
+    const beEntry = emitInlineNbt ? beByRel.get(relKey) : null;
+    const snbtSuffix = beEntry ? nbtToSnbt(beEntry.body) : '';
+    lines.push(`setblock ~${ox + rxRel} ~${oy + ryRel} ~${oz + rzRel} ${state}${snbtSuffix}`);
+  };
+
+  if (compressFill) {
+    const mergeable = new Map();
+    const nbtPass1 = [];
+    for (const b of pass1) {
+      const rxRel = b.pos[0] - minX, ryRel = b.pos[1] - minY, rzRel = b.pos[2] - minZ;
+      const relKey = `${rxRel},${ryRel},${rzRel}`;
+      if (emitInlineNbt && beByRel.has(relKey)) {
+        nbtPass1.push(b);
+      } else {
+        mergeable.set(relKey, toMinecraftBlockstate(b));
+      }
+    }
+    for (const [[x0, y0, z0], [x1, y1, z1], st] of greedyFillBoxes(mergeable)) {
+      for (const [[sx0, sy0, sz0], [sx1, sy1, sz1]] of splitFillBox(x0, y0, z0, x1, y1, z1, 32768)) {
+        if (sx0 === sx1 && sy0 === sy1 && sz0 === sz1) {
+          lines.push(`setblock ~${ox + sx0} ~${oy + sy0} ~${oz + sz0} ${st}`);
+        } else {
+          lines.push(`fill ~${ox + sx0} ~${oy + sy0} ~${oz + sz0} ~${ox + sx1} ~${oy + sy1} ~${oz + sz1} ${st}`);
         }
       }
     }
+    for (const b of nbtPass1) emitSetblock(b);
+    for (const b of pass2) emitSetblock(b);
+  } else {
+    for (const b of pass1) emitSetblock(b);
+    for (const b of pass2) emitSetblock(b);
   }
 
-  const pass1 = blocks.filter((b) => !DEPENDENT_TYPES.has(b.type));
-  const pass2 = blocks.filter((b) => DEPENDENT_TYPES.has(b.type));
-  for (const grp of [pass1, pass2]) {
-    for (const b of grp) {
-      lines.push(`setblock ~${b.pos[0] - minX} ~${b.pos[1] - minY} ~${b.pos[2] - minZ} ${toMinecraftBlockstate(b)}`);
+  if (includeNbt && dataMerge && beByRel.size) {
+    const sortedBes = Array.from(beByRel.values()).sort((a, b) => (a.ry - b.ry) || (a.rz - b.rz) || (a.rx - b.rx));
+    for (const be of sortedBes) {
+      lines.push(`data merge block ~${ox + be.rx} ~${oy + be.ry} ~${oz + be.rz} ${nbtToSnbt(be.body)}`);
     }
   }
+
+  if (includeNbt && Array.isArray(circuit.entities) && circuit.entities.length) {
+    const fmtNum = (n) => Number(Number(n).toFixed(4));
+    for (const ent of circuit.entities) {
+      const built = entityToNbtData(ent, minX, minY, minZ);
+      if (!built) continue;
+      const ex = fmtNum(ox + built.pos[0]);
+      const ey = fmtNum(oy + built.pos[1]);
+      const ez = fmtNum(oz + built.pos[2]);
+      const entBody = {};
+      for (const [k, v] of Object.entries(built.data || {})) {
+        if (k !== 'id' && k !== 'Id' && k !== 'Pos') entBody[k] = v;
+      }
+      const snbtEnt = Object.keys(entBody).length ? ` ${nbtToSnbt(entBody)}` : '';
+      lines.push(`summon ${built.mcId} ~${ex} ~${ey} ~${ez}${snbtEnt}`);
+    }
+  }
+
   return lines.join('\n') + '\n';
 }
 
@@ -2547,9 +2844,30 @@ const LEGACY_DIODE_FACING = ['south', 'west', 'north', 'east']; // MC 1.12 repea
 const LEGACY_PISTON_FACING = ['down', 'up', 'north', 'south', 'west', 'east'];
 const LEGACY_TORCH_FACING = { 1: 'east', 2: 'west', 3: 'south', 4: 'north' };
 const LEGACY_STAIR_FACING = ['east', 'west', 'south', 'north'];
+const LEGACY_CHEST_FACING = { 2: 'north', 3: 'south', 4: 'west', 5: 'east' };
+const LEGACY_TRAPDOOR_FACING = ['north', 'south', 'west', 'east'];
+const LEGACY_DOOR_FACING = ['east', 'south', 'west', 'north'];
+const LEGACY_DOOR_TYPES = {
+  64: 'oak_door', 71: 'iron_door', 193: 'spruce_door', 194: 'birch_door',
+  195: 'jungle_door', 196: 'acacia_door', 197: 'dark_oak_door',
+};
+const LEGACY_GATE_TYPES = {
+  107: 'oak_fence_gate', 183: 'spruce_fence_gate', 184: 'birch_fence_gate',
+  185: 'jungle_fence_gate', 186: 'dark_oak_fence_gate', 187: 'acacia_fence_gate',
+};
 
 function legacyIdToBlock(id, data) {
   const d = data & 0x0f;
+  if (id in LEGACY_DOOR_TYPES) {
+    const dn = LEGACY_DOOR_TYPES[id];
+    if (d & 8) {
+      return fromMinecraftBlockstate(dn, { half: 'upper', hinge: (d & 1) ? 'right' : 'left', powered: String((d & 2) !== 0) });
+    }
+    return fromMinecraftBlockstate(dn, { half: 'lower', facing: LEGACY_DOOR_FACING[d & 3], open: String((d & 4) !== 0) });
+  }
+  if (id in LEGACY_GATE_TYPES) {
+    return fromMinecraftBlockstate(LEGACY_GATE_TYPES[id], { facing: LEGACY_DIODE_FACING[d & 3], open: String((d & 4) !== 0) });
+  }
   switch (id) {
     case 0: return null;
     case 1: return fromMinecraftBlockstate(['stone', 'granite', 'polished_granite', 'diorite', 'polished_diorite', 'andesite', 'polished_andesite'][d % 7]);
@@ -2564,13 +2882,17 @@ function legacyIdToBlock(id, data) {
     case 13: return fromMinecraftBlockstate('gravel');
     case 17: return fromMinecraftBlockstate(`${LEGACY_PLANKS[d & 3]}_log`, { axis: ['y', 'x', 'z', 'y'][(d >> 2) & 3] });
     case 18: return fromMinecraftBlockstate(`${LEGACY_PLANKS[d & 3]}_leaves`);
+    case 19: return fromMinecraftBlockstate((d & 1) ? 'wet_sponge' : 'sponge');
     case 20: return fromMinecraftBlockstate('glass');
+    case 22: return fromMinecraftBlockstate('lapis_block');
     case 23: return fromMinecraftBlockstate('dispenser', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', triggered: String((d & 8) !== 0) });
     case 24: return fromMinecraftBlockstate('sandstone');
     case 25: return fromMinecraftBlockstate('note_block');
+    case 26: return fromMinecraftBlockstate('red_bed', { facing: LEGACY_DIODE_FACING[d & 3], part: (d & 8) ? 'head' : 'foot' });
     case 27: return fromMinecraftBlockstate('powered_rail', { shape: LEGACY_RAIL_SHAPES[d & 7] || 'north_south', powered: String((d & 8) !== 0) });
     case 28: return fromMinecraftBlockstate('detector_rail', { shape: LEGACY_RAIL_SHAPES[d & 7] || 'north_south', powered: String((d & 8) !== 0) });
     case 29: return fromMinecraftBlockstate('sticky_piston', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', extended: String((d & 8) !== 0) });
+    case 30: return fromMinecraftBlockstate('cobweb');
     case 33: return fromMinecraftBlockstate('piston', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', extended: String((d & 8) !== 0) });
     case 34: return fromMinecraftBlockstate('piston_head', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', type: (d & 8) ? 'sticky' : 'normal' });
     case 35: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_wool`);
@@ -2581,17 +2903,24 @@ function legacyIdToBlock(id, data) {
     case 45: return fromMinecraftBlockstate('bricks');
     case 46: return fromMinecraftBlockstate('tnt');
     case 47: return fromMinecraftBlockstate('bookshelf');
+    case 48: return fromMinecraftBlockstate('mossy_cobblestone');
     case 49: return fromMinecraftBlockstate('obsidian');
-    case 50: return fromMinecraftBlockstate(d === 5 ? 'torch' : 'wall_torch');
+    case 50: return d === 5 || d === 0 ? fromMinecraftBlockstate('torch') : fromMinecraftBlockstate('wall_torch', { facing: LEGACY_TORCH_FACING[d] || 'east' });
+    case 51: return fromMinecraftBlockstate('fire', { age: String(d) });
+    case 52: return fromMinecraftBlockstate('spawner');
     case 53: return fromMinecraftBlockstate('oak_stairs', { facing: LEGACY_STAIR_FACING[d & 3], half: (d & 4) ? 'top' : 'bottom' });
-    case 54: return fromMinecraftBlockstate('chest');
+    case 54: return fromMinecraftBlockstate('chest', { facing: LEGACY_CHEST_FACING[d] || 'north' });
     case 55: return fromMinecraftBlockstate('redstone_wire', { power: String(d) });
     case 57: return fromMinecraftBlockstate('diamond_block');
     case 58: return fromMinecraftBlockstate('crafting_table');
-    case 61: case 62: return fromMinecraftBlockstate('furnace');
-    case 64: return fromMinecraftBlockstate('oak_door', { open: String((d & 4) !== 0) });
+    case 59: return fromMinecraftBlockstate('wheat', { age: String(d & 7) });
+    case 60: return fromMinecraftBlockstate('farmland', { moisture: String(d & 7) });
+    case 61: case 62: return fromMinecraftBlockstate('furnace', { facing: LEGACY_CHEST_FACING[d] || 'north', lit: String(id === 62) });
+    case 63: return fromMinecraftBlockstate('oak_sign', { rotation: String(d) });
+    case 65: return fromMinecraftBlockstate('ladder', { facing: LEGACY_CHEST_FACING[d] || 'north' });
     case 66: return fromMinecraftBlockstate('rail', { shape: LEGACY_RAIL_SHAPES[d] || 'north_south' });
     case 67: return fromMinecraftBlockstate('cobblestone_stairs', { facing: LEGACY_STAIR_FACING[d & 3], half: (d & 4) ? 'top' : 'bottom' });
+    case 68: return fromMinecraftBlockstate('oak_wall_sign', { facing: LEGACY_CHEST_FACING[d] || 'north' });
     case 69: {
       const m = d & 7;
       const pw = String((d & 8) !== 0);
@@ -2600,8 +2929,12 @@ function legacyIdToBlock(id, data) {
       return fromMinecraftBlockstate('lever', { face: 'wall', facing: LEGACY_TORCH_FACING[m] || 'east', powered: pw });
     }
     case 70: return fromMinecraftBlockstate('stone_pressure_plate', { powered: String(d > 0) });
-    case 71: return fromMinecraftBlockstate('iron_door', { open: String((d & 4) !== 0) });
     case 72: return fromMinecraftBlockstate('oak_pressure_plate', { powered: String(d > 0) });
+    case 73: case 74: {
+      const ore = fromMinecraftBlockstate('redstone_ore', { lit: String(id === 74) });
+      if (ore && id === 74) ore.lit = true;
+      return ore;
+    }
     case 75: case 76: {
       const lit = String(id === 76);
       if (d === 5 || d === 0) return fromMinecraftBlockstate('redstone_torch', { lit });
@@ -2616,22 +2949,66 @@ function legacyIdToBlock(id, data) {
       return fromMinecraftBlockstate(nm, { face: 'wall', facing: LEGACY_TORCH_FACING[m] || 'east', powered: pw });
     }
     case 79: return fromMinecraftBlockstate('ice');
+    case 80: return fromMinecraftBlockstate('snow_block');
+    case 81: return fromMinecraftBlockstate('cactus', { age: String(d) });
+    case 83: return fromMinecraftBlockstate('sugar_cane', { age: String(d) });
+    case 84: return fromMinecraftBlockstate('jukebox', { has_record: String(d > 0) });
     case 85: return fromMinecraftBlockstate('oak_fence');
+    case 87: return fromMinecraftBlockstate('netherrack');
     case 88: return fromMinecraftBlockstate('soul_sand');
     case 89: return fromMinecraftBlockstate('glowstone');
+    case 90: return fromMinecraftBlockstate('nether_portal', { axis: d === 2 ? 'z' : 'x' });
     case 93: case 94: return fromMinecraftBlockstate('repeater', { facing: LEGACY_DIODE_FACING[d & 3], delay: String(((d >> 2) & 3) + 1), powered: String(id === 94) });
     case 95: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_stained_glass`);
-    case 96: return fromMinecraftBlockstate('oak_trapdoor', { open: String((d & 4) !== 0) });
+    case 96: case 167: return fromMinecraftBlockstate(id === 167 ? 'iron_trapdoor' : 'oak_trapdoor', {
+      facing: LEGACY_TRAPDOOR_FACING[d & 3],
+      open: String((d & 4) !== 0),
+      half: (d & 8) ? 'top' : 'bottom',
+    });
     case 98: return fromMinecraftBlockstate(['stone_bricks', 'mossy_stone_bricks', 'cracked_stone_bricks', 'chiseled_stone_bricks'][d & 3]);
     case 101: return fromMinecraftBlockstate('iron_bars');
     case 102: return fromMinecraftBlockstate('glass_pane');
-    case 107: return fromMinecraftBlockstate('oak_fence_gate', { open: String((d & 4) !== 0) });
     case 108: return fromMinecraftBlockstate('brick_stairs', { facing: LEGACY_STAIR_FACING[d & 3], half: (d & 4) ? 'top' : 'bottom' });
     case 109: return fromMinecraftBlockstate('stone_brick_stairs', { facing: LEGACY_STAIR_FACING[d & 3], half: (d & 4) ? 'top' : 'bottom' });
-    case 118: return fromMinecraftBlockstate('cauldron', { level: String(d & 3) });
+    case 112: return fromMinecraftBlockstate('nether_bricks');
+    case 115: return fromMinecraftBlockstate('nether_wart', { age: String(d & 3) });
+    case 116: return fromMinecraftBlockstate('enchanting_table');
+    case 117: return fromMinecraftBlockstate('brewing_stand', {
+      has_bottle_0: String((d & 1) !== 0),
+      has_bottle_1: String((d & 2) !== 0),
+      has_bottle_2: String((d & 4) !== 0),
+    });
+    case 118: {
+      const lvl = d & 3;
+      return fromMinecraftBlockstate(lvl > 0 ? 'water_cauldron' : 'cauldron', lvl > 0 ? { level: String(lvl) } : {});
+    }
+    case 119: return fromMinecraftBlockstate('end_portal');
+    case 120: return fromMinecraftBlockstate('end_portal_frame', {
+      facing: LEGACY_DIODE_FACING[d & 3],
+      eye: String((d & 4) !== 0),
+    });
+    case 121: return fromMinecraftBlockstate('end_stone');
+    case 122: return fromMinecraftBlockstate('dragon_egg');
     case 123: case 124: return fromMinecraftBlockstate('redstone_lamp', { lit: String(id === 124) });
     case 125: return fromMinecraftBlockstate(`${LEGACY_PLANKS[d % 6]}_slab`, { type: 'double' });
     case 126: return fromMinecraftBlockstate(`${LEGACY_PLANKS[d & 7] || 'oak'}_slab`, { type: (d & 8) ? 'top' : 'bottom' });
+    case 130: return fromMinecraftBlockstate('ender_chest', { facing: LEGACY_CHEST_FACING[d] || 'north' });
+    case 131: return fromMinecraftBlockstate('tripwire_hook', {
+      facing: LEGACY_DIODE_FACING[d & 3],
+      attached: String((d & 4) !== 0),
+      powered: String((d & 8) !== 0),
+    });
+    case 132: return fromMinecraftBlockstate('tripwire', { powered: String((d & 1) !== 0), attached: String((d & 4) !== 0) });
+    case 133: return fromMinecraftBlockstate('emerald_block');
+    case 137: case 210: case 211: {
+      const cbNm = id === 210 ? 'repeating_command_block' : (id === 211 ? 'chain_command_block' : 'command_block');
+      return fromMinecraftBlockstate(cbNm, { facing: LEGACY_PISTON_FACING[d & 7] || 'north', conditional: String((d & 8) !== 0) });
+    }
+    case 138: return fromMinecraftBlockstate('beacon');
+    case 141: return fromMinecraftBlockstate('carrots', { age: String(d & 7) });
+    case 142: return fromMinecraftBlockstate('potatoes', { age: String(d & 7) });
+    case 145: return fromMinecraftBlockstate('anvil', { facing: LEGACY_DIODE_FACING[d & 3] });
+    case 146: return fromMinecraftBlockstate('trapped_chest', { facing: LEGACY_CHEST_FACING[d] || 'north' });
     case 147: return fromMinecraftBlockstate('light_weighted_pressure_plate', { power: String(d) });
     case 148: return fromMinecraftBlockstate('heavy_weighted_pressure_plate', { power: String(d) });
     case 149: case 150: return fromMinecraftBlockstate('comparator', { facing: LEGACY_DIODE_FACING[d & 3], mode: (d & 4) ? 'subtract' : 'compare', powered: String(id === 150 || (d & 8) !== 0) });
@@ -2642,19 +3019,32 @@ function legacyIdToBlock(id, data) {
     case 157: return fromMinecraftBlockstate('activator_rail', { shape: LEGACY_RAIL_SHAPES[d & 7] || 'north_south', powered: String((d & 8) !== 0) });
     case 158: return fromMinecraftBlockstate('dropper', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', triggered: String((d & 8) !== 0) });
     case 159: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_terracotta`);
+    case 160: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_stained_glass_pane`);
+    case 162: return fromMinecraftBlockstate(`${(d & 1) ? 'dark_oak' : 'acacia'}_log`, { axis: ['y', 'x', 'z', 'y'][(d >> 2) & 3] });
     case 165: return fromMinecraftBlockstate('slime_block');
-    case 167: return fromMinecraftBlockstate('iron_trapdoor', { open: String((d & 4) !== 0) });
+    case 168: return fromMinecraftBlockstate('prismarine');
     case 169: return fromMinecraftBlockstate('sea_lantern');
+    case 170: return fromMinecraftBlockstate('hay_block');
     case 171: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_carpet`);
     case 172: return fromMinecraftBlockstate('terracotta');
+    case 173: return fromMinecraftBlockstate('coal_block');
     case 174: return fromMinecraftBlockstate('packed_ice');
     case 178: return fromMinecraftBlockstate('daylight_detector', { inverted: 'true', power: String(d) });
+    case 198: return fromMinecraftBlockstate('end_rod', { facing: LEGACY_PISTON_FACING[d & 7] || 'up' });
+    case 199: return fromMinecraftBlockstate('chorus_plant');
+    case 200: return fromMinecraftBlockstate('chorus_flower', { age: String(Math.min(5, d)) });
+    case 206: return fromMinecraftBlockstate('end_stone_bricks');
+    case 207: return fromMinecraftBlockstate('beetroots', { age: String(d & 3) });
+    case 212: return fromMinecraftBlockstate('frosted_ice', { age: String(d & 3) });
+    case 213: return fromMinecraftBlockstate('magma_block');
+    case 216: return fromMinecraftBlockstate('bone_block', { axis: ['y', 'x', 'z', 'y'][(d >> 2) & 3] });
     case 218: return fromMinecraftBlockstate('observer', { facing: LEGACY_PISTON_FACING[d & 7] || 'north', powered: String((d & 8) !== 0) });
     case 251: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_concrete`);
     case 252: return fromMinecraftBlockstate(`${LEGACY_COLORS[d]}_concrete_powder`);
     default:
-      if (id >= 219 && id <= 234) return fromMinecraftBlockstate(`${LEGACY_COLORS[id - 219]}_shulker_box`);
-      if (id >= 235 && id <= 250) return fromMinecraftBlockstate(`${LEGACY_COLORS[id - 235]}_glazed_terracotta`);
+      if (id >= 219 && id <= 234) return fromMinecraftBlockstate(`${LEGACY_COLORS[id - 219]}_shulker_box`, { facing: LEGACY_PISTON_FACING[d & 7] || 'up' });
+      if (id >= 235 && id <= 250) return fromMinecraftBlockstate(`${LEGACY_COLORS[id - 235]}_glazed_terracotta`, { facing: LEGACY_DIODE_FACING[d & 3] });
+      if (id > 255) return { type: 'stone', props: { legacy_id: String(id), legacy_data: String(d) } };
       return fromMinecraftBlockstate('stone');
   }
 }
@@ -2674,7 +3064,7 @@ export async function parseLegacySchematic(rawBytes, fallbackName = 'imported') 
     for (let z = 0; z < length; z++) {
       for (let x = 0; x < width; x++) {
         let bid = blockIds[idx] || 0;
-        if (addBlocks) {
+        if (addBlocks && (idx >> 1) < addBlocks.length) {
           const b = addBlocks[idx >> 1] || 0;
           bid |= ((idx & 1) === 0 ? (b & 0x0f) : ((b >> 4) & 0x0f)) << 8;
         }
@@ -2694,10 +3084,35 @@ export async function parseLegacySchematic(rawBytes, fallbackName = 'imported') 
       if (inv) inventories.push({ pos, ...inv });
     }
   }
+  const hasWeOrigin = ('WEOriginX' in root) || ('WEOriginY' in root) || ('WEOriginZ' in root);
+  const weOrigin = [Number(root.WEOriginX || 0), Number(root.WEOriginY || 0), Number(root.WEOriginZ || 0)];
+  const inBounds = (px, py, pz) => px >= -1 && px <= width + 1 && py >= -1 && py <= height + 1 && pz >= -1 && pz <= length + 1;
+  const entities = [];
+  for (const rawEnt of root.Entities || []) {
+    if (!rawEnt || typeof rawEnt !== 'object') continue;
+    let ox = 0, oy = 0, oz = 0;
+    const ep = rawEnt.Pos;
+    if (hasWeOrigin && Array.isArray(ep) && ep.length >= 3) {
+      const epx = Number(ep[0]), epy = Number(ep[1]), epz = Number(ep[2]);
+      if (!inBounds(epx, epy, epz) && inBounds(epx - weOrigin[0], epy - weOrigin[1], epz - weOrigin[2])) {
+        ox = -weOrigin[0]; oy = -weOrigin[1]; oz = -weOrigin[2];
+      }
+    }
+    const ent = extractEntityFromNbt(rawEnt, ox, oy, oz);
+    if (ent) entities.push(ent);
+  }
   const blocks = Array.from(blockMap.values());
   const { inputs, outputs } = autoDetectPorts(blocks);
   const out = { name: fallbackName, blocks, inputs, outputs };
   if (inventories.length) out.inventories = inventories;
+  if (entities.length) out.entities = entities;
+  if (('WEOffsetX' in root) || ('WEOffsetY' in root) || ('WEOffsetZ' in root)) {
+    out.we_offset = [
+      Math.trunc(Number(root.WEOffsetX || 0)),
+      Math.trunc(Number(root.WEOffsetY || 0)),
+      Math.trunc(Number(root.WEOffsetZ || 0)),
+    ];
+  }
   return out;
 }
 
@@ -2823,105 +3238,309 @@ function splitBlockstateAndSnbt(rawSpec) {
   };
 }
 
+function mcfuncSkipWs(line, idx) {
+  while (idx < line.length && /\s/.test(line[idx])) idx++;
+  return idx;
+}
+
+function mcfuncReadToken(line, idx) {
+  idx = mcfuncSkipWs(line, idx);
+  const start = idx;
+  while (idx < line.length && !/\s/.test(line[idx])) idx++;
+  return [line.slice(start, idx), idx];
+}
+
+function mcfuncParseCoord(tok) {
+  const s = String(tok || '0').trim();
+  if (!s) return [0, false];
+  const isRel = s[0] === '~' || s[0] === '^';
+  const rest = isRel ? s.slice(1) : s;
+  if (!rest) return [0, isRel];
+  const v = parseFloat(rest);
+  return [Number.isFinite(v) ? v : 0, isRel];
+}
+
+function mcfuncReadBlockSpec(line, idx) {
+  idx = mcfuncSkipWs(line, idx);
+  const start = idx;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let inQuote = '';
+  while (idx < line.length) {
+    const ch = line[idx];
+    if (inQuote) {
+      if (ch === '\\' && idx + 1 < line.length) { idx += 2; continue; }
+      if (ch === inQuote) inQuote = '';
+      idx++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inQuote = ch; idx++; continue; }
+    if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (/\s/.test(ch) && bracketDepth === 0 && braceDepth === 0) break;
+    idx++;
+  }
+  const rawSpec = line.slice(start, idx);
+  const { blockstate, snbt } = splitBlockstateAndSnbt(rawSpec);
+  const { name, props } = parseBlockstateString(blockstate);
+  return { name, props, snbt, nextIdx: idx };
+}
+
+function mcfuncBlockMatchesFilter(existingBlk, filterId, filterProps) {
+  const want = stripNs(String(filterId || ''));
+  if (!want) return false;
+  if (want === 'air' || want === 'cave_air' || want === 'void_air') return !existingBlk;
+  if (!existingBlk) return false;
+  const { name: curName, props: curProps } = parseBlockstateString(toMinecraftBlockstate(existingBlk));
+  if (stripNs(curName) !== want) return false;
+  for (const [k, v] of Object.entries(filterProps || {})) {
+    if (String(curProps[k] ?? '') !== String(v)) return false;
+  }
+  return true;
+}
+
 export function parseMcfunctionText(text, fallbackName = 'imported_fn') {
   const blockMap = new Map();
   const invMap = new Map();
   const entities = [];
-  const parseCoord = (tok) => {
-    const s = String(tok || '0').trim();
-    if (s === '~' || s === '^') return 0;
-    return parseInt(s.replace(/^[~^]/, ''), 10) || 0;
-  };
-  const parseFloatCoord = (tok) => {
-    const s = String(tok || '0').trim();
-    if (s === '~' || s === '^') return 0;
-    const v = parseFloat(s.replace(/^[~^]/, ''));
-    return Number.isFinite(v) ? v : 0;
-  };
+
   const applyBlockSnbt = (x, y, z, snbtObj) => {
     if (!snbtObj || typeof snbtObj !== 'object') return;
     const bKey = `${x},${y},${z}`;
     const blk = blockMap.get(bKey);
     if (!blk) return;
     const inv = extractInventory(snbtObj, blk);
-    if (inv) invMap.set(bKey, { pos: [x, y, z], ...inv });
-    else if (blk.block_entity) {
+    if (inv) {
+      invMap.set(bKey, { pos: [x, y, z], ...inv });
+    } else if (Array.isArray(snbtObj.Items) && snbtObj.Items.length === 0) {
+      invMap.delete(bKey);
+    } else if (blk.block_entity) {
       blk.block_entity = { ...blk.block_entity };
     }
   };
 
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^\//, '');
-    if (!line || line.startsWith('#')) continue;
-    const mSet = /^setblock\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/i.exec(line);
-    if (mSet) {
-      const x = parseCoord(mSet[1]), y = parseCoord(mSet[2]), z = parseCoord(mSet[3]);
-      let rest = mSet[4].trim();
-      // Strip optional trailing mode keyword (replace|destroy|keep) outside braces
-      const braceStart = rest.indexOf('{');
-      let specStr = rest;
-      if (braceStart < 0) {
-        specStr = rest.split(/\s+/)[0];
-      } else {
-        let depth = 0, endIdx = rest.length;
-        for (let k = braceStart; k < rest.length; k++) {
-          if (rest[k] === '{') depth++;
-          else if (rest[k] === '}') { depth--; if (depth === 0) { endIdx = k + 1; break; } }
-        }
-        specStr = rest.slice(0, endIdx);
-      }
-      const { blockstate, snbt } = splitBlockstateAndSnbt(specStr);
-      const { name, props } = parseBlockstateString(blockstate);
-      const tpl = fromMinecraftBlockstate(name, props);
-      const bKey = `${x},${y},${z}`;
-      if (tpl) {
-        blockMap.set(bKey, { ...tpl, pos: [x, y, z] });
-        invMap.delete(bKey);
-        if (snbt) applyBlockSnbt(x, y, z, snbt);
-      } else {
-        blockMap.delete(bKey);
-        invMap.delete(bKey);
-      }
-      continue;
-    }
-
-    const mMerge = /^data\s+merge\s+block\s+(\S+)\s+(\S+)\s+(\S+)\s+(\{[\s\S]*\})$/i.exec(line);
-    if (mMerge) {
-      const x = parseCoord(mMerge[1]), y = parseCoord(mMerge[2]), z = parseCoord(mMerge[3]);
-      const snbt = parseSnbt(mMerge[4]);
+  const placeBlock = (x, y, z, tpl, snbt) => {
+    const bKey = `${x},${y},${z}`;
+    if (tpl) {
+      const blk = { ...tpl, pos: [x, y, z] };
+      if (tpl.props && typeof tpl.props === 'object') blk.props = { ...tpl.props };
+      blockMap.set(bKey, blk);
+      invMap.delete(bKey);
       if (snbt) applyBlockSnbt(x, y, z, snbt);
+    } else {
+      blockMap.delete(bKey);
+      invMap.delete(bKey);
+    }
+  };
+
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^\/+/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+
+    let [verb, idx] = mcfuncReadToken(line, 0);
+    let verbLow = verb.toLowerCase();
+    let execOx = 0, execOy = 0, execOz = 0;
+
+    if (verbLow === 'execute') {
+      let foundRun = false;
+      while (idx < line.length) {
+        let sub;
+        [sub, idx] = mcfuncReadToken(line, idx);
+        const subLow = sub.toLowerCase();
+        if (!subLow) break;
+        if (subLow === 'run') {
+          [verb, idx] = mcfuncReadToken(line, idx);
+          verbLow = verb.toLowerCase();
+          foundRun = true;
+          break;
+        }
+        if (subLow === 'positioned') {
+          let tx, ty, tz;
+          [tx, idx] = mcfuncReadToken(line, idx);
+          [ty, idx] = mcfuncReadToken(line, idx);
+          [tz, idx] = mcfuncReadToken(line, idx);
+          if (!tx || !ty || !tz) break;
+          const [pxv, pxRel] = mcfuncParseCoord(tx);
+          const [pyv, pyRel] = mcfuncParseCoord(ty);
+          const [pzv, pzRel] = mcfuncParseCoord(tz);
+          execOx = pxRel ? execOx + pxv : pxv;
+          execOy = pyRel ? execOy + pyv : pyv;
+          execOz = pzRel ? execOz + pzv : pzv;
+        } else if (subLow === 'align') {
+          let axes;
+          [axes, idx] = mcfuncReadToken(line, idx);
+          if (axes.includes('x')) execOx = Math.floor(execOx);
+          if (axes.includes('y')) execOy = Math.floor(execOy);
+          if (axes.includes('z')) execOz = Math.floor(execOz);
+        } else {
+          break;
+        }
+      }
+      if (!foundRun) continue;
+    }
+
+    if (verbLow === 'setblock') {
+      let tx, ty, tz;
+      [tx, idx] = mcfuncReadToken(line, idx);
+      [ty, idx] = mcfuncReadToken(line, idx);
+      [tz, idx] = mcfuncReadToken(line, idx);
+      if (!tx || !ty || !tz) continue;
+      const [xv, xRel] = mcfuncParseCoord(tx);
+      const [yv, yRel] = mcfuncParseCoord(ty);
+      const [zv, zRel] = mcfuncParseCoord(tz);
+      const x = Math.floor(xRel ? execOx + xv : xv);
+      const y = Math.floor(yRel ? execOy + yv : yv);
+      const z = Math.floor(zRel ? execOz + zv : zv);
+      const spec = mcfuncReadBlockSpec(line, idx);
+      idx = spec.nextIdx;
+      const [modeTok] = mcfuncReadToken(line, idx);
+      const mode = (modeTok || 'replace').toLowerCase();
+      if (mode === 'keep' && blockMap.has(`${x},${y},${z}`)) continue;
+      const tpl = fromMinecraftBlockstate(spec.name, spec.props);
+      placeBlock(x, y, z, tpl, spec.snbt);
       continue;
     }
 
-    const mSummon = /^summon\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(\{[\s\S]*\}))?$/i.exec(line);
-    if (mSummon) {
-      const entId = mSummon[1];
-      const x = parseFloatCoord(mSummon[2]), y = parseFloatCoord(mSummon[3]), z = parseFloatCoord(mSummon[4]);
-      const snbt = mSummon[5] ? (parseSnbt(mSummon[5]) || {}) : {};
-      const parsed = extractEntityFromNbt({ id: entId, Pos: [x, y, z], ...snbt }, 0, 0, 0);
+    if (verbLow === 'data') {
+      let sub1, sub2;
+      [sub1, idx] = mcfuncReadToken(line, idx);
+      [sub2, idx] = mcfuncReadToken(line, idx);
+      if (sub1.toLowerCase() === 'merge' && sub2.toLowerCase() === 'block') {
+        let tx, ty, tz;
+        [tx, idx] = mcfuncReadToken(line, idx);
+        [ty, idx] = mcfuncReadToken(line, idx);
+        [tz, idx] = mcfuncReadToken(line, idx);
+        if (!tx || !ty || !tz) continue;
+        const [xv, xRel] = mcfuncParseCoord(tx);
+        const [yv, yRel] = mcfuncParseCoord(ty);
+        const [zv, zRel] = mcfuncParseCoord(tz);
+        const x = Math.floor(xRel ? execOx + xv : xv);
+        const y = Math.floor(yRel ? execOy + yv : yv);
+        const z = Math.floor(zRel ? execOz + zv : zv);
+        idx = mcfuncSkipWs(line, idx);
+        if (idx < line.length && line[idx] === '{') {
+          const snbt = parseSnbt(line.slice(idx));
+          if (snbt) applyBlockSnbt(x, y, z, snbt);
+        }
+      }
+      continue;
+    }
+
+    if (verbLow === 'summon') {
+      let entId;
+      [entId, idx] = mcfuncReadToken(line, idx);
+      if (!entId) continue;
+      idx = mcfuncSkipWs(line, idx);
+      let ex = execOx, ey = execOy, ez = execOz;
+      let snbt = {};
+      if (idx < line.length) {
+        if (line[idx] === '{') {
+          snbt = parseSnbt(line.slice(idx)) || {};
+        } else {
+          let tx, ty, tz;
+          [tx, idx] = mcfuncReadToken(line, idx);
+          [ty, idx] = mcfuncReadToken(line, idx);
+          [tz, idx] = mcfuncReadToken(line, idx);
+          const [xv, xRel] = mcfuncParseCoord(tx);
+          const [yv, yRel] = mcfuncParseCoord(ty);
+          const [zv, zRel] = mcfuncParseCoord(tz);
+          ex = xRel ? execOx + xv : xv;
+          ey = yRel ? execOy + yv : yv;
+          ez = zRel ? execOz + zv : zv;
+          idx = mcfuncSkipWs(line, idx);
+          if (idx < line.length && line[idx] === '{') {
+            snbt = parseSnbt(line.slice(idx)) || {};
+          }
+        }
+      }
+      const parsed = extractEntityFromNbt({ id: entId, Pos: [ex, ey, ez], ...snbt }, 0, 0, 0);
       if (parsed) entities.push(parsed);
       continue;
     }
 
-    const parts = line.split(/\s+/);
-    const cmd = parts[0].toLowerCase();
-    if (cmd === 'fill' && parts.length >= 8) {
-      const x1 = parseCoord(parts[1]), y1 = parseCoord(parts[2]), z1 = parseCoord(parts[3]);
-      const x2 = parseCoord(parts[4]), y2 = parseCoord(parts[5]), z2 = parseCoord(parts[6]);
-      const { blockstate } = splitBlockstateAndSnbt(parts[7]);
-      const { name, props } = parseBlockstateString(blockstate);
-      const tpl = fromMinecraftBlockstate(name, props);
-      const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
-      const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
-      const minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+    if (verbLow === 'fill') {
+      let tx1, ty1, tz1, tx2, ty2, tz2;
+      [tx1, idx] = mcfuncReadToken(line, idx);
+      [ty1, idx] = mcfuncReadToken(line, idx);
+      [tz1, idx] = mcfuncReadToken(line, idx);
+      [tx2, idx] = mcfuncReadToken(line, idx);
+      [ty2, idx] = mcfuncReadToken(line, idx);
+      [tz2, idx] = mcfuncReadToken(line, idx);
+      if (!tx1 || !ty1 || !tz1 || !tx2 || !ty2 || !tz2) continue;
+      const [axv, axRel] = mcfuncParseCoord(tx1);
+      const [ayv, ayRel] = mcfuncParseCoord(ty1);
+      const [azv, azRel] = mcfuncParseCoord(tz1);
+      const [bxv, bxRel] = mcfuncParseCoord(tx2);
+      const [byv, byRel] = mcfuncParseCoord(ty2);
+      const [bzv, bzRel] = mcfuncParseCoord(tz2);
+      const ax = Math.floor(axRel ? execOx + axv : axv);
+      const ay = Math.floor(ayRel ? execOy + ayv : ayv);
+      const az = Math.floor(azRel ? execOz + azv : azv);
+      const bx = Math.floor(bxRel ? execOx + bxv : bxv);
+      const by = Math.floor(byRel ? execOy + byv : byv);
+      const bz = Math.floor(bzRel ? execOz + bzv : bzv);
+      const minX = Math.min(ax, bx), maxX = Math.max(ax, bx);
+      const minY = Math.min(ay, by), maxY = Math.max(ay, by);
+      const minZ = Math.min(az, bz), maxZ = Math.max(az, bz);
       const vol = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
       if (vol > 200000) continue;
-      for (let x = minX; x <= maxX; x++) {
-        for (let y = minY; y <= maxY; y++) {
-          for (let z = minZ; z <= maxZ; z++) {
-            const bKey = `${x},${y},${z}`;
-            if (tpl) blockMap.set(bKey, { ...tpl, pos: [x, y, z] });
-            else { blockMap.delete(bKey); invMap.delete(bKey); }
+
+      const spec = mcfuncReadBlockSpec(line, idx);
+      idx = spec.nextIdx;
+      let modeTok;
+      [modeTok, idx] = mcfuncReadToken(line, idx);
+      const mode = (modeTok || 'replace').toLowerCase();
+      let filterId = null;
+      let filterProps = {};
+      if (mode === 'replace') {
+        const afterWs = mcfuncSkipWs(line, idx);
+        if (afterWs < line.length) {
+          const fSpec = mcfuncReadBlockSpec(line, afterWs);
+          if (fSpec.name) {
+            filterId = fSpec.name;
+            filterProps = fSpec.props;
+          }
+        }
+      }
+
+      const tpl = fromMinecraftBlockstate(spec.name, spec.props);
+      // Fast path for full-box air clear
+      if (!tpl && (mode === 'replace' || mode === 'destroy') && !filterId) {
+        if (blockMap.size) {
+          for (const [bKey, blk] of Array.from(blockMap.entries())) {
+            const [bxp, byp, bzp] = blk.pos;
+            if (bxp >= minX && bxp <= maxX && byp >= minY && byp <= maxY && bzp >= minZ && bzp <= maxZ) {
+              blockMap.delete(bKey);
+              invMap.delete(bKey);
+            }
+          }
+        }
+        continue;
+      }
+
+      for (let fy = minY; fy <= maxY; fy++) {
+        for (let fz = minZ; fz <= maxZ; fz++) {
+          for (let fx = minX; fx <= maxX; fx++) {
+            const bKey = `${fx},${fy},${fz}`;
+            if (mode === 'keep') {
+              if (blockMap.has(bKey)) continue;
+              placeBlock(fx, fy, fz, tpl, spec.snbt);
+            } else if (mode === 'outline') {
+              const isShell = fx === minX || fx === maxX || fy === minY || fy === maxY || fz === minZ || fz === maxZ;
+              if (isShell) placeBlock(fx, fy, fz, tpl, spec.snbt);
+            } else if (mode === 'hollow') {
+              const isShell = fx === minX || fx === maxX || fy === minY || fy === maxY || fz === minZ || fz === maxZ;
+              if (isShell) placeBlock(fx, fy, fz, tpl, spec.snbt);
+              else placeBlock(fx, fy, fz, null, null);
+            } else if (mode === 'replace' && filterId) {
+              if (mcfuncBlockMatchesFilter(blockMap.get(bKey), filterId, filterProps)) {
+                placeBlock(fx, fy, fz, tpl, spec.snbt);
+              }
+            } else {
+              placeBlock(fx, fy, fz, tpl, spec.snbt);
+            }
           }
         }
       }
@@ -3490,7 +4109,7 @@ export async function parseAnySchematicFile(filename, arrayBuffer) {
   // Sniff
   const textHead = utf8Dec.decode(u8.subarray(0, 64)).trim();
   if (textHead.startsWith('{')) return JSON.parse(utf8Dec.decode(u8));
-  if (/^(#|\/?setblock|\/?fill|\/?summon|\/?data\s+merge)\b/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
+  if (/^(#|\/?execute\b|\/?setblock\b|\/?fill\b|\/?summon\b|\/?data\s+merge\b)/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
   if (u8.length >= 4 && u8[0] === TAG_COMPOUND && u8[1] === 0 && u8[2] === 0) {
     try {
       const { root: leRoot } = await readNbtLe(u8);

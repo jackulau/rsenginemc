@@ -7573,6 +7573,644 @@ result = {
             )
             self.assertIn("data merge block ~", p_xf_dm.read_text(encoding="utf-8"))
 
+    def test_37_wave16_transforms_delay_matrix_and_cli(self):
+        """Test #37: Wave 16 unified 7-format inspect_schematic, multi-region .litematic & we_offset,
+        Wave 16 entity metadata parity, export_mcfunction options, compress_fill/remove_entities patch,
+        replace_blocks & normalize_origin, Wave 16 DSL helpers, measure_propagation_matrix, offline HTML
+        Section 08 + Interactive Y-Layer Slicer + P0-P5 Phase Summary, MCP Code-Mode, 5 Wave 16 RPCs & CLI."""
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+        import xml.etree.ElementTree as ET
+
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneEngine,
+            RedstoneMcpServer,
+            apply_mcfunction_patch,
+            diff_mcfunction_patch,
+            export_mcfunction,
+            export_sponge_schem,
+            inspect_schematic,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            measure_propagation_matrix,
+            normalize_origin,
+            parse_mcfunction,
+            render_html_report,
+            replace_blocks,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            to_minecraft_blockstate,
+        )
+        from rsforge.mcp_server import _CATALOG_BY_NAME
+        from rsforge.schematics import (
+            TAG_COMPOUND,
+            nbt_byte_array,
+            nbt_int,
+            nbt_list,
+            nbt_short,
+            nbt_str,
+            read_nbt_bytes,
+            write_nbt_bytes,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ------------------------------------------------------------------
+            # 1. Unified `inspect_schematic` across ALL 7 Formats + Multi-Region `.litematic` & `we_offset`
+            # ------------------------------------------------------------------
+            rich_c = (
+                CircuitBuilder("w16_inspect_7fmt")
+                .floor(0, 0, 3, 2, y=0)
+                .chest(1, 1, 1, items=[("diamond", 5)])
+                .hopper(2, 1, 1, facing="west", items=[("redstone", 12)])
+                .repeater(0, 1, 1, facing="east", delay=2)
+                .water(3, 1, 1, level=0)
+                .schedule_block_tick(0, 1, 1, "repeater", delay=4, priority=-1)
+                .schedule_fluid_tick(3, 1, 1, "water", delay=5, priority=0)
+                .to_dict()
+            )
+            rich_c["we_offset"] = [-4, 2, 9]
+
+            p_lite = td_p / "w16_7.litematic"
+            p_schem2 = td_p / "w16_7_v2.schem"
+            p_schem3 = td_p / "w16_7_v3.schem"
+            p_leg = td_p / "w16_7.schematic"
+            p_mcs = td_p / "w16_7.mcstructure"
+            p_nbt = td_p / "w16_7.nbt"
+            p_mcf = td_p / "w16_7.mcfunction"
+            p_json = td_p / "w16_7.json"
+
+            save_litematic(rich_c, p_lite)
+            export_sponge_schem(rich_c, p_schem2, version=2)
+            export_sponge_schem(rich_c, p_schem3, version=3)
+            save_mcstructure(rich_c, p_mcs)
+            save_structure_nbt(rich_c, p_nbt)
+            p_mcf.write_text(export_mcfunction(rich_c, include_nbt=True), encoding="utf-8")
+            p_json.write_text(json.dumps(rich_c), encoding="utf-8")
+
+            leg_root = {
+                "Width": nbt_short(2),
+                "Height": nbt_short(1),
+                "Length": nbt_short(1),
+                "Materials": nbt_str("Alpha"),
+                "Blocks": nbt_byte_array(bytes([54, 1])),
+                "Data": nbt_byte_array(bytes([3, 0])),
+                "TileEntities": nbt_list(
+                    TAG_COMPOUND,
+                    [{"id": nbt_str("minecraft:chest"), "x": nbt_int(0), "y": nbt_int(0), "z": nbt_int(0)}],
+                ),
+                "TileTicks": nbt_list(
+                    TAG_COMPOUND,
+                    [{"i": nbt_str("minecraft:repeater"), "x": nbt_int(1), "y": nbt_int(0), "z": nbt_int(0), "t": nbt_int(2), "p": nbt_int(0)}],
+                ),
+                "WEOffsetX": nbt_int(-4),
+                "WEOffsetY": nbt_int(2),
+                "WEOffsetZ": nbt_int(9),
+            }
+            p_leg.write_bytes(write_nbt_bytes("Schematic", leg_root, compress=True))
+
+            for fmt_name, p_f in (
+                ("litematic", p_lite),
+                ("schem_v2", p_schem2),
+                ("schem_v3", p_schem3),
+                ("legacy_schematic", p_leg),
+                ("mcstructure", p_mcs),
+                ("structure_nbt", p_nbt),
+                ("mcfunction", p_mcf),
+                ("json", p_json),
+            ):
+                insp = inspect_schematic(p_f)
+                self.assertEqual(insp["format"], fmt_name)
+                # Unified schema keys present across ALL 7 formats
+                for req_k in ("tile_entities", "we_offset", "pending_block_ticks", "pending_fluid_ticks"):
+                    self.assertIn(req_k, insp, f"{fmt_name} missing {req_k}")
+                self.assertIsInstance(insp["tile_entities"], dict, fmt_name)
+                self.assertGreaterEqual(len(insp["tile_entities"]), 1, f"{fmt_name} tile_entities empty")
+                self.assertEqual(len(insp["we_offset"]), 3, fmt_name)
+                self.assertIsInstance(insp["pending_block_ticks"], int, fmt_name)
+                self.assertIsInstance(insp["pending_fluid_ticks"], int, fmt_name)
+
+            # Specifically verify .mcfunction and .json extract populated tile_entities (chest + hopper)
+            insp_mcf = inspect_schematic(p_mcf)
+            self.assertEqual(insp_mcf["tile_entities"].get("minecraft:chest"), 1)
+            self.assertEqual(insp_mcf["tile_entities"].get("minecraft:hopper"), 1)
+            insp_json = inspect_schematic(p_json)
+            self.assertEqual(insp_json["tile_entities"].get("minecraft:chest"), 1)
+            self.assertEqual(insp_json["tile_entities"].get("minecraft:hopper"), 1)
+            self.assertEqual(insp_json["we_offset"], [-4, 2, 9])
+            self.assertEqual(insp_json["pending_block_ticks"], 1)
+            self.assertEqual(insp_json["pending_fluid_ticks"], 1)
+
+            # Verify .litematic we_offset round-trip via Regions[name].Position
+            _, raw_lite = read_nbt_bytes(p_lite.read_bytes())
+            self.assertEqual(raw_lite["Regions"]["w16_inspect_7fmt"]["Position"], {"x": -4, "y": 2, "z": 9})
+            self.assertEqual(inspect_schematic(p_lite)["we_offset"], [-4, 2, 9])
+            rel_lite = load_litematic(p_lite)
+            self.assertEqual(rel_lite["we_offset"], [-4, 2, 9])
+
+            # Verify Bedrock .mcstructure we_offset round-trip via structure_world_origin
+            self.assertEqual(inspect_schematic(p_mcs)["we_offset"], [-4, 2, 9])
+            self.assertEqual(load_mcstructure(p_mcs)["we_offset"], [-4, 2, 9])
+
+            # Multi-region `.litematic` export via dict `regions={"Left": ..., "Right": ...}`
+            reg_left = CircuitBuilder("left_part").fill_box((0, 0, 0), (1, 0, 1), "smooth_stone").lamp(0, 1, 0).to_dict()
+            reg_right = CircuitBuilder("right_part").fill_box((0, 0, 0), (1, 0, 1), "deepslate").chest(1, 1, 1, items=[("emerald", 4)]).to_dict()
+            p_mr_dict = td_p / "w16_multiregion_dict.litematic"
+            save_litematic(
+                {"name": "w16_mr_dict"},
+                p_mr_dict,
+                regions={
+                    "LeftWing": {"circuit": reg_left, "position": [0, 0, 0]},
+                    "RightWing": {"circuit": reg_right, "position": [4, 0, 0]},
+                },
+            )
+            _, raw_mrd = read_nbt_bytes(p_mr_dict.read_bytes())
+            self.assertEqual(raw_mrd["Metadata"]["RegionCount"], 2)
+            self.assertEqual(sorted(raw_mrd["Regions"].keys()), ["LeftWing", "RightWing"])
+            self.assertEqual(raw_mrd["Regions"]["RightWing"]["Position"], {"x": 4, "y": 0, "z": 0})
+            self.assertEqual(raw_mrd["Metadata"]["EnclosingSize"], {"x": 6, "y": 2, "z": 2})
+            loaded_mrd = load_litematic(p_mr_dict)
+            mrd_bm = {tuple(b["pos"]): b for b in loaded_mrd["blocks"]}
+            self.assertEqual(mrd_bm[(0, 1, 0)]["type"], "lamp")
+            self.assertEqual(mrd_bm[(5, 1, 1)]["kind"], "chest")
+            self.assertEqual(loaded_mrd["inventories"][0]["pos"], [5, 1, 1])
+
+            # ------------------------------------------------------------------
+            # 2. Wave 16 Entity Metadata Parity across ALL 5 Formats
+            # ------------------------------------------------------------------
+            ent_w16 = (
+                CircuitBuilder("w16_entity_meta")
+                .floor(0, 0, 4, 2, y=0)
+                .mob("skeleton", (0.5, 1.0, 0.5), boots="leather_boots", leather_armor_pieces=3)
+                .villager(
+                    (2.5, 1.0, 0.5),
+                    villager_profession="librarian",
+                    workstation_pos=[2, 1, 2],
+                    restocks_today=2,
+                    trade_uses=7,
+                )
+                .add_entity("arrow", (3.5, 2.0, 0.5), vel=(0.4, 0.0, 0.0), arrow_on_fire=True)
+                .to_dict()
+            )
+            p_e_lite = td_p / "w16_e.litematic"
+            p_e_v3 = td_p / "w16_e.schem"
+            p_e_nbt = td_p / "w16_e.nbt"
+            p_e_mcs = td_p / "w16_e.mcstructure"
+            p_e_mcf = td_p / "w16_e.mcfunction"
+            save_litematic(ent_w16, p_e_lite)
+            export_sponge_schem(ent_w16, p_e_v3, version=3)
+            save_structure_nbt(ent_w16, p_e_nbt)
+            save_mcstructure(ent_w16, p_e_mcs)
+            p_e_mcf.write_text(export_mcfunction(ent_w16, include_nbt=True), encoding="utf-8")
+
+            for fmt_lbl, rel_e in (
+                ("litematic", load_litematic(p_e_lite)),
+                ("schem_v3", load_schem(p_e_v3)),
+                ("structure_nbt", load_structure_nbt(p_e_nbt)),
+                ("mcstructure", load_mcstructure(p_e_mcs)),
+                ("mcfunction", load_mcfunction(p_e_mcf)),
+            ):
+                mobs_e = {e["mob"]: e for e in (rel_e.get("entities") or []) if e.get("type") == "mob"}
+                arrows_e = [e for e in (rel_e.get("entities") or []) if e.get("type") == "arrow"]
+                self.assertEqual(mobs_e["skeleton"]["boots"], "leather_boots", fmt_lbl)
+                self.assertEqual(mobs_e["skeleton"]["leather_armor_pieces"], 3, fmt_lbl)
+                self.assertEqual(mobs_e["villager"]["workstation_pos"], [2, 1, 2], fmt_lbl)
+                self.assertEqual(mobs_e["villager"]["restocks_today"], 2, fmt_lbl)
+                self.assertEqual(mobs_e["villager"]["trade_uses"], 7, fmt_lbl)
+                self.assertEqual(len(arrows_e), 1, fmt_lbl)
+                self.assertTrue(arrows_e[0].get("arrow_on_fire"), fmt_lbl)
+
+            # ------------------------------------------------------------------
+            # 3. `replace_blocks`, `normalize_origin` & Wave 16 DSL Helpers
+            # ------------------------------------------------------------------
+            w16_dsl_c = (
+                CircuitBuilder("w16_dsl_helpers")
+                .fill_box((10, 5, -3), (13, 5, -2), "stone")
+                .stairs(10, 6, -3, facing="east", half="top", material="oak", waterlogged=True)
+                .campfire(11, 6, -3, soul=False, lit=True, signal_fire=True, facing="south")
+                .end_portal_frame(12, 6, -3, facing="west", eye=True)
+                .melon_stem(13, 6, -3, age=5)
+                .pumpkin_stem(10, 6, -2, attached_facing="east")
+                .moss_block(11, 6, -2)
+                .snow_layers(12, 6, -2, layers=4)
+                .amethyst_cluster(13, 6, -2, facing="up", stage=3)
+                .powder_snow(11, 7, -3)
+                .pointed_dripstone(12, 7, -3, vertical_direction="down", thickness="tip")
+                .hay_block(11, 5, -3, axis="y")
+                .tripwire_hook(10, 7, -2, facing="south", attached=True, powered=False)
+                .chest(13, 7, -3, items=[("gold_ingot", 3)])
+                .villager((12.5, 6.0, -1.5), workstation_pos=[13, 7, -3])
+                .input_port("IN0", 10, 6, -3)
+                .schedule_block_tick(10, 5, -3, "stone", delay=3, priority=0)
+                .to_dict()
+            )
+            w16_bm = {tuple(b["pos"]): b for b in w16_dsl_c["blocks"]}
+            self.assertEqual(w16_bm[(11, 6, -3)]["type"], "campfire")
+            self.assertEqual(w16_bm[(11, 6, -3)]["props"]["signal_fire"], "true")
+            self.assertEqual(w16_bm[(12, 6, -3)]["type"], "end_portal_frame")
+            self.assertEqual(w16_bm[(12, 6, -3)]["props"]["eye"], "true")
+            self.assertEqual(w16_bm[(13, 6, -3)]["type"], "melon_stem")
+            self.assertEqual(w16_bm[(10, 6, -2)]["type"], "attached_pumpkin_stem")
+            self.assertEqual(w16_bm[(11, 6, -2)]["type"], "moss_block")
+            self.assertEqual(w16_bm[(12, 6, -2)]["type"], "snow")
+            self.assertEqual(w16_bm[(12, 6, -2)]["props"]["layers"], "4")
+            self.assertEqual(w16_bm[(13, 6, -2)]["type"], "amethyst_cluster")
+
+            # Bounded replace_blocks: swap stone->deepslate only on x=10..11, and oak_stairs->deepslate_brick_stairs keeping facing/half/waterlogged
+            swapped = replace_blocks(
+                w16_dsl_c,
+                {"stone": "deepslate", "oak_stairs": "deepslate_brick_stairs"},
+                bounds=((10, 5, -3), (11, 6, -2)),
+                preserve_props=True,
+            )
+            sw_bm = {tuple(b["pos"]): b for b in swapped["blocks"]}
+            self.assertEqual(sw_bm[(10, 5, -3)]["type"], "deepslate")
+            self.assertEqual(sw_bm[(12, 5, -3)]["type"], "stone")  # outside bounds -> untouched
+            self.assertEqual(sw_bm[(10, 6, -3)]["type"], "deepslate_brick_stairs")
+            self.assertEqual(sw_bm[(10, 6, -3)]["props"]["facing"], "east")
+            self.assertEqual(sw_bm[(10, 6, -3)]["props"]["half"], "top")
+            self.assertIn([10, 6, -3], swapped.get("waterlogged") or [])
+            # Pending block tick at replaced stone updated to deepslate; inventory/entity/port preserved
+            self.assertEqual(swapped["pending_block_ticks"][0]["block"], "deepslate")
+            self.assertEqual(len(swapped["inventories"]), 1)
+            self.assertEqual(len(swapped["entities"]), 1)
+            self.assertEqual(len(swapped["inputs"]), 1)
+
+            # Replacing directional waterlogged stairs with a plain solid cube drops incompatible props & waterlogging
+            solid_swap = replace_blocks(swapped, "deepslate_brick_stairs", "moss_block", preserve_props=True)
+            ss_bm = {tuple(b["pos"]): b for b in solid_swap["blocks"]}
+            self.assertEqual(ss_bm[(10, 6, -3)]["type"], "moss_block")
+            self.assertNotIn("facing", ss_bm[(10, 6, -3)].get("props") or {})
+            self.assertNotIn([10, 6, -3], solid_swap.get("waterlogged") or [])
+
+            # normalize_origin to (0, 0, 0) & custom target (2, 1, 3) preserving local_pos + we_offset invariant
+            norm0 = normalize_origin(swapped, target=(0, 0, 0))
+            norm0_xs = [b["pos"][0] for b in norm0["blocks"]]
+            norm0_ys = [b["pos"][1] for b in norm0["blocks"]]
+            norm0_zs = [b["pos"][2] for b in norm0["blocks"]]
+            self.assertEqual((min(norm0_xs), min(norm0_ys), min(norm0_zs)), (0, 0, 0))
+            self.assertEqual(norm0["we_offset"], [10, 5, -3])
+            self.assertEqual(norm0["inventories"][0]["pos"], [3, 2, 0])
+            self.assertEqual(norm0["inputs"][0]["pos"], [0, 1, 0])
+            self.assertEqual(norm0["pending_block_ticks"][0]["pos"], [0, 0, 0])
+            self.assertAlmostEqual(norm0["entities"][0]["pos"][0], 2.5)
+            self.assertEqual(norm0["entities"][0]["workstation_pos"], [3, 2, 0])
+
+            norm_t = normalize_origin(norm0, target=(2, 1, 3))
+            self.assertEqual(min(b["pos"][0] for b in norm_t["blocks"]), 2)
+            self.assertEqual(min(b["pos"][1] for b in norm_t["blocks"]), 1)
+            self.assertEqual(min(b["pos"][2] for b in norm_t["blocks"]), 3)
+            # Invariant: new_min + new_we_offset == (2,1,3) + (8,4,-6) == (10,5,-3)
+            self.assertEqual(norm_t["we_offset"], [8, 4, -6])
+
+            # ------------------------------------------------------------------
+            # 4. `export_mcfunction` Options + `diff_mcfunction_patch(compress_fill=True, remove_entities=True)`
+            # ------------------------------------------------------------------
+            mcf_base = CircuitBuilder("mcf_opts").fill_box((0, 0, 0), (2, 0, 1), "stone").lamp(1, 1, 0).to_dict()
+            mcf_abs = export_mcfunction(mcf_base, origin=(100, 64, -20), absolute=True, clear_area=False)
+            self.assertNotIn("~", mcf_abs)
+            self.assertNotIn("minecraft:air", mcf_abs)
+            self.assertIn("setblock 100 64 -20 minecraft:stone", mcf_abs)
+            self.assertIn("setblock 101 65 -20 minecraft:redstone_lamp[lit=false]", mcf_abs)
+            self.assertEqual(len(parse_mcfunction(mcf_abs)["blocks"]), len(mcf_base["blocks"]))
+
+            mcf_pos = export_mcfunction(mcf_base, positioned_origin=(50, 70, -10), clear_area=False)
+            cmd_pos = [ln for ln in mcf_pos.splitlines() if ln.strip() and not ln.startswith("#")]
+            self.assertTrue(all(ln.startswith("execute positioned 50 70 -10 run ") for ln in cmd_pos))
+            self.assertEqual(len(parse_mcfunction(mcf_pos)["blocks"]), len(mcf_base["blocks"]))
+
+            # diff_mcfunction_patch with compress_fill=True & remove_entities=True closed loop
+            pa = (
+                CircuitBuilder("cf_a")
+                .fill_box((0, 0, 0), (5, 0, 3), "stone")
+                .fox((1.5, 1.0, 1.5))
+                .to_dict()
+            )
+            pb = (
+                CircuitBuilder("cf_b")
+                .fill_box((0, 0, 0), (5, 0, 3), "deepslate")
+                .fill_box((0, 1, 0), (3, 1, 2), "oak_planks")
+                .wolf((2.5, 2.0, 1.5))
+                .to_dict()
+            )
+            patch_cf = diff_mcfunction_patch(
+                pa, pb, origin=(4, 10, -2), include_entities=True, compress_fill=True, remove_entities=True
+            )
+            self.assertIn("fill ~4 ~10 ~-2 ~9 ~10 ~1 minecraft:deepslate", patch_cf)
+            self.assertIn("fill ~4 ~11 ~-2 ~7 ~11 ~0 minecraft:oak_planks", patch_cf)
+            self.assertIn("kill @e[type=minecraft:fox", patch_cf)
+            self.assertIn("summon minecraft:wolf ", patch_cf)
+            # Compressed command count must be dramatically smaller than 36 individual setblocks
+            cf_cmds = [ln for ln in patch_cf.splitlines() if ln.strip() and not ln.startswith("#")]
+            self.assertLessEqual(len(cf_cmds), 6)
+            rebuilt_pb = apply_mcfunction_patch(pa, patch_cf, origin=(4, 10, -2))
+            self.assertEqual(
+                {tuple(b["pos"]): to_minecraft_blockstate(b) for b in rebuilt_pb["blocks"]},
+                {tuple(b["pos"]): to_minecraft_blockstate(b) for b in pb["blocks"]},
+            )
+            self.assertEqual([e.get("mob") for e in (rebuilt_pb.get("entities") or [])], ["wolf"])
+
+            # ------------------------------------------------------------------
+            # 5. `measure_propagation_matrix` & `client.propagation_matrix`
+            # ------------------------------------------------------------------
+            xor_c = self.engine.get_template("xor_gate")
+            ha_c = self.engine.get_template("half_adder")
+            dm_xor = measure_propagation_matrix(self.engine, xor_c, settle_ticks=24)
+            self.assertEqual(dm_xor["total_vectors"], 4)
+            self.assertEqual(dm_xor["critical_path_gt"], 6)
+            self.assertEqual(dm_xor["min_latency_gt"], 6)
+            self.assertEqual(dm_xor["glitch_vectors"], 0)
+            self.assertTrue(dm_xor["hazard_free"])
+            self.assertIn("| A | B | Y | Settle (GT) | Hazards |", dm_xor["markdown"])
+            xor_truth = {(v["inputs"]["A"], v["inputs"]["B"]): v["outputs"]["Y"] for v in dm_xor["vectors"]}
+            self.assertEqual(xor_truth, {(0, 0): 0, (0, 1): 1, (1, 0): 1, (1, 1): 0})
+
+            dm_ha = self.engine.propagation_matrix(ha_c, settle_ticks=24)
+            self.assertEqual(dm_ha["total_vectors"], 4)
+            self.assertEqual(dm_ha["critical_path_gt"], 6)
+            self.assertEqual(dm_ha["min_latency_gt"], 4)
+            with self.assertRaises(ValueError):
+                measure_propagation_matrix(self.engine, xor_c, max_inputs=1)
+
+            # ------------------------------------------------------------------
+            # 6. Offline HTML Report: Section 08 + Interactive Y-Layer Slicer + P0-P5 Phase Summary
+            # ------------------------------------------------------------------
+            sample_trace = [
+                {"phase": 0, "pos": [0, 1, 0], "kind": "input"},
+                {"phase": 1, "pos": [1, 1, 0], "kind": "tile_tick"},
+                {"phase": 1, "pos": [2, 1, 0], "kind": "tile_tick"},
+                {"phase": 2, "pos": [3, 1, 0], "kind": "block_event"},
+                {"phase": 5, "pos": [4, 1, 0], "kind": "instant"},
+            ]
+            rep_w16 = render_html_report(
+                xor_c,
+                engine=self.engine,
+                include_delay_matrix=True,
+                trace_events=sample_trace,
+                ticks=12,
+                versions="none",
+            )
+            self.assertNotIn("http://", rep_w16.lower())
+            self.assertNotIn("https://", rep_w16.lower())
+            self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep_w16))
+            self.assertIn("08 // TRUTH-TABLE &amp; PROPAGATION-DELAY MATRIX", rep_w16)
+            self.assertIn('id="sec-delay-matrix"', rep_w16)
+            self.assertIn("Critical Path", rep_w16)
+            self.assertIn("GLITCH-FREE", rep_w16)
+            self.assertIn('id="y-layer-slicer"', rep_w16)
+            self.assertIn('type="range" id="y-slicer-range"', rep_w16)
+            self.assertIn('data-layer-y="0"', rep_w16)
+            self.assertIn('data-layer-y="1"', rep_w16)
+            self.assertIn('id="subtick-phase-summary"', rep_w16)
+            self.assertIn("SUB-TICK PHASE SUMMARY (P0-P5)", rep_w16)
+            self.assertIn("P1 TileTick", rep_w16)
+
+            # ------------------------------------------------------------------
+            # 7. MCP Code-Mode + 5 Wave 16 RPCs (stub + live auto-check) + CLI Subprocess E2E
+            # ------------------------------------------------------------------
+            for cat_k in (
+                "circuit.replace_blocks",
+                "circuit.normalize_origin",
+                "verify.delay_matrix",
+                "io.diff_patch",
+                "io.apply_patch_file",
+                "timeline.campfire_add_item",
+                "timeline.extinguish_campfire",
+                "timeline.insert_ender_eye",
+                "timeline.break_tripwire",
+                "timeline.villager_trade",
+            ):
+                self.assertIn(cat_k, _CATALOG_BY_NAME)
+
+            mcp = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                mcp.circuits["w16_src"] = swapped
+                mcp.circuits["w16_pa"] = pa
+                mcp.circuits["w16_pb"] = pb
+                mcp.circuits["w16_xor"] = xor_c
+
+                rb_res = mcp._rs_api.circuit.replace_blocks("w16_src", {"stone": "cobblestone"}, save_as="w16_swapped")
+                self.assertEqual(rb_res["saved_as"], "w16_swapped")
+                self.assertGreater(rb_res["replaced_count"], 0)
+
+                no_res = mcp._rs_api.circuit.normalize_origin("w16_swapped", target=[0, 0, 0], save_as="w16_norm")
+                self.assertEqual(no_res["saved_as"], "w16_norm")
+                self.assertEqual(no_res["bounds"]["min"], [0, 0, 0])
+                self.assertEqual(no_res["we_offset"], [10, 5, -3])
+
+                dm_mcp = mcp._rs_api.verify.delay_matrix("w16_xor", settle_ticks=24)
+                self.assertEqual(dm_mcp["critical_path_gt"], 6)
+                self.assertEqual(dm_mcp["total_vectors"], 4)
+
+                p_mcp_patch = td_p / "mcp_w16_patch.mcfunction"
+                dp_io = mcp._rs_api.io.diff_patch(
+                    "w16_pa",
+                    "w16_pb",
+                    output_path=str(p_mcp_patch),
+                    compress_fill=True,
+                    include_entities=True,
+                    remove_entities=True,
+                )
+                self.assertTrue(dp_io["compress_fill"])
+                self.assertTrue(p_mcp_patch.exists())
+                apf_res = mcp._rs_api.io.apply_patch_file("w16_pa", str(p_mcp_patch), save_as="w16_patched_file")
+                self.assertEqual(apf_res["saved_to_store"], "w16_patched_file")
+                self.assertEqual(apf_res["block_count"], len(pb["blocks"]))
+
+                rep_mcp = mcp._rs_api.viz.html_report(
+                    "w16_xor",
+                    versions="none",
+                    ticks=12,
+                    include_delay_matrix=True,
+                )
+                self.assertIn("08 // TRUTH-TABLE &amp; PROPAGATION-DELAY MATRIX", rep_mcp["html"])
+                self.assertIn('id="y-slicer-range"', rep_mcp["html"])
+            finally:
+                mcp.close()
+
+            # Stub verification for all 5 Wave 16 RPC wrappers
+            rec16: List[Tuple[str, Any]] = []
+            stub16 = RedstoneEngine()
+
+            def _stub16_call(method: str, params: Any = None):
+                rec16.append((method, params))
+                return {"ok": True}
+
+            stub16.call = _stub16_call  # type: ignore[method-assign]
+            stub16.timeline_campfire_add_item(7, (1, 2, 3), "beef")
+            stub16.timeline_extinguish_campfire(7, (1, 2, 3))
+            stub16.timeline_insert_ender_eye(7, (4, 1, 2))
+            stub16.timeline_break_tripwire(7, (2, 1, 5), with_shears=True)
+            stub16.timeline_villager_trade(7, 42, base_price=24, price_multiplier=0.05, execute=False)
+            self.assertEqual(
+                rec16,
+                [
+                    ("timeline_campfire_add_item", {"timeline_id": 7, "pos": [1, 2, 3], "item": "beef"}),
+                    ("timeline_extinguish_campfire", {"timeline_id": 7, "pos": [1, 2, 3]}),
+                    ("timeline_insert_ender_eye", {"timeline_id": 7, "pos": [4, 1, 2]}),
+                    ("timeline_break_tripwire", {"timeline_id": 7, "pos": [2, 1, 5], "with_shears": True}),
+                    (
+                        "timeline_villager_trade",
+                        {
+                            "timeline_id": 7,
+                            "entity_id": 42,
+                            "base_price": 24,
+                            "price_multiplier": 0.05,
+                            "execute": False,
+                        },
+                    ),
+                ],
+            )
+
+            # Live Wave 16 Rust binary auto-check (templates >= 94 + 5 Wave 16 RPCs) guarded cleanly until Rust rebuild
+            tpl_names16 = [t["name"] for t in self.engine.list_templates()]
+            if len(tpl_names16) >= 94:
+                for idx_t in range(91, len(tpl_names16)):
+                    tpl_16 = self.engine.get_template(tpl_names16[idx_t])
+                    self.assertGreater(len(tpl_16.get("blocks") or []), 0)
+                live16_c = (
+                    CircuitBuilder("w16_live_rpc")
+                    .floor(0, 0, 5, 2, y=0)
+                    .campfire(1, 1, 0, lit=True)
+                    .end_portal_frame(2, 1, 0, facing="north", eye=False)
+                    .tripwire_hook(0, 1, 1, facing="east", attached=True)
+                    .block(1, 1, 1, "tripwire")
+                    .tripwire_hook(2, 1, 1, facing="west", attached=True)
+                    .villager((4.5, 1.0, 1.5), villager_profession="librarian")
+                    .to_dict()
+                )
+                tl16 = self.engine.timeline_open(live16_c, version="java_1_21_4")
+                tid16 = int(tl16["timeline_id"])
+                try:
+                    self.assertIsInstance(self.engine.timeline_campfire_add_item(tid16, (1, 1, 0), "beef"), dict)
+                    self.assertIsInstance(self.engine.timeline_extinguish_campfire(tid16, (1, 1, 0)), dict)
+                    self.assertIsInstance(self.engine.timeline_insert_ender_eye(tid16, (2, 1, 0)), dict)
+                    self.assertIsInstance(self.engine.timeline_break_tripwire(tid16, (1, 1, 1), with_shears=True), dict)
+                    ents16 = (tl16.get("state") or {}).get("entities") or []
+                    vils16 = [e for e in ents16 if e.get("mob") == "villager" and "id" in e]
+                    if vils16:
+                        self.assertIsInstance(
+                            self.engine.timeline_villager_trade(tid16, int(vils16[0]["id"]), base_price=32, execute=True),
+                            dict,
+                        )
+                finally:
+                    self.engine.timeline_close(tid16)
+
+            # CLI subprocess end-to-end checks
+            env_cli = dict(_os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            p_base_lite = td_p / "cli_base.litematic"
+            p_tgt_lite = td_p / "cli_tgt.litematic"
+            p_cli_fix = td_p / "cli_fix.mcfunction"
+            p_cli_applied = td_p / "cli_applied.litematic"
+            p_cli_xf = td_p / "cli_xf.json"
+            p_cli_exp = td_p / "cli_abs.mcfunction"
+            p_cli_rep = td_p / "cli_w16_rep.html"
+            save_litematic(pa, p_base_lite)
+            save_litematic(pb, p_tgt_lite)
+
+            # 1) `patch --compress-fill`
+            res_p = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "patch",
+                    str(p_base_lite), str(p_tgt_lite),
+                    "-o", str(p_cli_fix),
+                    "--compress-fill", "--include-entities", "--remove-entities", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            pj16 = json.loads(res_p.stdout)
+            self.assertTrue(pj16["compress_fill"])
+            self.assertIn("fill ~", pj16["patch"])
+
+            # 2) `apply-patch`
+            res_ap = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "apply-patch",
+                    str(p_base_lite), str(p_cli_fix),
+                    "-o", str(p_cli_applied), "--origin", "0,0,0", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            apj16 = json.loads(res_ap.stdout)
+            self.assertEqual(apj16["format"], "litematic")
+            self.assertEqual(apj16["blocks"], len(pb["blocks"]))
+
+            # 3) `delay-matrix` (--json & --markdown)
+            res_dm_j = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "delay-matrix", "xor_gate", "--settle", "24", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            dmj16 = json.loads(res_dm_j.stdout)
+            self.assertEqual(dmj16["critical_path_gt"], 6)
+            self.assertEqual(dmj16["total_vectors"], 4)
+
+            res_dm_md = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "delay-matrix", "xor_gate", "--settle", "24", "--markdown"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("| A | B | Y | Settle (GT) | Hazards |", res_dm_md.stdout)
+
+            # 4) `transform --replace OLD=NEW --normalize-origin X,Y,Z`
+            p_src_j = td_p / "cli_src_xf.json"
+            p_src_j.write_text(json.dumps(swapped), encoding="utf-8")
+            res_xf = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "transform", str(p_src_j),
+                    "--out", str(p_cli_xf),
+                    "--replace", "stone=cobblestone",
+                    "--replace", "deepslate=quartz_block",
+                    "--normalize-origin", "1,2,3",
+                    "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            xfj16 = json.loads(res_xf.stdout)
+            self.assertEqual(xfj16["bounds"]["min"], [1, 2, 3])
+            self.assertEqual(xfj16["we_offset"], [9, 3, -6])
+            xf_loaded = json.loads(p_cli_xf.read_text(encoding="utf-8"))
+            xf_types = {b["type"] for b in xf_loaded["blocks"]}
+            self.assertIn("cobblestone", xf_types)
+            self.assertIn("quartz_block", xf_types)
+            self.assertNotIn("stone", xf_types)
+
+            # 5) `export --absolute --no-clear`
+            _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "export", str(p_base_lite),
+                    "-o", str(p_cli_exp), "--origin", "10,64,20", "--absolute", "--no-clear", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            exp_txt = p_cli_exp.read_text(encoding="utf-8")
+            self.assertNotIn("~", exp_txt)
+            self.assertNotIn("minecraft:air", exp_txt)
+            self.assertIn("setblock 10 64 20 minecraft:stone", exp_txt)
+
+            # 6) `report --delay-matrix`
+            res_rep16 = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "report", "xor_gate",
+                    "--delay-matrix", "--versions", "none", "--ticks", "12",
+                    "-o", str(p_cli_rep), "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            rj16 = json.loads(res_rep16.stdout)
+            self.assertTrue(rj16["delay_matrix"])
+            rep16_html = p_cli_rep.read_text(encoding="utf-8")
+            self.assertIn("08 // TRUTH-TABLE &amp; PROPAGATION-DELAY MATRIX", rep16_html)
+            self.assertIn('id="y-slicer-range"', rep16_html)
+            self.assertNotIn("http://", rep16_html.lower())
+            self.assertNotIn("https://", rep16_html.lower())
+            self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep16_html))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -746,6 +746,8 @@ def _default_slots_for_block(blk: Dict[str, Any]) -> int:
         return 6
     if k in ("lectern", "jukebox", "decorated_pot"):
         return 1
+    if k in ("campfire", "soul_campfire"):
+        return 4
     return 27
 
 
@@ -1105,11 +1107,18 @@ def _extract_entity_items(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _shift_entity_pos_recursive(ent: Dict[str, Any], dx: float, dy: float, dz: float) -> Dict[str, Any]:
-    """Return shallow copy of entity with `pos` (and nested `passengers`) shifted by `(dx, dy, dz)`."""
+    """Return shallow copy of entity with `pos` (and nested `passengers`, `workstation_pos`) shifted by `(dx, dy, dz)`."""
     e_copy = dict(ent)
     ep = ent.get("pos")
     if isinstance(ep, (list, tuple)) and len(ep) >= 3:
         e_copy["pos"] = [float(ep[0]) + dx, float(ep[1]) + dy, float(ep[2]) + dz]
+    wp = ent.get("workstation_pos")
+    if isinstance(wp, (list, tuple)) and len(wp) >= 3:
+        e_copy["workstation_pos"] = [
+            int(wp[0]) + int(round(dx)),
+            int(wp[1]) + int(round(dy)),
+            int(wp[2]) + int(round(dz)),
+        ]
     pax = ent.get("passengers")
     if isinstance(pax, list) and pax:
         e_copy["passengers"] = [
@@ -1419,6 +1428,12 @@ def _parse_entity_nbt(
         ent = {"type": short, "pos": pos, "vel": vel}
         if "inGround" in ent_nbt:
             ent["stuck"] = bool(ent_nbt["inGround"])
+        fire_on = ("Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0) or bool(ent_nbt.get("arrow_on_fire")) or bool(ent_nbt.get("on_fire"))
+        if fire_on:
+            if short == "arrow":
+                ent["arrow_on_fire"] = True
+            else:
+                ent["on_fire"] = True
         if rot is not None:
             ent["rotation"] = rot
     elif short == "boat" or short.endswith("_boat") or short == "chest_boat" or short.endswith("_chest_boat"):
@@ -1486,18 +1501,35 @@ def _parse_entity_nbt(
             ent["items"] = mob_inv
         if "Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0:
             ent["on_fire"] = True
-        # Helmet & helmet_durability (Java ArmorItems[3] / 1.21.5 equipment.head / Bedrock Armor[0])
-        head_raw: Any = None
+        # Armor slots (Java ArmorItems[0..3] = [feet, legs, chest, head], Java 1.21.5 equipment, Bedrock Armor[0..3] = [head, chest, legs, feet])
+        mob_armor_4: List[Optional[Dict[str, Any]]] = [None, None, None, None]
         armor_items = ent_nbt.get("ArmorItems")
-        if isinstance(armor_items, list) and len(armor_items) >= 4 and isinstance(armor_items[3], dict):
-            head_raw = armor_items[3]
-        if head_raw is None and isinstance(ent_nbt.get("equipment"), dict):
-            eq_head = ent_nbt["equipment"].get("head")
-            if isinstance(eq_head, dict):
-                head_raw = eq_head
-        if head_raw is None and isinstance(ent_nbt.get("Armor"), list) and len(ent_nbt["Armor"]) >= 1:
-            if isinstance(ent_nbt["Armor"][0], dict):
-                head_raw = ent_nbt["Armor"][0]
+        if isinstance(armor_items, list):
+            for idx_a in range(min(4, len(armor_items))):
+                if isinstance(armor_items[idx_a], dict):
+                    mob_armor_4[idx_a] = armor_items[idx_a]
+        if isinstance(ent_nbt.get("equipment"), dict):
+            eq_m = ent_nbt["equipment"]
+            for idx_a, eq_k in enumerate(("feet", "legs", "chest", "head")):
+                if mob_armor_4[idx_a] is None and isinstance(eq_m.get(eq_k), dict):
+                    mob_armor_4[idx_a] = eq_m[eq_k]
+        if isinstance(ent_nbt.get("Armor"), list):
+            raw_b_arm = ent_nbt["Armor"]
+            for b_idx, j_idx in ((0, 3), (1, 2), (2, 1), (3, 0)):
+                if mob_armor_4[j_idx] is None and b_idx < len(raw_b_arm) and isinstance(raw_b_arm[b_idx], dict):
+                    mob_armor_4[j_idx] = raw_b_arm[b_idx]
+
+        # Feet / boots (slot 0)
+        feet_raw = mob_armor_4[0]
+        if isinstance(feet_raw, dict):
+            f_raw_id = feet_raw.get("id") if feet_raw.get("id") is not None else feet_raw.get("Name")
+            if f_raw_id is not None and str(f_raw_id).strip():
+                ent["boots"] = _strip_ns(str(f_raw_id)).lower()
+        if "boots" not in ent and ent_nbt.get("boots") is not None and str(ent_nbt["boots"]).strip():
+            ent["boots"] = _strip_ns(str(ent_nbt["boots"])).lower()
+
+        # Helmet & helmet_durability (slot 3)
+        head_raw = mob_armor_4[3]
         if isinstance(head_raw, dict):
             h_raw_id = head_raw.get("id") if head_raw.get("id") is not None else head_raw.get("Name")
             if h_raw_id is not None and str(h_raw_id).strip():
@@ -1534,6 +1566,21 @@ def _parse_entity_nbt(
             ent["helmet"] = _strip_ns(str(ent_nbt["helmet"])).lower()
         if "helmet_durability" not in ent and ent_nbt.get("helmet_durability") is not None:
             ent["helmet_durability"] = max(0, int(ent_nbt["helmet_durability"]))
+
+        # Leather armor piece count (Wave 16 Powder Snow freezing protection)
+        leather_cnt = 0
+        for slot_d in mob_armor_4:
+            if isinstance(slot_d, dict):
+                s_raw_id = slot_d.get("id") if slot_d.get("id") is not None else slot_d.get("Name")
+                if s_raw_id is not None and _strip_ns(str(s_raw_id)).lower().startswith("leather_"):
+                    leather_cnt += 1
+        raw_lap = ent_nbt.get("LeatherArmorPieces")
+        if raw_lap is None:
+            raw_lap = ent_nbt.get("leather_armor_pieces")
+        if raw_lap is not None and int(raw_lap) > 0:
+            ent["leather_armor_pieces"] = max(0, min(4, int(raw_lap)))
+        elif leather_cnt > 0:
+            ent["leather_armor_pieces"] = leather_cnt
         # Zombification immunity (Piglin / Piglin Brute / Hoglin)
         if ent_nbt.get("IsImmuneToZombification") or ent_nbt.get("is_immune_to_zombification"):
             ent["is_immune_to_zombification"] = True
@@ -1604,6 +1651,41 @@ def _parse_entity_nbt(
                     ent["profession"] = vp_s
             if short == "zombie_villager" and "ConversionTime" in ent_nbt and int(ent_nbt["ConversionTime"]) >= 0:
                 ent["conversion_time"] = int(ent_nbt["ConversionTime"])
+            # Wave 16 Villager workstation_pos (Brain.memories["minecraft:job_site"].value.pos), restocks_today, trade_uses
+            ws_raw: Any = None
+            brain = ent_nbt.get("Brain")
+            if isinstance(brain, dict) and isinstance(brain.get("memories"), dict):
+                js = brain["memories"].get("minecraft:job_site") or brain["memories"].get("job_site")
+                if isinstance(js, dict):
+                    js_val = js.get("value") if isinstance(js.get("value"), dict) else js
+                    if isinstance(js_val, dict) and isinstance(js_val.get("pos"), (list, tuple)) and len(js_val["pos"]) >= 3:
+                        ws_raw = js_val["pos"]
+            if ws_raw is None:
+                cand_ws = ent_nbt.get("WorkstationPos") if ent_nbt.get("WorkstationPos") is not None else ent_nbt.get("workstation_pos")
+                if isinstance(cand_ws, (list, tuple)) and len(cand_ws) >= 3:
+                    ws_raw = cand_ws
+            if ws_raw is not None:
+                ent["workstation_pos"] = [
+                    int(ws_raw[0]) + int(round(ox)),
+                    int(ws_raw[1]) + int(round(oy)),
+                    int(ws_raw[2]) + int(round(oz)),
+                ]
+            if "RestocksToday" in ent_nbt:
+                ent["restocks_today"] = int(ent_nbt["RestocksToday"])
+            elif "restocks_today" in ent_nbt:
+                ent["restocks_today"] = int(ent_nbt["restocks_today"])
+            tu_val: Optional[int] = None
+            offers = ent_nbt.get("Offers")
+            if isinstance(offers, dict) and isinstance(offers.get("Recipes"), list) and offers["Recipes"]:
+                first_rec = offers["Recipes"][0]
+                if isinstance(first_rec, dict) and "uses" in first_rec:
+                    tu_val = int(first_rec["uses"])
+            if tu_val is None and "TradeUses" in ent_nbt:
+                tu_val = int(ent_nbt["TradeUses"])
+            elif tu_val is None and "trade_uses" in ent_nbt:
+                tu_val = int(ent_nbt["trade_uses"])
+            if tu_val is not None:
+                ent["trade_uses"] = tu_val
         elif short == "copper_golem":
             ox_raw = ent_nbt.get("weather_state")
             if ox_raw is None:
@@ -1862,7 +1944,14 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             fire_ticks = 100 if fire_raw is True else int(fire_raw)
             if fire_ticks > 0:
                 comp["Fire"] = nbt_short(fire_ticks)
-        # Helmet & helmet_durability -> Java ArmorItems[3]
+        # Armor slots (boots -> ArmorItems[0], leather_armor_pieces -> ArmorItems[0..3], helmet & durability -> ArmorItems[3])
+        armor_j: List[Dict[str, Any]] = [{}, {}, {}, {}]
+        has_armor_j = False
+        boots_raw = ent.get("boots")
+        if boots_raw is not None and str(boots_raw).strip():
+            b_short = _strip_ns(str(boots_raw)).lower()
+            armor_j[0] = {"id": nbt_str(f"minecraft:{b_short}"), "count": nbt_int(1)}
+            has_armor_j = True
         helmet_raw = ent.get("helmet")
         if helmet_raw is not None and str(helmet_raw).strip():
             h_short = _strip_ns(str(helmet_raw)).lower()
@@ -1880,7 +1969,33 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                         "minecraft:max_damage": nbt_int(dur),
                         "minecraft:damage": nbt_int(0),
                     }
-            comp["ArmorItems"] = nbt_list(TAG_COMPOUND, [{}, {}, {}, head_comp])
+            armor_j[3] = head_comp
+            has_armor_j = True
+        lap_raw = ent.get("leather_armor_pieces")
+        if lap_raw is not None and int(lap_raw) > 0:
+            want_lap = max(0, min(4, int(lap_raw)))
+            cur_lap = sum(
+                1
+                for sl in armor_j
+                if sl and _strip_ns(str(sl["id"].value if isinstance(sl.get("id"), NbtTag) else sl.get("id", ""))).lower().startswith("leather_")
+            )
+            fill_order = (
+                (2, "minecraft:leather_chestplate"),
+                (1, "minecraft:leather_leggings"),
+                (0, "minecraft:leather_boots"),
+                (3, "minecraft:leather_helmet"),
+            )
+            for slot_idx, leather_id in fill_order:
+                if cur_lap >= want_lap:
+                    break
+                if not armor_j[slot_idx]:
+                    armor_j[slot_idx] = {"id": nbt_str(leather_id), "count": nbt_int(1)}
+                    cur_lap += 1
+                    has_armor_j = True
+            if cur_lap != want_lap:
+                comp["LeatherArmorPieces"] = nbt_int(want_lap)
+        if has_armor_j:
+            comp["ArmorItems"] = nbt_list(TAG_COMPOUND, armor_j)
         if ent.get("is_immune_to_zombification"):
             comp["IsImmuneToZombification"] = nbt_byte(1)
         pe_raw = ent.get("potion_effect")
@@ -1945,6 +2060,31 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 }
             if mob_name == "zombie_villager" and ent.get("conversion_time") is not None:
                 comp["ConversionTime"] = nbt_int(int(ent["conversion_time"]))
+            ws_pos = ent.get("workstation_pos")
+            if isinstance(ws_pos, (list, tuple)) and len(ws_pos) >= 3:
+                wx = int(ws_pos[0]) - int(round(ox))
+                wy = int(ws_pos[1]) - int(round(oy))
+                wz = int(ws_pos[2]) - int(round(oz))
+                comp["Brain"] = {
+                    "memories": {
+                        "minecraft:job_site": {
+                            "value": {
+                                "dimension": nbt_str("minecraft:overworld"),
+                                "pos": nbt_int_array([wx, wy, wz]),
+                            }
+                        }
+                    }
+                }
+            if ent.get("restocks_today") is not None:
+                comp["RestocksToday"] = nbt_int(int(ent["restocks_today"]))
+            if ent.get("trade_uses") is not None:
+                tu_i = int(ent["trade_uses"])
+                comp["Offers"] = {
+                    "Recipes": nbt_list(
+                        TAG_COMPOUND,
+                        [{"uses": nbt_int(tu_i), "maxUses": nbt_int(max(12, tu_i))}],
+                    )
+                }
         elif mob_name == "copper_golem":
             if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
                 comp["weather_state"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
@@ -1965,8 +2105,13 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         elif mob_name == "wither":
             if ent.get("wither_invuln_ticks") is not None:
                 comp["Invul"] = nbt_int(max(0, int(ent["wither_invuln_ticks"])))
-    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber") and ent.get("stuck"):
-        comp["inGround"] = nbt_byte(1)
+    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber", "ender_pearl", "egg", "snowball", "experience_bottle"):
+        if ent.get("stuck"):
+            comp["inGround"] = nbt_byte(1)
+        if ent.get("arrow_on_fire") or ent.get("on_fire"):
+            fire_raw_p = ent.get("arrow_on_fire") if ent.get("arrow_on_fire") is not None else ent.get("on_fire")
+            fire_t_p = 100 if fire_raw_p is True else max(1, int(fire_raw_p))
+            comp["Fire"] = nbt_short(fire_t_p)
 
     # Common entity metadata
     cname = ent.get("custom_name")
@@ -2026,6 +2171,8 @@ _DIRECT_TILE_ENTITY_IDS: Dict[str, str] = {
     "command_block": "minecraft:command_block",
     "repeating_command_block": "minecraft:command_block",
     "chain_command_block": "minecraft:command_block",
+    "campfire": "minecraft:campfire",
+    "soul_campfire": "minecraft:campfire",
 }
 
 
@@ -3489,6 +3636,14 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         out["pending_block_ticks"] = norm_block_ticks
     if norm_fluid_ticks:
         out["pending_fluid_ticks"] = norm_fluid_ticks
+    if region_origins:
+        reg_min = [
+            min(r[0] for r in region_origins),
+            min(r[1] for r in region_origins),
+            min(r[2] for r in region_origins),
+        ]
+        if any(v != 0 for v in reg_min):
+            out["we_offset"] = reg_min
     if len(region_meta) > 1:
         out["regions"] = [
             {
@@ -3630,43 +3785,93 @@ def _pack_single_litematic_region(
 def export_litematic(
     circuit: Dict[str, Any],
     out_path: str | Path,
-    regions: Optional[List[Dict[str, Any]]] = None,
+    regions: Optional[Any] = None,
+    we_offset: Optional[Tuple[int, int, int]] = None,
 ) -> Path:
     """Export an RSEngineMC circuit to a valid Litematica `.litematic` file (Minecraft Java 1.21.4).
 
-    Supports single-region AND multi-region export (either via explicit `regions=[{name, origin, size}]`
-    or `{name, min, max}`, or automatically when `circuit["regions"]` has > 1 regions).
+    Supports single-region AND multi-region export via:
+      - `regions=[{name, origin, size}]` or `[{name, min, max}]` (slicing `circuit`)
+      - `regions={"RegionA": sub_circuit_or_builder, "RegionB": ...}` or `{"RegionA": {"circuit": ..., "position": [x,y,z]}}`
+      - or automatically when `circuit["regions"]` has > 1 regions.
+    Persists `we_offset` cleanly via `Regions[name].Position`.
     Writes authentic `RegionCount`, `EnclosingSize`, `TotalBlocks`, and `TotalVolume`.
     """
-    blocks = circuit.get("blocks", []) or []
-    abs_blocks: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    for b in blocks:
-        bp = b.get("pos")
-        if bp and len(bp) >= 3:
-            abs_blocks[(int(bp[0]), int(bp[1]), int(bp[2]))] = b
+    if hasattr(circuit, "to_dict") and callable(circuit.to_dict):
+        circuit = circuit.to_dict()
+    elif circuit is None:
+        circuit = {}
 
-    abs_invs: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    for inv in circuit.get("inventories", []) or []:
-        ip = inv.get("pos")
-        if ip and len(ip) >= 3:
-            abs_invs[(int(ip[0]), int(ip[1]), int(ip[2]))] = inv
+    if we_offset is not None:
+        base_off = (int(we_offset[0]), int(we_offset[1]), int(we_offset[2]))
+    elif isinstance(circuit.get("we_offset"), (list, tuple)) and len(circuit["we_offset"]) >= 3:
+        raw_wo = circuit["we_offset"]
+        base_off = (int(raw_wo[0]), int(raw_wo[1]), int(raw_wo[2]))
+    else:
+        base_off = (0, 0, 0)
 
-    abs_wl: set = {
-        (int(p[0]), int(p[1]), int(p[2]))
-        for p in (circuit.get("waterlogged") or [])
-        if p and len(p) >= 3
-    }
-    for coord, blk in abs_blocks.items():
-        if blk.get("waterlogged") is True or (
-            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
-        ):
-            abs_wl.add(coord)
+    def _index_circuit_for_litematic(c_obj: Dict[str, Any]) -> Tuple[
+        Dict[Tuple[int, int, int], Dict[str, Any]],
+        Dict[Tuple[int, int, int], Dict[str, Any]],
+        set,
+        List[Dict[str, Any]],
+    ]:
+        c_blocks = c_obj.get("blocks", []) or []
+        c_abs_blocks: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for b in c_blocks:
+            bp = b.get("pos")
+            if bp and len(bp) >= 3:
+                c_abs_blocks[(int(bp[0]), int(bp[1]), int(bp[2]))] = b
+        c_abs_invs: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for inv in c_obj.get("inventories", []) or []:
+            ip = inv.get("pos")
+            if ip and len(ip) >= 3:
+                c_abs_invs[(int(ip[0]), int(ip[1]), int(ip[2]))] = inv
+        c_abs_wl: set = {
+            (int(p[0]), int(p[1]), int(p[2]))
+            for p in (c_obj.get("waterlogged") or [])
+            if p and len(p) >= 3
+        }
+        for coord, blk in c_abs_blocks.items():
+            if blk.get("waterlogged") is True or (
+                isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                c_abs_wl.add(coord)
+        c_ents: List[Dict[str, Any]] = [e for e in (c_obj.get("entities") or []) if isinstance(e, dict)]
+        return c_abs_blocks, c_abs_invs, c_abs_wl, c_ents
 
-    all_entities: List[Dict[str, Any]] = [e for e in (circuit.get("entities") or []) if isinstance(e, dict)]
+    abs_blocks, abs_invs, abs_wl, all_entities = _index_circuit_for_litematic(circuit)
     cname = str(circuit.get("name", "rsenginemc_circuit"))
 
+    # Handle dict `regions` mapping name -> sub-circuit / CircuitBuilder / {"circuit": ..., "position": ...}
+    dict_subcircuits: Optional[List[Tuple[str, Dict[str, Any], Optional[Tuple[int, int, int]]]]] = None
     eff_regions: Optional[List[Dict[str, Any]]] = None
-    if regions is not None and len(regions) > 0:
+    if isinstance(regions, dict) and len(regions) > 0:
+        has_subcircuit_val = any(
+            (hasattr(v, "to_dict") and callable(v.to_dict))
+            or (isinstance(v, dict) and ("blocks" in v or "circuit" in v))
+            for v in regions.values()
+        )
+        if has_subcircuit_val:
+            dict_subcircuits = []
+            for rname_k, rval in regions.items():
+                if hasattr(rval, "to_dict") and callable(rval.to_dict):
+                    sub_c = rval.to_dict()
+                    rpos_opt = None
+                elif isinstance(rval, dict) and "circuit" in rval:
+                    raw_sc = rval["circuit"]
+                    sub_c = raw_sc.to_dict() if hasattr(raw_sc, "to_dict") and callable(raw_sc.to_dict) else dict(raw_sc or {})
+                    raw_rp = rval.get("position") or rval.get("origin") or rval.get("offset")
+                    rpos_opt = (int(raw_rp[0]), int(raw_rp[1]), int(raw_rp[2])) if isinstance(raw_rp, (list, tuple)) and len(raw_rp) >= 3 else None
+                elif isinstance(rval, dict):
+                    sub_c = dict(rval)
+                    rpos_opt = None
+                else:
+                    continue
+                dict_subcircuits.append((str(rname_k), sub_c, rpos_opt))
+        else:
+            eff_regions = [{"name": str(k), **v} for k, v in regions.items() if isinstance(v, dict)]
+    elif isinstance(regions, (list, tuple)) and len(regions) > 0:
         eff_regions = list(regions)
     elif isinstance(circuit.get("regions"), list) and len(circuit["regions"]) > 1:
         eff_regions = list(circuit["regions"])
@@ -3674,112 +3879,166 @@ def export_litematic(
     now_ms = int(time.time() * 1000)
     regions_nbt: Dict[str, Any] = {}
 
-    if eff_regions:
-        parsed_specs: List[Tuple[str, int, int, int, int, int, int]] = []
-        used_names: set = set()
-        for r_idx, rspec in enumerate(eff_regions):
-            if not isinstance(rspec, dict):
-                continue
-            rname = str(rspec.get("name") or f"Region_{r_idx + 1}")
-            base_rname = rname
-            suffix_i = 2
-            while rname in used_names:
-                rname = f"{base_rname}_{suffix_i}"
-                suffix_i += 1
-            used_names.add(rname)
-
-            if "min" in rspec and "max" in rspec:
-                p0, p1 = rspec["min"], rspec["max"]
-                ox, oy, oz = min(int(p0[0]), int(p1[0])), min(int(p0[1]), int(p1[1])), min(int(p0[2]), int(p1[2]))
-                rsx = abs(int(p1[0]) - int(p0[0])) + 1
-                rsy = abs(int(p1[1]) - int(p0[1])) + 1
-                rsz = abs(int(p1[2]) - int(p0[2])) + 1
-            else:
-                orig = rspec.get("origin") or rspec.get("position") or [0, 0, 0]
-                sz_r = rspec.get("size") or [1, 1, 1]
-                ox, oy, oz = int(orig[0]), int(orig[1]), int(orig[2])
-                rsx, rsy, rsz = max(1, abs(int(sz_r[0]))), max(1, abs(int(sz_r[1]))), max(1, abs(int(sz_r[2])))
-            parsed_specs.append((rname, ox, oy, oz, rsx, rsy, rsz))
-
-        if not parsed_specs:
-            eff_regions = None
-
-    if eff_regions:
-        enc_min_x = min(s[1] for s in parsed_specs)
-        enc_min_y = min(s[2] for s in parsed_specs)
-        enc_min_z = min(s[3] for s in parsed_specs)
-        enc_max_x = max(s[1] + s[4] - 1 for s in parsed_specs)
-        enc_max_y = max(s[2] + s[5] - 1 for s in parsed_specs)
-        enc_max_z = max(s[3] + s[6] - 1 for s in parsed_specs)
-        enc_sx = max(1, enc_max_x - enc_min_x + 1)
-        enc_sy = max(1, enc_max_y - enc_min_y + 1)
-        enc_sz = max(1, enc_max_z - enc_min_z + 1)
-
-        # Assign each entity once to its containing region (or region 0 fallback)
-        reg_ent_buckets: List[List[Dict[str, Any]]] = [[] for _ in parsed_specs]
-        for ent in all_entities:
-            ep = ent.get("pos") or [0.5, 0.0, 0.5]
-            ex, ey, ez = float(ep[0]), float(ep[1]), float(ep[2])
-            placed = False
-            for r_i, (_rn, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
-                if rox <= ex <= rox + rsx and roy <= ey <= roy + rsy and roz <= ez <= roz + rsz:
-                    reg_ent_buckets[r_i].append(ent)
-                    placed = True
-                    break
-            if not placed:
-                reg_ent_buckets[0].append(ent)
-
+    if dict_subcircuits:
         total_non_air = 0
         total_volume = 0
-        for r_i, (rname, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
+        reg_bounds: List[Tuple[int, int, int, int, int, int]] = []
+        for rname, sub_c, rpos_opt in dict_subcircuits:
+            s_blocks, s_invs, s_wl, s_ents = _index_circuit_for_litematic(sub_c)
+            if s_blocks:
+                smin_x = min(p[0] for p in s_blocks)
+                smax_x = max(p[0] for p in s_blocks)
+                smin_y = min(p[1] for p in s_blocks)
+                smax_y = max(p[1] for p in s_blocks)
+                smin_z = min(p[2] for p in s_blocks)
+                smax_z = max(p[2] for p in s_blocks)
+            else:
+                smin_x = smax_x = smin_y = smax_y = smin_z = smax_z = 0
+            rsx = max(1, smax_x - smin_x + 1)
+            rsy = max(1, smax_y - smin_y + 1)
+            rsz = max(1, smax_z - smin_z + 1)
+            if rpos_opt is not None:
+                rel_pos = (base_off[0] + rpos_opt[0], base_off[1] + rpos_opt[1], base_off[2] + rpos_opt[2])
+            elif isinstance(sub_c.get("we_offset"), (list, tuple)) and len(sub_c["we_offset"]) >= 3:
+                swo = sub_c["we_offset"]
+                rel_pos = (base_off[0] + int(swo[0]), base_off[1] + int(swo[1]), base_off[2] + int(swo[2]))
+            else:
+                rel_pos = (base_off[0] + smin_x, base_off[1] + smin_y, base_off[2] + smin_z)
             reg_nbt, r_blocks = _pack_single_litematic_region(
-                circuit,
-                abs_blocks,
-                abs_invs,
-                abs_wl,
-                reg_ent_buckets[r_i],
-                rox,
-                roy,
-                roz,
+                sub_c,
+                s_blocks,
+                s_invs,
+                s_wl,
+                s_ents,
+                smin_x,
+                smin_y,
+                smin_z,
                 rsx,
                 rsy,
                 rsz,
-                (rox - enc_min_x, roy - enc_min_y, roz - enc_min_z),
+                rel_pos,
             )
             regions_nbt[rname] = reg_nbt
             total_non_air += r_blocks
             total_volume += rsx * rsy * rsz
-        region_count = len(parsed_specs)
+            reg_bounds.append((rel_pos[0], rel_pos[1], rel_pos[2], rel_pos[0] + rsx - 1, rel_pos[1] + rsy - 1, rel_pos[2] + rsz - 1))
+        enc_min_x = min(b[0] for b in reg_bounds)
+        enc_min_y = min(b[1] for b in reg_bounds)
+        enc_min_z = min(b[2] for b in reg_bounds)
+        enc_max_x = max(b[3] for b in reg_bounds)
+        enc_max_y = max(b[4] for b in reg_bounds)
+        enc_max_z = max(b[5] for b in reg_bounds)
+        enc_sx = max(1, enc_max_x - enc_min_x + 1)
+        enc_sy = max(1, enc_max_y - enc_min_y + 1)
+        enc_sz = max(1, enc_max_z - enc_min_z + 1)
+        region_count = len(dict_subcircuits)
     else:
-        if not abs_blocks:
-            min_x = max_x = min_y = max_y = min_z = max_z = 0
+        if eff_regions:
+            parsed_specs: List[Tuple[str, int, int, int, int, int, int]] = []
+            used_names: set = set()
+            for r_idx, rspec in enumerate(eff_regions):
+                if not isinstance(rspec, dict):
+                    continue
+                rname = str(rspec.get("name") or f"Region_{r_idx + 1}")
+                base_rname = rname
+                suffix_i = 2
+                while rname in used_names:
+                    rname = f"{base_rname}_{suffix_i}"
+                    suffix_i += 1
+                used_names.add(rname)
+
+                if "min" in rspec and "max" in rspec:
+                    p0, p1 = rspec["min"], rspec["max"]
+                    ox, oy, oz = min(int(p0[0]), int(p1[0])), min(int(p0[1]), int(p1[1])), min(int(p0[2]), int(p1[2]))
+                    rsx = abs(int(p1[0]) - int(p0[0])) + 1
+                    rsy = abs(int(p1[1]) - int(p0[1])) + 1
+                    rsz = abs(int(p1[2]) - int(p0[2])) + 1
+                else:
+                    orig = rspec.get("origin") or rspec.get("position") or [0, 0, 0]
+                    sz_r = rspec.get("size") or [1, 1, 1]
+                    ox, oy, oz = int(orig[0]), int(orig[1]), int(orig[2])
+                    rsx, rsy, rsz = max(1, abs(int(sz_r[0]))), max(1, abs(int(sz_r[1]))), max(1, abs(int(sz_r[2])))
+                parsed_specs.append((rname, ox, oy, oz, rsx, rsy, rsz))
+
+            if not parsed_specs:
+                eff_regions = None
+
+        if eff_regions:
+            enc_min_x = min(s[1] for s in parsed_specs)
+            enc_min_y = min(s[2] for s in parsed_specs)
+            enc_min_z = min(s[3] for s in parsed_specs)
+            enc_max_x = max(s[1] + s[4] - 1 for s in parsed_specs)
+            enc_max_y = max(s[2] + s[5] - 1 for s in parsed_specs)
+            enc_max_z = max(s[3] + s[6] - 1 for s in parsed_specs)
+            enc_sx = max(1, enc_max_x - enc_min_x + 1)
+            enc_sy = max(1, enc_max_y - enc_min_y + 1)
+            enc_sz = max(1, enc_max_z - enc_min_z + 1)
+
+            # Assign each entity once to its containing region (or region 0 fallback)
+            reg_ent_buckets: List[List[Dict[str, Any]]] = [[] for _ in parsed_specs]
+            for ent in all_entities:
+                ep = ent.get("pos") or [0.5, 0.0, 0.5]
+                ex, ey, ez = float(ep[0]), float(ep[1]), float(ep[2])
+                placed = False
+                for r_i, (_rn, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
+                    if rox <= ex <= rox + rsx and roy <= ey <= roy + rsy and roz <= ez <= roz + rsz:
+                        reg_ent_buckets[r_i].append(ent)
+                        placed = True
+                        break
+                if not placed:
+                    reg_ent_buckets[0].append(ent)
+
+            total_non_air = 0
+            total_volume = 0
+            for r_i, (rname, rox, roy, roz, rsx, rsy, rsz) in enumerate(parsed_specs):
+                reg_nbt, r_blocks = _pack_single_litematic_region(
+                    circuit,
+                    abs_blocks,
+                    abs_invs,
+                    abs_wl,
+                    reg_ent_buckets[r_i],
+                    rox,
+                    roy,
+                    roz,
+                    rsx,
+                    rsy,
+                    rsz,
+                    (base_off[0] + rox - enc_min_x, base_off[1] + roy - enc_min_y, base_off[2] + roz - enc_min_z),
+                )
+                regions_nbt[rname] = reg_nbt
+                total_non_air += r_blocks
+                total_volume += rsx * rsy * rsz
+            region_count = len(parsed_specs)
         else:
-            xs = [p[0] for p in abs_blocks]
-            ys = [p[1] for p in abs_blocks]
-            zs = [p[2] for p in abs_blocks]
-            min_x, max_x = min(xs), max(xs)
-            min_y, max_y = min(ys), max(ys)
-            min_z, max_z = min(zs), max(zs)
-        enc_sx = max_x - min_x + 1
-        enc_sy = max_y - min_y + 1
-        enc_sz = max_z - min_z + 1
-        reg_nbt, total_non_air = _pack_single_litematic_region(
-            circuit,
-            abs_blocks,
-            abs_invs,
-            abs_wl,
-            all_entities,
-            min_x,
-            min_y,
-            min_z,
-            enc_sx,
-            enc_sy,
-            enc_sz,
-            (0, 0, 0),
-        )
-        regions_nbt[cname] = reg_nbt
-        total_volume = enc_sx * enc_sy * enc_sz
-        region_count = 1
+            if not abs_blocks:
+                min_x = max_x = min_y = max_y = min_z = max_z = 0
+            else:
+                xs = [p[0] for p in abs_blocks]
+                ys = [p[1] for p in abs_blocks]
+                zs = [p[2] for p in abs_blocks]
+                min_x, max_x = min(xs), max(xs)
+                min_y, max_y = min(ys), max(ys)
+                min_z, max_z = min(zs), max(zs)
+            enc_sx = max_x - min_x + 1
+            enc_sy = max_y - min_y + 1
+            enc_sz = max_z - min_z + 1
+            reg_nbt, total_non_air = _pack_single_litematic_region(
+                circuit,
+                abs_blocks,
+                abs_invs,
+                abs_wl,
+                all_entities,
+                min_x,
+                min_y,
+                min_z,
+                enc_sx,
+                enc_sy,
+                enc_sz,
+                base_off,
+            )
+            regions_nbt[cname] = reg_nbt
+            total_volume = enc_sx * enc_sy * enc_sz
+            region_count = 1
 
     root: Dict[str, Any] = {
         "MinecraftDataVersion": nbt_int(4189),  # Minecraft Java 1.21.4
@@ -6012,9 +6271,13 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
     elif etype == "wither_skull":
         if ent.get("charged"):
             comp["dangerous"] = nbt_byte(1)
-    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber"):
+    elif etype in ("arrow", "trident", "wind_charge", "fishing_bobber", "ender_pearl", "egg", "snowball", "experience_bottle"):
         if ent.get("stuck"):
             comp["inGround"] = nbt_byte(1)
+        if ent.get("arrow_on_fire") or ent.get("on_fire"):
+            fire_raw_bp = ent.get("arrow_on_fire") if ent.get("arrow_on_fire") is not None else ent.get("on_fire")
+            fire_t_bp = 100 if fire_raw_bp is True else max(1, int(fire_raw_bp))
+            comp["Fire"] = nbt_short(fire_t_bp)
     elif etype == "mob":
         mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
@@ -6051,11 +6314,20 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             fire_ticks = 100 if fire_raw is True else int(fire_raw)
             if fire_ticks > 0:
                 comp["Fire"] = nbt_short(fire_ticks)
-        # Helmet & helmet_durability -> Bedrock Armor[0] (head slot)
+        # Armor slots -> Bedrock Armor[0..3] = [head, chest, legs, feet]
+        empty_b_arm = {"Name": nbt_str(""), "Count": nbt_byte(0), "Damage": nbt_short(0)}
+        armor_b: List[Optional[Dict[str, Any]]] = [None, None, None, None]  # [head, chest, legs, feet]
+        boots_raw_b = ent.get("boots")
+        if boots_raw_b is not None and str(boots_raw_b).strip():
+            b_short_b = _strip_ns(str(boots_raw_b)).lower()
+            armor_b[3] = {
+                "Name": nbt_str(f"minecraft:{b_short_b}"),
+                "Count": nbt_byte(1),
+                "Damage": nbt_short(0),
+            }
         helmet_raw = ent.get("helmet")
         if helmet_raw is not None and str(helmet_raw).strip():
             h_short = _strip_ns(str(helmet_raw)).lower()
-            empty_b_arm = {"Name": nbt_str(""), "Count": nbt_byte(0), "Damage": nbt_short(0)}
             head_b: Dict[str, Any] = {
                 "Name": nbt_str(f"minecraft:{h_short}"),
                 "Count": nbt_byte(1),
@@ -6070,7 +6342,38 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                     head_b["tag"] = {"Damage": nbt_int(dmg)}
                 else:
                     head_b["tag"] = {"Damage": nbt_int(0), "MaxDamage": nbt_int(dur)}
-            comp["Armor"] = nbt_list(TAG_COMPOUND, [head_b, dict(empty_b_arm), dict(empty_b_arm), dict(empty_b_arm)])
+            armor_b[0] = head_b
+        lap_raw_b = ent.get("leather_armor_pieces")
+        if lap_raw_b is not None and int(lap_raw_b) > 0:
+            want_lap_b = max(0, min(4, int(lap_raw_b)))
+            cur_lap_b = sum(
+                1
+                for sl in armor_b
+                if sl is not None and _strip_ns(str(sl["Name"].value if isinstance(sl.get("Name"), NbtTag) else sl.get("Name", ""))).lower().startswith("leather_")
+            )
+            fill_order_b = (
+                (1, "minecraft:leather_chestplate"),
+                (2, "minecraft:leather_leggings"),
+                (3, "minecraft:leather_boots"),
+                (0, "minecraft:leather_helmet"),
+            )
+            for b_idx, leather_id in fill_order_b:
+                if cur_lap_b >= want_lap_b:
+                    break
+                if armor_b[b_idx] is None:
+                    armor_b[b_idx] = {
+                        "Name": nbt_str(leather_id),
+                        "Count": nbt_byte(1),
+                        "Damage": nbt_short(0),
+                    }
+                    cur_lap_b += 1
+            if cur_lap_b != want_lap_b:
+                comp["LeatherArmorPieces"] = nbt_int(want_lap_b)
+        if any(sl is not None for sl in armor_b):
+            comp["Armor"] = nbt_list(
+                TAG_COMPOUND,
+                [sl if sl is not None else dict(empty_b_arm) for sl in armor_b],
+            )
         if ent.get("is_immune_to_zombification"):
             comp["IsImmuneToZombification"] = nbt_byte(1)
         pe_raw = ent.get("potion_effect")
@@ -6138,6 +6441,31 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 }
             if mob_name == "zombie_villager" and ent.get("conversion_time") is not None:
                 comp["ConversionTime"] = nbt_int(int(ent["conversion_time"]))
+            ws_pos = ent.get("workstation_pos")
+            if isinstance(ws_pos, (list, tuple)) and len(ws_pos) >= 3:
+                wx = int(ws_pos[0]) - int(round(ox))
+                wy = int(ws_pos[1]) - int(round(oy))
+                wz = int(ws_pos[2]) - int(round(oz))
+                comp["Brain"] = {
+                    "memories": {
+                        "minecraft:job_site": {
+                            "value": {
+                                "dimension": nbt_str("minecraft:overworld"),
+                                "pos": nbt_int_array([wx, wy, wz]),
+                            }
+                        }
+                    }
+                }
+            if ent.get("restocks_today") is not None:
+                comp["RestocksToday"] = nbt_int(int(ent["restocks_today"]))
+            if ent.get("trade_uses") is not None:
+                tu_i = int(ent["trade_uses"])
+                comp["Offers"] = {
+                    "Recipes": nbt_list(
+                        TAG_COMPOUND,
+                        [{"uses": nbt_int(tu_i), "maxUses": nbt_int(max(12, tu_i))}],
+                    )
+                }
         elif mob_name == "copper_golem":
             if ent.get("oxidation") is not None and str(ent["oxidation"]).strip():
                 comp["oxidation"] = nbt_str(_strip_ns(str(ent["oxidation"])).lower())
@@ -6298,10 +6626,16 @@ def save_mcstructure(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         if isinstance(ent, dict)
     ]
 
+    raw_swo = circuit.get("we_offset")
+    if isinstance(raw_swo, (list, tuple)) and len(raw_swo) >= 3:
+        swo_list = [nbt_int(int(raw_swo[0])), nbt_int(int(raw_swo[1])), nbt_int(int(raw_swo[2]))]
+    else:
+        swo_list = [nbt_int(0), nbt_int(0), nbt_int(0)]
+
     root: Dict[str, Any] = {
         "format_version": nbt_int(1),
         "size": nbt_list(TAG_INT, [nbt_int(sx), nbt_int(sy), nbt_int(sz)]),
-        "structure_world_origin": nbt_list(TAG_INT, [nbt_int(0), nbt_int(0), nbt_int(0)]),
+        "structure_world_origin": nbt_list(TAG_INT, swo_list),
         "structure": {
             "block_indices": nbt_list(
                 TAG_LIST,
@@ -6453,6 +6787,8 @@ def load_mcstructure(path: str | Path) -> Dict[str, Any]:
         out["waterlogged"] = sorted([x, y, z] for (x, y, z) in waterlogged_set)
     if entities:
         out["entities"] = entities
+    if has_world_origin:
+        out["we_offset"] = [int(world_origin_raw[0]), int(world_origin_raw[1]), int(world_origin_raw[2])]
     return out
 
 
@@ -6840,6 +7176,7 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
         out["waterlogged"] = norm_wl
     if norm_ents:
         out["entities"] = norm_ents
+    stats["min_origin"] = [int(min_x), int(min_y), int(min_z)]
     return out, stats
 
 
@@ -6899,6 +7236,21 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
     file_bytes = len(raw)
     ext = p.suffix.lower()
 
+    # Helper for unified tile-entity extraction on decoded circuit dicts (.mcfunction, .json)
+    def _extract_dict_tile_entities(c_data: Dict[str, Any]) -> Tuple[int, Dict[str, int]]:
+        c_blocks = c_data.get("blocks") or []
+        pos_map_d: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for blk_d in c_blocks:
+            if isinstance(blk_d, dict) and blk_d.get("pos") and len(blk_d["pos"]) >= 3:
+                pos_map_d[(int(blk_d["pos"][0]), int(blk_d["pos"][1]), int(blk_d["pos"][2]))] = blk_d
+        te_counts_d: Dict[str, int] = {}
+        collected_d = _collect_block_entities_nbt(c_data, pos_map_d, 0, 0, 0)
+        for _rel, te_comp in collected_d:
+            raw_tid = te_comp.get("id")
+            tid_s = str(raw_tid.value if isinstance(raw_tid, NbtTag) else (raw_tid or "unknown"))
+            te_counts_d[tid_s] = te_counts_d.get(tid_s, 0) + 1
+        return len(collected_d), dict(sorted(te_counts_d.items(), key=lambda kv: (-kv[1], kv[0])))
+
     # `.mcfunction` command format
     if ext == ".mcfunction" or (ext not in (".json", ".litematic", ".schem", ".schematic", ".mcstructure", ".nbt") and _looks_like_mcfunction(raw)):
         data, cmd_stats = _parse_mcfunction_with_stats(raw.decode("utf-8"), name=p.stem)
@@ -6921,17 +7273,14 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             if isinstance(e, dict):
                 ek = str(e.get("mob") if e.get("type") == "mob" else e.get("type") or "unknown")
                 ent_counts[ek] = ent_counts.get(ek, 0) + 1
-        te_count = len(data.get("inventories") or []) + sum(
-            1
-            for b in blocks
-            if b.get("sign_text") is not None
-            or b.get("record_item") is not None
-            or b.get("bees") is not None
-            or b.get("patterns") is not None
-            or b.get("command") is not None
-            or b.get("primary_effect") is not None
-            or (_is_lectern_block(b) and _lectern_has_book(b))
-        )
+        te_count, te_map = _extract_dict_tile_entities(data)
+        raw_mcf_off = data.get("we_offset")
+        if isinstance(raw_mcf_off, (list, tuple)) and len(raw_mcf_off) >= 3:
+            mcf_we_off = [int(raw_mcf_off[0]), int(raw_mcf_off[1]), int(raw_mcf_off[2])]
+        else:
+            mo = cmd_stats.get("min_origin")
+            mcf_we_off = [int(mo[0]), int(mo[1]), int(mo[2])] if isinstance(mo, list) and len(mo) >= 3 else [0, 0, 0]
+        cmd_stats_clean = {k: v for k, v in cmd_stats.items() if k != "min_origin"}
         return {
             "path": str(p.resolve()),
             "file_bytes": file_bytes,
@@ -6944,11 +7293,14 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "palette_size": len(palette_counts),
             "palette": dict(sorted(palette_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:64]),
             "tile_entity_count": te_count,
-            "tile_entities": {},
+            "tile_entities": te_map,
             "entity_count": len(data.get("entities") or []),
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "waterlogged_count": len(data.get("waterlogged") or []),
-            "commands": cmd_stats,
+            "we_offset": mcf_we_off,
+            "pending_block_ticks": len(data.get("pending_block_ticks") or []),
+            "pending_fluid_ticks": len(data.get("pending_fluid_ticks") or []),
+            "commands": cmd_stats_clean,
             "ports": {
                 "inputs": [pt.get("name") for pt in (data.get("inputs") or []) if isinstance(pt, dict)],
                 "outputs": [pt.get("name") for pt in (data.get("outputs") or []) if isinstance(pt, dict)],
@@ -6977,6 +7329,13 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             if isinstance(e, dict):
                 ek = str(e.get("mob") if e.get("type") == "mob" else e.get("type") or "unknown")
                 ent_counts[ek] = ent_counts.get(ek, 0) + 1
+        te_count, te_map = _extract_dict_tile_entities(data)
+        raw_j_off = data.get("we_offset")
+        j_we_off = (
+            [int(raw_j_off[0]), int(raw_j_off[1]), int(raw_j_off[2])]
+            if isinstance(raw_j_off, (list, tuple)) and len(raw_j_off) >= 3
+            else [0, 0, 0]
+        )
         return {
             "path": str(p.resolve()),
             "file_bytes": file_bytes,
@@ -6989,11 +7348,14 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "block_count": len(blocks),
             "palette_size": len(palette_counts),
             "palette": dict(sorted(palette_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:64]),
-            "tile_entity_count": len(data.get("inventories") or []),
-            "tile_entities": {},
+            "tile_entity_count": te_count,
+            "tile_entities": te_map,
             "entity_count": len(data.get("entities") or []),
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "waterlogged_count": len(data.get("waterlogged") or []),
+            "we_offset": j_we_off,
+            "pending_block_ticks": len(data.get("pending_block_ticks") or []),
+            "pending_fluid_ticks": len(data.get("pending_fluid_ticks") or []),
             "ports": {
                 "inputs": [pt.get("name") for pt in (data.get("inputs") or []) if isinstance(pt, dict)],
                 "outputs": [pt.get("name") for pt in (data.get("outputs") or []) if isinstance(pt, dict)],
@@ -7026,17 +7388,26 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
         pal_clean = sorted({nm for nm in pal_names if _strip_ns(nm).lower() not in ("air", "structure_void")})
         bpd = pal_def.get("block_position_data") if isinstance(pal_def.get("block_position_data"), dict) else {}
         te_counts: Dict[str, int] = {}
+        bed_pbt = 0
         for entry in bpd.values():
             if isinstance(entry, dict):
                 bed = entry.get("block_entity_data") if isinstance(entry.get("block_entity_data"), dict) else entry
                 tid = str(bed.get("id") or "unknown")
                 te_counts[tid] = te_counts.get(tid, 0) + 1
+                if isinstance(entry.get("tick_queue_data"), list):
+                    bed_pbt += len(entry["tick_queue_data"])
         raw_ents = st_obj.get("entities") or []
         ent_counts = {}
         for e in raw_ents:
             if isinstance(e, dict):
                 eid = str(e.get("identifier") or e.get("id") or "unknown")
                 ent_counts[eid] = ent_counts.get(eid, 0) + 1
+        swo_raw = root.get("structure_world_origin")
+        bed_we_off = (
+            [int(swo_raw[0]), int(swo_raw[1]), int(swo_raw[2])]
+            if isinstance(swo_raw, (list, tuple)) and len(swo_raw) >= 3
+            else [0, 0, 0]
+        )
         return {
             "path": str(p.resolve()),
             "file_bytes": file_bytes,
@@ -7054,6 +7425,9 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "entity_count": len(raw_ents),
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "we_offset": bed_we_off,
+            "pending_block_ticks": bed_pbt,
+            "pending_fluid_ticks": 0,
         }
 
     # 1. Litematica (.litematic)
@@ -7070,12 +7444,20 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
         pending_fluid_ticks_total = 0
         region_summaries: List[Dict[str, Any]] = []
         region_names: List[str] = []
+        region_min_origins: List[Tuple[int, int, int]] = []
         for rname, reg in root["Regions"].items():
             if not isinstance(reg, dict):
                 continue
             region_names.append(str(rname))
+            rpos = reg.get("Position") if isinstance(reg.get("Position"), dict) else {}
             rsize = reg.get("Size") if isinstance(reg.get("Size"), dict) else {}
-            rsx, rsy, rsz = abs(int(rsize.get("x", 0))), abs(int(rsize.get("y", 0))), abs(int(rsize.get("z", 0)))
+            rpx, rpy, rpz = int(rpos.get("x", 0)), int(rpos.get("y", 0)), int(rpos.get("z", 0))
+            ssx, ssy, ssz = int(rsize.get("x", 0)), int(rsize.get("y", 0)), int(rsize.get("z", 0))
+            rsx, rsy, rsz = abs(ssx), abs(ssy), abs(ssz)
+            rox = rpx + (ssx + 1 if ssx < 0 else 0)
+            roy = rpy + (ssy + 1 if ssy < 0 else 0)
+            roz = rpz + (ssz + 1 if ssz < 0 else 0)
+            region_min_origins.append((rox, roy, roz))
             rpal = reg.get("BlockStatePalette") or []
             for entry in rpal:
                 if isinstance(entry, dict) and entry.get("Name"):
@@ -7101,6 +7483,7 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             region_summaries.append(
                 {
                     "name": str(rname),
+                    "position": [rpx, rpy, rpz],
                     "size": [rsx, rsy, rsz],
                     "palette_size": len(rpal),
                     "tile_entities": len(rtes),
@@ -7111,6 +7494,15 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             )
             if sx == 0 and sy == 0 and sz == 0:
                 sx, sy, sz = rsx, rsy, rsz
+        lite_we_off = (
+            [
+                min(r[0] for r in region_min_origins),
+                min(r[1] for r in region_min_origins),
+                min(r[2] for r in region_min_origins),
+            ]
+            if region_min_origins
+            else [0, 0, 0]
+        )
         return {
             "path": str(p.resolve()),
             "file_bytes": file_bytes,
@@ -7126,6 +7518,7 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "region_count": len(region_summaries),
             "region_names": region_names,
             "regions": region_summaries,
+            "we_offset": lite_we_off,
             "pending_block_ticks": pending_block_ticks_total,
             "pending_fluid_ticks": pending_fluid_ticks_total,
             "palette_size": len(palette_names),
@@ -7188,13 +7581,14 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "entity_count": len(raw_ents),
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
-        }
-        if any(k in root for k in ("WEOffsetX", "WEOffsetY", "WEOffsetZ")):
-            out_leg["we_offset"] = [
+            "we_offset": [
                 int(root.get("WEOffsetX", 0)),
                 int(root.get("WEOffsetY", 0)),
                 int(root.get("WEOffsetZ", 0)),
-            ]
+            ],
+            "pending_block_ticks": len(root.get("TileTicks") or []),
+            "pending_fluid_ticks": 0,
+        }
         return out_leg
 
     # 3. Vanilla Structure (.nbt)
@@ -7229,6 +7623,12 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
                 enbt = e.get("nbt") if isinstance(e.get("nbt"), dict) else e
                 eid = str(enbt.get("id") or "unknown")
                 ent_counts[eid] = ent_counts.get(eid, 0) + 1
+        nbt_off_raw = root.get("Offset")
+        nbt_we_off = (
+            [int(nbt_off_raw[0]), int(nbt_off_raw[1]), int(nbt_off_raw[2])]
+            if isinstance(nbt_off_raw, (list, tuple)) and len(nbt_off_raw) >= 3
+            else [0, 0, 0]
+        )
         return {
             "path": str(p.resolve()),
             "file_bytes": file_bytes,
@@ -7245,6 +7645,9 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "entity_count": len(raw_ents),
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "we_offset": nbt_we_off,
+            "pending_block_ticks": 0,
+            "pending_fluid_ticks": 0,
         }
 
     # 4. Sponge Schematic v2 / v3 (.schem)
@@ -7299,6 +7702,12 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             eid = str(e.get("Id") or e.get("id") or data_sub.get("id") or "unknown")
             ent_counts[eid] = ent_counts.get(eid, 0) + 1
     meta = sroot.get("Metadata") if isinstance(sroot.get("Metadata"), dict) else {}
+    raw_off = sroot.get("Offset")
+    schem_we_off = (
+        [int(raw_off[0]), int(raw_off[1]), int(raw_off[2])]
+        if isinstance(raw_off, (list, tuple)) and len(raw_off) >= 3
+        else [0, 0, 0]
+    )
     out_schem: Dict[str, Any] = {
         "path": str(p.resolve()),
         "file_bytes": file_bytes,
@@ -7317,15 +7726,10 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
         "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         "entity_count": len(raw_ents),
         "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "we_offset": schem_we_off,
+        "pending_block_ticks": len(raw_bt),
+        "pending_fluid_ticks": len(raw_ft),
     }
-    raw_off = sroot.get("Offset")
-    if isinstance(raw_off, (list, tuple)) and len(raw_off) >= 3:
-        off_i = [int(raw_off[0]), int(raw_off[1]), int(raw_off[2])]
-        if any(v != 0 for v in off_i):
-            out_schem["we_offset"] = off_i
-    if raw_bt or raw_ft or sver >= 3:
-        out_schem["pending_block_ticks"] = len(raw_bt)
-        out_schem["pending_fluid_ticks"] = len(raw_ft)
     return out_schem
 
 

@@ -556,6 +556,25 @@ class RedstoneEngine:
             params["version"] = version
         return self.call("verify_hazards", params)
 
+    def propagation_matrix(
+        self,
+        circuit: Any,
+        *,
+        max_inputs: int = 6,
+        settle_ticks: int = 32,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Exhaustively simulate all `2^N` input combinations, returning truth table, critical-path GT latency, and hazards."""
+        from .dsl import measure_propagation_matrix
+
+        return measure_propagation_matrix(
+            self,
+            circuit,
+            max_inputs=int(max_inputs),
+            settle_ticks=int(settle_ticks),
+            version=version,
+        )
+
     def verify_tileable(
         self,
         circuit: Dict[str, Any],
@@ -1002,6 +1021,86 @@ class RedstoneEngine:
                 "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
                 "vel": [float(vel[0]), float(vel[1]), float(vel[2])],
                 "potion": str(potion),
+            },
+        )
+
+    def timeline_campfire_add_item(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str,
+    ) -> Dict[str, Any]:
+        """Place a raw food item onto a lit Campfire at `pos` on an open timeline (up to 4 slots, 600 GT cook time)."""
+        return self.call(
+            "timeline_campfire_add_item",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "item": str(item),
+            },
+        )
+
+    def timeline_extinguish_campfire(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        """Extinguish a lit Campfire / Soul Campfire at `pos` on an open timeline (drops cooking items & updates observers)."""
+        return self.call(
+            "timeline_extinguish_campfire",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_insert_ender_eye(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        """Insert an Eye of Ender into an End Portal Frame at `pos` (emits comparator SS 15 & activates 12-frame End Portal)."""
+        return self.call(
+            "timeline_insert_ender_eye",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            },
+        )
+
+    def timeline_break_tripwire(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        with_shears: bool = False,
+    ) -> Dict[str, Any]:
+        """Break a Tripwire block at `pos` (`with_shears=True` disarms silently; `False` pulses attached Tripwire Hooks)."""
+        return self.call(
+            "timeline_break_tripwire",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "with_shears": bool(with_shears),
+            },
+        )
+
+    def timeline_villager_trade(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        base_price: int = 32,
+        price_multiplier: float = 0.2,
+        execute: bool = True,
+    ) -> Dict[str, Any]:
+        """Quote or execute a Villager trade on an open timeline (demand pricing, curing discount, trade lock & restock state)."""
+        return self.call(
+            "timeline_villager_trade",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "base_price": int(base_price),
+                "price_multiplier": float(price_multiplier),
+                "execute": bool(execute),
             },
         )
 

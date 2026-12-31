@@ -218,7 +218,11 @@ impl WorldEnvironment {
 
 #[inline]
 fn clean_id(id: &str) -> &str {
-    id.strip_prefix("minecraft:").unwrap_or(id)
+    if id.as_bytes().first() == Some(&b'm') {
+        id.strip_prefix("minecraft:").unwrap_or(id)
+    } else {
+        id
+    }
 }
 
 #[inline]
@@ -616,7 +620,6 @@ pub fn block_light_opacity(block: &Block) -> u8 {
                         | "chain"
                         | "iron_bars"
                         | "scaffolding"
-                        | "snow"
                         | "fire"
                         | "soul_fire"
                         | "campfire"
@@ -990,7 +993,7 @@ fn fill_sky_light_and_bfs(
     buckets: &mut [Vec<LightNode>; 16],
     col_sky: &mut Vec<u8>,
     col_dark_dy: &mut Vec<u16>,
-    col_scan_h: &mut Vec<u16>,
+    dark_cols: &mut Vec<(u32, u16, u16, u16)>,
     min_y: i32,
     light_floor_y: Option<i32>,
     size_x: usize,
@@ -1058,10 +1061,7 @@ fn fill_sky_light_and_bfs(
 
     let max_x = size_x - 1;
     let max_z = size_z - 1;
-    col_scan_h.clear();
-    col_scan_h.resize(stride_y, 0u16);
-    let mut dark_cols = Vec::with_capacity(stride_y);
-    let mut global_max_h: u16 = 0;
+    dark_cols.clear();
     for dz in 0..size_z {
         let z_off = dz * stride_z;
         for dx in 0..size_x {
@@ -1084,19 +1084,17 @@ fn fill_sky_light_and_bfs(
             if dz < max_z {
                 h = h.max(col_dark_dy[col + stride_z]);
             }
-            col_scan_h[col] = h;
             if h > 0 {
                 dark_cols.push((col as u32, dx as u16, dz as u16, h));
-                if h > global_max_h {
-                    global_max_h = h;
-                }
             }
         }
     }
 
+    let total_voxels = size_y * stride_y;
+    assert!(sky_light.len() >= total_voxels && opacity.len() >= total_voxels);
     let mut has_sky_frontier = false;
     let interior_ok = size_x >= 3 && size_z >= 3 && size_y >= 2;
-    for &(col_u32, dx_u16, dz_u16, h) in &dark_cols {
+    for &(col_u32, dx_u16, dz_u16, h) in dark_cols.iter() {
         let col = col_u32 as usize;
         let dx = dx_u16 as usize;
         let dz = dz_u16 as usize;
@@ -1119,6 +1117,9 @@ fn fill_sky_light_and_bfs(
             }
             for dy in 1..lim {
                 idx += stride_y;
+                if idx + stride_z >= total_voxels || idx < stride_y {
+                    break;
+                }
                 let s = sky_light[idx];
                 if s <= 1 {
                     continue;
@@ -1154,7 +1155,6 @@ fn fill_sky_light_and_bfs(
             }
         }
     }
-    let _ = global_max_h;
     if has_sky_frontier {
         run_light_bfs(sky_light, opacity, buckets, size_x, size_y, size_z);
     }
@@ -1271,14 +1271,14 @@ pub fn compute_light_grid_with_water_opacity(
     if has_sky_light {
         let mut col_sky = Vec::new();
         let mut col_dark_dy = Vec::new();
-        let mut col_scan_h = Vec::new();
+        let mut dark_cols = Vec::new();
         fill_sky_light_and_bfs(
             &mut sky_light,
             &opacity,
             &mut buckets,
             &mut col_sky,
             &mut col_dark_dy,
-            &mut col_scan_h,
+            &mut dark_cols,
             min.y,
             env.light_floor_y,
             size_x,
@@ -2018,8 +2018,15 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             match last {
                 b'r' if clean.ends_with("_trapdoor") => {
                     let open = (*flags & crate::types::MC_FLAG_COLLIDABLE) == 0;
-                    let op = if props.get("waterlogged").map(String::as_str) == Some("true") { 1 } else { 0 };
-                    let is_bottom = props.get("half").map(String::as_str) == Some("bottom");
+                    let mut op = 0u8;
+                    let mut is_bottom = false;
+                    for (k, v) in props {
+                        if k == "waterlogged" {
+                            if v == "true" { op = 1; }
+                        } else if k == "half" && v == "bottom" {
+                            is_bottom = true;
+                        }
+                    }
                     let oh = if open || is_bottom { 1u8 } else { 3u8 };
                     return (op, 0, oh | CF_SPIDER_BLOCK, 0);
                 }
@@ -2221,7 +2228,7 @@ struct FastSpawnScratch {
     buckets: [Vec<LightNode>; 16],
     col_sky: Vec<u8>,
     col_dark_dy: Vec<u16>,
-    col_scan_h: Vec<u16>,
+    dark_cols: Vec<(u32, u16, u16, u16)>,
     surfaces: Vec<(Pos, usize, bool)>,
     water_positions: Vec<Pos>,
     raw_blocks: Vec<(Pos, u8, u8, u8)>,
@@ -2238,7 +2245,7 @@ impl Default for FastSpawnScratch {
             buckets: Default::default(),
             col_sky: Vec::new(),
             col_dark_dy: Vec::new(),
-            col_scan_h: Vec::new(),
+            dark_cols: Vec::new(),
             surfaces: Vec::new(),
             water_positions: Vec::new(),
             raw_blocks: Vec::new(),
@@ -2315,8 +2322,10 @@ fn evaluate_spawns_fast(
         sc.opacity.resize(total, 0);
         sc.block_light.clear();
         sc.block_light.resize(total, 0);
-        sc.sky_light.clear();
-        sc.sky_light.resize(total, 0);
+        if sc.sky_light.len() != total {
+            sc.sky_light.clear();
+            sc.sky_light.resize(total, 0);
+        }
         sc.heightmap.clear();
         sc.heightmap.resize(sx * sz, floor_y);
         sc.flags.clear();
@@ -2382,7 +2391,7 @@ fn evaluate_spawns_fast(
             buckets,
             col_sky,
             col_dark_dy,
-            col_scan_h,
+            dark_cols,
             surfaces,
             water_positions,
             ..
@@ -2399,7 +2408,7 @@ fn evaluate_spawns_fast(
                 buckets,
                 col_sky,
                 col_dark_dy,
-                col_scan_h,
+                dark_cols,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -4120,7 +4129,7 @@ pub fn analyze_world_logic(
             buckets,
             col_sky,
             col_dark_dy,
-            col_scan_h,
+            dark_cols,
             surfaces,
             water_positions,
             raw_blocks,
@@ -4163,7 +4172,7 @@ pub fn analyze_world_logic(
                 buckets,
                 col_sky,
                 col_dark_dy,
-                col_scan_h,
+                dark_cols,
                 min.y,
                 env.light_floor_y,
                 sx,
@@ -4173,7 +4182,7 @@ pub fn analyze_world_logic(
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
-        let mut spawn_cells = Vec::with_capacity(surfaces.len());
+        let mut spawn_cells = Vec::with_capacity(surfaces.len().min(32));
         let mut leak_spawn_cells = 0usize;
         let mut creeper_only_cells = 0usize;
         let mut spider_allowed_cells = 0usize;

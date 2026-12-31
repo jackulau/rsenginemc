@@ -1319,6 +1319,7 @@ def render_isometric_svg(
     power_heatmap: bool = False,
     world_report: Optional[Dict[str, Any]] = None,
     id_prefix: str = "",
+    group_by_y: bool = False,
 ) -> str:
     """Render a compact, zero-dependency 2.5D isometric or orthographic ('top'|'front'|'side') vector SVG."""
     w = max(200, int(width))
@@ -1528,6 +1529,9 @@ def render_isometric_svg(
     face_elems: List[str] = []
     dir_elems: List[str] = []
     label_elems: List[str] = []
+    layer_faces: Dict[int, List[str]] = {}
+    layer_dirs: Dict[int, List[str]] = {}
+    layer_labels: Dict[int, List[str]] = {}
     top_centers: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
     pos_to_blk: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     has_b36 = False
@@ -1535,6 +1539,7 @@ def render_isometric_svg(
     for it in transformed:
         b = it["b"]
         pos = it["pos"]
+        ly_key = int(pos[1])
         pos_to_blk[pos] = b
         btype = str(b.get("type") or "")
         is_b36 = btype in ("moving_piston", "b36")
@@ -1547,12 +1552,18 @@ def render_isometric_svg(
             sx = cx + (it["rx"] - it["rz"]) * tile_w
             sy = cy + (it["rx"] + it["rz"]) * tile_h - it["ry"] * block_h
             bh = block_h * it["hf"]
-            face_elems.append(f'<use href="#{gid}" x="{_fmt_num(sx)}" y="{_fmt_num(sy)}"/>')
+            use_el = f'<use href="#{gid}" x="{_fmt_num(sx)}" y="{_fmt_num(sy)}"/>'
+            face_elems.append(use_el)
+            if group_by_y:
+                layer_faces.setdefault(ly_key, []).append(use_el)
             top_cx = sx
             top_cy = sy + tile_h - bh
         else:
             top_cx, top_cy = _project_point(float(pos[0]), float(pos[1]), float(pos[2]), it["hf"])
-            face_elems.append(f'<use href="#{gid}" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy)}"/>')
+            use_el = f'<use href="#{gid}" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy)}"/>'
+            face_elems.append(use_el)
+            if group_by_y:
+                layer_faces.setdefault(ly_key, []).append(use_el)
         top_centers[pos] = (top_cx, top_cy)
 
         # Directional facing chevrons on pistons, observers, hoppers, repeaters, comparators, droppers, dispensers
@@ -1566,27 +1577,27 @@ def render_isometric_svg(
                 ch_x = top_cx + (vx / mag) * shift
                 ch_y = top_cy + (vy / mag) * shift
                 dir_cls = "dirw" if btype in ("observer", "hopper", "dropper", "dispenser") else "dir"
-                dir_elems.append(_chevron_svg(ch_x, ch_y, vx, vy, chev_sz, cls=dir_cls))
+                chev_el = _chevron_svg(ch_x, ch_y, vx, vy, chev_sz, cls=dir_cls)
+                dir_elems.append(chev_el)
+                if group_by_y:
+                    layer_dirs.setdefault(ly_key, []).append(chev_el)
 
         if show_labels and tile_w >= 8.0:
+            lbl_el: Optional[str] = None
             if btype == "dust" and int(b.get("power") or 0) > 0:
-                label_elems.append(
-                    f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{int(b["power"])}</text>'
-                )
+                lbl_el = f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{int(b["power"])}</text>'
             elif btype == "repeater":
                 delay = int(b.get("delay") or 1)
-                label_elems.append(
-                    f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">R{delay}</text>'
-                )
+                lbl_el = f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">R{delay}</text>'
             elif btype == "comparator":
                 txt = "C-" if b.get("mode") == "subtract" else "C="
-                label_elems.append(
-                    f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{txt}</text>'
-                )
+                lbl_el = f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{txt}</text>'
             elif is_b36:
-                label_elems.append(
-                    f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">B36</text>'
-                )
+                lbl_el = f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">B36</text>'
+            if lbl_el is not None:
+                label_elems.append(lbl_el)
+                if group_by_y:
+                    layer_labels.setdefault(ly_key, []).append(lbl_el)
 
     # Dashed Java QC/BUD links: bright cyan (#22d3ee) when live QC-powered, muted slate (#64748b) when unpowered BUD-potential
     qc_live_elems: List[str] = []
@@ -1952,13 +1963,25 @@ def render_isometric_svg(
             f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="38" rx="7"/>',
             f'<text class="t1" x="14" y="18">{html.escape(name)}</text>',
             f'<text class="t2" x="14" y="32">{html.escape(meta_text)}</text>',
-            '<g class="f">' + "".join(face_elems) + "</g>",
         ]
     )
-    if dir_elems:
-        parts.append("<g>" + "".join(dir_elems) + "</g>")
-    if label_elems:
-        parts.append("<g>" + "".join(label_elems) + "</g>")
+    if group_by_y:
+        all_ys = sorted(set(layer_faces.keys()) | set(layer_dirs.keys()) | set(layer_labels.keys()))
+        for ly_k in all_ys:
+            l_parts: List[str] = []
+            if layer_faces.get(ly_k):
+                l_parts.append('<g class="f">' + "".join(layer_faces[ly_k]) + "</g>")
+            if layer_dirs.get(ly_k):
+                l_parts.append("<g>" + "".join(layer_dirs[ly_k]) + "</g>")
+            if layer_labels.get(ly_k):
+                l_parts.append("<g>" + "".join(layer_labels[ly_k]) + "</g>")
+            parts.append(f'<g data-layer-y="{ly_k}">' + "".join(l_parts) + "</g>")
+    else:
+        parts.append('<g class="f">' + "".join(face_elems) + "</g>")
+        if dir_elems:
+            parts.append("<g>" + "".join(dir_elems) + "</g>")
+        if label_elems:
+            parts.append("<g>" + "".join(label_elems) + "</g>")
     if overlay_elems:
         parts.append("<g>" + "".join(overlay_elems) + "</g>")
     if beacon_conduit_elems:
@@ -4192,6 +4215,138 @@ def _report_run_version_matrix(
     return rows, drc_rep
 
 
+def _collect_subtick_phase_counts(
+    trace_events: Any = None,
+    wf_data: Optional[Dict[str, Any]] = None,
+) -> Dict[int, int]:
+    """Aggregate sub-tick event counts into phases 0..5 from explicit `trace_events` or waveform `subtick_phases`."""
+    counts: Dict[int, int] = {p: 0 for p in range(6)}
+
+    def _add_phase(raw_ph: Any, delta: int = 1) -> None:
+        try:
+            ph = int(raw_ph)
+        except (TypeError, ValueError):
+            return
+        if 0 <= ph <= 5:
+            counts[ph] += int(delta)
+
+    if trace_events is not None:
+        if isinstance(trace_events, list):
+            for ev in trace_events:
+                if isinstance(ev, dict):
+                    raw_ph = ev.get("phase")
+                    if raw_ph is None:
+                        raw_ph = ev.get("phase_num")
+                    if raw_ph is not None:
+                        _add_phase(raw_ph, 1)
+        elif isinstance(trace_events, dict):
+            if isinstance(trace_events.get("events"), list):
+                for ev in trace_events["events"]:
+                    if isinstance(ev, dict):
+                        raw_ph = ev.get("phase")
+                        if raw_ph is None:
+                            raw_ph = ev.get("phase_num")
+                        if raw_ph is not None:
+                            _add_phase(raw_ph, 1)
+            elif isinstance(trace_events.get("subtick_phases"), dict):
+                for gt_map in trace_events["subtick_phases"].values():
+                    if isinstance(gt_map, dict):
+                        for pk, pv in gt_map.items():
+                            _add_phase(pk, int(pv))
+            elif isinstance(trace_events.get("phase_counts"), dict):
+                for pk, pv in trace_events["phase_counts"].items():
+                    _add_phase(pk, int(pv))
+            else:
+                for pk, pv in trace_events.items():
+                    if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                        _add_phase(pk, int(pv))
+    elif isinstance(wf_data, dict) and isinstance(wf_data.get("subtick_phases"), dict):
+        for gt_map in wf_data["subtick_phases"].values():
+            if isinstance(gt_map, dict):
+                for pk, pv in gt_map.items():
+                    _add_phase(pk, int(pv))
+
+    return counts
+
+
+def _render_subtick_phase_summary_svg(
+    phase_counts: Dict[int, int],
+    *,
+    width: int = 1060,
+) -> str:
+    """Render a compact, zero-dependency P0-P5 sub-tick phase breakdown SVG bar chart."""
+    w = max(480, int(width))
+    h = 166
+    total = sum(max(0, int(phase_counts.get(p, 0))) for p in range(6))
+    bar_x = 16.0
+    bar_y = 38.0
+    bar_w = float(w - 32)
+    bar_h = 18.0
+
+    elems: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        "<style>"
+        ".pbg{fill:#0b101b}.phdr{fill:#131a29;stroke:#1e293b}"
+        ".pt1{fill:#e2e8f0;font:700 11px ui-monospace,monospace}"
+        ".pt2{fill:#94a3b8;font:10px ui-monospace,monospace}"
+        ".plbl{fill:#cbd5e1;font:600 10.5px ui-monospace,monospace}"
+        ".pval{fill:#f8fafc;font:700 10.5px ui-monospace,monospace;text-anchor:end}"
+        ".ptrack{fill:#162033;stroke:#253247;stroke-width:0.8}"
+        "</style>",
+        f'<rect class="pbg" width="{w}" height="{h}" rx="6"/>',
+        f'<rect class="phdr" x="0.5" y="0.5" width="{w - 1}" height="28" rx="5"/>',
+        f'<text class="pt1" x="14" y="18">SUB-TICK PHASE SUMMARY (P0-P5)</text>',
+        f'<text class="pt2" x="{w - 14}" y="18" text-anchor="end">{total} total event(s)</text>',
+        f'<rect class="ptrack" x="{_fmt_num(bar_x)}" y="{_fmt_num(bar_y)}" width="{_fmt_num(bar_w)}" height="{_fmt_num(bar_h)}" rx="3"/>',
+    ]
+
+    if total > 0:
+        cur_x = bar_x
+        for p in range(6):
+            cnt = max(0, int(phase_counts.get(p, 0)))
+            if cnt <= 0:
+                continue
+            seg_w = max(2.0, bar_w * (float(cnt) / float(total)))
+            if cur_x + seg_w > bar_x + bar_w:
+                seg_w = max(0.0, (bar_x + bar_w) - cur_x)
+            col = PHASE_META.get(p, (f"P{p}", "#38bdf8"))[1]
+            elems.append(
+                f'<rect x="{_fmt_num(cur_x)}" y="{_fmt_num(bar_y)}" width="{_fmt_num(seg_w)}" height="{_fmt_num(bar_h)}" fill="{col}"/>'
+            )
+            cur_x += seg_w
+
+    # 2 columns x 3 rows for P0..P5 breakdown bars
+    col_gap = 28.0
+    col_w = (bar_w - col_gap) * 0.5
+    row_top = 72.0
+    row_h = 28.0
+    for p in range(6):
+        col_i = p // 3
+        row_i = p % 3
+        rx = bar_x + col_i * (col_w + col_gap)
+        ry = row_top + row_i * row_h
+        label, col = PHASE_META.get(p, (f"P{p}", "#38bdf8"))
+        cnt = max(0, int(phase_counts.get(p, 0)))
+        pct = (100.0 * cnt / total) if total > 0 else 0.0
+        track_x = rx + 114.0
+        track_w = max(60.0, col_w - 204.0)
+        fill_w = track_w * (float(cnt) / float(total)) if total > 0 else 0.0
+        elems.append(
+            f'<rect x="{_fmt_num(rx)}" y="{_fmt_num(ry + 3)}" width="9" height="9" rx="2" fill="{col}"/>'
+            f'<text class="plbl" x="{_fmt_num(rx + 15)}" y="{_fmt_num(ry + 11)}">{html.escape(label)}</text>'
+            f'<rect class="ptrack" x="{_fmt_num(track_x)}" y="{_fmt_num(ry + 3)}" width="{_fmt_num(track_w)}" height="10" rx="2"/>'
+            + (
+                f'<rect x="{_fmt_num(track_x)}" y="{_fmt_num(ry + 3)}" width="{_fmt_num(max(2.0, fill_w))}" height="10" rx="2" fill="{col}"/>'
+                if cnt > 0
+                else ""
+            )
+            + f'<text class="pval" x="{_fmt_num(rx + col_w)}" y="{_fmt_num(ry + 11)}">{cnt} ({pct:.1f}%)</text>'
+        )
+
+    elems.append("</svg>")
+    return "".join(elems)
+
+
 def render_html_report(
     circuit: Any,
     *,
@@ -4206,6 +4361,9 @@ def render_html_report(
     circuit_b: Optional[Any] = None,
     power_heatmap: bool = False,
     bookmarks: Optional[List[Dict[str, Any]]] = None,
+    delay_matrix: Optional[Dict[str, Any]] = None,
+    include_delay_matrix: bool = False,
+    trace_events: Optional[Any] = None,
 ) -> str:
     """Render a standalone, 100% offline, self-contained flat-CAD HTML engineering report.
 
@@ -4213,13 +4371,15 @@ def render_html_report(
     `@media print` pagination, embedding:
       1. Engineering Title Block (bounds, volume, counts, ports, UTC timestamp)
       2. 6-View Orthographic & Isometric Blueprint SVG (`render_six_view_svg`) + optional Power Heatmap tab
+         + Interactive Offline Y-Layer Slicer (`<input type="range">` toggling embedded `<g data-layer-y="...">` SVG groups)
       3. 2D EDA Redstone Wiring Schematic SVG (`render_wiring_schematic_svg`)
       4. Survival BOM & Y-Layer Breakdown Table (`circuit_bom`, Total/By-Layer tabs, inline Copy CSV) + Entity Roster
-      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg` with optional `bookmarks`)
+      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg` with optional `bookmarks`) + P0-P5 Sub-Tick Phase Summary SVG
       6. 12-Version Compatibility & DRC/Lint Matrix + optional World-Logic & Beacon/Conduit summary
       7. Optional A/B Schematic & BOM Diff (`circuit_b` -> `render_diff_svg` + `diff_bom` + copyable `.mcfunction` patch)
+      8. Optional Truth-Table & Propagation-Delay Matrix (`delay_matrix` or `include_delay_matrix=True` for `<= 4` inputs)
     """
-    from .dsl import circuit_bom, diff_bom, diff_mcfunction_patch
+    from .dsl import circuit_bom, diff_bom, diff_mcfunction_patch, measure_propagation_matrix
 
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
     eff_ver = str(version or c_dict.get("version") or "java_1_21_4")
@@ -4239,8 +4399,13 @@ def render_html_report(
         span_x = (max(xs) - min(xs) + 1) if xs else 0
         span_y = (max(ys) - min(ys) + 1) if ys else 0
         span_z = (max(zs) - min(zs) + 1) if zs else 0
+        min_y_val = min(ys) if ys else 0
+        max_y_val = max(ys) if ys else 0
+        unique_ys = sorted(set(ys))
     else:
         span_x = span_y = span_z = 0
+        min_y_val = max_y_val = 0
+        unique_ys = []
     volume = span_x * span_y * span_z
     ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -4495,6 +4660,35 @@ def render_html_report(
             f'<div class="tab-panel" id="sixview-heatmap" hidden>{_embed_svg_scoped(six_view_heatmap_svg, "svg-sixview-heatmap")}</div>'
         )
 
+    y_slicer_html = ""
+    if blocks:
+        y_slicer_svg = render_isometric_svg(
+            c_render,
+            world_report=world_rep,
+            width=1060,
+            height=420,
+            title=f"{report_title} - Interactive Y-Layer Slicer",
+            id_prefix="ys_",
+            group_by_y=True,
+        )
+        y_slicer_html = (
+            '<div class="sub-block" id="y-layer-slicer">'
+            '<div class="toolbar-row no-print">'
+            f'<div class="sub-title">Interactive Offline Y-Layer Slicer (Y={min_y_val}..{max_y_val})</div>'
+            '<div class="slicer-controls">'
+            '<label class="slicer-lbl" for="y-slicer-mode">Mode</label>'
+            '<select id="y-slicer-mode" class="bom-select" aria-label="Y-Layer Slicer Mode">'
+            '<option value="cumulative">Cumulative (&lt;= Y)</option>'
+            '<option value="single">Single Layer (= Y)</option>'
+            "</select>"
+            f'<input type="range" id="y-slicer-range" class="slicer-range" min="{min_y_val}" max="{max_y_val}" value="{max_y_val}" step="1" aria-label="Y-Layer Cutoff" />'
+            f'<span id="y-slicer-label" class="mono sec-meta">Y &lt;= {max_y_val} ({len(unique_ys)}/{len(unique_ys)} layers)</span>'
+            "</div>"
+            "</div>"
+            f'{_embed_svg_scoped(y_slicer_svg, "svg-y-slicer")}'
+            "</div>"
+        )
+
     cargo_tab_btn = '<button type="button" class="tab-btn" data-tab="bom-cargo">Container Cargo</button>' if bom_cargo_rows_html else ""
     cargo_panel_html = ""
     if bom_cargo_rows_html:
@@ -4505,7 +4699,20 @@ def render_html_report(
             f'<tbody>{"".join(bom_cargo_rows_html)}</tbody></table></div>'
         )
 
+    phase_counts = _collect_subtick_phase_counts(trace_events=trace_events, wf_data=wf_data)
+    phase_total = sum(phase_counts.values())
+    phase_summary_block_html = ""
+    if phase_total > 0:
+        phase_svg = _render_subtick_phase_summary_svg(phase_counts, width=1060)
+        phase_summary_block_html = (
+            '<div class="sub-block" id="subtick-phase-summary">'
+            f'<div class="sub-title">Sub-Tick Phase Breakdown (P0-P5 | {phase_total} events)</div>'
+            f'{_embed_svg_scoped(phase_svg, "svg-phase-summary")}'
+            "</div>"
+        )
+
     waveform_section_html = ""
+    standalone_phase_section_html = ""
     if wf_svg is not None and wf_data is not None:
         trans = wf_data.get("transitions") or []
         trans_rows: List[str] = []
@@ -4530,7 +4737,97 @@ def render_html_report(
             '<div class="sec-hdr"><h2>05 // LOGIC-ANALYZER TIMING WAVEFORM</h2>'
             f'<span class="sec-meta">GT 0..{int(wf_data["ticks"])} | {len(wf_data["channels"])} channels</span></div>'
             f'{_embed_svg_scoped(wf_svg, "svg-waveform")}'
+            f"{phase_summary_block_html}"
             f"{trans_table}"
+            "</section>"
+        )
+    elif phase_summary_block_html:
+        standalone_phase_section_html = (
+            '<section class="cad-section" id="sec-phase-summary">'
+            '<div class="sec-hdr"><h2>05 // SUB-TICK PHASE SUMMARY (P0-P5)</h2>'
+            f'<span class="sec-meta">{phase_total} recorded sub-tick event(s)</span></div>'
+            f"{phase_summary_block_html}"
+            "</section>"
+        )
+
+    dm_rep: Optional[Dict[str, Any]] = delay_matrix if isinstance(delay_matrix, dict) else None
+    if dm_rep is None and include_delay_matrix and engine is not None and 0 < len(in_ports) <= 4:
+        try:
+            dm_rep = measure_propagation_matrix(
+                engine,
+                c_render,
+                max_inputs=4,
+                settle_ticks=max(24, int(ticks)),
+                version=eff_ver,
+            )
+        except Exception:
+            dm_rep = None
+
+    delay_matrix_section_html = ""
+    if isinstance(dm_rep, dict):
+        dm_in_names = list(dm_rep.get("input_names") or [str(p.get("name", "")) for p in in_ports])
+        dm_out_names = list(dm_rep.get("output_names") or [str(p.get("name", "")) for p in out_ports])
+        dm_vecs = list(dm_rep.get("vectors") or [])
+        dm_crit = int(dm_rep.get("critical_path_gt", 0))
+        dm_min = int(dm_rep.get("min_latency_gt", 0))
+        dm_total = int(dm_rep.get("total_vectors", len(dm_vecs)))
+        dm_glitches = int(dm_rep.get("glitch_vectors", sum(1 for v in dm_vecs if v.get("hazards"))))
+        dm_settle_win = int(dm_rep.get("settle_ticks", max(24, int(ticks))))
+        dm_ver = str(dm_rep.get("version") or eff_ver)
+        haz_badge = (
+            '<span class="badge badge-ok">GLITCH-FREE</span>'
+            if dm_glitches == 0
+            else f'<span class="badge badge-fail">HAZARDS ({dm_glitches})</span>'
+        )
+        hdr_cells = (
+            ['<th class="num">#</th>']
+            + [f'<th class="num">IN:{html.escape(str(n))}</th>' for n in dm_in_names]
+            + [f'<th class="num">OUT:{html.escape(str(n))}</th>' for n in dm_out_names]
+            + ['<th class="num">Settle (GT)</th>', "<th>Status</th>"]
+        )
+        dm_rows_html: List[str] = []
+        for vi, vec in enumerate(dm_vecs):
+            if not isinstance(vec, dict):
+                continue
+            vin = vec.get("inputs") or {}
+            vout = vec.get("outputs") or {}
+            vsgt = int(vec.get("settle_gt", 0))
+            vhaz = list(vec.get("hazards") or [])
+            vquiesc = bool(vec.get("quiescent", True))
+            is_crit = dm_crit > 0 and vsgt == dm_crit
+            if vhaz:
+                st_cell = f'<span class="badge badge-fail">GLITCH ({len(vhaz)})</span>'
+            elif not vquiesc:
+                st_cell = '<span class="badge badge-warn">UNSETTLED</span>'
+            elif is_crit:
+                st_cell = '<span class="badge badge-info">CRITICAL</span>'
+            else:
+                st_cell = '<span class="badge badge-ok">CLEAN</span>'
+            row_cls = ' class="crit-row"' if is_crit else ""
+            cells = (
+                [f'<td class="num">{vi}</td>']
+                + [f'<td class="num">{int(vin.get(n, 0))}</td>' for n in dm_in_names]
+                + [f'<td class="num">{int(vout.get(n, 0))}</td>' for n in dm_out_names]
+                + [f'<td class="num">{vsgt} GT</td>', f"<td>{st_cell}</td>"]
+            )
+            dm_rows_html.append(f"<tr{row_cls}>" + "".join(cells) + "</tr>")
+        if not dm_rows_html:
+            colspan = len(hdr_cells)
+            dm_rows_html.append(f'<tr><td colspan="{colspan}" class="muted">No input vectors evaluated.</td></tr>')
+        delay_matrix_section_html = (
+            '<section class="cad-section page-break" id="sec-delay-matrix">'
+            '<div class="sec-hdr"><h2>08 // TRUTH-TABLE &amp; PROPAGATION-DELAY MATRIX</h2>'
+            f'<span class="sec-meta">{dm_total} vector(s) | Settle window: {dm_settle_win} GT | {html.escape(dm_ver)}</span></div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi"><div class="kpi-k">Critical Path</div><div class="kpi-v">{dm_crit} GT</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Min Latency</div><div class="kpi-v">{dm_min} GT</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Total Vectors</div><div class="kpi-v">{dm_total}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Glitch Vectors</div><div class="kpi-v">{dm_glitches}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Hazard Status</div><div class="kpi-v">{haz_badge}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Settle Window</div><div class="kpi-v">{dm_settle_win} GT</div></div>'
+            "</div>"
+            '<table class="cad-table compact mono"><thead><tr>'
+            f'{"".join(hdr_cells)}</tr></thead><tbody>{"".join(dm_rows_html)}</tbody></table>'
             "</section>"
         )
 
@@ -4873,6 +5170,26 @@ def render_html_report(
     font-size: 10.5px;
     color: var(--muted);
   }}
+  .slicer-controls {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  .slicer-lbl {{
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+  }}
+  .slicer-range {{
+    width: 180px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }}
+  .crit-row td {{
+    background: rgba(56, 189, 248, 0.08);
+  }}
   button {{
     background: var(--panel-alt);
     color: var(--fg);
@@ -5035,6 +5352,7 @@ def render_html_report(
       <span class="sec-meta">Top (+Y) | Front (South) | Right (East) | Left (West) | Iso NE | Iso SW</span>
     </div>
     {sixview_body_html}
+    {y_slicer_html}
   </section>
 
   <section class="cad-section page-break" id="sec-wiring">
@@ -5088,8 +5406,10 @@ def render_html_report(
   </section>
 
   {waveform_section_html}
+  {standalone_phase_section_html}
   {compat_section_html}
   {diff_section_html}
+  {delay_matrix_section_html}
 
   <footer class="report-footer">
     RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}
@@ -5203,6 +5523,31 @@ def render_html_report(
   }}
   wireCopyButton("btn-copy-csv", "bom-csv-data", "Copy CSV", "Copied CSV");
   wireCopyButton("btn-copy-patch", "diff-patch-data", "Copy Patch", "Copied Patch");
+  var ySlider = document.getElementById("y-slicer-range");
+  var yMode = document.getElementById("y-slicer-mode");
+  var yLabel = document.getElementById("y-slicer-label");
+  var yWrap = document.getElementById("svg-y-slicer");
+  function updateYSlicer() {{
+    if (!ySlider || !yWrap) return;
+    var curY = parseInt(ySlider.value, 10);
+    var single = !!(yMode && yMode.value === "single");
+    var groups = yWrap.querySelectorAll("g[data-layer-y]");
+    var shown = 0;
+    groups.forEach(function(g) {{
+      var ly = parseInt(g.getAttribute("data-layer-y"), 10);
+      var vis = single ? (ly === curY) : (ly <= curY);
+      g.style.display = vis ? "" : "none";
+      if (vis) shown += 1;
+    }});
+    if (yLabel) {{
+      yLabel.textContent = (single ? ("Y = " + curY) : ("Y <= " + curY)) + " (" + shown + "/" + groups.length + " layers)";
+    }}
+  }}
+  if (ySlider) {{
+    ySlider.addEventListener("input", updateYSlicer);
+    if (yMode) yMode.addEventListener("change", updateYSlicer);
+    updateYSlicer();
+  }}
 }})();
 </script>
 </body>

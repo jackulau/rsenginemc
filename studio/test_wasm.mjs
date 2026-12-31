@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-15: 91 Templates (#65-#91),
+  // 18. Wave 7-16: 94 Templates (#65-#94),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 91, `Expected 91 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 94, `Expected 94 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1122,7 +1122,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 91, `Expected 91 templates in Wave 15 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 94, `Expected 94 templates in Wave 16 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1253,6 +1253,70 @@ async function main() {
     assert.equal(st91a.outputs?.SKELE_FLED, 1, 'WASM #91 Skeleton must flee Wolf onto pressure plate');
     eng.call('timeline_close', { timeline_id: tl91.timeline_id });
     console.log('[PASS] Suite 26: Wave 15 (91 Templates, Portal/Fire/Anvil/Scaffolding, Enchanting 15-Shelf/Turtle/Enderman, Fox/Wolf/Golem/Slime/Guardian/Crystal + 5 RPCs) verified in WASM!');
+  }
+
+  // 27. Wave 16: 94 Templates (#92-#94) + 5 New RPCs + Extended timeline_equip_mob (boots/leather) in WASM!
+  {
+    // #92 Auto Melon Harvester, 7x5x7 Moss Bonemeal & Hay-Bale Signal Campfire Kitchen
+    const mmc = eng.call('get_template', { name: 'auto_melon_moss_campfire_farm' });
+    const tl92 = eng.call('timeline_open', { circuit: mmc, version: 'java_1_21_4' });
+    const cfAdd = eng.call('timeline_campfire_add_item', { timeline_id: tl92.timeline_id, pos: [12, 2, 2], item: 'beef' });
+    assert.equal(cfAdd.ok, true, 'WASM #92 timeline_campfire_add_item must succeed');
+    assert.equal(cfAdd.smoke_height, 24, `WASM #92 hay-bale signal campfire smoke_height must be 24, got ${cfAdd.smoke_height}`);
+    const cfExt = eng.call('timeline_extinguish_campfire', { timeline_id: tl92.timeline_id, pos: [12, 2, 2] });
+    assert.equal(cfExt.ok, true, 'WASM #92 timeline_extinguish_campfire must succeed');
+    assert.equal(cfExt.was_lit, true, 'WASM #92 campfire was_lit must be true');
+    assert.equal(cfExt.smoke_height, 0, 'WASM #92 extinguished campfire smoke_height must be 0');
+    eng.call('timeline_edit_at', { timeline_id: tl92.timeline_id, gt: 0, action: { type: 'set_input', port: 'BONEMEAL_MOSS', value: 1 } });
+    const st92 = eng.call('timeline_step', { timeline_id: tl92.timeline_id, ticks: 80 });
+    assert.equal(st92.outputs?.CAMPFIRE_TOGGLED, 1, 'WASM #92 CAMPFIRE_TOGGLED must latch to 1');
+    assert.ok((st92.outputs?.MELON_HARVESTED ?? 0) > 0, `WASM #92 MELON_HARVESTED must be > 0, got ${st92.outputs?.MELON_HARVESTED}`);
+    eng.call('timeline_close', { timeline_id: tl92.timeline_id });
+
+    // #93 Stronghold 12-Frame End Portal, Cured Villager Trading Hall & 4-Crystal Dragon Respawn
+    const epLab = eng.call('get_template', { name: 'end_portal_stronghold_trading_hall' });
+    const tl93 = eng.call('timeline_open', { circuit: epLab, version: 'java_1_21_4' });
+    const st93_0 = eng.call('timeline_step', { timeline_id: tl93.timeline_id, ticks: 4 });
+    assert.equal(st93_0.outputs?.FRAME_SIGNAL, 0, 'WASM #93 open frame must read 0');
+    const eyeRes = eng.call('timeline_insert_ender_eye', { timeline_id: tl93.timeline_id, pos: [3, 2, 5] });
+    assert.equal(eyeRes.ok, true, 'WASM #93 timeline_insert_ender_eye must succeed');
+    assert.equal(eyeRes.portal_activated, true, 'WASM #93 12th eye must activate End Portal');
+    assert.equal(eyeRes.portal_blocks_created, 9, 'WASM #93 End Portal must create 9 end_portal blocks');
+    const vil = (st93_0.entities || []).find(e => e.mob === 'villager' && e.pos[0] < 8.0);
+    assert.ok(vil, 'WASM #93 must have Librarian Villager');
+    const tr21 = eng.call('timeline_villager_trade', { timeline_id: tl93.timeline_id, entity_id: vil.id, base_price: 32, price_multiplier: 0.05, execute: true });
+    assert.equal(tr21.ok, true, 'WASM #93 timeline_villager_trade must succeed');
+    assert.equal(tr21.profession, 'librarian', `WASM #93 villager profession must be librarian, got ${tr21.profession}`);
+    assert.equal(tr21.effective_price, 26, `WASM #93 Java 1.21.4 price must cap at 1 cure (26), got ${tr21.effective_price}`);
+    eng.call('timeline_edit_at', { timeline_id: tl93.timeline_id, gt: 4, action: { type: 'set_input', port: 'DROP_INTO_PORTAL', value: 1 } });
+    const st93_end = eng.call('timeline_step', { timeline_id: tl93.timeline_id, ticks: 205 });
+    assert.equal(st93_end.outputs?.FRAME_SIGNAL, 15, 'WASM #93 eyed frame must read 15');
+    assert.ok((st93_end.end_portal_transfers || []).length >= 1, `WASM #93 end_portal_transfers must be >= 1, got ${JSON.stringify(st93_end.end_portal_transfers)}`);
+    assert.equal(st93_end.dragon_respawns, 1, `WASM #93 4-crystal ritual must yield dragon_respawns=1, got ${st93_end.dragon_respawns}`);
+    eng.call('timeline_close', { timeline_id: tl93.timeline_id });
+
+    // #94 Powder Snow Leather Boots, Light-12 Snow Melt, Honey Slide, Bed Bounce, Flaming Arrow & Tripwire Disarm
+    const fhLab = eng.call('get_template', { name: 'frost_honey_flaming_tripwire_lab' });
+    const tl94 = eng.call('timeline_open', { circuit: fhLab, version: 'java_1_21_4' });
+    const st94_0 = eng.call('timeline_state', { timeline_id: tl94.timeline_id });
+    const bareZ = (st94_0.entities || []).find(e => e.mob === 'zombie' && e.pos[0] < 3.0);
+    assert.ok(bareZ, 'WASM #94 must have bare Zombie');
+    const eqBoots = eng.call('timeline_equip_mob', { timeline_id: tl94.timeline_id, entity_id: bareZ.id, item: 'leather_boots' });
+    assert.equal(eqBoots.ok, true, 'WASM #94 timeline_equip_mob leather_boots must succeed');
+    assert.equal(eqBoots.boots, 'leather_boots', `WASM #94 boots must be leather_boots, got ${eqBoots.boots}`);
+    assert.equal(eqBoots.leather_armor_pieces, 1, 'WASM #94 leather_armor_pieces must be 1');
+    const twBreak = eng.call('timeline_break_tripwire', { timeline_id: tl94.timeline_id, pos: [13, 1, 7], with_shears: false });
+    assert.equal(twBreak.ok, true, 'WASM #94 timeline_break_tripwire must succeed');
+    assert.equal(twBreak.disarmed, false, 'WASM #94 non-shears break must not be disarmed');
+    eng.call('timeline_edit_at', { timeline_id: tl94.timeline_id, gt: 0, action: { type: 'set_input', port: 'MELT_SNOW', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl94.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_TNT_ARROW', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl94.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_CAMPFIRE_ARROW', value: 1 } });
+    const st94 = eng.call('timeline_step', { timeline_id: tl94.timeline_id, ticks: 30 });
+    assert.equal(st94.outputs?.SNOW_MELTED, 1, 'WASM #94 SNOW_MELTED must latch to 1');
+    assert.equal(st94.outputs?.CAMPFIRE_LIT, 1, 'WASM #94 CAMPFIRE_LIT must latch to 1');
+    assert.equal(st94.outputs?.TRIPWIRE_TRIPPED, 1, 'WASM #94 TRIPWIRE_TRIPPED must latch to 1');
+    eng.call('timeline_close', { timeline_id: tl94.timeline_id });
+    console.log('[PASS] Suite 27: Wave 16 (94 Templates, Melon/Moss/Campfire, End Portal/Villager Curing/Dragon Respawn, Powder Snow/Snow Melt/Honey/Bed/Flaming Arrow/Tripwire Disarm + 5 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

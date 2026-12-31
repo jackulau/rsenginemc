@@ -907,6 +907,9 @@ def export_mcfunction(
     include_nbt: bool = False,
     compress_fill: bool = False,
     data_merge: bool = False,
+    absolute: bool = False,
+    positioned_origin: Optional[Tuple[int, int, int]] = None,
+    clear_area: bool = True,
 ) -> str:
     """Export circuit as Minecraft Java 1.21.4 .mcfunction commands (structural blocks placed first!).
 
@@ -917,6 +920,9 @@ def export_mcfunction(
     first, followed by separate `data merge block ~x ~y ~z {...}` commands for BlockEntities.
     When `compress_fill=True`, merges identical NBT-free structural blocks in pass 1 into greedy
     1D/3D `fill` regions to dramatically reduce command count on large builds.
+    When `absolute=True`, emits integer `x y z` coordinates instead of relative `~x ~y ~z`.
+    When `positioned_origin=(px, py, pz)` is provided, prefixes commands with `execute positioned px py pz run `.
+    When `clear_area=False`, skips the initial air-clearing `/fill` commands.
     """
     blocks = circuit.get("blocks", [])
     if not blocks:
@@ -930,14 +936,32 @@ def export_mcfunction(
     min_z, max_z = min(zs), max(zs)
 
     ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+    use_abs = bool(absolute)
+    if positioned_origin is not None:
+        cmd_prefix = (
+            f"execute positioned {int(positioned_origin[0])} "
+            f"{int(positioned_origin[1])} {int(positioned_origin[2])} run "
+        )
+    else:
+        cmd_prefix = ""
+
+    def _ci(v: int) -> str:
+        return str(v) if use_abs else f"~{v}"
+
+    def _cf(v: float) -> str:
+        return f"{v:g}" if use_abs else f"~{v:g}"
+
     lines = [
         f"# RSEngineMC export: {circuit.get('name', 'unnamed')}",
         f"# Size: {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} ({len(blocks)} blocks)",
     ]
-    for (cx0, cy0, cz0), (cx1, cy1, cz1) in _split_fill_box(
-        ox, oy, oz, ox + max_x - min_x, oy + max_y - min_y, oz + max_z - min_z
-    ):
-        lines.append(f"fill ~{cx0} ~{cy0} ~{cz0} ~{cx1} ~{cy1} ~{cz1} minecraft:air")
+    if clear_area:
+        for (cx0, cy0, cz0), (cx1, cy1, cz1) in _split_fill_box(
+            ox, oy, oz, ox + max_x - min_x, oy + max_y - min_y, oz + max_z - min_z
+        ):
+            lines.append(
+                f"{cmd_prefix}fill {_ci(cx0)} {_ci(cy0)} {_ci(cz0)} {_ci(cx1)} {_ci(cy1)} {_ci(cz1)} minecraft:air"
+            )
 
     # Pass 1: Structural / independent blocks
     pass1 = [b for b in blocks if b.get("type") not in DEPENDENT_TYPES]
@@ -993,7 +1017,7 @@ def export_mcfunction(
             }
             if te_body:
                 snbt_suffix = _nbt_to_snbt(te_body)
-        lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}{snbt_suffix}")
+        lines.append(f"{cmd_prefix}setblock {_ci(rx)} {_ci(ry)} {_ci(rz)} {state}{snbt_suffix}")
 
     if compress_fill:
         mergeable: Dict[Tuple[int, int, int], str] = {}
@@ -1012,10 +1036,11 @@ def export_mcfunction(
         for (x0, y0, z0), (x1, y1, z1), st in _greedy_fill_boxes(mergeable):
             for (sx0, sy0, sz0), (sx1, sy1, sz1) in _split_fill_box(x0, y0, z0, x1, y1, z1):
                 if sx0 == sx1 and sy0 == sy1 and sz0 == sz1:
-                    lines.append(f"setblock ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} {st}")
+                    lines.append(f"{cmd_prefix}setblock {_ci(ox + sx0)} {_ci(oy + sy0)} {_ci(oz + sz0)} {st}")
                 else:
                     lines.append(
-                        f"fill ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} ~{ox + sx1} ~{oy + sy1} ~{oz + sz1} {st}"
+                        f"{cmd_prefix}fill {_ci(ox + sx0)} {_ci(oy + sy0)} {_ci(oz + sz0)} "
+                        f"{_ci(ox + sx1)} {_ci(oy + sy1)} {_ci(oz + sz1)} {st}"
                     )
         for b in nbt_pass1:
             _emit_setblock(b)
@@ -1035,7 +1060,7 @@ def export_mcfunction(
             }
             if te_body:
                 lines.append(
-                    f"data merge block ~{ox + rx_rel} ~{oy + ry_rel} ~{oz + rz_rel} {_nbt_to_snbt(te_body)}"
+                    f"{cmd_prefix}data merge block {_ci(ox + rx_rel)} {_ci(oy + ry_rel)} {_ci(oz + rz_rel)} {_nbt_to_snbt(te_body)}"
                 )
 
     if include_nbt and circuit.get("entities"):
@@ -1053,7 +1078,7 @@ def export_mcfunction(
             ez = oz + (float(pos_raw[2]) - min_z)
             ent_body = {k: v for k, v in ent_comp.items() if k not in ("id", "Id", "Pos")}
             snbt_ent = f" {_nbt_to_snbt(ent_body)}" if ent_body else ""
-            lines.append(f"summon {mc_ent_id} ~{ex:g} ~{ey:g} ~{ez:g}{snbt_ent}")
+            lines.append(f"{cmd_prefix}summon {mc_ent_id} {_cf(ex)} {_cf(ey)} {_cf(ez)}{snbt_ent}")
 
     return "\n".join(lines) + "\n"
 
@@ -1480,7 +1505,7 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
     if fmt_low == "litematic":
         from .schematics import export_litematic
 
-        return export_litematic(c_dict, out, regions=kwargs.get("regions"))
+        return export_litematic(c_dict, out, regions=kwargs.get("regions"), we_offset=kwargs.get("we_offset"))
     if fmt_low in ("schem", "schem_v2", "schem_v3"):
         sver = 2 if fmt_low == "schem_v2" else (3 if fmt_low == "schem_v3" else int(kwargs.get("version", 3)))
         return export_sponge_schem(c_dict, out, version=sver, we_offset=kwargs.get("we_offset"))
@@ -1493,12 +1518,16 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
 
         return save_structure_nbt(c_dict, out)
     if fmt_low == "mcfunction":
+        pos_orig = kwargs.get("positioned_origin")
         text = export_mcfunction(
             c_dict,
             origin=tuple(kwargs.get("origin", (0, 0, 0))),
             include_nbt=bool(kwargs.get("include_nbt", True)),
             compress_fill=bool(kwargs.get("compress_fill", False)),
             data_merge=bool(kwargs.get("data_merge", False)),
+            absolute=bool(kwargs.get("absolute", False)),
+            positioned_origin=tuple(pos_orig) if pos_orig is not None else None,
+            clear_area=bool(kwargs.get("clear_area", True)),
         )
         out.write_text(text, encoding="utf-8")
         return out

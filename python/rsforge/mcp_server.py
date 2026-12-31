@@ -53,8 +53,11 @@ from .dsl import (
     find_slime_seeds,
     is_slime_chunk,
     items_for_signal_strength,
+    measure_propagation_matrix,
     mirror_circuit,
+    normalize_origin,
     patch_circuit_blocks,
+    replace_blocks,
     rotate_circuit,
     tile_circuit,
     transform_circuit_dict,
@@ -509,8 +512,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "circuit.diff_patch",
         "namespace": "circuit",
-        "summary": "Generate a minimal incremental `.mcfunction` diff patch emitting `setblock`/`data merge block`/`summon` ONLY for +added, -removed (`minecraft:air`), and ~modified blocks/entities.",
-        "signature": "rs.circuit.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0), data_merge=False, include_entities=False) -> dict",
+        "summary": "Generate a minimal incremental `.mcfunction` diff patch emitting `setblock`/`fill`/`data merge block`/`summon`/`kill` ONLY for +added, -removed (`minecraft:air`), and ~modified blocks/entities.",
+        "signature": "rs.circuit.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0), data_merge=False, include_entities=False, compress_fill=False, remove_entities=False) -> dict",
         "params": {
             "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
             "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
@@ -519,15 +522,17 @@ API_CATALOG: List[Dict[str, Any]] = [
             "origin": "Optional relative `(ox, oy, oz)` coordinate offset (default `(0, 0, 0)`).",
             "data_merge": "Emit `data merge block` when ONLY container/BlockEntity NBT changed (default False).",
             "include_entities": "Emit `summon` commands for newly added entities present in `circuit_b` (default False).",
+            "compress_fill": "Apply 3D greedy cuboid `/fill` compression with <= 32,768-block chunking (default False).",
+            "remove_entities": "Emit targeted `kill @e[...]` commands for deleted entities (default False).",
         },
-        "returns": "Dict with patch (str), command_count, bytes, saved_to, include_nbt, data_merge, include_entities, origin.",
-        "tags": ["diff", "patch", "mcfunction", "incremental", "setblock", "data_merge", "delta"],
-        "example": "rs.circuit.diff_patch('before', 'after', data_merge=True, include_entities=True, output_path='out/delta.mcfunction')['command_count']",
+        "returns": "Dict with patch (str), command_count, bytes, saved_to, include_nbt, data_merge, include_entities, compress_fill, remove_entities, origin.",
+        "tags": ["diff", "patch", "mcfunction", "incremental", "setblock", "fill", "compress_fill", "data_merge", "delta"],
+        "example": "rs.circuit.diff_patch('before', 'after', compress_fill=True, data_merge=True, include_entities=True, remove_entities=True)['command_count']",
     },
     {
         "name": "circuit.apply_patch",
         "namespace": "circuit",
-        "summary": "Apply a `.mcfunction` patch (`setblock`, `fill`, `data merge block`, `summon`, `execute positioned`) onto a circuit copy (closed loop with `rs.circuit.diff_patch`).",
+        "summary": "Apply a `.mcfunction` patch (`setblock`, `fill`, `data merge block`, `summon`, `kill`, `execute positioned`) onto a circuit copy (closed loop with `rs.circuit.diff_patch`).",
         "signature": "rs.circuit.apply_patch(circuit, patch_text: str, origin=(0, 0, 0), save_as=None) -> dict",
         "params": {
             "circuit": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
@@ -538,6 +543,36 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with circuit, saved_to_store, block_count, entity_count, inventory_count, bounds.",
         "tags": ["patch", "apply", "mcfunction", "closed_loop", "setblock", "data_merge", "summon"],
         "example": "rs.circuit.apply_patch('before', patch_str, origin=(0, 0, 0), save_as='after_patched')",
+    },
+    {
+        "name": "circuit.replace_blocks",
+        "namespace": "circuit",
+        "summary": "Bounded or whole-circuit block palette swap preserving compatible blockstate props, inventories, entities, ports, and pending ticks.",
+        "signature": "rs.circuit.replace_blocks(circuit_id, mapping, bounds=None, save_as=None, *, new_type=None, preserve_props=True) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "mapping": "Dict `{old_block: new_block}` (or old block string when `new_type` is supplied).",
+            "bounds": "Optional 3D bounds `((x0,y0,z0), (x1,y1,z1))` or `{'min': ..., 'max': ...}`.",
+            "save_as": "Optional rs.store key to persist the updated circuit.",
+            "preserve_props": "Preserve compatible blockstate properties and waterlogging (default True).",
+        },
+        "returns": "Dict with circuit, saved_as, replaced_count, block_count, bounds.",
+        "tags": ["replace", "palette", "swap", "transform", "blocks", "recolor"],
+        "example": "rs.circuit.replace_blocks('my_build', {'smooth_stone': 'deepslate', 'oak_stairs': 'deepslate_brick_stairs'}, save_as='deepslate_build')",
+    },
+    {
+        "name": "circuit.normalize_origin",
+        "namespace": "circuit",
+        "summary": "Translate a circuit's bounding-box min corner to `target` (default `[0, 0, 0]`), shifting blocks, inventories, entities, ports, pending ticks, and updating `we_offset`.",
+        "signature": "rs.circuit.normalize_origin(circuit_id, target=[0, 0, 0], save_as=None) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "target": "Destination `[x, y, z]` coordinate for the bounding-box min corner (default `[0, 0, 0]`).",
+            "save_as": "Optional rs.store key to persist the normalized circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, target, we_offset, block_count, bounds.",
+        "tags": ["normalize", "origin", "translate", "we_offset", "geometry", "transform"],
+        "example": "rs.circuit.normalize_origin('shifted', target=[0, 0, 0], save_as='normalized')",
     },
     {
         "name": "circuit.rotate",
@@ -897,8 +932,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "viz.html_report",
         "namespace": "viz",
-        "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG (+ optional Power Heatmap tab), 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Entity Roster, Bookmarked Timing Waveform SVG, 12-Version Compatibility & DRC/Lint Matrix, and optional Section 07 A/B Diff.",
-        "signature": "rs.viz.html_report(circuit, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, output_path=None, circuit_b=None, power_heatmap=False, bookmarks=None) -> dict",
+        "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG (+ optional Power Heatmap tab & Interactive Offline Y-Layer Slicer), 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Entity Roster, Bookmarked Timing Waveform SVG + P0-P5 Phase Summary, 12-Version Compatibility & DRC/Lint Matrix, optional Section 07 A/B Diff, and optional Section 08 Truth-Table & Propagation-Delay Matrix.",
+        "signature": "rs.viz.html_report(circuit, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, output_path=None, circuit_b=None, power_heatmap=False, bookmarks=None, delay_matrix=None, include_delay_matrix=False, trace_events=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
             "version": "Target Minecraft version profile (default 'java_1_21_4').",
@@ -912,10 +947,13 @@ API_CATALOG: List[Dict[str, Any]] = [
             "circuit_b": "Optional target circuit for Section 07 A/B Schematic & BOM Diff + inline copyable `.mcfunction` patch.",
             "power_heatmap": "Include offline 6-View Power Heatmap (SS 0..15) tab in Section 02 (default False).",
             "bookmarks": "Optional list of `{'gt': int, 'label': str, 'color': str?}` markers rendered onto the timing waveform.",
+            "delay_matrix": "Optional precomputed propagation-delay matrix dict for Section 08.",
+            "include_delay_matrix": "Auto-compute Section 08 Truth-Table & Propagation-Delay Matrix for circuits with <= 4 inputs (default False).",
+            "trace_events": "Optional list/dict of sub-tick trace events for P0-P5 phase summary bar chart.",
         },
         "returns": "Dict with circuit, version, title, html_bytes, saved_to, html.",
-        "tags": ["html", "report", "datasheet", "cad", "offline", "print", "bom", "six_view", "heatmap", "ab_diff", "bookmarks", "wiring", "waveform", "matrix"],
-        "example": "rs.viz.html_report('xor_a', circuit_b='xor_b', power_heatmap=True, bookmarks=[{'gt': 4, 'label': 'Edge'}], output_path='out/report.html')",
+        "tags": ["html", "report", "datasheet", "cad", "offline", "print", "bom", "six_view", "heatmap", "ab_diff", "bookmarks", "delay_matrix", "slicer", "wiring", "waveform", "matrix"],
+        "example": "rs.viz.html_report('xor_a', include_delay_matrix=True, power_heatmap=True, output_path='out/report.html')",
     },
     # verify
     {
@@ -1016,6 +1054,21 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Unified matrix dict with baseline, versions, all_identical_behavior, all_spec_verified, matrix, portability_findings, diff_versions, cross_version, summary.",
         "tags": ["parity", "matrix", "cross_version", "lint", "portability", "java", "bedrock"],
         "example": "rs.verify.parity_matrix(rs.templates.get('xor_gate'), spec='Y = A ^ B', versions=['java_1_21_4', 'java_26_1', 'bedrock_1_21'])",
+    },
+    {
+        "name": "verify.delay_matrix",
+        "namespace": "verify",
+        "summary": "Exhaustively simulate all 2^N input vectors to measure truth table, exact per-vector settle latency (GT), critical path, min latency, and combinational hazards.",
+        "signature": "rs.verify.delay_matrix(circuit_id, settle_ticks=32, version=None, max_inputs=6) -> dict",
+        "params": {
+            "circuit_id": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "settle_ticks": "Simulation settle window in game ticks (default 32).",
+            "version": "Optional Minecraft version string.",
+            "max_inputs": "Maximum allowed input ports (default 6 -> 64 vectors).",
+        },
+        "returns": "Dict with critical_path_gt, min_latency_gt, total_vectors, glitch_vectors, hazard_free, vectors, markdown.",
+        "tags": ["delay", "latency", "critical_path", "truth_table", "hazards", "timing", "matrix"],
+        "example": "rs.verify.delay_matrix(rs.templates.get('xor_gate'), settle_ticks=24)",
     },
     {
         "name": "verify.trials",
@@ -1668,6 +1721,76 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["potion", "splash_potion", "projectile", "fire", "weakness", "timeline"],
         "example": "rs.timeline.throw_potion(tid, [1.5, 2.5, 1.5], [0.2, 0.0, 0.0], potion='water')",
     },
+    {
+        "name": "timeline.campfire_add_item",
+        "namespace": "timeline",
+        "summary": "Add a raw food item onto a lit Campfire at `pos` on an open timeline (up to 4 slots, 600 GT cook cycle).",
+        "signature": "rs.timeline.campfire_add_item(timeline_id: int, pos: list[int], item: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Campfire integer `[x, y, z]` voxel position.",
+            "item": "Raw food item ID (e.g. `'beef'`, `'porkchop'`, `'potato'`).",
+        },
+        "returns": "Dict with slot assignment and updated TimelineState.",
+        "tags": ["campfire", "cooking", "food", "farm", "timeline"],
+        "example": "rs.timeline.campfire_add_item(tid, [1, 1, 1], 'beef')",
+    },
+    {
+        "name": "timeline.extinguish_campfire",
+        "namespace": "timeline",
+        "summary": "Extinguish a lit Campfire / Soul Campfire at `pos` on an open timeline (sets `lit=false`, drops cooking items & notifies observers).",
+        "signature": "rs.timeline.extinguish_campfire(timeline_id: int, pos: list[int]) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Campfire integer `[x, y, z]` voxel position.",
+        },
+        "returns": "Dict with extinguished status and updated TimelineState.",
+        "tags": ["campfire", "extinguish", "observer", "timeline"],
+        "example": "rs.timeline.extinguish_campfire(tid, [1, 1, 1])",
+    },
+    {
+        "name": "timeline.insert_ender_eye",
+        "namespace": "timeline",
+        "summary": "Insert an Eye of Ender into an End Portal Frame at `pos` (sets `eye=true`, emits comparator SS 15, and opens 3x3 End Portal when all 12 frames are filled).",
+        "signature": "rs.timeline.insert_ender_eye(timeline_id: int, pos: list[int]) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "End Portal Frame integer `[x, y, z]` voxel position.",
+        },
+        "returns": "Dict with portal activation status and updated TimelineState.",
+        "tags": ["end_portal", "ender_eye", "comparator", "timeline"],
+        "example": "rs.timeline.insert_ender_eye(tid, [2, 1, 0])",
+    },
+    {
+        "name": "timeline.break_tripwire",
+        "namespace": "timeline",
+        "summary": "Break a Tripwire block at `pos` (`with_shears=True` disarms silently; `False` pulses attached Tripwire Hooks for 10 GT).",
+        "signature": "rs.timeline.break_tripwire(timeline_id: int, pos: list[int], with_shears=False) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Tripwire integer `[x, y, z]` voxel position.",
+            "with_shears": "Disarm with shears without triggering hooks (default False).",
+        },
+        "returns": "Dict with disarm/trigger status and updated TimelineState.",
+        "tags": ["tripwire", "shears", "hook", "trap", "timeline"],
+        "example": "rs.timeline.break_tripwire(tid, [2, 1, 1], with_shears=True)",
+    },
+    {
+        "name": "timeline.villager_trade",
+        "namespace": "timeline",
+        "summary": "Quote or execute a Villager trade on an open timeline (computes demand pricing, curing discounts, trade uses, and lock/restock state).",
+        "signature": "rs.timeline.villager_trade(timeline_id: int, entity_id: int, base_price=32, price_multiplier=0.2, execute=True) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target Villager entity id.",
+            "base_price": "Base emerald price (default 32).",
+            "price_multiplier": "Mojang trade demand multiplier (default 0.2).",
+            "execute": "Execute trade and increment uses (default True; False to quote only).",
+        },
+        "returns": "Dict with effective price, trade_uses, locked status, and updated TimelineState.",
+        "tags": ["villager", "trade", "trading_hall", "restock", "discount", "timeline"],
+        "example": "rs.timeline.villager_trade(tid, vid, base_price=32, price_multiplier=0.2, execute=True)",
+    },
     # jit
     {
         "name": "jit.benchmark",
@@ -1782,8 +1905,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT, 32,768-block `/fill` chunking, optional compress_fill & data_merge), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
-        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False, data_merge=False) -> dict",
+        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT, 32,768-block `/fill` chunking, optional compress_fill, data_merge, absolute, positioned_origin & clear_area), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
+        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False, data_merge=False, absolute=False, positioned_origin=None, clear_area=True) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
             "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'report'|'html_report'|'svg'|'json'.",
@@ -1792,10 +1915,48 @@ API_CATALOG: List[Dict[str, Any]] = [
             "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction (default True).",
             "compress_fill": "Merge identical NBT-free structural blocks into chunked 3D fill commands in .mcfunction (default False).",
             "data_merge": "Emit SNBT-free `setblock`/`fill` followed by separate `data merge block` commands in .mcfunction (default False).",
+            "absolute": "Emit integer `x y z` coordinates instead of relative `~x ~y ~z` in .mcfunction (default False).",
+            "positioned_origin": "Optional `[x, y, z]` prefixing .mcfunction lines with `execute positioned X Y Z run `.",
+            "clear_area": "Emit initial air-clearing `/fill` commands in .mcfunction (default True; False to skip).",
         },
         "returns": "Dict with exported: str, format: str, bytes: int.",
         "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "data_merge", "schem", "schem_v3", "html", "report", "svg"],
-        "example": "rs.io.export('proofed', 'mcfunction', 'out/proofed.mcfunction', compress_fill=True, data_merge=True)",
+        "example": "rs.io.export('proofed', 'mcfunction', 'out/proofed.mcfunction', compress_fill=True, absolute=True, clear_area=False)",
+    },
+    {
+        "name": "io.diff_patch",
+        "namespace": "io",
+        "summary": "Generate a minimal incremental `.mcfunction` diff patch between two circuits (with optional 3D `compress_fill`, `data_merge`, `include_entities`, and `remove_entities`).",
+        "signature": "rs.io.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0), data_merge=False, include_entities=False, compress_fill=False, remove_entities=False) -> dict",
+        "params": {
+            "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
+            "output_path": "Optional `.mcfunction` file path to save the patch.",
+            "include_nbt": "Include BlockEntity SNBT (default True).",
+            "origin": "Relative `(ox, oy, oz)` coordinate offset (default `(0, 0, 0)`).",
+            "data_merge": "Emit `data merge block` when ONLY BlockEntity NBT changed (default False).",
+            "include_entities": "Emit `summon` for newly added entities (default False).",
+            "compress_fill": "Apply 3D greedy cuboid `/fill` compression with <= 32,768-block chunking (default False).",
+            "remove_entities": "Emit targeted `kill @e[...]` for deleted entities (default False).",
+        },
+        "returns": "Dict with patch, command_count, bytes, saved_to, compress_fill, remove_entities, data_merge, origin.",
+        "tags": ["diff", "patch", "mcfunction", "compress_fill", "fill", "io"],
+        "example": "rs.io.diff_patch('base', 'updated', compress_fill=True, output_path='out/fix.mcfunction')",
+    },
+    {
+        "name": "io.apply_patch_file",
+        "namespace": "io",
+        "summary": "Read a `.mcfunction` patch file from disk and apply it onto a circuit copy (closed loop with `rs.io.diff_patch`).",
+        "signature": "rs.io.apply_patch_file(circuit_id, patch_path: str, origin=[0, 0, 0], save_as=None) -> dict",
+        "params": {
+            "circuit_id": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "patch_path": "Path to `.mcfunction` patch file on disk.",
+            "origin": "Origin `[ox, oy, oz]` matching patch generation (default `[0, 0, 0]`).",
+            "save_as": "Optional rs.store key to persist the patched circuit.",
+        },
+        "returns": "Dict with circuit, saved_to_store, patch_path, block_count, entity_count, inventory_count, bounds, origin.",
+        "tags": ["patch", "apply", "file", "mcfunction", "io", "closed_loop"],
+        "example": "rs.io.apply_patch_file('base', 'out/fix.mcfunction', origin=[0, 0, 0], save_as='patched')",
     },
     {
         "name": "io.export_html_report",
@@ -4581,8 +4742,10 @@ class _RsCircuitNs:
         origin: Tuple[int, int, int] = (0, 0, 0),
         data_merge: bool = False,
         include_entities: bool = False,
+        compress_fill: bool = False,
+        remove_entities: bool = False,
     ) -> Dict[str, Any]:
-        """Generate a minimal incremental `.mcfunction` diff patch (`setblock`/`data merge block`/`summon` only for changes)."""
+        """Generate a minimal incremental `.mcfunction` diff patch (`setblock`/`fill`/`data merge block`/`summon`/`kill` only for changes)."""
         ca = self._srv._resolve_circuit(circuit_a)
         cb = self._srv._resolve_circuit(circuit_b)
         ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
@@ -4593,6 +4756,8 @@ class _RsCircuitNs:
             include_nbt=bool(include_nbt),
             data_merge=bool(data_merge),
             include_entities=bool(include_entities),
+            compress_fill=bool(compress_fill),
+            remove_entities=bool(remove_entities),
         )
         cmd_lines = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
         saved_to: Optional[str] = None
@@ -4609,6 +4774,8 @@ class _RsCircuitNs:
             "include_nbt": bool(include_nbt),
             "data_merge": bool(data_merge),
             "include_entities": bool(include_entities),
+            "compress_fill": bool(compress_fill),
+            "remove_entities": bool(remove_entities),
             "origin": [ox, oy, oz],
         }
 
@@ -4635,6 +4802,73 @@ class _RsCircuitNs:
             "inventory_count": len(patched.get("inventories") or []),
             "bounds": bounds,
             "origin": [ox, oy, oz],
+        }
+
+    def replace_blocks(
+        self,
+        circuit_id: Any,
+        mapping: Any,
+        bounds: Optional[Any] = None,
+        save_as: Optional[str] = None,
+        *,
+        new_type: Optional[str] = None,
+        preserve_props: bool = True,
+    ) -> Dict[str, Any]:
+        """Bounded or whole-circuit palette swap preserving compatible props, inventories, entities, ports & pending ticks."""
+        c = self._srv._resolve_circuit(circuit_id)
+        before_map = {
+            tuple(int(v) for v in b["pos"][:3]): b
+            for b in (c.get("blocks") or [])
+            if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3
+        }
+        updated = replace_blocks(
+            c,
+            mapping,
+            new_type,
+            bounds=bounds,
+            preserve_props=bool(preserve_props),
+        )
+        if save_as:
+            updated["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = updated
+        after_map = {
+            tuple(int(v) for v in b["pos"][:3]): b
+            for b in (updated.get("blocks") or [])
+            if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3
+        }
+        replaced_cnt = sum(
+            1 for p in set(before_map.keys()) | set(after_map.keys()) if before_map.get(p) != after_map.get(p)
+        )
+        bc, b_summary = self._bounds_summary(updated)
+        return {
+            "circuit": updated,
+            "saved_as": str(save_as) if save_as else None,
+            "replaced_count": replaced_cnt,
+            "block_count": bc,
+            "bounds": b_summary,
+        }
+
+    def normalize_origin(
+        self,
+        circuit_id: Any,
+        target: Sequence[int] = (0, 0, 0),
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Translate bounding-box min corner to `target` (default `[0, 0, 0]`) and update `we_offset`."""
+        c = self._srv._resolve_circuit(circuit_id)
+        tgt = [int(target[0]), int(target[1]), int(target[2])]
+        norm = normalize_origin(c, target=tgt)
+        if save_as:
+            norm["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = norm
+        bc, b_summary = self._bounds_summary(norm)
+        return {
+            "circuit": norm,
+            "saved_as": str(save_as) if save_as else None,
+            "target": tgt,
+            "we_offset": norm.get("we_offset"),
+            "block_count": bc,
+            "bounds": b_summary,
         }
 
     def _bounds_summary(self, circuit_dict: Dict[str, Any]) -> Tuple[int, Dict[str, List[int]]]:
@@ -5677,6 +5911,9 @@ class _RsVizNs:
         circuit_b: Optional[Any] = None,
         power_heatmap: bool = False,
         bookmarks: Optional[List[Dict[str, Any]]] = None,
+        delay_matrix: Optional[Dict[str, Any]] = None,
+        include_delay_matrix: bool = False,
+        trace_events: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Generate a standalone self-contained offline flat-CAD HTML engineering report."""
         c = self._srv._resolve_circuit(circuit)
@@ -5695,6 +5932,9 @@ class _RsVizNs:
             circuit_b=cb,
             power_heatmap=bool(power_heatmap),
             bookmarks=bookmarks,
+            delay_matrix=delay_matrix,
+            include_delay_matrix=bool(include_delay_matrix),
+            trace_events=trace_events,
         )
         saved_to: Optional[str] = None
         if output_path:
@@ -6238,6 +6478,23 @@ class _RsVerifyNs:
             "cross_version": cv_rep,
             "summary": " | ".join(summary_parts),
         }
+
+    def delay_matrix(
+        self,
+        circuit_id: Any,
+        settle_ticks: int = 32,
+        version: Optional[str] = None,
+        max_inputs: int = 6,
+    ) -> Dict[str, Any]:
+        """Exhaustively simulate all 2^N input vectors to measure truth table, critical-path GT latency, and hazards."""
+        eff_ver = _validate_version_id(version)
+        c = self._srv._resolve_circuit(circuit_id)
+        return self._srv.engine.propagation_matrix(
+            c,
+            max_inputs=int(max_inputs),
+            settle_ticks=int(settle_ticks),
+            version=eff_ver,
+        )
 
 
 _BATCH_SUPPORTED_EXTS = frozenset(
@@ -7284,6 +7541,52 @@ class _RsTimelineNs:
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_throw_potion(int(timeline_id), pos, vel, potion=str(potion))
 
+    def campfire_add_item(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_campfire_add_item(int(timeline_id), pos, item=str(item))
+
+    def extinguish_campfire(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_extinguish_campfire(int(timeline_id), pos)
+
+    def insert_ender_eye(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_insert_ender_eye(int(timeline_id), pos)
+
+    def break_tripwire(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        with_shears: bool = False,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_break_tripwire(int(timeline_id), pos, with_shears=bool(with_shears))
+
+    def villager_trade(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        base_price: int = 32,
+        price_multiplier: float = 0.2,
+        execute: bool = True,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_villager_trade(
+            int(timeline_id),
+            int(entity_id),
+            base_price=int(base_price),
+            price_multiplier=float(price_multiplier),
+            execute=bool(execute),
+        )
+
     def causal_backtrace(
         self,
         circuit: Any,
@@ -7696,6 +7999,9 @@ class _RsIoNs:
         include_nbt: bool = True,
         compress_fill: bool = False,
         data_merge: bool = False,
+        absolute: bool = False,
+        positioned_origin: Optional[Sequence[int]] = None,
+        clear_area: bool = True,
     ) -> Dict[str, Any]:
         return self._srv._export_circuit(
             self._srv._resolve_circuit(circuit),
@@ -7705,7 +8011,56 @@ class _RsIoNs:
             include_nbt=bool(include_nbt),
             compress_fill=bool(compress_fill),
             data_merge=bool(data_merge),
+            absolute=bool(absolute),
+            positioned_origin=positioned_origin,
+            clear_area=bool(clear_area),
         )
+
+    def diff_patch(
+        self,
+        circuit_a: Any,
+        circuit_b: Any,
+        output_path: Optional[str] = None,
+        include_nbt: bool = True,
+        origin: Tuple[int, int, int] = (0, 0, 0),
+        data_merge: bool = False,
+        include_entities: bool = False,
+        compress_fill: bool = False,
+        remove_entities: bool = False,
+    ) -> Dict[str, Any]:
+        """Generate a minimal incremental `.mcfunction` diff patch (supporting 3D `compress_fill`, `data_merge`, `include_entities`, `remove_entities`)."""
+        return self._srv._rs_api.circuit.diff_patch(
+            circuit_a,
+            circuit_b,
+            output_path=output_path,
+            include_nbt=bool(include_nbt),
+            origin=origin,
+            data_merge=bool(data_merge),
+            include_entities=bool(include_entities),
+            compress_fill=bool(compress_fill),
+            remove_entities=bool(remove_entities),
+        )
+
+    def apply_patch_file(
+        self,
+        circuit_id: Any,
+        patch_path: str,
+        origin: Sequence[int] = (0, 0, 0),
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read a `.mcfunction` patch file from disk and apply it onto a copy of `circuit_id`."""
+        p = Path(patch_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Patch file not found: {p}")
+        patch_text = p.read_text(encoding="utf-8")
+        res = self._srv._rs_api.circuit.apply_patch(
+            circuit_id,
+            patch_text,
+            origin=(int(origin[0]), int(origin[1]), int(origin[2])),
+            save_as=save_as,
+        )
+        res["patch_path"] = str(p.resolve())
+        return res
 
     def render_svg(
         self,
@@ -7825,6 +8180,9 @@ class _RsIoNs:
         circuit_b: Optional[Any] = None,
         power_heatmap: bool = False,
         bookmarks: Optional[List[Dict[str, Any]]] = None,
+        delay_matrix: Optional[Dict[str, Any]] = None,
+        include_delay_matrix: bool = False,
+        trace_events: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Export a standalone self-contained offline flat-CAD HTML engineering report to `output_path`."""
         c = self._srv._resolve_circuit(circuit)
@@ -7844,6 +8202,9 @@ class _RsIoNs:
             circuit_b=cb,
             power_heatmap=bool(power_heatmap),
             bookmarks=bookmarks,
+            delay_matrix=delay_matrix,
+            include_delay_matrix=bool(include_delay_matrix),
+            trace_events=trace_events,
         )
         return {
             "exported": str(out_p.resolve()),
@@ -7996,16 +8357,27 @@ class RedstoneMcpServer:
         include_nbt: bool = True,
         compress_fill: bool = False,
         data_merge: bool = False,
+        absolute: bool = False,
+        positioned_origin: Optional[Sequence[int]] = None,
+        clear_area: bool = True,
     ) -> Dict[str, Any]:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         fmt_low = str(fmt).strip().lower()
         if fmt_low == "mcfunction":
+            pos_o = (
+                (int(positioned_origin[0]), int(positioned_origin[1]), int(positioned_origin[2]))
+                if positioned_origin is not None
+                else None
+            )
             text = export_mcfunction(
                 c,
                 include_nbt=bool(include_nbt),
                 compress_fill=bool(compress_fill),
                 data_merge=bool(data_merge),
+                absolute=bool(absolute),
+                positioned_origin=pos_o,
+                clear_area=bool(clear_area),
             )
             out.write_text(text, encoding="utf-8")
         elif fmt_low == "litematic":
