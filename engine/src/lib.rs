@@ -2842,4 +2842,318 @@ mod tests {
         fsim.step_ticks(32);
         assert_eq!(fsim.read_output("POS_N"), Some(1), "Piston Feed Tape MUST rotate RedstoneBlock clockwise to POS_N!");
     }
+
+    #[test]
+    fn test_wave3b_giant_trees_leaf_decay_tnt_dupe_hitboxes_minecarts_and_decompile() {
+        use crate::compiler::{
+            compile_bit64_direct, compile_direct_flat16, compile_direct_flat64,
+            BitJitState, DirectFlat16State, DirectFlat64State,
+        };
+        use crate::decompile::decompile_circuit;
+        use crate::physics::try_grow_sapling;
+        use crate::sim::SimEvent;
+        use crate::storage::Inventory;
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::WorldEnvironment;
+        use std::collections::BTreeMap;
+
+        // 1. 2x2 Giant Trees (Dark Oak strictly requires 2x2; Spruce & Jungle grow 2x2 trunks) + Natural Leaf Decay!
+        {
+            // 1a. Single 1x1 Dark Oak sapling MUST stop at stage=1 and NEVER grow a tree
+            let mut blocks = BTreeMap::new();
+            blocks.insert(Pos::new(0, 0, 0), Block::solid_mat(Material::Dirt));
+            blocks.insert(Pos::new(0, 1, 0), Block::custom("dark_oak_sapling", BTreeMap::new()));
+            let mut ch = Vec::new();
+            let mut rng = 42u64;
+            let s1 = try_grow_sapling(&mut blocks, Pos::new(0, 1, 0), "dark_oak_sapling", &mut ch, &mut rng);
+            assert!(s1.is_some(), "stage 0 -> 1 should succeed");
+            let s2 = try_grow_sapling(&mut blocks, Pos::new(0, 1, 0), "dark_oak_sapling", &mut ch, &mut rng);
+            assert!(s2.is_none(), "1x1 Dark Oak sapling MUST NOT grow without a 2x2 cluster!");
+
+            // 1b. 2x2 Dark Oak cluster grows a 4-column dark_oak_log trunk + canopy!
+            for &(dx, dz) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
+                blocks.insert(Pos::new(dx, 0, dz), Block::solid_mat(Material::Dirt));
+                let mut sp = BTreeMap::new();
+                sp.insert("stage".into(), "1".into());
+                blocks.insert(Pos::new(dx, 1, dz), Block::custom("dark_oak_sapling", sp));
+            }
+            let grew = try_grow_sapling(&mut blocks, Pos::new(1, 1, 1), "dark_oak_sapling", &mut ch, &mut rng);
+            assert!(grew.as_deref().unwrap_or("").contains("2x2 giant dark_oak"));
+            for &(dx, dz) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
+                assert!(matches!(
+                    blocks.get(&Pos::new(dx, 1, dz)),
+                    Some(Block::Custom { id, .. }) if id == "dark_oak_log"
+                ));
+            }
+
+            // 1c. 2x2 Giant Spruce grows tall (>= 13 blocks x 4 = 52 logs!)
+            let mut sp_blocks = BTreeMap::new();
+            for &(dx, dz) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
+                sp_blocks.insert(Pos::new(dx, 0, dz), Block::solid_mat(Material::Dirt));
+                let mut sp = BTreeMap::new();
+                sp.insert("stage".into(), "1".into());
+                sp_blocks.insert(Pos::new(dx, 1, dz), Block::custom("spruce_sapling", sp));
+            }
+            let sg = try_grow_sapling(&mut sp_blocks, Pos::new(0, 1, 0), "spruce_sapling", &mut ch, &mut rng);
+            assert!(sg.as_deref().unwrap_or("").contains("2x2 giant spruce"));
+            let spruce_logs = sp_blocks
+                .values()
+                .filter(|b| matches!(b, Block::Custom { id, .. } if id == "spruce_log"))
+                .count();
+            assert!(spruce_logs >= 52, "2x2 Giant Spruce must place >= 52 logs, got {}", spruce_logs);
+
+            // 1d. Natural leaf decay: persistent="false" + distance=7 decays under random_tick_speed=4096,
+            // while persistent="true" Leafstone NEVER decays!
+            let mut lc = Circuit::new("leaf_decay_test");
+            let mut env = WorldEnvironment::default();
+            env.random_tick_speed = 4096;
+            lc.environment = Some(env);
+            let mut nat_props = BTreeMap::new();
+            nat_props.insert("distance".into(), "7".into());
+            nat_props.insert("persistent".into(), "false".into());
+            let mut pers_props = BTreeMap::new();
+            pers_props.insert("distance".into(), "7".into());
+            pers_props.insert("persistent".into(), "true".into());
+            lc.set(Pos::new(0, 2, 0), Block::custom("oak_leaves", nat_props));
+            lc.set(Pos::new(2, 2, 0), Block::custom("oak_leaves", pers_props));
+            let mut lsim = Simulator::from_circuit_version(&lc, MinecraftVersion::Java1_21_4);
+            lsim.step_ticks(3);
+            assert!(lsim.blocks.get(&Pos::new(0, 2, 0)).is_none(), "distance=7 non-persistent leaf MUST decay!");
+            assert!(lsim.blocks.get(&Pos::new(2, 2, 0)).is_some(), "persistent=true Leafstone MUST NOT decay!");
+        }
+
+        // 2. Accurate Java Coral-Rail TNT Duper (Push AND Pull strokes + false-positive rejection!)
+        {
+            // 2a. Template `java_tnt_duper` dupes on BOTH push AND pull while keeping Minecart on moved rail!
+            let mut td = get_template("java_tnt_duper").unwrap();
+            let mut tsim = Simulator::from_circuit_version(&td, MinecraftVersion::Java1_21_4).with_events(true);
+            tsim.set_input("PULSE", 1).unwrap();
+            tsim.step_ticks(6);
+            let dupes_after_push = tsim.events.iter().filter(|e| matches!(e, SimEvent::TntIgnited { .. })).count();
+            assert_eq!(dupes_after_push, 1, "Push stroke MUST dupe 1 PrimedTnt!");
+            tsim.set_input("PULSE", 0).unwrap();
+            tsim.step_ticks(6);
+            let dupes_after_pull = tsim.events.iter().filter(|e| matches!(e, SimEvent::TntIgnited { .. })).count();
+            assert_eq!(dupes_after_pull, 2, "Pull stroke MUST also dupe 1 PrimedTnt (total=2)!");
+            // Verify second push cycle ALSO works (Minecart moved cleanly with the Detector Rail!)
+            tsim.set_input("PULSE", 1).unwrap();
+            tsim.step_ticks(6);
+            let dupes_cycle2 = tsim.events.iter().filter(|e| matches!(e, SimEvent::TntIgnited { .. })).count();
+            assert_eq!(dupes_cycle2, 3, "2nd push stroke MUST still dupe because Minecart rode the rail!");
+
+            // 2b. False-positive check: removing the dead coral fan MUST produce 0 dupes!
+            td.blocks.retain(|_, b| !matches!(b, Block::Custom { id, .. } if id.contains("coral")));
+            let mut no_coral_sim = Simulator::from_circuit_version(&td, MinecraftVersion::Java1_21_4).with_events(true);
+            no_coral_sim.set_input("PULSE", 1).unwrap();
+            no_coral_sim.step_ticks(8);
+            let fp_dupes = no_coral_sim.events.iter().filter(|e| matches!(e, SimEvent::TntIgnited { .. })).count();
+            assert_eq!(fp_dupes, 0, "Removing coral fan MUST reject TNT dupe false positive!");
+        }
+
+        // 3. Narrow Technical-MC Item Aligner Hitboxes (`collision_aabb_in`: open trapdoor, panes, chains, sea pickles, fences, double chest!)
+        {
+            let mut hb = BTreeMap::new();
+            let mut td_props = BTreeMap::new();
+            td_props.insert("open".into(), "true".into());
+            td_props.insert("facing".into(), "east".into());
+            let open_td = Block::custom("oak_trapdoor", td_props);
+            assert!(!open_td.is_collidable(), "Open trapdoor stays non-collidable for falling sand / sunlight!");
+            assert_eq!(open_td.collision_aabb(), Some(([0.0, 0.0, 0.0], [0.1875, 1.0, 1.0])));
+
+            let pane = Block::custom("glass_pane", BTreeMap::new());
+            assert_eq!(pane.collision_aabb(), Some(([0.4375, 0.0, 0.4375], [0.5625, 1.0, 0.5625])));
+
+            let mut sp3 = BTreeMap::new();
+            sp3.insert("pickles".into(), "3".into());
+            let pickle = Block::custom("sea_pickle", sp3);
+            assert_eq!(pickle.collision_aabb(), Some(([0.125, 0.0, 0.125], [0.875, 0.375, 0.875])));
+
+            let fence = Block::custom("oak_fence", BTreeMap::new());
+            assert_eq!(fence.collision_aabb(), Some(([0.375, 0.0, 0.375], [0.625, 1.5, 0.625])));
+
+            // Double chest seamless join along +X!
+            hb.insert(Pos::new(0, 1, 0), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            hb.insert(Pos::new(1, 1, 0), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+            let aabb_l = hb[&Pos::new(0, 1, 0)].collision_aabb_in(&hb, Pos::new(0, 1, 0)).unwrap();
+            let aabb_r = hb[&Pos::new(1, 1, 0)].collision_aabb_in(&hb, Pos::new(1, 1, 0)).unwrap();
+            assert!((aabb_l.1[0] - 1.0).abs() < 1e-9 && aabb_r.0[0].abs() < 1e-9, "Double chest seam must be flush!");
+        }
+
+        // 4. Minecart Slopes (climbs past support block onto upper rail), 45-deg Curve & Latched Activator Rail!
+        {
+            // 4a. Ascending slope climb: flat PoweredRail(0,1,0) -> AscendingEast(1,1,0) + solid support(2,1,0) -> flat Rail(2,2,0)
+            let mut mc = Circuit::new("minecart_slope_climb");
+            for x in 0..=4 {
+                mc.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            mc.set(Pos::new(0, 0, 0), Block::RedstoneBlock);
+            mc.set(Pos::new(1, 0, 0), Block::RedstoneBlock);
+            mc.set(Pos::new(0, 1, 0), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
+            mc.set(Pos::new(1, 1, 0), Block::Rail { kind: RailKind::Powered, axis: RailAxis::AscendingEast, powered: true });
+            mc.set(Pos::new(2, 1, 0), Block::solid()); // Support block under upper rail!
+            mc.set(Pos::new(3, 1, 0), Block::solid());
+            mc.set(Pos::new(4, 1, 0), Block::solid());
+            mc.set(Pos::new(5, 1, 0), Block::solid());
+            mc.set(Pos::new(2, 2, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            mc.set(Pos::new(3, 2, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            mc.set(Pos::new(4, 2, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            mc.set(Pos::new(5, 2, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            mc.entities.push(Entity {
+                id: 1,
+                pos: [0.5, 1.0625, 0.5],
+                vel: [0.35, 0.0, 0.0],
+                kind: EntityKind::Minecart { axis: RailAxis::EastWest, variant: MinecartKind::Normal, inventory: None, fuse: None },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            let mut msim = Simulator::from_circuit_version(&mc, MinecraftVersion::Java1_21_4);
+            msim.step_ticks(8);
+            let cart = &msim.entities[0];
+            assert!(cart.pos[0] >= 2.0 && cart.pos[1] >= 2.0, "Minecart MUST climb ascending slope past support block onto y=2 rail, got {:?}", cart.pos);
+
+            // 4b. Latched HopperMinecart Activator Rail: powered Activator disables suction even AFTER leaving the rail!
+            let mut hm = Circuit::new("latched_activator_hopper_cart");
+            for x in 0..=4 {
+                hm.set(Pos::new(x, 0, 0), Block::solid());
+            }
+            hm.set(Pos::new(0, 0, 0), Block::RedstoneBlock);
+            hm.set(Pos::new(0, 1, 0), Block::Rail { kind: RailKind::Activator, axis: RailAxis::EastWest, powered: true });
+            hm.set(Pos::new(1, 1, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            hm.set(Pos::new(2, 1, 0), Block::Rail { kind: RailKind::Activator, axis: RailAxis::EastWest, powered: false });
+            hm.set(Pos::new(3, 1, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            hm.entities.push(Entity {
+                id: 1,
+                pos: [0.3, 1.0625, 0.5],
+                vel: [0.35, 0.0, 0.0],
+                kind: EntityKind::Minecart { axis: RailAxis::EastWest, variant: MinecartKind::Hopper, inventory: Some(Inventory::new(5)), fuse: None },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            // Item 1 sits over normal rail (1,1,0) -> MUST NOT be sucked because HopperMinecart is latched disabled!
+            hm.entities.push(Entity {
+                id: 2,
+                pos: [1.5, 1.25, 0.5],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::Item { name: "iron_ingot".into(), count: 1 },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            // Item 2 sits over normal rail (3,1,0) AFTER unpowered Activator(2,1,0) -> MUST be sucked!
+            hm.entities.push(Entity {
+                id: 3,
+                pos: [3.5, 1.25, 0.5],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::Item { name: "gold_ingot".into(), count: 1 },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            let mut hsim = Simulator::from_circuit_version(&hm, MinecraftVersion::Java1_21_4);
+            hsim.step_ticks(14);
+            let item1_alive = hsim.entities.iter().any(|e| e.id == 2 && e.alive);
+            let item2_alive = hsim.entities.iter().any(|e| e.id == 3 && e.alive);
+            assert!(item1_alive, "Latched disabled HopperMinecart MUST NOT suck item at x=1 after leaving powered Activator Rail!");
+            assert!(!item2_alive, "Re-enabled HopperMinecart MUST suck item at x=3 after crossing unpowered Activator Rail!");
+        }
+
+        // 5. `CT_BULB` in `compile_bit64_direct` + Zero-Overflow Bitmask Wheel (12 simultaneous repeaters on same GT!)
+        {
+            // 5a. Pure digital Lever -> CopperBulb compiles via zero-alloc `compile_bit64_direct` (`CT_BULB`)!
+            let mut cb_dig = Circuit::new("digital_copper_bulb_direct");
+            cb_dig.set(Pos::new(0, 0, 0), Block::solid());
+            cb_dig.set(Pos::new(1, 0, 0), Block::solid());
+            cb_dig.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            cb_dig.set(Pos::new(1, 1, 0), Block::CopperBulb { lit: false, powered: false });
+            cb_dig.inputs.push(Port { name: "CLK".into(), pos: Pos::new(0, 1, 0), kind: PortKind::Digital, is_input: true });
+            cb_dig.outputs.push(Port { name: "Q".into(), pos: Pos::new(1, 1, 0), kind: PortKind::Digital, is_input: false });
+            let direct_cb = compile_bit64_direct(&cb_dig, MinecraftVersion::Java1_21_4)
+                .expect("digital_copper_bulb_direct MUST compile via zero-alloc compile_bit64_direct (CT_BULB)!");
+            let mut st = BitJitState::from_program(&direct_cb.prog);
+            let mut vsim = Simulator::from_circuit_version(&cb_dig, MinecraftVersion::Java1_21_4);
+            let mut gt = 0u64;
+            for &(v, ticks) in &[(1u8, 4u64), (0, 4), (1, 4), (0, 4)] {
+                st.set_node_input(&direct_cb.prog, direct_cb.input_nodes[0] as usize, v, gt);
+                vsim.set_input("CLK", v).unwrap();
+                for _ in 0..ticks {
+                    gt += 1;
+                    st.step_tick(&direct_cb.prog, gt);
+                    vsim.step_tick();
+                    assert_eq!(
+                        direct_cb.read_output(&st, 0),
+                        vsim.read_output("Q").unwrap(),
+                        "CT_BULB direct BitJit64 must be 100% bit-exact vs Simulator at GT {}",
+                        gt
+                    );
+                }
+            }
+            // 5b. Comparator-coupled `copper_bulb_tff` compiles via DirectFlat16 bitmask wheel!
+            let cb_tff = get_template("copper_bulb_tff").unwrap();
+            let cb_f16 = compile_direct_flat16(&cb_tff, MinecraftVersion::Java1_21_4)
+                .expect("copper_bulb_tff MUST compile via DirectFlat16!");
+            let mut cb_st = DirectFlat16State::from_program(&cb_f16);
+            let mut cb_gt = 0u64;
+            cb_st.set_input_idx(&cb_f16, 0, 1, cb_gt);
+            cb_st.run_until_settled(&cb_f16, &mut cb_gt, 10);
+            assert_eq!(cb_f16.read_output(&cb_st, 0), 1);
+
+            // 12 parallel repeaters firing on the exact same GT -> ZERO overflow on DirectFlat16 & DirectFlat64!
+            let mut wide = Circuit::new("wide_12_parallel_repeaters");
+            for x in 0..=14 {
+                for z in 0..=3 {
+                    wide.set(Pos::new(x, 0, z), Block::solid());
+                }
+            }
+            wide.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+            for x in 1..=12 {
+                wide.set(Pos::new(x, 1, 0), Block::Dust { power: 0, dot: false });
+                wide.set(Pos::new(x, 1, 1), Block::Repeater { facing: Dir::South, delay: 2, powered: false, locked: false });
+            }
+            wide.inputs.push(Port { name: "A".into(), pos: Pos::new(0, 1, 0), kind: PortKind::Digital, is_input: true });
+            wide.outputs.push(Port { name: "Y".into(), pos: Pos::new(12, 1, 1), kind: PortKind::Digital, is_input: false });
+            let f16p = compile_direct_flat16(&wide, MinecraftVersion::Java1_21_4).unwrap();
+            let mut f16s = DirectFlat16State::from_program(&f16p);
+            let mut gt16 = 0u64;
+            f16s.set_input_idx(&f16p, 0, 1, gt16);
+            f16s.run_until_settled(&f16p, &mut gt16, 10);
+            assert!(!f16s.overflow && f16p.read_output(&f16s, 0) == 1);
+
+            let f64p = compile_direct_flat64(&wide, MinecraftVersion::Java1_21_4).unwrap();
+            let mut f64s = DirectFlat64State::from_program(&f64p);
+            let mut gt64 = 0u64;
+            f64s.set_input_idx(&f64p, 0, 1, gt64);
+            f64s.run_until_settled(&f64p, &mut gt64, 10);
+            assert!(!f64s.overflow && f64p.read_output(&f64s, 0) == 1);
+        }
+
+        // 6. Lossless `decompile.rs` `emit_dsl` + Sub-Tick / 0-Tick Timing Annotations!
+        {
+            let zt = get_template("zero_tick_update_order").unwrap();
+            let rep = decompile_circuit(&zt, MinecraftVersion::Java1_21_4);
+            assert!(rep.dsl.contains("b.version = \"java_1_21_4\""), "DSL must preserve circuit version!");
+            assert!(rep.dsl.contains("\"rail\""), "DSL must preserve Rail blocks!");
+            assert!(rep.dsl.contains("\"note_block\""), "DSL must preserve Note Blocks!");
+            let joined_notes = rep.notes.join("\n");
+            assert!(
+                joined_notes.contains("0-tick") || joined_notes.contains("update-order"),
+                "Decompiler must annotate 0-tick / update-order sensitivity, got: {}",
+                joined_notes
+            );
+
+            let iw = get_template("instant_repeater_wire").unwrap();
+            let iw_rep = decompile_circuit(&iw, MinecraftVersion::Java1_21_4);
+            assert!(
+                iw_rep.notes.iter().any(|n| n.contains("BED cascade")),
+                "Decompiler must annotate same-GT Phase 2 BED cascade on instant_repeater_wire, got: {:?}",
+                iw_rep.notes
+            );
+
+            let sf = get_template("auto_wool_farm").unwrap();
+            let sf_rep = decompile_circuit(&sf, MinecraftVersion::Java1_21_4);
+            assert!(sf_rep.dsl.contains("b.set_inventory("), "DSL must preserve inventories!");
+            assert!(sf_rep.dsl.contains("b.mob(\"sheep\""), "DSL must preserve mob entities!");
+        }
+    }
 }

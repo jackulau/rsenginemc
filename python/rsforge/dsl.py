@@ -25,7 +25,7 @@ class CircuitBuilder:
         b = cls(
             data.get("name", "circuit"),
             version=data.get("version", "java_1_21"),
-            world_time=int(data.get("world_time", 6000)),
+            world_time=int(data["world_time"]) if data.get("world_time") is not None else 6000,
         )
         if isinstance(data.get("environment"), dict):
             b._environment = dict(data["environment"])
@@ -339,13 +339,18 @@ class CircuitBuilder:
                 if slot_idx < 0 or slot_idx >= size or val is None:
                     continue
                 if isinstance(val, str):
-                    it, cnt = val, 1
+                    it, cnt, ms = val, 1, None
                 elif isinstance(val, dict):
                     it = str(val.get("item", "stone"))
                     cnt = int(val.get("count", 1))
+                    ms = int(val["max_stack"]) if val.get("max_stack") is not None else None
                 else:
                     it, cnt = str(val[0]), int(val[1])
-                slots.append({"slot": slot_idx, "item": it, "count": cnt})
+                    ms = int(val[2]) if len(val) > 2 and val[2] is not None else None
+                slot_obj_d: Dict[str, Any] = {"slot": slot_idx, "item": it, "count": cnt}
+                if ms is not None:
+                    slot_obj_d["max_stack"] = ms
+                slots.append(slot_obj_d)
                 total += cnt
             return slots, total
         for i, entry in enumerate(items):
@@ -358,7 +363,7 @@ class CircuitBuilder:
                 it = str(entry.get("item", "stone"))
                 cnt = int(entry.get("count", 1))
                 slot_obj: Dict[str, Any] = {"slot": slot_idx, "item": it, "count": cnt}
-                if "max_stack" in entry:
+                if "max_stack" in entry and entry["max_stack"] is not None:
                     slot_obj["max_stack"] = int(entry["max_stack"])
                 slots.append(slot_obj)
                 total += cnt
@@ -369,7 +374,10 @@ class CircuitBuilder:
             else:
                 if i < size:
                     it, cnt = str(entry[0]), int(entry[1])
-                    slots.append({"slot": i, "item": it, "count": cnt})
+                    slot_obj_t: Dict[str, Any] = {"slot": i, "item": it, "count": cnt}
+                    if len(entry) > 2 and entry[2] is not None:
+                        slot_obj_t["max_stack"] = int(entry[2])
+                    slots.append(slot_obj_t)
                     total += cnt
         return slots, total
 
@@ -394,10 +402,75 @@ class CircuitBuilder:
         self._inventories[(x, y, z)] = {"size": 27, "locked_slots": 0, "slots": slots}
         return self
 
-    def set_inventory(self, x: int, y: int, z: int, items: List[Tuple[str, int]], size: int = 27, locked_slots: int = 0) -> "CircuitBuilder":
-        """Assign a slot-accurate inventory to a container/hopper/dropper/dispenser/crafter/shelf/copper_chest at (x,y,z)."""
-        slots = [{"slot": i, "item": it, "count": int(cnt)} for i, (it, cnt) in enumerate(items)]
-        self._inventories[(int(x), int(y), int(z))] = {"size": int(size), "locked_slots": int(locked_slots), "slots": slots}
+    def set_inventory(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        items: Any,
+        size: Optional[int] = None,
+        locked_slots: Optional[int] = None,
+        is_shulker: bool = False,
+    ) -> "CircuitBuilder":
+        """Assign a slot-accurate inventory (dense tuples or sparse slot dicts) to a container/hopper/dropper/dispenser/crafter/shelf/copper_chest at (x,y,z)."""
+        pos = (int(x), int(y), int(z))
+        existing = self._inventories.get(pos)
+        if size is None:
+            if existing is not None and "size" in existing:
+                resolved_size = int(existing["size"])
+            else:
+                blk = self._blocks.get(pos) or {}
+                btype = str(blk.get("type", ""))
+                bkind = str(blk.get("kind", ""))
+                if btype == "hopper":
+                    resolved_size = 5
+                elif btype in ("dropper", "dispenser"):
+                    resolved_size = 9
+                elif btype == "container":
+                    if bkind == "crafter":
+                        resolved_size = 9
+                    elif bkind in ("shelf", "furnace", "blast_furnace", "smoker"):
+                        resolved_size = 3
+                    elif bkind == "brewing_stand":
+                        resolved_size = 5
+                    elif bkind == "chiseled_bookshelf":
+                        resolved_size = 6
+                    elif bkind == "lectern":
+                        resolved_size = 1
+                    else:
+                        resolved_size = 27
+                else:
+                    resolved_size = 27
+            # Auto-expand if sparse items reference a higher slot index
+            if isinstance(items, dict) and items:
+                max_idx = max(int(k) for k in items.keys())
+                if max_idx >= resolved_size:
+                    resolved_size = max_idx + 1
+            elif isinstance(items, (list, tuple)):
+                for i, entry in enumerate(items):
+                    if isinstance(entry, dict) and "slot" in entry:
+                        sidx = int(entry["slot"])
+                        if sidx >= resolved_size:
+                            resolved_size = sidx + 1
+                    elif entry is not None and i >= resolved_size:
+                        resolved_size = i + 1
+        else:
+            resolved_size = int(size)
+
+        if locked_slots is None:
+            resolved_locked = int(existing.get("locked_slots", 0)) if existing is not None else 0
+        else:
+            resolved_locked = int(locked_slots)
+
+        slots, _total = self._normalize_slots(items, size=resolved_size)
+        inv_obj: Dict[str, Any] = {
+            "size": resolved_size,
+            "locked_slots": resolved_locked,
+            "slots": slots,
+        }
+        if is_shulker:
+            inv_obj["is_shulker"] = True
+        self._inventories[pos] = inv_obj
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":

@@ -313,6 +313,8 @@ const state = {
   decompileTimer: null,
   decompileDirty: false,
   lightOverlayActive: false,
+  subtickOverlayActive: false,
+  lastSubtickEvents: [],
   worldLogicReport: null,
   _worldLogicReqSeq: 0,
   _lastSubtickDomMs: 0,
@@ -584,8 +586,10 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   const opened = state.engine.call('timeline_open', params);
   state.timelineId = opened.timeline_id;
   state.tlState = opened.state;
+  state.lastSubtickEvents = [];
   rebuildBlockIndex(state.tlState?.blocks);
   ruler.reset();
+  waveform.reset(resetCamera);
 
   // Update Y-slice range sliders (keep "All" unbounded so newly built blocks above flat floors never clip)
   const ys = (state.tlState.blocks || []).map((b) => b.pos[1]);
@@ -681,7 +685,9 @@ function renderTimelineState(frameCam = false) {
   if (subBtn) subBtn.dataset.midtick = String(!!midStage);
 
   renderBranches();
+  waveform.sample(st);
   refreshSubticks(st.gt);
+  syncSubtickOverlay();
   ruler.draw();
   ruler.scheduleFill();
   if (state.selectedPos) updateInspector(state.selectedPos);
@@ -774,7 +780,9 @@ function refreshSubticks(gt, force = false) {
   state._lastSubtickDomMs = performance.now();
   state._subtickDirty = false;
   const evs = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt }).events || [];
+  state.lastSubtickEvents = evs;
   ruler.record(gt, evs.length);
+  waveform.recordPhases(gt, evs);
   const summaryText = plural(evs.length, 'event');
   if (state._lastSubtickSummary !== summaryText) {
     state._lastSubtickSummary = summaryText;
@@ -831,6 +839,7 @@ function applyTimelineAction(action, gt = null) {
   state.tlState = res.state;
   rebuildBlockIndex(state.tlState?.blocks);
   ruler.reset();
+  waveform.truncateAfter(targetGt);
   if (res.branch_id !== prevBranch) toast(`Edited GT ${targetGt} in the past. Now on branch #${res.branch_id}.`);
   renderTimelineState(false);
   if (action?.type === 'set_block') {
@@ -864,6 +873,7 @@ function stepSubtick() {
   state.tlState = state.engine.call('timeline_step_subtick', { timeline_id: state.timelineId });
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
+  if (state.subtickOverlayActive) syncSubtickOverlay();
   const step = state.tlState?.subtick_step;
   if (step) {
     if (step.pos) state.renderer?.setSelectedPos(step.pos);
@@ -960,7 +970,10 @@ function stopPlayback() {
     state.playRaf = 0;
   }
   if (wasPlaying) {
-    if (state._subtickDirty && state.tlState) refreshSubticks(state.tlState.gt, true);
+    if (state._subtickDirty && state.tlState) {
+      refreshSubticks(state.tlState.gt, true);
+      syncSubtickOverlay();
+    }
     ruler.scheduleFill();
   }
 }
@@ -1012,7 +1025,9 @@ const ruler = {
       if (known && (known.final || gt >= st.max_gt)) continue;
       const callStart = performance.now();
       const sub = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt });
-      this.record(gt, (sub.events || []).length);
+      const evList = sub.events || [];
+      this.record(gt, evList.length);
+      waveform.recordPhases(gt, evList);
       const now = performance.now();
       if (now - callStart > 12) { this.tooSlow = true; break; }
       if (now - sliceStart > 5) {
@@ -1104,6 +1119,7 @@ const ruler = {
     ctx.fillStyle = '#7cc4fa';
     ctx.fillRect(px, 0, 1, hgt);
     ctx.fillRect(px - 3, 0, 7, 3);
+    if (waveform.open) waveform.draw();
   },
 
   wire() {
@@ -1157,6 +1173,626 @@ const ruler = {
   },
 };
 
+// --- 3D Sub-Tick Update Order & Java QC/BUD Overlay ---
+function syncSubtickOverlay() {
+  if (!state.renderer) return;
+  if (!state.subtickOverlayActive || !state.tlState) {
+    state.renderer.setSubtickOverlay(null, null);
+    return;
+  }
+  state.renderer.setSubtickOverlay(state.lastSubtickEvents || [], state.tlState.blocks || [], {
+    activeStep: state.tlState.subtick_step || null,
+    enableQc: state.version !== 'bedrock_1_21',
+  });
+}
+
+function setSubtickOverlayActive(active) {
+  state.subtickOverlayActive = !!active;
+  const topBtn = $('btnSubtickOverlay');
+  if (topBtn) topBtn.setAttribute('aria-pressed', String(state.subtickOverlayActive));
+  const chk = $('chkSubtickOverlay');
+  if (chk) chk.checked = state.subtickOverlayActive;
+  if (state.subtickOverlayActive && state.tlState && state.timelineId !== null) {
+    refreshSubticks(state.tlState.gt, true);
+  }
+  syncSubtickOverlay();
+}
+
+function toggleSubtickOverlayUI() {
+  const next = !state.subtickOverlayActive;
+  setSubtickOverlayActive(next);
+  toast(next
+    ? (state.version === 'bedrock_1_21'
+      ? '3D sub-tick order overlay enabled'
+      : '3D sub-tick order & Java QC/BUD overlay enabled')
+    : '3D sub-tick order overlay hidden');
+}
+
+// --- Docked Sub-Tick Logic-Analyzer Waveform Drawer ---
+const WAVE_PHASE_COLORS = {
+  1: '#d97706',
+  2: '#9333ea',
+  3: '#16a34a',
+  4: '#0284c7',
+  5: '#e11d48',
+};
+
+function extractBlockVal(blk) {
+  if (!blk) return { val: 0, analog: false };
+  const t = blk.type;
+  if (t === 'moving_piston') return { val: -1, analog: false };
+  if (t === 'dust') return { val: blk.power | 0, analog: true };
+  if (t === 'comparator') return { val: blk.output | 0, analog: true };
+  if (
+    t === 'container' || CONTAINER_DIRECT_TYPES.has(t) || t.endsWith('_shulker_box') ||
+    t === 'hopper' || t === 'dropper' || t === 'dispenser'
+  ) {
+    return { val: blk.signal | 0, analog: true };
+  }
+  if (
+    t === 'daylight_detector' || t === 'target' ||
+    t === 'sculk_sensor' || t === 'calibrated_sculk_sensor' || t.endsWith('_pressure_plate')
+  ) {
+    if (typeof blk.power === 'number') return { val: blk.power | 0, analog: true };
+    return { val: blk.powered ? 1 : 0, analog: false };
+  }
+  if (t === 'lever' || t === 'button' || t === 'repeater' || t === 'observer') {
+    return { val: blk.powered ? 1 : 0, analog: false };
+  }
+  if (t === 'lamp' || t === 'torch' || t === 'copper_bulb') {
+    return { val: blk.lit ? 1 : 0, analog: false };
+  }
+  if (t === 'piston' || t === 'sticky_piston') {
+    return { val: blk.extended ? 1 : 0, analog: false };
+  }
+  if (t === 'piston_head' || t === 'redstone_block') {
+    return { val: 1, analog: false };
+  }
+  if (
+    t === 'trapdoor' || t.endsWith('_trapdoor') ||
+    t === 'iron_door' || t === 'oak_door' || t.endsWith('_door') ||
+    t === 'oak_fence_gate' || t.endsWith('_fence_gate')
+  ) {
+    return { val: (blk.open || blk.props?.open === 'true') ? 1 : 0, analog: false };
+  }
+  if (typeof blk.power === 'number') return { val: blk.power | 0, analog: true };
+  if (typeof blk.signal === 'number') return { val: blk.signal | 0, analog: true };
+  if (blk.powered !== undefined) return { val: blk.powered ? 1 : 0, analog: false };
+  if (blk.lit !== undefined) return { val: blk.lit ? 1 : 0, analog: false };
+  return { val: 0, analog: false };
+}
+
+const waveform = {
+  LABEL_W: 88,
+  open: false,
+  showPhases: true,
+  pins: [], // { key, pos, label, analog }
+  samples: new Map(), // gt -> Map<channelKey, number>
+  phases: new Map(), // gt -> Set<number>
+  dragging: false,
+  _w: 0,
+  _h: 0,
+  _left: 0,
+  _ctx: null,
+
+  reset(clearPins = true) {
+    this.samples.clear();
+    this.phases.clear();
+    if (clearPins) this.pins = [];
+    this.syncPinButton();
+    if (this.open) this.draw();
+  },
+
+  truncateAfter(gt) {
+    for (const k of this.samples.keys()) {
+      if (k > gt) this.samples.delete(k);
+    }
+    for (const k of this.phases.keys()) {
+      if (k > gt) this.phases.delete(k);
+    }
+  },
+
+  getChannels() {
+    const out = [];
+    const inputs = state.circuit?.inputs || [];
+    for (let i = 0; i < inputs.length; i++) {
+      const p = inputs[i];
+      out.push({
+        key: `in:${p.name}`,
+        label: formatPortLabel(p.name),
+        kind: 'in',
+        color: '#7cc4fa',
+        analog: p.kind === 'analog' || p.analog === true,
+        pos: p.pos,
+        name: p.name,
+      });
+    }
+    const outputs = state.circuit?.outputs || [];
+    for (let i = 0; i < outputs.length; i++) {
+      const p = outputs[i];
+      out.push({
+        key: `out:${p.name}`,
+        label: formatPortLabel(p.name),
+        kind: 'out',
+        color: '#22c55e',
+        analog: p.kind === 'analog' || p.analog === true || p.name.endsWith('_SS'),
+        pos: p.pos,
+        name: p.name,
+      });
+    }
+    for (let i = 0; i < this.pins.length; i++) {
+      const pin = this.pins[i];
+      out.push({
+        key: `pin:${pin.key}`,
+        label: pin.label,
+        kind: 'pin',
+        color: '#f59e0b',
+        analog: !!pin.analog,
+        pos: pin.pos,
+      });
+    }
+    return out;
+  },
+
+  sample(st) {
+    if (!st || !state.circuit) return;
+    const gt = st.gt | 0;
+    let row = this.samples.get(gt);
+    if (!row) {
+      row = new Map();
+      this.samples.set(gt, row);
+    }
+    const inputs = state.circuit.inputs || [];
+    for (let i = 0; i < inputs.length; i++) {
+      const p = inputs[i];
+      const blk = p.pos ? state.blockByPos.get(posStr(p.pos)) : null;
+      row.set(`in:${p.name}`, extractBlockVal(blk).val);
+    }
+    const outputs = state.circuit.outputs || [];
+    for (let i = 0; i < outputs.length; i++) {
+      const p = outputs[i];
+      if (st.outputs && st.outputs[p.name] !== undefined) {
+        row.set(`out:${p.name}`, Number(st.outputs[p.name]) | 0);
+      } else {
+        const blk = p.pos ? state.blockByPos.get(posStr(p.pos)) : null;
+        row.set(`out:${p.name}`, extractBlockVal(blk).val);
+      }
+    }
+    for (let i = 0; i < this.pins.length; i++) {
+      const pin = this.pins[i];
+      const blk = state.blockByPos.get(pin.key);
+      const ex = extractBlockVal(blk);
+      if (ex.analog) pin.analog = true;
+      row.set(`pin:${pin.key}`, ex.val);
+    }
+  },
+
+  recordPhases(gt, evs) {
+    if (!evs || !evs.length) {
+      if (!this.phases.has(gt)) this.phases.set(gt, new Set());
+      return;
+    }
+    let set = this.phases.get(gt);
+    if (!set) {
+      set = new Set();
+      this.phases.set(gt, set);
+    }
+    for (let i = 0; i < evs.length; i++) {
+      const p = evs[i]?.phase | 0;
+      if (p >= 1 && p <= 5) set.add(p);
+    }
+  },
+
+  isPinned(pos) {
+    if (!pos) return false;
+    const key = posStr(pos);
+    return this.pins.some((p) => p.key === key);
+  },
+
+  syncPinButton() {
+    const btn = $('btnPinWave');
+    if (!btn) return;
+    const pinned = !!state.selectedPos && this.isPinned(state.selectedPos);
+    btn.setAttribute('aria-pressed', String(pinned));
+    btn.textContent = pinned ? 'Pinned' : 'Pin';
+  },
+
+  togglePin(pos) {
+    if (!pos) {
+      toast('Select a block first.');
+      return;
+    }
+    const key = posStr(pos);
+    const idx = this.pins.findIndex((p) => p.key === key);
+    if (idx >= 0) {
+      const removed = this.pins.splice(idx, 1)[0];
+      this.syncPinButton();
+      if (this.open) this.draw();
+      toast(`Unpinned ${removed.label} from waveform`);
+      return;
+    }
+    const blk = state.blockByPos.get(key);
+    const ex = extractBlockVal(blk);
+    const baseName = blk ? getBlockLabel(blk.kind || blk.type).split(' ')[0] : 'Block';
+    const label = `${baseName} ${pos[0]},${pos[1]},${pos[2]}`;
+    this.pins.push({ key, pos: [...pos], label, analog: ex.analog });
+    if (state.tlState) this.sample(state.tlState);
+    this.syncPinButton();
+    if (this.open) this.draw();
+    toast(this.open ? `Pinned ${label}` : `Pinned ${label} (press G for waveform)`);
+  },
+
+  clearPins() {
+    if (!this.pins.length) return;
+    this.pins = [];
+    this.syncPinButton();
+    if (this.open) this.draw();
+    toast('Cleared pinned waveform channels');
+  },
+
+  setOpen(nextOpen) {
+    const val = !!nextOpen;
+    this.open = val;
+    const wrap = $('waveformWrap');
+    if (wrap) wrap.hidden = !val;
+    $('appShell')?.classList.toggle('wave-open', val);
+    const btn = $('btnWaveform');
+    if (btn) btn.setAttribute('aria-pressed', String(val));
+    this._w = 0;
+    this._h = 0;
+    state.renderer?.resize();
+    if (val) {
+      if (state.tlState) this.sample(state.tlState);
+      requestAnimationFrame(() => this.draw());
+    }
+  },
+
+  capture() {
+    if (state.timelineId === null || !state.tlState) return;
+    stopPlayback();
+    const origGt = state.tlState.gt | 0;
+    const origMax = state.tlState.max_gt | 0;
+    const targetMax = origMax === 0 ? 20 : origMax;
+    const stayAtEnd = origMax === 0 && origGt === 0;
+
+    for (let gt = 0; gt <= targetMax; gt++) {
+      const row = this.samples.get(gt);
+      const missingChannel = !row || this.pins.some((p) => !row.has(`pin:${p.key}`));
+      if (missingChannel || !this.phases.has(gt)) {
+        const st = gt <= (state.tlState?.max_gt || 0)
+          ? state.engine.call('timeline_seek', { timeline_id: state.timelineId, gt })
+          : state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks: gt - (state.tlState?.gt || 0) });
+        state.tlState = st;
+        rebuildBlockIndex(st?.blocks);
+        this.sample(st);
+        const sub = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt });
+        const evs = sub.events || [];
+        ruler.record(gt, evs.length);
+        this.recordPhases(gt, evs);
+      }
+    }
+
+    const finalGt = stayAtEnd ? targetMax : origGt;
+    if ((state.tlState?.gt | 0) !== finalGt) {
+      state.tlState = state.engine.call('timeline_seek', { timeline_id: state.timelineId, gt: finalGt });
+      rebuildBlockIndex(state.tlState?.blocks);
+    }
+    renderTimelineState(false);
+    toast(`Captured ${targetMax + 1} ticks into Logic Analyzer`);
+  },
+
+  draw() {
+    const canvas = $('waveCanvas');
+    if (!this.open || !canvas || !state.tlState) return;
+    if (!this._w || !this._h) {
+      this._w = canvas.clientWidth;
+      this._h = canvas.clientHeight;
+    }
+    const w = this._w;
+    const hgt = this._h;
+    if (!w || !hgt) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(hgt * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    const ctx = this._ctx || (this._ctx = canvas.getContext('2d'));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const bgCol = isLight ? '#f1f3f7' : '#0c0d10';
+    const gutterCol = isLight ? '#ffffff' : '#111317';
+    const gridMinor = isLight ? '#e2e6ef' : '#1a1d26';
+    const gridMajor = isLight ? '#cbd3e1' : '#282d3a';
+    const rowSep = isLight ? '#d4dae4' : '#20242e';
+    const textCol = isLight ? '#11151d' : '#e4e7ec';
+    const dimCol = isLight ? '#4b5565' : '#8a909e';
+
+    ctx.fillStyle = bgCol;
+    ctx.fillRect(0, 0, w, hgt);
+
+    const LABEL_W = this.LABEL_W;
+    const TICK_W = ruler.TICK_W;
+    const startGt = ruler.start;
+    const plotW = Math.max(1, w - LABEL_W);
+    const cols = Math.ceil(plotW / TICK_W) + 1;
+    const endGt = startGt + cols;
+    const st = state.tlState;
+    const channels = this.getChannels();
+
+    const meta = $('waveMeta');
+    if (meta) {
+      meta.textContent = `${plural(channels.length, 'signal')} · ${this.samples.size} ticks`;
+    }
+
+    // Left label gutter background
+    ctx.fillStyle = gutterCol;
+    ctx.fillRect(0, 0, LABEL_W, hgt);
+    ctx.fillStyle = gridMajor;
+    ctx.fillRect(LABEL_W - 1, 0, 1, hgt);
+
+    // Vertical tick grid lines synced with ruler.start & ruler.TICK_W
+    for (let gt = startGt; gt <= endGt; gt++) {
+      const x = Math.floor(LABEL_W + (gt - startGt) * TICK_W);
+      if (x < LABEL_W || x > w) continue;
+      ctx.fillStyle = gt % 5 === 0 ? gridMajor : gridMinor;
+      ctx.fillRect(x, 0, 1, hgt);
+    }
+
+    if (!channels.length) {
+      ctx.fillStyle = dimCol;
+      ctx.font = "11px 'Inter', system-ui, sans-serif";
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Pin any block (Pin) or open a circuit with ports to view traces', LABEL_W + plotW / 2, hgt / 2);
+      return;
+    }
+
+    const phaseStripH = this.showPhases ? 10 : 0;
+    const availH = Math.max(16, hgt - phaseStripH);
+    const rowH = Math.max(16, Math.min(26, Math.floor(availH / channels.length)));
+    const curRow = this.samples.get(st.gt);
+
+    ctx.font = "10px 'JetBrains Mono', ui-monospace, Consolas, monospace";
+    ctx.textBaseline = 'middle';
+
+    for (let ri = 0; ri < channels.length; ri++) {
+      const ch = channels[ri];
+      const yTop = ri * rowH;
+      const yBot = yTop + rowH;
+      if (yTop >= availH) break;
+
+      // Row divider
+      ctx.fillStyle = rowSep;
+      ctx.fillRect(0, yBot - 1, w, 1);
+
+      // Left gutter channel bar + truncated name + live value
+      ctx.fillStyle = ch.color;
+      ctx.fillRect(0, yTop + 2, 2, rowH - 5);
+
+      const curVal = curRow?.get(ch.key);
+      const valStr = curVal === undefined ? '-' : (curVal === -1 ? 'B36' : String(curVal));
+      ctx.fillStyle = ch.color;
+      ctx.textAlign = 'right';
+      ctx.fillText(valStr, LABEL_W - 4, yTop + rowH / 2);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(5, yTop, LABEL_W - 26, rowH);
+      ctx.clip();
+      ctx.fillStyle = textCol;
+      ctx.textAlign = 'left';
+      ctx.fillText(ch.label, 6, yTop + rowH / 2);
+      ctx.restore();
+
+      // Trace geometry inside plot area
+      const yHi = yTop + 3;
+      const yLo = yBot - 4;
+      const spanY = Math.max(4, yLo - yHi);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(LABEL_W, yTop, plotW, rowH - 1);
+      ctx.clip();
+
+      // Draw translucent fill & B36 orange hatch cells first
+      for (let gt = startGt; gt <= endGt; gt++) {
+        const v = this.samples.get(gt)?.get(ch.key);
+        if (v === undefined) continue;
+        const x0 = LABEL_W + (gt - startGt) * TICK_W;
+        if (v === -1) {
+          // B36 moving_piston hatched transit cell
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.24)';
+          ctx.fillRect(x0, yHi, TICK_W, spanY);
+          ctx.strokeStyle = '#f97316';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let hx = x0 - spanY; hx < x0 + TICK_W; hx += 4) {
+            ctx.moveTo(Math.max(x0, hx), yLo);
+            ctx.lineTo(Math.min(x0 + TICK_W, hx + spanY), yHi);
+          }
+          ctx.stroke();
+          ctx.strokeRect(x0 + 0.5, yHi + 0.5, TICK_W - 1, spanY - 1);
+        } else if (ch.analog) {
+          if (v > 0) {
+            const frac = Math.min(1, Math.max(0, v / 15));
+            const vy = yLo - frac * spanY;
+            ctx.fillStyle = ch.kind === 'in'
+              ? 'rgba(124, 196, 250, 0.16)'
+              : (ch.kind === 'out' ? 'rgba(34, 197, 94, 0.16)' : 'rgba(245, 158, 11, 0.16)');
+            ctx.fillRect(x0, vy, TICK_W, yLo - vy);
+          }
+        } else if (v > 0) {
+          ctx.fillStyle = ch.kind === 'in'
+            ? 'rgba(124, 196, 250, 0.18)'
+            : (ch.kind === 'out' ? 'rgba(34, 197, 94, 0.18)' : 'rgba(245, 158, 11, 0.18)');
+          ctx.fillRect(x0, yHi, TICK_W, spanY);
+        }
+      }
+
+      // Draw crisp stepped stroke polyline
+      ctx.strokeStyle = ch.color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      let prevY = null;
+      let prevGt = null;
+      for (let gt = startGt; gt <= endGt; gt++) {
+        const v = this.samples.get(gt)?.get(ch.key);
+        if (v === undefined || v === -1) {
+          prevY = null;
+          prevGt = null;
+          continue;
+        }
+        const x0 = LABEL_W + (gt - startGt) * TICK_W;
+        const x1 = x0 + TICK_W;
+        const y = ch.analog
+          ? yLo - (Math.min(15, Math.max(0, v)) / 15) * spanY
+          : (v > 0 ? yHi : yLo);
+        if (prevY !== null && prevGt === gt - 1) {
+          ctx.lineTo(x0, prevY);
+          ctx.lineTo(x0, y);
+        } else {
+          ctx.moveTo(x0, y);
+        }
+        ctx.lineTo(x1, y);
+        prevY = y;
+        prevGt = gt;
+      }
+      ctx.stroke();
+
+      // Analog numeric labels centered on contiguous positive runs
+      if (ch.analog) {
+        ctx.fillStyle = textCol;
+        ctx.textAlign = 'center';
+        ctx.font = "9px 'JetBrains Mono', ui-monospace, Consolas, monospace";
+        let runVal = null;
+        let runStart = 0;
+        const flushRun = (endIdx) => {
+          if (runVal !== null && runVal > 0) {
+            const xA = LABEL_W + (runStart - startGt) * TICK_W;
+            const xB = LABEL_W + (endIdx - startGt) * TICK_W;
+            if (xB - xA >= 12) {
+              ctx.fillText(String(runVal), (xA + xB) / 2, yTop + rowH / 2);
+            }
+          }
+        };
+        for (let gt = startGt; gt <= endGt; gt++) {
+          const v = this.samples.get(gt)?.get(ch.key);
+          const norm = (v !== undefined && v > 0) ? v : null;
+          if (norm !== runVal) {
+            flushRun(gt);
+            runVal = norm;
+            runStart = gt;
+          }
+        }
+        flushRun(endGt + 1);
+        ctx.font = "10px 'JetBrains Mono', ui-monospace, Consolas, monospace";
+      }
+
+      ctx.restore();
+    }
+
+    // Bottom sub-tick phase pips (P1-P5)
+    if (this.showPhases) {
+      const py = hgt - 7;
+      ctx.fillStyle = gutterCol;
+      ctx.fillRect(0, hgt - phaseStripH, LABEL_W - 1, phaseStripH);
+      ctx.fillStyle = dimCol;
+      ctx.textAlign = 'left';
+      ctx.font = "9px 'JetBrains Mono', ui-monospace, Consolas, monospace";
+      ctx.fillText('P1-P5', 6, hgt - 5);
+      for (let gt = startGt; gt <= endGt; gt++) {
+        const set = this.phases.get(gt);
+        if (!set || !set.size) continue;
+        const x0 = LABEL_W + (gt - startGt) * TICK_W + 1;
+        let pxOff = 0;
+        for (let p = 1; p <= 5; p++) {
+          if (!set.has(p)) continue;
+          ctx.fillStyle = WAVE_PHASE_COLORS[p];
+          ctx.fillRect(x0 + pxOff, py, 2, 5);
+          pxOff += 2.4;
+        }
+      }
+    }
+
+    // Synchronized blue playhead
+    const playX = Math.floor(LABEL_W + (st.gt - startGt) * TICK_W + TICK_W / 2);
+    if (playX >= LABEL_W && playX <= w) {
+      ctx.fillStyle = '#7cc4fa';
+      ctx.fillRect(playX, 0, 1, hgt);
+      ctx.fillRect(playX - 3, 0, 7, 3);
+    }
+  },
+
+  wire() {
+    const canvas = $('waveCanvas');
+    if (!canvas) return;
+    let dragRaf = 0;
+    let pendingX = null;
+    const seekAtX = (clientX) => {
+      const localX = clientX - this._left - this.LABEL_W;
+      if (localX < 0) return;
+      const col = Math.floor(localX / ruler.TICK_W);
+      const gt = ruler.start + Math.max(0, col);
+      if (gt !== state.tlState?.gt) seekTimeline(gt);
+    };
+    const dragSeek = guard(seekAtX);
+    canvas.onpointerdown = guard((e) => {
+      if (e.button !== 0) return;
+      this._left = canvas.getBoundingClientRect().left;
+      if (e.clientX - this._left < this.LABEL_W) return;
+      canvas.setPointerCapture(e.pointerId);
+      this.dragging = true;
+      stopPlayback();
+      seekAtX(e.clientX);
+    });
+    canvas.onpointermove = (e) => {
+      if (!this.dragging) return;
+      pendingX = e.clientX;
+      if (!dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          const x = pendingX;
+          pendingX = null;
+          if (this.dragging && x !== null) dragSeek(x);
+        });
+      }
+    };
+    canvas.onpointerup = canvas.onpointercancel = () => {
+      this.dragging = false;
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      pendingX = null;
+      this.draw();
+    };
+    if ($('waveformWrap')) {
+      new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        if (!cr || cr.width <= 0) return;
+        this._w = Math.round(canvas.clientWidth || cr.width);
+        this._h = Math.round(canvas.clientHeight || Math.max(0, cr.height - 24));
+        if (this.open) this.draw();
+      }).observe($('waveformWrap'));
+    }
+    if ($('btnWaveform')) $('btnWaveform').onclick = () => toggleWaveformUI();
+    if ($('btnWavePhases')) {
+      $('btnWavePhases').onclick = () => {
+        this.showPhases = !this.showPhases;
+        $('btnWavePhases').setAttribute('aria-pressed', String(this.showPhases));
+        this.draw();
+      };
+    }
+    if ($('btnWaveCapture')) $('btnWaveCapture').onclick = guard(() => this.capture());
+    if ($('btnWaveClearPins')) $('btnWaveClearPins').onclick = () => this.clearPins();
+  },
+};
+
+function toggleWaveformUI() {
+  waveform.setOpen(!waveform.open);
+}
+
 // --- Inspector, Storage-Tech & Causal Backtrace ---
 function clearSelection() {
   state.selectedPos = null;
@@ -1169,6 +1805,7 @@ function clearSelection() {
   $('blockQuickActions').hidden = true;
   $('blockQuickActions').replaceChildren();
   $('inventoryCard').hidden = true;
+  waveform.syncPinButton();
 }
 
 function renderBlockQuickActions(blk) {
@@ -1301,6 +1938,7 @@ function renderBlockQuickActions(blk) {
 
 function updateInspector(pos, force = false) {
   state.selectedPos = pos;
+  waveform.syncPinButton();
   if (!isInspectorVisible()) {
     state._inspectorDirty = true;
     return;
@@ -2680,6 +3318,87 @@ async function runParallelTrialsUI() {
   });
 }
 
+async function runSeedSweepUI() {
+  if (!state.circuit) return;
+  let baseTrials;
+  try {
+    baseTrials = state.trialMode === 'code' ? parseTrialJson() : state.visualTrials;
+  } catch (err) {
+    toast(`Invalid trial JSON: ${err.message}`, 4000);
+    return;
+  }
+  if (!baseTrials.length) return toast('Add at least one trial first.');
+
+  const circuit = state.circuit;
+  const seeds = [1, 2, 3, 4, 5, 6, 7, 8];
+  await withBusy('btnSeedSweep', 'Sweeping 8...', async () => {
+    const t0 = performance.now();
+    const seedResults = [];
+    for (let i = 0; i < seeds.length; i++) {
+      const s = seeds[i];
+      const seededTrials = baseTrials.map((tr) => ({
+        ...tr,
+        seed: s,
+        world_seed: s,
+      }));
+      const rep = await state.engine.callAsync('run_trials', {
+        circuit,
+        trials: seededTrials,
+        version: state.version,
+        max_threads: 1,
+        world_seed: s,
+        bedrock_seed: s,
+      });
+      const outcomes = rep.outcomes || [];
+      const failIdx = outcomes.findIndex((o) => !o.passed);
+      const firstFail = failIdx >= 0 ? outcomes[failIdx] : null;
+      const targetTrial = failIdx >= 0 ? seededTrials[failIdx] : seededTrials[0];
+      const jumpGt = firstFail && firstFail.fail_gt !== null && firstFail.fail_gt !== undefined
+        ? firstFail.fail_gt
+        : (targetTrial?.total_ticks || 40);
+      seedResults.push({
+        seed: s,
+        passed: (rep.failed ?? 0) === 0,
+        passedCount: rep.passed ?? outcomes.filter((o) => o.passed).length,
+        totalCount: rep.total ?? outcomes.length,
+        jumpGt,
+        failGt: firstFail?.fail_gt ?? null,
+        actions: targetTrial?.actions || [],
+        detail: firstFail
+          ? `${firstFail.name}: ${firstFail.detail || 'failed'}`
+          : `${rep.passed ?? outcomes.length}/${rep.total ?? outcomes.length} trials passed`,
+      });
+    }
+    const elapsedMs = performance.now() - t0;
+    const passedSeeds = seedResults.filter((r) => r.passed).length;
+    const allPass = passedSeeds === seeds.length;
+
+    $('trialStats').textContent = allPass
+      ? `${passedSeeds}/${seeds.length} seeds passed (${elapsedMs.toFixed(0)} ms)`
+      : `${passedSeeds}/${seeds.length} seeds passed — click failing seed to debug`;
+    $('trialStats').dataset.tone = allPass ? 'pass' : 'fail';
+    const qt = $('btnQuickTest');
+    if (qt) {
+      qt.dataset.tone = allPass ? 'pass' : 'fail';
+      $('quickTestLabel').textContent = allPass ? `Seeds ${passedSeeds}/${seeds.length}` : `Flaky ${passedSeeds}/${seeds.length}`;
+    }
+
+    $('trialResultsList').replaceChildren(...seedResults.map((r) => h('button', {
+      class: `list-item ${r.passed ? 'pass' : 'fail'}`,
+      title: `Open world_seed=${r.seed} at GT ${r.jumpGt} in 3D Time-Travel`,
+      onclick: guard(() => {
+        if ($('envWorldSeed')) $('envWorldSeed').value = String(r.seed);
+        openCircuit(circuit, { resetCamera: false, actions: r.actions, seed: r.seed });
+        seekTimeline(r.jumpGt);
+        toast(`Seed ${r.seed} at GT ${r.jumpGt} (${r.passed ? 'PASS' : 'FAIL'}). Use Trace or Wave to inspect.`);
+      }),
+    },
+    icon(r.passed ? 'check' : 'x'),
+    h('span', { class: 'main' }, `world_seed = ${r.seed}`, h('span', { class: 'sub' }, r.detail)),
+    h('span', { class: 'aside' }, r.failGt !== null ? `GT ${r.failGt}` : (r.passed ? 'PASS' : 'FAIL')))));
+  });
+}
+
 // --- Verification, 12-Version Diff, World Logic, Hill-Climb & Headed Minecraft Bridge ---
 function showVerdict(ok, title, ...lines) {
   $('verifyOutput').replaceChildren(
@@ -3069,6 +3788,7 @@ function applyUiTheme(theme, persist = true) {
   if (persist) {
     try { localStorage.setItem('rsenginemc_theme', isLight ? 'light' : 'dark'); } catch {}
   }
+  if (waveform.open) waveform.draw();
 }
 
 function toggleUiTheme() {
@@ -3337,6 +4057,8 @@ function wireTopbar() {
   }
   const lightBtn = $('btnLightOverlay');
   if (lightBtn) lightBtn.onclick = guard(toggleLightOverlayUI);
+  const subtickBtn = $('btnSubtickOverlay');
+  if (subtickBtn) subtickBtn.onclick = guard(toggleSubtickOverlayUI);
   $('btnTogglePanel').onclick = () => setPanelVisible(!isSidebarVisible());
   if ($('btnCloseSidebar')) $('btnCloseSidebar').onclick = () => setPanelVisible(false);
   if ($('sidebarBackdrop')) $('sidebarBackdrop').onclick = () => setPanelVisible(false);
@@ -3374,6 +4096,8 @@ function wireTopbar() {
           const idx = envOrder.indexOf(state.renderer?.envMode || 'dark');
           setEnvMode(envOrder[(idx + 1) % envOrder.length]);
         } else if (act === 'light-overlay') await toggleLightOverlayUI();
+        else if (act === 'subtick-overlay') toggleSubtickOverlayUI();
+        else if (act === 'waveform') toggleWaveformUI();
         else if (act === 'bench') openBenchModal();
         else if (act === 'theme') toggleUiTheme();
         else if (act === 'shortcuts') openShortcutsModal();
@@ -3616,6 +4340,7 @@ function wireTimeline() {
     });
     rebuildBlockIndex(state.tlState?.blocks);
     ruler.reset();
+    waveform.reset(false);
     renderTimelineState(false);
   });
   $('btnClearCausal').onclick = guard(() => showCausalEdges([]));
@@ -3625,6 +4350,7 @@ function wireTimeline() {
     $('subtickStrip').scrollLeft += e.deltaY;
   }, { passive: false });
   ruler.wire();
+  waveform.wire();
 }
 
 function wireInspector() {
@@ -3640,6 +4366,9 @@ function wireInspector() {
     };
   });
 
+  if ($('btnPinWave')) {
+    $('btnPinWave').onclick = () => waveform.togglePin(state.selectedPos);
+  }
   $('btnTraceSelected').onclick = guard(() => {
     if (!state.selectedPos) return toast('Select a block first.');
     traceCausalAt(state.selectedPos);
@@ -3747,6 +4476,7 @@ function wireInspector() {
   });
   if ($('btnPlayTrialLive')) $('btnPlayTrialLive').onclick = guard(playTrialLiveIn3D);
   $('btnRunTrials').onclick = guard(runParallelTrialsUI);
+  if ($('btnSeedSweep')) $('btnSeedSweep').onclick = guard(runSeedSweepUI);
 
   // Verify, world-logic, compactor and headed Minecraft
   $('btnVerifyTT').onclick = guard(() => runFormalCheck('tt'));
@@ -3812,6 +4542,9 @@ function wireCamera() {
     $(id).oninput = scheduleXray;
   }
   $('chkSignalLabels').onchange = scheduleXray;
+  if ($('chkSubtickOverlay')) {
+    $('chkSubtickOverlay').onchange = guard(() => setSubtickOverlayActive($('chkSubtickOverlay').checked));
+  }
   $('btnResetXray').onclick = () => {
     if (xrayRaf) { cancelAnimationFrame(xrayRaf); xrayRaf = 0; }
     $('cutMinY').value = $('cutMinY').min;
@@ -3918,6 +4651,12 @@ function wireKeyboard() {
     } else if (e.code === 'KeyL') {
       e.preventDefault();
       guard(toggleLightOverlayUI)();
+    } else if (e.code === 'KeyO') {
+      e.preventDefault();
+      guard(toggleSubtickOverlayUI)();
+    } else if (e.code === 'KeyG') {
+      e.preventDefault();
+      toggleWaveformUI();
     } else if (e.code === 'KeyR' && state.tool === 'place') {
       e.preventDefault();
       rotatePlaceFacing();
@@ -3976,6 +4715,10 @@ async function boot() {
       openQuickDropModal,
       openShortcutsModal,
       toggleUiTheme,
+      toggleSubtickOverlayUI,
+      toggleWaveformUI,
+      runSeedSweepUI,
+      waveform,
     };
     state.renderer.resize();
 

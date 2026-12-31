@@ -1607,6 +1607,218 @@ result = {
             self.assertEqual(se["failing_seeds"], [])
             self.assertEqual(se["results"], [])
 
+    def test_25_wave4_waveform_isometric_svg_mcp_and_sparse_inventory(self) -> None:
+        import base64
+        import xml.etree.ElementTree as ET
+        from rsforge.mcp_server import API_CATALOG, LEGACY_TOOLS
+
+        # 1. Sparse CircuitBuilder.set_inventory (with max_stack + is_shulker=True) + world_time=0 round-trip
+        b_sparse = CircuitBuilder("shulker_sparse", version="java_1_21_4", world_time=0)
+        b_sparse.floor(0, 0, 2, 2).container(1, 1, 1, kind="shulker_box")
+        b_sparse.set_inventory(
+            1,
+            1,
+            1,
+            [{"slot": 2, "item": "diamond", "count": 5, "max_stack": 64}],
+            is_shulker=True,
+        )
+        c_sparse = b_sparse.to_dict()
+        self.assertEqual(c_sparse["world_time"], 0)
+        self.assertEqual(len(c_sparse["inventories"]), 1)
+        inv0 = c_sparse["inventories"][0]
+        self.assertEqual(inv0["size"], 27)
+        self.assertTrue(inv0.get("is_shulker"))
+        self.assertEqual(inv0["slots"], [{"slot": 2, "item": "diamond", "count": 5, "max_stack": 64}])
+
+        # Legacy dense tuple compatibility
+        b_dense = CircuitBuilder("dense_compat", version="java_1_21")
+        b_dense.container(0, 1, 0, kind="chest").set_inventory(0, 1, 0, [("stone", 16), ("iron_ingot", 4)], size=27)
+        self.assertEqual(
+            b_dense.to_dict()["inventories"][0]["slots"],
+            [{"slot": 0, "item": "stone", "count": 16}, {"slot": 1, "item": "iron_ingot", "count": 4}],
+        )
+
+        # Round-trip sparse shulker inventory through Rust simulate
+        sim_shulker = self.engine.simulate(c_sparse, ticks=4, version="java_1_21_4")
+        final_invs = sim_shulker["final_circuit"].get("inventories") or []
+        self.assertEqual(len(final_invs), 1, sim_shulker)
+        self.assertTrue(final_invs[0].get("is_shulker"), final_invs[0])
+        matched_slots = [s for s in final_invs[0].get("slots", []) if s["slot"] == 2 and s["item"] == "diamond"]
+        self.assertEqual(len(matched_slots), 1, final_invs[0])
+        self.assertEqual(matched_slots[0]["count"], 5)
+
+        # 2. API_CATALOG & LEGACY_TOOLS registration
+        cat_names = [item["name"] for item in API_CATALOG]
+        for expected_cat in ("timeline.waveform", "sim.render_svg", "io.render_svg"):
+            self.assertIn(expected_cat, cat_names)
+        leg_names = [t["name"] for t in LEGACY_TOOLS]
+        self.assertIn("rs_timeline_waveform", leg_names)
+        self.assertIn("rs_render_svg", leg_names)
+
+        with tempfile.TemporaryDirectory() as tmpdir, RedstoneMcpServer(mode="code") as srv:
+            svg_iso_path = str(Path(tmpdir) / "iso_snapshot.svg")
+            svg_wf_path = str(Path(tmpdir) / "waveform.svg")
+            svg_export_path = str(Path(tmpdir) / "exported.svg")
+
+            # 3. Code-Mode rs.timeline.waveform on zero_tick_update_order (digital + subticks + SVG)
+            #    and analog_subtractor (analog 0..15 + hex ASCII + SVG)
+            wf_exec = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "max_output_chars": 60000,
+                            "code": (
+                                "zt = rs.templates.get('zero_tick_update_order')\n"
+                                "wf_dig = rs.timeline.waveform(\n"
+                                "    zt, ticks=18,\n"
+                                "    actions=[{'gt': 0, 'type': 'set_input', 'port': 'LEFT_A', 'value': 1}],\n"
+                                "    include_subticks=True, svg=True, version='java_1_21_4',\n"
+                                ")\n"
+                                "asub = rs.templates.get('analog_subtractor')\n"
+                                "wf_ana = rs.timeline.waveform(\n"
+                                "    asub, ticks=12,\n"
+                                "    actions=[\n"
+                                "        {'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 13},\n"
+                                "        {'gt': 0, 'type': 'set_input', 'port': 'B', 'value': 4},\n"
+                                "    ],\n"
+                                "    include_subticks=True, svg=True, output_path=" + repr(svg_wf_path) + ",\n"
+                                ")\n"
+                                "result = {'dig': wf_dig, 'ana': wf_ana}\n"
+                            ),
+                        },
+                    },
+                }
+            )
+            self.assertFalse(wf_exec["result"]["isError"], wf_exec)
+            wf_res = wf_exec["result"]["structuredContent"]["result"]
+
+            dig = wf_res["dig"]
+            self.assertEqual(dig["ticks"], 18)
+            self.assertEqual(dig["gt_range"], [0, 18])
+            self.assertEqual(dig["channels"]["Y1"][-1], 1)
+            self.assertEqual(dig["channels"]["Y2"][-1], 1)
+            self.assertEqual(dig["channels"]["Y3"][-1], 1)
+            self.assertGreater(len(dig["transitions"]), 0)
+            self.assertGreater(len(dig["subtick_phases"]), 0)
+            self.assertIn("#", dig["ascii"])
+            self.assertTrue(dig["svg"].startswith("<svg") and dig["svg"].strip().endswith("</svg>"))
+            ET.fromstring(dig["svg"])
+
+            ana = wf_res["ana"]
+            self.assertEqual(ana["channels"]["A"][0], 13)
+            self.assertEqual(ana["channels"]["B"][0], 4)
+            self.assertEqual(ana["channels"]["Y"][-1], 9)
+            self.assertIn("A", ana["analog_channels"])
+            self.assertIn("Y", ana["analog_channels"])
+            self.assertIn("D", ana["ascii"])  # 13 in hex
+            self.assertIn("9", ana["ascii"])  # 13 - 4 = 9
+            self.assertTrue(ana["svg"].startswith("<svg") and ana["svg"].strip().endswith("</svg>"))
+            ET.fromstring(ana["svg"])
+            self.assertTrue(Path(ana["saved_to"]).exists())
+
+            # 4. Code-Mode rs.sim.render_svg with show_subticks=True, qc_links=True, output_path & rs.io.export('svg')
+            iso_exec = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "max_output_chars": 60000,
+                            "code": (
+                                "utf = rs.templates.get('qc_tree_farm_utf')\n"
+                                "rs.store['utf_snap'] = utf\n"
+                                "snap = rs.sim.render_svg(\n"
+                                "    utf, gt=1,\n"
+                                "    actions=[{'gt': 0, 'type': 'set_input', 'port': 'BONEMEAL', 'value': 1}],\n"
+                                "    show_subticks=True, qc_links=True, version='java_1_21_4',\n"
+                                "    output_path=" + repr(svg_iso_path) + ",\n"
+                                ")\n"
+                                "exp = rs.io.export('utf_snap', 'svg', " + repr(svg_export_path) + ")\n"
+                                "alias_snap = rs.io.render_svg('utf_snap', rotation=1, layer_max_y=3)\n"
+                                "result = {'snap': snap, 'exp': exp, 'alias_len': len(alias_snap['svg'])}\n"
+                            ),
+                        },
+                    },
+                }
+            )
+            self.assertFalse(iso_exec["result"]["isError"], iso_exec)
+            iso_res = iso_exec["result"]["structuredContent"]["result"]
+            snap = iso_res["snap"]
+            self.assertTrue(snap["svg"].startswith("<svg") and snap["svg"].strip().endswith("</svg>"))
+            ET.fromstring(snap["svg"])
+            self.assertIn('stroke="#22d3ee"', snap["svg"])
+            self.assertIn('stroke-dasharray="4 3"', snap["svg"])
+            self.assertIn('class="sb"', snap["svg"])  # numbered sub-tick execution badge(s)
+            self.assertLess(len(snap["svg"]), 25000)  # compact vector SVG
+            self.assertTrue(Path(snap["saved_to"]).exists())
+            self.assertTrue(Path(svg_export_path).exists())
+            self.assertGreater(iso_res["exp"]["bytes"], 200)
+            self.assertGreater(iso_res["alias_len"], 200)
+
+            # 5. Legacy MCP tools/call for rs_render_svg & rs_timeline_waveform -> image/svg+xml content block
+            call_svg = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_render_svg",
+                        "arguments": {"circuit_id": "utf_snap", "qc_links": True},
+                    },
+                }
+            )
+            self.assertFalse(call_svg["result"]["isError"], call_svg)
+            img_blocks = [b for b in call_svg["result"]["content"] if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1, call_svg["result"]["content"])
+            self.assertEqual(img_blocks[0]["mimeType"], "image/svg+xml")
+            decoded_svg = base64.b64decode(img_blocks[0]["data"]).decode("utf-8")
+            self.assertTrue(decoded_svg.startswith("<svg"))
+            ET.fromstring(decoded_svg)
+
+            call_wf = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rs_timeline_waveform",
+                        "arguments": {"circuit_id": "utf_snap", "ticks": 10, "svg": True},
+                    },
+                }
+            )
+            self.assertFalse(call_wf["result"]["isError"], call_wf)
+            wf_img_blocks = [b for b in call_wf["result"]["content"] if b.get("type") == "image"]
+            self.assertEqual(len(wf_img_blocks), 1, call_wf["result"]["content"])
+            self.assertEqual(wf_img_blocks[0]["mimeType"], "image/svg+xml")
+            decoded_wf_svg = base64.b64decode(wf_img_blocks[0]["data"]).decode("utf-8")
+            self.assertTrue(decoded_wf_svg.startswith("<svg"))
+            ET.fromstring(decoded_wf_svg)
+
+            # 6. MCP resource template & resources/read for rsenginemc://snapshot/{cid}.svg
+            rtlist = srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 5, "method": "resources/templates/list", "params": {}})
+            rt_uris = [rt["uriTemplate"] for rt in rtlist["result"]["resourceTemplates"]]
+            self.assertIn("rsenginemc://snapshot/{circuit_id}.svg", rt_uris)
+
+            snap_res = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "resources/read",
+                    "params": {"uri": "rsenginemc://snapshot/utf_snap.svg"},
+                }
+            )
+            self.assertNotIn("error", snap_res, snap_res)
+            snap_content = snap_res["result"]["contents"][0]
+            self.assertEqual(snap_content["mimeType"], "image/svg+xml")
+            self.assertTrue(snap_content["text"].startswith("<svg"))
+            ET.fromstring(snap_content["text"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

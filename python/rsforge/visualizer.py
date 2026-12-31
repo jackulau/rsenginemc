@@ -1,8 +1,10 @@
-"""Self-contained interactive 2.5D Isometric + Layer Slicer + Waveform + Hill-Climb HTML Visualizer."""
+"""Self-contained interactive 2.5D Isometric + Layer Slicer + Waveform + Hill-Climb HTML & Vector SVG Visualizer."""
 
 from __future__ import annotations
+import html
 import json
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
 def render_html_viewer(
@@ -585,3 +587,826 @@ window.addEventListener("resize", () => {{ drawIso(); drawRightChart(); }});
 </script>
 </body>
 </html>"""
+
+
+# =============================================================================
+# ZERO-DEPENDENCY VECTOR SVG & ASCII VISUALIZERS (Isometric 3D + Waveforms)
+# =============================================================================
+
+_PHASE_COLORS: Dict[int, str] = {
+    1: "#38bdf8",  # Phase 1: Input / TileTick
+    2: "#f59e0b",  # Phase 2: BlockEvent / Piston
+    3: "#22c55e",  # Phase 3: Entity / Physics
+    4: "#a855f7",  # Phase 4: Neighbor / Wire Update
+    5: "#f43f5e",  # Phase 5: End / Settle
+}
+
+_PHASE_LABELS: Dict[int, str] = {
+    1: "P1 TileTick",
+    2: "P2 BlockEvent",
+    3: "P3 Entity",
+    4: "P4 Update",
+    5: "P5 End",
+}
+
+_WAVE_LANE_COLORS: Tuple[str, ...] = (
+    "#22c55e",
+    "#38bdf8",
+    "#f59e0b",
+    "#f43f5e",
+    "#a78bfa",
+    "#2dd4bf",
+    "#fb7185",
+    "#facc15",
+)
+
+_FLAT_BLOCK_TYPES = frozenset(
+    {
+        "dust",
+        "repeater",
+        "comparator",
+        "rail",
+        "pressure_plate",
+        "oak_pressure_plate",
+        "stone_pressure_plate",
+        "light_weighted_pressure_plate",
+        "heavy_weighted_pressure_plate",
+        "trapdoor",
+        "carpet",
+        "white_carpet",
+    }
+)
+
+_HALF_BLOCK_TYPES = frozenset(
+    {
+        "torch",
+        "lever",
+        "button",
+        "top_slab",
+        "slab",
+        "daylight_detector",
+        "sculk_sensor",
+        "calibrated_sculk_sensor",
+    }
+)
+
+_QC_TARGET_TYPES = frozenset({"piston", "sticky_piston", "dropper", "dispenser"})
+
+_QC_SOURCE_TYPES = frozenset(
+    {
+        "redstone_block",
+        "torch",
+        "lever",
+        "button",
+        "dust",
+        "repeater",
+        "comparator",
+        "observer",
+        "rail",
+        "target",
+        "lamp",
+        "copper_bulb",
+        "note_block",
+        "daylight_detector",
+        "sculk_sensor",
+        "calibrated_sculk_sensor",
+        "pressure_plate",
+        "oak_pressure_plate",
+        "stone_pressure_plate",
+    }
+)
+
+
+def _fmt_num(v: float) -> str:
+    """Format coordinate to max 1 decimal place without trailing .0."""
+    s = f"{v:.1f}"
+    if s.endswith(".0"):
+        return s[:-2]
+    return "0" if s == "-0" else s
+
+
+def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Port of the 3-face isometric block palette from render_html_viewer."""
+    t = str(b.get("type") or "")
+    if t in ("solid", "smooth_stone", "stone", "cobblestone", "deepslate", "stone_bricks"):
+        return ("#70798a", "#596273", "#444c5c")
+    if t == "bedrock":
+        return ("#334155", "#1e293b", "#0f172a")
+    if t in ("dirt", "grass_block"):
+        return ("#4ade80" if t == "grass_block" else "#92400e", "#78350f", "#5c2b0e")
+    if t in ("oak_planks", "oak_log", "spruce_planks", "birch_planks"):
+        return ("#d97706", "#b45309", "#92400e")
+    if t in ("sand", "red_sand", "sandstone"):
+        return ("#fde68a", "#fcd34d", "#d97706")
+    if t == "gravel":
+        return ("#9ca3af", "#6b7280", "#4b5563")
+    if t == "tnt":
+        return ("#ef4444", "#f8fafc", "#dc2626")
+    if t in ("water", "bubble_column"):
+        return ("rgba(56,189,248,0.68)", "rgba(14,165,233,0.62)", "rgba(2,132,199,0.62)")
+    if t == "lava":
+        return ("#fb923c", "#f97316", "#ea580c")
+    if t in ("blue_ice", "packed_ice", "ice"):
+        return ("#7dd3fc", "#38bdf8", "#0284c7")
+    if t == "soul_sand":
+        return ("#78350f", "#451a03", "#291002")
+    if t == "magma_block":
+        return ("#ea580c", "#7c2d12", "#431407")
+    if t.endswith("_wool"):
+        return ("#f8fafc", "#e2e8f0", "#cbd5e1")
+    if t.endswith("_concrete") or t.endswith("_concrete_powder"):
+        return ("#f87171", "#ef4444", "#b91c1c")
+    if t in ("sculk_sensor", "calibrated_sculk_sensor"):
+        return ("#2dd4bf", "#0f766e", "#115e59") if int(b.get("power") or 0) > 0 else ("#14b8a6", "#134e4a", "#042f2e")
+    if t == "daylight_detector":
+        return ("#fef08a", "#94a3b8", "#64748b")
+    if t in ("glass", "top_slab", "slab"):
+        return ("rgba(148,163,184,0.45)", "rgba(100,116,139,0.4)", "rgba(71,85,105,0.4)")
+    if t == "glowstone":
+        return ("#fde047", "#eab308", "#ca8a04")
+    if t == "target":
+        return ("#f87171", "#e2e8f0", "#cbd5e1")
+    if t == "redstone_block":
+        return ("#dc2626", "#b91c1c", "#991b1b")
+    if t == "obsidian":
+        return ("#312e81", "#1e1b4b", "#0f172a")
+    if t == "slime":
+        return ("#4ade80", "#22c55e", "#16a34a")
+    if t == "honey":
+        return ("#fbbf24", "#f59e0b", "#d97706")
+    if t == "dust":
+        p = max(0, min(15, int(b.get("power") or 0)))
+        r = round(90 + (p / 15.0) * 165)
+        return (f"rgb({r},{p * 3},{p * 2})", "#5b1515", "#3f0d0d")
+    if t == "torch":
+        return ("#ff4d4d", "#dc2626", "#7f1d1d") if b.get("lit", True) else ("#78716c", "#57534e", "#44403c")
+    if t == "repeater":
+        return ("#fb923c", "#ea580c", "#9a3412") if b.get("powered") else ("#9ca3af", "#6b7280", "#4b5563")
+    if t == "comparator":
+        return ("#38bdf8", "#0284c7", "#0369a1") if int(b.get("output") or 0) > 0 else ("#94a3b8", "#64748b", "#475569")
+    if t == "observer":
+        return ("#f43f5e", "#475569", "#334155") if b.get("powered") else ("#64748b", "#475569", "#334155")
+    if t in ("piston", "sticky_piston", "piston_head"):
+        is_sticky = t == "sticky_piston" or bool(b.get("sticky"))
+        return ("#86efac", "#92400e", "#78350f") if is_sticky else ("#d6d3d1", "#92400e", "#78350f")
+    if t == "lamp":
+        return ("#fef08a", "#facc15", "#ca8a04") if b.get("lit") else ("#78350f", "#5c2b0e", "#451a03")
+    if t == "copper_bulb":
+        return ("#fde047", "#c2410c", "#9a3412") if b.get("lit") else ("#b45309", "#92400e", "#78350f")
+    if t in ("lever", "button"):
+        return ("#34d399", "#059669", "#047857") if b.get("powered") else ("#9ca3af", "#6b7280", "#4b5563")
+    if t == "rail":
+        return ("#f97316", "#b45309", "#78350f") if b.get("powered") else ("#cbd5e1", "#94a3b8", "#64748b")
+    if t == "note_block":
+        return ("#a16207", "#854d0e", "#713f12")
+    if t == "trapdoor":
+        return ("#d97706", "#92400e", "#78350f")
+    if t in ("hopper", "dropper", "dispenser", "container") or "chest" in t or "shulker" in t or "furnace" in t:
+        return ("#a78bfa", "#7c3aed", "#5b21b6")
+    return ("#94a3b8", "#64748b", "#475569")
+
+
+def _block_height_factor(b: Dict[str, Any]) -> float:
+    t = str(b.get("type") or "")
+    if t in _FLAT_BLOCK_TYPES or t.endswith("_pressure_plate") or t.endswith("_carpet") or t.endswith("_trapdoor"):
+        return 0.25
+    if t in _HALF_BLOCK_TYPES or t.endswith("_slab") or t.endswith("_button"):
+        return 0.55
+    return 1.0
+
+
+def render_isometric_svg(
+    circuit: Dict[str, Any],
+    *,
+    blocks: Optional[List[Dict[str, Any]]] = None,
+    entities: Optional[List[Dict[str, Any]]] = None,
+    subticks: Optional[List[Dict[str, Any]]] = None,
+    qc_links: bool = True,
+    rotation: int = 0,
+    layer_max_y: Optional[int] = None,
+    width: int = 720,
+    height: int = 460,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+    gt: Optional[int] = None,
+) -> str:
+    """Render a compact, zero-dependency 2.5D isometric vector SVG of a 3D redstone circuit."""
+    w = max(240, int(width))
+    h = max(180, int(height))
+    rot = int(rotation) % 4
+    all_blocks = list(blocks if blocks is not None else (circuit.get("blocks") or []))
+    all_entities = list(entities if entities is not None else (circuit.get("entities") or []))
+    version = str(circuit.get("version") or "java_1_21")
+    name = str(title or circuit.get("name") or "RedstoneForge Circuit")
+
+    if gt is None:
+        if subticks and isinstance(subticks[0], dict) and "gt" in subticks[0]:
+            gt_val = int(subticks[0]["gt"])
+        else:
+            gt_val = int(circuit.get("gt") or 0)
+    else:
+        gt_val = int(gt)
+
+    if all_blocks:
+        xs = [int(b["pos"][0]) for b in all_blocks if b.get("pos")]
+        ys = [int(b["pos"][1]) for b in all_blocks if b.get("pos")]
+        zs = [int(b["pos"][2]) for b in all_blocks if b.get("pos")]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        min_z, max_z = min(zs), max(zs)
+    else:
+        min_x = max_x = min_y = max_y = min_z = max_z = 0
+
+    span_x = max_x - min_x + 1
+    span_y = max_y - min_y + 1
+    span_z = max_z - min_z + 1
+
+    visible_blocks = [
+        b
+        for b in all_blocks
+        if b.get("pos") and (layer_max_y is None or int(b["pos"][1]) <= int(layer_max_y))
+    ]
+
+    def _rot_coords(px: float, py: float, pz: float) -> Tuple[float, float, float]:
+        rx = px - min_x
+        ry = py - min_y
+        rz = pz - min_z
+        if rot == 1:
+            rx, rz = (span_z - 1) - rz, rx
+        elif rot == 2:
+            rx, rz = (span_x - 1) - rx, (span_z - 1) - rz
+        elif rot == 3:
+            rx, rz = rz, (span_x - 1) - rx
+        return rx, ry, rz
+
+    # Compute exact unit-tile bounding box so every build centers & fits cleanly
+    unit_th = 0.52
+    unit_bh = 0.62
+    header_h = 40.0
+    footer_h = 24.0
+    pad_x = 28.0
+    pad_y = 22.0
+    avail_w = max(80.0, w - 2.0 * pad_x)
+    avail_h = max(80.0, h - header_h - footer_h - 2.0 * pad_y)
+
+    transformed: List[Dict[str, Any]] = []
+    ux_min = float("inf")
+    ux_max = float("-inf")
+    uy_min = float("inf")
+    uy_max = float("-inf")
+    for b in visible_blocks:
+        px, py, pz = int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])
+        rx, ry, rz = _rot_coords(float(px), float(py), float(pz))
+        hf = _block_height_factor(b)
+        ux = rx - rz
+        uy = (rx + rz) * unit_th - ry * unit_bh
+        ux_min = min(ux_min, ux - 1.0)
+        ux_max = max(ux_max, ux + 1.0)
+        uy_min = min(uy_min, uy - hf * unit_bh - 0.35)
+        uy_max = max(uy_max, uy + 2.0 * unit_th)
+        transformed.append({"b": b, "pos": (px, py, pz), "rx": rx, "ry": ry, "rz": rz, "hf": hf})
+
+    if not transformed:
+        ux_min, ux_max, uy_min, uy_max = -2.0, 2.0, -2.0, 2.0
+
+    unit_w = max(2.0, ux_max - ux_min)
+    unit_h = max(2.0, uy_max - uy_min)
+    tile_w = min(34.0, avail_w / unit_w, avail_h / unit_h)
+    tile_w = max(4.0, tile_w)
+    tile_h = tile_w * unit_th
+    block_h = tile_w * unit_bh
+
+    cx = (w * 0.5) - ((ux_min + ux_max) * 0.5) * tile_w
+    cy = header_h + pad_y + (avail_h * 0.5) - ((uy_min + uy_max) * 0.5) * tile_w
+
+    def _project(px: float, py: float, pz: float, hf: float = 1.0) -> Tuple[float, float, float]:
+        rx, ry, rz = _rot_coords(px, py, pz)
+        sx = cx + (rx - rz) * tile_w
+        sy = cy + (rx + rz) * tile_h - ry * block_h
+        bh = block_h * hf
+        return sx, sy, bh
+
+    # Painter's algorithm order
+    transformed.sort(key=lambda it: (it["ry"], it["rx"] + it["rz"], it["rx"]))
+
+    # Deduplicate face fill colors (.c0, .c1, ...) and block glyphs (<defs><g id="b0">...)
+    color_classes: Dict[str, str] = {}
+    glyph_defs: Dict[Tuple[str, str, str, str], str] = {}
+    def_elems: List[str] = []
+
+    def _cls_for(color: str) -> str:
+        c = color_classes.get(color)
+        if c is None:
+            c = f"c{len(color_classes)}"
+            color_classes[color] = c
+        return c
+
+    tw_s = _fmt_num(tile_w)
+    th_s = _fmt_num(tile_h)
+
+    def _glyph_for(hf: float, top_c: str, left_c: str, right_c: str) -> str:
+        bh_val = block_h * hf
+        bh_s = _fmt_num(bh_val)
+        key = (bh_s, top_c, left_c, right_c)
+        gid = glyph_defs.get(key)
+        if gid is None:
+            gid = f"b{len(glyph_defs)}"
+            glyph_defs[key] = gid
+            tc, lc, rc = _cls_for(top_c), _cls_for(left_c), _cls_for(right_c)
+            ly_s = _fmt_num(tile_h - bh_val)
+            def_elems.append(
+                f'<g id="{gid}">'
+                f'<path class="{tc}" d="M0 -{bh_s}l{tw_s} {th_s} -{tw_s} {th_s} -{tw_s} -{th_s}z"/>'
+                f'<path class="{lc}" d="M-{tw_s} {ly_s}l{tw_s} {th_s}v{bh_s}l-{tw_s} -{th_s}z"/>'
+                f'<path class="{rc}" d="M{tw_s} {ly_s}l-{tw_s} {th_s}v{bh_s}l{tw_s} -{th_s}z"/>'
+                "</g>"
+            )
+        return gid
+
+    face_elems: List[str] = []
+    label_elems: List[str] = []
+    top_centers: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
+    pos_to_blk: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+
+    for it in transformed:
+        b = it["b"]
+        pos = it["pos"]
+        pos_to_blk[pos] = b
+        sx = cx + (it["rx"] - it["rz"]) * tile_w
+        sy = cy + (it["rx"] + it["rz"]) * tile_h - it["ry"] * block_h
+        bh = block_h * it["hf"]
+
+        top_c, left_c, right_c = _svg_block_colors(b)
+        gid = _glyph_for(it["hf"], top_c, left_c, right_c)
+        face_elems.append(f'<use href="#{gid}" x="{_fmt_num(sx)}" y="{_fmt_num(sy)}"/>')
+        top_cx = sx
+        top_cy = sy + tile_h - bh
+        top_centers[pos] = (top_cx, top_cy)
+
+        if show_labels and tile_w >= 8.0:
+            btype = str(b.get("type") or "")
+            if btype == "dust" and int(b.get("power") or 0) > 0:
+                label_elems.append(
+                    f'<text class="lbl lw" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{int(b["power"])}</text>'
+                )
+            elif btype == "repeater":
+                delay = int(b.get("delay") or 1)
+                label_elems.append(
+                    f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">R{delay}</text>'
+                )
+            elif btype == "comparator":
+                txt = "C-" if b.get("mode") == "subtract" else "C="
+                label_elems.append(
+                    f'<text class="lbl ld" x="{_fmt_num(top_cx)}" y="{_fmt_num(top_cy + 3)}">{txt}</text>'
+                )
+
+    # Dashed cyan Java QC/BUD links
+    qc_elems: List[str] = []
+    if qc_links and version.lower() != "bedrock_1_21":
+        qc_pairs: Set[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = set()
+        qc_offsets = ((0, 1, 0), (0, 2, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1))
+        adj6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+        for dst_pos, dst_blk in pos_to_blk.items():
+            if str(dst_blk.get("type") or "") not in _QC_TARGET_TYPES:
+                continue
+            dx0, dy0, dz0 = dst_pos
+            for ox, oy, oz in qc_offsets:
+                src_pos = (dx0 + ox, dy0 + oy, dz0 + oz)
+                src_blk = pos_to_blk.get(src_pos)
+                if src_blk is None:
+                    continue
+                st = str(src_blk.get("type") or "")
+                is_qc_src = st in _QC_SOURCE_TYPES
+                if not is_qc_src and st in ("solid", "stone", "smooth_stone", "cobblestone", "deepslate"):
+                    # Solid block above piston that itself touches a redstone power component
+                    for ax, ay, az in adj6:
+                        nb = pos_to_blk.get((src_pos[0] + ax, src_pos[1] + ay, src_pos[2] + az))
+                        if nb is not None and str(nb.get("type") or "") in _QC_SOURCE_TYPES:
+                            is_qc_src = True
+                            break
+                if is_qc_src:
+                    qc_pairs.add((src_pos, dst_pos))
+        if subticks:
+            for ev in subticks:
+                detail = f"{ev.get('kind', '')} {ev.get('detail', '')}".lower()
+                if "qc" in detail or "bud" in detail:
+                    ep = ev.get("pos")
+                    if ep and len(ep) == 3:
+                        dst_p = (int(ep[0]), int(ep[1]), int(ep[2]))
+                        for cp in ev.get("causes") or []:
+                            if cp and len(cp) == 3:
+                                qc_pairs.add(((int(cp[0]), int(cp[1]), int(cp[2])), dst_p))
+        for src_pos, dst_pos in sorted(qc_pairs):
+            p1 = top_centers.get(src_pos)
+            p2 = top_centers.get(dst_pos)
+            if p1 is None:
+                sx1, sy1, bh1 = _project(float(src_pos[0]), float(src_pos[1]), float(src_pos[2]), 0.8)
+                p1 = (sx1, sy1 + tile_h - bh1)
+            if p2 is None:
+                sx2, sy2, bh2 = _project(float(dst_pos[0]), float(dst_pos[1]), float(dst_pos[2]), 0.8)
+                p2 = (sx2, sy2 + tile_h - bh2)
+            mx = (p1[0] + p2[0]) * 0.5
+            my = (p1[1] + p2[1]) * 0.5
+            qc_elems.append(
+                f'<line x1="{_fmt_num(p1[0])}" y1="{_fmt_num(p1[1])}" x2="{_fmt_num(p2[0])}" y2="{_fmt_num(p2[1])}"/>'
+            )
+            if show_labels:
+                qc_elems.append(
+                    f'<text class="qcl" x="{_fmt_num(mx)}" y="{_fmt_num(my - 2)}">QC</text>'
+                )
+
+    # Port badges (IN / OUT)
+    badge_elems: List[str] = []
+    if show_labels:
+        for role, pkey, fill_c in (("IN", "inputs", "#059669"), ("OUT", "outputs", "#d97706")):
+            for port in circuit.get(pkey) or []:
+                pos = port.get("pos")
+                if not pos or len(pos) < 3:
+                    continue
+                ptup = (int(pos[0]), int(pos[1]), int(pos[2]))
+                if layer_max_y is not None and ptup[1] > int(layer_max_y):
+                    continue
+                tc_pt = top_centers.get(ptup)
+                if tc_pt is None:
+                    sx_p, sy_p, bh_p = _project(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.5)
+                    bx, by = sx_p, sy_p + tile_h - bh_p - 12.0
+                else:
+                    bx, by = tc_pt[0], tc_pt[1] - 12.0
+                tag = f"{role}:{port.get('name', '?')}"
+                bw = max(24.0, len(tag) * 5.6 + 8.0)
+                badge_elems.append(
+                    f'<rect x="{_fmt_num(bx - bw * 0.5)}" y="{_fmt_num(by - 8)}" width="{_fmt_num(bw)}" height="12" rx="3" fill="{fill_c}" stroke="#0b101b" stroke-width="0.8"/>'
+                    f'<text class="pb" x="{_fmt_num(bx)}" y="{_fmt_num(by + 1)}">{html.escape(tag)}</text>'
+                )
+
+    # Entity markers
+    entity_elems: List[str] = []
+    for ent in all_entities:
+        epos = ent.get("pos")
+        if not epos or len(epos) < 3:
+            continue
+        ex, ey, ez = float(epos[0]), float(epos[1]), float(epos[2])
+        if layer_max_y is not None and ey > float(layer_max_y) + 1.0:
+            continue
+        sx_e, sy_e, bh_e = _project(ex - 0.5, ey, ez - 0.5, 0.5)
+        ey_scr = sy_e + tile_h - bh_e
+        ename = str(ent.get("mob") or ent.get("type") or "entity")
+        entity_elems.append(
+            f'<circle cx="{_fmt_num(sx_e)}" cy="{_fmt_num(ey_scr)}" r="4.5" fill="#ec4899" stroke="#fff" stroke-width="1"/>'
+        )
+        if show_labels:
+            entity_elems.append(
+                f'<text class="ent" x="{_fmt_num(sx_e)}" y="{_fmt_num(ey_scr - 7)}">{html.escape(ename)}</text>'
+            )
+
+    # Numbered sub-tick execution badges (1, 2, 3... colored by Phase 1-5)
+    subtick_elems: List[str] = []
+    used_phases: Set[int] = set()
+    if subticks:
+        pos_hits: Dict[Tuple[int, int, int], int] = {}
+        for idx, ev in enumerate(subticks[:24], start=1):
+            ep = ev.get("pos")
+            if not ep or len(ep) < 3:
+                continue
+            ptup = (int(ep[0]), int(ep[1]), int(ep[2]))
+            if layer_max_y is not None and ptup[1] > int(layer_max_y):
+                continue
+            phase = int(ev.get("phase") or 1)
+            used_phases.add(phase)
+            pcol = _PHASE_COLORS.get(phase, "#38bdf8")
+            hit = pos_hits.get(ptup, 0)
+            pos_hits[ptup] = hit + 1
+            tc_pt = top_centers.get(ptup)
+            if tc_pt is None:
+                sx_s, sy_s, bh_s = _project(float(ptup[0]), float(ptup[1]), float(ptup[2]), 0.8)
+                cx_b, cy_b = sx_s, sy_s + tile_h - bh_s
+            else:
+                cx_b, cy_b = tc_pt
+            cx_b += hit * 11.5
+            cy_b -= 4.0
+            subtick_elems.append(
+                f'<circle cx="{_fmt_num(cx_b)}" cy="{_fmt_num(cy_b)}" r="6.5" fill="{pcol}" stroke="#0b101b" stroke-width="1.2"/>'
+                f'<text class="sb" x="{_fmt_num(cx_b)}" y="{_fmt_num(cy_b + 3)}">{idx}</text>'
+            )
+
+    # Build deduplicated CSS block
+    css_parts = [
+        ".bg{fill:#0b101b}",
+        ".hdr{fill:#131a29;stroke:#1e293b}",
+        ".t1{fill:#f1f5f9;font:700 13px system-ui,sans-serif}",
+        ".t2{fill:#94a3b8;font:10.5px ui-monospace,monospace}",
+        ".f{stroke:rgba(0,0,0,.35);stroke-width:.7;stroke-linejoin:round}",
+        ".lbl{font:700 8.5px ui-monospace,monospace;text-anchor:middle}",
+        ".lw{fill:#fff}.ld{fill:#0f172a}",
+        ".pb{fill:#fff;font:700 8px ui-monospace,monospace;text-anchor:middle}",
+        ".sb{fill:#0b101b;font:700 8px ui-monospace,monospace;text-anchor:middle}",
+        ".ent{fill:#f9a8d4;font:600 8.5px ui-monospace,monospace;text-anchor:middle}",
+        ".qcl{fill:#22d3ee;font:700 8px ui-monospace,monospace;text-anchor:middle;stroke:none}",
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}",
+    ]
+    for color, cname in color_classes.items():
+        css_parts.append(f".{cname}{{fill:{color}}}")
+
+    meta_text = f"{span_x}x{span_y}x{span_z} | {len(visible_blocks)} blocks | {version} | GT {gt_val}"
+    if layer_max_y is not None:
+        meta_text += f" | Y<={int(layer_max_y)}"
+
+    # Compact footer legend
+    leg_items: List[str] = []
+    lx_cur = 12.0
+    ly_base = h - 8.0
+    legend_swatches: List[Tuple[str, str]] = [
+        ("#ef4444", "Dust/Torch"),
+        ("#fb923c", "Repeater"),
+        ("#38bdf8", "Comparator"),
+        ("#86efac", "Piston"),
+        ("#facc15", "Lamp"),
+    ]
+    if qc_elems:
+        legend_swatches.append(("#22d3ee", "QC/BUD"))
+    for pnum in sorted(used_phases):
+        legend_swatches.append((_PHASE_COLORS.get(pnum, "#38bdf8"), _PHASE_LABELS.get(pnum, f"P{pnum}")))
+
+    for col, lab in legend_swatches:
+        if lx_cur > w - 70:
+            break
+        leg_items.append(
+            f'<rect x="{_fmt_num(lx_cur)}" y="{_fmt_num(ly_base - 7)}" width="8" height="8" rx="1.5" fill="{col}"/>'
+            f'<text class="leg" x="{_fmt_num(lx_cur + 11)}" y="{_fmt_num(ly_base)}">{html.escape(lab)}</text>'
+        )
+        lx_cur += 18.0 + len(lab) * 5.8
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        f"<style>{''.join(css_parts)}</style>",
+    ]
+    if def_elems:
+        parts.append("<defs>" + "".join(def_elems) + "</defs>")
+    parts.extend(
+        [
+            f'<rect class="bg" width="{w}" height="{h}" rx="8"/>',
+            f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="38" rx="7"/>',
+            f'<text class="t1" x="14" y="18">{html.escape(name)}</text>',
+            f'<text class="t2" x="14" y="32">{html.escape(meta_text)}</text>',
+            '<g class="f">' + "".join(face_elems) + "</g>",
+        ]
+    )
+    if label_elems:
+        parts.append("<g>" + "".join(label_elems) + "</g>")
+    if qc_elems:
+        parts.append(
+            '<g stroke="#22d3ee" stroke-dasharray="4 3" stroke-width="1.5" fill="none" stroke-linecap="round">'
+            + "".join(qc_elems)
+            + "</g>"
+        )
+    if entity_elems:
+        parts.append("<g>" + "".join(entity_elems) + "</g>")
+    if badge_elems:
+        parts.append("<g>" + "".join(badge_elems) + "</g>")
+    if subtick_elems:
+        parts.append("<g>" + "".join(subtick_elems) + "</g>")
+    parts.append("<g>" + "".join(leg_items) + "</g>")
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def format_waveform_ascii(
+    channels: Dict[str, Sequence[int]],
+    ticks: int,
+    analog_channels: Optional[Iterable[str]] = None,
+) -> str:
+    """Format digital (`_`/`#`) and analog (`0..F` hex) redstone waveforms for compact LLM text output."""
+    if not channels:
+        return "(no channels)"
+
+    analog_set: Set[str] = set(analog_channels) if analog_channels is not None else set()
+    sample_len = max((len(v) for v in channels.values()), default=max(0, int(ticks)) + 1)
+    if sample_len <= 0:
+        sample_len = max(1, int(ticks) + 1)
+
+    # Auto-detect analog channels if not explicitly specified
+    if analog_channels is None:
+        for ch, vals in channels.items():
+            if any(int(v) > 1 or int(v) < 0 for v in vals):
+                analog_set.add(ch)
+
+    name_w = max(4, max(len(str(ch)) for ch in channels.keys()))
+    step = 5 if sample_len <= 60 else 10
+    ruler_chars = [" "] * sample_len
+    for t in range(0, sample_len, step):
+        lbl = str(t)
+        for j, ch_c in enumerate(lbl):
+            if t + j < sample_len:
+                ruler_chars[t + j] = ch_c
+    lines = [f"{'GT'.ljust(name_w)} |{''.join(ruler_chars).rstrip()}"]
+    lines.append(f"{'-' * name_w}-+{'-' * sample_len}")
+
+    for ch, vals in channels.items():
+        is_analog = ch in analog_set or any(int(v) > 1 for v in vals)
+        row: List[str] = []
+        for v in vals:
+            iv = int(v)
+            if is_analog:
+                row.append(f"{max(0, min(15, iv)):X}")
+            else:
+                row.append("#" if iv > 0 else "_")
+        lines.append(f"{str(ch).ljust(name_w)} |{''.join(row)}")
+    return "\n".join(lines)
+
+
+def render_waveform_svg(
+    waveform_data: Dict[str, Any],
+    *,
+    width: int = 760,
+    row_height: int = 28,
+    title: Optional[str] = None,
+) -> str:
+    """Render a crisp dark-theme vector SVG logic-analyzer timing diagram."""
+    w = max(320, int(width))
+    rh = max(20, int(row_height))
+    channels: Dict[str, Sequence[int]] = waveform_data.get("channels") or {}
+    ch_names = list(channels.keys())
+    ticks = int(waveform_data.get("ticks") or max((len(v) - 1 for v in channels.values()), default=0))
+    gt_range = waveform_data.get("gt_range") or [0, ticks]
+    gt_start = int(gt_range[0])
+    sample_count = max((len(v) for v in channels.values()), default=max(1, ticks + 1))
+    span_ticks = max(1, sample_count - 1)
+
+    explicit_analog = waveform_data.get("analog_channels")
+    analog_set: Set[str] = set(explicit_analog) if explicit_analog is not None else set()
+    for ch, vals in channels.items():
+        if any(int(v) > 1 for v in vals):
+            analog_set.add(ch)
+
+    subtick_phases = waveform_data.get("subtick_phases") or {}
+    has_subticks = bool(subtick_phases)
+
+    longest_lbl = max((len(str(n)) for n in ch_names), default=6)
+    pad_l = float(max(92, min(165, longest_lbl * 7 + 22)))
+    pad_r = 18.0
+    header_h = 34.0
+    axis_h = 20.0
+    subtick_h = 16.0 if has_subticks else 0.0
+    footer_h = 24.0
+    plot_w = max(100.0, w - pad_l - pad_r)
+    rows_h = max(1, len(ch_names)) * rh
+    total_h = int(math.ceil(header_h + axis_h + subtick_h + rows_h + footer_h))
+    plot_top = header_h + axis_h + subtick_h
+
+    def _x_at(idx: int) -> float:
+        return pad_l + (float(idx) / float(max(1, sample_count))) * plot_w
+
+    # Gridlines & GT axis labels
+    grid_elems: List[str] = []
+    tick_step = 1 if sample_count <= 21 else (2 if sample_count <= 45 else (5 if sample_count <= 105 else 10))
+    for i in range(sample_count):
+        x = _x_at(i)
+        is_major = (i % tick_step) == 0 or i == sample_count - 1
+        cls = "gm" if is_major else "gn"
+        grid_elems.append(
+            f'<line class="{cls}" x1="{_fmt_num(x)}" y1="{_fmt_num(header_h + axis_h)}" x2="{_fmt_num(x)}" y2="{_fmt_num(plot_top + rows_h)}"/>'
+        )
+        if is_major:
+            grid_elems.append(
+                f'<text class="ax" x="{_fmt_num(x)}" y="{_fmt_num(header_h + 13)}">{gt_start + i}</text>'
+            )
+
+    # Sub-tick phase activity strip (Phase 1-5 colored pips)
+    pip_elems: List[str] = []
+    if has_subticks:
+        strip_y = header_h + axis_h + subtick_h * 0.5
+        pip_elems.append(
+            f'<text class="sublbl" x="10" y="{_fmt_num(strip_y + 3)}">Sub-ticks</text>'
+        )
+        phase_items: List[Tuple[int, Dict[str, Any]]] = []
+        if isinstance(subtick_phases, dict):
+            for gk, pmap in subtick_phases.items():
+                if isinstance(pmap, dict):
+                    phase_items.append((int(gk), pmap))
+        elif isinstance(subtick_phases, list):
+            for item in subtick_phases:
+                if isinstance(item, dict) and "gt" in item:
+                    phase_items.append((int(item["gt"]), item.get("phases") or {}))
+        for gt_k, pmap in sorted(phase_items):
+            idx = gt_k - gt_start
+            if idx < 0 or idx >= sample_count:
+                continue
+            bx = _x_at(idx)
+            active_phases = sorted(int(pk) for pk, cnt in pmap.items() if int(cnt) > 0)
+            for j, pnum in enumerate(active_phases[:5]):
+                pcol = _PHASE_COLORS.get(pnum, "#38bdf8")
+                px_pip = bx + 3.0 + j * 4.5
+                pip_elems.append(
+                    f'<circle cx="{_fmt_num(px_pip)}" cy="{_fmt_num(strip_y)}" r="2.2" fill="{pcol}"/>'
+                )
+
+    # Channel rows
+    lane_elems: List[str] = []
+    for r_idx, ch_name in enumerate(ch_names):
+        vals = [int(v) for v in channels[ch_name]]
+        y0 = plot_top + r_idx * rh
+        y_hi = y0 + 5.0
+        y_lo = y0 + rh - 5.0
+        col = _WAVE_LANE_COLORS[r_idx % len(_WAVE_LANE_COLORS)]
+        is_analog = ch_name in analog_set
+
+        if r_idx % 2 == 1:
+            lane_elems.append(
+                f'<rect class="band" x="0" y="{_fmt_num(y0)}" width="{w}" height="{rh}"/>'
+            )
+        lane_elems.append(
+            f'<line class="sep" x1="0" y1="{_fmt_num(y0 + rh)}" x2="{w}" y2="{_fmt_num(y0 + rh)}"/>'
+        )
+        lane_elems.append(
+            f'<text class="ch" x="10" y="{_fmt_num(y0 + rh * 0.62)}" fill="{col}">{html.escape(str(ch_name))}</text>'
+        )
+        if not vals:
+            continue
+
+        # Build orthogonal step path
+        def _val_y(v: int) -> float:
+            if is_analog:
+                frac = max(0.0, min(1.0, float(v) / 15.0))
+                return y_lo - frac * (y_lo - y_hi)
+            return y_hi if v > 0 else y_lo
+
+        path_cmds: List[str] = []
+        fill_rects: List[str] = []
+        val_labels: List[str] = []
+
+        for i, v in enumerate(vals):
+            x_cur = _x_at(i)
+            x_next = _x_at(i + 1)
+            y_cur = _val_y(v)
+            if i == 0:
+                path_cmds.append(f"M{_fmt_num(x_cur)} {_fmt_num(y_cur)}H{_fmt_num(x_next)}")
+            else:
+                if y_cur != _val_y(vals[i - 1]):
+                    path_cmds.append(f"V{_fmt_num(y_cur)}")
+                path_cmds.append(f"H{_fmt_num(x_next)}")
+            if (not is_analog and v > 0) or (is_analog and v > 0):
+                bar_h = max(0.5, y_lo - y_cur)
+                fill_rects.append(
+                    f'<rect x="{_fmt_num(x_cur)}" y="{_fmt_num(y_cur)}" width="{_fmt_num(max(1.0, x_next - x_cur))}" height="{_fmt_num(bar_h)}" fill="{col}" opacity="0.14"/>'
+                )
+            if is_analog and (i == 0 or v != vals[i - 1]):
+                val_labels.append(
+                    f'<text class="av" x="{_fmt_num(x_cur + 2.5)}" y="{_fmt_num(max(y0 + 9.0, y_cur - 2.0))}">{v}</text>'
+                )
+
+        lane_elems.extend(fill_rects)
+        lane_elems.append(
+            f'<path class="tr" stroke="{col}" d="{"".join(path_cmds)}"/>'
+        )
+        lane_elems.extend(val_labels)
+
+    if not ch_names:
+        lane_elems.append(
+            f'<text class="t2" x="{_fmt_num(pad_l)}" y="{_fmt_num(plot_top + 18)}">No channels recorded</text>'
+        )
+
+    # Footer Phase 1-5 legend
+    leg_elems: List[str] = []
+    lx = 12.0
+    ly = total_h - 8.0
+    for pnum in (1, 2, 3, 4, 5):
+        pcol = _PHASE_COLORS[pnum]
+        plbl = _PHASE_LABELS[pnum]
+        leg_elems.append(
+            f'<circle cx="{_fmt_num(lx + 4)}" cy="{_fmt_num(ly - 3)}" r="3" fill="{pcol}"/>'
+            f'<text class="leg" x="{_fmt_num(lx + 10)}" y="{_fmt_num(ly)}">{plbl}</text>'
+        )
+        lx += 20.0 + len(plbl) * 5.8
+
+    hdr_title = str(title or "Redstone Logic Analyzer Waveform")
+    hdr_meta = f"GT {gt_start}..{gt_start + span_ticks} | {len(ch_names)} channels"
+
+    css = (
+        ".bg{fill:#0b101b}.hdr{fill:#131a29;stroke:#1e293b}"
+        ".t1{fill:#f1f5f9;font:700 12.5px system-ui,sans-serif}"
+        ".t2{fill:#94a3b8;font:10px ui-monospace,monospace}"
+        ".gm{stroke:#243044;stroke-width:1}.gn{stroke:#161e2e;stroke-width:.7}"
+        ".ax{fill:#94a3b8;font:9px ui-monospace,monospace;text-anchor:middle}"
+        ".band{fill:#101726}.sep{stroke:#1b2436;stroke-width:.8}"
+        ".ch{font:700 10.5px ui-monospace,monospace}"
+        ".sublbl{fill:#64748b;font:600 9px ui-monospace,monospace}"
+        ".tr{fill:none;stroke-width:2;stroke-linejoin:miter}"
+        ".av{fill:#e2e8f0;font:700 8.5px ui-monospace,monospace}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {total_h}" width="{w}" height="{total_h}">',
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{total_h}" rx="8"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="32" rx="7"/>',
+        f'<text class="t1" x="12" y="20">{html.escape(hdr_title)}</text>',
+        f'<text class="t2" x="{w - 12}" y="20" text-anchor="end">{html.escape(hdr_meta)}</text>',
+        "<g>" + "".join(grid_elems) + "</g>",
+    ]
+    if pip_elems:
+        parts.append("<g>" + "".join(pip_elems) + "</g>")
+    parts.append("<g>" + "".join(lane_elems) + "</g>")
+    parts.append("<g>" + "".join(leg_elems) + "</g>")
+    parts.append("</svg>")
+    return "\n".join(parts)

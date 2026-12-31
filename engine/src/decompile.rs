@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::compiler::{compile_circuit, JitNodeKind};
-use crate::sim::Simulator;
+use crate::sim::{SimEvent, Simulator};
 use crate::types::*;
 use crate::versions::MinecraftVersion;
 
@@ -874,7 +874,11 @@ fn analyze_behavior(
 
     // 2. Clock / Oscillator (zero inputs, periodic oscillation)
     if c.inputs.is_empty() {
+        let has_pistons = c.blocks.values().any(|b| matches!(b, Block::Piston { .. }));
         let mut sim = Simulator::from_circuit_version(c, version);
+        if has_pistons {
+            sim = sim.with_trace(true);
+        }
         let watch_pos: Vec<(String, Pos)> = if !c.outputs.is_empty() {
             c.outputs.iter().map(|p| (p.name.clone(), p.pos)).collect()
         } else {
@@ -888,6 +892,7 @@ fn analyze_behavior(
         let mut rising_edges: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut prev_vals: BTreeMap<String, u8> = BTreeMap::new();
         for gt in 0..=48u64 {
+            let trace_start = sim.trace.len();
             for (nm, pos) in &watch_pos {
                 let v = match sim.blocks.get(pos) {
                     Some(Block::Lamp { lit }) | Some(Block::Torch { lit, .. }) | Some(Block::CopperBulb { lit, .. }) => *lit as u8,
@@ -905,6 +910,19 @@ fn analyze_behavior(
                 prev_vals.insert(nm.clone(), v);
             }
             sim.step_tick();
+            if has_pistons && sim.trace.len() > trace_start {
+                for (nm, pos) in &watch_pos {
+                    let pulsed = sim.trace[trace_start..].iter().any(|ev| {
+                        ev.pos == *pos && (ev.kind == "piston_extend" || ev.kind == "note_block")
+                    });
+                    if pulsed {
+                        let list = rising_edges.entry(nm.clone()).or_default();
+                        if list.last().copied() != Some(gt + 1) {
+                            list.push(gt + 1);
+                        }
+                    }
+                }
+            }
         }
         let mut best_period: Option<u64> = None;
         let mut monitored = Vec::new();
@@ -1010,11 +1028,21 @@ fn analyze_behavior(
         let mut out_lat: Vec<u64> = vec![0; digital_out.len()];
 
         for idx in 0..total {
+            let mut prev: Vec<u8> = digital_out
+                .iter()
+                .map(|o| (sim.read_output(&o.name).unwrap_or(0) > 0) as u8)
+                .collect();
             for (bit, inp) in digital_in.iter().enumerate() {
                 let val = ((idx >> bit) & 1) as u8;
                 let _ = sim.set_input(&inp.name, val);
             }
-            let mut prev: Vec<u8> = digital_out.iter().map(|o| (sim.read_output(&o.name).unwrap_or(0) > 0) as u8).collect();
+            // Instant 0-GT outputs change immediately during Phase 5 of `set_input` (latency_gt = 0)!
+            for (oi, o) in digital_out.iter().enumerate() {
+                let cur = (sim.read_output(&o.name).unwrap_or(0) > 0) as u8;
+                if cur != prev[oi] {
+                    prev[oi] = cur;
+                }
+            }
             for t in 1..=settle {
                 sim.step_tick();
                 for (oi, o) in digital_out.iter().enumerate() {
@@ -1626,11 +1654,206 @@ fn emit_verilog(c: &Circuit, model: &BehaviorModel, headline: &str) -> String {
     out
 }
 
-/// Emit a clean, human-readable RSEngineMC `CircuitBuilder` Python script with 3D box merging!
+fn py_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn py_bool(v: bool) -> &'static str {
+    if v { "True" } else { "False" }
+}
+
+/// Probe sub-tick & 0-tick redstone mechanics (0-tick `TRIGGER_DROP` spit, 2-GT block spit,
+/// same-GT Phase 2 BED cascades, rail update-order sensitivity, 0-GT Wallstone, 1-GT Leafstone/Scaffolding,
+/// and 0-GT Copper Bulb toggles) so decompiled reports highlight timing subtleties!
+fn analyze_subtick_mechanics(c: &Circuit, version: MinecraftVersion, settle: u64) -> Vec<String> {
+    let has_interesting = c.blocks.values().any(|b| {
+        matches!(
+            b,
+            Block::Piston { .. }
+                | Block::Rail { kind: RailKind::Powered | RailKind::Activator, .. }
+                | Block::CopperBulb { .. }
+        ) || matches!(
+            b,
+            Block::Custom { id, .. }
+                if id.ends_with("_wall") || id.ends_with("_leaves") || id == "scaffolding"
+        )
+    });
+    if !has_interesting {
+        return Vec::new();
+    }
+
+    let digital_inputs: Vec<&Port> = c
+        .inputs
+        .iter()
+        .filter(|p| p.kind == PortKind::Digital)
+        .take(3)
+        .collect();
+    let probe_ticks = settle.clamp(8, 24);
+    let mut notes: Vec<String> = Vec::new();
+    let mut push_unique = |msg: String| {
+        if !notes.contains(&msg) {
+            notes.push(msg);
+        }
+    };
+
+    let mut run_probe = |toggle_port: Option<(&str, u8)>| {
+        let mut sim = Simulator::from_circuit_version(c, version)
+            .with_events(true)
+            .with_trace(true);
+        if let Some((pname, val)) = toggle_port {
+            let _ = sim.set_input(pname, val);
+        }
+        sim.step_ticks(probe_ticks);
+
+        // 1. Detect 0-tick TRIGGER_DROP (same-GT extend + retract spit) vs 2-GT spit
+        let mut extends_by_pos: BTreeMap<Pos, Vec<u64>> = BTreeMap::new();
+        for ev in &sim.events {
+            if let SimEvent::PistonExtend { gt, pos, .. } = ev {
+                extends_by_pos.entry(*pos).or_default().push(*gt);
+            }
+        }
+        for ev in &sim.events {
+            if let SimEvent::PistonRetract { gt, pos, spit: true, .. } = ev {
+                let same_gt = extends_by_pos
+                    .get(pos)
+                    .map(|gts| gts.contains(gt))
+                    .unwrap_or(false);
+                if same_gt {
+                    push_unique(format!(
+                        "0-tick pulse (TRIGGER_DROP): Sticky Piston at {} extends and spits in the same game tick (GT {}).",
+                        pos, gt
+                    ));
+                } else {
+                    push_unique(format!(
+                        "2-GT (1-RT) block spit: Sticky Piston at {} spits its payload block at GT {}.",
+                        pos, gt
+                    ));
+                }
+            }
+        }
+
+        // 2. Detect same-GT Phase 2 BED cascades, rail update-order sensitivity, Wallstone, Leafstone/Scaffolding, CopperBulb
+        let mut p2_pistons_by_gt: BTreeMap<u64, Vec<Pos>> = BTreeMap::new();
+        let mut rail_wave_gts: BTreeSet<u64> = BTreeSet::new();
+        let mut saw_wallstone = false;
+        let mut saw_leafstone = false;
+        let mut saw_scaffolding = false;
+        let mut saw_bulb = false;
+        for tr in &sim.trace {
+            if tr.phase == 2 && (tr.kind == "piston_extend" || tr.kind == "piston_retract") {
+                let list = p2_pistons_by_gt.entry(tr.gt).or_default();
+                if !list.contains(&tr.pos) {
+                    list.push(tr.pos);
+                }
+            } else if tr.phase == 5 && tr.kind == "rail" {
+                rail_wave_gts.insert(tr.gt);
+            } else if tr.kind == "wallstone" {
+                saw_wallstone = true;
+            } else if tr.kind == "leafstone" {
+                saw_leafstone = true;
+            } else if tr.kind == "scaffolding" {
+                saw_scaffolding = true;
+            } else if tr.kind == "copper_bulb" {
+                saw_bulb = true;
+            }
+        }
+        for (gt, plist) in &p2_pistons_by_gt {
+            if plist.len() >= 2 {
+                let order_str = plist
+                    .iter()
+                    .take(4)
+                    .map(|p| format!("{}", p))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                push_unique(format!(
+                    "0-GT Phase 2 BED cascade at GT {}: {} pistons fire in sub-tick order [{}].",
+                    gt,
+                    plist.len(),
+                    order_str
+                ));
+                if rail_wave_gts.contains(gt) || (*gt > 0 && rail_wave_gts.contains(&(gt - 1))) || (*gt >= 2 && rail_wave_gts.contains(&(gt - 2))) {
+                    push_unique(
+                        "Sub-tick update-order sensitive: Phase 5 powered/activator rail wave dictates Phase 2 piston execution order."
+                            .into(),
+                    );
+                }
+            }
+        }
+        if saw_wallstone {
+            push_unique("0-GT vertical Wallstone column propagation detected.".into());
+        }
+        if saw_leafstone {
+            push_unique("1-GT/block Leafstone distance wire propagation detected.".into());
+        }
+        if saw_scaffolding {
+            push_unique("1-GT/block Scaffolding distance wire propagation detected.".into());
+        }
+        if saw_bulb {
+            push_unique("0-GT rising-edge Copper Bulb stateful toggle detected.".into());
+        }
+    };
+
+    if digital_inputs.is_empty() {
+        run_probe(None);
+    } else {
+        for inp in digital_inputs {
+            // Check initial lever polarity so initially-ON circuits (like `instant_repeater_wire`) probe `1 -> 0` too!
+            let init_on = matches!(
+                c.blocks.get(&inp.pos),
+                Some(Block::Lever { powered: true, .. }) | Some(Block::Button { powered: true, .. })
+            );
+            run_probe(Some((&inp.name, if init_on { 0 } else { 1 })));
+        }
+    }
+    notes
+}
+
+/// Emit a clean, lossless, executable RSEngineMC `CircuitBuilder` Python script with 3D box merging!
 fn emit_dsl(c: &Circuit) -> String {
     let mut out = String::new();
     out.push_str("from rsforge import CircuitBuilder\n\n");
-    out.push_str(&format!("b = CircuitBuilder(\"{}\")\n", c.name));
+    out.push_str(&format!("b = CircuitBuilder(\"{}\")\n", py_escape(&c.name)));
+    out.push_str(&format!("b.version = \"{}\"\n", c.version.as_str()));
+    if c.world_time != 0 {
+        out.push_str(&format!("b.world_time = {}\n", c.world_time));
+    }
+
+    // Preserve WorldEnvironment if configured
+    if let Some(ref env) = c.environment {
+        let mut args: Vec<String> = Vec::new();
+        args.push(format!("time_of_day={}", env.time_of_day));
+        if env.weather != crate::world_logic::Weather::Clear {
+            args.push(format!("weather=\"{}\"", env.weather.as_str()));
+        }
+        if env.dimension != crate::world_logic::Dimension::Overworld {
+            args.push(format!("dimension=\"{}\"", env.dimension.as_str()));
+        }
+        if let Some([px, py, pz]) = env.player_pos {
+            args.push(format!("player_pos=({:.3}, {:.3}, {:.3})", px, py, pz));
+        }
+        if env.slime_chunk {
+            args.push("slime_chunk=True".into());
+        }
+        if env.nether_fortress {
+            args.push("nether_fortress=True".into());
+        }
+        if env.ocean_monument {
+            args.push("ocean_monument=True".into());
+        }
+        if let Some(fy) = env.light_floor_y {
+            args.push(format!("light_floor_y={}", fy));
+        }
+        if env.random_tick_speed != 3 {
+            args.push(format!("random_tick_speed={}", env.random_tick_speed));
+        }
+        if let Some(spd) = env.minecart_max_speed {
+            args.push(format!("minecart_max_speed={:.2}", spd));
+        }
+        if let Some(mbe) = env.movable_block_entities {
+            args.push(format!("movable_block_entities={}", py_bool(mbe)));
+        }
+        out.push_str(&format!("b.set_environment({})\n", args.join(", ")));
+    }
 
     // Separate static simple blocks (eligible for 3D box merging) from stateful/oriented blocks
     let mut simple_by_key: BTreeMap<String, BTreeSet<Pos>> = BTreeMap::new();
@@ -1641,13 +1864,35 @@ fn emit_dsl(c: &Circuit) -> String {
             Block::Solid { material } => {
                 simple_by_key.entry(material.as_str()).or_default().insert(pos);
             }
-            Block::Glass | Block::Glowstone | Block::Obsidian | Block::Slime | Block::Honey | Block::RedstoneBlock | Block::Tnt => {
+            Block::Glass
+            | Block::TopSlab
+            | Block::Glowstone
+            | Block::Obsidian
+            | Block::GlazedTerracotta
+            | Block::Slime
+            | Block::Honey
+            | Block::RedstoneBlock
+            | Block::Tnt => {
                 simple_by_key.entry(blk.kind_name()).or_default().insert(pos);
             }
-            Block::Custom { id, props, .. } if props.is_empty() => {
+            Block::Falling { kind } => {
+                simple_by_key.entry(kind.as_str()).or_default().insert(pos);
+            }
+            Block::Custom { id, props, .. }
+                if props.is_empty()
+                    && !matches!(
+                        id.as_str(),
+                        "smooth_stone_slab"
+                            | "iron_trapdoor"
+                            | "pointed_dripstone"
+                            | "chest"
+                            | "trapped_chest"
+                            | "rail"
+                    ) =>
+            {
                 simple_by_key.entry(id.clone()).or_default().insert(pos);
             }
-            Block::Dust { .. } => {
+            Block::Dust { power: 0, dot: false } => {
                 simple_by_key.entry("dust".into()).or_default().insert(pos);
             }
             _ => special.push((pos, blk)),
@@ -1693,11 +1938,11 @@ fn emit_dsl(c: &Circuit) -> String {
                 }
             }
             let line = if p0.x == x1 && p0.y == y1 && p0.z == z1 {
-                format!("b.block({}, {}, {}, \"{}\")", p0.x, p0.y, p0.z, kind)
+                format!("b.block({}, {}, {}, \"{}\")", p0.x, p0.y, p0.z, py_escape(&kind))
             } else {
                 format!(
                     "b.fill_box(({}, {}, {}), ({}, {}, {}), \"{}\")",
-                    p0.x, p0.y, p0.z, x1, y1, z1, kind
+                    p0.x, p0.y, p0.z, x1, y1, z1, py_escape(&kind)
                 )
             };
             if kind == "dust" {
@@ -1724,61 +1969,227 @@ fn emit_dsl(c: &Circuit) -> String {
         }
         for (pos, blk) in special {
             let line = match blk {
+                Block::Dust { power, dot } => format!(
+                    "b.block({}, {}, {}, \"dust\", power={}, dot={})",
+                    pos.x, pos.y, pos.z, power, py_bool(*dot)
+                ),
+                Block::Target { power } => format!(
+                    "b.block({}, {}, {}, \"target\", power={})",
+                    pos.x, pos.y, pos.z, power
+                ),
                 Block::Lever { attached, powered } => format!(
                     "b.block({}, {}, {}, \"lever\", attached=\"{}\", powered={})",
-                    pos.x, pos.y, pos.z, attached.as_str(), if *powered { "True" } else { "False" }
+                    pos.x, pos.y, pos.z, attached.as_str(), py_bool(*powered)
                 ),
-                Block::Button { attached, wood, .. } => format!(
-                    "b.block({}, {}, {}, \"button\", attached=\"{}\", wood={})",
-                    pos.x, pos.y, pos.z, attached.as_str(), if *wood { "True" } else { "False" }
+                Block::Button { attached, wood, powered } => format!(
+                    "b.block({}, {}, {}, \"button\", attached=\"{}\", wood={}, powered={})",
+                    pos.x, pos.y, pos.z, attached.as_str(), py_bool(*wood), py_bool(*powered)
                 ),
-                Block::Torch { attached, .. } => format!(
-                    "b.block({}, {}, {}, \"torch\", attached=\"{}\")",
-                    pos.x, pos.y, pos.z, attached.as_str()
+                Block::Torch { attached, lit } => format!(
+                    "b.block({}, {}, {}, \"torch\", attached=\"{}\", lit={})",
+                    pos.x, pos.y, pos.z, attached.as_str(), py_bool(*lit)
                 ),
-                Block::Repeater { facing, delay, .. } => format!(
-                    "b.block({}, {}, {}, \"repeater\", facing=\"{}\", delay={})",
-                    pos.x, pos.y, pos.z, facing.as_str(), delay
+                Block::Repeater { facing, delay, powered, locked } => format!(
+                    "b.block({}, {}, {}, \"repeater\", facing=\"{}\", delay={}, powered={}, locked={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), delay, py_bool(*powered), py_bool(*locked)
                 ),
-                Block::Comparator { facing, mode, .. } => format!(
-                    "b.block({}, {}, {}, \"comparator\", facing=\"{}\", mode=\"{}\")",
-                    pos.x, pos.y, pos.z, facing.as_str(), mode.as_str()
+                Block::Comparator { facing, mode, output } => format!(
+                    "b.block({}, {}, {}, \"comparator\", facing=\"{}\", mode=\"{}\", output={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), mode.as_str(), output
                 ),
-                Block::Observer { facing, .. } => format!(
-                    "b.block({}, {}, {}, \"observer\", facing=\"{}\")",
-                    pos.x, pos.y, pos.z, facing.as_str()
+                Block::Observer { facing, powered } => format!(
+                    "b.block({}, {}, {}, \"observer\", facing=\"{}\", powered={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), py_bool(*powered)
                 ),
-                Block::Piston { facing, sticky, .. } => format!(
-                    "b.block({}, {}, {}, \"{}\", facing=\"{}\")",
-                    pos.x, pos.y, pos.z, if *sticky { "sticky_piston" } else { "piston" }, facing.as_str()
+                Block::Piston { facing, sticky, extended } => format!(
+                    "b.block({}, {}, {}, \"{}\", facing=\"{}\", extended={})",
+                    pos.x, pos.y, pos.z, if *sticky { "sticky_piston" } else { "piston" }, facing.as_str(), py_bool(*extended)
                 ),
-                Block::Hopper { facing, locked, .. } => format!(
-                    "b.block({}, {}, {}, \"hopper\", facing=\"{}\", locked={})",
-                    pos.x, pos.y, pos.z, facing.as_str(), if *locked { "True" } else { "False" }
+                Block::PistonHead { facing, sticky } => format!(
+                    "b.block({}, {}, {}, \"piston_head\", facing=\"{}\", sticky={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), py_bool(*sticky)
                 ),
-                Block::Dropper { facing, .. } => format!(
-                    "b.block({}, {}, {}, \"dropper\", facing=\"{}\")",
-                    pos.x, pos.y, pos.z, facing.as_str()
+                Block::Hopper { facing, items, cooldown, locked } => format!(
+                    "b.block({}, {}, {}, \"hopper\", facing=\"{}\", items={}, cooldown={}, locked={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), items, cooldown, py_bool(*locked)
                 ),
-                Block::Dispenser { facing, .. } => format!(
-                    "b.block({}, {}, {}, \"dispenser\", facing=\"{}\")",
-                    pos.x, pos.y, pos.z, facing.as_str()
+                Block::Dropper { facing, items, triggered } => format!(
+                    "b.block({}, {}, {}, \"dropper\", facing=\"{}\", items={}, triggered={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), items, py_bool(*triggered)
                 ),
-                Block::Container { kind, signal, .. } => format!(
-                    "b.block({}, {}, {}, \"container\", kind=\"{}\", signal={})",
-                    pos.x, pos.y, pos.z, kind.as_str(), signal
+                Block::Dispenser { facing, payload, items, triggered } => format!(
+                    "b.block({}, {}, {}, \"dispenser\", facing=\"{}\", payload=\"{}\", items={}, triggered={})",
+                    pos.x, pos.y, pos.z, facing.as_str(), payload.as_str(), items, py_bool(*triggered)
                 ),
-                Block::Lamp { .. } => format!("b.block({}, {}, {}, \"lamp\")", pos.x, pos.y, pos.z),
-                Block::CopperBulb { .. } => format!("b.block({}, {}, {}, \"copper_bulb\")", pos.x, pos.y, pos.z),
+                Block::Container { kind, signal, items } => format!(
+                    "b.block({}, {}, {}, \"container\", kind=\"{}\", signal={}, items={})",
+                    pos.x, pos.y, pos.z, kind.as_str(), signal, items
+                ),
+                Block::Lamp { lit } => format!(
+                    "b.block({}, {}, {}, \"lamp\", lit={})",
+                    pos.x, pos.y, pos.z, py_bool(*lit)
+                ),
+                Block::CopperBulb { lit, powered } => format!(
+                    "b.block({}, {}, {}, \"copper_bulb\", lit={}, powered={})",
+                    pos.x, pos.y, pos.z, py_bool(*lit), py_bool(*powered)
+                ),
+                Block::NoteBlock { powered, note } => format!(
+                    "b.block({}, {}, {}, \"note_block\", note={}, powered={})",
+                    pos.x, pos.y, pos.z, note, py_bool(*powered)
+                ),
+                Block::Rail { kind, axis, powered } => format!(
+                    "b.block({}, {}, {}, \"rail\", kind=\"{}\", axis=\"{}\", powered={})",
+                    pos.x, pos.y, pos.z, kind.as_str(), axis.as_str(), py_bool(*powered)
+                ),
+                Block::Trapdoor { open } => format!(
+                    "b.block({}, {}, {}, \"trapdoor\", open={})",
+                    pos.x, pos.y, pos.z, py_bool(*open)
+                ),
+                Block::Door { iron, open } => format!(
+                    "b.block({}, {}, {}, \"door\", iron={}, open={})",
+                    pos.x, pos.y, pos.z, py_bool(*iron), py_bool(*open)
+                ),
+                Block::FenceGate { open } => format!(
+                    "b.block({}, {}, {}, \"fence_gate\", open={})",
+                    pos.x, pos.y, pos.z, py_bool(*open)
+                ),
+                Block::Fluid { kind, level } => format!(
+                    "b.block({}, {}, {}, \"{}\", level={})",
+                    pos.x, pos.y, pos.z, kind.as_str(), level
+                ),
+                Block::BubbleColumn { upward } => format!(
+                    "b.block({}, {}, {}, \"bubble_column\", upward={})",
+                    pos.x, pos.y, pos.z, py_bool(*upward)
+                ),
+                Block::PressurePlate { kind, power } => format!(
+                    "b.block({}, {}, {}, \"{}\", power={})",
+                    pos.x, pos.y, pos.z, kind.as_str(), power
+                ),
+                Block::Tripwire { triggered } => format!(
+                    "b.block({}, {}, {}, \"tripwire\", triggered={})",
+                    pos.x, pos.y, pos.z, py_bool(*triggered)
+                ),
+                Block::SculkSensor { calibrated, facing, power, cooldown } => format!(
+                    "b.block({}, {}, {}, \"{}\", calibrated={}, facing=\"{}\", power={}, cooldown={})",
+                    pos.x, pos.y, pos.z, if *calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }, py_bool(*calibrated), facing.as_str(), power, cooldown
+                ),
+                Block::DaylightDetector { inverted, power } => format!(
+                    "b.block({}, {}, {}, \"daylight_detector\", inverted={}, power={})",
+                    pos.x, pos.y, pos.z, py_bool(*inverted), power
+                ),
                 Block::Custom { id, props, .. } => {
                     let p_str = props
                         .iter()
-                        .map(|(k, v)| format!("\"{}\": \"{}\"", k, v))
+                        .map(|(k, v)| format!("\"{}\": \"{}\"", py_escape(k), py_escape(v)))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("b.block({}, {}, {}, \"{}\", props={{{}}})", pos.x, pos.y, pos.z, id, p_str)
+                    format!(
+                        "b.block({}, {}, {}, \"{}\", props={{{}}})",
+                        pos.x, pos.y, pos.z, py_escape(id), p_str
+                    )
                 }
                 _ => format!("b.block({}, {}, {}, \"{}\")", pos.x, pos.y, pos.z, blk.kind_name()),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    // Preserve sparse typed Inventories (Chests, Hoppers, Furnaces, Crafters, Shulkers, Shelves, Dispensers)
+    if !c.inventories.is_empty() {
+        out.push_str("\n# Typed inventories\n");
+        for (pos, inv) in &c.inventories {
+            let slots_str = inv
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, opt)| {
+                    opt.as_ref().map(|st| {
+                        format!(
+                            "{{\"slot\": {}, \"item\": \"{}\", \"count\": {}, \"max_stack\": {}}}",
+                            idx,
+                            py_escape(&st.item),
+                            st.count,
+                            st.max_stack
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "b.set_inventory({}, {}, {}, [{}], size={}, locked_slots={}, is_shulker={})\n",
+                pos.x,
+                pos.y,
+                pos.z,
+                slots_str,
+                inv.slots.len(),
+                inv.locked_slots,
+                py_bool(inv.is_shulker)
+            ));
+        }
+    }
+
+    // Preserve Entities (Mobs, Minecarts, Items, Boats, Projectiles, Armor Stands, Primed TNT)
+    if !c.entities.is_empty() {
+        out.push_str("\n# Entities\n");
+        for ent in &c.entities {
+            let pos_s = format!("({:.3}, {:.3}, {:.3})", ent.pos[0], ent.pos[1], ent.pos[2]);
+            let vel_s = format!("({:.3}, {:.3}, {:.3})", ent.vel[0], ent.vel[1], ent.vel[2]);
+            let line = match &ent.kind {
+                EntityKind::FallingBlock { kind } => format!(
+                    "b.add_entity(\"falling_block\", {}, vel={}, block=\"{}\")",
+                    pos_s, vel_s, py_escape(&kind.as_str())
+                ),
+                EntityKind::PrimedTnt { fuse } => format!(
+                    "b.add_entity(\"primed_tnt\", {}, vel={}, fuse={})",
+                    pos_s, vel_s, fuse
+                ),
+                EntityKind::Item { name, count } => format!(
+                    "b.add_entity(\"item\", {}, vel={}, item=\"{}\", count={})",
+                    pos_s, vel_s, py_escape(name), count
+                ),
+                EntityKind::Arrow { stuck } => format!(
+                    "b.add_entity(\"arrow\", {}, vel={}, stuck={})",
+                    pos_s, vel_s, py_bool(*stuck)
+                ),
+                EntityKind::Projectile { kind, stuck } => format!(
+                    "b.add_entity(\"{}\", {}, vel={}, stuck={})",
+                    kind.as_str(), pos_s, vel_s, py_bool(*stuck)
+                ),
+                EntityKind::Minecart { axis, variant, fuse, .. } => {
+                    let mut extra = format!("axis=\"{}\"", axis.as_str());
+                    if let Some(f) = fuse {
+                        extra.push_str(&format!(", fuse={}", f));
+                    }
+                    format!(
+                        "b.add_entity(\"{}\", {}, vel={}, {})",
+                        variant.as_str(), pos_s, vel_s, extra
+                    )
+                }
+                EntityKind::Mob {
+                    mob_type,
+                    health,
+                    max_health,
+                    sheared,
+                    baby,
+                    ..
+                } => format!(
+                    "b.mob(\"{}\", {}, vel={}, health={:.1}, max_health={:.1}, sheared={}, baby={})",
+                    mob_type.as_str(), pos_s, vel_s, health, max_health, py_bool(*sheared), py_bool(*baby)
+                ),
+                EntityKind::Boat { wood, .. } => format!(
+                    "b.boat({}, wood=\"{}\")",
+                    pos_s, py_escape(wood)
+                ),
+                EntityKind::ItemFrame { facing, has_item, rotation, glow } => format!(
+                    "b.add_entity(\"item_frame\", {}, facing=\"{}\", has_item={}, rotation={}, glow={})",
+                    pos_s, facing.as_str(), py_bool(*has_item), rotation, py_bool(*glow)
+                ),
+                EntityKind::ArmorStand => format!("b.armor_stand({})", pos_s),
+                EntityKind::XpOrb { value } => format!(
+                    "b.add_entity(\"xp_orb\", {}, vel={}, value={})",
+                    pos_s, vel_s, value
+                ),
             };
             out.push_str(&line);
             out.push('\n');
@@ -1790,13 +2201,13 @@ fn emit_dsl(c: &Circuit) -> String {
         for p in &c.inputs {
             out.push_str(&format!(
                 "b.input_port(\"{}\", {}, {}, {}, kind=\"{}\")\n",
-                p.name, p.pos.x, p.pos.y, p.pos.z, p.kind.as_str()
+                py_escape(&p.name), p.pos.x, p.pos.y, p.pos.z, p.kind.as_str()
             ));
         }
         for p in &c.outputs {
             out.push_str(&format!(
                 "b.output_port(\"{}\", {}, {}, {}, kind=\"{}\")\n",
-                p.name, p.pos.x, p.pos.y, p.pos.z, p.kind.as_str()
+                py_escape(&p.name), p.pos.x, p.pos.y, p.pos.z, p.kind.as_str()
             ));
         }
     }
@@ -1814,6 +2225,7 @@ pub fn decompile_circuit(circuit: &Circuit, version: MinecraftVersion) -> Decomp
 
     let storage_notes = analyze_storage_notes(&eff);
     let piston_notes = analyze_piston_mechanics(&eff, version, settle);
+    let subtick_notes = analyze_subtick_mechanics(&eff, version, settle);
     let (model, latency_gt, period_gt) =
         analyze_behavior(&eff, version, settle, &storage_notes, &piston_notes);
     let signal_steps = extract_signal_steps(&eff, version);
@@ -1824,6 +2236,11 @@ pub fn decompile_circuit(circuit: &Circuit, version: MinecraftVersion) -> Decomp
     }
     if !matches!(model, BehaviorModel::Mechanical { .. }) {
         notes.extend(piston_notes.clone());
+    }
+    for sn in subtick_notes {
+        if !notes.contains(&sn) {
+            notes.push(sn);
+        }
     }
     if eff.blocks.values().any(|b| matches!(b, Block::Tnt)) {
         notes.push("Contains TNT blocks (projectile/explosion physics enabled).".into());

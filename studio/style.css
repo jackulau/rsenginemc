@@ -101,6 +101,8 @@ html, body {
 .app-shell.panel-collapsed { grid-template-columns: minmax(0, 1fr); }
 .app-shell.panel-hidden .sidebar,
 .app-shell.panel-collapsed .sidebar { display: none; }
+.app-shell.wave-open { --dock-h: 252px; }
+.app-shell.wave-open .dock { grid-template-rows: 39px 26px 140px minmax(0, 1fr); }
 
 /* ---------- Controls ---------- */
 button {
@@ -403,6 +405,44 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
 
 .dock-ruler { border-top: 1px solid var(--line); background: var(--bg); overflow: hidden; }
 #tickRuler { width: 100%; height: 100%; display: block; cursor: ew-resize; touch-action: none; }
+
+.dock-waveform {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  overflow: hidden;
+  contain: layout style paint;
+}
+.wave-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  height: 24px;
+  padding: 0 8px 0 10px;
+  background: var(--chrome);
+  border-bottom: 1px solid var(--line);
+}
+.wave-actions { display: flex; align-items: center; gap: 4px; }
+.wave-actions button.sm { height: 18px; padding: 0 7px; font-size: 10px; }
+.wave-actions button[aria-pressed="true"],
+#btnPinWave[aria-pressed="true"] {
+  background: rgba(124, 196, 250, 0.14);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+#waveCanvas {
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  display: block;
+  cursor: ew-resize;
+  touch-action: none;
+}
 
 .dock-events {
   display: flex; min-width: 0; border-top: 1px solid var(--line);
@@ -904,7 +944,8 @@ kbd {
   .slot .key { display: none; }
 }
 @container dock (max-width: 760px) {
-  #btnClearCausal .lbl { display: none; }
+  #btnClearCausal .lbl,
+  #btnWaveform .lbl { display: none; }
   .events-summary { width: 104px; }
 }
 @container dock (max-width: 560px) {
@@ -950,6 +991,7 @@ kbd {
 
 @media (max-width: 560px) {
   :root { --topbar-h: 46px; --dock-h: 106px; }
+  .app-shell.wave-open { --dock-h: 242px; }
   .topbar button, .topbar select { min-height: 34px; }
   .topbar button.icon-only { width: 34px; }
   .topbar .segmented button { height: 30px; padding: 0 7px; }
@@ -1012,6 +1054,41 @@ kbd {
   .hotbar-more { width: 42px; min-height: 42px; }
   .hud-btn, .port { min-height: 34px; }
   .menu button { height: 38px; }
+}
+
+/* Mobile 360px-520px hotbar fit: keep all 9 slots & More button cleanly separated with zero overlap */
+@media (max-width: 520px) {
+  .hotbar {
+    left: 6px;
+    right: 6px;
+    bottom: 8px;
+    gap: 4px;
+    align-items: center;
+    overflow: hidden;
+  }
+  .hotbar-slots {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    justify-content: flex-start;
+  }
+  .hotbar-slots::-webkit-scrollbar { display: none; }
+  .slot {
+    flex: none;
+    width: clamp(30px, calc((100vw - 68px) / 9), 36px);
+    height: clamp(30px, calc((100vw - 68px) / 9), 36px);
+  }
+  .slot img { width: 22px; height: 22px; }
+  .slot .key { display: none; }
+  .hotbar-more {
+    position: static;
+    flex: none;
+    width: 34px;
+    height: clamp(30px, calc((100vw - 68px) / 9), 36px);
+    min-height: 30px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

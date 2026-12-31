@@ -639,6 +639,83 @@ async function main() {
   eng.call('timeline_close', { timeline_id: seedTl.timeline_id });
   console.log('[PASS] Suite 14: Double Piston Extender, 3-Stage 0-GT Instant Wire, Piston Feed Tape, world_seed RNG & Mid-Subtick Seek verified in WASM!');
 
+  // 15. Wave 3B: Push+Pull Java Coral-Rail TNT Duper, Lossless Decompile DSL + Sub-Tick Notes,
+  // 2x2 Giant Trees + Natural Leaf Decay, Narrow Aligner Hitbox, Latched Activator Rail & Zero-Overflow Bitmask Wheel!
+  const duper = eng.call('get_template', { name: 'java_tnt_duper' });
+  const duperPush = eng.call('simulate', {
+    circuit: duper,
+    version: 'java_1_21_4',
+    ticks: 10,
+    schedule: [{ gt: 0, port: 'PULSE', value: 1 }],
+  });
+  const pushTnt = (duperPush.entities || []).filter((e) => e.type === 'primed_tnt').length;
+  assert.ok(pushTnt >= 1, `java_tnt_duper push must dupe >=1 primed TNT in WASM, got ${pushTnt} (entities=${JSON.stringify(duperPush.entities)})`);
+  const duperPushPull = eng.call('simulate', {
+    circuit: duper,
+    version: 'java_1_21_4',
+    ticks: 24,
+    schedule: [
+      { gt: 0, port: 'PULSE', value: 1 },
+      { gt: 12, port: 'PULSE', value: 0 },
+    ],
+  });
+  const pullTnt = (duperPushPull.entities || []).filter((e) => e.type === 'primed_tnt').length;
+  assert.ok(pullTnt >= 2, `java_tnt_duper push+pull must dupe >=2 primed TNT in WASM, got ${pullTnt}`);
+
+  // Lossless Build-to-Code DSL + Sub-Tick / 0-Tick Timing Notes
+  const ztDec = eng.call('decompile_circuit', { circuit: zt, version: 'java_1_21_4' });
+  assert.ok(ztDec.code.dsl.includes('b.version = "java_1_21_4"'), 'decompile_circuit must emit lossless b.version');
+  assert.ok(ztDec.code.pseudocode.includes('0-tick') || ztDec.code.pseudocode.includes('rail'), 'decompile_circuit must annotate 0-tick / rail update order');
+
+  // 2x2 Giant Spruce + 1x1 Dark Oak rejection + natural leaf decay in WASM
+  const giantTree = {
+    name: 'wasm_giant_tree_and_leaf',
+    blocks: [
+      { pos: [0, 0, 0], type: 'dirt' }, { pos: [1, 0, 0], type: 'dirt' },
+      { pos: [0, 0, 1], type: 'dirt' }, { pos: [1, 0, 1], type: 'dirt' },
+      { pos: [0, 1, 0], type: 'spruce_sapling' }, { pos: [1, 1, 0], type: 'spruce_sapling' },
+      { pos: [0, 1, 1], type: 'spruce_sapling' }, { pos: [1, 1, 1], type: 'spruce_sapling' },
+      { pos: [5, 0, 0], type: 'dirt' },
+      { pos: [5, 1, 0], type: 'dark_oak_sapling' },
+      { pos: [8, 2, 0], type: 'oak_leaves', props: { persistent: 'false', distance: '7' } },
+    ],
+    inputs: [],
+    outputs: [],
+    environment: { random_tick_speed: 4096 },
+  };
+  const treeTl = eng.call('timeline_open', { circuit: giantTree, version: 'java_1_21_4', world_seed: 2026 });
+  const treeStep = eng.call('timeline_step', { timeline_id: treeTl.timeline_id, ticks: 40 });
+  const treeBlocks = treeStep.blocks || treeStep.state?.blocks || [];
+  const logs = treeBlocks.filter((b) => b.type === 'spruce_log').length;
+  assert.ok(logs >= 40, `2x2 giant spruce must grow >=40 logs in WASM, got ${logs}`);
+  const soloDarkOak = treeBlocks.find((b) => b.pos[0] === 5 && b.pos[1] === 1 && b.pos[2] === 0);
+  assert.equal(soloDarkOak?.type, 'dark_oak_sapling', '1x1 dark oak sapling must NOT grow into a tree');
+  const decayedLeaf = treeBlocks.find((b) => b.pos[0] === 8 && b.pos[1] === 2 && b.pos[2] === 0);
+  assert.equal(decayedLeaf, undefined, 'Non-persistent distance=7 oak_leaves must naturally decay in WASM');
+  eng.call('timeline_close', { timeline_id: treeTl.timeline_id });
+
+  // Zero-overflow bitmask wheel: 12 parallel repeaters firing at the same tick!
+  const wideFanout = {
+    name: 'wasm_wide_fanout_12',
+    blocks: [
+      { pos: [0, 1, 0], type: 'lever', facing: 'north', powered: false },
+      { pos: [0, 0, 0], type: 'stone' },
+    ],
+    inputs: [{ name: 'IN', pos: [0, 1, 0] }],
+    outputs: [{ name: 'OUT', pos: [3, 1, 11] }],
+  };
+  for (let z = 0; z < 12; z++) {
+    wideFanout.blocks.push({ pos: [1, 0, z], type: 'stone' });
+    wideFanout.blocks.push({ pos: [1, 1, z], type: 'redstone_wire' });
+    wideFanout.blocks.push({ pos: [2, 0, z], type: 'stone' });
+    wideFanout.blocks.push({ pos: [2, 1, z], type: 'repeater', facing: 'east', delay: 1 });
+    wideFanout.blocks.push({ pos: [3, 0, z], type: 'stone' });
+    wideFanout.blocks.push({ pos: [3, 1, z], type: 'redstone_lamp' });
+  }
+  const fanoutVerify = eng.call('verify_truth_table', { circuit: wideFanout, version: 'java_1_21_4', spec: 'OUT = IN', settle_ticks: 10 });
+  assert.equal(fanoutVerify.verified, true, `12-repeater simultaneous fanout must pass zero-overflow wheel: ${JSON.stringify(fanoutVerify)}`);
+  console.log('[PASS] Suite 15: Push+Pull Java TNT Duper, Lossless Decompile DSL, 2x2 Giant Trees + Leaf Decay & Zero-Overflow Bitmask Wheel verified in WASM!');
+
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

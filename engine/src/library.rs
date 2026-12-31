@@ -2325,16 +2325,16 @@ pub fn build_java_tnt_duper() -> Circuit {
     c.set(Pos::new(2, 5, 2), Block::Slime);
     c.set(Pos::new(3, 5, 2), Block::Slime);
     c.set(Pos::new(3, 4, 2), Block::Slime);
-    c.set(Pos::new(2, 6, 2), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+    c.set(Pos::new(3, 6, 2), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
     let mut fan_p = BTreeMap::new();
     fan_p.insert("facing".into(), "west".into());
     fan_p.insert("waterlogged".into(), "false".into());
     c.set(Pos::new(2, 4, 2), Block::custom("dead_tube_coral_wall_fan", fan_p));
     c.set(Pos::new(2, 4, 1), Block::Tnt);
     c.set(Pos::new(3, 4, 1), Block::Slime);
-    c.entities.push(Entity::new_minecart(1, [2.5, 6.0625, 2.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
+    c.entities.push(Entity::new_minecart(1, [3.5, 6.0625, 2.5], [0.0, 0.0, 0.0], RailAxis::EastWest, MinecartKind::Normal));
     c.add_input("PULSE", Pos::new(0, 5, 2), PortKind::Digital);
-    c.add_output("RAIL_DET", Pos::new(2, 6, 2), PortKind::Digital);
+    c.add_output("RAIL_DET", Pos::new(3, 6, 2), PortKind::Digital);
     c
 }
 

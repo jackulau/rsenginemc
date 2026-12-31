@@ -1415,8 +1415,29 @@ impl Block {
 
     /// Exact 3D local collision AABB `([x0, y0, z0], [x1, y1, z1])` inside `[0, 1]^3`.
     /// Captures Mojang `0.875` Honey/Chest/Cactus item alignment (`0.0625..0.9375`), `0.875` SoulSand,
-    /// and exact `0.8125..1.0` ceiling trapdoor Creeper filtering!
+    /// `0.8125..1.0` ceiling trapdoors, `3/16` open trapdoor aligner walls, Glass Panes, Iron Bars,
+    /// Chains, Sea Pickles (1-4), and 1.5-block tall Fences & Walls!
     pub fn collision_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
+        // Open trapdoors intentionally have `is_collidable() == false` so falling sand drops through
+        // and undead mobs aren't shaded, yet their 3/16 (0.1875) hinge wall still aligns sliding items!
+        let open_trapdoor_wall = |facing: Option<&str>| -> ([f64; 3], [f64; 3]) {
+            match facing {
+                Some("south") => ([0.0, 0.0, 0.0], [1.0, 1.0, 0.1875]),
+                Some("east") => ([0.0, 0.0, 0.0], [0.1875, 1.0, 1.0]),
+                Some("west") => ([0.8125, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                _ => ([0.0, 0.0, 0.8125], [1.0, 1.0, 1.0]),
+            }
+        };
+        match self {
+            Block::Trapdoor { open: true } => return Some(open_trapdoor_wall(None)),
+            Block::Custom { id, props, .. }
+                if id.ends_with("_trapdoor")
+                    && props.get("open").map(String::as_str) == Some("true") =>
+            {
+                return Some(open_trapdoor_wall(props.get("facing").map(String::as_str)));
+            }
+            _ => {}
+        }
         if !self.is_collidable() {
             return None;
         }
@@ -1432,18 +1453,115 @@ impl Block {
             Block::Custom { id, .. } if matches!(id.as_str(), "honey_block" | "cactus") => {
                 Some(([0.0625, 0.0, 0.0625], [0.9375, 0.9375, 0.9375]))
             }
-            Block::Custom { id, .. }
+            Block::Custom { id, props, .. }
                 if matches!(id.as_str(), "chest" | "trapped_chest" | "ender_chest") =>
             {
-                Some(([0.0625, 0.0, 0.0625], [0.9375, 0.875, 0.9375]))
+                let (mut x0, mut x1, mut z0, mut z1) = (0.0625, 0.9375, 0.0625, 0.9375);
+                if matches!(id.as_str(), "chest" | "trapped_chest") {
+                    if let Some(ctype @ ("left" | "right")) = props.get("type").map(String::as_str) {
+                        let facing = props
+                            .get("facing")
+                            .and_then(|s| Dir::from_str(s))
+                            .unwrap_or(Dir::North);
+                        let seam = if ctype == "left" {
+                            facing.rotate_cw()
+                        } else {
+                            facing.rotate_ccw()
+                        };
+                        match seam {
+                            Dir::North => z0 = 0.0,
+                            Dir::South => z1 = 1.0,
+                            Dir::West => x0 = 0.0,
+                            Dir::East => x1 = 1.0,
+                            _ => {}
+                        }
+                    }
+                }
+                Some(([x0, 0.0, z0], [x1, 0.875, z1]))
             }
             Block::Custom { id, .. } if id == "soul_sand" => {
                 Some(([0.0, 0.0, 0.0], [1.0, 0.875, 1.0]))
+            }
+            Block::Custom { id, props, .. }
+                if id == "glass_pane" || id.ends_with("_glass_pane") || id == "iron_bars" =>
+            {
+                let (mut x0, mut x1, mut z0, mut z1) = (0.4375, 0.5625, 0.4375, 0.5625);
+                if props.get("north").map(String::as_str) == Some("true") { z0 = 0.0; }
+                if props.get("south").map(String::as_str) == Some("true") { z1 = 1.0; }
+                if props.get("west").map(String::as_str) == Some("true") { x0 = 0.0; }
+                if props.get("east").map(String::as_str) == Some("true") { x1 = 1.0; }
+                Some(([x0, 0.0, z0], [x1, 1.0, z1]))
+            }
+            Block::Custom { id, props, .. } if id == "chain" => {
+                match props.get("axis").map(String::as_str) {
+                    Some("x") => Some(([0.0, 0.40625, 0.40625], [1.0, 0.59375, 0.59375])),
+                    Some("z") => Some(([0.40625, 0.40625, 0.0], [0.59375, 0.59375, 1.0])),
+                    _ => Some(([0.40625, 0.0, 0.40625], [0.59375, 1.0, 0.59375])),
+                }
+            }
+            Block::Custom { id, props, .. } if id == "sea_pickle" => {
+                let n = props
+                    .get("pickles")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(1);
+                match n {
+                    1 => Some(([0.375, 0.0, 0.375], [0.625, 0.375, 0.625])),
+                    2 => Some(([0.1875, 0.0, 0.1875], [0.8125, 0.375, 0.8125])),
+                    3 => Some(([0.125, 0.0, 0.125], [0.875, 0.375, 0.875])),
+                    _ => Some(([0.125, 0.0, 0.125], [0.875, 0.4375, 0.875])),
+                }
+            }
+            Block::Custom { id, props, .. } if id.ends_with("_fence") => {
+                let (mut x0, mut x1, mut z0, mut z1) = (0.375, 0.625, 0.375, 0.625);
+                if props.get("north").map(String::as_str) == Some("true") { z0 = 0.0; }
+                if props.get("south").map(String::as_str) == Some("true") { z1 = 1.0; }
+                if props.get("west").map(String::as_str) == Some("true") { x0 = 0.0; }
+                if props.get("east").map(String::as_str) == Some("true") { x1 = 1.0; }
+                Some(([x0, 0.0, z0], [x1, 1.5, z1]))
+            }
+            Block::Custom { id, props, .. } if id.ends_with("_wall") => {
+                let has_post = props.get("up").map(String::as_str) != Some("false");
+                let (mut x0, mut x1, mut z0, mut z1) = if has_post {
+                    (0.25, 0.75, 0.25, 0.75)
+                } else {
+                    (0.3125, 0.6875, 0.3125, 0.6875)
+                };
+                if props.get("north").map(String::as_str).is_some_and(|v| v != "none") { z0 = 0.0; }
+                if props.get("south").map(String::as_str).is_some_and(|v| v != "none") { z1 = 1.0; }
+                if props.get("west").map(String::as_str).is_some_and(|v| v != "none") { x0 = 0.0; }
+                if props.get("east").map(String::as_str).is_some_and(|v| v != "none") { x1 = 1.0; }
+                Some(([x0, 0.0, z0], [x1, 1.5, z1]))
             }
             _ => self
                 .collision_y_range()
                 .map(|(y0, y1)| ([0.0, y0, 0.0], [1.0, y1, 1.0])),
         }
+    }
+
+    /// World-context collision AABB expanding seamless Double Chest joins (`Chest` / `CopperChest` / `Custom("chest"|"trapped_chest")`).
+    #[inline]
+    pub fn collision_aabb_in(
+        &self,
+        blocks: &BTreeMap<Pos, Block>,
+        pos: Pos,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let (mut bmin, mut bmax) = self.collision_aabb()?;
+        let is_chest = matches!(
+            self,
+            Block::Container {
+                kind: ContainerKind::Chest | ContainerKind::CopperChest,
+                ..
+            }
+        ) || matches!(self, Block::Custom { id, .. } if matches!(id.as_str(), "chest" | "trapped_chest"));
+        if is_chest {
+            if let Some(partner) = crate::mechanics::double_chest_partner(blocks, pos) {
+                if partner.x > pos.x { bmax[0] = 1.0; }
+                if partner.x < pos.x { bmin[0] = 0.0; }
+                if partner.z > pos.z { bmax[2] = 1.0; }
+                if partner.z < pos.z { bmin[2] = 0.0; }
+            }
+        }
+        Some((bmin, bmax))
     }
 
     pub fn is_wool(&self) -> bool {
@@ -1880,6 +1998,22 @@ impl Block {
             },
             _ => None,
         }
+    }
+
+    /// True if this block is a natural (non-persistent) leaf block at `distance >= 7` eligible for random-tick decay.
+    #[inline]
+    pub fn is_decaying_leaf(&self) -> bool {
+        matches!(
+            self,
+            Block::Custom { id, props, .. }
+                if id.ends_with("_leaves")
+                    && props.get("persistent").map(String::as_str) != Some("true")
+                    && props
+                        .get("distance")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(7)
+                        >= 7
+        )
     }
 
     /// True if this block is a vertical-column plant that breaks upward when a lower segment breaks.
@@ -2931,6 +3065,8 @@ pub struct EntityMeta {
     pub charged: bool,
     /// Preserved Shulker Box inventory on dropped `shulker_box` item entities!
     pub shulker_contents: Option<crate::storage::Inventory>,
+    /// Latched HopperMinecart activator-rail lock (`true` after crossing powered Activator Rail until unpowered Activator Rail).
+    pub hopper_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

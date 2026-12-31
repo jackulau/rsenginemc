@@ -34,7 +34,12 @@ from .mc_server import (
     stop_window_recording,
     wait_for_headed_client,
 )
-from .visualizer import render_html_viewer
+from .visualizer import (
+    format_waveform_ascii,
+    render_html_viewer,
+    render_isometric_svg,
+    render_waveform_svg,
+)
 
 __all__ = [
     "RedstoneEngine",
@@ -54,6 +59,9 @@ __all__ = [
     "from_minecraft_blockstate",
     "to_minecraft_blockstate",
     "render_html_viewer",
+    "render_isometric_svg",
+    "render_waveform_svg",
+    "format_waveform_ascii",
     "HeadedVerificationRequiredError",
     "MinecraftServer",
     "MineflayerBot",

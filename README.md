@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>A 12-era Minecraft redstone, world-logic, entity &amp; combat-mechanics simulator: zero-dependency Rust + WebAssembly IDE,<br />
-  all 1,090 Minecraft blocks (Beta 1.7.3 → Java 26.1 Copper Age + Bedrock 1.21), 33 living mobs, 63 verified templates, official Minecraft 1.21.4 textures, light/spawning BFS, Code-Mode MCP, Compiled JIT (514M native / 52M–238M WASM TPS), Build-to-Code decompiler, formal verifier, and hill-climber.</strong>
+  all 1,090 Minecraft blocks (Beta 1.7.3 → Java 26.1 Copper Age + Bedrock 1.21), 33 living mobs, 63 verified templates, official Minecraft 1.21.4 textures, light/spawning BFS, 3D sub-tick &amp; QC/BUD overlay, docked waveform analyzer, Code-Mode MCP + SVG visual snapshots, Compiled JIT (525M native / 65M–238M WASM TPS), lossless Build-to-Code decompiler, formal verifier, and hill-climber.</strong>
 </p>
 
 <p align="center">
@@ -10,8 +10,8 @@
   <a href="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/Core-Rust%20%2B%20WASM%20(Zero%20Deps)-orange" alt="Rust and WebAssembly core, zero dependencies" /></a>
   <a href="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml"><img src="https://github.com/jackulau/rsenginemc/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <a href="#rsenginemc-studio"><img src="https://img.shields.io/badge/Versions-12%20Eras%20(Beta%201.7.3%E2%80%9326.1)-brightgreen" alt="12 Minecraft versions from Beta 1.7.3 to Java 26.1 plus Bedrock 1.21" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-514M%20Native%20%7C%20238M%20WASM%20TPS-blueviolet" alt="Compiled JIT throughput" /></a>
-  <a href="#mcp-server-for-ai-agents"><img src="https://img.shields.io/badge/MCP%20Server-Code%20Mode%20%2B%2030%20Legacy%20Tools-blue" alt="Code-Mode MCP server for AI agents" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/Compiled%20JIT-525M%20Native%20%7C%20238M%20WASM%20TPS-blueviolet" alt="Compiled JIT throughput" /></a>
+  <a href="#mcp-server-for-ai-agents"><img src="https://img.shields.io/badge/MCP%20Server-Code%20Mode%20%2B%2032%20Legacy%20Tools-blue" alt="Code-Mode MCP server for AI agents" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
 </p>
 
@@ -41,7 +41,7 @@
 
 ## RSEngineMC Studio
 
-Open the interactive 3D browser IDE directly at **[jackulau.github.io/rsenginemc](https://jackulau.github.io/rsenginemc/)** (no install required — edit, simulate, step live sub-tick Phases 0–5 with `+Sub` / `Shift+Right` and watch live gliding B36 `moving_piston` blocks, control deterministic `world_seed` RNG, inspect 3D light/mob-spawning overlays, toggle Carpet Mod `movableBlockEntities`, run Web Worker test suites, browse all 63 templates with `Ctrl+K`, run 1-click Live WebAssembly Benchmarks, toggle Dark/Light UI, and drop/paste `.litematic` / `.schem` / `.mcfunction` / `.zip` resource packs right in Chrome, Firefox, or Safari powered 100% client-side by the zero-dependency [`studio/rsforge.wasm`](studio/rsforge.wasm) core), or launch locally with **`python cli.py studio`** for auto-detected Mojang textures and the Headed Minecraft bridge.
+Open the interactive 3D browser IDE directly at **[jackulau.github.io/rsenginemc](https://jackulau.github.io/rsenginemc/)** (no install required — edit, simulate, step live sub-tick Phases 0–5 with `+Sub` / `Shift+Right` and watch live gliding B36 `moving_piston` blocks, toggle the **3D numbered sub-tick update-order & dashed-cyan QC/BUD overlay (`O`)**, open the **docked Logic-Analyzer Waveform Drawer (`G`)**, control deterministic `world_seed` RNG & run 1-click **8-seed sweeps**, inspect 3D light/mob-spawning overlays, toggle Carpet Mod `movableBlockEntities`, run Web Worker test suites, browse all 63 templates with `Ctrl+K`, run 1-click Live WebAssembly Benchmarks, toggle Dark/Light UI, and drop/paste `.litematic` / `.schem` / `.mcfunction` / `.zip` resource packs right in Chrome, Firefox, or Safari powered 100% client-side by the zero-dependency [`studio/rsforge.wasm`](studio/rsforge.wasm) core), or launch locally with **`python cli.py studio`** for auto-detected Mojang textures and the Headed Minecraft bridge.
 
 <table>
   <tr>
@@ -81,10 +81,10 @@ Open the interactive 3D browser IDE directly at **[jackulau.github.io/rsenginemc
 | **All 1,090 Minecraft Blocks & Official Textures** | Universal lossless support for every Minecraft block through Java 26.1 (including Copper Chests, 3-bit Shelves, Bubble Columns, Beehives, Chiseled Bookshelves, Decorated Pots, Pointed Dripstone, Powder Snow, Wither Roses, and 1.13+ Waterlogging) with authentic 3D shapes (3D Pointed Dripstone, Scaffolding, Walls, Rails, Amethyst Clusters, Candles, Lanterns, End/Lightning Rods, Cakes, Flower Pots). Auto-loads real official Minecraft 1.21.4 block, item, and entity textures out of the box (local client jar via `cli.py studio`, live CORS CDN in static browser/mobile mode, or drag-and-drop **`.zip` / `.jar` Resource Packs**) with crisp procedural fallback offline. Press **`B`** to open the Creative Block Browser. |
 | **World-Logic Light BFS, Mob Spawning & Auto Spawn-Proofing** | Real-time 16-bucket radix-BFS block/sky lighting (`time_of_day`, `weather`, `dimension`, Tinted Glass, version-accurate water opacity), Creeper-only trapdoor, Spider-carpet, Wither Rose, and Ocean Monument Guardian (95% underwater sky-access rule) spawn verification, heightmap `LC` rate math, **Random tick speed** selector (`3 / 60 / 4096`), **3D Light & Spawn Overlay** toggle in the viewport, and 1-click **Auto spawn-proof** hill-climbing. |
 | **Quick-Drop Builds, Template Gallery & Mobile UX** | Drag-and-drop or paste (`.mcfunction` / `.json`) any **`.litematic`**, **`.schem` (v2/v3)**, legacy MCEdit **`.schematic`**, Vanilla Structure **`.nbt`**, **`.mcfunction`**, or **`.json`** build (hold **`Shift`** to merge/paste beside the current world). Press **`Ctrl+K`** for the searchable **63-Template Gallery**, **`?`** for shortcuts, toggle **Dark / Light UI**, or run the **1-click Live WebAssembly Benchmark Suite**. Full zero-overflow mobile UX (`360px`–`390px` phones) with multi-touch pinch/pan protection, compact overflow menu, drawer backdrop, `+Sub` live sub-tick stepper, `+100` GT fast-forward, up to `400 tps` delta-stepped playback, and **`Watch 3D`** scenario replay. |
-| **Live Build-to-Code Decompiler** | Converts any 3D Minecraft build into **Plain English pseudocode**, **executable Python**, **JavaScript**, **synthesizable Verilog HDL**, and 3D-box-merged **CircuitBuilder Python DSL** — live in the **`Code`** tab as you build, via `python cli.py decompile`, or via MCP. Automatically classifies combinational logic (Quine-McCluskey minimized), 0..15 analog math, T-Flip-Flops, SR/D-Latches, clocks, piston doors, and storage pipelines, with clickable Signal Flow steps that focus each block in 3D. |
-| **Time-Travel, Git Branching, Live Sub-Tick Stepping & Causal Backtrace** | Bounded-memory sparse-keyframe scrubbing forward and backward with delta-stepped playback (`timeline_step_delta`), automatic Git-style timeline branching when editing the past, **true live mid-tick sub-tick stepping** (`+Sub` / `Shift+Right` / `.` pausing inside Phase 1 TileTicks, Phase 2 Piston BlockEvents, Phase 3 B36, and Phase 4 Physics), and **"Trace cause"** — click any block or event chip to illuminate 3D Bezier causal arcs back to its root cause. |
-| **Compiled Static Signal-Graph JIT** | Register-only even-tick SWAR bitmask JIT (`BitJit64` with 32-byte delay-2 ring) + `DirectFlat16` Kahn topological DAG fast-path, verified 100% bit-exact against the 3D voxel simulator at **405M–482M TPS** native (**20M–24M×** vanilla 20 TPS) and **238M TPS** in Chromium WebAssembly (active switching every 2 GT, zero idle skipping). |
-| **33 Living Mobs, Combat Tactics, Farms & Storage-Tech** | Full simulation & real-textured 3D rendering for **33 living mob types**, exact Java **Coral-Rail TNT Duping**, **2-Way Slimestone Flying Machines**, **Villager 5-Gossip Iron Golem Summoning + Water/Lava Kill Chamber**, **Nether Piglin Gold Bartering**, **0-GT Wallstone & 1-GT Leafstone/Scaffolding wires**, **Dripstone Lava/Water Cauldron & Mud→Clay**, **Basalt Generator**, **Auto Beehive Shears/Bottle Harvester**, **Froglight Farms**, **Furnace/Blast Furnace/Smoker 2× Smelters**, **Double Chests, Double Copper Chests, Lossless Shulker Boxes & Composters**, **Amethyst Sculk `floor(dist)` Resonance & 4-Warning Warden Summoning**, **Mace tactics** (Density/Breach/Wind Burst), **Wind Charges**, **24-entity cramming + Vine/Ladder/Scaffolding anti-cramming**, **Ender Pearl & Nether Portal 3×3 Chunk Loaders**, **4-Hopper Chest Boat Unloader (`36k items/hr`)**, **Carpet Mod `movableBlockEntities` (Chest/Furnace/QC Dispenser flying machines)**, **Dustless QC Tree Farm (UTF + Leaf Crusher)**, **Interleaved Slime/Honey Quarry**, **Exact 5-Wide No-Repeater 0-Tick Rail Update-Order Generator (Mojang `triggerEvent` + `TRIGGER_DROP`)**, **Flush Double Piston Extender**, **3-Stage 0-GT Instant Repeater Wire**, **4-Piston Feed Tape**, **Deterministic `world_seed` RNG & `rs.trials.sweep_seeds`**, **1.21 Auto-Crafter**, **Java 1.21.2+ Experimental BFS Wire Order**, and **63 built-in verified templates**. |
+| **Live Build-to-Code Decompiler** | Converts any 3D Minecraft build into **Plain English pseudocode** (with automatic 0-tick `TRIGGER_DROP`, 2-GT spit, same-GT Phase 2 BED cascade, rail update-order, Wallstone/Leafstone, and CopperBulb timing notes), **executable Python**, **JavaScript**, **synthesizable Verilog HDL**, and **lossless `CircuitBuilder` Python DSL** (preserving `b.version`, `b.world_time`, `b.set_environment(...)`, all block states, sparse inventories + Shulker Boxes, and entities) — live in the **`Code`** tab as you build, via `python cli.py decompile`, or via MCP. |
+| **3D Sub-Tick Order Overlay, Logic Waveform & Time-Travel** | Bounded-memory sparse-keyframe scrubbing forward and backward with delta-stepped playback (`timeline_step_delta`), automatic Git-style timeline branching when editing the past, **true live mid-tick sub-tick stepping** (`+Sub` / `Shift+Right` / `.` pausing inside Phase 1 TileTicks, Phase 2 Piston BlockEvents, Phase 3 B36, and Phase 4 Physics), **3D numbered sub-tick update-order badges (`1, 2, 3...`) & dashed-cyan Java QC/BUD arcs (`O`)**, **docked Logic-Analyzer Waveform Drawer (`G`)** synced with the tick ruler (digital, `0..15` analog, B36 transit & Phase 1–5 pips), 1-click **8-seed RNG sweep** in Trials, and **"Trace cause"** 3D Bezier causal backtrace. |
+| **Compiled Static Signal-Graph JIT** | Register-only even-tick SWAR bitmask JIT (`BitJit64` with 32-byte delay-2 ring) + `DirectBit64` (incl. `CopperBulb`) + zero-overflow 4-priority bitmask-wheel `DirectFlat16`/`DirectFlat64` Kahn topological DAG fast-path, verified 100% bit-exact against the 3D voxel simulator at **525.86M TPS** native (**26.29M×** vanilla 20 TPS) and **64.7M (Node) / 238.1M (Chromium) TPS** in WebAssembly (active switching every 2 GT, zero idle skipping). |
+| **33 Living Mobs, Combat Tactics, Farms & Storage-Tech** | Full simulation & real-textured 3D rendering for **33 living mob types**, exact Java **Push+Pull Coral-Rail TNT Duping** (riding moved rails & B36 transit), **2×2 Giant Spruce/Jungle/Dark Oak Trees & Natural Distance-7 Leaf Decay**, **Narrow Technical-MC Item-Aligner Hitboxes** (open trapdoors, seamless double chests, glass panes, iron bars, chains, sea pickles, 1.5-tall fences/walls), **Minecart Slopes, 45° Diagonal Curves & Latched Activator Rail**, **2-Way Slimestone Flying Machines**, **Villager 5-Gossip Iron Golem Summoning + Water/Lava Kill Chamber**, **Nether Piglin Gold Bartering**, **0-GT Wallstone & 1-GT Leafstone/Scaffolding wires**, **Dripstone Lava/Water Cauldron & Mud→Clay**, **Basalt Generator**, **Auto Beehive Shears/Bottle Harvester**, **Froglight Farms**, **Furnace/Blast Furnace/Smoker 2× Smelters**, **Double Chests, Double Copper Chests, Lossless Shulker Boxes & Composters**, **Amethyst Sculk `floor(dist)` Resonance & 4-Warning Warden Summoning**, **Mace tactics** (Density/Breach/Wind Burst), **Wind Charges**, **24-entity cramming + Vine/Ladder/Scaffolding anti-cramming**, **Ender Pearl & Nether Portal 3×3 Chunk Loaders**, **4-Hopper Chest Boat Unloader (`36k items/hr`)**, **Carpet Mod `movableBlockEntities` (Chest/Furnace/QC Dispenser flying machines)**, **Dustless QC Tree Farm (UTF + Leaf Crusher)**, **Interleaved Slime/Honey Quarry**, **Exact 5-Wide No-Repeater 0-Tick Rail Update-Order Generator (Mojang `triggerEvent` + `TRIGGER_DROP`)**, **Flush Double Piston Extender**, **3-Stage 0-GT Instant Repeater Wire**, **4-Piston Feed Tape**, **Deterministic `world_seed` RNG & `rs.trials.sweep_seeds`**, **1.21 Auto-Crafter**, **Java 1.21.2+ Experimental BFS Wire Order**, and **63 built-in verified templates**. |
 | **Visual-Block & Code Parallel Trials** | Author test suites with visual action/assertion blocks or JSON, run trials in parallel across CPU cores (or warm browser Web Worker pools), and **click any trial result to teleport Time-Travel straight to its exact tick**. |
 | **In-Browser Formal Verify, Compaction & Live MC** | Run Truth Table, DPLL SAT Proof, Hazard Scan, Tileability Proof, **12-Version Compatibility Diff** (with 3D yellow block outlines), **In-Browser Hill-Climbing Compaction** with `Show before` / `Show after` toggle, and 1-click **Paste / Verify in Real Headed Minecraft 1.21.4**. |
 | **X-Ray Cutaway & Camera Spline Video Editor** | Y-layer slicing, independent opacity sliders (Solid / Containers / Redstone), Signal Strength (`0–15`) labels, Catmull-Rom camera keyframes, and deterministic `.webm` cutaway video recording straight from the viewport. |
@@ -141,7 +141,7 @@ The verification reel runs through six live acts:
 **Coverage**
 
 - **Versions (12 profiles):** `java_beta_1_7`, `java_1_5`, `java_1_8`, `java_1_11`, `java_1_13`, `java_1_16`, `java_1_18`, `java_1_21`, `java_1_21_4`, `java_1_21_exp` (1.21.2+ Redstone & Minecart Experiments), `java_26_1` (Copper Age / Tiny Takeover: 3-bit Shelves, Copper Golems, Copper Chests, Copper Note Block Trumpet), and `bedrock_1_21`.
-- **Blocks & Templates:** **1,090** Minecraft blocks, 5/9/27/54-slot inventories (incl. Double Chests, Double Copper Chests, Furnaces/Blast Furnaces/Smokers, Composters, 1.21 Auto-Crafters, Shulker Boxes, Beehives, Chiseled Bookshelves, Decorated Pots, Jukeboxes, Item Frames, Shelves, Copper Chests), and **56** built-in verified templates (including 2-Way Slimestone Flying Machine, Java Coral-Rail TNT Duper, 4-Hopper Chest Boat Unloader, Villager Gossip Iron Farm, Nether Piglin Gold Bartering Farm, Portal Chunk Loader Rollercoaster, 0-GT Wallstone + 1-GT Leafstone Wires, Dripstone Lava Cauldron + Mud→Clay + Basalt Generator, and Auto Beehive + Froglight + Blast Furnace 2× Smelter).
+- **Blocks & Templates:** **1,090** Minecraft blocks, 5/9/27/54-slot inventories (incl. Double Chests, Double Copper Chests, Furnaces/Blast Furnaces/Smokers, Composters, 1.21 Auto-Crafters, Lossless Shulker Boxes, Beehives, Chiseled Bookshelves, Decorated Pots, Jukeboxes, Item Frames, Shelves, Copper Chests), and **63** built-in verified templates (including 5-Wide No-Repeater 0-Tick Update-Order Generator, Carpet MBE Flying Machine, Dustless QC Tree Farm, Interleaved Slime/Honey Quarry, Double Piston Extender, 3-Stage 0-GT Instant Wire, Rotating Piston Feed Tape, 2-Way Slimestone Flying Machine, Push+Pull Java Coral-Rail TNT Duper, 4-Hopper Chest Boat Unloader, Villager Gossip Iron Farm, Nether Piglin Gold Bartering Farm, Portal Chunk Loader Rollercoaster, 0-GT Wallstone + 1-GT Leafstone Wires, Dripstone Lava Cauldron + Mud→Clay + Basalt Generator, and Auto Beehive + Froglight + Blast Furnace 2× Smelter).
 - **World-Logic, Combat & 3D Physics:** flat radix-BFS lighting & mob-spawning analyzer (incl. Ocean Monument Guardian 95% sky-access rule, Nether Hoglin/Ghast & Wither Rose filter), auto spawn-proof hill-climber, exact vanilla `FlowingFluid.getSlopeDistance` 4-block water BFS + 1.13+ face-aware waterlogging + 2×2 infinite water sources, gravity & hanging Pointed Dripstone/Anvil crush, TNT & 0-GT stacked TNT Minecart explosions, **33 living mob types**, Shulker 1.17+ cloning & teleportation, Villager gossip Iron Golem summoning, Mace (Density/Breach/Wind Burst), Wind Charges, 24-entity cramming + Vine/Ladder/Scaffolding anti-cramming, Ender Pearl & 300-GT Nether Portal 3×3 chunk loaders, 0.875 Honey/Chest edge alignment & Honey horizontal top-riding, 4-Hopper Chest Boat unloader, and Amethyst Sculk `floor(dist)` resonance + 4-warning Warden summoning.
 
 ---
@@ -154,18 +154,18 @@ Measured on Windows 11 (32 CPU cores, `rustc --release`, `node v24.20.0`, Chromi
 
 | Benchmark | Workload | Measured Result | vs Vanilla 20 TPS |
 | :--- | :--- | :--- | :--- |
-| **Native Compiled Redstone JIT** (`rsforge bench`) | `cpu_pipeline_32` (39 nodes, 36 dust collapsed, active toggle every 2 GT) | **514.39M TPS** (**5,886×** vs voxel, **100% Bit-Exact**) | **25.72M×** |
-| **Browser WebAssembly Compiled JIT** (Chromium Studio) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (500K GT active toggle) | **238.10M TPS** (`2.10 ms` / 500K GT; Node.js: **52.5M TPS**) | **11.90M×** |
-| **Storage-Tech Voxel Sim** (`rsforge bench`) | `impulsesv_item_sorter` (20,000 GT, hoppers + typed inventories) | **7.43M TPS** (full 3D voxel + inventory simulation) | **371,500×** |
-| **Farm & Mob Physics Sim** (`rsforge bench`) | `beehive_froglight_smelter` (10,000 GT, 3 mobs + 3 hoppers + furnace) | **307.9K TPS** (full 3D mob AI, entities, fluids & smelting) | **15,395×** |
-| **Glitch-Free Hill-Climber** (`rsforge bench`) | `xor_bulky` compaction + hazard scan (`180 → 72` vol, 320 evals) | **5.11 ms** (`3.10×` faster via lazy trace + zero-event eval) | — |
-| **5-Wide 0-Tick Update Order** (`rsforge bench`) | 200 sub-tick rail-wave 0-tick cycles (`zero_tick_update_order`, 4,800 GT) | **59.1K TPS** (`1.60×` faster, Mojang `triggerEvent` exact) | **2,955×** |
-| **Carpet MBE Flying Machine** (`rsforge bench`) | 100 flights carrying Chest+Furnace+QC Dispenser (10,000 GT) | **255.1K TPS** (`1.12×` faster) | **12,755×** |
-| **Exhaustive Verification Throughput** (`rsforge bench`) | 5,000 full 4-vector XOR truth-table verifications (`DirectFlat16` DAG) | **372,300 verifications / sec** | — |
-| **Analog `16 × 16 = 256` Verification** (`rsforge bench`) | 2,000 × 256-vector 0..15 comparator subtractor verifications | **8.52M vectors / sec** (`0.030 ms / run`) | — |
-| **Formal Hill-Climb Compaction** (`rsforge bench`) | `xor_bulky` → SAT-verified compact XOR (`471` evals, undo-log in-place) | **7.91 ms** (`glitch_free`: **6.68 ms**) · `180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks | — |
-| **Parallel Logic Trials** (`run_trials`, `rsforge bench`) | 128 `xor_gate` trials × 40 GT (`DirectFlat16` fast-path) | **128 / 128 PASS in 0.229 ms** | — |
-| **3D Light BFS & Mob-Spawning** (`rsforge bench`) | `creeper_trapdoor_farm` (379 blocks, full 3D block+sky BFS + heightmap `LC`) | **0.237 ms / run** (`4,216` full 3D analyses/sec, `21` creeper-only, `0` leaks) | — |
+| **Native Compiled Redstone JIT** (`rsforge bench`) | `cpu_pipeline_32` (39 nodes, 36 dust collapsed, active toggle every 2 GT) | **525.86M TPS** (**5,848×** vs voxel, **100% Bit-Exact**) | **26.29M×** |
+| **Browser WebAssembly Compiled JIT** (Chromium / Node) | `cpu_pipeline_32` inside `studio/rsforge.wasm` (500K GT active toggle) | **238.10M TPS** (Chromium) · **64.68M TPS** (Node.js) | **11.90M×** |
+| **Storage-Tech Voxel Sim** (`rsforge bench`) | `impulsesv_item_sorter` (20,000 GT, hoppers + typed inventories) | **7.60M TPS** (full 3D voxel + inventory simulation) | **380,000×** |
+| **Farm & Mob Physics Sim** (`rsforge bench`) | `beehive_froglight_smelter` (10,000 GT, 3 mobs + 3 hoppers + furnace) | **306.7K TPS** (full 3D mob AI, entities, fluids & smelting) | **15,335×** |
+| **Glitch-Free Hill-Climber** (`rsforge bench`) | `xor_bulky` compaction + hazard scan (`180 → 72` vol, 320 evals) | **4.95 ms** (`3.20×` faster vs baseline) | — |
+| **5-Wide 0-Tick Update Order** (`rsforge bench`) | 200 sub-tick rail-wave 0-tick cycles (`zero_tick_update_order`, 4,800 GT) | **61.2K TPS** (`1.65×` faster, Mojang `triggerEvent` exact) | **3,060×** |
+| **Carpet MBE Flying Machine** (`rsforge bench`) | 100 flights carrying Chest+Furnace+QC Dispenser (10,000 GT) | **256.2K TPS** (`1.12×` faster) | **12,810×** |
+| **Exhaustive Verification Throughput** (`rsforge bench`) | 5,000 full 4-vector XOR truth-table verifications (`DirectFlat16` DAG) | **460,300 verifications / sec** | — |
+| **Analog `16 × 16 = 256` Verification** (`rsforge bench`) | 2,000 × 256-vector 0..15 comparator subtractor verifications | **12.29M vectors / sec** (`0.0208 ms / run`) | — |
+| **Formal Hill-Climb Compaction** (`rsforge bench`) | `xor_bulky` → SAT-verified compact XOR (`471` evals, undo-log in-place) | **5.29 ms** (`glitch_free`: **4.95 ms**) · `180 → 72` vol, `10 → 6 GT`, `87 → 35` blocks | — |
+| **Parallel Logic Trials** (`run_trials`, `rsforge bench`) | 128 `xor_gate` trials × 40 GT (`DirectFlat16` fast-path) | **128 / 128 PASS in 0.131 ms** | — |
+| **3D Light BFS & Mob-Spawning** (`rsforge bench`) | `creeper_trapdoor_farm` (379 blocks, full 3D block+sky BFS + heightmap `LC`) | **0.144 ms / run** (`6,950` full 3D analyses/sec, `21` creeper-only, `0` leaks) | — |
 
 ---
 
@@ -178,9 +178,9 @@ Every redstone and mechanical rule in the Rust core (`engine/src/`) has been dif
 | **Multi-version & Bedrock quirk matrix**<br />`examples/multi_version_quirk_suite.py` | Java `1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, and Windows Bedrock Dedicated Server (`bedrock_1_21`) | **367 / 367**<br />100% |
 | **Vanilla 1.21.4 quirk torture suite**<br />`examples/vanilla_quirk_suite.py` | Official Mojang `server-1.21.4.jar`: conductivity, strong/weak power, diodes, climb-bending, QC/BUD, comparators, pistons, observers, copper bulbs | **101 / 101**<br />100% |
 | **Randomized 3D differential fuzzer**<br />`examples/differential_fuzzer.py` | 210 randomized multi-layer 3D static, dynamic, and chaos circuits vs. live Mojang 1.21.4 | **210 / 210**<br />13,754 voxels, 0 mismatches |
-| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, radix-BFS light & spawning, 12 eras, 33 living mobs, 56 templates, Java TNT duping, 2-way flying machines, Villager gossip, Piglin bartering, Wallstone/Leafstone/Scaffolding, Dripstone/Basalt, Beehive/Froglight/BlastFurnace, Double Chest/Composter, Sculk Resonance/Warden, Mace/Wind Charge/24-cart cramming, Ender Pearl & Nether Portal chunk loaders, Waterlogging, Time-Travel/Delta/Branching/Causal, Compiled JIT + DirectBit64/DirectFlat64/DirectFlat16+DAG 56-template × 4-version bit-exactness differential suite, Parallel Trials, Storage-Tech, Build-to-Code, SAT, FSM, LTL-B, tileability, undo-log hill-climbing, TNT cannon, 1,090 custom blocks | **43 / 43** pass (`0.08 s`) |
-| **WebAssembly + Browser `.litematic`/`.schem` suite**<br />`node studio/test_wasm.mjs` | WASM Time-Travel, Delta Stepping, Branching, Causal, Active-Toggle JIT (`30.2M TPS` Node / `238.1M TPS` Chromium), Storage-Tech Trials, all flagship Farms, World-Logic Light/Spawning & SpawnProof optimizer, Ender Pearl chunk loader, 26.1 Wind/Shelf sorter, Mace/Wind/Cramming trap, Wallstone/Leafstone, Dripstone/Basalt, Beehive/Froglight/Smelter, 6 Phase-1 technical templates, SAT, Hill-Climb, 1,090 blocks, live JS execution of Build-to-Code output, `.litematic`/`.schem`/`.nbt`/`.mcfunction`/merge round-trips | **12 / 12** pass |
-| **Python SDK, `.litematic`, Studio, Code-Mode MCP, Benchmarks & headed-guard suite**<br />`python -m unittest discover -s python/tests` | DSL (all 33 mobs, Shelf, Copper Chest, Wind Charge, Ender Pearl, environment), `.litematic`/`.schem` I/O, Studio HTTP/WASM bridge, Build-to-Code across all 56 templates, spec-compliant Code-Mode MCP (`search`/`describe`/`execute` + hardened sandbox + `structuredContent` + `prompts` + `resources/templates/list` + `rs.bench.run` + Origin-guarded HTTP `/mcp` + legacy `rs_*`), unified `rsforge.bench` + comparator, World-Logic & 12-era tests, MuJoCo CartPole, headed verification enforcement | **22 / 22** pass (`5.6 s`) |
+| **Rust core release unit tests**<br />`cargo test --release` | 4-phase tick physics, Mojang `triggerEvent` & 0-tick `TRIGGER_DROP`, radix-BFS light & spawning, 12 eras, 33 living mobs, 63 templates, push+pull Java TNT duping, 2×2 giant trees & leaf decay, narrow item-aligner hitboxes, minecart slopes/curves/latched activator rail, 2-way flying machines, Carpet MBE, QC tree farms, Villager gossip, Piglin bartering, Wallstone/Leafstone/Scaffolding, Dripstone/Basalt, Beehive/Froglight/BlastFurnace, Double Chest/Lossless Shulker/Composter, Sculk Resonance/Warden, Mace/Wind Charge/24-cart cramming, Ender Pearl & Nether Portal chunk loaders, Waterlogging, Time-Travel/Delta/Sub-Tick/Branching/Causal, Compiled JIT + zero-overflow DirectBit64/DirectFlat64/DirectFlat16+DAG 63-template × 4-version bit-exactness differential suite, Parallel Trials + `world_seed` RNG, Storage-Tech, Lossless Build-to-Code, SAT, FSM, LTL-B, tileability, undo-log hill-climbing, TNT cannon, 1,090 custom blocks | **45 / 45** pass (`0.04 s`) |
+| **WebAssembly + Browser `.litematic`/`.schem` suite**<br />`node studio/test_wasm.mjs` | WASM Time-Travel, Delta Stepping, Live Sub-Tick Stepping, Branching, Causal, Active-Toggle JIT (`64.7M TPS` Node / `238.1M TPS` Chromium), Storage-Tech Trials, all flagship Farms, World-Logic Light/Spawning & SpawnProof optimizer, 5-Wide 0-Tick Update Order, Carpet MBE, QC Tree Farm, Double Piston Extender, 3-Stage 0-GT Instant Wire, Feed Tape, Push+Pull Java TNT Duper, 2×2 Giant Trees + Leaf Decay, Zero-Overflow 12-Repeater Fanout, Lossless Decompile DSL, `world_seed` RNG, 1,090 blocks, live JS execution of Build-to-Code output, `.litematic`/`.schem`/`.nbt`/`.mcfunction`/merge round-trips | **15 / 15** pass |
+| **Python SDK, `.litematic`, Studio, Code-Mode MCP, SVG Visualizer, Benchmarks & headed-guard suite**<br />`python -m unittest discover -s python/tests` | DSL (all 33 mobs, sparse inventories + Shulker Boxes, Shelf, Copper Chest, Wind Charge, Ender Pearl, environment), `.litematic`/`.schem` I/O, Studio HTTP/WASM bridge, Build-to-Code across all 63 templates, spec-compliant Code-Mode MCP (`search`/`describe`/`execute` + hardened sandbox + `structuredContent` + `prompts` + `resources/templates/list` + `rsenginemc://snapshot/{id}.svg` + `rs.timeline.waveform` + `rs.sim.render_svg` + `rs.trials.sweep_seeds` + `rs.bench.run` + Origin-guarded HTTP `/mcp` + 32 legacy `rs_*`), unified `rsforge.bench` + comparator, World-Logic & 12-era tests, MuJoCo CartPole, headed verification enforcement | **25 / 25** pass (`2.9 s`) |
 
 ---
 
@@ -262,10 +262,10 @@ cp target/wasm32-unknown-unknown/release/rsforge.wasm ../studio/rsforge.wasm
 ./target/release/rsforge bench
 cd ..
 
-# Verify WebAssembly + Browser .litematic/.schem/Build-to-Code/World-Logic/Farms suite in Node.js (12 suites)
+# Verify WebAssembly + Browser .litematic/.schem/Build-to-Code/World-Logic/Farms suite in Node.js (15 suites)
 node studio/test_wasm.mjs
 
-# Run all 22 Python SDK, World-Logic, .litematic, Studio, Build-to-Code, Farms, Code-Mode MCP, Benchmarks, MuJoCo & headed-guard tests
+# Run all 25 Python SDK, World-Logic, .litematic, Studio, Build-to-Code, Farms, Code-Mode MCP, SVG Visualizer, Benchmarks, MuJoCo & headed-guard tests
 python -m unittest discover -s python/tests -v
 
 # Run unified native + WASM benchmark suite (supports --quick, --suite, --filter, --json, --markdown, --save, --compare)
@@ -313,7 +313,7 @@ python cli.py climb xor_bulky --spec "Y = A ^ B" --out-litematic outputs/xor.lit
 
 ## MCP server for AI agents
 
-RSEngineMC includes a zero-dependency **Code-Mode MCP server** (stdio JSON-RPC 2.0 + optional loopback HTTP `/mcp`) modeled on progressive-disclosure code execution: instead of dumping 30 heavy JSON tool schemas into an agent's context window, default **Code Mode** exposes **3 lean tools** (`search`, `describe`, sandboxed `execute` with persistent `rs.store`) plus 3 readable MCP `resources` (`rsenginemc://guide/code-mode`, `rsenginemc://mechanics/versions`, `rsenginemc://mechanics/entities`). Agents can chain template loading, block edits, world-logic analysis, simulation, verification, and hill-climbing in a **single round-trip**, while legacy `rs_*` tools remain 100% callable (or pass `--mode full` to expose all 30 individual schemas).
+RSEngineMC includes a zero-dependency **Code-Mode MCP server** (stdio JSON-RPC 2.0 + optional loopback HTTP `/mcp`) modeled on progressive-disclosure code execution: instead of dumping 32 heavy JSON tool schemas into an agent's context window, default **Code Mode** exposes **3 lean tools** (`search`, `describe`, sandboxed `execute` with persistent `rs.store`) plus readable MCP `resources` & templates (`rsenginemc://guide/code-mode`, `rsenginemc://mechanics/versions`, `rsenginemc://mechanics/entities`, `rsenginemc://templates/{name}`, and vision-ready **`rsenginemc://snapshot/{circuit_id}.svg`** isometric vector renders with numbered sub-tick badges & dashed cyan QC/BUD arcs). Agents can chain template loading, block edits, world-logic analysis, simulation, waveform inspection (`rs.timeline.waveform`), SVG snapshots (`rs.sim.render_svg`), deterministic RNG sweeps (`rs.trials.sweep_seeds`), verification, and hill-climbing in a **single round-trip**, while legacy `rs_*` tools remain 100% callable (or pass `--mode full` to expose all 32 individual schemas).
 
 ```json
 {
@@ -336,21 +336,21 @@ python cli.py mcp
 # Code Mode with loopback Streamable HTTP endpoint (/mcp)
 python cli.py mcp --mode code --http 127.0.0.1:4312
 
-# Full legacy schema mode (all 30 rs_* tools)
+# Full legacy schema mode (all 32 rs_* tools)
 python cli.py mcp --mode full
 ```
 
 <details>
-<summary><strong>Code-Mode Python SDK namespaces &amp; all 30 legacy MCP tools</strong></summary>
+<summary><strong>Code-Mode Python SDK namespaces &amp; all 32 legacy MCP tools</strong></summary>
 
 <br />
 
 | Group | Code-Mode `rs.*` API | Legacy `rs_*` Tools |
 | :--- | :--- | :--- |
 | **Discover & Import** | `rs.templates.*`, `rs.versions.*`, `rs.io.load` | `rs_list_templates`, `rs_list_versions`, `rs_load_template`, `rs_load_schematic` |
-| **Build, Entities & Decompile** | `Circuit(...)`, `rs.store`, `rs.sim.ascii`, `rs.sim.drc`, `rs.sim.decompile` | `rs_create_circuit`, `rs_edit_blocks`, `rs_spawn_entity`, `rs_render_ascii`, `rs_drc`, `rs_decompile_circuit` |
+| **Build, Entities & Decompile** | `Circuit(...)`, `rs.store`, `rs.sim.{ascii,render_svg,drc,decompile}` | `rs_create_circuit`, `rs_edit_blocks`, `rs_spawn_entity`, `rs_render_ascii`, `rs_render_svg`, `rs_drc`, `rs_decompile_circuit` |
 | **World-Logic & Spawning** | `rs.world.analyze`, `rs.world.optimize` | `rs_analyze_world_logic`, `rs_optimize_world_logic` |
-| **Simulate, Debug & Bench** | `rs.sim.{run,open,step,close}`, `rs.timeline.{open,step,step_delta,seek,edit_at,switch_branch,causal_backtrace}`, `rs.jit.{compile,step,benchmark,bench_active}`, `rs.bench.run`, `rs.verify.trials` | `rs_simulate`, `rs_causal_backtrace`, `rs_jit_benchmark`, `rs_run_trials` |
+| **Simulate, Debug & Bench** | `rs.sim.{run,open,step,close}`, `rs.timeline.{open,step,step_delta,step_subtick,waveform,seek,edit_at,switch_branch,causal_backtrace}`, `rs.trials.sweep_seeds`, `rs.jit.{compile,step,benchmark,bench_active}`, `rs.bench.run`, `rs.verify.trials` | `rs_simulate`, `rs_causal_backtrace`, `rs_timeline_waveform`, `rs_jit_benchmark`, `rs_run_trials` |
 | **Verify** | `rs.verify.{truth_table,sat,fsm,temporal,hazards,tileable,cross_version,bedrock_determinism,physics}` | `rs_verify_truth_table`, `rs_verify_symbolic_sat`, `rs_verify_fsm`, `rs_verify_temporal`, `rs_verify_hazards`, `rs_verify_tileable`, `rs_verify_cross_version`, `rs_verify_bedrock_determinism`, `rs_verify_physics` |
 | **Optimize** | `rs.optimize.hill_climb` (`rs.opt`), `rs.optimize.tnt_cannon` | `rs_hill_climb`, `rs_optimize_tnt_cannon` |
 | **Export & Live MC** | `rs.io.{export,decompile}`, `rs.mc.{verify_ground_truth,deploy}` | `rs_export`, `rs_mc_verify_ground_truth`, `rs_mc_deploy` |
@@ -363,9 +363,9 @@ python cli.py mcp --mode full
 
 | Path | Contents |
 | :--- | :--- |
-| [`studio/`](studio) | Zero-build-step 3D Browser Studio (deployed to [GitHub Pages](https://jackulau.github.io/rsenginemc/); Three.js + `rsforge.wasm` + 1,090-block catalog + 33-mob 3D entities + 56-Template Gallery + Live WASM Benchmarks + Dark/Light UI + 3D Light/Spawn Overlay + official texture loader + `.litematic` I/O + X-Ray Video Editor) |
+| [`studio/`](studio) | Zero-build-step 3D Browser Studio (deployed to [GitHub Pages](https://jackulau.github.io/rsenginemc/); Three.js + `rsforge.wasm` + 1,090-block catalog + 33-mob 3D entities + 63-Template Gallery + 3D Sub-Tick Order &amp; QC/BUD Overlay + Docked Waveform Drawer + Live WASM Benchmarks + Dark/Light UI + 3D Light/Spawn Overlay + official texture loader + `.litematic` I/O + X-Ray Video Editor) |
 | [`engine/`](engine) | Zero-dependency Rust core (`cargo build --release` + `wasm32-unknown-unknown`) |
-| [`python/`](python) | `rsforge` Python SDK, unified `rsforge.bench` + `rsforge.cli`, `.litematic`/`.schem` I/O, Mojang texture auto-loader, Studio server, spec-compliant Code-Mode + 30-tool MCP server, and 22-test suite |
+| [`python/`](python) | `rsforge` Python SDK, unified `rsforge.bench` + `rsforge.cli`, `.litematic`/`.schem` I/O, Mojang texture auto-loader, Studio server, zero-dep isometric/waveform SVG renderer, spec-compliant Code-Mode + 32-tool MCP server, and 25-test suite |
 | [`minecraft_bridge/`](minecraft_bridge) | Local Mojang server setup and the optional Mineflayer in-world actor |
 | [`examples/`](examples) | Demos, headed verification suites, fuzzer, and benchmarks |
 | [`media/`](media) | Studio highlight GIF/MP4, real headed Minecraft 1.21.4 demo GIF/MP4/PNG, Studio gallery screenshots, and MuJoCo renders |
@@ -386,25 +386,25 @@ rsenginemc/
 ├── cli.py                    # Unified CLI (studio, world-logic, spawn-proof, decompile, jit-bench, verify, climb, mc-verify, mcp, ...)
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml            # GitHub Actions CI (Rust 43 tests, WASM build, Node 12 suites, Python 22 tests)
+│       ├── ci.yml            # GitHub Actions CI (Rust 45 tests, WASM build, Node 15 suites, Python 25 tests)
 │       └── pages.yml         # Automated GitHub Pages static deployment of studio/
 ├── media/                    # Studio showcase GIF/MP4, headed MC 1.21.4 GIF/MP4/PNG, screenshots & MuJoCo renders
 ├── studio/                   # Zero-build-step 3D Browser IDE (Chrome, Firefox, Safari, Mobile)
-│   ├── index.html            # IDE layout (3D viewport, Quick-Drop HUD, Time-Travel dock, 6-tab inspector + 4 modals)
+│   ├── index.html            # IDE layout (3D viewport, Quick-Drop HUD, Time-Travel + Waveform dock, 6-tab inspector + 4 modals)
 │   ├── style.css             # Flat Dark/Light CAD engineering UI theme & zero-overflow mobile layout
-│   ├── app.js                # Studio controller (Delta Time-Travel, 56-Template Gallery, Live Benchmarks, World-Logic, Build-to-Code, JIT, Trials)
-│   ├── renderer3d.js         # Three.js Minecraft-accurate geometry, 33 mobs & entities, in-place visual patching, buried culling & Recorder
+│   ├── app.js                # Studio controller (Delta/Sub-Tick Time-Travel, Waveform Drawer, 1-Click Seed Sweep, 63-Template Gallery, Live Benchmarks, World-Logic, Build-to-Code, JIT, Trials)
+│   ├── renderer3d.js         # Three.js Minecraft-accurate geometry, 33 mobs & entities, 3D Sub-Tick Order & QC/BUD overlay, live B36 renderer, in-place visual patching, buried culling & Recorder
 │   ├── textures.js           # Official Minecraft jar + browser .zip/.jar Resource Pack loader + incremental icon cache
 │   ├── mc_catalog.json       # Complete MIT-clean 1,090-block Minecraft catalog through Java 26.1 (shapes, categories, RGB fallbacks)
 │   ├── wasm_bridge.js        # Zero-dep WASM loader (reusable scratch buffer) + warm Web Worker pool / native dispatcher
 │   ├── trial_worker.js       # Browser Web Worker for non-blocking WASM trials & RPC
 │   ├── nbt.js                # Zero-dep browser Gzip + Binary NBT + .litematic/.schem/.schematic/.nbt/.mcfunction I/O
-│   ├── rsforge.wasm          # Compiled zero-dependency Rust core (748 KB gzipped)
-│   └── test_wasm.mjs         # Node.js ESM verification suite (12 suites covering WASM, 56 templates, active JIT, World-Logic, Farms & NBT)
+│   ├── rsforge.wasm          # Compiled zero-dependency Rust core
+│   └── test_wasm.mjs         # Node.js ESM verification suite (15 suites covering WASM, 63 templates, 0-tick, MBE, TNT duper, giant trees, active JIT, World-Logic, Farms & NBT)
 ├── engine/                   # Zero-dependency Rust core
 │   ├── Cargo.toml
 │   └── src/
-│       ├── lib.rs            # Shared library root for native binary + wasm32-unknown-unknown (43 release tests)
+│       ├── lib.rs            # Shared library root for native binary + wasm32-unknown-unknown (45 release tests)
 │       ├── fast_hash.rs      # Zero-dep FastHasher/FastMap/FastSet, DenseGrid3D, PosBitSet & PowerScratch hot-path arenas
 │       ├── json.rs           # Zero-dependency RFC 8259 JSON parser/serializer (streaming write_to)
 │       ├── versions.rs       # 12 Minecraft editions/eras (Java Beta 1.7.3 -> Java 26.1 Copper Age + Bedrock 1.21)
@@ -415,13 +415,13 @@ rsenginemc/
 │       ├── physics.rs        # Gravity/Anvil/Dripstone, vanilla 4-block fluid BFS, TNT duping/stacked carts, 33 mobs, Mace, Wind Charges, Cramming, Pearls, Portals
 │       ├── sim.rs            # Exact 4-phase game-tick engine, WorldFastFlags, 300-GT/Pearl Chunk Tickets, 8-GT Hoppers, 4-Hopper Chest Boat, Phase 0–5 logger
 │       ├── timeline.rs       # Bounded sparse-keyframe Time-Travel, delta stepping, Git-style timeline branching & Causal Backtrace
-│       ├── compiler.rs       # Zero-alloc DirectFlat16+DAG / DirectBit64 / DirectFlat64 + register-only BitJit64 SWAR JIT (482M native / 238M WASM TPS)
-│       ├── decompile.rs      # Live Build-to-Code decompiler (Plain English, Python, JS, Verilog HDL & Build DSL)
-│       ├── trials.rs         # Multi-core `std::thread::scope` parallel trial runner with DirectFlat16 fast-path & exact failure ticks
+│       ├── compiler.rs       # Zero-alloc DirectFlat16+DAG / DirectBit64 (incl. CopperBulb) / zero-overflow bitmask-wheel DirectFlat64 + register-only BitJit64 SWAR JIT (525M native / 238M WASM TPS)
+│       ├── decompile.rs      # Live Build-to-Code decompiler (Plain English + 0-tick/BED timing notes, Python, JS, Verilog HDL & lossless Build DSL)
+│       ├── trials.rs         # Multi-core `std::thread::scope` parallel trial runner with DirectFlat16 fast-path, world_seed RNG & exact failure ticks
 │       ├── drc.rs            # Version-aware design rule checker
 │       ├── verify.rs         # DirectFlat16/DAG truth-table/analog, SAT, FSM, LTL-B, 0-ns equal-delay hazards, tileability, 12-version cross-verify, physics
 │       ├── optimize.rs       # Multi-core undo-log zero-clone hill-climbing, UCB1 bandit operators, SpawnProof/MobFarm & TNT cannon
-│       ├── library.rs        # 56 verified templates (logic, farms, TNT duper, flying machine, World-Logic, Pearl Stasis, 26.1 Copper Age, Storage-Tech)
+│       ├── library.rs        # 63 verified templates (logic, 0-tick, MBE, QC tree farm, farms, TNT duper, flying machine, World-Logic, Pearl Stasis, 26.1 Copper Age, Storage-Tech)
 │       ├── rpc.rs            # Shared JSON-RPC dispatcher + unified native bench for CLI & WebAssembly
 │       ├── wasm_api.rs       # Zero-dep `extern "C"` WebAssembly ABI (`alloc`, `dealloc`, `rpc_call`, `rpc_result_len`)
 │       └── main.rs           # Native CLI + persistent stdio JSON-RPC + `bench [--json] [--quick] [--filter]`
@@ -437,12 +437,12 @@ rsenginemc/
 │   │   ├── studio_server.py  # Local Studio HTTP server + `/api/mc/assets` + `/api/rpc` + Headed MC bridge
 │   │   ├── mc_server.py      # Headed server manager, RCON, camera/HUD director, recorder, verifier
 │   │   ├── mujoco_bridge.py  # Lazy-import MJCF 3D compiler, OpenGL renderer, closed-loop co-simulator
-│   │   ├── mcp_server.py     # Spec-compliant Code-Mode (`search`/`describe`/`execute` + hardened sandbox + `rs.bench.run` + HTTP `/mcp`) + 30-tool legacy MCP
+│   │   ├── mcp_server.py     # Spec-compliant Code-Mode (`search`/`describe`/`execute` + hardened sandbox + `rs.bench.run` + `rs.timeline.waveform` + `rs.sim.render_svg` + `rs.trials.sweep_seeds` + HTTP `/mcp`) + 32-tool legacy MCP
 │   │   ├── export.py         # `.mcfunction` & Sponge Schematic v2 `.schem` (gzipped NBT)
-│   │   ├── visualizer.py     # 2.5D isometric + layer slicer + waveform/hill-climb HTML viewer
+│   │   ├── visualizer.py     # Pure-stdlib isometric & waveform SVG renderer + 2.5D isometric/layer slicer/HTML viewer
 │   │   └── agent_loop.py     # Autonomous CEGIS verification + hill-climbing synthesis loop
 │   └── tests/
-│       └── test_suite.py     # 22 end-to-end Rust + Python + WASM/Studio + World-Logic + Farms + .litematic + Build-to-Code + MCP + Benchmarks + MuJoCo tests
+│       └── test_suite.py     # 25 end-to-end Rust + Python + WASM/Studio + World-Logic + Farms + .litematic + Build-to-Code + SVG + MCP + Benchmarks + MuJoCo tests
 ├── minecraft_bridge/
 │   ├── setup_server.py       # Downloads official Mojang server-1.21.4.jar (SHA-1 verified), writes lab config
 │   ├── bot.js                # Optional Mineflayer stdio JSON-RPC actor (`activate_block`, `block_at`, `entities`)

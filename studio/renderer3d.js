@@ -583,7 +583,15 @@ export class RedstoneRenderer3D {
     this.causalGroup = new THREE.Group();
     this.labelGroup = new THREE.Group();
     this.lightOverlayGroup = new THREE.Group();
-    this.scene.add(this.worldGroup, this.entityGroup, this.causalGroup, this.labelGroup, this.lightOverlayGroup);
+    this.subtickOverlayGroup = new THREE.Group();
+    this.scene.add(
+      this.worldGroup,
+      this.entityGroup,
+      this.causalGroup,
+      this.labelGroup,
+      this.lightOverlayGroup,
+      this.subtickOverlayGroup,
+    );
 
     // Selected block outline
     const selGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.012, 1.012, 1.012));
@@ -668,11 +676,23 @@ export class RedstoneRenderer3D {
     this._colorMatCache = new Map();
     this._signalSpriteMatCache = new Map();
     this._itemSpriteMatCache = new Map();
+    this._orderBadgeMatCache = new Map();
 
     this._diffLineMat = new THREE.LineBasicMaterial({ color: 0xeab308 });
     this._diffLineMat.userData.shared = true;
     this._b36WireMat = new THREE.LineBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.95 });
     this._b36WireMat.userData.shared = true;
+    this._qcDashMat = new THREE.LineDashedMaterial({
+      color: 0x22d3ee,
+      dashSize: 0.16,
+      gapSize: 0.10,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+    });
+    this._qcDashMat.userData.shared = true;
+    this._budWireMat = new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.88 });
+    this._budWireMat.userData.shared = true;
     this._hopperLockMat = new THREE.LineBasicMaterial({ color: 0xd9463e });
     this._hopperLockMat.userData.shared = true;
     this._causalMatPrimary = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.92 });
@@ -1284,6 +1304,263 @@ export class RedstoneRenderer3D {
       im.frustumCulled = false;
       this.lightOverlayGroup.add(im);
     }
+    this.requestRender();
+  }
+
+  _makeOrderBadgeSprite(label, phase, isCurrent = false) {
+    const text = String(label);
+    const phaseKey = phase === 'qc' ? 'qc' : (Number(phase) | 0);
+    const cacheKey = `${text}|${phaseKey}|${isCurrent ? 1 : 0}`;
+    let mat = this._orderBadgeMatCache.get(cacheKey);
+    if (!mat) {
+      const phaseColors = {
+        0: '#64748b',
+        1: '#d97706',
+        2: '#9333ea',
+        3: '#16a34a',
+        4: '#0284c7',
+        5: '#e11d48',
+        qc: '#0891b2',
+      };
+      const fill = phaseColors[phaseKey] || '#64748b';
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, 64, 64);
+
+      const isPill = text.length > 2;
+      const drawBadgePath = (pad = 0) => {
+        ctx.beginPath();
+        if (isPill) {
+          ctx.roundRect(4 - pad, 14 - pad, 56 + pad * 2, 36 + pad * 2, 18 + pad);
+        } else {
+          ctx.arc(32, 32, 20 + pad, 0, Math.PI * 2);
+        }
+      };
+
+      if (isCurrent) {
+        drawBadgePath(4);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+      }
+
+      drawBadgePath(0);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = isCurrent ? '#ffffff' : 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      const fontSize = text.length <= 2 ? 26 : (text.length === 3 ? 20 : 16);
+      ctx.font = `700 ${fontSize}px ui-monospace, 'JetBrains Mono', monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 32, 33);
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      mat.userData.shared = true;
+      this._orderBadgeMatCache.set(cacheKey, mat);
+    }
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(0.50, 0.50, 1);
+    sp.renderOrder = 10;
+    return sp;
+  }
+
+  /**
+   * Render 3D numbered sub-tick execution order badges + dashed cyan Java Quasi-Connectivity / BUD links.
+   */
+  setSubtickOverlay(events, blocks, { activeStep = null, enableQc = true } = {}) {
+    this._clearGroup(this.subtickOverlayGroup);
+    if (!events && !blocks) {
+      this.requestRender();
+      return;
+    }
+
+    const badgePositions = new Set();
+    const activePosKey = activeStep?.pos ? posKey(activeStep.pos[0], activeStep.pos[1], activeStep.pos[2]) : null;
+
+    // Pass 1: Numbered Sub-Tick Execution Order Badges (up to 64 distinct coordinates)
+    const grouped = new Map();
+    let seq = 0;
+    const evList = Array.isArray(events) ? events : [];
+    for (let i = 0; i < evList.length; i++) {
+      const ev = evList[i];
+      if (!ev || !Array.isArray(ev.pos) || ev.pos.length < 3) continue;
+      seq++;
+      const [x, y, z] = ev.pos;
+      const key = posKey(x, y, z);
+      let entry = grouped.get(key);
+      if (!entry) {
+        if (grouped.size >= 64) continue;
+        entry = { pos: ev.pos, seqs: [], phase: ev.phase ?? 0 };
+        grouped.set(key, entry);
+      }
+      entry.seqs.push(seq);
+      entry.phase = ev.phase ?? entry.phase;
+    }
+
+    let drewActive = false;
+    for (const [key, entry] of grouped.entries()) {
+      const [x, y, z] = entry.pos;
+      const s = entry.seqs;
+      const label = s.length === 1 ? String(s[0]) : `${s[0]}·${s[s.length - 1]}`;
+      const isCur = activePosKey !== null && key === activePosKey;
+      const phase = isCur && activeStep?.phase !== undefined ? activeStep.phase : entry.phase;
+      const sp = this._makeOrderBadgeSprite(label, phase, isCur);
+      sp.position.set(x + 0.5, y + 1.08, z + 0.5);
+      this.subtickOverlayGroup.add(sp);
+      badgePositions.add(key);
+
+      if (isCur) {
+        drewActive = true;
+        const ring = new THREE.LineSegments(this.geoCausalRingEdges, this._causalLinePrimary);
+        ring.position.set(x + 0.5, y + 0.5, z + 0.5);
+        this.subtickOverlayGroup.add(ring);
+      }
+    }
+
+    if (activeStep?.pos && !drewActive) {
+      const [ax, ay, az] = activeStep.pos;
+      const aKey = posKey(ax, ay, az);
+      const sp = this._makeOrderBadgeSprite(String(seq + 1), activeStep.phase ?? 1, true);
+      sp.position.set(ax + 0.5, ay + 1.08, az + 0.5);
+      this.subtickOverlayGroup.add(sp);
+      badgePositions.add(aKey);
+      const ring = new THREE.LineSegments(this.geoCausalRingEdges, this._causalLinePrimary);
+      ring.position.set(ax + 0.5, ay + 0.5, az + 0.5);
+      this.subtickOverlayGroup.add(ring);
+    }
+
+    // Pass 2: Java Quasi-Connectivity / Live BUD Dashed Cyan Arcs
+    if (enableQc && Array.isArray(blocks) && blocks.length) {
+      const blockMap = new Map();
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (b?.pos) blockMap.set(posKey(b.pos[0], b.pos[1], b.pos[2]), b);
+      }
+
+      const isActiveSource = (nb) => {
+        if (!nb) return false;
+        const nt = nb.type;
+        if (nt === 'redstone_block') return true;
+        if (nt === 'torch') return nb.lit !== false;
+        if (nt === 'lever' || nt === 'button' || nt === 'repeater' || nt === 'observer') return !!nb.powered;
+        if (nt === 'dust') return (nb.power | 0) > 0;
+        if (nt === 'comparator') return (nb.output | 0) > 0;
+        if (nt.endsWith('_pressure_plate')) return (nb.power | 0) > 0 || !!nb.powered;
+        if (nt === 'daylight_detector' || nt === 'target' || nt === 'sculk_sensor' || nt === 'calibrated_sculk_sensor') {
+          return (nb.power | 0) > 0;
+        }
+        if (nt === 'tripwire_hook') return !!nb.powered || nb.props?.powered === 'true';
+        return false;
+      };
+
+      const isConductorPowered = (nb, cx, cy, cz) => {
+        if (!nb || FULL_OCCLUDER_EXCLUDE.has(nb.type)) return false;
+        if (nb.type === 'piston' || nb.type === 'sticky_piston' || nb.type === 'dropper' || nb.type === 'dispenser') return false;
+        if (nb.powered) return true;
+        const topNb = blockMap.get(posKey(cx, cy + 1, cz));
+        if (topNb && ((topNb.type === 'dust' && (topNb.power | 0) > 0) || (topNb.type.endsWith('_pressure_plate') && ((topNb.power | 0) > 0 || topNb.powered)) || ((topNb.type === 'lever' || topNb.type === 'button') && topNb.powered && (topNb.attached || 'down') === 'down'))) {
+          return true;
+        }
+        const botNb = blockMap.get(posKey(cx, cy - 1, cz));
+        if (botNb && botNb.type === 'torch' && botNb.lit !== false) return true;
+        for (const [dx, dz, opp] of [[1, 0, 'west'], [-1, 0, 'east'], [0, 1, 'north'], [0, -1, 'south']]) {
+          const sn = blockMap.get(posKey(cx + dx, cy, cz + dz));
+          if (!sn) continue;
+          if ((sn.type === 'lever' || sn.type === 'button') && sn.powered && sn.attached === opp) return true;
+          if (sn.type === 'repeater' && sn.powered && sn.facing === opp) return true;
+          if (sn.type === 'comparator' && (sn.output | 0) > 0 && sn.facing === opp) return true;
+          if (sn.type === 'observer' && sn.powered && sn.facing === (opp === 'east' ? 'west' : opp === 'west' ? 'east' : opp === 'north' ? 'south' : 'north')) return true;
+        }
+        return false;
+      };
+
+      const qcNeighborDirs = [
+        [0, 1, 0],
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+      ];
+
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        const bt = b?.type;
+        if (bt !== 'piston' && bt !== 'sticky_piston' && bt !== 'dropper' && bt !== 'dispenser') continue;
+        const [x, y, z] = b.pos;
+        const sources = [];
+        const seenSrc = new Set();
+
+        const above = blockMap.get(posKey(x, y + 1, z));
+        if (above && (isActiveSource(above) || isConductorPowered(above, x, y + 1, z))) {
+          const sk = posKey(x, y + 1, z);
+          seenSrc.add(sk);
+          sources.push([x, y + 1, z]);
+        }
+
+        for (let di = 0; di < qcNeighborDirs.length; di++) {
+          const [dx, dy, dz] = qcNeighborDirs[di];
+          const sx = x + dx;
+          const sy = y + 1 + dy;
+          const sz = z + dz;
+          const sk = posKey(sx, sy, sz);
+          if (seenSrc.has(sk)) continue;
+          const src = blockMap.get(sk);
+          if (src && isActiveSource(src)) {
+            seenSrc.add(sk);
+            sources.push([sx, sy, sz]);
+          }
+        }
+
+        if (!sources.length) continue;
+
+        const targetPt = new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5);
+        for (let si = 0; si < sources.length; si++) {
+          const [sx, sy, sz] = sources[si];
+          const srcPt = new THREE.Vector3(sx + 0.5, sy + 0.5, sz + 0.5);
+          const mid = srcPt.clone().add(targetPt).multiplyScalar(0.5);
+          if (Math.abs(srcPt.x - targetPt.x) < 0.01 && Math.abs(srcPt.z - targetPt.z) < 0.01) {
+            mid.x += 0.34;
+            mid.z += 0.22;
+          } else {
+            mid.y += 0.32;
+          }
+          const curve = new THREE.QuadraticBezierCurve3(srcPt, mid, targetPt);
+          const pts = curve.getPoints(14);
+          const geo = new THREE.BufferGeometry().setFromPoints(pts);
+          geo.userData.disposeGeo = true;
+          const line = new THREE.Line(geo, this._qcDashMat);
+          line.computeLineDistances();
+          line.renderOrder = 9;
+          this.subtickOverlayGroup.add(line);
+        }
+
+        const isBud = (bt === 'piston' || bt === 'sticky_piston') ? !b.extended : !b.triggered;
+        if (isBud) {
+          const budWire = new THREE.LineSegments(this.geoCausalRingEdges, this._budWireMat);
+          budWire.position.set(x + 0.5, y + 0.5, z + 0.5);
+          this.subtickOverlayGroup.add(budWire);
+
+          const hasBadge = badgePositions.has(posKey(x, y, z));
+          const budSp = this._makeOrderBadgeSprite('BUD', 'qc', false);
+          budSp.position.set(x + 0.5, y + 1.08 + (hasBadge ? 0.36 : 0), z + 0.5);
+          this.subtickOverlayGroup.add(budSp);
+        }
+      }
+    }
+
     this.requestRender();
   }
 

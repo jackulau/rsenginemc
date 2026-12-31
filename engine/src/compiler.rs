@@ -2414,7 +2414,7 @@ fn direct_strong_mask(grid: &[u32], cidx: usize, deltas: &[isize; 6]) -> u64 {
     for d in 0..6usize {
         let ncell = grid[(cidx as isize + deltas[d]) as usize];
         let tag = cell_tag(ncell);
-        if tag < CT_LEVER || tag == CT_RBLOCK || tag == CT_LAMP {
+        if tag < CT_LEVER || tag == CT_RBLOCK || tag == CT_LAMP || tag == CT_BULB {
             continue;
         }
         let toward = opp_code(d as u32);
@@ -2503,7 +2503,8 @@ fn direct_component_mask(grid: &[u32], reach: &[u64; 256], idx: usize, deltas: &
 
 /// Compile a pure static digital circuit directly into `DirectBit64Circuit` with zero heap allocations
 /// (stack `[u32; 1024]` grid for circuits with padded volume <= 1024, tiny `Vec<u32>` up to 8192).
-/// Returns `None` for analog, CopperBulb, >64-node, >255-dust, or dynamic circuits so caller falls back cleanly!
+/// Supports Levers, Buttons, RedstoneBlocks, Repeaters, Torches, Observers, Lamps, and CopperBulbs!
+/// Returns `None` for analog, >64-node, >255-dust, or dynamic circuits so caller falls back cleanly!
 pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectBit64Circuit> {
     if !circuit.entities.is_empty()
         || circuit.blocks.is_empty()
@@ -2550,7 +2551,8 @@ pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Opt
             | Block::Repeater { .. }
             | Block::Torch { .. }
             | Block::Observer { .. }
-            | Block::Lamp { .. } => {}
+            | Block::Lamp { .. }
+            | Block::CopperBulb { .. } => {}
             _ => return None,
         }
         min_x = min_x.min(p.x);
@@ -2800,6 +2802,24 @@ pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Opt
                 }
                 CT_LAMP | flags | ((nid as u32) << 18)
             }
+            Block::CopperBulb { lit, powered } => {
+                if n_nodes >= 64 {
+                    return None;
+                }
+                let nid = n_nodes;
+                n_nodes += 1;
+                node_grid_idx[nid] = idx;
+                let bit = 1u64 << nid;
+                prog.kind[nid] = BK_COPPER_BULB;
+                prog.bulb_mask |= bit;
+                if *lit {
+                    prog.init_out_bits |= bit;
+                }
+                if *powered {
+                    prog.init_state_bits |= bit;
+                }
+                CT_BULB | flags | ((nid as u32) << 18)
+            }
             _ => return None,
         };
         grid[idx] = cell;
@@ -2991,7 +3011,7 @@ pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Opt
                 };
                 prog.rear_mask[nid] = rmask;
             }
-            CT_LAMP => {
+            CT_LAMP | CT_BULB => {
                 prog.rear_mask[nid] = direct_component_mask(grid, &reach, idx, &deltas);
             }
             CT_OBSERVER => {
@@ -3028,7 +3048,7 @@ pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Opt
     prog.has_any_observer = rules.has_observers && prog.obs_mask != 0;
     prog.has_any_torch = prog.torch_mask != 0;
     prog.has_any_lamp = prog.lamp_mask != 0;
-    prog.has_any_bulb = false;
+    prog.has_any_bulb = prog.bulb_mask != 0;
     prog.shift_plan = try_synthesize_shift_plan(&prog);
 
     // 4. Bind input & output ports directly on the flat grid!
@@ -3054,7 +3074,7 @@ pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Opt
         let tag = cell_tag(c);
         output_readers[oi] = match tag {
             CT_LAMP => DirectOutReader::LampLit(cell_id(c) as u8),
-            CT_LEVER | CT_BUTTON | CT_RBLOCK | CT_REPEATER | CT_TORCH | CT_OBSERVER => {
+            CT_LEVER | CT_BUTTON | CT_RBLOCK | CT_REPEATER | CT_TORCH | CT_OBSERVER | CT_BULB => {
                 DirectOutReader::NodeOut(cell_id(c) as u8)
             }
             CT_DUST => DirectOutReader::OutMask(reach[cell_id(c) & 255]),
@@ -3131,10 +3151,11 @@ pub struct DirectFlat64Program {
 pub struct DirectFlat64State {
     pub out_val: [u8; 64],
     pub state_val: [u8; 64],
-    pub pending_mask: [u8; 64],
+    pub pending_bits: u64,
+    pub pending_obs_on: u64,
     pub wheel_mask: u32,
-    pub wheel_len: [u8; 32],
-    pub wheel: [[u16; 8]; 32], // 512B L1-resident wheel! All Mojang redstone delays are <= 30 < 32!
+    pub wheel: [[u64; 4]; 32], // Zero-overflow 4-priority bitmask wheel (`p0=-3, p1=-2, p2=-1, p3=0`)!
+    pub wheel_obs_on: [u64; 32],
     pub torch_off_count: [u8; 64],
     pub burnout_detected: bool,
     pub overflow: bool,
@@ -3209,19 +3230,20 @@ impl DirectFlat64State {
         let mut st = Self {
             out_val: p.init_out,
             state_val: p.init_state,
-            pending_mask: [0u8; 64],
+            pending_bits: 0,
+            pending_obs_on: 0,
             wheel_mask: 0,
-            wheel_len: [0u8; 32],
-            wheel: [[0u16; 8]; 32],
+            wheel: [[0u64; 4]; 32],
+            wheel_obs_on: [0u64; 32],
             torch_off_count: [0u8; 64],
             burnout_detected: false,
             overflow: false,
         };
         for i in 0..p.n {
             if p.kind[i] == BK_OBSERVER && st.out_val[i] > 0 {
-                st.schedule(i as u8, 0, 2, 0, 2);
+                st.schedule_prio(i, 0, 2, 3);
             } else if p.kind[i] == BK_BUTTON && st.out_val[i] > 0 {
-                st.schedule(i as u8, 0, p.delay[i] as u64, 0, 4);
+                st.schedule_prio(i, 0, p.delay[i] as u64, 3);
             }
         }
         if p.reactive_mask != 0 {
@@ -3235,27 +3257,33 @@ impl DirectFlat64State {
         let n = p.n;
         self.out_val[..n].copy_from_slice(&src.out_val[..n]);
         self.state_val[..n].copy_from_slice(&src.state_val[..n]);
-        self.pending_mask[..n].copy_from_slice(&src.pending_mask[..n]);
-        let mut m = self.wheel_mask;
-        while m != 0 {
-            let s = (m.trailing_zeros() as usize) & 31;
-            m &= m - 1;
-            self.wheel_len[s] = 0;
+        self.pending_bits = src.pending_bits;
+        self.pending_obs_on = src.pending_obs_on;
+        let has_obs = p.has_any_observer;
+        let mut clear_m = self.wheel_mask & !src.wheel_mask;
+        while clear_m != 0 {
+            let s = (clear_m.trailing_zeros() as usize) & 31;
+            clear_m &= clear_m - 1;
+            self.wheel[s] = [0; 4];
+            if has_obs {
+                self.wheel_obs_on[s] = 0;
+            }
         }
         self.wheel_mask = src.wheel_mask;
         let mut sm = src.wheel_mask;
         while sm != 0 {
             let s = (sm.trailing_zeros() as usize) & 31;
             sm &= sm - 1;
-            let l = src.wheel_len[s] as usize;
-            self.wheel_len[s] = l as u8;
-            self.wheel[s][..l].copy_from_slice(&src.wheel[s][..l]);
+            self.wheel[s] = src.wheel[s];
+            if has_obs {
+                self.wheel_obs_on[s] = src.wheel_obs_on[s];
+            }
         }
         if p.has_any_torch {
             self.torch_off_count[..n].copy_from_slice(&src.torch_off_count[..n]);
         }
         self.burnout_detected = src.burnout_detected;
-        self.overflow = src.overflow;
+        self.overflow = false;
     }
 
     #[inline(always)]
@@ -3274,30 +3302,27 @@ impl DirectFlat64State {
     }
 
     #[inline(always)]
-    fn schedule(&mut self, node: u8, gt: u64, delay_gt: u64, prio: i8, action: u8) {
-        let idx = (node as usize) & 63;
-        let bit = 1u8 << (action & 7);
-        if (self.pending_mask[idx] & bit) != 0 {
+    fn schedule_prio(&mut self, i: usize, gt: u64, delay_gt: u64, p_idx: usize) {
+        let bit = 1u64 << (i & 63);
+        if (self.pending_bits & bit) != 0 {
             return;
         }
-        self.pending_mask[idx] |= bit;
+        self.pending_bits |= bit;
         let slot = ((gt + delay_gt) as usize) & 31;
-        let len = self.wheel_len[slot] as usize;
-        if len >= 8 {
-            self.overflow = true;
+        self.wheel_mask |= 1u32 << slot;
+        self.wheel[slot][p_idx & 3] |= bit;
+    }
+
+    #[inline(always)]
+    fn schedule_obs_on(&mut self, i: usize, gt: u64) {
+        let bit = 1u64 << (i & 63);
+        if (self.pending_obs_on & bit) != 0 {
             return;
         }
+        self.pending_obs_on |= bit;
+        let slot = ((gt + 2) as usize) & 31;
         self.wheel_mask |= 1u32 << slot;
-        let prio_key = ((prio + 3) as u16) & 7;
-        let packed = (prio_key << 10) | (((action as u16) & 7) << 6) | ((node as u16) & 63);
-        let arr = &mut self.wheel[slot];
-        let mut pos = len;
-        while pos > 0 && (arr[pos - 1] >> 10) > prio_key {
-            arr[pos] = arr[pos - 1];
-            pos -= 1;
-        }
-        arr[pos] = packed;
-        self.wheel_len[slot] = (len + 1) as u8;
+        self.wheel_obs_on[slot] |= bit;
     }
 
     #[inline(always)]
@@ -3322,7 +3347,7 @@ impl DirectFlat64State {
                             self.state_val[i] = 1;
                             next_dirty |= p.out_mask[i];
                         } else if !pow && lit {
-                            self.schedule(i as u8, gt, 4, 0, 3);
+                            self.schedule_prio(i, gt, 4, 3);
                         }
                     }
                     BK_COPPER_BULB => {
@@ -3356,14 +3381,14 @@ impl DirectFlat64State {
                             let want = p.compute_rear(&self.out_val, i) > 0;
                             let cur = self.out_val[i] > 0;
                             if want != cur {
-                                let prio = if (p.flags[i] & 1) != 0 {
-                                    -3
+                                let p_idx = if (p.flags[i] & 1) != 0 {
+                                    0
                                 } else if !want {
-                                    -2
+                                    1
                                 } else {
-                                    -1
+                                    2
                                 };
-                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                                self.schedule_prio(i, gt, p.delay[i] as u64, p_idx);
                             }
                         }
                     }
@@ -3371,26 +3396,26 @@ impl DirectFlat64State {
                         let desired = p.compute_comparator_desired(&self.out_val, i);
                         let cur = self.out_val[i];
                         if desired != cur {
-                            let prio = if (p.flags[i] & 1) != 0 {
-                                -3
+                            let p_idx = if (p.flags[i] & 1) != 0 {
+                                0
                             } else if desired < cur {
-                                -2
+                                1
                             } else {
-                                -1
+                                2
                             };
-                            self.schedule(i as u8, gt, 2, prio, 0);
+                            self.schedule_prio(i, gt, 2, p_idx);
                         }
                     }
                     BK_TORCH => {
                         let sup_pow = p.compute_rear(&self.out_val, i) > 0;
                         let lit = self.out_val[i] > 0;
                         if lit == sup_pow {
-                            self.schedule(i as u8, gt, 2, 0, 0);
+                            self.schedule_prio(i, gt, 2, 3);
                         }
                     }
                     BK_OBSERVER => {
                         if has_obs {
-                            self.schedule(i as u8, gt, 2, 0, 1);
+                            self.schedule_obs_on(i, gt);
                         }
                     }
                     _ => {}
@@ -3408,7 +3433,7 @@ impl DirectFlat64State {
             BK_LEVER => if val > 0 { 15 } else { 0 },
             BK_BUTTON => {
                 if val > 0 && old == 0 {
-                    self.schedule(i as u8, gt, p.delay[i] as u64, 0, 4);
+                    self.schedule_prio(i, gt, p.delay[i] as u64, 3);
                     15
                 } else if val == 0 {
                     0
@@ -3437,23 +3462,23 @@ impl DirectFlat64State {
             return;
         }
         self.wheel_mask &= !slot_bit;
-        let len = self.wheel_len[slot] as usize;
-        self.wheel_len[slot] = 0;
-        let mut due = [0u16; 8];
-        due[..len].copy_from_slice(&self.wheel[slot][..len]);
+        let [m0, m1, m2, mut m3] = self.wheel[slot];
+        self.wheel[slot] = [0; 4];
+        let obs_on = if p.has_any_observer {
+            let v = self.wheel_obs_on[slot];
+            self.wheel_obs_on[slot] = 0;
+            v
+        } else {
+            0
+        };
+        self.pending_bits &= !(m0 | m1 | m2 | m3);
 
         let mut dirty = 0u64;
-        for k in 0..len {
-            let item = due[k];
-            let i = (item & 63) as usize;
-            let action = ((item >> 6) & 7) as u8;
-            if action == 1 && dirty != 0 {
-                self.propagate_dirty(p, gt, dirty, true);
-                dirty = 0;
-            }
-            self.pending_mask[i] &= !(1u8 << action);
-            match action {
-                0 => match p.kind[i] {
+        for mut m in [m0, m1, m2] {
+            while m != 0 {
+                let i = (m.trailing_zeros() as usize) & 63;
+                m &= m - 1;
+                match p.kind[i] {
                     BK_REPEATER => {
                         if p.has_locking {
                             let mut lm = p.lock_mask[i];
@@ -3479,8 +3504,8 @@ impl DirectFlat64State {
                         } else if !powered {
                             self.out_val[i] = 15;
                             if !has_in {
-                                let prio = if (p.flags[i] & 1) != 0 { -3 } else { -2 };
-                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                                let p_idx = usize::from((p.flags[i] & 1) == 0);
+                                self.schedule_prio(i, gt, p.delay[i] as u64, p_idx);
                             }
                             dirty |= p.out_mask[i];
                         }
@@ -3498,50 +3523,66 @@ impl DirectFlat64State {
                             dirty |= d;
                         }
                     }
-                    BK_TORCH => {
-                        let sup_pow = p.compute_rear(&self.out_val, i) > 0;
-                        let lit = self.out_val[i] > 0;
-                        if lit && sup_pow {
-                            self.out_val[i] = 0;
-                            let cnt = self.torch_off_count[i].saturating_add(1);
-                            self.torch_off_count[i] = cnt;
-                            if cnt >= 8 {
-                                self.burnout_detected = true;
-                            }
-                            dirty |= p.out_mask[i];
-                        } else if !lit && !sup_pow {
-                            self.out_val[i] = 15;
-                            dirty |= p.out_mask[i];
-                        }
-                    }
                     _ => {}
-                },
-                1 => {
-                    if self.out_val[i] == 0 {
-                        self.out_val[i] = 15;
-                        self.schedule(i as u8, gt, 2, 0, 2);
-                        dirty |= p.out_mask[i];
-                    }
                 }
-                2 => {
-                    if self.out_val[i] > 0 {
+            }
+        }
+        while m3 != 0 {
+            let i = (m3.trailing_zeros() as usize) & 63;
+            m3 &= m3 - 1;
+            match p.kind[i] {
+                BK_TORCH => {
+                    let sup_pow = p.compute_rear(&self.out_val, i) > 0;
+                    let lit = self.out_val[i] > 0;
+                    if lit && sup_pow {
                         self.out_val[i] = 0;
+                        let cnt = self.torch_off_count[i].saturating_add(1);
+                        self.torch_off_count[i] = cnt;
+                        if cnt >= 8 {
+                            self.burnout_detected = true;
+                        }
+                        dirty |= p.out_mask[i];
+                    } else if !lit && !sup_pow {
+                        self.out_val[i] = 15;
                         dirty |= p.out_mask[i];
                     }
                 }
-                3 => {
+                BK_LAMP => {
                     if (self.state_val[i] & 1) != 0 && p.compute_rear(&self.out_val, i) == 0 {
                         self.state_val[i] = 0;
                         dirty |= p.out_mask[i];
                     }
                 }
-                4 => {
+                BK_OBSERVER => {
+                    if self.out_val[i] > 0 {
+                        self.out_val[i] = 0;
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                BK_BUTTON => {
                     if self.out_val[i] > 0 {
                         self.out_val[i] = 0;
                         dirty |= p.out_mask[i];
                     }
                 }
                 _ => {}
+            }
+        }
+        if obs_on != 0 {
+            if dirty != 0 {
+                self.propagate_dirty(p, gt, dirty, true);
+                dirty = 0;
+            }
+            self.pending_obs_on &= !obs_on;
+            let mut m = obs_on;
+            while m != 0 {
+                let i = (m.trailing_zeros() as usize) & 63;
+                m &= m - 1;
+                if self.out_val[i] == 0 {
+                    self.out_val[i] = 15;
+                    self.schedule_prio(i, gt, 2, 3);
+                    dirty |= p.out_mask[i];
+                }
             }
         }
         if dirty != 0 {
@@ -3552,10 +3593,19 @@ impl DirectFlat64State {
     #[inline(always)]
     pub fn run_until_settled(&mut self, p: &DirectFlat64Program, gt: &mut u64, max_ticks: u64) {
         let mut t = 0u64;
-        while t < max_ticks && self.wheel_mask != 0 && !self.overflow {
+        while t < max_ticks && self.wheel_mask != 0 {
+            let skip = self.next_event_skip(*gt);
+            if skip >= max_ticks - t {
+                *gt += max_ticks - t;
+                return;
+            }
+            if skip > 0 {
+                *gt += skip;
+                t += skip;
+            }
             *gt += 1;
-            self.step_tick(p, *gt);
             t += 1;
+            self.step_tick(p, *gt);
         }
     }
 }
@@ -4519,10 +4569,11 @@ pub struct DirectFlat16Program {
 pub struct DirectFlat16State {
     pub out_val: [u8; 16],
     pub state_val: [u8; 16],
-    pub pending_mask: [u8; 16],
+    pub pending_bits: u16,
+    pub pending_obs_on: u16,
     pub wheel_mask: u32,
-    pub wheel_len: [u8; 32],
-    pub wheel: [[u16; 4]; 32],
+    pub wheel: [[u16; 4]; 32], // Zero-overflow 4-priority bitmask wheel (256B L1-resident!)
+    pub wheel_obs_on: [u16; 32],
     pub torch_off_count: [u8; 16],
     pub burnout_detected: bool,
     pub overflow: bool,
@@ -4657,19 +4708,20 @@ impl DirectFlat16State {
         let mut st = Self {
             out_val: p.init_out,
             state_val: p.init_state,
-            pending_mask: [0u8; 16],
+            pending_bits: 0,
+            pending_obs_on: 0,
             wheel_mask: 0,
-            wheel_len: [0u8; 32],
             wheel: [[0u16; 4]; 32],
+            wheel_obs_on: [0u16; 32],
             torch_off_count: [0u8; 16],
             burnout_detected: false,
             overflow: false,
         };
         for i in 0..p.n {
             if p.kind[i] == BK_OBSERVER && st.out_val[i] > 0 {
-                st.schedule(i as u8, 0, 2, 0, 2);
+                st.schedule_prio(i, 0, 2, 3);
             } else if p.kind[i] == BK_BUTTON && st.out_val[i] > 0 {
-                st.schedule(i as u8, 0, p.delay[i] as u64, 0, 4);
+                st.schedule_prio(i, 0, p.delay[i] as u64, 3);
             }
         }
         if p.reactive_mask != 0 {
@@ -4682,27 +4734,33 @@ impl DirectFlat16State {
     pub fn reset_from(&mut self, src: &DirectFlat16State, p: &DirectFlat16Program) {
         self.out_val = src.out_val;
         self.state_val = src.state_val;
-        self.pending_mask = src.pending_mask;
-        let mut m = self.wheel_mask;
-        while m != 0 {
-            let s = (m.trailing_zeros() as usize) & 31;
-            m &= m - 1;
-            self.wheel_len[s] = 0;
+        self.pending_bits = src.pending_bits;
+        self.pending_obs_on = src.pending_obs_on;
+        let has_obs = p.has_any_observer;
+        let mut clear_m = self.wheel_mask & !src.wheel_mask;
+        while clear_m != 0 {
+            let s = (clear_m.trailing_zeros() as usize) & 31;
+            clear_m &= clear_m - 1;
+            self.wheel[s] = [0; 4];
+            if has_obs {
+                self.wheel_obs_on[s] = 0;
+            }
         }
         self.wheel_mask = src.wheel_mask;
         let mut sm = src.wheel_mask;
         while sm != 0 {
             let s = (sm.trailing_zeros() as usize) & 31;
             sm &= sm - 1;
-            let l = src.wheel_len[s] as usize;
-            self.wheel_len[s] = l as u8;
-            self.wheel[s][..l].copy_from_slice(&src.wheel[s][..l]);
+            self.wheel[s] = src.wheel[s];
+            if has_obs {
+                self.wheel_obs_on[s] = src.wheel_obs_on[s];
+            }
         }
         if p.has_any_torch {
             self.torch_off_count = src.torch_off_count;
         }
         self.burnout_detected = src.burnout_detected;
-        self.overflow = src.overflow;
+        self.overflow = false;
     }
 
     #[inline(always)]
@@ -4721,30 +4779,27 @@ impl DirectFlat16State {
     }
 
     #[inline(always)]
-    fn schedule(&mut self, node: u8, gt: u64, delay_gt: u64, prio: i8, action: u8) {
-        let idx = (node as usize) & 15;
-        let bit = 1u8 << (action & 7);
-        if (self.pending_mask[idx] & bit) != 0 {
+    fn schedule_prio(&mut self, i: usize, gt: u64, delay_gt: u64, p_idx: usize) {
+        let bit = 1u16 << (i & 15);
+        if (self.pending_bits & bit) != 0 {
             return;
         }
-        self.pending_mask[idx] |= bit;
+        self.pending_bits |= bit;
         let slot = ((gt + delay_gt) as usize) & 31;
-        let len = self.wheel_len[slot] as usize;
-        if len >= 4 {
-            self.overflow = true;
+        self.wheel_mask |= 1u32 << slot;
+        self.wheel[slot][p_idx & 3] |= bit;
+    }
+
+    #[inline(always)]
+    fn schedule_obs_on(&mut self, i: usize, gt: u64) {
+        let bit = 1u16 << (i & 15);
+        if (self.pending_obs_on & bit) != 0 {
             return;
         }
+        self.pending_obs_on |= bit;
+        let slot = ((gt + 2) as usize) & 31;
         self.wheel_mask |= 1u32 << slot;
-        let prio_key = ((prio + 3) as u16) & 7;
-        let packed = (prio_key << 10) | (((action as u16) & 7) << 6) | ((node as u16) & 15);
-        let arr = &mut self.wheel[slot];
-        let mut pos = len;
-        while pos > 0 && (arr[pos - 1] >> 10) > prio_key {
-            arr[pos] = arr[pos - 1];
-            pos -= 1;
-        }
-        arr[pos] = packed;
-        self.wheel_len[slot] = (len + 1) as u8;
+        self.wheel_obs_on[slot] |= bit;
     }
 
     #[inline(always)]
@@ -4769,7 +4824,7 @@ impl DirectFlat16State {
                             self.state_val[i] = 1;
                             next_dirty |= p.out_mask[i];
                         } else if !pow && lit {
-                            self.schedule(i as u8, gt, 4, 0, 3);
+                            self.schedule_prio(i, gt, 4, 3);
                         }
                     }
                     BK_COPPER_BULB => {
@@ -4803,14 +4858,14 @@ impl DirectFlat16State {
                             let want = p.compute_rear(&self.out_val, i) > 0;
                             let cur = self.out_val[i] > 0;
                             if want != cur {
-                                let prio = if (p.flags[i] & 1) != 0 {
-                                    -3
+                                let p_idx = if (p.flags[i] & 1) != 0 {
+                                    0
                                 } else if !want {
-                                    -2
+                                    1
                                 } else {
-                                    -1
+                                    2
                                 };
-                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                                self.schedule_prio(i, gt, p.delay[i] as u64, p_idx);
                             }
                         }
                     }
@@ -4818,26 +4873,26 @@ impl DirectFlat16State {
                         let desired = p.compute_comparator_desired(&self.out_val, i);
                         let cur = self.out_val[i];
                         if desired != cur {
-                            let prio = if (p.flags[i] & 1) != 0 {
-                                -3
+                            let p_idx = if (p.flags[i] & 1) != 0 {
+                                0
                             } else if desired < cur {
-                                -2
+                                1
                             } else {
-                                -1
+                                2
                             };
-                            self.schedule(i as u8, gt, 2, prio, 0);
+                            self.schedule_prio(i, gt, 2, p_idx);
                         }
                     }
                     BK_TORCH => {
                         let sup_pow = p.compute_rear(&self.out_val, i) > 0;
                         let lit = self.out_val[i] > 0;
                         if lit == sup_pow {
-                            self.schedule(i as u8, gt, 2, 0, 0);
+                            self.schedule_prio(i, gt, 2, 3);
                         }
                     }
                     BK_OBSERVER => {
                         if has_obs {
-                            self.schedule(i as u8, gt, 2, 0, 1);
+                            self.schedule_obs_on(i, gt);
                         }
                     }
                     _ => {}
@@ -4855,7 +4910,7 @@ impl DirectFlat16State {
             BK_LEVER => if val > 0 { 15 } else { 0 },
             BK_BUTTON => {
                 if val > 0 && old == 0 {
-                    self.schedule(i as u8, gt, p.delay[i] as u64, 0, 4);
+                    self.schedule_prio(i, gt, p.delay[i] as u64, 3);
                     15
                 } else if val == 0 {
                     0
@@ -4884,22 +4939,23 @@ impl DirectFlat16State {
             return;
         }
         self.wheel_mask &= !slot_bit;
-        let len = self.wheel_len[slot] as usize;
-        self.wheel_len[slot] = 0;
-        let due = self.wheel[slot];
+        let [m0, m1, m2, mut m3] = self.wheel[slot];
+        self.wheel[slot] = [0; 4];
+        let obs_on = if p.has_any_observer {
+            let v = self.wheel_obs_on[slot];
+            self.wheel_obs_on[slot] = 0;
+            v
+        } else {
+            0
+        };
+        self.pending_bits &= !(m0 | m1 | m2 | m3);
 
         let mut dirty = 0u16;
-        for k in 0..len {
-            let item = due[k];
-            let i = (item & 15) as usize;
-            let action = ((item >> 6) & 7) as u8;
-            if action == 1 && dirty != 0 {
-                self.propagate_dirty(p, gt, dirty, true);
-                dirty = 0;
-            }
-            self.pending_mask[i] &= !(1u8 << action);
-            match action {
-                0 => match p.kind[i] {
+        for mut m in [m0, m1, m2] {
+            while m != 0 {
+                let i = (m.trailing_zeros() as usize) & 15;
+                m &= m - 1;
+                match p.kind[i] {
                     BK_REPEATER => {
                         if p.has_locking {
                             let mut lm = p.lock_mask[i];
@@ -4925,8 +4981,8 @@ impl DirectFlat16State {
                         } else if !powered {
                             self.out_val[i] = 15;
                             if !has_in {
-                                let prio = if (p.flags[i] & 1) != 0 { -3 } else { -2 };
-                                self.schedule(i as u8, gt, p.delay[i] as u64, prio, 0);
+                                let p_idx = usize::from((p.flags[i] & 1) == 0);
+                                self.schedule_prio(i, gt, p.delay[i] as u64, p_idx);
                             }
                             dirty |= p.out_mask[i];
                         }
@@ -4944,50 +5000,66 @@ impl DirectFlat16State {
                             dirty |= d;
                         }
                     }
-                    BK_TORCH => {
-                        let sup_pow = p.compute_rear(&self.out_val, i) > 0;
-                        let lit = self.out_val[i] > 0;
-                        if lit && sup_pow {
-                            self.out_val[i] = 0;
-                            let cnt = self.torch_off_count[i].saturating_add(1);
-                            self.torch_off_count[i] = cnt;
-                            if cnt >= 8 {
-                                self.burnout_detected = true;
-                            }
-                            dirty |= p.out_mask[i];
-                        } else if !lit && !sup_pow {
-                            self.out_val[i] = 15;
-                            dirty |= p.out_mask[i];
-                        }
-                    }
                     _ => {}
-                },
-                1 => {
-                    if self.out_val[i] == 0 {
-                        self.out_val[i] = 15;
-                        self.schedule(i as u8, gt, 2, 0, 2);
-                        dirty |= p.out_mask[i];
-                    }
                 }
-                2 => {
-                    if self.out_val[i] > 0 {
+            }
+        }
+        while m3 != 0 {
+            let i = (m3.trailing_zeros() as usize) & 15;
+            m3 &= m3 - 1;
+            match p.kind[i] {
+                BK_TORCH => {
+                    let sup_pow = p.compute_rear(&self.out_val, i) > 0;
+                    let lit = self.out_val[i] > 0;
+                    if lit && sup_pow {
                         self.out_val[i] = 0;
+                        let cnt = self.torch_off_count[i].saturating_add(1);
+                        self.torch_off_count[i] = cnt;
+                        if cnt >= 8 {
+                            self.burnout_detected = true;
+                        }
+                        dirty |= p.out_mask[i];
+                    } else if !lit && !sup_pow {
+                        self.out_val[i] = 15;
                         dirty |= p.out_mask[i];
                     }
                 }
-                3 => {
+                BK_LAMP => {
                     if (self.state_val[i] & 1) != 0 && p.compute_rear(&self.out_val, i) == 0 {
                         self.state_val[i] = 0;
                         dirty |= p.out_mask[i];
                     }
                 }
-                4 => {
+                BK_OBSERVER => {
+                    if self.out_val[i] > 0 {
+                        self.out_val[i] = 0;
+                        dirty |= p.out_mask[i];
+                    }
+                }
+                BK_BUTTON => {
                     if self.out_val[i] > 0 {
                         self.out_val[i] = 0;
                         dirty |= p.out_mask[i];
                     }
                 }
                 _ => {}
+            }
+        }
+        if obs_on != 0 {
+            if dirty != 0 {
+                self.propagate_dirty(p, gt, dirty, true);
+                dirty = 0;
+            }
+            self.pending_obs_on &= !obs_on;
+            let mut m = obs_on;
+            while m != 0 {
+                let i = (m.trailing_zeros() as usize) & 15;
+                m &= m - 1;
+                if self.out_val[i] == 0 {
+                    self.out_val[i] = 15;
+                    self.schedule_prio(i, gt, 2, 3);
+                    dirty |= p.out_mask[i];
+                }
             }
         }
         if dirty != 0 {
@@ -4998,7 +5070,7 @@ impl DirectFlat16State {
     #[inline(always)]
     pub fn run_until_settled(&mut self, p: &DirectFlat16Program, gt: &mut u64, max_ticks: u64) {
         let mut t = 0u64;
-        while t < max_ticks && self.wheel_mask != 0 && !self.overflow {
+        while t < max_ticks && self.wheel_mask != 0 {
             let skip = self.next_event_skip(*gt);
             if skip >= max_ticks - t {
                 *gt += max_ticks - t;

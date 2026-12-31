@@ -655,6 +655,7 @@ impl Simulator {
                             | "pointed_dripstone" | "budding_amethyst" | "nether_portal"
                             | "azalea" | "flowering_azalea"
                     ) || id.ends_with("_sapling")
+                        || b.is_decaying_leaf()
                         || (!id.starts_with("waxed_") && !id.starts_with("oxidized_") && id.contains("copper")) {
                         random_tickables = true;
                     }
@@ -745,6 +746,7 @@ impl Simulator {
                         | "pointed_dripstone" | "budding_amethyst" | "nether_portal"
                         | "azalea" | "flowering_azalea"
                 ) || id.ends_with("_sapling")
+                    || b.is_decaying_leaf()
                     || (!id.starts_with("waxed_") && !id.starts_with("oxidized_") && id.contains("copper")) {
                     self.has_random_tickables = true;
                 }
@@ -1863,6 +1865,7 @@ impl Simulator {
                                     | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
                                     | "nether_portal" | "azalea" | "flowering_azalea"
                             ) || id.ends_with("_sapling")
+                                || b.is_decaying_leaf()
                                 || (!id.starts_with("waxed_") && !id.starts_with("oxidized_") && id.contains("copper")) {
                                 self.cached_random_tickables.push(p);
                             }
@@ -3352,6 +3355,10 @@ impl Simulator {
                             if let Some(Block::Custom { props: mp, .. }) = self.blocks.get_mut(&pos) {
                                 mp.insert("distance".into(), best.to_string());
                             }
+                            if best >= 7 && props.get("persistent").map(String::as_str) != Some("true") {
+                                self.has_random_tickables = true;
+                                self.rt_cache_dirty = true;
+                            }
                             trace_sim!(self, 1, pos, "leafstone", format!("distance {} -> {}", cur, best), causes);
                             self.propagate_instant(&[pos], true);
                         }
@@ -3448,8 +3455,12 @@ impl Simulator {
 
                 let mut changed = vec![pos, head_pos];
                 let pre_existing_ent_len = self.entities.len();
+                let mut coral_positions: Vec<Pos> = Vec::new();
                 for &dpos in &structure.to_destroy {
                     if let Some(destroyed) = self.blocks.remove(&dpos) {
+                        if Self::is_coral_fan_block(&destroyed) {
+                            coral_positions.push(dpos);
+                        }
                         let removed_inv = self.inventories.remove(&dpos);
                         self.furnace_state.remove(&dpos);
                         self.crafter_powered.remove(&dpos);
@@ -3567,10 +3578,11 @@ impl Simulator {
                 let (fdx, fdy, fdz) = facing.delta();
                 let mut slime_destinations = Vec::new();
                 let mut honey_sources = Vec::new();
+                let mut rail_sources = Vec::new();
                 let mut pushed_cells = vec![head_pos];
-                let mut has_tnt_in_move = Vec::new();
-                let mut has_coral_fan = false;
-                let mut has_detector_rail = false;
+                let mut tnt_positions = Vec::new();
+                let mut detector_rails: Vec<(Pos, bool)> = Vec::new();
+                let mut has_slime_or_honey = false;
 
                 let mut moved_pairs: Vec<(Pos, Block, Option<Inventory>, Option<(u16, u16)>, bool)> =
                     Vec::with_capacity(structure.to_move.len());
@@ -3580,16 +3592,21 @@ impl Simulator {
                         let fstate = self.furnace_state.remove(&mpos);
                         let cpow = self.crafter_powered.remove(&mpos);
                         if matches!(blk, Block::Slime) {
+                            has_slime_or_honey = true;
                             slime_destinations.push(mpos.offset(facing));
                         } else if matches!(blk, Block::Honey) {
+                            has_slime_or_honey = true;
                             honey_sources.push(mpos);
                         } else if matches!(blk, Block::Tnt) {
-                            has_tnt_in_move.push(mpos);
-                        } else if matches!(blk, Block::Rail { kind: RailKind::Detector, .. }) {
-                            has_detector_rail = true;
+                            tnt_positions.push(mpos);
+                        } else if let Block::Rail { kind, powered, .. } = blk {
+                            rail_sources.push(mpos);
+                            if kind == RailKind::Detector {
+                                detector_rails.push((mpos, powered));
+                            }
                         } else if let Block::Custom { ref id, ref mut props, .. } = blk {
-                            if id.contains("coral_fan") || id.contains("coral_wall_fan") {
-                                has_coral_fan = true;
+                            if id.ends_with("_coral_fan") || id.ends_with("_coral_wall_fan") {
+                                coral_positions.push(mpos);
                             }
                             // Exact vanilla Java: pistons strip `waterlogged=true` when moving blocks!
                             if props.get("waterlogged").map(String::as_str) == Some("true") {
@@ -3601,35 +3618,17 @@ impl Simulator {
                         changed.push(mpos);
                     }
                 }
-                // Also detect dead coral fan destroyed/attached on the moving structure for Java TNT Duping!
-                if !has_coral_fan {
-                    has_coral_fan = structure.to_destroy.iter().any(|p| {
-                        // check destroyed coral fans adjacent to moving TNT
-                        has_tnt_in_move.iter().any(|tp| tp.manhattan(*p) <= 2)
-                    });
-                }
-                // Exact Java Edition TNT Duping (Slime + Dead Coral Fan + Detector Rail + TNT): spawns PrimedTnt while keeping TNT block intact!
-                if !self.rules.bedrock_random_order && !has_tnt_in_move.is_empty() && has_coral_fan && has_detector_rail {
-                    for tp in &has_tnt_in_move {
-                        let tid = self.next_entity_id;
-                        self.next_entity_id += 1;
-                        self.entities.push(Entity {
-                            id: tid,
-                            pos: [tp.x as f64 + 0.5, tp.y as f64 + 0.05, tp.z as f64 + 0.5],
-                            vel: [0.0, 0.2, 0.0],
-                            kind: EntityKind::PrimedTnt { fuse: 80 },
-                            age: 0,
-                            on_ground: false,
-                            alive: true,
-                        });
-                        if self.record_events {
-                            self.events.push(SimEvent::TntIgnited { gt: self.gt, pos: *tp });
-                        }
-                        trace_sim!(self, 2, *tp, "tnt_dupe", "Java coral+rail TNT dupe (fuse=80 GT)", vec![pos]);
-                    }
-                }
+                // Exact Java Edition Coral-Rail TNT Duping (push stroke): requires Slime/Honey + real Coral Fan + active Detector Rail!
+                self.try_java_tnt_dupe(
+                    pos,
+                    &tnt_positions,
+                    &coral_positions,
+                    &detector_rails,
+                    has_slime_or_honey,
+                    "push",
+                );
 
-                // Push pre-existing entities occupying swept piston cells OR riding on top of horizontally moving Honey Blocks!
+                // Push pre-existing entities occupying swept piston cells OR riding on top of horizontally moving Honey Blocks / Rails!
                 let mut pushed_tridents: Vec<[f64; 3]> = Vec::new();
                 for ent in &mut self.entities[..pre_existing_ent_len] {
                     if !ent.alive {
@@ -3642,8 +3641,14 @@ impl Simulator {
                                 && ent.pos[1] >= (hp.y as f64 + 0.85)
                                 && ent.pos[1] <= (hp.y as f64 + 1.25)
                         });
+                    let riding_moved_rail = matches!(ent.kind, EntityKind::Minecart { .. })
+                        && rail_sources.iter().any(|&rp| ebp == rp);
                     if riding_honey {
                         ent.pos[0] += fdx as f64;
+                        ent.pos[2] += fdz as f64;
+                    } else if riding_moved_rail {
+                        ent.pos[0] += fdx as f64;
+                        ent.pos[1] += fdy as f64;
                         ent.pos[2] += fdz as f64;
                     } else if pushed_cells.contains(&ebp) {
                         let nx = ent.pos[0] + fdx as f64 * 0.65;
@@ -3738,8 +3743,8 @@ impl Simulator {
                     let front = sd.offset(facing);
                     let fx0 = front.x as f64 - 0.15;
                     let fx1 = front.x as f64 + 1.15;
-                    let fy0 = front.y as f64 - 0.25;
-                    let fy1 = front.y as f64 + 1.25;
+                    let fy0 = if fdy == 0 { front.y as f64 + 0.02 } else { front.y as f64 - 0.25 };
+                    let fy1 = if fdy == 0 { front.y as f64 + 0.98 } else { front.y as f64 + 1.25 };
                     let fz0 = front.z as f64 - 0.15;
                     let fz1 = front.z as f64 + 1.15;
                     for ent in &mut self.entities {
@@ -4028,6 +4033,75 @@ impl Simulator {
         }
     }
 
+    #[inline]
+    fn is_coral_fan_block(b: &Block) -> bool {
+        matches!(
+            b,
+            Block::Custom { id, .. }
+                if id.ends_with("_coral_fan") || id.ends_with("_coral_wall_fan")
+        )
+    }
+
+    fn try_java_tnt_dupe(
+        &mut self,
+        piston_pos: Pos,
+        tnt_positions: &[Pos],
+        coral_positions: &[Pos],
+        detector_rails: &[(Pos, bool)],
+        has_slime_or_honey: bool,
+        stroke: &'static str,
+    ) {
+        if self.rules.bedrock_random_order
+            || !has_slime_or_honey
+            || tnt_positions.is_empty()
+            || coral_positions.is_empty()
+            || detector_rails.is_empty()
+        {
+            return;
+        }
+        let has_active_detector = detector_rails.iter().any(|&(rpos, rail_powered)| {
+            rail_powered
+                || self.entities.iter().any(|e| {
+                    e.alive
+                        && matches!(e.kind, EntityKind::Minecart { .. })
+                        && (e.block_pos() == rpos
+                            || ((e.pos[0] - (rpos.x as f64 + 0.5)).abs() < 0.75
+                                && (e.pos[2] - (rpos.z as f64 + 0.5)).abs() < 0.75
+                                && (e.pos[1] - rpos.y as f64).abs() < 0.75))
+                })
+        });
+        if !has_active_detector {
+            return;
+        }
+        for &tp in tnt_positions {
+            if !coral_positions.iter().any(|&cp| tp.manhattan(cp) <= 2) {
+                continue;
+            }
+            let tid = self.next_entity_id;
+            self.next_entity_id += 1;
+            self.entities.push(Entity {
+                id: tid,
+                pos: [tp.x as f64 + 0.5, tp.y as f64 + 0.05, tp.z as f64 + 0.5],
+                vel: [0.0, 0.2, 0.0],
+                kind: EntityKind::PrimedTnt { fuse: 80 },
+                age: 0,
+                on_ground: false,
+                alive: true,
+            });
+            if self.record_events {
+                self.events.push(SimEvent::TntIgnited { gt: self.gt, pos: tp });
+            }
+            trace_sim!(
+                self,
+                2,
+                tp,
+                "tnt_dupe",
+                format!("Java coral+rail TNT dupe ({}, fuse=80 GT)", stroke),
+                vec![piston_pos]
+            );
+        }
+    }
+
     fn try_sticky_pull(&mut self, pos: Pos, facing: Dir, changed: &mut Vec<Pos>) -> usize {
         let pull_origin = pos.offset_n(facing, 2);
         let pull_blk = get_block(&self.blocks, pull_origin);
@@ -4043,9 +4117,14 @@ impl Simulator {
         ) else {
             return 0;
         };
+        let pre_existing_ent_len = self.entities.len();
+        let mut pull_coral_positions: Vec<Pos> = Vec::new();
         for &dpos in &structure.to_destroy {
             if let Some(destroyed) = self.blocks.remove(&dpos) {
-                self.inventories.remove(&dpos);
+                if Self::is_coral_fan_block(&destroyed) {
+                    pull_coral_positions.push(dpos);
+                }
+                let removed_inv = self.inventories.remove(&dpos);
                 self.furnace_state.remove(&dpos);
                 self.crafter_powered.remove(&dpos);
                 if matches!(
@@ -4057,6 +4136,9 @@ impl Simulator {
                 ) {
                     let id = self.next_entity_id;
                     self.next_entity_id += 1;
+                    if let Some(inv) = removed_inv {
+                        self.entity_meta.entry(id).or_default().shulker_contents = Some(inv);
+                    }
                     self.entities.push(Entity {
                         id,
                         pos: [dpos.x as f64 + 0.5, dpos.y as f64 + 0.25, dpos.z as f64 + 0.5],
@@ -4117,6 +4199,10 @@ impl Simulator {
             Vec::with_capacity(structure.to_move.len());
         let mut pull_slime_dsts = Vec::new();
         let mut pull_honey_srcs = Vec::new();
+        let mut pull_rail_srcs = Vec::new();
+        let mut pull_tnt_positions = Vec::new();
+        let mut pull_detector_rails: Vec<(Pos, bool)> = Vec::new();
+        let mut pull_has_slime_or_honey = false;
         let mut pull_cells = Vec::with_capacity(structure.to_move.len());
         for &mpos in &structure.to_move {
             if let Some(mut blk) = self.blocks.remove(&mpos) {
@@ -4124,10 +4210,22 @@ impl Simulator {
                 let fstate = self.furnace_state.remove(&mpos);
                 let cpow = self.crafter_powered.remove(&mpos);
                 if matches!(blk, Block::Slime) {
+                    pull_has_slime_or_honey = true;
                     pull_slime_dsts.push(mpos.offset(pull_dir));
                 } else if matches!(blk, Block::Honey) {
+                    pull_has_slime_or_honey = true;
                     pull_honey_srcs.push(mpos);
-                } else if let Block::Custom { ref mut props, .. } = blk {
+                } else if matches!(blk, Block::Tnt) {
+                    pull_tnt_positions.push(mpos);
+                } else if let Block::Rail { kind, powered, .. } = blk {
+                    pull_rail_srcs.push(mpos);
+                    if kind == RailKind::Detector {
+                        pull_detector_rails.push((mpos, powered));
+                    }
+                } else if let Block::Custom { ref id, ref mut props, .. } = blk {
+                    if id.ends_with("_coral_fan") || id.ends_with("_coral_wall_fan") {
+                        pull_coral_positions.push(mpos);
+                    }
                     if props.get("waterlogged").map(String::as_str) == Some("true") {
                         props.insert("waterlogged".into(), "false".into());
                     }
@@ -4137,8 +4235,17 @@ impl Simulator {
                 changed.push(mpos);
             }
         }
-        // Vanilla PistonMovingBlockEntity entity transport during sticky retraction (Honey top-riding + colliding push + Slime launch)!
-        for ent in &mut self.entities {
+        // Exact Java Edition Coral-Rail TNT Duping (pull stroke): also dupes on retraction!
+        self.try_java_tnt_dupe(
+            pos,
+            &pull_tnt_positions,
+            &pull_coral_positions,
+            &pull_detector_rails,
+            pull_has_slime_or_honey,
+            "pull",
+        );
+        // Vanilla PistonMovingBlockEntity entity transport during sticky retraction (Honey top-riding + rail minecart carry + colliding push + Slime launch)!
+        for ent in &mut self.entities[..pre_existing_ent_len] {
             if !ent.alive {
                 continue;
             }
@@ -4149,8 +4256,14 @@ impl Simulator {
                         && ent.pos[1] >= (hp.y as f64 + 0.85)
                         && ent.pos[1] <= (hp.y as f64 + 1.25)
                 });
+            let riding_moved_rail = matches!(ent.kind, EntityKind::Minecart { .. })
+                && pull_rail_srcs.iter().any(|&rp| ebp == rp);
             if riding_honey {
                 ent.pos[0] += pdx as f64;
+                ent.pos[2] += pdz as f64;
+            } else if riding_moved_rail {
+                ent.pos[0] += pdx as f64;
+                ent.pos[1] += pdy as f64;
                 ent.pos[2] += pdz as f64;
             } else if pull_cells.contains(&ebp) {
                 let nx = ent.pos[0] + pdx as f64 * 0.65;
@@ -4171,8 +4284,8 @@ impl Simulator {
             let front = sd.offset(pull_dir);
             let fx0 = front.x as f64 - 0.15;
             let fx1 = front.x as f64 + 1.15;
-            let fy0 = front.y as f64 - 0.25;
-            let fy1 = front.y as f64 + 1.25;
+            let fy0 = if pdy == 0 { front.y as f64 + 0.02 } else { front.y as f64 - 0.25 };
+            let fy1 = if pdy == 0 { front.y as f64 + 0.98 } else { front.y as f64 + 1.25 };
             let fz0 = front.z as f64 - 0.15;
             let fz1 = front.z as f64 + 1.15;
             for ent in &mut self.entities {

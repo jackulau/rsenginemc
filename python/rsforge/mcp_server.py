@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import collections
 import io
 import itertools
@@ -35,7 +36,12 @@ from .client import RedstoneEngine
 from .dsl import CircuitBuilder
 from .export import export_mcfunction, export_sponge_schem
 from .schematics import export_litematic, load_any_schematic
-from .visualizer import render_html_viewer
+from .visualizer import (
+    format_waveform_ascii,
+    render_html_viewer,
+    render_isometric_svg,
+    render_waveform_svg,
+)
 
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -307,6 +313,27 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["session", "cleanup"],
         "example": "rs.sim.close(sid)",
     },
+    {
+        "name": "sim.render_svg",
+        "namespace": "sim",
+        "summary": "Render a compact 2.5D isometric vector SVG snapshot (with optional live GT stepping, sub-tick badges, and Java QC/BUD links).",
+        "signature": "rs.sim.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "gt": "Optional target game tick to simulate before rendering.",
+            "actions": "Optional timed timeline actions.",
+            "rotation": "Isometric quarter-turn rotation 0..3 (default 0).",
+            "layer_max_y": "Optional Y-slice cutoff.",
+            "show_subticks": "Overlay numbered Phase 1-5 sub-tick execution badges (default False).",
+            "qc_links": "Overlay dashed cyan Java QC/BUD links (default True).",
+            "output_path": "Optional destination .svg file path.",
+            "version": "Optional Minecraft version string.",
+            "world_seed": "Optional deterministic world RNG seed.",
+        },
+        "returns": "Dict with svg, width, height, blocks, gt, saved_to.",
+        "tags": ["svg", "render", "isometric", "visualize", "qc", "subtick"],
+        "example": "snap = rs.sim.render_svg(c, gt=2, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], show_subticks=True)",
+    },
     # verify
     {
         "name": "verify.truth_table",
@@ -568,6 +595,27 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "st = rs.timeline.step_subtick(tid); st['subtick_step']",
     },
     {
+        "name": "timeline.waveform",
+        "namespace": "timeline",
+        "summary": "Capture a multi-channel digital/analog logic-analyzer waveform across ticks with transitions, sub-tick phase counts, ASCII art, and optional SVG.",
+        "signature": "rs.timeline.waveform(circuit, ticks=20, actions=None, ports=None, probes=None, include_subticks=True, svg=False, output_path=None, version=None, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "ticks": "Number of game ticks to record (default 20).",
+            "actions": "Optional timed timeline actions.",
+            "ports": "Optional list of port names to include.",
+            "probes": "Optional block coordinates `[x,y,z]` or `{name, pos}` probes to trace.",
+            "include_subticks": "Record Phase 1-5 sub-tick event counts per tick (default True).",
+            "svg": "Include vector SVG timing diagram string in response (default False).",
+            "output_path": "Optional destination .svg file path.",
+            "version": "Optional Minecraft version string.",
+            "world_seed": "Optional deterministic world RNG seed.",
+        },
+        "returns": "Dict with ticks, gt_range, channels, analog_channels, transitions, subtick_phases, ascii, optional svg and saved_to.",
+        "tags": ["waveform", "logic_analyzer", "timing", "svg", "ascii", "subtick", "analog"],
+        "example": "wf = rs.timeline.waveform(c, ticks=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], svg=True)",
+    },
+    {
         "name": "timeline.seek",
         "namespace": "timeline",
         "summary": "Jump an open timeline deterministically to any past or future game tick.",
@@ -717,12 +765,31 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem, .mcfunction, interactive .html, or .json.",
+        "summary": "Export a circuit to .litematic, .schem, .mcfunction, interactive .html, vector .svg, or .json.",
         "signature": "rs.io.export(circuit, fmt: str, output_path: str) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcfunction'|'html'|'json'.", "output_path": "Destination path."},
+        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcfunction", "schem", "html"],
+        "tags": ["save", "litematic", "mcfunction", "schem", "html", "svg"],
         "example": "rs.io.export('proofed', 'litematic', 'out/proofed.litematic')",
+    },
+    {
+        "name": "io.render_svg",
+        "namespace": "io",
+        "summary": "Alias for rs.sim.render_svg: render a compact 2.5D isometric vector SVG snapshot of a circuit.",
+        "signature": "rs.io.render_svg(circuit, gt=None, actions=None, rotation=0, layer_max_y=None, show_subticks=False, qc_links=True, output_path=None, version=None, world_seed=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or store key.",
+            "gt": "Optional target game tick.",
+            "actions": "Optional timed timeline actions.",
+            "rotation": "Quarter-turn rotation 0..3.",
+            "layer_max_y": "Optional Y-slice cutoff.",
+            "show_subticks": "Overlay Phase 1-5 sub-tick execution badges.",
+            "qc_links": "Overlay dashed cyan Java QC/BUD links.",
+            "output_path": "Optional .svg file path.",
+        },
+        "returns": "Dict with svg, width, height, blocks, gt, saved_to.",
+        "tags": ["svg", "render", "isometric", "export"],
+        "example": "rs.io.render_svg('my_build', output_path='out/snapshot.svg')",
     },
     {
         "name": "io.decompile",
@@ -823,6 +890,12 @@ MCP_RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
         "name": "Built-in Minecraft Circuit Template",
         "description": "Fetch any of the 56 built-in verified Minecraft redstone, farm, storage-tech, or contraption templates as JSON.",
         "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "rsenginemc://snapshot/{circuit_id}.svg",
+        "name": "Isometric SVG Snapshot of a Circuit",
+        "description": "Render a compact 2.5D isometric vector SVG snapshot for any circuit stored in rs.store (or built-in template fallback).",
+        "mimeType": "image/svg+xml",
     },
 ]
 
@@ -1344,14 +1417,58 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_timeline_waveform",
+        "description": "Record a multi-channel digital/analog logic-analyzer waveform across ticks with transitions, sub-tick phase counts, ASCII art, and optional SVG image.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "ticks": {"type": "integer", "default": 20},
+                "actions": {"type": "array", "items": {"type": "object"}, "default": []},
+                "ports": {"type": "array", "items": {"type": "string"}},
+                "probes": {"type": "array", "items": {}},
+                "include_subticks": {"type": "boolean", "default": True},
+                "svg": {"type": "boolean", "default": False},
+                "output_path": {"type": "string"},
+                "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "rs_render_svg",
+        "description": "Render a compact 2.5D isometric vector SVG snapshot of a workspace circuit with optional live GT stepping, sub-tick badges, and Java QC/BUD links.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "gt": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "object"}, "default": []},
+                "rotation": {"type": "integer", "default": 0},
+                "layer_max_y": {"type": "integer"},
+                "show_subticks": {"type": "boolean", "default": False},
+                "qc_links": {"type": "boolean", "default": True},
+                "output_path": {"type": "string"},
+                "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
+                "width": {"type": "integer", "default": 720},
+                "height": {"type": "integer", "default": 460},
+                "show_labels": {"type": "boolean", "default": True},
+                "title": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "rs_export",
-        "description": "Export a workspace circuit to Minecraft .mcfunction, Litematica .litematic, Sponge Schematic .schem, or interactive HTML viewer.",
+        "description": "Export a workspace circuit to Minecraft .mcfunction, Litematica .litematic, Sponge Schematic .schem, interactive HTML viewer, vector SVG, or JSON.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "html", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "html", "svg", "json"]},
                 "output_path": {"type": "string"},
             },
         },
@@ -1739,6 +1856,88 @@ class _RsSimNs:
 
     def close(self, session_id: int) -> Dict[str, Any]:
         return self._srv.engine.sim_close(int(session_id))
+
+    def render_svg(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        rotation: int = 0,
+        layer_max_y: Optional[int] = None,
+        show_subticks: bool = False,
+        qc_links: bool = True,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        width: int = 720,
+        height: int = 460,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        c_eff = dict(c)
+        if version is not None:
+            c_eff["version"] = version
+        live_blocks: List[Dict[str, Any]] = list(c_eff.get("blocks") or [])
+        live_entities: List[Dict[str, Any]] = list(c_eff.get("entities") or [])
+        live_subticks: Optional[List[Dict[str, Any]]] = None
+        effective_gt = int(gt) if gt is not None else 0
+
+        if gt is not None or actions or show_subticks:
+            tl = self._srv.engine.timeline_open(
+                c_eff,
+                version=version,
+                actions=actions or [],
+                world_seed=world_seed,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if effective_gt > 0:
+                    st = self._srv.engine.timeline_seek(tid, effective_gt)
+                else:
+                    st = tl.get("state") or self._srv.engine.timeline_state(tid)
+                live_blocks = list(st.get("blocks") or [])
+                live_entities = list(st.get("entities") or [])
+                if show_subticks:
+                    sub_rep = self._srv.engine.timeline_subticks(tid, effective_gt)
+                    live_subticks = list(sub_rep.get("events") or [])
+                    if not live_subticks and gt is None and actions:
+                        # Action at GT 0 often dispatches scheduled sub-tick events on GT 1
+                        sub_rep1 = self._srv.engine.timeline_subticks(tid, 1)
+                        evs1 = list(sub_rep1.get("events") or [])
+                        if evs1:
+                            live_subticks = evs1
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        svg_text = render_isometric_svg(
+            c_eff,
+            blocks=live_blocks,
+            entities=live_entities,
+            subticks=live_subticks,
+            qc_links=bool(qc_links),
+            rotation=int(rotation),
+            layer_max_y=int(layer_max_y) if layer_max_y is not None else None,
+            width=int(width),
+            height=int(height),
+            show_labels=bool(show_labels),
+            title=title,
+            gt=effective_gt,
+        )
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        return {
+            "svg": svg_text,
+            "width": int(width),
+            "height": int(height),
+            "blocks": len(live_blocks),
+            "gt": effective_gt,
+            "saved_to": saved_to,
+        }
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
         return self._srv._rs_api.io.decompile(circuit, version=version, lang=lang)
@@ -2145,6 +2344,29 @@ class _RsBenchNs:
         )
 
 
+def _sample_block_signal(blk: Optional[Dict[str, Any]]) -> int:
+    if not blk:
+        return 0
+    btype = str(blk.get("type") or "")
+    if "power" in blk:
+        return int(blk["power"])
+    if "output" in blk:
+        return int(blk["output"])
+    if "signal" in blk:
+        return int(blk["signal"])
+    if btype in ("torch", "lamp", "copper_bulb") and "lit" in blk:
+        return 1 if blk["lit"] else 0
+    if "powered" in blk:
+        return 1 if blk["powered"] else 0
+    if "extended" in blk:
+        return 1 if blk["extended"] else 0
+    if "open" in blk:
+        return 1 if blk["open"] else 0
+    if btype == "redstone_block":
+        return 15
+    return 0
+
+
 class _RsTimelineNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
@@ -2221,6 +2443,160 @@ class _RsTimelineNs:
         finally:
             self._srv.engine.timeline_close(tid)
 
+    def waveform(
+        self,
+        circuit: Any,
+        ticks: int = 20,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        ports: Optional[Sequence[str]] = None,
+        probes: Optional[Any] = None,
+        include_subticks: bool = True,
+        svg: bool = False,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        c = self._srv._resolve_circuit(circuit)
+        total_ticks = max(0, int(ticks))
+        port_filter = {str(p) for p in ports} if ports is not None else None
+
+        in_ports = list(c.get("inputs") or [])
+        out_ports = list(c.get("outputs") or [])
+        in_names = {str(p.get("name", "")) for p in in_ports}
+        out_names = {str(p.get("name", "")) for p in out_ports}
+        colliding = in_names & out_names
+
+        # Channel descriptors: (channel_name, source_kind, ref, is_analog_hint)
+        channel_specs: List[Tuple[str, str, Any, bool]] = []
+        for p in in_ports:
+            pname = str(p.get("name") or "")
+            if not pname:
+                continue
+            ch_name = f"IN:{pname}" if pname in colliding else pname
+            if port_filter is not None and pname not in port_filter and ch_name not in port_filter:
+                continue
+            pos = p.get("pos")
+            ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+            channel_specs.append((ch_name, "input", (pname, ptup), str(p.get("kind", "")) == "analog"))
+
+        for p in out_ports:
+            pname = str(p.get("name") or "")
+            if not pname:
+                continue
+            ch_name = f"OUT:{pname}" if pname in colliding else pname
+            if port_filter is not None and pname not in port_filter and ch_name not in port_filter:
+                continue
+            pos = p.get("pos")
+            ptup = (int(pos[0]), int(pos[1]), int(pos[2])) if pos and len(pos) >= 3 else None
+            channel_specs.append((ch_name, "output", (pname, ptup), str(p.get("kind", "")) == "analog"))
+
+        if probes:
+            if isinstance(probes, dict):
+                for k, v in probes.items():
+                    ptup = (int(v[0]), int(v[1]), int(v[2]))
+                    channel_specs.append((str(k), "probe", ptup, False))
+            else:
+                for entry in probes:
+                    if isinstance(entry, dict):
+                        pos = entry["pos"]
+                        ptup = (int(pos[0]), int(pos[1]), int(pos[2]))
+                        ch_name = str(entry.get("name") or f"@{ptup[0]},{ptup[1]},{ptup[2]}")
+                        channel_specs.append((ch_name, "probe", ptup, bool(entry.get("analog", False))))
+                    else:
+                        ptup = (int(entry[0]), int(entry[1]), int(entry[2]))
+                        channel_specs.append((f"@{ptup[0]},{ptup[1]},{ptup[2]}", "probe", ptup, False))
+
+        channels: Dict[str, List[int]] = {spec[0]: [] for spec in channel_specs}
+        analog_set = {spec[0] for spec in channel_specs if spec[3]}
+        subtick_phases: Dict[str, Dict[str, int]] = {}
+
+        tl = self._srv.engine.timeline_open(
+            c,
+            version=version,
+            keyframe_interval=max(4, min(16, total_ticks or 4)),
+            actions=actions or [],
+            world_seed=world_seed,
+        )
+        tid = int(tl["timeline_id"])
+        try:
+            st0 = tl.get("state") or self._srv.engine.timeline_state(tid)
+            block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+            for b in st0.get("blocks") or []:
+                pos = b.get("pos")
+                if pos and len(pos) >= 3:
+                    block_map[(int(pos[0]), int(pos[1]), int(pos[2]))] = b
+
+            def _record(gt_val: int, outs: Dict[str, Any]) -> None:
+                for ch_name, kind, ref, _hint in channel_specs:
+                    if kind == "output":
+                        pname, ptup = ref
+                        if pname in outs:
+                            val = int(outs[pname])
+                        else:
+                            val = _sample_block_signal(block_map.get(ptup) if ptup is not None else None)
+                    elif kind == "input":
+                        _pname, ptup = ref
+                        val = _sample_block_signal(block_map.get(ptup) if ptup is not None else None)
+                    else:
+                        val = _sample_block_signal(block_map.get(ref))
+                    channels[ch_name].append(val)
+                    if val > 1:
+                        analog_set.add(ch_name)
+
+                if include_subticks:
+                    sub_rep = self._srv.engine.timeline_subticks(tid, gt_val)
+                    evs = sub_rep.get("events") or []
+                    if evs:
+                        counts: Dict[str, int] = {}
+                        for ev in evs:
+                            pk = str(int(ev.get("phase") or 1))
+                            counts[pk] = counts.get(pk, 0) + 1
+                        subtick_phases[str(gt_val)] = counts
+
+            _record(0, st0.get("outputs") or {})
+            for gt_val in range(1, total_ticks + 1):
+                delta = self._srv.engine.timeline_step_delta(tid, 1)
+                for rpos in delta.get("removed_positions") or []:
+                    if rpos and len(rpos) >= 3:
+                        block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                for cb in delta.get("changed_blocks") or []:
+                    cpos = cb.get("pos")
+                    if cpos and len(cpos) >= 3:
+                        block_map[(int(cpos[0]), int(cpos[1]), int(cpos[2]))] = cb
+                _record(gt_val, delta.get("outputs") or {})
+        finally:
+            self._srv.engine.timeline_close(tid)
+
+        transitions: List[Dict[str, Any]] = []
+        for ch_name, vals in channels.items():
+            for idx in range(1, len(vals)):
+                if vals[idx] != vals[idx - 1]:
+                    transitions.append(
+                        {"gt": idx, "channel": ch_name, "from": vals[idx - 1], "to": vals[idx]}
+                    )
+        transitions.sort(key=lambda t: (int(t["gt"]), str(t["channel"])))
+
+        ascii_art = format_waveform_ascii(channels, total_ticks, analog_channels=analog_set)
+        res: Dict[str, Any] = {
+            "ticks": total_ticks,
+            "gt_range": [0, total_ticks],
+            "channels": channels,
+            "analog_channels": sorted(analog_set),
+            "transitions": transitions,
+            "subtick_phases": subtick_phases,
+            "ascii": ascii_art,
+        }
+        if svg or output_path:
+            svg_text = render_waveform_svg(res, title=f"{c.get('name', 'circuit')} Waveform")
+            if svg:
+                res["svg"] = svg_text
+            if output_path:
+                out_p = Path(output_path)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(svg_text, encoding="utf-8")
+                res["saved_to"] = str(out_p.resolve())
+        return res
+
 
 class _RsIoNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -2231,6 +2607,40 @@ class _RsIoNs:
 
     def export(self, circuit: Any, fmt: str, output_path: str) -> Dict[str, Any]:
         return self._srv._export_circuit(self._srv._resolve_circuit(circuit), fmt, output_path)
+
+    def render_svg(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        rotation: int = 0,
+        layer_max_y: Optional[int] = None,
+        show_subticks: bool = False,
+        qc_links: bool = True,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        width: int = 720,
+        height: int = 460,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._srv._rs_api.sim.render_svg(
+            circuit,
+            gt=gt,
+            actions=actions,
+            rotation=rotation,
+            layer_max_y=layer_max_y,
+            show_subticks=show_subticks,
+            qc_links=qc_links,
+            output_path=output_path,
+            version=version,
+            world_seed=world_seed,
+            width=width,
+            height=height,
+            show_labels=show_labels,
+            title=title,
+        )
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
         rep = self._srv.engine.decompile_circuit(self._srv._resolve_circuit(circuit), version=version)
@@ -2355,6 +2765,9 @@ class RedstoneMcpServer:
             sim = self.engine.simulate(c, ticks=16, record_frames=True)
             html = render_html_viewer(c, frames=sim.get("frames"))
             out.write_text(html, encoding="utf-8")
+        elif fmt == "svg":
+            svg_text = render_isometric_svg(c)
+            out.write_text(svg_text, encoding="utf-8")
         elif fmt == "json":
             out.write_text(json.dumps(c, indent=2), encoding="utf-8")
         else:
@@ -2651,6 +3064,27 @@ class RedstoneMcpServer:
                         "uri": uri,
                         "mimeType": "application/json",
                         "text": json.dumps(tpl, indent=2),
+                    }
+                ]
+            }
+        if uri.startswith("rsenginemc://snapshot/") and uri.endswith(".svg"):
+            cid = uri[len("rsenginemc://snapshot/") : -len(".svg")].strip("/")
+            if not cid:
+                raise _ResourceNotFoundError(f"Missing circuit_id in snapshot URI: {uri}")
+            if cid in self.circuits:
+                circuit = self.circuits[cid]
+            else:
+                try:
+                    circuit = self.engine.get_template(cid)
+                except Exception as e:
+                    raise _ResourceNotFoundError(f"Unknown circuit_id '{cid}': {e}") from e
+            svg_text = render_isometric_svg(circuit)
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "image/svg+xml",
+                        "text": svg_text,
                     }
                 ]
             }
@@ -2964,6 +3398,38 @@ class RedstoneMcpServer:
                     self.engine.timeline_close(tid)
             raise ValueError("rs_timeline_step_subtick requires either 'timeline_id' or 'circuit_id'")
 
+        if name == "rs_timeline_waveform":
+            return self._rs_api.timeline.waveform(
+                self._get(args["circuit_id"]),
+                ticks=int(args.get("ticks", 20)),
+                actions=args.get("actions"),
+                ports=args.get("ports"),
+                probes=args.get("probes"),
+                include_subticks=bool(args.get("include_subticks", True)),
+                svg=bool(args.get("svg", False)),
+                output_path=args.get("output_path"),
+                version=args.get("version"),
+                world_seed=args.get("world_seed"),
+            )
+
+        if name == "rs_render_svg":
+            return self._rs_api.sim.render_svg(
+                self._get(args["circuit_id"]),
+                gt=int(args["gt"]) if args.get("gt") is not None else None,
+                actions=args.get("actions"),
+                rotation=int(args.get("rotation", 0)),
+                layer_max_y=int(args["layer_max_y"]) if args.get("layer_max_y") is not None else None,
+                show_subticks=bool(args.get("show_subticks", False)),
+                qc_links=bool(args.get("qc_links", True)),
+                output_path=args.get("output_path"),
+                version=args.get("version"),
+                world_seed=args.get("world_seed"),
+                width=int(args.get("width", 720)),
+                height=int(args.get("height", 460)),
+                show_labels=bool(args.get("show_labels", True)),
+                title=args.get("title"),
+            )
+
         if name == "rs_export":
             return self._export_circuit(
                 self._get(args["circuit_id"]),
@@ -3123,8 +3589,24 @@ class RedstoneMcpServer:
                         },
                     }
                 res = self.call_tool(tname, targs)
+                content_blocks: List[Dict[str, Any]] = [
+                    {"type": "text", "text": json.dumps(res, indent=2)}
+                ]
+                if (
+                    tname in ("rs_render_svg", "rs_timeline_waveform")
+                    and isinstance(res, dict)
+                    and isinstance(res.get("svg"), str)
+                    and res["svg"]
+                ):
+                    content_blocks.append(
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(res["svg"].encode("utf-8")).decode("ascii"),
+                            "mimeType": "image/svg+xml",
+                        }
+                    )
                 out_result: Dict[str, Any] = {
-                    "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                    "content": content_blocks,
                     "isError": False,
                 }
                 if isinstance(res, dict):
