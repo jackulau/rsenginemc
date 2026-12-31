@@ -4400,8 +4400,194 @@ fn apply_random_tick_to_block(
                 }
             }
         }
+        Block::Custom { ref id, .. }
+            if id.ends_with("_sapling") || id == "azalea" || id == "flowering_azalea" =>
+        {
+            if rts >= 4096 || (splitmix64(rng_state) % 7) == 0 {
+                let lg = light_cache
+                    .get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
+                if lg.effective_light_at(pos) >= 9 {
+                    let _ = try_grow_sapling(blocks, pos, id, changed, rng_state);
+                }
+            }
+        }
         _ => {}
     }
+}
+
+/// Vanilla-accurate Sapling -> Tree growth (`oak_sapling`, `birch_sapling`, `spruce_sapling`,
+/// `jungle_sapling`, `acacia_sapling`, `dark_oak_sapling`, `cherry_sapling`, `azalea`, `flowering_azalea`).
+/// Respects:
+/// - Valid soil below (`dirt`, `grass_block`, `podzol`, `coarse_dirt`, `rooted_dirt`, `moss_block`, `mud`)
+/// - 2-stage sapling growth (`stage=0 -> stage=1 -> full tree`)
+/// - Vanilla height-limiter ceiling blocks (e.g. Oak farm height limiter at y+5..y+6 clamps trunk to 4..5!)
+/// - Vanilla Birch/Spruce side clearance rules
+/// - Leaves NEVER overwrite solid blocks/pistons/observers/dispensers (enabling compact UTF leaf crushers!)
+/// - Soil beneath becomes `dirt` (or `rooted_dirt` for Azalea!).
+pub fn try_grow_sapling(
+    blocks: &mut BTreeMap<Pos, Block>,
+    pos: Pos,
+    sapling_id: &str,
+    changed: &mut Vec<Pos>,
+    rng_state: &mut u64,
+) -> Option<String> {
+    let below_pos = pos.offset(Dir::Down);
+    let below = get_block(blocks, below_pos);
+    let valid_soil = below.is_dirt()
+        || below.is_grass_block()
+        || matches!(
+            below,
+            Block::Custom { id, .. }
+                if matches!(
+                    id.as_str(),
+                    "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "rooted_dirt" | "moss_block" | "mud"
+                )
+        );
+    if !valid_soil {
+        return None;
+    }
+
+    let is_azalea = matches!(sapling_id, "azalea" | "flowering_azalea");
+    let cur_stage = match blocks.get(&pos) {
+        Some(Block::Custom { props, .. }) => props
+            .get("stage")
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0),
+        _ => 0,
+    };
+    if !is_azalea && cur_stage == 0 {
+        let mut np = match blocks.get(&pos) {
+            Some(Block::Custom { props, .. }) => props.clone(),
+            _ => BTreeMap::new(),
+        };
+        np.insert("stage".into(), "1".into());
+        blocks.insert(pos, Block::custom(sapling_id, np));
+        changed.push(pos);
+        return Some(format!("{} stage 0 -> 1", sapling_id));
+    }
+
+    let (log_kind, leaf_id, min_h, max_h, needs_side_clear) = match sapling_id {
+        "birch_sapling" => (None, "birch_leaves", 5i32, 6i32, true),
+        "spruce_sapling" => (Some("spruce_log"), "spruce_leaves", 6, 7, true),
+        "jungle_sapling" => (Some("jungle_log"), "jungle_leaves", 5, 6, false),
+        "acacia_sapling" => (Some("acacia_log"), "acacia_leaves", 5, 6, false),
+        "dark_oak_sapling" => (Some("dark_oak_log"), "dark_oak_leaves", 5, 6, false),
+        "cherry_sapling" => (Some("cherry_log"), "cherry_leaves", 5, 6, false),
+        "azalea" => (Some("oak_log"), "azalea_leaves", 4, 5, false),
+        "flowering_azalea" => (Some("oak_log"), "flowering_azalea_leaves", 4, 5, false),
+        _ => (Some("oak_log"), "oak_leaves", 4, 6, false),
+    };
+    let is_birch = sapling_id == "birch_sapling";
+
+    let is_tree_replaceable = |b: &Block| -> bool {
+        b.is_air()
+            || matches!(
+                b,
+                Block::Custom { id, .. }
+                    if id.ends_with("_leaves")
+                        || id.ends_with("_sapling")
+                        || matches!(id.as_str(), "short_grass" | "tall_grass" | "fern" | "vine" | "azalea" | "flowering_azalea")
+            )
+    };
+
+    // Measure unobstructed vertical trunk headroom (honors Oak farm height-limiter block above sapling!)
+    let mut clear_h = 1i32;
+    while clear_h < max_h && is_tree_replaceable(get_block(blocks, pos.add(0, clear_h, 0))) {
+        clear_h += 1;
+    }
+    if clear_h < min_h {
+        return None;
+    }
+    // Birch & Spruce check side clearance at trunk levels y+2..y+clear_h-1
+    if needs_side_clear {
+        for dy in 2..clear_h {
+            for ox in -1..=1 {
+                for oz in -1..=1 {
+                    if ox == 0 && oz == 0 {
+                        continue;
+                    }
+                    if !is_tree_replaceable(get_block(blocks, pos.add(ox, dy, oz))) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let span = (clear_h - min_h).max(0) as u64;
+    let trunk_h = min_h + if span > 0 { (splitmix64(rng_state) % (span + 1)) as i32 } else { 0 };
+
+    // Convert soil under trunk (`rooted_dirt` for Azalea, `dirt` for GrassBlock!)
+    if is_azalea {
+        blocks.insert(below_pos, Block::custom("rooted_dirt", BTreeMap::new()));
+        changed.push(below_pos);
+    } else if below.is_grass_block() {
+        blocks.insert(below_pos, Block::solid_mat(Material::Dirt));
+        changed.push(below_pos);
+    }
+
+    // Place vertical log trunk (`pos.y .. pos.y + trunk_h`)
+    for dy in 0..trunk_h {
+        let lp = pos.add(0, dy, 0);
+        let log_blk = if is_birch {
+            Block::custom("birch_log", BTreeMap::new())
+        } else if log_kind == Some("oak_log") {
+            Block::solid_mat(Material::OakLog)
+        } else {
+            Block::custom(log_kind.unwrap_or("oak_log"), BTreeMap::new())
+        };
+        blocks.insert(lp, log_blk);
+        changed.push(lp);
+    }
+
+    // Place authentic vanilla leaf canopy ONLY into Air (never overwriting pistons, observers, or redstone!)
+    let mut leaves_placed = 0usize;
+    let mut place_leaf = |lp: Pos, dist: u8| {
+        if get_block(blocks, lp).is_air() {
+            let mut props = BTreeMap::new();
+            props.insert("distance".into(), dist.clamp(1, 7).to_string());
+            props.insert("persistent".into(), "false".into());
+            blocks.insert(lp, Block::custom(leaf_id, props));
+            changed.push(lp);
+            leaves_placed += 1;
+        }
+    };
+
+    // Classic vanilla Oak / Birch / Azalea 4-layer canopy around top of trunk
+    for dy in (trunk_h - 2)..=(trunk_h - 1) {
+        if dy <= 0 {
+            continue;
+        }
+        for ox in -2i32..=2 {
+            for oz in -2i32..=2 {
+                if ox == 0 && oz == 0 {
+                    continue;
+                }
+                if ox.abs() == 2 && oz.abs() == 2 && dy == trunk_h - 1 {
+                    continue;
+                }
+                let d = (ox.abs() + oz.abs()).clamp(1, 7) as u8;
+                place_leaf(pos.add(ox, dy, oz), d);
+            }
+        }
+    }
+    // Crown layer (`trunk_h`): 3x3 cross + center cap
+    for ox in -1i32..=1 {
+        for oz in -1i32..=1 {
+            if ox.abs() == 1 && oz.abs() == 1 {
+                continue;
+            }
+            let d = (ox.abs() + oz.abs() + 1).clamp(1, 7) as u8;
+            place_leaf(pos.add(ox, trunk_h, oz), d);
+        }
+    }
+
+    Some(format!(
+        "grew {} tree (trunk={} logs, {} leaves)",
+        sapling_id.trim_end_matches("_sapling"),
+        trunk_h,
+        leaves_placed
+    ))
 }
 
 /// Step immediate cactus auto-break + deterministic Minecraft random ticks (Cactus growth, Crops,
@@ -4453,8 +4639,9 @@ pub fn tick_random_blocks(
                             id.as_str(),
                             "cactus" | "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroots"
                                 | "farmland" | "grass_block" | "ice" | "pointed_dripstone" | "budding_amethyst"
-                                | "nether_portal"
-                        ) || (!id.starts_with("waxed_") && !id.starts_with("oxidized_") && id.contains("copper"))
+                                | "nether_portal" | "azalea" | "flowering_azalea"
+                        ) || id.ends_with("_sapling")
+                            || (!id.starts_with("waxed_") && !id.starts_with("oxidized_") && id.contains("copper"))
                 );
                 is_rt.then_some(p)
             })

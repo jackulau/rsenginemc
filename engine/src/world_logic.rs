@@ -97,6 +97,9 @@ pub struct WorldEnvironment {
     pub random_tick_speed: u32,
     /// Optional Java 1.21.2+ `minecartMaxSpeed` gamerule in blocks/sec (default `24.0` when experimental, clamped `1.0..=1000.0`).
     pub minecart_max_speed: Option<f64>,
+    /// Optional Carpet Mod `movableBlockEntities` rule override (`None` = inherit Minecraft version default:
+    /// `false` on Java, `true` on Bedrock; `Some(true)` enables movable tile entities on Java WITH full QC + 1-tick spit!).
+    pub movable_block_entities: Option<bool>,
 }
 
 impl Default for WorldEnvironment {
@@ -112,6 +115,7 @@ impl Default for WorldEnvironment {
             light_floor_y: None,
             random_tick_speed: 3,
             minecart_max_speed: None,
+            movable_block_entities: None,
         }
     }
 }
@@ -3395,6 +3399,13 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(ms) = j.get("minecart_max_speed").and_then(Json::as_f64) {
         env.minecart_max_speed = Some(ms.clamp(1.0, 1000.0));
     }
+    if let Some(mbe) = j
+        .get("movable_block_entities")
+        .or_else(|| j.get("movableBlockEntities"))
+        .and_then(Json::as_bool)
+    {
+        env.movable_block_entities = Some(mbe);
+    }
     env
 }
 
@@ -3423,6 +3434,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     o.insert("random_tick_speed", Json::Num(env.random_tick_speed as f64));
     if let Some(ms) = env.minecart_max_speed {
         o.insert("minecart_max_speed", Json::Num(ms));
+    }
+    if let Some(mbe) = env.movable_block_entities {
+        o.insert("movable_block_entities", Json::Bool(mbe));
     }
     o
 }

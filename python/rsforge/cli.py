@@ -32,8 +32,8 @@ def main(argv: list[str] | None = None) -> None:
     p_ver_list = sub.add_parser("versions", help="List all supported Minecraft editions & redstone version rules")
     p_ver_list.add_argument("--json", dest="as_json", action="store_true")
 
-    p_bench = sub.add_parser("bench", help="Run unified Native + JIT + Verify + Optimize + Physics + World-Logic + WASM benchmarks")
-    p_bench.add_argument("--suite", default="all", choices=["all", "native", "jit", "verify", "optimize", "trials", "physics", "world", "wasm"])
+    p_bench = sub.add_parser("bench", help="Run unified Native + JIT + Verify + Optimize + Physics + World-Logic + Slimestone + WASM benchmarks")
+    p_bench.add_argument("--suite", default="all", choices=["all", "native", "jit", "verify", "optimize", "trials", "physics", "world", "slimestone", "wasm"])
     p_bench.add_argument("--quick", action="store_true", help="Fast smoke run (< 1s)")
     p_bench.add_argument("--filter", default=None, help="Case-insensitive substring filter on benchmark name")
     p_bench.add_argument("--synth", action="store_true", help="Include from-scratch gate synthesis benchmarks")

@@ -38,7 +38,7 @@ class TestRedstoneForge(unittest.TestCase):
         info = self.engine.ping()
         self.assertEqual(info["engine"], "rsforge")
         templates = self.engine.list_templates()
-        self.assertGreaterEqual(len(templates), 56)
+        self.assertGreaterEqual(len(templates), 60)
 
     def test_02_dsl_builder_and_formal_sat(self) -> None:
         # Build a custom 2-input NOR gate using fluent Python DSL!
@@ -1260,6 +1260,115 @@ result = {
             httpd.shutdown()
             httpd.server_close()
             hm.close()
+
+    def test_23_update_order_subtick_mbe_qc_tree_farm_and_slimestone_bench(self) -> None:
+        from rsforge.bench import run_benchmarks
+
+        # 1. Exact Mojang Java update order: Left-vs-Right rail-line 0-tick generator
+        zt = self.engine.get_template("zero_tick_update_order")
+        left_sim = self.engine.simulate(zt, ticks=20, schedule=[{"tick": 0, "port": "LEFT_A", "value": 1}], version="java_1_21_4")
+        self.assertEqual((left_sim["outputs"]["Y1"], left_sim["outputs"]["Y2"], left_sim["outputs"]["Y3"]), (1, 1, 1), left_sim)
+        right_sim = self.engine.simulate(zt, ticks=20, schedule=[{"tick": 0, "port": "RIGHT_B", "value": 1}], version="java_1_21_4")
+        self.assertEqual((right_sim["outputs"]["Y1"], right_sim["outputs"]["Y2"], right_sim["outputs"]["Y3"]), (0, 0, 0), right_sim)
+
+        # 2. Live Sub-Tick stepping (`timeline_step_subtick`) via Python SDK and Code-Mode MCP (`rs.timeline.step_subtick`)
+        tl = self.engine.timeline_open(zt, version="java_1_21_4", keyframe_interval=4)
+        tid = int(tl["timeline_id"])
+        try:
+            self.engine.timeline_edit_at(tid, 0, {"type": "set_input", "port": "LEFT_A", "value": 1})
+            phases = set()
+            saw_midtick = False
+            for _ in range(60):
+                st = self.engine.timeline_step_subtick(tid)
+                phases.add(st["subtick_step"]["phase"])
+                if st.get("subtick_stage") not in (None, "idle"):
+                    saw_midtick = True
+                if st["gt"] >= 10 and 1 in phases and 2 in phases and saw_midtick:
+                    break
+            self.assertIn(1, phases)
+            self.assertIn(2, phases)
+            self.assertTrue(saw_midtick)
+        finally:
+            self.engine.timeline_close(tid)
+
+        with RedstoneMcpServer(mode="code") as srv:
+            ex = srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "zt = rs.templates.get('zero_tick_update_order')\n"
+                                "tl = rs.timeline.open(zt, version='java_1_21_4')\n"
+                                "tid = int(tl['timeline_id'])\n"
+                                "rs.timeline.edit_at(tid, 0, {'type': 'set_input', 'port': 'LEFT_A', 'value': 1})\n"
+                                "s1 = rs.timeline.step_subtick(tid)\n"
+                                "rs.timeline.close(tid)\n"
+                                "result = {'phase': s1['subtick_step']['phase'], 'stage': s1['subtick_stage']}\n"
+                            )
+                        },
+                    },
+                }
+            )
+            self.assertFalse(ex["result"]["isError"], ex)
+            self.assertGreaterEqual(ex["result"]["structuredContent"]["result"]["phase"], 1)
+
+        # 3. 1-Click Sticky Piston Block Spitter (single lever flip spits on Java, not on Bedrock)
+        spit = self.engine.get_template("sticky_piston_tff")
+        sp_java = self.engine.simulate(spit, ticks=14, schedule=[{"tick": 0, "port": "PULSE", "value": 1}], version="java_1_21_4")
+        self.assertEqual(sp_java["outputs"]["Q"], 1)
+        sp_bed = self.engine.simulate(spit, ticks=14, schedule=[{"tick": 0, "port": "PULSE", "value": 1}], version="bedrock_1_21")
+        self.assertEqual(sp_bed["outputs"]["Q"], 0)
+
+        # 4. Carpet MBE Flying Machine, Dustless QC Tree Farm & Interleaved Slime+Honey Quarry
+        mbe = self.engine.get_template("slimestone_mbe_flying_machine")
+        mbe_rep = self.engine.run_trials(
+            mbe,
+            version="java_1_21_4",
+            trials=[
+                {
+                    "name": "mbe_cargo_and_furnace",
+                    "total_ticks": 48,
+                    "actions": [{"gt": 0, "type": "set_input", "port": "LAUNCH", "value": 1}],
+                    "assertions": [
+                        {"at_gt": 44, "type": "container_has_item", "pos": [8, 4, 1], "item": "diamond", "min_count": 64},
+                        {"at_gt": 44, "type": "output_equals", "port": "FURNACE_ARRIVED", "expected": 1},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(mbe_rep["failed"], 0, mbe_rep)
+
+        utf = self.engine.get_template("qc_tree_farm_utf")
+        utf_rep = self.engine.run_trials(
+            utf,
+            version="java_1_21_4",
+            trials=[
+                {
+                    "name": "qc_tree_farm",
+                    "total_ticks": 36,
+                    "actions": [
+                        {"gt": 0, "type": "set_input", "port": "BONEMEAL", "value": 1},
+                        {"gt": 6, "type": "set_input", "port": "BONEMEAL", "value": 0},
+                        {"gt": 12, "type": "set_input", "port": "BONEMEAL", "value": 1},
+                    ],
+                    "assertions": [
+                        {"at_gt": 32, "type": "output_equals", "port": "LOG_BASE_HARVESTED", "expected": 1},
+                        {"at_gt": 32, "type": "output_equals", "port": "LOG_TOP_HARVESTED", "expected": 1},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(utf_rep["failed"], 0, utf_rep)
+
+        # 5. Slimestone / MBE / QC / 0-tick benchmark suite
+        srep = run_benchmarks(self.engine, suite="slimestone", quick=True, include_wasm=False)
+        snames = [m["name"] for m in srep["metrics"]]
+        for expected in ("slimestone_2way_flying", "carpet_mbe_flying", "qc_tree_farm_utf", "zero_tick_update_order"):
+            self.assertIn(expected, snames, snames)
 
 
 if __name__ == "__main__":

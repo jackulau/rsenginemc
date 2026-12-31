@@ -453,6 +453,9 @@ class RedstoneEngine:
     def timeline_step_delta(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
         return self.call("timeline_step_delta", {"timeline_id": int(timeline_id), "ticks": int(ticks)})
 
+    def timeline_step_subtick(self, timeline_id: int) -> Dict[str, Any]:
+        return self.call("timeline_step_subtick", {"timeline_id": int(timeline_id)})
+
     def timeline_seek(self, timeline_id: int, gt: int) -> Dict[str, Any]:
         return self.call("timeline_seek", {"timeline_id": int(timeline_id), "gt": int(gt)})
 

@@ -234,8 +234,24 @@ mod tests {
         let rep = verify_fsm(&c, &fsm, 64);
         assert!(rep.verified, "Sticky piston 1-RT block-spit TFF failed: {:?}", rep);
 
-        // Contrast: a 4-GT (2-RT) pulse MUST NOT spit the block — it pulls it right back so Q stays 0!
-        let mut sim = Simulator::from_circuit(&c);
+        // 1-click rising-edge monostable: flipping Lever ON once spits RedstoneBlock automatically!
+        let mut click_sim = Simulator::from_circuit(&c);
+        click_sim.set_input("PULSE", 1).unwrap();
+        click_sim.run_until_settled(16);
+        assert_eq!(click_sim.read_output("Q"), Some(1));
+
+        // Contrast on a bare Sticky Piston (no monostable): a 4-GT (2-RT) pulse MUST NOT spit — pulls right back!
+        let mut raw = Circuit::new("raw_sticky_4gt");
+        for x in 0..=4 {
+            raw.set(Pos::new(x, 0, 0), Block::solid());
+        }
+        raw.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        raw.set(Pos::new(1, 1, 0), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+        raw.set(Pos::new(2, 1, 0), Block::RedstoneBlock);
+        raw.set(Pos::new(4, 1, 0), Block::Lamp { lit: false });
+        raw.add_input("PULSE", Pos::new(0, 1, 0), PortKind::Digital);
+        raw.add_output("Q", Pos::new(4, 1, 0), PortKind::Digital);
+        let mut sim = Simulator::from_circuit(&raw);
         sim.set_input("PULSE", 1).unwrap();
         sim.step_ticks(4);
         sim.set_input("PULSE", 0).unwrap();
@@ -2006,9 +2022,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 56 built-in templates instantiate cleanly!
+        // 1. All 60 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 56, "Expected 56 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 60, "Expected 60 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2430,5 +2446,298 @@ mod tests {
         }
         assert!(flat16_checked >= 40, "Expected >= 40 DirectFlat16 template-version compilations, got {}", flat16_checked);
         assert!(dag_eq_checked >= 15, "Expected >= 15 equal-delay DAG proofs, got {}", dag_eq_checked);
+    }
+
+    #[test]
+    fn test_mbe_qc_tree_farm_and_slimestone_benchmarks() {
+        use crate::library::get_template;
+        use crate::timeline::{Timeline, TimelineAction};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::WorldEnvironment;
+
+        // =====================================================================
+        // 1. EXACT MOJANG JAVA QC/BUD TESTS (RedstoneBlock-over-Stone BUD + Diode-into-Air QC!)
+        // =====================================================================
+        // 1a. RedstoneBlock at (0,3,0) over Stone(0,2,0) over Piston(0,1,0): MUST remain BUDded until updated!
+        let mut bud_c = Circuit::new("bud_stone_test");
+        bud_c.set(Pos::new(0, 0, 0), Block::solid());
+        bud_c.set(Pos::new(0, 1, 0), Block::Piston { facing: Dir::East, sticky: false, extended: false });
+        bud_c.set(Pos::new(0, 2, 0), Block::solid());
+        let mut bsim = Simulator::from_circuit_version(&bud_c, MinecraftVersion::Java1_21_4);
+        bsim.set_block_live(Pos::new(0, 3, 0), Block::RedstoneBlock);
+        bsim.step_ticks(4);
+        assert!(
+            matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Piston { extended: false, .. })),
+            "RedstoneBlock at y+2 over Stone MUST leave Piston at y+0 BUDded (retracted) until updated!"
+        );
+        // Updating an adjacent block wakes the BUD piston -> extends!
+        bsim.trigger_block_update(Pos::new(-1, 1, 0));
+        bsim.step_ticks(4);
+        assert!(
+            matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Piston { extended: true, .. })),
+            "Neighbor update MUST wake BUDded QC Piston!"
+        );
+        // Removing RedstoneBlock at (0,3,0) leaves Piston BUD-latched extended!
+        bsim.set_block_live(Pos::new(0, 3, 0), Block::Air);
+        bsim.step_ticks(4);
+        assert!(
+            matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Piston { extended: true, .. })),
+            "Removing RedstoneBlock at y+2 over Stone MUST leave Piston BUD-latched extended!"
+        );
+        // Updating adjacent block retracts it!
+        bsim.trigger_block_update(Pos::new(-1, 1, 0));
+        bsim.step_ticks(4);
+        assert!(
+            matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Piston { extended: false, .. })),
+            "Neighbor update MUST retract BUD-latched Piston!"
+        );
+
+        // 1b. Repeater pointing into AIR at (1,2,0) directly above Dispenser(1,1,0) MUST trigger QC on Java, NOT on Bedrock!
+        let mut qc_disp = Circuit::new("diode_air_qc");
+        qc_disp.set(Pos::new(0, 1, 0), Block::solid());
+        qc_disp.set(Pos::new(0, 2, 0), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+        qc_disp.set(Pos::new(-1, 1, 0), Block::solid());
+        qc_disp.set(Pos::new(-1, 2, 0), Block::Lever { attached: Dir::Down, powered: false });
+        qc_disp.set(Pos::new(1, 1, 0), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+        qc_disp.add_input("FIRE", Pos::new(-1, 2, 0), PortKind::Digital);
+        let mut qd_je = Simulator::from_circuit_version(&qc_disp, MinecraftVersion::Java1_21_4);
+        qd_je.set_input("FIRE", 1).unwrap();
+        qd_je.step_ticks(10);
+        assert!(
+            qd_je.entities.iter().any(|e| matches!(e.kind, EntityKind::Arrow { .. })),
+            "Java Repeater pointing into Air above Dispenser MUST fire Dispenser via Mojang Diode QC!"
+        );
+        let mut qd_be = Simulator::from_circuit_version(&qc_disp, MinecraftVersion::Bedrock1_21);
+        qd_be.set_input("FIRE", 1).unwrap();
+        qd_be.step_ticks(10);
+        assert!(
+            !qd_be.entities.iter().any(|e| matches!(e.kind, EntityKind::Arrow { .. })),
+            "Bedrock MUST NOT trigger Dispenser via QC!"
+        );
+
+        // =====================================================================
+        // 2. AUTHENTIC 2-WAY SLIMESTONE FLYING MACHINE WITH AUTO-BOUNCE RETURN!
+        // =====================================================================
+        let fm = get_template("flying_machine_2way").unwrap();
+        let mut fsim = Simulator::from_circuit_version(&fm, MinecraftVersion::Java1_21_4);
+        assert_eq!(fsim.read_output("WEST_DOCK"), Some(1));
+        assert_eq!(fsim.read_output("EAST_DOCK"), Some(0));
+        fsim.set_input("LAUNCH", 1).unwrap();
+        let mut reached_east = false;
+        let mut returned_west = false;
+        for _ in 0..160 {
+            fsim.step_tick();
+            if fsim.read_output("EAST_DOCK") == Some(1) {
+                reached_east = true;
+            }
+            if reached_east && fsim.read_output("WEST_DOCK") == Some(1) {
+                returned_west = true;
+                break;
+            }
+        }
+        assert!(reached_east, "2-way flying machine MUST fly East and reach EAST_DOCK (10,3,1)!");
+        assert!(returned_west, "2-way flying machine MUST auto-bounce off East Return Station and fly back to WEST_DOCK (2,2,1)!");
+
+        // =====================================================================
+        // 3. MOVABLE BLOCK ENTITIES (VANILLA JAVA vs CARPET MBE vs BEDROCK)!
+        // =====================================================================
+        let mbe = get_template("slimestone_mbe_flying_machine").unwrap();
+        // 3a. Vanilla Java (override movable_block_entities = None):
+        //     - Exact vanilla Slime rule: Slime slides past immovable TileEntities without sticking, leaving Chest/Furnace/Dispenser BEHIND!
+        //     - And direct piston push into a Chest is blocked (`piston_blocked_count > 0`)!
+        let mut mbe_vanilla = mbe.clone();
+        mbe_vanilla.environment = Some(WorldEnvironment {
+            movable_block_entities: None,
+            ..WorldEnvironment::default()
+        });
+        let mut msim_je = Simulator::from_circuit_version(&mbe_vanilla, MinecraftVersion::Java1_21_4).with_events(true);
+        msim_je.set_input("LAUNCH", 1).unwrap();
+        msim_je.step_ticks(60);
+        assert_eq!(msim_je.read_output("CHEST_ARRIVED_SS"), Some(0), "Vanilla Java MUST NOT move Chest!");
+        assert_eq!(msim_je.read_output("FURNACE_ARRIVED"), Some(0), "Vanilla Java MUST NOT move Furnace!");
+        assert!(
+            matches!(msim_je.blocks.get(&Pos::new(4, 4, 1)), Some(Block::Container { kind: ContainerKind::Chest, .. })),
+            "Vanilla Java Slime MUST slide past immovable Chest, leaving it behind at (4,4,1)!"
+        );
+        // Direct push of Chest on Vanilla Java MUST increment piston_blocked_count, while Carpet MBE & Bedrock move it!
+        let chest_tpl = get_template("bedrock_movable_chest").unwrap();
+        let mut cj_van = Simulator::from_circuit_version(&chest_tpl, MinecraftVersion::Java1_21_4).with_events(true);
+        cj_van.set_input("PUSH", 1).unwrap();
+        cj_van.step_ticks(8);
+        assert!(cj_van.piston_blocked_count > 0, "Vanilla Java direct push into Chest MUST block!");
+        let mut chest_carpet = chest_tpl.clone();
+        chest_carpet.environment = Some(WorldEnvironment {
+            movable_block_entities: Some(true),
+            ..WorldEnvironment::default()
+        });
+        let mut cj_car = Simulator::from_circuit_version(&chest_carpet, MinecraftVersion::Java1_21_4);
+        cj_car.set_input("PUSH", 1).unwrap();
+        cj_car.step_ticks(8);
+        assert_eq!(cj_car.read_output("CHEST_MOVED"), Some(1), "Java + Carpet MBE MUST push Chest!");
+
+        // 3b. Java 1.21.4 + Carpet `movableBlockEntities=true` + Java QC:
+        //     Flies East across 4 blocks, carries Chest (64 diamonds), preserves live Furnace smelt progress,
+        //     AND QC-fires the Dispenser at destination!
+        let mut msim_carpet = Simulator::from_circuit_version(&mbe, MinecraftVersion::Java1_21_4);
+        // Let furnace ignite & build cook progress BEFORE launch!
+        msim_carpet.step_ticks(20);
+        assert!(
+            msim_carpet.furnace_state.get(&Pos::new(4, 3, 2)).map(|&(b, c)| b > 0 && c > 0).unwrap_or(false),
+            "Furnace should actively be smelting before flight!"
+        );
+        msim_carpet.set_input("LAUNCH", 1).unwrap();
+        msim_carpet.step_ticks(90);
+        assert_eq!(
+            msim_carpet.read_output("CHEST_ARRIVED_SS"),
+            Some(1),
+            "Carpet MBE flying machine MUST carry Chest to (8,4,1) with Comparator SS=1!"
+        );
+        assert_eq!(
+            msim_carpet.inventories.get(&Pos::new(8, 4, 1)).map(|i| i.count_item("diamond")),
+            Some(64),
+            "Moved Chest MUST preserve all 64 diamonds across multi-step B36 flight!"
+        );
+        assert_eq!(
+            msim_carpet.read_output("FURNACE_ARRIVED"),
+            Some(1),
+            "Smelting Furnace MUST arrive at (8,3,2)!"
+        );
+        assert!(
+            msim_carpet.furnace_state.get(&Pos::new(8, 3, 2)).map(|&(b, _)| b > 0).unwrap_or(false),
+            "Moved Furnace MUST preserve active burn_time across flight!"
+        );
+        assert!(
+            msim_carpet.entities.iter().any(|e| matches!(e.kind, EntityKind::Arrow { .. })),
+            "Moved Dispenser arriving under QC Repeater MUST fire Arrow via Java QC!"
+        );
+
+        // =====================================================================
+        // 4. COMPLEX QC DUSTLESS TREE FARM (UTF: QC BONEMEAL + LOG DETECTOR + 4-HIGH QC PISTON WALL + LEAF CRUSHER)!
+        // =====================================================================
+        let tf = get_template("qc_tree_farm_utf").unwrap();
+        let mut tsim = Simulator::from_circuit_version(&tf, MinecraftVersion::Java1_21_4);
+        // Pulse BONEMEAL twice via QC Dispenser (stage 0 -> 1 -> full 4-log oak tree + leaf canopy)!
+        tsim.set_input("BONEMEAL", 1).unwrap();
+        tsim.step_ticks(8);
+        tsim.set_input("BONEMEAL", 0).unwrap();
+        tsim.step_ticks(8);
+        tsim.set_input("BONEMEAL", 1).unwrap();
+        tsim.step_ticks(8);
+        tsim.set_input("BONEMEAL", 0).unwrap();
+        tsim.step_ticks(40);
+        assert_eq!(
+            tsim.read_output("LOG_BASE_HARVESTED"),
+            Some(1),
+            "4-High QC Piston Wall MUST detect grown Oak trunk and push base OakLog to (5,1,3)!"
+        );
+        assert_eq!(
+            tsim.read_output("LOG_TOP_HARVESTED"),
+            Some(1),
+            "4-High QC Piston Wall MUST push top OakLog to (5,4,3)!"
+        );
+        assert!(
+            matches!(tsim.blocks.get(&Pos::new(5, 1, 3)), Some(Block::Solid { material: Material::OakLog })),
+            "Harvested block at (5,1,3) MUST be OakLog!"
+        );
+        assert!(
+            matches!(tsim.blocks.get(&Pos::new(5, 4, 3)), Some(Block::Solid { material: Material::OakLog })),
+            "Harvested block at (5,4,3) MUST be OakLog!"
+        );
+
+        // =====================================================================
+        // 5. INTERLEAVED SLIME + HONEY DUAL-LANE + GLAZED TERRACOTTA + HONEY RIDER!
+        // =====================================================================
+        let sq = get_template("slimestone_interleaved_quarry").unwrap();
+        let mut qsim = Simulator::from_circuit_version(&sq, MinecraftVersion::Java1_21_4);
+        qsim.set_input("LAUNCH_SLIME", 1).unwrap();
+        qsim.step_ticks(75);
+        assert_eq!(
+            qsim.read_output("SLIME_EAST"),
+            Some(1),
+            "Slime flying machine lane (z=1) MUST reach East stop (10,3,1)!"
+        );
+        assert_eq!(
+            qsim.read_output("HONEY_STAYED_UNGLUED"),
+            Some(1),
+            "Adjacent Honey lane (z=2) MUST NOT stick to Slime lane (z=1)!"
+        );
+        // Now push Honey lane (z=2) and verify Glazed Terracotta (z=3) stays unglued & Villager rides Honey!
+        let vil_x0 = qsim.entities[0].pos[0];
+        qsim.set_input("PUSH_HONEY", 1).unwrap();
+        qsim.step_ticks(10);
+        assert_eq!(
+            qsim.read_output("GLAZED_STAYED"),
+            Some(1),
+            "Glazed Terracotta (z=3) MUST NOT stick to moving Honey (z=2)!"
+        );
+        assert!(
+            qsim.entities[0].pos[0] > vil_x0 + 0.7,
+            "Villager standing on moving Honey block MUST ride horizontally (x0={:.2}, x1={:.2})!",
+            vil_x0,
+            qsim.entities[0].pos[0]
+        );
+
+        // =====================================================================
+        // 6. 0-TICK RAIL UPDATE-ORDER GENERATOR + LIVE SUB-TICK STEPPING!
+        // =====================================================================
+        let zt = get_template("zero_tick_update_order").unwrap();
+        // 6a. Triggering LEFT_A (rail wave 1->6) MUST 0-tick spit ALL 3 sticky pistons (Y1=Y2=Y3=1)!
+        let mut z_left = Simulator::from_circuit_version(&zt, MinecraftVersion::Java1_21_4);
+        z_left.set_input("LEFT_A", 1).unwrap();
+        z_left.step_ticks(20);
+        assert_eq!(z_left.read_output("Y1"), Some(1), "LEFT_A rail update order MUST 0-tick spit Y1!");
+        assert_eq!(z_left.read_output("Y2"), Some(1), "LEFT_A rail update order MUST 0-tick spit Y2!");
+        assert_eq!(z_left.read_output("Y3"), Some(1), "LEFT_A rail update order MUST 0-tick spit Y3!");
+
+        // 6b. Triggering RIGHT_B (rail wave 6->1) MUST NOT 0-tick spit (Piston(6) blocks Piston(1), 4-GT pulls back -> Y1=Y2=Y3=0)!
+        let mut z_right = Simulator::from_circuit_version(&zt, MinecraftVersion::Java1_21_4);
+        z_right.set_input("RIGHT_B", 1).unwrap();
+        z_right.step_ticks(20);
+        assert_eq!(z_right.read_output("Y1"), Some(0), "RIGHT_B reverse rail wave MUST NOT 0-tick spit Y1!");
+        assert_eq!(z_right.read_output("Y2"), Some(0), "RIGHT_B reverse rail wave MUST NOT 0-tick spit Y2!");
+        assert_eq!(z_right.read_output("Y3"), Some(0), "RIGHT_B reverse rail wave MUST NOT 0-tick spit Y3!");
+
+        // 6c. Live sub-tick stepping (`timeline_step_subtick`) exposes individual TileTicks & BlockEvents mid-GT!
+        let mut tl_sub = Timeline::new(zt.clone(), MinecraftVersion::Java1_21_4, 16);
+        tl_sub.edit_at(0, TimelineAction::SetInput { port: "LEFT_A".into(), value: 1 });
+        // Step sub-tick by sub-tick up through GT 10 and verify we observe Phase 1 TileTicks AND Phase 2 BlockEvents!
+        let mut saw_tile = false;
+        let mut saw_be = false;
+        let mut saw_p1_before_p6 = false;
+        let mut be_order: Vec<Pos> = Vec::new();
+        for _ in 0..200 {
+            let out = tl_sub.step_subtick();
+            if out.phase == 1 {
+                saw_tile = true;
+            }
+            if out.phase == 2 {
+                saw_be = true;
+                if let Some(p) = out.pos {
+                    be_order.push(p);
+                }
+            }
+            if tl_sub.current_gt >= 10 && out.finished_gt {
+                break;
+            }
+        }
+        assert!(saw_tile && saw_be, "step_subtick MUST expose both Phase 1 TileTicks and Phase 2 BlockEvents!");
+        if let (Some(i1), Some(i8)) = (
+            be_order.iter().position(|&p| p == Pos::new(1, 3, 4)),
+            be_order.iter().position(|&p| p == Pos::new(8, 3, 4)),
+        ) {
+            saw_p1_before_p6 = i1 < i8;
+        }
+        assert!(saw_p1_before_p6, "LEFT_A MUST execute Piston(1,3,4) BEFORE Piston(8,3,4) in Phase 2 BlockEvents: {:?}", be_order);
+
+        // 6d. 1-Click Sticky Piston Block-Spitter TFF spits on SINGLE Lever flip (no manual toggle-off needed)!
+        let tff = get_template("sticky_piston_tff").unwrap();
+        let mut tff_je = Simulator::from_circuit_version(&tff, MinecraftVersion::Java1_21_4);
+        tff_je.set_input("PULSE", 1).unwrap();
+        tff_je.step_ticks(12);
+        assert_eq!(tff_je.read_output("Q"), Some(1), "1-click Lever flip MUST spit RedstoneBlock on Java!");
+        let mut tff_be = Simulator::from_circuit_version(&tff, MinecraftVersion::Bedrock1_21);
+        tff_be.set_input("PULSE", 1).unwrap();
+        tff_be.step_ticks(12);
+        assert_eq!(tff_be.read_output("Q"), Some(0), "1-click Lever flip MUST NOT spit RedstoneBlock on Bedrock!");
     }
 }

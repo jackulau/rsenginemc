@@ -251,6 +251,21 @@ impl DustGraph {
                 }
             }
         }
+        // Emit changed dust in propagation order (high power -> low power along BFS buckets, then unpowered)!
+        for level in (1..=15).rev() {
+            for &idx_u32 in &self.buckets[level] {
+                let i = idx_u32 as usize;
+                let target_p = self.powers[i];
+                if target_p == level as u8 && target_p != self.prev_powers[i] {
+                    let p = self.positions[i];
+                    self.prev_powers[i] = target_p;
+                    if let Some(Block::Dust { power, .. }) = blocks.get_mut(&p) {
+                        *power = target_p;
+                        out_changed.push(p);
+                    }
+                }
+            }
+        }
         for i in 0..n {
             let target_p = self.powers[i];
             if target_p != self.prev_powers[i] {
@@ -1282,6 +1297,18 @@ pub fn comparator_desired_output_v(
 }
 
 pub fn recompute_all_rails_v(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRules) -> Vec<Pos> {
+    recompute_all_rails_ordered_v(blocks, rules, &[])
+}
+
+/// Exact Mojang Java rail power & propagation-wave update order!
+/// Computes powered state for all Powered/Activator rails (up to 8 blocks from source) AND emits
+/// changed rail positions in exact BFS wave order starting from `trigger_sources` so left-to-right
+/// vs right-to-left rail-line update order (0-tick generators, instant lines) matches Vanilla Java!
+pub fn recompute_all_rails_ordered_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    rules: VersionRules,
+    trigger_sources: &[Pos],
+) -> Vec<Pos> {
     let rail_positions: Vec<(Pos, RailKind, RailAxis)> = blocks
         .iter()
         .filter_map(|(&p, b)| match b {
@@ -1339,17 +1366,83 @@ pub fn recompute_all_rails_v(blocks: &mut BTreeMap<Pos, Block>, rules: VersionRu
         }
     }
 
-    let mut changed = Vec::new();
-    for &(p, _, _) in &rail_positions {
+    let mut changed_meta: BTreeMap<Pos, (RailKind, RailAxis)> = BTreeMap::new();
+    for &(p, kind, axis) in &rail_positions {
         let want = final_powered.contains(&p);
         if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&p) {
             if *powered != want {
                 *powered = want;
-                changed.push(p);
+                changed_meta.insert(p, (kind, axis));
             }
         }
     }
-    changed
+    if changed_meta.len() <= 1 {
+        return changed_meta.keys().copied().collect();
+    }
+
+    // Order changed rails in exact BFS propagation wave starting from `trigger_sources`!
+    let mut ordered = Vec::with_capacity(changed_meta.len());
+    let mut visited: HashSet<Pos> = HashSet::with_capacity(changed_meta.len());
+    let mut queue: VecDeque<Pos> = VecDeque::new();
+
+    // 1. Seed rails directly at or adjacent to `trigger_sources` (in exact trigger order + Mojang W-E-D-U-N-S)
+    for &src in trigger_sources {
+        if changed_meta.contains_key(&src) && visited.insert(src) {
+            queue.push_back(src);
+        }
+        for d in Dir::UPDATE_ORDER {
+            let n1 = src.offset(d);
+            if changed_meta.contains_key(&n1) && visited.insert(n1) {
+                queue.push_back(n1);
+            }
+            if get_block(blocks, n1).is_conductor_in(rules) {
+                for d2 in Dir::UPDATE_ORDER {
+                    let n2 = n1.offset(d2);
+                    if changed_meta.contains_key(&n2) && visited.insert(n2) {
+                        queue.push_back(n2);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Also seed any directly-powered changed rails not yet queued
+    for &p in changed_meta.keys() {
+        if direct_powered.contains(&p) && visited.insert(p) {
+            queue.push_back(p);
+        }
+    }
+
+    let drain_bfs = |queue: &mut VecDeque<Pos>,
+                     visited: &mut HashSet<Pos>,
+                     ordered: &mut Vec<Pos>,
+                     changed_meta: &BTreeMap<Pos, (RailKind, RailAxis)>| {
+        while let Some(cur) = queue.pop_front() {
+            ordered.push(cur);
+            if let Some(&(kind, axis)) = changed_meta.get(&cur) {
+                for dir in axis.dirs() {
+                    let base = cur.offset(dir);
+                    for dy in [0, 1, -1] {
+                        let cand = base.add(0, dy, 0);
+                        if let Some(&(k2, a2)) = changed_meta.get(&cand) {
+                            if k2 == kind && axis.is_same_powered_line(a2) && visited.insert(cand) {
+                                queue.push_back(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
+    // 3. Drain any disconnected changed rails remaining
+    for &p in changed_meta.keys() {
+        if visited.insert(p) {
+            queue.push_back(p);
+            drain_bfs(&mut queue, &mut visited, &mut ordered, &changed_meta);
+        }
+    }
+    ordered
 }
 
 #[derive(Debug, Clone)]

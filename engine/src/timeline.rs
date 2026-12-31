@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use crate::sim::{Simulator, SubTickEvent};
+use crate::sim::{Simulator, SubTickEvent, SubTickStage, SubTickStepOutcome};
 use crate::types::{Block, Circuit, Entity, Pos};
 use crate::versions::MinecraftVersion;
 use crate::world_logic::WorldEnvironment;
@@ -217,6 +217,35 @@ impl Timeline {
             self.sim.events.drain(0..excess);
         }
         self.sync_active_branch_max_gt();
+    }
+
+    /// Advance ONE micro sub-tick (Phase 1 single TileTick -> Phase 2 single Piston BlockEvent -> Phase 3 BlockEntity -> Phase 4 Physics)
+    /// so Studio / MCP users can inspect mid-tick 0-tick pistons, rail update waves, and B36 MovingPistons live in 3D!
+    pub fn step_subtick(&mut self) -> SubTickStepOutcome {
+        let out = self.sim.step_subtick();
+        self.current_gt = self.sim.gt;
+        if out.finished_gt {
+            if let Some(acts) = self.input_log.get(&self.current_gt).cloned() {
+                for a in &acts {
+                    Self::apply_action(&mut self.sim, a);
+                }
+            }
+            if self.current_gt > self.max_gt {
+                self.max_gt = self.current_gt;
+            }
+            if self.current_gt % self.keyframe_interval == 0
+                && !self.keyframes.contains_key(&self.current_gt)
+            {
+                let gt = self.current_gt;
+                let sim_snap = self.sim.clone();
+                self.store_keyframe(gt, &sim_snap);
+            }
+            self.sync_active_branch_max_gt();
+        } else if self.current_gt > self.max_gt {
+            self.max_gt = self.current_gt;
+            self.sync_active_branch_max_gt();
+        }
+        out
     }
 
     /// Advance `n` game ticks and return ONLY the modified blocks `(changed_blocks, removed_positions)`
@@ -457,7 +486,20 @@ impl Timeline {
     }
 
     /// Return all sub-tick micro-events that occurred during exact tick `target_gt`.
+    /// When currently paused mid-tick via `step_subtick()`, returns the live partial trace for `current_gt`!
     pub fn subticks_at(&self, target_gt: u64) -> Vec<SubTickEvent> {
+        if target_gt == self.current_gt
+            && self.sim.subtick_stage != SubTickStage::Idle
+            && self.sim.record_trace
+        {
+            return self
+                .sim
+                .trace
+                .iter()
+                .filter(|ev| ev.gt == target_gt)
+                .cloned()
+                .collect();
+        }
         self.record_trace_window(target_gt, target_gt)
     }
 

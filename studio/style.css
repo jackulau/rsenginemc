@@ -374,7 +374,8 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: #f
   background: transparent; border: 0; border-radius: 999px; color: var(--text-2);
 }
 .transport button:hover { background: var(--line); color: var(--text); }
-.transport #btnStep100 { width: auto; padding: 0 7px; font-size: 11px; font-weight: 500; }
+.transport #btnStepSubtick, .transport #btnStep100 { width: auto; padding: 0 7px; font-size: 11px; font-weight: 500; }
+.transport #btnStepSubtick[data-midtick="true"] { background: rgba(124, 196, 250, 0.16); color: var(--accent); }
 .transport .play { width: 36px; background: var(--play); color: var(--bg); }
 .transport .play:hover { background: #a6d6ec; color: var(--bg); }
 .transport .play .i { width: 14px; height: 14px; }
@@ -981,13 +982,14 @@ kbd {
     background: var(--chrome);
     border-color: var(--line-strong);
   }
-  .transport button { width: 32px; height: 30px; }
-  .transport #btnStep100 { width: auto; padding: 0 6px; font-size: 10px; }
-  .transport .play { width: 40px; }
+  .transport button { width: 28px; height: 28px; }
+  .transport #btnStepSubtick, .transport #btnStep100 { width: auto; padding: 0 5px; font-size: 10px; }
+  .transport .play { width: 34px; }
+  .scrubber { flex: 1 1 36px; min-width: 36px; }
   .tab-btn { height: 38px; }
   .dock-controls { gap: 4px; padding: 4px 6px; }
   .dock-controls #btnClearCausal .lbl { display: none; }
-  .gt-display { display: inline-block; font-size: 11px; min-width: 52px; }
+  .gt-display { display: inline-block; font-size: 10.5px; min-width: 0; }
   .block-browser { width: calc(100vw - 16px); max-height: calc(100dvh - 150px); }
   .bb-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .tpl-grid { grid-template-columns: 1fr; }
@@ -999,6 +1001,9 @@ kbd {
   .topbar { gap: 3px; padding-left: 6px; padding-right: 6px; }
   .topbar button.icon-only { width: 30px; }
   .topbar .segmented button { padding: 0 5px; }
+  .transport button { width: 26px; height: 28px; }
+  .transport .play { width: 32px; }
+  .transport #btnStep100 { display: none; }
 }
 
 @media (pointer: coarse) {

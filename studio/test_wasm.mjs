@@ -26,10 +26,12 @@ async function main() {
   const ping = eng.call('ping');
   assert.equal(ping.engine, 'rsforge');
   assert.ok(ping.features.includes('time_travel'));
+  assert.ok(ping.features.includes('subtick_stepping'));
+  assert.ok(ping.features.includes('movable_block_entities'));
   assert.ok(ping.features.includes('compiled_jit'));
   assert.ok(ping.features.includes('storage_tech'));
   const tpls = eng.call('list_templates');
-  assert.ok(tpls.length >= 56, `Expected >=56 templates, got ${tpls.length}`);
+  assert.ok(tpls.length >= 60, `Expected >=60 templates, got ${tpls.length}`);
   const versions = eng.call('list_versions');
   assert.ok(versions.length >= 12, `Expected >=12 versions, got ${versions.length}`);
   assert.ok(ping.features.includes('farm_entities'));
@@ -517,6 +519,86 @@ async function main() {
     assert.equal(simOut.gt, 24);
   }
   console.log('[PASS] Suite 12: All 6 new technical templates (2-Way Flying Machine, Java TNT Duper, Chest Boat Unloader, Villager Iron Farm, Piglin Bartering, Portal Chunk Loader) verified in WASM!');
+
+  // 13. Exact Mojang Update Order (0-Tick Generator), Live Sub-Tick Stepping, Carpet MBE, QC Tree Farm & 1-Click Block Spitter in WASM!
+  const zt = eng.call('get_template', { name: 'zero_tick_update_order' });
+  const ztLeft = eng.call('simulate', { circuit: zt, version: 'java_1_21_4', ticks: 20, schedule: [{ gt: 0, port: 'LEFT_A', value: 1 }] });
+  assert.equal(ztLeft.outputs.Y1, 1, 'LEFT_A must 0-tick spit Y1=1');
+  assert.equal(ztLeft.outputs.Y2, 1, 'LEFT_A must 0-tick spit Y2=1');
+  assert.equal(ztLeft.outputs.Y3, 1, 'LEFT_A must 0-tick spit Y3=1');
+  const ztRight = eng.call('simulate', { circuit: zt, version: 'java_1_21_4', ticks: 20, schedule: [{ gt: 0, port: 'RIGHT_B', value: 1 }] });
+  assert.equal(ztRight.outputs.Y1, 0, 'RIGHT_B must be blocked by update order -> Y1=0');
+  assert.equal(ztRight.outputs.Y2, 0, 'RIGHT_B must be blocked by update order -> Y2=0');
+  assert.equal(ztRight.outputs.Y3, 0, 'RIGHT_B must be blocked by update order -> Y3=0');
+
+  // Live micro sub-tick stepping (timeline_step_subtick) on zero_tick_update_order
+  const ztTl = eng.call('timeline_open', { circuit: zt, version: 'java_1_21_4', keyframe_interval: 4 });
+  eng.call('timeline_edit_at', { timeline_id: ztTl.timeline_id, gt: 0, action: { type: 'set_input', port: 'LEFT_A', value: 1 } });
+  let sawPhase1 = false;
+  let sawPhase2 = false;
+  let sawMidTick = false;
+  for (let i = 0; i < 60; i++) {
+    const s = eng.call('timeline_step_subtick', { timeline_id: ztTl.timeline_id });
+    if (s.subtick_step?.phase === 1) sawPhase1 = true;
+    if (s.subtick_step?.phase === 2) sawPhase2 = true;
+    if (s.subtick_stage && s.subtick_stage !== 'idle') sawMidTick = true;
+    if (s.gt >= 10 && sawPhase1 && sawPhase2 && sawMidTick) break;
+  }
+  assert.ok(sawPhase1 && sawPhase2 && sawMidTick, 'timeline_step_subtick must pause mid-tick across Phase 1 TileTicks and Phase 2 BlockEvents');
+  eng.call('timeline_close', { timeline_id: ztTl.timeline_id });
+
+  // 1-Click Sticky Piston Block Spitter (single Lever click spits immediately on Java, never on Bedrock)
+  const spitter = eng.call('get_template', { name: 'sticky_piston_tff' });
+  const spJava = eng.call('simulate', { circuit: spitter, version: 'java_1_21_4', ticks: 14, schedule: [{ gt: 0, port: 'PULSE', value: 1 }] });
+  assert.equal(spJava.outputs.Q, 1, '1-click Lever must spit RedstoneBlock on Java');
+  const spBedrock = eng.call('simulate', { circuit: spitter, version: 'bedrock_1_21', ticks: 14, schedule: [{ gt: 0, port: 'PULSE', value: 1 }] });
+  assert.equal(spBedrock.outputs.Q, 0, 'Bedrock must NOT spit RedstoneBlock');
+
+  // Carpet MBE Flying Machine, Dustless QC Tree Farm, Interleaved Slime+Honey Quarry & Auto-Bounce 2-Way Flyer
+  const mbe = eng.call('get_template', { name: 'slimestone_mbe_flying_machine' });
+  const mbeTrial = eng.call('run_trials', {
+    circuit: mbe,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'mbe_wasm',
+      total_ticks: 48,
+      actions: [{ gt: 0, type: 'set_input', port: 'LAUNCH', value: 1 }],
+      assertions: [
+        { at_gt: 44, type: 'container_has_item', pos: [8, 4, 1], item: 'diamond', min_count: 64 },
+        { at_gt: 44, type: 'output_equals', port: 'FURNACE_ARRIVED', expected: 1 },
+      ],
+    }],
+  });
+  assert.equal(mbeTrial.failed, 0, `slimestone_mbe_flying_machine failed: ${JSON.stringify(mbeTrial)}`);
+
+  const utf = eng.call('get_template', { name: 'qc_tree_farm_utf' });
+  const utfTrial = eng.call('run_trials', {
+    circuit: utf,
+    version: 'java_1_21_4',
+    max_threads: 1,
+    trials: [{
+      name: 'utf_wasm',
+      total_ticks: 36,
+      actions: [
+        { gt: 0, type: 'set_input', port: 'BONEMEAL', value: 1 },
+        { gt: 6, type: 'set_input', port: 'BONEMEAL', value: 0 },
+        { gt: 12, type: 'set_input', port: 'BONEMEAL', value: 1 },
+      ],
+      assertions: [
+        { at_gt: 32, type: 'output_equals', port: 'LOG_BASE_HARVESTED', expected: 1 },
+        { at_gt: 32, type: 'output_equals', port: 'LOG_TOP_HARVESTED', expected: 1 },
+      ],
+    }],
+  });
+  assert.equal(utfTrial.failed, 0, `qc_tree_farm_utf failed: ${JSON.stringify(utfTrial)}`);
+
+  const quarry = eng.call('get_template', { name: 'slimestone_interleaved_quarry' });
+  const qSim = eng.call('simulate', { circuit: quarry, version: 'java_1_21_4', ticks: 75, schedule: [{ gt: 0, port: 'LAUNCH_SLIME', value: 1 }] });
+  assert.equal(qSim.outputs.SLIME_EAST, 1);
+  assert.equal(qSim.outputs.HONEY_STAYED_UNGLUED, 1);
+  assert.equal(qSim.outputs.GLAZED_STAYED, 1);
+  console.log('[PASS] Suite 13: 0-Tick Update Order (Left vs Right), Live Sub-Tick Stepping, 1-Click Spitter, Carpet MBE, QC Tree Farm & Interleaved Quarry verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

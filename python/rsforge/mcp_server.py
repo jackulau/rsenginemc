@@ -2013,6 +2013,9 @@ class _RsTimelineNs:
     def step_delta(self, timeline_id: int, ticks: int = 1) -> Dict[str, Any]:
         return self._srv.engine.timeline_step_delta(int(timeline_id), ticks=int(ticks))
 
+    def step_subtick(self, timeline_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_step_subtick(int(timeline_id))
+
     def seek(self, timeline_id: int, gt: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_seek(int(timeline_id), int(gt))
 

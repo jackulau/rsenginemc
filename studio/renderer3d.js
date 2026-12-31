@@ -642,6 +642,7 @@ export class RedstoneRenderer3D {
     this.geoRailSlope = new THREE.PlaneGeometry(1, Math.SQRT2);
     this.geoRailSlope.rotateX(-Math.PI / 4);
     this.geoDustClimbPlane = new THREE.PlaneGeometry(1, 1);
+    this.geoFirePlane = new THREE.PlaneGeometry(1, 1);
     this.geoTorchPeg = new THREE.BoxGeometry(0.125, 0.5, 0.125);
     this.geoTorchTip = new THREE.BoxGeometry(0.125, 0.125, 0.125);
     this.geoDiodePeg = new THREE.BoxGeometry(0.125, 0.18, 0.125);
@@ -653,7 +654,7 @@ export class RedstoneRenderer3D {
     this.geoLightCell = new THREE.PlaneGeometry(0.86, 0.86);
     this.geoLightCell.rotateX(-Math.PI / 2);
     for (const g of [
-      this.geoCube, this.geoSlab, this.geoDiodeBase, this.geoDustPlane, this.geoRailSlope, this.geoDustClimbPlane,
+      this.geoCube, this.geoSlab, this.geoDiodeBase, this.geoDustPlane, this.geoRailSlope, this.geoDustClimbPlane, this.geoFirePlane,
       this.geoTorchPeg, this.geoTorchTip, this.geoDiodePeg, this.geoDiodeTip,
       this.geoDiffEdges, this.geoHopperLockEdges, this.geoCausalRingEdges, this.geoCausalCone, this.geoLightCell,
     ]) {
@@ -893,11 +894,11 @@ export class RedstoneRenderer3D {
       this.scene.background = new THREE.Color(0x1c1f26);
       this.scene.fog = new THREE.Fog(0x1c1f26, 48, 145);
       this.hemiLight.color.setHex(0xf0f4ff);
-      this.hemiLight.groundColor.setHex(0x3a3f4c);
-      this.hemiLight.intensity = 0.88;
+      this.hemiLight.groundColor.setHex(0x636d80);
+      this.hemiLight.intensity = 0.96;
       this.sunLight.color.setHex(0xfffaf0);
       this.sunLight.intensity = 1.15;
-      this.fillLight.intensity = 0.34;
+      this.fillLight.intensity = 0.38;
       this.shadowFloor.material.opacity = 0.26;
       this.grid.material.uniforms.uMinorColor.value.setHex(0x2f3440);
       this.grid.material.uniforms.uMajorColor.value.setHex(0x474f60);
@@ -907,8 +908,8 @@ export class RedstoneRenderer3D {
       this.scene.background = new THREE.Color(0x0c0d10);
       this.scene.fog = new THREE.Fog(0x0c0d10, 44, 130);
       this.hemiLight.color.setHex(0xeef4ff);
-      this.hemiLight.groundColor.setHex(0x4b5366);
-      this.hemiLight.intensity = 1.04;
+      this.hemiLight.groundColor.setHex(0x6d778c);
+      this.hemiLight.intensity = 1.10;
       this.sunLight.color.setHex(0xfff8ee);
       this.sunLight.intensity = 1.24;
       this.fillLight.intensity = 0.50;
@@ -2008,7 +2009,7 @@ export class RedstoneRenderer3D {
       const variant = ent.variant || (et === 'hopper_minecart' ? 'hopper' : et === 'chest_minecart' ? 'chest' : et === 'tnt_minecart' ? 'tnt' : 'normal');
       if (variant === 'hopper') {
         grp.add(this._entityTexBox(0.64, 0.26, 0.54, ['hopper', 'hopper', 'hopper_top', 'hopper', 'hopper', 'hopper'], 0, 0.52, 0, metal));
-        grp.add(this._entityTexBox(0.50, 0.14, 0.42, 'hopper_inside', 0, 0.62, 0, metal));
+        grp.add(this._entityTexBox(0.50, 0.14, 0.42, 'hopper_inside', 0, 0.60, 0, metal));
         grp.add(this._entityTexBox(0.36, 0.18, 0.34, 'hopper', 0, 0.30, 0, metal));
       } else if (variant === 'chest') {
         const chestMats = this._makeSixFaceMats(
@@ -2033,10 +2034,6 @@ export class RedstoneRenderer3D {
         tm.castShadow = true;
         grp.add(tm);
       }
-      if (ent.inventory && ent.inventory.total_items > 0) {
-        // Subtle cargo fill indicator resting inside cart rim
-        grp.add(this._entityBox(0.24, 0.14, 0.24, 0xd8a848, 0, 0.72, 0));
-      }
       return grp;
     }
 
@@ -2046,30 +2043,28 @@ export class RedstoneRenderer3D {
       const hurt = Number(ent.hurt_cooldown || 0) > 5;
       const fire = Number(ent.on_fire || 0) > 0;
       const fx = hurt
-        ? { emissive: 0xd92626, emissiveIntensity: 0.45 }
-        : fire
-          ? { emissive: 0xf97316, emissiveIntensity: 0.35 }
-          : {};
+        ? { emissive: 0xd92626, emissiveIntensity: 0.32 }
+        : {};
       if (ent.baby) grp.scale.setScalar(0.6);
 
       if (mob === 'sheep') {
         const sheared = !!ent.sheared;
-        // 4 legs (official sheep.png hooves + sheep_fur.png upper wool cuffs!)
+        // 4 legs (official sheep.png hooves + sheep_fur.png upper wool cuffs, seated cleanly into body!)
         for (const lx of [-0.20, 0.20]) {
           for (const lz of [-0.30, 0.30]) {
-            grp.add(this._entityTexBox(0.18, 0.48, 0.18, 'mob_sheep_leg', lx, 0.24, lz, fx));
+            grp.add(this._entityTexBox(0.18, 0.52, 0.18, 'mob_sheep_leg', lx, 0.26, lz, fx));
             if (!sheared) {
-              grp.add(this._entityTexBox(0.22, 0.24, 0.22, 'mob_sheep_leg_wool', lx, 0.38, lz, fx));
+              grp.add(this._entityTexBox(0.22, 0.24, 0.22, 'mob_sheep_leg_wool', lx, 0.40, lz, fx));
             }
           }
         }
-        // Body: official sheep_fur.png fluffy white wool vs sheared sheep.png skin
+        // Body: official sheep_fur.png fluffy white wool vs sheared sheep.png skin (zero gap above legs!)
         grp.add(this._entityTexBox(
-          sheared ? 0.54 : 0.78,
-          sheared ? 0.42 : 0.64,
-          sheared ? 0.88 : 1.06,
+          sheared ? 0.56 : 0.78,
+          sheared ? 0.44 : 0.64,
+          sheared ? 0.90 : 1.06,
           sheared ? 'mob_sheep_skin' : 'mob_sheep_wool',
-          0, 0.72, 0, fx,
+          0, 0.69, 0, fx,
         ));
         // Head with official 6x6 Minecraft sheep face on +Z + head side UV + wool hood on back/top
         const shSide = 'mob_sheep_head_side';
@@ -2077,10 +2072,10 @@ export class RedstoneRenderer3D {
         grp.add(this._entityTexBox(
           0.38, 0.38, 0.48,
           [shSide, shSide, shTop, shSide, 'mob_sheep_face', shTop],
-          0, 0.96, 0.62, fx,
+          0, 0.94, 0.62, fx,
         ));
         if (!sheared) {
-          grp.add(this._entityTexBox(0.44, 0.44, 0.34, 'mob_sheep_head_wool', 0, 0.98, 0.52, fx));
+          grp.add(this._entityTexBox(0.44, 0.44, 0.34, 'mob_sheep_head_wool', 0, 0.96, 0.52, fx));
         }
       } else if (mob === 'iron_golem') {
         // Thick weathered iron legs (0..0.96)
@@ -2345,10 +2340,10 @@ export class RedstoneRenderer3D {
         ));
       } else {
         // Textured Humanoid mobs: Zombie, Drowned, Skeleton, Stray, Villager, Witch, Piglin, ZombifiedPiglin
-        const legTex = mob === 'skeleton' ? 'mob_skeleton_body'
-          : mob === 'stray' ? 'mob_stray_body'
+        const legTex = mob === 'skeleton' ? 'mob_skeleton_limb'
+          : mob === 'stray' ? 'mob_stray_limb'
           : mob === 'drowned' ? 'mob_drowned_pants'
-          : mob === 'villager' ? 'mob_villager_robe'
+          : mob === 'villager' ? 'mob_villager_legs'
           : mob === 'witch' ? 'mob_witch_robe'
           : mob === 'piglin' ? 'mob_piglin_body'
           : mob === 'zombified_piglin' ? 'mob_zombified_piglin_body'
@@ -2361,17 +2356,20 @@ export class RedstoneRenderer3D {
           : mob === 'piglin' ? 'mob_piglin_body'
           : mob === 'zombified_piglin' ? 'mob_zombified_piglin_body'
           : 'mob_zombie_body';
-        const armTex = mob === 'skeleton' ? 'mob_skeleton_body'
-          : mob === 'stray' ? 'mob_stray_body'
+        const armTex = mob === 'skeleton' ? 'mob_skeleton_limb'
+          : mob === 'stray' ? 'mob_stray_limb'
           : mob === 'drowned' ? 'mob_drowned_skin'
-          : mob === 'zombie' ? 'mob_zombie_skin'
+          : mob === 'zombie' ? 'mob_zombie_arm'
           : bodyTex;
-        const headSide = mob === 'skeleton' ? 'mob_skeleton_body'
-          : mob === 'stray' ? 'mob_stray_body'
-          : mob === 'drowned' ? 'mob_drowned_skin'
-          : mob === 'zombie' ? 'mob_zombie_skin'
-          : (mob === 'piglin' || mob === 'zombified_piglin') ? 'mob_pig_skin'
-          : 'mob_sheep_skin';
+        const headSide = mob === 'skeleton' ? 'mob_skeleton_head'
+          : mob === 'stray' ? 'mob_stray_head'
+          : mob === 'drowned' ? 'mob_drowned_head'
+          : mob === 'zombie' ? 'mob_zombie_head'
+          : mob === 'piglin' ? 'mob_piglin_head'
+          : mob === 'zombified_piglin' ? 'mob_zombified_piglin_head'
+          : mob === 'witch' ? 'mob_witch_head'
+          : 'mob_villager_head';
+        const headTop = mob === 'villager' ? 'mob_villager_head_top' : headSide;
         const faceTex = mob === 'skeleton' ? 'mob_skeleton_face'
           : mob === 'stray' ? 'mob_stray_face'
           : mob === 'drowned' ? 'mob_drowned_face'
@@ -2381,33 +2379,51 @@ export class RedstoneRenderer3D {
           : mob === 'zombified_piglin' ? 'mob_zombified_piglin_face'
           : 'mob_zombie_face';
         const thin = (mob === 'skeleton' || mob === 'stray') ? 0.14 : 0.22;
+        const headH = (mob === 'villager' || mob === 'witch') ? 0.56 : 0.48;
         grp.add(this._entityTexBox(thin, 0.72, thin, legTex, -0.13, 0.36, 0, fx));
         grp.add(this._entityTexBox(thin, 0.72, thin, legTex, 0.13, 0.36, 0, fx));
-        grp.add(this._entityTexBox(0.48, 0.72, 0.26, bodyTex, 0, 1.08, 0, fx));
+        grp.add(this._entityTexBox(0.48, 0.72, 0.28, bodyTex, 0, 1.08, 0, fx));
         if (mob === 'zombie' || mob === 'drowned' || mob === 'skeleton' || mob === 'stray') {
           grp.add(this._entityTexBox(thin, thin, 0.68, armTex, -0.34, 1.32, 0.26, fx));
           grp.add(this._entityTexBox(thin, thin, 0.68, armTex, 0.34, 1.32, 0.26, fx));
+        } else if (mob === 'villager' || mob === 'witch') {
+          // Iconic Minecraft folded Villager/Witch sleeves across chest
+          grp.add(this._entityTexBox(0.18, 0.44, 0.20, bodyTex, -0.30, 1.18, 0.04, fx));
+          grp.add(this._entityTexBox(0.18, 0.44, 0.20, bodyTex, 0.30, 1.18, 0.04, fx));
+          grp.add(this._entityTexBox(0.46, 0.20, 0.22, bodyTex, 0, 1.04, 0.16, fx));
         } else {
           grp.add(this._entityTexBox(0.20, 0.66, 0.22, armTex, -0.34, 1.10, 0, fx));
           grp.add(this._entityTexBox(0.20, 0.66, 0.22, armTex, 0.34, 1.10, 0, fx));
         }
         grp.add(this._entityTexBox(
-          0.48, 0.48, 0.48,
-          [headSide, headSide, headSide, headSide, faceTex, headSide],
-          0, 1.68, 0, fx,
+          0.48, headH, 0.48,
+          [headSide, headSide, headTop, headTop, faceTex, headSide],
+          0, 1.44 + headH / 2, 0, fx,
         ));
         if (mob === 'villager' || mob === 'witch') {
-          grp.add(this._entityTexBox(0.10, 0.18, 0.10, headSide, 0, 1.56, 0.28, fx));
+          grp.add(this._entityTexBox(0.11, 0.20, 0.11, headSide, 0, 1.54, 0.28, fx));
         }
         if (mob === 'witch') {
-          grp.add(this._entityBox(0.64, 0.08, 0.64, 0x1d1b24, 0, 1.94, 0, fx));
-          grp.add(this._entityBox(0.40, 0.30, 0.40, 0x1d1b24, 0, 2.12, 0, fx));
+          grp.add(this._entityBox(0.64, 0.08, 0.64, 0x1d1b24, 0, 2.02, 0, fx));
+          grp.add(this._entityBox(0.40, 0.30, 0.40, 0x1d1b24, 0, 2.20, 0, fx));
         }
       }
       if (fire) {
-        grp.add(this._entityBox(0.46, 0.56, 0.46, 0xf97316, 0, 0.45, 0, {
-          emissive: 0xf97316, emissiveIntensity: 0.7, transparent: true, opacity: 0.55,
-        }));
+        // Authentic Minecraft crossed fire_0 flame planes (mob skin stays true green/color!)
+        const fireMat = this._makeStdMat('fire_0', 1.0, {
+          emissive: 0xff6b00,
+          emissiveIntensity: 0.55,
+          transparent: true,
+          alphaTest: 0.3,
+          side: THREE.DoubleSide,
+        });
+        for (const ry of [Math.PI / 4, -Math.PI / 4]) {
+          const fp = new THREE.Mesh(this.geoFirePlane, fireMat);
+          fp.scale.set(0.76, 1.05, 1);
+          fp.position.set(0, 0.52, 0);
+          fp.rotation.y = ry;
+          grp.add(fp);
+        }
       }
       return grp;
     }
@@ -3368,13 +3384,15 @@ export class RedstoneRenderer3D {
         rTex = `${t}_on`;
       }
       const mat = this._makeStdMat(rTex, opacity, { cutout: true, side: THREE.DoubleSide });
+      const grp = new THREE.Group();
       if (isAsc) {
         const m = new THREE.Mesh(this.geoRailSlope, mat);
         m.position.y = 0.015;
         if (rShape === 'ascending_west') m.rotation.y = Math.PI / 2;
         else if (rShape === 'ascending_south') m.rotation.y = Math.PI;
         else if (rShape === 'ascending_east') m.rotation.y = -Math.PI / 2;
-        return m;
+        grp.add(m);
+        return grp;
       }
       const m = new THREE.Mesh(this.geoDustPlane, mat);
       m.position.y = -0.485;
@@ -3382,7 +3400,8 @@ export class RedstoneRenderer3D {
       else if (rShape === 'south_west') m.rotation.y = -Math.PI / 2;
       else if (rShape === 'north_west') m.rotation.y = Math.PI;
       else if (rShape === 'north_east') m.rotation.y = Math.PI / 2;
-      return m;
+      grp.add(m);
+      return grp;
     }
     if (t === 'sculk_sensor' || t === 'calibrated_sculk_sensor') {
       const grp = new THREE.Group();
@@ -3769,14 +3788,16 @@ export class RedstoneRenderer3D {
       return grp;
     }
 
-    // 16g. Carpets & Snow Layers
+    // 16g. Carpets & Snow Layers (wrapped in Group so local Y offset is preserved!)
     if (shape === 'carpet' || shape === 'snow_layer') {
+      const grp = new THREE.Group();
       const h = shape === 'snow_layer' ? 0.125 : 0.0625;
       const geo = new THREE.BoxGeometry(1, h, 1); geo.userData.disposeGeo = true;
       const m = new THREE.Mesh(geo, this._makeSixFaceMats(faces, opacity));
       m.position.y = -0.5 + h / 2;
       m.receiveShadow = true;
-      return m;
+      grp.add(m);
+      return grp;
     }
 
     // 16h. Lanterns (warm / soul glowing iron lantern + hanging chain link to ceiling!)
@@ -4151,11 +4172,32 @@ export class RedstoneRenderer3D {
       }
       return grp;
     }
-    if (shape === 'bed') {
-      const geo = new THREE.BoxGeometry(1, 0.5625, 1); geo.userData.disposeGeo = true;
-      const m = new THREE.Mesh(geo, this._makeSixFaceMats(faces, opacity));
-      m.position.y = -0.21875; m.castShadow = true; m.receiveShadow = true;
-      return m;
+    if (shape === 'bed' || blockId.endsWith('_bed')) {
+      const grp = new THREE.Group();
+      const col = blockId.endsWith('_bed') ? blockId.slice(0, -4) : 'red';
+      const isHead = props.part !== 'foot';
+      const topTex = `bed_${col}_${isHead ? 'head_top' : 'foot_top'}`;
+      const sideTex = `bed_${col}_side`;
+      const endTex = `bed_${col}_end`;
+      // Raised mattress [0..16, 3..9, 0..16] with official white pillow + colored blanket!
+      grp.add(this._makeMcElem([0, 3, 0], [16, 9, 16], {
+        up:    { tex: topTex, uv: [0, 0, 16, 16] },
+        down:  { tex: 'oak_planks', uv: [0, 0, 16, 16] },
+        north: { tex: endTex, uv: [0, 0, 16, 16] },
+        south: { tex: endTex, uv: [0, 0, 16, 16] },
+        east:  { tex: sideTex, uv: [0, 0, 16, 16] },
+        west:  { tex: sideTex, uv: [0, 0, 16, 16] },
+      }, opacity));
+      // Authentic 4 corner oak wooden legs [0..3] seated cleanly on the floor!
+      const legFaces = {
+        down: { tex: 'oak_planks' }, north: { tex: 'oak_planks' }, south: { tex: 'oak_planks' },
+        east: { tex: 'oak_planks' }, west: { tex: 'oak_planks' },
+      };
+      for (const [lx, lz] of [[0, 0], [13, 0], [0, 13], [13, 13]]) {
+        grp.add(this._makeMcElem([lx, 0, lz], [lx + 3, 3, lz + 3], legFaces, opacity));
+      }
+      grp.rotation.y = FACING_NORTH_YAW[b.facing || props.facing || 'north'] ?? 0;
+      return grp;
     }
     if (blockId === 'scaffolding') {
       const grp = new THREE.Group();
@@ -4241,10 +4283,12 @@ export class RedstoneRenderer3D {
       return grp;
     }
     if (shape === 'skull') {
+      const grp = new THREE.Group();
       const geo = new THREE.BoxGeometry(0.5, 0.5, 0.5); geo.userData.disposeGeo = true;
       const m = new THREE.Mesh(geo, this._makeSixFaceMats(faces, opacity));
       m.position.y = -0.25; m.castShadow = true;
-      return m;
+      grp.add(m);
+      return grp;
     }
     if (shape === 'cake') {
       const grp = new THREE.Group();

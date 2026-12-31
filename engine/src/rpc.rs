@@ -149,6 +149,33 @@ impl RpcState {
                 let (changed_blocks, removed_positions) = tl.step_delta(ticks);
                 Ok(timeline_delta_to_json(tl, &changed_blocks, &removed_positions))
             })(),
+            "timeline_step_subtick" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let out = tl.step_subtick();
+                let mut st = timeline_state_to_json(tl);
+                let mut step_o = Json::obj();
+                step_o.insert("gt", Json::Num(out.gt as f64));
+                step_o.insert("phase", Json::Num(out.phase as f64));
+                step_o.insert("phase_name", Json::Str(out.phase_name.into()));
+                step_o.insert("label", Json::Str(out.label));
+                step_o.insert(
+                    "pos",
+                    match out.pos {
+                        Some(p) => pos_to_json(p),
+                        None => Json::Null,
+                    },
+                );
+                step_o.insert("finished_gt", Json::Bool(out.finished_gt));
+                step_o.insert("remaining_in_phase", Json::Num(out.remaining_in_phase as f64));
+                step_o.insert("stage_after", Json::Str(out.stage_after.as_str().into()));
+                step_o.insert(
+                    "new_events",
+                    Json::Arr(out.new_events.iter().map(subtick_to_json).collect()),
+                );
+                st.insert("subtick_step", step_o);
+                Ok(st)
+            })(),
             "timeline_seek" => (|| -> Result<Json, String> {
                 let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
                 let gt = params.get("gt").and_then(Json::as_u64).ok_or("missing gt")?;
@@ -389,7 +416,9 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                 "features",
                 Json::Arr(vec![
                     Json::Str("time_travel".into()),
+                    Json::Str("subtick_stepping".into()),
                     Json::Str("delta_timeline".into()),
+                    Json::Str("movable_block_entities".into()),
                     Json::Str("causal_backtrace".into()),
                     Json::Str("compiled_jit".into()),
                     Json::Str("direct_flat16_dag".into()),
@@ -1107,6 +1136,10 @@ fn timeline_delta_to_json(
     o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
     o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
     o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("subtick_stage", Json::Str(tl.sim.subtick_stage.as_str().into()));
+    o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
+    o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));
+    o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
     o.insert("delta", Json::Bool(true));
 
@@ -1460,6 +1493,125 @@ pub fn run_native_bench_json(quick: bool, filter: Option<&str>) -> Json {
         );
     }
 
+    // 10. Slimestone 2-Way Auto-Bounce Flying Machine (full round-trip cycles)
+    if matches_filter("slimestone_2way_flying") {
+        let fm = get_template("flying_machine_2way").unwrap();
+        let cycles = if quick { 20 } else { 100 };
+        let ticks_per = 160u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..cycles {
+            let mut s = Simulator::from_circuit_version(&fm, MinecraftVersion::Java1_21_4);
+            let _ = s.set_input("LAUNCH", 1);
+            s.step_ticks(ticks_per);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let total_gt = cycles * ticks_per;
+        push_metric(
+            &mut metrics,
+            "slimestone_2way_flying",
+            "slimestone",
+            total_gt as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("{} full East+West auto-bounce round-trips ({} GT)", cycles, total_gt),
+        );
+    }
+
+    // 11. Carpet Mod Movable Block Entity Flying Machine (Chest + Smelting Furnace + QC Dispenser)
+    if matches_filter("carpet_mbe_flying") {
+        let mbe = get_template("slimestone_mbe_flying_machine").unwrap();
+        let cycles = if quick { 20 } else { 100 };
+        let ticks_per = 100u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..cycles {
+            let mut s = Simulator::from_circuit_version(&mbe, MinecraftVersion::Java1_21_4);
+            s.step_ticks(10);
+            let _ = s.set_input("LAUNCH", 1);
+            s.step_ticks(ticks_per - 10);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let total_gt = cycles * ticks_per;
+        push_metric(
+            &mut metrics,
+            "carpet_mbe_flying",
+            "slimestone",
+            total_gt as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("{} flights carrying Chest+Furnace+QC Dispenser ({} GT)", cycles, total_gt),
+        );
+    }
+
+    // 12. Complex QC Dustless Tree Farm (UTF: QC Bonemeal + Sapling->Tree + 4-High QC Piston Wall + Leaf Crusher)
+    if matches_filter("qc_tree_farm_utf") {
+        let tf = get_template("qc_tree_farm_utf").unwrap();
+        let cycles = if quick { 20 } else { 100 };
+        let ticks_per = 60u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..cycles {
+            let mut s = Simulator::from_circuit_version(&tf, MinecraftVersion::Java1_21_4);
+            let _ = s.set_input("BONEMEAL", 1);
+            s.step_ticks(8);
+            let _ = s.set_input("BONEMEAL", 0);
+            s.step_ticks(8);
+            let _ = s.set_input("BONEMEAL", 1);
+            s.step_ticks(8);
+            let _ = s.set_input("BONEMEAL", 0);
+            s.step_ticks(ticks_per - 24);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let total_gt = cycles * ticks_per;
+        push_metric(
+            &mut metrics,
+            "qc_tree_farm_utf",
+            "slimestone",
+            total_gt as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("{} full tree grow+QC harvest+leaf crush cycles ({} GT)", cycles, total_gt),
+        );
+    }
+
+    // 13. 0-Tick Rail Update-Order Generator (Left-vs-Right sub-tick propagation waves)
+    if matches_filter("zero_tick_update_order") {
+        let zt = get_template("zero_tick_update_order").unwrap();
+        let cycles = if quick { 40 } else { 200 };
+        let ticks_per = 24u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = now();
+        for _ in 0..cycles {
+            let mut s = Simulator::from_circuit_version(&zt, MinecraftVersion::Java1_21_4);
+            let _ = s.set_input("LEFT_A", 1);
+            s.step_ticks(ticks_per);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        #[cfg(target_arch = "wasm32")]
+        let dt = 1e-6;
+        let total_gt = cycles * ticks_per;
+        push_metric(
+            &mut metrics,
+            "zero_tick_update_order",
+            "slimestone",
+            total_gt as f64 / dt,
+            "TPS",
+            dt * 1000.0,
+            format!("{} sub-tick rail-wave 0-tick cycles ({} GT)", cycles, total_gt),
+        );
+    }
+
     let mut root = Json::obj();
     root.insert("engine", Json::Str("rsforge".into()));
     root.insert("version", Json::Str("0.3.0".into()));
@@ -1482,6 +1634,10 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("burnout_count", Json::Num(tl.sim.burnout_count as f64));
     o.insert("items_lost", Json::Num(tl.sim.items_lost as f64));
     o.insert("pending_ticks", Json::Num(tl.sim.tick_queue.len() as f64));
+    o.insert("subtick_stage", Json::Str(tl.sim.subtick_stage.as_str().into()));
+    o.insert("subtick_pending_tiles", Json::Num(tl.sim.pending_subtick_tiles.len() as f64));
+    o.insert("subtick_pending_events", Json::Num(tl.sim.block_events.len() as f64));
+    o.insert("movable_block_entities", Json::Bool(tl.sim.rules.movable_tile_entities));
     o.insert("outputs", map_u8_to_json(&tl.sim.read_outputs()));
 
     let mut blocks = Vec::with_capacity(tl.sim.blocks.len());

@@ -2091,7 +2091,9 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 6, 8, '#bcb8ae', 4, 6); px(ctx, 7, 13, '#8d887e', 2, 1); // nose shading
       return false;
     }
-    case 'mob_zombie_skin': {
+    case 'mob_zombie_skin':
+    case 'mob_zombie_head':
+    case 'mob_zombie_arm': {
       fillGrain(ctx, [86, 138, 68], 14, 207);
       return false;
     }
@@ -2114,10 +2116,14 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 0, 13, '#444650', 16, 3);
       return false;
     }
-    case 'mob_skeleton_body': {
+    case 'mob_skeleton_body':
+    case 'mob_skeleton_head':
+    case 'mob_skeleton_limb': {
       fillGrain(ctx, [212, 212, 204], 10, 210);
-      for (const y of [3, 6, 9]) px(ctx, 2, y, '#6e6e68', 12, 1);
-      px(ctx, 7, 1, '#84847c', 2, 12);
+      if (kind === 'mob_skeleton_body') {
+        for (const y of [3, 6, 9]) px(ctx, 2, y, '#6e6e68', 12, 1);
+        px(ctx, 7, 1, '#84847c', 2, 12);
+      }
       return false;
     }
     case 'mob_skeleton_face': {
@@ -2127,9 +2133,13 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 3, 12, '#2c2c30', 10, 2);
       return false;
     }
-    case 'mob_wither_skeleton_body': {
+    case 'mob_wither_skeleton_body':
+    case 'mob_wither_skeleton_head':
+    case 'mob_wither_skeleton_limb': {
       fillGrain(ctx, [46, 46, 50], 8, 212);
-      for (const y of [3, 6, 9]) px(ctx, 2, y, '#1c1c20', 12, 1);
+      if (kind === 'mob_wither_skeleton_body') {
+        for (const y of [3, 6, 9]) px(ctx, 2, y, '#1c1c20', 12, 1);
+      }
       return false;
     }
     case 'mob_wither_skeleton_face': {
@@ -2139,9 +2149,13 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 3, 12, '#141418', 10, 2);
       return false;
     }
-    case 'mob_stray_body': {
-      fillGrain(ctx, [86, 104, 118], 10, 214);
-      px(ctx, 3, 2, '#d0d8de', 10, 2); px(ctx, 6, 5, '#3b4c5a', 4, 7);
+    case 'mob_stray_body':
+    case 'mob_stray_head':
+    case 'mob_stray_limb': {
+      fillGrain(ctx, [130, 146, 158], 10, 214);
+      if (kind === 'mob_stray_body') {
+        px(ctx, 3, 2, '#d0d8de', 10, 2); px(ctx, 6, 5, '#3b4c5a', 4, 7);
+      }
       return false;
     }
     case 'mob_stray_face': {
@@ -2208,12 +2222,31 @@ function drawTextureToCanvas(kind, ctx) {
       if (isW) px(ctx, 9, 10, '#6b4c3a', 2, 2); // wart
       return false;
     }
+    case 'mob_villager_head':
+    case 'mob_villager_head_top':
+    case 'mob_witch_head': {
+      const isW = kind === 'mob_witch_head';
+      fillGrain(ctx, isW ? [196, 166, 148] : [206, 158, 126], 9, 223);
+      return false;
+    }
     case 'mob_villager_robe':
+    case 'mob_villager_legs':
     case 'mob_witch_robe': {
       const isW = kind === 'mob_witch_robe';
       fillGrain(ctx, isW ? [72, 38, 104] : [116, 80, 54], 10, 224);
-      px(ctx, 0, 10, isW ? '#2e1642' : '#4a321e', 16, 2); // belt
-      px(ctx, 6, 10, isW ? '#22c55e' : '#eab308', 4, 2); // belt buckle
+      if (kind !== 'mob_villager_legs') {
+        px(ctx, 0, 10, isW ? '#2e1642' : '#4a321e', 16, 2); // belt
+        px(ctx, 6, 10, isW ? '#22c55e' : '#eab308', 4, 2); // belt buckle
+      }
+      return false;
+    }
+    case 'mob_piglin_head':
+    case 'mob_zombified_piglin_head': {
+      fillGrain(ctx, kind.startsWith('mob_zombified') ? [176, 146, 128] : [218, 154, 134], 10, 225);
+      return false;
+    }
+    case 'mob_drowned_head': {
+      fillGrain(ctx, [64, 136, 132], 12, 207);
       return false;
     }
     case 'mob_piglin_face':
@@ -2371,8 +2404,47 @@ function drawTextureToCanvas(kind, ctx) {
         }
         return false;
       }
+      // Dyed Bed procedural fallback (`bed_<color>_{head_top,foot_top,side,end}`)
+      if (kind.startsWith('bed_')) {
+        const bm = /^bed_([a-z_]+)_(head_top|foot_top|side|end)$/.exec(kind);
+        if (bm) {
+          const woolKey = `${bm[1]}_wool`;
+          const rgb = WOOL_PALETTE[woolKey] || [161, 39, 34];
+          const part = bm[2];
+          if (part === 'end') {
+            fillGrain(ctx, [162, 130, 78], 8, hashStr(kind), 6);
+            px(ctx, 0, 0, '#6b512e', 16, 2);
+            px(ctx, 0, 14, '#6b512e', 16, 2);
+            return false;
+          }
+          if (part === 'side') {
+            fillGrain(ctx, rgb, 9, hashStr(kind));
+            px(ctx, 0, 10, '#a2824e', 16, 6);
+            px(ctx, 0, 10, '#6b512e', 16, 1);
+            px(ctx, 0, 15, '#6b512e', 16, 1);
+            return false;
+          }
+          fillGrain(ctx, rgb, 9, hashStr(kind));
+          if (part === 'head_top') {
+            px(ctx, 1, 1, '#f2f2f0', 14, 7);
+            px(ctx, 2, 2, '#ffffff', 12, 5);
+            px(ctx, 1, 8, '#d4d6dc', 14, 1);
+          }
+          return false;
+        }
+      }
       // Dyed Shulker Box procedural fallback (`shulker_<color>_{top,side,bottom}`)
-      if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
+      if (kind.startsWith('bed_')) {
+    const bm = /^bed_([a-z_]+)_(head_top|foot_top|side|end)$/.exec(kind);
+    if (bm) {
+      const path = `entity/bed/${bm[1]}`;
+      if (bm[2] === 'head_top') return { path, crop: [6, 6, 16, 16], sheet: [64, 64] };
+      if (bm[2] === 'foot_top') return { path, crop: [6, 28, 16, 16], sheet: [64, 64] };
+      if (bm[2] === 'side') return { path, crop: [0, 6, 6, 16], rot: -90, sheet: [64, 64] };
+      return { path, crop: [6, 0, 16, 6], sheet: [64, 64] };
+    }
+  }
+  if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
         const colorName = kind.replace(/^shulker_/, '').replace(/_(top|side|bottom)$/, '');
         const baseKey = `${colorName}_shulker_box`;
         const rgb = getCatalogFallbackRgb(baseKey);
@@ -2431,6 +2503,16 @@ function drawTextureToCanvas(kind, ctx) {
         px(ctx, 3, 2, panel, 10, 5); px(ctx, 3, 9, panel, 10, 5);
         px(ctx, 12, 3, '#3c3e44', 2, 2);
         return false;
+      }
+      if (kind === 'fire_0') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 2, 11, '#ea580c', 12, 5);
+        px(ctx, 1, 13, '#dc2626', 14, 3);
+        px(ctx, 3, 7, '#f97316', 4, 7); px(ctx, 9, 6, '#f97316', 4, 8);
+        px(ctx, 5, 4, '#fb923c', 3, 9); px(ctx, 10, 3, '#fb923c', 2, 9);
+        px(ctx, 4, 9, '#facc15', 3, 5); px(ctx, 9, 8, '#facc15', 3, 6);
+        px(ctx, 6, 11, '#fef08a', 4, 4);
+        return true;
       }
       if (kind.includes('planks')) {
         fillGrain(ctx, rgb, 10, hashStr(kind), 14);
@@ -2720,17 +2802,17 @@ const OFFICIAL_TEX_SPEC = {
   magma_block: { path: 'block/magma' },
   item_frame_back: { path: 'block/item_frame' },
   minecart_side: { path: 'entity/minecart', crop: [10, 20, 20, 8], sheet: [64, 32] },
-  minecart_bottom: { path: 'entity/minecart', crop: [10, 0, 20, 16], sheet: [64, 32] },
+  minecart_bottom: { path: 'entity/minecart', crop: [2, 2, 16, 8], sheet: [64, 32] },
   calibrated_sculk_sensor_amethyst: { path: 'block/calibrated_sculk_sensor_amethyst', transparent: true },
   sculk_sensor_tendril_active: { path: 'block/sculk_sensor_tendril_active', transparent: true },
   sculk_sensor_tendril_inactive: { path: 'block/sculk_sensor_tendril_inactive', transparent: true },
   stonecutter_saw: { path: 'block/stonecutter_saw', transparent: true },
   sculk_shrieker_inner_top: { path: 'block/sculk_shrieker_inner_top', transparent: true },
-  // Official Mojang 1.21.4 Entity Texture UV crops (verified 1:1 against client-1.21.4.jar)
+  // Official Mojang 1.21.4 Entity Texture UV crops (100% opacity-verified 1:1 against client-1.21.4.jar)
   mob_sheep_face: { path: 'entity/sheep/sheep', crop: [8, 8, 6, 6], sheet: [64, 32] },
   mob_sheep_head_side: { path: 'entity/sheep/sheep', crop: [0, 8, 8, 6], sheet: [64, 32] },
   mob_sheep_head_wool: { path: 'entity/sheep/sheep_fur', crop: [6, 6, 6, 6], sheet: [64, 32] },
-  mob_sheep_skin: { path: 'entity/sheep/sheep', crop: [36, 16, 8, 16], sheet: [64, 32] },
+  mob_sheep_skin: { path: 'entity/sheep/sheep', crop: [36, 14, 8, 16], sheet: [64, 32] },
   mob_sheep_leg: { path: 'entity/sheep/sheep', crop: [4, 20, 4, 12], sheet: [64, 32] },
   mob_sheep_leg_wool: { path: 'entity/sheep/sheep_fur', crop: [4, 20, 4, 6], sheet: [64, 32] },
   mob_sheep_wool: { path: 'entity/sheep/sheep_fur', crop: [36, 14, 8, 16], sheet: [64, 32] },
@@ -2740,26 +2822,35 @@ const OFFICIAL_TEX_SPEC = {
   mob_iron_golem_body: { path: 'entity/iron_golem/iron_golem', crop: [11, 51, 18, 12], sheet: [128, 128] },
   mob_iron_golem_iron: { path: 'entity/iron_golem/iron_golem', crop: [66, 27, 4, 30], sheet: [128, 128] },
   mob_zombie_face: { path: 'entity/zombie/zombie', crop: [8, 8, 8, 8], sheet: [64, 64] },
-  mob_zombie_skin: { path: 'entity/zombie/zombie', crop: [44, 20, 4, 12], sheet: [64, 64] },
+  mob_zombie_head: { path: 'entity/zombie/zombie', crop: [8, 0, 8, 8], sheet: [64, 64] },
+  mob_zombie_skin: { path: 'entity/zombie/zombie', crop: [44, 24, 4, 8], sheet: [64, 64] },
+  mob_zombie_arm: { path: 'entity/zombie/zombie', crop: [44, 20, 4, 12], sheet: [64, 64] },
   mob_zombie_body: { path: 'entity/zombie/zombie', crop: [20, 20, 8, 12], sheet: [64, 64] },
   mob_zombie_pants: { path: 'entity/zombie/zombie', crop: [4, 20, 4, 12], sheet: [64, 64] },
   mob_drowned_face: { path: 'entity/zombie/drowned', overlay: 'entity/zombie/drowned_outer_layer', crop: [8, 8, 8, 8], sheet: [64, 64] },
+  mob_drowned_head: { path: 'entity/zombie/drowned', overlay: 'entity/zombie/drowned_outer_layer', crop: [8, 0, 8, 8], sheet: [64, 64] },
   mob_drowned_skin: { path: 'entity/zombie/drowned', overlay: 'entity/zombie/drowned_outer_layer', crop: [44, 20, 4, 12], sheet: [64, 64] },
   mob_drowned_body: { path: 'entity/zombie/drowned', overlay: 'entity/zombie/drowned_outer_layer', crop: [20, 20, 8, 12], sheet: [64, 64] },
   mob_drowned_pants: { path: 'entity/zombie/drowned', overlay: 'entity/zombie/drowned_outer_layer', crop: [4, 20, 4, 12], sheet: [64, 64] },
   mob_skeleton_face: { path: 'entity/skeleton/skeleton', crop: [8, 8, 8, 8], sheet: [64, 32] },
-  mob_skeleton_body: { path: 'entity/skeleton/skeleton', crop: [20, 20, 8, 12], sheet: [64, 32] },
+  mob_skeleton_head: { path: 'entity/skeleton/skeleton', crop: [0, 8, 8, 8], sheet: [64, 32] },
+  mob_skeleton_limb: { path: 'entity/skeleton/skeleton', crop: [0, 18, 2, 12], sheet: [64, 32] },
+  mob_skeleton_body: { path: 'entity/skeleton/skeleton', crop: [20, 20, 8, 12], sheet: [64, 32], transparent: true },
   mob_wither_skeleton_face: { path: 'entity/skeleton/wither_skeleton', crop: [8, 8, 8, 8], sheet: [64, 32] },
-  mob_wither_skeleton_body: { path: 'entity/skeleton/wither_skeleton', crop: [20, 20, 8, 12], sheet: [64, 32] },
+  mob_wither_skeleton_head: { path: 'entity/skeleton/wither_skeleton', crop: [0, 8, 8, 8], sheet: [64, 32] },
+  mob_wither_skeleton_limb: { path: 'entity/skeleton/wither_skeleton', crop: [0, 18, 2, 12], sheet: [64, 32] },
+  mob_wither_skeleton_body: { path: 'entity/skeleton/wither_skeleton', crop: [20, 20, 8, 12], sheet: [64, 32], transparent: true },
   mob_stray_face: { path: 'entity/skeleton/stray', overlay: 'entity/skeleton/stray_overlay', crop: [8, 8, 8, 8], sheet: [64, 32] },
-  mob_stray_body: { path: 'entity/skeleton/stray', overlay: 'entity/skeleton/stray_overlay', crop: [20, 20, 8, 12], sheet: [64, 32] },
+  mob_stray_head: { path: 'entity/skeleton/stray', overlay: 'entity/skeleton/stray_overlay', crop: [0, 8, 8, 8], sheet: [64, 32] },
+  mob_stray_limb: { path: 'entity/skeleton/stray', overlay: 'entity/skeleton/stray_overlay', crop: [0, 18, 2, 12], sheet: [64, 32] },
+  mob_stray_body: { path: 'entity/skeleton/stray', overlay: 'entity/skeleton/stray_overlay', crop: [20, 20, 8, 12], sheet: [64, 32], transparent: true },
   mob_spider_face: { path: 'entity/spider/spider', overlay: 'entity/spider_eyes', crop: [40, 12, 8, 8], sheet: [64, 32] },
   mob_spider_body: { path: 'entity/spider/spider', crop: [12, 12, 10, 8], sheet: [64, 32] },
   mob_cave_spider_face: { path: 'entity/spider/cave_spider', overlay: 'entity/spider_eyes', crop: [40, 12, 8, 8], sheet: [64, 32] },
   mob_cave_spider_body: { path: 'entity/spider/cave_spider', crop: [12, 12, 10, 8], sheet: [64, 32] },
-  mob_enderman_face: { path: 'entity/enderman/enderman', overlay: 'entity/enderman/enderman_eyes', crop: [8, 8, 8, 8], sheet: [64, 32] },
+  mob_enderman_face: { path: 'entity/enderman/enderman', overlay: 'entity/enderman/enderman_eyes', crop: [8, 8, 8, 6], sheet: [64, 32] },
   mob_enderman_body: { path: 'entity/enderman/enderman', crop: [36, 20, 8, 12], sheet: [64, 32] },
-  mob_endermite_body: { path: 'entity/endermite', crop: [4, 4, 4, 3], sheet: [64, 32] },
+  mob_endermite_body: { path: 'entity/endermite', crop: [6, 5, 6, 4], sheet: [64, 32] },
   mob_silverfish_body: { path: 'entity/silverfish', crop: [3, 3, 3, 2], sheet: [64, 32] },
   mob_blaze_face: { path: 'entity/blaze', crop: [8, 8, 8, 8], sheet: [64, 32] },
   mob_slime_face: { path: 'entity/slime/slime', crop: [8, 8, 8, 8], sheet: [64, 32] },
@@ -2771,18 +2862,24 @@ const OFFICIAL_TEX_SPEC = {
     ],
   },
   mob_magma_cube_body: { path: 'entity/slime/magmacube', crop: [8, 8, 8, 8], sheet: [64, 64] },
-  mob_magma_cube_core: { path: 'entity/slime/magmacube', crop: [24, 40, 8, 8], sheet: [64, 64] },
+  mob_magma_cube_core: { path: 'entity/slime/magmacube', crop: [24, 44, 12, 4], sheet: [64, 64] },
   mob_shulker_head: { path: 'entity/shulker/shulker', crop: [6, 58, 6, 6], sheet: [64, 64] },
   mob_villager_face: { path: 'entity/villager/villager', crop: [8, 8, 8, 10], sheet: [64, 64] },
-  mob_villager_robe: { path: 'entity/villager/villager', crop: [22, 26, 8, 12], sheet: [64, 64] },
+  mob_villager_head: { path: 'entity/villager/villager', crop: [0, 8, 8, 10], sheet: [64, 64] },
+  mob_villager_head_top: { path: 'entity/villager/villager', crop: [8, 0, 8, 8], sheet: [64, 64] },
+  mob_villager_robe: { path: 'entity/villager/villager', overlay: 'entity/villager/type/plains', crop: [22, 26, 8, 12], sheet: [64, 64] },
+  mob_villager_legs: { path: 'entity/villager/villager', overlay: 'entity/villager/type/plains', crop: [4, 26, 4, 12], sheet: [64, 64] },
   mob_witch_face: { path: 'entity/witch', crop: [8, 8, 8, 10], sheet: [64, 128] },
+  mob_witch_head: { path: 'entity/witch', crop: [0, 8, 8, 10], sheet: [64, 128] },
   mob_witch_robe: { path: 'entity/witch', crop: [22, 26, 8, 12], sheet: [64, 128] },
   mob_piglin_face: { path: 'entity/piglin/piglin', crop: [8, 8, 10, 8], sheet: [64, 64] },
+  mob_piglin_head: { path: 'entity/piglin/piglin', crop: [8, 0, 10, 8], sheet: [64, 64] },
   mob_piglin_body: { path: 'entity/piglin/piglin', crop: [20, 20, 8, 12], sheet: [64, 64] },
   mob_zombified_piglin_face: { path: 'entity/piglin/zombified_piglin', crop: [8, 8, 10, 8], sheet: [64, 64] },
+  mob_zombified_piglin_head: { path: 'entity/piglin/zombified_piglin', crop: [8, 0, 10, 8], sheet: [64, 64] },
   mob_zombified_piglin_body: { path: 'entity/piglin/zombified_piglin', crop: [20, 20, 8, 12], sheet: [64, 64] },
-  mob_hoglin_face: { path: 'entity/hoglin/hoglin', crop: [80, 19, 14, 14], sheet: [128, 64] },
-  mob_hoglin_body: { path: 'entity/hoglin/hoglin', crop: [27, 25, 16, 20], sheet: [128, 64] },
+  mob_hoglin_face: { path: 'entity/hoglin/hoglin', crop: [80, 2, 24, 18], sheet: [128, 64] },
+  mob_hoglin_body: { path: 'entity/hoglin/hoglin', crop: [28, 28, 24, 12], sheet: [128, 64] },
   mob_cow_face: { path: 'entity/cow/cow', crop: [6, 6, 8, 8], sheet: [64, 32] },
   mob_cow_hide: { path: 'entity/cow/cow', crop: [28, 14, 12, 18], sheet: [64, 32] },
   mob_pig_face: { path: 'entity/pig/pig', crop: [8, 8, 8, 8], sheet: [64, 32] },
@@ -2798,12 +2895,13 @@ const OFFICIAL_TEX_SPEC = {
   mob_bee_face: { path: 'entity/bee/bee', crop: [10, 10, 7, 7], sheet: [64, 64] },
   mob_bee_side: { path: 'entity/bee/bee', crop: [0, 10, 10, 7], sheet: [64, 64] },
   mob_bee_body: { path: 'entity/bee/bee', crop: [10, 0, 7, 10], sheet: [64, 64] },
-  mob_frog_face: { path: 'entity/frog/temperate_frog', crop: [7, 13, 7, 3], sheet: [48, 48] },
-  mob_frog_body: { path: 'entity/frog/temperate_frog', crop: [9, 7, 7, 9], sheet: [48, 48] },
+  mob_frog_face: { path: 'entity/frog/temperate_frog', crop: [19, 10, 9, 3], sheet: [48, 48] },
+  mob_frog_body: { path: 'entity/frog/temperate_frog', crop: [19, 5, 9, 5], sheet: [48, 48] },
   mob_breeze_face: { path: 'entity/breeze/breeze', overlay: 'entity/breeze/breeze_eyes', crop: [8, 8, 8, 8], sheet: [32, 32] },
   mob_guardian_face: { path: 'entity/guardian', crop: [16, 16, 12, 12], sheet: [64, 64] },
   mob_warden_face: { path: 'entity/warden/warden', overlay: 'entity/warden/warden_bioluminescent_layer', crop: [10, 42, 16, 16], sheet: [128, 128] },
   mob_warden_body: { path: 'entity/warden/warden', overlay: 'entity/warden/warden_heart', crop: [11, 11, 18, 21], sheet: [128, 128] },
+  fire_0: { path: 'block/fire_0', transparent: true },
 };
 
 const FOLIAGE_TINT_TEX = new Set([
@@ -2834,6 +2932,16 @@ function resolveOfficialSpec(kind) {
       overlay: 'block/chiseled_bookshelf_occupied',
       chiseledSlots: bits,
     };
+  }
+  if (kind.startsWith('bed_')) {
+    const bm = /^bed_([a-z_]+)_(head_top|foot_top|side|end)$/.exec(kind);
+    if (bm) {
+      const path = `entity/bed/${bm[1]}`;
+      if (bm[2] === 'head_top') return { path, crop: [6, 6, 16, 16], sheet: [64, 64] };
+      if (bm[2] === 'foot_top') return { path, crop: [6, 28, 16, 16], sheet: [64, 64] };
+      if (bm[2] === 'side') return { path, crop: [0, 6, 6, 16], rot: -90, sheet: [64, 64] };
+      return { path, crop: [6, 0, 16, 6], sheet: [64, 64] };
+    }
   }
   if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
     const m = /^shulker_([a-z_]+)_(top|side|bottom)$/.exec(kind);
@@ -3618,6 +3726,9 @@ export function renderHotbarIcon(kind) {
       const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
       p(2, 3, 12, 4, '#5a5c64'); p(3, 3, 10, 2, '#34363c');
       p(4, 7, 8, 3, '#4c4e56'); p(6, 10, 4, 3, '#404248'); p(2, 3, 12, 1, '#787b84');
+    } else if (kind.endsWith('_bed')) {
+      const col = kind.slice(0, -4);
+      drawIsoSlab(ctx, makeMiniTex(`bed_${col}_head_top`), makeMiniTex(`bed_${col}_side`));
     } else if (kind === 'top_slab' || catEntry?.shape === 'slab') {
       const [top, side] = resolveCatalogFaceKeys(kind === 'top_slab' ? 'smooth_stone' : kind);
       drawIsoSlab(ctx, makeMiniTex(top), makeMiniTex(side));

@@ -36,7 +36,7 @@ const TEMPLATE_LABELS = {
   xor_bulky: 'Bulky XOR Gate (Compact Me)',
   unstackable_sorter: 'Unstackable Item Sorter',
   copper_bulb_tff: 'Copper Bulb T-Flip-Flop',
-  sticky_piston_tff: 'Sticky Piston Block Spitter',
+  sticky_piston_tff: 'Sticky Piston 1-Click Block Spitter',
   tnt_cannon: 'TNT Cannon',
   analog_compare: 'Analog Comparator',
   analog_subtractor: 'Analog Subtractor (0–15)',
@@ -78,12 +78,16 @@ const TEMPLATE_LABELS = {
   instant_wallstone_leafstone: '0-GT Wallstone & 1-GT Leafstone Wires',
   dripstone_lava_basalt_farm: 'Dripstone Lava Cauldron & Basalt Gen',
   beehive_froglight_smelter: 'Beehive, Froglight & Blast Furnace Farm',
-  flying_machine_2way: '2-Way Slimestone Flying Machine',
+  flying_machine_2way: '2-Way Auto-Bounce Flying Machine',
   java_tnt_duper: 'Java Coral-Rail TNT Duper',
   chest_boat_4hopper_unloader: '4-Hopper Chest Boat Super-Unloader',
   villager_iron_farm: 'Villager Gossip Iron Golem Farm',
   piglin_bartering_farm: 'Nether Piglin Gold Bartering Farm',
   portal_chunk_loader_rollercoaster: 'Portal Chunk Loader & Minecart Boost',
+  slimestone_mbe_flying_machine: 'Carpet MBE Flying Machine (Chest/Furnace/QC)',
+  qc_tree_farm_utf: 'Dustless QC Tree Farm (UTF + Leaf Crusher)',
+  slimestone_interleaved_quarry: 'Interleaved Slime & Honey Quarry',
+  zero_tick_update_order: '0-Tick Rail Update-Order Generator',
 };
 
 function formatTemplateName(name) {
@@ -145,6 +149,21 @@ function formatPortLabel(name) {
     HONEY_BARREL: 'Honeycomb Barrel',
     FROGLIGHT_SS: 'Froglight Barrel',
     SMELT_SS: 'Smelted Iron',
+    LEFT_A: 'Left Trigger (0-Tick)',
+    RIGHT_B: 'Right Trigger (Blocked)',
+    LAUNCH: 'Launch',
+    LAUNCH_SLIME: 'Launch Slime Lane',
+    PUSH_HONEY: 'Push Honey Lane',
+    WEST_DOCK: 'West Dock',
+    EAST_DOCK: 'East Dock',
+    CHEST_ARRIVED_SS: 'Arrived Chest',
+    FURNACE_ARRIVED: 'Arrived Furnace',
+    LOG_BASE_HARVESTED: 'Base Log',
+    LOG_TOP_HARVESTED: 'Top Log',
+    SAPLING_BARREL: 'Sapling Barrel',
+    SLIME_EAST: 'Slime East Dock',
+    HONEY_STAYED_UNGLUED: 'Honey Unstuck',
+    GLAZED_STAYED: 'Glazed Non-Stick',
   };
   return map[name] || name;
 }
@@ -385,6 +404,8 @@ function applyDeltaState(delta) {
   state.tlState.inventories = delta.inventories;
   state.tlState.branches = delta.branches;
   state.tlState.edit_ticks = delta.edit_ticks;
+  state.tlState.subtick_stage = 'idle';
+  state.tlState.subtick_step = null;
 }
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const fileBase = (name) => (name || 'rsenginemc_circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -486,6 +507,12 @@ function syncWorldEnvInputs(env) {
     const rts = Number(env?.random_tick_speed ?? 3);
     rtsSel.value = rts >= 4000 ? '4096' : (rts >= 30 ? '60' : '3');
   }
+  const mbeSel = $('envMovableBE');
+  if (mbeSel) {
+    if (env?.movable_block_entities === true) mbeSel.value = 'on';
+    else if (env?.movable_block_entities === false) mbeSel.value = 'off';
+    else mbeSel.value = 'auto';
+  }
 }
 
 function getSelectedWorldEnvironment() {
@@ -494,13 +521,20 @@ function getSelectedWorldEnvironment() {
   const weatherSel = $('envWeather');
   const dimSel = $('envDimension');
   const rtsSel = $('envRandomTickSpeed');
-  return {
+  const mbeSel = $('envMovableBE');
+  const out = {
     ...base,
     time_of_day: timeSel ? Number(timeSel.value || 6000) : (base.time_of_day ?? 6000),
     weather: weatherSel ? (weatherSel.value || 'clear') : (base.weather || 'clear'),
     dimension: dimSel ? (dimSel.value || 'overworld') : (base.dimension || 'overworld'),
     random_tick_speed: rtsSel ? Number(rtsSel.value || 3) : (base.random_tick_speed ?? 3),
   };
+  if (mbeSel) {
+    if (mbeSel.value === 'on') out.movable_block_entities = true;
+    else if (mbeSel.value === 'off') out.movable_block_entities = false;
+    else delete out.movable_block_entities;
+  }
+  return out;
 }
 
 /** resetCamera marks a different layout: it also clears the selection and any results for the previous one. */
@@ -618,7 +652,18 @@ function renderTimelineState(frameCam = false) {
   scrubber.value = st.gt;
   scrubber.style.setProperty('--pos', at(st.gt));
   scrubber.style.setProperty('--sim', at(st.max_gt || 0));
-  $('gtDisplay').textContent = `Tick ${st.gt} / ${st.max_gt}`;
+  const stageLabels = {
+    tile_ticks: 'P1 Tile',
+    block_events: 'P2 Piston',
+    block_entities: 'P3 BE',
+    world_physics: 'P4 Phys',
+  };
+  const midStage = st.subtick_stage && st.subtick_stage !== 'idle'
+    ? (stageLabels[st.subtick_stage] || st.subtick_stage)
+    : '';
+  $('gtDisplay').textContent = midStage ? `Tick ${st.gt} · ${midStage}` : `Tick ${st.gt} / ${st.max_gt}`;
+  const subBtn = $('btnStepSubtick');
+  if (subBtn) subBtn.dataset.midtick = String(!!midStage);
 
   renderBranches();
   refreshSubticks(st.gt);
@@ -741,7 +786,9 @@ function refreshSubticks(gt, force = false) {
   h('span', { class: 'detail' }, [ev.pos ? fmtPos(ev.pos) : '', ev.detail || ''].filter(Boolean).join('  '))));
   if (evs.length > MAX_EVENT_CHIPS) chips.push(hint(`+${evs.length - MAX_EVENT_CHIPS} more`));
   strip.replaceChildren(...chips);
-  if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+  const inMidTick = state.tlState?.subtick_stage && state.tlState.subtick_stage !== 'idle';
+  if (inMidTick) strip.scrollLeft = strip.scrollWidth;
+  else if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
 }
 
 function pruneCircuitPortsAt(pos) {
@@ -794,6 +841,22 @@ function stepTimeline(ticks) {
   state.tlState = state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks });
   rebuildBlockIndex(state.tlState?.blocks);
   renderTimelineState(false);
+}
+
+function stepSubtick() {
+  if (state.timelineId === null) return;
+  stopPlayback();
+  state.tlState = state.engine.call('timeline_step_subtick', { timeline_id: state.timelineId });
+  rebuildBlockIndex(state.tlState?.blocks);
+  renderTimelineState(false);
+  const step = state.tlState?.subtick_step;
+  if (step) {
+    if (step.pos) state.renderer?.setSelectedPos(step.pos);
+    const tail = step.finished_gt
+      ? `GT ${step.gt} complete`
+      : `${step.remaining_in_phase} left in ${step.phase_name}`;
+    toast(`P${step.phase} ${step.phase_name}: ${step.label} (${tail})`, 2200);
+  }
 }
 
 function seekTimeline(gt) {
@@ -2236,6 +2299,112 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'zero_tick_update_order') {
+    trials = [
+      {
+        name: 'left_input_wave_0ticks_all_3_pistons',
+        total_ticks: 24,
+        actions: [{ gt: 0, type: 'set_input', port: 'LEFT_A', value: 1 }],
+        assertions: [
+          { at_gt: 20, type: 'output_equals', port: 'Y1', expected: 1 },
+          { at_gt: 20, type: 'output_equals', port: 'Y2', expected: 1 },
+          { at_gt: 20, type: 'output_equals', port: 'Y3', expected: 1 },
+          { type: 'no_burnout' },
+        ],
+      },
+      {
+        name: 'right_input_wave_blocked_pulls_back',
+        total_ticks: 24,
+        actions: [{ gt: 0, type: 'set_input', port: 'RIGHT_B', value: 1 }],
+        assertions: [
+          { at_gt: 20, type: 'output_equals', port: 'Y1', expected: 0 },
+          { at_gt: 20, type: 'output_equals', port: 'Y2', expected: 0 },
+          { at_gt: 20, type: 'output_equals', port: 'Y3', expected: 0 },
+          { type: 'no_burnout' },
+        ],
+      },
+    ];
+  } else if (cname === 'sticky_piston_tff') {
+    trials = [
+      {
+        name: 'single_lever_click_spits_redstone_block',
+        total_ticks: 16,
+        actions: [{ gt: 0, type: 'set_input', port: 'PULSE', value: 1 }],
+        assertions: [
+          { at_gt: 14, type: 'output_equals', port: 'Q', expected: 1 },
+          { type: 'no_burnout' },
+        ],
+      },
+      {
+        name: 'second_cycle_retracts_redstone_block',
+        total_ticks: 36,
+        actions: [
+          { gt: 0, type: 'set_input', port: 'PULSE', value: 1 },
+          { gt: 12, type: 'set_input', port: 'PULSE', value: 0 },
+          { gt: 20, type: 'set_input', port: 'PULSE', value: 1 },
+        ],
+        assertions: [
+          { at_gt: 12, type: 'output_equals', port: 'Q', expected: 1 },
+          { at_gt: 34, type: 'output_equals', port: 'Q', expected: 0 },
+          { type: 'no_burnout' },
+        ],
+      },
+    ];
+  } else if (cname === 'flying_machine_2way') {
+    trials = [
+      {
+        name: 'flies_east_bounces_and_returns_west',
+        total_ticks: 96,
+        actions: [{ gt: 0, type: 'set_input', port: 'LAUNCH', value: 1 }],
+        assertions: [
+          { at_gt: 32, type: 'output_equals', port: 'EAST_DOCK', expected: 1 },
+          { at_gt: 90, type: 'output_equals', port: 'WEST_DOCK', expected: 1 },
+          { type: 'no_burnout' },
+        ],
+      },
+    ];
+  } else if (cname === 'slimestone_mbe_flying_machine') {
+    trials = [
+      {
+        name: 'carpet_mbe_moves_chest_furnace_and_qc_fires_dispenser',
+        total_ticks: 48,
+        actions: [{ gt: 0, type: 'set_input', port: 'LAUNCH', value: 1 }],
+        assertions: [
+          { at_gt: 44, type: 'container_has_item', pos: [8, 4, 1], item: 'diamond', min_count: 64 },
+          { at_gt: 44, type: 'output_equals', port: 'FURNACE_ARRIVED', expected: 1 },
+          { type: 'no_item_loss' },
+        ],
+      },
+    ];
+  } else if (cname === 'qc_tree_farm_utf') {
+    trials = [
+      {
+        name: 'qc_bonemeal_grows_tree_and_4high_qc_wall_harvests',
+        total_ticks: 36,
+        actions: [
+          { gt: 0, type: 'set_input', port: 'BONEMEAL', value: 1 },
+          { gt: 6, type: 'set_input', port: 'BONEMEAL', value: 0 },
+          { gt: 12, type: 'set_input', port: 'BONEMEAL', value: 1 },
+        ],
+        assertions: [
+          { at_gt: 32, type: 'output_equals', port: 'LOG_BASE_HARVESTED', expected: 1 },
+          { at_gt: 32, type: 'output_equals', port: 'LOG_TOP_HARVESTED', expected: 1 },
+        ],
+      },
+    ];
+  } else if (cname === 'slimestone_interleaved_quarry') {
+    trials = [
+      {
+        name: 'zero_gap_slime_and_honey_lanes_stay_independent',
+        total_ticks: 80,
+        actions: [{ gt: 0, type: 'set_input', port: 'LAUNCH_SLIME', value: 1 }],
+        assertions: [
+          { at_gt: 75, type: 'output_equals', port: 'SLIME_EAST', expected: 1 },
+          { at_gt: 75, type: 'output_equals', port: 'HONEY_STAYED_UNGLUED', expected: 1 },
+          { at_gt: 75, type: 'output_equals', port: 'GLAZED_STAYED', expected: 1 },
+        ],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -2848,28 +3017,33 @@ function toggleUiTheme() {
   toast(`Interface theme: ${next === 'light' ? 'Light' : 'Dark'}`);
 }
 
-// --- Searchable 56-Template Gallery Modal (Ctrl+K) ---
+// --- Searchable 60-Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
-    'minecraft_piston_door', 'xor_gate', 'impulsesv_item_sorter', 'shulker_loader_slice',
-    'cpu_pipeline_32', 'xor_bulky', 'copper_bulb_tff', 'sticky_piston_tff', 'tnt_cannon',
-    'flying_machine_2way', 'java_tnt_duper',
+    'zero_tick_update_order', 'qc_tree_farm_utf', 'slimestone_mbe_flying_machine',
+    'flying_machine_2way', 'slimestone_interleaved_quarry', 'minecraft_piston_door',
+    'java_tnt_duper', 'sticky_piston_tff', 'impulsesv_item_sorter', 'shulker_loader_slice',
+    'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
-    'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber', 'copper_age_wind_shelf_sorter',
-    'mace_wind_cramming_trap', 'instant_wallstone_leafstone', 'dripstone_lava_basalt_farm',
-    'beehive_froglight_smelter', 'cobblestone_generator', 'daylight_sensor_lamp', 'cactus_auto_farm',
-    'portal_chunk_loader_rollercoaster', 'cobble_generator', 'concrete_hardener', 'daylight_lamp',
+    'zero_tick_update_order', 'slimestone_mbe_flying_machine', 'slimestone_interleaved_quarry',
+    'flying_machine_2way', 'java_tnt_duper', 'creeper_trapdoor_farm', 'ender_pearl_stasis_chamber',
+    'copper_age_wind_shelf_sorter', 'mace_wind_cramming_trap', 'instant_wallstone_leafstone',
+    'dripstone_lava_basalt_farm', 'beehive_froglight_smelter', 'cobblestone_generator',
+    'daylight_sensor_lamp', 'cactus_auto_farm', 'portal_chunk_loader_rollercoaster',
+    'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
-    'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm', 'auto_crafter_iron_blocks',
-    'creeper_trapdoor_farm', 'cactus_auto_farm', 'beehive_froglight_smelter', 'villager_iron_farm',
-    'piglin_bartering_farm', 'dripstone_lava_basalt_farm',
+    'qc_tree_farm_utf', 'auto_wool_farm', 'iron_golem_farm_killchamber', 'bonemeal_bamboo_farm',
+    'auto_crafter_iron_blocks', 'creeper_trapdoor_farm', 'cactus_auto_farm',
+    'beehive_froglight_smelter', 'villager_iron_farm', 'piglin_bartering_farm',
+    'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
     'impulsesv_item_sorter', 'shulker_loader_slice', 'unstackable_sorter', 'minecart_unloader_station',
     'dropper_item_elevator', 'chest_boat_4hopper_unloader', 'blue_ice_item_highway', 'minecart_station',
     'copper_age_wind_shelf_sorter', 'bedrock_movable_chest', 'portal_chunk_loader_rollercoaster',
+    'slimestone_mbe_flying_machine',
   ]),
 };
 
@@ -2998,6 +3172,44 @@ async function runBrowserBenchSuite() {
     const wMs = Math.max(0.05, performance.now() - t4);
     const wRate = 20 / (wMs / 1000);
     addRow('World Logic Light+Spawn (379 blk)', `${Math.round(wRate).toLocaleString()} scans/s`, `${(wMs / 20).toFixed(2)} ms/scan`, wMs, false);
+
+    // 6. 2-Way Slimestone Flying Machine + Auto-Bounce (10 round-trips = 960 GT)
+    await yieldPaint();
+    const flyer = state.engine.call('get_template', { name: 'flying_machine_2way' });
+    const t5 = performance.now();
+    for (let i = 0; i < 10; i++) {
+      state.engine.call('simulate', { circuit: flyer, version: 'java_1_21_4', ticks: 96, schedule: [{ gt: 0, port: 'LAUNCH', value: 1 }] });
+    }
+    const fMs = Math.max(0.05, performance.now() - t5);
+    const fTps = 960 / (fMs / 1000);
+    addRow('Slimestone 2-Way Flying Machine', formatTps(fTps), `${Math.round(fTps / 20).toLocaleString()}x`, fMs, true);
+
+    // 7. Carpet MBE Flying Machine (Chest + Smelting Furnace + QC Dispenser, 480 GT)
+    await yieldPaint();
+    const mbe = state.engine.call('get_template', { name: 'slimestone_mbe_flying_machine' });
+    const t6 = performance.now();
+    for (let i = 0; i < 10; i++) {
+      state.engine.call('simulate', { circuit: mbe, version: 'java_1_21_4', ticks: 48, schedule: [{ gt: 0, port: 'LAUNCH', value: 1 }] });
+    }
+    const mMs = Math.max(0.05, performance.now() - t6);
+    const mTps = 480 / (mMs / 1000);
+    addRow('Carpet MBE Flying Machine (BE+QC)', formatTps(mTps), `${Math.round(mTps / 20).toLocaleString()}x`, mMs, false);
+
+    // 8. 0-Tick Rail Update-Order Generator (Left vs Right waves, 20 runs = 400 GT)
+    await yieldPaint();
+    const ztick = state.engine.call('get_template', { name: 'zero_tick_update_order' });
+    const t7 = performance.now();
+    for (let i = 0; i < 20; i++) {
+      state.engine.call('simulate', {
+        circuit: ztick,
+        version: 'java_1_21_4',
+        ticks: 20,
+        schedule: [{ gt: 0, port: i % 2 === 0 ? 'LEFT_A' : 'RIGHT_B', value: 1 }],
+      });
+    }
+    const zMs = Math.max(0.05, performance.now() - t7);
+    const zTps = 400 / (zMs / 1000);
+    addRow('0-Tick Update-Order Generator', formatTps(zTps), `${Math.round(zTps / 20).toLocaleString()}x`, zMs, false);
 
     state.lastBenchRows = rows;
     setStatus('benchStatus', `Done (${rows.length} checks)`, 'pass');
@@ -3316,6 +3528,7 @@ function wireTimeline() {
   $('btnReset').onclick = guard(() => { stopPlayback(); seekTimeline(0); });
   $('btnStepBack').onclick = guard(() => stepBy(-1));
   $('btnStepFwd').onclick = guard(() => stepBy(1));
+  if ($('btnStepSubtick')) $('btnStepSubtick').onclick = guard(stepSubtick);
   $('btnStep10').onclick = guard(() => stepBy(10));
   if ($('btnStep100')) $('btnStep100').onclick = guard(() => stepBy(100));
   $('btnPlay').onclick = guard(togglePlayback);
@@ -3483,7 +3696,7 @@ function wireInspector() {
     $('btnAnalyzeWorldLogic').onclick = guard(() => withBusy('btnAnalyzeWorldLogic', 'Analyzing...', () => refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: false })));
   }
   if ($('btnSpawnProof')) $('btnSpawnProof').onclick = guard(runSpawnProofUI);
-  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed']) {
+  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE']) {
     if ($(id)) $(id).onchange = guard(applyWorldEnvironmentChange);
   }
   $('btnHillClimb').onclick = guard(runHillClimbUI);
@@ -3610,7 +3823,11 @@ function wireKeyboard() {
     } else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
       if (el?.matches('input[type="range"], [role="tab"]')) return; // these use the arrows themselves
       e.preventDefault();
-      step(e.code === 'ArrowLeft' ? -1 : 1);
+      if (e.code === 'ArrowRight' && e.shiftKey) guard(stepSubtick)();
+      else step(e.code === 'ArrowLeft' ? -1 : 1);
+    } else if (e.code === 'Period') {
+      e.preventDefault();
+      guard(stepSubtick)();
     } else if (e.code === 'KeyI') {
       e.preventDefault();
       setTool('interact');
@@ -3680,6 +3897,7 @@ async function boot() {
     window.__rsStudio = {
       state,
       traceCausalAt,
+      stepSubtick,
       openTemplateGallery,
       openBenchModal,
       runBrowserBenchSuite,
@@ -3722,9 +3940,27 @@ async function boot() {
     $('versionSelect').replaceChildren(...versions.map((v) =>
       h('option', { value: v.version, selected: v.version === state.version }, v.display_name || VERSION_LABELS[v.version] || v.version)));
 
-    // Populate templates with clean readable Minecraft names (Featured + World Logic & Latest 26.1 + Farms & Entities + Create)
+    // Populate templates with clean readable Minecraft names (Technical Benchmarks & Contraptions first!)
     const tpls = state.engine.call('list_templates');
     state.allTemplates = tpls;
+    const featured = [
+      'minecraft_piston_door',
+      'zero_tick_update_order',
+      'qc_tree_farm_utf',
+      'slimestone_mbe_flying_machine',
+      'flying_machine_2way',
+      'slimestone_interleaved_quarry',
+      'java_tnt_duper',
+      'sticky_piston_tff',
+      'impulsesv_item_sorter',
+      'shulker_loader_slice',
+      'cpu_pipeline_32',
+      'tnt_cannon',
+      'copper_bulb_tff',
+      'unstackable_sorter',
+      'xor_gate',
+      'xor_bulky',
+    ];
     const worldLogic26 = [
       'creeper_trapdoor_farm',
       'ender_pearl_stasis_chamber',
@@ -3749,31 +3985,17 @@ async function boot() {
       'dropper_item_elevator',
       'auto_crafter_iron_blocks',
     ];
-    const featured = [
-      'minecraft_piston_door',
-      'xor_gate',
-      'impulsesv_item_sorter',
-      'shulker_loader_slice',
-      'cpu_pipeline_32',
-      'xor_bulky',
-      'unstackable_sorter',
-      'copper_bulb_tff',
-      'sticky_piston_tff',
-      'tnt_cannon',
-      'flying_machine_2way',
-      'java_tnt_duper',
-    ];
     const worldLogicList = worldLogic26.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const farmList = farms.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const featuredList = featured.map((name) => tpls.find((t) => t.name === name)).filter(Boolean);
     const grouped = new Set([...worldLogic26, ...farms, ...featured]);
     const otherList = tpls.filter((t) => !grouped.has(t.name)).sort((a, b) => formatTemplateName(a.name).localeCompare(formatTemplateName(b.name)));
     $('templateSelect').replaceChildren(
-      h('optgroup', { label: 'Featured' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
+      h('optgroup', { label: 'Featured Contraptions & Slimestone' }, ...featuredList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'World Logic & Latest 26.1' }, ...worldLogicList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Farms & Entities' }, ...farmList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
       h('optgroup', { label: 'Create' }, h('option', { value: '__blank__' }, TEMPLATE_LABELS.__blank__)),
-      h('optgroup', { label: 'All circuits' }, ...otherList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
+      h('optgroup', { label: 'Logic Gates & Primitives' }, ...otherList.map((t) => h('option', { value: t.name }, formatTemplateName(t.name)))),
     );
 
     // Open the flagship multi-block Minecraft 2x2 Piston Gatehouse (or xor_gate fallback)

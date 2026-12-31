@@ -313,6 +313,7 @@
           <svg class="i i-play"><use href="#i-play" /></svg><svg class="i i-pause"><use href="#i-pause" /></svg>
         </button>
         <button id="btnStepFwd" aria-label="Forward 1 game tick" title="Forward 1 GT (Right arrow)"><svg class="i"><use href="#i-forward" /></svg></button>
+        <button id="btnStepSubtick" class="mono" aria-label="Forward 1 micro sub-tick" title="Step 1 micro sub-tick: TileTick -> BlockEvent -> B36 -> Physics (Shift+Right or .)">+Sub</button>
         <button id="btnStep10" aria-label="Forward 10 game ticks" title="Forward 10 GT"><svg class="i"><use href="#i-fast-forward" /></svg></button>
         <button id="btnStep100" class="mono" aria-label="Forward 100 game ticks" title="Fast-forward 100 GT (5 seconds)">+100</button>
       </div>
@@ -655,6 +656,15 @@
           </label>
         </div>
         <div class="row">
+          <label class="field grow"><span>Movable Block Entities</span>
+            <select id="envMovableBE" class="grow" aria-label="Movable Block Entities rule" title="Vanilla Java blocks pushing chests/furnaces/dispensers; Carpet MBE enables moving block entities with full Java QC">
+              <option value="auto" selected>Version default</option>
+              <option value="on">On (Carpet MBE)</option>
+              <option value="off">Off (Vanilla Java)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
         </div>
@@ -737,19 +747,19 @@
   </aside>
 </div>
 
-<!-- SEARCHABLE 56-TEMPLATE GALLERY MODAL (Ctrl+K) -->
+<!-- SEARCHABLE 60-TEMPLATE GALLERY MODAL (Ctrl+K) -->
 <dialog id="templateGalleryModal" class="modal modal-wide" aria-label="Circuit template gallery">
   <div class="modal-head">
     <div class="modal-title-wrap">
       <h2>Template gallery</h2>
-      <span id="tplGalleryCount" class="meta mono">56 templates</span>
+      <span id="tplGalleryCount" class="meta mono">60 templates</span>
     </div>
     <button id="btnCloseTplGallery" class="ghost icon-only" aria-label="Close template gallery"><svg class="i"><use href="#i-x" /></svg></button>
   </div>
   <div class="modal-body">
     <div class="bb-search-wrap">
       <svg class="i i-sm"><use href="#i-search" /></svg>
-      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 56 builds (e.g. creeper, pearl, tnt, sorter, xor, 26.1)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
+      <input type="text" id="tplGallerySearch" class="bb-search" placeholder="Filter 60 builds (e.g. 0-tick, tree farm, flying, mbe, creeper, pearl, sorter, 26.1)..." spellcheck="false" autocomplete="off" aria-label="Search templates" />
     </div>
     <div class="bb-cats" id="tplGalleryCats" role="tablist" aria-label="Template categories">
       <button data-cat="all" aria-selected="true">All</button>
@@ -829,7 +839,8 @@
     <div class="shortcut-grid">
       <div class="sc-row"><span>Play / Pause simulation</span><kbd>Space</kbd></div>
       <div class="sc-row"><span>Step 1 game tick back / forward</span><span><kbd>Left</kbd> <kbd>Right</kbd></span></div>
-      <div class="sc-row"><span>Browse all 56 templates</span><kbd>Ctrl+K</kbd></div>
+      <div class="sc-row"><span>Step 1 micro sub-tick (TileTick / BlockEvent / B36)</span><span><kbd>Shift+Right</kbd> <kbd>.</kbd></span></div>
+      <div class="sc-row"><span>Browse all 60 templates</span><kbd>Ctrl+K</kbd></div>
       <div class="sc-row"><span>Open 1,090-block creative browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
       <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd></span></div>

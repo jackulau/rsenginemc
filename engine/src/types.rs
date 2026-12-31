@@ -86,6 +86,16 @@ impl Dir {
         Dir::Down,
     ];
 
+    /// Exact Mojang Java `NeighborUpdater.UPDATE_ORDER` (W, E, D, U, N, S).
+    pub const UPDATE_ORDER: [Dir; 6] = [
+        Dir::West,
+        Dir::East,
+        Dir::Down,
+        Dir::Up,
+        Dir::North,
+        Dir::South,
+    ];
+
     pub const HORIZONTAL: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
 
     #[inline]
@@ -1837,6 +1847,35 @@ impl Block {
                 "cactus" => Some(("cactus", 1)),
                 "kelp" | "kelp_plant" => Some(("kelp", 1)),
                 "nether_wart" => Some(("nether_wart", 2)),
+                "oak_sapling" => Some(("oak_sapling", 1)),
+                "birch_sapling" => Some(("birch_sapling", 1)),
+                "spruce_sapling" => Some(("spruce_sapling", 1)),
+                "jungle_sapling" => Some(("jungle_sapling", 1)),
+                "acacia_sapling" => Some(("acacia_sapling", 1)),
+                "dark_oak_sapling" => Some(("dark_oak_sapling", 1)),
+                "cherry_sapling" => Some(("cherry_sapling", 1)),
+                "mangrove_propagule" => Some(("mangrove_propagule", 1)),
+                "azalea" => Some(("azalea", 1)),
+                "flowering_azalea" => Some(("flowering_azalea", 1)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Corresponding sapling drop item when a leaf block is crushed by a piston (vanilla ~5% rate).
+    pub fn leaf_sapling_drop(&self) -> Option<&'static str> {
+        match self {
+            Block::Custom { id, .. } => match id.as_str() {
+                "oak_leaves" => Some("oak_sapling"),
+                "birch_leaves" => Some("birch_sapling"),
+                "spruce_leaves" => Some("spruce_sapling"),
+                "jungle_leaves" => Some("jungle_sapling"),
+                "acacia_leaves" => Some("acacia_sapling"),
+                "dark_oak_leaves" => Some("dark_oak_sapling"),
+                "cherry_leaves" => Some("cherry_sapling"),
+                "azalea_leaves" => Some("azalea"),
+                "flowering_azalea_leaves" => Some("flowering_azalea"),
                 _ => None,
             },
             _ => None,
