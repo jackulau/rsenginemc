@@ -815,11 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7: 76 Templates (#65 3x3 Spiral Door, #66 1-Wide Shulker Unloader, #67 Calibrated Sculk Decoder,
-  //     plus Wave 8 #68-#70, Wave 9 #71-#73 & Wave 10 #74-#76),
+  // 18. Wave 7-11: 79 Templates (#65-#79),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 76, `Expected 76 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 79, `Expected 79 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -985,6 +984,43 @@ async function main() {
   });
   assert.equal(misTrial.failed, 0, `multi_item_sorter_mis_1wide trial failed in WASM: ${JSON.stringify(misTrial)}`);
   console.log('[PASS] Suite 21: Wave 10 (76 Templates, 2-Stage Auto Brewing Station, Diagonal Piston Bolt & 3-Slice 1-Wide Multi-Item Sorter) verified in WASM!');
+
+  // 22. Wave 11: 79 Templates (#77 Sculk Catalyst XP Farm, #78 Big Dripleaf Tilt Trap & Head-Lock,
+  //     #79 Level-4 Beacon Pyramid & 4-Instrument Note Block Chime Sequencer) in WASM!
+  const catFarm = eng.call('get_template', { name: 'sculk_catalyst_xp_farm' });
+  const catSim8 = eng.call('simulate', {
+    circuit: catFarm,
+    version: 'java_1_21_4',
+    ticks: 8,
+    schedule: [{ gt: 0, port: 'TRIGGER', value: 1 }],
+  });
+  assert.equal(catSim8.outputs.BLOOM_SEEN, 1, `sculk_catalyst_xp_farm must set BLOOM_SEEN=1 at GT 8 during bloom in WASM, got ${JSON.stringify(catSim8.outputs)}`);
+  const catSim24 = eng.call('simulate', {
+    circuit: catFarm,
+    version: 'java_1_21_4',
+    ticks: 24,
+    schedule: [{ gt: 0, port: 'TRIGGER', value: 1 }],
+  });
+  assert.equal(catSim24.outputs.BLOOM_SEEN, 0, `sculk_catalyst_xp_farm must toggle BLOOM_SEEN=0 after 8-GT bloom reset in WASM, got ${JSON.stringify(catSim24.outputs)}`);
+
+  const dlTrap = eng.call('get_template', { name: 'dripleaf_redstone_trap_timer' });
+  const dlSim = eng.call('simulate', { circuit: dlTrap, version: 'java_1_21_4', ticks: 25 });
+  assert.equal(dlSim.outputs.TILT_SEEN, 1, `dripleaf unlocked lane must set TILT_SEEN=1 in WASM`);
+  assert.equal(dlSim.outputs.LOCKED_TILT, 0, `dripleaf head-locked lane must stay LOCKED_TILT=0 in WASM`);
+
+  const beaconTpl = eng.call('get_template', { name: 'beacon_pyramid_chime_sequencer' });
+  const beaconWl = eng.call('analyze_world_logic', { circuit: beaconTpl, version: 'java_1_21_4' });
+  assert.equal(beaconWl.beacons?.length, 1, `analyze_world_logic must report 1 beacon in WASM`);
+  assert.equal(beaconWl.beacons[0].level, 4, `Beacon pyramid must be level 4 in WASM`);
+  assert.equal(beaconWl.beacons[0].tint, 'light_blue', `Beacon tint must be light_blue in WASM`);
+  const beaconSim = eng.call('simulate', {
+    circuit: beaconTpl,
+    version: 'java_1_21_4',
+    ticks: 80,
+    schedule: [{ gt: 0, port: 'CHIME', value: 1 }],
+  });
+  assert.equal(beaconSim.outputs.DONE, 1, `beacon_pyramid_chime_sequencer must reach DONE=1 in WASM`);
+  console.log('[PASS] Suite 22: Wave 11 (79 Templates, Sculk Catalyst Farm, Big Dripleaf Head-Lock & Level-4 Beacon Chime Sequencer) verified in WASM!');
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }

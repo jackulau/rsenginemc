@@ -837,15 +837,33 @@ impl LightGrid {
 }
 
 #[derive(Clone, Copy)]
-struct LightNode {
-    idx: u32,
-    x: u16,
-    y: u16,
-    z: u16,
+struct LightNode(u64);
+
+impl LightNode {
+    #[inline(always)]
+    fn pack(idx: u32, x: u16, y: u16, z: u16) -> Self {
+        Self((idx as u64) | ((x as u64) << 32) | ((y as u64) << 42) | ((z as u64) << 52))
+    }
+    #[inline(always)]
+    fn idx(self) -> u32 {
+        self.0 as u32
+    }
+    #[inline(always)]
+    fn x(self) -> u16 {
+        ((self.0 >> 32) & 0x3FF) as u16
+    }
+    #[inline(always)]
+    fn y(self) -> u16 {
+        ((self.0 >> 42) & 0x3FF) as u16
+    }
+    #[inline(always)]
+    fn z(self) -> u16 {
+        ((self.0 >> 52) & 0xFFF) as u16
+    }
 }
 
 /// Run exact 16-bucket decreasing-light BFS on a flat 3D `Vec<u8>` buffer.
-/// Division-free: carries `(idx, x, y, z)` directly so zero integer divisions run in the inner loop!
+/// Division-free: packs `(idx, x, y, z)` in a single 8-byte `u64` (1.5x denser L1 cache buckets)!
 fn run_light_bfs(
     light: &mut [u8],
     opacity: &[u8],
@@ -863,13 +881,14 @@ fn run_light_bfs(
     for level in (2usize..=15usize).rev() {
         let lvl_u8 = level as u8;
         while let Some(node) = buckets[level].pop() {
-            let u = node.idx as usize;
+            let nidx = node.idx();
+            let u = nidx as usize;
             if light[u] != lvl_u8 {
                 continue;
             }
-            let x = node.x;
-            let y = node.y;
-            let z = node.z;
+            let x = node.x();
+            let y = node.y();
+            let z = node.z();
 
             #[inline(always)]
             fn relax(
@@ -892,28 +911,28 @@ fn run_light_bfs(
                 if nl > light[vi] {
                     light[vi] = nl;
                     if nl > 1 {
-                        buckets[nl as usize].push(LightNode { idx: v, x: nx, y: ny, z: nz });
+                        buckets[nl as usize].push(LightNode::pack(v, nx, ny, nz));
                     }
                 }
             }
 
             if x > 0 {
-                relax(node.idx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets);
+                relax(nidx - 1, x - 1, y, z, lvl_u8, light, opacity, buckets);
             }
             if x < max_x {
-                relax(node.idx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets);
+                relax(nidx + 1, x + 1, y, z, lvl_u8, light, opacity, buckets);
             }
             if z > 0 {
-                relax(node.idx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets);
+                relax(nidx - stride_z, x, y, z - 1, lvl_u8, light, opacity, buckets);
             }
             if z < max_z {
-                relax(node.idx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets);
+                relax(nidx + stride_z, x, y, z + 1, lvl_u8, light, opacity, buckets);
             }
             if y > 0 {
-                relax(node.idx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets);
+                relax(nidx - stride_y, x, y - 1, z, lvl_u8, light, opacity, buckets);
             }
             if y < max_y {
-                relax(node.idx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets);
+                relax(nidx + stride_y, x, y + 1, z, lvl_u8, light, opacity, buckets);
             }
         }
     }
@@ -1031,37 +1050,70 @@ fn fill_sky_light_and_bfs(
 
     let scan_end_dy = (global_max_h as usize).min(size_y);
     let mut has_sky_frontier = false;
+    let int_end_y = scan_end_dy.min(max_y);
+    if size_x >= 3 && size_z >= 3 && int_end_y > 1 {
+        for dy in 1..int_end_y {
+            let dy_u16 = dy as u16;
+            let y_off = dy * stride_y;
+            for dz in 1..max_z {
+                let z_off = dz * stride_z;
+                let row_off = y_off + z_off;
+                for dx in 1..max_x {
+                    if dy_u16 >= col_scan_h[z_off + dx] {
+                        continue;
+                    }
+                    let idx = row_off + dx;
+                    let s = sky_light[idx];
+                    if s <= 1 {
+                        continue;
+                    }
+                    let need = s - 1;
+                    let is_frontier = (opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                        || (opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                        || (opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                        || (opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                        || (opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                        || (opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                    if is_frontier {
+                        has_sky_frontier = true;
+                        buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
+                    }
+                }
+            }
+        }
+    }
     for dy in 0..scan_end_dy {
         let dy_u16 = dy as u16;
         let y_off = dy * stride_y;
+        let y_border = dy == 0 || dy >= int_end_y;
         for dz in 0..size_z {
             let z_off = dz * stride_z;
             let row_off = y_off + z_off;
-            for dx in 0..size_x {
-                if dy_u16 >= col_scan_h[z_off + dx] {
+            let z_border = y_border || dz == 0 || dz == max_z || size_x < 3 || size_z < 3;
+            let mut dx = 0usize;
+            while dx < size_x {
+                if !z_border && dx == 1 && max_x > 1 {
+                    dx = max_x;
                     continue;
                 }
-                let idx = row_off + dx;
-                let s = sky_light[idx];
-                if s <= 1 {
-                    continue;
+                if dy_u16 < col_scan_h[z_off + dx] {
+                    let idx = row_off + dx;
+                    let s = sky_light[idx];
+                    if s > 1 {
+                        let need = s - 1;
+                        let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
+                            || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
+                            || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
+                            || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
+                            || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
+                            || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
+                        if is_frontier {
+                            has_sky_frontier = true;
+                            buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
+                        }
+                    }
                 }
-                let need = s - 1;
-                let is_frontier = (dx > 0 && opacity[idx - 1] < 15 && sky_light[idx - 1] < need)
-                    || (dx < max_x && opacity[idx + 1] < 15 && sky_light[idx + 1] < need)
-                    || (dz > 0 && opacity[idx - stride_z] < 15 && sky_light[idx - stride_z] < need)
-                    || (dz < max_z && opacity[idx + stride_z] < 15 && sky_light[idx + stride_z] < need)
-                    || (dy > 0 && opacity[idx - stride_y] < 15 && sky_light[idx - stride_y] < need)
-                    || (dy < max_y && opacity[idx + stride_y] < 15 && sky_light[idx + stride_y] < need);
-                if is_frontier {
-                    has_sky_frontier = true;
-                    buckets[s as usize].push(LightNode {
-                        idx: idx as u32,
-                        x: dx as u16,
-                        y: dy_u16,
-                        z: dz as u16,
-                    });
-                }
+                dx += 1;
             }
         }
     }
@@ -1167,12 +1219,7 @@ pub fn compute_light_grid_with_water_opacity(
             block_light[idx] = emit;
             if emit > 1 {
                 has_block_emitters = true;
-                buckets[emit as usize].push(LightNode {
-                    idx: idx as u32,
-                    x: dx as u16,
-                    y: dy as u16,
-                    z: dz as u16,
-                });
+                buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
             }
         }
     }
@@ -1845,22 +1892,40 @@ fn decode_overhead(code: u8) -> Option<f64> {
     }
 }
 
-/// Single-dispatch fused classifier for `analyze_world_logic` & `evaluate_spawns_fast`:
-/// fast-paths plain opaque solid cubes (`stone_bricks`, `cobblestone`, `netherrack`, `end_stone`,
-/// `oak_planks`, `obsidian`, `wool`, `concrete`, etc.) in ~5 ns instead of ~200 string checks!
+const PB_DAYLIGHT: u16 = 1 << 0;
+const PB_CROPS: u16 = 1 << 1;
+const PB_PLANTS: u16 = 1 << 2;
+const PB_GRASS: u16 = 1 << 3;
+const PB_ICE: u16 = 1 << 4;
+const PB_LAVA: u16 = 1 << 5;
+const PB_COPPER: u16 = 1 << 6;
+const PB_BEACON: u16 = 1 << 7;
+const PB_CONDUIT: u16 = 1 << 8;
+
+/// Single-dispatch fused classifier for `analyze_world_logic` returning `(op, emit, cf, presence_bits)`:
+/// fast-paths plain opaque solid cubes (`stone_bricks`, `cobblestone`, `netherrack`, etc.) AND
+/// skips redundant `contains("copper")` / `crop_kind_id` scans on slabs/trapdoors/carpets!
 #[inline]
-fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
+fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8, u16) {
     match blk {
         Block::Solid { material } => match material {
-            Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF),
-            Material::Bedrock => (15, 0, 1 | CF_SPIDER_BLOCK),
-            Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK),
-            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
-            Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
-            _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF),
+            Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF, 0),
+            Material::Bedrock => (15, 0, 1 | CF_SPIDER_BLOCK, 0),
+            Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK, PB_ICE),
+            Material::GrassBlock => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, PB_GRASS),
+            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
+            Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
+            _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
         },
         Block::Obsidian | Block::GlazedTerracotta | Block::Target { .. } => {
-            (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF)
+            (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0)
+        }
+        Block::DaylightDetector { .. } => (0, 0, encode_cell_flags(blk), PB_DAYLIGHT),
+        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, encode_cell_flags(blk), PB_LAVA),
+        Block::CopperBulb { .. }
+        | Block::Container { kind: ContainerKind::CopperChest, .. } => {
+            let pb = if unwaxed_copper_stage(blk).is_some() { PB_COPPER } else { 0 };
+            (block_light_opacity(blk), block_light_emission(blk), encode_cell_flags(blk), pb)
         }
         Block::Custom { id, props, flags }
             if (*flags & MC_FLAG_CONDUCTIVE) != 0
@@ -1869,32 +1934,76 @@ fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
         {
             let clean = clean_id(id);
             let op = 15u8;
+            let mut pb = 0u16;
             let emit = match clean {
                 "glowstone" | "sea_lantern" | "shroomlight" | "jack_o_lantern" | "beacon"
                 | "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight"
-                | "lava" => 15,
+                | "lava" => {
+                    if clean == "beacon" { pb |= PB_BEACON; }
+                    else if clean == "lava" { pb |= PB_LAVA; }
+                    15
+                }
                 "crying_obsidian" => 10,
                 "magma_block" => 3,
                 "brown_mushroom" => 1,
-                _ => 0,
+                "grass_block" => { pb |= PB_GRASS; 0 }
+                _ => {
+                    if clean.len() >= 12 && clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
+                        pb |= PB_COPPER;
+                    }
+                    0
+                }
             };
             let cf = match clean {
                 "bedrock" | "barrier" | "spawner" | "trial_spawner" | "ice" | "frosted_ice" => {
+                    if clean == "ice" { pb |= PB_ICE; }
                     1 | CF_SPIDER_BLOCK
                 }
                 "magma_block" => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF,
                 _ => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF,
             };
-            (op, emit, cf)
+            (op, emit, cf, pb)
         }
         _ => {
             let mut op = block_light_opacity(blk);
             if water_opacity > 1 && blk.is_water() && op < water_opacity {
                 op = water_opacity;
             }
-            (op, block_light_emission(blk), encode_cell_flags(blk))
+            let emit = block_light_emission(blk);
+            let cf = encode_cell_flags(blk);
+            let mut pb = 0u16;
+            if let Block::Custom { id, .. } = blk {
+                let clean = clean_id(id);
+                if !(clean.ends_with("_slab") || clean.ends_with("_trapdoor") || clean.ends_with("_carpet") || clean.ends_with("_bricks")) {
+                    match clean {
+                        "grass_block" => pb |= PB_GRASS,
+                        "daylight_detector" => pb |= PB_DAYLIGHT,
+                        "ice" => pb |= PB_ICE,
+                        "lava" => pb |= PB_LAVA,
+                        "beacon" => pb |= PB_BEACON,
+                        "conduit" => pb |= PB_CONDUIT,
+                        "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus" => pb |= PB_PLANTS,
+                        "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem"
+                        | "pumpkin_stem" | "attached_melon_stem" | "attached_pumpkin_stem"
+                        | "torchflower_crop" | "pitcher_crop" | "nether_wart" => pb |= PB_CROPS,
+                        _ => {
+                            if clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
+                                pb |= PB_COPPER;
+                            }
+                        }
+                    }
+                }
+            }
+            (op, emit, cf, pb)
         }
     }
+}
+
+/// Single-dispatch fused classifier for `evaluate_spawns_fast`.
+#[inline]
+fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
+    let (op, emit, cf, _) = classify_world_logic_block_ex(blk, water_opacity);
+    (op, emit, cf)
 }
 
 #[inline]
@@ -2029,6 +2138,7 @@ struct FastSpawnScratch {
     col_scan_h: Vec<u16>,
     surfaces: Vec<(Pos, usize, bool)>,
     water_positions: Vec<Pos>,
+    raw_blocks: Vec<(Pos, u8, u8, u8)>,
 }
 
 impl Default for FastSpawnScratch {
@@ -2045,6 +2155,7 @@ impl Default for FastSpawnScratch {
             col_scan_h: Vec::new(),
             surfaces: Vec::new(),
             water_positions: Vec::new(),
+            raw_blocks: Vec::new(),
         }
     }
 }
@@ -2157,12 +2268,7 @@ fn evaluate_spawns_fast(
                 sc.block_light[idx] = emit;
                 if emit > 1 {
                     has_block_emitters = true;
-                    sc.buckets[emit as usize].push(LightNode {
-                        idx: idx as u32,
-                        x: dx as u16,
-                        y: dy as u16,
-                        z: dz as u16,
-                    });
+                    sc.buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
                 }
             }
             if emit >= 7 {
@@ -2193,6 +2299,7 @@ fn evaluate_spawns_fast(
             col_scan_h,
             surfaces,
             water_positions,
+            ..
         } = &mut *sc;
 
         if has_block_emitters {
@@ -3454,6 +3561,216 @@ pub struct DaylightCheck {
     pub current_power: u8,
 }
 
+/// Diagnostic entry for a vanilla Beacon pyramid (`1..=4` mineral layers + sky-beam check + Nether bedrock bypass).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeaconCheck {
+    pub pos: Pos,
+    pub level: u8,
+    pub beam_clear: bool,
+    pub tint: Option<String>,
+    pub range: i32,
+    pub effect_duration_gt: u32,
+    pub valid_base_blocks: usize,
+}
+
+/// Diagnostic entry for a vanilla Conduit (`3x3x3` water + `16..=42` prismarine frame rings + hostile attack at 42).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConduitCheck {
+    pub pos: Pos,
+    pub water_cube_ok: bool,
+    pub frame_blocks: usize,
+    pub active: bool,
+    pub range: i32,
+    pub attacks_hostiles: bool,
+}
+
+#[inline]
+pub fn is_beacon_base_block(blk: &Block, version: MinecraftVersion) -> bool {
+    let allow_netherite = !matches!(
+        version,
+        MinecraftVersion::JavaBeta1_7
+            | MinecraftVersion::Java1_5
+            | MinecraftVersion::Java1_8
+            | MinecraftVersion::Java1_11
+            | MinecraftVersion::Java1_13
+    );
+    match blk {
+        Block::Solid { material } => match material {
+            Material::IronBlock | Material::GoldBlock | Material::EmeraldBlock | Material::DiamondBlock => true,
+            Material::NetheriteBlock => allow_netherite,
+            _ => false,
+        },
+        Block::Custom { id, .. } => match clean_id(id) {
+            "iron_block" | "gold_block" | "emerald_block" | "diamond_block" => true,
+            "netherite_block" => allow_netherite,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+pub fn is_conduit_frame_block(blk: &Block) -> bool {
+    match blk {
+        Block::Solid { material: Material::SeaLantern } => true,
+        Block::Custom { id, .. } => matches!(
+            clean_id(id),
+            "prismarine" | "prismarine_bricks" | "dark_prismarine" | "sea_lantern"
+        ),
+        _ => false,
+    }
+}
+
+/// Analyze all Beacons in `blocks` using exact Mojang `BeaconBlockEntity` 1–4 pyramid + sky-beam rules
+/// (Bedrock passes beams for Nether-roof beacons; stained glass tints without blocking; Tinted Glass blocks!).
+pub fn analyze_beacons(blocks: &BTreeMap<Pos, Block>, version: MinecraftVersion) -> Vec<BeaconCheck> {
+    let rules = version.rules();
+    let max_y = blocks.keys().map(|p| p.y).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for (&pos, blk) in blocks {
+        if !matches!(blk, Block::Custom { id, .. } if clean_id(id) == "beacon") {
+            continue;
+        }
+        if !rules.has_beacon {
+            out.push(BeaconCheck {
+                pos,
+                level: 0,
+                beam_clear: false,
+                tint: None,
+                range: 0,
+                effect_duration_gt: 0,
+                valid_base_blocks: 0,
+            });
+            continue;
+        }
+        let mut level = 0u8;
+        let mut valid_base_blocks = 0usize;
+        for layer in 1..=4i32 {
+            let y = pos.y - layer;
+            let mut layer_ok = true;
+            let mut layer_cnt = 0usize;
+            'lcheck: for dx in -layer..=layer {
+                for dz in -layer..=layer {
+                    let b = blocks.get(&Pos::new(pos.x + dx, y, pos.z + dz));
+                    if b.map(|bb| is_beacon_base_block(bb, version)).unwrap_or(false) {
+                        layer_cnt += 1;
+                    } else {
+                        layer_ok = false;
+                        break 'lcheck;
+                    }
+                }
+            }
+            if layer_ok {
+                level = layer as u8;
+                valid_base_blocks += layer_cnt;
+            } else {
+                break;
+            }
+        }
+        let mut beam_clear = true;
+        let mut tint: Option<String> = None;
+        for yy in (pos.y + 1)..=max_y {
+            if let Some(ab) = blocks.get(&Pos::new(pos.x, yy, pos.z)) {
+                if ab.is_air() {
+                    continue;
+                }
+                let is_bedrock = matches!(ab, Block::Solid { material: Material::Bedrock })
+                    || matches!(ab, Block::Custom { id, .. } if clean_id(id) == "bedrock");
+                if is_bedrock {
+                    continue;
+                }
+                if block_light_opacity(ab) >= 15 {
+                    beam_clear = false;
+                    break;
+                }
+                if let Block::Custom { id, .. } = ab {
+                    let c = clean_id(id);
+                    if let Some(color) = c.strip_suffix("_stained_glass").or_else(|| c.strip_suffix("_stained_glass_pane")) {
+                        tint = Some(color.to_string());
+                    }
+                }
+            }
+        }
+        let active = level > 0 && beam_clear;
+        out.push(BeaconCheck {
+            pos,
+            level,
+            beam_clear,
+            tint,
+            range: if active { 10 + 10 * (level as i32) } else { 0 },
+            effect_duration_gt: if active { (9 + 2 * (level as u32)) * 20 } else { 0 },
+            valid_base_blocks,
+        });
+    }
+    out
+}
+
+/// Analyze all Conduits using exact Mojang `ConduitBlockEntity` 3x3x3 water + 16..=42 prismarine ring rules.
+pub fn analyze_conduits(
+    blocks: &BTreeMap<Pos, Block>,
+    waterlogged: &std::collections::BTreeSet<Pos>,
+    version: MinecraftVersion,
+) -> Vec<ConduitCheck> {
+    let rules = version.rules();
+    let mut out = Vec::new();
+    for (&pos, blk) in blocks {
+        if !matches!(blk, Block::Custom { id, .. } if clean_id(id) == "conduit") {
+            continue;
+        }
+        let mut water_cube_ok = true;
+        'wc: for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                for dz in -1..=1i32 {
+                    let p = pos.add(dx, dy, dz);
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        if let Block::Custom { props, .. } = blk {
+                            if props.get("waterlogged").map(String::as_str) == Some("false") && !waterlogged.contains(&p) {
+                                water_cube_ok = false;
+                                break 'wc;
+                            }
+                        }
+                        continue;
+                    }
+                    let is_w = waterlogged.contains(&p)
+                        || blocks.get(&p).map(|b| {
+                            b.is_water()
+                                || matches!(b, Block::BubbleColumn { .. })
+                                || matches!(b, Block::Custom { props, .. } if props.get("waterlogged").map(String::as_str) == Some("true"))
+                        }).unwrap_or(false);
+                    if !is_w {
+                        water_cube_ok = false;
+                        break 'wc;
+                    }
+                }
+            }
+        }
+        let mut frame_blocks = 0usize;
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                for dz in -2..=2i32 {
+                    let cheb = dx.abs().max(dy.abs()).max(dz.abs());
+                    if cheb == 2 && (dx == 0 || dy == 0 || dz == 0) {
+                        if blocks.get(&pos.add(dx, dy, dz)).map(is_conduit_frame_block).unwrap_or(false) {
+                            frame_blocks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let active = rules.has_conduit && water_cube_ok && frame_blocks >= 16;
+        let range = if active { ((frame_blocks / 7) as i32) * 16 } else { 0 };
+        out.push(ConduitCheck {
+            pos,
+            water_cube_ok,
+            frame_blocks,
+            active,
+            range,
+            attacks_hostiles: active && frame_blocks >= 42,
+        });
+    }
+    out
+}
+
 /// Complete world-logic analysis report returned by `analyze_world_logic`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldLogicReport {
@@ -3480,6 +3797,8 @@ pub struct WorldLogicReport {
     pub undead_burn: Vec<UndeadBurnCheck>,
     pub fluid_generators: Vec<FluidGeneratorCheck>,
     pub copper_oxidation: Vec<CopperOxidationCheck>,
+    pub beacons: Vec<BeaconCheck>,
+    pub conduits: Vec<ConduitCheck>,
     pub warnings: Vec<String>,
 }
 
@@ -3503,90 +3822,6 @@ pub fn analyze_world_logic(
 
     let mut bmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
     let mut bmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
-    let mut any_non_air = false;
-    for (&p, blk) in blocks {
-        if blk.is_air() {
-            continue;
-        }
-        any_non_air = true;
-        bmin.x = bmin.x.min(p.x);
-        bmin.y = bmin.y.min(p.y);
-        bmin.z = bmin.z.min(p.z);
-        bmax.x = bmax.x.max(p.x);
-        bmax.y = bmax.y.max(p.y);
-        bmax.z = bmax.z.max(p.z);
-    }
-
-    if !any_non_air {
-        let mut undead_burn = Vec::new();
-        let has_undead = circuit.entities.iter().any(|e| {
-            matches!(
-                e.kind,
-                EntityKind::Mob {
-                    mob_type: MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray,
-                    ..
-                }
-            )
-        });
-        if has_undead {
-            let light = compute_light_grid_with_water_opacity(blocks, env, water_opacity);
-            for ent in &circuit.entities {
-                if let EntityKind::Mob { mob_type, .. } = ent.kind {
-                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
-                        let bp = ent.block_pos();
-                        undead_burn.push(UndeadBurnCheck {
-                            entity_id: ent.id,
-                            mob: mob_type.as_str().to_string(),
-                            pos: bp,
-                            burns: undead_burns_in_sunlight(blocks, bp, &light, env),
-                        });
-                    }
-                }
-            }
-        }
-        return WorldLogicReport {
-            version,
-            env: env.clone(),
-            sky_darken,
-            spawn_sky_darken,
-            hostile_max_block_light: max_bl,
-            total_spawnable_cells: 0,
-            interior_spawn_cells: 0,
-            leak_spawn_cells: 0,
-            creeper_only_cells: 0,
-            spider_allowed_cells: 0,
-            estimated_spawns_per_hour: 0.0,
-            interior_spawns_per_hour: 0.0,
-            creeper_spawns_per_hour: 0.0,
-            avg_heightmap_span: 0.0,
-            spawn_cells: Vec::new(),
-            daylight_detectors: Vec::new(),
-            crops: Vec::new(),
-            plants: Vec::new(),
-            grass_spread: GrassSpreadSummary {
-                active_grass_sources: 0,
-                reachable_dirt_targets: 0,
-                dying_grass_positions: Vec::new(),
-            },
-            ice_melt_risks: Vec::new(),
-            undead_burn,
-            fluid_generators: Vec::new(),
-            copper_oxidation: Vec::new(),
-            warnings: Vec::new(),
-        };
-    }
-
-    let floor_y = env.light_floor_y.unwrap_or(bmin.y);
-    let pad_xz = if env.dimension == Dimension::Nether { 2 } else { 1 };
-    let pad_y = if env.dimension == Dimension::Nether { 4 } else { 3 };
-    let min = Pos::new(bmin.x - pad_xz, bmin.y.min(floor_y), bmin.z - pad_xz);
-    let max = Pos::new(bmax.x + pad_xz, bmax.y + pad_y, bmax.z + pad_xz);
-    let sx = (max.x - min.x + 1) as usize;
-    let sy = (max.y - min.y + 1) as usize;
-    let sz = (max.z - min.z + 1) as usize;
-    let total = sx * sy * sz;
-    let stride_z = sx;
-    let stride_y = sx * sz;
     let want_ocean = env.ocean_monument && env.dimension == Dimension::Overworld;
     let has_undead = circuit.entities.iter().any(|e| {
         matches!(
@@ -3600,16 +3835,55 @@ pub fn analyze_world_logic(
 
     let (
         spawn_cells,
-        has_daylight,
-        has_crops,
-        has_plants,
-        has_grass,
-        has_ice,
-        has_lava,
-        has_copper,
+        leak_spawn_cells,
+        creeper_only_cells,
+        spider_allowed_cells,
+        hm_sum_all,
+        raw_total_all,
+        raw_total_int,
+        raw_creeper_all,
+        raw_creeper_int,
+        presence_bits,
         opt_light,
+        any_non_air,
     ) = FAST_SPAWN_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
+        sc.raw_blocks.clear();
+        sc.water_positions.clear();
+        let mut presence_bits = 0u16;
+        for (&p, blk) in blocks {
+            if blk.is_air() {
+                continue;
+            }
+            bmin.x = bmin.x.min(p.x);
+            bmin.y = bmin.y.min(p.y);
+            bmin.z = bmin.z.min(p.z);
+            bmax.x = bmax.x.max(p.x);
+            bmax.y = bmax.y.max(p.y);
+            bmax.z = bmax.z.max(p.z);
+            let (op, emit, cf, pb) = classify_world_logic_block_ex(blk, water_opacity);
+            presence_bits |= pb;
+            sc.raw_blocks.push((p, op, emit, cf));
+            if want_ocean && blk.is_water() {
+                sc.water_positions.push(p);
+            }
+        }
+        if sc.raw_blocks.is_empty() {
+            return (Vec::new(), 0, 0, 0, 0i64, 0.0, 0.0, 0.0, 0.0, 0u16, None, false);
+        }
+
+        let floor_y = env.light_floor_y.unwrap_or(bmin.y);
+        let pad_xz = if env.dimension == Dimension::Nether { 2 } else { 1 };
+        let pad_y = if env.dimension == Dimension::Nether { 4 } else { 3 };
+        let min = Pos::new(bmin.x - pad_xz, bmin.y.min(floor_y), bmin.z - pad_xz);
+        let max = Pos::new(bmax.x + pad_xz, bmax.y + pad_y, bmax.z + pad_xz);
+        let sx = (max.x - min.x + 1) as usize;
+        let sy = (max.y - min.y + 1) as usize;
+        let sz = (max.z - min.z + 1) as usize;
+        let total = sx * sy * sz;
+        let stride_z = sx;
+        let stride_y = sx * sz;
+
         sc.opacity.clear();
         sc.opacity.resize(total, 0);
         sc.block_light.clear();
@@ -3624,104 +3898,6 @@ pub fn analyze_world_logic(
             b.clear();
         }
         sc.surfaces.clear();
-        sc.water_positions.clear();
-
-        let mut has_block_emitters = false;
-        let mut has_daylight = false;
-        let mut has_crops = false;
-        let mut has_plants = false;
-        let mut has_grass = false;
-        let mut has_ice = false;
-        let mut has_lava = false;
-        let mut has_copper = false;
-
-        // Single fused pass: light opacity/emitters, heightmap, geometry flags, AND presence flags!
-        for (&p, blk) in blocks {
-            if blk.is_air() {
-                continue;
-            }
-            let dx = (p.x - min.x) as usize;
-            let dy = (p.y - min.y) as usize;
-            let dz = (p.z - min.z) as usize;
-            let idx = dy * stride_y + dz * stride_z + dx;
-
-            let (op, emit, cf) = classify_world_logic_block(blk, water_opacity);
-            sc.opacity[idx] = op;
-
-            let col = dz * sx + dx;
-            let top_y = p.y + 1;
-            if top_y > sc.heightmap[col] {
-                sc.heightmap[col] = top_y;
-            }
-
-            if emit > 0 {
-                sc.block_light[idx] = emit;
-                if emit > 1 {
-                    has_block_emitters = true;
-                    sc.buckets[emit as usize].push(LightNode {
-                        idx: idx as u32,
-                        x: dx as u16,
-                        y: dy as u16,
-                        z: dz as u16,
-                    });
-                }
-            }
-
-            sc.flags[idx] = cf;
-            if (cf & CF_SPAWN_SURF) != 0 {
-                sc.surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
-            }
-            if want_ocean && blk.is_water() {
-                sc.water_positions.push(p);
-            }
-
-            // Cheap single-pass presence classification
-            if !has_grass && blk.is_grass_block() {
-                has_grass = true;
-            }
-            match blk {
-                Block::DaylightDetector { .. } => has_daylight = true,
-                Block::Solid {
-                    material: Material::Ice,
-                } => has_ice = true,
-                Block::Fluid {
-                    kind: FluidKind::Lava,
-                    ..
-                } => has_lava = true,
-                Block::CopperBulb { .. }
-                | Block::Container {
-                    kind: ContainerKind::CopperChest,
-                    ..
-                } => {
-                    if !has_copper && unwaxed_copper_stage(blk).is_some() {
-                        has_copper = true;
-                    }
-                }
-                Block::Custom { id, flags: cflags, .. } => {
-                    if (*cflags & MC_FLAG_TRANSPARENT) != 0 {
-                        let clean = clean_id(id);
-                        if !has_daylight && clean.len() == 17 && clean == "daylight_detector" {
-                            has_daylight = true;
-                        } else if !has_ice && clean == "ice" {
-                            has_ice = true;
-                        } else if !has_plants
-                            && matches!(clean, "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus")
-                        {
-                            has_plants = true;
-                        } else if !has_crops && crop_kind_id(blk).is_some() {
-                            has_crops = true;
-                        } else if !has_lava && clean == "lava" {
-                            has_lava = true;
-                        } else if !has_copper && clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
-                            has_copper = true;
-                        }
-                    } else if !has_copper && id.contains("copper") && unwaxed_copper_stage(blk).is_some() {
-                        has_copper = true;
-                    }
-                }
-                _ => {}
-            }
-        }
 
         let FastSpawnScratch {
             opacity,
@@ -3735,7 +3911,34 @@ pub fn analyze_world_logic(
             col_scan_h,
             surfaces,
             water_positions,
+            raw_blocks,
         } = &mut *sc;
+
+        let mut has_block_emitters = false;
+        for &(p, op, emit, cf) in raw_blocks.iter() {
+            let dx = (p.x - min.x) as usize;
+            let dy = (p.y - min.y) as usize;
+            let dz = (p.z - min.z) as usize;
+            let idx = dy * stride_y + dz * stride_z + dx;
+
+            opacity[idx] = op;
+            let col = dz * sx + dx;
+            let top_y = p.y + 1;
+            if top_y > heightmap[col] {
+                heightmap[col] = top_y;
+            }
+            if emit > 0 {
+                block_light[idx] = emit;
+                if emit > 1 {
+                    has_block_emitters = true;
+                    buckets[emit as usize].push(LightNode::pack(idx as u32, dx as u16, dy as u16, dz as u16));
+                }
+            }
+            flags[idx] = cf;
+            if (cf & CF_SPAWN_SURF) != 0 {
+                surfaces.push((p, idx, (cf & CF_MAGMA_SURF) != 0));
+            }
+        }
 
         if has_block_emitters {
             run_light_bfs(block_light, opacity, buckets, sx, sy, sz);
@@ -3757,8 +3960,16 @@ pub fn analyze_world_logic(
             );
         }
 
-        // Flat-grid spawn scan — checks light BEFORE spider/clearance on Overworld fast path!
+        const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
         let mut spawn_cells = Vec::with_capacity(surfaces.len().min(64));
+        let mut leak_spawn_cells = 0usize;
+        let mut creeper_only_cells = 0usize;
+        let mut spider_allowed_cells = 0usize;
+        let mut hm_sum_all = 0i64;
+        let mut raw_total_all = 0.0f64;
+        let mut raw_total_int = 0.0f64;
+        let mut raw_creeper_all = 0.0f64;
+        let mut raw_creeper_int = 0.0f64;
         let is_overworld_std =
             env.dimension == Dimension::Overworld && !env.slime_chunk && env.world_seed.is_none();
         for &(surf_pos, surf_idx, magma) in surfaces.iter() {
@@ -3893,22 +4104,27 @@ pub fn analyze_world_logic(
                 continue;
             }
 
-            let mut classes: Vec<&'static str> = Vec::with_capacity(6);
-            if (mask & MOB_CREEPER) != 0 { classes.push("creeper"); }
-            if (mask & MOB_ZOMBIE) != 0 { classes.push("zombie"); }
-            if (mask & MOB_WITCH) != 0 { classes.push("witch"); }
-            if (mask & MOB_SKELETON) != 0 { classes.push("skeleton"); }
-            if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { classes.push("enderman"); }
-            if (mask & MOB_SPIDER) != 0 { classes.push("spider"); }
-            if (mask & MOB_SLIME) != 0 { classes.push("slime"); }
-            if (mask & MOB_BLAZE) != 0 { classes.push("blaze"); }
-            if (mask & MOB_WITHER_SKELETON) != 0 { classes.push("wither_skeleton"); }
-            if (mask & MOB_ZOMBIFIED_PIGLIN) != 0 { classes.push("zombified_piglin"); }
-            if (mask & MOB_MAGMA_CUBE) != 0 { classes.push("magma_cube"); }
-            if (mask & MOB_PIGLIN) != 0 { classes.push("piglin"); }
-            if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { classes.push("enderman"); }
-            if has_hoglin { classes.push("hoglin"); }
-            if (mask & MOB_GHAST) != 0 { classes.push("ghast"); }
+            let classes: Vec<&'static str> = if mask == MOB_CREEPER && !has_hoglin {
+                vec!["creeper"]
+            } else {
+                let mut c = Vec::with_capacity(mask.count_ones() as usize + has_hoglin as usize);
+                if (mask & MOB_CREEPER) != 0 { c.push("creeper"); }
+                if (mask & MOB_ZOMBIE) != 0 { c.push("zombie"); }
+                if (mask & MOB_WITCH) != 0 { c.push("witch"); }
+                if (mask & MOB_SKELETON) != 0 { c.push("skeleton"); }
+                if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { c.push("enderman"); }
+                if (mask & MOB_SPIDER) != 0 { c.push("spider"); }
+                if (mask & MOB_SLIME) != 0 { c.push("slime"); }
+                if (mask & MOB_BLAZE) != 0 { c.push("blaze"); }
+                if (mask & MOB_WITHER_SKELETON) != 0 { c.push("wither_skeleton"); }
+                if (mask & MOB_ZOMBIFIED_PIGLIN) != 0 { c.push("zombified_piglin"); }
+                if (mask & MOB_MAGMA_CUBE) != 0 { c.push("magma_cube"); }
+                if (mask & MOB_PIGLIN) != 0 { c.push("piglin"); }
+                if (mask & MOB_ENDERMAN) != 0 && env.dimension != Dimension::Overworld { c.push("enderman"); }
+                if has_hoglin { c.push("hoglin"); }
+                if (mask & MOB_GHAST) != 0 { c.push("ghast"); }
+                c
+            };
 
             let isl = sl_raw.saturating_sub(sky_darken);
             let zone = spawn_sphere_zone(pos, env.player_pos);
@@ -3920,6 +4136,29 @@ pub fn analyze_world_logic(
             let on_outer_edge =
                 pos.x == bmin.x || pos.x == bmax.x || pos.z == bmin.z || pos.z == bmax.z;
             let is_leak = on_top_surface || (on_outer_edge && sl_raw >= 12);
+
+            hm_sum_all += heightmap_span as i64;
+            let zf = zone.rate_factor();
+            if zf > 0.0 {
+                let cell_rate = BASE_FACTOR * zf / (heightmap_span as f64);
+                let cshare = creeper_weight_share_mask(mask);
+                raw_total_all += cell_rate;
+                raw_creeper_all += cell_rate * cshare;
+                if !is_leak {
+                    raw_total_int += cell_rate;
+                    raw_creeper_int += cell_rate * cshare;
+                }
+            }
+            if is_leak {
+                leak_spawn_cells += 1;
+            } else {
+                if mask == MOB_CREEPER && !has_hoglin {
+                    creeper_only_cells += 1;
+                }
+                if !spider_blocked {
+                    spider_allowed_cells += 1;
+                }
+            }
 
             let suggested_fix = if is_leak && sl_raw >= 12 {
                 "Place bottom_slab, carpet, button, or torch on exposed roof/surface"
@@ -3967,6 +4206,15 @@ pub fn analyze_world_logic(
                 let col = dz * sx + dx;
                 let hm_y = heightmap[col];
                 let heightmap_span = (hm_y - floor_y + 1).max(1);
+                let zone = spawn_sphere_zone(wpos, env.player_pos);
+                hm_sum_all += heightmap_span as i64;
+                let zf = zone.rate_factor();
+                if zf > 0.0 {
+                    let sky_mult = if open_sky { 0.05 } else { 1.0 };
+                    let cell_rate = BASE_FACTOR * zf * sky_mult / (heightmap_span as f64);
+                    raw_total_all += cell_rate;
+                    raw_total_int += cell_rate;
+                }
                 spawn_cells.push(SpawnCell {
                     pos: wpos,
                     block_light: bl,
@@ -3975,7 +4223,7 @@ pub fn analyze_world_logic(
                     spawn_classes: vec!["guardian"],
                     clearance_h: 2.0,
                     spider_allowed: false,
-                    zone: spawn_sphere_zone(wpos, env.player_pos),
+                    zone,
                     is_leak: false,
                     heightmap_span,
                     suggested_fix: if open_sky {
@@ -3987,7 +4235,7 @@ pub fn analyze_world_logic(
             }
         }
 
-        let need_light_grid = has_daylight || has_crops || has_plants || has_grass || has_ice || has_undead;
+        let need_light_grid = (presence_bits & (PB_DAYLIGHT | PB_CROPS | PB_PLANTS | PB_GRASS | PB_ICE)) != 0 || has_undead;
         let opt_light = if need_light_grid {
             Some(LightGrid {
                 min,
@@ -4010,38 +4258,96 @@ pub fn analyze_world_logic(
 
         (
             spawn_cells,
-            has_daylight,
-            has_crops,
-            has_plants,
-            has_grass,
-            has_ice,
-            has_lava,
-            has_copper,
+            leak_spawn_cells,
+            creeper_only_cells,
+            spider_allowed_cells,
+            hm_sum_all,
+            raw_total_all,
+            raw_total_int,
+            raw_creeper_all,
+            raw_creeper_int,
+            presence_bits,
             opt_light,
+            true,
         )
     });
 
+    if !any_non_air {
+        let mut undead_burn = Vec::new();
+        if has_undead {
+            let light = compute_light_grid_with_water_opacity(blocks, env, water_opacity);
+            for ent in &circuit.entities {
+                if let EntityKind::Mob { mob_type, .. } = ent.kind {
+                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
+                        let bp = ent.block_pos();
+                        undead_burn.push(UndeadBurnCheck {
+                            entity_id: ent.id,
+                            mob: mob_type.as_str().to_string(),
+                            pos: bp,
+                            burns: undead_burns_in_sunlight(blocks, bp, &light, env),
+                        });
+                    }
+                }
+            }
+        }
+        return WorldLogicReport {
+            version,
+            env: env.clone(),
+            sky_darken,
+            spawn_sky_darken,
+            hostile_max_block_light: max_bl,
+            total_spawnable_cells: 0,
+            interior_spawn_cells: 0,
+            leak_spawn_cells: 0,
+            creeper_only_cells: 0,
+            spider_allowed_cells: 0,
+            estimated_spawns_per_hour: 0.0,
+            interior_spawns_per_hour: 0.0,
+            creeper_spawns_per_hour: 0.0,
+            avg_heightmap_span: 0.0,
+            spawn_cells: Vec::new(),
+            daylight_detectors: Vec::new(),
+            crops: Vec::new(),
+            plants: Vec::new(),
+            grass_spread: GrassSpreadSummary {
+                active_grass_sources: 0,
+                reachable_dirt_targets: 0,
+                dying_grass_positions: Vec::new(),
+            },
+            ice_melt_risks: Vec::new(),
+            undead_burn,
+            fluid_generators: Vec::new(),
+            copper_oxidation: Vec::new(),
+            beacons: Vec::new(),
+            conduits: Vec::new(),
+            warnings: Vec::new(),
+        };
+    }
+
+    let has_daylight = (presence_bits & PB_DAYLIGHT) != 0;
+    let has_crops = (presence_bits & PB_CROPS) != 0;
+    let has_plants = (presence_bits & PB_PLANTS) != 0;
+    let has_grass = (presence_bits & PB_GRASS) != 0;
+    let has_ice = (presence_bits & PB_ICE) != 0;
+    let has_lava = (presence_bits & PB_LAVA) != 0;
+    let has_copper = (presence_bits & PB_COPPER) != 0;
+    let has_beacon = (presence_bits & PB_BEACON) != 0;
+    let has_conduit = (presence_bits & PB_CONDUIT) != 0;
+
     let total_spawnable_cells = spawn_cells.len();
-    let leak_spawn_cells = spawn_cells.iter().filter(|c| c.is_leak).count();
     let interior_spawn_cells = total_spawnable_cells - leak_spawn_cells;
-    let creeper_only_cells = spawn_cells
-        .iter()
-        .filter(|c| !c.is_leak && c.spawn_classes.len() == 1 && c.spawn_classes[0] == "creeper")
-        .count();
-    let spider_allowed_cells = spawn_cells
-        .iter()
-        .filter(|c| !c.is_leak && c.spider_allowed)
-        .count();
 
-    let (estimated_spawns_per_hour, _) = estimate_spawns_per_hour(&spawn_cells, false);
-    let (interior_spawns_per_hour, creeper_spawns_per_hour) =
-        estimate_spawns_per_hour(&spawn_cells, interior_spawn_cells > 0);
+    let estimated_spawns_per_hour = apply_mobcap_saturation(raw_total_all);
+    let (interior_spawns_per_hour, creeper_spawns_per_hour) = if interior_spawn_cells > 0 {
+        (apply_mobcap_saturation(raw_total_int), apply_mobcap_saturation(raw_creeper_int))
+    } else {
+        (apply_mobcap_saturation(raw_total_all), apply_mobcap_saturation(raw_creeper_all))
+    };
 
-    let avg_heightmap_span = if spawn_cells.is_empty() {
+    let avg_heightmap_span = if total_spawnable_cells == 0 {
         0.0
     } else {
-        let sum: i64 = spawn_cells.iter().map(|c| c.heightmap_span as i64).sum();
-        sum as f64 / spawn_cells.len() as f64
+        hm_sum_all as f64 / total_spawnable_cells as f64
     };
 
     let mut daylight_detectors = Vec::new();
@@ -4134,6 +4440,16 @@ pub fn analyze_world_logic(
     } else {
         Vec::new()
     };
+    let beacons = if has_beacon {
+        analyze_beacons(blocks, version)
+    } else {
+        Vec::new()
+    };
+    let conduits = if has_conduit {
+        analyze_conduits(blocks, &circuit.waterlogged, version)
+    } else {
+        Vec::new()
+    };
 
     // Actionable summary warnings
     let mut warnings = Vec::new();
@@ -4189,6 +4505,27 @@ pub fn analyze_world_logic(
             grass_spread.dying_grass_positions.len()
         ));
     }
+    for bc in &beacons {
+        if bc.level == 0 {
+            warnings.push(format!(
+                "Beacon at ({},{},{}) lacks a complete 3x3 mineral pyramid base (iron/gold/emerald/diamond/netherite)",
+                bc.pos.x, bc.pos.y, bc.pos.z
+            ));
+        } else if !bc.beam_clear {
+            warnings.push(format!(
+                "Beacon at ({},{},{}) (level {}) has an opaque block obstructing its sky beam",
+                bc.pos.x, bc.pos.y, bc.pos.z, bc.level
+            ));
+        }
+    }
+    for cd in &conduits {
+        if !cd.active {
+            warnings.push(format!(
+                "Conduit at ({},{},{}) inactive (water_cube_ok={}, prismarine_frame={}/16+)",
+                cd.pos.x, cd.pos.y, cd.pos.z, cd.water_cube_ok, cd.frame_blocks
+            ));
+        }
+    }
 
     WorldLogicReport {
         version,
@@ -4214,6 +4551,8 @@ pub fn analyze_world_logic(
         undead_burn,
         fluid_generators,
         copper_oxidation,
+        beacons,
+        conduits,
         warnings,
     }
 }
@@ -4728,6 +5067,47 @@ pub fn report_to_json_value(report: &WorldLogicReport) -> Json {
         ),
     );
 
+    o.insert(
+        "beacons",
+        Json::Arr(
+            report
+                .beacons
+                .iter()
+                .map(|b| {
+                    let mut bm = Json::obj();
+                    bm.insert("pos", pos_to_json(b.pos));
+                    bm.insert("level", Json::Num(b.level as f64));
+                    bm.insert("beam_clear", Json::Bool(b.beam_clear));
+                    if let Some(ref t) = b.tint {
+                        bm.insert("tint", Json::Str(t.clone()));
+                    }
+                    bm.insert("range", Json::Num(b.range as f64));
+                    bm.insert("effect_duration_gt", Json::Num(b.effect_duration_gt as f64));
+                    bm.insert("valid_base_blocks", Json::Num(b.valid_base_blocks as f64));
+                    bm
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "conduits",
+        Json::Arr(
+            report
+                .conduits
+                .iter()
+                .map(|c| {
+                    let mut cm = Json::obj();
+                    cm.insert("pos", pos_to_json(c.pos));
+                    cm.insert("water_cube_ok", Json::Bool(c.water_cube_ok));
+                    cm.insert("frame_blocks", Json::Num(c.frame_blocks as f64));
+                    cm.insert("active", Json::Bool(c.active));
+                    cm.insert("range", Json::Num(c.range as f64));
+                    cm.insert("attacks_hostiles", Json::Bool(c.attacks_hostiles));
+                    cm
+                })
+                .collect(),
+        ),
+    );
     o.insert(
         "warnings",
         Json::Arr(report.warnings.iter().map(|w| Json::Str(w.clone())).collect()),

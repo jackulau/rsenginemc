@@ -4086,6 +4086,691 @@ result = {
             self.assertTrue(Path(sim_schem).exists())
             self.assertEqual(len(load_schem(sim_schem)["blocks"]), len(xor["blocks"]))
 
+    def test_wave11_schematics_sdk_mcp_cli_visualizer(self):
+        """Test #32: Wave 11 legacy .schematic, Bedrock .mcstructure, negative-size/0-block .litematic,
+        SDK transforms/diff_bom/items_for_ss (live Rust engine SS 0..15), 6-view & power heatmap SVG,
+        MCP parity_matrix/bench.batch/six_view, and CLI diff/transform/convert/render-svg."""
+        import base64
+        import contextlib
+        import io
+        import xml.etree.ElementTree as ET
+
+        from rsforge import (
+            CircuitBuilder,
+            cli as rs_cli,
+            crop_circuit,
+            diff_bom,
+            export_sponge_schem,
+            inspect_schematic,
+            items_for_signal_strength,
+            load_any_schematic,
+            load_legacy_schematic,
+            load_litematic,
+            load_mcstructure,
+            mirror_circuit,
+            render_isometric_svg,
+            render_six_view_svg,
+            rotate_circuit,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            translate_circuit,
+        )
+        from rsforge.mcp_server import API_CATALOG, LEGACY_TOOLS, RedstoneMcpServer
+        from rsforge.schematics import (
+            TAG_COMPOUND,
+            TAG_DOUBLE,
+            TAG_FLOAT,
+            _pack_litematica_states,
+            nbt_byte,
+            nbt_byte_array,
+            nbt_double,
+            nbt_float,
+            nbt_int,
+            nbt_list,
+            nbt_long,
+            nbt_long_array,
+            nbt_short,
+            nbt_str,
+            read_nbt_bytes,
+            write_nbt_bytes,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ------------------------------------------------------------------
+            # 1. Legacy MCEdit .schematic (Blocks + Data + AddBlocks + TE + Entities + WEOffset)
+            # ------------------------------------------------------------------
+            w, h, l = 4, 2, 2
+            total_cells = w * h * l
+            b_arr = bytearray(total_cells)
+            d_arr = bytearray(total_cells)
+            add_arr = bytearray((total_cells + 1) // 2)
+
+            def _set_leg(x: int, y: int, z: int, bid: int, dat: int = 0) -> None:
+                idx = (y * l + z) * w + x
+                b_arr[idx] = bid & 0xFF
+                d_arr[idx] = dat & 0x0F
+                hi = (bid >> 8) & 0x0F
+                if hi:
+                    if (idx & 1) == 0:
+                        add_arr[idx >> 1] = (add_arr[idx >> 1] & 0xF0) | hi
+                    else:
+                        add_arr[idx >> 1] = (add_arr[idx >> 1] & 0x0F) | (hi << 4)
+
+            _set_leg(0, 0, 0, 1, 0)         # stone
+            _set_leg(1, 0, 0, 93, 1 | (2 << 2))  # repeater facing=west (out east), delay=3
+            _set_leg(2, 0, 0, 55, 12)       # redstone_wire power=12
+            _set_leg(3, 0, 0, 54, 2)        # chest facing=north
+            _set_leg(0, 1, 0, 150, 3 | 4)   # powered comparator facing=east (out west), subtract
+            _set_leg(1, 1, 0, 0x32A, 5)     # 12-bit extended ID (810) via AddBlocks!
+            _set_leg(2, 1, 0, 219, 1)       # white_shulker_box
+            _set_leg(3, 1, 0, 29, 5)        # sticky_piston facing=east
+
+            leg_root = {
+                "Width": nbt_short(w),
+                "Height": nbt_short(h),
+                "Length": nbt_short(l),
+                "Materials": nbt_str("Alpha"),
+                "WEOffsetX": nbt_int(-2),
+                "WEOffsetY": nbt_int(0),
+                "WEOffsetZ": nbt_int(-1),
+                "WEOriginX": nbt_int(100),
+                "WEOriginY": nbt_int(64),
+                "WEOriginZ": nbt_int(200),
+                "Blocks": nbt_byte_array(bytes(b_arr)),
+                "Data": nbt_byte_array(bytes(d_arr)),
+                "AddBlocks": nbt_byte_array(bytes(add_arr)),
+                "TileEntities": nbt_list(
+                    TAG_COMPOUND,
+                    [
+                        {
+                            "id": nbt_str("Chest"),
+                            "x": nbt_int(3),
+                            "y": nbt_int(0),
+                            "z": nbt_int(0),
+                            "Items": nbt_list(
+                                TAG_COMPOUND,
+                                [
+                                    {"Slot": nbt_byte(0), "id": nbt_str("minecraft:redstone"), "Count": nbt_byte(16)},
+                                    {"Slot": nbt_byte(1), "id": nbt_short(264), "Count": nbt_byte(4)},
+                                ],
+                            ),
+                        }
+                    ],
+                ),
+                "Entities": nbt_list(
+                    TAG_COMPOUND,
+                    [
+                        {
+                            "id": nbt_str("MinecartHopper"),
+                            "Pos": nbt_list(TAG_DOUBLE, [nbt_double(101.5), nbt_double(65.0), nbt_double(200.5)]),
+                            "Motion": nbt_list(TAG_DOUBLE, [nbt_double(0.0), nbt_double(0.0), nbt_double(0.0)]),
+                            "Rotation": nbt_list(TAG_FLOAT, [nbt_float(90.0), nbt_float(0.0)]),
+                        }
+                    ],
+                ),
+            }
+            leg_path = td_p / "classic_alpha.schematic"
+            leg_path.write_bytes(write_nbt_bytes("Schematic", leg_root, compress=True))
+
+            leg_insp = inspect_schematic(leg_path)
+            self.assertEqual(leg_insp["format"], "legacy_schematic")
+            self.assertTrue(leg_insp["has_add_blocks"])
+            self.assertEqual(leg_insp["we_offset"], [-2, 0, -1])
+            self.assertEqual(leg_insp["block_count"], 8)
+            self.assertEqual(leg_insp["tile_entity_count"], 1)
+            self.assertEqual(leg_insp["entity_count"], 1)
+
+            for loader_fn in (load_legacy_schematic, load_any_schematic):
+                lc = loader_fn(leg_path)
+                lbm = {tuple(b["pos"]): b for b in lc["blocks"]}
+                self.assertEqual(lbm[(0, 0, 0)]["type"], "stone")
+                self.assertEqual(lbm[(1, 0, 0)]["type"], "repeater")
+                self.assertEqual(lbm[(1, 0, 0)]["facing"], "east")
+                self.assertEqual(lbm[(1, 0, 0)]["delay"], 3)
+                self.assertEqual(lbm[(2, 0, 0)]["type"], "dust")
+                self.assertEqual(lbm[(2, 0, 0)]["power"], 12)
+                self.assertEqual(lbm[(0, 1, 0)]["type"], "comparator")
+                self.assertEqual(lbm[(0, 1, 0)]["mode"], "subtract")
+                self.assertEqual(lbm[(0, 1, 0)]["facing"], "west")
+                self.assertEqual(lbm[(0, 1, 0)]["output"], 15)
+                # 12-bit AddBlocks ID 0x32A (810) decoded cleanly!
+                self.assertEqual(lbm[(1, 1, 0)]["props"]["legacy_id"], "810")
+                self.assertEqual(lbm[(1, 1, 0)]["props"]["legacy_data"], "5")
+                self.assertEqual(lbm[(2, 1, 0)]["color"], "white")
+                self.assertEqual(lbm[(3, 1, 0)]["type"], "sticky_piston")
+                self.assertEqual(lbm[(3, 1, 0)]["facing"], "east")
+                self.assertEqual(lc["we_offset"], [-2, 0, -1])
+                self.assertEqual(len(lc["inventories"]), 1)
+                self.assertEqual(lc["inventories"][0]["pos"], [3, 0, 0])
+                inv_items = {s["slot"]: (s["item"], s["count"]) for s in lc["inventories"][0]["slots"]}
+                self.assertEqual(inv_items[0], ("redstone", 16))
+                self.assertEqual(inv_items[1], ("diamond", 4))
+                self.assertEqual(len(lc["entities"]), 1)
+                self.assertEqual(lc["entities"][0]["type"], "hopper_minecart")
+                self.assertAlmostEqual(lc["entities"][0]["pos"][0], 1.5, places=4)
+                self.assertAlmostEqual(lc["entities"][0]["pos"][1], 1.0, places=4)
+                self.assertAlmostEqual(lc["entities"][0]["pos"][2], 0.5, places=4)
+
+            # ------------------------------------------------------------------
+            # 2. Bedrock .mcstructure round-trip (little-endian uncompressed NBT, 2-layer waterlogging, states, BE, entities)
+            # ------------------------------------------------------------------
+            be_b = (
+                CircuitBuilder("bedrock_roundtrip_w11")
+                .floor(0, 0, 5, 2, y=0)
+                .dust(0, 1, 0)
+                .repeater(1, 1, 0, facing="south", delay=4)
+                .comparator(2, 1, 0, facing="north", mode="subtract")
+                .observer(3, 1, 0, facing="east", powered=True)
+                .sticky_piston(4, 1, 0, facing="up")
+                .copper_bulb(5, 1, 0, lit=True)
+                .stairs(0, 1, 1, material="oak", facing="west", half="top", waterlogged=True)
+                .trapdoor(1, 1, 1, open=True, facing="south", half="top", wood="oak", waterlogged=True)
+                .door(2, 1, 1, material="oak", facing="east", half="upper", open=True, hinge="right")
+                .lever(3, 1, 1, attached="down", powered=True)
+                .chest(4, 1, 1, items=[{"slot": 0, "item": "redstone", "count": 23, "custom_name": "KeyDust"}])
+                .sign(5, 1, 1, text=["Bedrock", "Wave11"], back_text=["Back"], waxed=True)
+                .minecart("hopper_minecart", (1.5, 2.0, 1.5), items=[{"slot": 0, "item": "iron_ingot", "count": 8}])
+                .end_crystal((4.5, 2.0, 0.5), show_bottom=False)
+            )
+            be_c = be_b.to_dict()
+            # Set explicit live dust power & powered flags to verify exact state round-trip
+            for blk in be_c["blocks"]:
+                if blk["pos"] == [0, 1, 0]:
+                    blk["power"] = 11
+                elif blk["pos"] == [1, 1, 0]:
+                    blk["powered"] = True
+                elif blk["pos"] == [2, 1, 0]:
+                    blk["output"] = 15
+                elif blk["pos"] == [5, 1, 0]:
+                    blk["powered"] = True
+
+            mcs_path = td_p / "bedrock_test.mcstructure"
+            save_mcstructure(be_c, mcs_path)
+            raw_mcs = mcs_path.read_bytes()
+            # Must be uncompressed little-endian NBT (starts with TAG_COMPOUND 0x0A, NOT gzip 0x1F 0x8B)
+            self.assertEqual(raw_mcs[0], 0x0A)
+            self.assertNotEqual(raw_mcs[:2], b"\x1f\x8b")
+            _, mcs_nbt = read_nbt_bytes(raw_mcs, little_endian=True)
+            self.assertEqual(mcs_nbt["format_version"], 1)
+            self.assertEqual(mcs_nbt["structure_world_origin"], [0, 0, 0])
+            self.assertEqual(len(mcs_nbt["structure"]["block_indices"]), 2)
+
+            mcs_insp = inspect_schematic(mcs_path)
+            self.assertEqual(mcs_insp["format"], "mcstructure")
+            self.assertEqual(mcs_insp["waterlogged_count"], 2)
+            self.assertEqual(mcs_insp["tile_entity_count"], 2)
+            self.assertEqual(mcs_insp["entity_count"], 2)
+
+            for mcs_loader in (load_mcstructure, load_any_schematic):
+                mc_loaded = mcs_loader(mcs_path)
+                mbm = {tuple(b["pos"]): b for b in mc_loaded["blocks"]}
+                self.assertEqual(mbm[(0, 1, 0)]["power"], 11)
+                self.assertEqual(mbm[(1, 1, 0)]["facing"], "south")
+                self.assertEqual(mbm[(1, 1, 0)]["delay"], 4)
+                self.assertTrue(mbm[(1, 1, 0)]["powered"])
+                self.assertEqual(mbm[(2, 1, 0)]["facing"], "north")
+                self.assertEqual(mbm[(2, 1, 0)]["mode"], "subtract")
+                self.assertEqual(mbm[(2, 1, 0)]["output"], 15)
+                self.assertEqual(mbm[(3, 1, 0)]["facing"], "east")
+                self.assertTrue(mbm[(3, 1, 0)]["powered"])
+                self.assertEqual(mbm[(4, 1, 0)]["type"], "sticky_piston")
+                self.assertEqual(mbm[(4, 1, 0)]["facing"], "up")
+                self.assertTrue(mbm[(5, 1, 0)]["lit"])
+                self.assertTrue(mbm[(5, 1, 0)]["powered"])
+                self.assertEqual(mbm[(0, 1, 1)]["props"]["facing"], "west")
+                self.assertEqual(mbm[(0, 1, 1)]["props"]["half"], "top")
+                self.assertTrue(mbm[(1, 1, 1)]["open"])
+                self.assertEqual(mbm[(1, 1, 1)]["props"]["half"], "top")
+                self.assertTrue(mbm[(2, 1, 1)]["open"])
+                self.assertEqual(mbm[(2, 1, 1)]["props"]["half"], "upper")
+                self.assertEqual(mbm[(2, 1, 1)]["props"]["hinge"], "right")
+                self.assertTrue(mbm[(3, 1, 1)]["powered"])
+                # 2-layer waterlogging round-trip!
+                self.assertEqual(sorted(mc_loaded["waterlogged"]), [[0, 1, 1], [1, 1, 1]])
+                # Container items + Sign text + Entities round-trip!
+                self.assertEqual(len(mc_loaded["inventories"]), 1)
+                self.assertEqual(mc_loaded["inventories"][0]["pos"], [4, 1, 1])
+                self.assertEqual(mc_loaded["inventories"][0]["slots"][0]["item"], "redstone")
+                self.assertEqual(mc_loaded["inventories"][0]["slots"][0]["count"], 23)
+                self.assertEqual(mc_loaded["inventories"][0]["slots"][0]["custom_name"], "KeyDust")
+                self.assertEqual(mbm[(5, 1, 1)]["sign_text"]["front"][:2], ["Bedrock", "Wave11"])
+                self.assertEqual(mbm[(5, 1, 1)]["sign_text"]["back"][0], "Back")
+                self.assertTrue(mbm[(5, 1, 1)]["sign_text"]["waxed"])
+                ent_by_t = {e["type"]: e for e in mc_loaded["entities"]}
+                self.assertIn("hopper_minecart", ent_by_t)
+                self.assertEqual(ent_by_t["hopper_minecart"]["items"][0]["item"], "iron_ingot")
+                self.assertEqual(ent_by_t["hopper_minecart"]["items"][0]["count"], 8)
+                self.assertIn("end_crystal", ent_by_t)
+                self.assertFalse(ent_by_t["end_crystal"]["show_bottom"])
+
+            # ------------------------------------------------------------------
+            # 3. Negative-size multi-region .litematic TE & Entity normalization + entity-only safe load + format names
+            # ------------------------------------------------------------------
+            # Region A: Position=(10, 5, 10), Size=(-4, -2, -3) -> min-corner ox=7, oy=4, oz=8, ax=4, ay=2, az=3
+            reg_a_indices = [0] * (4 * 2 * 3)
+            # Place stone at local (0,0,0) -> world (7,4,8) and chest at local (1,0,1) -> world (8,4,9)
+            reg_a_indices[0] = 1
+            reg_a_indices[(0 * 3 + 1) * 4 + 1] = 2
+            reg_b_indices = [1, 0, 0, 0]  # 2x1x2 at Position=(12,4,8) -> lamp at world (12,4,8)
+
+            neg_lite_root = {
+                "MinecraftDataVersion": nbt_int(4189),
+                "Version": nbt_int(7),
+                "SubVersion": nbt_int(1),
+                "Metadata": {
+                    "Author": nbt_str("RSEngineMC"),
+                    "Name": nbt_str("neg_multi_region"),
+                    "EnclosingSize": {"x": nbt_int(7), "y": nbt_int(2), "z": nbt_int(3)},
+                    "RegionCount": nbt_int(2),
+                    "TotalBlocks": nbt_int(3),
+                    "TotalVolume": nbt_int(42),
+                },
+                "Regions": {
+                    "neg_reg": {
+                        "Position": {"x": nbt_int(10), "y": nbt_int(5), "z": nbt_int(10)},
+                        "Size": {"x": nbt_int(-4), "y": nbt_int(-2), "z": nbt_int(-3)},
+                        "BlockStatePalette": nbt_list(
+                            TAG_COMPOUND,
+                            [
+                                {"Name": nbt_str("minecraft:air")},
+                                {"Name": nbt_str("minecraft:stone")},
+                                {"Name": nbt_str("minecraft:chest"), "Properties": {"facing": nbt_str("north")}},
+                            ],
+                        ),
+                        "BlockStates": nbt_long_array(_pack_litematica_states(reg_a_indices, 2)),
+                        # Position-relative negative TE: px+(-2)=8, py+(-1)=4, pz+(-1)=9 -> matches chest at (8,4,9)!
+                        "TileEntities": nbt_list(
+                            TAG_COMPOUND,
+                            [
+                                {
+                                    "id": nbt_str("minecraft:chest"),
+                                    "x": nbt_int(-2),
+                                    "y": nbt_int(-1),
+                                    "z": nbt_int(-1),
+                                    "Items": nbt_list(
+                                        TAG_COMPOUND,
+                                        [{"Slot": nbt_byte(0), "id": nbt_str("minecraft:emerald"), "count": nbt_int(7)}],
+                                    ),
+                                }
+                            ],
+                        ),
+                        # Position-relative negative Entity: px+(-1.5)=8.5, py+(-0.5)=4.5, pz+(-0.5)=9.5
+                        "Entities": nbt_list(
+                            TAG_COMPOUND,
+                            [
+                                {
+                                    "id": nbt_str("minecraft:armor_stand"),
+                                    "Pos": nbt_list(TAG_DOUBLE, [nbt_double(-1.5), nbt_double(-0.5), nbt_double(-0.5)]),
+                                }
+                            ],
+                        ),
+                        "PendingBlockTicks": nbt_list(
+                            TAG_COMPOUND,
+                            [{"x": nbt_int(0), "y": nbt_int(0), "z": nbt_int(0)}, {"x": nbt_int(1), "y": nbt_int(0), "z": nbt_int(0)}],
+                        ),
+                        "PendingFluidTicks": nbt_list(TAG_COMPOUND, [{"x": nbt_int(0), "y": nbt_int(0), "z": nbt_int(0)}]),
+                    },
+                    "pos_reg": {
+                        "Position": {"x": nbt_int(12), "y": nbt_int(4), "z": nbt_int(8)},
+                        "Size": {"x": nbt_int(2), "y": nbt_int(1), "z": nbt_int(2)},
+                        "BlockStatePalette": nbt_list(
+                            TAG_COMPOUND,
+                            [{"Name": nbt_str("minecraft:air")}, {"Name": nbt_str("minecraft:redstone_lamp")}],
+                        ),
+                        "BlockStates": nbt_long_array(_pack_litematica_states(reg_b_indices, 2)),
+                        "TileEntities": nbt_list(TAG_COMPOUND, []),
+                        "Entities": nbt_list(TAG_COMPOUND, []),
+                        "PendingBlockTicks": nbt_list(TAG_COMPOUND, []),
+                        "PendingFluidTicks": nbt_list(TAG_COMPOUND, []),
+                    },
+                },
+            }
+            neg_lite_path = td_p / "neg_multi.litematic"
+            neg_lite_path.write_bytes(write_nbt_bytes("", neg_lite_root, compress=True))
+
+            neg_insp = inspect_schematic(neg_lite_path)
+            self.assertEqual(neg_insp["format"], "litematic")
+            self.assertEqual(neg_insp["region_count"], 2)
+            self.assertEqual(neg_insp["region_names"], ["neg_reg", "pos_reg"])
+            self.assertEqual(neg_insp["pending_block_ticks"], 2)
+            self.assertEqual(neg_insp["pending_fluid_ticks"], 1)
+
+            neg_c = load_litematic(neg_lite_path)
+            nbm = {tuple(b["pos"]): b for b in neg_c["blocks"]}
+            # World min is (7, 4, 8), so chest at (8,4,9) -> normalized (1,0,1), lamp at (12,4,8) -> (5,0,0)
+            self.assertIn((0, 0, 0), nbm)
+            self.assertIn((1, 0, 1), nbm)
+            self.assertEqual(nbm[(1, 0, 1)]["kind"], "chest")
+            self.assertIn((5, 0, 0), nbm)
+            self.assertEqual(nbm[(5, 0, 0)]["type"], "lamp")
+            self.assertEqual(len(neg_c["inventories"]), 1)
+            self.assertEqual(neg_c["inventories"][0]["pos"], [1, 0, 1])
+            self.assertEqual(neg_c["inventories"][0]["slots"][0]["item"], "emerald")
+            self.assertEqual(neg_c["inventories"][0]["slots"][0]["count"], 7)
+            self.assertEqual(len(neg_c["entities"]), 1)
+            epos_n = neg_c["entities"][0]["pos"]
+            self.assertAlmostEqual(epos_n[0], 1.5, places=4)
+            self.assertAlmostEqual(epos_n[1], 0.5, places=4)
+            self.assertAlmostEqual(epos_n[2], 1.5, places=4)
+
+            # Entity-only / 0-block .litematic safe load
+            ent_only_root = {
+                "MinecraftDataVersion": nbt_int(4189),
+                "Version": nbt_int(7),
+                "Metadata": {
+                    "Name": nbt_str("entity_only"),
+                    "EnclosingSize": {"x": nbt_int(2), "y": nbt_int(2), "z": nbt_int(2)},
+                    "TotalBlocks": nbt_int(0),
+                    "TotalVolume": nbt_int(8),
+                },
+                "Regions": {
+                    "only_ents": {
+                        "Position": {"x": nbt_int(10), "y": nbt_int(20), "z": nbt_int(30)},
+                        "Size": {"x": nbt_int(2), "y": nbt_int(2), "z": nbt_int(2)},
+                        "BlockStatePalette": nbt_list(TAG_COMPOUND, [{"Name": nbt_str("minecraft:air")}]),
+                        "BlockStates": nbt_long_array(_pack_litematica_states([0] * 8, 2)),
+                        "TileEntities": nbt_list(TAG_COMPOUND, []),
+                        "Entities": nbt_list(
+                            TAG_COMPOUND,
+                            [{"id": nbt_str("minecraft:armor_stand"), "Pos": nbt_list(TAG_DOUBLE, [nbt_double(1.5), nbt_double(0.0), nbt_double(1.5)])}],
+                        ),
+                    }
+                },
+            }
+            ent_only_path = td_p / "entity_only.litematic"
+            ent_only_path.write_bytes(write_nbt_bytes("", ent_only_root, compress=True))
+            eo_c = load_litematic(ent_only_path)
+            self.assertEqual(eo_c["blocks"], [])
+            self.assertEqual(len(eo_c["entities"]), 1)
+            self.assertAlmostEqual(eo_c["entities"][0]["pos"][0], 1.5, places=4)
+
+            # Verify exact `format` reporting across all 7 formats in inspect_schematic()
+            xor = self.engine.get_template("xor_gate")
+            p_v2 = td_p / "f_v2.schem"
+            p_v3 = td_p / "f_v3.schem"
+            p_nbt = td_p / "f.nbt"
+            p_json = td_p / "f.json"
+            export_sponge_schem(xor, p_v2, version=2)
+            export_sponge_schem(xor, p_v3, version=3)
+            save_structure_nbt(xor, p_nbt)
+            p_json.write_text(json.dumps(xor), encoding="utf-8")
+            self.assertEqual(inspect_schematic(p_v2)["format"], "schem_v2")
+            self.assertEqual(inspect_schematic(p_v3)["format"], "schem_v3")
+            self.assertEqual(inspect_schematic(p_nbt)["format"], "structure_nbt")
+            self.assertEqual(inspect_schematic(p_json)["format"], "json")
+
+            # ------------------------------------------------------------------
+            # 4. SDK Transforms (rotate/mirror/translate/crop), diff_bom, Wave 11 DSL & items_for_signal_strength
+            # ------------------------------------------------------------------
+            w11_b = (
+                CircuitBuilder("w11_dsl_showcase")
+                .floor(0, 0, 4, 2, y=0)
+                .beacon(0, 1, 0)
+                .conduit(1, 1, 0, waterlogged=True)
+                .sculk_catalyst(2, 1, 0, bloom=True)
+                .big_dripleaf_stem(3, 1, 0, facing="east", waterlogged=True)
+                .big_dripleaf(3, 2, 0, facing="east", tilt="partial")
+                .trial_spawner(4, 1, 0, ominous=True)
+                .vault(0, 1, 1, facing="south", ominous=True)
+                .emerald_block(1, 1, 1)
+                .repeater(2, 1, 1, facing="east", delay=2)
+                .chest(3, 1, 1, items=[("diamond", 4)])
+                .input_lever("A", 0, 1, 2)
+                .output_lamp("Y", 4, 1, 2)
+                .end_crystal((1.5, 2.0, 1.5), show_bottom=False)
+                .furnace_minecart((2.5, 2.0, 1.5), fuel=600)
+            )
+            w11_c = w11_b.to_dict()
+            w11_types = {b["type"] for b in w11_c["blocks"]}
+            for req_t in ("beacon", "conduit", "sculk_catalyst", "big_dripleaf", "big_dripleaf_stem", "trial_spawner", "vault", "emerald_block"):
+                self.assertIn(req_t, w11_types)
+            w11_ents = {e["type"] for e in w11_c["entities"]}
+            self.assertIn("end_crystal", w11_ents)
+            self.assertIn("furnace_minecart", w11_ents)
+
+            # rotate_circuit 90 -> repeater east becomes south; 4x90 is identity on facing!
+            r90 = rotate_circuit(w11_c, degrees=90)
+            r90_rep = next(b for b in r90["blocks"] if b["type"] == "repeater")
+            self.assertEqual(r90_rep["facing"], "south")
+            r360 = rotate_circuit(rotate_circuit(r90, 90), 180)
+            self.assertEqual(next(b for b in r360["blocks"] if b["type"] == "repeater")["facing"], "east")
+
+            # mirror_circuit X -> repeater east becomes west
+            mx = mirror_circuit(w11_c, axis="x")
+            self.assertEqual(next(b for b in mx["blocks"] if b["type"] == "repeater")["facing"], "west")
+
+            # translate_circuit
+            tr = translate_circuit(w11_c, dx=10, dy=5, dz=-3)
+            self.assertEqual(min(b["pos"][0] for b in tr["blocks"]), 10)
+            self.assertEqual(min(b["pos"][1] for b in tr["blocks"]), 5)
+            self.assertEqual(min(b["pos"][2] for b in tr["blocks"]), -3)
+
+            # crop_circuit with normalize_origin=True crops blocks, waterlogged, inventories, entities & ports
+            cropped = crop_circuit(w11_c, (1, 1, 0), (3, 2, 1), normalize_origin=True)
+            self.assertEqual(min(b["pos"][0] for b in cropped["blocks"]), 0)
+            self.assertEqual(min(b["pos"][1] for b in cropped["blocks"]), 0)
+            self.assertEqual(min(b["pos"][2] for b in cropped["blocks"]), 0)
+            self.assertEqual(max(b["pos"][0] for b in cropped["blocks"]), 2)
+            self.assertIn([0, 0, 0], cropped["waterlogged"])  # conduit shifted from (1,1,0) -> (0,0,0)
+            self.assertEqual(cropped["inventories"][0]["pos"], [2, 0, 1])  # chest shifted from (3,1,1) -> (2,0,1)
+            self.assertEqual(cropped["inputs"], [])  # input A at (0,1,2) cropped out
+            self.assertEqual(cropped["outputs"], [])  # output Y at (4,1,2) cropped out
+            self.assertEqual(len(cropped["entities"]), 2)  # both entities inside [1..3, 1..2, 0..1]
+
+            # diff_bom
+            w11_mod = (
+                CircuitBuilder.from_dict(w11_c)
+                .emerald_block(4, 1, 1)
+                .block(4, 2, 1, "gold_block")
+                .air(0, 1, 0)  # remove beacon
+                .to_dict()
+            )
+            db = diff_bom(w11_c, w11_mod)
+            self.assertEqual({r["item"]: r["delta"] for r in db["added"]}, {"gold_block": 1})
+            self.assertEqual({r["item"]: r["delta"] for r in db["removed"]}, {"beacon": -1})
+            self.assertEqual({r["item"]: r["delta"] for r in db["changed"]}, {"emerald_block": 1})
+            self.assertEqual(db["net_block_delta"], 1)
+            self.assertIn("BOM Diff", db["markdown"])
+
+            # items_for_signal_strength verified against LIVE Rust engine for SS 0..15 across 5, 9, 27 slots!
+            for c_kind, n_slots in (("hopper", 5), ("dropper", 9), ("barrel", 27)):
+                for target_ss in range(0, 16):
+                    calc = items_for_signal_strength(target_ss, slots=n_slots, max_stack=64, item="minecraft:redstone")
+                    self.assertEqual(calc["signal_strength"], target_ss, f"{c_kind} ss={target_ss}")
+                    self.assertEqual(calc["slots"], n_slots)
+                    cb = CircuitBuilder(f"ss_{c_kind}_{target_ss}").floor(0, 0, 2, 0, y=0)
+                    if c_kind == "hopper":
+                        cb.hopper(0, 1, 0, facing="down")
+                    elif c_kind == "dropper":
+                        cb.dropper(0, 1, 0, facing="north")
+                    else:
+                        cb.barrel(0, 1, 0, facing="up")
+                    if calc["slot_entries"]:
+                        cb.set_inventory(0, 1, 0, calc["slot_entries"], size=n_slots)
+                    cb.comparator(1, 1, 0, facing="east").output_dust("Y", 2, 1, 0, analog=True)
+                    sim_ss = self.engine.simulate(cb.to_dict(), ticks=6)
+                    self.assertEqual(
+                        sim_ss["outputs"]["Y"],
+                        target_ss,
+                        f"Live Rust engine mismatch for {c_kind} ({n_slots} slots) target SS={target_ss}, items={calc['total_items']}",
+                    )
+
+            # ------------------------------------------------------------------
+            # 5. Visualizer: render_six_view_svg & power_heatmap=True
+            # ------------------------------------------------------------------
+            sim_xor = self.engine.simulate(xor, ticks=10, inputs={"A": 1, "B": 0})
+            live_xor = sim_xor["final_circuit"]
+            svg_hm = render_isometric_svg(live_xor, power_heatmap=True, gt=10)
+            ET.fromstring(svg_hm)
+            self.assertIn("HEATMAP", svg_hm)
+            self.assertIn("rgba(71,85,105,0.24)", svg_hm)  # faded muted structural slate
+            self.assertIn("SS15", svg_hm)
+
+            svg_6v = render_six_view_svg(live_xor, power_heatmap=True, qc_links=True, gt=10)
+            ET.fromstring(svg_6v)
+            for view_lbl in ("Top (+Y)", "Front (South)", "Right (East)", "Left (West)", "Iso 0° (NE)", "Iso 180° (SW)"):
+                self.assertIn(view_lbl, svg_6v)
+            self.assertIn("6-View Verification Sheet", svg_6v)
+            self.assertIn("POWER HEATMAP", svg_6v)
+            self.assertIn('class="six-view-legend"', svg_6v)
+            self.assertIn("IN:", svg_6v)
+            self.assertIn("OUT:", svg_6v)
+
+            # ------------------------------------------------------------------
+            # 6. MCP Wave 11: diff_bom, rotate, mirror, crop, items_for_ss, six_view, parity_matrix, bench.batch, .mcstructure
+            # ------------------------------------------------------------------
+            cat_names = {it["name"] for it in API_CATALOG}
+            for req_cat in (
+                "circuit.diff_bom",
+                "circuit.rotate",
+                "circuit.mirror",
+                "circuit.crop",
+                "circuit.items_for_ss",
+                "viz.six_view",
+                "verify.parity_matrix",
+                "bench.batch",
+            ):
+                self.assertIn(req_cat, cat_names)
+            leg_by_name = {t["name"]: t for t in LEGACY_TOOLS}
+            self.assertIn("mcstructure", leg_by_name["rs_export"]["inputSchema"]["properties"]["format"]["enum"])
+            self.assertIn("rs_six_view", leg_by_name)
+
+            srv = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                srv.circuits["w11_a"] = w11_c
+                srv.circuits["w11_b"] = w11_mod
+                srv.circuits["w11_xor"] = xor
+                srv.circuits["w11_tff"] = self.engine.get_template("sticky_piston_tff")
+                mcs_mcp_out = str(td_p / "mcp_export.mcstructure").replace("\\", "/")
+
+                exec_w11 = srv.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 511,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {
+                                "code": (
+                                    "db = rs.circuit.diff_bom('w11_a', 'w11_b')\n"
+                                    "rot = rs.circuit.rotate('w11_a', degrees=90, save_as='w11_r90')\n"
+                                    "mir = rs.circuit.mirror('w11_a', axis='x', save_as='w11_mx')\n"
+                                    "crp = rs.circuit.crop('w11_a', (1, 1, 0), (3, 2, 1), normalize_origin=True, save_as='w11_crp')\n"
+                                    "ss11 = rs.circuit.items_for_ss(11, slots=5)\n"
+                                    "sv = rs.viz.six_view('w11_xor', gt=8, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], power_heatmap=True, attach=True)\n"
+                                    "pm_xor = rs.verify.parity_matrix('w11_xor', spec='Y = A ^ B', versions=['java_1_21_4', 'java_26_1', 'bedrock_1_21'], ticks=16)\n"
+                                    "pm_tff = rs.verify.parity_matrix('w11_tff', versions=['java_1_21_4', 'bedrock_1_21'], ticks=16, actions=[{'gt': 0, 'type': 'set_input', 'port': 'PULSE', 'value': 1}])\n"
+                                    "bb = rs.bench.batch(['not_gate', 'xor_gate', 'half_adder'], ticks=10000)\n"
+                                    f"exp_m = rs.io.export('w11_xor', 'mcstructure', '{mcs_mcp_out}')\n"
+                                    f"insp_m = rs.io.inspect('{mcs_mcp_out}')\n"
+                                    f"load_m = rs.io.load('{mcs_mcp_out}')\n"
+                                    "result = {\n"
+                                    "    'db_delta': db['net_block_delta'], 'rot_deg': rot['degrees'], 'mir_axis': mir['axis'],\n"
+                                    "    'crp_min': crp['bounds']['min'], 'ss11_items': ss11['total_items'],\n"
+                                    "    'sv_attached': sv['image_attached'], 'sv_views': len(sv['views']),\n"
+                                    "    'pm_xor_spec': pm_xor['all_spec_verified'], 'pm_xor_rows': len(pm_xor['matrix']),\n"
+                                    "    'pm_tff_ident': pm_tff['all_identical_behavior'], 'pm_tff_port': len(pm_tff['portability_findings']),\n"
+                                    "    'bb_count': bb['count'], 'bb_fast': bb['fastest_jit'],\n"
+                                    "    'exp_fmt': exp_m['format'], 'insp_fmt': insp_m['format'], 'load_blocks': len(load_m['blocks']),\n"
+                                    "}\n"
+                                )
+                            },
+                        },
+                    }
+                )
+                self.assertFalse(exec_w11["result"]["isError"], exec_w11)
+                r11 = exec_w11["result"]["structuredContent"]["result"]
+                self.assertEqual(r11["db_delta"], 1)
+                self.assertEqual(r11["rot_deg"], 90)
+                self.assertEqual(r11["mir_axis"], "x")
+                self.assertEqual(r11["crp_min"], [0, 0, 0])
+                self.assertEqual(r11["ss11_items"], 229)  # ceil(10 * 320 / 14) = 229!
+                self.assertTrue(r11["sv_attached"])
+                self.assertEqual(r11["sv_views"], 6)
+                self.assertTrue(r11["pm_xor_spec"])
+                self.assertEqual(r11["pm_xor_rows"], 3)
+                self.assertFalse(r11["pm_tff_ident"])  # Java 1-tick sticky piston spit diverges from Bedrock!
+                self.assertGreater(r11["pm_tff_port"], 0)
+                self.assertEqual(r11["bb_count"], 3)
+                self.assertIsNotNone(r11["bb_fast"])
+                self.assertEqual(r11["exp_fmt"], "mcstructure")
+                self.assertEqual(r11["insp_fmt"], "mcstructure")
+                self.assertEqual(r11["load_blocks"], len(xor["blocks"]))
+                # Verify real SVG image attachment from rs.viz.six_view
+                imgs11 = [b for b in exec_w11["result"]["content"] if b.get("type") == "image"]
+                self.assertEqual(len(imgs11), 1)
+                ET.fromstring(base64.b64decode(imgs11[0]["data"]).decode("utf-8"))
+            finally:
+                srv.close()
+
+            # ------------------------------------------------------------------
+            # 7. CLI Wave 11: diff, transform, convert (.mcstructure + .schematic), render-svg --six-view --power-heatmap
+            # ------------------------------------------------------------------
+            def _run_cli(argv: list[str]) -> str:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rs_cli.main(argv)
+                return buf.getvalue()
+
+            a_json = td_p / "cli_a.json"
+            b_json = td_p / "cli_b.json"
+            a_json.write_text(json.dumps(w11_c), encoding="utf-8")
+            b_json.write_text(json.dumps(w11_mod), encoding="utf-8")
+
+            # rsforge diff --bom --out-svg --json
+            diff_svg_p = td_p / "cli_diff.svg"
+            cli_diff = json.loads(_run_cli(["diff", str(a_json), str(b_json), "--bom", "--out-svg", str(diff_svg_p), "--json"]))
+            self.assertFalse(cli_diff["identical"])
+            self.assertEqual(cli_diff["bom_diff"]["net_block_delta"], 1)
+            self.assertTrue(diff_svg_p.exists())
+            ET.fromstring(diff_svg_p.read_text(encoding="utf-8"))
+
+            # rsforge transform --rotate --mirror --translate --crop --normalize-origin --json
+            xf_out = td_p / "cli_xf.json"
+            cli_xf = json.loads(
+                _run_cli([
+                    "transform", str(a_json),
+                    "--out", str(xf_out),
+                    "--rotate", "90",
+                    "--mirror", "x",
+                    "--translate", "5", "2", "3",
+                    "--crop", "-20", "0", "-20", "20", "10", "20",
+                    "--normalize-origin",
+                    "--json",
+                ])
+            )
+            self.assertEqual(cli_xf["rotate"], 90)
+            self.assertEqual(cli_xf["mirror"], "x")
+            self.assertEqual(cli_xf["bounds"]["min"], [0, 0, 0])
+            self.assertEqual(cli_xf["blocks"], len(w11_c["blocks"]))
+
+            # rsforge convert to/from .mcstructure & from legacy .schematic
+            cli_mcs = td_p / "cli_xor.mcstructure"
+            cli_mcs_back = td_p / "cli_xor_back.json"
+            cli_leg_back = td_p / "cli_leg_back.json"
+            cv1 = json.loads(_run_cli(["convert", "xor_gate", str(cli_mcs), "--json"]))
+            self.assertEqual(cv1["format"], "mcstructure")
+            cv2 = json.loads(_run_cli(["convert", str(cli_mcs), str(cli_mcs_back), "--json"]))
+            self.assertEqual(cv2["blocks"], len(xor["blocks"]))
+            cv3 = json.loads(_run_cli(["convert", str(leg_path), str(cli_leg_back), "--json"]))
+            self.assertEqual(cv3["blocks"], 8)
+
+            # rsforge render-svg --six-view --power-heatmap
+            cli_6v = td_p / "cli_six_view.svg"
+            r_6v = json.loads(
+                _run_cli(["render-svg", "xor_gate", "--six-view", "--power-heatmap", "--out", str(cli_6v), "--json"])
+            )
+            self.assertTrue(r_6v["power_heatmap"])
+            self.assertEqual(len(r_6v["views"]), 6)
+            self.assertTrue(cli_6v.exists())
+            cli_6v_xml = cli_6v.read_text(encoding="utf-8")
+            ET.fromstring(cli_6v_xml)
+            self.assertIn("6-View Verification Sheet", cli_6v_xml)
+            self.assertIn("POWER HEATMAP", cli_6v_xml)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -860,18 +860,40 @@ impl BitJitState {
                     #[inline(always)]
                     fn advance_out_pairs(mut out: u64, mut count: u64, s8: u8, m8: u64, b8: u64) -> u64 {
                         if (s8 as usize) < 64 {
-                            while count >= 4 {
-                                out = b8 | ((out << s8) & m8);
-                                out = b8 | ((out << s8) & m8);
-                                out = b8 | ((out << s8) & m8);
-                                out = b8 | ((out << s8) & m8);
-                                count -= 4;
+                            let s16 = s8.saturating_mul(2);
+                            if (s16 as usize) < 64 {
+                                let m16 = (m8 << s8) & m8;
+                                let b16 = b8 | ((b8 << s8) & m8);
+                                // 4x unrolled 32-GT composed shifts = 128 GT/iter (bit-exact linear-time)!
+                                while count >= 8 {
+                                    out = b16 | ((out << s16) & m16);
+                                    out = b16 | ((out << s16) & m16);
+                                    out = b16 | ((out << s16) & m16);
+                                    out = b16 | ((out << s16) & m16);
+                                    count -= 8;
+                                }
+                                while count >= 2 {
+                                    out = b16 | ((out << s16) & m16);
+                                    count -= 2;
+                                }
+                                if count > 0 {
+                                    out = b8 | ((out << s8) & m8);
+                                }
+                                out
+                            } else {
+                                while count >= 4 {
+                                    out = b8 | ((out << s8) & m8);
+                                    out = b8 | ((out << s8) & m8);
+                                    out = b8 | ((out << s8) & m8);
+                                    out = b8 | ((out << s8) & m8);
+                                    count -= 4;
+                                }
+                                while count > 0 {
+                                    out = b8 | ((out << s8) & m8);
+                                    count -= 1;
+                                }
+                                out
                             }
-                            while count > 0 {
-                                out = b8 | ((out << s8) & m8);
-                                count -= 1;
-                            }
-                            out
                         } else if count > 0 {
                             b8
                         } else {
@@ -2731,6 +2753,7 @@ const CF_STURDY: u32 = 1 << 7;
 const CF_DOWN_DUST: u32 = 1 << 8;
 const CF_CONNECTS_ALL: u32 = 1 << 9;
 const CF_DOT: u32 = 1 << 10;
+const CF_STURDY_FACE: u32 = 1 << 26;
 
 #[inline(always)]
 const fn dir_to_code(d: Dir) -> u32 {
@@ -5097,23 +5120,85 @@ impl DirectFlat16Program {
         self.eval_dag_steady_from(&self.init_out, &self.init_state, in_vals, out_val, state_val);
     }
 
+    /// 16-lane SIMD steady-state DAG evaluator (x86_64 SSE2 + WASM simd128!) for equal-delay truth-table verification!
+    #[inline(always)]
+    pub fn eval_dag_steady_x16(
+        &self,
+        base_out: &[u8; 16],
+        base_state: &[u8; 16],
+        in_vals: &[[u8; 16]; 8],
+        out_val: &mut [[u8; 16]; 16],
+        state_val: &mut [[u8; 16]; 16],
+    ) {
+        for i in 0..self.n {
+            out_val[i] = [base_out[i]; 16];
+            state_val[i] = [base_state[i]; 16];
+        }
+        for ii in 0..self.input_count {
+            let ni = (self.input_nodes[ii] as usize) & 15;
+            let raw = in_vals[ii];
+            out_val[ni] = match self.kind[ni] {
+                BK_LEVER => simd16::select_gt0(raw, 15, 0),
+                BK_CONTAINER => simd16::min_u8_splat(raw, self.delay[ni]),
+                BK_COMPARATOR => simd16::min_u8_splat(raw, 15),
+                _ => simd16::select_gt0(raw, 15, 0),
+            };
+        }
+        let in_mask = self.input_node_mask;
+        let mut k = 0usize;
+        while k < self.n {
+            let i = (self.topo_order[k] as usize) & 15;
+            if (in_mask & (1u16 << i)) == 0 {
+                match self.kind[i] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16(out_val, self.rear_start[i], self.rear_len[i]);
+                        out_val[i] = simd16::select_gt0(rear, 15, 0);
+                    }
+                    BK_COMPARATOR => {
+                        out_val[i] = self.compute_comparator_desired_x16(out_val, i);
+                    }
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16(out_val, self.rear_start[i], self.rear_len[i]);
+                        out_val[i] = simd16::select_gt0(rear, 0, 15);
+                    }
+                    BK_LAMP => {
+                        let rear = self.eval_span_x16(out_val, self.rear_start[i], self.rear_len[i]);
+                        state_val[i] = simd16::to_bool_u8(rear);
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+    }
+
     #[inline(always)]
     fn eval_span_x16(&self, out_val: &[[u8; 16]; 16], start: u8, len: u8) -> [u8; 16] {
+        if len == 0 {
+            return [0u8; 16];
+        }
         let s = start as usize;
+        if len == 1 {
+            let (src, atten) = self.edges[s & 63];
+            let src_arr = out_val[(src as usize) & 15];
+            return if atten == 0 {
+                src_arr
+            } else {
+                simd16::sub_u8_splat(src_arr, atten)
+            };
+        }
         let e = s + (len as usize);
-        let mut best = [0u8; 16];
-        let mut k = s;
+        let (src0, atten0) = self.edges[s & 63];
+        let mut best = if atten0 == 0 {
+            out_val[(src0 as usize) & 15]
+        } else {
+            simd16::sub_u8_splat(out_val[(src0 as usize) & 15], atten0)
+        };
+        let mut k = s + 1;
         while k < e {
             let (src, atten) = self.edges[k & 63];
-            let src_arr = &out_val[(src as usize) & 15];
-            let mut lane = 0usize;
-            while lane < 16 {
-                let v = src_arr[lane].saturating_sub(atten);
-                if v > best[lane] {
-                    best[lane] = v;
-                }
-                lane += 1;
-            }
+            let src_arr = out_val[(src as usize) & 15];
+            best = simd16::max_sub_u8(best, src_arr, atten);
             k += 1;
         }
         best
@@ -5125,48 +5210,30 @@ impl DirectFlat16Program {
         let ov_len = self.ov15_len[i];
         if ov_len > 0 {
             let ov = self.eval_span_x16(out_val, self.ov15_start[i], ov_len);
-            let mut lane = 0usize;
-            while lane < 16 {
-                if ov[lane] == 15 {
-                    rear[lane] = 15;
-                }
-                lane += 1;
-            }
+            rear = simd16::override_15(rear, ov);
         }
         let side = self.eval_span_x16(out_val, self.side_start[i], self.side_len[i]);
-        let mut out = [0u8; 16];
         if (self.flags[i] & 2) != 0 {
-            let mut lane = 0usize;
-            while lane < 16 {
-                out[lane] = rear[lane].saturating_sub(side[lane]);
-                lane += 1;
-            }
+            simd16::sub_u8(rear, side)
         } else {
-            let mut lane = 0usize;
-            while lane < 16 {
-                out[lane] = if rear[lane] >= side[lane] { rear[lane] } else { 0 };
-                lane += 1;
-            }
+            simd16::cmp_ge_select(rear, side)
         }
-        out
     }
 
     #[inline(always)]
-    fn read_output_x16(&self, out_val: &[[u8; 16]; 16], state_val: &[[u8; 16]; 16], out_idx: usize) -> [u8; 16] {
-        let mut res = [0u8; 16];
+    pub fn read_output_x16(&self, out_val: &[[u8; 16]; 16], state_val: &[[u8; 16]; 16], out_idx: usize) -> [u8; 16] {
         match self.output_readers[out_idx & 7] {
             FlatOutReader::NodeOut(nid, is_analog) => {
-                let raw = &out_val[(nid as usize) & 15];
+                let raw = out_val[(nid as usize) & 15];
                 if is_analog {
-                    res = *raw;
+                    raw
                 } else {
-                    for l in 0..16 {
-                        res[l] = u8::from(raw[l] > 0);
-                    }
+                    simd16::to_bool_u8(raw)
                 }
             }
             FlatOutReader::NodeLit(nid, is_analog) => {
-                let st = &state_val[(nid as usize) & 15];
+                let st = state_val[(nid as usize) & 15];
+                let mut res = [0u8; 16];
                 if is_analog {
                     for l in 0..16 {
                         res[l] = if (st[l] & 1) != 0 { 15 } else { 0 };
@@ -5176,20 +5243,18 @@ impl DirectFlat16Program {
                         res[l] = st[l] & 1;
                     }
                 }
+                res
             }
             FlatOutReader::EdgeSpan(start, len, is_analog) => {
                 let raw = self.eval_span_x16(out_val, start as u8, len);
                 if is_analog {
-                    res = raw;
+                    raw
                 } else {
-                    for l in 0..16 {
-                        res[l] = u8::from(raw[l] > 0);
-                    }
+                    simd16::to_bool_u8(raw)
                 }
             }
-            FlatOutReader::None => {}
+            FlatOutReader::None => [0u8; 16],
         }
-        res
     }
 
     /// 16-lane SIMD-friendly bit-exact multi-timestamp timed DAG evaluator for truth-table verification!
@@ -5228,7 +5293,7 @@ impl DirectFlat16Program {
             match self.kind[v] {
                 BK_REPEATER => {
                     let d = self.delay[v] as u32;
-                    if d == 0 || d > 8 {
+                    if d == 0 || d > 8 || (d & 1) != 0 {
                         timed_ok = false;
                         break;
                     }
@@ -5338,7 +5403,9 @@ impl DirectFlat16Program {
         }
 
         let mut pending = [0u16; 16];
-        let mut due = [[0u16; 16]; 16]; // 16-tick ring buffer (max component delay is 8 GT < 16!)
+        // All timed-DAG delays are even (2, 4, 6, 8 GT) and inputs change at t=0,
+        // so an 8-slot even-tick ring indexed by `(t >> 1) & 7` covers 16 GT at half the stack cost!
+        let mut due = [[0u16; 16]; 8];
         let mut dirty_lanes = [0u16; 16];
 
         // Apply inputs at t = 0
@@ -5371,12 +5438,12 @@ impl DirectFlat16Program {
             }
         }
 
-        // Helper closure: propagate dirty lanes at tick `t` (branchless 16-lane SIMD auto-vectorizable!)
+        // Helper closure: propagate dirty lanes at even tick `t` (SIMD 16-lane bitmasks!)
         let propagate_at = |t: usize,
                             out_val: &[[u8; 16]; 16],
                             state_val: &mut [[u8; 16]; 16],
                             pending: &mut [u16; 16],
-                            due: &mut [[u16; 16]; 16],
+                            due: &mut [[u16; 16]; 8],
                             dirty_lanes: &mut [u16; 16]| {
             for idx in 0..self.n {
                 let w = (self.timed_order[idx] as usize) & 15;
@@ -5390,15 +5457,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= (((rear[l] > 0) != (cur[l] > 0)) as u16) << l;
-                            }
+                            let diff = simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[w]);
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + self.delay[w] as usize) & 15][w] |= need;
+                                due[((t + self.delay[w] as usize) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5406,15 +5469,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let des = self.compute_comparator_desired_x16(out_val, w);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= ((des[l] != cur[l]) as u16) << l;
-                            }
+                            let diff = simd16::ne_mask(des, out_val[w]);
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + 2) & 15][w] |= need;
+                                due[((t + 2) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5422,15 +5481,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= (((rear[l] > 0) == (cur[l] > 0)) as u16) << l;
-                            }
+                            let diff = !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[w]));
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + 2) & 15][w] |= need;
+                                due[((t + 2) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5450,7 +5505,7 @@ impl DirectFlat16Program {
                         }
                         if need_off != 0 {
                             pending[w] |= need_off;
-                            due[(t + 4) & 15][w] |= need_off;
+                            due[((t + 4) >> 1) & 7][w] |= need_off;
                         }
                     }
                     _ => {}
@@ -5463,18 +5518,14 @@ impl DirectFlat16Program {
         let mut cur_match_mask: u16 = lane_mask;
         for oi in 0..self.output_count {
             let act = self.read_output_x16(&out_val, &state_val, oi);
-            let exp = &exp_vals[oi];
-            let mut neq = 0u16;
-            for l in 0..16 {
-                neq |= ((act[l] != exp[l]) as u16) << l;
-            }
-            cur_match_mask &= !neq;
+            cur_match_mask &= !simd16::ne_mask(act, exp_vals[oi]);
         }
         let mut last_mismatch = [255u8; 16];
-        for l in 0..16 {
-            if ((lane_mask & !cur_match_mask) >> l) & 1 != 0 {
-                last_mismatch[l] = 0;
-            }
+        let mut mm0 = lane_mask & !cur_match_mask;
+        while mm0 != 0 {
+            let l = mm0.trailing_zeros() as usize;
+            mm0 &= mm0 - 1;
+            last_mismatch[l] = 0;
         }
 
         let mut tmask = self.active_times_mask;
@@ -5484,15 +5535,15 @@ impl DirectFlat16Program {
             if (t as u64) > settle_ticks {
                 break;
             }
-            let slot = t & 15;
+            let slot = (t >> 1) & 7;
             // Any lane still mismatching before tick `t` was also mismatching at `t - 1`!
-            let mm = lane_mask & !cur_match_mask;
+            let mut mm = lane_mask & !cur_match_mask;
             if mm != 0 {
                 let prev_t = (t - 1) as u8;
-                for l in 0..16 {
-                    if ((mm >> l) & 1) != 0 {
-                        last_mismatch[l] = prev_t;
-                    }
+                while mm != 0 {
+                    let l = mm.trailing_zeros() as usize;
+                    mm &= mm - 1;
+                    last_mismatch[l] = prev_t;
                 }
             }
 
@@ -5515,38 +5566,70 @@ impl DirectFlat16Program {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { if rear[l] > 0 { 15 } else { 0 } } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            let nv = simd16::select_gt0(rear, 15, 0);
+                            ch_m = simd16::ne_mask(nv, *cur);
+                            *cur = nv;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = if rear[l] > 0 { 15 } else { 0 };
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_COMPARATOR => {
                         let des = self.compute_comparator_desired_x16(&out_val, v);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { des[l] } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            ch_m = simd16::ne_mask(des, *cur);
+                            *cur = des;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = des[l];
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { if rear[l] > 0 { 0 } else { 15 } } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            let nv = simd16::select_gt0(rear, 0, 15);
+                            ch_m = simd16::ne_mask(nv, *cur);
+                            *cur = nv;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = if rear[l] > 0 { 0 } else { 15 };
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let st = &mut state_val[v];
-                        for l in 0..16 {
-                            if ((dm >> l) & 1) != 0 && (st[l] & 1) != 0 && rear[l] == 0 {
+                        let mut m = dm;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if (st[l] & 1) != 0 && rear[l] == 0 {
                                 st[l] = 0;
                             }
                         }
@@ -5567,20 +5650,15 @@ impl DirectFlat16Program {
                 cur_match_mask = lane_mask;
                 for oi in 0..self.output_count {
                     let act = self.read_output_x16(&out_val, &state_val, oi);
-                    let exp = &exp_vals[oi];
-                    let mut neq = 0u16;
-                    for l in 0..16 {
-                        neq |= ((act[l] != exp[l]) as u16) << l;
-                    }
-                    cur_match_mask &= !neq;
+                    cur_match_mask &= !simd16::ne_mask(act, exp_vals[oi]);
                 }
-                let mm2 = lane_mask & !cur_match_mask;
+                let mut mm2 = lane_mask & !cur_match_mask;
                 if mm2 != 0 {
                     let cur_t = t as u8;
-                    for l in 0..16 {
-                        if ((mm2 >> l) & 1) != 0 {
-                            last_mismatch[l] = cur_t;
-                        }
+                    while mm2 != 0 {
+                        let l = mm2.trailing_zeros() as usize;
+                        mm2 &= mm2 - 1;
+                        last_mismatch[l] = cur_t;
                     }
                 }
             }
@@ -5622,7 +5700,7 @@ impl DirectFlat16Program {
         }
 
         let mut pending = [0u16; 16];
-        let mut due = [[0u16; 16]; 16];
+        let mut due = [[0u16; 16]; 8];
         let mut dirty_lanes = [0u16; 16];
 
         for ii in 0..self.input_count {
@@ -5658,7 +5736,7 @@ impl DirectFlat16Program {
                             out_val: &[[u8; 16]; 16],
                             state_val: &mut [[u8; 16]; 16],
                             pending: &mut [u16; 16],
-                            due: &mut [[u16; 16]; 16],
+                            due: &mut [[u16; 16]; 8],
                             dirty_lanes: &mut [u16; 16]| {
             for idx in 0..self.n {
                 let w = (self.timed_order[idx] as usize) & 15;
@@ -5672,15 +5750,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= (((rear[l] > 0) != (cur[l] > 0)) as u16) << l;
-                            }
+                            let diff = simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[w]);
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + self.delay[w] as usize) & 15][w] |= need;
+                                due[((t + self.delay[w] as usize) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5688,15 +5762,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let des = self.compute_comparator_desired_x16(out_val, w);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= ((des[l] != cur[l]) as u16) << l;
-                            }
+                            let diff = simd16::ne_mask(des, out_val[w]);
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + 2) & 15][w] |= need;
+                                due[((t + 2) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5704,15 +5774,11 @@ impl DirectFlat16Program {
                         let mask = dm & !pending[w];
                         if mask != 0 {
                             let rear = self.eval_span_x16(out_val, self.rear_start[w], self.rear_len[w]);
-                            let cur = &out_val[w];
-                            let mut diff = 0u16;
-                            for l in 0..16 {
-                                diff |= (((rear[l] > 0) == (cur[l] > 0)) as u16) << l;
-                            }
+                            let diff = !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[w]));
                             let need = diff & mask;
                             if need != 0 {
                                 pending[w] |= need;
-                                due[(t + 2) & 15][w] |= need;
+                                due[((t + 2) >> 1) & 7][w] |= need;
                             }
                         }
                     }
@@ -5732,7 +5798,7 @@ impl DirectFlat16Program {
                         }
                         if need_off != 0 {
                             pending[w] |= need_off;
-                            due[(t + 4) & 15][w] |= need_off;
+                            due[((t + 4) >> 1) & 7][w] |= need_off;
                         }
                     }
                     _ => {}
@@ -5749,9 +5815,11 @@ impl DirectFlat16Program {
                 let v = self.read_output_x16(&out_val, &state_val, oi);
                 let pv = &mut prev_v[oi];
                 let ch = &mut changes[oi];
-                for l in 0..16 {
-                    let d = (v[l] != pv[l]) as u8;
-                    ch[l] = ch[l].saturating_add(d);
+                let mut diff = simd16::ne_mask(v, *pv) & lane_mask;
+                while diff != 0 {
+                    let l = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    ch[l] = ch[l].saturating_add(1);
                     pv[l] = v[l];
                 }
             }
@@ -5764,7 +5832,7 @@ impl DirectFlat16Program {
             if (t as u64) > settle_ticks {
                 break;
             }
-            let slot = t & 15;
+            let slot = (t >> 1) & 7;
             let tbit = 1u64 << t;
             let mut any_fired = false;
             for idx in 0..self.n {
@@ -5784,38 +5852,70 @@ impl DirectFlat16Program {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { if rear[l] > 0 { 15 } else { 0 } } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            let nv = simd16::select_gt0(rear, 15, 0);
+                            ch_m = simd16::ne_mask(nv, *cur);
+                            *cur = nv;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = if rear[l] > 0 { 15 } else { 0 };
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_COMPARATOR => {
                         let des = self.compute_comparator_desired_x16(&out_val, v);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { des[l] } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            ch_m = simd16::ne_mask(des, *cur);
+                            *cur = des;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = des[l];
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let cur = &mut out_val[v];
-                        for l in 0..16 {
-                            let act = ((dm >> l) & 1) != 0;
-                            let nv = if act { if rear[l] > 0 { 0 } else { 15 } } else { cur[l] };
-                            ch_m |= ((nv != cur[l]) as u16) << l;
-                            cur[l] = nv;
+                        if dm == lane_mask && lanes == 16 {
+                            let nv = simd16::select_gt0(rear, 0, 15);
+                            ch_m = simd16::ne_mask(nv, *cur);
+                            *cur = nv;
+                        } else {
+                            let mut m = dm;
+                            while m != 0 {
+                                let l = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let nv = if rear[l] > 0 { 0 } else { 15 };
+                                if nv != cur[l] {
+                                    cur[l] = nv;
+                                    ch_m |= 1u16 << l;
+                                }
+                            }
                         }
                     }
                     BK_LAMP => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
                         let st = &mut state_val[v];
-                        for l in 0..16 {
-                            if ((dm >> l) & 1) != 0 && (st[l] & 1) != 0 && rear[l] == 0 {
+                        let mut m = dm;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if (st[l] & 1) != 0 && rear[l] == 0 {
                                 st[l] = 0;
                             }
                         }
@@ -5840,9 +5940,11 @@ impl DirectFlat16Program {
                     let v = self.read_output_x16(&out_val, &state_val, oi);
                     let pv = &mut prev_v[oi];
                     let ch = &mut changes[oi];
-                    for l in 0..16 {
-                        let d = (v[l] != pv[l]) as u8;
-                        ch[l] = ch[l].saturating_add(d);
+                    let mut diff = simd16::ne_mask(v, *pv) & lane_mask;
+                    while diff != 0 {
+                        let l = diff.trailing_zeros() as usize;
+                        diff &= diff - 1;
+                        ch[l] = ch[l].saturating_add(1);
                         pv[l] = v[l];
                     }
                 }
@@ -6451,9 +6553,339 @@ fn flat16_push_component_edges(
     true
 }
 
+/// Pure-std 16-lane u8 SIMD kernels (x86_64 SSE2 + WASM simd128 + portable scalar fallback).
+mod simd16 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    use core::arch::x86_64::*;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    pub fn sub_u8_splat(a: [u8; 16], s: u8) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let vs = _mm_set1_epi8(s as i8);
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_subs_epu8(va, vs));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, u8x16_sub_sat(va, u8x16_splat(s))) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = a[l].saturating_sub(s);
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn max_sub_u8(best: [u8; 16], a: [u8; 16], s: u8) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let vb = _mm_loadu_si128(best.as_ptr() as *const __m128i);
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let vsub = if s == 0 { va } else { _mm_subs_epu8(va, _mm_set1_epi8(s as i8)) };
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_max_epu8(vb, vsub));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let vb = unsafe { v128_load(best.as_ptr() as *const v128) };
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let vsub = if s == 0 { va } else { u8x16_sub_sat(va, u8x16_splat(s)) };
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, u8x16_max(vb, vsub)) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = best;
+            for l in 0..16 {
+                let v = a[l].saturating_sub(s);
+                if v > out[l] {
+                    out[l] = v;
+                }
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn sub_u8(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_subs_epu8(va, vb));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let vb = unsafe { v128_load(b.as_ptr() as *const v128) };
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, u8x16_sub_sat(va, vb)) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = a[l].saturating_sub(b[l]);
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn cmp_ge_select(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+            let ge = _mm_cmpeq_epi8(_mm_max_epu8(va, vb), va);
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_and_si128(ge, va));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let vb = unsafe { v128_load(b.as_ptr() as *const v128) };
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, v128_and(u8x16_ge(va, vb), va)) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = if a[l] >= b[l] { a[l] } else { 0 };
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn override_15(rear: [u8; 16], ov: [u8; 16]) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let vr = _mm_loadu_si128(rear.as_ptr() as *const __m128i);
+            let vo = _mm_loadu_si128(ov.as_ptr() as *const __m128i);
+            let v15 = _mm_set1_epi8(15);
+            let res = _mm_or_si128(vr, _mm_and_si128(_mm_cmpeq_epi8(vo, v15), v15));
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, res);
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let vr = unsafe { v128_load(rear.as_ptr() as *const v128) };
+            let vo = unsafe { v128_load(ov.as_ptr() as *const v128) };
+            let v15 = u8x16_splat(15);
+            let res = v128_or(vr, v128_and(u8x16_eq(vo, v15), v15));
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, res) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = rear;
+            for l in 0..16 {
+                if ov[l] == 15 {
+                    out[l] = 15;
+                }
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn ne_mask(a: [u8; 16], b: [u8; 16]) -> u16 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+            return (!(_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) as u16)) & 0xFFFF;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let vb = unsafe { v128_load(b.as_ptr() as *const v128) };
+            return u8x16_bitmask(u8x16_ne(va, vb));
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut m = 0u16;
+            for l in 0..16 {
+                m |= ((a[l] != b[l]) as u16) << l;
+            }
+            m
+        }
+    }
+
+    #[inline(always)]
+    pub fn gt_zero_mask(a: [u8; 16]) -> u16 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            return (!(_mm_movemask_epi8(_mm_cmpeq_epi8(va, _mm_setzero_si128())) as u16)) & 0xFFFF;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            return u8x16_bitmask(u8x16_ne(va, u8x16_splat(0)));
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut m = 0u16;
+            for l in 0..16 {
+                m |= ((a[l] > 0) as u16) << l;
+            }
+            m
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_bool_u8(a: [u8; 16]) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let eq0 = _mm_cmpeq_epi8(va, _mm_setzero_si128());
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_andnot_si128(eq0, _mm_set1_epi8(1)));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let mut out = [0u8; 16];
+            unsafe {
+                v128_store(
+                    out.as_mut_ptr() as *mut v128,
+                    v128_and(u8x16_ne(va, u8x16_splat(0)), u8x16_splat(1)),
+                )
+            };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = u8::from(a[l] > 0);
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn select_gt0(a: [u8; 16], t_val: u8, f_val: u8) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let eq0 = _mm_cmpeq_epi8(va, _mm_setzero_si128());
+            let vt = _mm_set1_epi8(t_val as i8);
+            let vf = _mm_set1_epi8(f_val as i8);
+            let res = _mm_or_si128(_mm_andnot_si128(eq0, vt), _mm_and_si128(eq0, vf));
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, res);
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let m = u8x16_ne(va, u8x16_splat(0));
+            let mut out = [0u8; 16];
+            unsafe {
+                v128_store(
+                    out.as_mut_ptr() as *mut v128,
+                    v128_bitselect(u8x16_splat(t_val), u8x16_splat(f_val), m),
+                )
+            };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = if a[l] > 0 { t_val } else { f_val };
+            }
+            out
+        }
+    }
+
+    #[inline(always)]
+    pub fn min_u8_splat(a: [u8; 16], cap: u8) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_min_epu8(va, _mm_set1_epi8(cap as i8)));
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = unsafe { v128_load(a.as_ptr() as *const v128) };
+            let mut out = [0u8; 16];
+            unsafe { v128_store(out.as_mut_ptr() as *mut v128, u8x16_min(va, u8x16_splat(cap))) };
+            return out;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for l in 0..16 {
+                out[l] = a[l].min(cap);
+            }
+            out
+        }
+    }
+}
+
 struct Flat16CompileScratch {
     grid: [u32; 1024],
     touched: Vec<u16>,
+    raw_entries: Vec<(i32, i32, i32, u32)>,
 }
 
 impl Default for Flat16CompileScratch {
@@ -6461,6 +6893,7 @@ impl Default for Flat16CompileScratch {
         Self {
             grid: [0u32; 1024],
             touched: Vec::with_capacity(128),
+            raw_entries: Vec::with_capacity(128),
         }
     }
 }
@@ -6474,12 +6907,20 @@ impl<'a> Drop for Flat16GridGuard<'a> {
             self.0.grid[idx as usize] = 0;
         }
         self.0.touched.clear();
+        self.0.raw_entries.clear();
     }
 }
 
 thread_local! {
     static FLAT16_COMPILE_SCRATCH: std::cell::RefCell<Flat16CompileScratch> =
         std::cell::RefCell::new(Flat16CompileScratch::default());
+}
+
+/// Result of fused `DirectFlat16` compilation + optional flat-grid DRC check.
+pub enum Flat16DrcCompile {
+    DrcInvalid,
+    Unsupported,
+    Ok(DirectFlat16Program),
 }
 
 /// Ultra-compact zero-allocation compiler for small/medium static analog & digital circuits
@@ -6494,10 +6935,23 @@ pub fn compile_direct_flat16(circuit: &Circuit, version: MinecraftVersion) -> Op
 /// Same as `compile_direct_flat16`, but defers timed-DAG construction until `ensure_dag_timed()` is called,
 /// so broken hill-climbing candidates rejected in 15 ns by `eval_dag_steady` skip timed-DAG compilation completely!
 pub fn compile_direct_flat16_lazy(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat16Program> {
+    match compile_direct_flat16_lazy_with_drc(circuit, version, false) {
+        Flat16DrcCompile::Ok(prog) => Some(prog),
+        _ => None,
+    }
+}
+
+/// Single-pass `DirectFlat16` compiler with OPTIONAL fused flat-grid DRC check (`check_drc == true`),
+/// eliminating the separate `run_drc_fast` BTreeMap traversal on `xor_verify` and `analog_verify`!
+pub fn compile_direct_flat16_lazy_with_drc(
+    circuit: &Circuit,
+    version: MinecraftVersion,
+    check_drc: bool,
+) -> Flat16DrcCompile {
     FLAT16_COMPILE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         let guard = Flat16GridGuard(&mut sc);
-        compile_direct_flat16_with_scratch(circuit, version, guard.0)
+        compile_direct_flat16_with_scratch(circuit, version, guard.0, check_drc)
     })
 }
 
@@ -6505,23 +6959,24 @@ fn compile_direct_flat16_with_scratch(
     circuit: &Circuit,
     version: MinecraftVersion,
     scratch: &mut Flat16CompileScratch,
-) -> Option<DirectFlat16Program> {
+    check_drc: bool,
+) -> Flat16DrcCompile {
     if !circuit.entities.is_empty()
         || !circuit.inventories.is_empty()
         || circuit.blocks.is_empty()
         || circuit.inputs.len() > 8
         || circuit.outputs.len() > 8
     {
-        return None;
+        return Flat16DrcCompile::Unsupported;
     }
     for inp in &circuit.inputs {
         if inp.kind == PortKind::BlockState {
-            return None;
+            return Flat16DrcCompile::Unsupported;
         }
     }
     for out in &circuit.outputs {
         if out.kind == PortKind::BlockState {
-            return None;
+            return Flat16DrcCompile::Unsupported;
         }
     }
 
@@ -6532,99 +6987,6 @@ fn compile_direct_flat16_with_scratch(
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
     let mut max_z = i32::MIN;
-    let mut est_nodes = 0usize;
-    let mut est_dust = 0usize;
-
-    for (&p, blk) in &circuit.blocks {
-        match blk {
-            Block::Air => continue,
-            Block::Solid { .. }
-            | Block::Glass
-            | Block::TopSlab
-            | Block::Glowstone
-            | Block::Obsidian
-            | Block::GlazedTerracotta
-            | Block::Slime
-            | Block::Honey
-            | Block::Target { power: 0 } => {}
-            Block::Dust { .. } => {
-                est_dust += 1;
-                if est_dust > 32 {
-                    return None;
-                }
-            }
-            Block::Container { kind: ContainerKind::Chest, .. } => return None,
-            Block::Lever { .. }
-            | Block::Button { .. }
-            | Block::RedstoneBlock
-            | Block::Container { .. }
-            | Block::Repeater { .. }
-            | Block::Comparator { .. }
-            | Block::Torch { .. }
-            | Block::Observer { .. }
-            | Block::Lamp { .. }
-            | Block::CopperBulb { .. } => {
-                est_nodes += 1;
-                if est_nodes > 16 {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        min_z = min_z.min(p.z);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-        max_z = max_z.max(p.z);
-    }
-    if est_nodes == 0 {
-        return None;
-    }
-    for p in &circuit.inputs {
-        min_x = min_x.min(p.pos.x);
-        min_y = min_y.min(p.pos.y);
-        min_z = min_z.min(p.pos.z);
-        max_x = max_x.max(p.pos.x);
-        max_y = max_y.max(p.pos.y);
-        max_z = max_z.max(p.pos.z);
-    }
-    for p in &circuit.outputs {
-        min_x = min_x.min(p.pos.x);
-        min_y = min_y.min(p.pos.y);
-        min_z = min_z.min(p.pos.z);
-        max_x = max_x.max(p.pos.x);
-        max_y = max_y.max(p.pos.y);
-        max_z = max_z.max(p.pos.z);
-    }
-
-    min_x -= 1;
-    min_y -= 1;
-    min_z -= 1;
-    max_x += 1;
-    max_y += 1;
-    max_z += 1;
-
-    let sx = (max_x - min_x + 1) as usize;
-    let sy = (max_y - min_y + 1) as usize;
-    let sz = (max_z - min_z + 1) as usize;
-    let stride_y = sx.checked_mul(sz)?;
-    let vol = stride_y.checked_mul(sy)?;
-    if vol > 1024 {
-        return None;
-    }
-
-    let grid: &mut [u32] = &mut scratch.grid[..vol];
-    let touched = &mut scratch.touched;
-
-    let deltas: [isize; 6] = [
-        -(sx as isize),
-        1,
-        sx as isize,
-        -1,
-        stride_y as isize,
-        -(stride_y as isize),
-    ];
 
     let mut prog = DirectFlat16Program {
         n: 0,
@@ -6669,22 +7031,27 @@ fn compile_direct_flat16_with_scratch(
         max_dag_delay: 0,
     };
 
-    let mut node_grid_idx = [0usize; 16];
-    let mut dust_grid_idx = [0usize; 32];
     let mut n_nodes = 0usize;
     let mut n_dust = 0usize;
     let mut has_button_or_bulb = false;
+    let mut drc_err = false;
+    let raw_entries = &mut scratch.raw_entries;
+    raw_entries.clear();
 
+    // Single pass over `circuit.blocks` (eliminates the second BTreeMap traversal!)
     for (&p, blk) in &circuit.blocks {
-        let idx = ((p.y - min_y) as usize) * stride_y
-            + ((p.z - min_z) as usize) * sx
-            + ((p.x - min_x) as usize);
-
+        if matches!(blk, Block::Air) {
+            continue;
+        }
+        if check_drc && blk.check_version_support(rules).is_err() {
+            drc_err = true;
+        }
         let mut flags = 0u32;
         if blk.is_conductor_in(rules) { flags |= CF_COND; }
         if blk.cuts_dust_in(rules) { flags |= CF_CUTS; }
         if blk.has_sturdy_top_in(rules) { flags |= CF_STURDY; }
         if blk.allows_downward_dust_in(rules) { flags |= CF_DOWN_DUST; }
+        if check_drc && blk.has_sturdy_face() { flags |= CF_STURDY_FACE; }
 
         let cell = match blk {
             Block::Air => continue,
@@ -6698,34 +7065,41 @@ fn compile_direct_flat16_with_scratch(
             | Block::Honey => CT_STATIC | flags | (0xFF << 18),
             Block::Target { power: 0 } => CT_STATIC | flags | CF_CONNECTS_ALL | (0xFF << 18),
             Block::Dust { dot, .. } => {
+                if n_dust >= 32 {
+                    return Flat16DrcCompile::Unsupported;
+                }
                 let did = n_dust;
                 n_dust += 1;
-                dust_grid_idx[did] = idx;
                 let dot_f = if *dot && rules.dust_dot_toggle { CF_DOT } else { 0 };
                 CT_DUST | flags | CF_CONNECTS_ALL | dot_f | ((did as u32) << 18)
             }
+            Block::Container { kind: ContainerKind::Chest, .. } => return Flat16DrcCompile::Unsupported,
             Block::Lever { attached, powered } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_LEVER;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 CT_LEVER | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::Button { attached, wood, powered } => {
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
                 has_button_or_bulb = true;
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_BUTTON;
                 prog.delay[nid] = if *wood { 30 } else { 20 };
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 CT_BUTTON | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::RedstoneBlock => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_REDSTONE_BLOCK;
                 prog.init_out[nid] = 15;
                 CT_RBLOCK | flags | CF_CONNECTS_ALL | ((nid as u32) << 18)
             }
             Block::Container { kind, signal, items } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_CONTAINER;
                 prog.delay[nid] = kind.max_signal();
                 prog.init_out[nid] = if *items != 0 {
@@ -6736,7 +7110,11 @@ fn compile_direct_flat16_with_scratch(
                 CT_CONTAINER | flags | ((nid as u32) << 18)
             }
             Block::Repeater { facing, delay, powered, locked } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if check_drc && (!facing.is_horizontal() || *delay < 1 || *delay > 4) {
+                    drc_err = true;
+                }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_REPEATER;
                 prog.delay[nid] = (*delay).clamp(1, 4) * 2;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
@@ -6745,7 +7123,11 @@ fn compile_direct_flat16_with_scratch(
                 CT_REPEATER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Comparator { facing, mode, output } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if check_drc && !facing.is_horizontal() {
+                    drc_err = true;
+                }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_COMPARATOR;
                 prog.flags[nid] = if matches!(mode, ComparatorMode::Subtract) { 2 } else { 0 };
                 prog.init_out[nid] = *output;
@@ -6753,7 +7135,11 @@ fn compile_direct_flat16_with_scratch(
                 CT_COMPARATOR | flags | CF_CONNECTS_ALL | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Torch { attached, lit } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                if check_drc && *attached == Dir::Up {
+                    drc_err = true;
+                }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_TORCH;
                 prog.init_out[nid] = if *lit { 15 } else { 0 };
                 prog.reactive_mask |= 1u16 << nid;
@@ -6761,7 +7147,8 @@ fn compile_direct_flat16_with_scratch(
                 CT_TORCH | flags | CF_CONNECTS_ALL | (dir_to_code(*attached) << 11) | ((nid as u32) << 18)
             }
             Block::Observer { facing, powered } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_OBSERVER;
                 prog.init_out[nid] = if *powered { 15 } else { 0 };
                 prog.reactive_mask |= 1u16 << nid;
@@ -6771,25 +7158,132 @@ fn compile_direct_flat16_with_scratch(
                 CT_OBSERVER | flags | (dir_to_code(*facing) << 11) | ((nid as u32) << 18)
             }
             Block::Lamp { lit } => {
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_LAMP;
                 prog.init_state[nid] = *lit as u8;
                 prog.reactive_mask |= 1u16 << nid;
                 CT_LAMP | flags | ((nid as u32) << 18)
             }
             Block::CopperBulb { lit, powered } => {
+                if n_nodes >= 16 { return Flat16DrcCompile::Unsupported; }
                 has_button_or_bulb = true;
-                let nid = n_nodes; n_nodes += 1; node_grid_idx[nid] = idx;
+                let nid = n_nodes; n_nodes += 1;
                 prog.kind[nid] = BK_COPPER_BULB;
                 prog.init_out[nid] = if *lit { 15 } else { 0 };
                 prog.init_state[nid] = (*lit as u8) | ((*powered as u8) << 1);
                 prog.reactive_mask |= 1u16 << nid;
                 CT_BULB | flags | ((nid as u32) << 18)
             }
-            _ => return None,
+            _ => return Flat16DrcCompile::Unsupported,
         };
+        raw_entries.push((p.x, p.y, p.z, cell));
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        min_z = min_z.min(p.z);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+        max_z = max_z.max(p.z);
+    }
+    if check_drc && drc_err {
+        return Flat16DrcCompile::DrcInvalid;
+    }
+    if n_nodes == 0 {
+        return Flat16DrcCompile::Unsupported;
+    }
+    for p in &circuit.inputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+    for p in &circuit.outputs {
+        min_x = min_x.min(p.pos.x);
+        min_y = min_y.min(p.pos.y);
+        min_z = min_z.min(p.pos.z);
+        max_x = max_x.max(p.pos.x);
+        max_y = max_y.max(p.pos.y);
+        max_z = max_z.max(p.pos.z);
+    }
+
+    min_x -= 1;
+    min_y -= 1;
+    min_z -= 1;
+    max_x += 1;
+    max_y += 1;
+    max_z += 1;
+
+    let sx = (max_x - min_x + 1) as usize;
+    let sy = (max_y - min_y + 1) as usize;
+    let sz = (max_z - min_z + 1) as usize;
+    let Some(stride_y) = sx.checked_mul(sz) else { return Flat16DrcCompile::Unsupported; };
+    let Some(vol) = stride_y.checked_mul(sy) else { return Flat16DrcCompile::Unsupported; };
+    if vol > 1024 {
+        return Flat16DrcCompile::Unsupported;
+    }
+
+    let grid: &mut [u32] = &mut scratch.grid[..vol];
+    let touched = &mut scratch.touched;
+
+    let deltas: [isize; 6] = [
+        -(sx as isize),
+        1,
+        sx as isize,
+        -1,
+        stride_y as isize,
+        -(stride_y as isize),
+    ];
+
+    let mut node_grid_idx = [0usize; 16];
+    let mut dust_grid_idx = [0usize; 32];
+    for &(px, py, pz, cell) in raw_entries.iter() {
+        let idx = ((py - min_y) as usize) * stride_y
+            + ((pz - min_z) as usize) * sx
+            + ((px - min_x) as usize);
         grid[idx] = cell;
         touched.push(idx as u16);
+        let tag = cell_tag(cell);
+        if tag == CT_DUST {
+            dust_grid_idx[cell_id(cell) & 31] = idx;
+        } else if tag >= CT_LEVER {
+            node_grid_idx[cell_id(cell) & 15] = idx;
+        }
+    }
+
+    if check_drc {
+        // O(1) flat-grid support checks matching `run_drc_fast` identically (zero BTreeMap lookups!)
+        for d_i in 0..n_dust {
+            let idx = dust_grid_idx[d_i];
+            if (grid[(idx as isize + deltas[5]) as usize] & CF_STURDY) == 0 {
+                return Flat16DrcCompile::DrcInvalid;
+            }
+        }
+        for nid in 0..n_nodes {
+            let idx = node_grid_idx[nid];
+            let c = grid[idx];
+            match cell_tag(c) {
+                CT_REPEATER | CT_COMPARATOR => {
+                    if (grid[(idx as isize + deltas[5]) as usize] & CF_STURDY) == 0 {
+                        return Flat16DrcCompile::DrcInvalid;
+                    }
+                }
+                CT_TORCH | CT_LEVER | CT_BUTTON => {
+                    let att = cell_dir(c) as usize;
+                    let sup = grid[(idx as isize + deltas[att]) as usize];
+                    let ok = if att == 5 {
+                        (sup & CF_STURDY) != 0
+                    } else {
+                        (sup & CF_STURDY_FACE) != 0
+                    };
+                    if !ok {
+                        return Flat16DrcCompile::DrcInvalid;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     prog.n = n_nodes;
@@ -6955,7 +7449,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, rear_idx, f, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -6989,7 +7483,7 @@ fn compile_direct_flat16_with_scratch(
                 let mut rlen = 0u8;
                 if rtag == CT_CONTAINER || rtag == CT_BULB {
                     if !push_flat16_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(rcell) as u8, 0) {
-                        return None;
+                        return Flat16DrcCompile::Unsupported;
                     }
                 } else if (rcell & CF_COND) != 0 {
                     let behind_idx = (rear_idx as isize + deltas[rear_d]) as usize;
@@ -6997,7 +7491,7 @@ fn compile_direct_flat16_with_scratch(
                     let btag = cell_tag(bcell);
                     if btag == CT_CONTAINER || btag == CT_BULB {
                         if !push_flat16_edge(&mut prog.edges, &mut prog.edge_count, rstart, &mut rlen, cell_id(bcell) as u8, 0) {
-                            return None;
+                            return Flat16DrcCompile::Unsupported;
                         }
                         if rules.comparator_through_solid_override_15 {
                             let ostart = prog.edge_count;
@@ -7006,7 +7500,7 @@ fn compile_direct_flat16_with_scratch(
                                 grid, &reach, &atten, rear_idx, &deltas,
                                 &mut prog.edges, &mut prog.edge_count, ostart, &mut olen,
                             ) {
-                                return None;
+                                return Flat16DrcCompile::Unsupported;
                             }
                             prog.ov15_start[nid] = ostart as u8;
                             prog.ov15_len[nid] = olen;
@@ -7015,13 +7509,13 @@ fn compile_direct_flat16_with_scratch(
                         grid, &reach, &atten, rear_idx, &deltas,
                         &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
                     ) {
-                        return None;
+                        return Flat16DrcCompile::Unsupported;
                     }
                 } else if !flat16_push_diode_rear_edges(
                     grid, &reach, &atten, rear_idx, f, &deltas,
                     &mut prog.edges, &mut prog.edge_count, rstart, &mut rlen,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 prog.rear_start[nid] = rstart as u8;
                 prog.rear_len[nid] = rlen;
@@ -7045,7 +7539,7 @@ fn compile_direct_flat16_with_scratch(
                         _ => true,
                     };
                     if !ok {
-                        return None;
+                        return Flat16DrcCompile::Unsupported;
                     }
                 }
                 prog.side_start[nid] = sstart as u8;
@@ -7070,7 +7564,7 @@ fn compile_direct_flat16_with_scratch(
                     _ => true,
                 };
                 if !ok {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -7082,7 +7576,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 prog.rear_start[nid] = start as u8;
                 prog.rear_len[nid] = len;
@@ -7143,7 +7637,7 @@ fn compile_direct_flat16_with_scratch(
         let c = grid[idx];
         let tag = cell_tag(c);
         if !matches!(tag, CT_LEVER | CT_BUTTON | CT_CONTAINER | CT_COMPARATOR) {
-            return None;
+            return Flat16DrcCompile::Unsupported;
         }
         let nid = cell_id(c) as u8;
         prog.input_nodes[ii] = nid;
@@ -7169,7 +7663,7 @@ fn compile_direct_flat16_with_scratch(
                     cell_id(c), &reach, &atten,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7180,7 +7674,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7191,7 +7685,7 @@ fn compile_direct_flat16_with_scratch(
                     grid, &reach, &atten, idx, &deltas,
                     &mut prog.edges, &mut prog.edge_count, start, &mut len,
                 ) {
-                    return None;
+                    return Flat16DrcCompile::Unsupported;
                 }
                 FlatOutReader::EdgeSpan(start as u16, len, is_analog)
             }
@@ -7341,7 +7835,7 @@ fn compile_direct_flat16_with_scratch(
         }
     }
 
-    Some(prog)
+    Flat16DrcCompile::Ok(prog)
 }
 
 impl CompiledSim {

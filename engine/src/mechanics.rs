@@ -184,6 +184,8 @@ pub fn is_reactive_target_block(b: &Block) -> bool {
                 || id == "crafter"
                 || id == "tnt"
                 || id == "redstone_lamp"
+                || id == "note_block"
+                || id == "big_dripleaf"
         }
         _ => false,
     }
@@ -422,8 +424,8 @@ impl FastCell {
             | Block::FenceGate { .. }
             | Block::Container { .. }
             | Block::Falling { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, flags),
-            Block::NoteBlock { powered, .. } => {
-                Self::pack(FC_NOTEBLOCK, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, 0, flags)
+            Block::NoteBlock { powered, note } => {
+                Self::pack(FC_NOTEBLOCK, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, (*note).min(24), flags)
             }
             Block::Dust { power, dot } => {
                 Self::pack(FC_DUST, 0, *power & 15, if *dot { FC_BIT_B0 } else { 0 }, 0, flags)
@@ -839,6 +841,16 @@ pub struct DustGraph {
     touched_comp_stamp: Vec<u32>,
     touched_comp_list: Vec<u32>,
     touched_stamp_cur: u32,
+    /// Reusable scratch buffers for zero-allocation steady-state `DustGraph::rebuild()`.
+    tmp_fwd_edges: Vec<(u32, u32)>,
+    tmp_undir_edges: Vec<(u32, u32)>,
+    tmp_counts: Vec<u32>,
+    tmp_cursors: Vec<u32>,
+    tmp_undir_offsets: Vec<u32>,
+    tmp_undir_targets: Vec<u32>,
+    tmp_node_comp: Vec<u32>,
+    tmp_stack: Vec<u32>,
+    tmp_em_pairs: Vec<(Pos, u32)>,
 }
 
 #[inline]
@@ -954,16 +966,19 @@ impl DustGraph {
         }
         let had_prev_shapes = !self.prev_dust_shapes.is_empty();
         let mut new_shapes: FastMap<Pos, u8> = fast_map_with_capacity(n);
-        let mut fwd: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
+        self.tmp_fwd_edges.clear();
+        self.tmp_undir_edges.clear();
+        self.tmp_counts.clear();
+        self.tmp_counts.resize(n, 0);
         let mut buf = [Pos::new(0, 0, 0); 12];
         for (dst_idx, &dst) in self.positions.iter().enumerate() {
             let cnt = dust_signal_sources_buf_v(blocks, dst, rules, &mut buf);
             for &src in &buf[..cnt] {
                 if let Some(&src_idx) = self.pos_to_idx.get(&src) {
-                    fwd[src_idx as usize].push(dst_idx as u32);
-                    undir[src_idx as usize].push(dst_idx as u32);
-                    undir[dst_idx].push(src_idx);
+                    self.tmp_fwd_edges.push((src_idx, dst_idx as u32));
+                    self.tmp_counts[src_idx as usize] += 1;
+                    self.tmp_undir_edges.push((src_idx, dst_idx as u32));
+                    self.tmp_undir_edges.push((dst_idx as u32, src_idx));
                 }
             }
             let pmask = dust_pointing_mask_v(blocks, dst, rules);
@@ -1012,34 +1027,68 @@ impl DustGraph {
                 self.ext_dust_indices.push(dst_idx as u32);
             }
         }
+        // Flat CSR build for directed `adj_offsets`/`adj_targets` (zero Vec<Vec> allocs!)
         self.adj_offsets.reserve(n + 1);
+        self.tmp_cursors.clear();
+        self.tmp_cursors.reserve(n);
         let mut offset = 0u32;
-        for edges in &fwd {
+        for &c in &self.tmp_counts {
             self.adj_offsets.push(offset);
-            self.adj_targets.extend_from_slice(edges);
-            offset += edges.len() as u32;
+            self.tmp_cursors.push(offset);
+            offset += c;
         }
         self.adj_offsets.push(offset);
+        self.adj_targets.resize(offset as usize, 0);
+        for &(src_idx, dst_idx) in &self.tmp_fwd_edges {
+            let slot = self.tmp_cursors[src_idx as usize] as usize;
+            self.adj_targets[slot] = dst_idx;
+            self.tmp_cursors[src_idx as usize] = (slot + 1) as u32;
+        }
+
+        // Flat CSR build for undirected edges (weakly-connected components)
+        self.tmp_counts.fill(0);
+        for &(u, _) in &self.tmp_undir_edges {
+            self.tmp_counts[u as usize] += 1;
+        }
+        self.tmp_undir_offsets.clear();
+        self.tmp_undir_offsets.reserve(n + 1);
+        self.tmp_cursors.clear();
+        let mut uoff = 0u32;
+        for &c in &self.tmp_counts {
+            self.tmp_undir_offsets.push(uoff);
+            self.tmp_cursors.push(uoff);
+            uoff += c;
+        }
+        self.tmp_undir_offsets.push(uoff);
+        self.tmp_undir_targets.resize(uoff as usize, 0);
+        for &(u, v) in &self.tmp_undir_edges {
+            let slot = self.tmp_cursors[u as usize] as usize;
+            self.tmp_undir_targets[slot] = v;
+            self.tmp_cursors[u as usize] = (slot + 1) as u32;
+        }
 
         // Partition dust into weakly-connected components so single-emitter toggles only recompute 1 component!
-        let mut node_comp = vec![u32::MAX; n];
-        let mut stack: Vec<u32> = Vec::with_capacity(16);
+        self.tmp_node_comp.clear();
+        self.tmp_node_comp.resize(n, u32::MAX);
+        self.tmp_stack.clear();
         let mut comp_count = 0u32;
         self.comp_dust_offsets.push(0);
         for start in 0..n {
-            if node_comp[start] != u32::MAX {
+            if self.tmp_node_comp[start] != u32::MAX {
                 continue;
             }
             let cid = comp_count;
             comp_count += 1;
-            node_comp[start] = cid;
-            stack.push(start as u32);
-            while let Some(u) = stack.pop() {
+            self.tmp_node_comp[start] = cid;
+            self.tmp_stack.push(start as u32);
+            while let Some(u) = self.tmp_stack.pop() {
                 self.comp_dust_nodes.push(u);
-                for &v in &undir[u as usize] {
-                    if node_comp[v as usize] == u32::MAX {
-                        node_comp[v as usize] = cid;
-                        stack.push(v);
+                let us = self.tmp_undir_offsets[u as usize] as usize;
+                let ue = self.tmp_undir_offsets[u as usize + 1] as usize;
+                for &v in &self.tmp_undir_targets[us..ue] {
+                    if self.tmp_node_comp[v as usize] == u32::MAX {
+                        self.tmp_node_comp[v as usize] = cid;
+                        self.tmp_stack.push(v);
                     }
                 }
             }
@@ -1050,25 +1099,34 @@ impl DustGraph {
             self.touched_comp_stamp.resize(self.num_comps, 0);
         }
 
-        // Group `ext_sources` by component AND build compact `emitter_pos -> [comp_id]` CSR index!
-        let mut comp_ext_buckets: Vec<Vec<(u32, Pos, Dir, bool)>> = vec![Vec::new(); self.num_comps];
-        let mut em_map: FastMap<Pos, Vec<u32>> = fast_map_with_capacity(self.ext_sources.len());
-        for &(d_idx, src_pos, dir_arg, is_direct) in &self.ext_sources {
-            let cid = node_comp[d_idx as usize];
-            comp_ext_buckets[cid as usize].push((d_idx, src_pos, dir_arg, is_direct));
-            let list = em_map.entry(src_pos).or_default();
-            if !list.contains(&cid) {
-                list.push(cid);
-            }
+        // Group `ext_sources` by component AND build compact `emitter_pos -> [comp_id]` CSR index (zero Vec<Vec>!)
+        self.tmp_counts.clear();
+        self.tmp_counts.resize(self.num_comps, 0);
+        self.tmp_em_pairs.clear();
+        self.tmp_em_pairs.reserve(self.ext_sources.len());
+        for &(d_idx, src_pos, _, _) in &self.ext_sources {
+            let cid = self.tmp_node_comp[d_idx as usize];
+            self.tmp_counts[cid as usize] += 1;
+            self.tmp_em_pairs.push((src_pos, cid));
         }
         self.comp_ext_offsets.reserve(self.num_comps + 1);
+        self.tmp_cursors.clear();
+        self.tmp_cursors.reserve(self.num_comps);
         let mut eoff = 0u32;
-        for bucket in comp_ext_buckets {
+        for &c in &self.tmp_counts {
             self.comp_ext_offsets.push(eoff);
-            eoff += bucket.len() as u32;
-            self.comp_ext_sources.extend(bucket);
+            self.tmp_cursors.push(eoff);
+            eoff += c;
         }
         self.comp_ext_offsets.push(eoff);
+        self.comp_ext_sources
+            .resize(eoff as usize, (0, Pos::new(0, 0, 0), Dir::North, false));
+        for &(d_idx, src_pos, dir_arg, is_direct) in &self.ext_sources {
+            let cid = self.tmp_node_comp[d_idx as usize] as usize;
+            let slot = self.tmp_cursors[cid] as usize;
+            self.comp_ext_sources[slot] = (d_idx, src_pos, dir_arg, is_direct);
+            self.tmp_cursors[cid] = (slot + 1) as u32;
+        }
 
         let em_min = min_p.add(-3, -3, -3);
         let em_max = max_p.add(3, 3, 3);
@@ -1077,16 +1135,35 @@ impl DustGraph {
         let em_sz = (em_max.z as i64 - em_min.z as i64 + 1).max(0) as u64;
         let em_vol = em_sx.saturating_mul(em_sy).saturating_mul(em_sz);
         if em_vol > 0 && em_vol <= 65_536 {
-            self.emitter_comp_grid = DenseGrid3D::new(em_min, em_max, (0, 0));
+            self.emitter_comp_grid.reset_bounds_fill(em_min, em_max, (0, 0));
+        } else {
+            self.emitter_comp_grid = DenseGrid3D::empty();
         }
-        for (epos, cids) in em_map {
+        self.tmp_em_pairs.sort_unstable();
+        self.tmp_em_pairs.dedup();
+        let mut idx_p = 0usize;
+        while idx_p < self.tmp_em_pairs.len() {
+            let epos = self.tmp_em_pairs[idx_p].0;
             let start = self.emitter_comp_ids.len() as u32;
-            let len = cids.len() as u32;
-            self.emitter_comp_ids.extend(cids);
+            while idx_p < self.tmp_em_pairs.len() && self.tmp_em_pairs[idx_p].0 == epos {
+                self.emitter_comp_ids.push(self.tmp_em_pairs[idx_p].1);
+                idx_p += 1;
+            }
+            let len = (self.emitter_comp_ids.len() as u32) - start;
             if !self.emitter_comp_grid.set_if_in_bounds(epos, (start, len)) {
                 self.emitter_comp_ranges.insert(epos, (start, len));
             }
         }
+        // Clear scratch vectors so `DustGraph::clone` stays O(1) while preserving capacity in `self`!
+        self.tmp_fwd_edges.clear();
+        self.tmp_undir_edges.clear();
+        self.tmp_counts.clear();
+        self.tmp_cursors.clear();
+        self.tmp_undir_offsets.clear();
+        self.tmp_undir_targets.clear();
+        self.tmp_node_comp.clear();
+        self.tmp_stack.clear();
+        self.tmp_em_pairs.clear();
         self.prev_dust_shapes = new_shapes;
     }
 
@@ -1972,11 +2049,11 @@ pub fn diode_rear_signal_cached(
 // --- L1-resident `FastBlockView` power queries (zero BTreeMap lookups on built-in blocks!) ---
 
 #[inline(always)]
-pub fn emitted_strong_power_fast(view: FastBlockView<'_>, src: Pos, toward: Dir) -> u8 {
-    let c = view.cell(src);
+fn emitted_strong_power_cell(c: FastCell, src: Pos, toward: Dir, blocks: &BTreeMap<Pos, Block>) -> u8 {
     match c.tag() {
         FC_AIR | FC_STATIC | FC_DUST | FC_RBLOCK | FC_LAMP | FC_TARGET | FC_BULB | FC_PISTON
-        | FC_TRIPWIRE | FC_DAYLIGHT | FC_SCULK | FC_TNT | FC_HOPPER | FC_DROPPER | FC_DISPENSER => 0,
+        | FC_TRIPWIRE | FC_DAYLIGHT | FC_SCULK | FC_TNT | FC_HOPPER | FC_DROPPER | FC_DISPENSER
+        | FC_NOTEBLOCK | FC_LOG | FC_LEAVES => 0,
         FC_REPEATER if c.b0() && c.dir() == toward => 15,
         FC_COMPARATOR if c.dir() == toward => c.sig(),
         FC_OBSERVER if c.b0() && c.dir().opposite() == toward => 15,
@@ -1984,13 +2061,39 @@ pub fn emitted_strong_power_fast(view: FastBlockView<'_>, src: Pos, toward: Dir)
         FC_LEVER | FC_BUTTON if c.b0() && c.dir() == toward => 15,
         FC_PLATE if toward == Dir::Down => c.sig(),
         FC_RAIL if c.sub() == 2 && c.b0() && toward == Dir::Down => 15,
-        FC_FALLBACK => emitted_strong_power(view.blocks, src, toward),
+        FC_FALLBACK => emitted_strong_power(blocks, src, toward),
         _ => 0,
     }
 }
 
+#[inline(always)]
+pub fn emitted_strong_power_fast(view: FastBlockView<'_>, src: Pos, toward: Dir) -> u8 {
+    emitted_strong_power_cell(view.cell(src), src, toward, view.blocks)
+}
+
 #[inline]
 pub fn strong_power_of_block_fast(view: FastBlockView<'_>, pos: Pos) -> u8 {
+    if view.grid_valid {
+        if let Some((idx, deltas)) = view.grid.interior_idx(pos, 1) {
+            let cells = view.grid.as_slice();
+            if !cells[idx].is_conductor() {
+                return 0;
+            }
+            let mut best = 0u8;
+            const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
+            for (di, &d) in DIRS.iter().enumerate() {
+                let nc = cells[(idx as isize + deltas[di]) as usize];
+                let p = emitted_strong_power_cell(nc, pos.offset(d), d.opposite(), view.blocks);
+                if p > best {
+                    best = p;
+                    if best == 15 {
+                        return 15;
+                    }
+                }
+            }
+            return best;
+        }
+    }
     if !view.cell(pos).is_conductor() {
         return 0;
     }
@@ -2013,6 +2116,50 @@ pub fn weak_power_of_block_fast(
     pos: Pos,
     dust_masks: &PointingCache,
 ) -> u8 {
+    if view.grid_valid {
+        if let Some((idx, deltas)) = view.grid.interior_idx(pos, 1) {
+            let cells = view.grid.as_slice();
+            if !cells[idx].is_conductor() {
+                return 0;
+            }
+            let mut best = 0u8;
+            const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
+            for (di, &d) in DIRS.iter().enumerate() {
+                let nc = cells[(idx as isize + deltas[di]) as usize];
+                let p = emitted_strong_power_cell(nc, pos.offset(d), d.opposite(), view.blocks);
+                if p > best {
+                    best = p;
+                    if best == 15 {
+                        return 15;
+                    }
+                }
+            }
+            let up_c = cells[(idx as isize + deltas[4]) as usize];
+            if up_c.tag() == FC_DUST {
+                best = best.max(up_c.sig());
+                if best == 15 {
+                    return 15;
+                }
+            }
+            const HDIRS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
+            for (di, &d) in HDIRS.iter().enumerate() {
+                let nc = cells[(idx as isize + deltas[di]) as usize];
+                if nc.tag() == FC_DUST {
+                    let power = nc.sig();
+                    if power > best {
+                        let npos = pos.offset(d);
+                        let mask = dust_masks
+                            .get(&npos)
+                            .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
+                        if (mask & dir_bit(d.opposite())) != 0 {
+                            best = power;
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+    }
     if !view.cell(pos).is_conductor() {
         return 0;
     }
@@ -2049,13 +2196,23 @@ pub fn component_power_fast(
     skip_dir: Option<Dir>,
     dust_masks: &PointingCache,
 ) -> u8 {
+    let interior = if view.grid_valid {
+        view.grid.interior_idx(pos, 1)
+    } else {
+        None
+    };
+    let cells = view.grid.as_slice();
     let mut best = 0u8;
-    for d in Dir::ALL {
+    const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
+    for (di, &d) in DIRS.iter().enumerate() {
         if Some(d) == skip_dir {
             continue;
         }
-        let npos = pos.offset(d);
-        let nc = view.cell(npos);
+        let nc = if let Some((idx, deltas)) = interior {
+            cells[(idx as isize + deltas[di]) as usize]
+        } else {
+            view.cell(pos.offset(d))
+        };
         let p = match nc.tag() {
             FC_AIR => 0,
             FC_DUST => {
@@ -2063,6 +2220,7 @@ pub fn component_power_fast(
                 if d == Dir::Up {
                     power
                 } else if d.is_horizontal() && power > best {
+                    let npos = pos.offset(d);
                     let mask = dust_masks
                         .get(&npos)
                         .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
@@ -2082,11 +2240,11 @@ pub fn component_power_fast(
             FC_COMPARATOR if nc.dir() == d.opposite() => nc.sig(),
             FC_OBSERVER if nc.b0() && nc.dir().opposite() == d.opposite() => 15,
             FC_RAIL if nc.sub() == 2 && nc.b0() => 15,
-            FC_TARGET => nc.sig().max(weak_power_of_block_fast(view, npos, dust_masks)),
+            FC_TARGET => nc.sig().max(weak_power_of_block_fast(view, pos.offset(d), dust_masks)),
             FC_FALLBACK => power_from_neighbor_to_component_v(view.blocks, pos, d, view.rules),
             _ => {
                 if nc.is_conductor() {
-                    weak_power_of_block_fast(view, npos, dust_masks)
+                    weak_power_of_block_fast(view, pos.offset(d), dust_masks)
                 } else {
                     0
                 }
@@ -2134,6 +2292,7 @@ pub fn torch_support_powered_fast(
         FC_PISTON if view.rules.soft_inversion_piston_torch => {
             component_power_fast(view, support_pos, Some(sc.dir()), dust_masks) > 0
         }
+        FC_FALLBACK => torch_support_powered_v(view.blocks, pos, attached, view.rules),
         _ if sc.is_conductor() => weak_power_of_block_fast(view, support_pos, dust_masks) > 0,
         _ => false,
     }
@@ -2482,6 +2641,11 @@ pub fn torch_support_powered_v(
     let support_blk = get_block(blocks, support_pos);
     match support_blk {
         Block::RedstoneBlock => true,
+        Block::Custom { id, props, .. }
+            if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") =>
+        {
+            true
+        }
         Block::Target { power } => *power > 0 || weak_power_of_block_v(blocks, support_pos, rules) > 0,
         Block::Observer { facing, powered: true } if *facing == attached => true,
         // Bedrock Edition soft-inversion: a Redstone Torch attached to a powered Piston turns OFF!
@@ -3018,6 +3182,260 @@ pub fn recompute_all_rails_ordered_cached_v(
         pointing_masks,
         None,
     )
+}
+
+/// Cache-line-packed powered/activator rail descriptor with inline `u64` reach & adjacency masks
+/// (eliminates separate `Box<([u64; 64], [u64; 64])>` heap allocs & keeps `Simulator` 8B smaller!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedPoweredRail {
+    pub pos: Pos,
+    pub kind: RailKind,
+    pub axis: RailAxis,
+    pub reach_mask: u64,
+    pub adj_mask: u64,
+}
+
+/// Precompute static 8-block reachability & 1-step adjacency `u64` bitmasks in-place for `<= 64` rails!
+pub fn precompute_rail_masks_inplace(rails: &mut [CachedPoweredRail]) {
+    let n = rails.len();
+    if n == 0 || n > 64 {
+        return;
+    }
+    for i in 0..n {
+        let start = rails[i].pos;
+        let kind = rails[i].kind;
+        let axis = rails[i].axis;
+        let mut rmask = 1u64 << i;
+        let mut amask = 0u64;
+        for dir in axis.dirs() {
+            let mut cur = start;
+            for step in 1..=8 {
+                let base_next = cur.offset(dir);
+                let mut found: Option<(usize, Pos)> = None;
+                for dy in [0, 1, -1] {
+                    let cand = base_next.add(0, dy, 0);
+                    for (j, rj) in rails.iter().enumerate() {
+                        if rj.pos == cand && rj.kind == kind && axis.is_same_powered_line(rj.axis) {
+                            found = Some((j, cand));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if let Some((j, next_p)) = found {
+                    rmask |= 1u64 << j;
+                    if step == 1 {
+                        amask |= 1u64 << j;
+                    }
+                    cur = next_p;
+                } else {
+                    break;
+                }
+            }
+        }
+        rails[i].reach_mask = rmask;
+        rails[i].adj_mask = amask;
+    }
+}
+
+/// Zero-allocation powered/activator rail recomputation using inline `CachedPoweredRail` masks
+/// and L1 `FC_RAIL` guard in trigger-source discovery!
+#[allow(clippy::too_many_arguments)]
+pub fn recompute_all_rails_ordered_rails_v(
+    blocks: &mut BTreeMap<Pos, Block>,
+    mut fast_grid: Option<&mut DenseGrid3D<FastCell>>,
+    fast_grid_valid: bool,
+    rules: VersionRules,
+    trigger_sources: &[Pos],
+    rails: &[CachedPoweredRail],
+    pointing_masks: Option<&PointingCache>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+    out: &mut Vec<Pos>,
+) {
+    out.clear();
+    let n_rails = rails.len();
+    if n_rails == 0 {
+        return;
+    }
+    if n_rails <= 64 {
+        let mut direct_mask = 0u64;
+        for (i, r) in rails.iter().enumerate() {
+            let pw = match (fast_grid.as_deref(), fast_grid_valid, pointing_masks) {
+                (Some(g), true, Some(pm)) => {
+                    component_power_fast(FastBlockView::new(g, blocks, true, rules), r.pos, None, pm)
+                }
+                (_, _, Some(pm)) => component_power_cached(blocks, r.pos, None, rules, pm),
+                _ => component_power_v(blocks, r.pos, None, rules),
+            };
+            if pw > 0 {
+                direct_mask |= 1u64 << i;
+            }
+        }
+        let mut final_mask = direct_mask;
+        let mut dm = direct_mask;
+        while dm != 0 {
+            let i = dm.trailing_zeros() as usize;
+            dm &= dm - 1;
+            final_mask |= rails[i].reach_mask;
+        }
+        let mut changed_mask = 0u64;
+        let mut changed_count = 0usize;
+        let mut single_pos = Pos::new(0, 0, 0);
+        for (i, r) in rails.iter().enumerate() {
+            let want = ((final_mask >> i) & 1) != 0;
+            if fast_grid_valid {
+                if let Some(g) = fast_grid.as_deref() {
+                    if let Some(&c) = g.get(r.pos) {
+                        if c.tag() == FC_RAIL && c.b0() == want {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(Block::Rail { powered, .. }) = blocks.get_mut(&r.pos) {
+                if *powered != want {
+                    if let Some(dmap) = dirty_orig.as_deref_mut() {
+                        dmap.entry(r.pos).or_insert(Some(Block::Rail {
+                            kind: r.kind,
+                            axis: r.axis,
+                            powered: *powered,
+                        }));
+                    }
+                    *powered = want;
+                    if let Some(g) = fast_grid.as_deref_mut() {
+                        if let Some(cell) = g.get_mut(r.pos) {
+                            *cell = cell.with_b0(want);
+                        }
+                    }
+                    changed_mask |= 1u64 << i;
+                    changed_count += 1;
+                    single_pos = r.pos;
+                }
+            }
+        }
+        if changed_count == 0 {
+            return;
+        }
+        if changed_count == 1 {
+            out.push(single_pos);
+            return;
+        }
+
+        let mut visited_mask = 0u64;
+        let mut queue = [0usize; 64];
+        let mut qh = 0usize;
+        let mut qt = 0usize;
+
+        let find_changed = |pos: Pos| -> Option<usize> {
+            if fast_grid_valid {
+                if let Some(g) = fast_grid.as_deref() {
+                    if g.get(pos).map_or(true, |c| c.tag() != FC_RAIL) {
+                        return None;
+                    }
+                }
+            }
+            let mut cm = changed_mask;
+            while cm != 0 {
+                let idx = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if rails[idx].pos == pos {
+                    return Some(idx);
+                }
+            }
+            None
+        };
+
+        let is_cond = |pos: Pos| -> bool {
+            if let (Some(g), true) = (fast_grid.as_deref(), fast_grid_valid) {
+                g.get(pos).copied().unwrap_or(FastCell::AIR).is_conductor()
+            } else {
+                get_block(blocks, pos).is_conductor_in(rules)
+            }
+        };
+
+        for &src in trigger_sources {
+            if let Some(idx) = find_changed(src) {
+                if (visited_mask & (1u64 << idx)) == 0 {
+                    visited_mask |= 1u64 << idx;
+                    queue[qt] = idx;
+                    qt += 1;
+                }
+            }
+            for d in Dir::UPDATE_ORDER {
+                let n1 = src.offset(d);
+                if let Some(idx) = find_changed(n1) {
+                    if (visited_mask & (1u64 << idx)) == 0 {
+                        visited_mask |= 1u64 << idx;
+                        queue[qt] = idx;
+                        qt += 1;
+                    }
+                }
+                if is_cond(n1) {
+                    for d2 in Dir::UPDATE_ORDER {
+                        let n2 = n1.offset(d2);
+                        if let Some(idx) = find_changed(n2) {
+                            if (visited_mask & (1u64 << idx)) == 0 {
+                                visited_mask |= 1u64 << idx;
+                                queue[qt] = idx;
+                                qt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dm2 = changed_mask & direct_mask & !visited_mask;
+        while dm2 != 0 {
+            let idx = dm2.trailing_zeros() as usize;
+            dm2 &= dm2 - 1;
+            visited_mask |= 1u64 << idx;
+            queue[qt] = idx;
+            qt += 1;
+        }
+
+        loop {
+            while qh < qt {
+                let cur_idx = queue[qh];
+                qh += 1;
+                out.push(rails[cur_idx].pos);
+                let mut nbrs = rails[cur_idx].adj_mask & changed_mask & !visited_mask;
+                while nbrs != 0 {
+                    let j = nbrs.trailing_zeros() as usize;
+                    nbrs &= nbrs - 1;
+                    visited_mask |= 1u64 << j;
+                    queue[qt] = j;
+                    qt += 1;
+                }
+            }
+            let rem = changed_mask & !visited_mask;
+            if rem == 0 {
+                break;
+            }
+            let idx = rem.trailing_zeros() as usize;
+            visited_mask |= 1u64 << idx;
+            queue[qt] = idx;
+            qt += 1;
+        }
+        return;
+    }
+
+    let tuples: Vec<(Pos, RailKind, RailAxis)> = rails.iter().map(|r| (r.pos, r.kind, r.axis)).collect();
+    recompute_all_rails_ordered_precomp_v(
+        blocks,
+        fast_grid,
+        fast_grid_valid,
+        rules,
+        trigger_sources,
+        &tuples,
+        None,
+        None,
+        pointing_masks,
+        dirty_orig,
+        out,
+    );
 }
 
 /// Precompute static 8-block reachability & 1-step adjacency `u64` bitmasks for `<= 64` powered/activator rails!
@@ -4041,6 +4459,7 @@ pub fn note_block_instrument_v(
             "dragon_head" => return "ender_dragon",
             "wither_skeleton_skull" => return "wither_skeleton",
             "piglin_head" => return "piglin",
+            "player_head" => return "custom_head",
             _ => {}
         }
     }
@@ -4079,6 +4498,9 @@ pub fn note_block_instrument_v(
         Block::Solid {
             material: Material::GoldBlock,
         } => "bell",
+        Block::Solid {
+            material: Material::EmeraldBlock,
+        } => "bit",
         // Exact vanilla: Packed Ice plays `chime`, while Blue Ice plays `harp`!
         Block::Solid {
             material: Material::PackedIce,
@@ -4086,12 +4508,24 @@ pub fn note_block_instrument_v(
         Block::Solid {
             material: Material::Wool(_),
         } => "guitar",
-        Block::Glass => "hat",
+        Block::Glass
+        | Block::Solid {
+            material: Material::SeaLantern | Material::TintedGlass,
+        } => "hat",
         Block::Falling {
-            kind: GravityKind::Sand | GravityKind::RedSand | GravityKind::Gravel,
+            kind: GravityKind::Sand | GravityKind::RedSand | GravityKind::Gravel | GravityKind::ConcretePowder(_),
         } => "snare",
         Block::Solid {
             material: Material::OakPlanks | Material::OakLog,
+        }
+        | Block::Container {
+            kind:
+                ContainerKind::Chest
+                | ContainerKind::Barrel
+                | ContainerKind::Lectern
+                | ContainerKind::Composter
+                | ContainerKind::Shelf,
+            ..
         } => "bass",
         Block::Solid {
             material:
@@ -4120,6 +4554,20 @@ pub fn note_block_instrument_v(
             "soul_sand" => "cow_bell",
             "hay_block" => "banjo",
             "glowstone" => "pling",
+            "sand" | "red_sand" | "gravel" => "snare",
+            "note_block"
+            | "bookshelf"
+            | "chiseled_bookshelf"
+            | "crafting_table"
+            | "jukebox"
+            | "beehive"
+            | "bee_nest"
+            | "chest"
+            | "trapped_chest"
+            | "barrel"
+            | "lectern"
+            | "composter" => "bass",
+            "sea_lantern" | "beacon" | "tinted_glass" | "glass_pane" => "hat",
             "netherrack"
             | "blackstone"
             | "end_stone"
@@ -4138,8 +4586,9 @@ pub fn note_block_instrument_v(
             | "magma_block" => "basedrum",
             _ if id.ends_with("_concrete") || id.ends_with("_terracotta") || id.ends_with("_stone") => "basedrum",
             _ if id.ends_with("_wool") => "guitar",
+            _ if id.ends_with("_concrete_powder") => "snare",
             _ if id.ends_with("_planks") || id.ends_with("_log") || id.ends_with("_wood") => "bass",
-            _ if id.ends_with("_stained_glass") || id == "glass" => "hat",
+            _ if id.ends_with("_stained_glass") || id.ends_with("_stained_glass_pane") || id == "glass" => "hat",
             _ => "harp",
         },
         _ => "harp",

@@ -190,6 +190,7 @@ pub enum Material {
     QuartzBlock,
     IronBlock,
     GoldBlock,
+    EmeraldBlock,
     DiamondBlock,
     NetheriteBlock,
     AmethystBlock,
@@ -242,6 +243,7 @@ impl Material {
             Material::QuartzBlock => "quartz_block".into(),
             Material::IronBlock => "iron_block".into(),
             Material::GoldBlock => "gold_block".into(),
+            Material::EmeraldBlock => "emerald_block".into(),
             Material::DiamondBlock => "diamond_block".into(),
             Material::NetheriteBlock => "netherite_block".into(),
             Material::AmethystBlock => "amethyst_block".into(),
@@ -277,6 +279,7 @@ impl Material {
             "quartz_block" | "quartz" => Some(Material::QuartzBlock),
             "iron_block" => Some(Material::IronBlock),
             "gold_block" => Some(Material::GoldBlock),
+            "emerald_block" => Some(Material::EmeraldBlock),
             "diamond_block" => Some(Material::DiamondBlock),
             "netherite_block" => Some(Material::NetheriteBlock),
             "amethyst_block" => Some(Material::AmethystBlock),
@@ -330,6 +333,7 @@ impl Material {
             | Material::Bricks
             | Material::IronBlock
             | Material::GoldBlock
+            | Material::EmeraldBlock
             | Material::DiamondBlock => 6.0,
             Material::OakPlanks => 3.0,
             Material::OakLog => 2.0,
@@ -866,6 +870,16 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE;
     }
 
+    // 5f. Big Dripleaf (1.17+): collidable top leaf platform until `tilt == "full"`, then empty collision!
+    if clean == "big_dripleaf" {
+        let is_full = props.get("tilt").map(|s| s == "full").unwrap_or(false);
+        return if is_full {
+            MC_FLAG_TRANSPARENT | MC_FLAG_WATER_BREAK
+        } else {
+            MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE | MC_FLAG_WATER_BREAK
+        };
+    }
+
     // 6. Non-collidable decorative, plants, torches, carpets, crops, and custom redstone components
     if clean.ends_with("_carpet")
         || clean.ends_with("_sapling")
@@ -941,7 +955,6 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
                 | "pink_petals"
                 | "lily_pad"
                 | "frogspawn"
-                | "big_dripleaf"
                 | "small_dripleaf"
                 | "bamboo"
                 | "bamboo_sapling"
@@ -1712,6 +1725,13 @@ impl Block {
                     "cake" => return Some((0.0, 0.5)),
                     "sculk_sensor" | "calibrated_sculk_sensor" => return Some((0.0, 0.5)),
                     "daylight_detector" => return Some((0.0, 0.375)),
+                    "big_dripleaf" => {
+                        return match props.get("tilt").map(|s| s.as_str()) {
+                            Some("full") => None,
+                            Some("partial") => Some((0.5625, 0.6875)),
+                            _ => Some((0.6875, 0.9375)),
+                        };
+                    }
                     s if s.ends_with("_bed") => return Some((0.0, 0.5625)),
                     _ => {}
                 }
@@ -2926,13 +2946,14 @@ impl Block {
     }
 }
 
-/// Minecart variants (standard, Hopper Minecart with 5-slot through-block suction, Chest Minecart, TNT Minecart).
+/// Minecart variants (standard, Hopper Minecart with 5-slot through-block suction, Chest Minecart, TNT Minecart, Java Furnace Minecart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MinecartKind {
     Normal,
     Hopper,
     Chest,
     Tnt,
+    Furnace,
 }
 
 impl MinecartKind {
@@ -2942,6 +2963,7 @@ impl MinecartKind {
             MinecartKind::Hopper => "hopper_minecart",
             MinecartKind::Chest => "chest_minecart",
             MinecartKind::Tnt => "tnt_minecart",
+            MinecartKind::Furnace => "furnace_minecart",
         }
     }
 
@@ -2951,6 +2973,7 @@ impl MinecartKind {
             MinecartKind::Hopper => "hopper",
             MinecartKind::Chest => "chest",
             MinecartKind::Tnt => "tnt",
+            MinecartKind::Furnace => "furnace",
         }
     }
 
@@ -2962,6 +2985,7 @@ impl MinecartKind {
             "hopper" | "hopper_minecart" | "minecart_hopper" => Some(MinecartKind::Hopper),
             "chest" | "chest_minecart" | "minecart_chest" => Some(MinecartKind::Chest),
             "tnt" | "tnt_minecart" | "minecart_tnt" => Some(MinecartKind::Tnt),
+            "furnace" | "furnace_minecart" | "minecart_furnace" => Some(MinecartKind::Furnace),
             _ => None,
         }
     }
@@ -2970,7 +2994,7 @@ impl MinecartKind {
         match self {
             MinecartKind::Hopper => Some(Inventory::new(5)),
             MinecartKind::Chest => Some(Inventory::new(27)),
-            MinecartKind::Normal | MinecartKind::Tnt => None,
+            MinecartKind::Normal | MinecartKind::Tnt | MinecartKind::Furnace => None,
         }
     }
 }
@@ -3365,6 +3389,10 @@ pub enum EntityKind {
     },
     ArmorStand,
     XpOrb { value: u16 },
+    EndCrystal {
+        show_bottom: bool,
+        beam_target: Option<Pos>,
+    },
 }
 
 /// Sidecar runtime physics metadata keyed by `Entity::id` (portal cooldown, Wither/Powder Snow freeze,
@@ -3406,6 +3434,10 @@ pub struct EntityMeta {
     pub shulker_contents: Option<crate::storage::Inventory>,
     /// Latched HopperMinecart activator-rail lock (`true` after crossing powered Activator Rail until unpowered Activator Rail).
     pub hopper_disabled: bool,
+    /// Java Furnace Minecart remaining fuel ticks (coal/charcoal adds 3600 GT, max 32000 GT).
+    pub furnace_fuel: u32,
+    /// Bedrock Hopper Minecart 2-GT container suction cooldown (`0` on Java, `1` on Bedrock).
+    pub cart_suction_cooldown: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3453,6 +3485,22 @@ impl Entity {
             }
             EntityKind::ArmorStand => "armor_stand",
             EntityKind::XpOrb { .. } => "xp_orb",
+            EntityKind::EndCrystal { .. } => "end_crystal",
+        }
+    }
+
+    pub fn new_end_crystal(id: u32, pos: [f64; 3], show_bottom: bool) -> Self {
+        Self {
+            id,
+            pos,
+            vel: [0.0, 0.0, 0.0],
+            kind: EntityKind::EndCrystal {
+                show_bottom,
+                beam_target: None,
+            },
+            age: 0,
+            on_ground: true,
+            alive: true,
         }
     }
 
@@ -3516,6 +3564,7 @@ impl Entity {
             EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.49, // Exact vanilla 0.98x0.98x0.98 hitbox!
             EntityKind::Minecart { .. } => 0.42,
             EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
+            EntityKind::EndCrystal { .. } => 1.0, // Exact vanilla 2.0x2.0 End Crystal hitbox!
             EntityKind::ArmorStand => 0.25,
             EntityKind::Item { .. } => 0.125,  // Exact vanilla 0.25-wide Item entity (0.875 Honey/Chest alignment!)
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
@@ -3536,6 +3585,7 @@ impl Entity {
             EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.98,
             EntityKind::Minecart { .. } => 0.7,
             EntityKind::Boat { .. } => 0.5625,
+            EntityKind::EndCrystal { .. } => 2.0,
             EntityKind::ArmorStand => 1.97,
             EntityKind::Mob { mob_type, baby, max_health, .. } => {
                 if matches!(mob_type, MobKind::Slime | MobKind::MagmaCube) {
@@ -3817,6 +3867,9 @@ impl Circuit {
         }
         for (&pos, blk) in &self.blocks {
             out.blocks.insert(pos.add(dx, dy, dz), blk.clone());
+        }
+        for &pos in &self.waterlogged {
+            out.waterlogged.insert(pos.add(dx, dy, dz));
         }
         for (&pos, inv) in &self.inventories {
             out.inventories.insert(pos.add(dx, dy, dz), inv.clone());

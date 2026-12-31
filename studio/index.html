@@ -139,6 +139,15 @@
     <symbol id="i-ruler" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.2 10.6L10.6 2.2l3.2 3.2-8.4 8.4zM5.2 7.6l1.4 1.4M7.6 5.2l1.4 1.4M9.8 3l1 1" />
     </symbol>
+    <symbol id="i-select" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2.4" y="2.4" width="11.2" height="11.2" rx="1" stroke-dasharray="2.4 1.8" />
+    </symbol>
+    <symbol id="i-xray" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.6 8s2.4-4 6.4-4 6.4 4 6.4 4-2.4 4-6.4 4-6.4-4-6.4-4z" /><circle cx="8" cy="8" r="1.9" />
+    </symbol>
+    <symbol id="i-diff" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.8 5h4.4M5 2.8v4.4M8.8 11h4.4M2.8 13.2L13.2 2.8" />
+    </symbol>
   </defs>
 </svg>
 
@@ -160,17 +169,19 @@
     </button>
     <select id="versionSelect" class="topbar-select desktop-only" title="Minecraft version and redstone rules" aria-label="Minecraft version"></select>
 
-    <button id="btnOpenFile" class="ghost desktop-only" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcfunction, .json) or load a texture pack">
+    <button id="btnOpenFile" class="ghost desktop-only" popovertarget="importMenu" title="Import or merge Minecraft builds (.litematic, .schem, .schematic, .nbt, .mcstructure, .mcfunction, .json) or load a texture pack">
       <svg class="i"><use href="#i-open" /></svg><span>Import</span><svg class="i i-sm"><use href="#i-chevron-down" /></svg>
     </button>
     <div id="importMenu" class="menu" popover aria-label="Import options">
-      <button data-import="open"><span>Open build</span><code>.litematic .schem .nbt</code></button>
+      <button data-import="open"><span>Open build</span><code>.litematic .schem .mcstructure</code></button>
       <button data-import="merge"><span>Merge / paste build</span><code>+ current world</code></button>
+      <button data-import="compare"><span>Compare file (3D Diff)</span><code>+ / - / ~ overlay</code></button>
       <button data-import="pack"><span>Load texture pack</span><code>.zip / .jar</code></button>
       <button data-import="paste"><span>Paste JSON / .mcfunction</span><code>clipboard</code></button>
     </div>
     <input type="file" id="fileInput" hidden />
     <input type="file" id="mergeFileInput" hidden />
+    <input type="file" id="compareFileInput" hidden />
     <input type="file" id="packFileInput" hidden />
 
     <button id="btnExport" class="ghost desktop-only" popovertarget="exportMenu" title="Export the circuit at the current tick">
@@ -185,6 +196,7 @@
       <button data-export="schem"><span>WorldEdit v2</span><code>.schem</code></button>
       <button data-export="schem3"><span>WorldEdit v3 (Sponge)</span><code>.schem</code></button>
       <button data-export="nbt"><span>Vanilla Structure</span><code>.nbt</code></button>
+      <button data-export="mcstructure"><span>Bedrock Structure</span><code>.mcstructure</code></button>
       <button data-export="mcfunction"><span>Function, 1.21.4</span><code>.mcfunction</code></button>
       <button data-export="json"><span>RSEngineMC</span><code>.json</code></button>
     </div>
@@ -196,6 +208,7 @@
       <button class="tool-btn" data-tool="causal" aria-pressed="false" aria-label="Trace" title="Click any block to trace what powered or triggered it (T)"><svg class="i"><use href="#i-trace" /></svg><span class="lbl">Trace</span></button>
       <button class="tool-btn" data-tool="place" aria-pressed="false" aria-label="Build" title="Place blocks (P or 1-9, R to rotate, middle-click to pick block)"><svg class="i"><use href="#i-cube" /></svg><span class="lbl">Build</span></button>
       <button class="tool-btn" data-tool="erase" aria-pressed="false" aria-label="Erase" title="Click a block to break it (X)"><svg class="i"><use href="#i-erase" /></svg><span class="lbl">Erase</span></button>
+      <button class="tool-btn" data-tool="select" aria-pressed="false" aria-label="Select region" title="Select 3D region to copy, paste, rotate, mirror, nudge, fill or clear (S)"><svg class="i"><use href="#i-select" /></svg><span class="lbl">Select</span></button>
       <button class="tool-btn" data-tool="measure" aria-pressed="false" aria-label="Measure" title="Measure 3D distance, volume, repeaters, and chunk crossings (M)"><svg class="i"><use href="#i-ruler" /></svg><span class="lbl">Measure</span></button>
     </div>
 
@@ -211,6 +224,9 @@
     </button>
     <button id="btnSubtickOverlay" class="ghost icon-only desktop-only" aria-pressed="false" aria-label="Sub-tick update order and QC/BUD overlay" title="Toggle 3D sub-tick update order &amp; QC/BUD overlay (O)">
       <svg class="i"><use href="#i-order" /></svg>
+    </button>
+    <button id="btnQuickXray" class="ghost icon-only desktop-only" aria-pressed="false" aria-label="1-Click Redstone X-Ray" title="Toggle 1-Click Redstone X-Ray (V)">
+      <svg class="i"><use href="#i-xray" /></svg>
     </button>
 
     <div class="spacer"></div>
@@ -232,11 +248,15 @@
       <button data-mobile="templates"><span id="mobileTemplatesLabel">Template gallery</span><code>Ctrl+K</code></button>
       <button data-mobile="undo"><span>Undo block edit</span><code>Ctrl+Z</code></button>
       <button data-mobile="redo"><span>Redo block edit</span><code>Ctrl+Y</code></button>
+      <button data-mobile="select"><span>Region select</span><code>S</code></button>
       <button data-mobile="measure"><span>3D Measure ruler</span><code>M</code></button>
+      <button data-mobile="quick-xray"><span>Redstone X-Ray</span><code>V</code></button>
+      <button data-mobile="compare-file"><span>Compare file (3D Diff)</span><code>Diff</code></button>
       <button data-mobile="chunk-borders"><span>16x16 chunk borders</span><code>F3+G</code></button>
       <button data-mobile="import"><span>Import / Quick drop</span><code>files</code></button>
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
+      <button data-mobile="export-mcstructure"><span>Export .mcstructure</span><code>Bedrock</code></button>
       <button data-mobile="export-json"><span>Export .json</span><code>RSEngineMC</code></button>
       <button data-mobile="share"><span>Copy share link</span><code>URL</code></button>
       <button data-mobile="version-cycle"><span>Switch MC version</span><code id="mobileVersionLabel">1.21.4</code></button>
@@ -287,6 +307,13 @@
       </div>
       <div class="hud-row" id="hudInputs" role="group" aria-label="Inputs"></div>
       <div class="hud-row" id="hudOutputs" role="group" aria-label="Outputs"></div>
+      <div class="hud-row diff-hud-pill" id="schematicDiffPill" hidden role="status" aria-live="polite">
+        <span class="diff-hud-title">3D Diff</span>
+        <span id="diffHudAdded" class="diff-stat added mono">+0</span>
+        <span id="diffHudRemoved" class="diff-stat removed mono">-0</span>
+        <span id="diffHudModified" class="diff-stat modified mono">~0</span>
+        <button id="btnDiffHudClear" class="sm" title="Clear 3D schematic diff overlay">Clear</button>
+      </div>
       <div class="phase-legend" id="phaseLegend" hidden role="note" aria-label="Sub-tick execution phases">
         <span class="phase-pill p0"><i></i>P0 Input</span>
         <span class="phase-pill p1"><i></i>P1 TileTick</span>
@@ -315,6 +342,29 @@
     <div class="measure-chip" id="measureChip" hidden role="status" aria-live="polite">
       <span id="measureChipText" class="mono">Measure: click Point A</span>
       <button id="btnMeasureClear" class="sm" title="Clear measurement (Esc)">Clear</button>
+    </div>
+
+    <div class="region-bar" id="regionBar" hidden role="toolbar" aria-label="Region actions">
+      <span id="regionSizeChip" class="region-chip mono">Select Corner A</span>
+      <div class="region-actions" id="regionActions">
+        <button id="btnRegCopy" class="sm" title="Copy selected region (Ctrl+C)">Copy</button>
+        <button id="btnRegPaste" class="sm" disabled title="Paste clipboard at Corner A (Ctrl+V)">Paste</button>
+        <button id="btnRegRotY" class="sm" title="Rotate selected region 90 degrees clockwise around Y">Rot 90</button>
+        <button id="btnRegMirrorX" class="sm" title="Mirror selected region across X axis">Mir X</button>
+        <button id="btnRegMirrorZ" class="sm" title="Mirror selected region across Z axis">Mir Z</button>
+        <span class="region-nudge" role="group" aria-label="Nudge region">
+          <button data-nudge="-1,0,0" class="sm mono" title="Nudge -X">-X</button>
+          <button data-nudge="1,0,0" class="sm mono" title="Nudge +X">+X</button>
+          <button data-nudge="0,-1,0" class="sm mono" title="Nudge -Y">-Y</button>
+          <button data-nudge="0,1,0" class="sm mono" title="Nudge +Y">+Y</button>
+          <button data-nudge="0,0,-1" class="sm mono" title="Nudge -Z">-Z</button>
+          <button data-nudge="0,0,1" class="sm mono" title="Nudge +Z">+Z</button>
+        </span>
+        <button id="btnRegFill" class="sm" title="Fill region with current hotbar block">Fill</button>
+        <button id="btnRegClear" class="sm" title="Clear region to Air">Clear</button>
+        <button id="btnRegCrop" class="sm" title="Delete all blocks outside the selected region">Crop</button>
+      </div>
+      <button id="btnRegClose" class="ghost icon-only sel-pill-close" aria-label="Clear region selection" title="Clear region selection (Esc)"><svg class="i i-sm"><use href="#i-x" /></svg></button>
     </div>
 
     <div class="selection-pill" id="selectionPill" hidden role="status" aria-live="polite">
@@ -366,7 +416,7 @@
     <div class="drop-overlay" id="dropOverlay">
       <div class="drop-title" id="dropTitle">Drop build to open &amp; test</div>
       <div class="drop-sub" id="dropSub">Hold Shift to merge into current world · Drop .zip / .jar for Minecraft textures</div>
-      <code>.litematic  .schem  .schematic  .nbt  .mcfunction  .json  .zip/.jar</code>
+      <code>.litematic  .schem  .schematic  .nbt  .mcstructure  .mcfunction  .json  .zip/.jar</code>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -473,6 +523,29 @@
           <input type="number" id="insertItemCount" class="num" value="1" min="1" max="64" aria-label="Insert count" />
           <button id="btnInsertItem">Insert</button>
         </div>
+        <div class="row inv-autofill-row">
+          <label class="field grow"><span>Target SS</span>
+            <select id="invAutoFillSs" class="mono grow" aria-label="Target comparator signal strength">
+              <option value="0">SS 0 (Empty)</option>
+              <option value="1">SS 1</option>
+              <option value="2">SS 2</option>
+              <option value="3">SS 3</option>
+              <option value="4">SS 4</option>
+              <option value="5">SS 5</option>
+              <option value="6">SS 6</option>
+              <option value="7">SS 7</option>
+              <option value="8" selected>SS 8</option>
+              <option value="9">SS 9</option>
+              <option value="10">SS 10</option>
+              <option value="11">SS 11</option>
+              <option value="12">SS 12</option>
+              <option value="13">SS 13</option>
+              <option value="14">SS 14</option>
+              <option value="15">SS 15 (Full)</option>
+            </select>
+          </label>
+          <button id="btnInvAutoFill" class="sm primary" title="Fill container with exact Mojang item count for target comparator signal strength">Auto-fill SS</button>
+        </div>
       </section>
 
       <section class="card">
@@ -494,6 +567,7 @@
               <option value="entity:chest_minecart">Chest Minecart (8 iron)</option>
               <option value="entity:minecart">Minecart</option>
               <option value="entity:tnt_minecart">TNT Minecart</option>
+              <option value="entity:furnace_minecart">Furnace Minecart</option>
             </optgroup>
             <optgroup label="Living Mobs">
               <option value="entity:sheep">Sheep</option>
@@ -541,6 +615,7 @@
               <option value="entity:vindicator">Vindicator</option>
             </optgroup>
             <optgroup label="Technical Entities">
+              <option value="entity:end_crystal">End Crystal</option>
               <option value="entity:wind_charge">Wind Charge</option>
               <option value="entity:ender_pearl">Ender Pearl</option>
               <option value="entity:chest_boat">Chest Boat</option>
@@ -773,6 +848,22 @@
 
       <section class="card">
         <div class="card-title">
+          <h2>Schematic Diff</h2>
+          <span id="schematicDiffMeta" class="meta mono">No baseline</span>
+        </div>
+        <div class="row equal">
+          <button id="btnDiffSnapshot" title="Snapshot current circuit as baseline to compare future edits in 3D">Snapshot baseline</button>
+          <button id="btnDiffCompareFile" title="Compare a second schematic file against the current build in 3D without replacing it">Compare file...</button>
+        </div>
+        <div class="row between" id="schematicDiffActions" hidden>
+          <button id="btnDiffRecompute" class="sm" title="Refresh diff against stored baseline">Refresh diff</button>
+          <button id="btnDiffClear" class="sm" title="Clear 3D schematic diff overlay">Clear diff</button>
+        </div>
+        <div class="list-box short" id="schematicDiffList"><p class="hint">Snapshot a baseline or pick a second schematic file to view +added, -removed, and ~modified blocks in 3D.</p></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
           <h2>Compactor</h2>
           <button id="btnToggleBeforeAfter" class="sm" hidden>Show before</button>
         </div>
@@ -844,12 +935,29 @@
       </section>
 
       <section class="card">
-        <div class="card-title"><h2>Opacity</h2></div>
+        <div class="card-title">
+          <h2>Opacity &amp; X-Ray</h2>
+          <button id="btnQuickXrayCard" class="sm" aria-pressed="false" title="Fade structural blocks to 18% while keeping redstone &amp; containers at 100% (V)">X-Ray (V)</button>
+        </div>
         <div class="slider-row"><label for="opSolid">Solid</label><input type="range" id="opSolid" min="0" max="100" value="100" /><output id="opSolidVal">100%</output></div>
         <div class="slider-row"><label for="opContainer">Containers</label><input type="range" id="opContainer" min="10" max="100" value="100" /><output id="opContainerVal">100%</output></div>
         <div class="slider-row"><label for="opRedstone">Redstone</label><input type="range" id="opRedstone" min="20" max="100" value="100" /><output id="opRedstoneVal">100%</output></div>
         <label class="check"><input type="checkbox" id="chkSignalLabels" /><span>Signal strength labels</span></label>
         <label class="check"><input type="checkbox" id="chkSubtickOverlay" /><span>3D update order &amp; QC/BUD overlay</span></label>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <h2>Heatmap &amp; Lag Profiler</h2>
+          <button id="btnHeatmapReset" class="sm" title="Reset accumulated tick-activity counters">Reset</button>
+        </div>
+        <div class="segmented sm heatmap-modes" id="heatmapModeGroup" role="group" aria-label="Heatmap mode">
+          <button data-hmode="off" aria-pressed="true">Off</button>
+          <button data-hmode="power" aria-pressed="false">Power (SS)</button>
+          <button data-hmode="activity" aria-pressed="false">Lag Hotspots</button>
+        </div>
+        <div id="heatmapSummary" class="hint mono">Heatmap inactive.</div>
+        <div class="list-box short" id="heatmapHotspotsList" hidden></div>
       </section>
 
       <section class="card">
@@ -944,7 +1052,7 @@
       <button id="btnDropMergeFile"><span>Merge file</span></button>
       <button id="btnDropLoadPack"><span>Texture pack</span></button>
     </div>
-    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcfunction</code>, <code>.json</code>, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
+    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcstructure</code>, <code>.mcfunction</code>, <code>.json</code>, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
     <label class="stack">
       <span class="hint">Or paste RSEngineMC JSON or <code>.mcfunction</code> commands directly:</span>
       <textarea id="quickPasteInput" class="mono" rows="6" placeholder="setblock 0 0 0 minecraft:smooth_stone&#10;setblock 0 1 0 minecraft:redstone_wire" spellcheck="false"></textarea>
@@ -973,7 +1081,9 @@
       <div class="sc-row"><span id="scBlocksRow">Open creative block browser</span><kbd>B</kbd></div>
       <div class="sc-row"><span>Undo / Redo block edit</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></div>
       <div class="sc-row"><span>Equip hotbar slot 1-9</span><kbd>1-9</kbd></div>
-      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase / Measure</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd> <kbd>M</kbd></span></div>
+      <div class="sc-row"><span>Tools: Interact / Trace / Build / Erase / Select / Measure</span><span><kbd>I</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>X</kbd> <kbd>S</kbd> <kbd>M</kbd></span></div>
+      <div class="sc-row"><span>Toggle 1-Click Redstone X-Ray</span><kbd>V</kbd></div>
+      <div class="sc-row"><span>Copy / Paste selected 3D region</span><span><kbd>Ctrl+C</kbd> <kbd>Ctrl+V</kbd></span></div>
       <div class="sc-row"><span>Layer-by-layer build guide down / up</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
       <div class="sc-row"><span>Toggle viewport HUD overlay</span><kbd>H</kbd></div>
       <div class="sc-row"><span>Clear selection / measurement / Interact mode</span><kbd>Esc</kbd></div>
@@ -984,7 +1094,7 @@
       <div class="sc-row"><span>Toggle Logic Analyzer waveform</span><kbd>G</kbd></div>
       <div class="sc-row"><span>Fly camera / vertical</span><span><kbd>WASD</kbd> <kbd>Q</kbd> <kbd>E</kbd></span></div>
       <div class="sc-row"><span>Pick block from viewport</span><span><kbd>Middle Click</kbd> <kbd>Alt+Click</kbd> <kbd>C</kbd></span></div>
-      <div class="sc-row"><span>Mobile: Orbit / Pinch zoom &amp; pan</span><kbd>1 / 2 Fingers</kbd></div>
+      <div class="sc-row"><span>Mobile: Orbit / Pinch zoom &amp; pan / Long-press Pick</span><span><kbd>1 / 2 Fingers</kbd> <kbd>Hold 450ms</kbd></span></div>
     </div>
   </div>
 </dialog>

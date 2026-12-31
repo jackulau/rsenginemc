@@ -174,6 +174,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
                 has_pale_garden: false,
+                has_beacon: false,
+                has_conduit: false,
+                has_big_dripleaf: false,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -220,6 +227,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: false,
+                has_big_dripleaf: false,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -266,6 +280,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: false,
+                has_big_dripleaf: false,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -312,6 +333,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: false,
+                has_big_dripleaf: false,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -358,6 +386,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: false,
                 waterloggable_rails: false,
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: true, // 1.13+ Update Aquatic!
+                has_big_dripleaf: false,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0,
             },
@@ -404,6 +439,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: true, // 1.16+ gapless vertical wallstone pillars!
                 waterloggable_rails: false, // Pre-1.17: water broke rails instead of waterlogging!
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: true,
+                has_big_dripleaf: true, // 1.17 Caves & Cliffs Pt 1!
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: 0, // Pre-1.18 world void at y < 0!
             },
@@ -450,6 +492,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: true,
                 waterloggable_rails: true, // 1.17+ waterloggable rails!
                 has_pale_garden: false,
+                has_beacon: true,
+                has_conduit: true,
+                has_big_dripleaf: true,
+                has_trial_spawner: false,
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: -64, // 1.18+ Caves & Cliffs Pt 2 world floor!
             },
@@ -499,6 +548,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: true,
                 waterloggable_rails: true,
                 has_pale_garden: !matches!(self, MinecraftVersion::Java1_21),
+                has_beacon: true,
+                has_conduit: true,
+                has_big_dripleaf: true,
+                has_trial_spawner: true, // 1.21 Tricky Trials!
+                has_furnace_minecart: true,
+                sculk_catalyst_radius: 8,
+                hopper_minecart_cooldown: 0,
                 torch_burnout_recovery_gt: 160,
                 min_world_y: -64,
             },
@@ -545,6 +601,13 @@ impl MinecraftVersion {
                 has_wallstone_pillar: true,
                 waterloggable_rails: true,
                 has_pale_garden: true,
+                has_beacon: true,
+                has_conduit: true,
+                has_big_dripleaf: true,
+                has_trial_spawner: true,
+                has_furnace_minecart: false, // Java-only!
+                sculk_catalyst_radius: 10,   // Bedrock 10-block capture radius vs Java 8-block!
+                hopper_minecart_cooldown: 1, // Bedrock 2-GT (10 items/s) vs Java 1-GT (20 items/s)!
                 torch_burnout_recovery_gt: 80, // Bedrock torch burnout recovers in 80 GT (Java = 160 GT)!
                 min_world_y: -64,
             },
@@ -628,6 +691,20 @@ pub struct VersionRules {
     pub waterloggable_rails: bool,
     /// True in Java 1.21.4+ ("The Garden Awakens") & Bedrock 1.21+: Creaking Heart, Pale Oak & Creaking mob.
     pub has_pale_garden: bool,
+    /// True in Java 1.4.2+ (`Java1_5+`) & Bedrock 1.21+: Beacon pyramids (1–4 layers) & sky-beam aura.
+    pub has_beacon: bool,
+    /// True in Java 1.13+ & Bedrock 1.21+: Conduit 3x3x3 water + 16–42 prismarine frame aura & hostile attack.
+    pub has_conduit: bool,
+    /// True in Java 1.17+ (`Java1_16+`) & Bedrock 1.21+: Big Dripleaf tilt state machine & redstone lock.
+    pub has_big_dripleaf: bool,
+    /// True in Java 1.21+ & Bedrock 1.21+: Trial Spawner & Vault state machines.
+    pub has_trial_spawner: bool,
+    /// True on Java Edition; FALSE on Bedrock (Furnace Minecart is Java-only!).
+    pub has_furnace_minecart: bool,
+    /// Sculk Catalyst XP capture radius in blocks (8 on Java, 10 on Bedrock).
+    pub sculk_catalyst_radius: u8,
+    /// Hopper Minecart container suction cooldown in GT (0 = 1/GT Java 20 ips, 1 = 2/GT Bedrock 10 ips).
+    pub hopper_minecart_cooldown: u8,
     /// Torch burnout recovery cooldown in game ticks (160 GT Java, 80 GT Bedrock).
     pub torch_burnout_recovery_gt: u64,
     /// Minimum world Y before void (`0` pre-1.18, `-64` in 1.18+ & Bedrock).

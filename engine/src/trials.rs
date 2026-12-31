@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::compiler::{
-    compile_direct_flat16, compile_direct_flat64, DirectFlat16Program, DirectFlat16State,
+    compile_direct_flat16_lazy, compile_direct_flat64, DirectFlat16Program, DirectFlat16State,
     DirectFlat64Program, DirectFlat64State,
 };
 use crate::sim::Simulator;
 use crate::timeline::TimelineAction;
-use crate::types::{Circuit, Pos};
+use crate::types::{Block, Circuit, PortKind, Pos};
 use crate::versions::MinecraftVersion;
 
 /// Automated assertion checked during a parallel trial run!
@@ -184,11 +184,56 @@ fn find_port_u8(ports: &[crate::types::Port], name: &str) -> u8 {
     0xFF
 }
 
+struct DagSteadyCtx {
+    base_out: [u8; 16],
+    base_state: [u8; 16],
+    lut: Option<[[u8; 8]; 16]>,
+}
+
+fn build_dag_steady_ctx(circuit: &Circuit, prog: &DirectFlat16Program) -> Option<DagSteadyCtx> {
+    if !prog.dag_valid {
+        return None;
+    }
+    let mut base_out = [0u8; 16];
+    let mut base_state = [0u8; 16];
+    prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+
+    let n_in = prog.input_count;
+    let n_out = prog.output_count;
+    let can_lut = n_in > 0
+        && n_in <= 4
+        && n_out <= 8
+        && circuit.inputs.len() == n_in
+        && circuit.inputs.iter().all(|p| {
+            p.kind == PortKind::Digital && matches!(circuit.get(p.pos), Block::Lever { .. })
+        });
+    let lut = if can_lut {
+        let mut table = [[0u8; 8]; 16];
+        let mut in_buf = [(0usize, 0u8); 4];
+        let mut co = [0u8; 16];
+        let mut cs = [0u8; 16];
+        for mask in 0..(1usize << n_in) {
+            for ii in 0..n_in {
+                in_buf[ii] = (ii, ((mask >> ii) & 1) as u8);
+            }
+            prog.eval_dag_steady_from(&base_out, &base_state, &in_buf[..n_in], &mut co, &mut cs);
+            for oi in 0..n_out {
+                table[mask][oi] = prog.read_output_from_arrays(&co, &cs, oi);
+            }
+        }
+        Some(table)
+    } else {
+        None
+    };
+    Some(DagSteadyCtx { base_out, base_state, lut })
+}
+
 fn run_single_trial_direct16(
     circuit: &Circuit,
     prog: &DirectFlat16Program,
-    base_st: &DirectFlat16State,
-    work: &mut DirectFlat16State,
+    dag_ctx: Option<&DagSteadyCtx>,
+    base_st: &mut Option<DirectFlat16State>,
+    work: &mut Option<DirectFlat16State>,
     trial: &TrialCase,
 ) -> Option<TrialOutcome> {
     // Zero-alloc stack buffer for up to 8 assertions (covers 99% of trials!)
@@ -259,85 +304,120 @@ fn run_single_trial_direct16(
     // and every assertion & `total_ticks` is past full DAG settling (`t0 + max_dag_delay + 4`),
     // `eval_dag_steady_from` computes 100% bit-exact final outputs directly!
     let settle_horizon = (prog.max_dag_delay as u64) + 4;
-    if prog.dag_valid
-        && !has_never
-        && trial.actions.len() <= 1
-        && trial.total_ticks >= settle_horizon
-    {
-        let (t0, single_set_inputs_ok) = match trial.actions.iter().next() {
-            None => (0u64, true),
-            Some((&ak, acts)) => (
-                ak,
-                ak + settle_horizon <= trial.total_ticks
-                    && (min_check_gt == u64::MAX || ak + settle_horizon <= min_check_gt)
-                    && acts.iter().all(|a| matches!(a, TimelineAction::SetInput { .. })),
-            ),
-        };
-        if single_set_inputs_ok && (min_check_gt == u64::MAX || t0 + settle_horizon <= min_check_gt) {
-            let mut in_buf = [(0usize, 0u8); 16];
-            let mut in_len = 0usize;
-            if let Some((_, acts)) = trial.actions.iter().next() {
-                for a in acts {
-                    if let TimelineAction::SetInput { port, value } = a {
-                        let ii = find_port_u8(&circuit.inputs, port);
-                        if ii != 0xFF && in_len < 16 {
-                            in_buf[in_len] = (ii as usize, *value);
-                            in_len += 1;
-                        }
-                    }
-                }
-            }
-            let mut cur_out = [0u8; 16];
-            let mut cur_state = [0u8; 16];
-            prog.eval_dag_steady_from(
-                &base_st.out_val,
-                &base_st.state_val,
-                &in_buf[..in_len],
-                &mut cur_out,
-                &mut cur_state,
-            );
-            let mut fail: Option<(u64, String, String)> = None;
-            for &fa in fast_asrt {
-                if let FastAsrt::OutEq { idx, oi, expected, at_gt } = fa {
-                    let got = if oi != 0xFF {
-                        prog.read_output_from_arrays(&cur_out, &cur_state, oi as usize)
-                    } else {
-                        0
-                    };
-                    if got != expected {
-                        if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx as usize] {
-                            fail = Some((at_gt, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, at_gt)));
-                        }
-                        break;
-                    }
-                }
-            }
-            let (passed, fail_gt, failed_assertion, detail) = match fail {
-                Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
-                None => (true, None, None, fast_pass_detail(trial.assertions.len())),
+    if let Some(dctx) = dag_ctx {
+        if !has_never && trial.actions.len() <= 1 && trial.total_ticks >= settle_horizon {
+            let (t0, single_set_inputs_ok) = match trial.actions.iter().next() {
+                None => (0u64, true),
+                Some((&ak, acts)) => (
+                    ak,
+                    ak + settle_horizon <= trial.total_ticks
+                        && (min_check_gt == u64::MAX || ak + settle_horizon <= min_check_gt)
+                        && acts.iter().all(|a| matches!(a, TimelineAction::SetInput { .. })),
+                ),
             };
-            let mut final_outputs = BTreeMap::new();
-            for (oi, out) in circuit.outputs.iter().enumerate() {
-                final_outputs.insert(
-                    out.name.clone(),
-                    prog.read_output_from_arrays(&cur_out, &cur_state, oi),
-                );
+            if single_set_inputs_ok && (min_check_gt == u64::MAX || t0 + settle_horizon <= min_check_gt) {
+                let mut in_buf = [(0usize, 0u8); 16];
+                let mut in_len = 0usize;
+                let mut seen_mask = 0u8;
+                let mut in_bits = 0usize;
+                if let Some((_, acts)) = trial.actions.iter().next() {
+                    for a in acts {
+                        if let TimelineAction::SetInput { port, value } = a {
+                            let ii = find_port_u8(&circuit.inputs, port);
+                            if ii != 0xFF && in_len < 16 {
+                                let iiu = ii as usize;
+                                in_buf[in_len] = (iiu, *value);
+                                in_len += 1;
+                                if iiu < 4 {
+                                    seen_mask |= 1u8 << iiu;
+                                    if *value > 0 {
+                                        in_bits |= 1usize << iiu;
+                                    } else {
+                                        in_bits &= !(1usize << iiu);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let n_in = prog.input_count;
+                let mut out_vals = [0u8; 8];
+                if let Some(ref table) = dctx.lut {
+                    if seen_mask == ((1u8 << n_in) - 1) {
+                        out_vals = table[in_bits];
+                    } else {
+                        let mut cur_out = [0u8; 16];
+                        let mut cur_state = [0u8; 16];
+                        prog.eval_dag_steady_from(
+                            &dctx.base_out,
+                            &dctx.base_state,
+                            &in_buf[..in_len],
+                            &mut cur_out,
+                            &mut cur_state,
+                        );
+                        for oi in 0..prog.output_count.min(8) {
+                            out_vals[oi] = prog.read_output_from_arrays(&cur_out, &cur_state, oi);
+                        }
+                    }
+                } else {
+                    let mut cur_out = [0u8; 16];
+                    let mut cur_state = [0u8; 16];
+                    prog.eval_dag_steady_from(
+                        &dctx.base_out,
+                        &dctx.base_state,
+                        &in_buf[..in_len],
+                        &mut cur_out,
+                        &mut cur_state,
+                    );
+                    for oi in 0..prog.output_count.min(8) {
+                        out_vals[oi] = prog.read_output_from_arrays(&cur_out, &cur_state, oi);
+                    }
+                }
+                let mut fail: Option<(u64, String, String)> = None;
+                for &fa in fast_asrt {
+                    if let FastAsrt::OutEq { idx, oi, expected, at_gt } = fa {
+                        let got = if oi != 0xFF && (oi as usize) < 8 {
+                            out_vals[oi as usize]
+                        } else {
+                            0
+                        };
+                        if got != expected {
+                            if let TrialAssertion::OutputEquals { name, port, .. } = &trial.assertions[idx as usize] {
+                                fail = Some((at_gt, name.clone(), format!("port {}={} (expected {}) at GT {}", port, got, expected, at_gt)));
+                            }
+                            break;
+                        }
+                    }
+                }
+                let (passed, fail_gt, failed_assertion, detail) = match fail {
+                    Some((fgt, aname, msg)) => (false, Some(fgt), Some(aname), msg),
+                    None => (true, None, None, fast_pass_detail(trial.assertions.len())),
+                };
+                let mut final_outputs = BTreeMap::new();
+                for (oi, out) in circuit.outputs.iter().enumerate() {
+                    final_outputs.insert(out.name.clone(), if oi < 8 { out_vals[oi] } else { 0 });
+                }
+                return Some(TrialOutcome {
+                    name: trial.name.clone(),
+                    seed: trial.seed,
+                    passed,
+                    fail_gt,
+                    failed_assertion,
+                    detail,
+                    final_outputs,
+                    burnout_count: 0,
+                    items_lost: 0,
+                });
             }
-            return Some(TrialOutcome {
-                name: trial.name.clone(),
-                seed: trial.seed,
-                passed,
-                fail_gt,
-                failed_assertion,
-                detail,
-                final_outputs,
-                burnout_count: 0,
-                items_lost: 0,
-            });
         }
     }
 
-    work.reset_from(base_st, prog);
+    let base_ref = base_st.get_or_insert_with(|| DirectFlat16State::from_program(prog));
+    if base_ref.burnout_detected || base_ref.overflow {
+        return None;
+    }
+    let work = work.get_or_insert_with(|| base_ref.clone());
+    work.reset_from(base_ref, prog);
     let mut gt = 0u64;
 
     // Single sorted cursor across `trial.actions` (eliminates O(log K) BTreeMap lookups every tick!)
@@ -929,71 +1009,39 @@ pub fn run_trials_parallel(
         };
     }
 
-    // Fast-path A0: Ultra-compact DirectFlat16 with wheel-skipping!
+    // Fast-path A0: Ultra-compact DirectFlat16 with lazy state allocation + 2^N DAG steady-state LUT!
     let all_direct_eligible = trials.iter().all(trial_is_compiled_eligible);
     if all_direct_eligible {
-        if let Some(prog16) = compile_direct_flat16(circuit, version) {
-            let base_st = DirectFlat16State::from_program(&prog16);
-            if !base_st.burnout_detected && !base_st.overflow {
-                let mut direct_outcomes: Option<Vec<TrialOutcome>> = None;
-                let threads_used;
+        if let Some(prog16) = compile_direct_flat16_lazy(circuit, version) {
+            let dag_ctx = build_dag_steady_ctx(circuit, &prog16);
+            let mut direct_outcomes: Option<Vec<TrialOutcome>> = None;
+            let threads_used;
 
-                #[cfg(not(target_arch = "wasm32"))]
-                {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let workers = if total < 2048 {
+                    1
+                } else {
                     let avail = std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(1);
-                    let workers = if total < 2048 { 1 } else { max_threads.clamp(1, avail).min(total) };
-                    threads_used = workers;
-                    if workers <= 1 {
-                        let mut work = base_st.clone();
-                        let mut out = Vec::with_capacity(total);
-                        let mut ok = true;
-                        for tc in trials {
-                            if let Some(res) = run_single_trial_direct16(circuit, &prog16, &base_st, &mut work, tc) {
-                                out.push(res);
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            direct_outcomes = Some(out);
-                        }
-                    } else {
-                        let chunk_size = (total + workers - 1) / workers;
-                        let prog_ref = &prog16;
-                        let base_ref = &base_st;
-                        let parts: Vec<Option<Vec<TrialOutcome>>> = std::thread::scope(|s| {
-                            let mut handles = Vec::with_capacity(workers);
-                            for chunk in trials.chunks(chunk_size) {
-                                handles.push(s.spawn(move || {
-                                    let mut work = base_ref.clone();
-                                    let mut out = Vec::with_capacity(chunk.len());
-                                    for tc in chunk {
-                                        let res = run_single_trial_direct16(circuit, prog_ref, base_ref, &mut work, tc)?;
-                                        out.push(res);
-                                    }
-                                    Some(out)
-                                }));
-                            }
-                            handles.into_iter().map(|h| h.join().expect("trial worker panicked")).collect()
-                        });
-                        if parts.iter().all(Option::is_some) {
-                            direct_outcomes = Some(parts.into_iter().flatten().flatten().collect());
-                        }
-                    }
-                }
-
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = max_threads;
-                    threads_used = 1;
-                    let mut work = base_st.clone();
+                    max_threads.clamp(1, avail).min(total)
+                };
+                threads_used = workers;
+                if workers <= 1 {
+                    let mut base_st: Option<DirectFlat16State> = None;
+                    let mut work: Option<DirectFlat16State> = None;
                     let mut out = Vec::with_capacity(total);
                     let mut ok = true;
                     for tc in trials {
-                        if let Some(res) = run_single_trial_direct16(circuit, &prog16, &base_st, &mut work, tc) {
+                        if let Some(res) = run_single_trial_direct16(
+                            circuit,
+                            &prog16,
+                            dag_ctx.as_ref(),
+                            &mut base_st,
+                            &mut work,
+                            tc,
+                        ) {
                             out.push(res);
                         } else {
                             ok = false;
@@ -1003,24 +1051,82 @@ pub fn run_trials_parallel(
                     if ok {
                         direct_outcomes = Some(out);
                     }
+                } else {
+                    let chunk_size = (total + workers - 1) / workers;
+                    let prog_ref = &prog16;
+                    let dctx_ref = dag_ctx.as_ref();
+                    let parts: Vec<Option<Vec<TrialOutcome>>> = std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for chunk in trials.chunks(chunk_size) {
+                            handles.push(s.spawn(move || {
+                                let mut base_st: Option<DirectFlat16State> = None;
+                                let mut work: Option<DirectFlat16State> = None;
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for tc in chunk {
+                                    let res = run_single_trial_direct16(
+                                        circuit,
+                                        prog_ref,
+                                        dctx_ref,
+                                        &mut base_st,
+                                        &mut work,
+                                        tc,
+                                    )?;
+                                    out.push(res);
+                                }
+                                Some(out)
+                            }));
+                        }
+                        handles.into_iter().map(|h| h.join().expect("trial worker panicked")).collect()
+                    });
+                    if parts.iter().all(Option::is_some) {
+                        direct_outcomes = Some(parts.into_iter().flatten().flatten().collect());
+                    }
                 }
+            }
 
-                if let Some(outcomes) = direct_outcomes {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    #[cfg(target_arch = "wasm32")]
-                    let elapsed_ms = 0.0;
-                    let passed = outcomes.iter().filter(|o| o.passed).count();
-                    let failed = total - passed;
-                    return TrialSuiteReport {
-                        total,
-                        passed,
-                        failed,
-                        threads_used,
-                        elapsed_ms,
-                        outcomes,
-                    };
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = max_threads;
+                threads_used = 1;
+                let mut base_st: Option<DirectFlat16State> = None;
+                let mut work: Option<DirectFlat16State> = None;
+                let mut out = Vec::with_capacity(total);
+                let mut ok = true;
+                for tc in trials {
+                    if let Some(res) = run_single_trial_direct16(
+                        circuit,
+                        &prog16,
+                        dag_ctx.as_ref(),
+                        &mut base_st,
+                        &mut work,
+                        tc,
+                    ) {
+                        out.push(res);
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 }
+                if ok {
+                    direct_outcomes = Some(out);
+                }
+            }
+
+            if let Some(outcomes) = direct_outcomes {
+                #[cfg(not(target_arch = "wasm32"))]
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(target_arch = "wasm32")]
+                let elapsed_ms = 0.0;
+                let passed = outcomes.iter().filter(|o| o.passed).count();
+                let failed = total - passed;
+                return TrialSuiteReport {
+                    total,
+                    passed,
+                    failed,
+                    threads_used,
+                    elapsed_ms,
+                    outcomes,
+                };
             }
         }
     }

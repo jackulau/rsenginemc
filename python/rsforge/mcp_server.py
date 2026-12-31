@@ -41,14 +41,19 @@ from .dsl import (
     CircuitBuilder,
     circuit_bom,
     compose_circuits,
+    crop_circuit,
+    diff_bom,
     find_slime_seeds,
     is_slime_chunk,
+    items_for_signal_strength,
+    mirror_circuit,
     patch_circuit_blocks,
+    rotate_circuit,
     tile_circuit,
     transform_circuit_dict,
 )
 from .export import decode_studio_url, export_mcfunction, export_sponge_schem, studio_url
-from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
+from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_mcstructure, save_structure_nbt
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
@@ -56,6 +61,7 @@ from .visualizer import (
     render_diff_svg,
     render_html_viewer,
     render_isometric_svg,
+    render_six_view_svg,
     render_slice_ascii,
     render_waveform_svg,
 )
@@ -478,6 +484,78 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["tile", "array", "1-wide", "slice", "repeat"],
         "example": "rs.circuit.tile(rs.templates.get('tileable_1wide_not'), count=4, stride=(0, 0, 1), save_as='not_bus4')",
     },
+    {
+        "name": "circuit.diff_bom",
+        "namespace": "circuit",
+        "summary": "Compute Minecraft survival Bill-of-Materials delta between two circuits (added/removed/changed items, net block/stack/Shulker Box deltas, Markdown table).",
+        "signature": "rs.circuit.diff_bom(circuit_a, circuit_b) -> dict",
+        "params": {
+            "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
+        },
+        "returns": "Dict with added, removed, changed, net_block_delta, net_stack_delta, shulker_boxes_delta, markdown.",
+        "tags": ["bom", "diff", "materials", "stacks", "shulker", "delta"],
+        "example": "rs.circuit.diff_bom('before', 'after')['markdown']",
+    },
+    {
+        "name": "circuit.rotate",
+        "namespace": "circuit",
+        "summary": "Rotate a circuit clockwise around +Y by `degrees` (0, 90, 180, or 270), updating coords, facings, props, ports, inventories & entities.",
+        "signature": "rs.circuit.rotate(circuit, degrees=90, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "degrees": "Clockwise Y rotation: 0, 90, 180, or 270 (default 90).",
+            "save_as": "Optional rs.store key to persist the rotated circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, degrees, block_count, bounds.",
+        "tags": ["rotate", "geometry", "transform", "orientation"],
+        "example": "rs.circuit.rotate('xor', degrees=90, save_as='xor_90')",
+    },
+    {
+        "name": "circuit.mirror",
+        "namespace": "circuit",
+        "summary": "Mirror a circuit across axis ('x', 'y', 'z', or 'xz'), flipping facings, hinges, double-chest halves & entity positions.",
+        "signature": "rs.circuit.mirror(circuit, axis='x', save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "axis": "Mirror axis: 'x', 'y', 'z', or 'xz' (default 'x').",
+            "save_as": "Optional rs.store key to persist the mirrored circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, axis, block_count, bounds.",
+        "tags": ["mirror", "flip", "symmetry", "geometry", "transform"],
+        "example": "rs.circuit.mirror('xor', axis='x', save_as='xor_mx')",
+    },
+    {
+        "name": "circuit.crop",
+        "namespace": "circuit",
+        "summary": "Crop blocks, waterlogged coords, block_entities/inventories, entities & ports to `[min_pos..max_pos]`, optionally normalizing origin to (0,0,0).",
+        "signature": "rs.circuit.crop(circuit, min_pos, max_pos, normalize_origin=False, save_as=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "min_pos": "3-tuple minimum corner (x0, y0, z0).",
+            "max_pos": "3-tuple maximum corner (x1, y1, z1).",
+            "normalize_origin": "When True, shift cropped bounding-box min corner to (0, 0, 0).",
+            "save_as": "Optional rs.store key to persist the cropped circuit.",
+        },
+        "returns": "Dict with circuit, saved_as, crop_bounds, normalize_origin, block_count, bounds.",
+        "tags": ["crop", "slice", "subregion", "bounds", "geometry"],
+        "example": "rs.circuit.crop('farm', (0, 0, 0), (4, 3, 4), normalize_origin=True, save_as='farm_crop')",
+    },
+    {
+        "name": "circuit.items_for_ss",
+        "namespace": "circuit",
+        "summary": "Compute exact Mojang inverse-comparator item counts & `set_inventory` slot_entries for signal strength `ss` (0..15).",
+        "signature": "rs.circuit.items_for_ss(ss: int, slots=27, max_stack=64, item='minecraft:redstone') -> dict",
+        "params": {
+            "ss": "Target comparator signal strength (0..15).",
+            "slots": "Container slot count (5=hopper, 9=dropper/dispenser, 27=barrel/chest/shulker, 54=double chest).",
+            "max_stack": "Item stack size (64, 16, or 1; default 64).",
+            "item": "Minecraft item ID (default 'minecraft:redstone').",
+        },
+        "returns": "Dict with signal_strength, total_items, slots, slot_entries ready for Circuit.set_inventory(...).",
+        "tags": ["comparator", "signal_strength", "ss", "container", "inventory", "items"],
+        "example": "rs.circuit.items_for_ss(11, slots=5)",
+    },
     # sim
     {
         "name": "sim.run",
@@ -685,6 +763,24 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["diff", "svg", "visual", "compare", "added", "removed", "modified"],
         "example": "rs.viz.diff_svg('before', 'after', attach=True)",
     },
+    {
+        "name": "viz.six_view",
+        "namespace": "viz",
+        "summary": "Render a crisp 3x2 6-view orthographic + isometric verification sheet SVG (Top, Front, Right, Left, Iso NE, Iso SW) with optional power_heatmap, light_overlay, qc_links & subticks.",
+        "signature": "rs.viz.six_view(circuit, gt=None, actions=None, light_overlay=False, power_heatmap=False, attach=True, output_path=None, version=None, world_seed=None, qc_links=True, show_subticks=False) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "gt": "Optional target game tick to simulate before rendering.",
+            "actions": "Optional timed timeline actions.",
+            "light_overlay": "When True, runs world.analyze and overlays spawn/leak cells.",
+            "power_heatmap": "When True, fades structural blocks to muted slate and tints redstone along SS 0..15 cold-to-hot gradient.",
+            "attach": "When True (default), attaches 6-view SVG as MCP image/svg+xml block.",
+            "output_path": "Optional destination .svg file path.",
+        },
+        "returns": "Dict with views, block_count, entity_count, power_heatmap, svg_bytes, saved_to, image_attached (or svg).",
+        "tags": ["six_view", "6view", "ortho", "isometric", "heatmap", "power_heatmap", "svg", "verify", "sheet"],
+        "example": "rs.viz.six_view('xor', gt=6, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}], power_heatmap=True, attach=True)",
+    },
     # verify
     {
         "name": "verify.truth_table",
@@ -767,6 +863,23 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with baseline, versions, ticks, all_identical, diffs ([{version, identical, first_diff_gt, changed_blocks, output_deltas, entity_count_delta, divergent_rule_flags, rule_explanation}]).",
         "tags": ["diff", "versions", "java", "bedrock", "parity", "qc", "spit"],
         "example": "rs.verify.diff_versions(rs.templates.get('sticky_piston_tff'), ['java_1_21_4', 'bedrock_1_21'], ticks=16, actions=[{'gt': 0, 'type': 'set_input', 'port': 'PULSE', 'value': 1}])",
+    },
+    {
+        "name": "verify.parity_matrix",
+        "namespace": "verify",
+        "summary": "Unified cross-edition parity audit combining spec-free `diff_versions`, optional `cross_version` formal proof, and `circuit.lint` portability findings in one matrix report.",
+        "signature": "rs.verify.parity_matrix(circuit, spec=None, versions=None, ticks=40, actions=None, seed=0) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "spec": "Optional Boolean/analog formal specification for cross-version verification.",
+            "versions": "Optional list of Minecraft versions (default ['java_1_21_4', 'java_26_1', 'bedrock_1_21']).",
+            "ticks": "Game ticks for spec-free behavioral comparison (default 40).",
+            "actions": "Optional timed timeline actions.",
+            "seed": "Deterministic RNG / Bedrock seed (default 0).",
+        },
+        "returns": "Unified matrix dict with baseline, versions, all_identical_behavior, all_spec_verified, matrix, portability_findings, diff_versions, cross_version, summary.",
+        "tags": ["parity", "matrix", "cross_version", "lint", "portability", "java", "bedrock"],
+        "example": "rs.verify.parity_matrix(rs.templates.get('xor_gate'), spec='Y = A ^ B', versions=['java_1_21_4', 'java_26_1', 'bedrock_1_21'])",
     },
     {
         "name": "verify.trials",
@@ -1206,36 +1319,50 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["benchmark", "performance", "tps", "speedup", "profiling"],
         "example": "rep = rs.bench.run(suite='native', quick=True)\n[(m['name'], m['value'], m['unit']) for m in rep['metrics']]",
     },
+    {
+        "name": "bench.batch",
+        "namespace": "bench",
+        "summary": "Compare JIT/voxel throughput, bounding volume, and survival BOM across multiple circuits or templates in a single MCP call.",
+        "signature": "rs.bench.batch(circuits, ticks=50000, version=None) -> dict",
+        "params": {
+            "circuits": "Sequence (or dict) of circuit dicts, CircuitBuilders, rs.store keys, or built-in template names.",
+            "ticks": "Ticks to benchmark per circuit (default 50000).",
+            "version": "Optional Minecraft version string.",
+        },
+        "returns": "Dict with count, ticks, version, entries ([{name, block_count, volume, bom_stacks, shulker_boxes, compiled, jit_tps, voxel_tps, speedup_x}]), fastest_jit, smallest_volume, markdown.",
+        "tags": ["benchmark", "batch", "compare", "throughput", "volume", "bom", "tps"],
+        "example": "rs.bench.batch(['not_gate', 'xor_gate', 'half_adder'], ticks=20000)",
+    },
     # io
     {
         "name": "io.inspect",
         "namespace": "io",
-        "summary": "Fast schematic header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.nbt/.json without dumping raw blocks (alias: rs.schematics.inspect).",
+        "summary": "Fast schematic header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.json without dumping raw blocks (alias: rs.schematics.inspect).",
         "signature": "rs.io.inspect(path: str) -> dict",
-        "params": {"path": "Path to .litematic, .schem, .nbt, or .json schematic file."},
+        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json schematic file."},
         "returns": "Dict with path, file_bytes, format, name, data_version, size, bounds, volume, block_count, palette_size, palette, tile_entity_count, tile_entities, entity_count, entities.",
-        "tags": ["inspect", "header", "schematic", "litematic", "schem", "nbt", "palette"],
+        "tags": ["inspect", "header", "schematic", "litematic", "schem", "mcstructure", "nbt", "palette"],
         "example": "rs.io.inspect('builds/sorter.litematic')",
     },
     {
         "name": "io.load",
         "namespace": "io",
-        "summary": "Load any real Minecraft schematic (.litematic, .schem, .nbt, or .json) with full blockstates & inventories.",
+        "summary": "Load any real Minecraft schematic (.litematic, .schem, legacy .schematic, Bedrock .mcstructure, .nbt, or .json) with full blockstates, waterlogging & inventories.",
         "signature": "rs.io.load(path: str) -> dict",
-        "params": {"path": "Path to .litematic, .schem, .nbt, or .json file."},
+        "params": {"path": "Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json file."},
         "returns": "Circuit dict ready for simulation, analysis, or storing in rs.store.",
-        "tags": ["litematic", "schem", "import", "file"],
-        "example": "rs.store['imported'] = rs.io.load('builds/sorter.litematic')",
+        "tags": ["litematic", "schem", "schematic", "mcstructure", "bedrock", "import", "file"],
+        "example": "rs.store['imported'] = rs.io.load('builds/sorter.mcstructure')",
     },
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem, vanilla structure .nbt, .mcfunction, interactive .html, vector .svg, or .json.",
+        "summary": "Export a circuit to .litematic, .schem, Bedrock .mcstructure, vanilla structure .nbt, .mcfunction, interactive .html, vector .svg, or .json.",
         "signature": "rs.io.export(circuit, fmt: str, output_path: str) -> dict",
-        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'nbt'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
+        "params": {"circuit": "Circuit dict/builder/store key.", "fmt": "'litematic'|'schem'|'mcstructure'|'nbt'|'mcfunction'|'html'|'svg'|'json'.", "output_path": "Destination path."},
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "nbt", "structure", "mcfunction", "schem", "html", "svg"],
-        "example": "rs.io.export('proofed', 'litematic', 'out/proofed.litematic')",
+        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "html", "svg"],
+        "example": "rs.io.export('proofed', 'mcstructure', 'out/proofed.mcstructure')",
     },
     {
         "name": "io.render_svg",
@@ -1883,7 +2010,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_load_schematic",
-        "description": "Load a real Minecraft schematic (.litematic, .schem, .nbt, or .json) into the workspace under circuit_id with full blockstate and inventory fidelity.",
+        "description": "Load a real Minecraft schematic (.litematic, .schem, legacy .schematic, Bedrock .mcstructure, .nbt, or .json) into the workspace under circuit_id with full blockstate and inventory fidelity.",
         "inputSchema": {
             "type": "object",
             "required": ["path", "circuit_id"],
@@ -2060,6 +2187,28 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "title": {"type": "string"},
                 "projection": {"type": "string", "enum": ["iso", "top", "front", "side"], "default": "iso"},
                 "light_overlay": {"type": "boolean", "default": False},
+                "power_heatmap": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rs_six_view",
+        "description": "Render a 3x2 6-view orthographic + isometric verification sheet SVG (Top, Front, Right, Left, Iso NE, Iso SW) with optional power_heatmap and light_overlay.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["circuit_id"],
+            "properties": {
+                "circuit_id": {"type": "string"},
+                "gt": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "object"}},
+                "light_overlay": {"type": "boolean", "default": False},
+                "power_heatmap": {"type": "boolean", "default": False},
+                "qc_links": {"type": "boolean", "default": True},
+                "show_subticks": {"type": "boolean", "default": False},
+                "include_svg_text": {"type": "boolean", "default": False},
+                "version": {"type": "string"},
+                "world_seed": {"type": "integer"},
+                "output_path": {"type": "string"},
             },
         },
     },
@@ -2085,13 +2234,13 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_export",
-        "description": "Export a workspace circuit to .mcfunction, .litematic, .schem, vanilla structure .nbt, HTML viewer, vector SVG, or JSON.",
+        "description": "Export a workspace circuit to .mcfunction, .litematic, .schem, Bedrock .mcstructure, vanilla structure .nbt, HTML viewer, vector SVG, or JSON.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "format", "output_path"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "nbt", "html", "svg", "json"]},
+                "format": {"type": "string", "enum": ["mcfunction", "litematic", "schem", "mcstructure", "nbt", "html", "svg", "json"]},
                 "output_path": {"type": "string"},
             },
         },
@@ -2815,7 +2964,9 @@ def _format_recovery_hint(
                     close_files = difflib.get_close_matches(p_obj.name, siblings, n=4, cutoff=0.35)
                     if not close_files:
                         schem_sibs = [
-                            s for s in siblings if Path(s).suffix.lower() in (".litematic", ".schem", ".nbt", ".json")
+                            s
+                            for s in siblings
+                            if Path(s).suffix.lower() in (".litematic", ".schem", ".schematic", ".mcstructure", ".nbt", ".json")
                         ]
                         close_files = schem_sibs[:4]
             except Exception:
@@ -3502,8 +3653,9 @@ class _RsCircuitNs:
                         )
                         break
 
-            # 1-tick sticky piston spit check (sticky_piston triggered by observer 2-GT pulse)
+            # 1-tick sticky piston spit check (sticky_piston triggered by observer 2-GT pulse, or TFF spitting redstone_block)
             if bt == "sticky_piston":
+                spit_flagged = False
                 for dx, dy, dz in six_offsets + qc_check_offsets:
                     nb = bmap.get((pt[0] + dx, pt[1] + dy, pt[2] + dz))
                     if nb is not None and str(nb.get("type") or "").lower() == "observer":
@@ -3512,7 +3664,18 @@ class _RsCircuitNs:
                             pos_list,
                             f"sticky_piston at {pos_list} is near observer at {[pt[0]+dx, pt[1]+dy, pt[2]+dz]}; 2-GT pulses cause block spitting in Java Edition but retract in Bedrock Edition.",
                         )
+                        spit_flagged = True
                         break
+                if not spit_flagged:
+                    fdir_sp = str(blk.get("facing") or "east").lower()
+                    sdx, sdy, sdz = _DIR_OFFSET.get(fdir_sp, (1, 0, 0))
+                    front_sp = bmap.get((pt[0] + sdx, pt[1] + sdy, pt[2] + sdz))
+                    if front_sp is not None and str(front_sp.get("type") or "").lower() == "redstone_block":
+                        _add_port_warn(
+                            "java_sticky_piston_spit",
+                            pos_list,
+                            f"sticky_piston at {pos_list} faces redstone_block at {[pt[0]+sdx, pt[1]+sdy, pt[2]+sdz]}; short-pulse block-spitting T-flip-flops work in Java Edition but retract in Bedrock Edition.",
+                        )
 
             # Movable Tile Entities (piston pushing container)
             if bt in ("piston", "sticky_piston"):
@@ -3705,6 +3868,104 @@ class _RsCircuitNs:
             },
         }
 
+    def diff_bom(self, circuit_a: Any, circuit_b: Any) -> Dict[str, Any]:
+        """Compute survival Bill-of-Materials delta between two circuits."""
+        ca = self._srv._resolve_circuit(circuit_a)
+        cb = self._srv._resolve_circuit(circuit_b)
+        return diff_bom(ca, cb)
+
+    def _bounds_summary(self, circuit_dict: Dict[str, Any]) -> Tuple[int, Dict[str, List[int]]]:
+        blocks = circuit_dict.get("blocks") or []
+        if blocks:
+            xs = [int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            ys = [int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            zs = [int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+            if xs:
+                bmin = [min(xs), min(ys), min(zs)]
+                bmax = [max(xs), max(ys), max(zs)]
+                bsize = [bmax[0] - bmin[0] + 1, bmax[1] - bmin[1] + 1, bmax[2] - bmin[2] + 1]
+                return len(blocks), {"min": bmin, "max": bmax, "size": bsize}
+        return len(blocks), {"min": [0, 0, 0], "max": [0, 0, 0], "size": [0, 0, 0]}
+
+    def rotate(
+        self,
+        circuit: Any,
+        degrees: int = 90,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Rotate a circuit clockwise around +Y by `degrees` (0, 90, 180, or 270)."""
+        c = self._srv._resolve_circuit(circuit)
+        rotated = rotate_circuit(c, degrees=int(degrees))
+        if save_as:
+            rotated["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = rotated
+        bc, bounds = self._bounds_summary(rotated)
+        return {
+            "circuit": rotated,
+            "saved_as": str(save_as) if save_as else None,
+            "degrees": int(degrees) % 360,
+            "block_count": bc,
+            "bounds": bounds,
+        }
+
+    def mirror(
+        self,
+        circuit: Any,
+        axis: str = "x",
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mirror a circuit across `axis` ('x', 'y', 'z', or 'xz')."""
+        c = self._srv._resolve_circuit(circuit)
+        mirrored = mirror_circuit(c, axis=str(axis))
+        if save_as:
+            mirrored["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = mirrored
+        bc, bounds = self._bounds_summary(mirrored)
+        return {
+            "circuit": mirrored,
+            "saved_as": str(save_as) if save_as else None,
+            "axis": str(axis),
+            "block_count": bc,
+            "bounds": bounds,
+        }
+
+    def crop(
+        self,
+        circuit: Any,
+        min_pos: Sequence[int],
+        max_pos: Sequence[int],
+        normalize_origin: bool = False,
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Crop blocks, waterlogged coords, block_entities/inventories, entities & ports to `[min_pos..max_pos]`."""
+        c = self._srv._resolve_circuit(circuit)
+        cropped = crop_circuit(c, min_pos, max_pos, normalize_origin=bool(normalize_origin))
+        if save_as:
+            cropped["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = cropped
+        bc, bounds = self._bounds_summary(cropped)
+        return {
+            "circuit": cropped,
+            "saved_as": str(save_as) if save_as else None,
+            "crop_bounds": {
+                "min": [int(min_pos[0]), int(min_pos[1]), int(min_pos[2])],
+                "max": [int(max_pos[0]), int(max_pos[1]), int(max_pos[2])],
+            },
+            "normalize_origin": bool(normalize_origin),
+            "block_count": bc,
+            "bounds": bounds,
+        }
+
+    def items_for_ss(
+        self,
+        ss: int,
+        slots: int = 27,
+        max_stack: int = 64,
+        item: str = "minecraft:redstone",
+    ) -> Dict[str, Any]:
+        """Compute exact Mojang inverse-comparator item counts & `set_inventory` slot_entries for signal strength `ss` (0..15)."""
+        return items_for_signal_strength(int(ss), slots=int(slots), max_stack=int(max_stack), item=str(item))
+
 
 class _RsSimNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -3794,6 +4055,7 @@ class _RsSimNs:
         projection: str = "iso",
         light_overlay: Any = False,
         layer_min_y: Optional[int] = None,
+        power_heatmap: bool = False,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
         eff_ver = _validate_version_id(version) or c.get("version") or "java_1_21_4"
@@ -3856,6 +4118,7 @@ class _RsSimNs:
             gt=effective_gt,
             projection=str(projection or "iso"),
             light_overlay=overlay_data,
+            power_heatmap=bool(power_heatmap),
         )
         saved_to: Optional[str] = None
         if output_path:
@@ -4109,6 +4372,7 @@ class _RsVizNs:
         light_overlay: Any = False,
         attach: bool = False,
         layer_min_y: Optional[int] = None,
+        power_heatmap: bool = False,
     ) -> Dict[str, Any]:
         res = self._srv._rs_api.sim.render_svg(
             circuit,
@@ -4128,6 +4392,7 @@ class _RsVizNs:
             title=title,
             projection=projection,
             light_overlay=light_overlay,
+            power_heatmap=power_heatmap,
         )
         if attach and isinstance(res.get("svg"), str) and res["svg"]:
             self.attach_svg(res["svg"], title=title or f"Isometric GT {res.get('gt', 0)}")
@@ -4155,6 +4420,7 @@ class _RsVizNs:
         width: int = 960,
         height: int = 640,
         output_path: Optional[str] = None,
+        power_heatmap: bool = False,
     ) -> Dict[str, Any]:
         c = self._srv._resolve_circuit(circuit)
         eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
@@ -4207,6 +4473,7 @@ class _RsVizNs:
             qc_links=bool(qc_links),
             angles=tuple(int(a) % 4 for a in angles),
             light_overlay=world_rep,
+            power_heatmap=bool(power_heatmap),
             width=int(width),
             height=int(height),
             title=str(c_eff.get("name") or "Circuit"),
@@ -4372,6 +4639,116 @@ class _RsVizNs:
         else:
             out["svg"] = svg_text
         return out
+
+    def six_view(
+        self,
+        circuit: Any,
+        gt: Optional[int] = None,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        light_overlay: Any = False,
+        power_heatmap: bool = False,
+        attach: bool = True,
+        output_path: Optional[str] = None,
+        version: Optional[str] = None,
+        world_seed: Optional[int] = None,
+        qc_links: bool = True,
+        show_subticks: bool = False,
+        layer_min_y: Optional[int] = None,
+        layer_max_y: Optional[int] = None,
+        width: int = 1200,
+        height: int = 760,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Render a crisp 3x2 6-view orthographic + isometric verification sheet SVG (Top, Front, Right, Left, Iso NE, Iso SW)."""
+        c = self._srv._resolve_circuit(circuit)
+        eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
+        c_eff = dict(c)
+        c_eff["version"] = eff_ver
+        live = gt is not None or bool(actions) or bool(show_subticks)
+        effective_gt = int(gt) if gt is not None else 0
+        live_blocks: List[Dict[str, Any]] = list(c_eff.get("blocks") or [])
+        live_entities: List[Dict[str, Any]] = list(c_eff.get("entities") or [])
+        live_subticks: Optional[List[Dict[str, Any]]] = None
+
+        if live:
+            tl = self._srv.engine.timeline_open(
+                c_eff,
+                version=eff_ver,
+                actions=actions or [],
+                world_seed=world_seed,
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if effective_gt > 0:
+                    st = self._srv.engine.timeline_seek(tid, effective_gt)
+                else:
+                    st = tl.get("state") or self._srv.engine.timeline_state(tid)
+                live_blocks = list(st.get("blocks") or [])
+                live_entities = list(st.get("entities") or [])
+                if show_subticks:
+                    sub_rep = self._srv.engine.timeline_subticks(tid, effective_gt)
+                    live_subticks = list(sub_rep.get("events") or [])
+                    if not live_subticks and gt is None and actions:
+                        sub_rep1 = self._srv.engine.timeline_subticks(tid, 1)
+                        evs1 = list(sub_rep1.get("events") or [])
+                        if evs1:
+                            live_subticks = evs1
+            finally:
+                self._srv.engine.timeline_close(tid)
+
+        world_rep: Any = None
+        if light_overlay is True:
+            state_obj = dict(c_eff)
+            state_obj["blocks"] = live_blocks
+            state_obj["entities"] = live_entities
+            world_rep = self._srv.engine.analyze_world_logic(state_obj, version=eff_ver)
+        elif light_overlay:
+            world_rep = light_overlay
+
+        svg_text = render_six_view_svg(
+            c_eff,
+            blocks=live_blocks,
+            entities=live_entities,
+            subticks=live_subticks,
+            qc_links=bool(qc_links),
+            layer_min_y=int(layer_min_y) if layer_min_y is not None else None,
+            layer_max_y=int(layer_max_y) if layer_max_y is not None else None,
+            light_overlay=world_rep,
+            power_heatmap=bool(power_heatmap),
+            width=int(width),
+            height=int(height),
+            show_labels=bool(show_labels),
+            title=title or str(c_eff.get("name") or "Circuit"),
+            gt=effective_gt if live else None,
+        )
+        svg_bytes = len(svg_text.encode("utf-8"))
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+
+        res: Dict[str, Any] = {
+            "circuit": c_eff.get("name", "circuit"),
+            "version": eff_ver,
+            "gt": effective_gt if live else None,
+            "block_count": len(live_blocks),
+            "entity_count": len(live_entities),
+            "power_heatmap": bool(power_heatmap),
+            "views": ["Top (+Y)", "Front (South)", "Right (East)", "Left (West)", "Iso 0° (NE)", "Iso 180° (SW)"],
+            "width": int(width),
+            "height": int(height),
+            "svg_bytes": svg_bytes,
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or f"{c_eff.get('name', 'circuit')} 6-View Verification Sheet")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
 
 
 class _RsVerifyNs:
@@ -4796,6 +5173,111 @@ class _RsVerifyNs:
             "summary": summary,
         }
 
+    def parity_matrix(
+        self,
+        circuit: Any,
+        spec: Optional[str] = None,
+        versions: Optional[Sequence[str]] = None,
+        ticks: int = 40,
+        actions: Optional[List[Dict[str, Any]]] = None,
+        seed: int = 0,
+    ) -> Dict[str, Any]:
+        """Unified cross-version parity matrix combining spec-free `diff_versions`, optional `cross_version`, and `circuit.lint` portability findings."""
+        c = self._srv._resolve_circuit(circuit)
+        ver_list = [
+            _validate_version_id(str(v)) or str(v)
+            for v in (versions if versions else ["java_1_21_4", "java_26_1", "bedrock_1_21"])
+        ]
+        if not ver_list:
+            raise ValueError("parity_matrix requires at least one Minecraft version.")
+        baseline_ver = ver_list[0]
+
+        diff_rep = self.diff_versions(c, versions=ver_list, ticks=int(ticks), actions=actions, seed=int(seed))
+        cv_rep: Optional[Dict[str, Any]] = None
+        cv_by_ver: Dict[str, Dict[str, Any]] = {}
+        if spec is not None and str(spec).strip():
+            cv_rep = self.cross_version(c, spec=str(spec), versions=ver_list)
+            for ent in cv_rep.get("entries") or []:
+                if isinstance(ent, dict) and ent.get("version"):
+                    cv_by_ver[str(ent["version"])] = ent
+
+        lint_by_ver: Dict[str, Dict[str, Any]] = {}
+        for ver in ver_list:
+            lint_by_ver[ver] = self._srv._rs_api.circuit.lint(c, version=ver)
+        baseline_lint = lint_by_ver[baseline_ver]
+
+        diff_by_ver = {str(d["version"]): d for d in (diff_rep.get("diffs") or []) if isinstance(d, dict)}
+        matrix_rows: List[Dict[str, Any]] = []
+        for ver in ver_list:
+            is_base = ver == baseline_ver
+            d_row = diff_by_ver.get(ver)
+            cv_row = cv_by_ver.get(ver)
+            l_row = lint_by_ver[ver]
+            matrix_rows.append(
+                {
+                    "version": ver,
+                    "is_baseline": is_base,
+                    "behavior_identical": True if is_base else bool(d_row["identical"]) if d_row else False,
+                    "first_diff_gt": None if is_base else (d_row.get("first_diff_gt") if d_row else None),
+                    "spec_verified": bool(cv_row.get("verified")) if cv_row is not None else None,
+                    "worst_latency_gt": cv_row.get("worst_latency_gt") if cv_row is not None else None,
+                    "drc_valid": bool(l_row.get("valid", True)),
+                    "error_count": int(l_row.get("error_count", 0)),
+                    "portability_warning_count": int(l_row.get("portability_warning_count", 0)),
+                    "portability_warnings": list(l_row.get("portability_warnings") or []),
+                    "divergent_rule_flags": {} if is_base else dict((d_row or {}).get("divergent_rule_flags") or {}),
+                    "explanation": "Baseline reference." if is_base else str((d_row or {}).get("explanation") or ""),
+                }
+            )
+
+        all_portability: List[Dict[str, Any]] = []
+        port_by_key: Dict[Tuple[str, Optional[Tuple[int, ...]]], Dict[str, Any]] = {}
+        for ver in ver_list:
+            for pw in lint_by_ver[ver].get("portability_warnings") or []:
+                if not isinstance(pw, dict):
+                    continue
+                pos_raw = pw.get("pos")
+                pos_key = tuple(int(v) for v in pos_raw) if isinstance(pos_raw, (list, tuple)) else None
+                key = (str(pw.get("code") or ""), pos_key)
+                existing = port_by_key.get(key)
+                if existing is None:
+                    entry = dict(pw)
+                    entry["versions"] = [ver]
+                    port_by_key[key] = entry
+                    all_portability.append(entry)
+                elif ver not in existing["versions"]:
+                    existing["versions"].append(ver)
+
+        all_behavior = bool(diff_rep.get("all_identical", False))
+        all_spec = bool(cv_rep.get("all_verified", False)) if cv_rep is not None else None
+        all_drc = all(r["drc_valid"] for r in matrix_rows)
+        summary_parts = [
+            f"Parity Matrix [{c.get('name', 'circuit')}] across {', '.join(ver_list)}:",
+            f"behavior={'IDENTICAL' if all_behavior else 'DIVERGENT'}",
+        ]
+        if all_spec is not None:
+            summary_parts.append(f"spec={'PASS' if all_spec else 'PARTIAL/FAIL'}")
+        summary_parts.append(f"drc={'PASS' if all_drc else 'ISSUES'}")
+        summary_parts.append(f"portability_findings={len(all_portability)}")
+
+        return {
+            "circuit": c.get("name", "circuit"),
+            "baseline": baseline_ver,
+            "versions": ver_list,
+            "spec": spec,
+            "ticks": int(ticks),
+            "seed": int(seed),
+            "all_identical_behavior": all_behavior,
+            "all_spec_verified": all_spec,
+            "all_drc_valid": all_drc,
+            "matrix": matrix_rows,
+            "portability_findings": all_portability,
+            "lint_summary": baseline_lint.get("summary", ""),
+            "diff_versions": diff_rep,
+            "cross_version": cv_rep,
+            "summary": " | ".join(summary_parts),
+        }
+
 
 class _RsTrialsNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
@@ -5130,6 +5612,100 @@ class _RsBenchNs:
             filter=filter,
             include_wasm=(str(suite).strip().lower() in ("all", "wasm")),
         )
+
+    def batch(
+        self,
+        circuits: Any,
+        ticks: int = 50000,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compare JIT/voxel throughput, bounding volume, and survival BOM across multiple circuits/templates in 1 call."""
+        eff_ver = _validate_version_id(version)
+        n_ticks = max(1, int(ticks))
+        if isinstance(circuits, dict):
+            items_iter: List[Tuple[Optional[str], Any]] = [(str(k), v) for k, v in circuits.items()]
+        elif isinstance(circuits, (list, tuple)):
+            items_iter = [(None, item) for item in circuits]
+        else:
+            raise TypeError(f"bench.batch expects a list or dict of circuits/template names, got {type(circuits).__name__}")
+
+        entries: List[Dict[str, Any]] = []
+        for label_opt, item in items_iter:
+            if isinstance(item, str):
+                if item in self._srv.circuits:
+                    c = self._srv.circuits[item]
+                else:
+                    c = self._srv.engine.get_template(item)
+                cname = label_opt or item
+            else:
+                c = self._srv._resolve_circuit(item)
+                cname = label_opt or str(c.get("name") or f"circuit_{len(entries)}")
+
+            blocks = c.get("blocks") or []
+            if blocks:
+                xs = [int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+                ys = [int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+                zs = [int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3]
+                sx = (max(xs) - min(xs) + 1) if xs else 0
+                sy = (max(ys) - min(ys) + 1) if ys else 0
+                sz = (max(zs) - min(zs) + 1) if zs else 0
+            else:
+                sx = sy = sz = 0
+            vol = sx * sy * sz
+            bom = circuit_bom(c, by_layer=False)
+
+            t0 = time.perf_counter()
+            jb = self._srv.engine.jit_benchmark(c, version=eff_ver, ticks=n_ticks)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            entries.append(
+                {
+                    "name": cname,
+                    "block_count": len(blocks),
+                    "volume": vol,
+                    "size": [sx, sy, sz],
+                    "bom_blocks": int(bom["total_blocks"]),
+                    "bom_unique": int(bom["unique_blocks"]),
+                    "bom_stacks": int(bom["total_stacks"]),
+                    "shulker_boxes": int(bom["shulker_boxes"]),
+                    "compiled": bool(jb.get("compiled", False)),
+                    "bit_exact": bool(jb.get("bit_exact", False)),
+                    "jit_tps": float(jb.get("jit_tps", 0.0) or 0.0),
+                    "voxel_tps": float(jb.get("voxel_tps", 0.0) or 0.0),
+                    "speedup_x": float(jb.get("speedup_x", 0.0) or 0.0),
+                    "node_count": int(jb.get("node_count", 0) or 0),
+                    "edge_count": int(jb.get("edge_count", 0) or 0),
+                    "elapsed_ms": round(elapsed_ms, 2),
+                }
+            )
+
+        compiled_entries = [e for e in entries if e["compiled"] and e["jit_tps"] > 0]
+        fastest = max(compiled_entries, key=lambda e: e["jit_tps"])["name"] if compiled_entries else None
+        smallest = min(entries, key=lambda e: (e["volume"], e["block_count"]))["name"] if entries else None
+
+        md_lines = [
+            f"### Batch Benchmark ({len(entries)} circuits, {n_ticks:,} GT)",
+            "",
+            "| Circuit | Size | Vol | Blocks | BOM Stacks | Compiled | JIT TPS | Speedup |",
+            "| --- | --- | ---: | ---: | ---: | :---: | ---: | ---: |",
+        ]
+        for e in entries:
+            sz_s = f"{e['size'][0]}x{e['size'][1]}x{e['size'][2]}"
+            tps_s = f"{e['jit_tps']:,.0f}" if e["compiled"] else "n/a"
+            sp_s = f"{e['speedup_x']:.1f}x" if e["compiled"] else "n/a"
+            md_lines.append(
+                f"| `{e['name']}` | {sz_s} | {e['volume']} | {e['block_count']} | {e['bom_stacks']} | "
+                f"{'yes' if e['compiled'] else 'no'} | {tps_s} | {sp_s} |"
+            )
+
+        return {
+            "count": len(entries),
+            "ticks": n_ticks,
+            "version": eff_ver or "java_1_21_4",
+            "entries": entries,
+            "fastest_jit": fastest,
+            "smallest_volume": smallest,
+            "markdown": "\n".join(md_lines) + "\n",
+        }
 
 
 def _sample_block_signal(blk: Optional[Dict[str, Any]]) -> int:
@@ -5641,6 +6217,7 @@ class _RsIoNs:
         projection: str = "iso",
         light_overlay: Any = False,
         layer_min_y: Optional[int] = None,
+        power_heatmap: bool = False,
     ) -> Dict[str, Any]:
         return self._srv._rs_api.sim.render_svg(
             circuit,
@@ -5660,6 +6237,7 @@ class _RsIoNs:
             title=title,
             projection=projection,
             light_overlay=light_overlay,
+            power_heatmap=power_heatmap,
         )
 
     def decompile(self, circuit: Any, version: Optional[str] = None, lang: str = "all") -> Dict[str, Any]:
@@ -5842,6 +6420,8 @@ class RedstoneMcpServer:
             export_litematic(c, out)
         elif fmt == "schem":
             export_sponge_schem(c, out)
+        elif fmt in ("mcstructure", "bedrock"):
+            save_mcstructure(c, out)
         elif fmt == "nbt":
             save_structure_nbt(c, out)
         elif fmt == "html":
@@ -6663,6 +7243,22 @@ class RedstoneMcpServer:
                 title=args.get("title"),
                 projection=str(args.get("projection") or "iso"),
                 light_overlay=args.get("light_overlay", False),
+                power_heatmap=bool(args.get("power_heatmap", False)),
+            )
+
+        if name == "rs_six_view":
+            return self._rs_api.viz.six_view(
+                self._get(args["circuit_id"]),
+                gt=int(args["gt"]) if args.get("gt") is not None else None,
+                actions=args.get("actions"),
+                light_overlay=bool(args.get("light_overlay", False)),
+                power_heatmap=bool(args.get("power_heatmap", False)),
+                attach=False,
+                version=args.get("version"),
+                world_seed=args.get("world_seed"),
+                qc_links=bool(args.get("qc_links", True)),
+                show_subticks=bool(args.get("show_subticks", False)),
+                output_path=args.get("output_path"),
             )
 
         if name == "rs_inspect_bundle":
@@ -6852,7 +7448,7 @@ class RedstoneMcpServer:
                     }
                 res = self.call_tool(tname, targs)
                 if (
-                    tname in ("rs_render_svg", "rs_timeline_waveform", "rs_inspect_bundle")
+                    tname in ("rs_render_svg", "rs_six_view", "rs_timeline_waveform", "rs_inspect_bundle")
                     and isinstance(res, dict)
                     and isinstance(res.get("svg"), str)
                     and res["svg"]

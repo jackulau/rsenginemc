@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::compiler::{
-    compile_bit64_direct, compile_circuit, compile_direct_flat16_lazy, compile_direct_flat64,
-    BitJitState, CompiledPortRead, CompiledSim, DirectFlat16Program, DirectFlat16State,
-    DirectFlat64Program, DirectFlat64State,
+    compile_bit64_direct, compile_circuit, compile_direct_flat16_lazy,
+    compile_direct_flat16_lazy_with_drc, compile_direct_flat64, BitJitState, CompiledPortRead,
+    CompiledSim, DirectFlat16Program, DirectFlat16State, DirectFlat64Program, DirectFlat64State,
+    Flat16DrcCompile,
 };
 use crate::drc::{run_drc_fast, run_drc_for_version, DrcReport};
 use crate::mechanics::*;
@@ -1020,10 +1021,37 @@ fn try_verify_direct_flat16(
     require_drc: bool,
     fail_fast: bool,
     drc: &DrcReport,
+    killer_order: Option<&mut Vec<usize>>,
+    hazards_out: Option<&mut Option<usize>>,
+) -> Option<TruthTableReport> {
+    let prog = compile_direct_flat16_lazy(circuit, version)?;
+    try_verify_direct_flat16_prog(
+        prog,
+        circuit,
+        vectors,
+        flat_vecs,
+        settle_ticks,
+        require_drc,
+        fail_fast,
+        drc,
+        killer_order,
+        hazards_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_verify_direct_flat16_prog(
+    mut prog: DirectFlat16Program,
+    circuit: &Circuit,
+    vectors: &[TestVector],
+    flat_vecs: Option<&FlatVectors>,
+    settle_ticks: u64,
+    require_drc: bool,
+    fail_fast: bool,
+    drc: &DrcReport,
     mut killer_order: Option<&mut Vec<usize>>,
     mut hazards_out: Option<&mut Option<usize>>,
 ) -> Option<TruthTableReport> {
-    let mut prog = compile_direct_flat16_lazy(circuit, version)?;
     let n_in = prog.input_count;
     let n_out = prog.output_count;
     let len = vectors.len();
@@ -1160,6 +1188,131 @@ fn try_verify_direct_flat16(
         let mut base_port = [0u8; 8];
         for oi in 0..n_out {
             base_port[oi] = prog.read_output_from_arrays(&base_out, &base_state, oi);
+        }
+
+        // Fast-path 1a: 16-lane SIMD batch verification (SSE2 + WASM simd128) for >= 16-vector equal-delay DAGs (e.g. analog_verify 256 vectors)!
+        if len >= 16 && n_in > 0 && n_out > 0 && !fail_fast {
+            let mut passed = 0usize;
+            let mut total_abs_err_u32 = 0u32;
+            let mut total_outputs = 0usize;
+            let mut worst_latency_gt = 0u64;
+            let mut latency_sum = 0u64;
+            let mut val_masks = [0u16; 8];
+            let mut bit_matches = 0usize;
+            let mut batch_ok = true;
+            let mut in_lanes = [[0u8; 16]; 8];
+            let mut exp_lanes = [[0u8; 16]; 8];
+            let mut out_x16 = [[0u8; 16]; 16];
+            let mut state_x16 = [[0u8; 16]; 16];
+
+            let mut base_slot = 0usize;
+            'eq_simd: while base_slot < len {
+                let blen = (len - base_slot).min(16);
+                for l in 0..blen {
+                    let v_idx = match killer_order.as_deref() {
+                        Some(ord) if ord.len() == len => ord[base_slot + l],
+                        _ => base_slot + l,
+                    };
+                    if let Some(fv) = fv_ok {
+                        let (ref iv, ref ev) = fv.rows[v_idx];
+                        for ii in 0..n_in {
+                            in_lanes[ii][l] = iv[ii];
+                        }
+                        for oi in 0..n_out {
+                            exp_lanes[oi][l] = ev[oi];
+                        }
+                    } else {
+                        let Some((in_len, exp_len)) =
+                            extract_io(circuit, in_map_slice, out_map_slice, &vectors[v_idx], &mut in_buf, &mut exp_buf)
+                        else {
+                            batch_ok = false;
+                            break 'eq_simd;
+                        };
+                        if in_len != n_in || exp_len != n_out {
+                            batch_ok = false;
+                            break 'eq_simd;
+                        }
+                        for &(ii, v) in &in_buf[..in_len] {
+                            in_lanes[ii][l] = v;
+                        }
+                        for &(oi_opt, ev) in &exp_buf[..exp_len] {
+                            let Some(oi) = oi_opt else {
+                                batch_ok = false;
+                                break 'eq_simd;
+                            };
+                            exp_lanes[oi][l] = ev;
+                        }
+                    }
+                }
+                prog.eval_dag_steady_x16(&base_out, &base_state, &in_lanes, &mut out_x16, &mut state_x16);
+                let mut lane_match_mask: u16 = if blen == 16 { u16::MAX } else { (1u16 << blen) - 1 };
+                let mut lane_lat = [0u64; 16];
+                for oi in 0..n_out {
+                    let act = prog.read_output_x16(&out_x16, &state_x16, oi);
+                    let exp = &exp_lanes[oi];
+                    let bp = base_port[oi];
+                    let d = prog.out_port_delay[oi] as u64;
+                    let is_lamp = prog.out_port_is_lamp[oi];
+                    let mut omask = val_masks[oi];
+                    for l in 0..blen {
+                        let a = act[l];
+                        let e = exp[l];
+                        omask |= 1u16 << a.min(15);
+                        if a != bp {
+                            let eff_d = if is_lamp && a == 0 { d + 4 } else { d };
+                            if eff_d > lane_lat[l] {
+                                lane_lat[l] = eff_d;
+                            }
+                        }
+                        if a == e {
+                            bit_matches += 1;
+                        } else {
+                            lane_match_mask &= !(1u16 << l);
+                        }
+                        total_abs_err_u32 += a.abs_diff(e) as u32;
+                    }
+                    val_masks[oi] = omask;
+                    total_outputs += blen;
+                }
+                let mut m = lane_match_mask;
+                passed += m.count_ones() as usize;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let lat = lane_lat[l];
+                    if lat > worst_latency_gt {
+                        worst_latency_gt = lat;
+                    }
+                    latency_sum += lat;
+                }
+                base_slot += blen;
+            }
+            if batch_ok {
+                let accuracy = passed as f64 / len as f64;
+                let analog_mae = if total_outputs == 0 { 0.0 } else { total_abs_err_u32 as f64 / total_outputs as f64 };
+                let avg_latency_gt = if passed == 0 { settle_ticks as f64 } else { latency_sum as f64 / passed as f64 };
+                let sensitivity_score = compute_sensitivity_from_masks(&val_masks[..n_out], bit_matches, total_outputs);
+                let verified = passed == len && (!require_drc || drc.valid);
+                if verified {
+                    if let Some(hout) = hazards_out.as_deref_mut() {
+                        *hout = Some(0);
+                    }
+                }
+                return Some(TruthTableReport {
+                    verified,
+                    passed,
+                    total: len,
+                    accuracy,
+                    analog_mae,
+                    sensitivity_score,
+                    worst_latency_gt,
+                    avg_latency_gt,
+                    unsettled_count: 0,
+                    burnout_count: 0,
+                    drc: drc.clone(),
+                    counterexamples: Vec::new(),
+                });
+            }
         }
 
         let mut cur_out = base_out;
@@ -1892,6 +2045,69 @@ pub fn verify_truth_table_and_hazards_flat(
     mut killer_order: Option<&mut Vec<usize>>,
     want_hazards: bool,
 ) -> (TruthTableReport, Option<usize>) {
+    // Fused single-pass DirectFlat16 + flat-grid DRC check when `max_counterexamples == 0 && bedrock_seed == 0`:
+    // Eliminates the separate `run_drc_fast` BTreeMap traversal on `xor_verify`, `analog_verify`, and hill-climbing!
+    if max_counterexamples == 0
+        && bedrock_seed == 0
+        && circuit.inputs.len() <= 8
+        && circuit.outputs.len() <= 8
+        && circuit.blocks.len() <= 256
+    {
+        let need_drc = require_drc && !drc_known_valid;
+        match compile_direct_flat16_lazy_with_drc(circuit, version, need_drc) {
+            Flat16DrcCompile::DrcInvalid if fail_fast => {
+                return (
+                    TruthTableReport {
+                        verified: false,
+                        passed: 0,
+                        total: vectors.len(),
+                        accuracy: 0.0,
+                        analog_mae: 15.0,
+                        sensitivity_score: 0.0,
+                        worst_latency_gt: 0,
+                        avg_latency_gt: 0.0,
+                        unsettled_count: 0,
+                        burnout_count: 0,
+                        drc: DrcReport {
+                            valid: false,
+                            version,
+                            error_count: 1,
+                            warning_count: 0,
+                            issues: Vec::new(),
+                        },
+                        counterexamples: Vec::new(),
+                    },
+                    None,
+                );
+            }
+            Flat16DrcCompile::Ok(prog) => {
+                let drc = DrcReport {
+                    valid: true,
+                    version,
+                    error_count: 0,
+                    warning_count: 0,
+                    issues: Vec::new(),
+                };
+                let mut hz_opt: Option<usize> = None;
+                if let Some(fast_report) = try_verify_direct_flat16_prog(
+                    prog,
+                    circuit,
+                    vectors,
+                    flat_vecs,
+                    settle_ticks,
+                    require_drc,
+                    fail_fast,
+                    &drc,
+                    killer_order.as_deref_mut(),
+                    if want_hazards { Some(&mut hz_opt) } else { None },
+                ) {
+                    return (fast_report, hz_opt);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let drc = if max_counterexamples == 0 {
         if require_drc && !drc_known_valid {
             run_drc_fast(circuit, version, fail_fast)

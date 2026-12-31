@@ -2042,9 +2042,9 @@ mod tests {
         use crate::world_logic::{compute_light_grid, evaluate_mob_farm, spawn_classes_at, Dimension, WorldEnvironment};
         use std::collections::BTreeMap;
 
-        // 1. All 76 built-in templates instantiate cleanly!
+        // 1. All 79 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 76, "Expected 76 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 79, "Expected 79 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3417,10 +3417,10 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 1. ALL 76 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
+        // 1. ALL 79 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 76, "Expected 76 built-in templates");
+        assert_eq!(all_templates.len(), 79, "Expected 79 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -5216,6 +5216,265 @@ mod tests {
             assert!(sensor_pwr > 0, "Custom sculk_sensor must receive vibrations and update power prop!");
             let has_warden = ssim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. }));
             assert!(!has_warden, "Sculk Shrieker with can_summon=false must NEVER spawn a Warden!");
+        }
+    }
+
+    #[test]
+    fn test_wave11_parity_and_3_new_templates() {
+        use crate::library::get_template;
+        use crate::mechanics::note_block_instrument_v;
+        use crate::sim::Simulator;
+        use crate::storage::Inventory;
+        use crate::types::*;
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{analyze_world_logic, Dimension, Weather, WorldEnvironment};
+        use std::collections::BTreeMap;
+
+        // 1. Template #79: Level-4 Beacon Pyramid + Stained Glass Tint + Nether Bedrock Bypass + Tinted Glass Block + Note Block 25-Pitch & Instruments!
+        {
+            let bp = get_template("beacon_pyramid_chime_sequencer").unwrap();
+            let wl = analyze_world_logic(&bp, MinecraftVersion::Java1_21_4, &WorldEnvironment::default());
+            assert_eq!(wl.beacons.len(), 1, "Must detect 1 Beacon");
+            assert_eq!(wl.beacons[0].level, 4, "9x9..3x3 pyramid must be Level 4!");
+            assert!(wl.beacons[0].beam_clear, "Light Blue Stained Glass must NOT block Beacon beam!");
+            assert_eq!(wl.beacons[0].tint.as_deref(), Some("light_blue"));
+            assert_eq!(wl.beacons[0].range, 50);
+            assert_eq!(wl.beacons[0].effect_duration_gt, 340);
+
+            // Bedrock bypasses Beacon beam; Tinted Glass blocks it!
+            let mut bp_bed = bp.clone();
+            bp_bed.set(Pos::new(4, 7, 4), Block::Solid { material: Material::Bedrock });
+            let wl_bed = analyze_world_logic(&bp_bed, MinecraftVersion::Java1_21_4, &WorldEnvironment::default());
+            assert!(wl_bed.beacons[0].beam_clear, "Nether-roof Bedrock MUST bypass Beacon sky check!");
+
+            let mut bp_tint = bp.clone();
+            bp_tint.set(Pos::new(4, 7, 4), Block::custom("tinted_glass", BTreeMap::new()));
+            let wl_tint = analyze_world_logic(&bp_tint, MinecraftVersion::Java1_21_4, &WorldEnvironment::default());
+            assert!(!wl_tint.beacons[0].beam_clear, "Tinted Glass MUST block Beacon beam!");
+
+            // Simulate 80 GT for Beacon Haste II + Chime Sequencer preserving exact 4 non-zero pitches (6, 10, 13, 18)!
+            let mut sim = Simulator::from_circuit_version(&bp, MinecraftVersion::Java1_21_4);
+            sim.record_trace = true;
+            sim.set_input("CHIME", 1).unwrap();
+            sim.step_ticks(80);
+            assert_eq!(sim.read_output("DONE"), Some(1), "Chime sequencer must reach DONE lamp!");
+            assert!(
+                sim.active_effects.iter().any(|e| e.kind == "haste" && e.amplifier == 1 && e.ticks_left > 300),
+                "Level-4 Beacon must grant Haste II (amplifier=1) at GT 80! effects={:?}",
+                sim.active_effects
+            );
+            let note_evs: Vec<&str> = sim
+                .trace
+                .iter()
+                .filter(|e| e.kind == "note_block")
+                .map(|e| e.detail.as_str())
+                .collect();
+            assert_eq!(
+                note_evs,
+                vec![
+                    "instrument=bit note=6",
+                    "instrument=hat note=10",
+                    "instrument=bass note=13",
+                    "instrument=bell note=18",
+                ],
+                "FastGrid must preserve all 4 non-zero pitches & instruments! trace={:?}",
+                note_evs
+            );
+
+            // tune_note_block wraps 24 -> 0 and player_head -> custom_head
+            let mut nb_c = Circuit::new("nb_tune_and_head");
+            nb_c.set(Pos::new(0, 0, 0), Block::Solid { material: Material::EmeraldBlock });
+            nb_c.set(Pos::new(0, 1, 0), Block::NoteBlock { note: 24, powered: false });
+            nb_c.set(Pos::new(0, 2, 0), Block::custom("player_head", BTreeMap::new()));
+            assert_eq!(
+                note_block_instrument_v(&nb_c.blocks, Pos::new(0, 1, 0), MinecraftVersion::Java1_21_4.rules()),
+                "custom_head"
+            );
+            let mut nb_sim = Simulator::from_circuit_version(&nb_c, MinecraftVersion::Java1_21_4);
+            assert_eq!(nb_sim.tune_note_block(Pos::new(0, 1, 0)), Some(0), "Note 24 must wrap to 0!");
+        }
+
+        // 2. Conduit 3x3x3 Water + 42 Prismarine Frame -> Conduit Power + Hostile 4-HP Attack!
+        {
+            let mut cc = Circuit::new("conduit_42");
+            for x in 0..=6 {
+                for y in 0..=6 {
+                    for z in 0..=6 {
+                        if (2..=4).contains(&x) && (2..=4).contains(&y) && (2..=4).contains(&z) {
+                            cc.set(Pos::new(x, y, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+                        }
+                    }
+                }
+            }
+            // Place 3 full 5x5 orthogonal prismarine rings around (3,3,3) -> 42 frame blocks!
+            for d in -2..=2i32 {
+                for s in [-2i32, 2i32] {
+                    cc.set(Pos::new(3 + d, 3 + s, 3), Block::custom("prismarine", BTreeMap::new()));
+                    cc.set(Pos::new(3 + s, 3 + d, 3), Block::custom("prismarine", BTreeMap::new()));
+                    cc.set(Pos::new(3 + d, 3, 3 + s), Block::custom("prismarine", BTreeMap::new()));
+                    cc.set(Pos::new(3 + s, 3, 3 + d), Block::custom("prismarine", BTreeMap::new()));
+                    cc.set(Pos::new(3, 3 + d, 3 + s), Block::custom("prismarine", BTreeMap::new()));
+                    cc.set(Pos::new(3, 3 + s, 3 + d), Block::custom("prismarine", BTreeMap::new()));
+                }
+            }
+            cc.set(Pos::new(3, 3, 3), Block::custom("conduit", BTreeMap::new()));
+            cc.waterlog(Pos::new(3, 3, 3));
+            cc.add_entity([3.5, 4.1, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Drowned, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let wl = analyze_world_logic(&cc, MinecraftVersion::Java1_21_4, &WorldEnvironment::default());
+            assert_eq!(wl.conduits.len(), 1);
+            assert!(wl.conduits[0].active && wl.conduits[0].attacks_hostiles, "42-block Conduit must be active and attack hostiles! {:?}", wl.conduits[0]);
+            let mut csim = Simulator::from_circuit_version(&cc, MinecraftVersion::Java1_21_4);
+            csim.step_ticks(40);
+            assert!(csim.active_effects.iter().any(|e| e.kind == "conduit_power"), "Conduit must grant conduit_power!");
+            let hp = match csim.entities[0].kind { EntityKind::Mob { health, .. } => health, _ => 20.0 };
+            assert!(hp <= 16.0, "42-frame Conduit must deal 4 HP attack to wet hostile mob! hp={}", hp);
+        }
+
+        // 3. Template #77: Sculk Catalyst XP Farm (Trident Killer interception, 8-GT bloom & Sculk conversion!)
+        {
+            let sc = get_template("sculk_catalyst_xp_farm").unwrap();
+            let mut ssim = Simulator::from_circuit_version(&sc, MinecraftVersion::Java1_21_4);
+            ssim.set_input("TRIGGER", 1).unwrap();
+            ssim.step_ticks(8);
+            assert_eq!(ssim.read_output("BLOOM_SEEN"), Some(1), "Catalyst bloom=true must toggle Observer -> BLOOM_SEEN bulb ON at GT 8!");
+            ssim.step_ticks(16);
+            assert_eq!(ssim.read_output("BLOOM_SEEN"), Some(0), "8-GT SculkCatalystReset (bloom=false) must toggle BLOOM_SEEN bulb OFF by GT 24!");
+            let sculk_cnt = ssim.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "sculk")).count();
+            assert!(sculk_cnt >= 5, "Sculk Catalyst must convert stone bed to sculk blocks! got {}", sculk_cnt);
+            let xp_orbs = ssim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::XpOrb { .. })).count();
+            assert_eq!(xp_orbs, 0, "Catalyst must intercept Blaze XP instead of dropping XP orbs!");
+
+            // Java 8-block vs Bedrock 10-block Sculk Catalyst radius parity!
+            let mut rad_c = Circuit::new("catalyst_radius_check");
+            for x in 0..=10 {
+                rad_c.set(Pos::new(x, 0, 0), Block::Solid { material: Material::Stone });
+            }
+            rad_c.set(Pos::new(0, 1, 0), Block::custom("sculk_catalyst", BTreeMap::new()));
+            // Flush magma_block at (9,0,0) with adjacent Stone at (8,0,0) & (10,0,0); dist = 9.0 (outside Java 8, inside Bedrock 10!)
+            rad_c.set(Pos::new(9, 0, 0), Block::custom("magma_block", BTreeMap::new()));
+            rad_c.add_entity([9.5, 1.05, 0.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Zombie, health: 1.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut s_java = Simulator::from_circuit_version(&rad_c, MinecraftVersion::Java1_21_4);
+            let mut s_bed = Simulator::from_circuit_version(&rad_c, MinecraftVersion::Bedrock1_21);
+            s_java.step_ticks(20);
+            s_bed.step_ticks(20);
+            let j_sculk = s_java.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "sculk")).count();
+            let b_sculk = s_bed.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "sculk")).count();
+            assert_eq!(j_sculk, 0, "Java Catalyst must NOT intercept mob death at distance 9 (>8)!");
+            assert!(b_sculk >= 1, "Bedrock Catalyst MUST intercept mob death at distance 9 (<=10)!");
+        }
+
+        // 4. Template #78: Big Dripleaf Tilt Timer (10->10->100 GT) vs Redstone Head-Lock!
+        {
+            let dl = get_template("dripleaf_redstone_trap_timer").unwrap();
+            let mut dsim = Simulator::from_circuit_version(&dl, MinecraftVersion::Java1_21_4);
+            dsim.step_ticks(25);
+            assert_eq!(dsim.read_output("TILT_SEEN"), Some(1), "Unlocked Dripleaf must tilt and trigger Observer!");
+            assert_eq!(dsim.read_output("LOCKED_TILT"), Some(0), "Redstone-powered Dripleaf must stay head-locked at tilt=none!");
+            let unlocked_y = dsim.entities[0].pos[1];
+            let locked_y = dsim.entities[1].pos[1];
+            assert!(unlocked_y < 2.5, "Zombie on unlocked Dripleaf must drop through full tilt! y={}", unlocked_y);
+            assert!(locked_y >= 2.85, "Skeleton on locked Dripleaf must remain supported! y={}", locked_y);
+        }
+
+        // 5. Hopper Minecart 1-GT Multi-Item Suction, Java Furnace Minecart, Snow Golem Trail/Melt, End Crystal 6.0 Blast, Jukebox Torch & Circuit::translated Waterlogged!
+        {
+            // Hopper Minecart sucks multiple loose stacks in ONE single tick!
+            let mut hm = Circuit::new("hm_multi_suck");
+            hm.set(Pos::new(1, 0, 1), Block::solid());
+            hm.set(Pos::new(1, 1, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            hm.add_entity([1.5, 1.1, 1.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+                variant: MinecartKind::Hopper, axis: RailAxis::EastWest, inventory: Some(Inventory::new(5)), fuse: None,
+            });
+            hm.add_entity([1.5, 2.05, 1.5], [0.0, 0.0, 0.0], EntityKind::Item { name: "diamond".into(), count: 4 });
+            hm.add_entity([1.5, 2.05, 1.5], [0.0, 0.0, 0.0], EntityKind::Item { name: "emerald".into(), count: 4 });
+            let mut hsim = Simulator::from_circuit_version(&hm, MinecraftVersion::Java1_21_4);
+            hsim.step_tick();
+            let total_sucked = match &hsim.entities[0].kind {
+                EntityKind::Minecart { inventory: Some(inv), .. } => inv.total_items(),
+                _ => 0,
+            };
+            assert_eq!(total_sucked, 8, "Hopper Minecart must suck ALL loose stacks in 1 single GT!");
+
+            // Java Furnace Minecart fuel burn & push
+            let mut fm = Circuit::new("furnace_cart");
+            for x in 0..=4 {
+                fm.set(Pos::new(x, 0, 0), Block::solid());
+                fm.set(Pos::new(x, 1, 0), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
+            }
+            fm.add_entity([1.5, 1.1, 0.5], [0.05, 0.0, 0.0], EntityKind::Minecart {
+                variant: MinecartKind::Furnace, axis: RailAxis::EastWest, inventory: None, fuse: None,
+            });
+            let mut fsim = Simulator::from_circuit_version(&fm, MinecraftVersion::Java1_21_4);
+            let fcart_id = fsim.entities[0].id;
+            assert!(fsim.fuel_furnace_minecart(fcart_id, "coal"), "Java Furnace Minecart must accept coal!");
+            fsim.step_ticks(12);
+            assert!(fsim.entities[0].pos[0] > 2.5, "Fueled Furnace Minecart must propel East! x={}", fsim.entities[0].pos[0]);
+
+            // Snow Golem Overworld snow trail + Nether heat melt + Blaze rain damage
+            let mut sg = Circuit::new("snow_golem_trail");
+            sg.set(Pos::new(1, 0, 1), Block::solid());
+            sg.add_entity([1.5, 1.0, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::SnowGolem, health: 4.0, max_health: 4.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut sgsim = Simulator::from_circuit_version(&sg, MinecraftVersion::Java1_21_4);
+            sgsim.step_ticks(2);
+            assert!(matches!(sgsim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Custom { id, .. }) if id == "snow"), "Snow Golem must place snow trail in Overworld!");
+
+            let mut sg_nether = sg.clone();
+            sg_nether.set_environment(WorldEnvironment { dimension: Dimension::Nether, ..WorldEnvironment::default() });
+            let mut sgn = Simulator::from_circuit_version(&sg_nether, MinecraftVersion::Java1_21_4);
+            sgn.step_ticks(25);
+            let sg_hp = match sgn.entities[0].kind { EntityKind::Mob { health, .. } => health, _ => 4.0 };
+            assert!(sg_hp < 4.0, "Snow Golem must melt in the Nether! hp={}", sg_hp);
+
+            let mut blz_rain = Circuit::new("blaze_rain");
+            blz_rain.set_environment(WorldEnvironment { weather: Weather::Rain, ..WorldEnvironment::default() });
+            blz_rain.set(Pos::new(1, 0, 1), Block::solid());
+            blz_rain.add_entity([1.5, 1.0, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Blaze, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut brsim = Simulator::from_circuit_version(&blz_rain, MinecraftVersion::Java1_21_4);
+            brsim.step_ticks(25);
+            let blz_hp = match brsim.entities[0].kind { EntityKind::Mob { health, .. } => health, _ => 20.0 };
+            assert!(blz_hp < 20.0, "Blaze must take Overworld rain damage! hp={}", blz_hp);
+
+            // End Crystal power-6.0 blast on arrow hit
+            let mut ec = Circuit::new("end_crystal_blast");
+            ec.set(Pos::new(2, 0, 2), Block::Obsidian);
+            ec.set(Pos::new(3, 1, 2), Block::Solid { material: Material::Stone });
+            ec.add_entity([2.5, 1.0, 2.5], [0.0, 0.0, 0.0], EntityKind::EndCrystal { show_bottom: true, beam_target: None });
+            ec.add_entity([1.8, 1.5, 2.5], [0.9, 0.0, 0.0], EntityKind::Arrow { stuck: false });
+            let mut ecsim = Simulator::from_circuit_version(&ec, MinecraftVersion::Java1_21_4);
+            ecsim.step_ticks(4);
+            assert!(
+                !ecsim.explosions.is_empty() && ecsim.explosions[0].blocks_destroyed >= 1,
+                "End Crystal must detonate with power 6.0 on Arrow hit! explosions={:?}",
+                ecsim.explosions
+            );
+            assert!(matches!(ecsim.blocks.get(&Pos::new(2, 0, 2)), Some(Block::Obsidian)), "Obsidian base must survive End Crystal blast!");
+
+            // Playing Jukebox inverts attached Redstone Torch
+            let mut jb = Circuit::new("jukebox_torch");
+            jb.set(Pos::new(1, 0, 1), Block::solid());
+            jb.set(Pos::new(2, 0, 1), Block::solid());
+            let mut jbp = BTreeMap::new();
+            jbp.insert("has_record".into(), "true".into());
+            jb.set(Pos::new(1, 1, 1), Block::custom("jukebox", jbp));
+            jb.set(Pos::new(2, 1, 1), Block::Torch { attached: Dir::West, lit: true });
+            let mut jsim = Simulator::from_circuit_version(&jb, MinecraftVersion::Java1_21_4);
+            jsim.step_ticks(4);
+            assert_eq!(jsim.blocks.get(&Pos::new(2, 1, 1)), Some(&Block::Torch { attached: Dir::West, lit: false }), "Playing Jukebox must invert attached Redstone Torch!");
+
+            // Circuit::translated must translate waterlogged coordinates!
+            let mut wl_c = Circuit::new("wl_shift");
+            wl_c.set(Pos::new(1, 1, 1), Block::TopSlab);
+            wl_c.waterlog(Pos::new(1, 1, 1));
+            let shifted = wl_c.translated(5, 2, 3);
+            assert!(shifted.waterlogged.contains(&Pos::new(6, 3, 4)), "Circuit::translated must preserve & shift waterlogged set!");
         }
     }
 }

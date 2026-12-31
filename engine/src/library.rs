@@ -82,6 +82,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("auto_brewing_station", "Automatic Multi-Stage Brewing Stand Potion Brewer (400-GT Blaze-Fueled Brew Cycle, Sequenced Ingredients & Bottle Observer)"),
         ("diagonal_piston_bolt_segment", "High-Speed Diagonal Piston Bolt (Sticky Piston Impulse Launch + Alternating Curved Rails >0.50 blk/GT Diagonal Travel)"),
         ("multi_item_sorter_mis_1wide", "3-Slice 1-Wide Tileable Multi-Item Sorter (Overflow-Protected ImpulseSV Slices + Blue-Ice Water Stream + Overflow Barrel)"),
+        ("sculk_catalyst_xp_farm", "Sculk Catalyst XP & Block Converter Farm (Trident Killer XP Interception, 8-GT Bloom & 4-Block No-Growth Ring)"),
+        ("dripleaf_redstone_trap_timer", "Big Dripleaf Tilt-Stage Trap & Redstone Head-Lock Showcase (10/10/100-GT Tilt Timer vs Powered Lock)"),
+        ("beacon_pyramid_chime_sequencer", "Level-4 Full Beacon Pyramid & 4-Instrument Note Block Chime Sequencer (Haste II, Cyan Lens & Emerald Bit Chime)"),
     ]
 }
 
@@ -163,6 +166,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "auto_brewing_station" => Ok(build_auto_brewing_station()),
         "diagonal_piston_bolt_segment" => Ok(build_diagonal_piston_bolt_segment()),
         "multi_item_sorter_mis_1wide" => Ok(build_multi_item_sorter_mis_1wide()),
+        "sculk_catalyst_xp_farm" => Ok(build_sculk_catalyst_xp_farm()),
+        "dripleaf_redstone_trap_timer" => Ok(build_dripleaf_redstone_trap_timer()),
+        "beacon_pyramid_chime_sequencer" => Ok(build_beacon_pyramid_chime_sequencer()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -4727,5 +4733,255 @@ pub fn build_multi_item_sorter_mis_1wide() -> Circuit {
     c.add_output("IRON_OUT", Pos::new(0, 2, 3), PortKind::Analog);
     c.add_output("REDSTONE_OUT", Pos::new(0, 2, 4), PortKind::Analog);
     c.add_output("OVERFLOW_OUT", Pos::new(0, 3, 6), PortKind::Analog);
+    c
+}
+
+/// Template #77: Sculk Catalyst XP & Block Converter Farm
+/// Grounded Trident Killer over a Stone/Deepslate conversion deck: flipping TRIGGER sweeps the Trident
+/// through 2 Blazes (20 XP total), intercepted by the Sculk Catalyst (8-blk Java / 10-blk Bedrock),
+/// blooming for 8 GT (detected by Observer -> Copper Bulb latch) and spreading Sculk blocks outward!
+pub fn build_sculk_catalyst_xp_farm() -> Circuit {
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("sculk_catalyst_xp_farm");
+
+    // Fully grounded y=0 deepslate_bricks foundation (x=0..=8, z=0..=5)
+    for x in 0..=8 {
+        for z in 0..=5 {
+            c.set(Pos::new(x, 0, z), Block::custom("deepslate_bricks", BTreeMap::new()));
+        }
+    }
+
+    // Replaceable stone conversion deck at y=1 (x=1..=7, z=1..=4)
+    for x in 1..=7 {
+        for z in 1..=4 {
+            c.set(Pos::new(x, 1, z), Block::Solid { material: Material::Stone });
+        }
+    }
+
+    // Sculk Catalyst embedded in conversion deck at (2, 1, 2)
+    let mut cat_p = BTreeMap::new();
+    cat_p.insert("bloom".into(), "false".into());
+    c.set(Pos::new(2, 1, 2), Block::custom("sculk_catalyst", cat_p));
+
+    // Bloom detector: Observer at (1, 1, 2) facing East -> Copper Bulb latch at (0, 1, 2)
+    c.set(Pos::new(1, 1, 2), Block::Observer { facing: Dir::East, powered: false });
+    c.set(Pos::new(0, 1, 2), Block::CopperBulb { lit: false, powered: false });
+
+    // Grounded Trident Killer chamber at (2, 2, 3) with full Glass enclosure
+    for &(gx, gz) in &[(1, 3), (2, 2), (2, 4)] {
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+        c.set(Pos::new(gx, 3, gz), Block::Glass);
+    }
+    c.set(Pos::new(3, 3, 3), Block::Glass);
+
+    // Sticky Piston Trident sweeper at (3, 2, 3) facing West + Dust + TRIGGER Lever (all grounded!)
+    c.set(Pos::new(3, 2, 3), Block::Piston { facing: Dir::West, sticky: true, extended: false });
+    c.set(Pos::new(4, 2, 3), Block::dust());
+    c.set(Pos::new(5, 2, 3), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Live Trident + 2 weakened Blazes (10 XP each = 20 XP charge -> spreads Sculk across the stone bed!)
+    c.add_entity(
+        [2.5, 2.2, 3.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Projectile { kind: ProjectileKind::Trident, stuck: true },
+    );
+    for zoff in [3.35, 3.65] {
+        c.add_entity(
+            [2.5, 2.05, zoff],
+            [0.0, 0.0, 0.0],
+            EntityKind::Mob {
+                mob_type: MobKind::Blaze,
+                health: 6.0,
+                max_health: 20.0,
+                sheared: false,
+                baby: false,
+                ai_timer: 0,
+                fall_distance: 0.0,
+                hurt_cooldown: 0,
+                on_fire: 0,
+            },
+        );
+    }
+
+    c.add_input("TRIGGER", Pos::new(5, 2, 3), PortKind::Digital);
+    c.add_output("BLOOM_SEEN", Pos::new(0, 1, 2), PortKind::Digital);
+    c
+}
+
+/// Template #78: Big Dripleaf Tilt-Stage Trap & Redstone Head-Lock Showcase
+/// Side-by-side unlocked vs redstone-locked Big Dripleaf bridges:
+/// - Lane A (z=1, unlocked): Zombie steps on Big Dripleaf -> 10 GT unstable -> 10 GT partial -> full tilt -> drops!
+/// - Lane B (z=3, head-locked by LOCK_BRIDGE): Skeleton stays supported at tilt=none until unlocked!
+pub fn build_dripleaf_redstone_trap_timer() -> Circuit {
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("dripleaf_redstone_trap_timer");
+
+    // Fully grounded y=0 mossy_cobblestone foundation (x=0..=6, z=0..=4)
+    for x in 0..=6 {
+        for z in 0..=4 {
+            c.set(Pos::new(x, 0, z), Block::custom("mossy_cobblestone", BTreeMap::new()));
+        }
+    }
+
+    // Grounded y=1 structural columns + Clay support under every Big Dripleaf
+    for &(px, pz) in &[
+        (0, 1), (1, 1), (3, 1),
+        (0, 3), (1, 3), (3, 3), (4, 3),
+        (2, 0), (2, 2), (2, 4),
+    ] {
+        c.set(Pos::new(px, 1, pz), Block::custom("polished_deepslate", BTreeMap::new()));
+    }
+    c.set(Pos::new(2, 1, 1), Block::custom("clay", BTreeMap::new()));
+    c.set(Pos::new(2, 1, 3), Block::custom("clay", BTreeMap::new()));
+    c.set(Pos::new(5, 0, 1), Block::custom("clay", BTreeMap::new()));
+
+    // Lane A (z=1): Unlocked Big Dripleaf + Observer -> Copper Bulb TILT_SEEN
+    let mut dl_props = BTreeMap::new();
+    dl_props.insert("facing".into(), "east".into());
+    dl_props.insert("tilt".into(), "none".into());
+    c.set(Pos::new(2, 2, 1), Block::custom("big_dripleaf", dl_props.clone()));
+    c.set(Pos::new(1, 2, 1), Block::Observer { facing: Dir::East, powered: false });
+    c.set(Pos::new(0, 2, 1), Block::CopperBulb { lit: false, powered: false });
+
+    // Lane B (z=3): Redstone Head-Locked Big Dripleaf + Observer -> Copper Bulb LOCKED_TILT
+    c.set(Pos::new(2, 2, 3), Block::custom("big_dripleaf", dl_props.clone()));
+    c.set(Pos::new(1, 2, 3), Block::Observer { facing: Dir::East, powered: false });
+    c.set(Pos::new(0, 2, 3), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(3, 2, 3), Block::dust());
+    c.set(Pos::new(4, 2, 3), Block::Lever { attached: Dir::Down, powered: true });
+
+    // Glass centering bumpers around both lanes (grounded on y=1!)
+    c.set(Pos::new(2, 2, 0), Block::Glass);
+    c.set(Pos::new(2, 2, 2), Block::Glass);
+    c.set(Pos::new(2, 2, 4), Block::Glass);
+    c.set(Pos::new(3, 2, 1), Block::Glass);
+
+    // Tall showcase Big Dripleaf with Stem at (5, 1..=2, 1) grounded on Clay (5, 0, 1)
+    let mut stem_p = BTreeMap::new();
+    stem_p.insert("facing".into(), "west".into());
+    c.set(Pos::new(5, 1, 1), Block::custom("big_dripleaf_stem", stem_p));
+    let mut dl_west = BTreeMap::new();
+    dl_west.insert("facing".into(), "west".into());
+    dl_west.insert("tilt".into(), "none".into());
+    c.set(Pos::new(5, 2, 1), Block::custom("big_dripleaf", dl_west));
+
+    // Entities standing on the two bridges
+    c.add_entity(
+        [2.5, 2.95, 1.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Zombie,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+    c.add_entity(
+        [2.5, 2.95, 3.5],
+        [0.0, 0.0, 0.0],
+        EntityKind::Mob {
+            mob_type: MobKind::Skeleton,
+            health: 20.0,
+            max_health: 20.0,
+            sheared: false,
+            baby: false,
+            ai_timer: 0,
+            fall_distance: 0.0,
+            hurt_cooldown: 0,
+            on_fire: 0,
+        },
+    );
+
+    c.add_input("LOCK_BRIDGE", Pos::new(4, 2, 3), PortKind::Digital);
+    c.add_output("TILT_SEEN", Pos::new(0, 2, 1), PortKind::Digital);
+    c.add_output("LOCKED_TILT", Pos::new(0, 2, 3), PortKind::Digital);
+    c
+}
+
+/// Template #79: Level-4 Full Beacon Pyramid & 4-Instrument Note Block Chime Sequencer
+/// Authentic 164-block 4-tier mineral pyramid (Iron -> Gold -> Emerald -> Diamond) with cyan Stained Glass
+/// beam tinting (Level 4, 50-block range, 340-GT Haste II) + 4-pitch Note Block melody sequencer
+/// showcasing Emerald (`bit`), Glass (`hat`), Oak Planks (`bass`), and Gold (`bell`) instruments!
+pub fn build_beacon_pyramid_chime_sequencer() -> Circuit {
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("beacon_pyramid_chime_sequencer");
+
+    // Tier 1 (y=0, 9x9): Iron Blocks
+    for x in 0..=8 {
+        for z in 0..=8 {
+            c.set(Pos::new(x, 0, z), Block::Solid { material: Material::IronBlock });
+        }
+    }
+    // Tier 2 (y=1, 7x7): Gold Blocks
+    for x in 1..=7 {
+        for z in 1..=7 {
+            c.set(Pos::new(x, 1, z), Block::Solid { material: Material::GoldBlock });
+        }
+    }
+    // Tier 3 (y=2, 5x5): Emerald Blocks
+    for x in 2..=6 {
+        for z in 2..=6 {
+            c.set(Pos::new(x, 2, z), Block::Solid { material: Material::EmeraldBlock });
+        }
+    }
+    // Tier 4 (y=3, 3x3): Diamond Blocks
+    for x in 3..=5 {
+        for z in 3..=5 {
+            c.set(Pos::new(x, 3, z), Block::Solid { material: Material::DiamondBlock });
+        }
+    }
+
+    // Beacon apex at (4, 4, 4) + grounded Light Blue Stained Glass beam tint lens at (4, 5, 4)
+    let mut bp = BTreeMap::new();
+    bp.insert("primary".into(), "haste".into());
+    bp.insert("secondary".into(), "haste".into());
+    c.set(Pos::new(4, 4, 4), Block::custom("beacon", bp));
+    c.set(Pos::new(4, 5, 4), Block::custom("light_blue_stained_glass", BTreeMap::new()));
+
+    // Grounded South apron (z=9..=11, y=0) for the 4-Instrument Note Block Chime Sequencer
+    for x in 0..=8 {
+        c.set(Pos::new(x, 0, 9), Block::Solid { material: Material::SmoothStone });
+        c.set(Pos::new(x, 0, 10), Block::Solid { material: Material::SmoothStone });
+        c.set(Pos::new(x, 0, 11), Block::Solid { material: Material::SmoothStone });
+    }
+    // 4 distinct vanilla Note Block instrument bases at y=0, z=9:
+    c.set(Pos::new(1, 0, 9), Block::Solid { material: Material::EmeraldBlock }); // bit
+    c.set(Pos::new(3, 0, 9), Block::Glass);                                      // hat
+    c.set(Pos::new(5, 0, 9), Block::Solid { material: Material::OakPlanks });    // bass
+    c.set(Pos::new(7, 0, 9), Block::Solid { material: Material::GoldBlock });    // bell
+
+    // 4 pitched Note Blocks at y=1, z=9 (F# major arpeggio: notes 6, 10, 13, 18) with clear air above
+    c.set(Pos::new(1, 1, 9), Block::NoteBlock { note: 6, powered: false });
+    c.set(Pos::new(3, 1, 9), Block::NoteBlock { note: 10, powered: false });
+    c.set(Pos::new(5, 1, 9), Block::NoteBlock { note: 13, powered: false });
+    c.set(Pos::new(7, 1, 9), Block::NoteBlock { note: 18, powered: false });
+
+    // North-facing tap Repeaters at z=10 feeding each Note Block directly + DONE Lamp at (8,1,9)!
+    for x in [1, 3, 5, 7, 8] {
+        c.set(Pos::new(x, 1, 10), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
+    }
+    c.set(Pos::new(8, 1, 9), Block::Lamp { lit: false });
+
+    // Sequencer bus along z=11, y=1: Lever CHIME -> Dust/Repeaters -> Dust(8,1,11) -> Repeater(8,1,10) -> Lamp DONE
+    c.set(Pos::new(0, 1, 11), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 11), Block::dust());
+    c.set(Pos::new(2, 1, 11), Block::Repeater { facing: Dir::East, delay: 2, powered: false, locked: false });
+    c.set(Pos::new(3, 1, 11), Block::dust());
+    c.set(Pos::new(4, 1, 11), Block::Repeater { facing: Dir::East, delay: 2, powered: false, locked: false });
+    c.set(Pos::new(5, 1, 11), Block::dust());
+    c.set(Pos::new(6, 1, 11), Block::Repeater { facing: Dir::East, delay: 2, powered: false, locked: false });
+    c.set(Pos::new(7, 1, 11), Block::dust());
+    c.set(Pos::new(8, 1, 11), Block::dust());
+
+    c.add_input("CHIME", Pos::new(0, 1, 11), PortKind::Digital);
+    c.add_output("DONE", Pos::new(8, 1, 9), PortKind::Digital);
     c
 }

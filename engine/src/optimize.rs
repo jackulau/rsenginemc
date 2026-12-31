@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
+use crate::compiler::compile_direct_flat16_lazy;
 use crate::drc::{has_drc_error_local, run_drc};
 use crate::fast_hash::{fast_set, FastHasher, FastSet};
 use crate::mechanics::get_block;
@@ -614,11 +615,16 @@ fn repair_minor_support_local(
         let mut n = 0usize;
         for idx in 0..orig_len {
             let p = undo[idx].0;
-            stack_buf[n] = p;
-            n += 1;
-            for d in Dir::ALL {
-                stack_buf[n] = p.offset(d);
+            if !stack_buf[..n].contains(&p) {
+                stack_buf[n] = p;
                 n += 1;
+            }
+            for d in Dir::ALL {
+                let np = p.offset(d);
+                if !stack_buf[..n].contains(&np) {
+                    stack_buf[n] = np;
+                    n += 1;
+                }
             }
         }
         &stack_buf[..n]
@@ -631,6 +637,8 @@ fn repair_minor_support_local(
                 heap_buf.push(p.offset(d));
             }
         }
+        heap_buf.sort_unstable();
+        heap_buf.dedup();
         &heap_buf[..]
     };
     for &pos in check_slice {
@@ -1867,8 +1875,8 @@ fn prune_and_simplify_with_eval(
     let mut pruned_count = 0usize;
     let mut evals_used = 0usize;
 
-    // Pre-pass: Batch-remove isolated dead Solid blocks (zero non-solid/non-air blocks within 3x3x3 neighborhood)
-    // in 1 single verification call instead of 40-60 individual evals!
+    // Pre-pass: Batch-remove isolated dead Solid blocks (no non-solid orthogonal neighbor and no
+    // lower-diagonal Dust that could be cut) in 1 self-verifying eval instead of 30-60 individual evals!
     {
         let dead_solids: Vec<Pos> = best
             .blocks
@@ -1877,18 +1885,16 @@ fn prune_and_simplify_with_eval(
                 if !matches!(b, Block::Solid { .. }) || protected_set.contains(&p) {
                     return None;
                 }
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        for dx in -1..=1 {
-                            if dx == 0 && dy == 0 && dz == 0 {
-                                continue;
-                            }
-                            if let Some(nb) = best.blocks.get(&p.add(dx, dy, dz)) {
-                                if !matches!(nb, Block::Air | Block::Solid { .. }) {
-                                    return None;
-                                }
-                            }
+                for d in Dir::ALL {
+                    if let Some(nb) = best.blocks.get(&p.offset(d)) {
+                        if !matches!(nb, Block::Air | Block::Solid { .. }) {
+                            return None;
                         }
+                    }
+                }
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if matches!(best.blocks.get(&p.add(dx, -1, dz)), Some(Block::Dust { .. })) {
+                        return None;
                     }
                 }
                 Some(p)
@@ -2058,8 +2064,23 @@ fn prune_and_simplify_with_eval(
             _ => None,
         })
         .collect();
+    let acyclic_non_glitch = cfg.objective != Objective::GlitchFree
+        && !repeaters.is_empty()
+        && compile_direct_flat16_lazy(&best, best.version).map_or(false, |p| p.dag_valid);
     if repeaters.len() >= 2 {
-        for sync_d in 1..=4u8 {
+        let max_cur_delay = if acyclic_non_glitch {
+            repeaters
+                .iter()
+                .filter_map(|p| match best.blocks.get(p) {
+                    Some(Block::Repeater { delay, .. }) => Some(*delay),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(4)
+        } else {
+            4
+        };
+        for sync_d in 1..=max_cur_delay {
             let saved: Vec<(Pos, Block)> = repeaters
                 .iter()
                 .filter_map(|&pos| best.blocks.get(&pos).cloned().map(|b| (pos, b)))
@@ -2109,8 +2130,9 @@ fn prune_and_simplify_with_eval(
             }
             best.blocks.insert(pos, orig.clone());
 
+            let max_d = if acyclic_non_glitch { delay.saturating_sub(1) } else { 4 };
             let mut cur_best_block = orig;
-            for d in 1..=4u8 {
+            for d in 1..=max_d {
                 if d == delay {
                     continue;
                 }

@@ -415,12 +415,41 @@ pub fn has_drc_error_local(circuit: &Circuit, version: MinecraftVersion, touched
         }
     };
 
+    if touched.len() <= 1 {
+        for &p in touched {
+            if check_pos(p) {
+                return true;
+            }
+            for d in Dir::ALL {
+                if check_pos(p.offset(d)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Deduplicate overlapping `{pos} U N6(pos)` checks when multiple blocks were mutated!
+    let mut seen = [Pos::new(i32::MIN, i32::MIN, i32::MIN); 64];
+    let mut seen_len = 0usize;
+    let mut test_once = |q: Pos| -> bool {
+        if seen_len < 64 {
+            for idx in 0..seen_len {
+                if seen[idx] == q {
+                    return false;
+                }
+            }
+            seen[seen_len] = q;
+            seen_len += 1;
+        }
+        check_pos(q)
+    };
     for &p in touched {
-        if check_pos(p) {
+        if test_once(p) {
             return true;
         }
         for d in Dir::ALL {
-            if check_pos(p.offset(d)) {
+            if test_once(p.offset(d)) {
                 return true;
             }
         }

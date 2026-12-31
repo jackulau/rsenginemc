@@ -2225,6 +2225,10 @@ fn emit_dsl(c: &Circuit) -> String {
                     "b.add_entity(\"xp_orb\", {}, vel={}, value={})",
                     pos_s, vel_s, value
                 ),
+                EntityKind::EndCrystal { show_bottom, .. } => format!(
+                    "b.add_entity(\"end_crystal\", {}, show_bottom={})",
+                    pos_s, py_bool(*show_bottom)
+                ),
             };
             out.push_str(&line);
             out.push('\n');

@@ -313,22 +313,75 @@ def transform_circuit_dict(
             new_ports.append(np)
         out[port_key] = new_ports
 
-    # Inventories
-    if "inventories" in circuit:
-        new_invs: List[Dict[str, Any]] = []
-        for inv in circuit.get("inventories") or []:
-            ninv = copy.deepcopy(inv)
-            pos = inv.get("pos")
-            if pos and len(pos) >= 3:
-                npos = _xform_block_pos(pos, turns, mirror_axes, t_vec)
-                if not _in_crop_block(npos):
+    # Optional unified `ports` structure (list or dict of port lists)
+    if "ports" in circuit:
+        raw_ports = circuit.get("ports")
+        if isinstance(raw_ports, list):
+            new_p_list: List[Dict[str, Any]] = []
+            for p in raw_ports:
+                if not isinstance(p, dict):
                     continue
-                ninv["pos"] = npos
-            new_invs.append(ninv)
-        if new_invs:
-            out["inventories"] = new_invs
-        else:
-            out.pop("inventories", None)
+                np = copy.deepcopy(p)
+                pos = p.get("pos")
+                if pos and len(pos) >= 3:
+                    npos = _xform_block_pos(pos, turns, mirror_axes, t_vec)
+                    if not _in_crop_block(npos):
+                        continue
+                    np["pos"] = npos
+                new_p_list.append(np)
+            out["ports"] = new_p_list
+        elif isinstance(raw_ports, dict):
+            new_p_dict: Dict[str, Any] = {}
+            for pk, pv in raw_ports.items():
+                if isinstance(pv, list):
+                    sub_list: List[Any] = []
+                    for p in pv:
+                        if isinstance(p, dict):
+                            np = copy.deepcopy(p)
+                            pos = p.get("pos")
+                            if pos and len(pos) >= 3:
+                                npos = _xform_block_pos(pos, turns, mirror_axes, t_vec)
+                                if not _in_crop_block(npos):
+                                    continue
+                                np["pos"] = npos
+                            sub_list.append(np)
+                        else:
+                            sub_list.append(copy.deepcopy(p))
+                    new_p_dict[pk] = sub_list
+                elif isinstance(pv, dict) and pv.get("pos") and len(pv["pos"]) >= 3:
+                    npos = _xform_block_pos(pv["pos"], turns, mirror_axes, t_vec)
+                    if _in_crop_block(npos):
+                        np = copy.deepcopy(pv)
+                        np["pos"] = npos
+                        new_p_dict[pk] = np
+                else:
+                    new_p_dict[pk] = copy.deepcopy(pv)
+            out["ports"] = new_p_dict
+
+    # Inventories & optional block_entities
+    for be_key in ("inventories", "block_entities"):
+        if be_key in circuit:
+            new_bes: List[Dict[str, Any]] = []
+            for inv in circuit.get(be_key) or []:
+                if not isinstance(inv, dict):
+                    continue
+                ninv = copy.deepcopy(inv)
+                pos = inv.get("pos")
+                if pos and len(pos) >= 3:
+                    npos = _xform_block_pos(pos, turns, mirror_axes, t_vec)
+                    if not _in_crop_block(npos):
+                        continue
+                    ninv["pos"] = npos
+                elif all(k in inv for k in ("x", "y", "z")):
+                    npos = _xform_block_pos((int(inv["x"]), int(inv["y"]), int(inv["z"])), turns, mirror_axes, t_vec)
+                    if not _in_crop_block(npos):
+                        continue
+                    ninv["x"], ninv["y"], ninv["z"] = npos[0], npos[1], npos[2]
+                new_bes.append(ninv)
+            if new_bes:
+                out[be_key] = new_bes
+            else:
+                out.pop(be_key, None)
 
     # Waterlogged coordinates
     if "waterlogged" in circuit:
@@ -1989,6 +2042,129 @@ class CircuitBuilder:
     def creaking(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("creaking", pos, vel=vel, **props)
 
+    # --- Wave 11 Blocks & Entities ---
+
+    def beacon(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place a Beacon block (light=15, transparent non-conductor, immovable)."""
+        return self.block(x, y, z, "beacon")
+
+    def conduit(self, x: int, y: int, z: int, waterlogged: bool = False) -> "CircuitBuilder":
+        """Place a Conduit block (light=15, optionally waterlogged)."""
+        self.block(x, y, z, "conduit")
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
+
+    def sculk_catalyst(self, x: int, y: int, z: int, bloom: bool = False) -> "CircuitBuilder":
+        """Place a Sculk Catalyst block (light=6)."""
+        return self.set(x, y, z, {"type": "sculk_catalyst", "props": {"bloom": "true" if bloom else "false"}})
+
+    def big_dripleaf(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        tilt: str = "none",
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a Big Dripleaf block (tilt: 'none'|'unstable'|'partial'|'full')."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        t_clean = str(tilt or "none").strip().lower()
+        if t_clean not in ("none", "unstable", "partial", "full"):
+            raise ValueError(f"Invalid big_dripleaf tilt '{tilt}'. Expected 'none', 'unstable', 'partial', or 'full'.")
+        self.set(x, y, z, {"type": "big_dripleaf", "props": {"facing": fac, "tilt": t_clean}})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
+
+    def big_dripleaf_stem(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        waterlogged: bool = False,
+    ) -> "CircuitBuilder":
+        """Place a Big Dripleaf Stem block."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        self.set(x, y, z, {"type": "big_dripleaf_stem", "props": {"facing": fac}})
+        if waterlogged:
+            self.waterlog(x, y, z)
+        return self
+
+    def trial_spawner(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        ominous: bool = False,
+        state: str = "waiting_for_players",
+    ) -> "CircuitBuilder":
+        """Place a 1.21 Trial Spawner block."""
+        return self.set(
+            x,
+            y,
+            z,
+            {
+                "type": "trial_spawner",
+                "props": {
+                    "ominous": "true" if ominous else "false",
+                    "trial_spawner_state": str(state or "waiting_for_players"),
+                },
+            },
+        )
+
+    def vault(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        ominous: bool = False,
+        state: str = "inactive",
+    ) -> "CircuitBuilder":
+        """Place a 1.21 Vault block."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        return self.set(
+            x,
+            y,
+            z,
+            {
+                "type": "vault",
+                "props": {
+                    "facing": fac,
+                    "ominous": "true" if ominous else "false",
+                    "vault_state": str(state or "inactive"),
+                },
+            },
+        )
+
+    def emerald_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place an Emerald Block (solid conductive beacon base & Note Block 'bit' instrument)."""
+        return self.block(x, y, z, "emerald_block")
+
+    def end_crystal(
+        self,
+        pos: Tuple[float, float, float],
+        show_bottom: bool = True,
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn an End Crystal entity at `(x, y, z)`."""
+        return self.add_entity("end_crystal", pos, vel=vel, show_bottom=bool(show_bottom), **props)
+
+    def furnace_minecart(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        axis: str = "east_west",
+        fuel: int = 0,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Furnace Minecart entity at `(x, y, z)`."""
+        return self.add_entity("furnace_minecart", pos, vel=vel, axis=axis, fuel=int(fuel), **props)
+
     def build(self) -> Dict[str, Any]:
         blocks_list = []
         for pos in sorted(self._blocks.keys()):
@@ -2446,3 +2622,225 @@ def find_slime_seeds(
             found.append(cur)
         cur += 1
     return found
+
+
+# =============================================================================
+# WAVE 11 ERGONOMIC TRANSFORMS, BOM DIFF & COMPARATOR SIGNAL STRENGTH CALCULATOR
+# =============================================================================
+
+def rotate_circuit(circuit: Any, degrees: int = 90) -> Dict[str, Any]:
+    """Rotate a circuit clockwise around +Y by `degrees` (0, 90, 180, or 270)."""
+    deg = int(degrees)
+    if deg % 90 != 0:
+        raise ValueError(f"Invalid rotate_circuit degrees={degrees}: expected 0, 90, 180, or 270.")
+    return transform_circuit_dict(_coerce_circuit_dict(circuit), rotate_y=(deg % 360))
+
+
+def mirror_circuit(circuit: Any, axis: str = "x") -> Dict[str, Any]:
+    """Mirror a circuit across `axis` ('x', 'y', 'z', or combinations such as 'xz')."""
+    return transform_circuit_dict(_coerce_circuit_dict(circuit), mirror=str(axis))
+
+
+def translate_circuit(circuit: Any, dx: int = 0, dy: int = 0, dz: int = 0) -> Dict[str, Any]:
+    """Translate all blocks, ports, inventories, block_entities, waterlogged coords, and entities by `(dx, dy, dz)`."""
+    return transform_circuit_dict(_coerce_circuit_dict(circuit), translate=(int(dx), int(dy), int(dz)))
+
+
+def crop_circuit(
+    circuit: Any,
+    min_pos: Sequence[int],
+    max_pos: Sequence[int],
+    normalize_origin: bool = False,
+) -> Dict[str, Any]:
+    """Crop blocks, waterlogged coords, block_entities/inventories, entities, and ports/inputs/outputs to `[min_pos..max_pos]`.
+
+    When `normalize_origin=True`, shifts the cropped result so its minimum bounding-box corner is `(0, 0, 0)`.
+    """
+    cmin = (
+        min(int(min_pos[0]), int(max_pos[0])),
+        min(int(min_pos[1]), int(max_pos[1])),
+        min(int(min_pos[2]), int(max_pos[2])),
+    )
+    cmax = (
+        max(int(min_pos[0]), int(max_pos[0])),
+        max(int(min_pos[1]), int(max_pos[1])),
+        max(int(min_pos[2]), int(max_pos[2])),
+    )
+    cropped = transform_circuit_dict(_coerce_circuit_dict(circuit), crop_bounds=(cmin, cmax))
+    if normalize_origin:
+        blocks = cropped.get("blocks") or []
+        if blocks:
+            ox = min(int(b["pos"][0]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3)
+            oy = min(int(b["pos"][1]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3)
+            oz = min(int(b["pos"][2]) for b in blocks if b.get("pos") and len(b["pos"]) >= 3)
+        else:
+            ox, oy, oz = cmin
+        if ox != 0 or oy != 0 or oz != 0:
+            cropped = transform_circuit_dict(cropped, translate=(-ox, -oy, -oz))
+    return cropped
+
+
+def diff_bom(circuit_a: Any, circuit_b: Any) -> Dict[str, Any]:
+    """Compute a survival Bill-of-Materials delta between `circuit_a` and `circuit_b`."""
+    bom_a = circuit_bom(circuit_a, by_layer=False)
+    bom_b = circuit_bom(circuit_b, by_layer=False)
+    map_a = {r["item"]: r for r in bom_a["items"]}
+    map_b = {r["item"]: r for r in bom_b["items"]}
+
+    added: List[Dict[str, Any]] = []
+    removed: List[Dict[str, Any]] = []
+    changed: List[Dict[str, Any]] = []
+
+    for item_id in sorted(set(map_a.keys()) | set(map_b.keys())):
+        ra = map_a.get(item_id)
+        rb = map_b.get(item_id)
+        if ra is None and rb is not None:
+            added.append(
+                {
+                    "item": item_id,
+                    "count": int(rb["count"]),
+                    "delta": int(rb["count"]),
+                    "max_stack": int(rb["max_stack"]),
+                    "stacks_delta": int(rb["stacks"]),
+                }
+            )
+        elif rb is None and ra is not None:
+            removed.append(
+                {
+                    "item": item_id,
+                    "count": int(ra["count"]),
+                    "delta": -int(ra["count"]),
+                    "max_stack": int(ra["max_stack"]),
+                    "stacks_delta": -int(ra["stacks"]),
+                }
+            )
+        elif ra is not None and rb is not None and int(ra["count"]) != int(rb["count"]):
+            changed.append(
+                {
+                    "item": item_id,
+                    "before": int(ra["count"]),
+                    "after": int(rb["count"]),
+                    "delta": int(rb["count"]) - int(ra["count"]),
+                    "max_stack": int(rb["max_stack"]),
+                    "stacks_before": int(ra["stacks"]),
+                    "stacks_after": int(rb["stacks"]),
+                    "stacks_delta": int(rb["stacks"]) - int(ra["stacks"]),
+                }
+            )
+
+    net_block_delta = int(bom_b["total_blocks"]) - int(bom_a["total_blocks"])
+    net_stack_delta = int(bom_b["total_stacks"]) - int(bom_a["total_stacks"])
+    shulker_boxes_delta = int(bom_b["shulker_boxes"]) - int(bom_a["shulker_boxes"])
+
+    md_lines: List[str] = [
+        f"### BOM Diff — `{bom_a['name']}` -> `{bom_b['name']}`",
+        "",
+        (
+            f"**Blocks:** {bom_a['total_blocks']} -> {bom_b['total_blocks']} ({net_block_delta:+d}) | "
+            f"**Stacks:** {bom_a['total_stacks']} -> {bom_b['total_stacks']} ({net_stack_delta:+d}) | "
+            f"**Shulker Boxes:** {bom_a['shulker_boxes']} -> {bom_b['shulker_boxes']} ({shulker_boxes_delta:+d})"
+        ),
+        "",
+    ]
+    if added or removed or changed:
+        md_lines.extend(
+            [
+                "| Item | Before | After | Delta | Stacks Delta |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for row in added:
+            md_lines.append(f"| `{row['item']}` | 0 | {row['count']} | +{row['count']} | +{row['stacks_delta']} |")
+        for row in changed:
+            md_lines.append(
+                f"| `{row['item']}` | {row['before']} | {row['after']} | {row['delta']:+d} | {row['stacks_delta']:+d} |"
+            )
+        for row in removed:
+            md_lines.append(f"| `{row['item']}` | {row['count']} | 0 | {row['delta']:+d} | {row['stacks_delta']:+d} |")
+    else:
+        md_lines.append("_No material differences between the two circuits._")
+
+    return {
+        "circuit_a": bom_a["name"],
+        "circuit_b": bom_b["name"],
+        "total_blocks_a": int(bom_a["total_blocks"]),
+        "total_blocks_b": int(bom_b["total_blocks"]),
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "net_block_delta": net_block_delta,
+        "net_stack_delta": net_stack_delta,
+        "shulker_boxes_delta": shulker_boxes_delta,
+        "markdown": "\n".join(md_lines) + "\n",
+    }
+
+
+def items_for_signal_strength(
+    ss: int,
+    slots: int = 27,
+    max_stack: int = 64,
+    item: str = "minecraft:redstone",
+) -> Dict[str, Any]:
+    """Compute exact minimum items & slot entries for Mojang comparator signal strength `ss` (0..15).
+
+    Uses Mojang's exact `AbstractContainerMenu.getRedstoneSignalFromContainer` inverse formula:
+        `ss = 0` -> 0 items
+        `ss >= 1` -> `max(1, ceil((ss - 1) * slots * max_stack / 14))` (verified against exact IEEE-754 floor).
+    Returns `{signal_strength, total_items, slots, slot_entries}` ready for `CircuitBuilder.set_inventory(...)`.
+    """
+    target_ss = int(ss)
+    if target_ss < 0 or target_ss > 15:
+        raise ValueError(f"Invalid signal strength {ss}: must be in 0..15.")
+    n_slots = int(slots)
+    if n_slots < 1:
+        raise ValueError(f"Invalid slots={slots}: must be >= 1.")
+    ms = int(max_stack)
+    if ms < 1 or ms > 64:
+        raise ValueError(f"Invalid max_stack={max_stack}: must be in 1..64.")
+    item_str = str(item or "minecraft:redstone")
+
+    def _pack(total: int) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        rem = total
+        slot_idx = 0
+        while rem > 0 and slot_idx < n_slots:
+            take = min(rem, ms)
+            entries.append({"slot": slot_idx, "item": item_str, "count": take, "max_stack": ms})
+            rem -= take
+            slot_idx += 1
+        return entries
+
+    def _mojang_ss(entries: List[Dict[str, Any]]) -> int:
+        if not entries:
+            return 0
+        fill_sum = sum(float(st["count"]) / float(ms) for st in entries)
+        if fill_sum <= 0.0:
+            return 0
+        return min(15, int(math.floor((fill_sum / float(n_slots)) * 14.0)) + 1)
+
+    if target_ss == 0:
+        return {
+            "signal_strength": 0,
+            "total_items": 0,
+            "slots": n_slots,
+            "slot_entries": [],
+        }
+
+    capacity = n_slots * ms
+    total_items = 1 if target_ss == 1 else max(1, ((target_ss - 1) * capacity + 13) // 14)
+    total_items = min(total_items, capacity)
+    slot_entries = _pack(total_items)
+    actual_ss = _mojang_ss(slot_entries)
+
+    # Guard IEEE-754 boundary rounding (e.g. fill_sum/slots*14 == (ss-1) - 1e-16)
+    while actual_ss < target_ss and total_items < capacity:
+        total_items += 1
+        slot_entries = _pack(total_items)
+        actual_ss = _mojang_ss(slot_entries)
+
+    return {
+        "signal_strength": actual_ss,
+        "total_items": total_items,
+        "slots": n_slots,
+        "slot_entries": slot_entries,
+    }

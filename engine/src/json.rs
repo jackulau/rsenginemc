@@ -1115,6 +1115,12 @@ pub fn entity_to_json(e: &Entity) -> Json {
         EntityKind::XpOrb { value } => {
             o.insert("value", Json::Num(*value as f64));
         }
+        EntityKind::EndCrystal { show_bottom, beam_target } => {
+            o.insert("show_bottom", Json::Bool(*show_bottom));
+            if let Some(bt) = beam_target {
+                o.insert("beam_target", pos_to_json(*bt));
+            }
+        }
     }
     o
 }
@@ -1230,6 +1236,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         "hopper_minecart" | "minecart_hopper" => parse_minecart(MinecartKind::Hopper)?,
         "chest_minecart" | "minecart_chest" => parse_minecart(MinecartKind::Chest)?,
         "tnt_minecart" | "minecart_tnt" => parse_minecart(MinecartKind::Tnt)?,
+        "furnace_minecart" | "minecart_furnace" => parse_minecart(MinecartKind::Furnace)?,
         "mob" => {
             let mk = j
                 .get("mob")
@@ -1289,6 +1296,10 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         "armor_stand" => EntityKind::ArmorStand,
         "xp_orb" | "experience_orb" => EntityKind::XpOrb {
             value: j.get("value").and_then(Json::as_u64).unwrap_or(5) as u16,
+        },
+        "end_crystal" | "ender_crystal" => EntityKind::EndCrystal {
+            show_bottom: j.get("show_bottom").and_then(Json::as_bool).unwrap_or(true),
+            beam_target: j.get("beam_target").and_then(|v| pos_from_json(v).ok()),
         },
         other => {
             if let Some(mk) = MobKind::from_str(other) {

@@ -1,9 +1,11 @@
 """Zero-dependency Minecraft Schematic & NBT I/O for RSEngineMC.
 
 Supports full read/write of:
-  - Litematica (.litematic) — variable-bit packed LongArray + Regions + TileEntities
-  - Sponge Schematic v2 & v3 (.schem) — varint BlockData + Palette + BlockEntities
-  - Vanilla Minecraft Structure (.nbt) — palette + blocks + NBT
+  - Litematica (.litematic) — variable-bit packed LongArray + Regions + TileEntities + Entities
+  - Sponge Schematic v2 & v3 (.schem) — varint BlockData + Palette + BlockEntities + Entities
+  - Legacy MCEdit Schematic (.schematic) — Alpha/1.12 Blocks + Data + AddBlocks + TileEntities + Entities
+  - Bedrock Structure (.mcstructure) — little-endian uncompressed NBT + 2-layer waterlogging + states + BE/Entities
+  - Vanilla Minecraft Structure (.nbt) — palette + blocks + NBT + Entities
   - RSEngineMC JSON (.json)
 """
 
@@ -91,9 +93,11 @@ def nbt_byte_array(data: bytes) -> NbtTag:
 
 # --- Binary NBT Reader ---
 class _NbtReader:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, little_endian: bool = False):
         self.data = data
         self.pos = 0
+        self.little_endian = bool(little_endian)
+        self._e = "<" if self.little_endian else ">"
 
     def _read(self, n: int) -> bytes:
         if self.pos + n > len(self.data):
@@ -103,28 +107,28 @@ class _NbtReader:
         return out
 
     def read_byte(self) -> int:
-        return struct.unpack(">b", self._read(1))[0]
+        return struct.unpack(f"{self._e}b", self._read(1))[0]
 
     def read_ubyte(self) -> int:
-        return struct.unpack(">B", self._read(1))[0]
+        return struct.unpack(f"{self._e}B", self._read(1))[0]
 
     def read_short(self) -> int:
-        return struct.unpack(">h", self._read(2))[0]
+        return struct.unpack(f"{self._e}h", self._read(2))[0]
 
     def read_ushort(self) -> int:
-        return struct.unpack(">H", self._read(2))[0]
+        return struct.unpack(f"{self._e}H", self._read(2))[0]
 
     def read_int(self) -> int:
-        return struct.unpack(">i", self._read(4))[0]
+        return struct.unpack(f"{self._e}i", self._read(4))[0]
 
     def read_long(self) -> int:
-        return struct.unpack(">q", self._read(8))[0]
+        return struct.unpack(f"{self._e}q", self._read(8))[0]
 
     def read_float(self) -> float:
-        return struct.unpack(">f", self._read(4))[0]
+        return struct.unpack(f"{self._e}f", self._read(4))[0]
 
     def read_double(self) -> float:
-        return struct.unpack(">d", self._read(8))[0]
+        return struct.unpack(f"{self._e}d", self._read(8))[0]
 
     def read_string(self) -> str:
         n = self.read_ushort()
@@ -166,19 +170,19 @@ class _NbtReader:
         if tag_type == TAG_INT_ARRAY:
             n = self.read_int()
             raw = self._read(n * 4)
-            return list(struct.unpack(f">{n}i", raw)) if n > 0 else []
+            return list(struct.unpack(f"{self._e}{n}i", raw)) if n > 0 else []
         if tag_type == TAG_LONG_ARRAY:
             n = self.read_int()
             raw = self._read(n * 8)
-            return list(struct.unpack(f">{n}q", raw)) if n > 0 else []
+            return list(struct.unpack(f"{self._e}{n}q", raw)) if n > 0 else []
         raise ValueError(f"Unsupported NBT tag type: {tag_type}")
 
 
-def read_nbt_bytes(raw: bytes) -> Tuple[str, Dict[str, Any]]:
-    """Decode raw or gzipped binary NBT into (root_name, root_compound_dict)."""
+def read_nbt_bytes(raw: bytes, little_endian: bool = False) -> Tuple[str, Dict[str, Any]]:
+    """Decode raw or gzipped binary NBT (big-endian Java or little-endian Bedrock) into (root_name, root_compound_dict)."""
     if len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B:
         raw = gzip.decompress(raw)
-    reader = _NbtReader(raw)
+    reader = _NbtReader(raw, little_endian=little_endian)
     root_type = reader.read_ubyte()
     if root_type != TAG_COMPOUND:
         raise ValueError(f"Expected root TAG_COMPOUND (10), got {root_type}")
@@ -188,77 +192,106 @@ def read_nbt_bytes(raw: bytes) -> Tuple[str, Dict[str, Any]]:
 
 
 # --- Binary NBT Writer ---
-def _write_str(buf: io.BytesIO, s: str) -> None:
+class _NbtWriter:
+    def __init__(self, little_endian: bool = False):
+        self.buf = io.BytesIO()
+        self.little_endian = bool(little_endian)
+        self._e = "<" if self.little_endian else ">"
+
+    def write_str(self, s: str) -> None:
+        enc = s.encode("utf-8")
+        self.buf.write(struct.pack(f"{self._e}H", len(enc)))
+        self.buf.write(enc)
+
+    def write_payload(self, tag_type: int, value: Any) -> None:
+        e = self._e
+        buf = self.buf
+        if tag_type == TAG_BYTE:
+            buf.write(struct.pack(f"{e}b", int(value)))
+        elif tag_type == TAG_SHORT:
+            buf.write(struct.pack(f"{e}h", int(value)))
+        elif tag_type == TAG_INT:
+            buf.write(struct.pack(f"{e}i", int(value)))
+        elif tag_type == TAG_LONG:
+            buf.write(struct.pack(f"{e}q", int(value)))
+        elif tag_type == TAG_FLOAT:
+            buf.write(struct.pack(f"{e}f", float(value)))
+        elif tag_type == TAG_DOUBLE:
+            buf.write(struct.pack(f"{e}d", float(value)))
+        elif tag_type == TAG_BYTE_ARRAY:
+            b = bytes(value)
+            buf.write(struct.pack(f"{e}i", len(b)))
+            buf.write(b)
+        elif tag_type == TAG_STRING:
+            self.write_str(str(value))
+        elif tag_type == TAG_LIST:
+            elem_type, items = value
+            buf.write(struct.pack(f"{e}Bi", elem_type, len(items)))
+            for it in items:
+                if isinstance(it, NbtTag):
+                    self.write_payload(it.tag_type, it.value)
+                else:
+                    self.write_payload(elem_type, it)
+        elif tag_type == TAG_COMPOUND:
+            for k, v in value.items():
+                if isinstance(v, NbtTag):
+                    tt, val = v.tag_type, v.value
+                elif isinstance(v, dict):
+                    tt, val = TAG_COMPOUND, v
+                elif isinstance(v, str):
+                    tt, val = TAG_STRING, v
+                elif isinstance(v, bool):
+                    tt, val = TAG_BYTE, 1 if v else 0
+                elif isinstance(v, int):
+                    tt, val = TAG_INT, v
+                elif isinstance(v, float):
+                    tt, val = TAG_DOUBLE, v
+                else:
+                    raise TypeError(f"Unsupported NBT value for key '{k}': {type(v)}")
+                buf.write(struct.pack(f"{e}B", tt))
+                self.write_str(k)
+                self.write_payload(tt, val)
+            buf.write(struct.pack(f"{e}B", TAG_END))
+        elif tag_type == TAG_INT_ARRAY:
+            buf.write(struct.pack(f"{e}i", len(value)))
+            if value:
+                buf.write(struct.pack(f"{e}{len(value)}i", *value))
+        elif tag_type == TAG_LONG_ARRAY:
+            buf.write(struct.pack(f"{e}i", len(value)))
+            if value:
+                buf.write(struct.pack(f"{e}{len(value)}q", *value))
+        else:
+            raise ValueError(f"Unsupported NBT tag type: {tag_type}")
+
+    def write_root(self, root_name: str, root: Dict[str, Any]) -> bytes:
+        self.buf.write(struct.pack(f"{self._e}B", TAG_COMPOUND))
+        self.write_str(root_name)
+        self.write_payload(TAG_COMPOUND, root)
+        return self.buf.getvalue()
+
+    def getvalue(self) -> bytes:
+        return self.buf.getvalue()
+
+
+def _write_str(buf: io.BytesIO, s: str, little_endian: bool = False) -> None:
     enc = s.encode("utf-8")
-    buf.write(struct.pack(">H", len(enc)))
+    buf.write(struct.pack("<H" if little_endian else ">H", len(enc)))
     buf.write(enc)
 
 
-def _write_payload(buf: io.BytesIO, tag_type: int, value: Any) -> None:
-    if tag_type == TAG_BYTE:
-        buf.write(struct.pack(">b", int(value)))
-    elif tag_type == TAG_SHORT:
-        buf.write(struct.pack(">h", int(value)))
-    elif tag_type == TAG_INT:
-        buf.write(struct.pack(">i", int(value)))
-    elif tag_type == TAG_LONG:
-        buf.write(struct.pack(">q", int(value)))
-    elif tag_type == TAG_FLOAT:
-        buf.write(struct.pack(">f", float(value)))
-    elif tag_type == TAG_DOUBLE:
-        buf.write(struct.pack(">d", float(value)))
-    elif tag_type == TAG_BYTE_ARRAY:
-        b = bytes(value)
-        buf.write(struct.pack(">i", len(b)))
-        buf.write(b)
-    elif tag_type == TAG_STRING:
-        _write_str(buf, str(value))
-    elif tag_type == TAG_LIST:
-        elem_type, items = value
-        buf.write(struct.pack(">Bi", elem_type, len(items)))
-        for it in items:
-            if isinstance(it, NbtTag):
-                _write_payload(buf, it.tag_type, it.value)
-            else:
-                _write_payload(buf, elem_type, it)
-    elif tag_type == TAG_COMPOUND:
-        for k, v in value.items():
-            if isinstance(v, NbtTag):
-                tt, val = v.tag_type, v.value
-            elif isinstance(v, dict):
-                tt, val = TAG_COMPOUND, v
-            elif isinstance(v, str):
-                tt, val = TAG_STRING, v
-            elif isinstance(v, bool):
-                tt, val = TAG_BYTE, 1 if v else 0
-            elif isinstance(v, int):
-                tt, val = TAG_INT, v
-            elif isinstance(v, float):
-                tt, val = TAG_DOUBLE, v
-            else:
-                raise TypeError(f"Unsupported NBT value for key '{k}': {type(v)}")
-            buf.write(struct.pack(">B", tt))
-            _write_str(buf, k)
-            _write_payload(buf, tt, val)
-        buf.write(struct.pack(">B", TAG_END))
-    elif tag_type == TAG_INT_ARRAY:
-        buf.write(struct.pack(">i", len(value)))
-        if value:
-            buf.write(struct.pack(f">{len(value)}i", *value))
-    elif tag_type == TAG_LONG_ARRAY:
-        buf.write(struct.pack(">i", len(value)))
-        if value:
-            buf.write(struct.pack(f">{len(value)}q", *value))
-    else:
-        raise ValueError(f"Unsupported NBT tag type: {tag_type}")
+def _write_payload(buf: io.BytesIO, tag_type: int, value: Any, little_endian: bool = False) -> None:
+    w = _NbtWriter(little_endian=little_endian)
+    w.buf = buf
+    w.write_payload(tag_type, value)
 
 
-def write_nbt_bytes(root_name: str, root: Dict[str, Any], compress: bool = True) -> bytes:
-    buf = io.BytesIO()
-    buf.write(struct.pack(">B", TAG_COMPOUND))
-    _write_str(buf, root_name)
-    _write_payload(buf, TAG_COMPOUND, root)
-    data = buf.getvalue()
+def write_nbt_bytes(
+    root_name: str,
+    root: Dict[str, Any],
+    compress: bool = True,
+    little_endian: bool = False,
+) -> bytes:
+    data = _NbtWriter(little_endian=little_endian).write_root(root_name, root)
     return gzip.compress(data) if compress else data
 
 
@@ -727,14 +760,60 @@ def _decode_text_component(raw: Any) -> str:
     return s
 
 
+_LEGACY_NUMERIC_ITEM_IDS: Dict[int, str] = {
+    1: "stone",
+    4: "cobblestone",
+    5: "oak_planks",
+    12: "sand",
+    13: "gravel",
+    20: "glass",
+    46: "tnt",
+    50: "torch",
+    54: "chest",
+    66: "rail",
+    76: "redstone_torch",
+    89: "glowstone",
+    152: "redstone_block",
+    154: "hopper",
+    260: "apple",
+    262: "arrow",
+    263: "coal",
+    264: "diamond",
+    265: "iron_ingot",
+    266: "gold_ingot",
+    280: "stick",
+    287: "string",
+    289: "gunpowder",
+    318: "flint",
+    325: "bucket",
+    326: "water_bucket",
+    327: "lava_bucket",
+    328: "minecart",
+    331: "redstone",
+    340: "book",
+    341: "slime_ball",
+    348: "glowstone_dust",
+    356: "repeater",
+    368: "ender_pearl",
+    388: "emerald",
+    404: "comparator",
+    406: "quartz",
+}
+
+
 def _parse_item_stack_nbt(it: Dict[str, Any], include_slot: bool = True) -> Optional[Dict[str, Any]]:
-    """Parse a Minecraft ItemStack NBT compound, preserving 1.20.5+ & legacy nested shulker `contents` and `custom_name`."""
+    """Parse a Minecraft ItemStack NBT compound (Java 1.20.5+, legacy 1.12, or Bedrock Name/Count), preserving nested shulker `contents` and `custom_name`."""
     if not isinstance(it, dict):
         return None
     raw_id = it.get("id")
-    if not raw_id:
+    if raw_id is None:
+        raw_id = it.get("Name")
+    if raw_id is None or raw_id == "":
         return None
-    item_id = _strip_ns(str(raw_id))
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        item_id = _LEGACY_NUMERIC_ITEM_IDS.get(raw_id, f"legacy_item_{raw_id}")
+    else:
+        item_id = _strip_ns(str(raw_id))
     count = int(it.get("count", it.get("Count", 1)))
     if count <= 0:
         return None
@@ -750,7 +829,7 @@ def _parse_item_stack_nbt(it: Dict[str, Any], include_slot: bool = True) -> Opti
     comps = it.get("components") if isinstance(it.get("components"), dict) else None
     tag = it.get("tag") if isinstance(it.get("tag"), dict) else None
 
-    # 1. Preserve custom_name (1.20.5+ components["minecraft:custom_name"] or legacy tag.display.Name)
+    # 1. Preserve custom_name (1.20.5+ components["minecraft:custom_name"] or legacy/Bedrock tag.display.Name)
     raw_cname = None
     if comps is not None:
         raw_cname = comps.get("minecraft:custom_name")
@@ -763,7 +842,7 @@ def _parse_item_stack_nbt(it: Dict[str, Any], include_slot: bool = True) -> Opti
         if decoded_name != "":
             entry["custom_name"] = decoded_name
 
-    # 2. Preserve nested container contents (1.20.5+ components["minecraft:container"] OR legacy tag.BlockEntityTag.Items)
+    # 2. Preserve nested container contents (1.20.5+ components["minecraft:container"] OR legacy tag.BlockEntityTag.Items OR Bedrock tag.Items)
     nested_contents: List[Dict[str, Any]] = []
     if comps is not None:
         mc_cont = comps.get("minecraft:container")
@@ -782,8 +861,9 @@ def _parse_item_stack_nbt(it: Dict[str, Any], include_slot: bool = True) -> Opti
                         nested_contents.append(parsed_sub)
     if not nested_contents and tag is not None:
         bet = tag.get("BlockEntityTag")
-        if isinstance(bet, dict) and isinstance(bet.get("Items"), list):
-            for idx_l, l_entry in enumerate(bet["Items"]):
+        raw_nested = bet.get("Items") if isinstance(bet, dict) else tag.get("Items")
+        if isinstance(raw_nested, list):
+            for idx_l, l_entry in enumerate(raw_nested):
                 if not isinstance(l_entry, dict):
                     continue
                 parsed_sub = _parse_item_stack_nbt(l_entry, include_slot=True)
@@ -846,14 +926,37 @@ def _parse_nbt_items_list(items_nbt: Any) -> List[Dict[str, Any]]:
     return out
 
 
+_LEGACY_ENTITY_ID_MAP: Dict[str, str] = {
+    "minecartrideable": "minecart",
+    "minecarthopper": "hopper_minecart",
+    "minecartchest": "chest_minecart",
+    "minecarttnt": "tnt_minecart",
+    "minecartfurnace": "furnace_minecart",
+    "armorstand": "armor_stand",
+    "itemframe": "item_frame",
+    "primedtnt": "primed_tnt",
+    "fallingsand": "falling_block",
+    "endercrystal": "end_crystal",
+    "ender_crystal": "end_crystal",
+    "thrownenderpearl": "ender_pearl",
+    "enderpearl": "ender_pearl",
+    "irongolem": "iron_golem",
+    "villagergolem": "iron_golem",
+    "snowman": "snow_golem",
+    "pigzombie": "zombified_piglin",
+    "lavaslime": "magma_cube",
+}
+
+
 def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Optional[Dict[str, Any]]:
-    """Convert a Minecraft Java entity NBT compound into an RSEngineMC entity dict."""
+    """Convert a Minecraft Java, Legacy 1.12, or Bedrock entity NBT compound into an RSEngineMC entity dict."""
     if not isinstance(ent_nbt, dict):
         return None
-    raw_id = str(ent_nbt.get("id") or ent_nbt.get("Id") or "").strip()
+    raw_id = str(ent_nbt.get("id") or ent_nbt.get("Id") or ent_nbt.get("identifier") or "").strip()
     if not raw_id:
         return None
     short = _strip_ns(raw_id).lower()
+    short = _LEGACY_ENTITY_ID_MAP.get(short, short)
     pos_raw = ent_nbt.get("Pos")
     if not isinstance(pos_raw, list) or len(pos_raw) < 3:
         return None
@@ -876,25 +979,32 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
     ent: Dict[str, Any]
     if short == "item":
         item_tag = ent_nbt.get("Item") if isinstance(ent_nbt.get("Item"), dict) else {}
-        item_name = _strip_ns(str(item_tag.get("id", "stone")))
-        count = int(item_tag.get("count", item_tag.get("Count", 1)))
+        parsed_it = _parse_item_stack_nbt(item_tag, include_slot=False)
+        item_name = parsed_it["item"] if parsed_it else _strip_ns(str(item_tag.get("id", item_tag.get("Name", "stone"))))
+        count = int(parsed_it["count"]) if parsed_it else int(item_tag.get("count", item_tag.get("Count", 1)))
         ent = {"type": "item", "pos": pos, "vel": vel, "item": item_name, "count": max(1, count)}
-    elif short in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart"):
+    elif short in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "furnace_minecart"):
         ent = {"type": short, "pos": pos, "vel": vel}
         if rot is not None:
             yaw = rot[0] % 360.0
             ent["axis"] = "north_south" if (45.0 <= yaw < 135.0 or 225.0 <= yaw < 315.0) else "east_west"
             ent["rotation"] = rot
-        items = _parse_nbt_items_list(ent_nbt.get("Items"))
+        items = _parse_nbt_items_list(ent_nbt.get("Items") if "Items" in ent_nbt else ent_nbt.get("ChestItems"))
         if items:
             ent["items"] = items
         if short == "tnt_minecart" and "TNTFuse" in ent_nbt and int(ent_nbt["TNTFuse"]) >= 0:
             ent["fuse"] = int(ent_nbt["TNTFuse"])
+        if short == "furnace_minecart" and "Fuel" in ent_nbt:
+            ent["fuel"] = int(ent_nbt["Fuel"])
+    elif short == "end_crystal":
+        ent = {"type": "end_crystal", "pos": pos, "vel": vel}
+        if "ShowBottom" in ent_nbt:
+            ent["show_bottom"] = bool(ent_nbt["ShowBottom"])
     elif short in ("item_frame", "glow_item_frame"):
         facing_b = int(ent_nbt.get("Facing", 2))
         facing = _ENTITY_FACING_FROM_BYTE.get(facing_b, "north")
         item_tag = ent_nbt.get("Item") if isinstance(ent_nbt.get("Item"), dict) else None
-        has_item = bool(item_tag and item_tag.get("id"))
+        has_item = bool(item_tag and (item_tag.get("id") or item_tag.get("Name")))
         ent = {
             "type": short,
             "pos": pos,
@@ -904,7 +1014,7 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
             "rotation": int(ent_nbt.get("ItemRotation", 0)) % 8,
         }
         if has_item and item_tag is not None:
-            ent["item"] = _strip_ns(str(item_tag.get("id", "arrow")))
+            ent["item"] = _strip_ns(str(item_tag.get("id", item_tag.get("Name", "arrow"))))
     elif short == "armor_stand":
         ent = {"type": "armor_stand", "pos": pos, "vel": vel}
         if rot is not None:
@@ -927,7 +1037,7 @@ def _parse_entity_nbt(ent_nbt: Dict[str, Any], origin_offset: Tuple[float, float
             if wood in ("boat", "chest"):
                 wood = "oak"
         ent = {"type": "chest_boat" if is_chest else "boat", "pos": pos, "vel": vel, "wood": wood}
-        items = _parse_nbt_items_list(ent_nbt.get("Items"))
+        items = _parse_nbt_items_list(ent_nbt.get("Items") if "Items" in ent_nbt else ent_nbt.get("ChestItems"))
         if items:
             ent["items"] = items
         if rot is not None:
@@ -1003,7 +1113,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             if ":" not in item_name:
                 item_name = f"minecraft:{item_name}"
             comp["Item"] = {"id": nbt_str(item_name), "count": nbt_int(1)}
-    elif etype in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "boat", "chest_boat"):
+    elif etype in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "furnace_minecart", "boat", "chest_boat"):
         items = ent.get("items") or []
         if isinstance(items, list) and items:
             nbt_items: List[Dict[str, Any]] = []
@@ -1014,6 +1124,11 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             comp["Items"] = nbt_list(TAG_COMPOUND, nbt_items)
         if etype == "tnt_minecart" and ent.get("fuse") is not None:
             comp["TNTFuse"] = nbt_int(int(ent["fuse"]))
+        if etype == "furnace_minecart" and ent.get("fuel") is not None:
+            comp["Fuel"] = nbt_short(int(ent["fuel"]))
+    elif etype == "end_crystal":
+        if "show_bottom" in ent:
+            comp["ShowBottom"] = nbt_byte(1 if ent["show_bottom"] else 0)
     elif etype == "primed_tnt":
         comp["fuse"] = nbt_short(int(ent.get("fuse", 80)))
     elif etype == "falling_block":
@@ -1866,7 +1981,11 @@ def _pack_litematica_states(indices: List[int], bits: int) -> List[int]:
 
 
 def load_litematic(path: str | Path) -> Dict[str, Any]:
-    """Load any Litematica `.litematic` file into an RSEngineMC circuit dictionary."""
+    """Load any Litematica `.litematic` file into an RSEngineMC circuit dictionary.
+
+    Handles positive and negative `Size` regions (normalizing blocks, TileEntities, and Entities
+    so none shift out of bounds) as well as entity-only / 0-block schematics safely.
+    """
     p = Path(path)
     _, root = read_nbt_bytes(p.read_bytes())
     meta = root.get("Metadata", {}) if isinstance(root.get("Metadata"), dict) else {}
@@ -1879,6 +1998,7 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
     inventories: List[Dict[str, Any]] = []
     waterlogged_set: set = set()
     entities: List[Dict[str, Any]] = []
+    region_origins: List[Tuple[int, int, int]] = []
 
     for _reg_name, reg in regions.items():
         if not isinstance(reg, dict):
@@ -1888,56 +2008,96 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
         px, py, pz = int(pos_nbt.get("x", 0)), int(pos_nbt.get("y", 0)), int(pos_nbt.get("z", 0))
         sx, sy, sz = int(size_nbt.get("x", 0)), int(size_nbt.get("y", 0)), int(size_nbt.get("z", 0))
         ax, ay, az = abs(sx), abs(sy), abs(sz)
-        if ax == 0 or ay == 0 or az == 0:
-            continue
-        # Handle Litematica negative region sizes cleanly
+
+        # Handle Litematica negative region sizes cleanly: min-corner of the region in schematic space
         ox = px + (sx + 1 if sx < 0 else 0)
         oy = py + (sy + 1 if sy < 0 else 0)
         oz = pz + (sz + 1 if sz < 0 else 0)
+        region_origins.append((ox, oy, oz))
 
         palette = reg.get("BlockStatePalette", [])
-        if not palette:
-            continue
-        bits = max(2, (len(palette) - 1).bit_length())
-        total = ax * ay * az
-        longs = reg.get("BlockStates", [])
-        indices = _unpack_litematica_states(longs, total, bits)
+        if ax > 0 and ay > 0 and az > 0 and palette:
+            bits = max(2, (len(palette) - 1).bit_length())
+            total = ax * ay * az
+            longs = reg.get("BlockStates", [])
+            indices = _unpack_litematica_states(longs, total, bits)
 
-        # Pre-convert palette entries
-        conv_palette: List[Optional[Dict[str, Any]]] = []
-        for entry in palette:
-            if not isinstance(entry, dict):
-                conv_palette.append(None)
-                continue
-            bname = str(entry.get("Name", "minecraft:air"))
-            bprops = {str(k): str(v) for k, v in (entry.get("Properties") or {}).items()}
-            conv_palette.append(from_minecraft_blockstate(bname, bprops))
+            # Pre-convert palette entries
+            conv_palette: List[Optional[Dict[str, Any]]] = []
+            for entry in palette:
+                if not isinstance(entry, dict):
+                    conv_palette.append(None)
+                    continue
+                bname = str(entry.get("Name", "minecraft:air"))
+                bprops = {str(k): str(v) for k, v in (entry.get("Properties") or {}).items()}
+                conv_palette.append(from_minecraft_blockstate(bname, bprops))
 
-        idx = 0
-        for y in range(ay):
-            for z in range(az):
-                for x in range(ax):
-                    pid = indices[idx]
-                    idx += 1
-                    if 0 <= pid < len(conv_palette):
-                        tpl = conv_palette[pid]
-                        if tpl is not None:
-                            wx, wy, wz = ox + x, oy + y, oz + z
-                            blk = dict(tpl)
-                            if isinstance(blk.get("props"), dict):
-                                blk["props"] = dict(blk["props"])
-                            blk["pos"] = [wx, wy, wz]
-                            block_map[(wx, wy, wz)] = blk
-                            if blk.get("waterlogged") is True:
-                                waterlogged_set.add((wx, wy, wz))
+            idx = 0
+            for y in range(ay):
+                for z in range(az):
+                    for x in range(ax):
+                        pid = indices[idx]
+                        idx += 1
+                        if 0 <= pid < len(conv_palette):
+                            tpl = conv_palette[pid]
+                            if tpl is not None:
+                                wx, wy, wz = ox + x, oy + y, oz + z
+                                blk = dict(tpl)
+                                if isinstance(blk.get("props"), dict):
+                                    blk["props"] = dict(blk["props"])
+                                blk["pos"] = [wx, wy, wz]
+                                block_map[(wx, wy, wz)] = blk
+                                if blk.get("waterlogged") is True:
+                                    waterlogged_set.add((wx, wy, wz))
 
-        # Parse TileEntities (inventories, lectern pages, etc.)
+        def _in_reg_block(cx: int, cy: int, cz: int) -> bool:
+            if ax == 0 or ay == 0 or az == 0:
+                return True
+            return (ox <= cx < ox + ax) and (oy <= cy < oy + ay) and (oz <= cz < oz + az)
+
+        def _resolve_te_pos(raw_tx: int, raw_ty: int, raw_tz: int) -> Tuple[int, int, int]:
+            # Support min-corner-relative [0..ax-1], Position-relative (negative coords when Size<0), and world-absolute TEs
+            candidates = [
+                (ox + raw_tx, oy + raw_ty, oz + raw_tz),
+                (px + raw_tx, py + raw_ty, pz + raw_tz),
+                (raw_tx, raw_ty, raw_tz),
+            ]
+            # Prefer in-bounds candidate that matches a known block in block_map
+            for cx, cy, cz in candidates:
+                if _in_reg_block(cx, cy, cz) and (cx, cy, cz) in block_map:
+                    return (cx, cy, cz)
+            # Fall back to first candidate inside region bounds
+            for cx, cy, cz in candidates:
+                if _in_reg_block(cx, cy, cz):
+                    return (cx, cy, cz)
+            return candidates[0]
+
+        def _resolve_entity_offset(raw_pos: Any) -> Tuple[float, float, float]:
+            if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+                return (float(ox), float(oy), float(oz))
+            if ax == 0 or ay == 0 or az == 0:
+                return (float(ox), float(oy), float(oz))
+            ex, ey, ez = float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2])
+            for off_x, off_y, off_z in (
+                (float(ox), float(oy), float(oz)),
+                (float(px), float(py), float(pz)),
+                (float(px + (1 if sx < 0 else 0)), float(py + (1 if sy < 0 else 0)), float(pz + (1 if sz < 0 else 0))),
+                (0.0, 0.0, 0.0),
+            ):
+                wx, wy, wz = ex + off_x, ey + off_y, ez + off_z
+                if (
+                    (ox - 0.5 <= wx <= ox + ax + 0.5)
+                    and (oy - 0.5 <= wy <= oy + ay + 0.5)
+                    and (oz - 0.5 <= wz <= oz + az + 0.5)
+                ):
+                    return (off_x, off_y, off_z)
+            return (float(ox), float(oy), float(oz))
+
+        # Parse TileEntities (inventories, lectern pages, signs, etc.)
         for te in reg.get("TileEntities", []) or []:
             if not isinstance(te, dict):
                 continue
-            tx = ox + int(te.get("x", 0))
-            ty = oy + int(te.get("y", 0))
-            tz = oz + int(te.get("z", 0))
+            tx, ty, tz = _resolve_te_pos(int(te.get("x", 0)), int(te.get("y", 0)), int(te.get("z", 0)))
             blk = block_map.get((tx, ty, tz))
             if blk is not None:
                 inv = _extract_inventory_from_nbt(te, blk)
@@ -1946,15 +2106,26 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
 
         # Parse Entities (minecarts, items, item_frames, armor_stands, mobs, etc.)
         for ent_nbt in reg.get("Entities", []) or []:
-            parsed_ent = _parse_entity_nbt(ent_nbt, origin_offset=(float(ox), float(oy), float(oz)))
+            if not isinstance(ent_nbt, dict):
+                continue
+            ent_off = _resolve_entity_offset(ent_nbt.get("Pos"))
+            parsed_ent = _parse_entity_nbt(ent_nbt, origin_offset=ent_off)
             if parsed_ent is not None:
                 entities.append(parsed_ent)
 
-    # Normalize coordinates so min=(0, 0, 0)
+    # Normalize coordinates so min=(0, 0, 0) (handles entity-only / 0-block schematics safely)
     if block_map:
         min_x = min(k[0] for k in block_map)
         min_y = min(k[1] for k in block_map)
         min_z = min(k[2] for k in block_map)
+    elif region_origins:
+        min_x = min(r[0] for r in region_origins)
+        min_y = min(r[1] for r in region_origins)
+        min_z = min(r[2] for r in region_origins)
+    elif entities:
+        min_x = math.floor(min(float(e["pos"][0]) for e in entities))
+        min_y = math.floor(min(float(e["pos"][1]) for e in entities))
+        min_z = math.floor(min(float(e["pos"][2]) for e in entities))
     else:
         min_x = min_y = min_z = 0
 
@@ -2122,9 +2293,11 @@ def _decode_varints(data: bytes, expected: int) -> List[int]:
 
 
 def load_schem(path: str | Path) -> Dict[str, Any]:
-    """Load a Sponge Schematic v2 or v3 `.schem` file into an RSEngineMC circuit."""
+    """Load a Sponge Schematic v2 or v3 `.schem` file (auto-delegates legacy Alpha/1.12 `.schematic` files)."""
     p = Path(path)
     _, root = read_nbt_bytes(p.read_bytes())
+    if _is_legacy_schematic_root(root):
+        return _parse_legacy_schematic_root(root, name=p.stem)
     # Sponge v3 nests under "Schematic" sometimes
     if "Schematic" in root and isinstance(root["Schematic"], dict):
         root = root["Schematic"]
@@ -2391,8 +2564,1429 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
 export_structure_nbt = save_structure_nbt
 
 
+# --- Legacy MCEdit Schematic (.schematic, Alpha / 1.12 numeric IDs + Data + AddBlocks) ---
+_LEGACY_COLORS: Tuple[str, ...] = (
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+)
+_LEGACY_PLANKS: Tuple[str, ...] = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak")
+_LEGACY_RAIL_SHAPES: Tuple[str, ...] = (
+    "north_south", "east_west",
+    "ascending_east", "ascending_west", "ascending_north", "ascending_south",
+    "south_east", "south_west", "north_west", "north_east",
+)
+_LEGACY_DIODE_FACING: Tuple[str, ...] = ("south", "west", "north", "east")
+_LEGACY_PISTON_FACING: Tuple[str, ...] = ("down", "up", "north", "south", "west", "east")
+_LEGACY_TORCH_FACING: Dict[int, str] = {1: "east", 2: "west", 3: "south", 4: "north"}
+_LEGACY_STAIR_FACING: Tuple[str, ...] = ("east", "west", "south", "north")
+_LEGACY_CHEST_FACING: Dict[int, str] = {2: "north", 3: "south", 4: "west", 5: "east"}
+_LEGACY_TRAPDOOR_FACING: Tuple[str, ...] = ("north", "south", "west", "east")
+_LEGACY_DOOR_FACING: Tuple[str, ...] = ("east", "south", "west", "north")
+_LEGACY_DOOR_TYPES: Dict[int, str] = {
+    64: "oak_door",
+    71: "iron_door",
+    193: "spruce_door",
+    194: "birch_door",
+    195: "jungle_door",
+    196: "acacia_door",
+    197: "dark_oak_door",
+}
+_LEGACY_GATE_TYPES: Dict[int, str] = {
+    107: "oak_fence_gate",
+    183: "spruce_fence_gate",
+    184: "birch_fence_gate",
+    185: "jungle_fence_gate",
+    186: "dark_oak_fence_gate",
+    187: "acacia_fence_gate",
+}
+
+
+def _is_legacy_schematic_root(root: Dict[str, Any]) -> bool:
+    """Return True if an NBT root compound is a legacy Alpha/1.12 MCEdit `.schematic`."""
+    return (
+        isinstance(root, dict)
+        and isinstance(root.get("Blocks"), (bytes, bytearray))
+        and isinstance(root.get("Data"), (bytes, bytearray))
+        and "Palette" not in root
+    )
+
+
+def _legacy_id_to_block(bid: int, data: int) -> Optional[Dict[str, Any]]:
+    """Convert Minecraft 1.12 numeric block ID (8-bit or 12-bit via AddBlocks) + 4-bit Data into modern 1.21 block dict."""
+    d = int(data) & 0x0F
+    if bid == 0:
+        return None
+    if bid == 1:
+        variants = ("stone", "granite", "polished_granite", "diorite", "polished_diorite", "andesite", "polished_andesite")
+        return from_minecraft_blockstate(variants[d % 7])
+    if bid == 2:
+        return from_minecraft_blockstate("grass_block")
+    if bid == 3:
+        return from_minecraft_blockstate("podzol" if d == 2 else ("coarse_dirt" if d == 1 else "dirt"))
+    if bid == 4:
+        return from_minecraft_blockstate("cobblestone")
+    if bid == 5:
+        return from_minecraft_blockstate(f"{_LEGACY_PLANKS[d % 6]}_planks")
+    if bid == 7:
+        return from_minecraft_blockstate("bedrock")
+    if bid in (8, 9):
+        return from_minecraft_blockstate("water", {"level": str(d & 7)})
+    if bid in (10, 11):
+        return from_minecraft_blockstate("lava", {"level": str(d & 7)})
+    if bid == 12:
+        return from_minecraft_blockstate("red_sand" if d == 1 else "sand")
+    if bid == 13:
+        return from_minecraft_blockstate("gravel")
+    if bid == 17:
+        return from_minecraft_blockstate(f"{_LEGACY_PLANKS[d & 3]}_log", {"axis": ("y", "x", "z", "y")[(d >> 2) & 3]})
+    if bid == 18:
+        return from_minecraft_blockstate(f"{_LEGACY_PLANKS[d & 3]}_leaves")
+    if bid == 19:
+        return from_minecraft_blockstate("wet_sponge" if (d & 1) else "sponge")
+    if bid == 20:
+        return from_minecraft_blockstate("glass")
+    if bid == 22:
+        return from_minecraft_blockstate("lapis_block")
+    if bid == 23:
+        return from_minecraft_blockstate("dispenser", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "triggered": str((d & 8) != 0).lower()})
+    if bid == 24:
+        return from_minecraft_blockstate("sandstone")
+    if bid == 25:
+        return from_minecraft_blockstate("note_block")
+    if bid == 26:
+        return from_minecraft_blockstate("red_bed", {"facing": _LEGACY_DIODE_FACING[d & 3], "part": "head" if (d & 8) else "foot"})
+    if bid == 27:
+        return from_minecraft_blockstate("powered_rail", {"shape": _LEGACY_RAIL_SHAPES[d & 7] if (d & 7) < 6 else "north_south", "powered": str((d & 8) != 0).lower()})
+    if bid == 28:
+        return from_minecraft_blockstate("detector_rail", {"shape": _LEGACY_RAIL_SHAPES[d & 7] if (d & 7) < 6 else "north_south", "powered": str((d & 8) != 0).lower()})
+    if bid == 29:
+        return from_minecraft_blockstate("sticky_piston", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "extended": str((d & 8) != 0).lower()})
+    if bid == 30:
+        return from_minecraft_blockstate("cobweb")
+    if bid == 33:
+        return from_minecraft_blockstate("piston", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "extended": str((d & 8) != 0).lower()})
+    if bid == 34:
+        return from_minecraft_blockstate("piston_head", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "type": "sticky" if (d & 8) else "normal"})
+    if bid == 35:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_wool")
+    if bid == 41:
+        return from_minecraft_blockstate("gold_block")
+    if bid == 42:
+        return from_minecraft_blockstate("iron_block")
+    if bid == 43:
+        return from_minecraft_blockstate("smooth_stone_slab", {"type": "double"})
+    if bid == 44:
+        slabs = ("smooth_stone_slab", "sandstone_slab", "oak_slab", "cobblestone_slab", "brick_slab", "stone_brick_slab", "nether_brick_slab", "quartz_slab")
+        return from_minecraft_blockstate(slabs[d & 7], {"type": "top" if (d & 8) else "bottom"})
+    if bid == 45:
+        return from_minecraft_blockstate("bricks")
+    if bid == 46:
+        return from_minecraft_blockstate("tnt")
+    if bid == 47:
+        return from_minecraft_blockstate("bookshelf")
+    if bid == 48:
+        return from_minecraft_blockstate("mossy_cobblestone")
+    if bid == 49:
+        return from_minecraft_blockstate("obsidian")
+    if bid == 50:
+        if d == 5 or d == 0:
+            return from_minecraft_blockstate("torch")
+        return from_minecraft_blockstate("wall_torch", {"facing": _LEGACY_TORCH_FACING.get(d, "east")})
+    if bid == 53:
+        return from_minecraft_blockstate("oak_stairs", {"facing": _LEGACY_STAIR_FACING[d & 3], "half": "top" if (d & 4) else "bottom"})
+    if bid == 54:
+        return from_minecraft_blockstate("chest", {"facing": _LEGACY_CHEST_FACING.get(d, "north")})
+    if bid == 55:
+        return from_minecraft_blockstate("redstone_wire", {"power": str(d)})
+    if bid == 57:
+        return from_minecraft_blockstate("diamond_block")
+    if bid == 58:
+        return from_minecraft_blockstate("crafting_table")
+    if bid in (61, 62):
+        return from_minecraft_blockstate("furnace", {"facing": _LEGACY_CHEST_FACING.get(d, "north"), "lit": "true" if bid == 62 else "false"})
+    if bid == 63:
+        return from_minecraft_blockstate("oak_sign", {"rotation": str(d)})
+    if bid in _LEGACY_DOOR_TYPES:
+        dn = _LEGACY_DOOR_TYPES[bid]
+        if d & 8:
+            return from_minecraft_blockstate(dn, {"half": "upper", "hinge": "right" if (d & 1) else "left", "powered": "true" if (d & 2) else "false"})
+        return from_minecraft_blockstate(dn, {"half": "lower", "facing": _LEGACY_DOOR_FACING[d & 3], "open": "true" if (d & 4) else "false"})
+    if bid == 65:
+        return from_minecraft_blockstate("ladder", {"facing": _LEGACY_CHEST_FACING.get(d, "north")})
+    if bid == 66:
+        return from_minecraft_blockstate("rail", {"shape": _LEGACY_RAIL_SHAPES[d] if d < len(_LEGACY_RAIL_SHAPES) else "north_south"})
+    if bid == 67:
+        return from_minecraft_blockstate("cobblestone_stairs", {"facing": _LEGACY_STAIR_FACING[d & 3], "half": "top" if (d & 4) else "bottom"})
+    if bid == 68:
+        return from_minecraft_blockstate("oak_wall_sign", {"facing": _LEGACY_CHEST_FACING.get(d, "north")})
+    if bid == 69:
+        m = d & 7
+        pw = "true" if (d & 8) else "false"
+        if m in (5, 6):
+            return from_minecraft_blockstate("lever", {"face": "floor", "powered": pw})
+        if m in (0, 7):
+            return from_minecraft_blockstate("lever", {"face": "ceiling", "powered": pw})
+        return from_minecraft_blockstate("lever", {"face": "wall", "facing": _LEGACY_TORCH_FACING.get(m, "east"), "powered": pw})
+    if bid == 70:
+        return from_minecraft_blockstate("stone_pressure_plate", {"powered": "true" if d > 0 else "false"})
+    if bid == 72:
+        return from_minecraft_blockstate("oak_pressure_plate", {"powered": "true" if d > 0 else "false"})
+    if bid in (75, 76):
+        lit = "true" if bid == 76 else "false"
+        if d in (5, 0):
+            return from_minecraft_blockstate("redstone_torch", {"lit": lit})
+        return from_minecraft_blockstate("redstone_wall_torch", {"facing": _LEGACY_TORCH_FACING.get(d, "east"), "lit": lit})
+    if bid in (77, 143):
+        m = d & 7
+        pw = "true" if (d & 8) else "false"
+        nm = "stone_button" if bid == 77 else "oak_button"
+        if m == 5:
+            return from_minecraft_blockstate(nm, {"face": "floor", "powered": pw})
+        if m == 0:
+            return from_minecraft_blockstate(nm, {"face": "ceiling", "powered": pw})
+        return from_minecraft_blockstate(nm, {"face": "wall", "facing": _LEGACY_TORCH_FACING.get(m, "east"), "powered": pw})
+    if bid == 79:
+        return from_minecraft_blockstate("ice")
+    if bid == 80:
+        return from_minecraft_blockstate("snow_block")
+    if bid == 84:
+        return from_minecraft_blockstate("jukebox", {"has_record": "true" if d > 0 else "false"})
+    if bid == 85:
+        return from_minecraft_blockstate("oak_fence")
+    if bid == 87:
+        return from_minecraft_blockstate("netherrack")
+    if bid == 88:
+        return from_minecraft_blockstate("soul_sand")
+    if bid == 89:
+        return from_minecraft_blockstate("glowstone")
+    if bid in (93, 94):
+        return from_minecraft_blockstate(
+            "repeater",
+            {"facing": _LEGACY_DIODE_FACING[d & 3], "delay": str(((d >> 2) & 3) + 1), "powered": "true" if bid == 94 else "false"},
+        )
+    if bid == 95:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_stained_glass")
+    if bid in (96, 167):
+        td_name = "iron_trapdoor" if bid == 167 else "oak_trapdoor"
+        return from_minecraft_blockstate(
+            td_name,
+            {"facing": _LEGACY_TRAPDOOR_FACING[d & 3], "open": "true" if (d & 4) else "false", "half": "top" if (d & 8) else "bottom"},
+        )
+    if bid == 98:
+        return from_minecraft_blockstate(("stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "chiseled_stone_bricks")[d & 3])
+    if bid == 101:
+        return from_minecraft_blockstate("iron_bars")
+    if bid == 102:
+        return from_minecraft_blockstate("glass_pane")
+    if bid in _LEGACY_GATE_TYPES:
+        return from_minecraft_blockstate(_LEGACY_GATE_TYPES[bid], {"facing": _LEGACY_DIODE_FACING[d & 3], "open": "true" if (d & 4) else "false"})
+    if bid == 108:
+        return from_minecraft_blockstate("brick_stairs", {"facing": _LEGACY_STAIR_FACING[d & 3], "half": "top" if (d & 4) else "bottom"})
+    if bid == 109:
+        return from_minecraft_blockstate("stone_brick_stairs", {"facing": _LEGACY_STAIR_FACING[d & 3], "half": "top" if (d & 4) else "bottom"})
+    if bid == 112:
+        return from_minecraft_blockstate("nether_bricks")
+    if bid == 116:
+        return from_minecraft_blockstate("enchanting_table")
+    if bid == 117:
+        return from_minecraft_blockstate(
+            "brewing_stand",
+            {"has_bottle_0": "true" if (d & 1) else "false", "has_bottle_1": "true" if (d & 2) else "false", "has_bottle_2": "true" if (d & 4) else "false"},
+        )
+    if bid == 118:
+        lvl = d & 3
+        return from_minecraft_blockstate("water_cauldron" if lvl > 0 else "cauldron", {"level": str(lvl)} if lvl > 0 else {})
+    if bid == 121:
+        return from_minecraft_blockstate("end_stone")
+    if bid in (123, 124):
+        return from_minecraft_blockstate("redstone_lamp", {"lit": "true" if bid == 124 else "false"})
+    if bid == 125:
+        return from_minecraft_blockstate(f"{_LEGACY_PLANKS[d % 6]}_slab", {"type": "double"})
+    if bid == 126:
+        wood_s = _LEGACY_PLANKS[d & 7] if (d & 7) < len(_LEGACY_PLANKS) else "oak"
+        return from_minecraft_blockstate(f"{wood_s}_slab", {"type": "top" if (d & 8) else "bottom"})
+    if bid == 130:
+        return from_minecraft_blockstate("ender_chest", {"facing": _LEGACY_CHEST_FACING.get(d, "north")})
+    if bid == 131:
+        return from_minecraft_blockstate("tripwire_hook", {"facing": _LEGACY_DIODE_FACING[d & 3], "attached": "true" if (d & 4) else "false", "powered": "true" if (d & 8) else "false"})
+    if bid == 132:
+        return from_minecraft_blockstate("tripwire", {"powered": "true" if (d & 1) else "false", "attached": "true" if (d & 4) else "false"})
+    if bid == 133:
+        return from_minecraft_blockstate("emerald_block")
+    if bid == 138:
+        return from_minecraft_blockstate("beacon")
+    if bid == 145:
+        return from_minecraft_blockstate("anvil", {"facing": _LEGACY_DIODE_FACING[d & 3]})
+    if bid == 146:
+        return from_minecraft_blockstate("trapped_chest", {"facing": _LEGACY_CHEST_FACING.get(d, "north")})
+    if bid == 147:
+        return from_minecraft_blockstate("light_weighted_pressure_plate", {"power": str(d)})
+    if bid == 148:
+        return from_minecraft_blockstate("heavy_weighted_pressure_plate", {"power": str(d)})
+    if bid in (149, 150):
+        return from_minecraft_blockstate(
+            "comparator",
+            {"facing": _LEGACY_DIODE_FACING[d & 3], "mode": "subtract" if (d & 4) else "compare", "powered": "true" if (bid == 150 or (d & 8)) else "false"},
+        )
+    if bid == 151:
+        return from_minecraft_blockstate("daylight_detector", {"inverted": "false", "power": str(d)})
+    if bid == 152:
+        return from_minecraft_blockstate("redstone_block")
+    if bid == 154:
+        return from_minecraft_blockstate("hopper", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "down", "enabled": "true" if (d & 8) == 0 else "false"})
+    if bid == 155:
+        return from_minecraft_blockstate("quartz_block")
+    if bid == 157:
+        return from_minecraft_blockstate("activator_rail", {"shape": _LEGACY_RAIL_SHAPES[d & 7] if (d & 7) < 6 else "north_south", "powered": "true" if (d & 8) else "false"})
+    if bid == 158:
+        return from_minecraft_blockstate("dropper", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "triggered": "true" if (d & 8) else "false"})
+    if bid == 159:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_terracotta")
+    if bid == 160:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_stained_glass_pane")
+    if bid == 162:
+        wood2 = "dark_oak" if (d & 1) else "acacia"
+        return from_minecraft_blockstate(f"{wood2}_log", {"axis": ("y", "x", "z", "y")[(d >> 2) & 3]})
+    if bid == 165:
+        return from_minecraft_blockstate("slime_block")
+    if bid == 168:
+        return from_minecraft_blockstate("prismarine")
+    if bid == 169:
+        return from_minecraft_blockstate("sea_lantern")
+    if bid == 170:
+        return from_minecraft_blockstate("hay_block")
+    if bid == 171:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_carpet")
+    if bid == 172:
+        return from_minecraft_blockstate("terracotta")
+    if bid == 173:
+        return from_minecraft_blockstate("coal_block")
+    if bid == 174:
+        return from_minecraft_blockstate("packed_ice")
+    if bid == 178:
+        return from_minecraft_blockstate("daylight_detector", {"inverted": "true", "power": str(d)})
+    if bid == 198:
+        return from_minecraft_blockstate("end_rod", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "up"})
+    if bid == 206:
+        return from_minecraft_blockstate("end_stone_bricks")
+    if bid == 213:
+        return from_minecraft_blockstate("magma_block")
+    if bid == 218:
+        return from_minecraft_blockstate("observer", {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "north", "powered": "true" if (d & 8) else "false"})
+    if 219 <= bid <= 234:
+        return from_minecraft_blockstate(
+            f"{_LEGACY_COLORS[bid - 219]}_shulker_box",
+            {"facing": _LEGACY_PISTON_FACING[d & 7] if (d & 7) < 6 else "up"},
+        )
+    if 235 <= bid <= 250:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[bid - 235]}_glazed_terracotta", {"facing": _LEGACY_DIODE_FACING[d & 3]})
+    if bid == 251:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_concrete")
+    if bid == 252:
+        return from_minecraft_blockstate(f"{_LEGACY_COLORS[d]}_concrete_powder")
+    if bid > 255:
+        # Extended 12-bit AddBlocks ID preserved cleanly in props for lossless visibility
+        return {"type": "stone", "props": {"legacy_id": str(bid), "legacy_data": str(d)}}
+    return from_minecraft_blockstate("stone")
+
+
+def _parse_legacy_schematic_root(root: Dict[str, Any], name: str = "imported") -> Dict[str, Any]:
+    width = int(root.get("Width", 0))
+    height = int(root.get("Height", 0))
+    length = int(root.get("Length", 0))
+    if width <= 0 or height <= 0 or length <= 0:
+        raise ValueError(f"Invalid legacy schematic dimensions ({width}x{height}x{length})")
+
+    raw_blocks = bytes(root.get("Blocks") or b"")
+    raw_data = bytes(root.get("Data") or b"")
+    raw_add = bytes(root["AddBlocks"]) if isinstance(root.get("AddBlocks"), (bytes, bytearray)) else None
+
+    block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    idx = 0
+    for y in range(height):
+        for z in range(length):
+            for x in range(width):
+                bid = raw_blocks[idx] if idx < len(raw_blocks) else 0
+                if raw_add is not None and (idx >> 1) < len(raw_add):
+                    b_add = raw_add[idx >> 1]
+                    nibble = (b_add & 0x0F) if (idx & 1) == 0 else ((b_add >> 4) & 0x0F)
+                    bid |= nibble << 8
+                dat = raw_data[idx] if idx < len(raw_data) else 0
+                idx += 1
+                tpl = _legacy_id_to_block(bid, dat)
+                if tpl is not None:
+                    blk = dict(tpl)
+                    if isinstance(blk.get("props"), dict):
+                        blk["props"] = dict(blk["props"])
+                    blk["pos"] = [x, y, z]
+                    block_map[(x, y, z)] = blk
+
+    inventories: List[Dict[str, Any]] = []
+    for te in root.get("TileEntities", []) or []:
+        if not isinstance(te, dict):
+            continue
+        tx, ty, tz = int(te.get("x", 0)), int(te.get("y", 0)), int(te.get("z", 0))
+        blk = block_map.get((tx, ty, tz))
+        if blk is not None:
+            inv = _extract_inventory_from_nbt(te, blk)
+            if inv is not None:
+                inventories.append({"pos": [tx, ty, tz], **inv})
+
+    we_origin = (
+        float(root.get("WEOriginX", 0)),
+        float(root.get("WEOriginY", 0)),
+        float(root.get("WEOriginZ", 0)),
+    )
+    has_we_origin = any(k in root for k in ("WEOriginX", "WEOriginY", "WEOriginZ"))
+
+    def _in_bounds(px: float, py: float, pz: float) -> bool:
+        return (-1.0 <= px <= float(width) + 1.0) and (-1.0 <= py <= float(height) + 1.0) and (-1.0 <= pz <= float(length) + 1.0)
+
+    entities: List[Dict[str, Any]] = []
+    for raw_ent in root.get("Entities", []) or []:
+        if not isinstance(raw_ent, dict):
+            continue
+        ent_off = (0.0, 0.0, 0.0)
+        ep = raw_ent.get("Pos")
+        if has_we_origin and isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            epx, epy, epz = float(ep[0]), float(ep[1]), float(ep[2])
+            if not _in_bounds(epx, epy, epz) and _in_bounds(epx - we_origin[0], epy - we_origin[1], epz - we_origin[2]):
+                ent_off = (-we_origin[0], -we_origin[1], -we_origin[2])
+        parsed_ent = _parse_entity_nbt(raw_ent, origin_offset=ent_off)
+        if parsed_ent is not None:
+            entities.append(parsed_ent)
+
+    blocks = [blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))]
+    inputs, outputs = _auto_detect_ports(blocks)
+    out: Dict[str, Any] = {
+        "name": str(name),
+        "blocks": blocks,
+        "inputs": inputs,
+        "outputs": outputs,
+    }
+    if inventories:
+        out["inventories"] = inventories
+    if entities:
+        out["entities"] = entities
+    if any(k in root for k in ("WEOffsetX", "WEOffsetY", "WEOffsetZ")):
+        out["we_offset"] = [
+            int(root.get("WEOffsetX", 0)),
+            int(root.get("WEOffsetY", 0)),
+            int(root.get("WEOffsetZ", 0)),
+        ]
+    return out
+
+
+def load_legacy_schematic(path: str | Path) -> Dict[str, Any]:
+    """Load a legacy MCEdit/WorldEdit Alpha/1.12 `.schematic` file (`Blocks` + `Data` + optional `AddBlocks`, `TileEntities`, `Entities`, `WEOffsetX/Y/Z`)."""
+    p = Path(path)
+    _, root = read_nbt_bytes(p.read_bytes())
+    if not _is_legacy_schematic_root(root):
+        raise ValueError(f"File is not a legacy MCEdit .schematic (missing Blocks/Data byte arrays): {p}")
+    return _parse_legacy_schematic_root(root, name=p.stem)
+
+
+# --- Bedrock Edition Structure (.mcstructure, Little-Endian Uncompressed NBT) ---
+_BEDROCK_BLOCK_VERSION = 18163713  # Bedrock 1.21.x state schema version
+_BEDROCK_FACING_FROM_INT: Dict[int, str] = {0: "down", 1: "up", 2: "north", 3: "south", 4: "west", 5: "east"}
+_BEDROCK_FACING_TO_INT: Dict[str, int] = {v: k for k, v in _BEDROCK_FACING_FROM_INT.items()}
+_BEDROCK_DIR_FROM_INT: Dict[int, str] = {0: "south", 1: "west", 2: "north", 3: "east"}
+_BEDROCK_DIR_TO_INT: Dict[str, int] = {v: k for k, v in _BEDROCK_DIR_FROM_INT.items()}
+_BEDROCK_WEIRDO_FROM_INT: Dict[int, str] = {0: "east", 1: "west", 2: "south", 3: "north"}
+_BEDROCK_WEIRDO_TO_INT: Dict[str, int] = {v: k for k, v in _BEDROCK_WEIRDO_FROM_INT.items()}
+_BEDROCK_RAIL_SHAPE_TO_INT: Dict[str, int] = {s: i for i, s in enumerate(_LEGACY_RAIL_SHAPES)}
+
+_BEDROCK_TE_ID_FROM_JAVA: Dict[str, str] = {
+    "minecraft:chest": "Chest",
+    "minecraft:trapped_chest": "Chest",
+    "minecraft:barrel": "Barrel",
+    "minecraft:hopper": "Hopper",
+    "minecraft:dropper": "Dropper",
+    "minecraft:dispenser": "Dispenser",
+    "minecraft:furnace": "Furnace",
+    "minecraft:blast_furnace": "BlastFurnace",
+    "minecraft:smoker": "Smoker",
+    "minecraft:shulker_box": "ShulkerBox",
+    "minecraft:sign": "Sign",
+    "minecraft:hanging_sign": "HangingSign",
+    "minecraft:crafter": "Crafter",
+    "minecraft:lectern": "Lectern",
+    "minecraft:brewing_stand": "BrewingStand",
+    "minecraft:chiseled_bookshelf": "ChiseledBookshelf",
+    "minecraft:jukebox": "Jukebox",
+    "minecraft:decorated_pot": "DecoratedPot",
+    "minecraft:beehive": "Beehive",
+}
+
+
+def _bedrock_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val).strip().lower() in ("true", "1", "yes")
+
+
+def _bedrock_cardinal(states: Dict[str, Any], default: str = "north", weirdo: bool = False) -> str:
+    cd = states.get("minecraft:cardinal_direction")
+    if isinstance(cd, str) and cd.lower() in ("north", "south", "east", "west"):
+        return cd.lower()
+    if weirdo and "weirdo_direction" in states:
+        return _BEDROCK_WEIRDO_FROM_INT.get(int(states["weirdo_direction"]) & 3, default)
+    if "direction" in states:
+        table = _BEDROCK_WEIRDO_FROM_INT if weirdo else _BEDROCK_DIR_FROM_INT
+        return table.get(int(states["direction"]) & 3, default)
+    if "facing_direction" in states:
+        f = _BEDROCK_FACING_FROM_INT.get(int(states["facing_direction"]), default)
+        return f if f in ("north", "south", "east", "west") else default
+    return default
+
+
+def _bedrock_facing6(states: Dict[str, Any], default: str = "north") -> str:
+    mfd = states.get("minecraft:facing_direction")
+    if isinstance(mfd, str) and mfd.lower() in ("down", "up", "north", "south", "west", "east"):
+        return mfd.lower()
+    if "facing_direction" in states:
+        return _BEDROCK_FACING_FROM_INT.get(int(states["facing_direction"]), default)
+    return default
+
+
+def _from_bedrock_blockstate(name: str, states: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Convert a Bedrock `.mcstructure` block_palette entry (`name` + `states`) to an RSEngineMC block dict."""
+    states = states or {}
+    short = _strip_ns(str(name)).lower()
+    if short in ("air", "structure_void"):
+        return None
+
+    # Redstone dust
+    if short == "redstone_wire":
+        return {"type": "dust", "power": max(0, min(15, int(states.get("redstone_signal", 0))))}
+    # Redstone torch
+    if short in ("redstone_torch", "unlit_redstone_torch"):
+        lit = short == "redstone_torch"
+        tfd = str(states.get("torch_facing_direction", "top")).lower()
+        if tfd in ("top", "unknown", ""):
+            return {"type": "torch", "attached": "down", "lit": lit}
+        return {"type": "torch", "attached": OPPOSITE_DIR.get(tfd, "west"), "lit": lit}
+    # Repeater
+    if short in ("unpowered_repeater", "powered_repeater", "repeater"):
+        mc_facing = _bedrock_cardinal(states, default="west")
+        delay = max(1, min(4, int(states.get("repeater_delay", 0)) + 1))
+        powered = (short == "powered_repeater") or _bedrock_bool(states.get("powered_bit"), False)
+        return {
+            "type": "repeater",
+            "facing": OPPOSITE_DIR.get(mc_facing, "east"),
+            "delay": delay,
+            "powered": powered,
+            "locked": _bedrock_bool(states.get("locked"), False),
+        }
+    # Comparator
+    if short in ("unpowered_comparator", "powered_comparator", "comparator"):
+        mc_facing = _bedrock_cardinal(states, default="west")
+        mode = "subtract" if _bedrock_bool(states.get("output_subtract_bit"), False) else "compare"
+        powered = (short == "powered_comparator") or _bedrock_bool(states.get("output_lit_bit"), False)
+        return {
+            "type": "comparator",
+            "facing": OPPOSITE_DIR.get(mc_facing, "east"),
+            "mode": mode,
+            "output": 15 if powered else 0,
+        }
+    # Observer
+    if short == "observer":
+        return {
+            "type": "observer",
+            "facing": _bedrock_facing6(states, default="west"),
+            "powered": _bedrock_bool(states.get("powered_bit"), False),
+        }
+    # Pistons
+    if short in ("piston", "sticky_piston"):
+        return {
+            "type": short,
+            "facing": _bedrock_facing6(states, default="east"),
+            "extended": _bedrock_bool(states.get("extended"), False),
+        }
+    if short in ("piston_arm_collision", "sticky_piston_arm_collision", "pistonarmcollision", "stickypistonarmcollision"):
+        return {
+            "type": "piston_head",
+            "facing": _bedrock_facing6(states, default="east"),
+            "sticky": "sticky" in short,
+        }
+    # Lamps & Copper Bulbs
+    if short in ("redstone_lamp", "lit_redstone_lamp"):
+        return {"type": "lamp", "lit": short == "lit_redstone_lamp"}
+    if short == "copper_bulb" or short.endswith("_copper_bulb"):
+        blk_cb: Dict[str, Any] = {
+            "type": "copper_bulb",
+            "lit": _bedrock_bool(states.get("lit"), False),
+            "powered": _bedrock_bool(states.get("powered_bit"), False),
+        }
+        if short != "copper_bulb":
+            blk_cb["_mc_id"] = short
+            blk_cb["props"] = {"_mc_id": short}
+        return blk_cb
+    # Lever
+    if short == "lever":
+        ld = str(states.get("lever_direction", "up_north_south")).lower()
+        powered = _bedrock_bool(states.get("open_bit"), False)
+        if ld.startswith("up_"):
+            return {"type": "lever", "attached": "down", "powered": powered, "props": {"face": "floor", "facing": "east" if "east" in ld else "north"}}
+        if ld.startswith("down_"):
+            return {"type": "lever", "attached": "up", "powered": powered, "props": {"face": "ceiling", "facing": "east" if "east" in ld else "north"}}
+        att = OPPOSITE_DIR.get(ld, "west")
+        return {"type": "lever", "attached": att, "powered": powered, "props": {"face": "wall", "facing": ld if ld in ("north", "south", "east", "west") else "east"}}
+    # Buttons
+    if short == "wooden_button" or short.endswith("_button"):
+        java_name = "oak_button" if short == "wooden_button" else short
+        f6 = _bedrock_facing6(states, default="up")
+        pw = "true" if _bedrock_bool(states.get("button_pressed_bit"), False) else "false"
+        if f6 == "up":
+            return from_minecraft_blockstate(java_name, {"face": "floor", "facing": "north", "powered": pw})
+        if f6 == "down":
+            return from_minecraft_blockstate(java_name, {"face": "ceiling", "facing": "north", "powered": pw})
+        return from_minecraft_blockstate(java_name, {"face": "wall", "facing": f6, "powered": pw})
+    # Trapdoors
+    if short == "trapdoor" or short.endswith("_trapdoor"):
+        java_td = "oak_trapdoor" if short == "trapdoor" else short
+        return from_minecraft_blockstate(
+            java_td,
+            {
+                "facing": _bedrock_cardinal(states, default="north", weirdo=True),
+                "open": "true" if _bedrock_bool(states.get("open_bit"), False) else "false",
+                "half": "top" if _bedrock_bool(states.get("upside_down_bit"), False) else "bottom",
+            },
+        )
+    # Doors
+    if short == "wooden_door" or short.endswith("_door"):
+        java_door = "oak_door" if short == "wooden_door" else short
+        return from_minecraft_blockstate(
+            java_door,
+            {
+                "facing": _bedrock_cardinal(states, default="north"),
+                "open": "true" if _bedrock_bool(states.get("open_bit"), False) else "false",
+                "half": "upper" if _bedrock_bool(states.get("upper_block_bit"), False) else "lower",
+                "hinge": "right" if _bedrock_bool(states.get("door_hinge_bit"), False) else "left",
+            },
+        )
+    # Fence gates
+    if short == "fence_gate" or short.endswith("_fence_gate"):
+        java_fg = "oak_fence_gate" if short == "fence_gate" else short
+        return from_minecraft_blockstate(
+            java_fg,
+            {
+                "facing": _bedrock_cardinal(states, default="north"),
+                "open": "true" if _bedrock_bool(states.get("open_bit"), False) else "false",
+                "in_wall": "true" if _bedrock_bool(states.get("in_wall_bit"), False) else "false",
+            },
+        )
+    # Stairs
+    if short.endswith("_stairs"):
+        return from_minecraft_blockstate(
+            short,
+            {
+                "facing": _bedrock_cardinal(states, default="north", weirdo=True),
+                "half": "top" if _bedrock_bool(states.get("upside_down_bit"), False) else "bottom",
+            },
+        )
+    # Slabs
+    if short.endswith("_slab"):
+        vh = str(states.get("minecraft:vertical_half", "")).lower()
+        if vh in ("top", "bottom"):
+            stype = vh
+        elif _bedrock_bool(states.get("top_slot_bit"), False):
+            stype = "top"
+        else:
+            stype = "bottom"
+        return from_minecraft_blockstate(short, {"type": stype})
+    # Hopper / Dropper / Dispenser
+    if short == "hopper":
+        return {
+            "type": "hopper",
+            "facing": _bedrock_facing6(states, default="down"),
+            "locked": _bedrock_bool(states.get("toggle_bit"), False),
+            "items": 0,
+            "cooldown": 0,
+        }
+    if short in ("dropper", "dispenser"):
+        blk_dd: Dict[str, Any] = {
+            "type": short,
+            "facing": _bedrock_facing6(states, default="east"),
+            "triggered": _bedrock_bool(states.get("triggered_bit"), False),
+        }
+        if short == "dropper":
+            blk_dd["items"] = 0
+        return blk_dd
+    # Containers
+    if short == "barrel":
+        return from_minecraft_blockstate(
+            "barrel",
+            {"facing": _bedrock_facing6(states, default="up"), "open": "true" if _bedrock_bool(states.get("open_bit"), False) else "false"},
+        )
+    if short in ("chest", "trapped_chest"):
+        return from_minecraft_blockstate(short, {"facing": _bedrock_cardinal(states, default="north"), "type": "single"})
+    if short in ("furnace", "lit_furnace", "blast_furnace", "lit_blast_furnace", "smoker", "lit_smoker"):
+        is_lit = short.startswith("lit_")
+        base_f = short[4:] if is_lit else short
+        return from_minecraft_blockstate(base_f, {"facing": _bedrock_cardinal(states, default="north"), "lit": "true" if is_lit else "false"})
+    if short == "lectern":
+        return from_minecraft_blockstate(
+            "lectern",
+            {"facing": _bedrock_cardinal(states, default="north"), "powered": "true" if _bedrock_bool(states.get("powered_bit"), False) else "false"},
+        )
+    if short == "composter":
+        return from_minecraft_blockstate("composter", {"level": str(int(states.get("composter_fill_level", 0)))})
+    if short == "cauldron":
+        fl = int(states.get("fill_level", 0))
+        liq = str(states.get("cauldron_liquid", "water")).lower()
+        if fl <= 0:
+            return from_minecraft_blockstate("cauldron")
+        if liq == "lava":
+            return from_minecraft_blockstate("lava_cauldron")
+        if liq == "powder_snow":
+            return from_minecraft_blockstate("powder_snow_cauldron", {"level": str(max(1, min(3, (fl + 1) // 2)))})
+        return from_minecraft_blockstate("water_cauldron", {"level": str(max(1, min(3, (fl + 1) // 2)))})
+    if short == "crafter":
+        return from_minecraft_blockstate(
+            "crafter",
+            {
+                "orientation": str(states.get("orientation", "north_up")),
+                "triggered": "true" if _bedrock_bool(states.get("triggered_bit"), False) else "false",
+                "crafting": "true" if _bedrock_bool(states.get("crafting"), False) else "false",
+            },
+        )
+    if short == "undyed_shulker_box":
+        return from_minecraft_blockstate("shulker_box")
+    if short == "shulker_box" or short.endswith("_shulker_box"):
+        col = states.get("color")
+        if short == "shulker_box" and isinstance(col, str) and col:
+            return from_minecraft_blockstate(f"{col.lower()}_shulker_box")
+        return from_minecraft_blockstate(short)
+    # Rails
+    if short in ("rail", "golden_rail", "powered_rail", "activator_rail", "detector_rail"):
+        j_rail = "powered_rail" if short == "golden_rail" else short
+        rd = int(states.get("rail_direction", 0))
+        shape = _LEGACY_RAIL_SHAPES[rd] if 0 <= rd < len(_LEGACY_RAIL_SHAPES) else "north_south"
+        pw = "true" if _bedrock_bool(states.get("rail_data_bit"), False) else "false"
+        return from_minecraft_blockstate(j_rail, {"shape": shape, "powered": pw})
+    # Pressure plates
+    if short == "wooden_pressure_plate" or short.endswith("_pressure_plate"):
+        j_pp = "oak_pressure_plate" if short == "wooden_pressure_plate" else short
+        rs = int(states.get("redstone_signal", 0))
+        if j_pp in ("light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
+            return from_minecraft_blockstate(j_pp, {"power": str(rs)})
+        return from_minecraft_blockstate(j_pp, {"powered": "true" if rs > 0 else "false"})
+    # Daylight detector / Sculk / Target
+    if short in ("daylight_detector", "daylight_detector_inverted"):
+        return from_minecraft_blockstate(
+            "daylight_detector",
+            {"inverted": "true" if short.endswith("_inverted") else "false", "power": str(int(states.get("redstone_signal", 0)))},
+        )
+    if short in ("sculk_sensor", "calibrated_sculk_sensor"):
+        p_ss = 15 if _bedrock_bool(states.get("powered_bit"), False) else int(states.get("redstone_signal", 0))
+        sprops: Dict[str, str] = {"power": str(p_ss)}
+        if short == "calibrated_sculk_sensor":
+            sprops["facing"] = _bedrock_cardinal(states, default="north")
+        return from_minecraft_blockstate(short, sprops)
+    if short == "target":
+        return from_minecraft_blockstate("target", {"power": str(int(states.get("redstone_signal", 0)))})
+    # Fluids & special blocks
+    if short in ("water", "flowing_water"):
+        return {"type": "water", "level": int(states.get("liquid_depth", 0))}
+    if short in ("lava", "flowing_lava"):
+        return {"type": "lava", "level": int(states.get("liquid_depth", 0))}
+    if short == "bubble_column":
+        return {"type": "bubble_column", "upward": not _bedrock_bool(states.get("drag_down"), False)}
+    if short == "slime":
+        return {"type": "slime"}
+    if short in ("standing_sign", "wall_sign"):
+        j_sign = "oak_wall_sign" if short == "wall_sign" else "oak_sign"
+        if short == "wall_sign":
+            return from_minecraft_blockstate(j_sign, {"facing": _bedrock_facing6(states, default="north")})
+        return from_minecraft_blockstate(j_sign, {"rotation": str(int(states.get("ground_sign_direction", 0)) % 16)})
+
+    # Generic fallback: convert states cleanly to strings
+    clean_props: Dict[str, str] = {}
+    for k, v in states.items():
+        if k == "minecraft:cardinal_direction":
+            clean_props["facing"] = str(v)
+        elif k == "minecraft:facing_direction":
+            clean_props["facing"] = str(v)
+        elif k == "facing_direction":
+            clean_props["facing"] = _BEDROCK_FACING_FROM_INT.get(int(v), "north")
+        else:
+            clean_props[str(k)] = "true" if v is True else ("false" if v is False else str(v))
+    return from_minecraft_blockstate(short, clean_props)
+
+
+def _to_bedrock_blockstate(blk: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Convert an RSEngineMC block dict into a Bedrock `.mcstructure` `(name, states_nbt)` pair."""
+    state_str = to_minecraft_blockstate(blk, waterlogged=False)
+    bname, props = parse_blockstate_string(state_str)
+    short = _strip_ns(bname).lower()
+
+    if short == "redstone_wire":
+        return "minecraft:redstone_wire", {"redstone_signal": nbt_int(_int_prop(props, "power", 0))}
+    if short == "redstone_torch":
+        lit = _bool_prop(props, "lit", True)
+        return ("minecraft:redstone_torch" if lit else "minecraft:unlit_redstone_torch"), {"torch_facing_direction": nbt_str("top")}
+    if short == "redstone_wall_torch":
+        lit = _bool_prop(props, "lit", True)
+        fac = props.get("facing", "east")
+        return ("minecraft:redstone_torch" if lit else "minecraft:unlit_redstone_torch"), {"torch_facing_direction": nbt_str(fac)}
+    if short == "repeater":
+        pw = _bool_prop(props, "powered", False)
+        delay = max(1, min(4, _int_prop(props, "delay", 1)))
+        fac = props.get("facing", "west")
+        return (
+            ("minecraft:powered_repeater" if pw else "minecraft:unpowered_repeater"),
+            {
+                "minecraft:cardinal_direction": nbt_str(fac),
+                "repeater_delay": nbt_int(delay - 1),
+            },
+        )
+    if short == "comparator":
+        pw = _bool_prop(props, "powered", False)
+        sub = props.get("mode", "compare") == "subtract"
+        fac = props.get("facing", "west")
+        return (
+            ("minecraft:powered_comparator" if pw else "minecraft:unpowered_comparator"),
+            {
+                "minecraft:cardinal_direction": nbt_str(fac),
+                "output_subtract_bit": nbt_byte(1 if sub else 0),
+                "output_lit_bit": nbt_byte(1 if pw else 0),
+            },
+        )
+    if short == "observer":
+        fac = props.get("facing", "west")
+        pw = _bool_prop(props, "powered", False)
+        return (
+            "minecraft:observer",
+            {
+                "minecraft:facing_direction": nbt_str(fac),
+                "powered_bit": nbt_byte(1 if pw else 0),
+            },
+        )
+    if short in ("piston", "sticky_piston"):
+        fac = props.get("facing", "east")
+        return f"minecraft:{short}", {"facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 5))}
+    if short == "piston_head":
+        fac = props.get("facing", "east")
+        is_sticky = props.get("type", "normal") == "sticky"
+        nm = "minecraft:sticky_piston_arm_collision" if is_sticky else "minecraft:piston_arm_collision"
+        return nm, {"facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 5))}
+    if short == "redstone_lamp":
+        return ("minecraft:lit_redstone_lamp" if _bool_prop(props, "lit", False) else "minecraft:redstone_lamp"), {}
+    if short == "copper_bulb" or short.endswith("_copper_bulb"):
+        return f"minecraft:{short}", {
+            "lit": nbt_byte(1 if _bool_prop(props, "lit", False) else 0),
+            "powered_bit": nbt_byte(1 if _bool_prop(props, "powered", False) else 0),
+        }
+    if short == "lever":
+        face = props.get("face", "floor")
+        fac = props.get("facing", "north")
+        pw = _bool_prop(props, "powered", False)
+        if face == "floor":
+            ld = "up_east_west" if fac in ("east", "west") else "up_north_south"
+        elif face == "ceiling":
+            ld = "down_east_west" if fac in ("east", "west") else "down_north_south"
+        else:
+            ld = fac if fac in ("north", "south", "east", "west") else "east"
+        return "minecraft:lever", {"lever_direction": nbt_str(ld), "open_bit": nbt_byte(1 if pw else 0)}
+    if short.endswith("_button"):
+        b_id = "wooden_button" if short == "oak_button" else short
+        face = props.get("face", "floor")
+        fac = props.get("facing", "north")
+        f_int = 1 if face == "floor" else (0 if face == "ceiling" else _BEDROCK_FACING_TO_INT.get(fac, 2))
+        return f"minecraft:{b_id}", {
+            "facing_direction": nbt_int(f_int),
+            "button_pressed_bit": nbt_byte(1 if _bool_prop(props, "powered", False) else 0),
+        }
+    if short.endswith("_trapdoor"):
+        b_id = "trapdoor" if short == "oak_trapdoor" else short
+        fac = props.get("facing", "north")
+        return f"minecraft:{b_id}", {
+            "direction": nbt_int(_BEDROCK_WEIRDO_TO_INT.get(fac, 3)),
+            "open_bit": nbt_byte(1 if _bool_prop(props, "open", False) else 0),
+            "upside_down_bit": nbt_byte(1 if props.get("half") == "top" else 0),
+        }
+    if short.endswith("_door"):
+        b_id = "wooden_door" if short == "oak_door" else short
+        fac = props.get("facing", "north")
+        return f"minecraft:{b_id}", {
+            "minecraft:cardinal_direction": nbt_str(fac),
+            "open_bit": nbt_byte(1 if _bool_prop(props, "open", False) else 0),
+            "upper_block_bit": nbt_byte(1 if props.get("half") == "upper" else 0),
+            "door_hinge_bit": nbt_byte(1 if props.get("hinge") == "right" else 0),
+        }
+    if short.endswith("_fence_gate"):
+        b_id = "fence_gate" if short == "oak_fence_gate" else short
+        fac = props.get("facing", "north")
+        return f"minecraft:{b_id}", {
+            "minecraft:cardinal_direction": nbt_str(fac),
+            "open_bit": nbt_byte(1 if _bool_prop(props, "open", False) else 0),
+            "in_wall_bit": nbt_byte(1 if _bool_prop(props, "in_wall", False) else 0),
+        }
+    if short.endswith("_stairs"):
+        fac = props.get("facing", "north")
+        return f"minecraft:{short}", {
+            "weirdo_direction": nbt_int(_BEDROCK_WEIRDO_TO_INT.get(fac, 3)),
+            "upside_down_bit": nbt_byte(1 if props.get("half") == "top" else 0),
+        }
+    if short.endswith("_slab"):
+        vh = "top" if props.get("type") == "top" else "bottom"
+        return f"minecraft:{short}", {"minecraft:vertical_half": nbt_str(vh)}
+    if short == "hopper":
+        fac = props.get("facing", "down")
+        locked = not _bool_prop(props, "enabled", True)
+        return "minecraft:hopper", {
+            "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 0)),
+            "toggle_bit": nbt_byte(1 if locked else 0),
+        }
+    if short in ("dropper", "dispenser"):
+        fac = props.get("facing", "east")
+        return f"minecraft:{short}", {
+            "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 5)),
+            "triggered_bit": nbt_byte(1 if _bool_prop(props, "triggered", False) else 0),
+        }
+    if short == "barrel":
+        fac = props.get("facing", "up")
+        return "minecraft:barrel", {
+            "facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 1)),
+            "open_bit": nbt_byte(1 if _bool_prop(props, "open", False) else 0),
+        }
+    if short in ("chest", "trapped_chest"):
+        return f"minecraft:{short}", {"minecraft:cardinal_direction": nbt_str(props.get("facing", "north"))}
+    if short in ("furnace", "blast_furnace", "smoker"):
+        is_lit = _bool_prop(props, "lit", False)
+        nm = f"minecraft:lit_{short}" if is_lit else f"minecraft:{short}"
+        return nm, {"minecraft:cardinal_direction": nbt_str(props.get("facing", "north"))}
+    if short == "lectern":
+        return "minecraft:lectern", {
+            "minecraft:cardinal_direction": nbt_str(props.get("facing", "north")),
+            "powered_bit": nbt_byte(1 if _bool_prop(props, "powered", False) else 0),
+        }
+    if short == "composter":
+        return "minecraft:composter", {"composter_fill_level": nbt_int(_int_prop(props, "level", 0))}
+    if short in ("cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron"):
+        if short == "lava_cauldron":
+            return "minecraft:cauldron", {"fill_level": nbt_int(6), "cauldron_liquid": nbt_str("lava")}
+        if short == "cauldron":
+            return "minecraft:cauldron", {"fill_level": nbt_int(0), "cauldron_liquid": nbt_str("water")}
+        lvl = _int_prop(props, "level", 1)
+        liq = "powder_snow" if short == "powder_snow_cauldron" else "water"
+        return "minecraft:cauldron", {"fill_level": nbt_int(min(6, lvl * 2)), "cauldron_liquid": nbt_str(liq)}
+    if short == "crafter":
+        return "minecraft:crafter", {
+            "orientation": nbt_str(props.get("orientation", "north_up")),
+            "triggered_bit": nbt_byte(1 if _bool_prop(props, "triggered", False) else 0),
+            "crafting": nbt_byte(1 if _bool_prop(props, "crafting", False) else 0),
+        }
+    if short == "shulker_box":
+        return "minecraft:undyed_shulker_box", {}
+    if short in ("rail", "powered_rail", "activator_rail", "detector_rail"):
+        b_id = "golden_rail" if short == "powered_rail" else short
+        rd = _BEDROCK_RAIL_SHAPE_TO_INT.get(props.get("shape", "north_south"), 0)
+        st_r: Dict[str, Any] = {"rail_direction": nbt_int(rd)}
+        if short != "rail":
+            st_r["rail_data_bit"] = nbt_byte(1 if _bool_prop(props, "powered", False) else 0)
+        return f"minecraft:{b_id}", st_r
+    if short.endswith("_pressure_plate"):
+        b_id = "wooden_pressure_plate" if short == "oak_pressure_plate" else short
+        if short in ("light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
+            rs = _int_prop(props, "power", 0)
+        else:
+            rs = 15 if _bool_prop(props, "powered", False) else 0
+        return f"minecraft:{b_id}", {"redstone_signal": nbt_int(rs)}
+    if short == "daylight_detector":
+        inv = _bool_prop(props, "inverted", False)
+        return (
+            "minecraft:daylight_detector_inverted" if inv else "minecraft:daylight_detector",
+            {"redstone_signal": nbt_int(_int_prop(props, "power", 0))},
+        )
+    if short in ("sculk_sensor", "calibrated_sculk_sensor"):
+        st_s: Dict[str, Any] = {"powered_bit": nbt_byte(1 if _int_prop(props, "power", 0) > 0 else 0)}
+        if short == "calibrated_sculk_sensor":
+            st_s["minecraft:cardinal_direction"] = nbt_str(props.get("facing", "north"))
+        return f"minecraft:{short}", st_s
+    if short == "target":
+        return "minecraft:target", {"redstone_signal": nbt_int(_int_prop(props, "power", 0))}
+    if short == "water":
+        return "minecraft:water", {"liquid_depth": nbt_int(_int_prop(props, "level", 0))}
+    if short == "lava":
+        return "minecraft:lava", {"liquid_depth": nbt_int(_int_prop(props, "level", 0))}
+    if short == "bubble_column":
+        return "minecraft:bubble_column", {"drag_down": nbt_byte(1 if _bool_prop(props, "drag", False) else 0)}
+    if short == "slime_block":
+        return "minecraft:slime", {}
+    if short == "oak_sign":
+        return "minecraft:standing_sign", {"ground_sign_direction": nbt_int(_int_prop(props, "rotation", 0) % 16)}
+    if short == "oak_wall_sign":
+        fac = props.get("facing", "north")
+        return "minecraft:wall_sign", {"facing_direction": nbt_int(_BEDROCK_FACING_TO_INT.get(fac, 2))}
+
+    # Generic state preservation
+    out_states: Dict[str, Any] = {}
+    for k, v in sorted(props.items()):
+        if k == "waterlogged":
+            continue
+        if v in ("true", "false"):
+            out_states[k] = nbt_byte(1 if v == "true" else 0)
+        else:
+            try:
+                out_states[k] = nbt_int(int(v))
+            except ValueError:
+                out_states[k] = nbt_str(str(v))
+    return f"minecraft:{short}", out_states
+
+
+def _serialize_bedrock_item_nbt(st: Dict[str, Any], slot_num: Optional[int] = None) -> Dict[str, Any]:
+    item_name = str(st.get("item") or "stone")
+    if ":" not in item_name:
+        item_name = f"minecraft:{item_name}"
+    comp: Dict[str, Any] = {
+        "Name": nbt_str(item_name),
+        "Count": nbt_byte(max(1, min(64, int(st.get("count", 1))))),
+        "Damage": nbt_short(0),
+    }
+    if slot_num is not None:
+        comp["Slot"] = nbt_byte(int(slot_num))
+    tag: Dict[str, Any] = {}
+    if st.get("custom_name") is not None and str(st["custom_name"]) != "":
+        tag["display"] = {"Name": nbt_str(str(st["custom_name"]))}
+    raw_contents = st.get("contents")
+    nested_slots = raw_contents if isinstance(raw_contents, list) else (
+        raw_contents.get("slots") if isinstance(raw_contents, dict) else None
+    )
+    if isinstance(nested_slots, list) and nested_slots:
+        sub_items = [
+            _serialize_bedrock_item_nbt(nst, slot_num=int(nst.get("slot", i)))
+            for i, nst in enumerate(nested_slots)
+            if isinstance(nst, dict)
+        ]
+        if sub_items:
+            tag["Items"] = nbt_list(TAG_COMPOUND, sub_items)
+    if tag:
+        comp["tag"] = tag
+    return comp
+
+
+def _build_bedrock_be_nbt(
+    inv: Optional[Dict[str, Any]],
+    blk: Dict[str, Any],
+    rx: int,
+    ry: int,
+    rz: int,
+) -> Dict[str, Any]:
+    java_te_id = _tile_entity_id_for_block(blk)
+    be_id = _BEDROCK_TE_ID_FROM_JAVA.get(java_te_id, "Chest")
+    be: Dict[str, Any] = {
+        "id": nbt_str(be_id),
+        "x": nbt_int(rx),
+        "y": nbt_int(ry),
+        "z": nbt_int(rz),
+    }
+    if _is_sign_block(blk):
+        raw_st = blk.get("sign_text")
+        if isinstance(raw_st, dict):
+            front_l = list(raw_st.get("front") or [])
+            back_l = list(raw_st.get("back") or [])
+            waxed = bool(raw_st.get("waxed", raw_st.get("is_waxed", False)))
+        elif isinstance(raw_st, (list, tuple)):
+            front_l, back_l, waxed = [str(x) for x in raw_st], [], False
+        else:
+            front_l, back_l, waxed = str(raw_st or "").splitlines(), [], False
+        front_txt = "\n".join((front_l + ["", "", "", ""])[:4]).rstrip("\n")
+        back_txt = "\n".join((back_l + ["", "", "", ""])[:4]).rstrip("\n")
+        be["FrontText"] = {"Text": nbt_str(front_txt)}
+        if back_txt:
+            be["BackText"] = {"Text": nbt_str(back_txt)}
+        be["IsWaxed"] = nbt_byte(1 if waxed else 0)
+        return be
+    if _is_lectern_block(blk) and int(blk.get("signal", 0)) > 0:
+        sig = max(1, min(15, int(blk["signal"])))
+        be["hasBook"] = nbt_byte(1)
+        be["page"] = nbt_int(sig - 1)
+        be["totalPages"] = nbt_int(15)
+        be["book"] = {"Name": nbt_str("minecraft:written_book"), "Count": nbt_byte(1), "Damage": nbt_short(0)}
+        return be
+
+    items_list: List[Dict[str, Any]] = []
+    for s_idx, st in enumerate((inv or {}).get("slots", []) or []):
+        if isinstance(st, dict):
+            items_list.append(_serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", s_idx))))
+    be["Items"] = nbt_list(TAG_COMPOUND, items_list)
+    if _is_crafter_block(blk):
+        disabled = _extract_disabled_slots(inv, blk)
+        if disabled:
+            be["disabled_slots"] = nbt_int_array(disabled)
+    return be
+
+
+def _normalize_bedrock_be_for_extract(be_data: Dict[str, Any], blk: Dict[str, Any]) -> Dict[str, Any]:
+    """Adapt a Bedrock `block_entity_data` compound so `_extract_inventory_from_nbt` extracts items, sign text, and lectern pages cleanly."""
+    te = dict(be_data)
+    if _is_sign_block(blk):
+        if isinstance(be_data.get("FrontText"), dict):
+            f_lines = str(be_data["FrontText"].get("Text", "")).split("\n")
+            te["front_text"] = {"messages": (f_lines + ["", "", "", ""])[:4]}
+        elif "Text" in be_data and "front_text" not in be_data:
+            f_lines = str(be_data.get("Text", "")).split("\n")
+            te["front_text"] = {"messages": (f_lines + ["", "", "", ""])[:4]}
+        if isinstance(be_data.get("BackText"), dict):
+            b_lines = str(be_data["BackText"].get("Text", "")).split("\n")
+            te["back_text"] = {"messages": (b_lines + ["", "", "", ""])[:4]}
+        if "IsWaxed" in be_data:
+            te["is_waxed"] = bool(be_data["IsWaxed"])
+    elif _is_lectern_block(blk) and ("page" in be_data or "hasBook" in be_data or "book" in be_data):
+        if be_data.get("hasBook") or isinstance(be_data.get("book"), dict):
+            total_pages = max(1, int(be_data.get("totalPages", 15)))
+            te["Page"] = int(be_data.get("page", 0))
+            te["Book"] = {
+                "id": "minecraft:written_book",
+                "components": {"minecraft:written_book_content": {"pages": [{"raw": f"p{i}"} for i in range(total_pages)]}},
+            }
+    return te
+
+
+def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Dict[str, Any]:
+    etype = _strip_ns(str(ent.get("type") or "armor_stand")).lower()
+    pos_raw = ent.get("pos") or [0.5, 0.0, 0.5]
+    vel_raw = ent.get("vel") or [0.0, 0.0, 0.0]
+    ox, oy, oz = offset
+    px, py, pz = float(pos_raw[0]) - ox, float(pos_raw[1]) - oy, float(pos_raw[2]) - oz
+    vx, vy, vz = float(vel_raw[0]), float(vel_raw[1]), float(vel_raw[2])
+
+    ident = f"minecraft:{etype}"
+    if etype == "mob":
+        ident = f"minecraft:{_strip_ns(str(ent.get('mob') or 'sheep')).lower()}"
+    elif etype == "primed_tnt":
+        ident = "minecraft:tnt"
+    elif etype == "end_crystal":
+        ident = "minecraft:ender_crystal"
+
+    rot_raw = ent.get("rotation")
+    if isinstance(rot_raw, (list, tuple)) and len(rot_raw) >= 2:
+        yaw, pitch = float(rot_raw[0]), float(rot_raw[1])
+    elif etype.endswith("minecart") and ent.get("axis") == "north_south":
+        yaw, pitch = 90.0, 0.0
+    else:
+        yaw, pitch = 0.0, 0.0
+
+    comp: Dict[str, Any] = {
+        "identifier": nbt_str(ident),
+        "Pos": nbt_list(TAG_FLOAT, [nbt_float(px), nbt_float(py), nbt_float(pz)]),
+        "Motion": nbt_list(TAG_FLOAT, [nbt_float(vx), nbt_float(vy), nbt_float(vz)]),
+        "Rotation": nbt_list(TAG_FLOAT, [nbt_float(yaw), nbt_float(pitch)]),
+    }
+    if etype == "item":
+        comp["Item"] = _serialize_bedrock_item_nbt(
+            {"item": str(ent.get("item") or "stone"), "count": max(1, int(ent.get("count", 1)))},
+            slot_num=None,
+        )
+    elif etype in ("minecart", "hopper_minecart", "chest_minecart", "tnt_minecart", "furnace_minecart", "boat", "chest_boat"):
+        items = ent.get("items") or []
+        if isinstance(items, list) and items:
+            comp["ChestItems"] = nbt_list(
+                TAG_COMPOUND,
+                [_serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i))) for i, st in enumerate(items) if isinstance(st, dict)],
+            )
+        if etype == "tnt_minecart" and ent.get("fuse") is not None:
+            comp["TNTFuse"] = nbt_int(int(ent["fuse"]))
+        if etype == "furnace_minecart" and ent.get("fuel") is not None:
+            comp["Fuel"] = nbt_short(int(ent["fuel"]))
+    elif etype == "primed_tnt":
+        comp["Fuse"] = nbt_byte(min(127, max(0, int(ent.get("fuse", 80)))))
+    elif etype == "mob":
+        if ent.get("health") is not None:
+            comp["Health"] = nbt_float(float(ent["health"]))
+        if ent.get("sheared"):
+            comp["Sheared"] = nbt_byte(1)
+        if ent.get("baby"):
+            comp["Age"] = nbt_int(-24000)
+    elif etype == "end_crystal" and "show_bottom" in ent:
+        comp["ShowBottom"] = nbt_byte(1 if ent["show_bottom"] else 0)
+    return comp
+
+
+def save_mcstructure(circuit: Dict[str, Any], out_path: str | Path) -> Path:
+    """Export an RSEngineMC circuit to a Bedrock Edition `.mcstructure` file (little-endian uncompressed NBT, 2-layer waterlogging)."""
+    blocks = circuit.get("blocks", [])
+    if not blocks:
+        min_x = max_x = min_y = max_y = min_z = max_z = 0
+    else:
+        xs = [int(b["pos"][0]) for b in blocks]
+        ys = [int(b["pos"][1]) for b in blocks]
+        zs = [int(b["pos"][2]) for b in blocks]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        min_z, max_z = min(zs), max(zs)
+
+    sx = max_x - min_x + 1
+    sy = max_y - min_y + 1
+    sz = max_z - min_z + 1
+
+    pos_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {
+        (int(b["pos"][0]) - min_x, int(b["pos"][1]) - min_y, int(b["pos"][2]) - min_z): b
+        for b in blocks
+    }
+    inv_by_rel: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for inv in circuit.get("inventories", []) or []:
+        ip = inv.get("pos")
+        if ip and len(ip) >= 3:
+            inv_by_rel[(int(ip[0]) - min_x, int(ip[1]) - min_y, int(ip[2]) - min_z)] = inv
+
+    wl_rel: set = {
+        (int(p[0]) - min_x, int(p[1]) - min_y, int(p[2]) - min_z)
+        for p in (circuit.get("waterlogged") or [])
+        if p and len(p) >= 3
+    }
+    for rel, blk in pos_map.items():
+        if blk.get("waterlogged") is True or (
+            isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+        ):
+            wl_rel.add(rel)
+
+    palette_index: Dict[str, int] = {}
+    palette_entries: List[Dict[str, Any]] = []
+
+    def _get_or_add_palette(b_name: str, b_states: Dict[str, Any]) -> int:
+        key_items = tuple((k, v.tag_type if isinstance(v, NbtTag) else None, v.value if isinstance(v, NbtTag) else v) for k, v in sorted(b_states.items()))
+        key = f"{b_name}|{key_items!r}"
+        pid = palette_index.get(key)
+        if pid is None:
+            pid = len(palette_entries)
+            palette_index[key] = pid
+            palette_entries.append(
+                {
+                    "name": nbt_str(b_name),
+                    "states": b_states,
+                    "version": nbt_int(_BEDROCK_BLOCK_VERSION),
+                }
+            )
+        return pid
+
+    water_pid: Optional[int] = None
+    if wl_rel:
+        water_pid = _get_or_add_palette("minecraft:water", {"liquid_depth": nbt_int(0)})
+
+    # Bedrock `.mcstructure` flat indexing: X outer, Y middle, Z inner (`idx = (x * H + y) * L + z`)
+    layer0: List[NbtTag] = []
+    layer1: List[NbtTag] = []
+    for x in range(sx):
+        for y in range(sy):
+            for z in range(sz):
+                rel = (x, y, z)
+                blk = pos_map.get(rel)
+                if blk is None or str(blk.get("type") or "") == "air":
+                    layer0.append(nbt_int(-1))
+                    layer1.append(nbt_int(-1))
+                else:
+                    eff_blk = _sync_blockstate_for_export(blk, inv_by_rel.get(rel))
+                    b_name, b_states = _to_bedrock_blockstate(eff_blk)
+                    layer0.append(nbt_int(_get_or_add_palette(b_name, b_states)))
+                    if rel in wl_rel and water_pid is not None:
+                        layer1.append(nbt_int(water_pid))
+                    else:
+                        layer1.append(nbt_int(-1))
+
+    # BlockEntities -> `structure.palette.default.block_position_data[str(flat_idx)].block_entity_data`
+    block_position_data: Dict[str, Any] = {}
+    be_rels = _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z)
+    for (rx, ry, rz), _java_te in be_rels:
+        if 0 <= rx < sx and 0 <= ry < sy and 0 <= rz < sz:
+            flat_idx = (rx * sy + ry) * sz + rz
+            blk = pos_map.get((rx, ry, rz), {})
+            eff_inv = inv_by_rel.get((rx, ry, rz))
+            if eff_inv is None or not eff_inv.get("slots"):
+                synth = _synthesize_shorthand_inventory(blk)
+                if synth is not None:
+                    eff_inv = {**(eff_inv or {}), **synth}
+            block_position_data[str(flat_idx)] = {
+                "block_entity_data": _build_bedrock_be_nbt(eff_inv, blk, rx, ry, rz),
+            }
+
+    # Entities -> `structure.entities`
+    nbt_entities: List[Dict[str, Any]] = [
+        _serialize_bedrock_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
+        for ent in (circuit.get("entities") or [])
+        if isinstance(ent, dict)
+    ]
+
+    root: Dict[str, Any] = {
+        "format_version": nbt_int(1),
+        "size": nbt_list(TAG_INT, [nbt_int(sx), nbt_int(sy), nbt_int(sz)]),
+        "structure_world_origin": nbt_list(TAG_INT, [nbt_int(0), nbt_int(0), nbt_int(0)]),
+        "structure": {
+            "block_indices": nbt_list(
+                TAG_LIST,
+                [
+                    nbt_list(TAG_INT, layer0),
+                    nbt_list(TAG_INT, layer1),
+                ],
+            ),
+            "entities": nbt_list(TAG_COMPOUND, nbt_entities),
+            "palette": {
+                "default": {
+                    "block_palette": nbt_list(TAG_COMPOUND, palette_entries),
+                    "block_position_data": block_position_data,
+                }
+            },
+        },
+    }
+
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(write_nbt_bytes("", root, compress=False, little_endian=True))
+    return path
+
+
+export_mcstructure = save_mcstructure
+
+
+def load_mcstructure(path: str | Path) -> Dict[str, Any]:
+    """Load a Bedrock Edition `.mcstructure` file (little-endian uncompressed NBT) into an RSEngineMC circuit."""
+    p = Path(path)
+    _, root = read_nbt_bytes(p.read_bytes(), little_endian=True)
+    if not isinstance(root.get("structure"), dict):
+        raise ValueError(f"Invalid Bedrock .mcstructure file (missing 'structure' compound): {p}")
+
+    sz_raw = root.get("size") or [0, 0, 0]
+    if len(sz_raw) < 3:
+        raise ValueError(f"Invalid Bedrock .mcstructure size: {sz_raw}")
+    sx, sy, sz = int(sz_raw[0]), int(sz_raw[1]), int(sz_raw[2])
+    if sx <= 0 or sy <= 0 or sz <= 0:
+        raise ValueError(f"Invalid Bedrock .mcstructure dimensions ({sx}x{sy}x{sz}) in {p}")
+
+    world_origin_raw = root.get("structure_world_origin") or [0, 0, 0]
+    wox = float(world_origin_raw[0]) if len(world_origin_raw) >= 1 else 0.0
+    woy = float(world_origin_raw[1]) if len(world_origin_raw) >= 2 else 0.0
+    woz = float(world_origin_raw[2]) if len(world_origin_raw) >= 3 else 0.0
+    has_world_origin = (wox != 0.0 or woy != 0.0 or woz != 0.0)
+
+    structure = root["structure"]
+    block_indices = structure.get("block_indices") or []
+    layer0 = block_indices[0] if len(block_indices) >= 1 and isinstance(block_indices[0], list) else []
+    layer1 = block_indices[1] if len(block_indices) >= 2 and isinstance(block_indices[1], list) else []
+
+    palette_root = structure.get("palette") if isinstance(structure.get("palette"), dict) else {}
+    pal_default = palette_root.get("default") if isinstance(palette_root.get("default"), dict) else {}
+    raw_palette = pal_default.get("block_palette") or []
+
+    conv_palette: List[Optional[Dict[str, Any]]] = []
+    palette_is_water: List[bool] = []
+    for entry in raw_palette:
+        if not isinstance(entry, dict):
+            conv_palette.append(None)
+            palette_is_water.append(False)
+            continue
+        bname = str(entry.get("name") or "minecraft:air")
+        bstates = entry.get("states") if isinstance(entry.get("states"), dict) else {}
+        short_n = _strip_ns(bname).lower()
+        palette_is_water.append(short_n in ("water", "flowing_water"))
+        conv_palette.append(_from_bedrock_blockstate(bname, bstates))
+
+    block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    waterlogged_set: set = set()
+    idx = 0
+    for x in range(sx):
+        for y in range(sy):
+            for z in range(sz):
+                pid0 = int(layer0[idx]) if idx < len(layer0) else -1
+                pid1 = int(layer1[idx]) if idx < len(layer1) else -1
+                idx += 1
+                is_l1_water = 0 <= pid1 < len(palette_is_water) and palette_is_water[pid1]
+                if 0 <= pid0 < len(conv_palette) and conv_palette[pid0] is not None:
+                    tpl = conv_palette[pid0]
+                    assert tpl is not None
+                    blk = dict(tpl)
+                    if isinstance(blk.get("props"), dict):
+                        blk["props"] = dict(blk["props"])
+                    blk["pos"] = [x, y, z]
+                    if is_l1_water:
+                        blk["waterlogged"] = True
+                        waterlogged_set.add((x, y, z))
+                    block_map[(x, y, z)] = blk
+                elif is_l1_water and 0 <= pid1 < len(conv_palette) and conv_palette[pid1] is not None:
+                    wblk = dict(conv_palette[pid1])  # type: ignore[arg-type]
+                    wblk["pos"] = [x, y, z]
+                    block_map[(x, y, z)] = wblk
+
+    # Parse `block_position_data` (Bedrock containers & signs)
+    inventories: List[Dict[str, Any]] = []
+    bpd = pal_default.get("block_position_data") if isinstance(pal_default.get("block_position_data"), dict) else {}
+    for k_idx, entry in bpd.items():
+        if not isinstance(entry, dict):
+            continue
+        be_data = entry.get("block_entity_data") if isinstance(entry.get("block_entity_data"), dict) else entry
+        if not isinstance(be_data, dict):
+            continue
+        try:
+            fi = int(k_idx)
+            bx = fi // (sy * sz)
+            rem = fi % (sy * sz)
+            by = rem // sz
+            bz = rem % sz
+        except (TypeError, ValueError):
+            bx, by, bz = int(be_data.get("x", 0)), int(be_data.get("y", 0)), int(be_data.get("z", 0))
+        blk = block_map.get((bx, by, bz))
+        if blk is not None:
+            norm_be = _normalize_bedrock_be_for_extract(be_data, blk)
+            inv = _extract_inventory_from_nbt(norm_be, blk)
+            if inv is not None:
+                inventories.append({"pos": [bx, by, bz], **inv})
+
+    # Parse `structure.entities`
+    def _in_struct_bounds(px: float, py: float, pz: float) -> bool:
+        return (-1.0 <= px <= float(sx) + 1.0) and (-1.0 <= py <= float(sy) + 1.0) and (-1.0 <= pz <= float(sz) + 1.0)
+
+    entities: List[Dict[str, Any]] = []
+    for raw_ent in structure.get("entities", []) or []:
+        if not isinstance(raw_ent, dict):
+            continue
+        ent_off = (0.0, 0.0, 0.0)
+        ep = raw_ent.get("Pos")
+        if has_world_origin and isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            epx, epy, epz = float(ep[0]), float(ep[1]), float(ep[2])
+            if not _in_struct_bounds(epx, epy, epz) and _in_struct_bounds(epx - wox, epy - woy, epz - woz):
+                ent_off = (-wox, -woy, -woz)
+        parsed_ent = _parse_entity_nbt(raw_ent, origin_offset=ent_off)
+        if parsed_ent is not None:
+            entities.append(parsed_ent)
+
+    blocks = [blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))]
+    inputs, outputs = _auto_detect_ports(blocks)
+    out: Dict[str, Any] = {
+        "name": p.stem,
+        "blocks": blocks,
+        "inputs": inputs,
+        "outputs": outputs,
+    }
+    if inventories:
+        out["inventories"] = inventories
+    if waterlogged_set:
+        out["waterlogged"] = sorted([x, y, z] for (x, y, z) in waterlogged_set)
+    if entities:
+        out["entities"] = entities
+    return out
+
+
+def _read_nbt_auto_endian(raw: bytes, prefer_little: bool = False) -> Tuple[str, Dict[str, Any], bool]:
+    """Read binary NBT automatically handling big-endian Java and little-endian Bedrock `.mcstructure`."""
+    order = (True, False) if prefer_little else (False, True)
+    last_err: Optional[Exception] = None
+    for is_le in order:
+        try:
+            rname, root = read_nbt_bytes(raw, little_endian=is_le)
+            return rname, root, is_le
+        except Exception as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
+
+
 def inspect_schematic(path: str | Path) -> Dict[str, Any]:
-    """Fast header/bounds/palette/TileEntity/Entity summary for `.litematic`, `.schem`, `.nbt`, or `.json` without dumping raw blocks."""
+    """Fast header/bounds/palette/TileEntity/Entity summary for `.litematic`, `.schem`, `.schematic`, `.mcstructure`, `.nbt`, or `.json`."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Schematic file not found: {p}")
@@ -2445,23 +4039,80 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             },
         }
 
-    # Binary NBT formats (.litematic, .schem, .nbt)
-    _, root = read_nbt_bytes(raw)
+    # Binary NBT formats (.mcstructure little-endian OR .litematic/.schem/.schematic/.nbt big-endian)
+    _, root, _is_le = _read_nbt_auto_endian(raw, prefer_little=(ext == ".mcstructure"))
+
+    # 0. Bedrock Structure (.mcstructure)
+    if "structure" in root and isinstance(root["structure"], dict):
+        sz_raw = root.get("size") or [0, 0, 0]
+        sx, sy, sz = (int(sz_raw[0]), int(sz_raw[1]), int(sz_raw[2])) if len(sz_raw) >= 3 else (0, 0, 0)
+        st_obj = root["structure"]
+        b_indices = st_obj.get("block_indices") or []
+        l0 = b_indices[0] if len(b_indices) >= 1 and isinstance(b_indices[0], list) else []
+        l1 = b_indices[1] if len(b_indices) >= 2 and isinstance(b_indices[1], list) else []
+        pal_def = (st_obj.get("palette") or {}).get("default") if isinstance(st_obj.get("palette"), dict) else {}
+        pal_def = pal_def if isinstance(pal_def, dict) else {}
+        b_pal = pal_def.get("block_palette") or []
+        pal_names = [str(pe.get("name", "minecraft:air")) for pe in b_pal if isinstance(pe, dict)]
+        air_pids = {i for i, nm in enumerate(pal_names) if _strip_ns(nm).lower() in ("air", "structure_void")}
+        water_pids = {i for i, nm in enumerate(pal_names) if _strip_ns(nm).lower() in ("water", "flowing_water")}
+        non_air = sum(1 for pid in l0 if int(pid) >= 0 and int(pid) not in air_pids)
+        wl_cnt = sum(
+            1
+            for i_l, pid1 in enumerate(l1)
+            if int(pid1) in water_pids and i_l < len(l0) and int(l0[i_l]) >= 0 and int(l0[i_l]) not in air_pids
+        )
+        pal_clean = sorted({nm for nm in pal_names if _strip_ns(nm).lower() not in ("air", "structure_void")})
+        bpd = pal_def.get("block_position_data") if isinstance(pal_def.get("block_position_data"), dict) else {}
+        te_counts: Dict[str, int] = {}
+        for entry in bpd.values():
+            if isinstance(entry, dict):
+                bed = entry.get("block_entity_data") if isinstance(entry.get("block_entity_data"), dict) else entry
+                tid = str(bed.get("id") or "unknown")
+                te_counts[tid] = te_counts.get(tid, 0) + 1
+        raw_ents = st_obj.get("entities") or []
+        ent_counts = {}
+        for e in raw_ents:
+            if isinstance(e, dict):
+                eid = str(e.get("identifier") or e.get("id") or "unknown")
+                ent_counts[eid] = ent_counts.get(eid, 0) + 1
+        return {
+            "path": str(p.resolve()),
+            "file_bytes": file_bytes,
+            "format": "mcstructure",
+            "format_version": int(root.get("format_version", 1)),
+            "name": p.stem,
+            "size": [sx, sy, sz],
+            "bounds": {"min": [0, 0, 0], "max": [max(0, sx - 1), max(0, sy - 1), max(0, sz - 1)]},
+            "volume": sx * sy * sz,
+            "block_count": non_air,
+            "waterlogged_count": wl_cnt,
+            "palette_size": len(pal_clean),
+            "palette": pal_clean[:64],
+            "tile_entity_count": len(bpd),
+            "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "entity_count": len(raw_ents),
+            "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        }
 
     # 1. Litematica (.litematic)
     if "Regions" in root and isinstance(root["Regions"], dict):
         meta = root.get("Metadata") if isinstance(root.get("Metadata"), dict) else {}
         enc = meta.get("EnclosingSize") if isinstance(meta.get("EnclosingSize"), dict) else {}
-        sx, sy, sz = int(enc.get("x", 0)), int(enc.get("y", 0)), int(enc.get("z", 0))
+        sx, sy, sz = abs(int(enc.get("x", 0))), abs(int(enc.get("y", 0))), abs(int(enc.get("z", 0)))
         palette_names: set = set()
-        te_counts: Dict[str, int] = {}
+        te_counts = {}
         ent_counts = {}
         te_total = 0
         ent_total = 0
+        pending_block_ticks_total = 0
+        pending_fluid_ticks_total = 0
         region_summaries: List[Dict[str, Any]] = []
+        region_names: List[str] = []
         for rname, reg in root["Regions"].items():
             if not isinstance(reg, dict):
                 continue
+            region_names.append(str(rname))
             rsize = reg.get("Size") if isinstance(reg.get("Size"), dict) else {}
             rsx, rsy, rsz = abs(int(rsize.get("x", 0))), abs(int(rsize.get("y", 0))), abs(int(rsize.get("z", 0)))
             rpal = reg.get("BlockStatePalette") or []
@@ -2482,6 +4133,10 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
                     ent_total += 1
                     eid = str(ent.get("id") or ent.get("Id") or "unknown")
                     ent_counts[eid] = ent_counts.get(eid, 0) + 1
+            pbt = len(reg.get("PendingBlockTicks") or [])
+            pft = len(reg.get("PendingFluidTicks") or [])
+            pending_block_ticks_total += pbt
+            pending_fluid_ticks_total += pft
             region_summaries.append(
                 {
                     "name": str(rname),
@@ -2489,6 +4144,8 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
                     "palette_size": len(rpal),
                     "tile_entities": len(rtes),
                     "entities": len(rents),
+                    "pending_block_ticks": pbt,
+                    "pending_fluid_ticks": pft,
                 }
             )
             if sx == 0 and sy == 0 and sz == 0:
@@ -2506,7 +4163,10 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "volume": int(meta.get("TotalVolume", sx * sy * sz)),
             "block_count": int(meta.get("TotalBlocks", 0)),
             "region_count": len(region_summaries),
+            "region_names": region_names,
             "regions": region_summaries,
+            "pending_block_ticks": pending_block_ticks_total,
+            "pending_fluid_ticks": pending_fluid_ticks_total,
             "palette_size": len(palette_names),
             "palette": sorted(palette_names)[:64],
             "tile_entity_count": te_total,
@@ -2515,15 +4175,76 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         }
 
-    # 2. Vanilla Structure (.nbt)
+    # 2. Legacy MCEdit Schematic (.schematic)
+    if _is_legacy_schematic_root(root):
+        width = int(root.get("Width", 0))
+        height = int(root.get("Height", 0))
+        length = int(root.get("Length", 0))
+        raw_blocks = bytes(root.get("Blocks") or b"")
+        raw_data = bytes(root.get("Data") or b"")
+        raw_add = bytes(root["AddBlocks"]) if isinstance(root.get("AddBlocks"), (bytes, bytearray)) else None
+        total_vol = width * height * length
+        pal_set: set = set()
+        non_air = 0
+        for idx_b in range(min(total_vol, len(raw_blocks))):
+            bid = raw_blocks[idx_b]
+            if raw_add is not None and (idx_b >> 1) < len(raw_add):
+                b_add = raw_add[idx_b >> 1]
+                nibble = (b_add & 0x0F) if (idx_b & 1) == 0 else ((b_add >> 4) & 0x0F)
+                bid |= nibble << 8
+            if bid != 0:
+                non_air += 1
+                dat = raw_data[idx_b] if idx_b < len(raw_data) else 0
+                conv = _legacy_id_to_block(bid, dat)
+                if conv is not None:
+                    pal_set.add(str(conv.get("_mc_id") or conv.get("kind") or conv.get("type")))
+        raw_tes = root.get("TileEntities") or []
+        te_counts = {}
+        for te in raw_tes:
+            if isinstance(te, dict):
+                tid = str(te.get("id") or "unknown")
+                te_counts[tid] = te_counts.get(tid, 0) + 1
+        raw_ents = root.get("Entities") or []
+        ent_counts = {}
+        for e in raw_ents:
+            if isinstance(e, dict):
+                eid = str(e.get("id") or "unknown")
+                ent_counts[eid] = ent_counts.get(eid, 0) + 1
+        out_leg: Dict[str, Any] = {
+            "path": str(p.resolve()),
+            "file_bytes": file_bytes,
+            "format": "legacy_schematic",
+            "name": p.stem,
+            "materials": str(root.get("Materials") or "Alpha"),
+            "has_add_blocks": raw_add is not None,
+            "size": [width, height, length],
+            "bounds": {"min": [0, 0, 0], "max": [max(0, width - 1), max(0, height - 1), max(0, length - 1)]},
+            "volume": total_vol,
+            "block_count": non_air,
+            "palette_size": len(pal_set),
+            "palette": sorted(pal_set)[:64],
+            "tile_entity_count": len(raw_tes),
+            "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "entity_count": len(raw_ents),
+            "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        }
+        if any(k in root for k in ("WEOffsetX", "WEOffsetY", "WEOffsetZ")):
+            out_leg["we_offset"] = [
+                int(root.get("WEOffsetX", 0)),
+                int(root.get("WEOffsetY", 0)),
+                int(root.get("WEOffsetZ", 0)),
+            ]
+        return out_leg
+
+    # 3. Vanilla Structure (.nbt)
     if "palette" in root and "blocks" in root:
         sz_raw = root.get("size") or [0, 0, 0]
         sx, sy, sz = (int(sz_raw[0]), int(sz_raw[1]), int(sz_raw[2])) if len(sz_raw) >= 3 else (0, 0, 0)
         pal_raw = root.get("palette") or []
-        pal_names: List[str] = []
+        pal_names_n: List[str] = []
         for pe in pal_raw:
             if isinstance(pe, dict) and pe.get("Name"):
-                pal_names.append(str(pe["Name"]))
+                pal_names_n.append(str(pe["Name"]))
         raw_blocks = root.get("blocks") or []
         pal_counts: Dict[str, int] = {}
         te_counts = {}
@@ -2532,8 +4253,8 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             if not isinstance(b, dict):
                 continue
             st = int(b.get("state", 0))
-            if 0 <= st < len(pal_names):
-                bn = pal_names[st]
+            if 0 <= st < len(pal_names_n):
+                bn = pal_names_n[st]
                 if _strip_ns(bn) not in ("air", "cave_air", "void_air"):
                     pal_counts[bn] = pal_counts.get(bn, 0) + 1
             if isinstance(b.get("nbt"), dict):
@@ -2565,7 +4286,7 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             "entities": dict(sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         }
 
-    # 3. Sponge Schematic v2 / v3 (.schem)
+    # 4. Sponge Schematic v2 / v3 (.schem)
     sroot = root["Schematic"] if ("Schematic" in root and isinstance(root["Schematic"], dict)) else root
     sver = int(sroot.get("Version", 3 if "Blocks" in sroot else 2))
     width = int(sroot.get("Width", 0))
@@ -2635,24 +4356,33 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
 
 
 def load_any_schematic(path: str | Path) -> Dict[str, Any]:
-    """Auto-detect and load `.litematic`, `.schem`, `.nbt`, or `.json` circuit files."""
+    """Auto-detect and load `.litematic`, `.schem`, `.schematic` (legacy 1.12), `.mcstructure` (Bedrock), `.nbt`, or `.json` circuit files."""
     p = Path(path)
     ext = p.suffix.lower()
     if ext == ".litematic":
         return load_litematic(p)
+    if ext == ".mcstructure":
+        return load_mcstructure(p)
     if ext in (".schem", ".schematic"):
+        _, root = read_nbt_bytes(p.read_bytes())
+        if _is_legacy_schematic_root(root):
+            return _parse_legacy_schematic_root(root, name=p.stem)
         return load_schem(p)
     if ext == ".nbt":
         return load_structure_nbt(p)
     if ext == ".json":
         return json.loads(p.read_text(encoding="utf-8"))
-    # Fallback sniff: JSON vs NBT
+    # Fallback sniff: JSON vs big-endian NBT vs little-endian Bedrock NBT
     raw = p.read_bytes()
     if raw.lstrip().startswith(b"{"):
         return json.loads(raw.decode("utf-8"))
-    _, root = read_nbt_bytes(raw)
+    _, root, _is_le = _read_nbt_auto_endian(raw, prefer_little=False)
+    if "structure" in root and isinstance(root["structure"], dict):
+        return load_mcstructure(p)
     if "Regions" in root:
         return load_litematic(p)
+    if _is_legacy_schematic_root(root):
+        return _parse_legacy_schematic_root(root, name=p.stem)
     if "palette" in root and "blocks" in root:
         return load_structure_nbt(p)
     return load_schem(p)

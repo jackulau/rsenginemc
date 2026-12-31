@@ -897,6 +897,82 @@ def _block_height_factor(b: Dict[str, Any]) -> float:
     return 1.0
 
 
+_HEATMAP_SS_HEX: Tuple[str, ...] = (
+    "#1e3a5f",  # SS 0 (cold inactive)
+    "#1d4ed8",  # SS 1
+    "#2563eb",  # SS 2
+    "#0284c7",  # SS 3
+    "#06b6d4",  # SS 4
+    "#14b8a6",  # SS 5
+    "#10b981",  # SS 6
+    "#22c55e",  # SS 7
+    "#84cc16",  # SS 8
+    "#eab308",  # SS 9
+    "#facc15",  # SS 10
+    "#f59e0b",  # SS 11
+    "#f97316",  # SS 12
+    "#ea580c",  # SS 13
+    "#ef4444",  # SS 14
+    "#ff2a2a",  # SS 15 (hot max)
+)
+
+_HEATMAP_STRUCTURAL_FACES: Tuple[str, str, str] = (
+    "rgba(71,85,105,0.24)",
+    "rgba(51,65,85,0.19)",
+    "rgba(30,41,59,0.16)",
+)
+
+
+def _block_heatmap_signal(blk: Dict[str, Any]) -> Optional[int]:
+    """Return SS 0..15 for redstone components, or None for structural blocks in power_heatmap mode."""
+    t = str(blk.get("type") or "").lower()
+    if t == "redstone_block":
+        return 15
+    if t == "dust":
+        return max(0, min(15, int(blk.get("power") or 0)))
+    if t == "torch":
+        return 15 if blk.get("lit", True) else 0
+    if t == "repeater":
+        return 15 if blk.get("powered") else 0
+    if t == "comparator":
+        return max(0, min(15, int(blk.get("output") or 0)))
+    if t == "observer":
+        return 15 if blk.get("powered") else 0
+    if t in ("lamp", "copper_bulb"):
+        return 15 if (blk.get("lit") or blk.get("powered")) else 0
+    if t in ("lever", "button") or t.endswith("_button"):
+        return 15 if blk.get("powered") else 0
+    if t in ("target", "sculk_sensor", "calibrated_sculk_sensor", "daylight_detector", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate"):
+        return max(0, min(15, int(blk.get("power") or 0)))
+    if t in ("oak_pressure_plate", "stone_pressure_plate") or t.endswith("_pressure_plate"):
+        p = int(blk.get("power") or 0)
+        return max(0, min(15, p)) if p > 0 else (15 if blk.get("powered") else 0)
+    if t in ("piston", "sticky_piston", "piston_head", "moving_piston", "b36"):
+        return 15 if (blk.get("extended") or t in ("piston_head", "moving_piston", "b36")) else 0
+    if t == "rail" or t.endswith("_rail"):
+        return 15 if blk.get("powered") else 0
+    if t in ("note_block", "tripwire", "lightning_rod"):
+        return 15 if (blk.get("powered") or blk.get("triggered")) else 0
+    if t in ("trapdoor", "iron_door", "oak_door", "oak_fence_gate") or t.endswith(("_trapdoor", "_door", "_fence_gate")):
+        return 15 if blk.get("open") else 0
+    if t in ("hopper", "dropper", "dispenser"):
+        if blk.get("triggered") or blk.get("locked"):
+            return 15
+        return max(0, min(15, int(blk.get("signal") or 0)))
+    if t == "container":
+        return max(0, min(15, int(blk.get("signal") or 0)))
+    return None
+
+
+def _svg_heatmap_block_colors(blk: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Color structural blocks as muted low-opacity slate and active redstone blocks along SS 0..15 cold-to-hot gradient."""
+    ss = _block_heatmap_signal(blk)
+    if ss is None:
+        return _HEATMAP_STRUCTURAL_FACES
+    hx = _HEATMAP_SS_HEX[max(0, min(15, ss))]
+    return (_shade_hex(hx, 1.08), _shade_hex(hx, 0.84), _shade_hex(hx, 0.66))
+
+
 def _is_block_actively_powered(blk: Dict[str, Any]) -> bool:
     """Return True if a block dict represents an actively powered/emitting redstone state."""
     t = str(blk.get("type") or "")
@@ -1042,6 +1118,7 @@ def render_isometric_svg(
     projection: str = "iso",
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
+    power_heatmap: bool = False,
     id_prefix: str = "",
 ) -> str:
     """Render a compact, zero-dependency 2.5D isometric or orthographic ('top'|'front'|'side') vector SVG."""
@@ -1265,7 +1342,7 @@ def render_isometric_svg(
         if is_b36:
             has_b36 = True
 
-        top_c, left_c, right_c = _svg_block_colors(b)
+        top_c, left_c, right_c = _svg_heatmap_block_colors(b) if power_heatmap else _svg_block_colors(b)
         gid = _glyph_for(it["hf"], top_c, left_c, right_c, is_b36=is_b36)
         if proj == "iso":
             sx = cx + (it["rx"] - it["rz"]) * tile_w
@@ -1524,18 +1601,30 @@ def render_isometric_svg(
         meta_text += f" | Y>={int(layer_min_y)}"
     elif layer_max_y is not None:
         meta_text += f" | Y<={int(layer_max_y)}"
+    if power_heatmap:
+        meta_text += " | HEATMAP"
 
     # Compact footer legend
     leg_items: List[str] = []
     lx_cur = 12.0
     ly_base = h - 8.0
-    legend_swatches: List[Tuple[str, str]] = [
-        ("#ef4444", "Dust/Torch"),
-        ("#fb923c", "Repeater"),
-        ("#38bdf8", "Comparator"),
-        ("#86efac", "Piston"),
-        ("#facc15", "Lamp"),
-    ]
+    if power_heatmap:
+        legend_swatches: List[Tuple[str, str]] = [
+            (_HEATMAP_SS_HEX[0], "SS0"),
+            (_HEATMAP_SS_HEX[4], "SS4"),
+            (_HEATMAP_SS_HEX[8], "SS8"),
+            (_HEATMAP_SS_HEX[12], "SS12"),
+            (_HEATMAP_SS_HEX[15], "SS15"),
+            ("#475569", "Struct"),
+        ]
+    else:
+        legend_swatches = [
+            ("#ef4444", "Dust/Torch"),
+            ("#fb923c", "Repeater"),
+            ("#38bdf8", "Comparator"),
+            ("#86efac", "Piston"),
+            ("#facc15", "Lamp"),
+        ]
     if has_b36:
         legend_swatches.append(("#c084fc", "B36"))
     if qc_live_elems:
@@ -1904,6 +1993,7 @@ def render_contact_sheet_svg(
     layer_max_y: Optional[int] = None,
     light_overlay: Optional[Any] = None,
     spawn_cells: Optional[List[Dict[str, Any]]] = None,
+    power_heatmap: bool = False,
     width: int = 960,
     height: int = 640,
     show_labels: bool = True,
@@ -1964,6 +2054,7 @@ def render_contact_sheet_svg(
             projection=proj_name,
             light_overlay=light_overlay,
             spawn_cells=spawn_cells,
+            power_heatmap=power_heatmap,
             id_prefix=f"p{idx}_",
         )
         inner = panel_svg.replace(
@@ -1972,6 +2063,174 @@ def render_contact_sheet_svg(
             1,
         )
         parts.append(inner)
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+_SIX_VIEW_SPECS: Tuple[Tuple[str, int, str], ...] = (
+    ("top", 0, "Top (+Y)"),
+    ("front", 0, "Front (South)"),
+    ("side", 0, "Right (East)"),
+    ("side", 2, "Left (West)"),
+    ("iso", 0, "Iso 0° (NE)"),
+    ("iso", 2, "Iso 180° (SW)"),
+)
+
+
+def render_six_view_svg(
+    circuit: Dict[str, Any],
+    *,
+    blocks: Optional[List[Dict[str, Any]]] = None,
+    entities: Optional[List[Dict[str, Any]]] = None,
+    subticks: Optional[List[Dict[str, Any]]] = None,
+    qc_links: bool = True,
+    layer_min_y: Optional[int] = None,
+    layer_max_y: Optional[int] = None,
+    light_overlay: Optional[Any] = None,
+    spawn_cells: Optional[List[Dict[str, Any]]] = None,
+    power_heatmap: bool = False,
+    width: int = 1200,
+    height: int = 760,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+    gt: Optional[int] = None,
+) -> str:
+    """Compose a crisp 3x2 orthographic + isometric 6-view verification sheet SVG.
+
+    Panels: Top (+Y), Front (South), Right (East), Left (West), Iso 0° (NE), Iso 180° (SW).
+    Includes shared title bar, bounding dimensions, block/entity counts, port legend,
+    and optional `light_overlay`, `qc_links`, `subticks`, and `power_heatmap` overlays.
+    """
+    c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    all_blocks = list(blocks if blocks is not None else (c_dict.get("blocks") or []))
+    all_entities = list(entities if entities is not None else (c_dict.get("entities") or []))
+    version = str(c_dict.get("version") or "java_1_21_4")
+    base_name = str(title or c_dict.get("name") or "Circuit")
+
+    if all_blocks:
+        xs = [int(b["pos"][0]) for b in all_blocks if b.get("pos")]
+        ys = [int(b["pos"][1]) for b in all_blocks if b.get("pos")]
+        zs = [int(b["pos"][2]) for b in all_blocks if b.get("pos")]
+        span_x = (max(xs) - min(xs) + 1) if xs else 0
+        span_y = (max(ys) - min(ys) + 1) if ys else 0
+        span_z = (max(zs) - min(zs) + 1) if zs else 0
+    else:
+        span_x = span_y = span_z = 0
+    vol = span_x * span_y * span_z
+
+    cols, rows = 3, 2
+    w = max(660, int(width))
+    h = max(420, int(height))
+    top_bar = 44
+    bottom_bar = 28
+    gap = 6
+    cell_w = max(210, (w - gap * (cols + 1)) // cols)
+    cell_h = max(170, (h - top_bar - bottom_bar - gap * (rows + 1)) // rows)
+    total_w = cols * cell_w + gap * (cols + 1)
+    total_h = top_bar + bottom_bar + rows * cell_h + gap * (rows + 1)
+
+    gt_str = f"GT {int(gt)}" if gt is not None else "Static"
+    meta_parts = [
+        f"Bounds: {span_x}x{span_y}x{span_z} (vol={vol})",
+        f"Blocks: {len(all_blocks)}",
+        f"Entities: {len(all_entities)}",
+        version,
+        gt_str,
+    ]
+    if power_heatmap:
+        meta_parts.append("POWER HEATMAP")
+    if light_overlay:
+        meta_parts.append("LIGHT OVERLAY")
+    if subticks:
+        meta_parts.append(f"SUBTICKS ({len(subticks)})")
+    meta_line = " | ".join(meta_parts)
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} {total_h}" width="{total_w}" height="{total_h}">',
+        f'<rect width="{total_w}" height="{total_h}" rx="10" fill="#070b14"/>',
+        f'<rect x="6" y="4" width="{total_w - 12}" height="{top_bar - 8}" rx="7" fill="#131a29" stroke="#1e293b"/>',
+        f'<text x="16" y="20" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="13.5" font-weight="700">'
+        f'{html.escape(base_name)} — 6-View Verification Sheet</text>',
+        f'<text x="16" y="34" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">'
+        f'{html.escape(meta_line)}</text>',
+    ]
+
+    for idx, (proj_name, rot_val, label) in enumerate(_SIX_VIEW_SPECS):
+        r_idx = idx // cols
+        c_idx = idx % cols
+        vx = gap + c_idx * (cell_w + gap)
+        vy = top_bar + gap + r_idx * (cell_h + gap)
+        panel_svg = render_isometric_svg(
+            c_dict,
+            blocks=blocks,
+            entities=entities,
+            subticks=subticks,
+            qc_links=qc_links,
+            rotation=rot_val,
+            layer_min_y=layer_min_y,
+            layer_max_y=layer_max_y,
+            width=cell_w,
+            height=cell_h,
+            show_labels=show_labels,
+            title=label,
+            gt=gt,
+            projection=proj_name,
+            light_overlay=light_overlay,
+            spawn_cells=spawn_cells,
+            power_heatmap=power_heatmap,
+            id_prefix=f"sv{idx}_",
+        )
+        inner = panel_svg.replace(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
+            f'<svg x="{vx}" y="{vy}" viewBox="0 0 {cell_w} {cell_h}" width="{cell_w}" height="{cell_h}">',
+            1,
+        )
+        parts.append(inner)
+
+    # Shared bottom port & heatmap legend bar
+    bar_y = total_h - bottom_bar + 4
+    parts.append(
+        f'<rect x="6" y="{bar_y}" width="{total_w - 12}" height="{bottom_bar - 8}" rx="5" fill="#101726" stroke="#1e293b"/>'
+    )
+    lx = 16.0
+    ly = float(bar_y + 13)
+    in_ports = [p for p in (c_dict.get("inputs") or []) if isinstance(p, dict)]
+    out_ports = [p for p in (c_dict.get("outputs") or []) if isinstance(p, dict)]
+    legend_elems: List[str] = []
+    if in_ports:
+        in_str = ", ".join(f"{p.get('name', '?')}@{p.get('pos', [])}" for p in in_ports[:6])
+        lbl = f"IN: {in_str}"
+        legend_elems.append(
+            f'<rect x="{_fmt_num(lx)}" y="{_fmt_num(ly - 8)}" width="8" height="8" rx="2" fill="#059669"/>'
+            f'<text x="{_fmt_num(lx + 12)}" y="{_fmt_num(ly)}" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">{html.escape(lbl)}</text>'
+        )
+        lx += 22.0 + len(lbl) * 5.8
+    if out_ports and lx < total_w - 160:
+        out_str = ", ".join(f"{p.get('name', '?')}@{p.get('pos', [])}" for p in out_ports[:6])
+        lbl = f"OUT: {out_str}"
+        legend_elems.append(
+            f'<rect x="{_fmt_num(lx)}" y="{_fmt_num(ly - 8)}" width="8" height="8" rx="2" fill="#d97706"/>'
+            f'<text x="{_fmt_num(lx + 12)}" y="{_fmt_num(ly)}" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">{html.escape(lbl)}</text>'
+        )
+        lx += 22.0 + len(lbl) * 5.8
+    if not in_ports and not out_ports:
+        legend_elems.append(
+            f'<text x="{_fmt_num(lx)}" y="{_fmt_num(ly)}" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5">Ports: none</text>'
+        )
+        lx += 90.0
+    if power_heatmap and lx < total_w - 180:
+        hx_start = float(total_w - 178)
+        legend_elems.append(
+            f'<text x="{_fmt_num(hx_start - 36)}" y="{_fmt_num(ly)}" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9">SS 0</text>'
+        )
+        for ss_i, hx_col in enumerate(_HEATMAP_SS_HEX):
+            legend_elems.append(
+                f'<rect x="{_fmt_num(hx_start + ss_i * 8.5)}" y="{_fmt_num(ly - 8)}" width="8" height="8" fill="{hx_col}"/>'
+            )
+        legend_elems.append(
+            f'<text x="{_fmt_num(hx_start + 16 * 8.5 + 4)}" y="{_fmt_num(ly)}" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9">15</text>'
+        )
+    parts.append('<g class="six-view-legend">' + "".join(legend_elems) + "</g>")
     parts.append("</svg>")
     return "\n".join(parts)
 

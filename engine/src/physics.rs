@@ -1060,13 +1060,14 @@ pub fn execute_explosion_wl(
         let impact = (1.0 - dist / radius) * exposure;
         let blast_dmg = (((impact * impact + impact) / 2.0) * 7.0 * radius + 1.0) as f32;
 
-        // Destroy fragile entities (Items, XP Orbs, Armor Stands, Item Frames) caught in blast!
+        // Destroy fragile entities (Items, XP Orbs, Armor Stands, Item Frames, End Crystals) caught in blast!
         if matches!(
             ent.kind,
             EntityKind::Item { .. }
                 | EntityKind::XpOrb { .. }
                 | EntityKind::ArmorStand
                 | EntityKind::ItemFrame { .. }
+                | EntityKind::EndCrystal { .. }
         ) {
             ent.alive = false;
             entities_pushed += 1;
@@ -1231,7 +1232,7 @@ fn stuck_projectile_still_supported(blocks: &BTreeMap<Pos, Block>, pos: [f64; 3]
     false
 }
 
-/// Presence flags passed by `Simulator` so `tick_entities_full_fast` skips O(N) dirt/fluid/cactus checks when absent!
+/// Presence flags passed by `Simulator` so `tick_entities_full_fast` skips O(N) dirt/fluid/cactus/catalyst/dripleaf checks when absent!
 #[derive(Debug, Clone, Copy)]
 pub struct WorldFastFlags {
     pub has_fluids: bool,
@@ -1239,6 +1240,8 @@ pub struct WorldFastFlags {
     pub has_cactus: bool,
     pub has_nether_portal: bool,
     pub has_hoppers: bool,
+    pub has_sculk_catalyst: bool,
+    pub has_big_dripleaf: bool,
 }
 
 impl Default for WorldFastFlags {
@@ -1249,8 +1252,19 @@ impl Default for WorldFastFlags {
             has_cactus: true,
             has_nether_portal: true,
             has_hoppers: true,
+            has_sculk_catalyst: true,
+            has_big_dripleaf: true,
         }
     }
+}
+
+/// Side-channel Wave 11 physics events consumed by `Simulator` (zero allocations when unused!).
+#[derive(Debug, Default)]
+pub struct PhysicsStepExtra {
+    pub dripleaf_stepped: Vec<Pos>,
+    pub dripleaf_proj_hit: Vec<Pos>,
+    /// `(catalyst_pos, death_block_pos, xp_value)` for intercepted mob deaths!
+    pub catalyst_kills: Vec<(Pos, Pos, u16)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1323,6 +1337,7 @@ pub fn tick_entities_full_fast(
         &empty_wl,
         None,
         &mut meta_flags,
+        None,
     )
 }
 
@@ -1345,13 +1360,14 @@ pub fn tick_entities_full_cached(
     waterlogged: &BTreeSet<Pos>,
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
     meta_flags: &mut u8,
+    mut extra: Option<&mut PhysicsStepExtra>,
 ) -> (Vec<Pos>, Vec<ExplosionRecord>, Vec<(Pos, u8)>) {
     let fg_opt = caches.and_then(|c| c.fast_grid);
     let rules = version.rules();
     let mut changed = Vec::new();
     let mut explosions = Vec::new();
     let mut vibrations = Vec::new();
-    let mut explode_centers: Vec<[f64; 3]> = Vec::new();
+    let mut explode_events: Vec<([f64; 3], f32)> = Vec::new();
     let mut wind_bursts: Vec<[f64; 3]> = Vec::new();
     let mut newly_spawned: Vec<Entity> = Vec::new();
 
@@ -1437,6 +1453,7 @@ pub fn tick_entities_full_cached(
         ItemFrame,
         ArmorStand,
         XpOrb,
+        EndCrystal,
     }
 
     let orig_len = entities.len();
@@ -1482,6 +1499,7 @@ pub fn tick_entities_full_cached(
             EntityKind::ItemFrame { .. } => EntityDispatch::ItemFrame,
             EntityKind::ArmorStand => EntityDispatch::ArmorStand,
             EntityKind::XpOrb { .. } => EntityDispatch::XpOrb,
+            EntityKind::EndCrystal { .. } => EntityDispatch::EndCrystal,
         };
 
         match dispatch {
@@ -1624,7 +1642,7 @@ pub fn tick_entities_full_cached(
                 if next_fuse == 0 {
                     entities[i].alive = false;
                     let c = [entities[i].pos[0], entities[i].pos[1] + 0.0625, entities[i].pos[2]];
-                    explode_centers.push(c);
+                    explode_events.push((c, 4.0));
                 } else {
                     entities[i].kind = EntityKind::PrimedTnt { fuse: next_fuse };
                 }
@@ -1943,6 +1961,13 @@ pub fn tick_entities_full_cached(
                                 && sy >= epos[1]
                                 && sy <= epos[1] + h
                             {
+                                if matches!(entities[j].kind, EntityKind::EndCrystal { .. }) {
+                                    entities[j].alive = false;
+                                    entities[i].alive = false;
+                                    explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0));
+                                    hit_mob = true;
+                                    break 'asweep;
+                                }
                                 if let EntityKind::Mob { mob_type, health, hurt_cooldown, .. } = &mut entities[j].kind {
                                     if *mob_type == MobKind::Enderman {
                                         let cand = Pos::new(
@@ -2021,6 +2046,14 @@ pub fn tick_entities_full_cached(
                     if let Some(Block::Target { power }) = blocks.get_mut(&target_bp) {
                         *power = target_bullseye_power([hx, hy, hz], target_bp);
                         changed.push(target_bp);
+                    }
+                    if fast_flags.has_big_dripleaf
+                        && rules.has_big_dripleaf
+                        && matches!(get_block(blocks, target_bp), Block::Custom { id, .. } if id == "big_dripleaf")
+                    {
+                        if let Some(ex) = extra.as_deref_mut() {
+                            ex.dripleaf_proj_hit.push(target_bp);
+                        }
                     }
                     vibrations.push((target_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
                 } else {
@@ -2117,6 +2150,13 @@ pub fn tick_entities_full_cached(
                             && sy >= epos[1]
                             && sy <= epos[1] + h
                         {
+                            if matches!(entities[j].kind, EntityKind::EndCrystal { .. }) {
+                                entities[j].alive = false;
+                                entities[i].alive = false;
+                                explode_events.push(([epos[0], epos[1] + 0.5, epos[2]], 6.0));
+                                hit_mob = true;
+                                break 'sweep;
+                            }
                             let is_mob = matches!(entities[j].kind, EntityKind::Mob { .. });
                             if !is_mob {
                                 continue;
@@ -2254,6 +2294,14 @@ pub fn tick_entities_full_cached(
                         *power = target_bullseye_power([hx, hy, hz], hit_bp);
                         changed.push(hit_bp);
                     }
+                    if fast_flags.has_big_dripleaf
+                        && rules.has_big_dripleaf
+                        && matches!(get_block(blocks, hit_bp), Block::Custom { id, .. } if id == "big_dripleaf")
+                    {
+                        if let Some(ex) = extra.as_deref_mut() {
+                            ex.dripleaf_proj_hit.push(hit_bp);
+                        }
+                    }
                     match pkind {
                         ProjectileKind::Trident => {
                             vibrations.push((hit_bp, if hit_bell { VIB_BLOCK_CHANGE } else { VIB_PROJECTILE_LAND }));
@@ -2388,7 +2436,7 @@ pub fn tick_entities_full_cached(
                     let nf = f.saturating_sub(1);
                     if nf == 0 {
                         entities[i].alive = false;
-                        explode_centers.push([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]]);
+                        explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0));
                         continue;
                     } else {
                         fuse = Some(nf);
@@ -2432,6 +2480,20 @@ pub fn tick_entities_full_cached(
                     } = cur.kind
                     {
                         if above_has_container {
+                            // Bedrock Hopper Minecart pulls 1 item / 2 GT (10 items/s); Java pulls 1 item / 1 GT (20 items/s)!
+                            let can_pull_now = if rules.hopper_minecart_cooldown > 0 {
+                                let meta = entity_meta.entry(cart_id).or_default();
+                                if meta.cart_suction_cooldown > 0 {
+                                    meta.cart_suction_cooldown -= 1;
+                                    false
+                                } else {
+                                    meta.cart_suction_cooldown = rules.hopper_minecart_cooldown;
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if can_pull_now {
                             // Pull 1 item from container directly above (zero Block::clone!)
                             if is_above_full_composter && minv.can_insert_one("bone_meal", 64) {
                                 minv.insert_one("bone_meal", 64);
@@ -2587,6 +2649,7 @@ pub fn tick_entities_full_cached(
                                     }
                                 }
                             }
+                            }
                         } else {
                             // 1. Check entity container (Chest Minecart / Chest Boat) above first; else suck 1 dropped Item stack!
                             let mut pulled_ent_cont = false;
@@ -2652,7 +2715,7 @@ pub fn tick_entities_full_cached(
                                             } else {
                                                 *icnt -= inserted;
                                             }
-                                            break; // Vanilla: stop after first sucked item entity stack per GT
+                                            // Exact Mojang `MinecartHopper.suckInItems`: sucks ALL loose item stacks in range in 1 GT!
                                         }
                                     }
                                 }
@@ -2976,9 +3039,63 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
+                // Java-only Furnace Minecart fuel burn & thrust impulse (0.20 blk/GT sustained train push!)
+                if variant == MinecartKind::Furnace && rules.has_furnace_minecart {
+                    if let Some(meta) = entity_meta.get_mut(&cart_id) {
+                        if meta.furnace_fuel > 0 {
+                            meta.furnace_fuel -= 1;
+                            let (ax_x, ax_z) = match next_axis {
+                                RailAxis::NorthSouth | RailAxis::AscendingNorth | RailAxis::AscendingSouth => (0.0, 1.0),
+                                _ => (1.0, 0.0),
+                            };
+                            let sx = if entities[i].vel[0].abs() > 1e-4 { entities[i].vel[0].signum() } else { ax_x };
+                            let sz = if entities[i].vel[2].abs() > 1e-4 { entities[i].vel[2].signum() } else { ax_z };
+                            entities[i].vel[0] = (entities[i].vel[0] + sx * 0.04).clamp(-0.20, 0.20);
+                            entities[i].vel[2] = (entities[i].vel[2] + sz * 0.04).clamp(-0.20, 0.20);
+                        }
+                    }
+                }
+                // Elastic Minecart-to-Minecart collision pushing (enables Furnace Minecart trains & PEZ dispensers!)
+                if orig_len > 1 && entities[i].alive {
+                    let (ix, iy, iz) = (entities[i].pos[0], entities[i].pos[1], entities[i].pos[2]);
+                    let (ivx, ivz) = (entities[i].vel[0], entities[i].vel[2]);
+                    for j in (i + 1)..orig_len {
+                        if !entities[j].alive || !matches!(entities[j].kind, EntityKind::Minecart { .. }) {
+                            continue;
+                        }
+                        let dx = entities[j].pos[0] - ix;
+                        let dy = (entities[j].pos[1] - iy).abs();
+                        let dz = entities[j].pos[2] - iz;
+                        if dy < 0.7 && dx.abs() < 0.85 && dz.abs() < 0.85 {
+                            let d2 = dx * dx + dz * dz;
+                            let (nx, nz) = if d2 > 1e-6 {
+                                let d = d2.sqrt();
+                                (dx / d, dz / d)
+                            } else {
+                                (1.0, 0.0)
+                            };
+                            let rel_vn = (ivx - entities[j].vel[0]) * nx + (ivz - entities[j].vel[2]) * nz;
+                            if rel_vn > 0.0 {
+                                let push = rel_vn * 0.85;
+                                entities[j].vel[0] += nx * push;
+                                entities[j].vel[2] += nz * push;
+                                if variant != MinecartKind::Furnace {
+                                    entities[i].vel[0] -= nx * (rel_vn * 0.35);
+                                    entities[i].vel[2] -= nz * (rel_vn * 0.35);
+                                }
+                            } else if variant == MinecartKind::Furnace {
+                                let spd = (ivx * ivx + ivz * ivz).sqrt();
+                                if spd > 0.01 {
+                                    entities[j].vel[0] += nx * spd.min(0.20);
+                                    entities[j].vel[2] += nz * spd.min(0.20);
+                                }
+                            }
+                        }
+                    }
+                }
                 if tnt_instant_boom {
                     entities[i].alive = false;
-                    explode_centers.push([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]]);
+                    explode_events.push(([entities[i].pos[0], entities[i].pos[1] + 0.25, entities[i].pos[2]], 4.0));
                     continue;
                 }
 
@@ -3144,7 +3261,7 @@ pub fn tick_entities_full_cached(
                                         None
                                     }
                                 })
-                                .map(|c| c.is_full_cube() && !c.is_slime())
+                                .map(|c| (c.is_full_cube() || c.tag() == crate::mechanics::FC_HOPPER) && !c.is_slime())
                                 .unwrap_or(false));
                     if resting_fast {
                         entities[i].vel[1] = 0.0;
@@ -3284,8 +3401,8 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
-                // Enderman rain damage & teleport under Overworld rain/thunder!
-                if mob_type == MobKind::Enderman
+                // Enderman, Blaze & SnowGolem Overworld rain/thunder damage (Enderman also teleports!)
+                if matches!(mob_type, MobKind::Enderman | MobKind::Blaze | MobKind::SnowGolem)
                     && env.dimension == Dimension::Overworld
                     && matches!(env.weather, Weather::Rain | Weather::Thunder)
                     && hurt_cooldown == 0
@@ -3295,8 +3412,18 @@ pub fn tick_entities_full_cached(
                     if can_see_sky_fast(blocks, head_bp, my) {
                         health -= 1.0;
                         hurt_cooldown = 10;
-                        enderman_hurt_tp = true;
+                        if mob_type == MobKind::Enderman {
+                            enderman_hurt_tp = true;
+                        }
                     }
+                }
+                // SnowGolem melts in the Nether (1.0 heat dmg / 10 GT)!
+                if mob_type == MobKind::SnowGolem
+                    && env.dimension == Dimension::Nether
+                    && hurt_cooldown == 0
+                {
+                    health -= 1.0;
+                    hurt_cooldown = 10;
                 }
                 if enderman_hurt_tp && health > 0.0 {
                     // Exact Mojang Enderman random ±32 teleport search (up to 64 attempts; blocked by double carpet / non-air feet / fluids!)
@@ -3422,6 +3549,7 @@ pub fn tick_entities_full_cached(
                         } else if matches!(feet_blk, Block::Custom { id, .. } if id == "campfire")
                             || matches!(below_blk, Block::Custom { id, .. } if id == "campfire")
                             || matches!(below_blk, Block::Solid { material: Material::MagmaBlock })
+                            || matches!(below_blk, Block::Custom { id, .. } if id == "magma_block")
                         {
                             health -= 1.0;
                             hurt_cooldown = 10;
@@ -4080,9 +4208,27 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                        // SnowGolem throws Snowballs at nearest hostile mob within 10 blocks!
+                        // SnowGolem lays snow trail in cool biomes/Overworld/End AND throws Snowballs at nearest hostile mob within 10 blocks!
                         MobKind::SnowGolem => {
                             ai_timer = 20;
+                            if env.dimension != Dimension::Nether && entities[i].on_ground && health > 0.0 {
+                                for &(ox, oz) in &[(-0.25_f64, -0.25_f64), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+                                    let sp = Pos::new(
+                                        (entities[i].pos[0] + ox).floor() as i32,
+                                        entities[i].pos[1].floor() as i32,
+                                        (entities[i].pos[2] + oz).floor() as i32,
+                                    );
+                                    if get_block(blocks, sp).is_air()
+                                        && get_block(blocks, sp.offset(Dir::Down)).has_sturdy_top_in(rules)
+                                    {
+                                        note_dirty_opt(&mut dirty_orig, blocks, sp);
+                                        let mut sp_props = BTreeMap::new();
+                                        sp_props.insert("layers".into(), "1".into());
+                                        blocks.insert(sp, Block::custom("snow", sp_props));
+                                        changed.push(sp);
+                                    }
+                                }
+                            }
                             let mut tgt: Option<[f64; 3]> = None;
                             let mut best_d2 = 100.0_f64;
                             for j in 0..orig_len {
@@ -4524,17 +4670,47 @@ pub fn tick_entities_full_cached(
                             }
                             let xp = mob_type.xp_value();
                             if xp > 0 {
-                                let xid = *next_entity_id;
-                                *next_entity_id += 1;
-                                newly_spawned.push(Entity {
-                                    id: xid,
-                                    pos: drop_pos,
-                                    vel: [0.0, 0.08, 0.0],
-                                    kind: EntityKind::XpOrb { value: xp },
-                                    age: 0,
-                                    on_ground: false,
-                                    alive: true,
-                                });
+                                let mut intercepted = false;
+                                if fast_flags.has_sculk_catalyst && rules.has_sculk {
+                                    let rad = rules.sculk_catalyst_radius as f64;
+                                    let rad2 = rad * rad;
+                                    let mut best_cat: Option<(f64, Pos)> = None;
+                                    for (&cp, cb) in blocks.iter() {
+                                        if matches!(cb, Block::Custom { id, .. } if id == "sculk_catalyst") {
+                                            let dx = (cp.x as f64 + 0.5) - drop_pos[0];
+                                            let dy = (cp.y as f64 + 0.5) - drop_pos[1];
+                                            let dz = (cp.z as f64 + 0.5) - drop_pos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 <= rad2 && best_cat.map(|(bd, _)| d2 < bd).unwrap_or(true) {
+                                                best_cat = Some((d2, cp));
+                                            }
+                                        }
+                                    }
+                                    if let Some((_, cat_pos)) = best_cat {
+                                        intercepted = true;
+                                        if let Some(ex) = extra.as_deref_mut() {
+                                            let dbp = Pos::new(
+                                                drop_pos[0].floor() as i32,
+                                                drop_pos[1].floor() as i32,
+                                                drop_pos[2].floor() as i32,
+                                            );
+                                            ex.catalyst_kills.push((cat_pos, dbp, xp));
+                                        }
+                                    }
+                                }
+                                if !intercepted {
+                                    let xid = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    newly_spawned.push(Entity {
+                                        id: xid,
+                                        pos: drop_pos,
+                                        vel: [0.0, 0.08, 0.0],
+                                        kind: EntityKind::XpOrb { value: xp },
+                                        age: 0,
+                                        on_ground: false,
+                                        alive: true,
+                                    });
+                                }
                             }
                         }
                     }
@@ -4637,6 +4813,40 @@ pub fn tick_entities_full_cached(
                 entities[i].vel[1] *= 0.98;
                 entities[i].vel[2] *= 0.92;
             }
+            EntityDispatch::EndCrystal => {
+                // Stationary explosive crystal (pushed cleanly by pistons; detonates with power 6.0 on any damage!)
+                entities[i].vel = [0.0, 0.0, 0.0];
+            }
+        }
+    }
+
+    // Detect grounded entities standing on `big_dripleaf[tilt="none"]` -> triggers 10-GT unstable tilt in Simulator!
+    if fast_flags.has_big_dripleaf && rules.has_big_dripleaf {
+        if let Some(ex) = extra.as_deref_mut() {
+            for e in entities.iter() {
+                if !e.alive
+                    || !e.on_ground
+                    || matches!(e.kind, EntityKind::ItemFrame { .. } | EntityKind::EndCrystal { .. } | EntityKind::XpOrb { .. })
+                {
+                    continue;
+                }
+                let fbp = e.block_pos();
+                let bbp = Pos::new(
+                    e.pos[0].floor() as i32,
+                    (e.pos[1] - 0.08).floor() as i32,
+                    e.pos[2].floor() as i32,
+                );
+                for cand in [fbp, bbp] {
+                    if let Block::Custom { id, props, .. } = get_block(blocks, cand) {
+                        if id == "big_dripleaf" && props.get("tilt").map(String::as_str).unwrap_or("none") == "none" {
+                            if !ex.dripleaf_stepped.contains(&cand) {
+                                ex.dripleaf_stepped.push(cand);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4723,18 +4933,38 @@ pub fn tick_entities_full_cached(
         );
     }
 
-    // Execute queued TNT explosions (in deterministic order)
-    for center in explode_centers {
+    // Execute queued TNT (4.0) & End Crystal (6.0) explosions with deterministic chain detonation!
+    let mut ei = 0usize;
+    while ei < explode_events.len() && ei < 64 {
+        let (center, power) = explode_events[ei];
+        ei += 1;
+        let pre_crystals: Vec<(u32, [f64; 3])> = entities
+            .iter()
+            .filter_map(|e| {
+                if e.alive && matches!(e.kind, EntityKind::EndCrystal { .. }) {
+                    Some((e.id, e.pos))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let (rec, ch) = execute_explosion_wl(
             gt,
             center,
-            4.0,
+            power,
             blocks,
             waterlogged,
             entities,
             next_entity_id,
             dirty_orig.as_deref_mut(),
         );
+        if !pre_crystals.is_empty() {
+            for (cid, cpos) in pre_crystals {
+                if entities.iter().any(|e| e.id == cid && !e.alive) {
+                    explode_events.push(([cpos[0], cpos[1] + 0.5, cpos[2]], 6.0));
+                }
+            }
+        }
         let bp = Pos::new(center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
         vibrations.push((bp, VIB_EXPLOSION));
         explosions.push(rec);
@@ -4942,6 +5172,43 @@ fn move_entity_with_collisions(
     let hw = ent.half_width();
     let h = ent.height();
     let eps = 1e-4_f64;
+
+    // O(1) L1 open-air short-circuit: when every voxel overlapping the swept target AABB is non-collidable & non-hazard,
+    // skip all 3 axis collision sweeps (accelerates hovering Bees/Allays and falling Items!).
+    if let Some(fg) = fast_grid {
+        let tx = ent.pos[0] + ent.vel[0];
+        let ty = ent.pos[1] + ent.vel[1];
+        let tz = ent.pos[2] + ent.vel[2];
+        let x0 = (ent.pos[0].min(tx) - hw - eps).floor() as i32;
+        let x1 = (ent.pos[0].max(tx) + hw + eps).floor() as i32;
+        let y0 = (ent.pos[1].min(ty) - 0.5).floor() as i32;
+        let y1 = (ent.pos[1].max(ty) + h + eps).floor() as i32;
+        let z0 = (ent.pos[2].min(tz) - hw - eps).floor() as i32;
+        let z1 = (ent.pos[2].max(tz) + hw + eps).floor() as i32;
+        if (x1 - x0) <= 3 && (y1 - y0) <= 4 && (z1 - z0) <= 3 {
+            let mut all_clear = true;
+            'oa: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    for zz in z0..=z1 {
+                        if let Some(&c) = fg.get(Pos::new(xx, yy, zz)) {
+                            if c.is_collidable() || c.is_hazard() {
+                                all_clear = false;
+                                break 'oa;
+                            }
+                        } else {
+                            all_clear = false;
+                            break 'oa;
+                        }
+                    }
+                }
+            }
+            if all_clear {
+                ent.pos = [tx, ty, tz];
+                ent.on_ground = false;
+                return;
+            }
+        }
+    }
 
     // 1. Y axis (test entity horizontal footprint across x_lo..=x_hi, z_lo..=z_hi)
     let ny = ent.pos[1] + ent.vel[1];
@@ -6195,11 +6462,19 @@ pub fn try_grow_sapling_dirty(
     let mut leaves_placed = 0usize;
     let mut place_leaf = |lp: Pos, dist: u8| {
         if get_block(blocks, lp).is_air() {
+            static DIST_STR: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
             let mut props = BTreeMap::new();
-            props.insert("distance".into(), dist.clamp(1, 7).to_string());
+            props.insert("distance".into(), DIST_STR[(dist as usize).clamp(1, 7)].into());
             props.insert("persistent".into(), "false".into());
             note_dirty_opt(dirty_orig, blocks, lp);
-            blocks.insert(lp, Block::custom(leaf_id, props));
+            blocks.insert(
+                lp,
+                Block::Custom {
+                    id: leaf_id.to_owned(),
+                    props,
+                    flags: MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE,
+                },
+            );
             changed.push(lp);
             leaves_placed += 1;
         }

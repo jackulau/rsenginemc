@@ -23,6 +23,7 @@ import {
   exportSchemBytes,
   exportSchemV3Bytes,
   exportStructureNbtBytes,
+  exportMcstructureBytes,
   exportMcfunctionText,
   mergeCircuits,
 } from './nbt.js';
@@ -151,7 +152,7 @@ function formatPortLabel(name) {
     LAMP: 'Streetlamp',
     BARREL_SS: 'Cactus Barrel',
     HOPPER_SS: 'Hopper',
-    TRIGGER: 'Close Trapdoor',
+    TRIGGER: state?.circuit?.name === 'pearl_stasis_chamber' ? 'Close Trapdoor' : 'Trigger',
     TRAPDOOR: 'Trapdoor',
     WIND_FIRE: 'Fire Wind Charge',
     BULB: 'Copper Bulb',
@@ -196,6 +197,12 @@ function formatPortLabel(name) {
     POS_N: 'Pos N',
     POS_E: 'Pos E',
     POS_S: 'Pos S',
+    BLOOM_SEEN: 'Catalyst Bloom',
+    LOCK_BRIDGE: 'Lock Bridge',
+    TILT_SEEN: 'Trap Tilted',
+    LOCKED_TILT: 'Locked Lane',
+    CHIME: 'Play Chime',
+    DONE: 'Chime Done',
   };
   return map[name] || name;
 }
@@ -279,6 +286,7 @@ const CONTAINER_DIRECT_TYPES = new Set([
 const STORAGE_INV_TYPES = new Set([
   'hopper', 'dropper', 'dispenser', 'container', 'barrel', 'chest', 'trapped_chest',
   'copper_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'shulker_box', 'shelf',
+  'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot',
 ]);
 
 function isLecternBlock(blk) {
@@ -374,6 +382,13 @@ const state = {
   bomScope: 'total',
   bomHighlightKey: null,
   measure: { a: null, b: null },
+  region: { a: null, b: null, clipboard: null },
+  diffBaseline: null,
+  schematicDiff: null,
+  quickXrayActive: false,
+  quickXrayPrevSolid: 100,
+  heatmapMode: 'off',
+  activityCounts: new Map(),
 };
 
 // --- DOM helpers ---
@@ -447,13 +462,23 @@ function applyDeltaState(delta) {
   const removed = delta.removed_positions || [];
   if (changed.length || removed.length) {
     for (let i = 0; i < removed.length; i++) {
-      state.blockByPos.delete(posStr(removed[i]));
+      const rp = removed[i];
+      const rk = posStr(rp);
+      const prevB = state.blockByPos.get(rk);
+      state.blockByPos.delete(rk);
+      const rec = state.activityCounts.get(rk);
+      if (rec) rec.count++;
+      else state.activityCounts.set(rk, { pos: [...rp], count: 1, type: prevB?.type || 'air' });
     }
     for (let i = 0; i < changed.length; i++) {
       const b = changed[i];
       if (!b?.pos) continue;
-      if (b.type === 'air') state.blockByPos.delete(posStr(b.pos));
-      else state.blockByPos.set(posStr(b.pos), b);
+      const ck = posStr(b.pos);
+      if (b.type === 'air') state.blockByPos.delete(ck);
+      else state.blockByPos.set(ck, b);
+      const rec = state.activityCounts.get(ck);
+      if (rec) { rec.count++; rec.type = b.type; }
+      else state.activityCounts.set(ck, { pos: [...b.pos], count: 1, type: b.type });
     }
     state._blocksDirty = true;
   }
@@ -784,10 +809,99 @@ function recordBuildUndo(pos, prevBlk, nextBlk) {
   syncUndoRedoButtons();
 }
 
+function recordBatchUndo(batch, label = 'region edit') {
+  if (!batch || !batch.length) return;
+  state.undoStack.push({
+    batch: batch.map((item) => ({
+      pos: [...item.pos],
+      prev: item.prev ? structuredClone(item.prev) : { type: 'air' },
+      next: item.next ? structuredClone(item.next) : { type: 'air' },
+    })),
+    label,
+  });
+  if (state.undoStack.length > 80) state.undoStack.shift();
+  state.redoStack.length = 0;
+  syncUndoRedoButtons();
+}
+
+function applyBatchBlockChanges(changes, label = 'region edit', { recordUndo = true } = {}) {
+  if (!changes || !changes.length || !state.circuit) return;
+  const normalized = [];
+  for (let i = 0; i < changes.length; i++) {
+    const ch = changes[i];
+    if (!ch?.pos) continue;
+    const prev = ch.prev !== undefined ? ch.prev : (state.blockByPos.get(posStr(ch.pos)) || { type: 'air' });
+    const next = ch.next ? { ...ch.next, pos: [...ch.pos] } : { type: 'air', pos: [...ch.pos] };
+    normalized.push({ pos: [...ch.pos], prev, next });
+  }
+  if (!normalized.length) return;
+  if (recordUndo) recordBatchUndo(normalized, label);
+
+  const map = new Map();
+  for (const b of getBlocksArray()) {
+    if (b?.pos && b.type !== 'air') map.set(posStr(b.pos), structuredClone(b));
+  }
+  for (let i = 0; i < normalized.length; i++) {
+    const { pos, next } = normalized[i];
+    const k = posStr(pos);
+    if (!next || next.type === 'air') {
+      map.delete(k);
+      pruneCircuitPortsAt(pos);
+    } else {
+      map.set(k, structuredClone({ ...next, pos: [...pos] }));
+    }
+  }
+  const nextCircuit = {
+    ...state.circuit,
+    blocks: Array.from(map.values()),
+    entities: structuredClone(state.tlState?.entities || state.circuit.entities || []),
+    inventories: structuredClone(state.tlState?.inventories || state.circuit.inventories || []),
+  };
+  state.loadedTemplateClean = false;
+  openCircuit(nextCircuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+}
+
+function applyInventoryUndoEntry(entry, isRedo) {
+  if (!state.circuit) return;
+  const invs = structuredClone(isRedo ? entry.nextInvs : entry.prevInvs);
+  const blocks = getBlocksArray().map((b) => structuredClone(b));
+  const blkSwap = isRedo ? entry.nextBlk : entry.prevBlk;
+  if (blkSwap && entry.invPos) {
+    const idx = blocks.findIndex((b) => b?.pos && samePos(b.pos, entry.invPos));
+    if (idx >= 0) blocks[idx] = structuredClone({ ...blkSwap, pos: [...entry.invPos] });
+  }
+  const nextCircuit = {
+    ...state.circuit,
+    blocks,
+    entities: structuredClone(state.tlState?.entities || state.circuit.entities || []),
+    inventories: invs,
+  };
+  state.loadedTemplateClean = false;
+  openCircuit(nextCircuit, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  if (entry.invPos) {
+    state.selectedPos = [...entry.invPos];
+    state.renderer?.setSelectedPos(entry.invPos);
+    updateInspector(entry.invPos, true);
+  }
+}
+
 function undoBuildEdit() {
   if (!state.undoStack.length || state.timelineId === null) return;
   const entry = state.undoStack.pop();
   state.redoStack.push(entry);
+  if (entry.batch) {
+    const rev = entry.batch.map((it) => ({ pos: it.pos, prev: it.next, next: it.prev }));
+    applyBatchBlockChanges(rev, entry.label, { recordUndo: false });
+    syncUndoRedoButtons();
+    toast(`Undid ${entry.label || 'batch edit'} (${plural(entry.batch.length, 'block')})`);
+    return;
+  }
+  if (entry.prevInvs !== undefined) {
+    applyInventoryUndoEntry(entry, false);
+    syncUndoRedoButtons();
+    toast(`Undid ${entry.label || 'inventory edit'}`);
+    return;
+  }
   applyTimelineAction({ type: 'set_block', pos: entry.pos, block: structuredClone(entry.prev) });
   syncUndoRedoButtons();
   toast(`Undid edit at ${fmtPos(entry.pos)}`);
@@ -797,6 +911,18 @@ function redoBuildEdit() {
   if (!state.redoStack.length || state.timelineId === null) return;
   const entry = state.redoStack.pop();
   state.undoStack.push(entry);
+  if (entry.batch) {
+    applyBatchBlockChanges(entry.batch, entry.label, { recordUndo: false });
+    syncUndoRedoButtons();
+    toast(`Redid ${entry.label || 'batch edit'} (${plural(entry.batch.length, 'block')})`);
+    return;
+  }
+  if (entry.nextInvs !== undefined) {
+    applyInventoryUndoEntry(entry, true);
+    syncUndoRedoButtons();
+    toast(`Redid ${entry.label || 'inventory edit'}`);
+    return;
+  }
   applyTimelineAction({ type: 'set_block', pos: entry.pos, block: structuredClone(entry.next) });
   syncUndoRedoButtons();
   toast(`Redid edit at ${fmtPos(entry.pos)}`);
@@ -825,6 +951,11 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
     syncUndoRedoButtons();
     clearSelection();
     clearResults();
+    clearRegionSelection(true);
+    clearSchematicDiff(true);
+    state.diffBaseline = null;
+    if ($('schematicDiffMeta')) $('schematicDiffMeta').textContent = 'No baseline';
+    state.activityCounts.clear();
     if (!preserveLightOverlay) setLightOverlayActive(false);
   }
 
@@ -872,6 +1003,7 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   syncLayerGuideUi();
   renderMaterialListBom();
   updateSlimeChunkOracleUI();
+  if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
   scheduleDecompile(true);
   if (state.lightOverlayActive) {
     refreshWorldLogic({ updateOverlay: true, silent: true }).catch(() => {});
@@ -990,6 +1122,7 @@ function renderTimelineState(frameCam = false) {
   state.renderer.updateScene(blocks, entities, st.inventories || state.circuit?.inventories || null);
   if (frameCam) state.renderer.frameCircuit(blocks);
   _syncTimelineUi(st, blocks.length, entities);
+  if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
 }
 
 function renderTimelineDelta(delta) {
@@ -1005,6 +1138,7 @@ function renderTimelineDelta(delta) {
     st.inventories || state.circuit?.inventories || null,
   );
   _syncTimelineUi(st, state.blockByPos.size, entities);
+  if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
 }
 
 /**
@@ -2167,6 +2301,7 @@ function updateSelectionPill(pos = state.selectedPos) {
   const shouldShow =
     !!pos &&
     !isSidebarVisible() &&
+    !(state.region.a || state.tool === 'select') &&
     (state.tool === 'interact' || state.tool === 'causal');
   if (!shouldShow) {
     pill.hidden = true;
@@ -2253,6 +2388,28 @@ function renderBlockQuickActions(blk) {
         class: 'sm',
         onclick: guard(() => toggleOpenableBlock(blk)),
       }, isOpen ? 'Close' : 'Open')));
+  }
+  if (blk.type === 'note_block') {
+    const NOTE_NAMES = [
+      'F#3', 'G3', 'G#3', 'A3', 'A#3', 'B3', 'C4', 'C#4', 'D4', 'D#4', 'E4', 'F4',
+      'F#4', 'G4', 'G#4', 'A4', 'A#4', 'B4', 'C5', 'C#5', 'D5', 'D#5', 'E5', 'F5', 'F#5',
+    ];
+    const curNote = Math.max(0, Math.min(24, Number(blk.note ?? blk.props?.note ?? 0) | 0));
+    const out = h('output', { class: 'mono' }, `${curNote} (${NOTE_NAMES[curNote]})`);
+    const rng = h('input', {
+      type: 'range', min: 0, max: 24, value: curNote, 'aria-label': 'Note Block pitch (0 to 24)',
+      oninput: (e) => {
+        const v = Number(e.target.value) | 0;
+        out.textContent = `${v} (${NOTE_NAMES[v]})`;
+      },
+      onchange: guard((e) => {
+        const v = Math.max(0, Math.min(24, Number(e.target.value) | 0));
+        out.textContent = `${v} (${NOTE_NAMES[v]})`;
+        const nextProps = { ...(blk.props || {}), note: String(v) };
+        setProp({ note: v, props: nextProps }, `Note Block pitch: ${v} (${NOTE_NAMES[v]})`);
+      }),
+    });
+    rows.push(h('div', { class: 'slider-row' }, h('label', {}, 'Note'), rng, out));
   }
   if (blk.type === 'daylight_detector') {
     const inv = !!blk.inverted;
@@ -2381,19 +2538,31 @@ function populateItemDatalist() {
   dl.replaceChildren(...opts);
 }
 
+const JUKEBOX_SS_DISCS = [
+  null,
+  'music_disc_13', 'music_disc_cat', 'music_disc_blocks', 'music_disc_chirp', 'music_disc_far',
+  'music_disc_mall', 'music_disc_mellohi', 'music_disc_stal', 'music_disc_strad', 'music_disc_ward',
+  'music_disc_11', 'music_disc_wait', 'music_disc_pigstep', 'music_disc_otherside', 'music_disc_5',
+];
+
 function containerSlotCount(blk) {
   if (!blk) return 27;
-  if (blk.type === 'hopper') return 5;
+  if (blk.type === 'hopper' || blk.type === 'brewing_stand') return 5;
+  if (blk.type === 'chiseled_bookshelf') return 6;
+  if (blk.type === 'jukebox' || blk.type === 'decorated_pot') return 1;
   if (blk.type === 'dropper' || blk.type === 'dispenser' || blk.type === 'crafter') return 9;
   if (blk.type === 'furnace' || blk.type === 'blast_furnace' || blk.type === 'smoker' || blk.type === 'shelf') return 3;
   if (blk.type === 'container') {
     if (blk.kind === 'crafter') return 9;
+    if (blk.kind === 'brewing_stand') return 5;
+    if (blk.kind === 'chiseled_bookshelf') return 6;
+    if (blk.kind === 'jukebox' || blk.kind === 'decorated_pot') return 1;
     if (blk.kind === 'furnace' || blk.kind === 'blast_furnace' || blk.kind === 'smoker' || blk.kind === 'shelf') return 3;
   }
   return 27;
 }
 
-function mutateSelectedContainerInventory(mutator, toastMsg = '') {
+function mutateSelectedContainerInventory(mutator, toastMsg = '', blockMutator = null, undoLabel = 'inventory edit') {
   if (!state.selectedPos || !state.circuit) return;
   const pos = [...state.selectedPos];
   const blk = state.blockByPos.get(posStr(pos));
@@ -2405,7 +2574,8 @@ function mutateSelectedContainerInventory(mutator, toastMsg = '') {
     blk.type?.endsWith('_shulker_box') ||
     (blk.type === 'container' && blk.kind === 'shulker_box');
 
-  const liveInvs = structuredClone(state.tlState?.inventories || state.circuit.inventories || []);
+  const prevInvs = structuredClone(state.tlState?.inventories || state.circuit.inventories || []);
+  const liveInvs = structuredClone(prevInvs);
   let entry = liveInvs.find((iv) => samePos(iv.pos, pos));
   if (!entry) {
     entry = { pos, size: invSize, is_shulker: isShulker, locked_slots: 0, slots: [] };
@@ -2420,9 +2590,32 @@ function mutateSelectedContainerInventory(mutator, toastMsg = '') {
     .filter((s) => s && s.count > 0 && s.slot >= 0 && s.slot < entry.size)
     .sort((a, b) => a.slot - b.slot);
 
+  const blocks = state.tlState ? getBlocksArray().map((b) => structuredClone(b)) : structuredClone(state.circuit.blocks || []);
+  const prevBlk = structuredClone(blk);
+  let nextBlk = null;
+  if (typeof blockMutator === 'function') {
+    const idx = blocks.findIndex((b) => b?.pos && samePos(b.pos, pos));
+    if (idx >= 0) {
+      blockMutator(blocks[idx]);
+      nextBlk = structuredClone(blocks[idx]);
+    }
+  }
+
+  state.undoStack.push({
+    invPos: [...pos],
+    prevInvs,
+    nextInvs: structuredClone(liveInvs),
+    prevBlk: nextBlk ? prevBlk : null,
+    nextBlk,
+    label: undoLabel,
+  });
+  if (state.undoStack.length > 80) state.undoStack.shift();
+  state.redoStack.length = 0;
+  syncUndoRedoButtons();
+
   const nextCircuit = {
     ...state.circuit,
-    blocks: state.tlState ? getBlocksArray() : structuredClone(state.circuit.blocks || []),
+    blocks,
     entities: structuredClone(state.tlState?.entities || state.circuit.entities || []),
     inventories: liveInvs,
   };
@@ -2433,6 +2626,97 @@ function mutateSelectedContainerInventory(mutator, toastMsg = '') {
   state.renderer?.setSelectedPos(pos);
   updateInspector(pos, true);
   if (toastMsg) toast(toastMsg);
+}
+
+/** Exact Mojang inverse comparator auto-fill for SS 0..15 across all container types! */
+function autoFillSelectedContainerForSS(targetSS) {
+  if (!state.selectedPos) return toast('Select a container first.');
+  const blk = state.blockByPos.get(posStr(state.selectedPos));
+  if (!isStorageContainer(blk)) return toast('Selected block does not support inventory auto-fill.');
+  const ss = Math.max(0, Math.min(15, Number(targetSS) | 0));
+  const invSize = containerSlotCount(blk);
+  const t = blk.type === 'container' ? (blk.kind || blk.type) : blk.type;
+
+  if (t === 'jukebox') {
+    const disc = JUKEBOX_SS_DISCS[ss];
+    mutateSelectedContainerInventory(
+      (entry) => {
+        entry.slots = disc ? [{ slot: 0, item: disc, count: 1, max_stack: 1 }] : [];
+      },
+      disc ? `Jukebox loaded ${disc} (SS ${ss})` : 'Jukebox emptied (SS 0)',
+      (b) => {
+        b.has_record = !!disc;
+        b.signal = ss;
+        b.props = { ...(b.props || {}), has_record: disc ? 'true' : 'false' };
+        if (disc) b.props.record = disc.replace(/^music_disc_/, '');
+        else delete b.props.record;
+      },
+      `Auto-fill Jukebox SS ${ss}`,
+    );
+    return;
+  }
+
+  if (t === 'chiseled_bookshelf') {
+    const count = Math.min(6, ss);
+    mutateSelectedContainerInventory(
+      (entry) => {
+        entry.slots = [];
+        for (let i = 0; i < count; i++) {
+          entry.slots.push({ slot: i, item: 'book', count: 1, max_stack: 1 });
+        }
+      },
+      `Chiseled Bookshelf filled ${count}/6 books (SS ${count})`,
+      (b) => {
+        b.occupied_slots = count > 0 ? ((1 << count) - 1) : 0;
+        b.signal = count;
+        const p = { ...(b.props || {}) };
+        for (let i = 0; i < 6; i++) p[`slot_${i}_occupied`] = i < count ? 'true' : 'false';
+        b.props = p;
+      },
+      `Auto-fill Bookshelf SS ${count}`,
+    );
+    return;
+  }
+
+  if (t === 'crafter') {
+    const count = Math.min(9, ss);
+    mutateSelectedContainerInventory(
+      (entry) => {
+        entry.locked_slots = 0;
+        entry.slots = [];
+        for (let i = 0; i < count; i++) {
+          entry.slots.push({ slot: i, item: 'cobblestone', count: 1, max_stack: 64 });
+        }
+      },
+      `Crafter filled ${count}/9 slots (SS ${count})`,
+      null,
+      `Auto-fill Crafter SS ${count}`,
+    );
+    return;
+  }
+
+  // Exact Mojang comparator inverse formula for S slots of 64-stackable items:
+  // SS(n) = n === 0 ? 0 : floor(1 + (n / (S * 64)) * 14)
+  // => min n for SS >= 2 is ceil(((SS - 1) * S * 64) / 14), and 1 for SS == 1!
+  const typedItem = String($('insertItemType')?.value || '').trim().toLowerCase().replace(/^minecraft:/, '');
+  const fillItem = (typedItem && maxStackForItemUi(typedItem) === 64) ? typedItem : 'cobblestone';
+  const needed = ss <= 0 ? 0 : (ss === 1 ? 1 : Math.ceil(((ss - 1) * invSize * 64) / 14));
+  mutateSelectedContainerInventory(
+    (entry) => {
+      entry.slots = [];
+      let rem = needed;
+      for (let slot = 0; slot < invSize && rem > 0; slot++) {
+        const take = Math.min(64, rem);
+        entry.slots.push({ slot, item: fillItem, count: take, max_stack: 64 });
+        rem -= take;
+      }
+    },
+    needed > 0
+      ? `Auto-filled ${needed} × ${fillItem} for exact SS ${ss}`
+      : 'Emptied container (SS 0)',
+    null,
+    `Auto-fill SS ${ss}`,
+  );
 }
 
 function updateInspector(pos, force = false) {
@@ -2481,7 +2765,9 @@ function updateInspector(pos, force = false) {
   $('invMeta').textContent = `${plural(total, 'item')} · SS ${sigVal}`;
 
   const grid = $('invGrid');
+  grid.classList.toggle('slots-1', invSize === 1);
   grid.classList.toggle('slots-5', invSize === 5);
+  grid.classList.toggle('slots-6', invSize === 6);
   grid.classList.toggle('slots-3', invSize === 3);
   grid.classList.toggle('slots-9', invSize === 9);
   grid.replaceChildren(...dense.map((s, slotIdx) => {
@@ -2775,8 +3061,9 @@ function toggleOpenableBlock(blk) {
 
 function updateBuildBanner() {
   const banner = $('buildBanner');
+  const regionBarShown = state.tool === 'select' || !!state.region.a;
   if (state.tool !== 'place' && state.tool !== 'erase') {
-    const key = `nonplace:${state.tool}`;
+    const key = `nonplace:${state.tool}:${regionBarShown ? 1 : 0}`;
     if (updateBuildBanner._key === key) return;
     updateBuildBanner._key = key;
     banner.hidden = true;
@@ -2784,10 +3071,10 @@ function updateBuildBanner() {
     return;
   }
   if (state.tool === 'erase') {
-    const key = 'erase';
+    const key = `erase:${regionBarShown ? 1 : 0}`;
     if (updateBuildBanner._key !== key) {
       updateBuildBanner._key = key;
-      banner.hidden = false;
+      banner.hidden = regionBarShown;
       $('btnRotateBlock').hidden = true;
       $('buildBannerText').textContent = 'Erasing blocks';
       state.renderer?.setHoverConfig({ tool: 'erase', showArrow: false });
@@ -2799,10 +3086,10 @@ function updateBuildBanner() {
   const directional = isDirectionalBlock(kind);
   const facing = getEffectivePlaceFacing(kind);
   const label = getBlockLabel(kind);
-  const key = `place:${kind}:${label}:${directional ? facing : ''}`;
+  const key = `place:${kind}:${label}:${directional ? facing : ''}:${regionBarShown ? 1 : 0}`;
   if (updateBuildBanner._key === key) return;
   updateBuildBanner._key = key;
-  banner.hidden = false;
+  banner.hidden = regionBarShown;
   $('btnRotateBlock').hidden = !directional;
   $('buildBannerText').textContent = directional
     ? `Placing ${label} · Facing ${facing}`
@@ -2868,6 +3155,326 @@ function handleMeasureClick(pos) {
   }
   state.renderer?.setMeasureOverlay(state.measure.a, state.measure.b);
   updateMeasureChip();
+}
+
+// --- Build Mode 3D Region Selection (S): Copy, Paste, Rotate 90, Mirror X/Z, Nudge, Fill, Clear, Crop ---
+const ROT_CW_Y_DIR = { north: 'east', east: 'south', south: 'west', west: 'north', up: 'up', down: 'down' };
+const MIRROR_X_DIR = { east: 'west', west: 'east', north: 'north', south: 'south', up: 'up', down: 'down' };
+const MIRROR_Z_DIR = { north: 'south', south: 'north', east: 'east', west: 'west', up: 'up', down: 'down' };
+const RAIL_ROT_CW_Y = {
+  north_south: 'east_west', east_west: 'north_south',
+  ascending_north: 'ascending_east', ascending_east: 'ascending_south',
+  ascending_south: 'ascending_west', ascending_west: 'ascending_north',
+  north_east: 'south_east', south_east: 'south_west',
+  south_west: 'north_west', north_west: 'north_east',
+};
+const RAIL_MIRROR_X = {
+  north_south: 'north_south', east_west: 'east_west',
+  ascending_east: 'ascending_west', ascending_west: 'ascending_east',
+  ascending_north: 'ascending_north', ascending_south: 'ascending_south',
+  north_east: 'north_west', north_west: 'north_east',
+  south_east: 'south_west', south_west: 'south_east',
+};
+const RAIL_MIRROR_Z = {
+  north_south: 'north_south', east_west: 'east_west',
+  ascending_east: 'ascending_east', ascending_west: 'ascending_west',
+  ascending_north: 'ascending_south', ascending_south: 'ascending_north',
+  north_east: 'south_east', south_east: 'north_east',
+  north_west: 'south_west', south_west: 'north_west',
+};
+
+function transformBlockOrientation(blk, mode) {
+  const out = structuredClone(blk);
+  const dirMap = mode === 'rotY' ? ROT_CW_Y_DIR : (mode === 'mirrorX' ? MIRROR_X_DIR : MIRROR_Z_DIR);
+  const railMap = mode === 'rotY' ? RAIL_ROT_CW_Y : (mode === 'mirrorX' ? RAIL_MIRROR_X : RAIL_MIRROR_Z);
+
+  if (out.facing && dirMap[out.facing]) out.facing = dirMap[out.facing];
+  if (out.attached && dirMap[out.attached]) out.attached = dirMap[out.attached];
+  if (out.axis) {
+    if (railMap[out.axis]) out.axis = railMap[out.axis];
+    else if (mode === 'rotY' && (out.axis === 'x' || out.axis === 'z')) out.axis = out.axis === 'x' ? 'z' : 'x';
+  }
+  if (out.props && typeof out.props === 'object') {
+    const p = { ...out.props };
+    if (p.facing && dirMap[p.facing]) p.facing = dirMap[p.facing];
+    if (p.axis && mode === 'rotY' && (p.axis === 'x' || p.axis === 'z')) p.axis = p.axis === 'x' ? 'z' : 'x';
+    if (p.shape) {
+      if (railMap[p.shape]) {
+        p.shape = railMap[p.shape];
+      } else if (mode !== 'rotY') {
+        if (p.shape === 'inner_left') p.shape = 'inner_right';
+        else if (p.shape === 'inner_right') p.shape = 'inner_left';
+        else if (p.shape === 'outer_left') p.shape = 'outer_right';
+        else if (p.shape === 'outer_right') p.shape = 'outer_left';
+      }
+    }
+    if (mode !== 'rotY') {
+      if (p.hinge === 'left') p.hinge = 'right';
+      else if (p.hinge === 'right') p.hinge = 'left';
+      if (p.type === 'left') p.type = 'right';
+      else if (p.type === 'right') p.type = 'left';
+    }
+    // Transform cardinal neighbor connection props (walls, fences, panes, vines, dust)
+    const hasCard = 'north' in p || 'east' in p || 'south' in p || 'west' in p;
+    if (hasCard) {
+      const n = p.north, e = p.east, s = p.south, w = p.west;
+      delete p.north; delete p.east; delete p.south; delete p.west;
+      if (mode === 'rotY') {
+        if (n !== undefined) p.east = n;
+        if (e !== undefined) p.south = e;
+        if (s !== undefined) p.west = s;
+        if (w !== undefined) p.north = w;
+      } else if (mode === 'mirrorX') {
+        if (n !== undefined) p.north = n;
+        if (s !== undefined) p.south = s;
+        if (e !== undefined) p.west = e;
+        if (w !== undefined) p.east = w;
+      } else {
+        if (e !== undefined) p.east = e;
+        if (w !== undefined) p.west = w;
+        if (n !== undefined) p.south = n;
+        if (s !== undefined) p.north = s;
+      }
+    }
+    if (p.rotation !== undefined && /^\d+$/.test(String(p.rotation))) {
+      const r = Number(p.rotation) & 15;
+      if (mode === 'rotY') p.rotation = String((r + 4) & 15);
+      else if (mode === 'mirrorX') p.rotation = String((16 - r) & 15);
+      else p.rotation = String((8 - r + 16) & 15);
+    }
+    out.props = p;
+  }
+  return out;
+}
+
+function getRegionBounds() {
+  const { a, b } = state.region;
+  if (!a || !b) return null;
+  const minX = Math.min(a[0], b[0]), maxX = Math.max(a[0], b[0]);
+  const minY = Math.min(a[1], b[1]), maxY = Math.max(a[1], b[1]);
+  const minZ = Math.min(a[2], b[2]), maxZ = Math.max(a[2], b[2]);
+  return { minX, maxX, minY, maxY, minZ, maxZ, sx: maxX - minX + 1, sy: maxY - minY + 1, sz: maxZ - minZ + 1 };
+}
+
+function clearRegionSelection(silent = false) {
+  const had = !!(state.region.a || state.region.b);
+  state.region.a = null;
+  state.region.b = null;
+  state.renderer?.setSelectionBox(null, null);
+  updateRegionBar();
+  updateSelectionPill();
+  if (had && !silent) toast('Cleared region selection');
+}
+
+function updateRegionBar() {
+  const bar = $('regionBar');
+  const chip = $('regionSizeChip');
+  const actions = $('regionActions');
+  if (!bar || !chip || !actions) return;
+  const { a, b, clipboard } = state.region;
+  const show = state.tool === 'select' || !!a;
+  bar.hidden = !show;
+  updateBuildBanner();
+  if (!show) return;
+  const hasBox = !!(a && b);
+  if (!a) {
+    chip.textContent = 'Select: click Corner A';
+  } else if (!b) {
+    chip.textContent = `A (${a[0]},${a[1]},${a[2]}) — click Corner B`;
+  } else {
+    const bb = getRegionBounds();
+    chip.textContent = `${bb.sx}×${bb.sy}×${bb.sz} (${bb.sx * bb.sy * bb.sz})`;
+  }
+  for (const id of ['btnRegCopy', 'btnRegRotY', 'btnRegMirrorX', 'btnRegMirrorZ', 'btnRegFill', 'btnRegClear', 'btnRegCrop']) {
+    if ($(id)) $(id).disabled = !hasBox;
+  }
+  for (const btn of actions.querySelectorAll('[data-nudge]')) btn.disabled = !hasBox;
+  if ($('btnRegPaste')) $('btnRegPaste').disabled = !clipboard || !clipboard.blocks.length;
+  updateSelectionPill();
+}
+
+function handleRegionClick(pos) {
+  if (!pos) return;
+  if (!state.region.a || state.region.b) {
+    state.region.a = [...pos];
+    state.region.b = null;
+  } else {
+    state.region.b = [...pos];
+  }
+  state.renderer?.setSelectionBox(state.region.a, state.region.b);
+  updateRegionBar();
+}
+
+function collectRegionBlocks(bb) {
+  const out = [];
+  for (const b of getBlocksArray()) {
+    if (!b?.pos || b.type === 'air') continue;
+    const [x, y, z] = b.pos;
+    if (x >= bb.minX && x <= bb.maxX && y >= bb.minY && y <= bb.maxY && z >= bb.minZ && z <= bb.maxZ) {
+      out.push(structuredClone(b));
+    }
+  }
+  return out;
+}
+
+function regionCopy() {
+  const bb = getRegionBounds();
+  if (!bb) return toast('Select Corner A and Corner B first.');
+  const blocks = collectRegionBlocks(bb).map((b) => ({
+    ...b,
+    pos: [b.pos[0] - bb.minX, b.pos[1] - bb.minY, b.pos[2] - bb.minZ],
+  }));
+  state.region.clipboard = { sx: bb.sx, sy: bb.sy, sz: bb.sz, blocks };
+  updateRegionBar();
+  toast(`Copied ${plural(blocks.length, 'block')} (${bb.sx}×${bb.sy}×${bb.sz})`);
+}
+
+function regionPaste() {
+  const clip = state.region.clipboard;
+  if (!clip || !clip.blocks.length) return toast('Region clipboard is empty. Copy a region first.');
+  const anchor = state.region.a
+    ? [...state.region.a]
+    : (state.selectedPos ? [state.selectedPos[0], state.selectedPos[1] + 1, state.selectedPos[2]] : [0, 0, 0]);
+  const changes = clip.blocks.map((b) => {
+    const pos = [anchor[0] + b.pos[0], anchor[1] + b.pos[1], anchor[2] + b.pos[2]];
+    return { pos, next: { ...structuredClone(b), pos } };
+  });
+  applyBatchBlockChanges(changes, 'Paste region');
+  state.region.a = [...anchor];
+  state.region.b = [anchor[0] + clip.sx - 1, anchor[1] + clip.sy - 1, anchor[2] + clip.sz - 1];
+  state.renderer?.setSelectionBox(state.region.a, state.region.b);
+  updateRegionBar();
+  toast(`Pasted ${plural(changes.length, 'block')} at ${fmtPos(anchor)}`);
+}
+
+function regionRotateY() {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const inside = collectRegionBlocks(bb);
+  if (!inside.length) return toast('No blocks in selected region.');
+  const nextMap = new Map();
+  for (const b of inside) {
+    const lx = b.pos[0] - bb.minX, ly = b.pos[1] - bb.minY, lz = b.pos[2] - bb.minZ;
+    // 90 deg clockwise around Y: (lx, lz) -> (sz - 1 - lz, lx)
+    const nx = bb.minX + (bb.sz - 1 - lz);
+    const ny = bb.minY + ly;
+    const nz = bb.minZ + lx;
+    const tb = transformBlockOrientation(b, 'rotY');
+    tb.pos = [nx, ny, nz];
+    nextMap.set(posStr(tb.pos), tb);
+  }
+  const changes = [];
+  for (const b of inside) {
+    const k = posStr(b.pos);
+    if (!nextMap.has(k)) changes.push({ pos: b.pos, prev: b, next: { type: 'air' } });
+  }
+  for (const tb of nextMap.values()) {
+    changes.push({ pos: tb.pos, next: tb });
+  }
+  applyBatchBlockChanges(changes, 'Rotate region 90°');
+  state.region.a = [bb.minX, bb.minY, bb.minZ];
+  state.region.b = [bb.minX + bb.sz - 1, bb.maxY, bb.minZ + bb.sx - 1];
+  state.renderer?.setSelectionBox(state.region.a, state.region.b);
+  updateRegionBar();
+  toast(`Rotated ${plural(inside.length, 'block')} 90° CW`);
+}
+
+function regionMirror(axis) {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const inside = collectRegionBlocks(bb);
+  if (!inside.length) return toast('No blocks in selected region.');
+  const mode = axis === 'x' ? 'mirrorX' : 'mirrorZ';
+  const nextMap = new Map();
+  for (const b of inside) {
+    const nx = axis === 'x' ? (bb.minX + bb.maxX - b.pos[0]) : b.pos[0];
+    const ny = b.pos[1];
+    const nz = axis === 'z' ? (bb.minZ + bb.maxZ - b.pos[2]) : b.pos[2];
+    const tb = transformBlockOrientation(b, mode);
+    tb.pos = [nx, ny, nz];
+    nextMap.set(posStr(tb.pos), tb);
+  }
+  const changes = [];
+  for (const b of inside) {
+    const k = posStr(b.pos);
+    if (!nextMap.has(k)) changes.push({ pos: b.pos, prev: b, next: { type: 'air' } });
+  }
+  for (const tb of nextMap.values()) {
+    changes.push({ pos: tb.pos, next: tb });
+  }
+  applyBatchBlockChanges(changes, `Mirror region ${axis.toUpperCase()}`);
+  toast(`Mirrored ${plural(inside.length, 'block')} across ${axis.toUpperCase()}`);
+}
+
+function regionNudge(dx, dy, dz) {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const inside = collectRegionBlocks(bb);
+  if (!inside.length) return toast('No blocks in selected region.');
+  const nextMap = new Map();
+  for (const b of inside) {
+    const np = [b.pos[0] + dx, b.pos[1] + dy, b.pos[2] + dz];
+    const nb = { ...structuredClone(b), pos: np };
+    nextMap.set(posStr(np), nb);
+  }
+  const changes = [];
+  for (const b of inside) {
+    const k = posStr(b.pos);
+    if (!nextMap.has(k)) changes.push({ pos: b.pos, prev: b, next: { type: 'air' } });
+  }
+  for (const nb of nextMap.values()) {
+    changes.push({ pos: nb.pos, next: nb });
+  }
+  applyBatchBlockChanges(changes, `Nudge region (${dx},${dy},${dz})`);
+  state.region.a = [state.region.a[0] + dx, state.region.a[1] + dy, state.region.a[2] + dz];
+  state.region.b = [state.region.b[0] + dx, state.region.b[1] + dy, state.region.b[2] + dz];
+  state.renderer?.setSelectionBox(state.region.a, state.region.b);
+  updateRegionBar();
+}
+
+function regionFill() {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const vol = bb.sx * bb.sy * bb.sz;
+  if (vol > 8000) return toast(`Region too large to fill (${vol.toLocaleString()} > 8,000 max).`);
+  const kind = state.hotbar[state.slot];
+  const tpl = makePaletteBlock(kind, [0, 1, 0]);
+  const changes = [];
+  for (let x = bb.minX; x <= bb.maxX; x++) {
+    for (let y = bb.minY; y <= bb.maxY; y++) {
+      for (let z = bb.minZ; z <= bb.maxZ; z++) {
+        changes.push({ pos: [x, y, z], next: { ...structuredClone(tpl), pos: [x, y, z] } });
+      }
+    }
+  }
+  applyBatchBlockChanges(changes, `Fill ${getBlockLabel(kind)}`);
+  toast(`Filled ${plural(changes.length, 'block')} with ${getBlockLabel(kind)}`);
+}
+
+function regionClear() {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const inside = collectRegionBlocks(bb);
+  if (!inside.length) return toast('Selected region is already empty.');
+  const changes = inside.map((b) => ({ pos: b.pos, prev: b, next: { type: 'air' } }));
+  applyBatchBlockChanges(changes, 'Clear region');
+  toast(`Cleared ${plural(changes.length, 'block')}`);
+}
+
+function regionCrop() {
+  const bb = getRegionBounds();
+  if (!bb) return;
+  const changes = [];
+  for (const b of getBlocksArray()) {
+    if (!b?.pos || b.type === 'air') continue;
+    const [x, y, z] = b.pos;
+    if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY || z < bb.minZ || z > bb.maxZ) {
+      changes.push({ pos: b.pos, prev: b, next: { type: 'air' } });
+    }
+  }
+  if (!changes.length) return toast('All blocks are already inside the selected region.');
+  applyBatchBlockChanges(changes, 'Crop to region');
+  toast(`Cropped build (removed ${plural(changes.length, 'outer block')})`);
 }
 
 // --- Layer-by-Layer Survival Build Guide & Material List (BOM) ---
@@ -3057,6 +3664,10 @@ function onBlockClick3D(blk, adjPos, normal) {
     handleMeasureClick(blk.pos);
     return;
   }
+  if (state.tool === 'select') {
+    handleRegionClick(blk.pos);
+    return;
+  }
   updateInspector(blk.pos);
 
   if (state.tool === 'causal') {
@@ -3117,6 +3728,10 @@ function onFloorPlace3D(adjPos, normal) {
     handleMeasureClick(adjPos);
     return;
   }
+  if (state.tool === 'select') {
+    handleRegionClick(adjPos);
+    return;
+  }
   if (state.tool !== 'place') return;
   const kind = state.hotbar[state.slot];
   const nextBlk = makePaletteBlock(kind, normal);
@@ -3131,6 +3746,16 @@ function onPickBlock3D(blk) {
   if (kind && kind !== 'air') {
     pickBlock(kind);
     toast(`Picked ${getBlockLabel(kind)}`);
+  }
+}
+
+function onLongPressBlock3D(blk) {
+  if (!blk) return;
+  updateInspector(blk.pos, true);
+  const kind = blk.type === 'solid' ? 'smooth_stone' : (blk.type === 'container' && blk.kind ? blk.kind : blk.type);
+  if (kind && kind !== 'air') {
+    pickBlock(kind);
+    toast(`Picked & inspecting ${getBlockLabel(kind)}`);
   }
 }
 
@@ -3191,6 +3816,7 @@ function setTool(tool) {
   setPressed(document.querySelectorAll('.tool-btn'), (btn) => btn.dataset.tool === tool);
   $('viewportWrap').dataset.tool = tool;
   updateBuildBanner();
+  updateRegionBar();
   updateSelectionPill();
   updateMeasureChip();
 }
@@ -4857,6 +5483,138 @@ function computeCircuitDiffPositions(circA, circB) {
   return diffs;
 }
 
+// --- True 3D Schematic Diff Overlay (Snapshot Baseline / Compare File / Before-After) ---
+function computeDetailedSchematicDiff(baseCirc, targetCirc) {
+  const mapA = new Map();
+  const mapB = new Map();
+  const blockSigNoPos = (b) => {
+    const rest = { ...b };
+    delete rest.pos;
+    return JSON.stringify(rest);
+  };
+  for (const b of baseCirc?.blocks || []) {
+    if (b?.pos && b.type !== 'air') mapA.set(posStr(b.pos), { pos: [...b.pos], block: b, sig: blockSigNoPos(b) });
+  }
+  for (const b of targetCirc?.blocks || []) {
+    if (b?.pos && b.type !== 'air') mapB.set(posStr(b.pos), { pos: [...b.pos], block: b, sig: blockSigNoPos(b) });
+  }
+  const added = [];
+  const removed = [];
+  const modified = [];
+  for (const [k, a] of mapA.entries()) {
+    const b = mapB.get(k);
+    if (!b) removed.push({ pos: a.pos, block: a.block });
+    else if (b.sig !== a.sig) modified.push({ pos: b.pos, prev: a.block, next: b.block });
+  }
+  for (const [k, b] of mapB.entries()) {
+    if (!mapA.has(k)) added.push({ pos: b.pos, block: b.block });
+  }
+  return { added, removed, modified };
+}
+
+function renderSchematicDiffUi() {
+  const diff = state.schematicDiff;
+  const pill = $('schematicDiffPill');
+  const listEl = $('schematicDiffList');
+  const actionsEl = $('schematicDiffActions');
+  const metaEl = $('schematicDiffMeta');
+  if (!diff) {
+    if (pill) pill.hidden = true;
+    if (actionsEl) actionsEl.hidden = !state.diffBaseline;
+    if (metaEl) metaEl.textContent = state.diffBaseline ? `Baseline (${state.diffBaseline.blocks.length} blk)` : 'No baseline';
+    if (listEl) {
+      listEl.replaceChildren(hint(
+        state.diffBaseline
+          ? 'Baseline snapshotted. Edit blocks and click Refresh diff, or choose Compare file...'
+          : 'Snapshot a baseline or pick a second schematic file to view +added, -removed, and ~modified blocks in 3D.',
+      ));
+    }
+    return;
+  }
+
+  const { added, removed, modified, label } = diff;
+  const total = added.length + removed.length + modified.length;
+  if (pill) {
+    pill.hidden = false;
+    $('diffHudAdded').textContent = `+${added.length}`;
+    $('diffHudRemoved').textContent = `-${removed.length}`;
+    $('diffHudModified').textContent = `~${modified.length}`;
+  }
+  if (actionsEl) actionsEl.hidden = false;
+  if (metaEl) metaEl.textContent = `${label || 'Diff'}: +${added.length} -${removed.length} ~${modified.length}`;
+  if (!listEl) return;
+  if (!total) {
+    listEl.replaceChildren(hint('Identical! Zero block differences found.'));
+    return;
+  }
+
+  const rows = [];
+  const CAP = 180;
+  const pushRow = (kind, sym, pos, text) => {
+    if (rows.length >= CAP) return;
+    rows.push(h('button', {
+      class: 'list-item',
+      title: `Focus camera on (${fmtPos(pos)})`,
+      onclick: () => {
+        state.renderer?.focusBlock(pos);
+        updateInspector(pos, true);
+      },
+    },
+      h('span', { class: `diff-tag ${kind}` }, sym),
+      h('span', { class: 'main' }, text),
+      h('span', { class: 'aside' }, fmtPos(pos))));
+  };
+  for (const it of added) pushRow('added', '+', it.pos, getBlockLabel(it.block.kind || it.block.type));
+  for (const it of removed) pushRow('removed', '-', it.pos, getBlockLabel(it.block.kind || it.block.type));
+  for (const it of modified) {
+    const aLbl = getBlockLabel(it.prev.kind || it.prev.type);
+    const bLbl = getBlockLabel(it.next.kind || it.next.type);
+    pushRow('modified', '~', it.pos, aLbl === bLbl ? `${bLbl} (state)` : `${aLbl} → ${bLbl}`);
+  }
+  if (total > CAP) {
+    rows.push(hint(`Showing first ${CAP} of ${total.toLocaleString()} differences.`));
+  }
+  listEl.replaceChildren(...rows);
+}
+
+function applySchematicDiff(baseCirc, targetCirc, label = 'Diff') {
+  const diff = computeDetailedSchematicDiff(baseCirc, targetCirc);
+  state.schematicDiff = { ...diff, label };
+  state.renderer?.setSchematicDiffOverlay(diff);
+  renderSchematicDiffUi();
+  return diff;
+}
+
+function clearSchematicDiff(silent = false) {
+  const had = !!state.schematicDiff;
+  state.schematicDiff = null;
+  state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
+  renderSchematicDiffUi();
+  if (had && !silent) toast('Cleared 3D schematic diff');
+}
+
+function snapshotDiffBaseline() {
+  const live = getCurrentLiveCircuit();
+  if (!live) return;
+  state.diffBaseline = structuredClone(live);
+  applySchematicDiff(state.diffBaseline, live, 'vs Baseline');
+  toast(`Baseline snapshotted (${plural(live.blocks?.length || 0, 'block')})`);
+}
+
+async function compareSchematicFile(file) {
+  if (!file) return;
+  const live = getCurrentLiveCircuit();
+  if (!live) return;
+  try {
+    const parsed = await parseAnySchematicFile(file.name, await file.arrayBuffer());
+    const diff = applySchematicDiff(live, parsed, `vs ${file.name}`);
+    const total = diff.added.length + diff.removed.length + diff.modified.length;
+    toast(`3D Diff vs ${file.name}: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length} (${plural(total, 'change')})`, 3600);
+  } catch (err) {
+    toast(`Compare failed: ${err.message}`, 4200);
+  }
+}
+
 function showBeforeAfter(before) {
   state.showingBefore = before;
   const label = before ? 'Show after' : 'Show before';
@@ -4871,10 +5629,129 @@ function showBeforeAfter(before) {
     resetCamera: false,
     preserveLightOverlay: state.lightOverlayActive,
   });
-  const diffPositions = computeCircuitDiffPositions(state.originalCircuit, state.optimizedCircuit);
-  state.renderer?.setDiffHighlights(diffPositions);
+  const baseC = before ? state.optimizedCircuit : state.originalCircuit;
+  const curC = before ? state.originalCircuit : state.optimizedCircuit;
+  applySchematicDiff(baseC, curC, state.beforeAfterSource === 'spawn_proof' ? 'Spawn-proof' : 'Compactor');
   if (state.beforeAfterSource === 'spawn_proof' && !state.lightOverlayActive && state.worldLogicReport) {
     refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
+  }
+}
+
+// --- 1-Click Redstone X-Ray (V) + Signal Power & Tick-Activity / Lag Hotspot Heatmap ---
+function syncQuickXrayUi() {
+  const active = !!state.quickXrayActive;
+  if ($('btnQuickXray')) $('btnQuickXray').setAttribute('aria-pressed', String(active));
+  if ($('btnQuickXrayCard')) $('btnQuickXrayCard').setAttribute('aria-pressed', String(active));
+}
+
+function toggleQuickXray() {
+  if (!state.renderer) return;
+  if (!state.quickXrayActive) {
+    const curSolid = Number($('opSolid')?.value ?? 100);
+    state.quickXrayPrevSolid = curSolid > 25 ? curSolid : 100;
+    state.quickXrayActive = true;
+    if ($('opSolid')) { $('opSolid').value = '18'; $('opSolidVal').textContent = '18%'; }
+    if ($('opContainer')) { $('opContainer').value = '100'; $('opContainerVal').textContent = '100%'; }
+    if ($('opRedstone')) { $('opRedstone').value = '100'; $('opRedstoneVal').textContent = '100%'; }
+    state.renderer.setXray({ solidOpacity: 0.18, containerOpacity: 1.0, redstoneOpacity: 1.0 });
+    syncQuickXrayUi();
+    toast('Redstone X-Ray ON (solid blocks 18% · V to restore)', 2000);
+  } else {
+    const restore = Math.max(0, Math.min(100, Number(state.quickXrayPrevSolid ?? 100)));
+    state.quickXrayActive = false;
+    if ($('opSolid')) { $('opSolid').value = String(restore); $('opSolidVal').textContent = `${restore}%`; }
+    state.renderer.setXray({ solidOpacity: restore / 100 });
+    syncQuickXrayUi();
+    toast(`Redstone X-Ray OFF (solid blocks ${restore}%)`, 1800);
+  }
+}
+
+function setHeatmapMode(mode) {
+  state.heatmapMode = (mode === 'power' || mode === 'activity') ? mode : 'off';
+  if ($('heatmapModeGroup')) {
+    setPressed($('heatmapModeGroup').querySelectorAll('button'), (b) => b.dataset.hmode === state.heatmapMode);
+  }
+  refreshHeatmapOverlay();
+}
+
+function resetHeatmapActivity() {
+  state.activityCounts.clear();
+  refreshHeatmapOverlay();
+  toast('Reset tick-activity counters');
+}
+
+function refreshHeatmapOverlay() {
+  const mode = state.heatmapMode;
+  const sumEl = $('heatmapSummary');
+  const listEl = $('heatmapHotspotsList');
+  if (!state.renderer) return;
+
+  if (mode === 'off') {
+    state.renderer.setHeatmapOverlay([]);
+    if (sumEl) sumEl.textContent = 'Heatmap inactive.';
+    if (listEl) listEl.hidden = true;
+    return;
+  }
+
+  if (mode === 'power') {
+    const entries = [];
+    let maxP = 0;
+    for (const b of state.blockByPos.values()) {
+      if (!b?.pos) continue;
+      let ss = 0;
+      if (b.type === 'dust') ss = b.power | 0;
+      else if (b.type === 'comparator') ss = b.output | 0;
+      else if (b.type === 'repeater' || b.type === 'lever' || b.type === 'button' || b.type === 'observer') ss = b.powered ? 15 : 0;
+      else if (b.type === 'torch') ss = b.lit !== false ? 15 : 0;
+      else if (b.type === 'redstone_block') ss = 15;
+      else if (b.type === 'lamp' || b.type?.endsWith('copper_bulb')) ss = b.lit ? 15 : 0;
+      else if (typeof b.signal === 'number' && b.signal > 0) ss = Math.min(15, b.signal | 0);
+      else if (typeof b.power === 'number' && b.power > 0) ss = Math.min(15, b.power | 0);
+      if (ss > 0) {
+        entries.push({ pos: b.pos, value: ss / 15 });
+        if (ss > maxP) maxP = ss;
+      }
+    }
+    state.renderer.setHeatmapOverlay(entries);
+    if (sumEl) sumEl.textContent = entries.length ? `Power heatmap: ${plural(entries.length, 'active block')} (peak SS ${maxP})` : 'Power heatmap: no powered blocks at this tick.';
+    if (listEl) listEl.hidden = true;
+    return;
+  }
+
+  // Activity / Lag Hotspot Profiler
+  const all = Array.from(state.activityCounts.values());
+  if (!all.length) {
+    state.renderer.setHeatmapOverlay([]);
+    if (sumEl) sumEl.textContent = 'Lag profiler: step or play simulation to record block updates.';
+    if (listEl) {
+      listEl.hidden = false;
+      listEl.replaceChildren(hint('No block updates recorded yet. Press Play or Step to profile hotspots.'));
+    }
+    return;
+  }
+  all.sort((a, b) => b.count - a.count);
+  const maxC = all[0].count || 1;
+  let totalUpdates = 0;
+  const entries = all.map((r) => {
+    totalUpdates += r.count;
+    return { pos: r.pos, value: r.count / maxC };
+  });
+  state.renderer.setHeatmapOverlay(entries);
+  if (sumEl) sumEl.textContent = `${totalUpdates.toLocaleString()} updates across ${plural(all.length, 'block')} · peak ${maxC}`;
+  if (listEl) {
+    listEl.hidden = false;
+    const top5 = all.slice(0, 5);
+    listEl.replaceChildren(...top5.map((r, idx) => h('button', {
+      class: 'list-item',
+      title: `Jump to hotspot #${idx + 1} at (${fmtPos(r.pos)})`,
+      onclick: () => {
+        state.renderer?.focusBlock(r.pos);
+        updateInspector(r.pos, true);
+      },
+    },
+      h('span', { class: 'hotspot-rank' }, `#${idx + 1}`),
+      h('span', { class: 'main' }, `${getBlockLabel(r.type)} (${fmtPos(r.pos)})`),
+      h('span', { class: 'aside' }, `${r.count}×`))));
   }
 }
 
@@ -5074,6 +5951,8 @@ async function exportCurrentCircuit(fmt) {
     downloadBlob(new Blob([await exportSchemV3Bytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
   } else if (fmt === 'nbt') {
     downloadBlob(new Blob([await exportStructureNbtBytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
+  } else if (fmt === 'mcstructure') {
+    downloadBlob(new Blob([await exportMcstructureBytes(liveCircuit)], { type: 'application/octet-stream' }), filename);
   } else if (fmt === 'mcfunction') {
     downloadBlob(new Blob([exportMcfunctionText(liveCircuit)], { type: 'text/plain' }), filename);
   } else if (fmt === 'json') {
@@ -5448,6 +6327,7 @@ function wireTopbar() {
   if (lightBtn) lightBtn.onclick = guard(toggleLightOverlayUI);
   const subtickBtn = $('btnSubtickOverlay');
   if (subtickBtn) subtickBtn.onclick = guard(toggleSubtickOverlayUI);
+  if ($('btnQuickXray')) $('btnQuickXray').onclick = guard(toggleQuickXray);
   $('btnTogglePanel').onclick = () => setPanelVisible(!isSidebarVisible());
   if ($('btnCloseSidebar')) $('btnCloseSidebar').onclick = () => setPanelVisible(false);
   if ($('sidebarBackdrop')) $('sidebarBackdrop').onclick = () => setPanelVisible(false);
@@ -5473,7 +6353,10 @@ function wireTopbar() {
         if (act === 'templates') openTemplateGallery();
         else if (act === 'undo') undoBuildEdit();
         else if (act === 'redo') redoBuildEdit();
+        else if (act === 'select') { setTool('select'); toast('Select region: click Corner A then Corner B'); }
         else if (act === 'measure') { setTool('measure'); toast('Measure tool: click Point A then Point B'); }
+        else if (act === 'quick-xray') toggleQuickXray();
+        else if (act === 'compare-file') $('compareFileInput')?.click();
         else if (act === 'chunk-borders') {
           setChunkBordersVisible(!state.chunkBordersVisible);
           toast(state.chunkBordersVisible ? '16×16 chunk borders shown' : '16×16 chunk borders hidden');
@@ -5485,6 +6368,7 @@ function wireTopbar() {
         else if (act === 'import') openQuickDropModal();
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
+        else if (act === 'export-mcstructure') await exportCurrentCircuit('mcstructure');
         else if (act === 'export-json') await exportCurrentCircuit('json');
         else if (act === 'share') await copyShareLink();
         else if (act === 'version-cycle') {
@@ -5603,6 +6487,7 @@ function wireTopbar() {
       $('importMenu').hidePopover();
       if (btn.dataset.import === 'open') $('fileInput').click();
       else if (btn.dataset.import === 'merge') $('mergeFileInput').click();
+      else if (btn.dataset.import === 'compare') $('compareFileInput')?.click();
       else if (btn.dataset.import === 'pack') $('packFileInput').click();
       else if (btn.dataset.import === 'paste') openQuickDropModal();
     };
@@ -5617,6 +6502,13 @@ function wireTopbar() {
     e.target.value = '';
     if (file) await importSchematicFile(file, { merge: true });
   });
+  if ($('compareFileInput')) {
+    $('compareFileInput').onchange = guard(async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (file) await compareSchematicFile(file);
+    });
+  }
   $('packFileInput').onchange = guard(async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -5698,6 +6590,22 @@ function wireViewport() {
   $('btnRotateBlock').onclick = () => rotatePlaceFacing();
   if ($('btnUndoBuild')) $('btnUndoBuild').onclick = guard(undoBuildEdit);
   if ($('btnRedoBuild')) $('btnRedoBuild').onclick = guard(redoBuildEdit);
+  if ($('btnDiffHudClear')) $('btnDiffHudClear').onclick = () => clearSchematicDiff();
+  if ($('btnRegCopy')) $('btnRegCopy').onclick = guard(regionCopy);
+  if ($('btnRegPaste')) $('btnRegPaste').onclick = guard(regionPaste);
+  if ($('btnRegRotY')) $('btnRegRotY').onclick = guard(regionRotateY);
+  if ($('btnRegMirrorX')) $('btnRegMirrorX').onclick = guard(() => regionMirror('x'));
+  if ($('btnRegMirrorZ')) $('btnRegMirrorZ').onclick = guard(() => regionMirror('z'));
+  if ($('btnRegFill')) $('btnRegFill').onclick = guard(regionFill);
+  if ($('btnRegClear')) $('btnRegClear').onclick = guard(regionClear);
+  if ($('btnRegCrop')) $('btnRegCrop').onclick = guard(regionCrop);
+  if ($('btnRegClose')) $('btnRegClose').onclick = () => clearRegionSelection();
+  if ($('regionActions')) {
+    for (const btn of $('regionActions').querySelectorAll('[data-nudge]')) {
+      const [dx, dy, dz] = btn.dataset.nudge.split(',').map(Number);
+      btn.onclick = guard(() => regionNudge(dx, dy, dz));
+    }
+  }
   if ($('btnSelPillInspect')) {
     $('btnSelPillInspect').onclick = () => {
       setPanelVisible(true);
@@ -5828,6 +6736,11 @@ function wireInspector() {
     applyTimelineAction({ type: 'insert_item', pos: state.selectedPos, item, count });
     toast(`Inserted ${count} ${item} at ${fmtPos(state.selectedPos)}`);
   });
+  if ($('btnInvAutoFill')) {
+    $('btnInvAutoFill').onclick = guard(() => {
+      autoFillSelectedContainerForSS(Number($('invAutoFillSs')?.value ?? 8));
+    });
+  }
   $('btnDropItem').onclick = guard(() => {
     const rawVal = $('dropItemType').value;
     const blocks = getBlocksArray();
@@ -5978,6 +6891,17 @@ function wireInspector() {
   if ($('btnPillLayerPrev')) $('btnPillLayerPrev').onclick = () => stepLayerGuide(-1);
   if ($('btnPillLayerNext')) $('btnPillLayerNext').onclick = () => stepLayerGuide(1);
   if ($('btnPillLayerExit')) $('btnPillLayerExit').onclick = () => setLayerGuideActive(false);
+  if ($('btnDiffSnapshot')) $('btnDiffSnapshot').onclick = guard(snapshotDiffBaseline);
+  if ($('btnDiffCompareFile')) $('btnDiffCompareFile').onclick = () => $('compareFileInput')?.click();
+  if ($('btnDiffRecompute')) {
+    $('btnDiffRecompute').onclick = guard(() => {
+      if (!state.diffBaseline) return toast('Snapshot a baseline first.');
+      const live = getCurrentLiveCircuit();
+      const diff = applySchematicDiff(state.diffBaseline, live, 'vs Baseline');
+      toast(`Diff refreshed: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length}`);
+    });
+  }
+  if ($('btnDiffClear')) $('btnDiffClear').onclick = () => clearSchematicDiff();
   $('btnHillClimb').onclick = guard(runHillClimbUI);
   $('btnToggleBeforeAfter').onclick = guard(() => showBeforeAfter(!state.showingBefore));
   if ($('btnToggleSpawnProofBefore')) {
@@ -6030,11 +6954,20 @@ function wireCamera() {
     $(id).oninput = scheduleXray;
   }
   $('chkSignalLabels').onchange = scheduleXray;
+  if ($('btnQuickXrayCard')) $('btnQuickXrayCard').onclick = guard(toggleQuickXray);
+  if ($('heatmapModeGroup')) {
+    for (const btn of $('heatmapModeGroup').querySelectorAll('button')) {
+      btn.onclick = guard(() => setHeatmapMode(btn.dataset.hmode));
+    }
+  }
+  if ($('btnHeatmapReset')) $('btnHeatmapReset').onclick = guard(resetHeatmapActivity);
   if ($('chkSubtickOverlay')) {
     $('chkSubtickOverlay').onchange = guard(() => setSubtickOverlayActive($('chkSubtickOverlay').checked));
   }
   $('btnResetXray').onclick = () => {
     if (xrayRaf) { cancelAnimationFrame(xrayRaf); xrayRaf = 0; }
+    state.quickXrayActive = false;
+    syncQuickXrayUi();
     state.layerGuide.active = false;
     state.bomHighlightKey = null;
     state.renderer?.setBomHighlights([]);
@@ -6138,6 +7071,16 @@ function wireKeyboard() {
           guard(redoBuildEdit)();
           return;
         }
+        if (k === 'c' && state.region.a && state.region.b) {
+          e.preventDefault();
+          guard(regionCopy)();
+          return;
+        }
+        if (k === 'v' && state.region.clipboard?.blocks?.length) {
+          e.preventDefault();
+          guard(regionPaste)();
+          return;
+        }
       }
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -6148,6 +7091,7 @@ function wireKeyboard() {
         el.blur();
       } else {
         clearMeasure(true);
+        clearRegionSelection(true);
         clearSelection();
         setTool('interact');
       }
@@ -6189,6 +7133,15 @@ function wireKeyboard() {
     } else if (e.code === 'KeyX') {
       e.preventDefault();
       setTool('erase');
+    } else if (e.code === 'KeyS') {
+      e.preventDefault();
+      e.stopPropagation();
+      state.renderer?.keysDown?.delete('KeyS');
+      setTool('select');
+      toast('Region Select: click Corner A then Corner B', 1800);
+    } else if (e.code === 'KeyV') {
+      e.preventDefault();
+      guard(toggleQuickXray)();
     } else if (e.code === 'KeyM') {
       e.preventDefault();
       setTool('measure');
@@ -6258,6 +7211,7 @@ async function boot() {
       onBlockClick: guard(onBlockClick3D),
       onFloorPlace: guard(onFloorPlace3D),
       onPickBlock: guard(onPickBlock3D),
+      onLongPress: guard(onLongPressBlock3D),
       onCameraChange: (q) => {
         updateCompass(q);
         if (state.tool === 'place' && !state.manualFacing) updateBuildBanner();
@@ -6292,6 +7246,23 @@ async function boot() {
       clearMeasure,
       renderMaterialListBom,
       setChunkBordersVisible,
+      toggleQuickXray,
+      setHeatmapMode,
+      refreshHeatmapOverlay,
+      snapshotDiffBaseline,
+      applySchematicDiff,
+      clearSchematicDiff,
+      clearRegionSelection,
+      regionCopy,
+      regionPaste,
+      regionRotateY,
+      regionMirror,
+      regionNudge,
+      regionFill,
+      regionClear,
+      regionCrop,
+      autoFillSelectedContainerForSS,
+      applyBatchBlockChanges,
     };
     state.renderer.resize();
 

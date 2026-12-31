@@ -522,6 +522,105 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: va
 .diff-bar .segmented { flex: none; }
 .diff-bar .segmented button { padding: 0 7px; font-size: 10.5px; }
 
+/* Wave 11: 3D Schematic Diff HUD Pill & Diff List Badges */
+.diff-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 9px;
+  background: var(--overlay);
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  pointer-events: auto;
+  font-size: 11px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.diff-hud-title { font-weight: 600; color: var(--text-2); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+.diff-stat { font-weight: 600; font-size: 11px; padding: 1px 5px; border-radius: 3px; background: var(--panel); border: 1px solid var(--line); }
+.diff-stat.added { color: var(--pass); border-color: rgba(34, 197, 94, 0.4); }
+.diff-stat.removed { color: var(--fail); border-color: rgba(239, 68, 68, 0.4); }
+.diff-stat.modified { color: var(--warn); border-color: rgba(234, 179, 8, 0.4); }
+.diff-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font: 700 11px/1 var(--mono);
+}
+.diff-tag.added { color: var(--pass); background: rgba(34, 197, 94, 0.14); }
+.diff-tag.removed { color: var(--fail); background: rgba(239, 68, 68, 0.14); }
+.diff-tag.modified { color: var(--warn); background: rgba(234, 179, 8, 0.14); }
+
+/* Wave 11: Contextual Build Mode Region Selection Action Bar */
+.region-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 68px;
+  transform: translateX(-50%);
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: calc(100% - 24px);
+  padding: 4px 6px 4px 9px;
+  background: var(--overlay);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.region-chip {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.region-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.region-actions::-webkit-scrollbar { display: none; }
+.region-actions button.sm { flex: none; height: 22px; padding: 0 6px; font-size: 10.5px; }
+.region-nudge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 3px;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+.region-nudge button.sm { min-width: 24px; padding: 0 4px; }
+
+/* Wave 11: 1-Click X-Ray & Heatmap Controls */
+#btnQuickXray[aria-pressed="true"],
+#btnQuickXrayCard[aria-pressed="true"] {
+  background: rgba(124, 196, 250, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.heatmap-modes { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.heatmap-modes button { justify-content: center; padding: 0 4px; white-space: nowrap; }
+.hotspot-rank {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 16px;
+  border-radius: 3px;
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  font: 700 10px/1 var(--mono);
+}
+
 /* Hotbar */
 .hotbar {
   position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
@@ -783,9 +882,12 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: va
 
 /* Minecraft-authentic interactive inventory slots with pixel-art item icons & bottom-right stack counts */
 .inv-grid { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 3px; }
+.inv-grid.slots-1 { grid-template-columns: repeat(1, 44px); }
 .inv-grid.slots-5 { grid-template-columns: repeat(5, 38px); }
+.inv-grid.slots-6 { grid-template-columns: repeat(3, 40px); }
 .inv-grid.slots-3 { grid-template-columns: repeat(3, 40px); }
 .inv-grid.slots-9 { grid-template-columns: repeat(3, 40px); }
+.inv-autofill-row { padding-top: 2px; border-top: 1px solid var(--line); }
 .inv-slot {
   position: relative; aspect-ratio: 1; width: 100%; height: auto; padding: 0; overflow: hidden;
   display: flex; align-items: center; justify-content: center; cursor: pointer;
@@ -1205,6 +1307,8 @@ kbd {
 @container viewport (max-width: 690px) {
   .compass { bottom: 64px; }
   .build-banner { left: 10px; bottom: 64px; transform: none; max-width: calc(100% - 132px); overflow: hidden; }
+  .region-bar { left: 10px; right: 10px; bottom: 64px; transform: none; max-width: none; }
+  .viewport-wrap:has(.region-bar:not([hidden])) .compass { display: none; }
   .selection-pill { left: 10px; right: 124px; bottom: 64px; transform: none; max-width: none; }
   .toast { bottom: 100px; max-width: calc(100% - 132px); }
 }
@@ -1307,6 +1411,7 @@ kbd {
   .hud-btn { padding: 3px 7px; font-size: 10.5px; min-height: 26px; }
   .compass { right: 8px; bottom: 56px; transform: scale(0.72); transform-origin: bottom right; opacity: 0.92; }
   .build-banner { left: 8px; bottom: 58px; transform: none; max-width: calc(100% - 94px); padding: 4px 6px 4px 8px; }
+  .region-bar { left: 8px; right: 8px; bottom: 58px; transform: none; max-width: none; padding: 4px 5px 4px 8px; }
   .selection-pill { left: 8px; right: 88px; bottom: 58px; transform: none; max-width: none; padding: 4px 4px 4px 8px; }
   .selection-pill button.sm { height: 26px; padding: 0 6px; }
   .toast { top: auto; left: 8px; right: 88px; bottom: 98px; max-width: none; }
@@ -1356,11 +1461,11 @@ kbd {
 
 @media (max-width: 420px) {
   #btnTemplates { display: none; }
-  #templateSelect { min-width: 56px; flex: 1 1 72px; }
+  #templateSelect { min-width: 48px; flex: 1 1 56px; }
   .topbar { gap: 2px; padding-left: 5px; padding-right: 5px; }
   .topbar button.icon-only { width: 28px; }
-  .topbar .segmented button { padding: 0 4px; }
-  .topbar .segmented button .i { width: 14px; height: 14px; }
+  .topbar .segmented button { padding: 0 3px; }
+  .topbar .segmented button .i { width: 13px; height: 13px; }
   .transport button { width: 26px; height: 28px; }
   .transport .play { width: 32px; }
   .transport #btnStep100 { display: none; }

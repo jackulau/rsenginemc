@@ -9,11 +9,24 @@ from pathlib import Path
 
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
-from .dsl import circuit_bom
+from .dsl import (
+    circuit_bom,
+    crop_circuit,
+    diff_bom,
+    mirror_circuit,
+    rotate_circuit,
+    translate_circuit,
+)
 from .export import DEFAULT_STUDIO_URL, export_mcfunction, export_sponge_schem, studio_url
 from .mcp_server import RedstoneMcpServer, main as mcp_main
-from .schematics import export_litematic, inspect_schematic, load_any_schematic, save_structure_nbt
-from .visualizer import render_html_viewer, render_isometric_svg
+from .schematics import (
+    export_litematic,
+    inspect_schematic,
+    load_any_schematic,
+    save_mcstructure,
+    save_structure_nbt,
+)
+from .visualizer import render_diff_svg, render_html_viewer, render_isometric_svg
 
 
 def _parse_json_arg(raw: str | None, default: object = None):
@@ -235,7 +248,7 @@ def main(argv: list[str] | None = None) -> None:
     p_wf.add_argument("--no-subticks", action="store_true")
     p_wf.add_argument("--json", dest="as_json", action="store_true")
 
-    p_svg = sub.add_parser("render-svg", help="Render a vector isometric/orthographic SVG or 2x2 contact sheet")
+    p_svg = sub.add_parser("render-svg", help="Render a vector isometric/orthographic SVG, 2x2 contact sheet, or 3x2 6-view verification sheet")
     p_svg.add_argument("target", help="Template name or path to schematic/circuit")
     p_svg.add_argument("--out", "--out-svg", dest="out_svg", default=None, help="Output .svg path (prints SVG to stdout if omitted)")
     p_svg.add_argument("--gt", type=int, default=None)
@@ -247,7 +260,9 @@ def main(argv: list[str] | None = None) -> None:
     p_svg.add_argument("--subticks", action="store_true")
     p_svg.add_argument("--no-qc", action="store_true")
     p_svg.add_argument("--light-overlay", action="store_true")
+    p_svg.add_argument("--power-heatmap", action="store_true", help="Fade structural blocks and tint redstone along SS 0..15 cold-to-hot gradient")
     p_svg.add_argument("--bundle", action="store_true", help="Render a 2x2 multi-angle contact-sheet SVG")
+    p_svg.add_argument("--six-view", action="store_true", help="Render a 3x2 6-view orthographic + isometric verification sheet SVG")
     p_svg.add_argument("--version", default=None)
     p_svg.add_argument("--world-seed", type=int, default=None)
     p_svg.add_argument("--width", type=int, default=720)
@@ -298,19 +313,43 @@ def main(argv: list[str] | None = None) -> None:
 
     p_insp = sub.add_parser(
         "inspect-schematic",
-        help="Fast header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.nbt/.json",
+        help="Fast header, bounds, palette, TileEntity & Entity summary for .litematic/.schem/.schematic/.mcstructure/.nbt/.json",
     )
-    p_insp.add_argument("path", help="Path to .litematic, .schem, .nbt, or .json file")
+    p_insp.add_argument("path", help="Path to .litematic, .schem, .schematic, .mcstructure, .nbt, or .json file")
     p_insp.add_argument("--json", dest="as_json", action="store_true")
 
     p_conv = sub.add_parser(
         "convert",
-        help="Losslessly convert between .litematic, .schem (v2/v3), .nbt, .json, and .mcfunction (or export a template)",
+        help="Losslessly convert between .litematic, .schem (v2/v3), .schematic (input), .mcstructure (Bedrock), .nbt, .json, and .mcfunction",
     )
     p_conv.add_argument("input", help="Input schematic file path or built-in template name")
-    p_conv.add_argument("output", help="Output file path (.litematic, .schem, .nbt, .json, .mcfunction)")
+    p_conv.add_argument("output", help="Output file path (.litematic, .schem, .mcstructure, .nbt, .json, .mcfunction)")
     p_conv.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
     p_conv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_diff = sub.add_parser(
+        "diff",
+        help="Structural block/port/waterlog diff between two circuits/schematics with optional BOM delta & diff SVG",
+    )
+    p_diff.add_argument("target_a", help="Baseline template name or schematic/circuit path")
+    p_diff.add_argument("target_b", help="Target template name or schematic/circuit path")
+    p_diff.add_argument("--bom", action="store_true", help="Include survival Bill-of-Materials delta")
+    p_diff.add_argument("--out-svg", default=None, help="Optional destination path for isometric diff SVG")
+    p_diff.add_argument("--json", dest="as_json", action="store_true")
+
+    p_xf = sub.add_parser(
+        "transform",
+        help="Apply 3D geometric transforms (rotate/mirror/translate/crop) and export to any schematic format",
+    )
+    p_xf.add_argument("target", help="Template name or schematic/circuit path")
+    p_xf.add_argument("--out", required=True, help="Output path (.json, .litematic, .schem, .mcstructure, .nbt, .mcfunction)")
+    p_xf.add_argument("--rotate", type=int, default=0, choices=[0, 90, 180, 270], help="Clockwise Y rotation in degrees")
+    p_xf.add_argument("--mirror", default=None, choices=["x", "y", "z", "xz"], help="Mirror axis")
+    p_xf.add_argument("--translate", nargs=3, type=int, default=None, metavar=("DX", "DY", "DZ"), help="Integer translation vector")
+    p_xf.add_argument("--crop", nargs=6, type=int, default=None, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"), help="Inclusive 3D crop bounding box")
+    p_xf.add_argument("--normalize-origin", action="store_true", help="Shift minimum block coordinate to (0, 0, 0)")
+    p_xf.add_argument("--schem-version", type=int, default=3, choices=[2, 3])
+    p_xf.add_argument("--json", dest="as_json", action="store_true")
 
     p_bom = sub.add_parser(
         "bom",
@@ -815,12 +854,31 @@ def main(argv: list[str] | None = None) -> None:
             c = load_target(args.target)
             mcp = RedstoneMcpServer(mode="code", engine=eng)
             acts = _parse_json_arg(args.actions, None)
-            if args.bundle:
+            if args.six_view:
+                rep = mcp._rs_api.viz.six_view(
+                    c,
+                    gt=args.gt,
+                    actions=acts,
+                    light_overlay=args.light_overlay,
+                    power_heatmap=args.power_heatmap,
+                    attach=False,
+                    version=args.version,
+                    world_seed=args.world_seed,
+                    qc_links=not args.no_qc,
+                    show_subticks=args.subticks,
+                    layer_min_y=args.layer_min_y,
+                    layer_max_y=args.layer_max_y,
+                    width=max(args.width, 1200),
+                    height=max(args.height, 760),
+                    output_path=args.out_svg,
+                )
+            elif args.bundle:
                 rep = mcp._rs_api.viz.inspect_bundle(
                     c,
                     gt=args.gt,
                     actions=acts,
                     light_overlay=args.light_overlay,
+                    power_heatmap=args.power_heatmap,
                     attach=False,
                     version=args.version,
                     world_seed=args.world_seed,
@@ -847,6 +905,7 @@ def main(argv: list[str] | None = None) -> None:
                     height=args.height,
                     projection=args.projection,
                     light_overlay=args.light_overlay,
+                    power_heatmap=args.power_heatmap,
                 )
             if args.as_json:
                 out_s = dict(rep)
@@ -929,6 +988,9 @@ def main(argv: list[str] | None = None) -> None:
             elif ext == ".schem":
                 export_sponge_schem(c, out_p, version=args.schem_version)
                 fmt = f"schem_v{args.schem_version}"
+            elif ext == ".mcstructure":
+                save_mcstructure(c, out_p)
+                fmt = "mcstructure"
             elif ext == ".nbt":
                 save_structure_nbt(c, out_p)
                 fmt = "structure_nbt"
@@ -940,7 +1002,7 @@ def main(argv: list[str] | None = None) -> None:
                 fmt = "mcfunction"
             else:
                 raise ValueError(
-                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .nbt, .json, or .mcfunction."
+                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .mcstructure, .nbt, .json, or .mcfunction."
                 )
             rep_conv = {
                 "input": str(args.input),
@@ -953,6 +1015,105 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(rep_conv, indent=2))
             else:
                 print(f"Converted {args.input} -> {out_p} ({fmt}, {rep_conv['blocks']} blocks, {rep_conv['bytes']} bytes)")
+        elif args.cmd == "diff":
+            ca = load_target(args.target_a)
+            cb = load_target(args.target_b)
+            mcp = RedstoneMcpServer(mode="code", engine=eng)
+            rep_diff = mcp._rs_api.sim.diff_circuits(ca, cb)
+            if args.bom:
+                rep_diff["bom_diff"] = diff_bom(ca, cb)
+            if args.out_svg:
+                svg_p = Path(args.out_svg)
+                svg_p.parent.mkdir(parents=True, exist_ok=True)
+                svg_text = render_diff_svg(ca, cb)
+                svg_p.write_text(svg_text, encoding="utf-8")
+                rep_diff["saved_svg"] = str(svg_p.resolve())
+                rep_diff["svg_bytes"] = len(svg_text.encode("utf-8"))
+            if args.as_json:
+                print(json.dumps(rep_diff, indent=2))
+            else:
+                print(rep_diff["summary"])
+                if args.bom and isinstance(rep_diff.get("bom_diff"), dict):
+                    bd = rep_diff["bom_diff"]
+                    print(
+                        f"BOM Delta: blocks={bd['net_block_delta']:+d} "
+                        f"stacks={bd['net_stack_delta']:+d} "
+                        f"shulker_boxes={bd['shulker_boxes_delta']:+d}"
+                    )
+                if rep_diff.get("saved_svg"):
+                    print(f"Saved diff SVG ({rep_diff['svg_bytes']} bytes) -> {rep_diff['saved_svg']}")
+        elif args.cmd == "transform":
+            c = load_target(args.target)
+            if args.rotate:
+                c = rotate_circuit(c, degrees=args.rotate)
+            if args.mirror:
+                c = mirror_circuit(c, axis=args.mirror)
+            if args.translate:
+                c = translate_circuit(c, args.translate[0], args.translate[1], args.translate[2])
+            if args.crop:
+                x0, y0, z0, x1, y1, z1 = args.crop
+                c = crop_circuit(c, (x0, y0, z0), (x1, y1, z1), normalize_origin=bool(args.normalize_origin))
+            elif args.normalize_origin:
+                blks = c.get("blocks") or []
+                if blks:
+                    ox = min(int(b["pos"][0]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
+                    oy = min(int(b["pos"][1]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
+                    oz = min(int(b["pos"][2]) for b in blks if b.get("pos") and len(b["pos"]) >= 3)
+                    if ox != 0 or oy != 0 or oz != 0:
+                        c = translate_circuit(c, -ox, -oy, -oz)
+            out_p = Path(args.out)
+            ext = out_p.suffix.lower()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if ext == ".litematic":
+                export_litematic(c, out_p)
+                fmt = "litematic"
+            elif ext == ".schem":
+                export_sponge_schem(c, out_p, version=args.schem_version)
+                fmt = f"schem_v{args.schem_version}"
+            elif ext == ".mcstructure":
+                save_mcstructure(c, out_p)
+                fmt = "mcstructure"
+            elif ext == ".nbt":
+                save_structure_nbt(c, out_p)
+                fmt = "structure_nbt"
+            elif ext == ".json":
+                out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
+                fmt = "json"
+            elif ext == ".mcfunction":
+                out_p.write_text(export_mcfunction(c, include_nbt=True), encoding="utf-8")
+                fmt = "mcfunction"
+            else:
+                raise ValueError(
+                    f"Unsupported output extension '{ext}'. Expected .litematic, .schem, .mcstructure, .nbt, .json, or .mcfunction."
+                )
+            blks = c.get("blocks") or []
+            if blks:
+                xs = [int(b["pos"][0]) for b in blks]
+                ys = [int(b["pos"][1]) for b in blks]
+                zs = [int(b["pos"][2]) for b in blks]
+                b_bounds = {"min": [min(xs), min(ys), min(zs)], "max": [max(xs), max(ys), max(zs)]}
+            else:
+                b_bounds = {"min": [0, 0, 0], "max": [0, 0, 0]}
+            rep_xf = {
+                "input": str(args.target),
+                "output": str(out_p.resolve()),
+                "format": fmt,
+                "rotate": args.rotate,
+                "mirror": args.mirror,
+                "translate": args.translate,
+                "crop": args.crop,
+                "normalize_origin": bool(args.normalize_origin),
+                "blocks": len(blks),
+                "bounds": b_bounds,
+                "bytes": out_p.stat().st_size,
+            }
+            if args.as_json:
+                print(json.dumps(rep_xf, indent=2))
+            else:
+                print(
+                    f"Transformed {args.target} -> {out_p} ({fmt}, {rep_xf['blocks']} blocks, "
+                    f"bounds={b_bounds['min']}..{b_bounds['max']}, {rep_xf['bytes']} bytes)"
+                )
         elif args.cmd == "bom":
             c = load_target(args.target)
             rep_bom = circuit_bom(c, by_layer=bool(args.by_layer))

@@ -445,6 +445,61 @@ impl<T> DenseGrid3D<T> {
         &mut self.data[idx]
     }
 
+    /// Direct flat-index copy access (for pre-indexed hot loops).
+    #[inline(always)]
+    pub fn get_idx_copy(&self, idx: usize) -> T
+    where
+        T: Copy,
+    {
+        self.data[idx]
+    }
+
+    /// If `pos` is strictly inside `[min + margin ..= max - margin]`, returns
+    /// `(flat_idx, [delta_N, delta_E, delta_S, delta_W, delta_U, delta_D])` so 1-hop/2-hop
+    /// neighbor probes can index `as_slice()` directly with zero 3D-to-1D arithmetic!
+    #[inline(always)]
+    pub fn interior_idx(&self, pos: Pos, margin: i32) -> Option<(usize, [isize; 6])> {
+        let dx = pos.x - self.min_x;
+        let dy = pos.y - self.min_y;
+        let dz = pos.z - self.min_z;
+        let m = margin;
+        if dx < m
+            || dy < m
+            || dz < m
+            || dx >= (self.sx as i32) - m
+            || dy >= (self.sy as i32) - m
+            || dz >= (self.sz as i32) - m
+        {
+            return None;
+        }
+        let idx = (dy as usize) * self.stride_y + (dz as usize) * self.sx + (dx as usize);
+        let sx = self.sx as isize;
+        let sy = self.stride_y as isize;
+        // Order matches Dir::North(0), East(1), South(2), West(3), Up(4), Down(5)
+        Some((idx, [-sx, 1, sx, -1, sy, -sy]))
+    }
+
+    /// Re-anchor bounds and fill with `val`, reusing the existing `Vec` allocation whenever possible.
+    #[inline]
+    pub fn reset_bounds_fill(&mut self, min: Pos, max: Pos, val: T)
+    where
+        T: Clone,
+    {
+        let sx = (max.x - min.x + 1).max(0) as usize;
+        let sy = (max.y - min.y + 1).max(0) as usize;
+        let sz = (max.z - min.z + 1).max(0) as usize;
+        let vol = sx.saturating_mul(sy).saturating_mul(sz);
+        self.min_x = min.x;
+        self.min_y = min.y;
+        self.min_z = min.z;
+        self.sx = sx;
+        self.sy = sy;
+        self.sz = sz;
+        self.stride_y = sx.saturating_mul(sz);
+        self.data.clear();
+        self.data.resize(vol, val);
+    }
+
     /// Write `val` at `pos`. Returns `true` if `pos` is in bounds, `false` otherwise.
     #[inline]
     pub fn set(&mut self, pos: Pos, val: T) -> bool {
@@ -909,6 +964,8 @@ pub struct PowerScratch {
     pub cause_map: FastMap<Pos, Pos>,
     /// Reusable buffer for pending Sculk vibrations emitted during a propagation pass.
     pub pending_vibs: Vec<(Pos, u8)>,
+    /// True once `sorted_targets` spills past small inline dedup (`>= 8`) into `dirty_bits`.
+    using_dirty_bits: bool,
 }
 
 impl Default for PowerScratch {
@@ -922,7 +979,11 @@ impl Default for PowerScratch {
 impl Clone for PowerScratch {
     fn clone(&self) -> Self {
         if self.dirty_bits.bit_capacity() > 0 {
-            Self::with_bounds(self.dirty_bits.bounds())
+            if self.visited_bits.bit_capacity() > 0 {
+                Self::with_bounds(self.dirty_bits.bounds())
+            } else {
+                Self::with_dirty_bounds(self.dirty_bits.bounds())
+            }
         } else {
             Self::new()
         }
@@ -948,6 +1009,7 @@ impl PowerScratch {
             power_map: fast_map(),
             cause_map: fast_map(),
             pending_vibs: Vec::new(),
+            using_dirty_bits: false,
         }
     }
 
@@ -968,6 +1030,28 @@ impl PowerScratch {
             power_map: fast_map(),
             cause_map: fast_map(),
             pending_vibs: Vec::new(),
+            using_dirty_bits: false,
+        }
+    }
+
+    /// Construct a scratch workspace allocating ONLY `dirty_bits` (leaves unused `visited_bits` empty!).
+    pub fn with_dirty_bounds(bounds: Bounds) -> Self {
+        Self {
+            wire_bfs_queue: VecDeque::new(),
+            buckets: Default::default(),
+            dirty_vec: Vec::new(),
+            next_dirty_vec: Vec::new(),
+            dust_positions: Vec::new(),
+            sorted_targets: Vec::new(),
+            visited_vec: Vec::new(),
+            dirty_bits: PosBitSet::from_bounds(bounds),
+            visited_bits: PosBitSet::empty(),
+            dirty_overflow: fast_set(),
+            visited_overflow: fast_set(),
+            power_map: fast_map(),
+            cause_map: fast_map(),
+            pending_vibs: Vec::new(),
+            using_dirty_bits: false,
         }
     }
 
@@ -980,20 +1064,49 @@ impl PowerScratch {
         ))
     }
 
+    /// Construct a scratch workspace with padded `dirty_bits` only (lazy `visited_bits`).
+    pub fn with_dirty_bounds_padded(bounds: Bounds, pad: i32) -> Self {
+        let p = pad.max(0);
+        Self::with_dirty_bounds(Bounds::new(
+            bounds.min.add(-p, -p, -p),
+            bounds.max.add(p, p, p),
+        ))
+    }
+
     /// Re-anchor bitsets to `bounds` while keeping all `Vec`/`FastMap` heap capacities intact.
     pub fn reset_bounds(&mut self, bounds: Bounds) {
         self.dirty_bits.reset_bounds(bounds);
-        self.visited_bits.reset_bounds(bounds);
+        if self.visited_bits.bit_capacity() > 0 {
+            self.visited_bits.reset_bounds(bounds);
+        }
         self.dirty_overflow.clear();
         self.visited_overflow.clear();
         self.dirty_vec.clear();
         self.next_dirty_vec.clear();
         self.visited_vec.clear();
+        self.sorted_targets.clear();
+        self.using_dirty_bits = false;
     }
 
     /// Mark `pos` as dirty/targeted. Returns `true` and pushes to `sorted_targets` if newly seen.
+    /// Uses ultra-fast inline L1 linear scan while `< 8` targets, spilling into `dirty_bits` seamlessly!
     #[inline]
     pub fn mark_target(&mut self, pos: Pos) -> bool {
+        if !self.using_dirty_bits {
+            if self.sorted_targets.contains(&pos) {
+                return false;
+            }
+            if self.sorted_targets.len() < 8 {
+                self.sorted_targets.push(pos);
+                return true;
+            }
+            self.using_dirty_bits = true;
+            for &existing in &self.sorted_targets {
+                if self.dirty_bits.try_insert(existing).is_none() {
+                    self.dirty_overflow.insert(existing);
+                }
+            }
+        }
         let inserted = match self.dirty_bits.try_insert(pos) {
             Some(is_new) => is_new,
             None => self.dirty_overflow.insert(pos),
@@ -1007,8 +1120,13 @@ impl PowerScratch {
     /// O(K) reset of `sorted_targets`, `dirty_bits`, and `dirty_overflow` without freeing capacity.
     #[inline]
     pub fn clear_targets(&mut self) {
-        self.dirty_bits.clear_positions(&self.sorted_targets);
-        self.dirty_overflow.clear();
+        if self.using_dirty_bits {
+            self.dirty_bits.clear_positions(&self.sorted_targets);
+            if !self.dirty_overflow.is_empty() {
+                self.dirty_overflow.clear();
+            }
+            self.using_dirty_bits = false;
+        }
         self.sorted_targets.clear();
     }
 
