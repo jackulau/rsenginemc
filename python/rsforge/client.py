@@ -678,6 +678,58 @@ class RedstoneEngine:
             params["gt"] = int(gt)
         return self.call("timeline_subticks", params)
 
+    def timeline_subticks_filtered(
+        self,
+        timeline_id: int,
+        gt: Optional[int] = None,
+        phases: Optional[Sequence[int]] = None,
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch sub-tick events for `gt` and filter client-side by phase numbers (`0..5`) and/or voxel `pos=[x,y,z]`."""
+        raw = self.timeline_subticks(timeline_id, gt=gt)
+        out = dict(raw) if isinstance(raw, dict) else {"events": []}
+        events = list(out.get("events") or [])
+        phase_set: Optional[set] = None
+        if phases is not None:
+            if isinstance(phases, int):
+                phase_set = {int(phases)}
+            else:
+                phase_set = {int(p) for p in phases}
+        target_pos: Optional[List[int]] = None
+        if pos is not None:
+            target_pos = [int(pos[0]), int(pos[1]), int(pos[2])]
+
+        filtered: List[Dict[str, Any]] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            if phase_set is not None:
+                raw_ph = ev.get("phase")
+                if raw_ph is None:
+                    raw_ph = ev.get("phase_num")
+                try:
+                    ev_ph = int(raw_ph) if raw_ph is not None else -1
+                except (TypeError, ValueError):
+                    ev_ph = -1
+                if ev_ph not in phase_set:
+                    continue
+            if target_pos is not None:
+                ep = ev.get("pos")
+                if not (isinstance(ep, (list, tuple)) and len(ep) >= 3):
+                    continue
+                if [int(ep[0]), int(ep[1]), int(ep[2])] != target_pos:
+                    continue
+            filtered.append(ev)
+
+        out["events"] = filtered
+        out["total_events"] = len(events)
+        out["filtered_count"] = len(filtered)
+        out["filters"] = {
+            "phases": sorted(phase_set) if phase_set is not None else None,
+            "pos": target_pos,
+        }
+        return out
+
     def timeline_causal_trace(
         self,
         timeline_id: int,
@@ -870,6 +922,86 @@ class RedstoneEngine:
                 "timeline_id": int(timeline_id),
                 "entity_id": int(entity_id),
                 "amount": float(amount),
+            },
+        )
+
+    def timeline_ignite_block(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str = "flint_and_steel",
+    ) -> Dict[str, Any]:
+        """Ignite a block or Nether Portal frame at `pos` using `flint_and_steel` or `fire_charge` on an open timeline."""
+        return self.call(
+            "timeline_ignite_block",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "item": str(item),
+            },
+        )
+
+    def timeline_repair_iron_golem(
+        self,
+        timeline_id: int,
+        entity_id: int,
+    ) -> Dict[str, Any]:
+        """Repair a damaged Iron Golem by +25 HP (one Iron Ingot) on an open timeline, updating its crackiness tier."""
+        return self.call(
+            "timeline_repair_iron_golem",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+            },
+        )
+
+    def timeline_equip_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        item: str,
+    ) -> Dict[str, Any]:
+        """Equip an item/helmet (e.g. `iron_helmet`, `carved_pumpkin`) onto a living mob on an open timeline."""
+        return self.call(
+            "timeline_equip_mob",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "item": str(item),
+            },
+        )
+
+    def timeline_set_mob_immunity(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        immune_to_zombification: bool = True,
+    ) -> Dict[str, Any]:
+        """Toggle `IsImmuneToZombification` on a Piglin, Piglin Brute, or Hoglin on an open timeline."""
+        return self.call(
+            "timeline_set_mob_immunity",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "immune_to_zombification": bool(immune_to_zombification),
+            },
+        )
+
+    def timeline_throw_potion(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        potion: str = "water",
+    ) -> Dict[str, Any]:
+        """Spawn and throw a Splash Potion projectile at `pos` with velocity `vel` on an open timeline."""
+        return self.call(
+            "timeline_throw_potion",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
+                "vel": [float(vel[0]), float(vel[1]), float(vel[2])],
+                "potion": str(potion),
             },
         )
 

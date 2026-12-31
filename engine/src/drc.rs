@@ -420,8 +420,12 @@ pub fn has_drc_error_local(circuit: &Circuit, version: MinecraftVersion, touched
             if check_pos(p) {
                 return true;
             }
-            for d in Dir::ALL {
-                if check_pos(p.offset(d)) {
+            for d in [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up] {
+                let q = p.offset(d);
+                if matches!(circuit.blocks.get(&q), None | Some(Block::Air | Block::Solid { .. })) {
+                    continue;
+                }
+                if check_pos(q) {
                     return true;
                 }
             }
@@ -429,7 +433,7 @@ pub fn has_drc_error_local(circuit: &Circuit, version: MinecraftVersion, touched
         return false;
     }
 
-    // Deduplicate overlapping `{pos} U N6(pos)` checks when multiple blocks were mutated!
+    // Deduplicate overlapping `{pos} U N5(pos)` checks when multiple blocks were mutated!
     let mut seen = [Pos::new(i32::MIN, i32::MIN, i32::MIN); 64];
     let mut seen_len = 0usize;
     let mut test_once = |q: Pos| -> bool {
@@ -448,8 +452,12 @@ pub fn has_drc_error_local(circuit: &Circuit, version: MinecraftVersion, touched
         if test_once(p) {
             return true;
         }
-        for d in Dir::ALL {
-            if test_once(p.offset(d)) {
+        for d in [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up] {
+            let q = p.offset(d);
+            if matches!(circuit.blocks.get(&q), None | Some(Block::Air | Block::Solid { .. })) {
+                continue;
+            }
+            if test_once(q) {
                 return true;
             }
         }

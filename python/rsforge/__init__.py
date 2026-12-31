@@ -4,6 +4,7 @@ from .bench import compare_reports, format_bench_table, run_benchmarks
 from .client import RedstoneEngine, RedstoneEngineError
 from .dsl import (
     CircuitBuilder,
+    apply_mcfunction_patch,
     auto_ports,
     circuit_bom,
     compose_circuits,
@@ -97,6 +98,7 @@ __all__ = [
     "circuit_bom",
     "diff_bom",
     "diff_mcfunction_patch",
+    "apply_mcfunction_patch",
     "compose_circuits",
     "tile_circuit",
     "patch_circuit_blocks",

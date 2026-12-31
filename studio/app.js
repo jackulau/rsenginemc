@@ -116,6 +116,9 @@ const TEMPLATE_LABELS = {
   pale_garden_warden_chorus_lab: 'Pale Garden, Warden Sonic Boom & Chorus Lab',
   wither_tnt_blast_chamber_lab: 'Wither Blue-Skull, 100%-Drop TNT & Dispenser Lab',
   villager_trading_raid_trial_lab: 'Villager Cure/Breed, Raid Bell & Ominous Vault Lab',
+  nether_portal_fire_anvil_lab: 'Nether Portal, Soul Fire, Anvil Chip & Scaffolding Lab',
+  enchanting_turtle_enderman_lab: 'Level-30 Enchanting, Turtle Hatchery & Enderman Dodge Lab',
+  slime_fox_guardian_crystal_lab: 'Slime Split, Fox Berry, Guardian Laser & End Crystal Lab',
 };
 
 function formatTemplateName(name) {
@@ -218,6 +221,34 @@ function formatPortLabel(name) {
       SPLASH_WEAKNESS: 'Splash Weakness Potion',
       RING_BELL: 'Ring Raid Highlight Bell',
       VAULT_PULSE: 'Vault 4-Block Proximity Pulse',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'nether_portal_fire_anvil_lab') {
+    const scoped = {
+      IGNITE_PORTAL: 'Ignite Portal',
+      EXTINGUISH_PORTAL: 'Extinguish Portal',
+      DROP_ANVIL: 'Drop Anvil',
+      DROP_DAMAGED: 'Drop Damaged Anvil',
+      COLLAPSE_SCAF: 'Collapse Scaffolding',
+      PORTAL_STATE: 'Portal State',
+      SCAF_LANDED: 'Scaffolding Landed',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'enchanting_turtle_enderman_lab') {
+    const scoped = {
+      DIAL_LOWER: 'Dial Lower Bookshelves',
+      FIRE_ARROW: 'Fire Arrow',
+      SPLASH_WATER: 'Splash Water Potion',
+      EGG_HATCHED: 'Turtle Egg Hatched',
+      EGG_STOMPED: 'Turtle Egg Stomped',
+      ENDERMAN_TP: 'Enderman Teleported',
+    };
+    if (scoped[name]) return scoped[name];
+  } else if (cname === 'slime_fox_guardian_crystal_lab') {
+    const scoped = {
+      FIRE_CRYSTAL: 'Fire End Crystal',
+      BERRY_HARVESTED: 'Berry Harvested',
+      SKELE_FLED: 'Skeleton Fled Wolf',
     };
     if (scoped[name]) return scoped[name];
   }
@@ -495,10 +526,16 @@ const state = {
   region: { a: null, b: null, clipboard: null },
   diffBaseline: null,
   schematicDiff: null,
+  diffFilter: { added: true, removed: true, modified: true },
+  expandedDiffKey: null,
   quickXrayActive: false,
   quickXrayPrevSolid: 100,
   heatmapMode: 'off',
+  heatmapBadges: false,
+  heatmapPeakPos: null,
   activityCounts: new Map(),
+  bookmarks: [],
+  subtickFilter: { phases: [true, true, true, true, true, true], query: '', matchIdx: -1 },
   activeProjectId: null,
   draftTimer: 0,
   profiler: {
@@ -522,6 +559,7 @@ const state = {
     circuitB: null,
     labelB: 'Build B',
     overlayVisible: true,
+    mode: 'baseline',
   },
   sliceHud: {
     open: false,
@@ -1258,8 +1296,8 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   scheduleDecompile(true);
   if (state.lightOverlayActive) {
     refreshWorldLogic({ updateOverlay: true, silent: true }).catch(() => {});
-  } else if ((state.tlState?.blocks || []).some((b) => b.type === 'beacon' || b.type === 'conduit')) {
-    // Lazily populate Beacon & Conduit World-Logic inspector card on load
+  } else if ((state.tlState?.blocks || []).some((b) => b.type === 'beacon' || b.type === 'conduit' || b.type === 'enchanting_table')) {
+    // Lazily populate Beacon, Conduit & Enchanting Table World-Logic inspector card on load
     refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
   }
 }
@@ -1274,9 +1312,10 @@ function syncVersionUi() {
 }
 
 /** Open an unrelated circuit: load its default spec and trials, and drop the last compaction. */
-function openFresh(circuit, { templateId = null } = {}) {
+function openFresh(circuit, { templateId = null, bookmarks = null } = {}) {
   state.loadedTemplateId = templateId;
   state.loadedTemplateClean = !!templateId;
+  state.bookmarks = normalizeBookmarks(bookmarks || []);
   // Auto-select specialized version rules when opening 26.1 Copper Age or Bedrock templates
   if (circuit?.version && (circuit.version === 'java_26_1' || circuit.version === 'bedrock_1_21')) {
     const verSel = $('versionSelect');
@@ -1287,6 +1326,7 @@ function openFresh(circuit, { templateId = null } = {}) {
   syncVersionUi();
   syncWorldEnvInputs(circuit?.environment);
   openCircuit(circuit, { resetCamera: true });
+  renderBookmarksUi();
   if (DEFAULT_SPECS[circuit.name]) $('specInput').value = DEFAULT_SPECS[circuit.name];
   generatePresetTrials();
   state.beforeAfterSource = null;
@@ -1475,6 +1515,127 @@ function renderBranches() {
   sel.value = String(st.active_branch);
 }
 
+function getFilteredSubtickEvents() {
+  const evs = state.lastSubtickEvents || [];
+  const f = state.subtickFilter;
+  const q = String(f?.query || '').trim().toLowerCase();
+  const phases = f?.phases || [true, true, true, true, true, true];
+  const allPhasesOn = phases.every(Boolean);
+  if (allPhasesOn && !q) return evs;
+  return evs.filter((ev) => {
+    const p = ev.phase | 0;
+    if (p >= 0 && p < phases.length && !phases[p]) return false;
+    if (!q) return true;
+    const posCsv = ev.pos ? ev.pos.join(',') : '';
+    const posSp = ev.pos ? ev.pos.join(' ') : '';
+    const hay = `p${p} ${PHASE_NAMES[p] || ''} ${ev.kind || ''} ${ev.detail || ''} ${posCsv} ${posSp}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function renderSubtickEvents(gt = state.tlState?.gt ?? 0) {
+  const allEvs = state.lastSubtickEvents || [];
+  const filtered = getFilteredSubtickEvents();
+  const isFiltered = filtered.length !== allEvs.length || !!state.subtickFilter.query.trim() || !state.subtickFilter.phases.every(Boolean);
+  const summaryText = isFiltered
+    ? `${filtered.length}/${allEvs.length}`
+    : plural(allEvs.length, 'event');
+  if (state._lastSubtickSummary !== summaryText) {
+    state._lastSubtickSummary = summaryText;
+    $('subtickSummary').textContent = summaryText;
+  }
+
+  const strip = $('subtickStrip');
+  if (!allEvs.length) {
+    strip.replaceChildren(hint(`No sub-tick events at GT ${gt}. Step forward or toggle an input.`));
+    if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+    return;
+  }
+  if (!filtered.length) {
+    strip.replaceChildren(hint(`0 of ${allEvs.length} events match filter at GT ${gt}.`));
+    if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+    return;
+  }
+  const activeIdx = state.subtickFilter.matchIdx;
+  const shown = filtered.slice(0, MAX_EVENT_CHIPS);
+  const chips = shown.map((ev, idx) => h('button', {
+    class: `micro-chip p${ev.phase}${idx === activeIdx ? ' match-active' : ''}`,
+    title: `Phase ${ev.phase}: ${PHASE_NAMES[ev.phase] ?? 'Unknown'}${ev.detail ? `\n${ev.detail}` : ''}`,
+    onclick: guard(() => {
+      state.subtickFilter.matchIdx = idx;
+      if (!ev.pos) return;
+      state.renderer.focusBlock(ev.pos);
+      updateInspector(ev.pos);
+      traceCausalAt(ev.pos);
+    }),
+  },
+  h('span', {}, h('span', { class: 'phase' }, `P${ev.phase}`), ev.kind),
+  h('span', { class: 'detail' }, [ev.pos ? fmtPos(ev.pos) : '', ev.detail || ''].filter(Boolean).join('  '))));
+  if (filtered.length > MAX_EVENT_CHIPS) chips.push(hint(`+${filtered.length - MAX_EVENT_CHIPS} more`));
+  strip.replaceChildren(...chips);
+  const inMidTick = state.tlState?.subtick_stage && state.tlState.subtick_stage !== 'idle';
+  if (activeIdx >= 0 && activeIdx < shown.length) {
+    strip.children[activeIdx]?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
+  } else if (inMidTick) strip.scrollLeft = strip.scrollWidth;
+  else if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+}
+
+function stepSubtickFilterMatch(delta) {
+  const filtered = getFilteredSubtickEvents();
+  if (!filtered.length) return toast('No matching sub-tick events at this tick.');
+  const maxShown = Math.min(filtered.length, MAX_EVENT_CHIPS);
+  let idx = state.subtickFilter.matchIdx;
+  if (idx < 0 || idx >= maxShown) idx = delta > 0 ? 0 : maxShown - 1;
+  else idx = (idx + delta + maxShown) % maxShown;
+  state.subtickFilter.matchIdx = idx;
+  renderSubtickEvents();
+  const ev = filtered[idx];
+  if (ev?.pos) {
+    state.renderer?.focusBlock(ev.pos);
+    updateInspector(ev.pos);
+  }
+  toast(`Event ${idx + 1}/${filtered.length}: P${ev.phase} ${ev.kind}${ev.pos ? ` (${fmtPos(ev.pos)})` : ''}`, 1800);
+}
+
+function exportSubtickEvents(fmt) {
+  const gt = state.tlState?.gt ?? 0;
+  const evs = getFilteredSubtickEvents();
+  if (!evs.length) return toast('No matching sub-tick events to export.');
+  const base = `${fileBase(state.circuit?.name)}_subticks_gt${gt}`;
+  if (fmt === 'json') {
+    const payload = {
+      circuit: state.circuit?.name || 'circuit',
+      version: state.version,
+      gt,
+      count: evs.length,
+      events: evs,
+    };
+    downloadBlob(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), `${base}.json`);
+    toast(`Exported ${plural(evs.length, 'event')} as JSON`);
+    return;
+  }
+  const csvEsc = (v) => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = ['gt,phase,phase_name,kind,x,y,z,detail'];
+  for (const ev of evs) {
+    const p = ev.pos || ['', '', ''];
+    lines.push([
+      gt,
+      ev.phase ?? '',
+      csvEsc(PHASE_NAMES[ev.phase] || ''),
+      csvEsc(ev.kind || ''),
+      p[0] ?? '',
+      p[1] ?? '',
+      p[2] ?? '',
+      csvEsc(ev.detail || ''),
+    ].join(','));
+  }
+  downloadBlob(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }), `${base}.csv`);
+  toast(`Exported ${plural(evs.length, 'event')} as CSV`);
+}
+
 function refreshSubticks(gt, force = false) {
   if (state.timelineId === null) return;
   if (state.playing && !force) {
@@ -1491,38 +1652,110 @@ function refreshSubticks(gt, force = false) {
   state._subtickDirty = false;
   const evs = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt }).events || [];
   state.lastSubtickEvents = evs;
+  state.subtickFilter.matchIdx = -1;
   recordProfilerPhases(gt, evs);
   ruler.record(gt, evs.length);
   waveform.recordPhases(gt, evs);
-  const summaryText = plural(evs.length, 'event');
-  if (state._lastSubtickSummary !== summaryText) {
-    state._lastSubtickSummary = summaryText;
-    $('subtickSummary').textContent = summaryText;
-  }
+  renderSubtickEvents(gt);
+}
 
-  const strip = $('subtickStrip');
-  if (!evs.length) {
-    strip.replaceChildren(hint(`No sub-tick events at GT ${gt}. Step forward or toggle an input.`));
-    if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+// --- Wave 15: Timeline Tick Bookmarks (K, [, ]) ---
+function normalizeBookmarks(list) {
+  if (!Array.isArray(list)) return [];
+  const byGt = new Map();
+  for (const item of list) {
+    const gt = Math.max(0, Math.floor(Number(item?.gt)));
+    if (!Number.isFinite(gt)) continue;
+    const label = String(item?.label || `GT ${gt}`).trim().slice(0, 64) || `GT ${gt}`;
+    byGt.set(gt, { gt, label });
+  }
+  return Array.from(byGt.values()).sort((a, b) => a.gt - b.gt);
+}
+
+function renderBookmarksUi() {
+  const bms = state.bookmarks || [];
+  const badge = $('bmBadge');
+  if (badge) {
+    badge.textContent = String(bms.length);
+    badge.hidden = bms.length === 0;
+  }
+  const curGt = state.tlState?.gt ?? 0;
+  const listEl = $('bookmarkList');
+  if (listEl) {
+    if (!bms.length) {
+      listEl.replaceChildren(hint('No tick bookmarks yet. Press K or click Pin GT to bookmark the current tick.'));
+    } else {
+      listEl.replaceChildren(...bms.map((bm) => h('div', { class: `bm-row${bm.gt === curGt ? ' is-current' : ''}` },
+        h('button', {
+          type: 'button',
+          class: 'bm-jump',
+          title: `Seek to GT ${bm.gt}`,
+          onclick: guard(() => {
+            stopPlayback();
+            seekTimeline(bm.gt);
+            renderBookmarksUi();
+          }),
+        },
+          h('span', { class: 'bm-diamond', 'aria-hidden': 'true' }),
+          h('span', { class: 'bm-gt mono' }, `GT ${bm.gt}`),
+          h('span', { class: 'bm-label' }, bm.label)),
+        h('button', {
+          type: 'button',
+          class: 'ghost icon-only sm',
+          'aria-label': `Remove bookmark at GT ${bm.gt}`,
+          title: 'Remove bookmark',
+          onclick: () => {
+            state.bookmarks = state.bookmarks.filter((x) => x.gt !== bm.gt);
+            renderBookmarksUi();
+            toast(`Removed bookmark at GT ${bm.gt}`, 1600);
+          },
+        }, icon('x', 'i i-sm')))));
+    }
+  }
+  ruler.draw();
+  if (waveform.open) waveform.draw();
+}
+
+function pinOrToggleBookmark(customLabel = null, { toggleIfSame = true } = {}) {
+  if (!state.tlState) return;
+  const gt = state.tlState.gt | 0;
+  const existingIdx = state.bookmarks.findIndex((b) => b.gt === gt);
+  const trimmed = customLabel !== null ? String(customLabel).trim().slice(0, 64) : '';
+  if (existingIdx >= 0 && toggleIfSame && !trimmed) {
+    state.bookmarks.splice(existingIdx, 1);
+    renderBookmarksUi();
+    toast(`Removed bookmark at GT ${gt}`, 1800);
     return;
   }
-  const chips = evs.slice(0, MAX_EVENT_CHIPS).map((ev) => h('button', {
-    class: `micro-chip p${ev.phase}`,
-    title: `Phase ${ev.phase}: ${PHASE_NAMES[ev.phase] ?? 'Unknown'}${ev.detail ? `\n${ev.detail}` : ''}`,
-    onclick: guard(() => {
-      if (!ev.pos) return;
-      state.renderer.focusBlock(ev.pos);
-      updateInspector(ev.pos);
-      traceCausalAt(ev.pos);
-    }),
-  },
-  h('span', {}, h('span', { class: 'phase' }, `P${ev.phase}`), ev.kind),
-  h('span', { class: 'detail' }, [ev.pos ? fmtPos(ev.pos) : '', ev.detail || ''].filter(Boolean).join('  '))));
-  if (evs.length > MAX_EVENT_CHIPS) chips.push(hint(`+${evs.length - MAX_EVENT_CHIPS} more`));
-  strip.replaceChildren(...chips);
-  const inMidTick = state.tlState?.subtick_stage && state.tlState.subtick_stage !== 'idle';
-  if (inMidTick) strip.scrollLeft = strip.scrollWidth;
-  else if (strip.scrollLeft !== 0) strip.scrollLeft = 0;
+  const label = trimmed || `GT ${gt}`;
+  if (existingIdx >= 0) {
+    state.bookmarks[existingIdx].label = label;
+  } else {
+    state.bookmarks.push({ gt, label });
+    state.bookmarks = normalizeBookmarks(state.bookmarks);
+  }
+  renderBookmarksUi();
+  toast(`Bookmarked GT ${gt}${label !== `GT ${gt}` ? `: ${label}` : ''} ([ / ] to jump)`, 2000);
+}
+
+function jumpBookmark(delta) {
+  const bms = state.bookmarks || [];
+  if (!bms.length) return toast('No timeline bookmarks yet (press K to pin current GT).', 2000);
+  const curGt = state.tlState?.gt ?? 0;
+  let target = null;
+  if (delta > 0) {
+    target = bms.find((b) => b.gt > curGt) || bms[0];
+  } else {
+    for (let i = bms.length - 1; i >= 0; i--) {
+      if (bms[i].gt < curGt) { target = bms[i]; break; }
+    }
+    if (!target) target = bms[bms.length - 1];
+  }
+  if (!target) return;
+  stopPlayback();
+  seekTimeline(target.gt);
+  renderBookmarksUi();
+  toast(`Bookmark GT ${target.gt}: ${target.label}`, 1800);
 }
 
 function pruneCircuitPortsAt(pos) {
@@ -1899,6 +2132,38 @@ const ruler = {
       ctx.lineTo(Math.floor(mid(branch.forked_at_gt)) + 0.5, hgt);
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // Timeline Tick Bookmarks (geometric diamond markers)
+    if (state.bookmarks && state.bookmarks.length) {
+      for (let i = 0; i < state.bookmarks.length; i++) {
+        const bm = state.bookmarks[i];
+        if (bm.gt < this.start || bm.gt > this.start + cols) continue;
+        const bx = Math.floor(mid(bm.gt)) + 0.5;
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx, 0);
+        ctx.lineTo(bx, hgt);
+        ctx.stroke();
+        const cy = Math.min(hgt - 6, 13);
+        const r = 3.5;
+        ctx.fillStyle = '#f59e0b';
+        ctx.strokeStyle = isLight ? '#ffffff' : '#0d1015';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx, cy - r);
+        ctx.lineTo(bx + r, cy);
+        ctx.lineTo(bx, cy + r);
+        ctx.lineTo(bx - r, cy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        if (bm.label && bm.label !== `GT ${bm.gt}`) {
+          ctx.fillStyle = isLight ? '#b45309' : '#fbbf24';
+          ctx.fillText(bm.label.slice(0, 12), bx + 5, cy);
+        }
+      }
     }
 
     const px = Math.floor(mid(st.gt));
@@ -2506,6 +2771,34 @@ const waveform = {
       }
     }
 
+    // Timeline Tick Bookmarks (dashed amber vertical lines across waveform)
+    if (state.bookmarks && state.bookmarks.length) {
+      ctx.save();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      for (let i = 0; i < state.bookmarks.length; i++) {
+        const bm = state.bookmarks[i];
+        if (bm.gt < startGt || bm.gt > endGt) continue;
+        const bx = Math.floor(LABEL_W + (bm.gt - startGt) * TICK_W + TICK_W / 2) + 0.5;
+        if (bx < LABEL_W || bx > w) continue;
+        ctx.beginPath();
+        ctx.moveTo(bx, 0);
+        ctx.lineTo(bx, hgt);
+        ctx.stroke();
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.moveTo(bx, 1);
+        ctx.lineTo(bx + 3.5, 4.5);
+        ctx.lineTo(bx, 8);
+        ctx.lineTo(bx - 3.5, 4.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // Synchronized theme-aware playhead
     const playX = Math.floor(LABEL_W + (st.gt - startGt) * TICK_W + TICK_W / 2);
     if (playX >= LABEL_W && playX <= w) {
@@ -2872,6 +3165,27 @@ function renderBlockQuickActions(blk) {
       onclick: guard(() => callTimelineTriggerRpc('timeline_ring_bell', { pos: blk.pos }, `Rang Bell at (${fmtPos(blk.pos)})`)),
     }, 'Ring Bell'));
   }
+  // Wave 15 Live Engine Block Actions: Ignite (flint & steel) & Throw Splash Potion
+  triggerBtns.push(
+    h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Ignite block / light Nether portal, TNT, campfire, or fire/soul fire above',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_ignite_block', { pos: blk.pos }, `Ignited at (${fmtPos(blk.pos)})`)),
+    }, 'Ignite'),
+    h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Throw Splash Water Potion at this block (extinguishes fire/campfires & damages Endermen/Blazes)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'water', effect: 'water' }, `Threw Splash Water Potion at (${fmtPos(blk.pos)})`)),
+    }, 'Splash Water'),
+    h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Throw Splash Weakness Potion at this block (prepares Zombie Villagers for Golden Apple cure)',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'weakness', effect: 'weakness' }, `Threw Splash Weakness Potion at (${fmtPos(blk.pos)})`)),
+    }, 'Splash Weakness'),
+  );
   if (triggerBtns.length) {
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Trigger'),
@@ -3489,58 +3803,115 @@ function renderEntitiesList(entities, force = false) {
   const slice = entities.slice(0, 24);
   const sig = `${len}|${slice.map((e) => {
     const p = e.pos || [0, 0, 0];
-    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
+    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
   }).join(';')}`;
   if (!force && sig === state._entitiesSig) return;
   state._entitiesSig = sig;
   state._entitiesDirty = false;
 
+  const HELMET_MOBS = new Set([
+    'zombie', 'skeleton', 'wither_skeleton', 'stray', 'bogged', 'drowned', 'husk',
+    'zombie_villager', 'piglin', 'piglin_brute', 'zombified_piglin', 'pillager',
+    'vindicator', 'evoker',
+  ]);
+  const removeEntityById = (entId, entLabel) => {
+    if (state.timelineId !== null && state.engine) {
+      try {
+        const res = state.engine.call('timeline_remove_entity', { timeline_id: state.timelineId, entity_id: entId });
+        const nextState = res?.state || (res && Array.isArray(res.blocks) ? res : null);
+        if (nextState) {
+          state.tlState = nextState;
+          rebuildBlockIndex(state.tlState.blocks);
+          renderTimelineState(false);
+          renderEntitiesList(state.tlState.entities || [], true);
+          toast(`Removed ${entLabel} #${entId}`);
+          return;
+        }
+      } catch {}
+    }
+    const live = getCurrentLiveCircuit();
+    if (!live) return;
+    const nextEntities = (state.tlState?.entities || live.entities || []).filter((x) => x.id !== entId);
+    openCircuit({ ...live, entities: structuredClone(nextEntities) }, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+    toast(`Removed ${entLabel} #${entId}`);
+  };
+
   card.hidden = false;
   $('entitiesCount').textContent = String(len);
   list.replaceChildren(...slice.map((e) => {
     const ePos = e.pos || [0, 0, 0];
-    const posStr = ePos.map((v) => v.toFixed(1)).join(', ');
+    const posTxt = ePos.map((v) => v.toFixed(1)).join(', ');
     let label = e.type || 'entity';
-    let meta = posStr;
-    const mobName = e.type === 'mob' ? String(e.mob || 'mob').toLowerCase() : '';
-    if (e.type === 'mob') {
-      label = `${mobName.replace(/_/g, ' ')}`;
-      const hp = `${Math.max(0, Math.round(e.health ?? 0))}/${Math.round(e.max_health ?? 0)} HP`;
-      const flags = [hp];
-      if (e.profession) flags.push(String(e.profession));
+    let meta = `(${posTxt})`;
+    const entKind = String(e.type || e.kind || '').toLowerCase();
+    const mobName = entKind === 'mob' ? String(e.mob || 'mob').toLowerCase() : '';
+    const badges = [];
+    if (entKind === 'mob') {
+      label = mobName.replace(/_/g, ' ');
+      const hpCur = Math.max(0, Math.round(e.health ?? 0));
+      const hpMax = Math.max(1, Math.round(e.max_health ?? 20));
+      const hpRatio = hpCur / hpMax;
+      const hpCls = hpRatio < 0.35 ? 'hp-low' : (hpRatio < 0.7 ? 'hp-warn' : 'hp');
+      badges.push(h('span', { class: `ent-badge ${hpCls}` }, `HP ${hpCur}/${hpMax}`));
+      if (e.on_fire > 0) badges.push(h('span', { class: 'ent-badge fire' }, 'FIRE'));
+      if (e.glowing || e.glowing_ticks > 0) badges.push(h('span', { class: 'ent-badge glow' }, 'GLOW'));
+      if (e.cure_ticks > 0) badges.push(h('span', { class: 'ent-badge cure' }, `CURE ${e.cure_ticks}`));
+      if (e.warden_anger > 0) badges.push(h('span', { class: 'ent-badge anger' }, `ANGER ${e.warden_anger}`));
+      if (mobName === 'iron_golem') {
+        const crack = String(e.crackiness || '').toLowerCase()
+          || (hpRatio < 0.25 ? 'high' : (hpRatio < 0.5 ? 'medium' : (hpRatio < 0.75 ? 'low' : '')));
+        if (crack && crack !== 'none') {
+          badges.push(h('span', { class: 'ent-badge crack' }, `CRACK ${crack.toUpperCase()}`));
+        }
+      }
+      const flags = [];
+      const prof = e.profession || e.villager_profession;
+      if (prof && prof !== 'none') flags.push(String(prof));
       if (e.oxidation !== undefined || e.copper_oxidation !== undefined) flags.push(`ox:${e.oxidation ?? e.copper_oxidation}`);
       if (e.charged || e.powered) flags.push('charged');
+      if (e.helmet) flags.push(`helm:${String(e.helmet).replace(/^minecraft:/, '')}`);
       if (e.held_item || e.allay_held_item) flags.push(`item:${e.held_item || e.allay_held_item}`);
+      if (e.fire_immune || e.immune) flags.push('immune');
       if (e.sheared) flags.push('sheared');
-      if (e.on_fire > 0) flags.push('burning');
       if (e.baby) flags.push('baby');
-      meta = `${flags.join(' · ')} · (${posStr})`;
-    } else if (e.type?.includes('minecart')) {
-      label = e.type.replace(/_/g, ' ');
+      meta = flags.length ? `${flags.join(' · ')} · (${posTxt})` : `(${posTxt})`;
+    } else if (entKind.includes('minecart')) {
+      label = entKind.replace(/_/g, ' ');
       const items = e.inventory?.total_items;
-      meta = `${items !== undefined ? `${items} items · ` : ''}(${posStr})`;
-    } else if (e.type === 'item') {
+      meta = `${items !== undefined ? `${items} items · ` : ''}(${posTxt})`;
+    } else if (entKind === 'item') {
       label = `${e.count || 1}x ${(e.item || 'item').replace(/_/g, ' ')}`;
-      meta = `(${posStr})`;
-    } else if (e.projectile || e.type === 'wind_charge' || e.type === 'ender_pearl' || e.type === 'trident') {
-      label = (e.projectile || e.type).replace(/_/g, ' ');
-      meta = `${e.stuck ? 'stuck · ' : ''}(${posStr})`;
+      meta = `(${posTxt})`;
+    } else if (e.projectile || ['wind_charge', 'ender_pearl', 'trident', 'arrow', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'wither_skull', 'fishing_bobber'].includes(entKind)) {
+      label = (e.projectile || entKind).replace(/_/g, ' ');
+      const pTag = e.potion || e.effect ? `${e.potion || e.effect} · ` : '';
+      meta = `${pTag}${e.stuck ? 'stuck · ' : ''}(${posTxt})`;
     } else {
       label = label.replace(/_/g, ' ');
     }
+    const focusEnt = () => {
+      state.renderer?.focusPoint([ePos[0], ePos[1] + 0.5, ePos[2]]);
+      toast(`Focused #${e.id} ${label}`);
+    };
     const focusBtn = h('button', {
       type: 'button',
       class: 'list-item',
       title: 'Click to focus camera on entity',
-      onclick: () => {
-        state.renderer?.focusPoint([ePos[0], ePos[1] + 0.5, ePos[2]]);
-        toast(`Focused #${e.id} ${label}`);
-      },
+      onclick: focusEnt,
     },
     h('span', { class: 'gt' }, `#${e.id}`),
-    h('span', { class: 'main' }, label, h('span', { class: 'sub' }, meta)));
+    h('span', { class: 'main' },
+      h('span', {}, label, badges.length ? h('span', { class: 'ent-badges' }, ...badges) : null),
+      h('span', { class: 'sub' }, meta)));
 
-    const actBtns = [];
+    const actBtns = [
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Focus camera on this entity',
+        onclick: focusEnt,
+      }, 'Focus'),
+    ];
     if (mobName === 'creeper') {
       actBtns.push(
         h('button', {
@@ -3548,7 +3919,7 @@ function renderEntitiesList(entities, force = false) {
           class: 'sm',
           title: 'Strike lightning onto this Creeper to charge it',
           onclick: guard(() => callTimelineTriggerRpc('timeline_strike_lightning', { pos: ePos.map((v) => Math.floor(v)) }, `Struck lightning on Creeper #${e.id}`)),
-        }, 'Strike Lightning'),
+        }, 'Lightning'),
         h('button', {
           type: 'button',
           class: 'sm',
@@ -3565,33 +3936,69 @@ function renderEntitiesList(entities, force = false) {
           const rawItem = String($('insertItemType')?.value || $('dropItemType')?.value || 'diamond_sword').replace(/^entity:/, '').replace(/^minecraft:/, '').trim() || 'diamond_sword';
           callTimelineTriggerRpc('timeline_give_allay_item', { entity_id: e.id, item: rawItem }, `Gave Allay #${e.id} filter item: ${rawItem}`);
         }),
-      }, 'Give Filter Item'));
+      }, 'Filter Item'));
     } else if (mobName === 'zombie_villager') {
       actBtns.push(h('button', {
         type: 'button',
         class: 'sm',
         title: 'Feed Golden Apple to begin curing this Zombie Villager (requires Weakness effect)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_cure_villager', { entity_id: e.id }, `Started curing Zombie Villager #${e.id}`)),
-      }, 'Cure Villager'));
+      }, 'Cure'));
+    } else if (mobName === 'iron_golem') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Repair Iron Golem with Iron Ingot (+25 HP)',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_repair_iron_golem', { entity_id: e.id }, `Repaired Iron Golem #${e.id} (+25 HP)`)),
+      }, 'Repair +25'));
     }
-    const entKind = String(e.type || e.kind || '').toLowerCase();
     if (entKind === 'fishing_bobber') {
       actBtns.push(h('button', {
         type: 'button',
         class: 'sm',
         title: 'Reel in this Fishing Bobber (pulls hooked entity / triggers release)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_reel_fishing_bobber', { entity_id: e.id }, `Reeled Fishing Bobber #${e.id}`)),
-      }, 'Reel Bobber'));
+      }, 'Reel'));
     }
     if (entKind === 'mob' || mobName) {
       actBtns.push(h('button', {
         type: 'button',
         class: 'sm',
-        title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, or mob drops)',
+        title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, Slime split, or mob drops)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 4, damage: 4 }, `Dealt 4 damage to ${label} #${e.id}`)),
-      }, 'Damage (-4 HP)'));
+      }, 'Damage'));
+      if (HELMET_MOBS.has(mobName)) {
+        const nextHelmet = e.helmet === 'carved_pumpkin' ? 'iron_helmet' : (e.helmet ? '' : 'carved_pumpkin');
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: nextHelmet ? `Equip ${nextHelmet} on ${label} #${e.id} (prevents undead sunlight burn)` : `Remove helmet from ${label} #${e.id}`,
+          onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+            entity_id: e.id,
+            slot: 'head',
+            helmet: nextHelmet || null,
+            item: nextHelmet || null,
+          }, nextHelmet ? `Equipped ${nextHelmet} on ${label} #${e.id}` : `Removed helmet on ${label} #${e.id}`)),
+        }, e.helmet ? 'Swap Helm' : 'Equip Helmet'));
+      }
+      const nextImm = !(e.fire_immune || e.immune);
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Toggle fire / damage immunity on this mob',
+        onclick: guard(() => callTimelineTriggerRpc('timeline_set_mob_immunity', {
+          entity_id: e.id,
+          immune: nextImm,
+          fire_immune: nextImm,
+        }, `${nextImm ? 'Enabled' : 'Disabled'} immunity on ${label} #${e.id}`)),
+      }, nextImm ? 'Toggle Immune' : 'Unset Immune'));
     }
-    if (!actBtns.length) return focusBtn;
+    actBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: `Remove ${label} #${e.id}`,
+      onclick: guard(() => removeEntityById(e.id, label)),
+    }, 'Remove'));
     return h('div', { class: 'entity-item-wrap' }, focusBtn, h('div', { class: 'entity-quick-bar' }, ...actBtns));
   }));
 }
@@ -5359,6 +5766,54 @@ function generatePresetTrials() {
         ],
       },
     ];
+  } else if (cname === 'nether_portal_fire_anvil_lab') {
+    trials = [
+      {
+        name: 'portal_ignite_anvil_scaffolding',
+        total_ticks: 100,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'IGNITE_PORTAL', value: 1 },
+          { gt: 14, type: 'set_input', port: 'DROP_ANVIL', value: 1 },
+          { gt: 24, type: 'set_input', port: 'DROP_DAMAGED', value: 1 },
+          { gt: 36, type: 'set_input', port: 'COLLAPSE_SCAF', value: 1 },
+          { gt: 60, type: 'set_input', port: 'EXTINGUISH_PORTAL', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
+  } else if (cname === 'enchanting_turtle_enderman_lab') {
+    trials = [
+      {
+        name: 'enchanting_dial_arrow_dodge_water',
+        total_ticks: 100,
+        actions: [
+          { gt: 2, type: 'set_input', port: 'DIAL_LOWER', value: 1 },
+          { gt: 18, type: 'set_input', port: 'FIRE_ARROW', value: 1 },
+          { gt: 36, type: 'set_input', port: 'SPLASH_WATER', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
+  } else if (cname === 'slime_fox_guardian_crystal_lab') {
+    trials = [
+      {
+        name: 'end_crystal_fox_berry_guardian',
+        total_ticks: 100,
+        actions: [
+          { gt: 4, type: 'set_input', port: 'FIRE_CRYSTAL', value: 1 },
+        ],
+        assertions: [
+          { type: 'no_burnout' },
+          { type: 'no_water_flood' },
+        ],
+      },
+    ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
     const in1 = inputs[1].name;
@@ -6049,6 +6504,7 @@ function renderWorldLogicSummary(rep, optMeta = null) {
   const fluidVal = fluidGens.length
     ? `${fluidGens.length} (${[...new Set(fluidGens.map((g) => g.product))].join(', ')})`
     : '0';
+  const enchTables = Array.isArray(rep.enchanting_tables) ? rep.enchanting_tables : [];
   const rows = [
     kvRow('Spawn cells', String(rep.total_spawnable_cells ?? 0)),
     kvRow('Creeper-only', String(rep.creeper_only_cells ?? 0)),
@@ -6057,16 +6513,20 @@ function renderWorldLogicSummary(rep, optMeta = null) {
     kvRow('Daylight', daylightVal),
     kvRow('Fluid gens', fluidVal),
   ];
+  if (enchTables.length) {
+    const maxEnch = enchTables.reduce((m, t) => Math.max(m, Number(t.max_level ?? t.level ?? 0)), 0);
+    rows.push(kvRow('Enchanting', `${enchTables.length} (peak Lv ${maxEnch})`));
+  }
   if (optMeta) {
     rows.push(kvRow('Spawn-proof', optMeta));
   }
   box.replaceChildren(h('dl', { class: 'kv' }, ...rows));
 
-  // Live World-Logic Beacon & Conduit Inspector Card
+  // Live World-Logic Beacon, Conduit & Enchanting Table Inspector Card
   if (bcCard) {
     const beacons = Array.isArray(rep.beacons) ? rep.beacons : [];
     const conduits = Array.isArray(rep.conduits) ? rep.conduits : [];
-    if (!beacons.length && !conduits.length) {
+    if (!beacons.length && !conduits.length && !enchTables.length) {
       bcCard.hidden = true;
       bcCard.classList.add('hidden');
       bcCard.replaceChildren();
@@ -6140,6 +6600,42 @@ function renderWorldLogicSummary(rep, optMeta = null) {
           h('span', { class: 'mono' }, `(${fmtPos(c.pos)})`),
           h('span', { class: 'mono' }, `Frame ${fb}/42`),
           h('span', { class: 'mono' }, `Range ${c.range ?? 0}m`))));
+      }
+      for (const et of enchTables) {
+        const shelves = Number(et.bookshelves ?? et.effective_bookshelves ?? et.valid_bookshelves ?? 0);
+        const effShelves = Math.min(15, Math.max(0, shelves));
+        const maxLvl = Number(et.max_level ?? et.level ?? (effShelves >= 15 ? 30 : Math.min(30, 8 + Math.floor(effShelves * 1.5))));
+        const blocked = Number(et.blocked_shelves ?? et.obstructed_bookshelves ?? 0);
+        const pct = Math.max(0, Math.min(100, Math.round((effShelves / 15) * 100)));
+        const badges = [
+          h('span', { class: `wl-bc-badge mono ${maxLvl >= 30 ? 'active' : 'accent'}` }, `Lv ${maxLvl}`),
+          h('span', { class: `wl-bc-badge mono ${effShelves >= 15 ? 'active' : ''}` }, `${effShelves}/15 Shelves`),
+        ];
+        if (blocked > 0) {
+          badges.push(h('span', { class: 'wl-bc-badge mono warn' }, `${blocked} Blocked`));
+        }
+        const metaItems = [
+          h('span', { class: 'mono' }, `(${fmtPos(et.pos)})`),
+          h('span', { class: 'mono' }, maxLvl >= 30 ? 'Max Tier Ready' : `${15 - effShelves} more for Lv 30`),
+        ];
+        if (et.slot_levels && Array.isArray(et.slot_levels)) {
+          metaItems.push(h('span', { class: 'mono' }, `Slots ${et.slot_levels.join('/')}`));
+        }
+        cards.push(h('button', {
+          type: 'button',
+          class: 'wl-bc-item',
+          title: `Focus Enchanting Table at (${fmtPos(et.pos)})`,
+          onclick: () => {
+            state.renderer?.focusBlock(et.pos);
+            updateInspector(et.pos, true);
+          },
+        },
+        h('div', { class: 'wl-bc-head' },
+          h('span', { class: 'wl-bc-title' }, 'Enchanting Table'),
+          h('div', { class: 'wl-bc-badges' }, ...badges)),
+        h('div', { class: 'wl-bc-bar', title: `${effShelves}/15 active bookshelves` },
+          h('div', { class: 'wl-bc-bar-fill', style: `width:${pct}%` })),
+        h('div', { class: 'wl-bc-meta' }, ...metaItems)));
       }
       bcCard.replaceChildren(...cards);
       bcCard.hidden = false;
@@ -6321,6 +6817,80 @@ function computeDetailedSchematicDiff(baseCirc, targetCirc) {
   return { added, removed, modified };
 }
 
+function syncSchematicDiffOverlay() {
+  const diff = state.schematicDiff;
+  if (!diff || !state.abCompare.overlayVisible) {
+    state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
+    return;
+  }
+  state.renderer?.setSchematicDiffOverlay({
+    added: diff.added,
+    removed: diff.removed,
+    modified: diff.modified.map((m) => ({ ...m, before: m.prev, after: m.next })),
+    filter: { ...state.diffFilter },
+  });
+}
+
+function toggleDiffFilter(kind) {
+  if (!['added', 'removed', 'modified'].includes(kind)) return;
+  state.diffFilter[kind] = !state.diffFilter[kind];
+  syncSchematicDiffOverlay();
+  renderSchematicDiffUi();
+}
+
+function extractDiffPropsMap(blk) {
+  if (!blk || blk.type === 'air') return { type: 'air' };
+  const out = {};
+  const id = blk.props?._mc_id || blk._mc_id || blk.kind || blk.type;
+  out.type = String(id || 'air');
+  const keys = ['facing', 'power', 'signal', 'output', 'delay', 'mode', 'powered', 'lit', 'inverted', 'extended', 'open', 'waterlogged', 'half', 'shape', 'axis'];
+  for (const k of keys) {
+    if (blk[k] !== undefined && blk[k] !== null && blk[k] !== false) {
+      out[k] = String(blk[k]);
+    }
+  }
+  if (blk.props && typeof blk.props === 'object') {
+    for (const [pk, pv] of Object.entries(blk.props)) {
+      if (pk === '_mc_id' || pv === undefined || pv === null) continue;
+      if (out[pk] === undefined) out[pk] = String(pv);
+    }
+  }
+  return out;
+}
+
+function applyDiffEntryToLive(kind, item, actionMode) {
+  if (state.timelineId === null || !item?.pos) return;
+  const pos = [...item.pos];
+  const curBlk = state.blockByPos.get(posStr(pos)) || { type: 'air' };
+  let beforeBlk = { type: 'air' };
+  let afterBlk = { type: 'air' };
+  if (kind === 'added') {
+    beforeBlk = { type: 'air' };
+    afterBlk = item.block ? structuredClone(item.block) : { type: 'air' };
+  } else if (kind === 'removed') {
+    beforeBlk = item.block ? structuredClone(item.block) : { type: 'air' };
+    afterBlk = { type: 'air' };
+  } else {
+    beforeBlk = item.prev ? structuredClone(item.prev) : { type: 'air' };
+    afterBlk = item.next ? structuredClone(item.next) : { type: 'air' };
+  }
+  const targetBlk = actionMode === 'apply' ? afterBlk : beforeBlk;
+  const verb = actionMode === 'apply' ? 'Apply' : 'Revert';
+  recordBuildUndo(pos, curBlk, targetBlk, `${verb} diff ${getBlockLabel(targetBlk.kind || targetBlk.type)} @ ${fmtPos(pos)}`);
+  applyTimelineAction({ type: 'set_block', pos, block: structuredClone(targetBlk) });
+
+  // Recompute diff cleanly in the active compare direction
+  const live = getCurrentLiveCircuit();
+  if (state.schematicDiff && live) {
+    if (state.abCompare.mode === 'file' && state.abCompare.circuitB) {
+      applySchematicDiff(live, state.abCompare.circuitB, state.schematicDiff.label, 'file');
+    } else if (state.abCompare.circuitA) {
+      applySchematicDiff(state.abCompare.circuitA, live, state.schematicDiff.label, 'baseline');
+    }
+  }
+  toast(`${verb}ed block at (${fmtPos(pos)}) (Ctrl+Z to undo)`, 2200);
+}
+
 function renderSchematicDiffUi() {
   const diff = state.schematicDiff;
   const pill = $('schematicDiffPill');
@@ -6343,11 +6913,15 @@ function renderSchematicDiffUi() {
 
   const { added, removed, modified, label } = diff;
   const total = added.length + removed.length + modified.length;
+  const f = state.diffFilter;
   if (pill) {
     pill.hidden = false;
-    $('diffHudAdded').textContent = `+${added.length}`;
-    $('diffHudRemoved').textContent = `-${removed.length}`;
-    $('diffHudModified').textContent = `~${modified.length}`;
+    const btnA = $('diffHudAdded');
+    const btnR = $('diffHudRemoved');
+    const btnM = $('diffHudModified');
+    if (btnA) { btnA.textContent = `+${added.length}`; btnA.setAttribute('aria-pressed', String(!!f.added)); }
+    if (btnR) { btnR.textContent = `-${removed.length}`; btnR.setAttribute('aria-pressed', String(!!f.removed)); }
+    if (btnM) { btnM.textContent = `~${modified.length}`; btnM.setAttribute('aria-pressed', String(!!f.modified)); }
   }
   if (actionsEl) actionsEl.hidden = false;
   if (metaEl) metaEl.textContent = `${label || 'Diff'}: +${added.length} -${removed.length} ~${modified.length}`;
@@ -6359,26 +6933,75 @@ function renderSchematicDiffUi() {
 
   const rows = [];
   const CAP = 180;
-  const pushRow = (kind, sym, pos, text) => {
-    if (rows.length >= CAP) return;
-    rows.push(h('button', {
+  const pushRow = (kind, sym, item, text) => {
+    if (!f[kind] || rows.length >= CAP) return;
+    const pos = item.pos;
+    const rowKey = `${kind}:${posStr(pos)}`;
+    const isOpen = state.expandedDiffKey === rowKey;
+    const mainBtn = h('button', {
+      type: 'button',
       class: 'list-item',
-      title: `Focus camera on (${fmtPos(pos)})`,
+      title: `Focus camera on (${fmtPos(pos)}) and inspect Before/After blockstate`,
       onclick: () => {
+        state.expandedDiffKey = isOpen ? null : rowKey;
         state.renderer?.focusBlock(pos);
         updateInspector(pos, true);
+        renderSchematicDiffUi();
       },
     },
       h('span', { class: `diff-tag ${kind}` }, sym),
       h('span', { class: 'main' }, text),
-      h('span', { class: 'aside' }, fmtPos(pos))));
+      h('span', { class: 'aside' }, fmtPos(pos)));
+
+    if (!isOpen) {
+      rows.push(h('div', { class: 'diff-item-wrap' }, mainBtn));
+      return;
+    }
+
+    const blkBefore = kind === 'added' ? { type: 'air' } : (kind === 'removed' ? item.block : item.prev);
+    const blkAfter = kind === 'removed' ? { type: 'air' } : (kind === 'added' ? item.block : item.next);
+    const mapA = extractDiffPropsMap(blkBefore);
+    const mapB = extractDiffPropsMap(blkAfter);
+    const allKeys = [...new Set([...Object.keys(mapA), ...Object.keys(mapB)])];
+    const renderPropCol = (title, selfMap, otherMap) => h('div', { class: 'diff-ab-col' },
+      h('div', { class: 'diff-ab-head' }, title),
+      h('div', { class: 'diff-ab-props' },
+        ...allKeys.map((k) => {
+          const val = selfMap[k];
+          if (val === undefined) return null;
+          const changed = otherMap[k] !== val;
+          return h('span', { class: changed ? 'diff-prop-changed' : '' }, `${k}: ${val}`);
+        }).filter(Boolean)));
+
+    const detailEl = h('div', { class: 'diff-detail' },
+      h('div', { class: 'diff-ab-cols' },
+        renderPropCol('Before (A)', mapA, mapB),
+        renderPropCol('After (B)', mapB, mapA)),
+      h('div', { class: 'diff-detail-actions' },
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Revert this block to Build A state (pushed onto Undo/Redo stack)',
+          onclick: guard(() => applyDiffEntryToLive(kind, item, 'revert')),
+        }, 'Revert Block'),
+        h('button', {
+          type: 'button',
+          class: 'sm primary',
+          title: 'Apply Build B block state here (pushed onto Undo/Redo stack)',
+          onclick: guard(() => applyDiffEntryToLive(kind, item, 'apply')),
+        }, 'Apply Block')));
+    rows.push(h('div', { class: 'diff-item-wrap expanded' }, mainBtn, detailEl));
   };
-  for (const it of added) pushRow('added', '+', it.pos, getBlockLabel(it.block.kind || it.block.type));
-  for (const it of removed) pushRow('removed', '-', it.pos, getBlockLabel(it.block.kind || it.block.type));
+  for (const it of added) pushRow('added', '+', it, getBlockLabel(it.block.kind || it.block.type));
+  for (const it of removed) pushRow('removed', '-', it, getBlockLabel(it.block.kind || it.block.type));
   for (const it of modified) {
     const aLbl = getBlockLabel(it.prev.kind || it.prev.type);
     const bLbl = getBlockLabel(it.next.kind || it.next.type);
-    pushRow('modified', '~', it.pos, aLbl === bLbl ? `${bLbl} (state)` : `${aLbl} → ${bLbl}`);
+    pushRow('modified', '~', it, aLbl === bLbl ? `${bLbl} (state)` : `${aLbl} → ${bLbl}`);
+  }
+  if (!rows.length) {
+    listEl.replaceChildren(hint('All diff categories are filtered out. Click + / - / ~ chips above to show.'));
+    return;
   }
   if (total > CAP) {
     rows.push(hint(`Showing first ${CAP} of ${total.toLocaleString()} differences.`));
@@ -6386,18 +7009,15 @@ function renderSchematicDiffUi() {
   listEl.replaceChildren(...rows);
 }
 
-function applySchematicDiff(baseCirc, targetCirc, label = 'Diff') {
+function applySchematicDiff(baseCirc, targetCirc, label = 'Diff', mode = 'baseline') {
   const diff = computeDetailedSchematicDiff(baseCirc, targetCirc);
   state.abCompare.circuitA = baseCirc ? structuredClone(baseCirc) : null;
   state.abCompare.circuitB = targetCirc ? structuredClone(targetCirc) : null;
   state.abCompare.labelA = baseCirc?.name ? formatTemplateName(baseCirc.name) : 'Build A';
   state.abCompare.labelB = targetCirc?.name ? formatTemplateName(targetCirc.name) : 'Build B';
+  state.abCompare.mode = mode;
   state.schematicDiff = { ...diff, label };
-  if (state.abCompare.overlayVisible) {
-    state.renderer?.setSchematicDiffOverlay(diff);
-  } else {
-    state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
-  }
+  syncSchematicDiffOverlay();
   renderSchematicDiffUi();
   renderAbCompareGrid();
   return diff;
@@ -6406,6 +7026,8 @@ function applySchematicDiff(baseCirc, targetCirc, label = 'Diff') {
 function clearSchematicDiff(silent = false) {
   const had = !!state.schematicDiff;
   state.schematicDiff = null;
+  state.expandedDiffKey = null;
+  state.diffFilter = { added: true, removed: true, modified: true };
   state.abCompare.circuitA = null;
   state.abCompare.circuitB = null;
   state.abCompare.overlayVisible = true;
@@ -6420,7 +7042,7 @@ function snapshotDiffBaseline() {
   if (!live) return;
   state.diffBaseline = structuredClone(live);
   state.abCompare.overlayVisible = true;
-  applySchematicDiff(state.diffBaseline, live, 'A vs B');
+  applySchematicDiff(state.diffBaseline, live, 'A vs B', 'baseline');
   toast(`Build A snapshotted (${plural(live.blocks?.length || 0, 'block')})`);
 }
 
@@ -6431,7 +7053,7 @@ async function compareSchematicFile(file) {
   try {
     const parsed = await parseAnySchematicFile(file.name, await file.arrayBuffer());
     state.abCompare.overlayVisible = true;
-    const diff = applySchematicDiff(live, parsed, `vs ${file.name}`);
+    const diff = applySchematicDiff(live, parsed, `vs ${file.name}`, 'file');
     const total = diff.added.length + diff.removed.length + diff.modified.length;
     toast(`A/B Diff vs ${file.name}: +${diff.added.length} -${diff.removed.length} ~${diff.modified.length} (${plural(total, 'change')})`, 3600);
   } catch (err) {
@@ -6491,11 +7113,39 @@ function toggleQuickXray() {
 }
 
 function setHeatmapMode(mode) {
-  state.heatmapMode = (mode === 'power' || mode === 'activity') ? mode : 'off';
+  const norm = mode === 'signal' ? 'power' : mode;
+  state.heatmapMode = (norm === 'power' || norm === 'activity') ? norm : 'off';
   if ($('heatmapModeGroup')) {
     setPressed($('heatmapModeGroup').querySelectorAll('button'), (b) => b.dataset.hmode === state.heatmapMode);
   }
   refreshHeatmapOverlay();
+}
+
+function cycleHeatmapMode() {
+  const next = state.heatmapMode === 'off' ? 'power' : (state.heatmapMode === 'power' ? 'activity' : 'off');
+  setHeatmapMode(next);
+  const lbl = next === 'power' ? 'Signal 0..15' : (next === 'activity' ? 'Activity Hotspots' : 'Off');
+  toast(`3D Heatmap: ${lbl} (Shift+H to cycle)`, 2000);
+}
+
+function toggleHeatmapBadges() {
+  state.heatmapBadges = !state.heatmapBadges;
+  if ($('btnHeatmapBadges')) $('btnHeatmapBadges').setAttribute('aria-pressed', String(state.heatmapBadges));
+  if ($('btnHeatmapCardBadges')) $('btnHeatmapCardBadges').setAttribute('aria-pressed', String(state.heatmapBadges));
+  refreshHeatmapOverlay();
+  toast(state.heatmapBadges ? 'Heatmap numeric badges ON' : 'Heatmap numeric badges OFF', 1600);
+}
+
+function jumpToHeatmapHotspot() {
+  if (!state.heatmapPeakPos) {
+    toast(state.heatmapMode === 'activity'
+      ? 'No activity hotspot yet — step or play simulation first.'
+      : 'No active signal block found at this tick.');
+    return;
+  }
+  state.renderer?.focusBlock(state.heatmapPeakPos);
+  updateInspector(state.heatmapPeakPos, true);
+  toast(`Jumped to peak hotspot at (${fmtPos(state.heatmapPeakPos)})`, 1800);
 }
 
 function resetHeatmapActivity() {
@@ -6509,18 +7159,31 @@ function refreshHeatmapOverlay() {
   const mode = state.heatmapMode;
   const sumEl = $('heatmapSummary');
   const listEl = $('heatmapHotspotsList');
+  const pill = $('heatmapLegendPill');
+  const lblEl = $('heatmapLegendLabel');
+  const minEl = $('heatmapLegendMin');
+  const maxEl = $('heatmapLegendMax');
+  const badgeBtn = $('btnHeatmapBadges');
+  const cardBadgeBtn = $('btnHeatmapCardBadges');
+  if (badgeBtn) badgeBtn.setAttribute('aria-pressed', String(!!state.heatmapBadges));
+  if (cardBadgeBtn) cardBadgeBtn.setAttribute('aria-pressed', String(!!state.heatmapBadges));
   if (!state.renderer) return;
 
   if (mode === 'off') {
+    state.heatmapPeakPos = null;
+    if (pill) pill.hidden = true;
     state.renderer.setHeatmapOverlay([]);
-    if (sumEl) sumEl.textContent = 'Heatmap inactive.';
+    if (sumEl) sumEl.textContent = 'Heatmap inactive. Press Shift+H to cycle.';
     if (listEl) listEl.hidden = true;
     return;
   }
 
+  if (pill) pill.hidden = false;
+
   if (mode === 'power') {
     const entries = [];
     let maxP = 0;
+    let peakPos = null;
     for (const b of state.blockByPos.values()) {
       if (!b?.pos) continue;
       let ss = 0;
@@ -6533,19 +7196,27 @@ function refreshHeatmapOverlay() {
       else if (typeof b.signal === 'number' && b.signal > 0) ss = Math.min(15, b.signal | 0);
       else if (typeof b.power === 'number' && b.power > 0) ss = Math.min(15, b.power | 0);
       if (ss > 0) {
-        entries.push({ pos: b.pos, value: ss / 15 });
-        if (ss > maxP) maxP = ss;
+        entries.push({ pos: b.pos, value: ss / 15, label: String(ss) });
+        if (ss > maxP) { maxP = ss; peakPos = b.pos; }
       }
     }
-    state.renderer.setHeatmapOverlay(entries);
+    state.heatmapPeakPos = peakPos;
+    if (lblEl) lblEl.textContent = 'Signal 0..15';
+    if (minEl) minEl.textContent = '0';
+    if (maxEl) maxEl.textContent = '15';
+    state.renderer.setHeatmapOverlay(entries, { showBadges: !!state.heatmapBadges, mode: 'power' });
     if (sumEl) sumEl.textContent = entries.length ? `Power heatmap: ${plural(entries.length, 'active block')} (peak SS ${maxP})` : 'Power heatmap: no powered blocks at this tick.';
     if (listEl) listEl.hidden = true;
     return;
   }
 
   // Activity / Lag Hotspot Profiler
+  if (lblEl) lblEl.textContent = 'Activity';
+  if (minEl) minEl.textContent = 'Low';
   const all = Array.from(state.activityCounts.values());
   if (!all.length) {
+    state.heatmapPeakPos = null;
+    if (maxEl) maxEl.textContent = 'Hot';
     state.renderer.setHeatmapOverlay([]);
     if (sumEl) sumEl.textContent = 'Lag profiler: step or play simulation to record block updates.';
     if (listEl) {
@@ -6556,12 +7227,14 @@ function refreshHeatmapOverlay() {
   }
   all.sort((a, b) => b.count - a.count);
   const maxC = all[0].count || 1;
+  state.heatmapPeakPos = all[0].pos;
+  if (maxEl) maxEl.textContent = String(maxC);
   let totalUpdates = 0;
   const entries = all.map((r) => {
     totalUpdates += r.count;
-    return { pos: r.pos, value: r.count / maxC };
+    return { pos: r.pos, value: r.count / maxC, label: String(r.count) };
   });
-  state.renderer.setHeatmapOverlay(entries);
+  state.renderer.setHeatmapOverlay(entries, { showBadges: !!state.heatmapBadges, mode: 'activity' });
   if (sumEl) sumEl.textContent = `${totalUpdates.toLocaleString()} updates across ${plural(all.length, 'block')} · peak ${maxC}`;
   if (listEl) {
     listEl.hidden = false;
@@ -6877,6 +7550,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
     'allay_nonstackable_sorter', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
@@ -6891,6 +7565,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'nether_portal_fire_anvil_lab', 'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'nether_blast_chamber_lab', 'trial_potion_breeze_golem_lab', 'villager_rail_iceboat_cauldron_lab',
     'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
@@ -6905,6 +7580,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'enchanting_turtle_enderman_lab', 'slime_fox_guardian_crystal_lab',
     'pale_garden_warden_chorus_lab', 'wither_tnt_blast_chamber_lab', 'villager_trading_raid_trial_lab',
     'trial_potion_breeze_golem_lab', 'lightning_rod_storm_lab', 'sponge_kelp_bud_lab',
     'slime_chunk_farm_lcg', 'enderman_xp_farm_endermite',
@@ -7483,6 +8159,13 @@ function wireViewport() {
   }
   wireSliceHudUi();
   if ($('btnDiffHudClear')) $('btnDiffHudClear').onclick = () => clearSchematicDiff();
+  for (const id of ['diffHudAdded', 'diffHudRemoved', 'diffHudModified']) {
+    const btn = $(id);
+    if (btn) btn.onclick = () => toggleDiffFilter(btn.dataset.diffFilter);
+  }
+  if ($('btnHeatmapBadges')) $('btnHeatmapBadges').onclick = () => toggleHeatmapBadges();
+  if ($('btnHeatmapHotspot')) $('btnHeatmapHotspot').onclick = () => jumpToHeatmapHotspot();
+  if ($('btnHeatmapOff')) $('btnHeatmapOff').onclick = () => setHeatmapMode('off');
   if ($('btnRegCopy')) $('btnRegCopy').onclick = guard(regionCopy);
   if ($('btnRegPaste')) $('btnRegPaste').onclick = guard(regionPaste);
   if ($('btnRegRotY')) $('btnRegRotY').onclick = guard(regionRotateY);
@@ -7592,6 +8275,67 @@ function wireTimeline() {
   });
   if ($('btnForkBranch')) $('btnForkBranch').onclick = guard(forkTimelineAtCurrentGt);
   $('btnClearCausal').onclick = guard(() => showCausalEdges([]));
+  const bmPop = $('bookmarkPopover');
+  if (bmPop) {
+    bmPop.addEventListener('beforetoggle', (e) => {
+      if (e.newState !== 'open') return;
+      renderBookmarksUi();
+      const btn = $('btnBookmarks');
+      if (btn) {
+        const r = btn.getBoundingClientRect();
+        bmPop.style.bottom = `${Math.max(8, window.innerHeight - r.top + 6)}px`;
+        bmPop.style.top = 'auto';
+        bmPop.style.left = `${Math.max(8, Math.min(r.right - 290, window.innerWidth - 308))}px`;
+      }
+    });
+  }
+  if ($('btnBmPin')) {
+    $('btnBmPin').onclick = guard(() => {
+      const inp = $('bmLabelInput');
+      const txt = inp ? inp.value.trim() : '';
+      pinOrToggleBookmark(txt || null, { toggleIfSame: !txt });
+      if (inp) inp.value = '';
+    });
+  }
+  if ($('bmLabelInput')) {
+    $('bmLabelInput').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('btnBmPin')?.click();
+      }
+    };
+  }
+  if ($('btnBmPrev')) $('btnBmPrev').onclick = guard(() => jumpBookmark(-1));
+  if ($('btnBmNext')) $('btnBmNext').onclick = guard(() => jumpBookmark(1));
+  if ($('subtickPhaseGroup')) {
+    for (const btn of $('subtickPhaseGroup').querySelectorAll('[data-ev-phase]')) {
+      btn.onclick = () => {
+        const ph = Number(btn.dataset.evPhase);
+        if (!Number.isFinite(ph) || ph < 0 || ph > 5) return;
+        state.subtickFilter.phases[ph] = !state.subtickFilter.phases[ph];
+        btn.setAttribute('aria-pressed', String(state.subtickFilter.phases[ph]));
+        state.subtickFilter.matchIdx = -1;
+        renderSubtickEvents();
+      };
+    }
+  }
+  if ($('subtickFilterInput')) {
+    $('subtickFilterInput').oninput = (e) => {
+      state.subtickFilter.query = e.target.value;
+      state.subtickFilter.matchIdx = -1;
+      renderSubtickEvents();
+    };
+    $('subtickFilterInput').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        stepSubtickFilterMatch(e.shiftKey ? -1 : 1);
+      }
+    };
+  }
+  if ($('btnSubtickPrev')) $('btnSubtickPrev').onclick = guard(() => stepSubtickFilterMatch(-1));
+  if ($('btnSubtickNext')) $('btnSubtickNext').onclick = guard(() => stepSubtickFilterMatch(1));
+  if ($('btnSubtickCsv')) $('btnSubtickCsv').onclick = () => exportSubtickEvents('csv');
+  if ($('btnSubtickJson')) $('btnSubtickJson').onclick = () => exportSubtickEvents('json');
   $('subtickStrip').addEventListener('wheel', (e) => {
     if (!e.deltaY || e.shiftKey) return;
     e.preventDefault();
@@ -7633,6 +8377,61 @@ function wireInspector() {
       autoFillSelectedContainerForSS(Number($('invAutoFillSs')?.value ?? 8));
     });
   }
+  const WOOL_COLORS = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black'];
+  const AGEABLE_MOBS = new Set([
+    'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
+    'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
+    'piglin', 'zombified_piglin', 'drowned', 'husk',
+  ]);
+  const COLOR_MOBS = {
+    sheep: { label: 'Wool Color', opts: WOOL_COLORS },
+    shulker: { label: 'Shell Color', opts: ['default', ...WOOL_COLORS] },
+    wolf: { label: 'Collar Color', opts: ['none', ...WOOL_COLORS] },
+    frog: { label: 'Frog Variant', opts: ['temperate', 'warm', 'cold'] },
+    fox: { label: 'Fox Variant', opts: ['red', 'snow'] },
+    axolotl: { label: 'Axolotl Variant', opts: ['lucy', 'wild', 'gold', 'cyan', 'blue'] },
+    cat: { label: 'Cat Variant', opts: ['tabby', 'black', 'red', 'siamese', 'british_shorthair', 'calico', 'persian', 'ragdoll', 'white', 'jellie', 'all_black'] },
+  };
+  const syncSpawnMetaUi = () => {
+    const rawVal = $('dropItemType')?.value || '';
+    const details = $('spawnMetaDetails');
+    if (!details) return;
+    if (!rawVal.startsWith('entity:')) {
+      details.hidden = true;
+      return;
+    }
+    const et = rawVal.slice('entity:'.length);
+    const hasSlime = et === 'slime' || et === 'magma_cube';
+    const hasProf = et === 'villager' || et === 'zombie_villager';
+    const colorCfg = COLOR_MOBS[et] || null;
+    const hasPotion = et === 'splash_potion' || et === 'lingering_potion' || et === 'arrow';
+    const hasCharged = et === 'creeper';
+    const hasBaby = AGEABLE_MOBS.has(et);
+    const hasAny = hasSlime || hasProf || !!colorCfg || hasPotion || hasCharged || hasBaby;
+    details.hidden = !hasAny;
+    if ($('metaSlimeSizeWrap')) $('metaSlimeSizeWrap').hidden = !hasSlime;
+    if ($('metaProfessionWrap')) $('metaProfessionWrap').hidden = !hasProf;
+    if ($('metaColorWrap')) {
+      $('metaColorWrap').hidden = !colorCfg;
+      if (colorCfg) {
+        if ($('metaColorLabel')) $('metaColorLabel').textContent = colorCfg.label;
+        const sel = $('spawnMetaColor');
+        if (sel && sel.dataset.forMob !== et) {
+          sel.dataset.forMob = et;
+          sel.replaceChildren(...colorCfg.opts.map((o) => h('option', { value: o }, o.replace(/_/g, ' '))));
+        }
+      }
+    }
+    if ($('metaPotionWrap')) $('metaPotionWrap').hidden = !hasPotion;
+    if ($('metaChargedWrap')) $('metaChargedWrap').hidden = !hasCharged;
+    if ($('metaBabyWrap')) $('metaBabyWrap').hidden = !hasBaby;
+    if ($('metaChecksWrap')) $('metaChecksWrap').hidden = !(hasCharged || hasBaby);
+    if ($('spawnMetaTag')) $('spawnMetaTag').textContent = hasAny ? et.replace(/_/g, ' ') : '';
+  };
+  if ($('dropItemType')) {
+    $('dropItemType').onchange = syncSpawnMetaUi;
+    syncSpawnMetaUi();
+  }
   $('btnDropItem').onclick = guard(() => {
     const rawVal = $('dropItemType').value;
     const blocks = getBlocksArray();
@@ -7645,10 +8444,20 @@ function wireInspector() {
         ? [targetPos[0] + 0.5, targetPos[1] + 0.0625, targetPos[2] + 0.5]
         : [targetPos[0] + 0.5, targetPos[1] + 1.05, targetPos[2] + 0.5];
       let vel = [0, 0, 0];
-      if (et === 'wind_charge') {
-        const look = state.renderer?.getHorizontalLookFacing() || 'east';
-        vel = { east: [0.8, 0, 0], west: [-0.8, 0, 0], south: [0, 0, 0.8], north: [0, 0, -0.8] }[look] || [0.8, 0, 0];
+      const look = state.renderer?.getHorizontalLookFacing() || 'east';
+      const fwdDir = { east: [1, 0, 0], west: [-1, 0, 0], south: [0, 0, 1], north: [0, 0, -1] }[look] || [1, 0, 0];
+      if (et === 'wind_charge' || et === 'wither_skull') {
+        vel = [fwdDir[0] * 0.8, 0, fwdDir[2] * 0.8];
         spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.4, targetPos[2] + 0.5];
+      } else if (et === 'arrow' || et === 'trident') {
+        vel = [fwdDir[0] * 1.1, 0.08, fwdDir[2] * 1.1];
+        spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.45, targetPos[2] + 0.5];
+      } else if (et === 'splash_potion' || et === 'lingering_potion' || et === 'experience_bottle' || et === 'fishing_bobber') {
+        vel = [fwdDir[0] * 0.45, 0.22, fwdDir[2] * 0.45];
+        spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.4, targetPos[2] + 0.5];
+      } else if (et === 'firework_rocket') {
+        vel = [0, 0.45, 0];
+        spawnPos = [targetPos[0] + 0.5, targetPos[1] + 1.1, targetPos[2] + 0.5];
       } else if (et === 'ender_pearl') {
         spawnPos = [targetPos[0] + 0.5, targetPos[1] + 0.85, targetPos[2] + 0.5];
         vel = [0, 0.04, 0];
@@ -7657,9 +8466,42 @@ function wireInspector() {
       if (et === 'chest_minecart' || et === 'chest_boat') {
         entObj.items = [{ item: 'iron_ingot', count: 8 }];
       } else if (et === 'item_frame' || et === 'glow_item_frame') {
-        entObj.facing = state.renderer?.getHorizontalLookFacing() || 'south';
+        entObj.facing = look;
         entObj.has_item = true;
         entObj.rotation = 0;
+      }
+      // Attach context-sensitive Spawn Meta fields
+      if ((et === 'slime' || et === 'magma_cube') && $('spawnMetaSlimeSize')) {
+        entObj.slime_size = Number($('spawnMetaSlimeSize').value || 4) | 0;
+        entObj.size = entObj.slime_size;
+      }
+      if ((et === 'villager' || et === 'zombie_villager') && $('spawnMetaProfession')) {
+        const prof = $('spawnMetaProfession').value;
+        if (prof && prof !== 'none') {
+          entObj.profession = prof;
+          entObj.villager_profession = prof;
+        }
+      }
+      if (COLOR_MOBS[et] && $('spawnMetaColor')) {
+        const cv = $('spawnMetaColor').value;
+        if (cv && cv !== 'none' && cv !== 'default') {
+          if (et === 'sheep' || et === 'shulker' || et === 'wolf') entObj.color = cv;
+          else entObj.variant = cv;
+        }
+      }
+      if ((et === 'splash_potion' || et === 'lingering_potion' || et === 'arrow') && $('spawnMetaPotion')) {
+        const pv = $('spawnMetaPotion').value;
+        if (pv) {
+          entObj.potion = pv;
+          entObj.effect = pv;
+        }
+      }
+      if (et === 'creeper' && $('spawnMetaCharged')?.checked) {
+        entObj.charged = true;
+        entObj.powered = true;
+      }
+      if (AGEABLE_MOBS.has(et) && $('spawnMetaBaby')?.checked) {
+        entObj.baby = true;
       }
       applyTimelineAction({ type: 'spawn_entity', entity: entObj });
       toast(`Spawned ${et.replace(/_/g, ' ')} at ${fmtPos(targetPos)}`);
@@ -7857,6 +8699,8 @@ function wireCamera() {
     }
   }
   if ($('btnHeatmapReset')) $('btnHeatmapReset').onclick = guard(resetHeatmapActivity);
+  if ($('btnHeatmapCardBadges')) $('btnHeatmapCardBadges').onclick = () => toggleHeatmapBadges();
+  if ($('btnHeatmapCardHotspot')) $('btnHeatmapCardHotspot').onclick = () => jumpToHeatmapHotspot();
   if ($('chkSubtickOverlay')) {
     $('chkSubtickOverlay').onchange = guard(() => setSubtickOverlayActive($('chkSubtickOverlay').checked));
   }
@@ -8033,10 +8877,17 @@ function wireKeyboard() {
       openShortcutsModal();
     } else if (e.key === '[') {
       e.preventDefault();
-      stepLayerGuide(-1);
+      if (state.layerGuide.active) stepLayerGuide(-1);
+      else if (state.bookmarks.length > 0) guard(() => jumpBookmark(-1))();
+      else stepLayerGuide(-1);
     } else if (e.key === ']') {
       e.preventDefault();
-      stepLayerGuide(1);
+      if (state.layerGuide.active) stepLayerGuide(1);
+      else if (state.bookmarks.length > 0) guard(() => jumpBookmark(1))();
+      else stepLayerGuide(1);
+    } else if (e.code === 'KeyK') {
+      e.preventDefault();
+      guard(() => pinOrToggleBookmark())();
     } else if (e.code === 'Space') {
       if (el?.matches('button, input[type="checkbox"]')) return; // keyboard focus: Space presses the control
       e.preventDefault();
@@ -8078,8 +8929,12 @@ function wireKeyboard() {
       toast('Measure tool: click Point A then Point B', 1800);
     } else if (e.code === 'KeyH') {
       e.preventDefault();
-      const hidden = $('appShell').classList.toggle('hud-hidden');
-      toast(hidden ? 'HUD hidden (press H to restore)' : 'HUD visible', 1800);
+      if (e.shiftKey) {
+        guard(cycleHeatmapMode)();
+      } else {
+        const hidden = $('appShell').classList.toggle('hud-hidden');
+        toast(hidden ? 'HUD hidden (press H to restore)' : 'HUD visible', 1800);
+      }
     } else if (e.code === 'KeyF') {
       e.preventDefault();
       state.renderer?.frameCircuit(getBlocksArray());
@@ -8178,10 +9033,18 @@ async function boot() {
       setChunkBordersVisible,
       toggleQuickXray,
       setHeatmapMode,
+      cycleHeatmapMode,
+      toggleHeatmapBadges,
+      jumpToHeatmapHotspot,
       refreshHeatmapOverlay,
       snapshotDiffBaseline,
       applySchematicDiff,
+      toggleDiffFilter,
       clearSchematicDiff,
+      pinOrToggleBookmark,
+      jumpBookmark,
+      stepSubtickFilterMatch,
+      exportSubtickEvents,
       clearRegionSelection,
       regionCopy,
       regionPaste,
@@ -8293,6 +9156,9 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'nether_portal_fire_anvil_lab',
+      'enchanting_turtle_enderman_lab',
+      'slime_fox_guardian_crystal_lab',
       'pale_garden_warden_chorus_lab',
       'wither_tnt_blast_chamber_lab',
       'villager_trading_raid_trial_lab',
@@ -8998,7 +9864,12 @@ function callTimelineTriggerRpc(method, params = {}, okMsg = '') {
     }
     return res;
   } catch (err) {
-    toast(`Trigger ${method} failed: ${err.message}`, 3600);
+    const msg = String(err?.message || err || '');
+    if (/unknown method/i.test(msg)) {
+      toast(`${method} requires a newer WASM engine build.`, 3200);
+    } else {
+      toast(`Trigger ${method} failed: ${msg}`, 3600);
+    }
     return null;
   }
 }
@@ -9108,6 +9979,7 @@ function saveCurrentProject({ saveAsNew = false, explicitName = null } = {}) {
     blockCount: live.blocks?.length || 0,
     dims: computeCircuitDimsLabel(live),
     mcVersion: state.version,
+    bookmarks: structuredClone(state.bookmarks || []),
     circuit: { ...live, name },
   };
   if (existingIdx >= 0) projects[existingIdx] = entry;
@@ -9163,7 +10035,7 @@ function renderProjectsList() {
               state.version = p.mcVersion;
               syncVersionUi();
             }
-            openFresh(structuredClone(p.circuit), { templateId: null });
+            openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [] });
             $('projectsModal')?.close();
             toast(`Loaded project "${p.name}"`);
           }),
@@ -9668,11 +10540,7 @@ function swapAbCompare() {
 
 function toggleAbDiff3d() {
   state.abCompare.overlayVisible = !state.abCompare.overlayVisible;
-  if (state.abCompare.overlayVisible && state.schematicDiff) {
-    state.renderer?.setSchematicDiffOverlay(state.schematicDiff);
-  } else {
-    state.renderer?.setSchematicDiffOverlay({ added: [], removed: [], modified: [] });
-  }
+  syncSchematicDiffOverlay();
   renderAbCompareGrid();
   toast(state.abCompare.overlayVisible ? '3D Diff overlay visible' : '3D Diff overlay hidden');
 }
@@ -10113,6 +10981,11 @@ async function buildOfflineHtmlReport(opts = {}) {
     <table><thead><tr><th>Dir</th><th>Port ID</th><th>Label</th><th>Coord</th><th>State</th></tr></thead><tbody>${portRowsHtml}</tbody></table>
   </section>` : ''}
 
+  ${(state.bookmarks && state.bookmarks.length) ? `<section class="card">
+    <h2>Timeline Tick Bookmarks (${state.bookmarks.length})</h2>
+    <table><thead><tr><th class="num">GT</th><th>Label</th></tr></thead><tbody>${state.bookmarks.map((bm) => `<tr><td class="num">GT ${bm.gt}</td><td>${escHtml(bm.label)}</td></tr>`).join('')}</tbody></table>
+  </section>` : ''}
+
   <section class="card">
     <h2>Y-Layer Summary (${layers.length} Layers)</h2>
     <table><thead><tr><th class="num">Layer</th><th class="num">Blocks</th><th>Density</th><th>Primary Materials</th></tr></thead><tbody>${layerRowsHtml || '<tr><td colspan="4">No blocks.</td></tr>'}</tbody></table>
@@ -10186,6 +11059,9 @@ function buildCommandPaletteCatalog() {
   add('sim:subtick', 'Sim', 'Step Next Sub-Tick Phase', 'Inspect P0-P5 deterministic update order', '.', () => stepSubtick());
   add('sim:reset0', 'Sim', 'Reset Timeline to GT 0', 'Jump back to initial tick', '', () => { stopPlayback(); seekTimeline(0); });
   add('sim:fork', 'Sim', 'Fork Timeline Branch Here', 'Create parallel branch at current GT', '', () => forkTimelineAtCurrentGt());
+  add('sim:bmPin', 'Sim', 'Timeline Bookmark: Pin / Toggle Current GT', 'Mark current game tick on ruler & waveform', 'K', () => pinOrToggleBookmark());
+  add('sim:bmPrev', 'Sim', 'Timeline Bookmark: Previous Bookmark', 'Seek to previous pinned GT', '[', () => jumpBookmark(-1));
+  add('sim:bmNext', 'Sim', 'Timeline Bookmark: Next Bookmark', 'Seek to next pinned GT', ']', () => jumpBookmark(1));
 
   // Tools
   add('tool:interact', 'Tool', 'Interact Tool', 'Inspect blocks & flip levers/buttons', 'I', () => setTool('interact'));
@@ -10207,9 +11083,12 @@ function buildCommandPaletteCatalog() {
   add('view:subtick', 'View', 'Toggle 3D Sub-Tick Order Overlay', 'Visualize update-order numbers in 3D', 'O', () => toggleSubtickOverlayUI());
   add('view:waveform', 'View', 'Toggle Signal Waveform Drawer', 'Inspect port timing diagrams', 'G', () => toggleWaveformUI());
   add('view:chunks', 'View', 'Toggle 16x16 Chunk Borders', 'Show chunk boundaries & slime chunks', '', () => setChunkBordersVisible(!state.chunkBordersVisible));
+  add('view:heatCycle', 'View', 'Heatmap: Cycle Mode (Off / Signal / Activity)', 'Toggle 3D viewport heatmap legend', 'Shift+H', () => cycleHeatmapMode());
   add('view:heatOff', 'View', 'Heatmap: Off', 'Standard material rendering', '', () => setHeatmapMode('off'));
-  add('view:heatSig', 'View', 'Heatmap: Signal Strength', 'Color redstone by 0-15 power', '', () => setHeatmapMode('signal'));
-  add('view:heatAct', 'View', 'Heatmap: Toggle Activity', 'Highlight hottest switching blocks', '', () => setHeatmapMode('activity'));
+  add('view:heatSig', 'View', 'Heatmap: Signal Strength (0-15)', 'Color redstone by 0-15 power', '', () => setHeatmapMode('power'));
+  add('view:heatAct', 'View', 'Heatmap: Activity Hotspots', 'Highlight hottest switching blocks', '', () => setHeatmapMode('activity'));
+  add('view:heatBadges', 'View', 'Heatmap: Toggle Numeric Value Badges', 'Show numeric labels on heatmap blocks', '', () => toggleHeatmapBadges());
+  add('view:heatHotspot', 'View', 'Heatmap: Jump to Peak Hotspot', 'Focus camera on peak signal/activity block', '', () => jumpToHeatmapHotspot());
   add('view:frame', 'View', 'Frame Circuit Camera', 'Auto-fit entire build in viewport', 'F', () => state.renderer?.frameCircuit(getBlocksArray()));
   add('view:theme', 'View', 'Toggle Dark / Light Interface Theme', 'Switch CAD interface chrome', '', () => toggleUiTheme());
   add('view:panel', 'View', 'Toggle Right Inspector Panel', 'Expand or collapse sidebar', '', () => setPanelVisible(!isSidebarVisible()));
@@ -10297,7 +11176,7 @@ function buildCommandPaletteCatalog() {
         state.version = p.mcVersion;
         syncVersionUi();
       }
-      openFresh(structuredClone(p.circuit), { templateId: null });
+      openFresh(structuredClone(p.circuit), { templateId: null, bookmarks: p.bookmarks || [] });
       toast(`Loaded project "${p.name}"`);
     });
   }

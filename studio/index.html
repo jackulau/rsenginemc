@@ -169,6 +169,9 @@
     <symbol id="i-command" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4.5 6A1.5 1.5 0 1 1 6 4.5v7a1.5 1.5 0 1 1-1.5-1.5h7A1.5 1.5 0 1 1 10 11.5v-7A1.5 1.5 0 1 1 11.5 6h-7z" />
     </symbol>
+    <symbol id="i-bookmark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.2L13.6 8 8 13.8 2.4 8z" />
+    </symbol>
   </defs>
 </svg>
 
@@ -351,10 +354,21 @@
       <div class="hud-row" id="hudOutputs" role="group" aria-label="Outputs"></div>
       <div class="hud-row diff-hud-pill" id="schematicDiffPill" hidden role="status" aria-live="polite">
         <span class="diff-hud-title">3D Diff</span>
-        <span id="diffHudAdded" class="diff-stat added mono">+0</span>
-        <span id="diffHudRemoved" class="diff-stat removed mono">-0</span>
-        <span id="diffHudModified" class="diff-stat modified mono">~0</span>
-        <button id="btnDiffHudClear" class="sm" title="Clear 3D schematic diff overlay">Clear</button>
+        <button type="button" id="diffHudAdded" class="diff-stat added mono" data-diff-filter="added" aria-pressed="true" title="Toggle +Added ghost blocks in 3D &amp; list">+0</button>
+        <button type="button" id="diffHudRemoved" class="diff-stat removed mono" data-diff-filter="removed" aria-pressed="true" title="Toggle -Removed ghost blocks in 3D &amp; list">-0</button>
+        <button type="button" id="diffHudModified" class="diff-stat modified mono" data-diff-filter="modified" aria-pressed="true" title="Toggle ~Modified ghost blocks in 3D &amp; list">~0</button>
+        <button type="button" id="btnDiffHudClear" class="sm" title="Clear 3D schematic diff overlay">Clear</button>
+      </div>
+      <div class="hud-row heatmap-hud-pill" id="heatmapLegendPill" hidden role="region" aria-label="3D Heatmap Legend">
+        <span id="heatmapLegendLabel" class="heatmap-hud-title">Signal 0..15</span>
+        <span class="heatmap-ramp-wrap" aria-hidden="true">
+          <span id="heatmapLegendMin" class="mono">0</span>
+          <span class="heatmap-ramp-bar"></span>
+          <span id="heatmapLegendMax" class="mono">15</span>
+        </span>
+        <button type="button" id="btnHeatmapBadges" class="sm" aria-pressed="false" title="Toggle numeric value badges on heatmap blocks">Badges</button>
+        <button type="button" id="btnHeatmapHotspot" class="sm" title="Focus camera on peak heatmap block">Hotspot</button>
+        <button type="button" id="btnHeatmapOff" class="sm" title="Turn off 3D heatmap (Shift+H)">Off</button>
       </div>
       <div class="phase-legend" id="phaseLegend" hidden role="note" aria-label="Sub-tick execution phases">
         <span class="phase-pill p0"><i></i>P0 Input</span>
@@ -527,6 +541,21 @@
 
       <button id="btnForkBranch" class="ghost" hidden aria-label="Fork timeline branch" title="Fork a new Git-style timeline branch from the current tick"><svg class="i"><use href="#i-branch" /></svg><span class="lbl">Fork</span></button>
       <button id="btnClearCausal" class="ghost" aria-label="Clear traces" title="Clear trace lines from the viewport"><svg class="i"><use href="#i-x" /></svg><span class="lbl">Clear traces</span></button>
+      <button id="btnBookmarks" class="ghost" popovertarget="bookmarkPopover" aria-label="Timeline bookmarks" title="Timeline tick bookmarks (K to pin, [ / ] to jump)"><svg class="i"><use href="#i-bookmark" /></svg><span class="lbl">Mark</span><span id="bmBadge" class="bp-badge mono" hidden>0</span></button>
+      <div id="bookmarkPopover" class="menu bookmark-popover" popover aria-label="Timeline tick bookmarks">
+        <div class="bm-pop-head">
+          <span>Tick Bookmarks</span>
+          <div class="row compact">
+            <button type="button" id="btnBmPrev" class="sm" title="Previous bookmark ([)">Prev</button>
+            <button type="button" id="btnBmNext" class="sm" title="Next bookmark (])">Next</button>
+          </div>
+        </div>
+        <div class="row compact bm-add-row">
+          <input type="text" id="bmLabelInput" class="grow mono" placeholder="Bookmark label..." spellcheck="false" autocomplete="off" aria-label="Bookmark label" />
+          <button type="button" id="btnBmPin" class="sm primary" title="Pin current GT (K)">Pin GT</button>
+        </div>
+        <div id="bookmarkList" class="bm-list"></div>
+      </div>
       <button id="btnBreakpoints" class="ghost" aria-pressed="false" aria-label="Conditional breakpoints" title="Conditional simulation breakpoints (pause on port, block, or container condition)"><svg class="i"><use href="#i-record" /></svg><span class="lbl">Break</span><span id="bpBadge" class="bp-badge mono" hidden>0</span></button>
       <button id="btnWaveform" class="ghost" aria-pressed="false" aria-label="Logic Analyzer waveform" title="Toggle Logic Analyzer waveform (G)"><svg class="i"><use href="#i-wave" /></svg><span class="lbl">Wave</span></button>
     </div>
@@ -548,7 +577,24 @@
     </div>
 
     <div class="dock-events">
-      <div class="events-summary mono" id="subtickSummary">0 events</div>
+      <div class="events-tools">
+        <div class="events-summary mono" id="subtickSummary">0 events</div>
+        <div class="events-phase-group" id="subtickPhaseGroup" role="group" aria-label="Filter sub-tick phases">
+          <button type="button" class="ev-phase-btn p0" data-ev-phase="0" aria-pressed="true" title="Toggle P0 Input events">P0</button>
+          <button type="button" class="ev-phase-btn p1" data-ev-phase="1" aria-pressed="true" title="Toggle P1 TileTick events">P1</button>
+          <button type="button" class="ev-phase-btn p2" data-ev-phase="2" aria-pressed="true" title="Toggle P2 BlockEvent events">P2</button>
+          <button type="button" class="ev-phase-btn p3" data-ev-phase="3" aria-pressed="true" title="Toggle P3 BlockEntity events">P3</button>
+          <button type="button" class="ev-phase-btn p4" data-ev-phase="4" aria-pressed="true" title="Toggle P4 Physics events">P4</button>
+          <button type="button" class="ev-phase-btn p5" data-ev-phase="5" aria-pressed="true" title="Toggle P5 Instant events">P5</button>
+        </div>
+        <div class="events-search-group">
+          <input type="text" id="subtickFilterInput" class="ev-filter-input mono" placeholder="Filter / x,y,z" spellcheck="false" autocomplete="off" aria-label="Filter sub-tick events by text or coordinate" />
+          <button type="button" id="btnSubtickPrev" class="sm mono" title="Previous matching sub-tick event">&lt;</button>
+          <button type="button" id="btnSubtickNext" class="sm mono" title="Next matching sub-tick event">&gt;</button>
+          <button type="button" id="btnSubtickCsv" class="sm mono" title="Export filtered sub-tick events as CSV">CSV</button>
+          <button type="button" id="btnSubtickJson" class="sm mono" title="Export filtered sub-tick events as JSON">JSON</button>
+        </div>
+      </div>
       <div class="events-strip" id="subtickStrip"></div>
     </div>
   </section>
@@ -786,8 +832,10 @@
               <option value="entity:allay">Allay</option>
               <option value="entity:chicken">Chicken</option>
               <option value="entity:zombie">Zombie</option>
+              <option value="entity:zombie_villager">Zombie Villager</option>
               <option value="entity:skeleton">Skeleton</option>
               <option value="entity:wither_skeleton">Wither Skeleton</option>
+              <option value="entity:wither">Wither</option>
               <option value="entity:creeper">Creeper</option>
               <option value="entity:spider">Spider</option>
               <option value="entity:cave_spider">Cave Spider</option>
@@ -796,8 +844,15 @@
               <option value="entity:slime">Slime</option>
               <option value="entity:shulker">Shulker</option>
               <option value="entity:cat">Cat</option>
+              <option value="entity:wolf">Wolf</option>
+              <option value="entity:fox">Fox</option>
+              <option value="entity:turtle">Turtle</option>
+              <option value="entity:axolotl">Axolotl</option>
+              <option value="entity:strider">Strider</option>
+              <option value="entity:mooshroom">Mooshroom</option>
               <option value="entity:snow_golem">Snow Golem</option>
               <option value="entity:piglin">Piglin</option>
+              <option value="entity:piglin_brute">Piglin Brute</option>
               <option value="entity:zombified_piglin">Zombified Piglin</option>
               <option value="entity:witch">Witch</option>
               <option value="entity:stray">Stray</option>
@@ -810,6 +865,7 @@
               <option value="entity:magma_cube">Magma Cube</option>
               <option value="entity:breeze">Breeze</option>
               <option value="entity:guardian">Guardian</option>
+              <option value="entity:elder_guardian">Elder Guardian</option>
               <option value="entity:hoglin">Hoglin</option>
               <option value="entity:drowned">Drowned</option>
               <option value="entity:silverfish">Silverfish</option>
@@ -823,13 +879,23 @@
               <option value="entity:pillager">Pillager</option>
               <option value="entity:evoker">Evoker</option>
               <option value="entity:vindicator">Vindicator</option>
+              <option value="entity:ravager">Ravager</option>
+              <option value="entity:vex">Vex</option>
             </optgroup>
-            <optgroup label="Technical Entities">
+            <optgroup label="Projectiles &amp; Technical">
               <option value="entity:end_crystal">End Crystal</option>
+              <option value="entity:arrow">Arrow</option>
+              <option value="entity:splash_potion">Splash Potion</option>
+              <option value="entity:lingering_potion">Lingering Potion</option>
+              <option value="entity:experience_bottle">Experience Bottle</option>
+              <option value="entity:firework_rocket">Firework Rocket</option>
+              <option value="entity:fishing_bobber">Fishing Bobber</option>
+              <option value="entity:wither_skull">Wither Skull</option>
               <option value="entity:wind_charge">Wind Charge</option>
               <option value="entity:ender_pearl">Ender Pearl</option>
               <option value="entity:chest_boat">Chest Boat</option>
               <option value="entity:item_frame">Item Frame</option>
+              <option value="entity:glow_item_frame">Glow Item Frame</option>
               <option value="entity:armor_stand">Armor Stand</option>
               <option value="entity:boat">Oak Boat</option>
               <option value="entity:trident">Trident</option>
@@ -839,7 +905,67 @@
           <input type="number" id="dropItemCount" class="num" value="4" min="1" max="64" aria-label="Spawn count" />
           <button id="btnDropItem">Spawn</button>
         </div>
-        <p class="hint">Spawns an item, mob, minecart, or armor stand above the selected block (or rail/hopper if nothing is selected).</p>
+        <details id="spawnMetaDetails" class="spawn-meta-details" hidden>
+          <summary class="spawn-meta-summary">Spawn options <span id="spawnMetaTag" class="meta mono"></span></summary>
+          <div class="spawn-meta-grid">
+            <label class="spawn-meta-field" id="metaSlimeSizeWrap" hidden>
+              <span>Size</span>
+              <select id="spawnMetaSlimeSize" class="mono">
+                <option value="1">1 (Tiny)</option>
+                <option value="2">2 (Small)</option>
+                <option value="4" selected>4 (Large)</option>
+              </select>
+            </label>
+            <label class="spawn-meta-field" id="metaProfessionWrap" hidden>
+              <span>Profession</span>
+              <select id="spawnMetaProfession">
+                <option value="none">None</option>
+                <option value="librarian">Librarian</option>
+                <option value="armorer">Armorer</option>
+                <option value="butcher">Butcher</option>
+                <option value="cartographer">Cartographer</option>
+                <option value="cleric">Cleric</option>
+                <option value="farmer">Farmer</option>
+                <option value="fisherman">Fisherman</option>
+                <option value="fletcher">Fletcher</option>
+                <option value="leatherworker">Leatherworker</option>
+                <option value="mason">Mason</option>
+                <option value="shepherd">Shepherd</option>
+                <option value="toolsmith">Toolsmith</option>
+                <option value="weaponsmith">Weaponsmith</option>
+              </select>
+            </label>
+            <label class="spawn-meta-field" id="metaColorWrap" hidden>
+              <span id="metaColorLabel">Color / Variant</span>
+              <select id="spawnMetaColor"></select>
+            </label>
+            <label class="spawn-meta-field" id="metaPotionWrap" hidden>
+              <span>Potion Effect</span>
+              <select id="spawnMetaPotion">
+                <option value="water">Water</option>
+                <option value="weakness">Weakness</option>
+                <option value="healing">Instant Health</option>
+                <option value="harming">Instant Damage</option>
+                <option value="swiftness">Swiftness</option>
+                <option value="slowness">Slowness</option>
+                <option value="strength">Strength</option>
+                <option value="poison">Poison</option>
+                <option value="regeneration">Regeneration</option>
+                <option value="fire_resistance">Fire Resistance</option>
+                <option value="invisibility">Invisibility</option>
+                <option value="wind_charged">Wind Charged</option>
+                <option value="oozing">Oozing</option>
+                <option value="weaving">Weaving</option>
+                <option value="infested">Infested</option>
+              </select>
+            </label>
+            <div class="spawn-meta-checks" id="metaChecksWrap" hidden>
+              <label class="check" id="metaChargedWrap" hidden><input type="checkbox" id="spawnMetaCharged" /><span>Charged</span></label>
+              <label class="check" id="metaBabyWrap" hidden><input type="checkbox" id="spawnMetaBaby" /><span>Baby</span></label>
+            </div>
+          </div>
+        </details>
+        <p class="hint">Spawns an item, mob, projectile, minecart, or armor stand above the selected block (or rail/hopper if nothing is selected).</p>
       </section>
 
       <section class="card" id="entitiesCard" hidden>
@@ -1164,14 +1290,18 @@
       <section class="card">
         <div class="card-title">
           <h2>Heatmap &amp; Lag Profiler</h2>
-          <button id="btnHeatmapReset" class="sm" title="Reset accumulated tick-activity counters">Reset</button>
+          <div class="row compact">
+            <button type="button" id="btnHeatmapCardBadges" class="sm" aria-pressed="false" title="Show numeric value badges on 3D heatmap blocks">Badges</button>
+            <button type="button" id="btnHeatmapCardHotspot" class="sm" title="Focus peak heatmap block">Hotspot</button>
+            <button type="button" id="btnHeatmapReset" class="sm" title="Reset accumulated tick-activity counters">Reset</button>
+          </div>
         </div>
         <div class="segmented sm heatmap-modes" id="heatmapModeGroup" role="group" aria-label="Heatmap mode">
           <button data-hmode="off" aria-pressed="true">Off</button>
           <button data-hmode="power" aria-pressed="false">Power (SS)</button>
           <button data-hmode="activity" aria-pressed="false">Lag Hotspots</button>
         </div>
-        <div id="heatmapSummary" class="hint mono">Heatmap inactive.</div>
+        <div id="heatmapSummary" class="hint mono">Heatmap inactive. Press Shift+H to cycle.</div>
         <div class="list-box short" id="heatmapHotspotsList" hidden></div>
       </section>
 
@@ -1303,7 +1433,9 @@
       <div class="sc-row"><span>Toggle 3-Axis Cross-Section Slice HUD</span><kbd>X</kbd></div>
       <div class="sc-row"><span>Toggle 1-Click Redstone X-Ray</span><kbd>V</kbd></div>
       <div class="sc-row"><span>Copy / Paste selected 3D region</span><span><kbd>Ctrl+C</kbd> <kbd>Ctrl+V</kbd></span></div>
-      <div class="sc-row"><span>Layer-by-layer build guide down / up</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div class="sc-row"><span>Layer guide down / up (or Prev / Next bookmark)</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div class="sc-row"><span>Pin / toggle Timeline Tick Bookmark at current GT</span><kbd>K</kbd></div>
+      <div class="sc-row"><span>Cycle 3D Heatmap (Off / Signal 0..15 / Activity)</span><kbd>Shift+H</kbd></div>
       <div class="sc-row"><span>Toggle viewport HUD overlay</span><kbd>H</kbd></div>
       <div class="sc-row"><span>Clear selection / measurement / Interact mode</span><kbd>Esc</kbd></div>
       <div class="sc-row"><span>Rotate placement direction</span><kbd>R</kbd></div>

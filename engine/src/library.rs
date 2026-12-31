@@ -94,6 +94,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("pale_garden_warden_chorus_lab", "1.21.4 Pale Garden Creaking Heart Resin Farm, Eyeblossom Night Clock, 3D DDA Wool Corner-Baffle, Warden Through-Wall Sonic Boom, Chorus Harvester & Fishing Bobber Plate"),
         ("wither_tnt_blast_chamber_lab", "Dispenser Wither Boss Constructor, Java 1.14+ 100%-Drop TNT Blast Chamber & Dispenser Honeycomb/Firework/XP/Candle Parity Lab"),
         ("villager_trading_raid_trial_lab", "Hard-Mode Zombie-Villager Iron-Bars Curing Bay, Village Bell Raider-Glow & Illager Raid Pen, 1.21 Scaling Trial Spawner & Vault Observer Lab"),
+        ("nether_portal_fire_anvil_lab", "Flicker-Ready 4x5 Nether Portal Cascade, Soul Fire & Piglin Immunity, Falling Anvil Chipping/Helmet/Stalagmite Impale, 900-GT Drowned & Falling Scaffolding Lab"),
+        ("enchanting_turtle_enderman_lab", "Piston-Adjustable Level-30 Enchanting Library (15-Bookshelf LOS), Sand/Dawn Turtle Egg Hatchery & Zombie Stomper, Enderman +-32 Dodge & Splash-Water Lab"),
+        ("slime_fox_guardian_crystal_lab", "Fox Sweet-Berry Harvester, Wolf Skeleton-Flee, Iron Golem Repair & 1.0 KB-Res, Guardian Laser & Elder Guardian Mining Fatigue, Slime/Magma Split, End Crystal Beam & Horizontal Basalt Lab"),
     ]
 }
 
@@ -187,6 +190,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "pale_garden_warden_chorus_lab" => Ok(build_pale_garden_warden_chorus_lab()),
         "wither_tnt_blast_chamber_lab" => Ok(build_wither_tnt_blast_chamber_lab()),
         "villager_trading_raid_trial_lab" => Ok(build_villager_trading_raid_trial_lab()),
+        "nether_portal_fire_anvil_lab" => Ok(build_nether_portal_fire_anvil_lab()),
+        "enchanting_turtle_enderman_lab" => Ok(build_enchanting_turtle_enderman_lab()),
+        "slime_fox_guardian_crystal_lab" => Ok(build_slime_fox_guardian_crystal_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -6506,5 +6512,495 @@ pub fn build_villager_trading_raid_trial_lab() -> Circuit {
     c.add_input("SPLASH_WEAKNESS", Pos::new(4, 3, 2), PortKind::Digital);
     c.add_input("RING_BELL", Pos::new(6, 1, 2), PortKind::Digital);
     c.add_output("VAULT_PULSE", Pos::new(14, 1, 4), PortKind::Digital);
+    c
+}
+
+/// Template #89: Flicker-Ready 4x5 Nether Portal Cascade, Soul Fire & Piglin Immunity,
+/// Falling Anvil Chipping / Helmet Absorption / Stalagmite Impale, Noon Undead Helmet vs 900-GT Drowned & Falling Scaffolding Lab!
+pub fn build_nether_portal_fire_anvil_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("nether_portal_fire_anvil_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 60,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 foundation (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let mat = if x <= 5 {
+                "polished_blackstone_bricks"
+            } else if x <= 10 {
+                "deepslate_bricks"
+            } else {
+                "polished_andesite"
+            };
+            c.set(Pos::new(x, 0, z), Block::custom(mat, BTreeMap::new()));
+        }
+    }
+
+    // === Zone 1 (x=1..=5): 4x5 Nether Portal Cascade, Soul Fire & Piglin Immunity ===
+    for x in 1..=4 {
+        c.set(Pos::new(x, 1, 2), Block::Obsidian);
+        c.set(Pos::new(x, 5, 2), Block::Obsidian);
+    }
+    for y in 2..=4 {
+        c.set(Pos::new(1, y, 2), Block::Obsidian);
+        c.set(Pos::new(4, y, 2), Block::Obsidian);
+    }
+    // Fire Charge igniter Dispenser at (2,2,4) on (2,1,4) facing North + backstop & Observer pillar at z=1 + CopperBulb at z=0
+    c.set(Pos::new(2, 1, 4), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(2, 2, 4), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut fc_inv = Inventory::new(9);
+    fc_inv.set_slot(0, Some(ItemStack::new("fire_charge", 4)));
+    c.set_inventory(Pos::new(2, 2, 4), fc_inv);
+    c.set(Pos::new(2, 3, 4), Block::Lever { attached: Dir::Down, powered: false });
+
+    for y in 1..=3 {
+        c.set(Pos::new(2, y, 1), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+        c.set(Pos::new(2, y, 0), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    }
+    c.set(Pos::new(2, 4, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(2, 4, 0), Block::CopperBulb { lit: false, powered: false });
+
+    // Water Bucket extinguisher Dispenser at (3,2,3) on (3,1,3) facing North into (3,2,2)
+    c.set(Pos::new(3, 1, 3), Block::custom("polished_blackstone_bricks", BTreeMap::new()));
+    c.set(Pos::new(3, 2, 3), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Arrows, items: 1, triggered: false });
+    let mut wb_inv = Inventory::new(9);
+    wb_inv.set_slot(0, Some(ItemStack::with_max_stack("water_bucket", 1, 1)));
+    c.set_inventory(Pos::new(3, 2, 3), wb_inv);
+    c.set(Pos::new(3, 3, 3), Block::Lever { attached: Dir::Down, powered: false });
+
+    // Soul Sand altar at (1,1,5) + Glass Piglin Pen (x=2..=5, z=5)
+    c.set(Pos::new(1, 1, 5), Block::Solid { material: Material::SoulSand });
+    for &(gx, gz) in &[(3, 4), (4, 4), (5, 4), (2, 6), (3, 6), (4, 6), (5, 6), (5, 5), (2, 5)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    // Piglin A (mortal, flees soul_fire & zombifies in 300 GT) + Piglin B (is_immune_to_zombification=true)
+    c.add_entity([3.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Piglin, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let pig_b_id = c.add_entity([4.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Piglin, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut pig_b_meta = EntityMeta::default();
+    pig_b_meta.is_immune_to_zombification = true;
+    c.set_entity_meta(pig_b_id, pig_b_meta);
+
+    // === Zone 2 (x=6..=10): Falling Anvil Shafts, Stalagmite Impale & Undead Daylight / 900-GT Drowned ===
+    for y in 1..=4 {
+        c.set(Pos::new(6, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(8, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+        c.set(Pos::new(10, y, 2), Block::custom("stone_bricks", BTreeMap::new()));
+    }
+    // Shaft 1: Sticky Piston (6,5,2) extended -> PistonHead (7,5,2) supporting Custom("anvil") at (7,6,2) over helmeted Zombie
+    c.set(Pos::new(6, 5, 2), Block::Piston { facing: Dir::East, sticky: true, extended: true });
+    c.set(Pos::new(7, 5, 2), Block::PistonHead { facing: Dir::East, sticky: true });
+    c.set(Pos::new(6, 6, 2), Block::Lever { attached: Dir::Down, powered: true });
+    c.set(Pos::new(7, 6, 2), Block::custom("anvil", BTreeMap::new()));
+    c.set(Pos::new(7, 1, 1), Block::Glass);
+    c.set(Pos::new(7, 2, 1), Block::Glass);
+    c.set(Pos::new(7, 1, 3), Block::Glass);
+    c.set(Pos::new(7, 2, 3), Block::Glass);
+    let helm_z_id = c.add_entity([7.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut hz_meta = EntityMeta::default();
+    hz_meta.helmet = Some("iron_helmet".into());
+    hz_meta.helmet_durability = 165;
+    hz_meta.armor = 2.0;
+    c.set_entity_meta(helm_z_id, hz_meta);
+
+    // Shaft 2: Sticky Piston (8,5,2) extended -> PistonHead (9,5,2) supporting damaged_anvil at (9,6,2) over Torch (9,1,2)
+    c.set(Pos::new(8, 5, 2), Block::Piston { facing: Dir::East, sticky: true, extended: true });
+    c.set(Pos::new(9, 5, 2), Block::PistonHead { facing: Dir::East, sticky: true });
+    c.set(Pos::new(8, 6, 2), Block::Lever { attached: Dir::Down, powered: true });
+    c.set(Pos::new(9, 6, 2), Block::custom("damaged_anvil", BTreeMap::new()));
+    c.set(Pos::new(9, 1, 2), Block::Torch { attached: Dir::Down, lit: true });
+
+    // Stalagmite Impale bay at (9,1,4) inside a grounded glass drop-chute (x=8,10 y=3..=5 z=4)
+    let mut stal_p = BTreeMap::new();
+    stal_p.insert("vertical_direction".into(), "up".into());
+    stal_p.insert("thickness".into(), "tip".into());
+    c.set(Pos::new(9, 1, 4), Block::custom("pointed_dripstone", stal_p));
+    for y in 3..=5 {
+        c.set(Pos::new(8, y, 4), Block::Glass);
+        c.set(Pos::new(10, y, 4), Block::Glass);
+    }
+    let imp_z_id = c.add_entity([9.5, 5.2, 4.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut imp_meta = EntityMeta::default();
+    imp_meta.helmet = Some("carved_pumpkin".into());
+    imp_meta.helmet_durability = u16::MAX;
+    c.set_entity_meta(imp_z_id, imp_meta);
+
+    // Open-sky Noon Undead Stalls (z=5): Stall A pumpkin-helmeted, Stall B bare, Stall C 2-deep water 900-GT Drowned
+    for &(gx, gz) in &[(6, 5), (7, 4), (7, 6), (8, 4), (8, 6), (9, 5), (10, 4), (10, 6), (11, 5)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    let sun_ok_id = c.add_entity([7.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut sun_meta = EntityMeta::default();
+    sun_meta.helmet = Some("carved_pumpkin".into());
+    sun_meta.helmet_durability = u16::MAX;
+    c.set_entity_meta(sun_ok_id, sun_meta);
+    c.add_entity([8.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(10, 1, 5), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(10, 2, 5), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.add_entity([10.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Scaffolding 0..7 Falling Collapse & Fire->TNT Bay ===
+    c.set(Pos::new(11, 1, 2), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(11, 2, 2), Block::Lever { attached: Dir::Down, powered: false });
+    for y in 1..=3 {
+        let mut sp = BTreeMap::new();
+        sp.insert("distance".into(), "0".into());
+        sp.insert("bottom".into(), "false".into());
+        c.set(Pos::new(12, y, 2), Block::custom("scaffolding", sp));
+    }
+    let mut sp1 = BTreeMap::new();
+    sp1.insert("distance".into(), "1".into());
+    sp1.insert("bottom".into(), "true".into());
+    c.set(Pos::new(13, 3, 2), Block::custom("scaffolding", sp1));
+    let mut sp2 = BTreeMap::new();
+    sp2.insert("distance".into(), "2".into());
+    sp2.insert("bottom".into(), "true".into());
+    c.set(Pos::new(14, 3, 2), Block::custom("scaffolding", sp2));
+    c.set(Pos::new(14, 1, 2), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(15, 1, 2), Block::Lamp { lit: false });
+
+    // Isolated Fire->TNT Bay on z=5
+    c.set(Pos::new(12, 1, 5), Block::custom("netherrack", BTreeMap::new()));
+    c.set(Pos::new(13, 1, 5), Block::Solid { material: Material::OakPlanks });
+    c.set(Pos::new(14, 1, 5), Block::Tnt);
+
+    c.add_input("IGNITE_PORTAL", Pos::new(2, 3, 4), PortKind::Digital);
+    c.add_input("EXTINGUISH_PORTAL", Pos::new(3, 3, 3), PortKind::Digital);
+    c.add_input("DROP_ANVIL", Pos::new(6, 6, 2), PortKind::Digital);
+    c.add_input("DROP_DAMAGED", Pos::new(8, 6, 2), PortKind::Digital);
+    c.add_input("COLLAPSE_SCAF", Pos::new(11, 2, 2), PortKind::Digital);
+    c.add_output("PORTAL_STATE", Pos::new(2, 4, 0), PortKind::Digital);
+    c.add_output("SCAF_LANDED", Pos::new(15, 1, 2), PortKind::Digital);
+    c
+}
+
+/// Template #90: Piston-Adjustable Level-30 Enchanting Library (15-Bookshelf LOS),
+/// Sand/Dawn Turtle Egg Hatchery & Zombie Egg-Stomper, Enderman +-32 Dodge & Splash-Water Lab!
+pub fn build_enchanting_turtle_enderman_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("enchanting_turtle_enderman_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 22000, // Exact Overworld Dawn (21600..=22550) for 100% Turtle Egg hatching!
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        random_tick_speed: 512,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 6 {
+                Block::Solid { material: Material::OakPlanks }
+            } else if x <= 10 {
+                Block::custom("sandstone", BTreeMap::new())
+            } else {
+                Block::custom("end_stone_bricks", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=1..=5): Piston-Adjustable Level-30 Enchanting Library (15 Bookshelves) ===
+    c.set(Pos::new(3, 1, 3), Block::custom("enchanting_table", BTreeMap::new()));
+    let shelves = [
+        // y=1 (13 bookshelves)
+        (1, 1, 1), (2, 1, 1), (3, 1, 1), (4, 1, 1), (5, 1, 1),
+        (1, 1, 2), (1, 1, 3), (1, 1, 4),
+        (5, 1, 2), (5, 1, 3), (5, 1, 4),
+        (2, 1, 5), (4, 1, 5),
+        // y=2 stacked directly on y=1 bookshelves (2 bookshelves -> 15 total!)
+        (2, 2, 1), (4, 2, 1),
+    ];
+    for (bx, by, bz) in shelves {
+        c.set(Pos::new(bx, by, bz), Block::custom("bookshelf", BTreeMap::new()));
+    }
+    // Sticky Piston at (3,1,6) facing North with Stone at (3,1,5) -> extends into gap (3,1,4) blocking (2,1,5) & (4,1,5)!
+    c.set(Pos::new(3, 1, 6), Block::Piston { facing: Dir::North, sticky: true, extended: false });
+    c.set(Pos::new(3, 1, 5), Block::Solid { material: Material::Stone });
+    c.set(Pos::new(4, 1, 6), Block::Lever { attached: Dir::Down, powered: false });
+
+    // === Zone 2 (x=7..=10): Grounded Sandstone-Backed Sand Beach (y=1) + Dawn Turtle Hatchery & Zombie Egg-Stomper (y=2) ===
+    for x in 7..=10 {
+        for z in 1..=6 {
+            c.set(Pos::new(x, 1, z), Block::Falling { kind: GravityKind::Sand });
+        }
+    }
+    c.set(Pos::new(8, 1, 0), Block::custom("sandstone", BTreeMap::new()));
+    let mut hatch_egg = BTreeMap::new();
+    hatch_egg.insert("eggs".into(), "2".into());
+    hatch_egg.insert("hatch".into(), "2".into());
+    c.set(Pos::new(8, 2, 2), Block::custom("turtle_egg", hatch_egg));
+    c.set(Pos::new(7, 2, 2), Block::custom("oak_fence", BTreeMap::new()));
+    c.set(Pos::new(9, 2, 2), Block::custom("oak_fence", BTreeMap::new()));
+    c.set(Pos::new(8, 2, 3), Block::custom("oak_fence", BTreeMap::new()));
+    c.set(Pos::new(8, 2, 1), Block::Observer { facing: Dir::South, powered: false });
+    c.set(Pos::new(8, 2, 0), Block::CopperBulb { lit: false, powered: false });
+
+    let mut stomp_egg = BTreeMap::new();
+    stomp_egg.insert("eggs".into(), "3".into());
+    stomp_egg.insert("hatch".into(), "0".into());
+    c.set(Pos::new(8, 2, 5), Block::custom("turtle_egg", stomp_egg));
+    for &(gx, gz) in &[(7, 5), (8, 4), (8, 6)] {
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+        c.set(Pos::new(gx, 3, gz), Block::Glass);
+    }
+    c.set(Pos::new(9, 2, 5), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(9, 3, 5), Block::Glass);
+    c.set(Pos::new(10, 2, 5), Block::CopperBulb { lit: false, powered: false });
+    let stomper_id = c.add_entity([8.5, 2.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut st_meta = EntityMeta::default();
+    st_meta.helmet = Some("carved_pumpkin".into());
+    st_meta.helmet_durability = u16::MAX;
+    c.set_entity_meta(stomper_id, st_meta);
+
+    // === Zone 3 (x=11..=15): Enderman +-32 Dodge, Double-Carpet Anti-TP & Splash-Water Lab ===
+    for x in 12..=15 {
+        for z in 1..=3 {
+            if (x == 13 && z == 2) || (x == 12 && z == 2) {
+                continue;
+            }
+            c.set(Pos::new(x, 1, z), Block::custom("purple_carpet", BTreeMap::new()));
+            c.set(Pos::new(x, 2, z), Block::custom("purple_carpet", BTreeMap::new()));
+        }
+    }
+    c.set(Pos::new(12, 1, 2), Block::custom("purple_carpet", BTreeMap::new()));
+    // Arrow Dispenser at (11,2,2) on (11,1,2) facing East + Lever FIRE_ARROW (11,3,2)
+    c.set(Pos::new(11, 1, 2), Block::custom("end_stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(11, 2, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut ar_inv = Inventory::new(9);
+    ar_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(11, 2, 2), ar_inv);
+    c.set(Pos::new(11, 3, 2), Block::Lever { attached: Dir::Down, powered: false });
+    // Enderman + SculkSensor -> ENDERMAN_TP CopperBulb
+    c.add_entity([13.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Enderman, health: 40.0, max_health: 40.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(13, 1, 4), Block::SculkSensor { calibrated: false, power: 0, cooldown: 0, facing: Dir::North, frequency: 0 });
+    c.set(Pos::new(13, 1, 5), Block::CopperBulb { lit: false, powered: false });
+
+    // Soul Fire + Blaze + Splash Water Dispenser at z=6
+    c.set(Pos::new(13, 1, 6), Block::Solid { material: Material::SoulSand });
+    c.set(Pos::new(13, 2, 6), Block::custom("soul_fire", BTreeMap::new()));
+    c.set(Pos::new(12, 1, 6), Block::custom("end_stone_bricks", BTreeMap::new()));
+    c.set(Pos::new(12, 2, 6), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 2, triggered: false });
+    let mut sw_inv = Inventory::new(9);
+    sw_inv.set_slot(0, Some(ItemStack::with_max_stack("splash_water_bottle", 2, 1)));
+    c.set_inventory(Pos::new(12, 2, 6), sw_inv);
+    c.set(Pos::new(12, 3, 6), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([14.5, 1.05, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Blaze, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    c.add_input("DIAL_LOWER", Pos::new(4, 1, 6), PortKind::Digital);
+    c.add_input("FIRE_ARROW", Pos::new(11, 3, 2), PortKind::Digital);
+    c.add_input("SPLASH_WATER", Pos::new(12, 3, 6), PortKind::Digital);
+    c.add_output("EGG_HATCHED", Pos::new(8, 2, 0), PortKind::Digital);
+    c.add_output("EGG_STOMPED", Pos::new(10, 2, 5), PortKind::Digital);
+    c.add_output("ENDERMAN_TP", Pos::new(13, 1, 5), PortKind::Digital);
+    c
+}
+
+/// Template #91: Fox Sweet-Berry Harvester, Wolf Skeleton-Flee, Iron Golem Repair & 1.0 KB-Res,
+/// Guardian Laser & Elder Guardian Mining Fatigue Aquarium, Slime/Magma Split Pit, End Crystal Wither Beam & Horizontal Basalt Lab!
+pub fn build_slime_fox_guardian_crystal_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Dimension, Weather, WorldEnvironment};
+    use std::collections::BTreeMap;
+
+    let mut c = Circuit::new("slime_fox_guardian_crystal_lab");
+    c.version = MinecraftVersion::Java1_21_4;
+    c.set_environment(WorldEnvironment {
+        time_of_day: 6000,
+        weather: Weather::Clear,
+        dimension: Dimension::Overworld,
+        player_pos: Some([8.5, 2.0, 4.5]),
+        random_tick_speed: 60,
+        ..WorldEnvironment::default()
+    });
+
+    // Continuous grounded y=0 floor (x=0..=15, z=0..=7)
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let blk = if x <= 5 {
+                Block::custom("moss_block", BTreeMap::new())
+            } else if x <= 10 {
+                Block::custom("prismarine_bricks", BTreeMap::new())
+            } else {
+                Block::custom("nether_bricks", BTreeMap::new())
+            };
+            c.set(Pos::new(x, 0, z), blk);
+        }
+    }
+
+    // === Zone 1 (x=1..=5): Fox Sweet-Berry Harvester, Wolf Skeleton-Flee & Damaged Iron Golem ===
+    c.set(Pos::new(1, 1, 2), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(1, 1, 2), Inventory::new(27));
+    c.set(Pos::new(1, 1, 1), Block::Comparator { facing: Dir::North, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(2, 1, 2), Block::Hopper { facing: Dir::West, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(2, 1, 2), Inventory::new(5));
+    // Grounded oak_planks housing around HopperMinecart (2,2,2) & supporting grass_block (2,3,2)
+    for y in 2..=3 {
+        c.set(Pos::new(1, y, 2), Block::Solid { material: Material::OakPlanks });
+    }
+    for y in 1..=3 {
+        c.set(Pos::new(3, y, 2), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(2, y, 1), Block::Solid { material: Material::OakPlanks });
+        c.set(Pos::new(2, y, 3), Block::Solid { material: Material::OakPlanks });
+    }
+    c.set(Pos::new(2, 2, 2), Block::Rail { kind: RailKind::Normal, axis: RailAxis::NorthSouth, powered: false });
+    c.add_entity([2.5, 2.0625, 2.5], [0.0, 0.0, 0.0], EntityKind::Minecart {
+        axis: RailAxis::NorthSouth,
+        variant: MinecartKind::Hopper,
+        inventory: Some(Inventory::new(5)),
+        fuse: None,
+    });
+    c.set(Pos::new(2, 3, 2), Block::Solid { material: Material::GrassBlock });
+    let mut berry_p = BTreeMap::new();
+    berry_p.insert("age".into(), "3".into());
+    c.set(Pos::new(2, 4, 2), Block::custom("sweet_berry_bush", berry_p));
+    for &(gx, gz) in &[(1, 2), (3, 2), (2, 1), (2, 3)] {
+        c.set(Pos::new(gx, 4, gz), Block::Glass);
+    }
+    c.add_entity([2.5, 4.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Fox, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Wolf Skeleton-Flee corridor on z=5
+    for x in 1..=5 {
+        c.set(Pos::new(x, 1, 4), Block::Glass);
+        c.set(Pos::new(x, 2, 4), Block::Glass);
+        c.set(Pos::new(x, 1, 6), Block::Glass);
+        c.set(Pos::new(x, 2, 6), Block::Glass);
+    }
+    c.set(Pos::new(0, 1, 5), Block::Glass);
+    c.set(Pos::new(0, 2, 5), Block::Glass);
+    c.set(Pos::new(5, 1, 5), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.add_entity([1.5, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Wolf, health: 8.0, max_health: 8.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let skel_id = c.add_entity([3.0, 1.05, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Skeleton, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut skel_meta = EntityMeta::default();
+    skel_meta.helmet = Some("carved_pumpkin".into());
+    skel_meta.helmet_durability = u16::MAX;
+    c.set_entity_meta(skel_id, skel_meta);
+
+    // Damaged Iron Golem at health=40.0 (crackiness="medium")
+    c.add_entity([4.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::IronGolem, health: 40.0, max_health: 100.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 2 (x=6..=10): Guardian 80-GT Laser & Elder Guardian Mining Fatigue Aquarium ===
+    for y in 1..=3 {
+        for x in 6..=10 {
+            for z in 1..=5 {
+                let border = x == 6 || x == 10 || z == 1 || z == 5;
+                if border {
+                    let b = if y == 1 { Block::custom("prismarine_bricks", BTreeMap::new()) } else { Block::Glass };
+                    c.set(Pos::new(x, y, z), b);
+                } else if y <= 2 {
+                    c.set(Pos::new(x, y, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+                }
+            }
+        }
+    }
+    c.add_entity([7.5, 1.5, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Guardian, health: 30.0, max_health: 30.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([9.5, 1.5, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Chicken, health: 4.0, max_health: 4.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([8.5, 1.5, 4.2], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::ElderGuardian, health: 80.0, max_health: 80.0, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // === Zone 3 (x=11..=15): Slime/Magma Split Pit, End Crystal Wither Beam & Horizontal vs Overhead Basalt ===
+    for &(gx, gz) in &[(11, 1), (12, 1), (13, 1), (11, 3), (12, 3), (13, 3), (13, 2)] {
+        c.set(Pos::new(gx, 1, gz), Block::Obsidian);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    let sl_id = c.add_entity([11.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Slime, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut sl_m = EntityMeta::default();
+    sl_m.slime_size = 4;
+    c.set_entity_meta(sl_id, sl_m);
+    let mc_id = c.add_entity([12.5, 1.05, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::MagmaCube, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut mc_m = EntityMeta::default();
+    mc_m.slime_size = 4;
+    c.set_entity_meta(mc_id, mc_m);
+
+    // End Crystal pedestal (15,1,2) + Arrow Dispenser (15,2,4) + Damaged Wither [14.5, 2.0, 6.0]
+    c.set(Pos::new(15, 1, 2), Block::Obsidian);
+    c.add_entity([15.5, 2.0, 2.5], [0.0, 0.0, 0.0], EntityKind::EndCrystal { show_bottom: true, beam_target: None });
+    c.set(Pos::new(15, 1, 4), Block::Obsidian);
+    c.set(Pos::new(15, 2, 4), Block::Dispenser { facing: Dir::North, payload: DispenserPayload::Arrows, items: 4, triggered: false });
+    let mut cr_inv = Inventory::new(9);
+    cr_inv.set_slot(0, Some(ItemStack::new("arrow", 4)));
+    c.set_inventory(Pos::new(15, 2, 4), cr_inv);
+    c.set(Pos::new(15, 3, 4), Block::Lever { attached: Dir::Down, powered: false });
+    c.add_entity([14.5, 2.0, 6.0], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Wither, health: 240.0, max_health: 300.0, sheared: false, baby: false, ai_timer: 200, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Basalt Horizontal (12,2,5 -> forms basalt) vs Overhead Control (13,2,6 -> stays lava!)
+    c.set(Pos::new(11, 1, 5), Block::Obsidian);
+    c.set(Pos::new(11, 2, 5), Block::Solid { material: Material::BlueIce });
+    c.set(Pos::new(12, 1, 5), Block::custom("soul_soil", BTreeMap::new()));
+    c.set(Pos::new(12, 2, 5), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    c.set(Pos::new(12, 1, 4), Block::Obsidian);
+    c.set(Pos::new(12, 2, 4), Block::Obsidian);
+    c.set(Pos::new(13, 1, 5), Block::Obsidian);
+    c.set(Pos::new(13, 2, 5), Block::Obsidian);
+    c.set(Pos::new(12, 1, 6), Block::Obsidian);
+    c.set(Pos::new(12, 2, 6), Block::Obsidian);
+
+    c.set(Pos::new(13, 1, 6), Block::custom("soul_soil", BTreeMap::new()));
+    c.set(Pos::new(13, 2, 6), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+    c.set(Pos::new(13, 3, 6), Block::Solid { material: Material::BlueIce });
+    for y in 1..=3 {
+        c.set(Pos::new(14, y, 6), Block::Obsidian);
+    }
+    c.set(Pos::new(13, 1, 7), Block::Obsidian);
+    c.set(Pos::new(13, 2, 7), Block::Obsidian);
+
+    c.add_input("FIRE_CRYSTAL", Pos::new(15, 3, 4), PortKind::Digital);
+    c.add_output("BERRY_HARVESTED", Pos::new(1, 1, 1), PortKind::Analog);
+    c.add_output("SKELE_FLED", Pos::new(5, 1, 5), PortKind::Digital);
     c
 }

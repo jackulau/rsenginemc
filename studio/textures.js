@@ -2671,6 +2671,31 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 6, 8, '#bcb8ae', 4, 6); px(ctx, 7, 13, '#8d887e', 2, 1); // nose shading
       return false;
     }
+    case 'mob_iron_golem_iron_crack_low':
+    case 'mob_iron_golem_iron_crack_medium':
+    case 'mob_iron_golem_iron_crack_high':
+    case 'mob_iron_golem_body_crack_low':
+    case 'mob_iron_golem_body_crack_medium':
+    case 'mob_iron_golem_body_crack_high':
+    case 'mob_iron_golem_face_crack_low':
+    case 'mob_iron_golem_face_crack_medium':
+    case 'mob_iron_golem_face_crack_high': {
+      const baseKey = kind.replace(/_crack_(low|medium|high)$/, '');
+      drawTextureToCanvas(baseKey, ctx);
+      const lvl = kind.endsWith('_high') ? 3 : (kind.endsWith('_medium') ? 2 : 1);
+      // Crisp dark fracture cracks scaling by vanilla crackiness tier (low / medium / high)
+      px(ctx, 3, 2, '#3c3935', 1, 4); px(ctx, 4, 5, '#2b2825', 2, 1); px(ctx, 5, 6, '#3c3935', 1, 3);
+      if (lvl >= 2) {
+        px(ctx, 10, 3, '#2b2825', 1, 5); px(ctx, 11, 7, '#3c3935', 2, 1); px(ctx, 12, 8, '#2b2825', 1, 4);
+        px(ctx, 2, 10, '#3c3935', 3, 1); px(ctx, 4, 11, '#2b2825', 1, 3);
+      }
+      if (lvl >= 3) {
+        px(ctx, 6, 1, '#22201d', 2, 1); px(ctx, 7, 2, '#22201d', 1, 6); px(ctx, 8, 7, '#22201d', 2, 2);
+        px(ctx, 9, 9, '#22201d', 1, 5); px(ctx, 1, 6, '#2b2825', 2, 2); px(ctx, 13, 4, '#22201d', 2, 2);
+        px(ctx, 6, 12, '#22201d', 4, 1);
+      }
+      return false;
+    }
     case 'mob_zombie_skin':
     case 'mob_zombie_head':
     case 'mob_zombie_arm': {
@@ -3399,6 +3424,145 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 2, 2, '#629e90', 4, 4); px(ctx, 10, 10, '#629e90', 4, 4);
       return false;
     }
+    case 'mob_elder_guardian_face': {
+      fillGrain(ctx, [202, 198, 184], 10, 243);
+      px(ctx, 0, 0, '#9a9688', 16, 2); px(ctx, 0, 14, '#9a9688', 16, 2);
+      px(ctx, 4, 4, '#f8fafc', 8, 8); px(ctx, 6, 6, '#4c4c7a', 4, 4); px(ctx, 7, 7, '#18181b', 2, 2);
+      return false;
+    }
+    case 'mob_elder_guardian_body': {
+      fillGrain(ctx, [196, 192, 178], 10, 243);
+      px(ctx, 2, 2, '#7c8294', 4, 4); px(ctx, 10, 10, '#7c8294', 4, 4);
+      px(ctx, 10, 2, '#64748b', 3, 3); px(ctx, 2, 10, '#64748b', 3, 3);
+      return false;
+    }
+    case 'mob_piglin_brute_head': {
+      fillGrain(ctx, [224, 152, 126], 10, 246);
+      px(ctx, 2, 2, '#8b4a3a', 12, 2);
+      return false;
+    }
+    case 'mob_piglin_brute_face': {
+      fillGrain(ctx, [224, 152, 126], 10, 246);
+      px(ctx, 1, 3, '#3b241e', 14, 2); // stern dark scar/brow
+      px(ctx, 2, 6, '#ffffff', 3, 2); px(ctx, 3, 6, '#231814', 2, 2);
+      px(ctx, 11, 6, '#ffffff', 3, 2); px(ctx, 11, 6, '#231814', 2, 2);
+      px(ctx, 5, 9, '#d68268', 6, 5); px(ctx, 6, 11, '#5a2b20', 1, 2); px(ctx, 9, 11, '#5a2b20', 1, 2);
+      return false;
+    }
+    case 'mob_piglin_brute_body': {
+      fillGrain(ctx, [36, 32, 34], 8, 247); // black brute tunic
+      px(ctx, 0, 1, '#eab308', 16, 2); // gold shoulder trim
+      px(ctx, 6, 3, '#facc15', 4, 10); // vertical gold buckle sash
+      px(ctx, 0, 10, '#ca8a04', 16, 2); // golden belt
+      px(ctx, 6, 10, '#fef08a', 4, 2);
+      return false;
+    }
+    case 'mob_fox_fur':
+    case 'mob_snow_fox_fur': {
+      const snow = kind.startsWith('mob_snow_');
+      fillGrain(ctx, snow ? [232, 238, 244] : [214, 112, 36], 10, snow ? 248 : 249);
+      px(ctx, 0, 12, snow ? '#eef4f8' : '#f3ebe1', 16, 4);
+      return false;
+    }
+    case 'mob_fox_tail':
+    case 'mob_snow_fox_tail': {
+      const snow = kind.startsWith('mob_snow_');
+      fillGrain(ctx, snow ? [226, 234, 242] : [214, 112, 36], 10, snow ? 250 : 251);
+      px(ctx, 0, 10, '#f8fafc', 16, 6); // crisp white tail tip
+      return false;
+    }
+    case 'mob_fox_face':
+    case 'mob_snow_fox_face': {
+      const snow = kind.startsWith('mob_snow_');
+      fillGrain(ctx, snow ? [232, 238, 244] : [216, 114, 38], 8, snow ? 252 : 253);
+      px(ctx, 0, 10, '#f5f2ec', 16, 6);
+      px(ctx, 2, 6, '#f8fafc', 3, 2); px(ctx, 3, 6, '#1c1917', 2, 2);
+      px(ctx, 11, 6, '#f8fafc', 3, 2); px(ctx, 11, 6, '#1c1917', 2, 2);
+      px(ctx, 6, 11, '#262220', 4, 3);
+      return false;
+    }
+    case 'mob_turtle_skin': {
+      fillGrain(ctx, [72, 138, 70], 10, 254);
+      px(ctx, 2, 3, '#58a856', 4, 3); px(ctx, 10, 10, '#58a856', 4, 3);
+      return false;
+    }
+    case 'mob_turtle_face': {
+      fillGrain(ctx, [78, 146, 74], 10, 255);
+      px(ctx, 2, 5, '#18181b', 3, 3); px(ctx, 11, 5, '#18181b', 3, 3);
+      px(ctx, 2, 5, '#ffffff', 1, 1); px(ctx, 13, 5, '#ffffff', 1, 1);
+      px(ctx, 4, 11, '#588c52', 8, 2);
+      return false;
+    }
+    case 'mob_turtle_shell': {
+      fillGrain(ctx, [56, 106, 54], 10, 256);
+      px(ctx, 0, 0, '#968256', 16, 2); px(ctx, 0, 14, '#968256', 16, 2);
+      px(ctx, 0, 0, '#968256', 2, 16); px(ctx, 14, 0, '#968256', 2, 16);
+      px(ctx, 4, 4, '#3e7c3e', 8, 8); px(ctx, 6, 6, '#58a454', 4, 4);
+      return false;
+    }
+    case 'mob_axolotl_body': {
+      fillGrain(ctx, [242, 174, 202], 8, 257);
+      px(ctx, 0, 11, '#fce7f3', 16, 5);
+      px(ctx, 5, 2, '#ec4899', 6, 2);
+      return false;
+    }
+    case 'mob_axolotl_face': {
+      fillGrain(ctx, [244, 180, 206], 8, 258);
+      px(ctx, 3, 6, '#1e1b2e', 2, 2); px(ctx, 11, 6, '#1e1b2e', 2, 2);
+      px(ctx, 5, 10, '#be185d', 6, 1);
+      return false;
+    }
+    case 'mob_strider_body':
+    case 'mob_strider_top': {
+      fillGrain(ctx, [164, 58, 56], 12, 259);
+      px(ctx, 0, 0, '#78282a', 16, 2); px(ctx, 3, 5, '#c44644', 4, 4); px(ctx, 10, 9, '#c44644', 4, 4);
+      return false;
+    }
+    case 'mob_strider_face': {
+      fillGrain(ctx, [172, 62, 58], 12, 260);
+      px(ctx, 2, 6, '#f8fafc', 3, 3); px(ctx, 3, 7, '#1c1917', 2, 2);
+      px(ctx, 11, 6, '#f8fafc', 3, 3); px(ctx, 11, 7, '#1c1917', 2, 2);
+      px(ctx, 4, 11, '#6b2022', 8, 2);
+      return false;
+    }
+    case 'mob_strider_leg': {
+      fillGrain(ctx, [72, 56, 62], 10, 261);
+      px(ctx, 0, 12, '#3c2e34', 16, 4);
+      return false;
+    }
+    case 'mob_wolf_fur': {
+      fillGrain(ctx, [202, 198, 194], 10, 262);
+      return false;
+    }
+    case 'mob_wolf_mane': {
+      fillGrain(ctx, [176, 172, 168], 12, 263);
+      px(ctx, 0, 12, '#d6d2cc', 16, 4);
+      return false;
+    }
+    case 'mob_wolf_face': {
+      fillGrain(ctx, [204, 200, 196], 10, 264);
+      px(ctx, 2, 5, '#f8fafc', 3, 2); px(ctx, 3, 5, '#18181b', 2, 2);
+      px(ctx, 11, 5, '#f8fafc', 3, 2); px(ctx, 11, 5, '#18181b', 2, 2);
+      px(ctx, 5, 9, '#d6d2cc', 6, 5); px(ctx, 6, 10, '#27272a', 4, 2);
+      return false;
+    }
+    case 'enchanting_book_cover': {
+      fillGrain(ctx, [142, 32, 32], 8, 265);
+      px(ctx, 0, 0, '#eab308', 16, 2); px(ctx, 0, 14, '#eab308', 16, 2);
+      px(ctx, 14, 0, '#eab308', 2, 16); px(ctx, 6, 6, '#facc15', 4, 4);
+      return false;
+    }
+    case 'enchanting_book_spine': {
+      fillGrain(ctx, [118, 24, 24], 8, 266);
+      px(ctx, 0, 2, '#eab308', 16, 2); px(ctx, 0, 12, '#eab308', 16, 2);
+      return false;
+    }
+    case 'enchanting_book_page': {
+      fillGrain(ctx, [242, 232, 202], 6, 267);
+      px(ctx, 2, 3, '#a89a78', 10, 1); px(ctx, 2, 6, '#a89a78', 12, 1);
+      px(ctx, 2, 9, '#a89a78', 9, 1); px(ctx, 2, 12, '#a89a78', 11, 1);
+      return false;
+    }
     case 'mob_player_head': {
       fillGrain(ctx, [66, 44, 28], 8, 244);
       return false;
@@ -4101,6 +4265,79 @@ function drawTextureToCanvas(kind, ctx) {
         px(ctx, 6, 11, '#fef08a', 4, 4);
         return true;
       }
+      if (kind === 'soul_fire_0') {
+        ctx.clearRect(0, 0, 16, 16);
+        px(ctx, 2, 11, '#0284c7', 12, 5);
+        px(ctx, 1, 13, '#0369a1', 14, 3);
+        px(ctx, 3, 7, '#0ea5e9', 4, 7); px(ctx, 9, 6, '#0ea5e9', 4, 8);
+        px(ctx, 5, 4, '#38bdf8', 3, 9); px(ctx, 10, 3, '#38bdf8', 2, 9);
+        px(ctx, 4, 9, '#67e8f9', 3, 5); px(ctx, 9, 8, '#67e8f9', 3, 6);
+        px(ctx, 6, 11, '#cffafe', 4, 4);
+        return true;
+      }
+      if (kind === 'chorus_flower_dead') {
+        fillGrain(ctx, [86, 62, 90], 10, hashStr(kind));
+        px(ctx, 2, 2, '#443248', 12, 12);
+        px(ctx, 4, 4, '#2d2030', 8, 8);
+        px(ctx, 6, 6, '#5c4662', 4, 4);
+        return false;
+      }
+      if (kind === 'turtle_egg_slightly_cracked' || kind === 'turtle_egg_very_cracked') {
+        fillGrain(ctx, [224, 222, 192], 8, hashStr(kind));
+        px(ctx, 2, 4, '#4e9a62', 2, 2); px(ctx, 10, 9, '#4e9a62', 3, 2);
+        px(ctx, 6, 3, '#5c5848', 1, 5); px(ctx, 7, 7, '#5c5848', 2, 1);
+        if (kind === 'turtle_egg_very_cracked') {
+          px(ctx, 8, 8, '#3f3d32', 1, 5); px(ctx, 3, 9, '#3f3d32', 4, 1);
+          px(ctx, 11, 4, '#3f3d32', 1, 5); px(ctx, 9, 5, '#3f3d32', 2, 1);
+        }
+        return false;
+      }
+      const cropStageM = /^(wheat|carrots|potatoes|beetroots|nether_wart|sweet_berry_bush)_stage(\d+)$/.exec(kind);
+      if (cropStageM) {
+        const [, cropName, stStr] = cropStageM;
+        const st = Number(stStr) || 0;
+        const maxSt = cropName === 'wheat' ? 7 : (cropName === 'nether_wart' ? 2 : 3);
+        const frac = (st + 1) / (maxSt + 1);
+        const h = Math.max(3, Math.round(4 + frac * 11));
+        const y0 = 16 - h;
+        ctx.clearRect(0, 0, 16, 16);
+        if (cropName === 'nether_wart') {
+          const stem = '#7f1d1d', cap = '#b91c1c', hi = '#ef4444';
+          for (const sx of [3, 8, 12]) {
+            px(ctx, sx, y0 + 2, stem, 2, h - 2);
+            px(ctx, sx - 1, y0, cap, 4, Math.min(4, Math.max(2, Math.round(h * 0.45))));
+            px(ctx, sx, y0, hi, 2, 1);
+          }
+        } else if (cropName === 'sweet_berry_bush') {
+          const leaf = '#2f5e2c', leafHi = '#437c3b';
+          const bw = Math.round(6 + frac * 8);
+          const bx0 = Math.floor((16 - bw) / 2);
+          px(ctx, bx0, y0, leaf, bw, h);
+          px(ctx, bx0 + 1, y0 + 1, leafHi, Math.max(2, bw - 2), Math.max(2, h - 3));
+          if (st >= 2) {
+            const berries = st >= 3 ? [[4, 5], [10, 4], [7, 8], [11, 10], [4, 11]] : [[5, 7], [10, 9]];
+            for (const [bx, by] of berries) px(ctx, bx, by, '#dc2626', 2, 2);
+          }
+        } else if (cropName === 'wheat') {
+          const stalk = st >= 6 ? '#c8a642' : (st >= 4 ? '#9ca842' : '#4f8c32');
+          const tip = st >= 7 ? '#e6c85c' : (st >= 5 ? '#b8b048' : '#66ab3c');
+          for (const sx of [2, 5, 8, 11, 13]) {
+            px(ctx, sx, y0 + 2, stalk, 1, h - 2);
+            px(ctx, sx, y0, tip, 2, Math.min(4, Math.max(2, Math.round(h * 0.35))));
+          }
+        } else {
+          const leaf = '#4b8c32', leafHi = '#68ad44';
+          for (const sx of [2, 6, 10, 13]) {
+            px(ctx, sx, y0, leaf, 2, h);
+            px(ctx, sx, y0 + 1, leafHi, 1, Math.max(1, h - 3));
+          }
+          if (st >= maxSt) {
+            const rootCol = cropName === 'carrots' ? '#f97316' : (cropName === 'beetroots' ? '#9f1239' : '#d4a656');
+            px(ctx, 3, 13, rootCol, 3, 3); px(ctx, 10, 13, rootCol, 3, 3);
+          }
+        }
+        return true;
+      }
       if (kind.includes('planks')) {
         fillGrain(ctx, rgb, 10, hashStr(kind), 14);
         const seam = `rgb(${clampByte(rgb[0] * 0.68)},${clampByte(rgb[1] * 0.68)},${clampByte(rgb[2] * 0.68)})`;
@@ -4534,6 +4771,15 @@ const OFFICIAL_TEX_SPEC = {
   mob_iron_golem_face: { path: 'entity/iron_golem/iron_golem', crop: [8, 8, 8, 10], sheet: [128, 128] },
   mob_iron_golem_body: { path: 'entity/iron_golem/iron_golem', crop: [11, 51, 18, 12], sheet: [128, 128] },
   mob_iron_golem_iron: { path: 'entity/iron_golem/iron_golem', crop: [66, 27, 4, 30], sheet: [128, 128] },
+  mob_iron_golem_face_crack_low: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_low', crop: [8, 8, 8, 10], sheet: [128, 128] },
+  mob_iron_golem_body_crack_low: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_low', crop: [11, 51, 18, 12], sheet: [128, 128] },
+  mob_iron_golem_iron_crack_low: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_low', crop: [66, 27, 4, 30], sheet: [128, 128] },
+  mob_iron_golem_face_crack_medium: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_medium', crop: [8, 8, 8, 10], sheet: [128, 128] },
+  mob_iron_golem_body_crack_medium: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_medium', crop: [11, 51, 18, 12], sheet: [128, 128] },
+  mob_iron_golem_iron_crack_medium: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_medium', crop: [66, 27, 4, 30], sheet: [128, 128] },
+  mob_iron_golem_face_crack_high: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_high', crop: [8, 8, 8, 10], sheet: [128, 128] },
+  mob_iron_golem_body_crack_high: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_high', crop: [11, 51, 18, 12], sheet: [128, 128] },
+  mob_iron_golem_iron_crack_high: { path: 'entity/iron_golem/iron_golem', overlay: 'entity/iron_golem/iron_golem_crackiness_high', crop: [66, 27, 4, 30], sheet: [128, 128] },
   mob_zombie_face: { path: 'entity/zombie/zombie', crop: [8, 8, 8, 8], sheet: [64, 64] },
   mob_zombie_head: { path: 'entity/zombie/zombie', crop: [8, 0, 8, 8], sheet: [64, 64] },
   mob_zombie_skin: { path: 'entity/zombie/zombie', crop: [44, 24, 4, 8], sheet: [64, 64] },
@@ -4691,7 +4937,7 @@ const OFFICIAL_TEX_SPEC = {
   mob_breeze_wind: { path: 'entity/breeze/breeze_wind', crop: [0, 0, 32, 16], sheet: [128, 32], transparent: true },
   mob_breeze_eyes: { path: 'entity/breeze/breeze_eyes', crop: [8, 8, 8, 8], sheet: [32, 32], transparent: true },
   mob_guardian_face: { path: 'entity/guardian', crop: [16, 16, 12, 12], sheet: [64, 64] },
-  mob_guardian_body: { path: 'entity/guardian', crop: [0, 16, 12, 12], sheet: [64, 64] },
+  mob_guardian_body: { path: 'entity/guardian', crop: [28, 40, 12, 12], sheet: [64, 64] },
   mob_warden_face: { path: 'entity/warden/warden', overlay: 'entity/warden/warden_bioluminescent_layer', crop: [10, 42, 16, 16], sheet: [128, 128] },
   mob_warden_body: { path: 'entity/warden/warden', overlay: 'entity/warden/warden_heart', crop: [11, 11, 18, 21], sheet: [128, 128] },
   mob_player_face: { path: 'entity/player/wide/steve', crop: [8, 8, 8, 8], sheet: [64, 64] },
@@ -4705,6 +4951,36 @@ const OFFICIAL_TEX_SPEC = {
   mob_ghast_bottom: { path: 'entity/ghast/ghast', crop: [32, 0, 16, 16], sheet: [64, 32] },
   mob_ghast_tentacle: { path: 'entity/ghast/ghast', crop: [0, 0, 2, 12], sheet: [64, 32] },
   fire_0: { path: 'block/fire_0', transparent: true },
+  soul_fire_0: { path: 'block/soul_fire_0', transparent: true },
+  chorus_flower_dead: { path: 'block/chorus_flower_dead' },
+  turtle_egg_slightly_cracked: { path: 'block/turtle_egg_slightly_cracked', transparent: true },
+  turtle_egg_very_cracked: { path: 'block/turtle_egg_very_cracked', transparent: true },
+  mob_elder_guardian_face: { path: 'entity/guardian_elder', crop: [16, 16, 12, 12], sheet: [64, 64] },
+  mob_elder_guardian_body: { path: 'entity/guardian_elder', crop: [28, 40, 12, 12], sheet: [64, 64] },
+  mob_piglin_brute_face: { path: 'entity/piglin/piglin_brute', crop: [8, 8, 10, 8], sheet: [64, 64] },
+  mob_piglin_brute_head: { path: 'entity/piglin/piglin_brute', crop: [8, 0, 10, 8], sheet: [64, 64] },
+  mob_piglin_brute_body: { path: 'entity/piglin/piglin_brute', crop: [20, 20, 8, 12], sheet: [64, 64] },
+  mob_fox_face: { path: 'entity/fox/fox', crop: [7, 11, 8, 6], sheet: [48, 32] },
+  mob_fox_fur: { path: 'entity/fox/fox', crop: [30, 21, 6, 11], sheet: [48, 32] },
+  mob_fox_tail: { path: 'entity/fox/fox', crop: [35, 5, 4, 9], sheet: [48, 32] },
+  mob_snow_fox_face: { path: 'entity/fox/snow_fox', crop: [7, 11, 8, 6], sheet: [48, 32] },
+  mob_snow_fox_fur: { path: 'entity/fox/snow_fox', crop: [30, 21, 6, 11], sheet: [48, 32] },
+  mob_snow_fox_tail: { path: 'entity/fox/snow_fox', crop: [35, 5, 4, 9], sheet: [48, 32] },
+  mob_turtle_face: { path: 'entity/turtle/big_sea_turtle', crop: [9, 6, 6, 5], sheet: [128, 64] },
+  mob_turtle_skin: { path: 'entity/turtle/big_sea_turtle', crop: [3, 6, 6, 5], sheet: [128, 64] },
+  mob_turtle_shell: { path: 'entity/turtle/big_sea_turtle', crop: [14, 44, 16, 16], sheet: [128, 64] },
+  mob_axolotl_face: { path: 'entity/axolotl/axolotl_lucy', crop: [5, 6, 8, 5], sheet: [64, 64] },
+  mob_axolotl_body: { path: 'entity/axolotl/axolotl_lucy', crop: [10, 11, 8, 10], sheet: [64, 64] },
+  mob_strider_face: { path: 'entity/strider/strider', crop: [16, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_body: { path: 'entity/strider/strider', crop: [0, 16, 16, 14], sheet: [64, 128] },
+  mob_strider_top: { path: 'entity/strider/strider', crop: [16, 0, 16, 16], sheet: [64, 128] },
+  mob_strider_leg: { path: 'entity/strider/strider', crop: [4, 36, 4, 17], sheet: [64, 128] },
+  mob_wolf_face: { path: 'entity/wolf/wolf', crop: [4, 4, 6, 6], sheet: [64, 32] },
+  mob_wolf_fur: { path: 'entity/wolf/wolf', crop: [24, 20, 6, 9], sheet: [64, 32] },
+  mob_wolf_mane: { path: 'entity/wolf/wolf', crop: [28, 7, 8, 6], sheet: [64, 32] },
+  enchanting_book_cover: { path: 'entity/enchanting_table_book', crop: [1, 1, 6, 10], sheet: [64, 32] },
+  enchanting_book_spine: { path: 'entity/enchanting_table_book', crop: [12, 1, 2, 10], sheet: [64, 32] },
+  enchanting_book_page: { path: 'entity/enchanting_table_book', crop: [1, 11, 5, 8], sheet: [64, 32] },
 };
 
 const FOLIAGE_TINT_TEX = new Set([
@@ -4884,7 +5160,8 @@ function resolveOfficialSpec(kind) {
       kind === 'wither_rose' || kind.includes('pointed_dripstone') || kind.includes('sweet_berry_bush') ||
       kind === 'tripwire' || kind === 'sculk_vein' || kind === 'lily_pad' || kind.startsWith('vault') || kind.startsWith('mangrove_roots') ||
       kind.includes('kelp') || kind.includes('seagrass') || kind === 'red_mushroom' || kind === 'brown_mushroom' ||
-      kind.includes('pale_hanging_moss') || kind.includes('eyeblossom')
+      kind.includes('pale_hanging_moss') || kind.includes('eyeblossom') ||
+      /_stage\d+$/.test(kind) || kind === 'soul_fire_0' || kind === 'fire_0' || kind.startsWith('turtle_egg')
     ) {
       spec.transparent = true;
     }
@@ -5428,7 +5705,52 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     return entry;
   }
 
-  return { getTexture, refreshAll };
+  let _scrollScratch = null;
+  function animateStripTile(kind, frameIdx) {
+    const entry = cache.get(kind);
+    if (!entry?.canvas || !entry?.ctx) return false;
+    const spec = resolveOfficialSpec(kind);
+    const urls = spec ? getOfficialUrls(spec.path) : null;
+    const img = urls?.length ? mcAssetState.imageCache.get(urls[0]) : null;
+    const dw = entry.canvas.width || 16;
+    const dh = entry.canvas.height || 16;
+    const ctx = entry.ctx;
+    ctx.imageSmoothingEnabled = false;
+    if (img && img !== 'loading' && img !== 'failed') {
+      const sw = img.naturalWidth || img.width || 16;
+      const sh = img.naturalHeight || img.height || 16;
+      if (sh > sw) {
+        const frames = Math.max(1, Math.floor(sh / sw));
+        const fy = (((frameIdx | 0) % frames) + frames) % frames * sw;
+        ctx.clearRect(0, 0, dw, dh);
+        ctx.drawImage(img, 0, fy, sw, sw, 0, 0, dw, dh);
+        entry.tex.needsUpdate = true;
+        return true;
+      }
+    }
+    // Procedural smooth vertical scroll fallback (zero extra draw calls!)
+    if (!_scrollScratch) {
+      _scrollScratch = document.createElement('canvas');
+      _scrollScratch.width = 16;
+      _scrollScratch.height = 16;
+    }
+    if (_scrollScratch.width !== dw || _scrollScratch.height !== dh) {
+      _scrollScratch.width = dw;
+      _scrollScratch.height = dh;
+    }
+    const sctx = _scrollScratch.getContext('2d');
+    sctx.imageSmoothingEnabled = false;
+    sctx.clearRect(0, 0, dw, dh);
+    sctx.drawImage(entry.canvas, 0, 0);
+    const shift = 1;
+    ctx.clearRect(0, 0, dw, dh);
+    ctx.drawImage(_scrollScratch, 0, shift, dw, dh - shift, 0, 0, dw, dh - shift);
+    ctx.drawImage(_scrollScratch, 0, 0, dw, shift, 0, dh - shift, dw, shift);
+    entry.tex.needsUpdate = true;
+    return true;
+  }
+
+  return { getTexture, refreshAll, animateStripTile };
 }
 
 /**

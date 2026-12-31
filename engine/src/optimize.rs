@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-use crate::compiler::compile_direct_flat16_lazy;
 use crate::drc::{has_drc_error_local, run_drc};
 use crate::fast_hash::{fast_set, FastHasher, FastSet};
 use crate::mechanics::get_block;
@@ -2063,7 +2062,9 @@ fn prune_and_simplify_with_eval(
         .collect();
     let acyclic_non_glitch = cfg.objective != Objective::GlitchFree
         && !repeaters.is_empty()
-        && compile_direct_flat16_lazy(&best, best.version).map_or(false, |p| p.dag_valid);
+        && crate::compiler::with_compiled_flat16_lazy_with_drc(&best, best.version, false, |r| {
+            matches!(r, crate::compiler::Flat16DrcCompileRef::Ok(p) if p.dag_valid)
+        });
     if repeaters.len() >= 2 {
         let max_cur_delay = if acyclic_non_glitch {
             repeaters

@@ -10,6 +10,7 @@ from pathlib import Path
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
+    apply_mcfunction_patch,
     circuit_bom,
     crop_circuit,
     diff_bom,
@@ -392,6 +393,7 @@ def main(argv: list[str] | None = None) -> None:
     p_conv.add_argument("--schem-version", type=int, default=3, choices=[2, 3], help="Sponge schematic version for .schem output (default 3)")
     p_conv.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT and entity summon commands when exporting .mcfunction")
     p_conv.add_argument("--compress-fill", action="store_true", help="Merge identical NBT-free structural blocks into 3D fill commands for .mcfunction")
+    p_conv.add_argument("--data-merge", action="store_true", help="Emit SNBT-free setblock/fill geometry followed by `data merge block` lines for .mcfunction")
     p_conv.add_argument("--json", dest="as_json", action="store_true")
 
     p_export = sub.add_parser(
@@ -470,6 +472,20 @@ def main(argv: list[str] | None = None) -> None:
     p_diff.add_argument("--out-patch", default=None, help="Optional destination path for minimal .mcfunction diff patch")
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
+    p_patch = sub.add_parser(
+        "patch",
+        help="Generate a minimal incremental .mcfunction patch from circuit_a -> circuit_b and optionally apply it closed-loop",
+    )
+    p_patch.add_argument("circuit_a", help="Baseline template name or schematic/circuit path")
+    p_patch.add_argument("circuit_b", help="Target template name or schematic/circuit path")
+    p_patch.add_argument("-o", "--out", default=None, help="Optional destination path for .mcfunction patch (prints to stdout if omitted)")
+    p_patch.add_argument("--origin", default="0,0,0", help="Relative origin offset X,Y,Z (default 0,0,0)")
+    p_patch.add_argument("--no-nbt", action="store_true", help="Omit BlockEntity SNBT from patch commands")
+    p_patch.add_argument("--data-merge", action="store_true", help="Emit `data merge block` when only container/BlockEntity NBT changed")
+    p_patch.add_argument("--include-entities", action="store_true", help="Include `summon` commands for newly added entities")
+    p_patch.add_argument("--apply-to", default=None, help="Apply the generated patch onto circuit_a and save result to this output path (.json/.litematic/.schem/.mcstructure/.nbt)")
+    p_patch.add_argument("--json", dest="as_json", action="store_true")
+
     p_xf = sub.add_parser(
         "transform",
         help="Apply 3D geometric transforms (rotate/mirror/translate/crop) and export to any schematic format",
@@ -482,6 +498,7 @@ def main(argv: list[str] | None = None) -> None:
     p_xf.add_argument("--crop", nargs=6, type=int, default=None, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"), help="Inclusive 3D crop bounding box")
     p_xf.add_argument("--normalize-origin", action="store_true", help="Shift minimum block coordinate to (0, 0, 0)")
     p_xf.add_argument("--schem-version", type=int, default=3, choices=[2, 3])
+    p_xf.add_argument("--data-merge", action="store_true", help="Emit SNBT-free setblock/fill geometry followed by `data merge block` lines for .mcfunction")
     p_xf.add_argument("--json", dest="as_json", action="store_true")
 
     p_bom = sub.add_parser(
@@ -516,6 +533,9 @@ def main(argv: list[str] | None = None) -> None:
     p_rep.add_argument("--versions", default="all", help="Version matrix scope: all, core, none, or comma-separated list (default all)")
     p_rep.add_argument("--world-logic", dest="world_logic", action="store_true", help="Include world-logic light/spawning & Beacon/Conduit summary")
     p_rep.add_argument("--title", default=None, help="Optional custom report title")
+    p_rep.add_argument("--compare", default=None, help="Optional second circuit/template for Section 07 A/B Schematic & BOM Diff")
+    p_rep.add_argument("--heatmap", action="store_true", help="Include offline 6-View Power Heatmap (SS 0..15) tab")
+    p_rep.add_argument("--bookmarks", default=None, help="Waveform bookmarks JSON array or path (e.g. '[{\"gt\":4,\"label\":\"Edge\"}]')")
     p_rep.add_argument("--json", dest="as_json", action="store_true")
 
     p_tdir = sub.add_parser(
@@ -1200,6 +1220,7 @@ def main(argv: list[str] | None = None) -> None:
                         c,
                         include_nbt=not bool(args.no_nbt),
                         compress_fill=bool(args.compress_fill),
+                        data_merge=bool(args.data_merge),
                     ),
                     encoding="utf-8",
                 )
@@ -1497,7 +1518,10 @@ def main(argv: list[str] | None = None) -> None:
                 out_p.write_text(json.dumps(c, indent=2), encoding="utf-8")
                 fmt = "json"
             elif ext == ".mcfunction":
-                out_p.write_text(export_mcfunction(c, include_nbt=True), encoding="utf-8")
+                out_p.write_text(
+                    export_mcfunction(c, include_nbt=True, data_merge=bool(args.data_merge)),
+                    encoding="utf-8",
+                )
                 fmt = "mcfunction"
             else:
                 raise ValueError(
@@ -1575,10 +1599,83 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps({"url": url, "length": len(url), "mode": mode}, indent=2))
             else:
                 print(url)
+        elif args.cmd == "patch":
+            ca = load_target(args.circuit_a)
+            cb = load_target(args.circuit_b)
+            ox, oy, oz = _parse_xyz_arg(args.origin)
+            patch_text = diff_mcfunction_patch(
+                ca,
+                cb,
+                origin=(ox, oy, oz),
+                include_nbt=not bool(args.no_nbt),
+                data_merge=bool(args.data_merge),
+                include_entities=bool(args.include_entities),
+            )
+            cmd_lines = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            saved_patch: str | None = None
+            if args.out:
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(patch_text, encoding="utf-8")
+                saved_patch = str(out_p.resolve())
+            applied_to: str | None = None
+            applied_blocks: int | None = None
+            if args.apply_to:
+                patched = apply_mcfunction_patch(ca, patch_text, origin=(ox, oy, oz))
+                ap = Path(args.apply_to)
+                ap.parent.mkdir(parents=True, exist_ok=True)
+                aext = ap.suffix.lower()
+                if aext == ".litematic":
+                    export_litematic(patched, ap)
+                elif aext == ".schem":
+                    export_sponge_schem(patched, ap, version=3)
+                elif aext == ".mcstructure":
+                    save_mcstructure(patched, ap)
+                elif aext == ".nbt":
+                    save_structure_nbt(patched, ap)
+                elif aext == ".mcfunction":
+                    ap.write_text(
+                        export_mcfunction(patched, include_nbt=True, data_merge=bool(args.data_merge)),
+                        encoding="utf-8",
+                    )
+                else:
+                    ap.write_text(json.dumps(patched, indent=2), encoding="utf-8")
+                applied_to = str(ap.resolve())
+                applied_blocks = len(patched.get("blocks") or [])
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "circuit_a": str(args.circuit_a),
+                            "circuit_b": str(args.circuit_b),
+                            "origin": [ox, oy, oz],
+                            "data_merge": bool(args.data_merge),
+                            "include_entities": bool(args.include_entities),
+                            "command_count": len(cmd_lines),
+                            "bytes": len(patch_text.encode("utf-8")),
+                            "output": saved_patch,
+                            "applied_to": applied_to,
+                            "applied_blocks": applied_blocks,
+                            "patch": patch_text,
+                        },
+                        indent=2,
+                    )
+                )
+            elif saved_patch or applied_to:
+                msg = f"Generated .mcfunction patch ({len(cmd_lines)} commands)"
+                if saved_patch:
+                    msg += f" -> {saved_patch}"
+                if applied_to:
+                    msg += f" | applied -> {applied_to} ({applied_blocks} blocks)"
+                print(msg)
+            else:
+                print(patch_text, end="")
         elif args.cmd == "report":
             c = load_target(args.target)
+            cb = load_target(args.compare) if args.compare else None
             eff_ver = str(args.version or c.get("version") or "java_1_21_4")
             acts = _parse_json_arg(args.actions, None)
+            bms = _parse_json_arg(args.bookmarks, None)
             html_text = render_html_report(
                 c,
                 engine=eng,
@@ -1589,6 +1686,9 @@ def main(argv: list[str] | None = None) -> None:
                 versions=args.versions,
                 include_world_logic=bool(args.world_logic),
                 title=args.title,
+                circuit_b=cb,
+                power_heatmap=bool(args.heatmap),
+                bookmarks=bms if isinstance(bms, list) else None,
             )
             saved_to = None
             if args.out:
@@ -1601,11 +1701,14 @@ def main(argv: list[str] | None = None) -> None:
                     json.dumps(
                         {
                             "target": str(args.target),
+                            "compare": str(args.compare) if args.compare else None,
                             "circuit": str(c.get("name") or args.target),
                             "version": eff_ver,
                             "versions": args.versions,
                             "spec": args.spec,
                             "world_logic": bool(args.world_logic),
+                            "power_heatmap": bool(args.heatmap),
+                            "bookmarks": len(bms) if isinstance(bms, list) else 0,
                             "output": saved_to,
                             "bytes": len(html_text.encode("utf-8")),
                         },

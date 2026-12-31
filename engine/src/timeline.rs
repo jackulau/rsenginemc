@@ -321,7 +321,7 @@ impl Timeline {
         self.step(n);
         self.sim.track_dirty = false;
         self.sim.clear_timeline_dirty_bits();
-        let mut changed = Vec::new();
+        let mut changed = Vec::with_capacity(self.sim.dirty_orig.len());
         let mut removed = Vec::new();
         let need_wl = prev_wl.is_some() || !self.sim.waterlogged.is_empty();
         let mut emitted_changed = if need_wl {

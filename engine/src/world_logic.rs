@@ -1057,10 +1057,10 @@ fn fill_sky_light_and_bfs(
     }
 
     let max_x = size_x - 1;
-    let max_y = size_y - 1;
     let max_z = size_z - 1;
     col_scan_h.clear();
     col_scan_h.resize(stride_y, 0u16);
+    let mut dark_cols = Vec::with_capacity(stride_y);
     let mut global_max_h: u16 = 0;
     for dz in 0..size_z {
         let z_off = dz * stride_z;
@@ -1085,79 +1085,76 @@ fn fill_sky_light_and_bfs(
                 h = h.max(col_dark_dy[col + stride_z]);
             }
             col_scan_h[col] = h;
-            if h > global_max_h {
-                global_max_h = h;
+            if h > 0 {
+                dark_cols.push((col as u32, dx as u16, dz as u16, h));
+                if h > global_max_h {
+                    global_max_h = h;
+                }
             }
         }
     }
 
-    let scan_end_dy = (global_max_h as usize).min(size_y);
     let mut has_sky_frontier = false;
-    let int_end_y = scan_end_dy.min(max_y);
-    if size_x >= 3 && size_z >= 3 && int_end_y > 1 {
-        for dy in 1..int_end_y {
-            let dy_u16 = dy as u16;
-            let y_off = dy * stride_y;
-            for dz in 1..max_z {
-                let z_off = dz * stride_z;
-                let row_off = y_off + z_off;
-                for dx in 1..max_x {
-                    if dy_u16 >= col_scan_h[z_off + dx] {
-                        continue;
-                    }
-                    let idx = row_off + dx;
-                    let s = sky_light[idx];
-                    if s <= 1 {
-                        continue;
-                    }
-                    let need = s - 1;
-                    let is_frontier = (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
-                        || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
-                        || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
-                        || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
-                        || (sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
-                    if is_frontier {
-                        has_sky_frontier = true;
-                        buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
-                    }
+    let interior_ok = size_x >= 3 && size_z >= 3 && size_y >= 2;
+    for &(col_u32, dx_u16, dz_u16, h) in &dark_cols {
+        let col = col_u32 as usize;
+        let dx = dx_u16 as usize;
+        let dz = dz_u16 as usize;
+        let lim = (h as usize).min(size_y);
+        let is_xz_interior = interior_ok && dx > 0 && dx < max_x && dz > 0 && dz < max_z;
+        if is_xz_interior {
+            let mut idx = col;
+            // dy = 0 (no idx - stride_y)
+            let s0 = sky_light[idx];
+            if s0 > 1 {
+                let need = s0 - 1;
+                if (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
+                    || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
+                    || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
+                    || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
+                {
+                    has_sky_frontier = true;
+                    buckets[s0 as usize].push(LightNode::pack(idx as u32, dx_u16, 0, dz_u16));
                 }
             }
-        }
-    }
-    for dy in 0..scan_end_dy {
-        let dy_u16 = dy as u16;
-        let y_off = dy * stride_y;
-        let y_border = dy == 0 || dy >= int_end_y;
-        for dz in 0..size_z {
-            let z_off = dz * stride_z;
-            let row_off = y_off + z_off;
-            let z_border = y_border || dz == 0 || dz == max_z || size_x < 3 || size_z < 3;
-            let mut dx = 0usize;
-            while dx < size_x {
-                if !z_border && dx == 1 && max_x > 1 {
-                    dx = max_x;
+            for dy in 1..lim {
+                idx += stride_y;
+                let s = sky_light[idx];
+                if s <= 1 {
                     continue;
                 }
-                if dy_u16 < col_scan_h[z_off + dx] {
-                    let idx = row_off + dx;
-                    let s = sky_light[idx];
-                    if s > 1 {
-                        let need = s - 1;
-                        let is_frontier = (dx > 0 && sky_light[idx - 1] < need && opacity[idx - 1] < 15)
-                            || (dx < max_x && sky_light[idx + 1] < need && opacity[idx + 1] < 15)
-                            || (dz > 0 && sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
-                            || (dz < max_z && sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
-                            || (dy > 0 && sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
-                        if is_frontier {
-                            has_sky_frontier = true;
-                            buckets[s as usize].push(LightNode::pack(idx as u32, dx as u16, dy_u16, dz as u16));
-                        }
+                let need = s - 1;
+                if (sky_light[idx - 1] < need && opacity[idx - 1] < 15)
+                    || (sky_light[idx + 1] < need && opacity[idx + 1] < 15)
+                    || (sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
+                    || (sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
+                    || (sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15)
+                {
+                    has_sky_frontier = true;
+                    buckets[s as usize].push(LightNode::pack(idx as u32, dx_u16, dy as u16, dz_u16));
+                }
+            }
+        } else {
+            let mut idx = col;
+            for dy in 0..lim {
+                let s = sky_light[idx];
+                if s > 1 {
+                    let need = s - 1;
+                    let is_frontier = (dx > 0 && sky_light[idx - 1] < need && opacity[idx - 1] < 15)
+                        || (dx < max_x && sky_light[idx + 1] < need && opacity[idx + 1] < 15)
+                        || (dz > 0 && sky_light[idx - stride_z] < need && opacity[idx - stride_z] < 15)
+                        || (dz < max_z && sky_light[idx + stride_z] < need && opacity[idx + stride_z] < 15)
+                        || (dy > 0 && sky_light[idx - stride_y] < need && opacity[idx - stride_y] < 15);
+                    if is_frontier {
+                        has_sky_frontier = true;
+                        buckets[s as usize].push(LightNode::pack(idx as u32, dx_u16, dy as u16, dz_u16));
                     }
                 }
-                dx += 1;
+                idx += stride_y;
             }
         }
     }
+    let _ = global_max_h;
     if has_sky_frontier {
         run_light_bfs(sky_light, opacity, buckets, size_x, size_y, size_z);
     }
@@ -1943,6 +1940,7 @@ const PB_LAVA: u16 = 1 << 5;
 const PB_COPPER: u16 = 1 << 6;
 const PB_BEACON: u16 = 1 << 7;
 const PB_CONDUIT: u16 = 1 << 8;
+const PB_ENCHANTING: u16 = 1 << 9;
 
 /// Single-dispatch fused classifier for `analyze_world_logic` returning `(op, emit, cf, presence_bits)`:
 /// fast-paths plain opaque solid cubes (`stone_bricks`, `cobblestone`, `netherrack`, etc.) AND
@@ -2016,40 +2014,35 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
         }
         Block::Custom { id, props, flags } => {
             let clean = clean_id(id);
-            if clean == "carpet" || clean.ends_with("_carpet") {
-                return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
-            }
-            if clean.ends_with("_trapdoor") {
-                // Wave 14 P3: decode `open` from MC_FLAG_COLLIDABLE + single linear props scan!
-                let open = (*flags & crate::types::MC_FLAG_COLLIDABLE) == 0;
-                let mut op = 0u8;
-                let mut is_bottom = false;
-                for (k, v) in props {
-                    match k.as_str() {
-                        "waterlogged" if v == "true" => op = 1,
-                        "half" if v == "bottom" => is_bottom = true,
-                        _ => {}
-                    }
+            let last = clean.as_bytes().last().copied().unwrap_or(0);
+            match last {
+                b'r' if clean.ends_with("_trapdoor") => {
+                    let open = (*flags & crate::types::MC_FLAG_COLLIDABLE) == 0;
+                    let op = if props.get("waterlogged").map(String::as_str) == Some("true") { 1 } else { 0 };
+                    let is_bottom = props.get("half").map(String::as_str) == Some("bottom");
+                    let oh = if open || is_bottom { 1u8 } else { 3u8 };
+                    return (op, 0, oh | CF_SPIDER_BLOCK, 0);
                 }
-                let oh = if open || is_bottom { 1u8 } else { 3u8 };
-                return (op, 0, oh | CF_SPIDER_BLOCK, 0);
-            }
-            if clean.ends_with("_slab") {
-                // Wave 14 P3: zero BTreeMap lookups — slab type is pre-encoded in MC_FLAG_CONDUCTIVE/STURDY_TOP!
-                let is_double = (*flags & crate::types::MC_FLAG_CONDUCTIVE) != 0;
-                let is_top = !is_double && (*flags & crate::types::MC_FLAG_STURDY_TOP) != 0;
-                let oh = if is_top { 2u8 } else { 1u8 };
-                let surf = if is_top || is_double { CF_SPAWN_SURF } else { 0 };
-                return (15, 0, oh | CF_SPIDER_BLOCK | surf, 0);
-            }
-            if clean.ends_with("_leaves") {
-                return (1, 0, 1 | CF_SPIDER_BLOCK, 0);
-            }
-            if clean == "tinted_glass" {
-                return (15, 0, 1 | CF_SPIDER_BLOCK, 0);
-            }
-            if clean == "glass" || clean.ends_with("_stained_glass") {
-                return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+                b't' if clean == "carpet" || clean.ends_with("_carpet") => {
+                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+                }
+                b'b' if clean.ends_with("_slab") => {
+                    let is_double = (*flags & crate::types::MC_FLAG_CONDUCTIVE) != 0;
+                    let is_top = !is_double && (*flags & crate::types::MC_FLAG_STURDY_TOP) != 0;
+                    let oh = if is_top { 2u8 } else { 1u8 };
+                    let surf = if is_top || is_double { CF_SPAWN_SURF } else { 0 };
+                    return (15, 0, oh | CF_SPIDER_BLOCK | surf, 0);
+                }
+                b's' if clean.ends_with("_leaves") => {
+                    return (1, 0, 1 | CF_SPIDER_BLOCK, 0);
+                }
+                b's' if clean == "tinted_glass" => {
+                    return (15, 0, 1 | CF_SPIDER_BLOCK, 0);
+                }
+                b's' if clean == "glass" || clean.ends_with("_stained_glass") => {
+                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+                }
+                _ => {}
             }
             let mut op = block_light_opacity(blk);
             if water_opacity > 1 && blk.is_water() && op < water_opacity {
@@ -2066,6 +2059,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                     "lava" => pb |= PB_LAVA,
                     "beacon" => pb |= PB_BEACON,
                     "conduit" => pb |= PB_CONDUIT,
+                    "enchanting_table" => pb |= PB_ENCHANTING,
                     "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus" => pb |= PB_PLANTS,
                     "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem"
                     | "pumpkin_stem" | "attached_melon_stem" | "attached_pumpkin_stem"
@@ -3418,8 +3412,7 @@ pub fn detect_fluid_generators(
             .unwrap_or(false);
         let adj_blue_ice = Dir::HORIZONTAL
             .iter()
-            .any(|&d| blocks.get(&p.offset(d)).map(is_blue_ice).unwrap_or(false))
-            || blocks.get(&p.offset(Dir::Up)).map(is_blue_ice).unwrap_or(false);
+            .any(|&d| blocks.get(&p.offset(d)).map(is_blue_ice).unwrap_or(false));
         let above_water = blocks
             .get(&p.offset(Dir::Up))
             .map(is_water_source_or_waterlogged)
@@ -3863,6 +3856,107 @@ pub fn analyze_conduits(
     out
 }
 
+/// Wave 15 (Gap #7): Exact vanilla Mojang `EnchantmentTableBlock.isValidBookShelf` & `EnchantmentHelper.getEnchantmentCost` analysis!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnchantingTableCheck {
+    pub pos: Pos,
+    pub valid_bookshelves: usize,
+    pub effective_bookshelves: u8,
+    pub max_level: u8,
+    pub slot_max_levels: [u8; 3],
+    pub blocked_bookshelves: Vec<Pos>,
+    pub blocking_positions: Vec<Pos>,
+}
+
+fn is_enchant_power_transmitter(blk: Option<&Block>, version: MinecraftVersion) -> bool {
+    let Some(b) = blk else { return true; };
+    if b.is_air() {
+        return true;
+    }
+    // Pre-1.20 (Java 1.5..1.16): strict air only; Java 1.18+/1.20+/Bedrock: `#minecraft:replaceable`
+    // (Torches, carpets, redstone dust, buttons, plates, signs, glass, pistons ALWAYS block!).
+    if matches!(
+        version,
+        MinecraftVersion::JavaBeta1_7
+            | MinecraftVersion::Java1_5
+            | MinecraftVersion::Java1_8
+            | MinecraftVersion::Java1_11
+            | MinecraftVersion::Java1_13
+            | MinecraftVersion::Java1_16
+    ) {
+        return false;
+    }
+    match b {
+        Block::Fluid { .. } => true,
+        Block::Custom { id, props, .. } => match clean_id(id) {
+            "air" | "cave_air" | "void_air" | "short_grass" | "grass" | "tall_grass"
+            | "fern" | "large_fern" | "dead_bush" | "vine" | "glow_lichen"
+            | "water" | "lava" | "bubble_column" => true,
+            "snow" => props.get("layers").map(String::as_str).unwrap_or("1") == "1",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn analyze_enchanting_tables(
+    blocks: &BTreeMap<Pos, Block>,
+    version: MinecraftVersion,
+) -> Vec<EnchantingTableCheck> {
+    if version == MinecraftVersion::JavaBeta1_7 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (&pos, blk) in blocks {
+        let is_et = matches!(blk, Block::Custom { id, .. } if clean_id(id) == "enchanting_table");
+        if !is_et {
+            continue;
+        }
+        let mut valid_bookshelves = 0usize;
+        let mut blocked_bookshelves = Vec::new();
+        let mut blocking_positions = Vec::new();
+        for dy in 0..=1i32 {
+            for dz in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    if dx.abs().max(dz.abs()) != 2 {
+                        continue;
+                    }
+                    let sp = pos.add(dx, dy, dz);
+                    let is_shelf = matches!(blocks.get(&sp), Some(Block::Custom { id, .. }) if clean_id(id) == "bookshelf");
+                    if !is_shelf {
+                        continue;
+                    }
+                    // Exact Mojang integer truncation toward 0 (`dx / 2, dy, dz / 2`)
+                    let gap = pos.add(dx / 2, dy, dz / 2);
+                    if is_enchant_power_transmitter(blocks.get(&gap), version) {
+                        valid_bookshelves += 1;
+                    } else {
+                        blocked_bookshelves.push(sp);
+                        if !blocking_positions.contains(&gap) {
+                            blocking_positions.push(gap);
+                        }
+                    }
+                }
+            }
+        }
+        let b = valid_bookshelves.min(15) as u8;
+        let base_max = 8u8 + b + (b / 2);
+        let slot1 = (base_max / 3).max(1);
+        let slot2 = ((base_max as u16 * 2) / 3 + 1) as u8;
+        let slot3 = base_max.max(b * 2);
+        out.push(EnchantingTableCheck {
+            pos,
+            valid_bookshelves,
+            effective_bookshelves: b,
+            max_level: slot3,
+            slot_max_levels: [slot1, slot2, slot3],
+            blocked_bookshelves,
+            blocking_positions,
+        });
+    }
+    out
+}
+
 /// Complete world-logic analysis report returned by `analyze_world_logic`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldLogicReport {
@@ -3891,6 +3985,7 @@ pub struct WorldLogicReport {
     pub copper_oxidation: Vec<CopperOxidationCheck>,
     pub beacons: Vec<BeaconCheck>,
     pub conduits: Vec<ConduitCheck>,
+    pub enchanting_tables: Vec<EnchantingTableCheck>,
     pub warnings: Vec<String>,
 }
 
@@ -4078,7 +4173,7 @@ pub fn analyze_world_logic(
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
-        let mut spawn_cells = Vec::with_capacity(surfaces.len().min(64));
+        let mut spawn_cells = Vec::with_capacity(surfaces.len());
         let mut leak_spawn_cells = 0usize;
         let mut creeper_only_cells = 0usize;
         let mut spider_allowed_cells = 0usize;
@@ -4481,6 +4576,7 @@ pub fn analyze_world_logic(
             copper_oxidation: Vec::new(),
             beacons: Vec::new(),
             conduits: Vec::new(),
+            enchanting_tables: Vec::new(),
             warnings: Vec::new(),
         };
     }
@@ -4494,6 +4590,7 @@ pub fn analyze_world_logic(
     let has_copper = (presence_bits & PB_COPPER) != 0;
     let has_beacon = (presence_bits & PB_BEACON) != 0;
     let has_conduit = (presence_bits & PB_CONDUIT) != 0;
+    let has_enchanting = (presence_bits & PB_ENCHANTING) != 0;
 
     let total_spawnable_cells = spawn_cells.len();
     let interior_spawn_cells = total_spawnable_cells - leak_spawn_cells;
@@ -4577,13 +4674,18 @@ pub fn analyze_world_logic(
         if has_undead {
             for ent in &circuit.entities {
                 if let EntityKind::Mob { mob_type, .. } = ent.kind {
-                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
+                    if mob_type.is_undead_sun_burn() {
                         let bp = ent.block_pos();
+                        let has_helmet = circuit
+                            .entity_meta
+                            .get(&ent.id)
+                            .and_then(|m| m.helmet.as_ref())
+                            .is_some();
                         undead_burn.push(UndeadBurnCheck {
                             entity_id: ent.id,
                             mob: mob_type.as_str().to_string(),
                             pos: bp,
-                            burns: undead_burns_in_sunlight(blocks, bp, light, env),
+                            burns: !has_helmet && undead_burns_in_sunlight(blocks, bp, light, env),
                         });
                     }
                 }
@@ -4608,6 +4710,11 @@ pub fn analyze_world_logic(
     };
     let conduits = if has_conduit {
         analyze_conduits(blocks, &circuit.waterlogged, version)
+    } else {
+        Vec::new()
+    };
+    let enchanting_tables = if has_enchanting {
+        analyze_enchanting_tables(blocks, version)
     } else {
         Vec::new()
     };
@@ -4688,6 +4795,15 @@ pub fn analyze_world_logic(
         }
     }
 
+    for et in &enchanting_tables {
+        if !et.blocked_bookshelves.is_empty() {
+            warnings.push(format!(
+                "Enchanting Table at ({},{},{}) has {} bookshelf(ves) blocked by intervening gap block(s) (max_level={})",
+                et.pos.x, et.pos.y, et.pos.z, et.blocked_bookshelves.len(), et.max_level
+            ));
+        }
+    }
+
     WorldLogicReport {
         version,
         env: env.clone(),
@@ -4714,6 +4830,7 @@ pub fn analyze_world_logic(
         copper_oxidation,
         beacons,
         conduits,
+        enchanting_tables,
         warnings,
     }
 }
@@ -5280,6 +5397,35 @@ pub fn report_to_json_value(report: &WorldLogicReport) -> Json {
                     cm.insert("range", Json::Num(c.range as f64));
                     cm.insert("attacks_hostiles", Json::Bool(c.attacks_hostiles));
                     cm
+                })
+                .collect(),
+        ),
+    );
+    o.insert(
+        "enchanting_tables",
+        Json::Arr(
+            report
+                .enchanting_tables
+                .iter()
+                .map(|et| {
+                    let mut em = Json::obj();
+                    em.insert("pos", pos_to_json(et.pos));
+                    em.insert("valid_bookshelves", Json::Num(et.valid_bookshelves as f64));
+                    em.insert("effective_bookshelves", Json::Num(et.effective_bookshelves as f64));
+                    em.insert("max_level", Json::Num(et.max_level as f64));
+                    em.insert(
+                        "slot_max_levels",
+                        Json::Arr(et.slot_max_levels.iter().map(|&v| Json::Num(v as f64)).collect()),
+                    );
+                    em.insert(
+                        "blocked_bookshelves",
+                        Json::Arr(et.blocked_bookshelves.iter().map(|&p| pos_to_json(p)).collect()),
+                    );
+                    em.insert(
+                        "blocking_positions",
+                        Json::Arr(et.blocking_positions.iter().map(|&p| pos_to_json(p)).collect()),
+                    );
+                    em
                 })
                 .collect(),
         ),

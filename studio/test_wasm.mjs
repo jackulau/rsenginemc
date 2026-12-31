@@ -815,10 +815,10 @@ async function main() {
   eng.call('timeline_close', { timeline_id: fmTl.timeline_id });
   console.log('[PASS] Suite 17: Wave 6 Core Waterlogging Delta, Normal Rail T-Junction Flip & O(K) Flying Machine Delta verified in WASM!');
 
-  // 18. Wave 7-14: 88 Templates (#65-#88),
+  // 18. Wave 7-15: 91 Templates (#65-#91),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 88, `Expected 88 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 91, `Expected 91 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1122,7 +1122,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 88, `Expected exactly 88 templates in Wave 14 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 91, `Expected 91 templates in Wave 15 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1188,6 +1188,71 @@ async function main() {
     assert.ok((st88b.entities || []).some(e => e.id === zvEnt.id && e.mob === 'villager'), 'WASM #88 Cured ZombieVillager must become Villager');
     eng.call('timeline_close', { timeline_id: tl88.timeline_id });
     console.log('[PASS] Suite 25: Wave 14 (88 Templates, Pale Garden/Warden/Chorus/Bobber, Wither/100%-TNT/Dispenser Parity & Villager Curing/Raids/Trial/Vault + 6 RPCs) verified in WASM!');
+  }
+
+  // 26. Wave 15: 91 Templates (#89-#91) + 5 New RPCs + Enchanting Table Analysis + Fire/Portal/Anvil/Slime/Turtle/Enderman/Guardian/Crystal in WASM!
+  {
+    // #89 Nether Portal, Fire/Soul-Fire, Custom Anvil, Undead Helmet/Drowned & Scaffolding Collapse Lab
+    const npLab = eng.call('get_template', { name: 'nether_portal_fire_anvil_lab' });
+    const tl89 = eng.call('timeline_open', { circuit: npLab, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl89.timeline_id, gt: 0, action: { type: 'set_input', port: 'IGNITE_PORTAL', value: 1 } });
+    const st89a = eng.call('timeline_step', { timeline_id: tl89.timeline_id, ticks: 10 });
+    assert.equal(st89a.outputs?.PORTAL_STATE, 1, `WASM #89 PORTAL_STATE must be 1 after Fire Charge ignition, got ${st89a.outputs?.PORTAL_STATE}`);
+    const ignRes = eng.call('timeline_ignite_block', { timeline_id: tl89.timeline_id, pos: [1, 2, 5] });
+    assert.equal(ignRes.ok, true, 'WASM #89 timeline_ignite_block on soul_sand must succeed');
+    assert.equal(ignRes.result_kind, 'soul_fire', `WASM #89 timeline_ignite_block on soul_sand must yield soul_fire, got ${ignRes.result_kind}`);
+    const piglin = (st89a.entities || []).find(e => e.mob === 'piglin' && !e.is_immune_to_zombification);
+    assert.ok(piglin, 'WASM #89 must have a mortal Piglin');
+    const immRes = eng.call('timeline_set_mob_immunity', { timeline_id: tl89.timeline_id, entity_id: piglin.id, immune_to_zombification: true });
+    assert.equal(immRes.ok, true, 'WASM #89 timeline_set_mob_immunity must succeed');
+    eng.call('timeline_edit_at', { timeline_id: tl89.timeline_id, gt: 10, action: { type: 'set_input', port: 'EXTINGUISH_PORTAL', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl89.timeline_id, gt: 10, action: { type: 'set_input', port: 'COLLAPSE_SCAFFOLD', value: 1 } });
+    const st89b = eng.call('timeline_step', { timeline_id: tl89.timeline_id, ticks: 24 });
+    assert.equal(st89b.outputs?.PORTAL_STATE, 0, 'WASM #89 Portal cascade extinguish must clear PORTAL_STATE to 0');
+    eng.call('timeline_close', { timeline_id: tl89.timeline_id });
+
+    // #90 Enchanting Table 15-Shelf Analyzer, Turtle Egg Hatch/Stomp & Enderman Dodge Lab
+    const etLab = eng.call('get_template', { name: 'enchanting_turtle_enderman_lab' });
+    const wl90 = eng.call('analyze_world_logic', { circuit: etLab, version: 'java_1_21_4' });
+    assert.ok(Array.isArray(wl90.enchanting_tables) && wl90.enchanting_tables.length >= 1, 'WASM #90 analyze_world_logic must report enchanting_tables');
+    assert.equal(wl90.enchanting_tables[0].valid_bookshelves, 15, `WASM #90 enchanting table must count 15 valid shelves, got ${wl90.enchanting_tables[0].valid_bookshelves}`);
+    assert.equal(wl90.enchanting_tables[0].slot_max_levels?.[2], 30, 'WASM #90 15 shelves must yield slot 3 max level 30');
+    const tl90 = eng.call('timeline_open', { circuit: etLab, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl90.timeline_id, gt: 0, action: { type: 'set_input', port: 'FIRE_ARROW', value: 1 } });
+    eng.call('timeline_edit_at', { timeline_id: tl90.timeline_id, gt: 0, action: { type: 'set_input', port: 'SPLASH_WATER', value: 1 } });
+    const st90 = eng.call('timeline_step', { timeline_id: tl90.timeline_id, ticks: 24 });
+    assert.equal(st90.outputs?.ENDERMAN_TP, 1, 'WASM #90 Enderman must dodge arrow & trigger ENDERMAN_TP=1');
+    const blaze = (st90.entities || []).find(e => e.mob === 'blaze');
+    assert.ok(blaze && blaze.health < 20.0, 'WASM #90 Splash Water Bottle must damage Blaze');
+    const potRes = eng.call('timeline_throw_potion', { timeline_id: tl90.timeline_id, pos: [14.5, 2.0, 6.5], vel: [0, -0.3, 0], potion: 'water', lingering: false });
+    assert.equal(potRes.ok, true, 'WASM #90 timeline_throw_potion must succeed');
+    eng.call('timeline_close', { timeline_id: tl90.timeline_id });
+
+    // #91 Fox Berry Harvester, Wolf Skeleton-Flee, Iron Golem Repair, Guardian/Elder Guardian, Slime/Magma Split & End Crystal Lab
+    const sfgLab = eng.call('get_template', { name: 'slime_fox_guardian_crystal_lab' });
+    const tl91 = eng.call('timeline_open', { circuit: sfgLab, version: 'java_1_21_4' });
+    const st91_0 = eng.call('timeline_state', { timeline_id: tl91.timeline_id });
+    const golem = (st91_0.entities || []).find(e => e.mob === 'iron_golem');
+    assert.ok(golem && golem.crackiness === 'medium', `WASM #91 IronGolem at 40 HP must have crackiness=medium, got ${golem?.crackiness}`);
+    const repG1 = eng.call('timeline_repair_iron_golem', { timeline_id: tl91.timeline_id, entity_id: golem.id });
+    assert.equal(repG1.ok, true, 'WASM #91 timeline_repair_iron_golem #1 must succeed');
+    assert.equal(repG1.crackiness, 'low', `WASM #91 1 iron ingot (40->65 HP) must yield crackiness=low, got ${repG1.crackiness}`);
+    const repG2 = eng.call('timeline_repair_iron_golem', { timeline_id: tl91.timeline_id, entity_id: golem.id });
+    assert.equal(repG2.ok, true, 'WASM #91 timeline_repair_iron_golem #2 must succeed');
+    assert.equal(repG2.crackiness, 'none', `WASM #91 2 iron ingots (40->90 HP) must yield crackiness=none, got ${repG2.crackiness}`);
+    const skel = (st91_0.entities || []).find(e => e.mob === 'skeleton');
+    const eqRes = eng.call('timeline_equip_mob', { timeline_id: tl91.timeline_id, entity_id: skel.id, item: 'diamond_helmet' });
+    assert.equal(eqRes.ok, true, 'WASM #91 timeline_equip_mob must succeed');
+    const slime = (st91_0.entities || []).find(e => e.mob === 'slime');
+    assert.ok(slime, 'WASM #91 must have size-4 Slime');
+    const slDmg = eng.call('timeline_damage_mob', { timeline_id: tl91.timeline_id, entity_id: slime.id, amount: 25 });
+    const medSlimes = (slDmg.state?.entities || []).filter(e => e.alive && e.mob === 'slime' && (e.slime_size === 2 || e.max_health === 4));
+    assert.ok(medSlimes.length >= 2 && medSlimes.length <= 4, `WASM #91 size-4 Slime kill must split into 2..4 size-2 Slimes, got ${medSlimes.length}`);
+    const st91a = eng.call('timeline_step', { timeline_id: tl91.timeline_id, ticks: 105 });
+    assert.ok((st91a.outputs?.BERRY_HARVESTED ?? 0) > 0, 'WASM #91 Fox must harvest sweet berries into barrel');
+    assert.equal(st91a.outputs?.SKELE_FLED, 1, 'WASM #91 Skeleton must flee Wolf onto pressure plate');
+    eng.call('timeline_close', { timeline_id: tl91.timeline_id });
+    console.log('[PASS] Suite 26: Wave 15 (91 Templates, Portal/Fire/Anvil/Scaffolding, Enchanting 15-Shelf/Turtle/Enderman, Fox/Wolf/Golem/Slime/Guardian/Crystal + 5 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

@@ -96,6 +96,7 @@ pub const FC_DISPENSER: u8 = 22;
 pub const FC_LEAVES: u8 = 23;
 pub const FC_LOG: u8 = 24;
 pub const FC_NOTEBLOCK: u8 = 25;
+pub const FC_MOVING_PISTON: u8 = 26;
 pub const FC_FALLBACK: u8 = 31;
 
 const FC_BIT_COND: u64 = 1u64 << 24;
@@ -399,7 +400,7 @@ impl FastCell {
                 )
             }
             Block::PistonHead { .. } => Self::pack(FC_STATIC, 0, 0, 0, 0, FC_BIT_COLLIDABLE),
-            Block::MovingPiston { .. } => Self::pack(FC_FALLBACK, 0, 0, 0, 0, 0),
+            Block::MovingPiston { .. } => Self::pack(FC_MOVING_PISTON, 0, 0, 0, 0, 0),
             Block::NoteBlock { powered, note } => {
                 let f = FC_BIT_COND
                     | FC_BIT_REACTIVE

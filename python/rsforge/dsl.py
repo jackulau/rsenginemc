@@ -424,7 +424,7 @@ def transform_circuit_dict(
                 npt["pos"] = npos
                 if "x" in npt and "y" in npt and "z" in npt:
                     npt["x"], npt["y"], npt["z"] = npos[0], npos[1], npos[2]
-                t_val = int(npt.get("time", npt.get("Time", 0)))
+                t_val = int(npt.get("time", npt.get("Time", npt.get("delay", 0))))
                 p_val = int(npt.get("priority", npt.get("Priority", 0)))
                 id_val = str(npt.get(id_field) or npt.get(id_field.capitalize()) or "")
                 dkey = ((npos[0], npos[1], npos[2]), t_val, p_val, id_val)
@@ -761,12 +761,33 @@ class CircuitBuilder:
             if isinstance(ent, dict):
                 self._entities.append(copy.deepcopy(ent))
 
-        for pt in shifted.get("pending_block_ticks") or []:
-            if isinstance(pt, dict):
-                self._pending_block_ticks.append(copy.deepcopy(pt))
-        for pt in shifted.get("pending_fluid_ticks") or []:
-            if isinstance(pt, dict):
-                self._pending_fluid_ticks.append(copy.deepcopy(pt))
+        for tick_attr, tick_key, id_field in (
+            ("_pending_block_ticks", "pending_block_ticks", "block"),
+            ("_pending_fluid_ticks", "pending_fluid_ticks", "fluid"),
+        ):
+            existing_ticks: List[Dict[str, Any]] = getattr(self, tick_attr)
+            seen_t: Set[Tuple[Pos, int, int, str]] = set()
+            for ept in existing_ticks:
+                if isinstance(ept, dict) and isinstance(ept.get("pos"), (list, tuple)) and len(ept["pos"]) >= 3:
+                    ep = (int(ept["pos"][0]), int(ept["pos"][1]), int(ept["pos"][2]))
+                    et = int(ept.get("time", ept.get("delay", 0)))
+                    epr = int(ept.get("priority", 0))
+                    eid = str(ept.get(id_field) or "")
+                    seen_t.add((ep, et, epr, eid))
+            for pt in shifted.get(tick_key) or []:
+                if not isinstance(pt, dict):
+                    continue
+                p_raw = pt.get("pos")
+                if not isinstance(p_raw, (list, tuple)) or len(p_raw) < 3:
+                    continue
+                tp = (int(p_raw[0]), int(p_raw[1]), int(p_raw[2]))
+                tt = int(pt.get("time", pt.get("delay", 0)))
+                tpr = int(pt.get("priority", 0))
+                tid = str(pt.get(id_field) or "")
+                dkey = (tp, tt, tpr, tid)
+                if dkey not in seen_t:
+                    seen_t.add(dkey)
+                    existing_ticks.append(copy.deepcopy(pt))
 
         for attr, key in (("_inputs", "inputs"), ("_outputs", "outputs")):
             existing_ports: List[Dict[str, Any]] = getattr(self, attr)
@@ -1363,22 +1384,26 @@ class CircuitBuilder:
         x: int,
         y: int,
         z: int,
+        height: int = 1,
         distance: int = 0,
         bottom: bool = False,
         waterlogged: bool = False,
     ) -> "CircuitBuilder":
+        """Place one or a vertical stack (`height >= 1`) of Scaffolding blocks."""
         dist = max(0, min(7, int(distance)))
-        self.set(
-            x,
-            y,
-            z,
-            {
-                "type": "scaffolding",
-                "props": {"distance": str(dist), "bottom": "true" if bottom else "false"},
-            },
-        )
-        if waterlogged:
-            self.waterlog(x, y, z)
+        h = max(1, int(height))
+        for dy in range(h):
+            self.set(
+                x,
+                y + dy,
+                z,
+                {
+                    "type": "scaffolding",
+                    "props": {"distance": str(dist), "bottom": "true" if bottom else "false"},
+                },
+            )
+            if waterlogged:
+                self.waterlog(x, y + dy, z)
         return self
 
     def item_frame(
@@ -2356,6 +2381,229 @@ class CircuitBuilder:
     ) -> "CircuitBuilder":
         """Spawn a Fishing Bobber entity (AFK fish farms / tripwire & pressure-plate triggers)."""
         return self.add_entity("fishing_bobber", pos, vel=vel, **props)
+
+    # --- Wave 15 Blocks, Ticks, Mobs & Projectiles ---
+
+    def nether_portal(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        width: int = 4,
+        height: int = 5,
+        axis: str = "x",
+        lit: bool = True,
+    ) -> "CircuitBuilder":
+        """Build an Obsidian Nether Portal frame (min 4x5, max 23x23) with optional lit interior `nether_portal` blocks."""
+        w = max(4, min(23, int(width)))
+        h = max(5, min(23, int(height)))
+        ax = str(axis or "x").strip().lower()
+        if ax not in ("x", "z"):
+            raise ValueError(f"Invalid nether_portal axis '{axis}'. Expected 'x' or 'z'.")
+        for j in range(h):
+            for i in range(w):
+                px = x + i if ax == "x" else x
+                py = y + j
+                pz = z + i if ax == "z" else z
+                if i in (0, w - 1) or j in (0, h - 1):
+                    self.obsidian(px, py, pz)
+                elif lit:
+                    self.set(px, py, pz, {"type": "nether_portal", "props": {"axis": ax}})
+                else:
+                    self.air(px, py, pz)
+        return self
+
+    def chorus_tree(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        height: int = 4,
+        flower_age: int = 0,
+    ) -> "CircuitBuilder":
+        """Place a vertical Chorus Plant stalk topped by a Chorus Flower at `(x, y + height - 1, z)`."""
+        h = max(1, int(height))
+        age = max(0, min(5, int(flower_age)))
+        for dy in range(h - 1):
+            self.set(x, y + dy, z, {"type": "chorus_plant", "props": {"down": "true", "up": "true"}})
+        self.set(x, y + h - 1, z, {"type": "chorus_flower", "props": {"age": str(age)}})
+        return self
+
+    def anvil(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        facing: str = "north",
+        damage: int = 0,
+    ) -> "CircuitBuilder":
+        """Place an Anvil (`damage=0` undamaged, `1` `chipped_anvil`, `2` `damaged_anvil`)."""
+        fac = _validate_dir(facing, VALID_DIRS_4, field="facing")
+        dmg = max(0, min(2, int(damage)))
+        btype = ("anvil", "chipped_anvil", "damaged_anvil")[dmg]
+        return self.set(x, y, z, {"type": btype, "props": {"facing": fac}})
+
+    def turtle_egg(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        eggs: int = 4,
+        hatch: int = 0,
+    ) -> "CircuitBuilder":
+        """Place a Turtle Egg cluster (`eggs=1..4`, `hatch=0..2`)."""
+        e_cnt = max(1, min(4, int(eggs)))
+        h_st = max(0, min(2, int(hatch)))
+        return self.set(x, y, z, {"type": "turtle_egg", "props": {"eggs": str(e_cnt), "hatch": str(h_st)}})
+
+    def fire(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        soul: bool = False,
+        age: int = 0,
+    ) -> "CircuitBuilder":
+        """Place Fire (`age=0..15`) or Soul Fire (`soul=True`)."""
+        if soul:
+            return self.set(x, y, z, {"type": "soul_fire"})
+        a_val = max(0, min(15, int(age)))
+        return self.set(x, y, z, {"type": "fire", "props": {"age": str(a_val)}})
+
+    def enchanting_table(self, x: int, y: int, z: int) -> "CircuitBuilder":
+        """Place an Enchanting Table block."""
+        return self.block(x, y, z, "enchanting_table")
+
+    def schedule_block_tick(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        block: str,
+        delay: int = 1,
+        priority: int = 0,
+    ) -> "CircuitBuilder":
+        """Schedule a pending block tick at `(x, y, z)` (exported to `.litematic` & Sponge v3 `.schem`)."""
+        bname = str(block).strip()
+        if bname.startswith("minecraft:"):
+            bname = bname[10:]
+        pos = [int(x), int(y), int(z)]
+        t_val = int(delay)
+        p_val = int(priority)
+        for existing in self._pending_block_ticks:
+            if (
+                existing.get("pos") == pos
+                and int(existing.get("time", existing.get("delay", 0))) == t_val
+                and int(existing.get("priority", 0)) == p_val
+                and str(existing.get("block", "")) == bname
+            ):
+                return self
+        self._pending_block_ticks.append(
+            {"block": bname, "pos": pos, "time": t_val, "priority": p_val, "sub_tick": 0}
+        )
+        return self
+
+    def schedule_fluid_tick(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        fluid: str,
+        delay: int = 1,
+        priority: int = 0,
+    ) -> "CircuitBuilder":
+        """Schedule a pending fluid tick at `(x, y, z)` (exported to `.litematic` & Sponge v3 `.schem`)."""
+        fname = str(fluid).strip()
+        if fname.startswith("minecraft:"):
+            fname = fname[10:]
+        pos = [int(x), int(y), int(z)]
+        t_val = int(delay)
+        p_val = int(priority)
+        for existing in self._pending_fluid_ticks:
+            if (
+                existing.get("pos") == pos
+                and int(existing.get("time", existing.get("delay", 0))) == t_val
+                and int(existing.get("priority", 0)) == p_val
+                and str(existing.get("fluid", "")) == fname
+            ):
+                return self
+        self._pending_fluid_ticks.append(
+            {"fluid": fname, "pos": pos, "time": t_val, "priority": p_val, "sub_tick": 0}
+        )
+        return self
+
+    def pillager(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("pillager", pos, vel=vel, **props)
+
+    def vindicator(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("vindicator", pos, vel=vel, **props)
+
+    def evoker(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("evoker", pos, vel=vel, **props)
+
+    def elder_guardian(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("elder_guardian", pos, vel=vel, **props)
+
+    def piglin_brute(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("piglin_brute", pos, vel=vel, **props)
+
+    def fox(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("fox", pos, vel=vel, **props)
+
+    def turtle(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("turtle", pos, vel=vel, **props)
+
+    def axolotl(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("axolotl", pos, vel=vel, **props)
+
+    def strider(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("strider", pos, vel=vel, **props)
+
+    def wolf(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("wolf", pos, vel=vel, **props)
+
+    def lingering_potion(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Optional[Tuple[float, float, float]] = None,
+        potion: str = "water",
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a thrown Lingering Potion entity."""
+        v = (float(vel[0]), float(vel[1]), float(vel[2])) if vel is not None else (0.0, 0.0, 0.0)
+        return self.add_entity("lingering_potion", pos, vel=v, potion=str(potion), **props)
+
+    def firework_rocket(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        flight_duration: int = 1,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Firework Rocket entity."""
+        return self.add_entity("firework_rocket", pos, vel=vel, flight_duration=int(flight_duration), **props)
+
+    def wither_skull(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        charged: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Wither Skull projectile (`charged=True` for blue high-blast skull)."""
+        extra = dict(props)
+        if charged:
+            extra["charged"] = True
+        return self.add_entity("wither_skull", pos, vel=vel, **extra)
+
+    def experience_bottle(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a thrown Bottle o' Enchanting projectile."""
+        return self.add_entity("experience_bottle", pos, vel=vel, **props)
 
     def emerald_block(self, x: int, y: int, z: int) -> "CircuitBuilder":
         """Place an Emerald Block (solid conductive beacon base & Note Block 'bit' instrument)."""
@@ -3405,16 +3653,26 @@ def diff_mcfunction_patch(
     circuit_b: Any,
     origin: Tuple[int, int, int] = (0, 0, 0),
     include_nbt: bool = True,
+    data_merge: bool = False,
+    include_entities: bool = False,
 ) -> str:
-    """Emit minimal `.mcfunction` `setblock` commands transforming `circuit_a` into `circuit_b`.
+    """Emit minimal `.mcfunction` commands transforming `circuit_a` into `circuit_b`.
 
     Emits commands ONLY for:
       - `-removed` blocks -> `setblock ~x ~y ~z minecraft:air` (dependent blocks cleared before support blocks)
       - `+added` & `~modified` blocks -> `setblock ~x ~y ~z <blockstate>[<snbt>]` (structural before dependent)
+      - When `data_merge=True` (with `include_nbt=True`): emits `data merge block ~x ~y ~z <snbt>` when ONLY
+        BlockEntity/container NBT changed (and separates `setblock` + `data merge block` for new/changed BE blocks).
+      - When `include_entities=True`: emits `summon` commands for newly added entities present in `circuit_b`.
     Unchanged blocks emit zero commands.
     """
     from .export import DEPENDENT_TYPES, _nbt_to_snbt, to_minecraft_blockstate
-    from .schematics import _collect_block_entities_nbt, _sync_blockstate_for_export
+    from .schematics import (
+        NbtTag,
+        _collect_block_entities_nbt,
+        _serialize_entity_nbt,
+        _sync_blockstate_for_export,
+    )
 
     ca = _coerce_circuit_dict(circuit_a)
     cb = _coerce_circuit_dict(circuit_b)
@@ -3481,7 +3739,9 @@ def diff_mcfunction_patch(
     removed_struct: List[Pos] = []
     place_struct: List[Tuple[Pos, str, str]] = []
     place_dep: List[Tuple[Pos, str, str]] = []
+    merge_cmds: List[Tuple[Pos, str]] = []
 
+    use_dm = bool(data_merge) and bool(include_nbt)
     n_add = n_rem = n_mod = n_unch = 0
     for pos in sorted(set(map_a.keys()) | set(map_b.keys()), key=lambda p: (p[1], p[2], p[0])):
         spec_a = _effective_cmd_spec(pos, map_a, wl_a, inv_a, snbt_a)
@@ -3489,10 +3749,18 @@ def diff_mcfunction_patch(
         if spec_a is None and spec_b is not None:
             n_add += 1
             b_type = str(map_b[pos].get("type") or "")
-            if b_type in DEPENDENT_TYPES:
-                place_dep.append((pos, spec_b[0], spec_b[1]))
+            if use_dm:
+                if b_type in DEPENDENT_TYPES:
+                    place_dep.append((pos, spec_b[0], ""))
+                else:
+                    place_struct.append((pos, spec_b[0], ""))
+                if spec_b[1]:
+                    merge_cmds.append((pos, spec_b[1]))
             else:
-                place_struct.append((pos, spec_b[0], spec_b[1]))
+                if b_type in DEPENDENT_TYPES:
+                    place_dep.append((pos, spec_b[0], spec_b[1]))
+                else:
+                    place_struct.append((pos, spec_b[0], spec_b[1]))
         elif spec_b is None and spec_a is not None:
             n_rem += 1
             a_type = str(map_a[pos].get("type") or "")
@@ -3503,13 +3771,62 @@ def diff_mcfunction_patch(
         elif spec_a is not None and spec_b is not None:
             if spec_a != spec_b:
                 n_mod += 1
-                b_type = str(map_b[pos].get("type") or "")
-                if b_type in DEPENDENT_TYPES:
-                    place_dep.append((pos, spec_b[0], spec_b[1]))
+                if use_dm and spec_a[0] == spec_b[0]:
+                    # Only BlockEntity / container NBT changed!
+                    if spec_b[1]:
+                        merge_cmds.append((pos, spec_b[1]))
+                    elif pos in inv_a and pos not in inv_b:
+                        merge_cmds.append((pos, "{Items:[]}"))
+                    else:
+                        b_type = str(map_b[pos].get("type") or "")
+                        if b_type in DEPENDENT_TYPES:
+                            place_dep.append((pos, spec_b[0], ""))
+                        else:
+                            place_struct.append((pos, spec_b[0], ""))
+                elif use_dm:
+                    b_type = str(map_b[pos].get("type") or "")
+                    if b_type in DEPENDENT_TYPES:
+                        place_dep.append((pos, spec_b[0], ""))
+                    else:
+                        place_struct.append((pos, spec_b[0], ""))
+                    if spec_b[1]:
+                        merge_cmds.append((pos, spec_b[1]))
                 else:
-                    place_struct.append((pos, spec_b[0], spec_b[1]))
+                    b_type = str(map_b[pos].get("type") or "")
+                    if b_type in DEPENDENT_TYPES:
+                        place_dep.append((pos, spec_b[0], spec_b[1]))
+                    else:
+                        place_struct.append((pos, spec_b[0], spec_b[1]))
             else:
                 n_unch += 1
+
+    summon_lines: List[str] = []
+    if include_entities:
+        def _ent_sig_and_cmd(ent: Dict[str, Any]) -> Tuple[Tuple[str, Tuple[float, float, float], str], str]:
+            ent_comp = _serialize_entity_nbt(ent, offset=(0.0, 0.0, 0.0))
+            id_tag = ent_comp.get("id")
+            mc_ent_id = str(id_tag.value if isinstance(id_tag, NbtTag) else id_tag or "minecraft:armor_stand")
+            pos_raw = ent.get("pos") or [0.5, 0.0, 0.5]
+            px, py, pz = float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2])
+            ent_body = {k: v for k, v in ent_comp.items() if k not in ("id", "Id", "Pos")}
+            snbt_str = _nbt_to_snbt(ent_body) if ent_body else ""
+            sig = (mc_ent_id, (round(px, 4), round(py, 4), round(pz, 4)), snbt_str)
+            snbt_part = f" {snbt_str}" if snbt_str else ""
+            cmd = f"summon {mc_ent_id} ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g}{snbt_part}"
+            return sig, cmd
+
+        a_ent_counts: Dict[Tuple[str, Tuple[float, float, float], str], int] = {}
+        for ea in ca.get("entities") or []:
+            if isinstance(ea, dict):
+                sig_a, _ = _ent_sig_and_cmd(ea)
+                a_ent_counts[sig_a] = a_ent_counts.get(sig_a, 0) + 1
+        for eb in cb.get("entities") or []:
+            if isinstance(eb, dict):
+                sig_b, cmd_b = _ent_sig_and_cmd(eb)
+                if a_ent_counts.get(sig_b, 0) > 0:
+                    a_ent_counts[sig_b] -= 1
+                else:
+                    summon_lines.append(cmd_b)
 
     name_a = str(ca.get("name") or "circuit_a")
     name_b = str(cb.get("name") or "circuit_b")
@@ -3526,5 +3843,316 @@ def diff_mcfunction_patch(
         lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
     for (rx, ry, rz), state, snbt in place_dep:
         lines.append(f"setblock ~{ox + rx} ~{oy + ry} ~{oz + rz} {state}{snbt}")
+    for (rx, ry, rz), snbt in merge_cmds:
+        lines.append(f"data merge block ~{ox + rx} ~{oy + ry} ~{oz + rz} {snbt}")
+    lines.extend(summon_lines)
 
     return "\n".join(lines) + "\n"
+
+
+def apply_mcfunction_patch(
+    circuit: Any,
+    patch_text: str,
+    origin: Tuple[int, int, int] = (0, 0, 0),
+) -> Dict[str, Any]:
+    """Apply `.mcfunction` patch commands (`setblock`, `fill`, `data merge block`, `summon`, `execute positioned`) onto a deep copy of `circuit`.
+
+    Closes the loop with `diff_mcfunction_patch`:
+    `apply_mcfunction_patch(A, diff_mcfunction_patch(A, B, origin=O), origin=O)` reproduces `B`!
+    """
+    from .schematics import (
+        _MCFUNC_MAX_FILL_VOLUME,
+        _extract_inventory_from_nbt,
+        _mcfunc_block_matches_filter,
+        _mcfunc_parse_block_spec,
+        _mcfunc_parse_coord,
+        _mcfunc_read_token,
+        _mcfunc_skip_ws,
+        _parse_entity_nbt,
+        from_minecraft_blockstate,
+        parse_snbt_prefix,
+    )
+
+    base = copy.deepcopy(_coerce_circuit_dict(circuit))
+    ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+
+    block_map: Dict[Pos, Dict[str, Any]] = {}
+    wl_set: Set[Pos] = {
+        (int(p[0]), int(p[1]), int(p[2]))
+        for p in (base.get("waterlogged") or [])
+        if p and len(p) >= 3
+    }
+    for b in base.get("blocks") or []:
+        bp = b.get("pos")
+        if bp and len(bp) >= 3:
+            pt = (int(bp[0]), int(bp[1]), int(bp[2]))
+            blk = dict(b)
+            if isinstance(blk.get("props"), dict):
+                blk["props"] = dict(blk["props"])
+            blk["pos"] = [pt[0], pt[1], pt[2]]
+            block_map[pt] = blk
+            if blk.get("waterlogged") is True or (
+                isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
+            ):
+                wl_set.add(pt)
+
+    inv_map: Dict[Pos, Dict[str, Any]] = {}
+    for iv in base.get("inventories") or []:
+        ip = iv.get("pos")
+        if ip and len(ip) >= 3:
+            pt = (int(ip[0]), int(ip[1]), int(ip[2]))
+            inv_map[pt] = {**copy.deepcopy(iv), "pos": [pt[0], pt[1], pt[2]]}
+
+    entities: List[Dict[str, Any]] = [
+        copy.deepcopy(e) for e in (base.get("entities") or []) if isinstance(e, dict)
+    ]
+
+    def _place(pos: Pos, tpl: Optional[Dict[str, Any]], snbt_dict: Optional[Dict[str, Any]]) -> None:
+        if tpl is None:
+            block_map.pop(pos, None)
+            inv_map.pop(pos, None)
+            wl_set.discard(pos)
+            return
+        blk = dict(tpl)
+        if isinstance(blk.get("props"), dict):
+            blk["props"] = dict(blk["props"])
+        blk["pos"] = [pos[0], pos[1], pos[2]]
+        block_map[pos] = blk
+        if blk.get("waterlogged") is True:
+            wl_set.add(pos)
+        else:
+            wl_set.discard(pos)
+        inv_map.pop(pos, None)
+        if isinstance(snbt_dict, dict):
+            inv = _extract_inventory_from_nbt(snbt_dict, blk)
+            if inv is not None:
+                inv_map[pos] = {"pos": [pos[0], pos[1], pos[2]], **inv}
+
+    for raw_line in str(patch_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("/"):
+            line = line[1:].lstrip()
+            if not line:
+                continue
+
+        verb, idx = _mcfunc_read_token(line, 0)
+        verb_low = verb.lower()
+        exec_ox = exec_oy = exec_oz = 0.0
+        if verb_low == "execute":
+            found_run = False
+            while idx < len(line):
+                sub, idx = _mcfunc_read_token(line, idx)
+                sub_low = sub.lower()
+                if not sub_low:
+                    break
+                if sub_low == "run":
+                    verb, idx = _mcfunc_read_token(line, idx)
+                    verb_low = verb.lower()
+                    found_run = True
+                    break
+                if sub_low == "positioned":
+                    ptx, idx = _mcfunc_read_token(line, idx)
+                    pty, idx = _mcfunc_read_token(line, idx)
+                    ptz, idx = _mcfunc_read_token(line, idx)
+                    if not (ptx and pty and ptz):
+                        break
+                    px_v, px_rel = _mcfunc_parse_coord(ptx, as_float=True)
+                    py_v, py_rel = _mcfunc_parse_coord(pty, as_float=True)
+                    pz_v, pz_rel = _mcfunc_parse_coord(ptz, as_float=True)
+                    exec_ox = (exec_ox + float(px_v)) if px_rel else float(px_v)
+                    exec_oy = (exec_oy + float(py_v)) if py_rel else float(py_v)
+                    exec_oz = (exec_oz + float(pz_v)) if pz_rel else float(pz_v)
+                elif sub_low == "align":
+                    axes_tok, idx = _mcfunc_read_token(line, idx)
+                    if "x" in axes_tok:
+                        exec_ox = float(math.floor(exec_ox))
+                    if "y" in axes_tok:
+                        exec_oy = float(math.floor(exec_oy))
+                    if "z" in axes_tok:
+                        exec_oz = float(math.floor(exec_oz))
+                else:
+                    break
+            if not found_run:
+                continue
+
+        if verb_low == "setblock":
+            tx, idx = _mcfunc_read_token(line, idx)
+            ty, idx = _mcfunc_read_token(line, idx)
+            tz, idx = _mcfunc_read_token(line, idx)
+            xv, x_rel = _mcfunc_parse_coord(tx, as_float=True)
+            yv, y_rel = _mcfunc_parse_coord(ty, as_float=True)
+            zv, z_rel = _mcfunc_parse_coord(tz, as_float=True)
+            x = int(math.floor((exec_ox + float(xv)) if x_rel else float(xv))) - ox
+            y = int(math.floor((exec_oy + float(yv)) if y_rel else float(yv))) - oy
+            z = int(math.floor((exec_oz + float(zv)) if z_rel else float(zv))) - oz
+            block_id, bprops, snbt_dict, idx = _mcfunc_parse_block_spec(line, idx)
+            mode_tok, idx = _mcfunc_read_token(line, idx)
+            mode = mode_tok.lower() if mode_tok else "replace"
+            pos = (x, y, z)
+            if mode == "keep" and pos in block_map:
+                continue
+            tpl = from_minecraft_blockstate(block_id, bprops)
+            _place(pos, tpl, snbt_dict)
+
+        elif verb_low == "fill":
+            tx1, idx = _mcfunc_read_token(line, idx)
+            ty1, idx = _mcfunc_read_token(line, idx)
+            tz1, idx = _mcfunc_read_token(line, idx)
+            tx2, idx = _mcfunc_read_token(line, idx)
+            ty2, idx = _mcfunc_read_token(line, idx)
+            tz2, idx = _mcfunc_read_token(line, idx)
+            axv, ax_rel = _mcfunc_parse_coord(tx1, as_float=True)
+            ayv, ay_rel = _mcfunc_parse_coord(ty1, as_float=True)
+            azv, az_rel = _mcfunc_parse_coord(tz1, as_float=True)
+            bxv, bx_rel = _mcfunc_parse_coord(tx2, as_float=True)
+            byv, by_rel = _mcfunc_parse_coord(ty2, as_float=True)
+            bzv, bz_rel = _mcfunc_parse_coord(tz2, as_float=True)
+            ax = int(math.floor((exec_ox + float(axv)) if ax_rel else float(axv))) - ox
+            ay = int(math.floor((exec_oy + float(ayv)) if ay_rel else float(ayv))) - oy
+            az = int(math.floor((exec_oz + float(azv)) if az_rel else float(azv))) - oz
+            bx = int(math.floor((exec_ox + float(bxv)) if bx_rel else float(bxv))) - ox
+            by = int(math.floor((exec_oy + float(byv)) if by_rel else float(byv))) - oy
+            bz = int(math.floor((exec_oz + float(bzv)) if bz_rel else float(bzv))) - oz
+            x0, x1 = min(ax, bx), max(ax, bx)
+            y0, y1 = min(ay, by), max(ay, by)
+            z0, z1 = min(az, bz), max(az, bz)
+            vol = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+            if vol > _MCFUNC_MAX_FILL_VOLUME:
+                raise ValueError(
+                    f"fill volume {vol} exceeds safety limit of {_MCFUNC_MAX_FILL_VOLUME} blocks: {line!r}"
+                )
+            block_id, bprops, snbt_dict, idx = _mcfunc_parse_block_spec(line, idx)
+            mode_tok, idx = _mcfunc_read_token(line, idx)
+            mode = mode_tok.lower() if mode_tok else "replace"
+            filter_id: Optional[str] = None
+            filter_props: Dict[str, str] = {}
+            if mode == "replace":
+                idx_after = _mcfunc_skip_ws(line, idx)
+                if idx_after < len(line):
+                    filter_id, filter_props, _, idx = _mcfunc_parse_block_spec(line, idx_after)
+            tpl = from_minecraft_blockstate(block_id, bprops)
+            if tpl is None and mode in ("replace", "destroy") and filter_id is None:
+                to_del = [
+                    p
+                    for p in block_map.keys()
+                    if (x0 <= p[0] <= x1) and (y0 <= p[1] <= y1) and (z0 <= p[2] <= z1)
+                ]
+                for p in to_del:
+                    _place(p, None, None)
+                continue
+            for fy in range(y0, y1 + 1):
+                for fz in range(z0, z1 + 1):
+                    for fx in range(x0, x1 + 1):
+                        pos = (fx, fy, fz)
+                        if mode == "keep":
+                            if pos in block_map:
+                                continue
+                            _place(pos, tpl, snbt_dict)
+                        elif mode == "outline":
+                            if (fx in (x0, x1)) or (fy in (y0, y1)) or (fz in (z0, z1)):
+                                _place(pos, tpl, snbt_dict)
+                        elif mode == "hollow":
+                            if (fx in (x0, x1)) or (fy in (y0, y1)) or (fz in (z0, z1)):
+                                _place(pos, tpl, snbt_dict)
+                            else:
+                                _place(pos, None, None)
+                        elif mode == "replace" and filter_id is not None:
+                            if _mcfunc_block_matches_filter(block_map.get(pos), filter_id, filter_props):
+                                _place(pos, tpl, snbt_dict)
+                        else:
+                            _place(pos, tpl, snbt_dict)
+
+        elif verb_low == "data":
+            sub1, idx = _mcfunc_read_token(line, idx)
+            sub2, idx = _mcfunc_read_token(line, idx)
+            if sub1.lower() == "merge" and sub2.lower() == "block":
+                tx, idx = _mcfunc_read_token(line, idx)
+                ty, idx = _mcfunc_read_token(line, idx)
+                tz, idx = _mcfunc_read_token(line, idx)
+                xv, x_rel = _mcfunc_parse_coord(tx, as_float=True)
+                yv, y_rel = _mcfunc_parse_coord(ty, as_float=True)
+                zv, z_rel = _mcfunc_parse_coord(tz, as_float=True)
+                x = int(math.floor((exec_ox + float(xv)) if x_rel else float(xv))) - ox
+                y = int(math.floor((exec_oy + float(yv)) if y_rel else float(yv))) - oy
+                z = int(math.floor((exec_oz + float(zv)) if z_rel else float(zv))) - oz
+                idx = _mcfunc_skip_ws(line, idx)
+                if idx < len(line) and line[idx] == "{":
+                    parsed_nbt, idx = parse_snbt_prefix(line, idx)
+                    if isinstance(parsed_nbt, dict):
+                        pos = (x, y, z)
+                        blk = block_map.get(pos)
+                        if blk is not None:
+                            inv = _extract_inventory_from_nbt(parsed_nbt, blk)
+                            if inv is not None:
+                                inv_map[pos] = {"pos": [pos[0], pos[1], pos[2]], **inv}
+                            elif "Items" in parsed_nbt and isinstance(parsed_nbt["Items"], list) and not parsed_nbt["Items"]:
+                                inv_map.pop(pos, None)
+                                if isinstance(blk.get("items"), int):
+                                    blk["items"] = 0
+
+        elif verb_low == "summon":
+            ent_id, idx = _mcfunc_read_token(line, idx)
+            if not ent_id:
+                continue
+            idx = _mcfunc_skip_ws(line, idx)
+            ex, ey, ez = exec_ox - float(ox), exec_oy - float(oy), exec_oz - float(oz)
+            ent_snbt: Dict[str, Any] = {}
+            if idx < len(line):
+                if line[idx] == "{":
+                    parsed_e, idx = parse_snbt_prefix(line, idx)
+                    if isinstance(parsed_e, dict):
+                        ent_snbt = parsed_e
+                else:
+                    tx, idx = _mcfunc_read_token(line, idx)
+                    ty, idx = _mcfunc_read_token(line, idx)
+                    tz, idx = _mcfunc_read_token(line, idx)
+                    ex_v, ex_rel = _mcfunc_parse_coord(tx, as_float=True)
+                    ey_v, ey_rel = _mcfunc_parse_coord(ty, as_float=True)
+                    ez_v, ez_rel = _mcfunc_parse_coord(tz, as_float=True)
+                    ex = ((exec_ox + float(ex_v)) if ex_rel else float(ex_v)) - float(ox)
+                    ey = ((exec_oy + float(ey_v)) if ey_rel else float(ey_v)) - float(oy)
+                    ez = ((exec_oz + float(ez_v)) if ez_rel else float(ez_v)) - float(oz)
+                    idx = _mcfunc_skip_ws(line, idx)
+                    if idx < len(line) and line[idx] == "{":
+                        parsed_e, idx = parse_snbt_prefix(line, idx)
+                        if isinstance(parsed_e, dict):
+                            ent_snbt = parsed_e
+            ent_nbt = dict(ent_snbt)
+            ent_nbt["id"] = ent_id
+            ent_nbt["Pos"] = [ex, ey, ez]
+            parsed_ent = _parse_entity_nbt(ent_nbt)
+            if parsed_ent is not None:
+                entities.append(parsed_ent)
+
+    base["blocks"] = [
+        blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))
+    ]
+    if inv_map:
+        base["inventories"] = [
+            inv for _, inv in sorted(inv_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))
+        ]
+    else:
+        base.pop("inventories", None)
+    if wl_set:
+        base["waterlogged"] = sorted([x, y, z] for (x, y, z) in wl_set)
+    else:
+        base.pop("waterlogged", None)
+    if entities:
+        base["entities"] = entities
+    else:
+        base.pop("entities", None)
+    for pk in ("inputs", "outputs"):
+        if isinstance(base.get(pk), list):
+            base[pk] = [
+                pt
+                for pt in base[pk]
+                if not (
+                    isinstance(pt, dict)
+                    and isinstance(pt.get("pos"), (list, tuple))
+                    and len(pt["pos"]) >= 3
+                    and (int(pt["pos"][0]), int(pt["pos"][1]), int(pt["pos"][2])) not in block_map
+                )
+            ]
+    return base

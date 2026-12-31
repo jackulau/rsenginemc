@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 88, "Expected 88 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 91, "Expected 91 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -2221,7 +2221,7 @@ mod tests {
         msim.step_ticks(2);
         assert!(msim.entity_meta.get(&1).and_then(|m| m.passenger).is_none(), "Powered Activator Rail must eject Minecart passenger!");
         let slime_kids = msim.entities.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, .. })).count();
-        assert_eq!(slime_kids, 2, "Dying size-4 Slime must split into 2 children!");
+        assert!((2..=4).contains(&slime_kids), "Dying size-4 Slime must split into 2..=4 children! got {}", slime_kids);
         // Rapid back-to-back vibrations inside 90-GT shriek cooldown count as 1 shriek; 4 spaced shrieks summon Warden!
         msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
         msim.emit_vibration(Pos::new(4, 1, 0), VIB_NOTE_BLOCK);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 88, "Expected 88 built-in templates");
+        assert_eq!(all_templates.len(), 91, "Expected 91 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -4747,15 +4747,22 @@ mod tests {
                 "Overworld Lava-above-Water must form Stone on 30-GT lava flow tick!"
             );
 
-            let mut bas = Circuit::new("basalt_overhead_blue_ice");
+            let mut bas = Circuit::new("basalt_horizontal_vs_overhead_blue_ice");
             bas.set(Pos::new(0, 0, 0), Block::custom("soul_soil", BTreeMap::new()));
             bas.set(Pos::new(0, 1, 0), Block::Fluid { kind: FluidKind::Lava, level: 2 });
             bas.set(Pos::new(0, 2, 0), Block::Solid { material: Material::BlueIce });
+            bas.set(Pos::new(3, 0, 0), Block::custom("soul_soil", BTreeMap::new()));
+            bas.set(Pos::new(3, 1, 0), Block::Fluid { kind: FluidKind::Lava, level: 2 });
+            bas.set(Pos::new(4, 1, 0), Block::Solid { material: Material::BlueIce });
             let mut bsim = Simulator::from_circuit_version(&bas, MinecraftVersion::Java1_21_4);
             bsim.step_ticks(2);
             assert!(
-                matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Custom { id, .. }) if id == "basalt"),
-                "Lava over Soul Soil with Blue Ice overhead (Dir::Up) must form Basalt!"
+                !matches!(bsim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Custom { id, .. }) if id == "basalt"),
+                "Vanilla Mojang: Blue Ice overhead (Dir::Up) must NOT form Basalt!"
+            );
+            assert!(
+                matches!(bsim.blocks.get(&Pos::new(3, 1, 0)), Some(Block::Custom { id, .. }) if id == "basalt"),
+                "Vanilla Mojang: Lava over Soul Soil with horizontal Blue Ice must form Basalt!"
             );
 
             let mut cp2 = Circuit::new("concrete_powder_waterlogged_below");
@@ -6036,9 +6043,9 @@ mod tests {
         use crate::versions::MinecraftVersion;
         use std::collections::BTreeMap;
 
-        // 0. Total template count == 88!
+        // 0. Total template count == 91!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 88, "Expected 88 templates in Wave 14, got {}", tpls.len());
+        assert_eq!(tpls.len(), 91, "Expected 91 templates in Wave 15, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6233,6 +6240,285 @@ mod tests {
             assert_eq!(sm.creaking_heart_pos, Some(Pos::new(11, 7, 1)));
             assert_eq!(sm.allay_note_pos, Some(Pos::new(14, 10, 4)));
             assert_eq!(sm.wind_launch_y, Some(15.0));
+            sim.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave15_fire_portal_anvil_slime_turtle_helmet_scaffolding_enchant_guardian_crystal() {
+        use crate::library::{get_template, list_templates};
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
+
+        // 0. Total template count == 91!
+        assert_eq!(list_templates().len(), 91, "Expected 91 templates in Wave 15");
+
+        // 1. Template #89 (`nether_portal_fire_anvil_lab`):
+        //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
+        //    Fire->TNT + Custom Anvil Helmet Absorption / Chipping / Torch Drop + Stalagmite Impale +
+        //    Noon Helmet vs Bare Sun Burn + 900-GT Zombie->Drowned + FallingBlock Scaffolding Collapse!
+        {
+            let lab = get_template("nether_portal_fire_anvil_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            // Portal ignition via Fire Charge Dispenser
+            sim.set_input("IGNITE_PORTAL", 1).unwrap();
+            sim.step_ticks(10);
+            let portal_cnt = sim.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "nether_portal")).count();
+            assert_eq!(portal_cnt, 6, "4x5 Nether Portal must ignite all 6 interior tiles! got {}", portal_cnt);
+            assert_eq!(sim.read_output("PORTAL_STATE"), Some(1), "Observer must detect portal ignition -> PORTAL_STATE=1!");
+
+            // Flooding 1 tile cascades and collapses all 6 portal tiles!
+            sim.set_input("EXTINGUISH_PORTAL", 1).unwrap();
+            sim.step_ticks(6);
+            let portal_after = sim.blocks.values().filter(|b| matches!(b, Block::Custom { id, .. } if id == "nether_portal")).count();
+            assert_eq!(portal_after, 0, "Flooding 1 portal tile must cascade-collapse all 6 tiles! remaining={}", portal_after);
+
+            // Soul Fire on Soul Sand + Piglin flee + Piglin immunity
+            let (rk_soul, _) = sim.ignite_block(Pos::new(1, 2, 5), false).unwrap();
+            assert_eq!(rk_soul, "soul_fire", "Igniting atop soul_sand must create soul_fire!");
+            let pig_a = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Piglin, .. }) && !sim.entity_meta.get(&e.id).map(|m| m.is_immune_to_zombification).unwrap_or(false)).unwrap().id;
+            let pig_b = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Piglin, .. }) && sim.entity_meta.get(&e.id).map(|m| m.is_immune_to_zombification).unwrap_or(false)).unwrap().id;
+            let pig_a_x0 = sim.entities.iter().find(|e| e.id == pig_a).unwrap().pos[0];
+
+            // Fire -> TNT ignition
+            let (rk_fire, _) = sim.ignite_block(Pos::new(12, 2, 5), false).unwrap();
+            assert_eq!(rk_fire, "fire");
+
+            // Drop Custom Anvil onto helmeted Zombie (7.5, 1.05, 2.5) + Drop Damaged Anvil onto Torch (9,1,2) + Collapse Scaffolding!
+            let helm_z = sim.entities.iter().find(|e| {
+                matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })
+                    && sim.entity_meta.get(&e.id).and_then(|m| m.helmet.as_deref()) == Some("iron_helmet")
+            }).unwrap().id;
+            let sun_ok_z = sim.entities.iter().find(|e| {
+                matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })
+                    && e.pos[0] > 7.0 && e.pos[0] < 8.0 && e.pos[2] > 5.0
+            }).unwrap().id;
+            let bare_z = sim.entities.iter().find(|e| {
+                matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })
+                    && e.pos[0] > 8.0 && e.pos[0] < 9.0 && e.pos[2] > 5.0
+            }).unwrap().id;
+            let drown_z = sim.entities.iter().find(|e| {
+                matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })
+                    && e.pos[0] > 10.0 && e.pos[2] > 5.0
+            }).unwrap().id;
+            let impale_z = sim.entities.iter().find(|e| {
+                matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })
+                    && e.pos[0] > 9.0 && e.pos[0] < 10.0 && e.pos[2] > 4.0 && e.pos[2] < 5.0
+            }).unwrap().id;
+
+            sim.set_input("DROP_ANVIL", 0).unwrap();
+            sim.set_input("DROP_DAMAGED", 0).unwrap();
+            sim.set_input("COLLAPSE_SCAF", 1).unwrap();
+            sim.step_ticks(30);
+
+            // Helmeted Zombie took reduced crush dmg (<= 14.0 HP) & iron_helmet lost durability (< 165)!
+            let hz_hp = sim.entities.iter().find(|e| e.id == helm_z).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 99.0 }).unwrap();
+            assert!(hz_hp < 20.0 && hz_hp >= 12.0, "Helmeted Zombie must take 0.75x anvil crush damage! hp={}", hz_hp);
+            let hz_dur = sim.entity_meta.get(&helm_z).map(|m| m.helmet_durability).unwrap_or(165);
+            assert!(hz_dur < 165, "Iron helmet must lose durability absorbing falling anvil! dur={}", hz_dur);
+
+            // Damaged Anvil dropped on Torch -> Item("damaged_anvil")
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "damaged_anvil")),
+                "Falling damaged_anvil landing on torch must drop damaged_anvil item!"
+            );
+
+            // Stalagmite Zombie took doubled impale fall damage (>= 4.0 HP -> <= 16.0 HP)
+            let iz_hp = sim.entities.iter().find(|e| e.id == impale_z).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 99.0 }).unwrap();
+            assert!(iz_hp <= 16.0, "Stalagmite impale must deal doubled fall damage! hp={}", iz_hp);
+
+            // Noon sunlight: carved_pumpkin Zombie has on_fire == 0; bare Zombie has on_fire > 0!
+            let ok_fire = sim.entities.iter().find(|e| e.id == sun_ok_z).map(|e| match e.kind { EntityKind::Mob { on_fire, .. } => on_fire, _ => 999 }).unwrap();
+            let bare_fire = sim.entities.iter().find(|e| e.id == bare_z).map(|e| match e.kind { EntityKind::Mob { on_fire, .. } => on_fire, _ => 0 }).unwrap();
+            assert_eq!(ok_fire, 0, "Carved pumpkin helmet must prevent undead noon sun burn!");
+            assert!(bare_fire > 0, "Bare Zombie in clear noon sky must catch fire!");
+
+            // Scaffolding collapse landed on wooden plate -> SCAF_LANDED == 1 and dropped scaffolding item!
+            assert_eq!(sim.read_output("SCAF_LANDED"), Some(1), "FallingBlock(Scaffolding) must trip wooden pressure plate -> SCAF_LANDED=1!");
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "scaffolding")),
+                "Piston-broken & plate-shattered scaffolding must drop scaffolding items!"
+            );
+
+            // Piglin A fled East away from soul_fire!
+            let pig_a_x1 = sim.entities.iter().find(|e| e.id == pig_a).unwrap().pos[0];
+            assert!(pig_a_x1 > pig_a_x0 + 0.2, "Piglin must flee soul_fire! x0={} x1={}", pig_a_x0, pig_a_x1);
+
+            // Step to 310 GT total: Piglin A zombifies, Piglin B stays Piglin, Fire spreads/ignites TNT!
+            sim.step_ticks(280);
+            assert!(
+                sim.entities.iter().any(|e| e.id == pig_a && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombifiedPiglin, .. })),
+                "Non-immune Overworld Piglin must zombify after 300 GT!"
+            );
+            assert!(
+                sim.entities.iter().any(|e| e.id == pig_b && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Piglin, .. })),
+                "Immune Piglin must NOT zombify!"
+            );
+            assert!(
+                !matches!(sim.blocks.get(&Pos::new(14, 1, 5)), Some(Block::Tnt)),
+                "Fire spread must burn & prime adjacent TNT!"
+            );
+
+            // Step to 615 GT: underwater Zombie is STILL Zombie (drown_converting=true); at 920 GT it is Drowned!
+            sim.step_ticks(305);
+            let dz_mid = sim.entities.iter().find(|e| e.id == drown_z).unwrap();
+            assert!(matches!(dz_mid.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. }), "At 615 GT Zombie must still be shaking (converting), not Drowned yet!");
+            assert!(sim.entity_meta.get(&drown_z).map(|m| m.drown_converting).unwrap_or(false), "At 615 GT drown_converting must be true!");
+            sim.step_ticks(310);
+            let dz_end = sim.entities.iter().find(|e| e.id == drown_z).unwrap();
+            assert!(matches!(dz_end.kind, EntityKind::Mob { mob_type: MobKind::Drowned, .. }), "By 925 GT submerged Zombie must convert to Drowned!");
+
+            // End-dimension Piglin zombification + Beta 1.7 version gates (no soul_fire, no 6x6 portal) + High-drop Anvil chipping/shatter!
+            let mut end_c = Circuit::new("end_piglin");
+            end_c.set_environment(WorldEnvironment { dimension: Dimension::End, ..WorldEnvironment::default() });
+            end_c.set(Pos::new(0, 0, 0), Block::solid());
+            end_c.add_entity([0.5, 1.05, 0.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Piglin, health: 16.0, max_health: 16.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut end_sim = Simulator::from_circuit_version(&end_c, MinecraftVersion::Java1_21_4);
+            end_sim.step_ticks(305);
+            assert!(matches!(end_sim.entities[0].kind, EntityKind::Mob { mob_type: MobKind::ZombifiedPiglin, .. }), "Piglin must zombify in The End after 300 GT!");
+
+            let mut beta_c = Circuit::new("beta_gate");
+            beta_c.set(Pos::new(0, 0, 0), Block::Solid { material: Material::SoulSand });
+            let mut beta_sim = Simulator::from_circuit_version(&beta_c, MinecraftVersion::JavaBeta1_7);
+            let (bk, _) = beta_sim.ignite_block(Pos::new(0, 1, 0), false).unwrap();
+            assert_eq!(bk, "fire", "Beta 1.7 must place regular fire, not soul_fire!");
+
+            // 20-block Anvil shatter test (`damaged_anvil` falling 20 blocks shatters to Air with 0 drops!)
+            let mut shat_c = Circuit::new("anvil_shatter");
+            shat_c.set(Pos::new(0, 0, 0), Block::solid());
+            shat_c.set(Pos::new(0, 22, 0), Block::Falling { kind: GravityKind::DamagedAnvil });
+            let mut shat_sim = Simulator::from_circuit_version(&shat_c, MinecraftVersion::Java1_21_4);
+            shat_sim.step_ticks(45);
+            assert!(shat_sim.blocks.get(&Pos::new(0, 1, 0)).is_none(), "20-block DamagedAnvil drop must shatter to Air (prob >= 100%)!");
+            assert!(shat_sim.entities.iter().all(|e| !matches!(e.kind, EntityKind::Item { .. })), "Shattered DamagedAnvil must drop 0 items!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #90 (`enchanting_turtle_enderman_lab`):
+        //    15-Bookshelf Level-30 Enchanting Table + Piston Occlusion (15->13, 30->27) +
+        //    Dawn Turtle Egg Hatching + Baby Turtle Scute + Zombie Egg Stomper + Enderman +-32 Dodge + Splash Water Potion!
+        {
+            let lab = get_template("enchanting_turtle_enderman_lab").unwrap();
+            let env0 = lab.effective_environment();
+            let rep0 = analyze_world_logic(&lab, MinecraftVersion::Java1_21_4, &env0);
+            assert_eq!(rep0.enchanting_tables.len(), 1);
+            assert_eq!(rep0.enchanting_tables[0].valid_bookshelves, 15);
+            assert_eq!(rep0.enchanting_tables[0].max_level, 30);
+            assert_eq!(rep0.enchanting_tables[0].slot_max_levels, [10, 21, 30]);
+
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            sim.set_input("DIAL_LOWER", 1).unwrap();
+            sim.step_ticks(6);
+            let mut after_dial = lab.clone();
+            after_dial.blocks = sim.blocks.clone();
+            let env1 = after_dial.effective_environment();
+            let rep1 = analyze_world_logic(&after_dial, MinecraftVersion::Java1_21_4, &env1);
+            assert_eq!(rep1.enchanting_tables[0].valid_bookshelves, 13, "Piston stone in gap (3,1,4) must occlude 2 bookshelves (15->13)!");
+            assert_eq!(rep1.enchanting_tables[0].max_level, 27, "13 bookshelves must yield max_level == 27!");
+
+            // Arrow dodge + Dawn Turtle Hatching + Zombie Egg Stomping + Splash Water Potion!
+            sim.set_input("FIRE_ARROW", 1).unwrap();
+            let pot_id = sim.spawn_splash_potion([12.5, 2.2, 6.5], [0.5, 0.0, 0.0], "water");
+            assert!(pot_id > 0);
+            sim.step_ticks(60);
+
+            assert_eq!(sim.read_output("EGG_HATCHED"), Some(1), "Dawn Turtle Egg must hatch & trigger EGG_HATCHED=1!");
+            let turtle_cnt = sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Turtle, baby: true, .. })).count();
+            assert!(turtle_cnt >= 2, "2-egg clutch must hatch >= 2 baby Turtles! got {}", turtle_cnt);
+            assert_eq!(sim.read_output("EGG_STOMPED"), Some(1), "Zombie must stomp turtle_egg & trigger EGG_STOMPED=1!");
+            assert_eq!(sim.read_output("ENDERMAN_TP"), Some(1), "Enderman arrow dodge must emit VIB_TELEPORT -> ENDERMAN_TP=1!");
+            let em = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Enderman, .. })).unwrap();
+            if let EntityKind::Mob { health, .. } = em.kind {
+                assert_eq!(health, 40.0, "Enderman must dodge arrow with 0 damage!");
+            }
+            assert!(sim.blocks.get(&Pos::new(13, 2, 6)).is_none(), "Thrown Splash Water Bottle must extinguish soul_fire at (13,2,6)!");
+            let blaze_hp = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Blaze, .. })).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 20.0 }).unwrap();
+            assert!(blaze_hp <= 19.0, "Thrown Splash Water Bottle must damage nearby Blaze! hp={}", blaze_hp);
+
+            // Baby Turtle maturation drops turtle_scute!
+            let mut turt_c = Circuit::new("baby_turtle_scute");
+            turt_c.set_environment(WorldEnvironment { random_tick_speed: 4096, ..WorldEnvironment::default() });
+            turt_c.set(Pos::new(0, 0, 0), Block::solid());
+            let tid = turt_c.add_entity([0.5, 1.05, 0.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+                mob_type: MobKind::Turtle, health: 30.0, max_health: 30.0, sheared: false, baby: true, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+            });
+            let mut tm = EntityMeta::default();
+            tm.baby_grow_ticks = 23_900;
+            turt_c.set_entity_meta(tid, tm);
+            let mut tsim = Simulator::from_circuit_version(&turt_c, MinecraftVersion::Java1_21_4);
+            tsim.step_ticks(2);
+            assert!(tsim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "turtle_scute")), "Maturing baby Turtle must drop turtle_scute!");
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #91 (`slime_fox_guardian_crystal_lab`):
+        //    Fox Berry Harvester + Wolf Skeleton-Flee + Iron Golem Repair & 1.0 KB-Res +
+        //    Guardian 80-GT Laser + Elder Guardian Mining Fatigue III & Wet Sponge +
+        //    Slime/MagmaCube Split & Loot Inversion Fix + End Crystal Beam & 10-HP Shatter Feedback + Horizontal-Only Basalt!
+        {
+            let lab = get_template("slime_fox_guardian_crystal_lab").unwrap();
+            let mut sim = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+
+            // Iron Golem repair: 40 ("medium") -> 65 ("low") -> 90 ("none") -> 100 ("none") -> Err
+            let ig_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. })).unwrap().id;
+            assert_eq!(sim.repair_iron_golem(ig_id).unwrap(), (65.0, "low"));
+            assert_eq!(sim.repair_iron_golem(ig_id).unwrap(), (90.0, "none"));
+            assert_eq!(sim.repair_iron_golem(ig_id).unwrap(), (100.0, "none"));
+            assert!(sim.repair_iron_golem(ig_id).is_err(), "Full-HP Iron Golem must reject repair!");
+
+            // Slime/MagmaCube universal split + MagmaCube loot inversion fix!
+            let sl_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, .. })).unwrap().id;
+            let mc_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::MagmaCube, .. })).unwrap().id;
+            let (_, sl_died) = sim.damage_mob(sl_id, 20.0);
+            assert!(sl_died);
+            let sl_kids = sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Slime, max_health, .. } if (max_health - 4.0).abs() < 0.01)).count();
+            assert!((2..=4).contains(&sl_kids), "Large Slime must split into 2..=4 Medium Slimes! got {}", sl_kids);
+            assert!(!sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "slime_ball")), "Large Slime must NOT drop slime_ball!");
+
+            let (_, mc_died) = sim.damage_mob(mc_id, 20.0);
+            assert!(mc_died);
+            let mc_kids = sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::MagmaCube, max_health, .. } if (max_health - 4.0).abs() < 0.01)).count();
+            assert!((2..=4).contains(&mc_kids), "Large MagmaCube must split into 2..=4 Medium MagmaCubes! got {}", mc_kids);
+            assert!(sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "magma_cream")), "Large MagmaCube MUST drop magma_cream!");
+
+            // Step 90 GT: Fox harvests berries, Skeleton flees Wolf, Guardian laser kills Chicken, Elder Guardian grants Mining Fatigue III, Crystal heals Wither, Basalt horizontal-only!
+            sim.step_ticks(90);
+            assert!(sim.read_output("BERRY_HARVESTED").unwrap_or(0) > 0, "Fox must harvest sweet_berry_bush into barrel!");
+            let fox_hp = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Fox, .. })).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert_eq!(fox_hp, 10.0, "Fox must be 100% immune to sweet_berry_bush damage!");
+            assert_eq!(sim.read_output("SKELE_FLED"), Some(1), "Skeleton must flee Wolf onto pressure plate!");
+            assert!(!sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Chicken, .. })), "Guardian 80-GT laser must kill Chicken!");
+            assert!(
+                sim.active_effects.iter().any(|ef| ef.kind == "mining_fatigue" && ef.amplifier == 2),
+                "Elder Guardian within 50 blocks must apply Mining Fatigue III (amplifier=2)!"
+            );
+            let wither_healed = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Wither, .. })).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap();
+            assert!(wither_healed > 240.0, "End Crystal 10-GT healing beam must heal damaged Wither! hp={}", wither_healed);
+
+            // Basalt horizontal vs overhead control!
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(12, 2, 5)), Some(Block::Custom { id, .. }) if id == "basalt"),
+                "Horizontal blue_ice over soul_soil must form basalt at (12,2,5)!"
+            );
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(13, 2, 6)), Some(Block::Fluid { kind: FluidKind::Lava, .. })),
+                "Overhead blue_ice above lava must NOT form basalt at (13,2,6)!"
+            );
+
+            // Shooting End Crystal deals 10.0 feedback damage to linked Wither!
+            sim.set_input("FIRE_CRYSTAL", 1).unwrap();
+            sim.step_ticks(12);
+            let wither_after = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Wither, .. })).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 300.0 }).unwrap();
+            assert!(wither_after <= wither_healed - 9.0, "Shattering linked End Crystal must deal 10.0 feedback damage to Wither! before={} after={}", wither_healed, wither_after);
+
+            // Killing Elder Guardian returns thorns_recoil > 0 and drops wet_sponge!
+            let eg_id = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ElderGuardian, .. })).unwrap().id;
+            let (_, eg_died, thorns) = sim.damage_mob_ex(eg_id, 100.0);
+            assert!(eg_died && thorns >= 2.0, "Elder Guardian melee must deal thorns recoil >= 2.0 and die on 100 dmg!");
+            assert!(sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "wet_sponge")), "Dead Elder Guardian must drop wet_sponge!");
             sim.assert_fast_grid_in_sync();
         }
     }

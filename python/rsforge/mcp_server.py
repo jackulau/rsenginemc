@@ -42,6 +42,7 @@ from .bench import run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
     CircuitBuilder,
+    apply_mcfunction_patch,
     auto_ports,
     circuit_bom,
     compose_circuits,
@@ -300,15 +301,15 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "vers = rs.versions.list()\n[v['version'] for v in vers]",
     },
     "circuit": {
-        "summary": "Direct 3D circuit manipulation & static audit: patch_blocks, 1-call static lint (DRC + ports + fluids + Java/Bedrock portability), exact 3D geometric transform (rotate/mirror/translate/crop), and compact stats.",
-        "example": "rs.circuit.lint(c, version='java_1_21_4')\nrs.circuit.transform(c, rotate_y=90, translate=(2, 0, 0), save_as='rot')",
+        "summary": "Direct 3D circuit manipulation, diff/patch & static audit: patch_blocks, diff_patch / apply_patch closed-loop .mcfunction patching, 1-call static lint (DRC + ports + fluids + Java/Bedrock portability), exact 3D geometric transform (rotate/mirror/translate/crop), BOM & diff_bom.",
+        "example": "rs.circuit.lint(c, version='java_1_21_4')\np = rs.circuit.diff_patch(a, b, data_merge=True)['patch']\nrs.circuit.apply_patch(a, p, save_as='patched')",
     },
     "sim": {
         "summary": "3D tick-exact Minecraft redstone + physics simulation, stateful sessions, circuit diffing, static DRC, SVG snapshots, and ASCII rendering.",
         "example": "out = rs.sim.run(c, ticks=40, inputs={'A': 1}, version='java_1_21_4')",
     },
     "viz": {
-        "summary": "Visual inspection for AI agents: 3D axis ASCII slices (`rs.viz.slice`), isometric SVGs, waveforms, and Code-Mode MCP image attachment (`rs.viz.attach_svg`).",
+        "summary": "Visual inspection for AI agents: 3D axis ASCII slices, isometric/6-view/power-heatmap/diff/wiring SVGs, bookmarked waveforms, offline HTML CAD reports (with A/B diff & entity roster), and Code-Mode MCP image attachment.",
         "example": "sl = rs.viz.slice(c, axis='y', gt=4, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
     "verify": {
@@ -328,7 +329,7 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "opt = rs.optimize.hill_climb(c, 'Y = A ^ B', objective='balanced', steps=400)",
     },
     "timeline": {
-        "summary": "Deterministic time-travel simulation, branching, delta stepping, and sub-tick causal dependency backtracing.",
+        "summary": "Deterministic time-travel simulation, branching, delta stepping, filtered P0..P5 sub-tick inspection, causal backtracing, and live world/mob interactions (ignite_block, repair_iron_golem, equip_mob, set_mob_immunity, throw_potion, vault, bell, curing).",
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20)",
     },
     "jit": {
@@ -340,7 +341,7 @@ NAMESPACE_DOCS: Dict[str, Dict[str, Any]] = {
         "example": "rs.bench.run(suite='native', quick=True)",
     },
     "io": {
-        "summary": "Load schematics (.litematic/.schem/.nbt/.json), export builds, and decompile 3D builds to code.",
+        "summary": "Inspect/load/export all 7 Minecraft schematic formats (.litematic, .schem v2/v3, legacy .schematic, Bedrock .mcstructure, .nbt, .mcfunction, .json), offline HTML reports, Studio permalinks (with seed & bookmarks), and decompile builds.",
         "example": "rs.io.export(c, 'litematic', 'out/farm.litematic')",
     },
     "mc": {
@@ -508,18 +509,35 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "circuit.diff_patch",
         "namespace": "circuit",
-        "summary": "Generate a minimal incremental `.mcfunction` diff patch emitting `setblock` ONLY for +added, -removed (`minecraft:air`), and ~modified blocks.",
-        "signature": "rs.circuit.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0)) -> dict",
+        "summary": "Generate a minimal incremental `.mcfunction` diff patch emitting `setblock`/`data merge block`/`summon` ONLY for +added, -removed (`minecraft:air`), and ~modified blocks/entities.",
+        "signature": "rs.circuit.diff_patch(circuit_a, circuit_b, output_path=None, include_nbt=True, origin=(0, 0, 0), data_merge=False, include_entities=False) -> dict",
         "params": {
             "circuit_a": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
             "circuit_b": "Target circuit dict, CircuitBuilder, or rs.store key.",
             "output_path": "Optional `.mcfunction` file path to save the patch.",
-            "include_nbt": "Include BlockEntity SNBT in added/modified `setblock` lines (default True).",
+            "include_nbt": "Include BlockEntity SNBT in added/modified commands (default True).",
             "origin": "Optional relative `(ox, oy, oz)` coordinate offset (default `(0, 0, 0)`).",
+            "data_merge": "Emit `data merge block` when ONLY container/BlockEntity NBT changed (default False).",
+            "include_entities": "Emit `summon` commands for newly added entities present in `circuit_b` (default False).",
         },
-        "returns": "Dict with patch (str), command_count, bytes, saved_to, include_nbt, origin.",
-        "tags": ["diff", "patch", "mcfunction", "incremental", "setblock", "delta"],
-        "example": "rs.circuit.diff_patch('before', 'after', output_path='out/delta.mcfunction')['command_count']",
+        "returns": "Dict with patch (str), command_count, bytes, saved_to, include_nbt, data_merge, include_entities, origin.",
+        "tags": ["diff", "patch", "mcfunction", "incremental", "setblock", "data_merge", "delta"],
+        "example": "rs.circuit.diff_patch('before', 'after', data_merge=True, include_entities=True, output_path='out/delta.mcfunction')['command_count']",
+    },
+    {
+        "name": "circuit.apply_patch",
+        "namespace": "circuit",
+        "summary": "Apply a `.mcfunction` patch (`setblock`, `fill`, `data merge block`, `summon`, `execute positioned`) onto a circuit copy (closed loop with `rs.circuit.diff_patch`).",
+        "signature": "rs.circuit.apply_patch(circuit, patch_text: str, origin=(0, 0, 0), save_as=None) -> dict",
+        "params": {
+            "circuit": "Baseline circuit dict, CircuitBuilder, or rs.store key.",
+            "patch_text": "`.mcfunction` patch text string.",
+            "origin": "Relative `(ox, oy, oz)` coordinate offset used when generating the patch (default `(0, 0, 0)`).",
+            "save_as": "Optional rs.store key to persist the patched circuit.",
+        },
+        "returns": "Dict with circuit, saved_to_store, block_count, entity_count, inventory_count, bounds.",
+        "tags": ["patch", "apply", "mcfunction", "closed_loop", "setblock", "data_merge", "summon"],
+        "example": "rs.circuit.apply_patch('before', patch_str, origin=(0, 0, 0), save_as='after_patched')",
     },
     {
         "name": "circuit.rotate",
@@ -879,8 +897,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "viz.html_report",
         "namespace": "viz",
-        "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG, 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Copy CSV, Timing Waveform SVG, and 12-Version Compatibility & DRC/Lint Matrix.",
-        "signature": "rs.viz.html_report(circuit, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, output_path=None) -> dict",
+        "summary": "Generate a standalone 100% offline flat-CAD HTML engineering report embedding Title Block, 6-View Blueprint SVG (+ optional Power Heatmap tab), 2D EDA Wiring Schematic SVG, Survival BOM + Y-Layer tabs + Entity Roster, Bookmarked Timing Waveform SVG, 12-Version Compatibility & DRC/Lint Matrix, and optional Section 07 A/B Diff.",
+        "signature": "rs.viz.html_report(circuit, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, output_path=None, circuit_b=None, power_heatmap=False, bookmarks=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
             "version": "Target Minecraft version profile (default 'java_1_21_4').",
@@ -891,10 +909,13 @@ API_CATALOG: List[Dict[str, Any]] = [
             "include_world_logic": "Include light/mob-spawning & Beacon/Conduit summary (default False).",
             "title": "Optional custom report title.",
             "output_path": "Optional destination .html file path.",
+            "circuit_b": "Optional target circuit for Section 07 A/B Schematic & BOM Diff + inline copyable `.mcfunction` patch.",
+            "power_heatmap": "Include offline 6-View Power Heatmap (SS 0..15) tab in Section 02 (default False).",
+            "bookmarks": "Optional list of `{'gt': int, 'label': str, 'color': str?}` markers rendered onto the timing waveform.",
         },
-        "returns": "Dict with circuit, version, title, html_bytes, saved_to, html (omitted only if include_html=False).",
-        "tags": ["html", "report", "datasheet", "cad", "offline", "print", "bom", "six_view", "wiring", "waveform", "matrix"],
-        "example": "rs.viz.html_report('xor', spec='Y = A ^ B', versions='all', output_path='out/xor_report.html')",
+        "returns": "Dict with circuit, version, title, html_bytes, saved_to, html.",
+        "tags": ["html", "report", "datasheet", "cad", "offline", "print", "bom", "six_view", "heatmap", "ab_diff", "bookmarks", "wiring", "waveform", "matrix"],
+        "example": "rs.viz.html_report('xor_a', circuit_b='xor_b', power_heatmap=True, bookmarks=[{'gt': 4, 'label': 'Edge'}], output_path='out/report.html')",
     },
     # verify
     {
@@ -1562,6 +1583,91 @@ API_CATALOG: List[Dict[str, Any]] = [
         "tags": ["mob", "damage", "combat", "creaking", "resin", "infested", "oozing", "timeline"],
         "example": "rs.timeline.damage_mob(tid, 1, amount=4.0)",
     },
+    {
+        "name": "timeline.subticks_filtered",
+        "namespace": "timeline",
+        "summary": "Fetch sub-tick P0..P5 events for `gt` filtered by phase numbers (`phases`) and/or voxel coordinate (`pos`).",
+        "signature": "rs.timeline.subticks_filtered(timeline_id: int, gt=None, phases=None, pos=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "gt": "Target game tick (defaults to current timeline tick).",
+            "phases": "Optional list of sub-tick phases (0..5) to keep.",
+            "pos": "Optional `[x, y, z]` voxel coordinate filter.",
+        },
+        "returns": "Dict with filtered events, total_events, filtered_count, filters.",
+        "tags": ["subtick", "phase", "filter", "debug", "timeline"],
+        "example": "rs.timeline.subticks_filtered(tid, gt=4, phases=[1, 3], pos=[2, 1, 0])",
+    },
+    {
+        "name": "timeline.ignite_block",
+        "namespace": "timeline",
+        "summary": "Ignite a block or Obsidian Nether Portal frame at `pos` using `flint_and_steel` or `fire_charge` on an open timeline.",
+        "signature": "rs.timeline.ignite_block(timeline_id: int, pos: list[int], item='flint_and_steel') -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Target `[x, y, z]` block coordinate.",
+            "item": "Ignition item (`'flint_and_steel'` or `'fire_charge'`).",
+        },
+        "returns": "Dict with ignition/portal outcome and updated TimelineState.",
+        "tags": ["fire", "ignite", "nether_portal", "flint_and_steel", "tnt", "timeline"],
+        "example": "rs.timeline.ignite_block(tid, [1, 1, 0], item='flint_and_steel')",
+    },
+    {
+        "name": "timeline.repair_iron_golem",
+        "namespace": "timeline",
+        "summary": "Repair a damaged Iron Golem (+25 HP per Iron Ingot) on an open timeline, updating its crackiness tier.",
+        "signature": "rs.timeline.repair_iron_golem(timeline_id: int, entity_id: int) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the Iron Golem.",
+        },
+        "returns": "Dict with updated health, crackiness tier, and TimelineState.",
+        "tags": ["iron_golem", "repair", "crackiness", "mob", "timeline"],
+        "example": "rs.timeline.repair_iron_golem(tid, 1)",
+    },
+    {
+        "name": "timeline.equip_mob",
+        "namespace": "timeline",
+        "summary": "Equip an armor/helmet item (e.g. `iron_helmet`, `carved_pumpkin`) onto a living mob on an open timeline.",
+        "signature": "rs.timeline.equip_mob(timeline_id: int, entity_id: int, item: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the target mob.",
+            "item": "Minecraft item ID (e.g. `'iron_helmet'`, `'golden_helmet'`, `'carved_pumpkin'`).",
+        },
+        "returns": "Dict with equipped helmet/durability and updated TimelineState.",
+        "tags": ["mob", "equip", "helmet", "armor", "sunlight", "timeline"],
+        "example": "rs.timeline.equip_mob(tid, 1, 'iron_helmet')",
+    },
+    {
+        "name": "timeline.set_mob_immunity",
+        "namespace": "timeline",
+        "summary": "Set `IsImmuneToZombification` on a Piglin, Piglin Brute, or Hoglin on an open timeline.",
+        "signature": "rs.timeline.set_mob_immunity(timeline_id: int, entity_id: int, immune_to_zombification=True) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the Piglin/Piglin Brute/Hoglin.",
+            "immune_to_zombification": "True to prevent Overworld zombification (default True).",
+        },
+        "returns": "Dict with updated immunity flag and TimelineState.",
+        "tags": ["piglin", "hoglin", "zombification", "immunity", "mob", "timeline"],
+        "example": "rs.timeline.set_mob_immunity(tid, 1, True)",
+    },
+    {
+        "name": "timeline.throw_potion",
+        "namespace": "timeline",
+        "summary": "Throw a Splash Potion projectile from `pos` with velocity `vel` on an open timeline (`water`, `weakness`, `fire_resistance`, `wind_charged`, `oozing`, `weaving`, `infested`, etc.).",
+        "signature": "rs.timeline.throw_potion(timeline_id: int, pos: list[float], vel: list[float], potion='water') -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Spawn `[x, y, z]` coordinates.",
+            "vel": "Initial `[vx, vy, vz]` velocity vector.",
+            "potion": "Potion type string (default `'water'`).",
+        },
+        "returns": "Dict with spawned potion entity id and updated TimelineState.",
+        "tags": ["potion", "splash_potion", "projectile", "fire", "weakness", "timeline"],
+        "example": "rs.timeline.throw_potion(tid, [1.5, 2.5, 1.5], [0.2, 0.0, 0.0], potion='water')",
+    },
     # jit
     {
         "name": "jit.benchmark",
@@ -1676,25 +1782,26 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "io.export",
         "namespace": "io",
-        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT + optional compress_fill), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
-        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False) -> dict",
+        "summary": "Export a circuit to .litematic, .schem (v2 or schem_v3), Bedrock .mcstructure, vanilla structure .nbt, .mcfunction (with NBT, 32,768-block `/fill` chunking, optional compress_fill & data_merge), interactive .html, offline engineering report ('report'/'html_report'), vector .svg, or .json.",
+        "signature": "rs.io.export(circuit, fmt: str, output_path: str, *, version=None, include_nbt=True, compress_fill=False, data_merge=False) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
             "fmt": "'litematic'|'schem'|'schem_v3'|'schem_v2'|'mcstructure'|'nbt'|'mcfunction'|'html'|'report'|'html_report'|'svg'|'json'.",
             "output_path": "Destination path.",
             "version": "Optional Sponge schematic version (2 or 3) when fmt='schem'.",
             "include_nbt": "Include BlockEntity SNBT and entity summon commands in .mcfunction (default True).",
-            "compress_fill": "Merge identical NBT-free structural blocks into 3D fill commands in .mcfunction (default False).",
+            "compress_fill": "Merge identical NBT-free structural blocks into chunked 3D fill commands in .mcfunction (default False).",
+            "data_merge": "Emit SNBT-free `setblock`/`fill` followed by separate `data merge block` commands in .mcfunction (default False).",
         },
         "returns": "Dict with exported: str, format: str, bytes: int.",
-        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "schem", "schem_v3", "html", "report", "svg"],
-        "example": "rs.io.export('proofed', 'schem_v3', 'out/proofed.schem')",
+        "tags": ["save", "litematic", "mcstructure", "bedrock", "nbt", "structure", "mcfunction", "data_merge", "schem", "schem_v3", "html", "report", "svg"],
+        "example": "rs.io.export('proofed', 'mcfunction', 'out/proofed.mcfunction', compress_fill=True, data_merge=True)",
     },
     {
         "name": "io.export_html_report",
         "namespace": "io",
-        "summary": "Write a standalone self-contained offline flat-CAD HTML engineering report (6-view blueprint, 2D wiring schematic, BOM, timing waveform, 12-version compatibility & DRC matrix) to disk.",
-        "signature": "rs.io.export_html_report(circuit, output_path: str, *, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None) -> dict",
+        "summary": "Write a standalone self-contained offline flat-CAD HTML engineering report (6-view blueprint + optional power heatmap tab, 2D wiring schematic, BOM + entity roster, bookmarked waveform, 12-version compatibility & DRC matrix, optional Section 07 A/B diff) to disk.",
+        "signature": "rs.io.export_html_report(circuit, output_path: str, *, version='java_1_21_4', spec=None, ticks=20, actions=None, versions='all', include_world_logic=False, title=None, circuit_b=None, power_heatmap=False, bookmarks=None) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
             "output_path": "Destination .html file path.",
@@ -1705,10 +1812,13 @@ API_CATALOG: List[Dict[str, Any]] = [
             "versions": "'all' | 'core' | 'none' | list of version profiles.",
             "include_world_logic": "Include world-logic light/spawning & Beacon/Conduit summary.",
             "title": "Optional custom report title.",
+            "circuit_b": "Optional target circuit for Section 07 A/B diff.",
+            "power_heatmap": "Include offline Power Heatmap tab in Section 02.",
+            "bookmarks": "Optional waveform bookmarks list.",
         },
         "returns": "Dict with exported, format ('html_report'), bytes, circuit, version.",
-        "tags": ["export", "html", "report", "datasheet", "cad", "offline", "print"],
-        "example": "rs.io.export_html_report('xor', 'out/xor_report.html', spec='Y = A ^ B', versions='all')",
+        "tags": ["export", "html", "report", "datasheet", "cad", "offline", "print", "heatmap", "ab_diff", "bookmarks"],
+        "example": "rs.io.export_html_report('xor_a', 'out/xor_report.html', circuit_b='xor_b', power_heatmap=True)",
     },
     {
         "name": "io.render_svg",
@@ -1816,11 +1926,11 @@ API_CATALOG: List[Dict[str, Any]] = [
         "summary": "Fluent 3D voxel, entity & environment CircuitBuilder (pre-bound as `Circuit`).",
         "signature": "Circuit(name='circuit', version='java_1_21_4', world_time=6000)",
         "params": {
-            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding, .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None), .trial_spawner(x, y, z, state='active', ominous=False), .vault(x, y, z, facing='north', state='active', ominous=False), .creaking_heart(x, y, z, state='awake', axis='y'), .pale_hanging_moss(x, y, z, tip=False), .eyeblossom(x, y, z, open=True)",
-            "transforms": ".patch_blocks(edits), .translate(dx, dy, dz), .rotate_y(degrees=90), .mirror(axis='x')",
+            "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding(x, y, z, height=1), .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None), .trial_spawner, .vault, .creaking_heart, .pale_hanging_moss, .eyeblossom, .nether_portal(x, y, z, width=4, height=5, axis='x', lit=True), .chorus_tree(x, y, z, height=4, flower_age=0), .anvil(x, y, z, facing='north', damage=0), .turtle_egg(x, y, z, eggs=4, hatch=0), .fire(x, y, z, soul=False, age=0), .enchanting_table(x, y, z), .schedule_block_tick, .schedule_fluid_tick",
+            "transforms": ".patch_blocks(edits), .translate(dx, dy, dz), .rotate_y(degrees=90), .mirror(axis='x'), .merge(other, offset)",
             "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
-            "entities": ".item_frame, .ender_pearl(pos, vel), .wind_charge(pos, vel), .splash_potion(pos, vel, potion='wind_charged'), .fishing_bobber(pos), .wither(pos), .ravager(pos), .vex(pos), .zombie_villager(pos, profession='none'), .copper_golem(pos), .allay(pos), .spider(pos), .blaze(pos), .wither_skeleton(pos), .slime(pos), .mob, .minecart, .armor_stand, .boat, .trident",
-            "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None)",
+            "entities": ".item_frame, .ender_pearl, .wind_charge, .splash_potion, .lingering_potion, .firework_rocket, .wither_skull, .experience_bottle, .fishing_bobber, .wither, .ravager, .vex, .zombie_villager, .pillager, .vindicator, .evoker, .elder_guardian, .piglin_brute, .fox, .turtle, .axolotl, .strider, .wolf, .copper_golem, .allay, .spider, .blaze, .wither_skeleton, .slime_mob, .mob, .minecart, .armor_stand, .boat, .trident",
+            "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None, world_seed=None, snowy=None)",
             "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
         },
         "returns": "CircuitBuilder instance (chainable; call .to_dict() or .build() for JSON dict).",
@@ -1867,7 +1977,13 @@ MCP_RESOURCES: List[Dict[str, Any]] = [
     {
         "uri": "rsenginemc://mechanics/entities",
         "name": "Supported Minecraft Entities, Mobs & Copper-Age Blocks",
-        "description": "Reference of Ender Pearls, Wind Charges, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 36 Mobs, Shelf, Copper Chest, and Crafter.",
+        "description": "Reference of Ender Pearls, Wind Charges, Splash/Lingering Potions, Fireworks, Minecarts, Armor Stands, Boats, Allay, Copper Golem, 56 Mobs, Shelf, Copper Chest, Trial Spawner, Vault, Creaking Heart, and Crafter.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "rsenginemc://mechanics/formats",
+        "name": "Supported Minecraft Schematic Formats & BlockEntity / Entity / Tick Matrix",
+        "description": "Complete reference matrix for all 7 schematic formats (.litematic, .schem v2/v3, legacy .schematic, Bedrock .mcstructure, vanilla .nbt, .mcfunction, .json) covering BlockEntities, entities, pending ticks, waterlogging, and world offsets.",
         "mimeType": "application/json",
     },
 ]
@@ -1971,20 +2087,159 @@ result = {
 }
 ```
 
-## Recipe 4 — Minimal Diff Patch & Live Timeline Interactions (Wave 14)
+## Recipe 4 — Closed-Loop Diff/Patch & Live Timeline Interactions (Waves 14–15)
 ```python
-# Emit minimal .mcfunction patch for only +added, -removed (air), ~modified blocks
-patch = rs.circuit.diff_patch("before", "after", output_path="out/patch.mcfunction")
-# Interactive Timeline RPCs:
+# Emit minimal .mcfunction patch (supports data_merge=True & include_entities=True) and apply closed-loop!
+patch = rs.circuit.diff_patch("before", "after", data_merge=True, include_entities=True, output_path="out/patch.mcfunction")
+applied = rs.circuit.apply_patch("before", patch["patch"], save_as="reconstructed")
+# Interactive Timeline RPCs (Waves 14–15):
+# rs.timeline.ignite_block(tid, [x, y, z], item="flint_and_steel")
+# rs.timeline.repair_iron_golem(tid, entity_id)
+# rs.timeline.equip_mob(tid, entity_id, "iron_helmet")
+# rs.timeline.set_mob_immunity(tid, entity_id, True)
+# rs.timeline.throw_potion(tid, [x, y, z], [vx, vy, vz], potion="water")
+# rs.timeline.subticks_filtered(tid, gt=4, phases=[1, 3], pos=[x, y, z])
 # rs.timeline.interact_vault(tid, [x, y, z], player="p1", key_item="trial_key")
 # rs.timeline.cure_villager(tid, entity_id, fast_ticks=20)
 # rs.timeline.apply_ominous_bottle(tid, amplifier=0)
 # rs.timeline.ring_bell(tid, [x, y, z])
 # rs.timeline.reel_fishing_bobber(tid, entity_id)
 # rs.timeline.damage_mob(tid, entity_id, amount=2.0)
-result = {"commands": patch["command_count"], "saved_to": patch["saved_to"]}
+result = {"commands": patch["command_count"], "blocks": applied["block_count"], "saved_to": patch["saved_to"]}
 ```
 """
+
+FORMATS_MECHANICS_DOC: Dict[str, Any] = {
+    "format_count": 7,
+    "formats": {
+        "litematic": {
+            "extension": ".litematic",
+            "edition": "Java (1.13–1.21.11+)",
+            "direction": "read + write",
+            "compression": "Gzipped big-endian NBT (bit-packed LongArray BlockStates)",
+            "features": {
+                "multi_region": True,
+                "negative_region_size": True,
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": True,
+                "pending_block_ticks": True,
+                "pending_fluid_ticks": True,
+                "we_offset": False,
+            },
+        },
+        "schem": {
+            "extension": ".schem",
+            "edition": "Java Sponge Schematic v2 & v3 (WorldEdit / FAWE)",
+            "direction": "read + write",
+            "compression": "Gzipped big-endian NBT (varint BlockData / Blocks.Data)",
+            "features": {
+                "v2_and_v3": True,
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": True,
+                "pending_block_ticks": True,
+                "pending_fluid_ticks": True,
+                "we_offset": True,
+            },
+        },
+        "legacy_schematic": {
+            "extension": ".schematic",
+            "edition": "Java Legacy Alpha / MCEdit / WorldEdit 1.12.2",
+            "direction": "read (auto-detected alongside .schem)",
+            "compression": "Gzipped big-endian NBT (Blocks + Data + optional 12-bit AddBlocks)",
+            "features": {
+                "add_blocks_12bit": True,
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": False,
+                "pending_block_ticks": False,
+                "pending_fluid_ticks": False,
+                "we_offset": True,
+                "legacy_ids_note": "Includes redstone, crops (wheat/carrots/potatoes/beetroots/nether_wart/cactus/sugar_cane/chorus), command blocks (137/210/211), fire (51), spawner (52), farmland (60), redstone_ore (73/74), nether_portal (90), frosted_ice (212), bone_block (216).",
+            },
+        },
+        "mcstructure": {
+            "extension": ".mcstructure",
+            "edition": "Bedrock Edition 1.21+",
+            "direction": "read + write",
+            "compression": "Uncompressed little-endian NBT (2-layer block_indices waterlogging)",
+            "features": {
+                "two_layer_waterlogging": True,
+                "block_entities": True,
+                "entities": True,
+                "pending_block_ticks": False,
+                "pending_fluid_ticks": False,
+                "we_offset": False,
+                "blockstate_parity_note": "Bidirectional Java<->Bedrock translation for redstone, pistons, copper, pale garden, trial chambers, fire/soul_fire, portal, scaffolding, anvil/chipped/damaged, turtle_egg, bell, campfire/soul_campfire, respawn_anchor, chorus_flower, sea_pickle, enchanting_table.",
+            },
+        },
+        "structure_nbt": {
+            "extension": ".nbt",
+            "edition": "Vanilla Minecraft Java Structure Block",
+            "direction": "read + write",
+            "compression": "Gzipped big-endian NBT (palette + sparse blocks + entities)",
+            "features": {
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": True,
+                "pending_block_ticks": False,
+                "pending_fluid_ticks": False,
+                "we_offset": False,
+            },
+        },
+        "mcfunction": {
+            "extension": ".mcfunction",
+            "edition": "Minecraft Java 1.21.4 Datapack / Command Script",
+            "direction": "read + write + incremental diff/apply patch",
+            "compression": "Plain UTF-8 text",
+            "features": {
+                "commands": ["setblock", "fill", "data merge block", "summon", "execute positioned ... run ..."],
+                "vanilla_32768_fill_chunking": True,
+                "compress_fill": True,
+                "data_merge_mode": True,
+                "closed_loop_patch": "apply_mcfunction_patch(A, diff_mcfunction_patch(A, B)) == B",
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": True,
+            },
+        },
+        "json": {
+            "extension": ".json",
+            "edition": "RSEngineMC Native Circuit JSON",
+            "direction": "read + write",
+            "compression": "Plain UTF-8 JSON (or raw-deflate Studio permalink #c=...)",
+            "features": {
+                "lossless_full_state": True,
+                "block_entities": True,
+                "entities": True,
+                "waterlogging": True,
+                "pending_block_ticks": True,
+                "pending_fluid_ticks": True,
+                "we_offset": True,
+                "environment_and_ports": True,
+            },
+        },
+    },
+    "supported_block_entities": [
+        "chest", "trapped_chest", "barrel", "hopper", "dropper", "dispenser",
+        "furnace", "blast_furnace", "smoker", "shulker_box (nested contents + custom_name)",
+        "crafter (disabled_slots)", "lectern (Book/Page/title/author)", "brewing_stand (BrewTime/Fuel)",
+        "chiseled_bookshelf (books_stored/last_interacted_slot)", "sign & hanging_sign (front/back/color/glow/waxed)",
+        "jukebox (RecordItem/ticks_since_song_started)", "decorated_pot (sherds/item)", "beehive & bee_nest (bees/honey_level)",
+        "banner (patterns/custom_name)", "beacon (primary/secondary/levels)", "command_block (Command/auto/TrackOutput)",
+        "copper_chest", "shelf", "trial_spawner", "vault",
+    ],
+    "entity_metadata_parity": [
+        "CustomName", "PersistenceRequired/Persistent", "NoAI", "Silent", "Invulnerable", "Glowing / glowing_ticks",
+        "Health", "Sheared / Pumpkin", "Age (baby)", "Fire (on_fire)", "HandItems / Mainhand / Offhand / Inventory",
+        "ArmorItems / Armor (helmet + helmet_durability)", "Passengers (recursive)", "VillagerData / villager_profession / ConversionTime",
+        "mooshroom_brown / Type / Variant", "warden_anger / anger", "wither_invuln_ticks / Invul",
+        "is_immune_to_zombification / IsImmuneToZombification", "potion_effect / active_effects",
+        "crackiness", "guardian_beam_ticks", "Creeper powered/Fuse/ExplosionRadius", "Sheep Color", "Slime/MagmaCube Size",
+        "Frog variant", "Copper Golem weather_state/oxidation",
+    ],
+}
 
 ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
     "projectiles": {
@@ -2090,7 +2345,14 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "phantom", "hp": 20, "height": 0.5, "notes": "Flying insomnia undead; drops phantom_membrane."},
         {"mob": "ender_dragon", "hp": 200, "height": 8.0, "notes": "End boss mob linked to End Crystals."},
         {"mob": "piglin_brute", "hp": 50, "height": 1.95, "notes": "Bastion guardian immune to gold distractions."},
-        {"mob": "elder_guardian", "hp": 80, "height": 1.9975, "notes": "Ocean Monument miniboss; drops wet_sponge + prismarine."},
+        {"mob": "elder_guardian", "hp": 80, "height": 1.9975, "notes": "Ocean Monument miniboss; drops wet_sponge + prismarine; supports guardian_beam_ticks."},
+    ],
+    "wave15_mobs": [
+        {"mob": "fox", "hp": 10, "height": 0.7, "notes": "Berry-harvesting & chicken-hunting nocturnal mob; can hold items in mouth."},
+        {"mob": "turtle", "hp": 30, "height": 0.4, "notes": "Amphibious beach mob laying turtle_egg clusters (used in zombie/piglin/wither-skeleton lure farms)."},
+        {"mob": "axolotl", "hp": 14, "height": 0.42, "notes": "Aquatic predator attacking guardians, drowned, and fish; plays dead when damaged."},
+        {"mob": "strider", "hp": 20, "height": 1.7, "notes": "Lava-walking Nether mob that shivers outside lava and takes damage from water/rain."},
+        {"mob": "wolf", "hp": 8, "height": 0.85, "notes": "Tameable skeleton-chasing mob used in skeleton/wither-skeleton auto-kill & XP farms."},
     ],
     "pale_garden_and_trial_blocks": {
         "trial_spawner": {
@@ -2677,6 +2939,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "version": {"type": "integer", "enum": [2, 3]},
                 "include_nbt": {"type": "boolean", "default": True},
                 "compress_fill": {"type": "boolean", "default": False},
+                "data_merge": {"type": "boolean", "default": False},
             },
         },
     },
@@ -4316,12 +4579,21 @@ class _RsCircuitNs:
         output_path: Optional[str] = None,
         include_nbt: bool = True,
         origin: Tuple[int, int, int] = (0, 0, 0),
+        data_merge: bool = False,
+        include_entities: bool = False,
     ) -> Dict[str, Any]:
-        """Generate a minimal incremental `.mcfunction` diff patch (`setblock` only for +added, -removed air, ~modified)."""
+        """Generate a minimal incremental `.mcfunction` diff patch (`setblock`/`data merge block`/`summon` only for changes)."""
         ca = self._srv._resolve_circuit(circuit_a)
         cb = self._srv._resolve_circuit(circuit_b)
         ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
-        patch_text = diff_mcfunction_patch(ca, cb, origin=(ox, oy, oz), include_nbt=bool(include_nbt))
+        patch_text = diff_mcfunction_patch(
+            ca,
+            cb,
+            origin=(ox, oy, oz),
+            include_nbt=bool(include_nbt),
+            data_merge=bool(data_merge),
+            include_entities=bool(include_entities),
+        )
         cmd_lines = [ln for ln in patch_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
         saved_to: Optional[str] = None
         if output_path:
@@ -4335,6 +4607,33 @@ class _RsCircuitNs:
             "bytes": len(patch_text.encode("utf-8")),
             "saved_to": saved_to,
             "include_nbt": bool(include_nbt),
+            "data_merge": bool(data_merge),
+            "include_entities": bool(include_entities),
+            "origin": [ox, oy, oz],
+        }
+
+    def apply_patch(
+        self,
+        circuit: Any,
+        patch_text: str,
+        origin: Tuple[int, int, int] = (0, 0, 0),
+        save_as: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Apply `.mcfunction` patch commands onto a copy of `circuit` (closed loop with `rs.circuit.diff_patch`)."""
+        c = self._srv._resolve_circuit(circuit)
+        ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+        patched = apply_mcfunction_patch(c, str(patch_text or ""), origin=(ox, oy, oz))
+        if save_as:
+            patched["name"] = str(save_as)
+            self._srv.circuits[str(save_as)] = patched
+        blk_cnt, bounds = self._bounds_summary(patched)
+        return {
+            "circuit": patched,
+            "saved_to_store": str(save_as) if save_as else None,
+            "block_count": blk_cnt,
+            "entity_count": len(patched.get("entities") or []),
+            "inventory_count": len(patched.get("inventories") or []),
+            "bounds": bounds,
             "origin": [ox, oy, oz],
         }
 
@@ -5100,6 +5399,7 @@ class _RsVizNs:
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
         attach: bool = False,
+        bookmarks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         res = self._srv._rs_api.timeline.waveform(
             circuit,
@@ -5112,6 +5412,7 @@ class _RsVizNs:
             output_path=output_path,
             version=version,
             world_seed=world_seed,
+            bookmarks=bookmarks,
         )
         if attach and isinstance(res.get("svg"), str) and res["svg"]:
             self.attach_svg(res["svg"], title="Signal Waveform")
@@ -5373,9 +5674,13 @@ class _RsVizNs:
         include_world_logic: bool = False,
         title: Optional[str] = None,
         output_path: Optional[str] = None,
+        circuit_b: Optional[Any] = None,
+        power_heatmap: bool = False,
+        bookmarks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Generate a standalone self-contained offline flat-CAD HTML engineering report."""
         c = self._srv._resolve_circuit(circuit)
+        cb = self._srv._resolve_circuit(circuit_b) if circuit_b is not None else None
         eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
         html_text = render_html_report(
             c,
@@ -5387,6 +5692,9 @@ class _RsVizNs:
             versions=versions,
             include_world_logic=bool(include_world_logic),
             title=title,
+            circuit_b=cb,
+            power_heatmap=bool(power_heatmap),
+            bookmarks=bookmarks,
         )
         saved_to: Optional[str] = None
         if output_path:
@@ -6868,6 +7176,20 @@ class _RsTimelineNs:
     def subticks(self, timeline_id: int, gt: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_subticks(int(timeline_id), int(gt))
 
+    def subticks_filtered(
+        self,
+        timeline_id: int,
+        gt: Optional[int] = None,
+        phases: Optional[Sequence[int]] = None,
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_subticks_filtered(
+            int(timeline_id),
+            gt=int(gt) if gt is not None else None,
+            phases=phases,
+            pos=pos,
+        )
+
     def close(self, timeline_id: int) -> Dict[str, Any]:
         self._srv._untrack_handle("timeline", int(timeline_id))
         return self._srv.engine.timeline_close(int(timeline_id))
@@ -6928,6 +7250,39 @@ class _RsTimelineNs:
 
     def damage_mob(self, timeline_id: int, entity_id: int, amount: float = 1.0) -> Dict[str, Any]:
         return self._srv.engine.timeline_damage_mob(int(timeline_id), int(entity_id), amount=float(amount))
+
+    def ignite_block(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        item: str = "flint_and_steel",
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_ignite_block(int(timeline_id), pos, item=str(item))
+
+    def repair_iron_golem(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_repair_iron_golem(int(timeline_id), int(entity_id))
+
+    def equip_mob(self, timeline_id: int, entity_id: int, item: str) -> Dict[str, Any]:
+        return self._srv.engine.timeline_equip_mob(int(timeline_id), int(entity_id), item=str(item))
+
+    def set_mob_immunity(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        immune_to_zombification: bool = True,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_set_mob_immunity(
+            int(timeline_id), int(entity_id), immune_to_zombification=bool(immune_to_zombification)
+        )
+
+    def throw_potion(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        potion: str = "water",
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_throw_potion(int(timeline_id), pos, vel, potion=str(potion))
 
     def causal_backtrace(
         self,
@@ -7174,6 +7529,7 @@ class _RsTimelineNs:
         output_path: Optional[str] = None,
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
+        bookmarks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
         c = self._srv._resolve_circuit(circuit)
@@ -7307,7 +7663,7 @@ class _RsTimelineNs:
             "ascii": ascii_art,
         }
         if svg or output_path:
-            svg_text = render_waveform_svg(res, title=f"{c.get('name', 'circuit')} Waveform")
+            svg_text = render_waveform_svg(res, title=f"{c.get('name', 'circuit')} Waveform", bookmarks=bookmarks)
             res["svg_bytes"] = len(svg_text.encode("utf-8"))
             if svg:
                 res["svg"] = svg_text
@@ -7339,6 +7695,7 @@ class _RsIoNs:
         version: Optional[int] = None,
         include_nbt: bool = True,
         compress_fill: bool = False,
+        data_merge: bool = False,
     ) -> Dict[str, Any]:
         return self._srv._export_circuit(
             self._srv._resolve_circuit(circuit),
@@ -7347,6 +7704,7 @@ class _RsIoNs:
             version=version,
             include_nbt=bool(include_nbt),
             compress_fill=bool(compress_fill),
+            data_merge=bool(data_merge),
         )
 
     def render_svg(
@@ -7435,16 +7793,18 @@ class _RsIoNs:
         version: Optional[str] = None,
         base_url: str = "https://jackulau.github.io/rsenginemc/",
         template: Optional[str] = None,
+        seed: Optional[int] = None,
+        bookmarks: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """Encode a circuit (or built-in template name) into a shareable RSEngineMC 3D Studio permalink."""
         eff_ver = _validate_version_id(version) if version is not None else None
         if template is not None:
-            return studio_url(version=eff_ver, base_url=base_url, template=str(template))
+            return studio_url(version=eff_ver, base_url=base_url, template=str(template), seed=seed, bookmarks=bookmarks)
         if isinstance(circuit, str):
             if circuit in self._srv.circuits:
-                return studio_url(self._srv.circuits[circuit], version=eff_ver, base_url=base_url)
-            return studio_url(version=eff_ver, base_url=base_url, template=circuit)
-        return studio_url(self._srv._resolve_circuit(circuit), version=eff_ver, base_url=base_url)
+                return studio_url(self._srv.circuits[circuit], version=eff_ver, base_url=base_url, seed=seed, bookmarks=bookmarks)
+            return studio_url(version=eff_ver, base_url=base_url, template=circuit, seed=seed, bookmarks=bookmarks)
+        return studio_url(self._srv._resolve_circuit(circuit), version=eff_ver, base_url=base_url, seed=seed, bookmarks=bookmarks)
 
     def decode_studio_url(self, url: str) -> Dict[str, Any]:
         """Decode an RSEngineMC Studio permalink back to its circuit/template payload."""
@@ -7462,9 +7822,13 @@ class _RsIoNs:
         versions: Any = "all",
         include_world_logic: bool = False,
         title: Optional[str] = None,
+        circuit_b: Optional[Any] = None,
+        power_heatmap: bool = False,
+        bookmarks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Export a standalone self-contained offline flat-CAD HTML engineering report to `output_path`."""
         c = self._srv._resolve_circuit(circuit)
+        cb = self._srv._resolve_circuit(circuit_b) if circuit_b is not None else None
         eff_ver = str(_validate_version_id(version) or c.get("version") or "java_1_21_4")
         out_p = export_html_report(
             c,
@@ -7477,6 +7841,9 @@ class _RsIoNs:
             versions=versions,
             include_world_logic=bool(include_world_logic),
             title=title,
+            circuit_b=cb,
+            power_heatmap=bool(power_heatmap),
+            bookmarks=bookmarks,
         )
         return {
             "exported": str(out_p.resolve()),
@@ -7628,12 +7995,18 @@ class RedstoneMcpServer:
         version: Optional[int] = None,
         include_nbt: bool = True,
         compress_fill: bool = False,
+        data_merge: bool = False,
     ) -> Dict[str, Any]:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         fmt_low = str(fmt).strip().lower()
         if fmt_low == "mcfunction":
-            text = export_mcfunction(c, include_nbt=bool(include_nbt), compress_fill=bool(compress_fill))
+            text = export_mcfunction(
+                c,
+                include_nbt=bool(include_nbt),
+                compress_fill=bool(compress_fill),
+                data_merge=bool(data_merge),
+            )
             out.write_text(text, encoding="utf-8")
         elif fmt_low == "litematic":
             export_litematic(c, out)
@@ -8037,6 +8410,16 @@ class RedstoneMcpServer:
                         "uri": uri,
                         "mimeType": "application/json",
                         "text": json.dumps(ENTITIES_MECHANICS_DOC, indent=2),
+                    }
+                ]
+            }
+        if uri == "rsenginemc://mechanics/formats":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(FORMATS_MECHANICS_DOC, indent=2),
                     }
                 ]
             }
@@ -8514,6 +8897,7 @@ class RedstoneMcpServer:
                 version=int(args["version"]) if args.get("version") is not None else None,
                 include_nbt=bool(args.get("include_nbt", True)),
                 compress_fill=bool(args.get("compress_fill", False)),
+                data_merge=bool(args.get("data_merge", False)),
             )
 
         if name == "rs_decompile_circuit":

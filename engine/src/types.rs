@@ -364,8 +364,11 @@ pub enum GravityKind {
     Gravel,
     ConcretePowder(u8),
     Anvil,
+    ChippedAnvil,
+    DamagedAnvil,
     PointedDripstone,
     DragonEgg,
+    Scaffolding,
 }
 
 impl GravityKind {
@@ -376,8 +379,11 @@ impl GravityKind {
             GravityKind::Gravel => "gravel".into(),
             GravityKind::ConcretePowder(c) => format!("{}_concrete_powder", DYE_NAMES[(c as usize) % 16]),
             GravityKind::Anvil => "anvil".into(),
+            GravityKind::ChippedAnvil => "chipped_anvil".into(),
+            GravityKind::DamagedAnvil => "damaged_anvil".into(),
             GravityKind::PointedDripstone => "pointed_dripstone".into(),
             GravityKind::DragonEgg => "dragon_egg".into(),
+            GravityKind::Scaffolding => "scaffolding".into(),
         }
     }
 
@@ -390,8 +396,11 @@ impl GravityKind {
             "gravel" => Some(GravityKind::Gravel),
             "concrete_powder" => Some(GravityKind::ConcretePowder(0)),
             "anvil" => Some(GravityKind::Anvil),
+            "chipped_anvil" => Some(GravityKind::ChippedAnvil),
+            "damaged_anvil" => Some(GravityKind::DamagedAnvil),
             "pointed_dripstone" => Some(GravityKind::PointedDripstone),
             "dragon_egg" => Some(GravityKind::DragonEgg),
+            "scaffolding" => Some(GravityKind::Scaffolding),
             _ => {
                 for (idx, dye) in DYE_NAMES.iter().enumerate() {
                     if clean == format!("{}_concrete_powder", dye) {
@@ -403,12 +412,17 @@ impl GravityKind {
         }
     }
 
+    pub const fn is_anvil(self) -> bool {
+        matches!(self, GravityKind::Anvil | GravityKind::ChippedAnvil | GravityKind::DamagedAnvil)
+    }
+
     pub const fn blast_resistance(self) -> f32 {
         match self {
-            GravityKind::Anvil => 1200.0,
+            GravityKind::Anvil | GravityKind::ChippedAnvil | GravityKind::DamagedAnvil => 1200.0,
             GravityKind::DragonEgg => 9.0,
             GravityKind::PointedDripstone => 1.5,
             GravityKind::Gravel => 0.6,
+            GravityKind::Scaffolding => 0.0,
             _ => 0.5,
         }
     }
@@ -2321,6 +2335,7 @@ impl Block {
                 "azalea" => Some(("azalea", 1)),
                 "flowering_azalea" => Some(("flowering_azalea", 1)),
                 "dragon_egg" => Some(("dragon_egg", 1)),
+                "scaffolding" => Some(("scaffolding", 1)),
                 _ => None,
             },
             _ => None,
@@ -2640,8 +2655,11 @@ impl Block {
                 GravityKind::Gravel => "gravel",
                 GravityKind::ConcretePowder(_) => "white_concrete_powder",
                 GravityKind::Anvil => "anvil",
+                GravityKind::ChippedAnvil => "chipped_anvil",
+                GravityKind::DamagedAnvil => "damaged_anvil",
                 GravityKind::PointedDripstone => "pointed_dripstone",
                 GravityKind::DragonEgg => "dragon_egg",
+                GravityKind::Scaffolding => "scaffolding",
             }),
             Block::Rail { kind, .. } => Some(kind.as_str()),
             Block::SculkSensor { calibrated, .. } => Some(if *calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }),
@@ -3451,6 +3469,10 @@ pub enum MobKind {
     Evoker,
     Ravager,
     Vex,
+    Turtle,
+    Fox,
+    Wolf,
+    ElderGuardian,
 }
 
 impl MobKind {
@@ -3500,6 +3522,10 @@ impl MobKind {
             MobKind::Evoker => "evoker",
             MobKind::Ravager => "ravager",
             MobKind::Vex => "vex",
+            MobKind::Turtle => "turtle",
+            MobKind::Fox => "fox",
+            MobKind::Wolf => "wolf",
+            MobKind::ElderGuardian => "elder_guardian",
         }
     }
 
@@ -3537,7 +3563,8 @@ impl MobKind {
             "bee" => Some(MobKind::Bee),
             "endermite" => Some(MobKind::Endermite),
             "frog" => Some(MobKind::Frog),
-            "guardian" | "elder_guardian" => Some(MobKind::Guardian),
+            "guardian" => Some(MobKind::Guardian),
+            "elder_guardian" => Some(MobKind::ElderGuardian),
             "breeze" => Some(MobKind::Breeze),
             "silverfish" => Some(MobKind::Silverfish),
             "hoglin" => Some(MobKind::Hoglin),
@@ -3552,6 +3579,9 @@ impl MobKind {
             "evoker" => Some(MobKind::Evoker),
             "ravager" => Some(MobKind::Ravager),
             "vex" | "phantom" => Some(MobKind::Vex),
+            "turtle" => Some(MobKind::Turtle),
+            "fox" => Some(MobKind::Fox),
+            "wolf" => Some(MobKind::Wolf),
             _ => None,
         }
     }
@@ -3559,8 +3589,8 @@ impl MobKind {
     pub const fn max_health(self) -> f32 {
         match self {
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
-            MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish => 8.0,
-            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog => 10.0,
+            MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox => 10.0,
             MobKind::CopperGolem => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
@@ -3578,8 +3608,9 @@ impl MobKind {
             | MobKind::Blaze => 20.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
-            MobKind::Shulker | MobKind::Guardian | MobKind::Breeze => 30.0,
+            MobKind::Shulker | MobKind::Guardian | MobKind::Breeze | MobKind::Turtle => 30.0,
             MobKind::Enderman | MobKind::Hoglin | MobKind::Zoglin => 40.0,
+            MobKind::ElderGuardian => 80.0,
             MobKind::IronGolem | MobKind::Ravager => 100.0,
             MobKind::Wither => 300.0,
             MobKind::Warden => 500.0,
@@ -3592,6 +3623,9 @@ impl MobKind {
             MobKind::CopperGolem | MobKind::Frog => 0.25,
             MobKind::SnowGolem | MobKind::Bee => 0.35,
             MobKind::Guardian => 0.425,
+            MobKind::ElderGuardian => 0.99875,
+            MobKind::Turtle => 0.6,
+            MobKind::Fox | MobKind::Wolf => 0.3,
             MobKind::Warden | MobKind::Creaking | MobKind::Wither => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::IronGolem => 0.7,
@@ -3606,11 +3640,13 @@ impl MobKind {
     pub const fn height(self) -> f64 {
         match self {
             MobKind::Endermite | MobKind::Silverfish => 0.3,
+            MobKind::Turtle => 0.4,
             MobKind::Frog => 0.5,
             MobKind::Allay | MobKind::Bee => 0.6,
-            MobKind::Chicken | MobKind::Cat => 0.7,
+            MobKind::Chicken | MobKind::Cat | MobKind::Fox => 0.7,
             MobKind::Vex => 0.8,
-            MobKind::Guardian => 0.85,
+            MobKind::Guardian | MobKind::Wolf => 0.85,
+            MobKind::ElderGuardian => 1.9975,
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep => 1.3,
@@ -3675,6 +3711,71 @@ impl MobKind {
         )
     }
 
+    pub const fn knockback_resistance(self) -> f64 {
+        match self {
+            MobKind::IronGolem | MobKind::Warden | MobKind::Shulker => 1.0,
+            MobKind::Ravager => 0.75,
+            MobKind::Hoglin | MobKind::Zoglin => 0.6,
+            _ => 0.0,
+        }
+    }
+
+    pub fn iron_golem_crackiness(health: f32, max_health: f32) -> &'static str {
+        let ratio = if max_health > 0.0 { health / max_health } else { 1.0 };
+        if ratio > 0.75 {
+            "none"
+        } else if ratio > 0.50 {
+            "low"
+        } else if ratio > 0.25 {
+            "medium"
+        } else {
+            "high"
+        }
+    }
+
+    pub fn slime_size_of(max_health: f32, meta: Option<&EntityMeta>) -> u8 {
+        if let Some(m) = meta {
+            if m.slime_size > 0 {
+                return m.slime_size;
+            }
+        }
+        if max_health >= 16.0 {
+            4
+        } else if max_health >= 4.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn death_loot_sized(self, sheared: bool, cooked: bool, slime_size: u8) -> Vec<(&'static str, u16)> {
+        match self {
+            MobKind::Slime => {
+                if slime_size <= 1 {
+                    vec![("slime_ball", 2)]
+                } else {
+                    vec![]
+                }
+            }
+            MobKind::MagmaCube => {
+                // Exact vanilla Mojang: Medium (2) & Large (4) Magma Cubes drop magma_cream; Tiny (1) drops ZERO!
+                if slime_size > 1 {
+                    vec![("magma_cream", 1)]
+                } else {
+                    vec![]
+                }
+            }
+            _ => self.death_loot(sheared, cooked),
+        }
+    }
+
+    pub const fn xp_value_sized(self, slime_size: u8) -> u16 {
+        match self {
+            MobKind::Slime | MobKind::MagmaCube => if slime_size > 1 { slime_size as u16 } else { 1 },
+            _ => self.xp_value(),
+        }
+    }
+
     pub const fn is_undead_sun_burn(self) -> bool {
         matches!(
             self,
@@ -3734,6 +3835,8 @@ impl MobKind {
             MobKind::SnowGolem => vec![("snowball", 4)],
             MobKind::CopperGolem => vec![("copper_ingot", 2)],
             MobKind::Guardian => vec![("prismarine_shard", 2), ("prismarine_crystals", 1)],
+            MobKind::ElderGuardian => vec![("wet_sponge", 1), ("prismarine_shard", 2), ("prismarine_crystals", 1)],
+            MobKind::Turtle => vec![("seagrass", 1)],
             MobKind::Breeze => vec![("breeze_rod", 2)],
             MobKind::Warden => vec![("sculk_catalyst", 1)],
             MobKind::Wither => vec![("nether_star", 1)],
@@ -3746,6 +3849,8 @@ impl MobKind {
             | MobKind::Bee
             | MobKind::Endermite
             | MobKind::Frog
+            | MobKind::Fox
+            | MobKind::Wolf
             | MobKind::Silverfish
             | MobKind::Creaking
             | MobKind::Vex => vec![],
@@ -3767,9 +3872,12 @@ impl MobKind {
             | MobKind::Pig
             | MobKind::Cat
             | MobKind::Bee
-            | MobKind::Frog => 2,
+            | MobKind::Frog
+            | MobKind::Turtle
+            | MobKind::Fox
+            | MobKind::Wolf => 2,
             MobKind::Endermite | MobKind::Vex => 3,
-            MobKind::Blaze | MobKind::Guardian | MobKind::Breeze | MobKind::Evoker => 10,
+            MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
             MobKind::Ravager => 20,
             MobKind::Wither => 50,
             _ => 5,
@@ -3971,6 +4079,20 @@ pub struct EntityMeta {
     pub firework_lifetime: u16,
     /// FishingBobber hooked mob/item entity ID.
     pub hooked_entity: Option<u32>,
+    /// Wave 15: Undead/mob helmet protection & durability (`u16::MAX` for carved_pumpkin/skulls).
+    pub helmet: Option<String>,
+    pub helmet_durability: u16,
+    /// Wave 15: Zombie->Drowned 2-stage shaking conversion (`600 GT` submerged -> `drown_converting=true` -> `300 GT` -> `Drowned`).
+    pub drown_converting: bool,
+    /// Wave 15: Piglin/Hoglin `IsImmuneToZombification` flag.
+    pub is_immune_to_zombification: bool,
+    /// Wave 15: Baby mob maturation countdown (e.g., Baby Turtle drops `turtle_scute` on maturation).
+    pub baby_grow_ticks: u32,
+    /// Wave 15: Thrown `SplashPotion` / `LingeringPotion` effect name (`"water"`, `"weakness"`, `"wind_charged"`, etc.).
+    pub potion_effect: Option<String>,
+    /// Wave 15: Guardian / Elder Guardian 80/60-GT 3D-LOS laser charge counter & locked target entity ID.
+    pub guardian_beam_ticks: u8,
+    pub guardian_target: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4107,7 +4229,11 @@ impl Entity {
                     return 0.2601 * sz;
                 }
                 let base = mob_type.half_width();
-                if *baby { base * 0.5 } else { base }
+                if *baby {
+                    if *mob_type == MobKind::Turtle { 0.18 } else { base * 0.5 }
+                } else {
+                    base
+                }
             }
             _ => 0.15,
         }
@@ -4127,7 +4253,11 @@ impl Entity {
                     return 0.5202 * sz;
                 }
                 let base = mob_type.height();
-                if *baby { base * 0.5 } else { base }
+                if *baby {
+                    if *mob_type == MobKind::Turtle { 0.12 } else { base * 0.5 }
+                } else {
+                    base
+                }
             }
             _ => 0.25,
         }
@@ -4309,7 +4439,7 @@ impl Circuit {
         self.blocks.get_mut(&pos)
     }
 
-    pub fn add_entity(&mut self, pos: [f64; 3], vel: [f64; 3], kind: EntityKind) {
+    pub fn add_entity(&mut self, pos: [f64; 3], vel: [f64; 3], kind: EntityKind) -> u32 {
         let id = (self.entities.len() as u32) + 1;
         self.entities.push(Entity {
             id,
@@ -4320,6 +4450,7 @@ impl Circuit {
             on_ground: false,
             alive: true,
         });
+        id
     }
 
     pub fn add_input(&mut self, name: impl Into<String>, pos: Pos, kind: PortKind) {

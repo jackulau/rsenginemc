@@ -5260,6 +5260,21 @@ impl DirectFlat16Program {
         }
     }
 
+    #[inline]
+    pub fn read_output_nolamp_x16(&self, out_val: &[[u8; 16]; 16], out_idx: usize) -> [u8; 16] {
+        match self.output_readers[out_idx & 7] {
+            FlatOutReader::NodeOut(nid, is_analog) => {
+                let raw = out_val[(nid as usize) & 15];
+                if is_analog { raw } else { simd16::to_bool_u8(raw) }
+            }
+            FlatOutReader::EdgeSpan(start, len, is_analog) => {
+                let raw = self.eval_span_x16(out_val, start as u8, len);
+                if is_analog { raw } else { simd16::to_bool_u8(raw) }
+            }
+            _ => [0u8; 16],
+        }
+    }
+
     /// 16-lane SIMD-friendly bit-exact multi-timestamp timed DAG evaluator for truth-table verification!
     /// Evaluates up to 16 input vectors simultaneously across ONLY the set bits of `active_times_mask`!
     /// Lazily constructs the multi-timestamp timed DAG schedule (`node_times`, `active_times_mask`, `timed_order`).
@@ -5433,62 +5448,71 @@ impl DirectFlat16Program {
                     _ => simd16::select_gt0(raw, 15, 0),
                 };
             }
-            let empty_state = [[0u8; 16]; 16];
             let mut match0 = lane_mask;
             for oi in 0..self.output_count {
-                let act0 = self.read_output_x16(&out_val, &empty_state, oi);
+                let act0 = self.read_output_nolamp_x16(&out_val, oi);
                 match0 &= !simd16::ne_mask(act0, exp_vals[oi]);
             }
             let has_t4 = (self.active_times_mask & (1u64 << 4)) != 0;
-            // Compute exact `due2` mask at t=0 (only nodes whose desired state differs from base_out schedule at t=2!)
+            // Compute exact `due2` mask and cache `des0[v]` at t=0
             let mut due2 = [0u16; 16];
+            let mut des0 = [[0u8; 16]; 16];
             for idx in 0..self.timed_reactive_n {
                 let v = (self.timed_order[idx] as usize) & 15;
                 if (self.node_times[v] & (1u64 << 2)) == 0 {
                     continue;
                 }
-                let diff = match self.kind[v] {
+                let (d0, diff) = match self.kind[v] {
                     BK_REPEATER => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v])
+                        let d = simd16::select_gt0(rear, 15, 0);
+                        (d, simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v]))
                     }
                     BK_COMPARATOR => {
-                        let des = self.compute_comparator_desired_x16(&out_val, v);
-                        simd16::ne_mask(des, out_val[v])
+                        let d = self.compute_comparator_desired_x16(&out_val, v);
+                        (d, simd16::ne_mask(d, out_val[v]))
                     }
                     BK_TORCH => {
                         let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v]))
+                        let d = simd16::select_gt0(rear, 0, 15);
+                        (d, !(simd16::gt_zero_mask(rear) ^ simd16::gt_zero_mask(out_val[v])))
                     }
-                    _ => 0,
+                    _ => (out_val[v], 0),
                 };
+                des0[v] = d0;
                 due2[v] = diff & lane_mask;
             }
-            // Wave t = 2: Gauss-Seidel in-place in exact `timed_order` matching the general timed DAG loop!
+            // Wave t = 2: Gauss-Seidel in-place in exact `timed_order` matching Mojang `into_diode` priority -1!
+            let mut updated_w2 = false;
             for idx in 0..self.timed_reactive_n {
                 let v = (self.timed_order[idx] as usize) & 15;
                 let dm = due2[v];
                 if dm == 0 {
                     continue;
                 }
-                let des = match self.kind[v] {
-                    BK_REPEATER => {
-                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        simd16::select_gt0(rear, 15, 0)
+                let des = if !updated_w2 {
+                    des0[v]
+                } else {
+                    match self.kind[v] {
+                        BK_REPEATER => {
+                            let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                            simd16::select_gt0(rear, 15, 0)
+                        }
+                        BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
+                        BK_TORCH => {
+                            let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
+                            simd16::select_gt0(rear, 0, 15)
+                        }
+                        _ => out_val[v],
                     }
-                    BK_COMPARATOR => self.compute_comparator_desired_x16(&out_val, v),
-                    BK_TORCH => {
-                        let rear = self.eval_span_x16(&out_val, self.rear_start[v], self.rear_len[v]);
-                        simd16::select_gt0(rear, 0, 15)
-                    }
-                    _ => out_val[v],
                 };
                 out_val[v] = simd16::blend_u16(out_val[v], des, dm);
+                updated_w2 = true;
             }
             let mut final_outs = [[0u8; 16]; 8];
             let mut match2 = lane_mask;
             for oi in 0..self.output_count {
-                let act2 = self.read_output_x16(&out_val, &empty_state, oi);
+                let act2 = self.read_output_nolamp_x16(&out_val, oi);
                 if !has_t4 {
                     final_outs[oi] = act2;
                 }
@@ -5525,7 +5549,7 @@ impl DirectFlat16Program {
             }
             let mut match4 = lane_mask;
             for oi in 0..self.output_count {
-                let act4 = self.read_output_x16(&out_val, &empty_state, oi);
+                let act4 = self.read_output_nolamp_x16(&out_val, oi);
                 final_outs[oi] = act4;
                 match4 &= !simd16::ne_mask(act4, exp_vals[oi]);
             }
@@ -5549,9 +5573,15 @@ impl DirectFlat16Program {
 
         let mut out_val = [[0u8; 16]; 16];
         let mut state_val = [[0u8; 16]; 16];
-        for i in 0..self.n {
-            out_val[i] = [base_out[i]; 16];
-            state_val[i] = [base_state[i]; 16];
+        if self.dag_has_lamps {
+            for i in 0..self.n {
+                out_val[i] = [base_out[i]; 16];
+                state_val[i] = [base_state[i]; 16];
+            }
+        } else {
+            for i in 0..self.n {
+                out_val[i] = [base_out[i]; 16];
+            }
         }
 
         let mut pending = [0u16; 16];
@@ -7561,6 +7591,7 @@ fn compile_direct_flat16_into_scratch(
 
     let mut dust_in_cnt = [0u8; 32];
     let mut dust_in_mask = [0u32; 32];
+    let mut dust_out_mask = [0u32; 32];
     let dust_in_src = &mut scratch.dust_in_src;
     let mut reach = [0u16; 32];
     let mut frontier = [0u16; 32];
@@ -7575,6 +7606,7 @@ fn compile_direct_flat16_into_scratch(
         let mut pmask = 0u32;
         let mut in_len = 0usize;
         let mut in_m = 0u32;
+        let d_bit = 1u32 << (d_i & 31);
         for dir in 0..4usize {
             let side_idx = (idx as isize + deltas[dir]) as usize;
             let side_cell = grid[side_idx];
@@ -7582,6 +7614,7 @@ fn compile_direct_flat16_into_scratch(
                 let sid = cell_id(side_cell) as u8;
                 dust_in_src[d_i][in_len] = sid;
                 in_m |= 1u32 << (sid & 31);
+                dust_out_mask[(sid as usize) & 31] |= d_bit;
                 in_len += 1;
             }
             let up_cell = grid[(side_idx as isize + deltas[4]) as usize];
@@ -7590,6 +7623,7 @@ fn compile_direct_flat16_into_scratch(
                 let sid = cell_id(up_cell) as u8;
                 dust_in_src[d_i][in_len] = sid;
                 in_m |= 1u32 << (sid & 31);
+                dust_out_mask[(sid as usize) & 31] |= d_bit;
                 in_len += 1;
             }
             let down_cell = grid[(side_idx as isize + deltas[5]) as usize];
@@ -7598,6 +7632,7 @@ fn compile_direct_flat16_into_scratch(
                 let sid = cell_id(down_cell) as u8;
                 dust_in_src[d_i][in_len] = sid;
                 in_m |= 1u32 << (sid & 31);
+                dust_out_mask[(sid as usize) & 31] |= d_bit;
                 in_len += 1;
             }
             let can_climb_up = if climb_transparent {
@@ -7626,76 +7661,91 @@ fn compile_direct_flat16_into_scratch(
         grid[idx] = cell | (final_mask << 14);
         dust_in_cnt[d_i] = in_len as u8;
         dust_in_mask[d_i] = in_m;
+    }
 
-        let mut ext = 0u16;
-        for dir in 0..6usize {
-            let nidx = (idx as isize + deltas[dir]) as usize;
+    // Wave 15 Perf P2: Emitter-driven dust seeding (5-10x fewer grid probes than n_dust x 6 x 6 conductor scans!)
+    if n_dust > 0 {
+        let mut active_mask = 0u32;
+        for nid in 0..n_nodes {
+            let nidx = node_grid_idx[nid];
             let ncell = grid[nidx];
             let ntag = cell_tag(ncell);
-            if ntag == CT_AIR || ntag == CT_DUST {
-                continue;
+            let nbit = 1u16 << (nid & 15);
+            macro_rules! stamp_dust {
+                ($didx:expr) => {{
+                    let c = grid[$didx];
+                    if cell_tag(c) == CT_DUST {
+                        let di = (cell_id(c) as usize) & 31;
+                        reach[di] |= nbit;
+                        frontier[di] |= nbit;
+                        atten[di][nid & 15] = 0;
+                        active_mask |= 1u32 << di;
+                    }
+                }};
             }
-            let opp = opp_code(dir as u32);
-            match ntag {
-                CT_RBLOCK | CT_TORCH | CT_LEVER | CT_BUTTON => {
-                    ext |= 1u16 << (cell_id(ncell) & 15);
-                }
-                CT_REPEATER | CT_COMPARATOR => {
-                    if cell_dir(ncell) == opp {
-                        ext |= 1u16 << (cell_id(ncell) & 15);
-                    }
-                }
-                CT_OBSERVER => {
-                    if opp_code(cell_dir(ncell)) == opp {
-                        ext |= 1u16 << (cell_id(ncell) & 15);
-                    }
-                }
-                _ if (ncell & CF_COND) != 0 => {
-                    for d2 in 0..6usize {
-                        let c2 = grid[(nidx as isize + deltas[d2]) as usize];
-                        let t2 = cell_tag(c2);
-                        let toward = opp_code(d2 as u32);
-                        let emits = match t2 {
-                            CT_REPEATER | CT_COMPARATOR => cell_dir(c2) == toward,
-                            CT_OBSERVER => opp_code(cell_dir(c2)) == toward,
-                            CT_TORCH => toward == 4,
-                            CT_LEVER | CT_BUTTON => cell_dir(c2) == toward,
-                            _ => false,
-                        };
-                        if emits {
-                            ext |= 1u16 << (cell_id(c2) & 15);
+            macro_rules! stamp_strong_cond {
+                ($cidx:expr) => {{
+                    let cc = grid[$cidx];
+                    if (cc & CF_COND) != 0 {
+                        for d2 in 0..6usize {
+                            let di_idx = ($cidx as isize + deltas[d2]) as usize;
+                            stamp_dust!(di_idx);
                         }
                     }
+                }};
+            }
+            match ntag {
+                CT_RBLOCK => {
+                    for dir in 0..6usize {
+                        stamp_dust!((nidx as isize + deltas[dir]) as usize);
+                    }
+                }
+                CT_TORCH => {
+                    for dir in 0..6usize {
+                        stamp_dust!((nidx as isize + deltas[dir]) as usize);
+                    }
+                    // Torch strongly powers block directly above (`dir = 4`)!
+                    stamp_strong_cond!((nidx as isize + deltas[4]) as usize);
+                }
+                CT_LEVER | CT_BUTTON => {
+                    for dir in 0..6usize {
+                        stamp_dust!((nidx as isize + deltas[dir]) as usize);
+                    }
+                    // Lever/Button strongly powers its attached support block (`cell_dir`)!
+                    let att = cell_dir(ncell) as usize;
+                    stamp_strong_cond!((nidx as isize + deltas[att]) as usize);
+                }
+                CT_REPEATER | CT_COMPARATOR => {
+                    let out_dir = cell_dir(ncell) as usize;
+                    let tgt = (nidx as isize + deltas[out_dir]) as usize;
+                    stamp_dust!(tgt);
+                    stamp_strong_cond!(tgt);
+                }
+                CT_OBSERVER => {
+                    let out_dir = opp_code(cell_dir(ncell)) as usize;
+                    let tgt = (nidx as isize + deltas[out_dir]) as usize;
+                    stamp_dust!(tgt);
+                    stamp_strong_cond!(tgt);
                 }
                 _ => {}
             }
         }
-        reach[d_i] = ext;
-        frontier[d_i] = ext;
-        let mut m = ext;
-        while m != 0 {
-            let u = (m.trailing_zeros() as usize) & 15;
-            m &= m - 1;
-            atten[d_i][u] = 0;
-        }
-    }
 
-    if n_dust > 1 {
-        let mut next_frontier = [0u16; 32];
-        let mut active_mask = 0u32;
-        for d_i in 0..n_dust {
-            if frontier[d_i] != 0 {
-                active_mask |= 1u32 << d_i;
-            }
-        }
-        if active_mask != 0 {
+        if n_dust > 1 && active_mask != 0 {
+            let mut next_frontier = [0u16; 32];
             for hop in 1u8..=14u8 {
+                let mut cand = 0u32;
+                let mut am = active_mask;
+                while am != 0 {
+                    let s = am.trailing_zeros() as usize;
+                    am &= am - 1;
+                    cand |= dust_out_mask[s];
+                }
                 let mut next_active = 0u32;
-                for d_i in 0..n_dust {
-                    if (dust_in_mask[d_i] & active_mask) == 0 {
-                        next_frontier[d_i] = 0;
-                        continue;
-                    }
+                let mut cm = cand;
+                while cm != 0 {
+                    let d_i = cm.trailing_zeros() as usize;
+                    cm &= cm - 1;
                     let cnt = dust_in_cnt[d_i] as usize;
                     let mut acc = 0u16;
                     let srcs = &dust_in_src[d_i];
@@ -7706,8 +7756,8 @@ fn compile_direct_flat16_into_scratch(
                         }
                     }
                     let new_m = acc & !reach[d_i];
-                    next_frontier[d_i] = new_m;
                     if new_m != 0 {
+                        next_frontier[d_i] = new_m;
                         reach[d_i] |= new_m;
                         next_active |= 1u32 << d_i;
                         let mut m = new_m;
@@ -7721,8 +7771,13 @@ fn compile_direct_flat16_into_scratch(
                 if next_active == 0 {
                     break;
                 }
+                let mut nm = next_active;
+                while nm != 0 {
+                    let d_i = nm.trailing_zeros() as usize;
+                    nm &= nm - 1;
+                    frontier[d_i] = next_frontier[d_i];
+                }
                 active_mask = next_active;
-                frontier[..n_dust].copy_from_slice(&next_frontier[..n_dust]);
             }
         }
     }

@@ -1366,9 +1366,10 @@ fn try_verify_direct_flat16_prog(
                 && vectors[v_idx].expected.len() == 1
             {
                 let v = &vectors[v_idx];
+                let mut it = v.inputs.iter();
                 if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
-                    v.inputs.first_key_value(),
-                    v.inputs.last_key_value(),
+                    it.next(),
+                    it.next(),
                     v.expected.first_key_value(),
                 ) {
                     if k0.len() == 1
@@ -1577,9 +1578,10 @@ fn try_verify_direct_flat16_prog(
                 for l in 0..blen {
                     let v = &vectors[base_slot + l];
                     if v.inputs.len() == 2 && v.expected.len() == 1 {
+                        let mut it = v.inputs.iter();
                         if let (Some((k0, &v0)), Some((k1, &v1)), Some((ek, &ev))) = (
-                            v.inputs.first_key_value(),
-                            v.inputs.last_key_value(),
+                            it.next(),
+                            it.next(),
                             v.expected.first_key_value(),
                         ) {
                             if k0.len() == 1
@@ -1742,7 +1744,7 @@ fn try_verify_direct_flat16_prog(
             let verified = passed == len && (!require_drc || drc.valid);
             if verified {
                 if let Some(hout) = hazards_out.as_deref_mut() {
-                    *hout = count_hazards_flat16(prog, settle_ticks, false);
+                    *hout = count_hazards_flat16_with_base(prog, settle_ticks, false, Some((&base_out, &base_state)));
                 }
             }
             return Some(TruthTableReport {
@@ -4064,6 +4066,15 @@ fn count_hazards_flat16(
     settle_ticks: u64,
     all_pairs: bool,
 ) -> Option<usize> {
+    count_hazards_flat16_with_base(prog, settle_ticks, all_pairs, None)
+}
+
+fn count_hazards_flat16_with_base(
+    prog: &mut DirectFlat16Program,
+    settle_ticks: u64,
+    all_pairs: bool,
+    precomputed_base: Option<(&[u8; 16], &[u8; 16])>,
+) -> Option<usize> {
     let n_in = prog.input_count;
     let n_out = prog.output_count;
     if n_in == 0 || n_in > 8 || n_out == 0 || n_out > 8 {
@@ -4077,9 +4088,14 @@ fn count_hazards_flat16(
     // 16-lane SIMD timed DAG hazard scan (all 8 transitions of 2-input `xor_bulky` in ONE single batch!)
     // Stack-tiered to avoid 8 KB stack memset on 1..4 input circuits (`count <= 16` uses only 512 B)!
     if prog.ensure_dag_timed() && settle_ticks >= (prog.max_dag_delay as u64) + 4 && count <= 256 {
-        let mut base_out = [0u8; 16];
-        let mut base_state = [0u8; 16];
-        prog.eval_dag_steady(&[], &mut base_out, &mut base_state);
+        let (base_out, base_state) = if let Some((bo, bs)) = precomputed_base {
+            (*bo, *bs)
+        } else {
+            let mut bo = [0u8; 16];
+            let mut bs = [0u8; 16];
+            prog.eval_dag_steady(&[], &mut bo, &mut bs);
+            (bo, bs)
+        };
 
         let mut init_out = [[0u8; 16]; 16];
         let mut init_state = [[0u8; 16]; 16];

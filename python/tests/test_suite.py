@@ -1017,6 +1017,7 @@ result = {
                     "rsenginemc://guide/code-mode",
                     "rsenginemc://mechanics/versions",
                     "rsenginemc://mechanics/entities",
+                    "rsenginemc://mechanics/formats",
                 ],
             )
             for idx, uri in enumerate(uris, start=9):
@@ -6850,6 +6851,727 @@ result = {
                         )
                 finally:
                     self.engine.timeline_close(tid_p)
+
+    def test_36_wave15_schematics_patch_visualizer_mcp_cli(self):
+        """Test #36: Wave 15 /fill 32,768 chunking, Sponge we_offset & v3 ticks, legacy 1.12 IDs,
+        Bedrock blockstates & entity metadata parity, execute positioned, pending-tick transforms/merge,
+        closed-loop apply_mcfunction_patch, Wave 15 DSL & studio_url seed/bookmarks, offline HTML report
+        A/B diff + heatmap + entity roster + bookmarks, MCP formats resource, 5 Wave 15 RPCs & CLI."""
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+        import xml.etree.ElementTree as ET
+
+        from rsforge import (
+            CircuitBuilder,
+            RedstoneEngine,
+            RedstoneMcpServer,
+            apply_mcfunction_patch,
+            compose_circuits,
+            crop_circuit,
+            decode_studio_url,
+            diff_mcfunction_patch,
+            export_mcfunction,
+            export_sponge_schem,
+            inspect_schematic,
+            load_any_schematic,
+            load_legacy_schematic,
+            load_litematic,
+            load_mcfunction,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            mirror_circuit,
+            parse_mcfunction,
+            render_html_report,
+            render_waveform_svg,
+            rotate_circuit,
+            save_litematic,
+            save_mcstructure,
+            save_structure_nbt,
+            studio_url,
+            tile_circuit,
+            to_minecraft_blockstate,
+            translate_circuit,
+        )
+        from rsforge.export import _split_fill_box
+        from rsforge.mcp_server import _CATALOG_BY_NAME
+        from rsforge.schematics import (
+            _looks_like_mcfunction,
+            nbt_byte_array,
+            nbt_int,
+            nbt_short,
+            nbt_str,
+            read_nbt_bytes,
+            write_nbt_bytes,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # ------------------------------------------------------------------
+            # 1. Vanilla 32,768-Block `/fill` Chunking (air clear + compress_fill)
+            # ------------------------------------------------------------------
+            sub_boxes = _split_fill_box(0, 0, 0, 63, 31, 31, max_vol=32768)
+            self.assertEqual(len(sub_boxes), 2)
+            total_sub_vol = 0
+            for (x0, y0, z0), (x1, y1, z1) in sub_boxes:
+                vol = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+                self.assertLessEqual(vol, 32768)
+                total_sub_vol += vol
+            self.assertEqual(total_sub_vol, 64 * 32 * 32)
+
+            # Sparse circuit spanning 40x20x45 = 36,000 volume -> air clear MUST chunk <= 32768
+            big_sparse = (
+                CircuitBuilder("big_sparse_bounds")
+                .block(0, 0, 0, "stone")
+                .block(39, 19, 44, "gold_block")
+                .to_dict()
+            )
+            mcf_big = export_mcfunction(big_sparse, compress_fill=True)
+            fill_lines = [ln for ln in mcf_big.splitlines() if ln.startswith("fill ")]
+            self.assertGreaterEqual(len(fill_lines), 2)
+            for fl in fill_lines:
+                toks = fl.split()
+                coords = [int(t[1:]) for t in toks[1:7]]
+                vol = (abs(coords[3] - coords[0]) + 1) * (abs(coords[4] - coords[1]) + 1) * (abs(coords[5] - coords[2]) + 1)
+                self.assertLessEqual(vol, 32768, f"fill exceeds 32,768 vanilla limit: {fl}")
+            rt_sparse = parse_mcfunction(mcf_big)
+            self.assertEqual(len(rt_sparse["blocks"]), 2)
+
+            # Contiguous 34x32x32 = 34,816 stone cuboid with compress_fill=True -> split into <= 32,768 fills!
+            slab_blocks = [
+                {"pos": [x, y, z], "type": "stone"}
+                for x in range(34)
+                for y in range(32)
+                for z in range(32)
+            ]
+            big_slab = {"name": "big_slab", "blocks": slab_blocks, "inputs": [], "outputs": []}
+            mcf_slab = export_mcfunction(big_slab, compress_fill=True)
+            stone_fills = [ln for ln in mcf_slab.splitlines() if ln.startswith("fill ") and "minecraft:stone" in ln]
+            air_fills = [ln for ln in mcf_slab.splitlines() if ln.startswith("fill ") and "minecraft:air" in ln]
+            self.assertGreaterEqual(len(air_fills), 2)
+            self.assertGreaterEqual(len(stone_fills), 2)
+            covered_stone = 0
+            for fl in stone_fills:
+                toks = fl.split()
+                coords = [int(t[1:]) for t in toks[1:7]]
+                vol = (abs(coords[3] - coords[0]) + 1) * (abs(coords[4] - coords[1]) + 1) * (abs(coords[5] - coords[2]) + 1)
+                self.assertLessEqual(vol, 32768, f"compress_fill cuboid exceeded 32,768: {fl}")
+                covered_stone += vol
+            self.assertEqual(covered_stone, 34 * 32 * 32)
+
+            # ------------------------------------------------------------------
+            # 2. Sponge `.schem` v2/v3 `we_offset` & v3 Pending Block/Fluid Ticks
+            # ------------------------------------------------------------------
+            schem_src = (
+                CircuitBuilder("sponge_offset_ticks")
+                .floor(0, 0, 3, 2, y=0)
+                .repeater(1, 1, 1, facing="east", delay=2)
+                .water(2, 1, 1, level=0)
+                .schedule_block_tick(1, 1, 1, "repeater", delay=4, priority=-1)
+                .schedule_fluid_tick(2, 1, 1, "water", delay=5, priority=0)
+                .to_dict()
+            )
+            schem_src["we_offset"] = [-3, 2, 7]
+            p_sv2 = td_p / "off_v2.schem"
+            p_sv3 = td_p / "off_v3.schem"
+            export_sponge_schem(schem_src, p_sv2, version=2)
+            export_sponge_schem(schem_src, p_sv3, version=3)
+
+            _, raw_sv2 = read_nbt_bytes(p_sv2.read_bytes())
+            self.assertEqual(raw_sv2["Offset"], [-3, 2, 7])
+            _, raw_sv3 = read_nbt_bytes(p_sv3.read_bytes())
+            self.assertEqual(raw_sv3["Schematic"]["Offset"], [-3, 2, 7])
+            self.assertEqual(len(raw_sv3["Schematic"]["Blocks"]["BlockTicks"]), 1)
+            self.assertEqual(len(raw_sv3["Schematic"]["Blocks"]["FluidTicks"]), 1)
+
+            insp_v3 = inspect_schematic(p_sv3)
+            self.assertEqual(insp_v3["we_offset"], [-3, 2, 7])
+            self.assertEqual(insp_v3["pending_block_ticks"], 1)
+            self.assertEqual(insp_v3["pending_fluid_ticks"], 1)
+
+            rel_sv2 = load_schem(p_sv2)
+            rel_sv3 = load_schem(p_sv3)
+            self.assertEqual(rel_sv2["we_offset"], [-3, 2, 7])
+            self.assertEqual(rel_sv3["we_offset"], [-3, 2, 7])
+            self.assertEqual(rel_sv3["pending_block_ticks"][0]["block"], "repeater")
+            self.assertEqual(rel_sv3["pending_block_ticks"][0]["pos"], [1, 1, 1])
+            self.assertEqual(rel_sv3["pending_block_ticks"][0]["time"], 4)
+            self.assertEqual(rel_sv3["pending_block_ticks"][0]["priority"], -1)
+            self.assertEqual(rel_sv3["pending_fluid_ticks"][0]["fluid"], "water")
+            self.assertEqual(rel_sv3["pending_fluid_ticks"][0]["pos"], [2, 1, 1])
+            self.assertEqual(rel_sv3["pending_fluid_ticks"][0]["time"], 5)
+
+            # ------------------------------------------------------------------
+            # 3. Legacy `.schematic` (1.12) Missing Redstone/Farm IDs
+            # ------------------------------------------------------------------
+            legacy_entries = [
+                (51, 7, "fire", {"age": "7"}),
+                (52, 0, "spawner", {}),
+                (59, 5, "wheat", {"age": "5"}),
+                (60, 4, "farmland", {"moisture": "4"}),
+                (73, 0, "redstone_ore", {"lit": "false"}),
+                (74, 0, "redstone_ore", {"lit": "true"}),
+                (81, 3, "cactus", {"age": "3"}),
+                (83, 2, "sugar_cane", {"age": "2"}),
+                (90, 2, "nether_portal", {"axis": "z"}),
+                (115, 3, "nether_wart", {"age": "3"}),
+                (137, 2 | 8, "command_block", {"facing": "north", "conditional": "true"}),
+                (210, 3, "repeating_command_block", {"facing": "south", "conditional": "false"}),
+                (211, 5 | 8, "chain_command_block", {"facing": "east", "conditional": "true"}),
+                (141, 6, "carrots", {"age": "6"}),
+                (142, 4, "potatoes", {"age": "4"}),
+                (199, 0, "chorus_plant", {}),
+                (200, 4, "chorus_flower", {"age": "4"}),
+                (207, 2, "beetroots", {"age": "2"}),
+                (212, 2, "frosted_ice", {"age": "2"}),
+                (216, 4, "bone_block", {"axis": "x"}),
+            ]
+            leg_w = len(legacy_entries)
+            leg_root = {
+                "Width": nbt_short(leg_w),
+                "Height": nbt_short(1),
+                "Length": nbt_short(1),
+                "Materials": nbt_str("Alpha"),
+                "Blocks": nbt_byte_array(bytes(bid for bid, _, _, _ in legacy_entries)),
+                "Data": nbt_byte_array(bytes(dat for _, dat, _, _ in legacy_entries)),
+                "WEOffsetX": nbt_int(-1),
+                "WEOffsetY": nbt_int(0),
+                "WEOffsetZ": nbt_int(2),
+            }
+            p_leg = td_p / "w15_legacy.schematic"
+            p_leg.write_bytes(write_nbt_bytes("Schematic", leg_root, compress=True))
+            leg_c = load_legacy_schematic(p_leg)
+            leg_bm = {tuple(b["pos"]): b for b in leg_c["blocks"]}
+            self.assertEqual(leg_c["we_offset"], [-1, 0, 2])
+            for xi, (_, _, exp_type, exp_props) in enumerate(legacy_entries):
+                blk_l = leg_bm[(xi, 0, 0)]
+                self.assertEqual(blk_l["type"], exp_type, f"legacy x={xi}")
+                for pk, pv in exp_props.items():
+                    self.assertEqual(blk_l.get("props", {}).get(pk), pv, f"legacy x={xi} {exp_type}.{pk}")
+
+            # ------------------------------------------------------------------
+            # 4. Bedrock `.mcstructure` Blockstate Parity (11 Wave 15 block families)
+            # ------------------------------------------------------------------
+            bed_b = (
+                CircuitBuilder("w15_bedrock_blocks")
+                .fire(0, 0, 0, soul=False, age=7)
+                .fire(1, 0, 0, soul=True)
+                .block(2, 0, 0, "nether_portal", props={"axis": "z"})
+                .scaffolding(3, 0, 0, distance=3, bottom=True)
+                .anvil(4, 0, 0, facing="east", damage=0)
+                .anvil(5, 0, 0, facing="south", damage=1)
+                .anvil(6, 0, 0, facing="west", damage=2)
+                .turtle_egg(7, 0, 0, eggs=3, hatch=1)
+                .block(8, 0, 0, "bell", props={"attachment": "single_wall", "facing": "east", "powered": "true"})
+                .block(9, 0, 0, "campfire", props={"facing": "south", "lit": "false"})
+                .block(10, 0, 0, "soul_campfire", props={"facing": "west", "lit": "true"})
+                .block(11, 0, 0, "respawn_anchor", props={"charges": "3"})
+                .block(12, 0, 0, "chorus_flower", props={"age": "4"})
+                .block(13, 0, 0, "sea_pickle", props={"pickles": "3"}, waterlogged=True)
+                .block(14, 0, 0, "sea_pickle", props={"pickles": "2"})
+                .enchanting_table(15, 0, 0)
+            )
+            bed_c = bed_b.to_dict()
+            p_bed = td_p / "w15_bedrock.mcstructure"
+            save_mcstructure(bed_c, p_bed)
+
+            # Inspect raw Bedrock NBT state names
+            _, raw_bed = read_nbt_bytes(p_bed.read_bytes(), little_endian=True)
+            bed_pal: Dict[str, List[Dict[str, Any]]] = {}
+            for pe in raw_bed["structure"]["palette"]["default"]["block_palette"]:
+                bed_pal.setdefault(pe["name"], []).append(pe.get("states") or {})
+            self.assertIn("minecraft:portal", bed_pal)
+            self.assertEqual(bed_pal["minecraft:portal"][0]["portal_axis"], "z")
+            self.assertEqual(bed_pal["minecraft:scaffolding"][0]["stability"], 3)
+            self.assertEqual(bed_pal["minecraft:scaffolding"][0]["stability_check"], 1)
+            self.assertEqual(
+                {st["damage"] for st in bed_pal["minecraft:anvil"]},
+                {"undamaged", "slightly_damaged", "very_damaged"},
+            )
+            self.assertEqual(bed_pal["minecraft:turtle_egg"][0]["turtle_egg_count"], "three_egg")
+            self.assertEqual(bed_pal["minecraft:turtle_egg"][0]["cracked_state"], "cracked")
+            self.assertEqual(bed_pal["minecraft:bell"][0]["attachment"], "side")
+            self.assertEqual(bed_pal["minecraft:bell"][0]["toggle_bit"], 1)
+            self.assertEqual(bed_pal["minecraft:campfire"][0]["extinguished"], 1)
+            self.assertEqual(bed_pal["minecraft:soul_campfire"][0]["extinguished"], 0)
+            self.assertEqual(bed_pal["minecraft:respawn_anchor"][0]["respawn_anchor_charge"], 3)
+            self.assertEqual(bed_pal["minecraft:chorus_flower"][0]["age"], 4)
+            self.assertEqual({st["cluster_count"] for st in bed_pal["minecraft:sea_pickle"]}, {2, 1})
+            self.assertIn("minecraft:enchanting_table", bed_pal)
+
+            # Verify full Bedrock round-trip
+            rt_bed = load_mcstructure(p_bed)
+            rt_bm = {tuple(b["pos"]): b for b in rt_bed["blocks"]}
+            self.assertEqual(rt_bm[(0, 0, 0)]["type"], "fire")
+            self.assertEqual(rt_bm[(0, 0, 0)]["props"]["age"], "7")
+            self.assertEqual(rt_bm[(1, 0, 0)]["type"], "soul_fire")
+            self.assertEqual(rt_bm[(2, 0, 0)]["type"], "nether_portal")
+            self.assertEqual(rt_bm[(2, 0, 0)]["props"]["axis"], "z")
+            self.assertEqual(rt_bm[(3, 0, 0)]["props"]["distance"], "3")
+            self.assertEqual(rt_bm[(3, 0, 0)]["props"]["bottom"], "true")
+            self.assertEqual(rt_bm[(4, 0, 0)]["type"], "anvil")
+            self.assertEqual(rt_bm[(4, 0, 0)]["props"]["facing"], "east")
+            self.assertEqual(rt_bm[(5, 0, 0)]["type"], "chipped_anvil")
+            self.assertEqual(rt_bm[(5, 0, 0)]["props"]["facing"], "south")
+            self.assertEqual(rt_bm[(6, 0, 0)]["type"], "damaged_anvil")
+            self.assertEqual(rt_bm[(6, 0, 0)]["props"]["facing"], "west")
+            self.assertEqual(rt_bm[(7, 0, 0)]["props"]["eggs"], "3")
+            self.assertEqual(rt_bm[(7, 0, 0)]["props"]["hatch"], "1")
+            self.assertEqual(rt_bm[(8, 0, 0)]["props"]["attachment"], "single_wall")
+            self.assertEqual(rt_bm[(8, 0, 0)]["props"]["facing"], "east")
+            self.assertEqual(rt_bm[(8, 0, 0)]["props"]["powered"], "true")
+            self.assertEqual(rt_bm[(9, 0, 0)]["props"]["lit"], "false")
+            self.assertEqual(rt_bm[(10, 0, 0)]["props"]["lit"], "true")
+            self.assertEqual(rt_bm[(11, 0, 0)]["props"]["charges"], "3")
+            self.assertEqual(rt_bm[(12, 0, 0)]["props"]["age"], "4")
+            self.assertEqual(rt_bm[(13, 0, 0)]["props"]["pickles"], "3")
+            self.assertIn([13, 0, 0], rt_bed.get("waterlogged") or [])
+            self.assertEqual(rt_bm[(14, 0, 0)]["props"]["pickles"], "2")
+            self.assertNotIn([14, 0, 0], rt_bed.get("waterlogged") or [])
+            self.assertEqual(rt_bm[(15, 0, 0)]["type"], "enchanting_table")
+
+            # ------------------------------------------------------------------
+            # 5. Wave 15 Entity Metadata & Mobs Parity across ALL 5 Formats
+            # ------------------------------------------------------------------
+            meta_b = (
+                CircuitBuilder("w15_entity_parity")
+                .floor(0, 0, 6, 3, y=0)
+                .villager((0.5, 1.0, 0.5), villager_profession="fletcher", glowing=True, glowing_ticks=180)
+                .mooshroom((1.5, 1.0, 0.5), mooshroom_brown=True)
+                .warden((2.5, 1.0, 0.5), warden_anger=95)
+                .wither((3.5, 1.0, 0.5), wither_invuln_ticks=160)
+                .zombie((4.5, 1.0, 0.5), helmet="iron_helmet", helmet_durability=120, potion_effect="weakness")
+                .piglin_brute((5.5, 1.0, 0.5), is_immune_to_zombification=True)
+                .iron_golem((0.5, 1.0, 1.5), health=40.0, crackiness="medium")
+                .elder_guardian((1.5, 1.0, 1.5), guardian_beam_ticks=45)
+                .fox((2.5, 1.0, 1.5))
+                .turtle((3.5, 1.0, 1.5))
+                .axolotl((4.5, 1.0, 1.5))
+                .strider((5.5, 1.0, 1.5))
+                .wolf((6.5, 1.0, 1.5))
+                .pillager((0.5, 1.0, 2.5), glowing=True)
+                .vindicator((1.5, 1.0, 2.5))
+                .evoker((2.5, 1.0, 2.5))
+                .lingering_potion((3.5, 2.0, 2.5), potion="healing")
+                .firework_rocket((4.5, 2.0, 2.5), flight_duration=2)
+                .wither_skull((5.5, 2.0, 2.5), charged=True)
+                .experience_bottle((6.5, 2.0, 2.5))
+            )
+            meta_c = meta_b.to_dict()
+            p_m_lite = td_p / "w15_ent.litematic"
+            p_m_v3 = td_p / "w15_ent.schem"
+            p_m_nbt = td_p / "w15_ent.nbt"
+            p_m_mcs = td_p / "w15_ent.mcstructure"
+            p_m_mcf = td_p / "w15_ent.mcfunction"
+            save_litematic(meta_c, p_m_lite)
+            export_sponge_schem(meta_c, p_m_v3, version=3)
+            save_structure_nbt(meta_c, p_m_nbt)
+            save_mcstructure(meta_c, p_m_mcs)
+            p_m_mcf.write_text(export_mcfunction(meta_c, include_nbt=True), encoding="utf-8")
+
+            for fmt_lbl, rel in (
+                ("litematic", load_litematic(p_m_lite)),
+                ("schem_v3", load_schem(p_m_v3)),
+                ("structure_nbt", load_structure_nbt(p_m_nbt)),
+                ("mcstructure", load_mcstructure(p_m_mcs)),
+                ("mcfunction", load_mcfunction(p_m_mcf)),
+            ):
+                mobs = {e["mob"]: e for e in (rel.get("entities") or []) if e.get("type") == "mob"}
+                self.assertEqual(mobs["villager"]["villager_profession"], "fletcher", fmt_lbl)
+                self.assertEqual(mobs["villager"]["villager_data"]["profession"], "fletcher", fmt_lbl)
+                self.assertTrue(mobs["villager"]["glowing"], fmt_lbl)
+                self.assertEqual(mobs["villager"]["glowing_ticks"], 180, fmt_lbl)
+                self.assertTrue(mobs["mooshroom"]["mooshroom_brown"], fmt_lbl)
+                self.assertEqual(mobs["mooshroom"]["variant"], "brown", fmt_lbl)
+                self.assertEqual(mobs["warden"]["warden_anger"], 95, fmt_lbl)
+                self.assertEqual(mobs["wither"]["wither_invuln_ticks"], 160, fmt_lbl)
+                self.assertEqual(mobs["zombie"]["helmet"], "iron_helmet", fmt_lbl)
+                self.assertEqual(mobs["zombie"]["helmet_durability"], 120, fmt_lbl)
+                self.assertEqual(mobs["zombie"]["potion_effect"], "weakness", fmt_lbl)
+                self.assertTrue(mobs["piglin_brute"]["is_immune_to_zombification"], fmt_lbl)
+                self.assertEqual(mobs["iron_golem"]["crackiness"], "medium", fmt_lbl)
+                self.assertEqual(mobs["elder_guardian"]["guardian_beam_ticks"], 45, fmt_lbl)
+                self.assertTrue(mobs["pillager"]["glowing"], fmt_lbl)
+                for wm in ("elder_guardian", "piglin_brute", "fox", "turtle", "axolotl", "strider", "wolf", "pillager", "vindicator", "evoker"):
+                    self.assertIn(wm, mobs, f"{fmt_lbl}:{wm}")
+
+            # ------------------------------------------------------------------
+            # 6. `.mcfunction` `execute positioned` Prefix
+            # ------------------------------------------------------------------
+            exec_mcf = "\n".join(
+                [
+                    "execute positioned ~10 ~5 ~-2 run setblock ~0 ~0 ~0 minecraft:chest[facing=north]",
+                    'execute positioned ~10 ~5 ~-2 run data merge block ~0 ~0 ~0 {Items:[{Slot:0b,id:"minecraft:emerald",count:9}]}',
+                    "execute positioned ~10 ~5 ~-2 positioned ~1 ~0 ~0 run fill ~0 ~0 ~0 ~1 ~0 ~0 minecraft:gold_block",
+                    "execute positioned ~10 ~5 ~-2 run summon minecraft:fox ~0.5 ~1.0 ~0.5 {Glowing:1b}",
+                ]
+            )
+            self.assertTrue(_looks_like_mcfunction(exec_mcf.encode("utf-8")))
+            exec_c = parse_mcfunction(exec_mcf, name="exec_pos_test")
+            exec_bm = {tuple(b["pos"]): b for b in exec_c["blocks"]}
+            self.assertEqual(exec_bm[(0, 0, 0)]["kind"], "chest")
+            self.assertEqual(exec_bm[(1, 0, 0)]["type"], "gold_block")
+            self.assertEqual(exec_bm[(2, 0, 0)]["type"], "gold_block")
+            self.assertEqual(exec_c["inventories"][0]["pos"], [0, 0, 0])
+            self.assertEqual(exec_c["inventories"][0]["slots"][0]["item"], "emerald")
+            self.assertEqual(exec_c["entities"][0]["mob"], "fox")
+            self.assertTrue(exec_c["entities"][0]["glowing"])
+            self.assertAlmostEqual(exec_c["entities"][0]["pos"][0], 0.5)
+            self.assertAlmostEqual(exec_c["entities"][0]["pos"][1], 1.0)
+
+            # ------------------------------------------------------------------
+            # 7. Wave 15 CircuitBuilder Helpers + Pending-Tick Transforms & Merge
+            # ------------------------------------------------------------------
+            w15_dsl = (
+                CircuitBuilder("w15_dsl")
+                .nether_portal(0, 0, 0, width=4, height=5, axis="x", lit=True)
+                .chorus_tree(5, 0, 0, height=4, flower_age=2)
+                .anvil(6, 0, 0, facing="east", damage=1)
+                .turtle_egg(7, 0, 0, eggs=4, hatch=2)
+                .fire(8, 0, 0, soul=False, age=3)
+                .fire(9, 0, 0, soul=True)
+                .enchanting_table(10, 0, 0)
+                .scaffolding(11, 0, 0, height=3)
+                .schedule_block_tick(6, 0, 0, "chipped_anvil", delay=2, priority=-1)
+                .schedule_fluid_tick(5, 0, 0, "water", delay=5, priority=0)
+                .to_dict()
+            )
+            w15_bm = {tuple(b["pos"]): b for b in w15_dsl["blocks"]}
+            self.assertEqual(w15_bm[(0, 0, 0)]["type"], "obsidian")
+            self.assertEqual(w15_bm[(1, 1, 0)]["type"], "nether_portal")
+            self.assertEqual(w15_bm[(1, 1, 0)]["props"]["axis"], "x")
+            self.assertEqual(w15_bm[(5, 0, 0)]["type"], "chorus_plant")
+            self.assertEqual(w15_bm[(5, 3, 0)]["type"], "chorus_flower")
+            self.assertEqual(w15_bm[(5, 3, 0)]["props"]["age"], "2")
+            self.assertEqual(w15_bm[(11, 2, 0)]["type"], "scaffolding")
+
+            # Pending ticks rotate, mirror, translate, crop, compose & tile cleanly
+            t_rot = rotate_circuit(w15_dsl, 90)
+            self.assertEqual(t_rot["pending_block_ticks"][0]["pos"], [0, 0, 6])
+            t_mir = mirror_circuit(w15_dsl, "x")
+            self.assertEqual(t_mir["pending_block_ticks"][0]["pos"], [-6, 0, 0])
+            t_tr = translate_circuit(w15_dsl, 1, 2, 3)
+            self.assertEqual(t_tr["pending_block_ticks"][0]["pos"], [7, 2, 3])
+            self.assertEqual(t_tr["pending_fluid_ticks"][0]["pos"], [6, 2, 3])
+            t_crp = crop_circuit(w15_dsl, (5, 0, 0), (6, 4, 0), normalize_origin=True)
+            self.assertEqual(t_crp["pending_block_ticks"][0]["pos"], [1, 0, 0])
+            self.assertEqual(t_crp["pending_fluid_ticks"][0]["pos"], [0, 0, 0])
+            t_comp = compose_circuits(w15_dsl, w15_dsl, offset=(0, 0, 10))
+            self.assertEqual(len(t_comp["pending_block_ticks"]), 2)
+            self.assertEqual(len(t_comp["pending_fluid_ticks"]), 2)
+            t_tile = tile_circuit(w15_dsl, count=3, stride=(0, 0, 8))
+            self.assertEqual(len(t_tile["pending_block_ticks"]), 3)
+            self.assertEqual(len(t_tile["pending_fluid_ticks"]), 3)
+            # Duplicate merge at (0,0,0) deduplicates pending ticks!
+            t_dedup = compose_circuits(w15_dsl, w15_dsl, offset=(0, 0, 0))
+            self.assertEqual(len(t_dedup["pending_block_ticks"]), 1)
+
+            # ------------------------------------------------------------------
+            # 8. Closed-Loop `apply_mcfunction_patch(A, diff_mcfunction_patch(A, B)) == B`
+            # ------------------------------------------------------------------
+            c_a = (
+                CircuitBuilder("patch_a")
+                .floor(0, 0, 3, 1, y=0)
+                .repeater(1, 1, 0, facing="east", delay=1)
+                .lamp(2, 1, 0)
+                .chest(3, 1, 0, items=[("iron_ingot", 4)])
+                .to_dict()
+            )
+            c_b = (
+                CircuitBuilder("patch_b")
+                .floor(0, 0, 3, 1, y=0)
+                .repeater(1, 1, 0, facing="east", delay=4)
+                .chest(3, 1, 0, items=[("diamond", 16)])
+                .scaffolding(0, 1, 1, waterlogged=True)
+                .fox((1.5, 1.0, 1.5), glowing=True)
+                .to_dict()
+            )
+
+            def _canonical_circuit_sig(c: Dict[str, Any]):
+                wl = {tuple(p) for p in (c.get("waterlogged") or [])}
+                b_sig = {
+                    tuple(b["pos"]): to_minecraft_blockstate(b, waterlogged=(tuple(b["pos"]) in wl))
+                    for b in (c.get("blocks") or [])
+                }
+                i_sig = {
+                    tuple(iv["pos"]): [(int(s["slot"]), str(s["item"]), int(s["count"])) for s in (iv.get("slots") or [])]
+                    for iv in (c.get("inventories") or [])
+                }
+                e_sig = sorted(
+                    (
+                        str(e.get("type")),
+                        str(e.get("mob", "")),
+                        tuple(round(float(v), 3) for v in (e.get("pos") or [0, 0, 0])),
+                        bool(e.get("glowing", False)),
+                    )
+                    for e in (c.get("entities") or [])
+                )
+                return b_sig, i_sig, e_sig
+
+            # Mode 1: standard setblock + include_entities with non-zero origin
+            patch_std = diff_mcfunction_patch(c_a, c_b, origin=(10, 20, 30), include_nbt=True, include_entities=True)
+            applied_std = apply_mcfunction_patch(c_a, patch_std, origin=(10, 20, 30))
+            self.assertEqual(_canonical_circuit_sig(applied_std), _canonical_circuit_sig(c_b))
+
+            # Mode 2: data_merge=True (chest at 3,1,0 only changed items -> MUST use `data merge block`, NOT `setblock`!)
+            patch_dm = diff_mcfunction_patch(
+                c_a, c_b, origin=(5, -3, 8), include_nbt=True, data_merge=True, include_entities=True
+            )
+            self.assertIn("data merge block ~8 ~-2 ~8 ", patch_dm)
+            self.assertFalse(any(ln.startswith("setblock ~8 ~-2 ~8 ") for ln in patch_dm.splitlines()))
+            self.assertIn("summon minecraft:fox ", patch_dm)
+            applied_dm = apply_mcfunction_patch(c_a, patch_dm, origin=(5, -3, 8))
+            self.assertEqual(_canonical_circuit_sig(applied_dm), _canonical_circuit_sig(c_b))
+
+            # ------------------------------------------------------------------
+            # 9. `studio_url` / `decode_studio_url` with `seed` & `bookmarks`
+            # ------------------------------------------------------------------
+            bms_sample = [{"gt": 4, "label": "Input Rising"}, {"gt": 12, "label": "Piston Spit", "color": "#22c55e"}]
+            u_inline = studio_url(c_a, version="java_1_21_4", seed=1337, bookmarks=bms_sample)
+            dec_inline = decode_studio_url(u_inline)
+            self.assertEqual(dec_inline["seed"], 1337)
+            self.assertEqual(dec_inline["bookmarks"], bms_sample)
+            self.assertEqual(dec_inline["circuit"], c_a)
+
+            u_tpl = studio_url(template="xor_gate", version="java_26_1", seed=42, bookmarks=bms_sample)
+            dec_tpl = decode_studio_url(u_tpl)
+            self.assertEqual(dec_tpl["template"], "xor_gate")
+            self.assertEqual(dec_tpl["seed"], 42)
+            self.assertEqual(dec_tpl["bookmarks"], bms_sample)
+
+            # ------------------------------------------------------------------
+            # 10. Visualizer: Waveform Bookmarks + Offline HTML Report A/B Diff, Heatmap Tab & Entity Roster
+            # ------------------------------------------------------------------
+            wf_svg = render_waveform_svg(
+                {"ticks": 16, "gt_range": [0, 16], "channels": {"IN": [0] * 4 + [1] * 13, "OUT": [0] * 12 + [1] * 5}},
+                bookmarks=bms_sample,
+            )
+            ET.fromstring(wf_svg)
+            self.assertIn("waveform-bookmarks", wf_svg)
+            self.assertIn("Piston Spit", wf_svg)
+            self.assertIn("Input Rising", wf_svg)
+
+            rep_w15 = render_html_report(
+                c_b,
+                circuit_b=c_a,
+                power_heatmap=True,
+                bookmarks=bms_sample,
+                ticks=14,
+                versions="none",
+            )
+            self.assertNotIn("http://", rep_w15.lower())
+            self.assertNotIn("https://", rep_w15.lower())
+            self.assertFalse(any(ord(ch) >= 0x1F300 for ch in rep_w15))
+            self.assertIn("07 // A/B SCHEMATIC &amp; BOM DIFF", rep_w15)
+            self.assertIn('id="sixview-heatmap"', rep_w15)
+            self.assertIn("Power Heatmap (SS 0..15)", rep_w15)
+            self.assertIn('id="entity-roster"', rep_w15)
+            self.assertIn("mob:fox", rep_w15)
+            self.assertIn('id="btn-copy-patch"', rep_w15)
+            self.assertIn('id="diff-patch-data"', rep_w15)
+
+            # ------------------------------------------------------------------
+            # 11. MCP Code-Mode: apply_patch, formats resource, catalog & 5 Wave 15 RPCs
+            # ------------------------------------------------------------------
+            for req_cat in (
+                "circuit.apply_patch",
+                "timeline.subticks_filtered",
+                "timeline.ignite_block",
+                "timeline.repair_iron_golem",
+                "timeline.equip_mob",
+                "timeline.set_mob_immunity",
+                "timeline.throw_potion",
+            ):
+                self.assertIn(req_cat, _CATALOG_BY_NAME)
+
+            mcp = RedstoneMcpServer(mode="code", engine=self.engine)
+            try:
+                mcp.circuits["w15_a"] = c_a
+                mcp.circuits["w15_b"] = c_b
+                dp_res = mcp._rs_api.circuit.diff_patch("w15_a", "w15_b", data_merge=True, include_entities=True)
+                self.assertTrue(dp_res["data_merge"])
+                self.assertTrue(dp_res["include_entities"])
+                ap_res = mcp._rs_api.circuit.apply_patch("w15_a", dp_res["patch"], save_as="w15_rebuilt")
+                self.assertEqual(ap_res["saved_to_store"], "w15_rebuilt")
+                self.assertEqual(_canonical_circuit_sig(ap_res["circuit"]), _canonical_circuit_sig(c_b))
+
+                p_mcp_dm = td_p / "mcp_dm.mcfunction"
+                mcp._rs_api.io.export("w15_b", "mcfunction", str(p_mcp_dm), data_merge=True)
+                self.assertIn("data merge block ~", p_mcp_dm.read_text(encoding="utf-8"))
+
+                p_mcp_rep = td_p / "mcp_w15_rep.html"
+                mcp_rep = mcp._rs_api.viz.html_report(
+                    "w15_b",
+                    circuit_b="w15_a",
+                    power_heatmap=True,
+                    bookmarks=bms_sample,
+                    versions="none",
+                    ticks=8,
+                    output_path=str(p_mcp_rep),
+                )
+                self.assertTrue(p_mcp_rep.exists())
+                self.assertIn("07 // A/B SCHEMATIC &amp; BOM DIFF", mcp_rep["html"])
+
+                fmt_res = json.loads(mcp.read_resource("rsenginemc://mechanics/formats")["contents"][0]["text"])
+                self.assertEqual(fmt_res["format_count"], 7)
+                for fk in ("litematic", "schem", "legacy_schematic", "mcstructure", "structure_nbt", "mcfunction", "json"):
+                    self.assertIn(fk, fmt_res["formats"])
+            finally:
+                mcp.close()
+
+            # ------------------------------------------------------------------
+            # 12. 5 Wave 15 RPC Wrappers + `timeline_subticks_filtered` (stub + live auto-check)
+            # ------------------------------------------------------------------
+            rec_calls: List[Tuple[str, Any]] = []
+            stub_eng = RedstoneEngine()
+
+            def _stub_call(method: str, params: Any = None):
+                rec_calls.append((method, params))
+                if method == "timeline_subticks":
+                    return {
+                        "gt": 4,
+                        "events": [
+                            {"phase": 1, "pos": [1, 1, 0], "kind": "block_tick"},
+                            {"phase": 3, "pos": [2, 1, 0], "kind": "block_event"},
+                            {"phase": 3, "pos": [1, 1, 0], "kind": "block_event"},
+                            {"phase": 5, "pos": [3, 1, 0], "kind": "entity_tick"},
+                        ],
+                    }
+                return {"ok": True}
+
+            stub_eng.call = _stub_call  # type: ignore[method-assign]
+            stub_eng.timeline_ignite_block(9, (1, 2, 3), item="fire_charge")
+            stub_eng.timeline_repair_iron_golem(9, 11)
+            stub_eng.timeline_equip_mob(9, 12, "iron_helmet")
+            stub_eng.timeline_set_mob_immunity(9, 13, immune_to_zombification=True)
+            stub_eng.timeline_throw_potion(9, (1.5, 2.5, 3.5), (0.2, 0.1, 0.0), potion="water")
+            self.assertEqual(
+                rec_calls,
+                [
+                    ("timeline_ignite_block", {"timeline_id": 9, "pos": [1, 2, 3], "item": "fire_charge"}),
+                    ("timeline_repair_iron_golem", {"timeline_id": 9, "entity_id": 11}),
+                    ("timeline_equip_mob", {"timeline_id": 9, "entity_id": 12, "item": "iron_helmet"}),
+                    ("timeline_set_mob_immunity", {"timeline_id": 9, "entity_id": 13, "immune_to_zombification": True}),
+                    (
+                        "timeline_throw_potion",
+                        {"timeline_id": 9, "pos": [1.5, 2.5, 3.5], "vel": [0.2, 0.1, 0.0], "potion": "water"},
+                    ),
+                ],
+            )
+            st_filt = stub_eng.timeline_subticks_filtered(9, gt=4, phases=[1, 3], pos=[1, 1, 0])
+            self.assertEqual(st_filt["total_events"], 4)
+            self.assertEqual(st_filt["filtered_count"], 2)
+            self.assertEqual([ev["phase"] for ev in st_filt["events"]], [1, 3])
+
+            # Automatically exercise live Rust Wave 15 binary when templates >= 91
+            tpl_names = [t["name"] for t in self.engine.list_templates()]
+            if len(tpl_names) >= 91:
+                for idx_tpl in range(88, len(tpl_names)):
+                    tpl_c = self.engine.get_template(tpl_names[idx_tpl])
+                    self.assertGreater(len(tpl_c.get("blocks") or []), 0)
+                live_c = (
+                    CircuitBuilder("w15_live_rpc")
+                    .floor(0, 0, 5, 2, y=0)
+                    .nether_portal(0, 1, 0, width=4, height=5, axis="x", lit=False)
+                    .iron_golem((1.5, 1.0, 2.0), health=50.0)
+                    .zombie((2.5, 1.0, 2.0))
+                    .piglin((3.5, 1.0, 2.0))
+                    .to_dict()
+                )
+                tl15 = self.engine.timeline_open(live_c, version="java_1_21_4")
+                tid15 = int(tl15["timeline_id"])
+                try:
+                    self.assertIsInstance(self.engine.timeline_ignite_block(tid15, (1, 2, 0), item="flint_and_steel"), dict)
+                    ents15 = (tl15.get("state") or {}).get("entities") or []
+                    ig = [e for e in ents15 if e.get("mob") == "iron_golem" and "id" in e]
+                    if ig:
+                        self.assertIsInstance(self.engine.timeline_repair_iron_golem(tid15, int(ig[0]["id"])), dict)
+                    zm = [e for e in ents15 if e.get("mob") == "zombie" and "id" in e]
+                    if zm:
+                        self.assertIsInstance(self.engine.timeline_equip_mob(tid15, int(zm[0]["id"]), "iron_helmet"), dict)
+                    pg = [e for e in ents15 if e.get("mob") == "piglin" and "id" in e]
+                    if pg:
+                        self.assertIsInstance(self.engine.timeline_set_mob_immunity(tid15, int(pg[0]["id"]), True), dict)
+                    self.assertIsInstance(
+                        self.engine.timeline_throw_potion(tid15, (2.5, 3.0, 2.0), (0.0, -0.2, 0.0), potion="water"),
+                        dict,
+                    )
+                finally:
+                    self.engine.timeline_close(tid15)
+
+            # ------------------------------------------------------------------
+            # 13. CLI: `patch`, `report --compare --heatmap --bookmarks`, `convert/transform --data-merge`
+            # ------------------------------------------------------------------
+            p_ca = td_p / "w15_ca.json"
+            p_cb = td_p / "w15_cb.json"
+            p_ca.write_text(json.dumps(c_a), encoding="utf-8")
+            p_cb.write_text(json.dumps(c_b), encoding="utf-8")
+            p_patch_out = td_p / "w15_cli.mcfunction"
+            p_applied_out = td_p / "w15_applied.json"
+            p_rep_cli = td_p / "w15_cli_rep.html"
+            p_conv_dm = td_p / "w15_conv_dm.mcfunction"
+            p_xf_dm = td_p / "w15_xf_dm.mcfunction"
+            env_cli = dict(_os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+
+            res_patch = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "patch",
+                    str(p_ca), str(p_cb),
+                    "-o", str(p_patch_out),
+                    "--data-merge", "--include-entities",
+                    "--apply-to", str(p_applied_out),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_cli,
+                check=True,
+            )
+            pj = json.loads(res_patch.stdout)
+            self.assertTrue(pj["data_merge"])
+            self.assertTrue(pj["include_entities"])
+            self.assertTrue(p_patch_out.exists())
+            self.assertTrue(p_applied_out.exists())
+            self.assertEqual(_canonical_circuit_sig(json.loads(p_applied_out.read_text(encoding="utf-8"))), _canonical_circuit_sig(c_b))
+
+            res_rep = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "report",
+                    str(p_cb), "--compare", str(p_ca),
+                    "--heatmap",
+                    "--bookmarks", json.dumps(bms_sample),
+                    "--versions", "none",
+                    "--ticks", "14",
+                    "-o", str(p_rep_cli),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_cli,
+                check=True,
+            )
+            rj = json.loads(res_rep.stdout)
+            self.assertTrue(rj["power_heatmap"])
+            self.assertEqual(rj["bookmarks"], 2)
+            rep_cli_html = p_rep_cli.read_text(encoding="utf-8")
+            self.assertIn("07 // A/B SCHEMATIC &amp; BOM DIFF", rep_cli_html)
+            self.assertIn('id="sixview-heatmap"', rep_cli_html)
+            self.assertNotIn("http://", rep_cli_html.lower())
+            self.assertNotIn("https://", rep_cli_html.lower())
+
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "convert", str(p_cb), str(p_conv_dm), "--data-merge", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("data merge block ~", p_conv_dm.read_text(encoding="utf-8"))
+
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "transform", str(p_cb), "--out", str(p_xf_dm), "--rotate", "90", "--data-merge", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("data merge block ~", p_xf_dm.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

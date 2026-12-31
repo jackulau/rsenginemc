@@ -859,6 +859,48 @@ def _greedy_fill_boxes(
     return boxes
 
 
+def _split_fill_box(
+    x0: int,
+    y0: int,
+    z0: int,
+    x1: int,
+    y1: int,
+    z1: int,
+    max_vol: int = 32768,
+) -> List[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]:
+    """Split a 3D cuboid into axis-aligned sub-boxes each with volume <= `max_vol` (vanilla `/fill` limit: 32,768)."""
+    ax0, ax1 = (x0, x1) if x0 <= x1 else (x1, x0)
+    ay0, ay1 = (y0, y1) if y0 <= y1 else (y1, y0)
+    az0, az1 = (z0, z1) if z0 <= z1 else (z1, z0)
+    limit = max(1, int(max_vol))
+    out: List[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = []
+    stack: List[Tuple[int, int, int, int, int, int]] = [(ax0, ay0, az0, ax1, ay1, az1)]
+    while stack:
+        bx0, by0, bz0, bx1, by1, bz1 = stack.pop()
+        dx = bx1 - bx0 + 1
+        dy = by1 - by0 + 1
+        dz = bz1 - bz0 + 1
+        if dx * dy * dz <= limit:
+            out.append(((bx0, by0, bz0), (bx1, by1, bz1)))
+            continue
+        # Split along the longest axis in half (push high half first so low half emits first)
+        if dx >= dy and dx >= dz and dx > 1:
+            mid = bx0 + (dx // 2) - 1
+            stack.append((mid + 1, by0, bz0, bx1, by1, bz1))
+            stack.append((bx0, by0, bz0, mid, by1, bz1))
+        elif dz >= dy and dz > 1:
+            mid = bz0 + (dz // 2) - 1
+            stack.append((bx0, by0, mid + 1, bx1, by1, bz1))
+            stack.append((bx0, by0, bz0, bx1, by1, mid))
+        elif dy > 1:
+            mid = by0 + (dy // 2) - 1
+            stack.append((bx0, mid + 1, bz0, bx1, by1, bz1))
+            stack.append((bx0, by0, bz0, bx1, mid, bz1))
+        else:
+            out.append(((bx0, by0, bz0), (bx1, by1, bz1)))
+    return out
+
+
 def export_mcfunction(
     circuit: Dict[str, Any],
     origin: Tuple[int, int, int] = (0, 0, 0),
@@ -891,8 +933,11 @@ def export_mcfunction(
     lines = [
         f"# RSEngineMC export: {circuit.get('name', 'unnamed')}",
         f"# Size: {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} ({len(blocks)} blocks)",
-        f"fill ~{ox} ~{oy} ~{oz} ~{ox + max_x - min_x} ~{oy + max_y - min_y} ~{oz + max_z - min_z} minecraft:air",
     ]
+    for (cx0, cy0, cz0), (cx1, cy1, cz1) in _split_fill_box(
+        ox, oy, oz, ox + max_x - min_x, oy + max_y - min_y, oz + max_z - min_z
+    ):
+        lines.append(f"fill ~{cx0} ~{cy0} ~{cz0} ~{cx1} ~{cy1} ~{cz1} minecraft:air")
 
     # Pass 1: Structural / independent blocks
     pass1 = [b for b in blocks if b.get("type") not in DEPENDENT_TYPES]
@@ -965,12 +1010,13 @@ def export_mcfunction(
                 eff_b = _sync_blockstate_for_export(b, inv_by_rel.get(rel))
                 mergeable[rel] = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
         for (x0, y0, z0), (x1, y1, z1), st in _greedy_fill_boxes(mergeable):
-            if x0 == x1 and y0 == y1 and z0 == z1:
-                lines.append(f"setblock ~{ox + x0} ~{oy + y0} ~{oz + z0} {st}")
-            else:
-                lines.append(
-                    f"fill ~{ox + x0} ~{oy + y0} ~{oz + z0} ~{ox + x1} ~{oy + y1} ~{oz + z1} {st}"
-                )
+            for (sx0, sy0, sz0), (sx1, sy1, sz1) in _split_fill_box(x0, y0, z0, x1, y1, z1):
+                if sx0 == sx1 and sy0 == sy1 and sz0 == sz1:
+                    lines.append(f"setblock ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} {st}")
+                else:
+                    lines.append(
+                        f"fill ~{ox + sx0} ~{oy + sy0} ~{oz + sz0} ~{ox + sx1} ~{oy + sy1} ~{oz + sz1} {st}"
+                    )
         for b in nbt_pass1:
             _emit_setblock(b)
         for b in sorted(pass2, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
@@ -1197,6 +1243,73 @@ def export_sponge_schem(
         }
         payload = write_nbt_bytes("Schematic", root_v2, compress=True)
     else:
+        v3_blocks_sec: Dict[str, Any] = {
+            "Palette": palette_nbt,
+            "Data": nbt_byte_array(bytes(block_data)),
+            "BlockEntities": nbt_list(_TAG_COMPOUND, schem_block_entities),
+        }
+        raw_bt = circuit.get("pending_block_ticks") or []
+        if raw_bt:
+            bt_nbt: List[Dict[str, Any]] = []
+            seen_bt: set = set()
+            for pt in raw_bt:
+                if not isinstance(pt, dict):
+                    continue
+                p_pos = pt.get("pos")
+                if not isinstance(p_pos, (list, tuple)) or len(p_pos) < 3:
+                    continue
+                rx, ry, rz = int(p_pos[0]) - min_x, int(p_pos[1]) - min_y, int(p_pos[2]) - min_z
+                blk_id = str(pt.get("block") or pt.get("id") or "stone").strip()
+                if ":" not in blk_id:
+                    blk_id = f"minecraft:{blk_id}"
+                t_val = int(pt.get("time", pt.get("delay", 1)))
+                p_val = int(pt.get("priority", 0))
+                dkey = ((rx, ry, rz), t_val, p_val, blk_id)
+                if dkey in seen_bt:
+                    continue
+                seen_bt.add(dkey)
+                entry_bt: Dict[str, Any] = {
+                    "Pos": nbt_int_array([rx, ry, rz]),
+                    "Id": nbt_str(blk_id),
+                    "Ticks": nbt_int(t_val),
+                    "Priority": nbt_int(p_val),
+                }
+                if "sub_tick" in pt:
+                    entry_bt["SubTick"] = nbt_int(int(pt["sub_tick"]))
+                bt_nbt.append(entry_bt)
+            if bt_nbt:
+                v3_blocks_sec["BlockTicks"] = nbt_list(_TAG_COMPOUND, bt_nbt)
+        raw_ft = circuit.get("pending_fluid_ticks") or []
+        if raw_ft:
+            ft_nbt: List[Dict[str, Any]] = []
+            seen_ft: set = set()
+            for pt in raw_ft:
+                if not isinstance(pt, dict):
+                    continue
+                p_pos = pt.get("pos")
+                if not isinstance(p_pos, (list, tuple)) or len(p_pos) < 3:
+                    continue
+                rx, ry, rz = int(p_pos[0]) - min_x, int(p_pos[1]) - min_y, int(p_pos[2]) - min_z
+                fl_id = str(pt.get("fluid") or pt.get("id") or "water").strip()
+                if ":" not in fl_id:
+                    fl_id = f"minecraft:{fl_id}"
+                t_val = int(pt.get("time", pt.get("delay", 1)))
+                p_val = int(pt.get("priority", 0))
+                dkey = ((rx, ry, rz), t_val, p_val, fl_id)
+                if dkey in seen_ft:
+                    continue
+                seen_ft.add(dkey)
+                entry_ft: Dict[str, Any] = {
+                    "Pos": nbt_int_array([rx, ry, rz]),
+                    "Id": nbt_str(fl_id),
+                    "Ticks": nbt_int(t_val),
+                    "Priority": nbt_int(p_val),
+                }
+                if "sub_tick" in pt:
+                    entry_ft["SubTick"] = nbt_int(int(pt["sub_tick"]))
+                ft_nbt.append(entry_ft)
+            if ft_nbt:
+                v3_blocks_sec["FluidTicks"] = nbt_list(_TAG_COMPOUND, ft_nbt)
         schem_v3: Dict[str, Any] = {
             "Version": nbt_int(3),
             "DataVersion": nbt_int(4189),
@@ -1204,11 +1317,7 @@ def export_sponge_schem(
             "Height": nbt_short(height),
             "Length": nbt_short(length),
             "Offset": nbt_int_array(schem_offset),
-            "Blocks": {
-                "Palette": palette_nbt,
-                "Data": nbt_byte_array(bytes(block_data)),
-                "BlockEntities": nbt_list(_TAG_COMPOUND, schem_block_entities),
-            },
+            "Blocks": v3_blocks_sec,
             "Entities": nbt_list(_TAG_COMPOUND, schem_entities),
             "Metadata": meta_nbt,
         }
@@ -1230,21 +1339,40 @@ def studio_url(
     version: Optional[str] = None,
     base_url: str = DEFAULT_STUDIO_URL,
     template: Optional[str] = None,
+    seed: Optional[int] = None,
+    bookmarks: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Encode a circuit (or built-in template name) into a shareable RSEngineMC 3D Studio permalink.
 
     Produces:
-      - `<base_url>?tpl=<name>&v=<ver>` when `template` is passed (or `circuit` is a template name string)
+      - `<base_url>?tpl=<name>&v=<ver>[&seed=<int>&bookmarks=<json>]` when `template` is passed
       - `<base_url>#c=<b64url>` using RFC 1951 raw deflate (`wbits=-15`) + unpadded URL-safe base64,
         100% compatible with `studio/app.js` `decompressCircuitFromHash()`!
     """
     base = str(base_url or DEFAULT_STUDIO_URL)
+    norm_bookmarks: Optional[List[Dict[str, Any]]] = None
+    if bookmarks:
+        norm_bookmarks = []
+        for bm in bookmarks:
+            if isinstance(bm, dict) and "gt" in bm:
+                entry_bm: Dict[str, Any] = {"gt": int(bm["gt"]), "label": str(bm.get("label", ""))}
+                if bm.get("color"):
+                    entry_bm["color"] = str(bm["color"])
+                norm_bookmarks.append(entry_bm)
+        if not norm_bookmarks:
+            norm_bookmarks = None
+
     if template is not None or isinstance(circuit, str):
         tpl_name = str(template if template is not None else circuit).strip()
         if not tpl_name:
             raise ValueError("studio_url() requires a non-empty template name or circuit dict.")
         ver = str(version or "java_1_21_4")
-        qs = urlencode({"tpl": tpl_name, "v": ver})
+        q_params: Dict[str, str] = {"tpl": tpl_name, "v": ver}
+        if seed is not None:
+            q_params["seed"] = str(int(seed))
+        if norm_bookmarks is not None:
+            q_params["bookmarks"] = json.dumps(norm_bookmarks, separators=(",", ":"), ensure_ascii=False)
+        qs = urlencode(q_params)
         sep = "&" if "?" in base else "?"
         return f"{base}{sep}{qs}"
 
@@ -1256,7 +1384,11 @@ def studio_url(
         raise TypeError(f"studio_url() expects a circuit dict, CircuitBuilder, or template name string; got {type(circuit).__name__}")
 
     eff_ver = str(version or circ_dict.get("version") or "java_1_21_4")
-    payload_obj = {"v": eff_ver, "c": circ_dict}
+    payload_obj: Dict[str, Any] = {"v": eff_ver, "c": circ_dict}
+    if seed is not None:
+        payload_obj["seed"] = int(seed)
+    if norm_bookmarks is not None:
+        payload_obj["bookmarks"] = norm_bookmarks
     raw_json = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     comp = zlib.compressobj(9, zlib.DEFLATED, -15)
     compressed = comp.compress(raw_json) + comp.flush()
@@ -1280,23 +1412,47 @@ def decode_studio_url(url: str) -> Dict[str, Any]:
             raw = zlib.decompress(compressed, -15)
         decoded = json.loads(raw.decode("utf-8"))
         if isinstance(decoded, dict) and "c" in decoded and isinstance(decoded["c"], dict):
+            seed_val = int(decoded["seed"]) if decoded.get("seed") is not None else None
+            bm_val = decoded.get("bookmarks") if isinstance(decoded.get("bookmarks"), list) else []
             return {
                 "mode": "inline",
                 "version": decoded.get("v") or decoded["c"].get("version"),
                 "circuit": decoded["c"],
                 "template": None,
+                "seed": seed_val,
+                "bookmarks": bm_val,
             }
         return {
             "mode": "inline",
             "version": decoded.get("version") if isinstance(decoded, dict) else None,
             "circuit": decoded,
             "template": None,
+            "seed": None,
+            "bookmarks": [],
         }
     qs = parse_qs(parsed.query)
     tpl = qs.get("tpl", [None])[0]
     ver = qs.get("v", [None])[0]
     if tpl is not None:
-        return {"mode": "template", "version": ver, "circuit": None, "template": tpl}
+        raw_seed = qs.get("seed", [None])[0]
+        seed_val = int(raw_seed) if raw_seed is not None and str(raw_seed).strip() != "" else None
+        raw_bm = qs.get("bookmarks", [None])[0]
+        bm_val: List[Dict[str, Any]] = []
+        if raw_bm:
+            try:
+                parsed_bm = json.loads(raw_bm)
+                if isinstance(parsed_bm, list):
+                    bm_val = parsed_bm
+            except Exception:
+                bm_val = []
+        return {
+            "mode": "template",
+            "version": ver,
+            "circuit": None,
+            "template": tpl,
+            "seed": seed_val,
+            "bookmarks": bm_val,
+        }
     raise ValueError(f"Not a valid RSEngineMC Studio share URL (missing '#c=' or '?tpl='): {url}")
 
 

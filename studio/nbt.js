@@ -1443,7 +1443,7 @@ function attachCommonEntityNbt(ent, data) {
   if (ent.silent) data.Silent = tByte(1);
   if (ent.invulnerable) data.Invulnerable = tByte(1);
   if (ent.no_gravity) data.NoGravity = tByte(1);
-  if (ent.glowing) data.Glowing = tByte(1);
+  if (ent.glowing || Number(ent.glowing_ticks || 0) > 0) data.Glowing = tByte(1);
 }
 
 function readCommonEntityNbt(nbt, ent) {
@@ -1518,6 +1518,8 @@ function entityToNbtData(ent, minX, minY, minZ) {
     if (Array.isArray(ent.armor_items) && ent.armor_items.length) {
       const padded = [0, 1, 2, 3].map((i) => buildEquipmentItemNbt(ent.armor_items[i]));
       data.ArmorItems = tList(TAG_COMPOUND, padded);
+    } else if (ent.helmet) {
+      data.ArmorItems = tList(TAG_COMPOUND, [{}, {}, {}, buildEquipmentItemNbt({ item: ent.helmet, count: 1 })]);
     }
     if (Array.isArray(ent.hand_items) && ent.hand_items.length) {
       const padded = [0, 1].map((i) => buildEquipmentItemNbt(ent.hand_items[i]));
@@ -1581,6 +1583,13 @@ function entityToNbtData(ent, minX, minY, minZ) {
   } else if (et === 'end_crystal') {
     mcId = 'minecraft:end_crystal';
     data.ShowBottom = tByte(ent.show_bottom === false ? 0 : 1);
+    if (Array.isArray(ent.beam_target) && ent.beam_target.length >= 3) {
+      data.BeamTarget = {
+        X: tInt(Math.round(Number(ent.beam_target[0]) - minX)),
+        Y: tInt(Math.round(Number(ent.beam_target[1]) - minY)),
+        Z: tInt(Math.round(Number(ent.beam_target[2]) - minZ)),
+      };
+    }
   } else if (et === 'boat' || et === 'chest_boat') {
     const wood = ent.wood || 'oak';
     const isChest = et === 'chest_boat' || !!ent.inventory;
@@ -1597,8 +1606,34 @@ function entityToNbtData(ent, minX, minY, minZ) {
   } else if (et === 'xp_orb') {
     mcId = 'minecraft:experience_orb';
     data.Value = tShort(ent.value || 5);
-  } else if (et === 'projectile') {
-    mcId = `minecraft:${ent.projectile || 'snowball'}`;
+  } else if (
+    et === 'projectile' || et === 'arrow' || et === 'trident' || et === 'egg' ||
+    et === 'snowball' || et === 'ender_pearl' || et === 'wind_charge' ||
+    et === 'splash_potion' || et === 'lingering_potion' || et === 'experience_bottle' ||
+    et === 'firework_rocket' || et === 'fishing_bobber' || et === 'wither_skull'
+  ) {
+    const pKind = et === 'projectile' ? String(ent.projectile || 'snowball').toLowerCase() : et;
+    if (pKind === 'splash_potion' || pKind === 'lingering_potion') {
+      mcId = 'minecraft:potion';
+      const eff = String(ent.potion || ent.effect || ent.potion_effect || 'water').toLowerCase();
+      data.Item = {
+        id: tStr(`minecraft:${pKind}`),
+        count: tInt(1),
+        components: {
+          'minecraft:potion_contents': {
+            potion: tStr(eff.includes(':') ? eff : `minecraft:${eff}`),
+          },
+        },
+      };
+    } else if (pKind === 'firework_rocket') {
+      mcId = 'minecraft:firework_rocket';
+      if (ent.firework_lifetime !== undefined) data.LifeTime = tInt(Number(ent.firework_lifetime));
+    } else if (pKind === 'wither_skull') {
+      mcId = 'minecraft:wither_skull';
+      if (ent.dangerous || ent.charged || ent.wither_skull_charged) data.dangerous = tByte(1);
+    } else {
+      mcId = `minecraft:${pKind}`;
+    }
   }
 
   attachCommonEntityNbt(ent, data);
@@ -1625,6 +1660,7 @@ const KNOWN_NON_MOB_ENTITY_IDS = new Set([
   'item', 'tnt', 'primed_tnt', 'falling_block', 'minecart', 'hopper_minecart', 'chest_minecart', 'tnt_minecart', 'furnace_minecart',
   'boat', 'chest_boat', 'item_frame', 'glow_item_frame', 'armor_stand', 'experience_orb', 'xp_orb', 'end_crystal', 'ender_crystal',
   'arrow', 'trident', 'egg', 'snowball', 'ender_pearl', 'wind_charge',
+  'potion', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'fishing_bobber', 'wither_skull',
 ]);
 
 function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fallbackPos = null) {
@@ -1668,6 +1704,13 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     if (nbt.Fuel !== undefined && Number(nbt.Fuel) > 0) ent.fuel = Number(nbt.Fuel);
   } else if (id === 'end_crystal' || id === 'ender_crystal') {
     ent = { ...base, type: 'end_crystal', show_bottom: nbt.ShowBottom === undefined ? true : Boolean(Number(nbt.ShowBottom)) };
+    if (nbt.BeamTarget && typeof nbt.BeamTarget === 'object') {
+      ent.beam_target = [
+        Number(nbt.BeamTarget.X ?? nbt.BeamTarget.x ?? 0) + offsetX,
+        Number(nbt.BeamTarget.Y ?? nbt.BeamTarget.y ?? 0) + offsetY,
+        Number(nbt.BeamTarget.Z ?? nbt.BeamTarget.z ?? 0) + offsetZ,
+      ];
+    }
   } else if (id === 'boat' || id.endsWith('_boat') || id === 'chest_boat' || id.endsWith('_chest_boat')) {
     const isChest = id.includes('chest_boat') || (Array.isArray(nbt.Items) && nbt.Items.length > 0);
     const wood = id.replace(/_chest_boat$/, '').replace(/_boat$/, '') || 'oak';
@@ -1691,7 +1734,10 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     const yaw = Array.isArray(nbt.Rotation) ? Number(nbt.Rotation[0] || 0) : 0;
     ent = { ...base, type: 'armor_stand', yaw };
     const armor = extractEquipmentList(nbt.ArmorItems, 4);
-    if (armor) ent.armor_items = armor;
+    if (armor) {
+      ent.armor_items = armor;
+      if (armor[3]?.item) ent.helmet = armor[3].item;
+    }
     const hands = extractEquipmentList(nbt.HandItems, 2);
     if (hands) ent.hand_items = hands;
     if (Number(nbt.ShowArms || 0) !== 0) ent.show_arms = true;
@@ -1713,8 +1759,25 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     }
   } else if (id === 'experience_orb' || id === 'xp_orb') {
     ent = { ...base, type: 'xp_orb', value: Number(nbt.Value || 5) };
-  } else if (id === 'arrow' || id === 'trident' || id === 'egg' || id === 'snowball' || id === 'ender_pearl' || id === 'wind_charge') {
-    ent = { ...base, type: id };
+  } else if (id === 'potion' || id === 'splash_potion' || id === 'lingering_potion') {
+    const itemId = stripNs(String(nbt.Item?.id || id));
+    const pType = itemId === 'lingering_potion' || id === 'lingering_potion' ? 'lingering_potion' : 'splash_potion';
+    const rawPot = nbt.Item?.components?.['minecraft:potion_contents']?.potion || nbt.Item?.tag?.Potion || nbt.Potion || 'water';
+    ent = { ...base, type: pType, projectile: pType, potion: stripNs(String(rawPot)) };
+  } else if (id === 'firework_rocket') {
+    ent = { ...base, type: 'firework_rocket', projectile: 'firework_rocket' };
+    if (nbt.LifeTime !== undefined) ent.firework_lifetime = Number(nbt.LifeTime);
+  } else if (id === 'wither_skull') {
+    ent = { ...base, type: 'wither_skull', projectile: 'wither_skull' };
+    if (Number(nbt.dangerous || 0) !== 0) {
+      ent.dangerous = true;
+      ent.wither_skull_charged = true;
+    }
+  } else if (
+    id === 'arrow' || id === 'trident' || id === 'egg' || id === 'snowball' ||
+    id === 'ender_pearl' || id === 'wind_charge' || id === 'experience_bottle' || id === 'fishing_bobber'
+  ) {
+    ent = { ...base, type: id, projectile: id };
   } else if (!KNOWN_NON_MOB_ENTITY_IDS.has(id)) {
     ent = { ...base, type: 'mob', mob: id };
     if (nbt.Health !== undefined) ent.health = Number(nbt.Health);
@@ -1740,7 +1803,10 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     }
     if (nbt.Size !== undefined) ent.size = Number(nbt.Size);
     const armor = extractEquipmentList(nbt.ArmorItems, 4);
-    if (armor) ent.armor_items = armor;
+    if (armor) {
+      ent.armor_items = armor;
+      if (armor[3]?.item) ent.helmet = armor[3].item;
+    }
     const hands = extractEquipmentList(nbt.HandItems, 2);
     if (hands) {
       ent.hand_items = hands;
@@ -1858,6 +1924,8 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
   const blockMap = new Map();
   const invMap = new Map();
   const entities = [];
+  const pendingBlockTicks = [];
+  const pendingFluidTicks = [];
 
   for (const reg of Object.values(regions)) {
     if (!reg || typeof reg !== 'object') continue;
@@ -1911,6 +1979,27 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
       const ent = extractEntityFromNbt(re, ox, oy, oz);
       if (ent) entities.push(ent);
     }
+
+    for (const pt of reg.PendingBlockTicks || []) {
+      if (!pt || typeof pt !== 'object') continue;
+      pendingBlockTicks.push({
+        pos: [ox + Number(pt.x || 0), oy + Number(pt.y || 0), oz + Number(pt.z || 0)],
+        block: stripNs(String(pt.Block || pt.i || 'stone')),
+        time: Number(pt.Time ?? pt.t ?? 0),
+        priority: Number(pt.Priority ?? pt.p ?? 0),
+        sub_tick: Number(pt.SubTick ?? 0),
+      });
+    }
+    for (const ft of reg.PendingFluidTicks || []) {
+      if (!ft || typeof ft !== 'object') continue;
+      pendingFluidTicks.push({
+        pos: [ox + Number(ft.x || 0), oy + Number(ft.y || 0), oz + Number(ft.z || 0)],
+        fluid: stripNs(String(ft.Fluid || ft.Block || ft.i || 'water')),
+        time: Number(ft.Time ?? ft.t ?? 0),
+        priority: Number(ft.Priority ?? ft.p ?? 0),
+        sub_tick: Number(ft.SubTick ?? 0),
+      });
+    }
   }
 
   let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -1930,10 +2019,20 @@ export async function parseLitematic(rawBytes, fallbackName = 'imported') {
     pos: [inv.pos[0] - minX, inv.pos[1] - minY, inv.pos[2] - minZ],
   }));
   const normEnts = entities.map((e) => shiftEntityPos(e, -minX, -minY, -minZ));
+  const normBlockTicks = pendingBlockTicks.map((pt) => ({
+    ...pt,
+    pos: [pt.pos[0] - minX, pt.pos[1] - minY, pt.pos[2] - minZ],
+  }));
+  const normFluidTicks = pendingFluidTicks.map((ft) => ({
+    ...ft,
+    pos: [ft.pos[0] - minX, ft.pos[1] - minY, ft.pos[2] - minZ],
+  }));
   const { inputs, outputs } = autoDetectPorts(blocks);
   const out = { name, blocks, inputs, outputs };
   if (normInvs.length) out.inventories = normInvs;
   if (normEnts.length) out.entities = normEnts;
+  if (normBlockTicks.length) out.pending_block_ticks = normBlockTicks;
+  if (normFluidTicks.length) out.pending_fluid_ticks = normFluidTicks;
   return out;
 }
 
@@ -2003,6 +2102,31 @@ export async function exportLitematicBytes(circuit) {
     }
   }
 
+  const pendingBlockNbt = (circuit.pending_block_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
+    const blk = String(t.block || 'stone');
+    return {
+      Block: tStr(blk.includes(':') ? blk : `minecraft:${blk}`),
+      Time: tInt(Number(t.time || 0)),
+      Priority: tInt(Number(t.priority || 0)),
+      SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
+      x: tInt(Math.round(Number(t.pos[0]) - minX)),
+      y: tInt(Math.round(Number(t.pos[1]) - minY)),
+      z: tInt(Math.round(Number(t.pos[2]) - minZ)),
+    };
+  });
+  const pendingFluidNbt = (circuit.pending_fluid_ticks || []).filter((t) => Array.isArray(t?.pos)).map((t) => {
+    const fl = String(t.fluid || t.block || 'water');
+    return {
+      Fluid: tStr(fl.includes(':') ? fl : `minecraft:${fl}`),
+      Time: tInt(Number(t.time || 0)),
+      Priority: tInt(Number(t.priority || 0)),
+      SubTick: tLong(BigInt(Math.round(Number(t.sub_tick || 0)))),
+      x: tInt(Math.round(Number(t.pos[0]) - minX)),
+      y: tInt(Math.round(Number(t.pos[1]) - minY)),
+      z: tInt(Math.round(Number(t.pos[2]) - minZ)),
+    };
+  });
+
   const now = BigInt(Date.now());
   const cname = String(circuit.name || 'rsenginemc_circuit');
   const root = {
@@ -2028,8 +2152,8 @@ export async function exportLitematicBytes(circuit) {
         BlockStates: tLongArr(packed),
         TileEntities: tList(TAG_COMPOUND, tileEntities),
         Entities: tList(TAG_COMPOUND, litematicEntities),
-        PendingBlockTicks: tList(TAG_COMPOUND, []),
-        PendingFluidTicks: tList(TAG_COMPOUND, []),
+        PendingBlockTicks: tList(TAG_COMPOUND, pendingBlockNbt),
+        PendingFluidTicks: tList(TAG_COMPOUND, pendingFluidNbt),
       },
     },
   };
@@ -2299,10 +2423,32 @@ export function exportMcfunctionText(circuit) {
   const minZ = Math.min(...blocks.map((b) => b.pos[2]));
   const maxZ = Math.max(...blocks.map((b) => b.pos[2]));
 
-  const lines = [
-    `# RSEngineMC Studio export: ${circuit.name || 'circuit'}`,
-    `fill ~0 ~0 ~0 ~${maxX - minX} ~${maxY - minY} ~${maxZ - minZ} minecraft:air`,
-  ];
+  const dx = maxX - minX;
+  const dy = maxY - minY;
+  const dz = maxZ - minZ;
+  const lines = [`# RSEngineMC Studio export: ${circuit.name || 'circuit'}`];
+
+  // Chunk /fill commands so every fill region strictly satisfies Minecraft's <= 32,768 block limit!
+  const MAX_FILL_VOL = 32768;
+  const totalVol = (dx + 1) * (dy + 1) * (dz + 1);
+  if (totalVol <= MAX_FILL_VOL) {
+    lines.push(`fill ~0 ~0 ~0 ~${dx} ~${dy} ~${dz} minecraft:air`);
+  } else {
+    const stepX = Math.min(dx + 1, 32);
+    const stepY = Math.min(dy + 1, 32);
+    const stepZ = Math.min(dz + 1, Math.max(1, Math.floor(MAX_FILL_VOL / (stepX * stepY))));
+    for (let x0 = 0; x0 <= dx; x0 += stepX) {
+      const x1 = Math.min(dx, x0 + stepX - 1);
+      for (let y0 = 0; y0 <= dy; y0 += stepY) {
+        const y1 = Math.min(dy, y0 + stepY - 1);
+        for (let z0 = 0; z0 <= dz; z0 += stepZ) {
+          const z1 = Math.min(dz, z0 + stepZ - 1);
+          lines.push(`fill ~${x0} ~${y0} ~${z0} ~${x1} ~${y1} ~${z1} minecraft:air`);
+        }
+      }
+    }
+  }
+
   const pass1 = blocks.filter((b) => !DEPENDENT_TYPES.has(b.type));
   const pass2 = blocks.filter((b) => DEPENDENT_TYPES.has(b.type));
   for (const grp of [pass1, pass2]) {
@@ -2555,28 +2701,215 @@ export async function parseLegacySchematic(rawBytes, fallbackName = 'imported') 
   return out;
 }
 
+/** Zero-dependency Minecraft SNBT parser (`{Items:[{id:"minecraft:diamond",Count:1b}],Glowing:1b}`). */
+function parseSnbt(input) {
+  const s = String(input || '').trim();
+  if (!s) return null;
+  let i = 0;
+  const n = s.length;
+  const skipWs = () => { while (i < n && /\s/.test(s[i])) i++; };
+
+  const readString = (quote) => {
+    i++; // opening quote
+    let out = '';
+    while (i < n) {
+      const ch = s[i++];
+      if (ch === '\\' && i < n) {
+        const esc = s[i++];
+        if (esc === 'n') out += '\n';
+        else if (esc === 't') out += '\t';
+        else out += esc;
+      } else if (ch === quote) {
+        return out;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  const readKeyUnquoted = () => {
+    const start = i;
+    while (i < n && /[A-Za-z0-9_.+-]/.test(s[i])) i++;
+    return s.slice(start, i);
+  };
+
+  const readValUnquoted = () => {
+    const start = i;
+    while (i < n && /[A-Za-z0-9_.:+-]/.test(s[i])) i++;
+    return s.slice(start, i);
+  };
+
+  const parseValue = () => {
+    skipWs();
+    if (i >= n) return null;
+    const ch = s[i];
+    if (ch === '{') return parseCompound();
+    if (ch === '[') return parseList();
+    if (ch === '"' || ch === "'") return readString(ch);
+    const tok = readValUnquoted();
+    if (!tok) return null;
+    if (tok === 'true') return 1;
+    if (tok === 'false') return 0;
+    const numM = /^(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)[bBsSlLfFdD]?$/.exec(tok);
+    if (numM) return Number(numM[1]);
+    return tok;
+  };
+
+  const parseCompound = () => {
+    const obj = {};
+    i++; // '{'
+    skipWs();
+    while (i < n && s[i] !== '}') {
+      skipWs();
+      let key;
+      if (s[i] === '"' || s[i] === "'") key = readString(s[i]);
+      else key = readKeyUnquoted();
+      skipWs();
+      if (s[i] === ':') i++;
+      const val = parseValue();
+      if (key) obj[key] = val;
+      skipWs();
+      if (s[i] === ',') i++;
+      skipWs();
+    }
+    if (s[i] === '}') i++;
+    return obj;
+  };
+
+  const parseList = () => {
+    const arr = [];
+    i++; // '['
+    skipWs();
+    // Handle typed arrays [I; ...], [B; ...], [L; ...]
+    if (i + 1 < n && (s[i] === 'B' || s[i] === 'I' || s[i] === 'L') && s[i + 1] === ';') {
+      i += 2;
+      skipWs();
+    }
+    while (i < n && s[i] !== ']') {
+      arr.push(parseValue());
+      skipWs();
+      if (s[i] === ',') i++;
+      skipWs();
+    }
+    if (s[i] === ']') i++;
+    return arr;
+  };
+
+  try {
+    return parseValue();
+  } catch {
+    return null;
+  }
+}
+
+function splitBlockstateAndSnbt(rawSpec) {
+  const s = String(rawSpec || '').trim();
+  let inBracket = false;
+  let braceIdx = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '[') inBracket = true;
+    else if (ch === ']') inBracket = false;
+    else if (ch === '{' && !inBracket) {
+      braceIdx = i;
+      break;
+    }
+  }
+  if (braceIdx < 0) return { blockstate: s, snbt: null };
+  return {
+    blockstate: s.slice(0, braceIdx),
+    snbt: parseSnbt(s.slice(braceIdx)),
+  };
+}
+
 export function parseMcfunctionText(text, fallbackName = 'imported_fn') {
   const blockMap = new Map();
+  const invMap = new Map();
+  const entities = [];
   const parseCoord = (tok) => {
     const s = String(tok || '0').trim();
     if (s === '~' || s === '^') return 0;
     return parseInt(s.replace(/^[~^]/, ''), 10) || 0;
   };
+  const parseFloatCoord = (tok) => {
+    const s = String(tok || '0').trim();
+    if (s === '~' || s === '^') return 0;
+    const v = parseFloat(s.replace(/^[~^]/, ''));
+    return Number.isFinite(v) ? v : 0;
+  };
+  const applyBlockSnbt = (x, y, z, snbtObj) => {
+    if (!snbtObj || typeof snbtObj !== 'object') return;
+    const bKey = `${x},${y},${z}`;
+    const blk = blockMap.get(bKey);
+    if (!blk) return;
+    const inv = extractInventory(snbtObj, blk);
+    if (inv) invMap.set(bKey, { pos: [x, y, z], ...inv });
+    else if (blk.block_entity) {
+      blk.block_entity = { ...blk.block_entity };
+    }
+  };
+
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.trim().replace(/^\//, '');
     if (!line || line.startsWith('#')) continue;
+    const mSet = /^setblock\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/i.exec(line);
+    if (mSet) {
+      const x = parseCoord(mSet[1]), y = parseCoord(mSet[2]), z = parseCoord(mSet[3]);
+      let rest = mSet[4].trim();
+      // Strip optional trailing mode keyword (replace|destroy|keep) outside braces
+      const braceStart = rest.indexOf('{');
+      let specStr = rest;
+      if (braceStart < 0) {
+        specStr = rest.split(/\s+/)[0];
+      } else {
+        let depth = 0, endIdx = rest.length;
+        for (let k = braceStart; k < rest.length; k++) {
+          if (rest[k] === '{') depth++;
+          else if (rest[k] === '}') { depth--; if (depth === 0) { endIdx = k + 1; break; } }
+        }
+        specStr = rest.slice(0, endIdx);
+      }
+      const { blockstate, snbt } = splitBlockstateAndSnbt(specStr);
+      const { name, props } = parseBlockstateString(blockstate);
+      const tpl = fromMinecraftBlockstate(name, props);
+      const bKey = `${x},${y},${z}`;
+      if (tpl) {
+        blockMap.set(bKey, { ...tpl, pos: [x, y, z] });
+        invMap.delete(bKey);
+        if (snbt) applyBlockSnbt(x, y, z, snbt);
+      } else {
+        blockMap.delete(bKey);
+        invMap.delete(bKey);
+      }
+      continue;
+    }
+
+    const mMerge = /^data\s+merge\s+block\s+(\S+)\s+(\S+)\s+(\S+)\s+(\{[\s\S]*\})$/i.exec(line);
+    if (mMerge) {
+      const x = parseCoord(mMerge[1]), y = parseCoord(mMerge[2]), z = parseCoord(mMerge[3]);
+      const snbt = parseSnbt(mMerge[4]);
+      if (snbt) applyBlockSnbt(x, y, z, snbt);
+      continue;
+    }
+
+    const mSummon = /^summon\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(\{[\s\S]*\}))?$/i.exec(line);
+    if (mSummon) {
+      const entId = mSummon[1];
+      const x = parseFloatCoord(mSummon[2]), y = parseFloatCoord(mSummon[3]), z = parseFloatCoord(mSummon[4]);
+      const snbt = mSummon[5] ? (parseSnbt(mSummon[5]) || {}) : {};
+      const parsed = extractEntityFromNbt({ id: entId, Pos: [x, y, z], ...snbt }, 0, 0, 0);
+      if (parsed) entities.push(parsed);
+      continue;
+    }
+
     const parts = line.split(/\s+/);
     const cmd = parts[0].toLowerCase();
-    if (cmd === 'setblock' && parts.length >= 5) {
-      const x = parseCoord(parts[1]), y = parseCoord(parts[2]), z = parseCoord(parts[3]);
-      const { name, props } = parseBlockstateString(parts[4]);
-      const tpl = fromMinecraftBlockstate(name, props);
-      if (tpl) blockMap.set(`${x},${y},${z}`, { ...tpl, pos: [x, y, z] });
-      else blockMap.delete(`${x},${y},${z}`);
-    } else if (cmd === 'fill' && parts.length >= 8) {
+    if (cmd === 'fill' && parts.length >= 8) {
       const x1 = parseCoord(parts[1]), y1 = parseCoord(parts[2]), z1 = parseCoord(parts[3]);
       const x2 = parseCoord(parts[4]), y2 = parseCoord(parts[5]), z2 = parseCoord(parts[6]);
-      const { name, props } = parseBlockstateString(parts[7]);
+      const { blockstate } = splitBlockstateAndSnbt(parts[7]);
+      const { name, props } = parseBlockstateString(blockstate);
       const tpl = fromMinecraftBlockstate(name, props);
       const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
       const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
@@ -2586,8 +2919,9 @@ export function parseMcfunctionText(text, fallbackName = 'imported_fn') {
       for (let x = minX; x <= maxX; x++) {
         for (let y = minY; y <= maxY; y++) {
           for (let z = minZ; z <= maxZ; z++) {
-            if (tpl) blockMap.set(`${x},${y},${z}`, { ...tpl, pos: [x, y, z] });
-            else blockMap.delete(`${x},${y},${z}`);
+            const bKey = `${x},${y},${z}`;
+            if (tpl) blockMap.set(bKey, { ...tpl, pos: [x, y, z] });
+            else { blockMap.delete(bKey); invMap.delete(bKey); }
           }
         }
       }
@@ -2604,8 +2938,16 @@ export function parseMcfunctionText(text, fallbackName = 'imported_fn') {
     ...b,
     pos: [b.pos[0] - minX, b.pos[1] - minY, b.pos[2] - minZ],
   }));
+  const normInvs = Array.from(invMap.values()).map((inv) => ({
+    ...inv,
+    pos: [inv.pos[0] - minX, inv.pos[1] - minY, inv.pos[2] - minZ],
+  }));
+  const normEnts = entities.map((e) => shiftEntityPos(e, -minX, -minY, -minZ));
   const { inputs, outputs } = autoDetectPorts(blocks);
-  return { name: fallbackName, blocks, inputs, outputs };
+  const out = { name: fallbackName, blocks, inputs, outputs };
+  if (normInvs.length) out.inventories = normInvs;
+  if (normEnts.length) out.entities = normEnts;
+  return out;
 }
 
 /** Merge/paste an incoming build right next to the current circuit without overwriting existing blocks. */
@@ -3148,7 +3490,7 @@ export async function parseAnySchematicFile(filename, arrayBuffer) {
   // Sniff
   const textHead = utf8Dec.decode(u8.subarray(0, 64)).trim();
   if (textHead.startsWith('{')) return JSON.parse(utf8Dec.decode(u8));
-  if (/^(#|\/?setblock|\/?fill)\b/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
+  if (/^(#|\/?setblock|\/?fill|\/?summon|\/?data\s+merge)\b/i.test(textHead)) return parseMcfunctionText(utf8Dec.decode(u8), base);
   if (u8.length >= 4 && u8[0] === TAG_COMPOUND && u8[1] === 0 && u8[2] === 0) {
     try {
       const { root: leRoot } = await readNbtLe(u8);

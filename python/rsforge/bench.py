@@ -75,8 +75,8 @@ function rpc(method, params = {{}}) {{
 }}
 const pipe = rpc('get_template', {{ name: 'cpu_pipeline_32' }});
 const jc = rpc('jit_compile', {{ circuit: pipe, version: 'java_1_21' }});
-// Warm up V8 Liftoff->TurboFan WASM compiler once before timing steady-state active throughput
-rpc('jit_bench_active', {{ jit_id: jc.jit_id, ticks: 16 }});
+// Warm up V8 Liftoff->TurboFan WASM compiler on the active fast path (>=32 ticks) before timing
+rpc('jit_bench_active', {{ jit_id: jc.jit_id, ticks: 8192 }});
 const t0 = process.hrtime.bigint();
 rpc('jit_bench_active', {{ jit_id: jc.jit_id, ticks: {ticks} }});
 const dtJ = Number(process.hrtime.bigint() - t0) / 1e9;
@@ -84,7 +84,7 @@ const vTicks = {v_ticks};
 const simOpen = rpc('sim_open', {{ circuit: pipe, version: 'java_1_21' }});
 let dtV;
 try {{
-  rpc('sim_bench_active', {{ session_id: simOpen.session_id, ticks: 16 }});
+  rpc('sim_bench_active', {{ session_id: simOpen.session_id, ticks: 256 }});
   const t1 = process.hrtime.bigint();
   rpc('sim_bench_active', {{ session_id: simOpen.session_id, ticks: vTicks }});
   dtV = Number(process.hrtime.bigint() - t1) / 1e9;

@@ -1105,6 +1105,9 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
             o.insert("mob", Json::Str(mob_type.as_str().into()));
             o.insert("health", Json::Num(*health as f64));
             o.insert("max_health", Json::Num(*max_health as f64));
+            if *mob_type == MobKind::IronGolem {
+                o.insert("crackiness", Json::Str(MobKind::iron_golem_crackiness(*health, *max_health).into()));
+            }
             o.insert("sheared", Json::Bool(*sheared));
             o.insert("baby", Json::Bool(*baby));
             o.insert("ai_timer", Json::Num(*ai_timer as f64));
@@ -1237,6 +1240,31 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         }
         if let Some(he) = m.hooked_entity {
             o.insert("hooked_entity", Json::Num(he as f64));
+        }
+        if let Some(ref helm) = m.helmet {
+            o.insert("helmet", Json::Str(helm.clone()));
+            if m.helmet_durability > 0 && m.helmet_durability < u16::MAX {
+                o.insert("helmet_durability", Json::Num(m.helmet_durability as f64));
+            }
+        }
+        if m.drown_converting {
+            o.insert("drown_converting", Json::Bool(true));
+        }
+        if m.is_immune_to_zombification {
+            o.insert("is_immune_to_zombification", Json::Bool(true));
+        }
+        if m.baby_grow_ticks > 0 {
+            o.insert("baby_grow_ticks", Json::Num(m.baby_grow_ticks as f64));
+        }
+        if let Some(ref pe) = m.potion_effect {
+            o.insert("potion", Json::Str(pe.clone()));
+            o.insert("potion_effect", Json::Str(pe.clone()));
+        }
+        if m.guardian_beam_ticks > 0 {
+            o.insert("guardian_beam_ticks", Json::Num(m.guardian_beam_ticks as f64));
+        }
+        if let Some(gtgt) = m.guardian_target {
+            o.insert("guardian_target", Json::Num(gtgt as f64));
         }
     }
     o
@@ -1382,6 +1410,51 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     if let Some(he) = j.get("hooked_entity").and_then(Json::as_u64) {
         m.hooked_entity = Some(he as u32);
         any = true;
+    }
+    if let Some(h) = j.get("helmet").and_then(Json::as_str) {
+        let clean = h.strip_prefix("minecraft:").unwrap_or(h).to_ascii_lowercase();
+        if !clean.is_empty() {
+            m.helmet_durability = j
+                .get("helmet_durability")
+                .and_then(Json::as_u64)
+                .map(|v| v.min(u16::MAX as u64) as u16)
+                .unwrap_or_else(|| match clean.as_str() {
+                    "leather_helmet" => 55,
+                    "golden_helmet" => 77,
+                    "chainmail_helmet" | "iron_helmet" => 165,
+                    "turtle_helmet" => 275,
+                    "diamond_helmet" => 363,
+                    "netherite_helmet" => 407,
+                    _ => u16::MAX,
+                });
+            m.helmet = Some(clean);
+            any = true;
+        }
+    }
+    if j.get("drown_converting").and_then(Json::as_bool).unwrap_or(false) {
+        m.drown_converting = true;
+        any = true;
+    }
+    if j.get("is_immune_to_zombification").and_then(Json::as_bool).unwrap_or(false) {
+        m.is_immune_to_zombification = true;
+        any = true;
+    }
+    if let Some(bg) = j.get("baby_grow_ticks").and_then(Json::as_u64) {
+        if bg > 0 { m.baby_grow_ticks = bg as u32; any = true; }
+    }
+    if let Some(pe) = j.get("potion_effect").or_else(|| j.get("potion")).and_then(Json::as_str) {
+        let clean = pe.strip_prefix("minecraft:").unwrap_or(pe).to_ascii_lowercase();
+        if !clean.is_empty() { m.potion_effect = Some(clean); any = true; }
+    }
+    if let Some(gb) = j.get("guardian_beam_ticks").and_then(Json::as_u64) {
+        if gb > 0 { m.guardian_beam_ticks = gb.min(255) as u8; any = true; }
+    }
+    if let Some(gtgt) = j.get("guardian_target").and_then(Json::as_u64) {
+        m.guardian_target = Some(gtgt as u32);
+        any = true;
+    }
+    if let Some(ss) = j.get("slime_size").or_else(|| j.get("size")).and_then(Json::as_u64) {
+        if ss > 0 { m.slime_size = (ss as u8).min(4); any = true; }
     }
     if any { Some(m) } else { None }
 }

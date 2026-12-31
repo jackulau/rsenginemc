@@ -423,11 +423,105 @@ impl RpcState {
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let amount = params.get("amount").and_then(Json::as_f64).unwrap_or(5.0) as f32;
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
-                let (dealt, died) = tl.sim.damage_mob(eid, amount);
+                let (dealt, died, thorns_recoil) = tl.sim.damage_mob_ex(eid, amount);
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert("damage_dealt", Json::Num(dealt as f64));
                 o.insert("died", Json::Bool(died));
+                o.insert("thorns_recoil", Json::Num(thorns_recoil as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_ignite_block" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let is_fc = params
+                    .get("item")
+                    .and_then(Json::as_str)
+                    .map(|s| s == "fire_charge")
+                    .unwrap_or(false);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (result_kind, blocks_changed) = tl.sim.ignite_block(pos, is_fc)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("result_kind", Json::Str(result_kind.into()));
+                o.insert("blocks_changed", Json::Num(blocks_changed as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_repair_iron_golem" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (health, crackiness) = tl.sim.repair_iron_golem(eid)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("health", Json::Num(health as f64));
+                o.insert("crackiness", Json::Str(crackiness.into()));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_equip_mob" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (helmet, helmet_durability, armor) = tl.sim.equip_mob(eid, item)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert(
+                    "helmet",
+                    match helmet {
+                        Some(h) => Json::Str(h),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("helmet_durability", Json::Num(helmet_durability as f64));
+                o.insert("armor", Json::Num(armor as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_set_mob_immunity" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let immune = params
+                    .get("immune_to_zombification")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let val = tl.sim.set_mob_zombification_immunity(eid, immune)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("is_immune_to_zombification", Json::Bool(val));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_throw_potion" => (|| -> Result<Json, String> {
+                let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
+                let pa = params.get("pos").and_then(Json::as_arr).ok_or("missing 'pos'")?;
+                if pa.len() < 3 {
+                    return Err("'pos' needs [x,y,z]".into());
+                }
+                let pos = [
+                    pa[0].as_f64().unwrap_or(0.0),
+                    pa[1].as_f64().unwrap_or(0.0),
+                    pa[2].as_f64().unwrap_or(0.0),
+                ];
+                let vel = if let Some(va) = params.get("vel").and_then(Json::as_arr) {
+                    [
+                        va.first().and_then(Json::as_f64).unwrap_or(0.0),
+                        va.get(1).and_then(Json::as_f64).unwrap_or(0.0),
+                        va.get(2).and_then(Json::as_f64).unwrap_or(0.0),
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let potion = params.get("potion").and_then(Json::as_str).unwrap_or("water");
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let entity_id = tl.sim.spawn_splash_potion(pos, vel, potion);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(entity_id as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),

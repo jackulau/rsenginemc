@@ -2603,8 +2603,9 @@ def render_waveform_svg(
     width: int = 760,
     row_height: int = 28,
     title: Optional[str] = None,
+    bookmarks: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Render a crisp dark-theme vector SVG logic-analyzer timing diagram."""
+    """Render a crisp dark-theme vector SVG logic-analyzer timing diagram with optional GT bookmarks."""
     w = max(320, int(width))
     rh = max(20, int(row_height))
     channels: Dict[str, Sequence[int]] = waveform_data.get("channels") or {}
@@ -2614,6 +2615,25 @@ def render_waveform_svg(
     gt_start = int(gt_range[0])
     sample_count = max((len(v) for v in channels.values()), default=max(1, ticks + 1))
     span_ticks = max(1, sample_count - 1)
+
+    raw_bms = bookmarks if bookmarks is not None else waveform_data.get("bookmarks")
+    norm_bms: List[Dict[str, Any]] = []
+    if isinstance(raw_bms, list):
+        for bm in raw_bms:
+            if isinstance(bm, dict) and "gt" in bm:
+                try:
+                    b_gt = int(bm["gt"])
+                except (TypeError, ValueError):
+                    continue
+                if gt_start <= b_gt <= gt_start + sample_count:
+                    norm_bms.append(
+                        {
+                            "gt": b_gt,
+                            "label": str(bm.get("label") or f"GT {b_gt}"),
+                            "color": str(bm.get("color") or "#f59e0b"),
+                        }
+                    )
+    norm_bms.sort(key=lambda item: item["gt"])
 
     explicit_analog = waveform_data.get("analog_channels")
     analog_set: Set[str] = set(explicit_analog) if explicit_analog is not None else set()
@@ -2629,12 +2649,13 @@ def render_waveform_svg(
     pad_r = 18.0
     header_h = 34.0
     axis_h = 20.0
+    bookmark_h = 18.0 if norm_bms else 0.0
     subtick_h = 16.0 if has_subticks else 0.0
     footer_h = 24.0
     plot_w = max(100.0, w - pad_l - pad_r)
     rows_h = max(1, len(ch_names)) * rh
-    total_h = int(math.ceil(header_h + axis_h + subtick_h + rows_h + footer_h))
-    plot_top = header_h + axis_h + subtick_h
+    total_h = int(math.ceil(header_h + axis_h + bookmark_h + subtick_h + rows_h + footer_h))
+    plot_top = header_h + axis_h + bookmark_h + subtick_h
 
     def _x_at(idx: int) -> float:
         return pad_l + (float(idx) / float(max(1, sample_count))) * plot_w
@@ -2657,7 +2678,7 @@ def render_waveform_svg(
     # Sub-tick phase activity strip (Phase 1-5 colored pips)
     pip_elems: List[str] = []
     if has_subticks:
-        strip_y = header_h + axis_h + subtick_h * 0.5
+        strip_y = header_h + axis_h + bookmark_h + subtick_h * 0.5
         pip_elems.append(
             f'<text class="sublbl" x="10" y="{_fmt_num(strip_y + 3)}">Sub-ticks</text>'
         )
@@ -2682,6 +2703,30 @@ def render_waveform_svg(
                 pip_elems.append(
                     f'<circle cx="{_fmt_num(px_pip)}" cy="{_fmt_num(strip_y)}" r="2.1" fill="{pcol}"/>'
                 )
+
+    # Bookmark vertical dashed reference lines & crisp labels
+    bm_elems: List[str] = []
+    if norm_bms:
+        bm_top = header_h + axis_h
+        bm_bot = plot_top + rows_h
+        bm_elems.append(
+            f'<text class="sublbl" x="10" y="{_fmt_num(bm_top + 12)}">Markers</text>'
+        )
+        for bm in norm_bms:
+            bx = _x_at(bm["gt"] - gt_start)
+            bcol = html.escape(bm["color"])
+            blbl = f'GT {bm["gt"]}: {bm["label"]}' if f'{bm["gt"]}' not in bm["label"] else bm["label"]
+            pill_w = max(36.0, len(blbl) * 5.6 + 10.0)
+            pill_x = max(pad_l, min(w - pad_r - pill_w, bx - pill_w * 0.5))
+            bm_elems.append(
+                f'<line class="bm-line" x1="{_fmt_num(bx)}" y1="{_fmt_num(bm_top + 14)}" x2="{_fmt_num(bx)}" y2="{_fmt_num(bm_bot)}" stroke="{bcol}"/>'
+            )
+            bm_elems.append(
+                f'<rect class="bm-pill" x="{_fmt_num(pill_x)}" y="{_fmt_num(bm_top + 2)}" width="{_fmt_num(pill_w)}" height="13" rx="3" stroke="{bcol}"/>'
+            )
+            bm_elems.append(
+                f'<text class="bm-lbl" x="{_fmt_num(pill_x + 5)}" y="{_fmt_num(bm_top + 11.5)}" fill="{bcol}">{html.escape(blbl)}</text>'
+            )
 
     # Channel rows
     lane_elems: List[str] = []
@@ -2776,6 +2821,9 @@ def render_waveform_svg(
         ".tr{fill:none;stroke-width:2;stroke-linejoin:miter}"
         ".av{fill:#e2e8f0;font:700 8.5px ui-monospace,monospace}"
         ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+        ".bm-line{stroke-width:1.25;stroke-dasharray:4 3;opacity:0.9}"
+        ".bm-pill{fill:#131a29;stroke-width:1}"
+        ".bm-lbl{font:700 8.5px ui-monospace,monospace}"
     )
 
     parts = [
@@ -2790,6 +2838,8 @@ def render_waveform_svg(
     if pip_elems:
         parts.append("<g>" + "".join(pip_elems) + "</g>")
     parts.append("<g>" + "".join(lane_elems) + "</g>")
+    if bm_elems:
+        parts.append('<g class="waveform-bookmarks">' + "".join(bm_elems) + "</g>")
     parts.append("<g>" + "".join(leg_elems) + "</g>")
     parts.append("</svg>")
     return "\n".join(parts)
@@ -4153,19 +4203,23 @@ def render_html_report(
     versions: Any = "all",
     include_world_logic: bool = False,
     title: Optional[str] = None,
+    circuit_b: Optional[Any] = None,
+    power_heatmap: bool = False,
+    bookmarks: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Render a standalone, 100% offline, self-contained flat-CAD HTML engineering report.
 
     Zero external URLs/fonts/CDNs (`http://`/`https://` absent), zero emojis, dark/light theme toggle,
     `@media print` pagination, embedding:
       1. Engineering Title Block (bounds, volume, counts, ports, UTC timestamp)
-      2. 6-View Orthographic & Isometric Blueprint SVG (`render_six_view_svg`)
+      2. 6-View Orthographic & Isometric Blueprint SVG (`render_six_view_svg`) + optional Power Heatmap tab
       3. 2D EDA Redstone Wiring Schematic SVG (`render_wiring_schematic_svg`)
-      4. Survival BOM & Y-Layer Breakdown Table (`circuit_bom`, Total/By-Layer tabs, inline Copy CSV)
-      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg`, when ports or actions exist)
+      4. Survival BOM & Y-Layer Breakdown Table (`circuit_bom`, Total/By-Layer tabs, inline Copy CSV) + Entity Roster
+      5. Logic-Analyzer Timing Waveform SVG (`render_waveform_svg` with optional `bookmarks`)
       6. 12-Version Compatibility & DRC/Lint Matrix + optional World-Logic & Beacon/Conduit summary
+      7. Optional A/B Schematic & BOM Diff (`circuit_b` -> `render_diff_svg` + `diff_bom` + copyable `.mcfunction` patch)
     """
-    from .dsl import circuit_bom
+    from .dsl import circuit_bom, diff_bom, diff_mcfunction_patch
 
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
     eff_ver = str(version or c_dict.get("version") or "java_1_21_4")
@@ -4207,6 +4261,16 @@ def render_html_report(
         height=700,
         title=report_title,
     )
+    six_view_heatmap_svg: Optional[str] = None
+    if power_heatmap:
+        six_view_heatmap_svg = render_six_view_svg(
+            c_render,
+            world_report=world_rep,
+            power_heatmap=True,
+            width=1140,
+            height=700,
+            title=f"{report_title} (Power Heatmap)",
+        )
     wiring_svg = render_wiring_schematic_svg(
         c_render,
         width=1060,
@@ -4239,6 +4303,7 @@ def render_html_report(
             width=1060,
             row_height=28,
             title=f"{report_title} Timing Waveform",
+            bookmarks=bookmarks,
         )
 
     ver_rows: List[Dict[str, Any]] = []
@@ -4310,6 +4375,125 @@ def render_html_report(
         )
     if not bom_layer_rows_html:
         bom_layer_rows_html.append('<tr><td colspan="4" class="muted">No Y layers.</td></tr>')
+
+    entity_roster_html = ""
+    if entities:
+        ent_rows: List[str] = []
+        for e_idx, e in enumerate(entities):
+            if not isinstance(e, dict):
+                continue
+            et = str(e.get("type") or "entity")
+            kind_lbl = f"mob:{e.get('mob')}" if et == "mob" and e.get("mob") else et
+            ep = e.get("pos") or [0.0, 0.0, 0.0]
+            pos_txt = f"({float(ep[0]):.2f}, {float(ep[1]):.2f}, {float(ep[2]):.2f})" if len(ep) >= 3 else "--"
+            ev = e.get("vel") or [0.0, 0.0, 0.0]
+            vel_txt = f"({float(ev[0]):.2f}, {float(ev[1]):.2f}, {float(ev[2]):.2f})" if len(ev) >= 3 else "--"
+            attrs: List[str] = []
+            for ak in (
+                "custom_name", "health", "variant", "mooshroom_brown", "villager_profession", "profession",
+                "helmet", "helmet_durability", "glowing", "glowing_ticks", "potion_effect", "potion",
+                "warden_anger", "wither_invuln_ticks", "crackiness", "guardian_beam_ticks",
+                "is_immune_to_zombification", "charged", "powered", "sheared", "baby", "no_ai",
+                "item", "block", "wood", "flight_duration",
+            ):
+                av = e.get(ak)
+                if av is not None and av is not False and av != "":
+                    attrs.append(f"{ak}={av}")
+            if isinstance(e.get("items"), list) and e["items"]:
+                attrs.append(f"items={len(e['items'])}")
+            attr_s = ", ".join(attrs) if attrs else "--"
+            ent_rows.append(
+                "<tr>"
+                f'<td class="num">{e_idx + 1}</td>'
+                f'<td><code>{html.escape(kind_lbl)}</code></td>'
+                f'<td class="mono">{html.escape(pos_txt)}</td>'
+                f'<td class="mono">{html.escape(vel_txt)}</td>'
+                f'<td class="mono">{html.escape(attr_s)}</td>'
+                "</tr>"
+            )
+        if ent_rows:
+            entity_roster_html = (
+                '<div class="sub-block" id="entity-roster">'
+                f'<div class="sub-title">Entity Roster ({len(ent_rows)} entities)</div>'
+                '<table class="cad-table compact"><thead><tr>'
+                '<th class="num">#</th><th>Type / Mob</th><th>Position (X, Y, Z)</th>'
+                '<th>Velocity</th><th>Metadata</th></tr></thead>'
+                f'<tbody>{"".join(ent_rows)}</tbody></table></div>'
+            )
+
+    diff_section_html = ""
+    diff_patch_json = '""'
+    if circuit_b is not None:
+        cb_dict = circuit_b.to_dict() if hasattr(circuit_b, "to_dict") and callable(circuit_b.to_dict) else dict(circuit_b or {})
+        name_b = str(cb_dict.get("name") or "circuit_b")
+        ab_diff_svg = render_diff_svg(
+            c_dict,
+            cb_dict,
+            width=1060,
+            height=520,
+            title=f"A/B Diff: {report_title} -> {name_b}",
+        )
+        bom_d = diff_bom(c_dict, cb_dict)
+        patch_mcf = diff_mcfunction_patch(c_dict, cb_dict, include_nbt=True)
+        diff_patch_json = json.dumps(patch_mcf).replace("</", "<\\/")
+        patch_cmd_cnt = sum(1 for ln in patch_mcf.splitlines() if ln.strip() and not ln.strip().startswith("#"))
+        d_rows: List[str] = []
+        for cat_lbl, cls_b, rows_l in (
+            ("ADDED", "badge-ok", bom_d.get("added") or []),
+            ("CHANGED", "badge-info", bom_d.get("changed") or []),
+            ("REMOVED", "badge-fail", bom_d.get("removed") or []),
+        ):
+            for r in rows_l:
+                dl = int(r.get("delta", 0))
+                d_rows.append(
+                    "<tr>"
+                    f'<td><span class="badge {cls_b}">{cat_lbl}</span></td>'
+                    f'<td><code>{html.escape(str(r.get("item", "")))}</code></td>'
+                    f'<td class="num">{int(r.get("before", 0))}</td>'
+                    f'<td class="num">{int(r.get("after", 0))}</td>'
+                    f'<td class="num">{"+" if dl > 0 else ""}{dl}</td>'
+                    "</tr>"
+                )
+        if not d_rows:
+            d_rows.append('<tr><td colspan="5" class="muted">Identical Bill of Materials (0 item deltas).</td></tr>')
+        diff_section_html = (
+            '<section class="cad-section page-break" id="sec-abdiff">'
+            '<div class="sec-hdr"><h2>07 // A/B SCHEMATIC &amp; BOM DIFF</h2>'
+            f'<span class="sec-meta">{html.escape(report_title)} -&gt; {html.escape(name_b)} | Net delta: {int(bom_d.get("net_block_delta", 0)):+d} blocks | {patch_cmd_cnt} patch cmds</span></div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi"><div class="kpi-k">Added Types</div><div class="kpi-v">{len(bom_d.get("added") or [])}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Removed Types</div><div class="kpi-v">{len(bom_d.get("removed") or [])}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Changed Types</div><div class="kpi-v">{len(bom_d.get("changed") or [])}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Net Block Delta</div><div class="kpi-v">{int(bom_d.get("net_block_delta", 0)):+d}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Target Blocks</div><div class="kpi-v">{len(cb_dict.get("blocks") or [])}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Patch Commands</div><div class="kpi-v">{patch_cmd_cnt}</div></div>'
+            "</div>"
+            f'{_embed_svg_scoped(ab_diff_svg, "svg-abdiff")}'
+            '<div class="sub-block"><div class="sub-title">BOM Material Delta Table</div>'
+            '<table class="cad-table compact"><thead><tr>'
+            '<th>Status</th><th>Item</th><th class="num">Before</th><th class="num">After</th><th class="num">Delta</th>'
+            f'</tr></thead><tbody>{"".join(d_rows)}</tbody></table></div>'
+            '<div class="sub-block">'
+            '<div class="toolbar-row"><div class="sub-title">Incremental .mcfunction Patch</div>'
+            '<button type="button" id="btn-copy-patch" class="no-print">Copy Patch</button></div>'
+            f'<pre class="code-box" id="diff-patch-preview">{html.escape(patch_mcf)}</pre>'
+            "</div>"
+            "</section>"
+        )
+
+    sixview_body_html = _embed_svg_scoped(six_view_svg, "svg-sixview")
+    if six_view_heatmap_svg is not None:
+        sixview_body_html = (
+            '<div class="toolbar-row no-print">'
+            '<div class="tabs">'
+            '<button type="button" class="tab-btn active" data-tab="sixview-standard">Standard Blueprint</button>'
+            '<button type="button" class="tab-btn" data-tab="sixview-heatmap">Power Heatmap (SS 0..15)</button>'
+            "</div>"
+            '<span class="sec-meta">Offline Vector Blueprint &amp; Redstone Signal Strength Overlay</span>'
+            "</div>"
+            f'<div class="tab-panel" id="sixview-standard">{_embed_svg_scoped(six_view_svg, "svg-sixview")}</div>'
+            f'<div class="tab-panel" id="sixview-heatmap" hidden>{_embed_svg_scoped(six_view_heatmap_svg, "svg-sixview-heatmap")}</div>'
+        )
 
     cargo_tab_btn = '<button type="button" class="tab-btn" data-tab="bom-cargo">Container Cargo</button>' if bom_cargo_rows_html else ""
     cargo_panel_html = ""
@@ -4775,6 +4959,18 @@ def render_html_report(
     gap: 5px;
     font-size: 12px;
   }}
+  .code-box {{
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    max-height: 280px;
+    overflow: auto;
+    white-space: pre;
+  }}
   .report-footer {{
     font-family: var(--mono);
     font-size: 10.5px;
@@ -4838,7 +5034,7 @@ def render_html_report(
       <h2>02 // 6-VIEW ORTHOGRAPHIC &amp; ISOMETRIC BLUEPRINT</h2>
       <span class="sec-meta">Top (+Y) | Front (South) | Right (East) | Left (West) | Iso NE | Iso SW</span>
     </div>
-    {_embed_svg_scoped(six_view_svg, "svg-sixview")}
+    {sixview_body_html}
   </section>
 
   <section class="cad-section page-break" id="sec-wiring">
@@ -4888,16 +5084,19 @@ def render_html_report(
       </table>
     </div>
     {cargo_panel_html}
+    {entity_roster_html}
   </section>
 
   {waveform_section_html}
   {compat_section_html}
+  {diff_section_html}
 
   <footer class="report-footer">
     RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}
   </footer>
 </div>
 <script type="application/json" id="bom-csv-data">{bom_csv_json}</script>
+<script type="application/json" id="diff-patch-data">{diff_patch_json}</script>
 <script>
 (function() {{
   var root = document.documentElement;
@@ -4913,18 +5112,24 @@ def render_html_report(
   if (printBtn) {{
     printBtn.addEventListener("click", function() {{ window.print(); }});
   }}
-  var tabBtns = document.querySelectorAll(".tab-btn");
-  var panels = document.querySelectorAll(".tab-panel");
-  function selectTab(target) {{
-    tabBtns.forEach(function(b) {{ b.classList.toggle("active", b.getAttribute("data-tab") === target); }});
-    panels.forEach(function(p) {{ p.hidden = (p.id !== target); }});
+  function selectTabInScope(scopeEl, target) {{
+    var sBtns = scopeEl.querySelectorAll(".tab-btn");
+    var sPanels = scopeEl.querySelectorAll(".tab-panel");
+    sBtns.forEach(function(b) {{ b.classList.toggle("active", b.getAttribute("data-tab") === target); }});
+    sPanels.forEach(function(p) {{ p.hidden = (p.id !== target); }});
   }}
+  var tabBtns = document.querySelectorAll(".tab-btn");
   tabBtns.forEach(function(btn) {{
     btn.addEventListener("click", function() {{
-      selectTab(btn.getAttribute("data-tab"));
-      applyBomFilters();
+      var scopeEl = btn.closest(".cad-section") || document;
+      selectTabInScope(scopeEl, btn.getAttribute("data-tab"));
+      if (scopeEl.id === "sec-bom") {{
+        applyBomFilters();
+      }}
     }});
   }});
+  var bomSec = document.getElementById("sec-bom");
+  var bomPanels = bomSec ? bomSec.querySelectorAll(".tab-panel") : [];
   var bomSearch = document.getElementById("bom-search");
   var bomLayerSel = document.getElementById("bom-layer-filter");
   var bomStatus = document.getElementById("bom-filter-status");
@@ -4932,9 +5137,9 @@ def render_html_report(
     var q = (bomSearch ? bomSearch.value : "").trim().toLowerCase();
     var yVal = bomLayerSel ? bomLayerSel.value : "all";
     var activePanel = null;
-    panels.forEach(function(p) {{ if (!p.hidden) activePanel = p; }});
+    bomPanels.forEach(function(p) {{ if (!p.hidden) activePanel = p; }});
     var shown = 0, total = 0;
-    panels.forEach(function(p) {{
+    bomPanels.forEach(function(p) {{
       var isLayers = p.id === "bom-layers";
       var rows = p.querySelectorAll("tbody tr[data-item]");
       rows.forEach(function(tr) {{
@@ -4959,25 +5164,26 @@ def render_html_report(
   }}
   if (bomLayerSel) {{
     bomLayerSel.addEventListener("change", function() {{
-      if (bomLayerSel.value !== "all") {{
-        selectTab("bom-layers");
+      if (bomLayerSel.value !== "all" && bomSec) {{
+        selectTabInScope(bomSec, "bom-layers");
       }}
       applyBomFilters();
     }});
   }}
-  var csvBtn = document.getElementById("btn-copy-csv");
-  var csvEl = document.getElementById("bom-csv-data");
-  if (csvBtn && csvEl) {{
-    var csvText = JSON.parse(csvEl.textContent || '""');
-    csvBtn.addEventListener("click", function() {{
+  function wireCopyButton(btnId, dataId, idleLabel, doneLabel) {{
+    var btn = document.getElementById(btnId);
+    var el = document.getElementById(dataId);
+    if (!btn || !el) return;
+    var textVal = JSON.parse(el.textContent || '""');
+    btn.addEventListener("click", function() {{
       function done() {{
-        csvBtn.textContent = "Copied CSV";
-        setTimeout(function() {{ csvBtn.textContent = "Copy CSV"; }}, 1500);
+        btn.textContent = doneLabel;
+        setTimeout(function() {{ btn.textContent = idleLabel; }}, 1500);
       }}
       if (navigator.clipboard && navigator.clipboard.writeText) {{
-        navigator.clipboard.writeText(csvText).then(done, function() {{
+        navigator.clipboard.writeText(textVal).then(done, function() {{
           var ta = document.createElement("textarea");
-          ta.value = csvText;
+          ta.value = textVal;
           document.body.appendChild(ta);
           ta.select();
           document.execCommand("copy");
@@ -4986,7 +5192,7 @@ def render_html_report(
         }});
       }} else {{
         var ta = document.createElement("textarea");
-        ta.value = csvText;
+        ta.value = textVal;
         document.body.appendChild(ta);
         ta.select();
         document.execCommand("copy");
@@ -4995,6 +5201,8 @@ def render_html_report(
       }}
     }});
   }}
+  wireCopyButton("btn-copy-csv", "bom-csv-data", "Copy CSV", "Copied CSV");
+  wireCopyButton("btn-copy-patch", "diff-patch-data", "Copy Patch", "Copied Patch");
 }})();
 </script>
 </body>
