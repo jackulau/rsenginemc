@@ -2053,7 +2053,7 @@ pub fn spawn_evoker_fangs_spell(
     let dx = target_pos[0] - caster_pos[0];
     let dz = target_pos[2] - caster_pos[2];
     let dist = (dx * dx + dz * dz).sqrt();
-    let base_angle = dz.atan2(dx);
+    let base_angle = crate::detmath::atan2(dz, dx);
     let snap_y = |x: f64, y_hint: f64, z: f64| -> f64 {
         let bx = x.floor() as i32;
         let bz = z.floor() as i32;
@@ -2074,8 +2074,8 @@ pub fn spawn_evoker_fangs_spell(
     if use_ring {
         for k in 0..5 {
             let a = base_angle + (k as f64) * std::f64::consts::TAU / 5.0;
-            let fx = caster_pos[0] + a.cos() * 1.5;
-            let fz = caster_pos[2] + a.sin() * 1.5;
+            let fx = caster_pos[0] + crate::detmath::cos(a) * 1.5;
+            let fz = caster_pos[2] + crate::detmath::sin(a) * 1.5;
             let fy = snap_y(fx, caster_pos[1], fz);
             let fid = *next_entity_id;
             *next_entity_id += 1;
@@ -2092,8 +2092,8 @@ pub fn spawn_evoker_fangs_spell(
         }
         for k in 0..8 {
             let a = base_angle + (k as f64) * std::f64::consts::TAU / 8.0 + 0.3927;
-            let fx = caster_pos[0] + a.cos() * 2.5;
-            let fz = caster_pos[2] + a.sin() * 2.5;
+            let fx = caster_pos[0] + crate::detmath::cos(a) * 2.5;
+            let fz = caster_pos[2] + crate::detmath::sin(a) * 2.5;
             let fy = snap_y(fx, caster_pos[1], fz);
             let fid = *next_entity_id;
             *next_entity_id += 1;
@@ -2111,8 +2111,8 @@ pub fn spawn_evoker_fangs_spell(
     } else {
         for k in 0..16u8 {
             let d = 1.25 * ((k as f64) + 1.0);
-            let fx = caster_pos[0] + base_angle.cos() * d;
-            let fz = caster_pos[2] + base_angle.sin() * d;
+            let fx = caster_pos[0] + crate::detmath::cos(base_angle) * d;
+            let fz = caster_pos[2] + crate::detmath::sin(base_angle) * d;
             let fy = snap_y(fx, target_pos[1], fz);
             let fid = *next_entity_id;
             *next_entity_id += 1;
@@ -2330,6 +2330,19 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
             || m.trident_impaling > 0
             || m.trident_loyalty > 0
             || m.trident_returning
+            || m.strength_ticks > 0
+            || m.resistance_ticks > 0
+            || m.absorption_ticks > 0
+            || m.regeneration_ticks > 0
+            || m.evoker_spell_cd > 0
+            || m.evoker_vex_cd > 0
+            || m.evoker_wololo_cd > 0
+            || m.ravager_attack_cd > 0
+            || m.goat_ram_cd > 0
+            || m.bee_angry_ticks > 0
+            || m.bee_has_stung
+            || m.vex_life_ticks.is_some()
+            || m.breed_cooldown > 0
         {
             f |= EM_HAS_STATUS;
         }
@@ -9315,7 +9328,7 @@ pub fn tick_entities_full_cached(
                                 && (env.random_tick_speed >= 4096 || (splitmix64(&mut phys_rng) % 10) == 0)
                             {
                                 let dirs = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Down];
-                                let start_idx = (splitmix64(&mut phys_rng) as usize) % dirs.len();
+                                let start_idx = crate::detmath::pick(splitmix64(&mut phys_rng), dirs.len());
                                 for off in 0..dirs.len() {
                                     let tp = feet_bp.offset(dirs[(start_idx + off) % dirs.len()]);
                                     if let Some(inf_id) = uninfested_to_infested(get_block(blocks, tp)) {
@@ -10688,7 +10701,7 @@ pub fn tick_entities_full_cached(
                             ("leather", 3),
                             ("iron_nugget", 18),
                         ];
-                        let idx = ((gt.wrapping_add(mob_id as u64 * 7)) as usize) % BARTER_LOOT.len();
+                        let idx = crate::detmath::pick(gt.wrapping_add(mob_id as u64 * 7), BARTER_LOOT.len());
                         let (item, cnt) = BARTER_LOOT[idx];
                         let bid = *next_entity_id;
                         *next_entity_id += 1;
@@ -10940,7 +10953,7 @@ pub fn tick_entities_full_cached(
                                         "music_disc_11",
                                         "music_disc_wait",
                                     ];
-                                    let disc = SKEL_DISCS[((splitmix64(&mut phys_rng) as usize) + mob_id as usize) % SKEL_DISCS.len()];
+                                    let disc = SKEL_DISCS[crate::detmath::pick(splitmix64(&mut phys_rng).wrapping_add(mob_id as u64), SKEL_DISCS.len())];
                                     let did = *next_entity_id;
                                     *next_entity_id += 1;
                                     newly_spawned.push(Entity {
@@ -11707,6 +11720,7 @@ pub fn tick_entities_full_cached(
                 EntityKind::Boat { .. } => 0.25,
                 EntityKind::Mob { mob_type: MobKind::Horse, .. } => 1.44375,
                 EntityKind::Mob { mob_type: MobKind::Donkey, .. } => 1.1125,
+                EntityKind::Mob { mob_type: MobKind::Mule, .. } => 1.2125,
                 EntityKind::Mob { mob_type: MobKind::Camel, .. } => (v.height_with_meta(Some(m)) - 0.375).max(0.5),
                 _ => 0.5,
             };
@@ -12975,7 +12989,7 @@ pub fn step_monster_spawners(
             let mut chosen = sp.add(dx, dy, dz);
             if !valid_cells.contains(&chosen) {
                 if attempt == 0 && wave_spawned == 0 {
-                    chosen = valid_cells[(splitmix64(rng_state) as usize) % valid_cells.len()];
+                    chosen = valid_cells[crate::detmath::pick(splitmix64(rng_state), valid_cells.len())];
                 } else {
                     continue;
                 }
@@ -13352,7 +13366,7 @@ fn apply_random_tick_to_block(
         }
         Block::Custom { ref id, .. } if id == "budding_amethyst" => {
             if rts >= 4096 || (splitmix64(rng_state) % 5) == 0 {
-                let face_idx = (splitmix64(rng_state) as usize) % Dir::ALL.len();
+                let face_idx = crate::detmath::pick(splitmix64(rng_state), Dir::ALL.len());
                 let dir = Dir::ALL[face_idx];
                 let gp = pos.offset(dir);
                 let cur = get_block(blocks, gp).clone();

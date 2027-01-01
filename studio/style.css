@@ -3189,12 +3189,14 @@ body.slice-hud-open .draft-banner {
 .ent-badge.eff-neg { color: #f87171; border-color: rgba(248, 113, 113, 0.48); background: rgba(248, 113, 113, 0.12); }
 .ent-badge.eff-pos { color: #4ade80; border-color: rgba(74, 222, 128, 0.45); background: rgba(74, 222, 128, 0.11); }
 .ent-badge.armor { color: #cbd5e1; border-color: rgba(148, 163, 184, 0.5); background: rgba(148, 163, 184, 0.12); }
+.ent-badge.love { color: #f472b6; border-color: rgba(244, 114, 182, 0.48); background: rgba(244, 114, 182, 0.12); }
 .ent-badge.pose { color: #fbbf24; border-color: rgba(251, 191, 36, 0.48); background: rgba(251, 191, 36, 0.12); }
 .ent-badge.air { color: #67e8f9; border-color: rgba(103, 232, 249, 0.48); background: rgba(103, 232, 249, 0.12); }
 [data-theme="light"] .ent-badge.eff { color: #0369a1; }
 [data-theme="light"] .ent-badge.eff-neg { color: #b91c1c; }
 [data-theme="light"] .ent-badge.eff-pos { color: #15803d; }
 [data-theme="light"] .ent-badge.armor { color: #334155; }
+[data-theme="light"] .ent-badge.love { color: #be185d; }
 [data-theme="light"] .ent-badge.pose { color: #a16207; }
 [data-theme="light"] .ent-badge.air { color: #0e7490; }
 
@@ -3389,6 +3391,21 @@ body.slice-hud-open .draft-banner {
   font-size: 10.5px;
   color: var(--text-2);
   text-align: right;
+}
+.trader-offer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 100%;
+  font-size: 11.5px;
+}
+.trader-offer .mono {
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+.trader-offer button.sm {
+  min-width: 64px;
 }
 .name-bar input {
   flex: 1 1 100%;

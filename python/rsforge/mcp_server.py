@@ -2276,15 +2276,15 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.feed_mob",
         "namespace": "timeline",
-        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison, horse / donkey / camel foods, tadpole + `slime_ball` growth).",
+        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison, horse / donkey / mule / camel foods, tadpole + `slime_ball` growth).",
         "signature": "rs.timeline.feed_mob(timeline_id: int, entity_id: int, item: str) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Target mob entity ID.",
             "item": "Item ID (e.g. `'amethyst_shard'`, `'wheat_seeds'`, `'cookie'`).",
         },
-        "returns": "Dict with ok, duplicated_entity_id?, parrot_tamed?, fatal_poison_ticks?, alive, state.",
-        "tags": ["allay", "parrot", "feed", "duplication", "tame", "cookie", "timeline"],
+        "returns": "Dict with ok, action (`in_love` when a tamed horse, donkey or camel is ready to breed), duplicated_entity_id?, parrot_tamed?, fatal_poison_ticks?, alive, state.",
+        "tags": ["allay", "parrot", "horse", "breed", "feed", "duplication", "tame", "cookie", "timeline"],
         "example": "rs.timeline.feed_mob(tid, allay_id, 'amethyst_shard')",
     },
     {
@@ -2365,11 +2365,11 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.mount_action",
         "namespace": "timeline",
-        "summary": "Tame, saddle, equip, ride, jump, dash or sit a horse, donkey or camel on an open timeline.",
+        "summary": "Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule or camel on an open timeline.",
         "signature": "rs.timeline.mount_action(timeline_id: int, entity_id: int, action: str, power=None, armor=None, yaw_deg=None, passenger_id=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
-            "entity_id": "Entity ID of the horse, donkey or camel.",
+            "entity_id": "Entity ID of the horse, donkey, mule or camel.",
             "action": "'tame', 'saddle', 'equip_chest', 'equip_armor', 'jump', 'dash', 'toggle_sit', 'mount' or 'dismount'.",
             "power": "Jump / dash charge `0..1` (default 1).",
             "armor": "Horse armor for 'equip_armor' (e.g. `'diamond_horse_armor'`).",
@@ -2379,6 +2379,31 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with ok, mob_type, jumped_vy, dash_cooldown, tamed, saddled, has_chest, chest_slots, camel_sitting, horse_armor, passenger, passenger2, state.",
         "tags": ["horse", "donkey", "camel", "mount", "ride", "tame", "saddle", "jump", "dash", "timeline"],
         "example": "rs.timeline.mount_action(tid, camel_id, 'dash', power=1.0, yaw_deg=-90)",
+    },
+    {
+        "name": "timeline.trader_offers",
+        "namespace": "timeline",
+        "summary": "List a Wandering Trader's offers on an open timeline (rolled once from the version's trade table, never restocked).",
+        "signature": "rs.timeline.trader_offers(timeline_id: int, entity_id: int) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "entity_id": "Wandering Trader entity id."},
+        "returns": "Dict with ok, offers ([{buy, sell, uses, max_uses, price_multiplier, sold_out}]), state.",
+        "tags": ["wandering_trader", "trade", "offers", "emerald", "timeline"],
+        "example": "rs.timeline.trader_offers(tid, trader_id)['offers']",
+    },
+    {
+        "name": "timeline.trader_trade",
+        "namespace": "timeline",
+        "summary": "Use one Wandering Trader offer up to `times` times on an open timeline; every trade drops 3 to 6 XP.",
+        "signature": "rs.timeline.trader_trade(timeline_id: int, entity_id: int, offer: int, times=1) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Wandering Trader entity id.",
+            "offer": "Offer number, from 0.",
+            "times": "How often to trade (default 1); stops when the offer is sold out.",
+        },
+        "returns": "Dict with ok, times, paid, received, xp_dropped, offer, state; ok=False and a reason when sold out.",
+        "tags": ["wandering_trader", "trade", "buy", "xp", "emerald", "timeline"],
+        "example": "rs.timeline.trader_trade(tid, trader_id, 0, times=2)",
     },
     {
         "name": "timeline.cast_fishing_rod",
@@ -3316,7 +3341,7 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "bogged", "hp": 16, "height": 1.99, "notes": "1.21 Swamp/Trial Chamber skeleton variant; drops bone + poison arrows; shearable mushrooms."},
         {"mob": "creaking", "hp": 1, "height": 2.7, "notes": "1.21.4 Pale Garden mob linked to a Creaking Heart block; freezes when watched."},
     ],
-    "total_mob_count": 70,
+    "total_mob_count": 71,
     "wave14_mobs": [
         {"mob": "wither", "hp": 300, "height": 3.5, "notes": "Boss mob firing normal & blue charged `wither_skull` projectiles (used in bedrock wither cages & cobble/wood blast chambers); drops nether_star."},
         {"mob": "ravager", "hp": 100, "height": 2.2, "notes": "Raid beast with knockback roar & leaf-breaking charge; drops saddle."},
@@ -3359,6 +3384,9 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "camel", "hp": 32, "height": 2.375, "notes": "Two-seat mount that dashes (55 GT cooldown), steps up 1.5 blocks and sits down to 0.945 blocks tall."},
         {"mob": "tadpole", "hp": 6, "height": 0.3, "notes": "Grows into a frog at age 24000; the biome picks the variant. Can be bucketed."},
         {"mob": "wandering_trader", "hp": 20, "height": 1.95, "notes": "Drinks invisibility at night and milk by day; despawns after 48000 GT; no loot table drops."},
+    ],
+    "wave22_mobs": [
+        {"mob": "mule", "hp": "15..30", "height": 1.6, "notes": "Foal of a horse and a donkey; tameable mount with an optional 15-slot chest. Cannot breed."},
     ],
     "pale_garden_and_trial_blocks": {
         "trial_spawner": {
@@ -3910,7 +3938,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_timeline_mount_action",
-        "description": "Tame, saddle, equip, mount, jump, dash or sit a horse, donkey or camel on an open timeline_id or workspace circuit_id.",
+        "description": "Tame, saddle, equip, mount, jump, dash or sit a horse, donkey, mule or camel on an open timeline_id or workspace circuit_id.",
         "inputSchema": {
             "type": "object",
             "required": ["entity_id", "action"],
@@ -3928,6 +3956,29 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 },
                 "yaw_deg": {"type": "number", "default": 0, "description": "Minecraft yaw: 0 = south (+Z), -90 = east (+X)."},
                 "passenger_id": {"type": "integer", "description": "Rider for mount / dismount."},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_trader_offers",
+        "description": "List a Wandering Trader's offers on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id"],
+            "properties": {**_TIMELINE_TARGET_SCHEMA, "entity_id": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "rs_timeline_trader_trade",
+        "description": "Use one Wandering Trader offer (numbered from 0) up to `times` times on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id", "offer"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "entity_id": {"type": "integer"},
+                "offer": {"type": "integer", "minimum": 0},
+                "times": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
             },
         },
     },
@@ -4138,7 +4189,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (any of 70 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
+        "description": "Add a Minecraft entity (any of 71 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -4178,6 +4229,8 @@ _LEGACY_TOOL_ANNOTATIONS: Dict[str, Dict[str, bool]] = {
     "rs_optimize_tnt_cannon": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_step_subtick": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_mount_action": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_trader_offers": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_timeline_trader_trade": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_cast_fishing_rod": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_use_anvil": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_use_grindstone": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -4191,6 +4244,8 @@ _TIMELINE_RPC_TOOLS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
         "timeline_mount_action",
         ("entity_id", "action", "power", "armor", "yaw_deg", "passenger_id"),
     ),
+    "rs_timeline_trader_offers": ("timeline_trader_offers", ("entity_id",)),
+    "rs_timeline_trader_trade": ("timeline_trader_trade", ("entity_id", "offer", "times")),
     "rs_timeline_cast_fishing_rod": ("timeline_cast_fishing_rod", ("pos", "vel", "lure", "luck_of_the_sea")),
     "rs_timeline_use_anvil": ("timeline_use_anvil", ("pos", "left", "right", "rename", "creative")),
     "rs_timeline_use_grindstone": ("timeline_use_grindstone", ("pos", "left", "right")),
@@ -9504,6 +9559,12 @@ class _RsTimelineNs:
             yaw_deg=yaw_deg,
             passenger_id=passenger_id,
         )
+
+    def trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        return self._srv.engine.timeline_trader_offers(int(timeline_id), int(entity_id))
+
+    def trader_trade(self, timeline_id: int, entity_id: int, offer: int, times: int = 1) -> Dict[str, Any]:
+        return self._srv.engine.timeline_trader_trade(int(timeline_id), int(entity_id), int(offer), times=int(times))
 
     def cast_fishing_rod(
         self,

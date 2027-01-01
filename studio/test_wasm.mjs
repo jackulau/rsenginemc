@@ -1663,6 +1663,31 @@ async function main() {
     console.log('[PASS] Suite 32: Wave 21 (109 templates, mounts, tadpoles, fishing, bells, name tags, anvil and grindstone RPCs) verified in WASM!');
   }
 
+  // 33. Wave 22: breeding, mules and wandering trader offers
+  {
+    const blocks = [];
+    for (let x = 0; x < 12; x++) for (let z = 0; z < 12; z++) blocks.push({ type: 'stone', pos: [x, 0, z] });
+    const open = (entities, version = 'java_1_21_4') => eng.call('timeline_open', { circuit: { name: 'pen', blocks, entities }, version }).timeline_id;
+    const mob = (id, kind, x, extra = {}) => ({ type: 'mob', mob: kind, id, pos: [x, 1, 5.5], ...extra });
+    const pen = open([mob(1, 'horse', 5.5, { tamed: true }), mob(2, 'donkey', 7.2, { tamed: true })]);
+    for (const entity_id of [1, 2]) assert.equal(eng.call('timeline_feed_mob', { timeline_id: pen, entity_id, item: 'golden_carrot' }).action, 'in_love');
+    const born = eng.call('timeline_step', { timeline_id: pen, ticks: 70 }).entities;
+    assert.ok(born.some((e) => e.mob === 'mule' && e.baby), 'a horse and a donkey have a mule foal');
+    assert.ok(born.filter((e) => e.id <= 2).every((e) => e.breed_cooldown > 5900 && !e.in_love_ticks));
+    eng.call('timeline_close', { timeline_id: pen });
+    for (const [version, count] of [['java_1_21_4', 6], ['java_26_1', 9]]) {
+      const camp = open([mob(1, 'wandering_trader', 5.5)], version);
+      const { offers } = eng.call('timeline_trader_offers', { timeline_id: camp, entity_id: 1 });
+      assert.equal(offers.length, count, version);
+      const sale = eng.call('timeline_trader_trade', { timeline_id: camp, entity_id: 1, offer: 0, times: 64 });
+      assert.equal(sale.times, offers[0].max_uses);
+      assert.equal(sale.state.entities.find((e) => e.id === 1).trader_offers[0].sold_out, true);
+      assert.equal(eng.call('timeline_trader_trade', { timeline_id: camp, entity_id: 1, offer: 0 }).ok, false);
+      eng.call('timeline_close', { timeline_id: camp });
+    }
+    console.log('[PASS] Suite 33: Wave 22 (breeding, mules, wandering trader offers) verified in WASM!');
+  }
+
   // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb
   {
     const stone = (x, y, z) => ({ type: 'stone', pos: [x, y, z] });

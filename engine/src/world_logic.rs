@@ -1098,7 +1098,7 @@ pub fn block_suffocates_grass(above: &Block) -> bool {
 pub fn celestial_angle(time_of_day: u32) -> f64 {
     let t = (time_of_day % 24000) as f64;
     let d0 = ((t / 24000.0) - 0.25).rem_euclid(1.0);
-    let d1 = 0.5 - (d0 * PI).cos() / 2.0;
+    let d1 = 0.5 - crate::detmath::cos(d0 * PI) / 2.0;
     (d0 * 2.0 + d1) / 3.0
 }
 
@@ -1125,7 +1125,7 @@ pub fn sky_darken_for_time(env: &WorldEnvironment) -> u8 {
     let d = 1.0 - (rain_level * 5.0) / 16.0;
     let e = 1.0 - (thunder_level * 5.0) / 16.0;
     let angle = celestial_angle(env.time_of_day);
-    let f = 0.5 + 2.0 * (angle * TAU).cos().clamp(-0.25, 0.25);
+    let f = 0.5 + 2.0 * crate::detmath::cos(angle * TAU).clamp(-0.25, 0.25);
     let darken = ((1.0 - f * d * e) * 11.0).clamp(0.0, 11.0) as u8;
     darken
 }
@@ -1163,7 +1163,7 @@ pub fn daylight_detector_signal(sky_light: u8, env: &WorldEnvironment, inverted:
     let sun_angle = celestial_angle(env.time_of_day) * TAU;
     let g = if sun_angle < PI { 0.0 } else { TAU };
     let adj = sun_angle + (g - sun_angle) * 0.2;
-    let raw = ((internal_sky as f64) * adj.cos()).round() as i32;
+    let raw = ((internal_sky as f64) * crate::detmath::cos(adj)).round() as i32;
     raw.clamp(0, 15) as u8
 }
 

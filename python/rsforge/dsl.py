@@ -2221,14 +2221,14 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add any living Minecraft mob entity (70 mobs supported, including horse, donkey, camel, tadpole and wandering_trader)."""
+        """Add any living Minecraft mob entity (71 mobs supported, including horse, donkey, mule, camel, tadpole and wandering_trader)."""
         clean_kind = str(mob_type or "sheep").strip().lower()
         if ":" in clean_kind:
             clean_kind = clean_kind.split(":", 1)[1]
         return self.add_entity("mob", pos, vel=vel, mob=clean_kind, **props)
 
     def add_mob(self, kind: str, pos: Tuple[float, float, float], **attrs: Any) -> "CircuitBuilder":
-        """Fluent helper spawning any of the 70 supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
+        """Fluent helper spawning any of the 71 supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
         extra = dict(attrs)
         raw_vel = extra.pop("vel", (0.0, 0.0, 0.0))
         vel = (float(raw_vel[0]), float(raw_vel[1]), float(raw_vel[2]))
@@ -3298,6 +3298,23 @@ class CircuitBuilder:
             props["saddled"] = True
         return self.mob(kind, pos, vel=vel, **props)
 
+    def _pack_animal(
+        self,
+        kind: str,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float],
+        tamed: bool,
+        saddled: bool,
+        chest: bool,
+        items: Any,
+        props: Dict[str, Any],
+    ) -> "CircuitBuilder":
+        if chest or items:
+            props["has_chest"] = True
+            slots, _total = self._normalize_slots(items or [], size=15)
+            props["mob_inventory"] = {"size": 15, "slots": slots}
+        return self._equid(kind, pos, vel, tamed, saddled, props)
+
     def horse(
         self,
         pos: Tuple[float, float, float],
@@ -3343,11 +3360,20 @@ class CircuitBuilder:
         **props: Any,
     ) -> "CircuitBuilder":
         """Spawn a Donkey; `chest=True` (or any `items`) adds its 15-slot chest."""
-        if chest or items:
-            props["has_chest"] = True
-            slots, _total = self._normalize_slots(items or [], size=15)
-            props["mob_inventory"] = {"size": 15, "slots": slots}
-        return self._equid("donkey", pos, vel, tamed, saddled, props)
+        return self._pack_animal("donkey", pos, vel, tamed, saddled, chest, items, props)
+
+    def mule(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        tamed: bool = False,
+        saddled: bool = False,
+        chest: bool = False,
+        items: Any = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Mule, the foal of a horse and a donkey; `chest=True` (or any `items`) adds its 15-slot chest."""
+        return self._pack_animal("mule", pos, vel, tamed, saddled, chest, items, props)
 
     def camel(
         self,

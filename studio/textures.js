@@ -1,15 +1,14 @@
 /**
- * Official Minecraft 1.21.4 Texture Loader + Browser Resource Pack (.zip/.jar) Unpacker +
- * Full 1,087-Block Procedural Pixel-Art Fallback + Hotbar/Creative Browser Icon Renderer.
+ * Original block, item and mob textures for RSEngineMC Studio, the optional resource pack reader, and the
+ * hotbar / Creative browser icon renderer.
  *
- * Zero copyrighted assets are bundled in the repo:
- *  - When served via `python cli.py studio`, auto-loads real Mojang 1.21.4 PNGs from the
- *    user's local client jar via `/api/mc/assets/tex/{block,item,entity}/...`.
- *  - In standalone static browser mode, users can drag-and-drop any Minecraft `.jar` or
- *    Resource Pack `.zip` straight into the viewport (`loadResourcePackZip`).
- *  - Offline without a jar, every one of Minecraft's 1,087 blocks still renders with
- *    authentic material pixel art in its exact Mojang RGB color from `mc_catalog.json`.
+ * Studio ships and downloads no Minecraft textures. Everything on screen is drawn in code: `pixelart.js` and
+ * `drawTextureToCanvas` paint 16x16 tiles, `drawProceduralSheet` paints mob sheets, and `mc_catalog.json` gives each
+ * of the 1,087 blocks a base colour. A user may open a resource pack `.zip` they have on their own computer
+ * (`loadResourcePackZip`); it is read in the browser's memory and never uploaded or stored.
  */
+
+import { drawPixelArt, pixelHash } from './pixelart.js';
 
 // Exact Minecraft Java RedstoneWireBlock power 0..15 RGB table (normalized 0..255)
 export const REDSTONE_POWER_RGB = [
@@ -31,11 +30,7 @@ export const REDSTONE_POWER_RGB = [
   [255, 14, 0],   // 15
 ];
 
-function hash2d(x, y, seed = 1) {
-  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
-  h = ((h ^ (h >> 13)) * 1274126177) | 0;
-  return ((h ^ (h >> 16)) >>> 0) / 4294967295;
-}
+const hash2d = (x, y, seed = 1) => pixelHash(x, y, seed);
 
 function clampByte(v) {
   return Math.max(0, Math.min(255, Math.round(v)));
@@ -552,6 +547,9 @@ function drawTextureToCanvas(kind, ctx) {
   if (kind.startsWith('item_')) {
     return drawItemSprite(kind.slice(5), ctx);
   }
+
+  const art = drawPixelArt(kind, ctx);
+  if (art !== undefined) return art;
 
   if (kind in WOOL_PALETTE) {
     const rgb = WOOL_PALETTE[kind];
@@ -5522,6 +5520,7 @@ const HORSE_COAT_RGB = {
 };
 const STATIC_SHEETS = {
   donkey: { path: 'entity/horse/donkey', size: [64, 64] },
+  mule: { path: 'entity/horse/mule', size: [64, 64] },
   camel: { path: 'entity/camel/camel', size: [128, 128] },
   tadpole: { path: 'entity/tadpole/tadpole', size: [16, 16] },
   wandering_trader: { path: 'entity/wandering_trader', size: [64, 64] },
@@ -5583,7 +5582,7 @@ function resolveSheetSpec(kind) {
     };
   }
   if (name.startsWith('bed_')) return { path: `entity/bed/${name.slice(4)}`, sheetSize: [64, 64], transparent: true };
-  if (name.startsWith('shulker_') && OFFICIAL_SHULKER_COLORS.has(name.slice(8))) {
+  if (name.startsWith('shulker_') && SHULKER_COLORS.has(name.slice(8))) {
     return { path: `entity/shulker/${name}`, sheetSize: [64, 64], transparent: true };
   }
   const s = STATIC_SHEETS[name];
@@ -5667,6 +5666,10 @@ function drawProceduralSheet(kind, ctx) {
   }
   if (name === 'donkey') {
     drawEquineSheet(ctx, [122, 106, 92], { mane: [30, 28, 28], muzzle: [206, 200, 190], hoof: 'rgb(58,50,44)', donkey: true });
+    return true;
+  }
+  if (name === 'mule') {
+    drawEquineSheet(ctx, [88, 56, 38], { mane: [26, 20, 18], muzzle: [182, 160, 138], hoof: 'rgb(46,38,34)', donkey: true });
     return true;
   }
   if (name.startsWith('horse_armor_')) {
@@ -5817,21 +5820,13 @@ function drawProceduralSheet(kind, ctx) {
 }
 
 // ============================================================================
-// Official Minecraft 1.21.4 Catalog & Real Mojang Texture Loader (Server + ZIP)
+// Block catalog and optional resource pack textures
 // ============================================================================
-
-const OFFICIAL_CDN_BASES = [
-  '',
-  '',
-];
 
 const mcAssetState = {
   catalog: [],
   catalogById: new Map(),
   catalogByTex: new Map(),
-  serverAvailable: false,
-  cdnAvailable: false,
-  serverVersion: null,
   packName: null,
   packBlobUrls: new Map(), // "block/smooth_stone" or "item/diamond" or "entity/..." -> blob URL
   imageCache: new Map(),   // cacheKey -> HTMLImageElement | 'loading' | 'failed'
@@ -5840,8 +5835,8 @@ const mcAssetState = {
   _notifyTimer: null,
 };
 
-function hasOfficialAssets() {
-  return mcAssetState.packBlobUrls.size > 0 || mcAssetState.serverAvailable || mcAssetState.cdnAvailable;
+function hasResourcePack() {
+  return mcAssetState.packBlobUrls.size > 0;
 }
 
 function notifySourceChanged() {
@@ -5874,8 +5869,8 @@ function getCatalogFallbackRgb(kind) {
   return e ? hexToRgb(e.c) : [144, 146, 152];
 }
 
-// Map internal RSEngineMC texture keys to exact Mojang 1.21.4 jar textures + canvas transforms
-const OFFICIAL_TEX_SPEC = {
+// Where a resource pack keeps the picture for each Studio texture key, plus the crop and tint to apply
+const PACK_TEX_SPEC = {
   solid: { path: 'block/smooth_stone' },
   lamp_off: { path: 'block/redstone_lamp' },
   lamp_on: { path: 'block/redstone_lamp_on' },
@@ -6140,7 +6135,7 @@ const OFFICIAL_TEX_SPEC = {
   vault_top_ejecting_ominous: { path: 'block/vault_top_ejecting_ominous' },
   vault_bottom: { path: 'block/vault_bottom' },
   vault_bottom_ominous: { path: 'block/vault_bottom_ominous' },
-  // Official Mojang 1.21.4 Entity Texture UV crops (100% opacity-verified 1:1 against client-1.21.4.jar)
+  // Official Mojang 1.21.4 Entity Texture UV crops (pack layout)
   mob_sheep_face: { path: 'entity/sheep/sheep', crop: [8, 8, 6, 6], sheet: [64, 32] },
   mob_sheep_head_side: { path: 'entity/sheep/sheep', crop: [0, 8, 8, 6], sheet: [64, 32] },
   mob_sheep_head_wool: { path: 'entity/sheep/sheep_fur', crop: [6, 6, 6, 6], sheet: [64, 32] },
@@ -6404,7 +6399,6 @@ const OFFICIAL_TEX_SPEC = {
   enchanting_book_cover: { path: 'entity/enchanting_table_book', crop: [1, 1, 6, 10], sheet: [64, 32] },
   enchanting_book_spine: { path: 'entity/enchanting_table_book', crop: [12, 1, 2, 10], sheet: [64, 32] },
   enchanting_book_page: { path: 'entity/enchanting_table_book', crop: [1, 11, 5, 8], sheet: [64, 32] },
-  // Wave 19 Official 1.21.4 Textures (100% CDN-verified, zero 404s)
   underwater_tnt: { path: 'block/tnt_side', tint: [0x58, 0xb8, 0xff] },
   tnt_underwater_side: { path: 'block/tnt_side', tint: [0x58, 0xb8, 0xff] },
   tnt_underwater_top: { path: 'block/tnt_top', tint: [0x58, 0xb8, 0xff] },
@@ -6441,20 +6435,20 @@ const OFFICIAL_TEX_SPEC = {
   mob_pufferfish_small_body: { path: 'entity/fish/pufferfish', crop: [2, 30, 3, 2], sheet: [32, 32] },
 };
 
-// Populate Official 1.21.4 Humanoid Armor Equipment UV Crops (Zero 404s)
+// Humanoid armor crops in a resource pack
 for (const mat of ['iron', 'diamond', 'gold', 'netherite', 'leather', 'chainmail', 'turtle_scute']) {
   const hPath = `entity/equipment/humanoid/${mat}`;
   const lPath = mat === 'turtle_scute' ? hPath : `entity/equipment/humanoid_leggings/${mat}`;
   const tintOpt = mat === 'leather' ? { tint: [0xa0, 0x65, 0x40] } : {};
-  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_front`] = { path: hPath, crop: [8, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_top`] = { path: hPath, crop: [8, 0, 8, 8], sheet: [64, 32], ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_side`] = { path: hPath, crop: [0, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_front`] = { path: hPath, crop: [20, 20, 8, 10], sheet: [64, 32], transparent: true, ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_side`] = { path: hPath, crop: [16, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_arm`] = { path: hPath, crop: [44, 20, 4, 6], sheet: [64, 32], transparent: true, ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_boot`] = { path: hPath, crop: [4, 26, 4, 6], sheet: [64, 32], ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_leg_waist`] = { path: lPath, crop: [20, 27, 8, 5], sheet: [64, 32], ...tintOpt };
-  OFFICIAL_TEX_SPEC[`armor_${mat}_leg`] = { path: lPath, crop: [4, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_helm_front`] = { path: hPath, crop: [8, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_helm_top`] = { path: hPath, crop: [8, 0, 8, 8], sheet: [64, 32], ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_helm_side`] = { path: hPath, crop: [0, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_chest_front`] = { path: hPath, crop: [20, 20, 8, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_chest_side`] = { path: hPath, crop: [16, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_chest_arm`] = { path: hPath, crop: [44, 20, 4, 6], sheet: [64, 32], transparent: true, ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_boot`] = { path: hPath, crop: [4, 26, 4, 6], sheet: [64, 32], ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_leg_waist`] = { path: lPath, crop: [20, 27, 8, 5], sheet: [64, 32], ...tintOpt };
+  PACK_TEX_SPEC[`armor_${mat}_leg`] = { path: lPath, crop: [4, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
 }
 
 const FOLIAGE_TINT_TEX = new Set([
@@ -6474,17 +6468,17 @@ const CHISELED_BOOKSHELF_SLOTS = [
   [11, 9, 4, 6],  // slot 5: bottom_right
 ];
 
-const OFFICIAL_DECORATED_POT_SHERDS = new Set([
+const POTTERY_SHERDS = new Set([
   'angler', 'archer', 'arms_up', 'blade', 'brewer', 'burn', 'danger', 'explorer',
   'flow', 'friend', 'guster', 'heart', 'heartbreak', 'howl', 'miner', 'mourner',
   'plenty', 'prize', 'scrape', 'sheaf', 'shelter', 'skull', 'snort',
 ]);
-const OFFICIAL_SHULKER_COLORS = new Set([
+const SHULKER_COLORS = new Set([
   'white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray',
   'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black',
 ]);
 
-function resolveOfficialSpec(kind) {
+function resolvePackSpec(kind) {
   if (kind && kind.startsWith('sheet:')) return resolveSheetSpec(kind);
   if (kind && kind.startsWith('win:')) return resolveWindowSpec(kind);
   if (
@@ -6500,7 +6494,7 @@ function resolveOfficialSpec(kind) {
   }
   if (kind.startsWith('pottery_')) {
     const sh = kind.slice('pottery_'.length);
-    if (OFFICIAL_DECORATED_POT_SHERDS.has(sh)) {
+    if (POTTERY_SHERDS.has(sh)) {
       return { path: `entity/decorated_pot/${sh}_pottery_pattern`, crop: [1, 0, 14, 16], sheet: [16, 16] };
     }
     return { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] };
@@ -6588,7 +6582,7 @@ function resolveOfficialSpec(kind) {
   }
   if (kind.startsWith('shulker_') && (kind.endsWith('_top') || kind.endsWith('_side') || kind.endsWith('_bottom'))) {
     const m = /^shulker_([a-z_]+)_(top|side|bottom)$/.exec(kind);
-    if (m && OFFICIAL_SHULKER_COLORS.has(m[1])) {
+    if (m && SHULKER_COLORS.has(m[1])) {
       const col = m[1];
       const part = m[2];
       const path = `entity/shulker/shulker_${col}`;
@@ -6609,7 +6603,7 @@ function resolveOfficialSpec(kind) {
     if (pfx === 'copper_chest') {
       return { path: 'block/copper_block', copperChestPart: part, copperChestOpen: openSide };
     }
-    const baseSpec = OFFICIAL_TEX_SPEC[`${pfx}_${part}`];
+    const baseSpec = PACK_TEX_SPEC[`${pfx}_${part}`];
     if (baseSpec) {
       const dx = openSide === 'left' ? 1 : 0;
       if (baseSpec.layers) {
@@ -6668,7 +6662,7 @@ function resolveOfficialSpec(kind) {
   if (kind.startsWith('mob_villager_hat_')) {
     return null;
   }
-  if (OFFICIAL_TEX_SPEC[kind]) return OFFICIAL_TEX_SPEC[kind];
+  if (PACK_TEX_SPEC[kind]) return PACK_TEX_SPEC[kind];
   // Java 1.21.9–26.1 Copper Age blocks (not yet in 1.21.4 CDN packs): map to real 1.21.4 copper textures so zero 404s occur!
   const copperStatueM = /^(?:waxed_)?(?:(exposed|weathered|oxidized)_)?copper_golem_statue$/.exec(kind);
   if (copperStatueM) {
@@ -6744,13 +6738,8 @@ function resolveOfficialSpec(kind) {
   return null;
 }
 
-function getOfficialUrls(relPath) {
-  if (mcAssetState.packBlobUrls.has(relPath)) return [mcAssetState.packBlobUrls.get(relPath)];
-  if (mcAssetState.serverAvailable) return [`/api/mc/assets/tex/${relPath}.png`];
-  if (mcAssetState.cdnAvailable) {
-    return OFFICIAL_CDN_BASES.map((base) => `${base}/${relPath}.png`);
-  }
-  return null;
+function getPackUrl(relPath) {
+  return mcAssetState.packBlobUrls.get(relPath) || null;
 }
 
 function scheduleAssetNotify() {
@@ -6807,7 +6796,7 @@ function drawProceduralFit(kind, ctx) {
   return trans;
 }
 
-function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null, overlayImg2 = null) {
+function drawPackImageToCanvas(ctx, img, spec, overlayImg = null, overlayImg2 = null) {
   const sw = img.naturalWidth || img.width || 16;
   const sh = img.naturalHeight || img.height || 16;
   const dw = ctx.canvas.width || 16;
@@ -6993,56 +6982,45 @@ function drawOfficialImageToCanvas(ctx, img, spec, overlayImg = null, overlayImg
   }
 }
 
-function fetchImageCached(urls, onReady) {
-  if (typeof Image === 'undefined') return null;
-  const list = Array.isArray(urls) ? urls : [urls];
-  if (!list.length) return null;
-  const cacheKey = list[0];
-  const cached = mcAssetState.imageCache.get(cacheKey);
+function fetchImageCached(url, onReady) {
+  if (typeof Image === 'undefined' || !url) return null;
+  const cached = mcAssetState.imageCache.get(url);
   if (cached && cached !== 'loading' && cached !== 'failed') return cached;
   if (cached === 'failed') return null;
   if (cached === 'loading') {
-    const waitList = fetchImageCached._waiters.get(cacheKey);
+    const waitList = fetchImageCached._waiters.get(url);
     if (waitList && onReady) waitList.push(onReady);
     return null;
   }
-  mcAssetState.imageCache.set(cacheKey, 'loading');
-  fetchImageCached._waiters.set(cacheKey, onReady ? [onReady] : []);
-  const tryAt = (idx) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      mcAssetState.imageCache.set(cacheKey, img);
-      const waiters = fetchImageCached._waiters.get(cacheKey) || [];
-      fetchImageCached._waiters.delete(cacheKey);
-      for (const cb of waiters) { try { cb(img); } catch {} }
-      scheduleAssetNotify();
-    };
-    img.onerror = () => {
-      if (idx + 1 < list.length) {
-        tryAt(idx + 1);
-      } else {
-        mcAssetState.imageCache.set(cacheKey, 'failed');
-        fetchImageCached._waiters.delete(cacheKey);
-      }
-    };
-    img.src = list[idx];
+  mcAssetState.imageCache.set(url, 'loading');
+  fetchImageCached._waiters.set(url, onReady ? [onReady] : []);
+  const img = new Image();
+  img.onload = () => {
+    mcAssetState.imageCache.set(url, img);
+    const waiters = fetchImageCached._waiters.get(url) || [];
+    fetchImageCached._waiters.delete(url);
+    for (const cb of waiters) { try { cb(img); } catch {} }
+    scheduleAssetNotify();
   };
-  tryAt(0);
+  img.onerror = () => {
+    mcAssetState.imageCache.set(url, 'failed');
+    fetchImageCached._waiters.delete(url);
+  };
+  img.src = url;
   return null;
 }
 fetchImageCached._waiters = new Map();
 
-function applyOfficialTextureIfAvailable(kind, ctx, tex = null, onAsyncApplied = null) {
-  const spec = resolveOfficialSpec(kind);
+function applyPackTexture(kind, ctx, tex = null, onAsyncApplied = null) {
+  const spec = resolvePackSpec(kind);
   if (!spec) return false;
-  const urls = getOfficialUrls(spec.path);
-  if (!urls || !urls.length) return false;
-  const overlayUrls = spec.overlay ? getOfficialUrls(spec.overlay) : null;
-  const overlay2Urls = spec.overlay2 ? getOfficialUrls(spec.overlay2) : null;
+  const url = getPackUrl(spec.path);
+  if (!url) return false;
+  const overlayUrl = spec.overlay ? getPackUrl(spec.overlay) : null;
+  const overlay2Url = spec.overlay2 ? getPackUrl(spec.overlay2) : null;
 
   const paintAll = (mainImg, ovImg, ovImg2, isAsync) => {
-    drawOfficialImageToCanvas(ctx, mainImg, spec, ovImg || null, ovImg2 || null);
+    drawPackImageToCanvas(ctx, mainImg, spec, ovImg || null, ovImg2 || null);
     if (tex) tex.needsUpdate = true;
     if (isAsync && onAsyncApplied) onAsyncApplied(kind);
   };
@@ -7050,14 +7028,14 @@ function applyOfficialTextureIfAvailable(kind, ctx, tex = null, onAsyncApplied =
   const resolveOverlaysAndPaint = (mainImg, isAsync) => {
     let curOv1 = null;
     let curOv2 = null;
-    if (overlayUrls) {
-      curOv1 = fetchImageCached(overlayUrls, (loadedOv1) => {
+    if (overlayUrl) {
+      curOv1 = fetchImageCached(overlayUrl, (loadedOv1) => {
         curOv1 = loadedOv1;
         paintAll(mainImg, curOv1, curOv2, true);
       });
     }
-    if (overlay2Urls) {
-      curOv2 = fetchImageCached(overlay2Urls, (loadedOv2) => {
+    if (overlay2Url) {
+      curOv2 = fetchImageCached(overlay2Url, (loadedOv2) => {
         curOv2 = loadedOv2;
         paintAll(mainImg, curOv1, curOv2, true);
       });
@@ -7065,7 +7043,7 @@ function applyOfficialTextureIfAvailable(kind, ctx, tex = null, onAsyncApplied =
     paintAll(mainImg, curOv1, curOv2, isAsync);
   };
 
-  const mainImg = fetchImageCached(urls, (loadedMain) => {
+  const mainImg = fetchImageCached(url, (loadedMain) => {
     resolveOverlaysAndPaint(loadedMain, true);
   });
   if (mainImg) {
@@ -7091,53 +7069,14 @@ function indexCatalog(cat) {
   }
 }
 
-/**
- * Initialize Minecraft 1.21.4 block catalog (1,087 blocks) + auto-detect official jar texture server.
- */
+/** Load the block catalog (ids, shapes, face names and base colours). Textures are drawn in code, never fetched. */
 export async function initMinecraftAssets(onUpdate = null) {
   if (onUpdate) mcAssetState.listeners.add(onUpdate);
   if (typeof fetch === 'undefined') return getAssetStatus();
-
-  const host = (typeof window !== 'undefined' && window.location?.hostname) || '';
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  const hasBrowserImg = typeof Image !== 'undefined';
-
-  // On remote/static hosts (e.g. GitHub Pages), enable official 1.21.4 CORS asset CDN immediately!
-  if (!isLocal && hasBrowserImg) {
-    mcAssetState.cdnAvailable = true;
-  }
-
-  // Kick off static catalog fetch in parallel with local asset-server discovery so boot never serializes them
-  const catalogPromise = fetch('./mc_catalog.json')
+  const cat = await fetch('./mc_catalog.json')
     .then((r) => (r.ok ? r.json() : null))
     .catch(() => null);
-
-  const infoPromise = isLocal
-    ? fetch('/api/mc/assets/info', { cache: 'no-store' })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null)
-    : Promise.resolve(null);
-
-  const [cat, info] = await Promise.all([catalogPromise, infoPromise]);
-  if (info && info.available) {
-    mcAssetState.serverAvailable = true;
-    mcAssetState.cdnAvailable = false;
-    mcAssetState.serverVersion = info.version || '1.21.4';
-    mcAssetState.packName = info.jar_name || 'Minecraft 1.21.4';
-  } else if (hasBrowserImg) {
-    // Fallback cleanly to official Minecraft 1.21.4 CORS asset CDN on static localhost servers & GitHub Pages!
-    mcAssetState.cdnAvailable = true;
-  }
-
-  if (cat) {
-    indexCatalog(cat);
-  } else if (mcAssetState.serverAvailable) {
-    try {
-      const res = await fetch('/api/mc/assets/catalog');
-      if (res.ok) indexCatalog(await res.json());
-    } catch {}
-  }
-
+  if (cat) indexCatalog(cat);
   notifySourceChanged();
   scheduleAssetNotify();
   return getAssetStatus();
@@ -7158,12 +7097,8 @@ export function getCatalogEntry(blockId) {
 
 export function getAssetStatus() {
   return {
-    official: hasOfficialAssets(),
-    source: mcAssetState.packBlobUrls.size > 0
-      ? (mcAssetState.packName || 'Resource Pack')
-      : (mcAssetState.serverAvailable
-        ? `Minecraft ${mcAssetState.serverVersion || '1.21.4'} (local jar)`
-        : (mcAssetState.cdnAvailable ? 'Minecraft 1.21.4' : 'Procedural')),
+    pack: hasResourcePack(),
+    source: hasResourcePack() ? (mcAssetState.packName || 'Resource Pack') : 'Built-in',
     blockCount: mcAssetState.catalog.length,
     packTextureCount: mcAssetState.packBlobUrls.size,
   };
@@ -7268,7 +7203,7 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     for (const [kind, entry] of cache.entries()) {
       const ctx = entry.ctx;
       ctx.imageSmoothingEnabled = false;
-      const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, entry.tex, handleAsyncTexReady);
+      const appliedSync = applyPackTexture(kind, ctx, entry.tex, handleAsyncTexReady);
       if (!appliedSync) {
         drawProceduralFit(kind, ctx);
         entry.tex.needsUpdate = true;
@@ -7279,13 +7214,13 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     }
   }
 
-  // Only refresh all cached textures on global source changes (server detection / pack swap),
-  // NEVER on individual official PNG arrivals (each PNG updates only its own CanvasTexture directly!)
+  // Only refresh all cached textures on global source changes (catalog load or pack swap),
+  // NEVER on individual image arrivals (each PNG updates only its own CanvasTexture directly!)
   mcAssetState.sourceListeners.add(refreshAll);
 
   function getTexture(kind) {
     if (cache.has(kind)) return cache.get(kind);
-    const spec = resolveOfficialSpec(kind);
+    const spec = resolvePackSpec(kind);
     const canvas = document.createElement('canvas');
     // Use exact native Mojang pixel dimensions for cropped entity UV textures (6x6 sheep face, 8x10 villager/golem, 18x12 chest, etc.)
     if (spec?.sheetSize) {
@@ -7306,7 +7241,7 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.generateMipmaps = false;
 
-    const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, tex, handleAsyncTexReady);
+    const appliedSync = applyPackTexture(kind, ctx, tex, handleAsyncTexReady);
     let transparent = !!spec?.transparent;
     if (!appliedSync) {
       const procTrans = drawProceduralFit(kind, ctx);
@@ -7331,9 +7266,9 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
       entry.tex.needsUpdate = true;
       return true;
     }
-    const spec = resolveOfficialSpec(kind);
-    const urls = spec ? getOfficialUrls(spec.path) : null;
-    const img = urls?.length ? mcAssetState.imageCache.get(urls[0]) : null;
+    const spec = resolvePackSpec(kind);
+    const url = spec ? getPackUrl(spec.path) : null;
+    const img = url ? mcAssetState.imageCache.get(url) : null;
     if (img && img !== 'loading' && img !== 'failed') {
       const sw = img.naturalWidth || img.width || 16;
       const sh = img.naturalHeight || img.height || 16;
@@ -8098,7 +8033,7 @@ function makeMiniTex(kind) {
   c.height = 16;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingEnabled = false;
-  const appliedSync = applyOfficialTextureIfAvailable(kind, ctx, null, () => {
+  const appliedSync = applyPackTexture(kind, ctx, null, () => {
     const hDeps = miniTexIconDeps.get(kind);
     if (hDeps) { for (const k of hDeps) iconCache.delete(k); }
     const iDeps = miniTexItemDeps.get(kind);
@@ -8138,7 +8073,7 @@ export function renderItemIcon(itemName) {
       const { canvas: tmp, ctx: tctx } = getItemIsoScratch();
       if (key.includes('shulker')) {
         const dyed = /^([a-z_]+)_shulker_box$/.exec(key.replace(/^minecraft:/, ''));
-        const pfx = dyed && OFFICIAL_SHULKER_COLORS.has(dyed[1]) ? `shulker_${dyed[1]}` : 'shulker';
+        const pfx = dyed && SHULKER_COLORS.has(dyed[1]) ? `shulker_${dyed[1]}` : 'shulker';
         drawIsoCube(tctx, makeMiniTex(`${pfx}_top`), makeMiniTex(`${pfx}_side`), makeMiniTex(`${pfx}_side`));
       } else if (catBlock) {
         const [topK, leftK, rightK] = resolveCatalogFaceKeys(key);
@@ -8176,7 +8111,7 @@ export function renderHotbarIcon(kind) {
       ctx.drawImage(makeMiniTex('item_redstone'), 0, 0, 48, 48);
     } else if (kind === 'torch' || kind === 'redstone_torch') {
       const t = makeMiniTex('redstone_torch');
-      if (hasOfficialAssets()) {
+      if (hasResourcePack()) {
         ctx.drawImage(t, 0, 0, 48, 48);
       } else {
         const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };
@@ -8184,7 +8119,7 @@ export function renderHotbarIcon(kind) {
         p(6, 3, 4, 4, '#c81610'); p(7, 4, 2, 2, '#ff7a6b');
       }
     } else if (kind === 'lever') {
-      if (hasOfficialAssets()) {
+      if (hasResourcePack()) {
         ctx.drawImage(makeMiniTex('lever'), 0, 0, 48, 48);
       } else {
         const p = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x * 3, y * 3, w * 3, h * 3); };

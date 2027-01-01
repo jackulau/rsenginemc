@@ -612,7 +612,7 @@ const _mcElemGeoCache = new Map();
 const _mcMergedGeoCache = new Map();
 
 const FLY_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'ShiftLeft']);
-const NON_INSTANCED_ANIM_MOBS = new Set(['allay', 'bee', 'breeze', 'blaze', 'ghast', 'warden', 'shulker', 'phantom', 'vex', 'horse', 'donkey', 'camel', 'tadpole']);
+const NON_INSTANCED_ANIM_MOBS = new Set(['allay', 'bee', 'breeze', 'blaze', 'ghast', 'warden', 'shulker', 'phantom', 'vex', 'horse', 'donkey', 'mule', 'camel', 'tadpole']);
 const VILLAGER_PROFESSIONS = new Set([
   'farmer', 'librarian', 'cleric', 'armorer', 'weaponsmith', 'toolsmith', 'butcher',
   'cartographer', 'fletcher', 'fisherman', 'leatherworker', 'mason', 'shepherd', 'nitwit',
@@ -907,8 +907,8 @@ function isVindicatorAggressive(ent) {
 
 /** Visual state of names, invisibility, mounts and the trader that must trigger an entity rebuild. */
 function mobStateSig(ent, mob) {
-  let s = `${resolveCustomName(ent)}:${Number(ent.invisibility_ticks || 0) > 0 ? 1 : 0}`;
-  if (mob === 'horse' || mob === 'donkey' || mob === 'camel') {
+  let s = `${resolveCustomName(ent)}:${Number(ent.invisibility_ticks || 0) > 0 ? 1 : 0}:${Number(ent.in_love_ticks || 0) > 0 ? 1 : 0}`;
+  if (mob === 'horse' || mob === 'donkey' || mob === 'mule' || mob === 'camel') {
     s += `:${ent.horse_variant ?? ''}:${ent.saddled ? 1 : 0}:${ent.horse_armor || ''}:${ent.has_chest ? 1 : 0}:${isMobRidden(ent) ? 1 : 0}`;
     if (mob === 'camel') {
       const c = resolveCamelPose(ent);
@@ -4561,6 +4561,36 @@ export class RedstoneRenderer3D {
     tex.generateMipmaps = false;
     this._noteSpriteTex = tex;
     return tex;
+  }
+
+  /** Hearts that keep rising around a mob in love, placed inside its own bounding box. */
+  _addLoveHearts(grp) {
+    if (!this._heartMat) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 8;
+      const ctx = c.getContext('2d');
+      const rows = ['.oo.oo..', 'orrorro.', 'orwrrro.', 'orrrrro.', '.orrro..', '..oro...', '...o....', '........'];
+      const ink = { o: '#5c0a12', r: '#f0323c', w: '#ffc4c4' };
+      rows.forEach((row, y) => [...row].forEach((k, x) => { if (ink[k]) { ctx.fillStyle = ink[k]; ctx.fillRect(x, y, 1, 1); } }));
+      const tex = this._ownTex(new THREE.CanvasTexture(c));
+      tex.magFilter = tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.generateMipmaps = false;
+      this._heartMat = new THREE.SpriteMaterial({ map: tex, transparent: true, alphaTest: 0.5, depthWrite: false });
+    }
+    grp.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(grp);
+    const size = box.getSize(new THREE.Vector3()).divide(grp.scale);
+    grp.userData.loveHearts = [[-0.34, 0.1], [0.3, -0.24], [0.02, 0.36]].map(([x, z], i) => {
+      const sp = new THREE.Sprite(this._heartMat);
+      const s = 0.3 / grp.scale.x;
+      sp.scale.set(s, s, 1);
+      sp.renderOrder = 6;
+      sp.userData.heart = { base: size.y * 0.72, rise: 0.8 / grp.scale.y, phase: i / 3 };
+      sp.position.set(x * size.x, sp.userData.heart.base, z * size.z);
+      grp.add(sp);
+      return sp;
+    });
   }
 
   _spawnNoteParticle(wx, wy, wz, note = 0) {
@@ -13981,7 +14011,7 @@ export class RedstoneRenderer3D {
     const ud = grp?.userData;
     if (!ud) return false;
     const hasAnimShulkerLid = !!(ud.shulkerLid && ud.shulkerLid.userData?.explicitPeek === undefined);
-    return !!(ud.isDroppedItem || ud.breezeRings || ud.breezePooled || ud.blazeTiers || ud.ghastTentacles || ud.wardenGlow || hasAnimShulkerLid || ud.shulkerBullet || ud.striderShiver || ud.beeWings || ud.allayWings || ud.allayDancing || ud.parrotWings || ud.parrotDancing || ud.creeperArmor || ud.vexWings || ud.phantomWings || ud.endCrystal || ud.endCrystalPooled || ud.windCharge || ud.curingShake || ud.guardianBeam || ud.crystalBeam || ud.evokerFangs || ud.areaEffectCloud || ud.tadpoleTail || ud.jebMat || ud.bobberDip);
+    return !!(ud.isDroppedItem || ud.breezeRings || ud.breezePooled || ud.blazeTiers || ud.ghastTentacles || ud.wardenGlow || hasAnimShulkerLid || ud.shulkerBullet || ud.striderShiver || ud.beeWings || ud.allayWings || ud.allayDancing || ud.parrotWings || ud.parrotDancing || ud.creeperArmor || ud.vexWings || ud.phantomWings || ud.endCrystal || ud.endCrystalPooled || ud.windCharge || ud.curingShake || ud.guardianBeam || ud.crystalBeam || ud.evokerFangs || ud.areaEffectCloud || ud.tadpoleTail || ud.jebMat || ud.bobberDip || ud.loveHearts);
   }
 
   _disposeBreezeRingPool() {
@@ -15942,6 +15972,7 @@ export class RedstoneRenderer3D {
     addSkip(ud.vexWings);
     addSkip(ud.phantomWings);
     addSkip(ud.tadpoleTail);
+    addSkip(ud.loveHearts);
     addSkip(ud.shulkerBullet?.outer);
     addSkip(ud.shulkerBullet?.inner);
     addSkip(ud.endCrystal?.pivot);
@@ -16629,9 +16660,10 @@ export class RedstoneRenderer3D {
       return g;
     };
     const limb = (pivot, sign, amp) => swingLimbs.push({ pivot, sign, amp });
-    if (mob === 'horse' || mob === 'donkey') {
+    const equineScale = { horse: 1.1, donkey: 0.87, mule: 0.92 }[mob];
+    if (equineScale) {
       grp.scale.setScalar(1);
-      this._buildEquine(root(mob === 'horse' ? 1.1 : 0.87), mob, ent, fx, limb);
+      this._buildEquine(root(equineScale), mob, ent, fx, limb);
       return true;
     }
     if (mob === 'camel') {
@@ -16731,8 +16763,8 @@ export class RedstoneRenderer3D {
 
   _buildEquine(r, mob, ent, fx, limb) {
     const baby = !!ent.baby;
-    const isDonkey = mob === 'donkey';
-    const sheet = isDonkey ? 'sheet:donkey' : resolveHorseSheet(ent);
+    const isDonkey = mob === 'donkey' || mob === 'mule';
+    const sheet = isDonkey ? `sheet:${mob}` : resolveHorseSheet(ent);
     const armor = isDonkey ? '' : resolveHorseArmorSheet(ent);
     const X30 = Math.PI / 6;
     // Foals keep a larger head: the head parts and the rest of the body are scaled and lowered separately.
@@ -19158,6 +19190,7 @@ export class RedstoneRenderer3D {
         }
       }
       if (swingLimbs.length) grp.userData.swingLimbs = swingLimbs;
+      if (Number(ent.in_love_ticks || 0) > 0) this._addLoveHearts(grp);
       if (customName === 'Dinnerbone' || customName === 'Grumm') {
         const flip = new THREE.Group();
         for (const ch of grp.children.slice()) flip.add(ch);
@@ -24139,6 +24172,12 @@ export class RedstoneRenderer3D {
             const flap = Math.sin(t * 3.8) * 0.42;
             ud.phantomWings[0].rotation.z = flap;
             ud.phantomWings[1].rotation.z = -flap;
+          } else if (ud.loveHearts) {
+            spinning = true;
+            for (const sp of ud.loveHearts) {
+              const { base, rise, phase } = sp.userData.heart;
+              sp.position.y = base + rise * ((t * 0.7 + phase) % 1);
+            }
           } else if (ud.tadpoleTail) {
             spinning = true;
             ud.tadpoleTail.rotation.y = 0.25 * Math.sin(0.3 * now * 0.02);

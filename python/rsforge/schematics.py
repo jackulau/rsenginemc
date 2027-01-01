@@ -806,7 +806,7 @@ _KNOWN_MOB_IDS = {
     "dolphin", "sniffer", "squid", "glow_squid",
     "goat", "ocelot", "pufferfish",
     "parrot", "rabbit",
-    "horse", "donkey", "camel", "tadpole", "wandering_trader",
+    "horse", "donkey", "mule", "camel", "tadpole", "wandering_trader",
 }
 
 _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (

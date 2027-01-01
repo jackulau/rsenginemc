@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::item_work::{anvil_result, grindstone_result, AnvilResult, GrindstoneResult, WorkItem};
+use crate::trades::{roll_trader_offers, TradeOffer};
 use crate::world_logic::{sky_darken_for_time, Precipitation};
 
 /// Ticks from ringing a bell to the raiders glowing: 5 to notice them, 40 of resonance.
@@ -67,12 +68,20 @@ pub struct AnvilUse {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TraderSale {
+    pub offer: TradeOffer,
+    /// How often the trade went through before the offer sold out.
+    pub times: u8,
+    pub xp_dropped: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct GrindstoneUse {
     pub work: GrindstoneResult,
     pub xp_dropped: u16,
 }
 
-fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
@@ -177,7 +186,7 @@ impl Simulator {
         }
     }
 
-    fn spawn_simple(&mut self, pos: [f64; 3], vel: [f64; 3], kind: EntityKind) -> u32 {
+    pub(super) fn spawn_simple(&mut self, pos: [f64; 3], vel: [f64; 3], kind: EntityKind) -> u32 {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
         self.entities.push(Entity { id, pos, vel, kind, age: 0, on_ground: false, alive: true });
@@ -488,7 +497,7 @@ impl Simulator {
         let meta = self.entity_meta.entry(entity_id).or_default();
         // Camels never need taming.
         let tamed = meta.tamed || camel;
-        let (sin, cos) = yaw_deg.unwrap_or(0.0).to_radians().sin_cos();
+        let (sin, cos) = crate::detmath::sin_cos(yaw_deg.unwrap_or(0.0).to_radians());
         let scale = ridden_jump_scale(power.clamp(0.0, 1.0));
         let mut jumped_vy = 0.0;
         let mut refused = None;
@@ -501,7 +510,7 @@ impl Simulator {
                 _ => meta.saddled = true,
             },
             "equip_chest" => match () {
-                _ if mob != MobKind::Donkey => refuse("only donkeys carry a chest"),
+                _ if !matches!(mob, MobKind::Donkey | MobKind::Mule) => refuse("only donkeys and mules carry a chest"),
                 _ if baby || !tamed => refuse("needs a tamed adult"),
                 _ if meta.has_chest => refuse("it already has a chest"),
                 _ => {
@@ -529,10 +538,9 @@ impl Simulator {
                 _ if !meta.saddled => refuse("needs a saddle"),
                 _ if !on_ground => refuse("already in the air"),
                 _ => {
-                    let strength = match (meta.horse_jump_strength, mob) {
-                        (s, _) if s > 0.0 => s as f64,
-                        (_, MobKind::Donkey) => 0.5,
-                        _ => 0.7,
+                    let strength = match meta.horse_jump_strength {
+                        s if s > 0.0 => s as f64,
+                        _ => super::breeding::base_mount_attributes(mob).0,
                     };
                     jumped_vy = strength * scale;
                     let ent = &mut self.entities[idx];
@@ -618,7 +626,7 @@ impl Simulator {
         Ok(MountResult { mob_type: mob, jumped_vy, refused })
     }
 
-    /// Health and growth from feeding a horse, donkey, camel or tadpole. `None` if it does not eat that.
+    /// Health, growth and love from feeding a horse, donkey, mule, camel or tadpole. `None` if it does not eat that.
     pub(super) fn feed_mount_or_tadpole(&mut self, idx: usize, mob: MobKind, item: &str) -> Option<&'static str> {
         let id = self.entities[idx].id;
         if mob == MobKind::Tadpole {
@@ -643,16 +651,55 @@ impl Simulator {
             (_, "hay_block") => (20.0, 180),
             _ => return None,
         };
+        let loves = matches!(item, "cactus" | "golden_carrot" | "golden_apple" | "enchanted_golden_apple");
+        let in_love = loves && self.fall_in_love(idx, mob);
         if let EntityKind::Mob { health, max_health, baby, .. } = &mut self.entities[idx].kind {
             let hurt = *health < *max_health;
             *health = (*health + heal).min(*max_health);
             if *baby {
                 self.entity_meta.entry(id).or_default().baby_grow_ticks += grow_s * 20;
+            } else if in_love {
+                return Some("in_love");
             } else if !hurt {
                 return Some("noop");
             }
         }
         Some("fed")
+    }
+
+    // ---- Wandering trader --------------------------------------------------------------------------------------
+
+    /// A wandering trader's offers, rolled on first use and fixed afterwards: a sold-out one never restocks.
+    pub fn trader_offers(&mut self, entity_id: u32) -> Result<&mut Vec<TradeOffer>, String> {
+        let (_, mob) = self.mob_kind_of(entity_id)?;
+        if mob != MobKind::WanderingTrader {
+            return Err(format!("{} is not a wandering trader", mob.as_str()));
+        }
+        let offers = &mut self.entity_meta.entry(entity_id).or_default().trader_offers;
+        if offers.is_empty() {
+            *offers = roll_trader_offers(self.rules.version, &mut self.world_rng_state)
+                .ok_or("this version has no wandering traders")?;
+        }
+        Ok(offers)
+    }
+
+    /// Buy an offer up to `times` times. Every trade drops a 3 to 6 point experience orb.
+    pub fn trade_with_trader(&mut self, entity_id: u32, offer: usize, times: u8) -> Result<TraderSale, String> {
+        let offers = self.trader_offers(entity_id)?;
+        let count = offers.len();
+        let line = offers.get_mut(offer).ok_or_else(|| format!("offer must be 0..{}", count))?;
+        let times = times.min(line.max_uses.saturating_sub(line.uses));
+        line.uses += times;
+        let offer = line.clone();
+        let (idx, _) = self.mob_kind_of(entity_id)?;
+        let [x, y, z] = self.entities[idx].pos;
+        let mut xp_dropped = 0;
+        for _ in 0..times {
+            let value = 3 + (splitmix64(&mut self.world_rng_state) % 4) as u16;
+            xp_dropped += value;
+            self.spawn_simple([x, y + 0.5, z], [0.0; 3], EntityKind::XpOrb { value });
+        }
+        Ok(TraderSale { offer, times, xp_dropped })
     }
 
     // ---- Name tags ---------------------------------------------------------------------------------------------
@@ -778,7 +825,7 @@ impl Simulator {
             match self.entities[idx].kind {
                 EntityKind::Projectile { kind: ProjectileKind::FishingBobber, .. } => self.tick_bobber(idx),
                 EntityKind::Mob { mob_type, health, .. } if health > 0.0 => match mob_type {
-                    MobKind::Horse | MobKind::Donkey | MobKind::Camel => self.tick_mount(idx, mob_type),
+                    MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel => self.tick_mount(idx, mob_type),
                     MobKind::Tadpole => self.tick_tadpole(idx),
                     MobKind::WanderingTrader => self.tick_trader(idx),
                     MobKind::Vindicator => self.tick_vindicator(idx, changed, vibs),
@@ -790,6 +837,7 @@ impl Simulator {
     }
 
     fn tick_mount(&mut self, idx: usize, mob: MobKind) {
+        self.tick_breeding(idx, mob);
         let id = self.entities[idx].id;
         let heal = splitmix64(&mut self.world_rng_state) % 900 == 0;
         let riders = self.entity_meta.get(&id).map_or([None, None], |m| [m.passenger, m.passenger2]);
@@ -900,7 +948,7 @@ impl Simulator {
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let (Some((from, _)), true) = (threat, grounded) {
             let (dx, dz) = (pos[0] - from[0], pos[2] - from[2]);
-            let len = dx.hypot(dz).max(1e-3);
+            let len = crate::detmath::hypot(dx, dz).max(1e-3);
             self.entities[idx].vel[0] = dx / len * 0.12;
             self.entities[idx].vel[2] = dz / len * 0.12;
         }
@@ -996,7 +1044,7 @@ impl Simulator {
             self.entities[idx].half_width() + self.entities[j].half_width() + 0.83,
         );
         let (dx, dz) = (tpos[0] - pos[0], tpos[2] - pos[2]);
-        let flat = dx.hypot(dz);
+        let flat = crate::detmath::hypot(dx, dz);
         if seen.is_some() && flat <= reach && (tpos[1] - pos[1]).abs() < 2.5 {
             if cooldown == 0 {
                 // Attack 5 plus an iron axe's 8, scaled by difficulty.

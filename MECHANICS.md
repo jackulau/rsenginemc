@@ -93,8 +93,8 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 
 ## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
 
-- **70 Living Mob Types (`MobKind`)**:
-  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `Cow`, `Mooshroom`, `Pig`, `Villager`, `Witch`, `Piglin`, `ZombifiedPiglin`, `Enderman`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `Bee`, `Endermite`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Hoglin`, `Zoglin`, `Drowned`, `Warden`, `Bogged`, `Creaking`, `Wither`, `ZombieVillager`, `Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Vex`, `Turtle`, `Fox`, `Wolf`, `ElderGuardian`, `PiglinBrute`, `Armadillo`, `Ghast`, `Phantom`, `CaveSpider`, `Dolphin`, `Strider`, `Sniffer`, `Squid`, `GlowSquid`, `Goat`, `Ocelot`, `Pufferfish`, `Parrot`, `Husk`, `Axolotl`, `Rabbit`, `Horse`, `Donkey`, `Camel`, `Tadpole`, `WanderingTrader`.
+- **71 Living Mob Types (`MobKind`)**:
+  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `Cow`, `Mooshroom`, `Pig`, `Villager`, `Witch`, `Piglin`, `ZombifiedPiglin`, `Enderman`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `Bee`, `Endermite`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Hoglin`, `Zoglin`, `Drowned`, `Warden`, `Bogged`, `Creaking`, `Wither`, `ZombieVillager`, `Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Vex`, `Turtle`, `Fox`, `Wolf`, `ElderGuardian`, `PiglinBrute`, `Armadillo`, `Ghast`, `Phantom`, `CaveSpider`, `Dolphin`, `Strider`, `Sniffer`, `Squid`, `GlowSquid`, `Goat`, `Ocelot`, `Pufferfish`, `Parrot`, `Husk`, `Axolotl`, `Rabbit`, `Horse`, `Donkey`, `Mule`, `Camel`, `Tadpole`, `WanderingTrader`.
   - **Technical Mob AI & Interactions**:
     - **Copper Golem**: Picks items from `CopperChest` and sorts into matching containers or open 3-slot `Shelf` blocks.
     - **Allay**: Collects matching dropped items, remembers playing Note Blocks for 600 GT, and regenerates 2 HP every 40 GT.
@@ -132,7 +132,18 @@ Constants are from the Java 1.21.4 server.
 - **Anvil**: prior work penalty `2c + 1`, "too expensive" from 40 levels outside creative, renaming capped at 39, and a 12 % chance to wear per use. **Grindstone**: strips everything but curses, returns XP, and combines durability with a 5 % bonus.
 - **Cauldrons** fill with rain, or powder snow where it snows, and stay empty in dry biomes. **Note blocks** play the sound of a mob head placed on top (Java 1.18+ profile and Bedrock).
 - **Armor** on a mob now reduces melee damage by the vanilla formula, and tridents call lightning only with Channeling.
-- Not modelled: horse breeding, trader trades.
+
+### Wave 22: breeding and trader trades
+
+Breeding rules and trade tables are from the Java server code and data; the version is given where they differ.
+
+- **Falling in love**: a golden carrot, golden apple or enchanted golden apple on a tamed adult horse, donkey or mule, or a cactus on an adult camel. It lasts 600 GT, and a hit ends it.
+- **Horses and donkeys** pair up within 8 blocks and have a foal after 60 GT of courtship once they are less than 3 blocks apart. Both parents must be tamed, at full health and without a rider. **Camels** pair up within 16 blocks and take 60 to 110 GT.
+- **Foals**: horse and donkey give a mule, and mules never breed. Parents wait 6,000 GT, a foal grows up in 24,000 GT and follows adults of its kind, and a birth drops 1 to 7 XP. A horse foal has 4 in 9 odds for each parent's coat and 1 in 9 for a random one.
+- **Foal health, jump strength and speed**: since Java 1.19.4 they spread around the parents' average by 0.3 of the full range plus the parents' difference. Older versions average both parents with a fresh wild horse. The `java_1_18` profile covers 1.18 to 1.20.4 and uses the newer rule.
+- **Wandering Trader**: 5 common offers and 1 rare one from the version's own table. Java 26.1 uses 2 buying, 2 uncommon and 5 common offers instead. An offer that is used up stays sold out, and every trade drops 3 to 6 XP.
+- Assumed, not checked: Bedrock uses the older foal rule and the Java 1.21.4 trade table.
+- Not modelled: trader llamas, and breeding of animals other than horses, donkeys, camels and villagers.
 
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 

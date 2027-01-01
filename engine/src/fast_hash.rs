@@ -1304,15 +1304,12 @@ impl PowerScratch {
     /// O(K) reset of `sorted_targets`, `dirty_bits`, and `dirty_overflow` without freeing capacity.
     #[inline]
     pub fn clear_targets(&mut self) {
+        // Bits set through `mark_target_idx` must go too, or a recycled workspace starts out dirty.
         if self.using_dirty_bits {
             self.dirty_bits.clear_positions(&self.sorted_targets);
-            if !self.dirty_overflow.is_empty() {
-                self.dirty_overflow.clear();
-            }
-            self.using_dirty_bits = false;
         }
         self.sorted_targets.clear();
-        self.sorted_targets_idx.clear();
+        self.clear_targets_idx();
     }
 
     /// Mark `pos` as visited during BFS/traversal. Returns `true` if newly visited.
@@ -1375,6 +1372,24 @@ impl PowerScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_clear_targets_leaves_no_marks_behind() {
+        let mut ps = PowerScratch::with_dirty_bounds(Bounds::new(Pos::new(0, 0, 0), Pos::new(15, 3, 15)));
+        // More than 8 targets, so the marks move from the short list into the bitset.
+        let spots: Vec<Pos> = (0..12).map(|i| Pos::new(i, 1, 2)).collect();
+        for &p in &spots {
+            assert!(ps.mark_target_idx(p, u32::MAX));
+        }
+        ps.clear_targets();
+        for &p in &spots {
+            assert!(ps.mark_target_idx(p, u32::MAX), "{p:?} was still marked after clear_targets");
+        }
+        ps.clear_targets();
+        for &p in &spots {
+            assert!(ps.mark_target(p), "{p:?} was still marked after clear_targets");
+        }
+    }
 
     #[test]
     fn test_fast_hasher_and_collections() {

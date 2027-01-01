@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gri.add_argument("right", nargs="?", default=None, help="Optional second item of the same kind")
     p_gri.add_argument("--json", dest="as_json", action="store_true")
 
-    p_mnt = sub.add_parser("mount", help="Tame, saddle, equip, ride, jump, dash or sit a horse, donkey or camel in a circuit")
+    p_mnt = sub.add_parser("mount", help="Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule or camel in a circuit")
     p_mnt.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
     p_mnt.add_argument("entity_id", type=int)
     p_mnt.add_argument(
@@ -269,6 +269,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_mnt.add_argument("--passenger", type=int, default=None, help="Entity id of the rider for mount / dismount")
     p_mnt.add_argument("--gt", type=int, default=0, help="Game tick to act at (default 0)")
     p_mnt.add_argument("--json", dest="as_json", action="store_true")
+
+    p_trd = sub.add_parser("trade", help="List a wandering trader's offers, or use one with --offer")
+    p_trd.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_trd.add_argument("entity_id", type=int)
+    p_trd.add_argument("--offer", type=int, default=None, help="Offer number to buy (from 0)")
+    p_trd.add_argument("--times", type=int, default=1, help="How often to use the offer (default 1)")
+    p_trd.add_argument("--world-seed", type=int, default=None)
+    p_trd.add_argument("--version", default=None, help="Minecraft version; it decides which trades exist")
+    p_trd.add_argument("--json", dest="as_json", action="store_true")
 
     p_fish = sub.add_parser("fish", help="Cast a fishing rod into a circuit, wait for a bite and reel it in")
     p_fish.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
@@ -1356,6 +1365,29 @@ def main(argv: list[str] | None = None) -> None:
                 facts = ", ".join(f"{k}={res[k]}" for k in shown if res.get(k))
                 status = "OK" if res.get("ok") else f"REFUSED: {res.get('reason') or 'not possible now'}"
                 print(f"[{status}] {res.get('mob_type')} {args.action}: {facts or '--'}")
+        elif args.cmd == "trade":
+            opts = {"version": args.version} if args.version else {}
+            with eng.open_timeline(load_target(args.target), world_seed=args.world_seed, **opts) as tl:
+                if args.offer is None:
+                    res = tl.trader_offers(args.entity_id)
+                else:
+                    res = tl.trader_trade(args.entity_id, args.offer, times=args.times)
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif args.offer is None:
+                for i, o in enumerate(res["offers"]):
+                    print(
+                        f"{i}: {o['buy']['count']}x {o['buy']['item']} -> {o['sell']['count']}x {o['sell']['item']} "
+                        f"({o['uses']}/{o['max_uses']} used)"
+                    )
+            elif not res.get("ok"):
+                print(f"[REFUSED: {res.get('reason')}]")
+            else:
+                o = res["offer"]
+                print(
+                    f"[OK] {res['times']} trade(s): paid {res['paid']}x {o['buy']['item']}, got {res['received']}x "
+                    f"{o['sell']['item']}, {res['xp_dropped']} XP, {o['max_uses'] - o['uses']} left"
+                )
         elif args.cmd == "fish":
             pos = [float(v) for v in args.pos.replace(" ", ",").split(",") if v]
             if len(pos) != 3:

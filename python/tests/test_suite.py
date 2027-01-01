@@ -568,6 +568,7 @@ class TestRedstoneForge(unittest.TestCase):
 
     def test_17_litematic_schem_io_mcp_and_studio_server(self) -> None:
         import threading
+        import urllib.error
         import urllib.request
         from rsforge.studio_server import start_studio_server
 
@@ -634,18 +635,12 @@ class TestRedstoneForge(unittest.TestCase):
                 self.assertTrue(rpc_res["ok"])
                 self.assertEqual(rpc_res["result"]["engine"], "rsforge")
 
-            # 5. Official Minecraft 1.21.4 Asset & 1,087-block Catalog API checks
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/info", timeout=3) as r:
-                ainfo = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(ainfo["ok"])
-                if ainfo["available"]:
-                    self.assertGreaterEqual(ainfo["block_count"], 1080)
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/tex/block/smooth_stone.png", timeout=3) as tr:
-                        png = tr.read()
-                        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/tex/item/diamond.png", timeout=3) as ir:
-                        ipng = ir.read()
-                        self.assertTrue(ipng.startswith(b"\x89PNG\r\n\x1a\n"))
+            # 5. The server never hands out game textures, whatever jars are on this computer
+            for path in ("tex/block/smooth_stone.png", "tex/item/diamond.png", "info"):
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mc/assets/{path}", timeout=3)
+                self.assertEqual(err.exception.code, 404)
+                err.exception.close()
         finally:
             httpd.shutdown()
             httpd.server_close()

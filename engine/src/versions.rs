@@ -191,6 +191,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: false,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: false,
@@ -267,6 +268,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: false,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: false,
@@ -343,6 +345,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: false,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: false,
@@ -419,6 +422,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: false,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: true,
@@ -495,6 +499,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: false,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: true,
@@ -571,6 +576,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: true,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: true,
@@ -647,6 +653,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: true,
+                foal_stats_bounded_by_parents: true,
                 has_sniffer: false,
                 has_underwater_tnt: false,
                 has_lingering_potion: true,
@@ -726,6 +733,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: false,
                 brush_armadillo_durability: 16,
                 zombified_piglin_angry_xp_drop: !matches!(self, MinecraftVersion::Java26_1), // Java 1.16–1.21.4: angry ZP environmental deaths drop XP & gold_ingot; Java 26.1 (25w02a): requires direct player hit!
+                foal_stats_bounded_by_parents: true,
                 has_sniffer: true,
                 has_underwater_tnt: false,
                 has_lingering_potion: true,
@@ -802,6 +810,7 @@ impl MinecraftVersion {
                 charged_creeper_multi_head: true,  // Bedrock 1.21+: single Charged Creeper drops heads for ALL killed eligible mobs!
                 brush_armadillo_durability: 13,    // Bedrock 1.21+: Brushing Armadillo costs 13 durability (Java = 16)!
                 zombified_piglin_angry_xp_drop: true,
+                foal_stats_bounded_by_parents: false,
                 has_sniffer: true,
                 has_underwater_tnt: true, // Bedrock Education/Chemistry `underwater_tnt` destroys submerged blocks without Sand!
                 has_lingering_potion: true,
@@ -933,6 +942,9 @@ pub struct VersionRules {
     /// True in Java 1.16–1.21.4 & Bedrock 1.21 (angry Zombified Piglin environmental deaths still grant XP & rare gold loot);
     /// FALSE in Java 26.1 / 1.21.5+ (`25w02a` AFK Gold Farm nerf).
     pub zombified_piglin_angry_xp_drop: bool,
+    /// 1.19.4+: a foal's health, jump and speed centre on its parents and can beat both. Before that, and on
+    /// Bedrock, they are the average of both parents and a random wild horse.
+    pub foal_stats_bounded_by_parents: bool,
     /// True in Java 1.20+/1.21+ & Bedrock 1.21: Sniffer digging (`torchflower_seeds`/`pitcher_pod`).
     pub has_sniffer: bool,
     /// True on Bedrock 1.21: `underwater_tnt` explodes underwater destroying blocks without Sand capping.

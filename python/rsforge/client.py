@@ -717,6 +717,12 @@ class TimelineSession:
             passenger_id=passenger_id,
         )
 
+    def trader_offers(self, entity_id: int) -> Dict[str, Any]:
+        return self._engine.timeline_trader_offers(self._tid(), entity_id)
+
+    def trader_trade(self, entity_id: int, offer: int, times: int = 1) -> Dict[str, Any]:
+        return self._engine.timeline_trader_trade(self._tid(), entity_id, offer, times=times)
+
     def cast_fishing_rod(
         self,
         pos: Sequence[float],
@@ -2385,8 +2391,9 @@ class RedstoneEngine:
     ) -> Dict[str, Any]:
         """Feed `item` to a mob on an open timeline (breeding, taming, healing, growth).
 
-        Covers Allay amethyst shard duplication, Parrot seeds / cookie, horse, donkey and camel foods, and
-        slimeballs for tadpoles.
+        Covers Allay amethyst shard duplication, Parrot seeds / cookie, horse, donkey, mule and camel foods, and
+        slimeballs for tadpoles. A golden carrot or golden apple (cactus for camels) on a tamed adult returns
+        `action="in_love"`; two such animals near each other have a foal about 60 game ticks later.
         """
         return self.call(
             "timeline_feed_mob",
@@ -2536,7 +2543,7 @@ class RedstoneEngine:
         yaw_deg: Optional[float] = None,
         passenger_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Act on a horse, donkey or camel on an open timeline.
+        """Act on a horse, donkey, mule or camel on an open timeline.
 
         `action` is `tame`, `saddle`, `equip_chest`, `equip_armor` (with `armor`), `jump` / `dash` (with
         `power` 0..1, default 1, and `yaw_deg`, 0 = south/+Z and -90 = east/+X), `toggle_sit`, or `mount` /
@@ -2557,6 +2564,36 @@ class RedstoneEngine:
         if passenger_id is not None:
             params["passenger_id"] = int(passenger_id)
         return self.call("timeline_mount_action", params)
+
+    def timeline_trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
+        """List a Wandering Trader's `offers`, rolling them from the version's trade table on first use.
+
+        Each offer has `buy` and `sell` (`item`, `count`, and `enchant_level` on enchanted tools), `uses`,
+        `max_uses`, `price_multiplier` and `sold_out`. Traders never restock.
+        """
+        return self.call("timeline_trader_offers", {"timeline_id": int(timeline_id), "entity_id": int(entity_id)})
+
+    def timeline_trader_trade(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        offer: int,
+        times: int = 1,
+    ) -> Dict[str, Any]:
+        """Use offer number `offer` (from 0) up to `times` times, stopping when it is sold out.
+
+        Returns `times` actually traded, `paid` and `received` item totals, `xp_dropped`, `offer` and `state`;
+        `ok` is False with a `reason` when nothing was left to buy.
+        """
+        return self.call(
+            "timeline_trader_trade",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "offer": int(offer),
+                "times": int(times),
+            },
+        )
 
     def timeline_cast_fishing_rod(
         self,

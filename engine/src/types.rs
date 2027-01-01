@@ -3559,6 +3559,7 @@ pub enum MobKind {
     Camel,
     Tadpole,
     WanderingTrader,
+    Mule,
 }
 
 impl MobKind {
@@ -3634,6 +3635,7 @@ impl MobKind {
             MobKind::Camel => "camel",
             MobKind::Tadpole => "tadpole",
             MobKind::WanderingTrader => "wandering_trader",
+            MobKind::Mule => "mule",
         }
     }
 
@@ -3712,6 +3714,7 @@ impl MobKind {
             "camel" => Some(MobKind::Camel),
             "tadpole" => Some(MobKind::Tadpole),
             "wandering_trader" => Some(MobKind::WanderingTrader),
+            "mule" => Some(MobKind::Mule),
             _ => None,
         }
     }
@@ -3742,7 +3745,7 @@ impl MobKind {
             | MobKind::Phantom
             | MobKind::WanderingTrader
             | MobKind::Strider => 20.0,
-            MobKind::Horse | MobKind::Donkey => 22.0,
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule => 22.0,
             MobKind::Camel => 32.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
@@ -3774,7 +3777,7 @@ impl MobKind {
             MobKind::IronGolem => 0.7,
             MobKind::Ravager => 0.975,
             MobKind::Sniffer => 0.95,
-            MobKind::Horse | MobKind::Donkey => 0.69825,
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule => 0.69825,
             MobKind::Camel => 0.85,
             MobKind::Tadpole => 0.2,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
@@ -3819,7 +3822,7 @@ impl MobKind {
             | MobKind::Vindicator
             | MobKind::WanderingTrader
             | MobKind::Evoker => 1.95,
-            MobKind::Horse => 1.6,
+            MobKind::Horse | MobKind::Mule => 1.6,
             MobKind::Donkey => 1.5,
             MobKind::Camel => 2.375,
             MobKind::Skeleton | MobKind::Stray | MobKind::Bogged => 1.99,
@@ -3867,7 +3870,7 @@ impl MobKind {
     pub const fn step_height(self) -> f64 {
         match self {
             MobKind::Camel => 1.5,
-            MobKind::Horse | MobKind::Donkey => 1.0,
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule => 1.0,
             _ => 0.6,
         }
     }
@@ -3875,7 +3878,7 @@ impl MobKind {
     /// Horse-family and camel mounts (`AbstractHorse`): saddle, tame, ridden jump.
     #[inline]
     pub const fn is_mount(self) -> bool {
-        matches!(self, MobKind::Horse | MobKind::Donkey | MobKind::Camel)
+        matches!(self, MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel)
     }
 
     /// Base hitbox scale of the baby form. Camels are the one mob here that is not half size.
@@ -4204,7 +4207,7 @@ impl MobKind {
             | MobKind::Tadpole
             | MobKind::WanderingTrader
             | MobKind::Axolotl => vec![],
-            MobKind::Horse | MobKind::Donkey => vec![("leather", 1)],
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule => vec![("leather", 1)],
         }
     }
 
@@ -4242,6 +4245,7 @@ impl MobKind {
             | MobKind::Axolotl
             | MobKind::Horse
             | MobKind::Donkey
+            | MobKind::Mule
             | MobKind::Camel
             | MobKind::Rabbit => 2,
             MobKind::Endermite | MobKind::Vex => 3,
@@ -4649,6 +4653,13 @@ pub struct EntityMeta {
     pub drink_timer: u8,
     pub drinking_item: Option<String>,
     pub trader_despawn_ticks: u32,
+    /// Wandering trader trade list, rolled the first time someone looks at it.
+    pub trader_offers: Vec<crate::trades::TradeOffer>,
+    /// Breeding: love left (`0..=600`), chosen partner, and courtship progress (camels: ticks until the birth).
+    /// `breed_cooldown` is the 6000 GT wait afterwards.
+    pub in_love_ticks: u16,
+    pub mate: Option<u32>,
+    pub court_ticks: u8,
     /// Name tag text. A named mob is persistent.
     pub custom_name: Option<String>,
     /// Latched once a vindicator was named exactly `Johnny`.
@@ -4710,6 +4721,13 @@ pub struct Entity {
 }
 
 impl Entity {
+    pub fn mob_kind(&self) -> Option<MobKind> {
+        match self.kind {
+            EntityKind::Mob { mob_type, .. } => Some(mob_type),
+            _ => None,
+        }
+    }
+
     pub fn block_pos(&self) -> Pos {
         Pos::new(
             self.pos[0].floor() as i32,

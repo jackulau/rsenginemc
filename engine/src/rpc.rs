@@ -1230,6 +1230,37 @@ impl RpcState {
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
+            "timeline_trader_offers" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let tl = self.timeline_param(params)?;
+                let offers = Json::Arr(tl.sim.trader_offers(eid)?.iter().map(trade_offer_to_json).collect());
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("offers", offers);
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_trader_trade" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let offer = params.get("offer").and_then(Json::as_u64).ok_or("missing 'offer'")? as usize;
+                let times = params.get("times").and_then(Json::as_u64).unwrap_or(1).clamp(1, 64) as u8;
+                let tl = self.timeline_param(params)?;
+                let sale = tl.sim.trade_with_trader(eid, offer, times)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(sale.times > 0));
+                if sale.times == 0 {
+                    o.insert("reason", Json::Str("this offer is sold out".into()));
+                }
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("times", Json::Num(sale.times as f64));
+                o.insert("paid", Json::Num(sale.offer.buy_count as f64 * sale.times as f64));
+                o.insert("received", Json::Num(sale.offer.sell_count as f64 * sale.times as f64));
+                o.insert("xp_dropped", Json::Num(sale.xp_dropped as f64));
+                o.insert("offer", trade_offer_to_json(&sale.offer));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
             "timeline_cast_fishing_rod" => (|| -> Result<Json, String> {
                 let pos = vec3_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
                 let vel = params.get("vel").map(vec3_from_json).transpose()?.unwrap_or([0.0; 3]);

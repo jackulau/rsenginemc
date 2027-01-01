@@ -1532,6 +1532,10 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.invisibility_ticks > 0 { o.insert("invisibility_ticks", Json::Num(m.invisibility_ticks as f64)); }
         if m.drink_timer > 0 { o.insert("drink_timer", Json::Num(m.drink_timer as f64)); }
         if m.trader_despawn_ticks > 0 { o.insert("trader_despawn_ticks", Json::Num(m.trader_despawn_ticks as f64)); }
+        if m.in_love_ticks > 0 { o.insert("in_love_ticks", Json::Num(m.in_love_ticks as f64)); }
+        if m.court_ticks > 0 { o.insert("court_ticks", Json::Num(m.court_ticks as f64)); }
+        if let Some(mate) = m.mate { o.insert("mate", Json::Num(mate as f64)); }
+        if !m.trader_offers.is_empty() { o.insert("trader_offers", Json::Arr(m.trader_offers.iter().map(trade_offer_to_json).collect())); }
         if m.door_break_ticks > 0 { o.insert("door_break_ticks", Json::Num(m.door_break_ticks as f64)); }
         if m.fishing_lure > 0 { o.insert("fishing_lure", Json::Num(m.fishing_lure as f64)); }
         if m.fishing_luck > 0 { o.insert("fishing_luck", Json::Num(m.fishing_luck as f64)); }
@@ -2080,6 +2084,18 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.trader_despawn_ticks = v.min(u32::MAX as u64) as u32;
         any = true;
     }
+    if let Some(v) = j.get("in_love_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.in_love_ticks = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("court_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.court_ticks = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(Json::Arr(list)) = j.get("trader_offers") {
+        m.trader_offers = list.iter().filter_map(trade_offer_from_json).collect();
+        any |= !m.trader_offers.is_empty();
+    }
     if let Some(v) = j.get("door_break_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
         m.door_break_ticks = v.min(u16::MAX as u64) as u16;
         any = true;
@@ -2131,6 +2147,7 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         ("passenger", &mut m.passenger),
         ("passenger2", &mut m.passenger2),
         ("vehicle", &mut m.vehicle),
+        ("mate", &mut m.mate),
     ] {
         if let Some(id) = j.get(key).and_then(Json::as_u64) {
             *seat = Some(id as u32);
@@ -2138,6 +2155,46 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         }
     }
     if any { Some(m) } else { None }
+}
+
+pub fn trade_offer_to_json(t: &crate::trades::TradeOffer) -> Json {
+    let stack = |item: &str, count: u8| {
+        let mut o = Json::obj();
+        o.insert("item", Json::Str(item.into()));
+        o.insert("count", Json::Num(count as f64));
+        o
+    };
+    let mut sell = stack(&t.sell, t.sell_count);
+    if t.enchant_level > 0 {
+        sell.insert("enchant_level", Json::Num(t.enchant_level as f64));
+    }
+    let mut o = Json::obj();
+    o.insert("buy", stack(&t.buy, t.buy_count));
+    o.insert("sell", sell);
+    o.insert("uses", Json::Num(t.uses as f64));
+    o.insert("max_uses", Json::Num(t.max_uses as f64));
+    o.insert("price_multiplier", Json::Num(((t.price_multiplier as f64) * 1e4).round() / 1e4));
+    o.insert("sold_out", Json::Bool(t.sold_out()));
+    o
+}
+
+fn trade_offer_from_json(j: &Json) -> Option<crate::trades::TradeOffer> {
+    let num = |j: &Json, key: &str, default: u64| j.get(key).and_then(Json::as_u64).unwrap_or(default).min(255) as u8;
+    let (buy, sell) = (j.get("buy")?, j.get("sell")?);
+    let item = |j: &Json| {
+        let id = j.get("item").and_then(Json::as_str)?;
+        Some(id.strip_prefix("minecraft:").unwrap_or(id).to_string())
+    };
+    Some(crate::trades::TradeOffer {
+        buy: item(buy)?,
+        buy_count: num(buy, "count", 1),
+        sell: item(sell)?,
+        sell_count: num(sell, "count", 1),
+        uses: num(j, "uses", 0),
+        max_uses: num(j, "max_uses", 1),
+        enchant_level: num(sell, "enchant_level", 0),
+        price_multiplier: j.get("price_multiplier").and_then(Json::as_f64).unwrap_or(0.05) as f32,
+    })
 }
 
 pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {

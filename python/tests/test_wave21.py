@@ -415,7 +415,7 @@ class Wave21PythonTests(unittest.TestCase):
         listed = [m["mob"] for key, mobs in doc.items() if key.endswith("_mobs") or key == "mobs_36" for m in mobs]
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), set(_KNOWN_MOB_IDS))
-        self.assertEqual(doc["total_mob_count"], 70)
+        self.assertEqual(doc["total_mob_count"], 71)
         self.assertEqual(len(set(listed) - {"ender_dragon"}), 70)
         self.assertEqual({m["mob"] for m in doc["wave21_mobs"]}, set(NEW_MOBS))
 

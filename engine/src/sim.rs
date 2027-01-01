@@ -11,6 +11,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+#[path = "breeding.rs"]
+mod breeding;
 #[path = "interactions.rs"]
 mod interactions;
 pub use interactions::{is_open_water, ridden_jump_scale, AnvilUse, BellState, GrindstoneUse, MountResult, NotePlay, ReelResult, BELL_REVEAL_GT};
@@ -669,6 +671,7 @@ fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
                     mob_type,
                     MobKind::Horse
                         | MobKind::Donkey
+                        | MobKind::Mule
                         | MobKind::Camel
                         | MobKind::Tadpole
                         | MobKind::WanderingTrader
@@ -4595,7 +4598,7 @@ impl Simulator {
                 if candidates.is_empty() {
                     break;
                 }
-                let pick_idx = (crate::physics::splitmix64(&mut self.world_rng_state) as usize) % candidates.len();
+                let pick_idx = crate::detmath::pick(crate::physics::splitmix64(&mut self.world_rng_state), candidates.len());
                 let np = candidates[pick_idx];
                 if let Some(next_blk) = Self::deoxidize_copper_block(get_block(&self.blocks, np), false) {
                     self.set_block_sync(np, next_blk);
@@ -6119,7 +6122,7 @@ impl Simulator {
                     && self.bedrock_rng_state != 0
                     && self.block_events.len() > 1
                 {
-                    let idx = (self.next_rand_u64() as usize) % self.block_events.len();
+                    let idx = crate::detmath::pick(self.next_rand_u64(), self.block_events.len());
                     self.block_events.remove(idx).unwrap()
                 } else {
                     self.block_events.pop_front().unwrap()
@@ -6278,7 +6281,7 @@ impl Simulator {
                         && self.bedrock_rng_state != 0
                         && self.block_events.len() > 1
                     {
-                        let idx = (self.next_rand_u64() as usize) % self.block_events.len();
+                        let idx = crate::detmath::pick(self.next_rand_u64(), self.block_events.len());
                         self.block_events.remove(idx).unwrap()
                     } else {
                         self.block_events.pop_front().unwrap()
@@ -17847,9 +17850,9 @@ impl Simulator {
                 self.emit_vibration(bp, VIB_SHEAR);
                 Ok(("fed", None, false, 0, true))
             }
-            (MobKind::Horse | MobKind::Donkey | MobKind::Camel | MobKind::Tadpole, food) => {
+            (MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel | MobKind::Tadpole, food) => {
                 let action = self.feed_mount_or_tadpole(idx, mob_type, food).unwrap_or("noop");
-                if action == "fed" {
+                if action != "noop" {
                     self.emit_vibration(bp, VIB_SHEAR);
                 }
                 let tamed = self.entity_meta.get(&entity_id).is_some_and(|m| m.tamed);

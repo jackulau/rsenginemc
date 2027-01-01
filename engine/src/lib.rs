@@ -1,3 +1,4 @@
+pub mod detmath;
 pub mod compiler;
 pub mod decompile;
 pub mod drc;
@@ -13,6 +14,7 @@ pub mod rpc;
 pub mod sim;
 pub mod storage;
 pub mod timeline;
+pub mod trades;
 pub mod trials;
 pub mod types;
 pub mod verify;
@@ -8089,6 +8091,224 @@ mod tests {
         let places = |s: &Simulator| s.entities.iter().map(|e| (e.id, e.pos)).collect::<Vec<_>>();
         assert_eq!(places(&sim), places(&copy));
         assert!(places(&sim)[1].1[0] > 10.0, "the rider went along: {:?}", places(&sim));
+    }
+
+    /// Two tamed adults of the given kinds, fed until in love, `gap` blocks apart on a big floor.
+    fn w22_pair(version: crate::versions::MinecraftVersion, kinds: [MobKind; 2], gap: f64) -> (Simulator, [u32; 2]) {
+        let mut c = w21_floor(24, 10);
+        let ids = [0, 1].map(|i| w21_mob(&mut c, [4.5 + gap * i as f64, 1.0, 5.5], kinds[i]));
+        for (i, id) in ids.iter().enumerate() {
+            let meta = EntityMeta { tamed: true, horse_variant: 2 + i as u16, horse_speed: 0.2 + 0.05 * i as f32, horse_jump_strength: 0.6 + 0.2 * i as f32, ..EntityMeta::default() };
+            c.entity_meta.insert(*id, meta);
+        }
+        let mut sim = Simulator::from_circuit_version(&c, version);
+        sim.step_ticks(2);
+        for (id, kind) in ids.iter().zip(kinds) {
+            let food = if kind == MobKind::Camel { "cactus" } else { "golden_carrot" };
+            assert_eq!(sim.feed_mob(*id, food).unwrap().0, "in_love", "{kind:?}");
+            assert_eq!(sim.feed_mob(*id, food).unwrap().0, "noop", "already in love");
+        }
+        (sim, ids)
+    }
+
+    /// Steps until a baby appears and returns how long that took and its id.
+    fn w22_birth(sim: &mut Simulator, limit: u32) -> Option<(u32, u32)> {
+        (1..=limit).find_map(|t| {
+            sim.step_tick();
+            let baby = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { baby: true, .. }))?;
+            Some((t, baby.id))
+        })
+    }
+
+    #[test]
+    fn test_wave22_horse_breeding() {
+        use crate::versions::MinecraftVersion::*;
+        let (mut sim, ids) = w22_pair(Java1_21_4, [MobKind::Horse, MobKind::Horse], 1.6);
+        let (t, foal) = w22_birth(&mut sim, 200).expect("a foal");
+        assert!((58..=62).contains(&t), "a pair courts for 60 ticks, took {t}");
+        assert_eq!(sim.entities.iter().find(|e| e.id == foal).unwrap().mob_kind(), Some(MobKind::Horse));
+        assert!(!sim.entity_meta[&foal].tamed, "foals are born wild");
+        let orbs: Vec<u16> = sim.entities.iter().filter_map(|e| match e.kind { EntityKind::XpOrb { value } => Some(value), _ => None }).collect();
+        assert!(orbs.len() == 1 && (1..=7).contains(&orbs[0]), "{orbs:?}");
+
+        // Both parents wait 6000 ticks, and food does not change that.
+        for id in ids {
+            assert!(sim.entity_meta[&id].breed_cooldown >= 5998 && sim.entity_meta[&id].in_love_ticks == 0);
+            assert_eq!(sim.feed_mob(id, "golden_apple").unwrap().0, "noop");
+        }
+        sim.step_ticks(1000);
+        assert!((4990..=5001).contains(&sim.entity_meta[&ids[0]].breed_cooldown), "{}", sim.entity_meta[&ids[0]].breed_cooldown);
+
+        // A foal grows faster when fed and stays close to an adult.
+        let before = sim.entity_meta[&foal].baby_grow_ticks;
+        assert_eq!(sim.feed_mob(foal, "golden_carrot").unwrap().0, "fed");
+        assert_eq!(sim.entity_meta[&foal].baby_grow_ticks, before + 1200);
+        assert_eq!(sim.entity_meta[&foal].in_love_ticks, 0);
+        sim.entities.iter_mut().find(|e| e.id == foal).unwrap().pos = [18.5, 1.0, 5.5];
+        sim.step_ticks(400);
+        let at = |id: u32| sim.entities.iter().find(|e| e.id == id).unwrap().pos[0];
+        assert!((at(foal) - at(ids[1])).abs() < 4.0, "the foal walked back, x={}", at(foal));
+        sim.entity_meta.get_mut(&foal).unwrap().baby_grow_ticks = 23_999;
+        sim.step_ticks(2);
+        assert!(matches!(sim.entities.iter().find(|e| e.id == foal).unwrap().kind, EntityKind::Mob { baby: false, .. }));
+    }
+
+    #[test]
+    fn test_wave22_who_can_breed() {
+        use crate::versions::MinecraftVersion::*;
+        for (kinds, foal) in [
+            ([MobKind::Horse, MobKind::Donkey], MobKind::Mule),
+            ([MobKind::Donkey, MobKind::Horse], MobKind::Mule),
+            ([MobKind::Donkey, MobKind::Donkey], MobKind::Donkey),
+            ([MobKind::Camel, MobKind::Camel], MobKind::Camel),
+        ] {
+            let (mut sim, _) = w22_pair(Java1_21_4, kinds, 1.8);
+            let (t, id) = w22_birth(&mut sim, 200).unwrap_or_else(|| panic!("{kinds:?}"));
+            assert_eq!(sim.entities.iter().find(|e| e.id == id).unwrap().mob_kind(), Some(foal));
+            let due = if foal == MobKind::Camel { 58..=112 } else { 58..=62 };
+            assert!(due.contains(&t), "{kinds:?} took {t}");
+        }
+        for kinds in [[MobKind::Mule, MobKind::Mule], [MobKind::Mule, MobKind::Horse], [MobKind::Camel, MobKind::Horse]] {
+            let (mut sim, _) = w22_pair(Java1_21_4, kinds, 1.8);
+            assert_eq!(w22_birth(&mut sim, 700), None, "{kinds:?} cannot breed");
+            assert!(sim.entity_meta.values().all(|m| m.in_love_ticks == 0), "love wears off after 600 ticks");
+        }
+
+        // Nearby lovers walk to each other; past eight blocks they do not see each other.
+        let (mut near, _) = w22_pair(Java1_21_4, [MobKind::Horse; 2], 7.0);
+        let (t, _) = w22_birth(&mut near, 200).expect("seven blocks is close enough");
+        assert!(t < 130, "{t}");
+        let (mut far, _) = w22_pair(Java1_21_4, [MobKind::Horse; 2], 9.0);
+        assert_eq!(w22_birth(&mut far, 620), None);
+
+        // A wild, hurt or ridden horse is not a parent, and a hit ends the mood.
+        let (mut sim, ids) = w22_pair(Java1_21_4, [MobKind::Horse; 2], 1.6);
+        sim.damage_mob_ex(ids[0], 2.0);
+        sim.step_tick();
+        assert_eq!(sim.entity_meta[&ids[0]].in_love_ticks, 0);
+        assert_eq!(w22_birth(&mut sim, 620), None);
+        let mut c = w21_floor(6, 6);
+        let wild = w21_mob(&mut c, [2.5, 1.0, 2.5], MobKind::Horse);
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.feed_mob(wild, "golden_apple").unwrap().0, "noop", "wild horses do not fall in love");
+    }
+
+    #[test]
+    fn test_wave22_foal_attributes_by_version() {
+        use crate::versions::MinecraftVersion::*;
+        let rolls = |version| -> Vec<(f32, f32, f32, u16)> {
+            (0..60)
+                .map(|seed| {
+                    let (mut sim, _) = w22_pair(version, [MobKind::Horse; 2], 1.6);
+                    sim.world_rng_state = 0x1234_5678 ^ (seed * 7919);
+                    let (_, id) = w22_birth(&mut sim, 80).unwrap();
+                    let EntityKind::Mob { max_health, health, .. } = sim.entities.iter().find(|e| e.id == id).unwrap().kind else { panic!() };
+                    assert_eq!(health, max_health);
+                    let m = &sim.entity_meta[&id];
+                    (max_health, m.horse_jump_strength, m.horse_speed, m.horse_variant)
+                })
+                .collect()
+        };
+        // Parents: health 22 and 22, jump 0.6 and 0.8, speed 0.2 and 0.25, coats 2 and 3.
+        let new = rolls(Java1_21_4);
+        assert!(new.iter().all(|r| (19.75..=24.25).contains(&r.0)), "{new:?}");
+        assert!(new.iter().all(|r| (0.51..=0.89).contains(&r.1) && (0.166..=0.284).contains(&r.2)));
+        assert!(new.iter().any(|r| r.1 > 0.75), "a foal can come close to or beat its better parent");
+        let from_parents = new.iter().filter(|r| matches!(r.3 & 0xff, 2 | 3)).count();
+        assert!((45..60).contains(&from_parents), "about 8 in 9 foals keep a parent's coat, got {from_parents} of 60");
+        // The old rule averages in a wild horse, so health spreads over (44 + 15..30) / 3.
+        for version in [Java1_16, Bedrock1_21] {
+            let old = rolls(version);
+            assert!(old.iter().all(|r| (19.6..=24.7).contains(&r.0)));
+            assert!(old.iter().all(|r| (r.0 * 3.0 - (r.0 * 3.0).round()).abs() < 1e-3), "whole-point wild rolls divided by 3");
+        }
+    }
+
+    #[test]
+    fn test_wave22_wandering_trader_trades() {
+        let mut c = w21_floor(6, 6);
+        let trader = w21_mob(&mut c, [2.5, 1.0, 2.5], MobKind::WanderingTrader);
+        let cow = w21_mob(&mut c, [4.5, 1.0, 4.5], MobKind::Cow);
+        let mut sim = w21_open(&c);
+        sim.step_ticks(2);
+        assert!(sim.trader_offers(cow).is_err());
+        let offers = sim.trader_offers(trader).unwrap().clone();
+        assert_eq!(offers.len(), 6);
+        assert_eq!(*sim.trader_offers(trader).unwrap(), offers, "looking again does not reroll");
+        assert!(sim.trade_with_trader(trader, 6, 1).is_err());
+
+        let sale = sim.trade_with_trader(trader, 0, 2).unwrap();
+        assert_eq!((sale.times, sale.offer.uses), (2, 2));
+        assert!((6..=12).contains(&sale.xp_dropped), "3 to 6 points a trade, got {}", sale.xp_dropped);
+        let rest = sim.trade_with_trader(trader, 0, 64).unwrap();
+        assert_eq!(rest.times, offers[0].max_uses - 2);
+        assert!(rest.offer.sold_out());
+        sim.step_ticks(50);
+        assert_eq!(sim.trade_with_trader(trader, 0, 1).unwrap().times, 0, "sold out for good");
+
+        // Offers survive a JSON round trip.
+        let mut snap = c.clone();
+        snap.entity_meta = sim.entity_meta.clone().into_iter().collect();
+        let back = crate::json::circuit_from_json(&crate::json::circuit_to_json(&snap)).unwrap();
+        assert_eq!(back.entity_meta[&trader].trader_offers, sim.entity_meta[&trader].trader_offers);
+
+        let mut old = Simulator::from_circuit_version(&c, crate::versions::MinecraftVersion::Java1_11);
+        assert!(old.trader_offers(trader).is_err(), "1.11 has no wandering traders");
+        let mut new = Simulator::from_circuit_version(&c, crate::versions::MinecraftVersion::Java26_1);
+        assert_eq!(new.trader_offers(trader).unwrap().len(), 9);
+    }
+
+    /// Every counter must keep counting when a snapshot or a loaded circuit is the starting point.
+    #[test]
+    fn test_wave22_loaded_counters_tick() {
+        type Counter = (&'static str, fn(&mut EntityMeta), fn(&EntityMeta) -> u32);
+        let counters: [Counter; 12] = [
+            ("strength", |m| m.strength_ticks = 90, |m| m.strength_ticks as u32),
+            ("resistance", |m| m.resistance_ticks = 90, |m| m.resistance_ticks as u32),
+            ("absorption", |m| m.absorption_ticks = 90, |m| m.absorption_ticks as u32),
+            ("regeneration", |m| m.regeneration_ticks = 90, |m| m.regeneration_ticks as u32),
+            ("evoker spell", |m| m.evoker_spell_cd = 90, |m| m.evoker_spell_cd as u32),
+            ("evoker vex", |m| m.evoker_vex_cd = 90, |m| m.evoker_vex_cd as u32),
+            ("evoker wololo", |m| m.evoker_wololo_cd = 90, |m| m.evoker_wololo_cd as u32),
+            ("ravager attack", |m| m.ravager_attack_cd = 90, |m| m.ravager_attack_cd as u32),
+            ("goat ram", |m| m.goat_ram_cd = 90, |m| m.goat_ram_cd as u32),
+            ("bee anger", |m| m.bee_angry_ticks = 90, |m| m.bee_angry_ticks as u32),
+            ("vex life", |m| m.vex_life_ticks = Some(90), |m| m.vex_life_ticks.unwrap_or(0) as u32),
+            ("breeding", |m| m.breed_cooldown = 90, |m| m.breed_cooldown as u32),
+        ];
+        for (name, set, get) in counters {
+            let mut c = w21_floor(4, 4);
+            let cow = w21_mob(&mut c, [2.0, 1.0, 2.0], MobKind::Cow);
+            set(c.entity_meta.entry(cow).or_default());
+            let mut sim = w21_open(&c);
+            sim.step_ticks(10);
+            assert_eq!(get(&sim.entity_meta[&cow]), 80, "{name}");
+        }
+    }
+
+    /// The same build with the same inputs gives the same world every time, also on buffers another run used.
+    #[test]
+    fn test_wave22_repeat_runs_are_identical() {
+        use crate::versions::MinecraftVersion::{Java1_16, Java1_21_4, Java1_8};
+        let c = crate::library::build_3x3_spiral_piston_door();
+        for version in [Java1_8, Java1_16, Java1_21_4] {
+            let run = || {
+                let mut sim = Simulator::from_circuit_version(&c, version);
+                (0..80)
+                    .map(|gt| {
+                        if gt == 3 || gt == 37 {
+                            sim.set_input("CLOSE", if gt == 3 { 15 } else { 0 }).unwrap();
+                        }
+                        sim.step_ticks(1);
+                        sim.state_hash()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first = run();
+            for again in 1..4 {
+                assert_eq!(run(), first, "{version:?} run {again}");
+            }
+        }
     }
 
     #[test]

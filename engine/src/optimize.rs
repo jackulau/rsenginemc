@@ -41,7 +41,7 @@ impl Rng {
         if max <= 1 {
             0
         } else {
-            (self.next_u64() as usize) % max
+            crate::detmath::pick(self.next_u64(), max)
         }
     }
 
@@ -751,7 +751,7 @@ fn mutate_circuit_inplace(
             for i in 0..9 {
                 let t = op_tries[i].max(1) as f64;
                 let w = op_wins[i] as f64;
-                let ucb = (w / t) + 0.35 * (total_t.ln() / t).sqrt() + priors[i] * 0.15;
+                let ucb = (w / t) + 0.35 * (crate::detmath::ln(total_t) / t).sqrt() + priors[i] * 0.15;
                 if ucb > best_val {
                     best_val = ucb;
                     best_op = i;
@@ -1366,7 +1366,7 @@ fn mutate_circuit_adaptive(
             for i in 0..9 {
                 let t = op_tries[i].max(1) as f64;
                 let w = op_wins[i] as f64;
-                let ucb = (w / t) + 0.35 * (total_t.ln() / t).sqrt() + priors[i] * 0.15;
+                let ucb = (w / t) + 0.35 * (crate::detmath::ln(total_t) / t).sqrt() + priors[i] * 0.15;
                 if ucb > best_val {
                     best_val = ucb;
                     best_op = i;
@@ -2632,16 +2632,16 @@ pub fn optimize_circuit(
                 SearchStrategy::SimulatedAnnealing => {
                     if cur_eval.verified && !cand_eval.verified {
                         if progress < 0.3 {
-                            let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
-                            r_rng.chance((-5.0 / temp.max(1.0)).exp() * 0.05)
+                            let temp = cfg.initial_temp * crate::detmath::powf(cfg.final_temp / cfg.initial_temp.max(1e-6), progress);
+                            r_rng.chance(crate::detmath::exp(-5.0 / temp.max(1.0)) * 0.05)
                         } else {
                             false
                         }
                     } else if delta >= 0.0 {
                         true
                     } else {
-                        let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
-                        r_rng.chance((delta / temp.max(1e-6)).exp())
+                        let temp = cfg.initial_temp * crate::detmath::powf(cfg.final_temp / cfg.initial_temp.max(1e-6), progress);
+                        r_rng.chance(crate::detmath::exp(delta / temp.max(1e-6)))
                     }
                 }
                 SearchStrategy::Hybrid => {
@@ -2650,8 +2650,8 @@ pub fn optimize_circuit(
                     } else if delta >= 0.0 {
                         true
                     } else {
-                        let temp = cfg.initial_temp * (cfg.final_temp / cfg.initial_temp.max(1e-6)).powf(progress);
-                        r_rng.chance((delta / temp.max(1e-6)).exp())
+                        let temp = cfg.initial_temp * crate::detmath::powf(cfg.final_temp / cfg.initial_temp.max(1e-6), progress);
+                        r_rng.chance(crate::detmath::exp(delta / temp.max(1e-6)))
                     }
                 }
             };
@@ -4288,7 +4288,7 @@ fn optimize_crop_layout(
             evals += 1;
             let frac = step as f64 / steps_per_restart as f64;
             let temp = 6.0 * (1.0 - frac).powi(2) + 0.001;
-            if val >= cur_val || rng.gen_f64() < ((val - cur_val) / temp).exp() {
+            if val >= cur_val || rng.gen_f64() < crate::detmath::exp((val - cur_val) / temp) {
                 std::mem::swap(&mut cur, &mut cand);
                 cur_val = val;
                 if val > global_best_val + 1e-9 {
@@ -4992,7 +4992,7 @@ fn optimize_mob_farm_search(
         let temp = 24.0 * (1.0 - cycle_frac).powi(2) + 0.05;
 
         let accepted =
-            scored.filter(|(_, sc)| *sc >= cur_score || rng.gen_f64() < ((sc - cur_score) / temp).exp());
+            scored.filter(|(_, sc)| *sc >= cur_score || rng.gen_f64() < crate::detmath::exp((sc - cur_score) / temp));
         if let Some((mf, sc)) = accepted {
             cur_mf = mf;
             cur_score = sc;

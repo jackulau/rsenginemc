@@ -5,9 +5,6 @@ proper WASM MIME types, plus optional local acceleration endpoints:
   - GET  /api/health       -> confirms local native Rust + headed MC bridge availability
   - POST /api/rpc          -> forwards JSON-RPC calls (e.g., 32-core parallel trials, JIT bench) to native Rust
   - GET  /api/mc/status           -> checks whether a local Minecraft 1.21.4 RCON server & headed player are online
-  - GET  /api/mc/assets/info      -> reports local official Minecraft 1.21.4 client jar texture availability
-  - GET  /api/mc/assets/catalog   -> serves the resolved 1,097-block Minecraft 1.21.4 catalog metadata
-  - GET  /api/mc/assets/tex/...   -> streams official 16x16 Mojang block/item/entity PNGs directly from the local client jar
   - POST /api/mc/deploy           -> pastes the current Studio circuit into the live Minecraft 1.21.4 world via RCON
   - POST /api/mc/verify           -> runs strict HEADED ground-truth verification in the real Minecraft 1.21.4 client
 """
@@ -25,7 +22,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .client import RedstoneEngine
-from .mc_assets import MinecraftAssetProvider
 
 
 class _StudioState:
@@ -33,7 +29,6 @@ class _StudioState:
         self.studio_dir = studio_dir.resolve()
         self.lock = threading.Lock()
         self._engine: Optional[RedstoneEngine] = None
-        self.mc_assets = MinecraftAssetProvider()
 
     def engine(self) -> RedstoneEngine:
         if self._engine is None:
@@ -90,30 +85,7 @@ def create_studio_handler(state: _StudioState):
                     "native_bridge": True,
                     "cpu_cores": os.cpu_count() or 1,
                     "headed_mc_bridge": True,
-                    "mc_assets": state.mc_assets.available,
-                    "mc_assets_version": "1.21.4" if state.mc_assets.available else None,
                 })
-                return
-            if parsed_path == "/api/mc/assets/info":
-                self._send_json({"ok": True, **state.mc_assets.info()})
-                return
-            if parsed_path == "/api/mc/assets/catalog":
-                self._send_json(state.mc_assets.get_catalog())
-                return
-            if parsed_path.startswith("/api/mc/assets/tex/"):
-                rest = parsed_path[len("/api/mc/assets/tex/") :]
-                parts = rest.split("/", 1)
-                if len(parts) == 2 and parts[0] in ("block", "item", "entity"):
-                    png = state.mc_assets.read_texture_png(parts[0], parts[1])
-                    if png is not None:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/png")
-                        self.send_header("Content-Length", str(len(png)))
-                        self.end_headers()
-                        self.wfile.write(png)
-                        return
-                self.send_response(404)
-                self.end_headers()
                 return
             if parsed_path.startswith("/api/mc/status"):
                 try:

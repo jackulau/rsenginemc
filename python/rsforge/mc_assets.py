@@ -1,12 +1,8 @@
-"""Official Minecraft 1.21.4 Asset Discovery, Full 1,097-Block Catalog Builder & Runtime Texture Server.
+"""Builds `studio/mc_catalog.json`, the block list Studio uses, from a Minecraft client jar on this computer.
 
-Zero third-party dependencies. Never writes or commits Mojang PNGs into git:
-- At runtime (`python cli.py studio`), auto-discovers a local Minecraft client jar
-  (`minecraft_bridge/server/client-1.21.4.jar` or the user's `.minecraft/versions/` install)
-  and streams official 16x16 Mojang block/item/entity PNGs directly from the zip archive.
-- Can also emit an MIT-clean metadata-only catalog (`studio/mc_catalog.json`) containing
-  block IDs, categories, 3D shapes, face texture keys, tint flags, and representative RGB colors
-  so Studio supports all 1,097 Minecraft 1.21.4 blocks even offline without a jar.
+The catalog holds facts only: block ids, categories, shapes, face names, tint flags and one average colour per
+block. No picture from the jar is copied, served or written anywhere. Studio draws its own textures
+(`studio/pixelart.js`, `studio/textures.js`).
 """
 
 from __future__ import annotations
@@ -15,7 +11,6 @@ import json
 import os
 import re
 import struct
-import threading
 import zipfile
 import zlib
 from pathlib import Path
@@ -544,84 +539,6 @@ def _pick_default_model(bs_data: Dict[str, Any]) -> Optional[str]:
     return m
 
 
-class MinecraftAssetProvider:
-    """In-memory jar-backed Minecraft 1.21.4 official asset & catalog provider."""
-
-    def __init__(self, jar_path: Optional[Path] = None):
-        self.jar_path: Optional[Path] = jar_path or find_minecraft_client_jar()
-        self._catalog: Optional[Dict[str, Any]] = None
-        self._tex_names_block: set[str] = set()
-        self._tex_names_item: set[str] = set()
-        self._zip_lock = threading.Lock()
-        self._zf: Optional[zipfile.ZipFile] = None
-        self._png_cache: Dict[str, Optional[bytes]] = {}
-        if self.jar_path and self.jar_path.is_file():
-            try:
-                self._zf = zipfile.ZipFile(self.jar_path)
-                for n in self._zf.namelist():
-                    if n.startswith("assets/minecraft/textures/block/") and n.endswith(".png"):
-                        self._tex_names_block.add(n[len("assets/minecraft/textures/block/") : -4])
-                    elif n.startswith("assets/minecraft/textures/item/") and n.endswith(".png"):
-                        self._tex_names_item.add(n[len("assets/minecraft/textures/item/") : -4])
-            except Exception:
-                self.jar_path = None
-                self._zf = None
-
-    @property
-    def available(self) -> bool:
-        return self.jar_path is not None and self.jar_path.is_file()
-
-    def info(self) -> Dict[str, Any]:
-        cat = self.get_catalog() if self.available else None
-        return {
-            "available": self.available,
-            "version": "1.21.4" if self.available else None,
-            "jar_name": self.jar_path.name if self.jar_path else None,
-            "block_textures": len(self._tex_names_block),
-            "item_textures": len(self._tex_names_item),
-            "block_count": len(cat["blocks"]) if cat else 0,
-        }
-
-    def read_texture_png(self, category: str, rel_name: str) -> Optional[bytes]:
-        if not self.available or not self.jar_path:
-            return None
-        clean = rel_name.strip().lstrip("/").replace("\\", "/")
-        if ".." in clean or not re.fullmatch(r"[a-z0-9_./-]+", clean):
-            return None
-        if not clean.endswith(".png"):
-            clean += ".png"
-        if category == "block":
-            entry = f"assets/minecraft/textures/block/{clean}"
-        elif category == "item":
-            entry = f"assets/minecraft/textures/item/{clean}"
-        elif category == "entity":
-            entry = f"assets/minecraft/textures/entity/{clean}"
-        else:
-            return None
-        if entry in self._png_cache:
-            return self._png_cache[entry]
-        try:
-            with self._zip_lock:
-                if self._zf is None:
-                    self._zf = zipfile.ZipFile(self.jar_path)
-                data = self._zf.read(entry)
-            self._png_cache[entry] = data
-            return data
-        except KeyError:
-            self._png_cache[entry] = None
-            return None
-        except Exception:
-            return None
-
-    def get_catalog(self) -> Dict[str, Any]:
-        if self._catalog is not None:
-            return self._catalog
-        if not self.available or not self.jar_path:
-            return {"version": "1.21.4", "count": 0, "blocks": []}
-        self._catalog = build_catalog_from_jar(self.jar_path)
-        return self._catalog
-
-
 def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
     """Parse all 1,097 blockstates & 2,213 block models in Mojang's client jar into a compact catalog."""
     with zipfile.ZipFile(jar_path) as zf:
@@ -886,10 +803,10 @@ def build_catalog_from_jar(jar_path: Path) -> Dict[str, Any]:
 
 
 def write_static_catalog(out_path: Path, jar_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Generate MIT-clean metadata-only catalog JSON (NO Mojang image data) for offline Studio support."""
-    provider = MinecraftAssetProvider(jar_path=jar_path)
-    if not provider.available:
+    """Write the block list for Studio. Needs a Minecraft 1.21.4 client jar on this computer."""
+    jar = jar_path or find_minecraft_client_jar()
+    if jar is None or not jar.is_file():
         raise FileNotFoundError("No local Minecraft 1.21.4 client jar found to build mc_catalog.json")
-    cat = provider.get_catalog()
+    cat = build_catalog_from_jar(jar)
     out_path.write_text(json.dumps(cat, separators=(",", ":")), encoding="utf-8")
     return cat

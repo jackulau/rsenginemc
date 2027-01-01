@@ -4987,6 +4987,9 @@ function entityStatePills(e, mobName) {
   for (const k of ['passenger', 'passenger2']) add(e[k] !== undefined && e[k] !== null, `RIDER #${e[k]}`, 'pose');
   add(mobName === 'tadpole' || e.tadpole_age !== undefined, `GROWN ${Math.floor(num('tadpole_age') / 240)}%`, 'eff', 'Turns into a frog at 100%');
   add(num('drink_timer') > 0, `DRINKING ${String(e.drinking_item || 'potion').replace('_bucket', '').toUpperCase()}`, 'eff');
+  add(num('in_love_ticks') > 0, 'IN LOVE', 'love', 'Looks for a partner in love nearby for 30 seconds');
+  add(num('breed_cooldown') > 0, `BREEDS IN ${Math.ceil(num('breed_cooldown') / 1200)}m`, 'pose', 'Minutes until this animal can breed again');
+  add(Array.isArray(e.trader_offers), `OFFERS ${(e.trader_offers || []).filter((o) => !o.sold_out).length}/${(e.trader_offers || []).length}`, 'eff-pos', 'Offers still open');
   add(num('trader_despawn_ticks') > 0, `LEAVES ${Math.ceil(num('trader_despawn_ticks') / 1200)}m`, 'hp-warn', 'Minutes until the trader despawns');
   add(e.vindicator_johnny, 'JOHNNY', 'anger', 'Attacks every mob except other illagers');
   add(num('door_break_ticks') > 0, `DOOR ${Math.floor(num('door_break_ticks') / 2.4)}%`, 'crack', 'Breaking down a wooden door');
@@ -5009,7 +5012,7 @@ function entityStatePills(e, mobName) {
 }
 
 const HORSE_ARMORS = ['leather_horse_armor', 'iron_horse_armor', 'golden_horse_armor', 'diamond_horse_armor'];
-const MOUNT_MOBS = new Set(['horse', 'donkey', 'camel']);
+const MOUNT_MOBS = new Set(['horse', 'donkey', 'mule', 'camel']);
 const NAME_PRESETS = { vindicator: 'Johnny', sheep: 'jeb_', rabbit: 'Toast' };
 
 /** Degrees as the engine wants them: 0 is south (+Z), -90 is east (+X). */
@@ -5058,7 +5061,7 @@ function buildMountBar(e, entities) {
   const row = [];
   if (mob !== 'camel') row.push(btn('Tame', 'Tame this animal', () => mountActionRpc(e, 'tame'), !!e.tamed));
   row.push(btn('Saddle', 'Put a saddle on', () => mountActionRpc(e, 'saddle'), !!e.saddled));
-  if (mob === 'donkey') row.push(btn('Chest', 'Add a 15-slot chest', () => mountActionRpc(e, 'equip_chest'), !!e.has_chest));
+  if (mob === 'donkey' || mob === 'mule') row.push(btn('Chest', 'Add a 15-slot chest', () => mountActionRpc(e, 'equip_chest'), !!e.has_chest));
   if (mob === 'horse') {
     const sel = h('select', {
       class: 'sm', 'aria-label': 'Horse armor',
@@ -5140,7 +5143,36 @@ function feedMobRpc(e, item, label) {
   const res = callTimelineTriggerRpc('timeline_feed_mob', { entity_id: e.id, item, food: item }, '');
   if (!res || res.ok === false) return;
   const food = item.replace(/_/g, ' ');
-  toast(res.action === 'noop' ? `${label} #${e.id} does not want ${food} right now` : `Fed ${food} to ${label} #${e.id}`);
+  const msg = {
+    noop: `${label} #${e.id} does not want ${food} right now`,
+    in_love: `${label} #${e.id} is in love. ${String(e.mob) === 'mule' ? 'Mules never breed.' : 'Feed a second one nearby to get a foal.'}`,
+  }[res.action];
+  toast(msg || `Fed ${food} to ${label} #${e.id}`);
+}
+
+const itemText = (it) => `${it.count} ${String(it.item).replace(/^minecraft:/, '').replace(/_/g, ' ')}${it.enchant_level ? ` (level ${it.enchant_level} enchant)` : ''}`;
+
+function traderTradeRpc(e, offer) {
+  const res = callTimelineTriggerRpc('timeline_trader_trade', { entity_id: e.id, offer, times: 1 }, '');
+  if (res?.ok) toast(`Paid ${itemText({ ...res.offer.buy, count: res.paid })} for ${itemText({ ...res.offer.sell, count: res.received })}, ${res.xp_dropped} XP dropped`);
+}
+
+/** A wandering trader's offers, one row each. They are rolled the first time someone asks. */
+function buildTraderPanel(e) {
+  const panel = (...kids) => h('div', { class: 'entity-quick-bar trader-panel', role: 'group', 'aria-label': `Offers of trader #${e.id}` }, ...kids);
+  if (!Array.isArray(e.trader_offers)) {
+    return panel(h('button', {
+      type: 'button', class: 'sm', title: 'Open the trading screen. The offers stay the same from then on.',
+      onclick: guard(() => callTimelineTriggerRpc('timeline_trader_offers', { entity_id: e.id }, '')),
+    }, 'Show offers'));
+  }
+  return panel(...e.trader_offers.map((o, i) => h('div', { class: 'trader-offer' },
+    h('span', {}, `${itemText(o.buy)} \u2192 ${itemText(o.sell)}`),
+    h('span', { class: 'mono', title: 'Trades left. Wandering traders never restock.' }, `${o.max_uses - o.uses} left`),
+    h('button', {
+      type: 'button', class: 'sm', disabled: !!o.sold_out, 'aria-label': `Trade ${itemText(o.buy)} for ${itemText(o.sell)}`,
+      onclick: guard(() => traderTradeRpc(e, i)),
+    }, o.sold_out ? 'Sold out' : 'Trade'))));
 }
 
 const isBobber = (e) => e?.type === 'fishing_bobber' || e?.projectile === 'fishing_bobber';
@@ -5203,6 +5235,7 @@ function renderEntitiesList(entities, force = false) {
       e.axolotl_variant ?? '', e.parrot_variant ?? '', e.rabbit_variant ?? '', e.baby ? 1 : 0,
       e.horse_armor || '', e.horse_jump_strength ?? '', e.horse_speed ?? '',
       entityStatePills(e, e.mob).map((b) => b[0]).join('|'),
+      (e.trader_offers || []).map((o) => o.uses).join('|'),
     ].join(',');
     return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.variant || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.boots || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}:${effSig}`;
   }).join(';')}`;
@@ -5637,7 +5670,8 @@ function renderEntitiesList(entities, force = false) {
         bee: 'poppy', frog: 'slime_ball', armadillo: 'spider_eye',
         strider: 'warped_fungus', sniffer: 'torchflower_seeds',
         dolphin: 'cod', hoglin: 'crimson_fungus',
-        horse: ['golden_carrot', 'hay_block'], donkey: ['golden_carrot', 'hay_block'], camel: 'cactus',
+        horse: ['golden_carrot', 'hay_block'], donkey: ['golden_carrot', 'hay_block'],
+        mule: ['golden_carrot', 'hay_block'], camel: 'cactus',
         tadpole: 'slime_ball', goat: 'wheat', ocelot: 'cod',
       };
       for (const foodItem of [FEED_ITEMS[mobName] || []].flat()) {
@@ -5771,6 +5805,7 @@ function renderEntitiesList(entities, force = false) {
     }, 'Remove'));
     return h('div', { class: 'entity-item-wrap' }, focusBtn,
       MOUNT_MOBS.has(mobName) ? buildMountBar(e, entities) : null,
+      mobName === 'wandering_trader' ? buildTraderPanel(e) : null,
       h('div', { class: 'entity-quick-bar' }, ...actBtns),
       state.nameEdit?.id === e.id ? buildNameBar(e, mobName) : null);
   }));
@@ -12371,7 +12406,7 @@ function wireInspector() {
     'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
     'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
     'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo', 'rabbit',
-    'horse', 'donkey', 'camel', 'goat', 'ocelot',
+    'horse', 'donkey', 'mule', 'camel', 'goat', 'ocelot',
   ]);
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
