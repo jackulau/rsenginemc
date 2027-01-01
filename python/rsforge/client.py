@@ -444,8 +444,11 @@ class TimelineSession:
         entity_id: int,
         amount: float = 1.0,
         is_axe: Optional[bool] = None,
+        attacker_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        return self._engine.timeline_damage_mob(self._tid(), entity_id, amount=amount, is_axe=is_axe)
+        return self._engine.timeline_damage_mob(
+            self._tid(), entity_id, amount=amount, is_axe=is_axe, attacker_id=attacker_id
+        )
 
     def ignite_block(self, pos: Sequence[int], item: str = "flint_and_steel") -> Dict[str, Any]:
         return self._engine.timeline_ignite_block(self._tid(), pos, item=item)
@@ -1931,8 +1934,11 @@ class RedstoneEngine:
         entity_id: int,
         amount: float = 1.0,
         is_axe: Optional[bool] = None,
+        attacker_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Deal `amount` damage to a living mob entity on an open timeline (optional `is_axe=True` disables raised shields for 100 GT)."""
+        """Deal `amount` damage to a living mob entity on an open timeline (optional `is_axe=True` disables raised shields for 100 GT).
+
+        `attacker_id` names the mob that struck: a Warden turns on it at once."""
         params: Dict[str, Any] = {
             "timeline_id": int(timeline_id),
             "entity_id": int(entity_id),
@@ -1940,6 +1946,8 @@ class RedstoneEngine:
         }
         if is_axe is not None:
             params["is_axe"] = bool(is_axe)
+        if attacker_id is not None:
+            params["attacker_id"] = int(attacker_id)
         return self.call("timeline_damage_mob", params)
 
     def timeline_ignite_block(

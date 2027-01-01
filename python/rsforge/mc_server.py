@@ -716,6 +716,15 @@ def _lectern_setblock_spec(signal: int) -> str:
     )
 
 
+def _turn_lectern_page(rcon: RconClient, pos: Tuple[int, int, int], signal: int) -> None:
+    """Turn to another page and back, as a player can. `/setblock` does not tell a comparator that reads the lectern
+    through a solid block about its page; turning the page does."""
+    page = min(15, int(signal)) - 1
+    if page >= 0:
+        for to in (0 if page else 1, page):
+            rcon.command(f"data merge block {pos[0]} {pos[1]} {pos[2]} {{Page:{to}}}")
+
+
 DIR_OFFSETS: Dict[str, Tuple[int, int, int]] = {
     "north": (0, 0, -1),
     "south": (0, 0, 1),
@@ -822,6 +831,11 @@ def deploy_circuit(
         x, y, z = b["pos"]
         rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b, by_pos)} replace")
 
+    for b in static_sources:
+        if b.get("type") != "redstone_block":
+            x, y, z = b["pos"]
+            _turn_lectern_page(rcon, (x + dx, y + dy, z + dz), int(b.get("signal", 0)))
+
     # Pass 4: Observers placed LAST using Mojang's `powered=true` silent-clear trick
     for b in sorted(observers, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
         x, y, z = b["pos"]
@@ -865,6 +879,7 @@ def set_live_input(
     elif port.get("kind") == "analog" or (orig and (orig.get("type") == "lectern" or orig.get("kind") == "lectern")):
         rcon.command(f"setblock {wx} {wy} {wz} minecraft:air replace")
         rcon.command(f"setblock {wx} {wy} {wz} {_lectern_setblock_spec(value)} replace")
+        _turn_lectern_page(rcon, (wx, wy, wz), value)
     elif port.get("kind") == "block_state":
         rcon.command(f"setblock {wx} {wy} {wz} {'minecraft:redstone_block' if value > 0 else 'minecraft:air'} replace")
     else:
@@ -913,42 +928,52 @@ def read_live_output(
     if kind == "block_state":
         res = rcon.command(f"execute if block {wx} {wy} {wz} minecraft:air")
         return 0 if "passed" in res.lower() else 1
-    if kind == "analog":
-        for pval in range(15, 0, -1):
-            res = rcon.command(f"execute if block {wx} {wy} {wz} minecraft:redstone_wire[power={pval}]")
-            if "passed" in res.lower():
-                return pval
+    placed = next((b for b in circuit.get("blocks", []) if b["pos"] == [px, py, pz]), None)
+    name = to_minecraft_blockstate(placed).split("[")[0] if placed else "minecraft:redstone_wire"
+    at = f"execute if block {wx} {wy} {wz} {name}"
+    on = 15 if kind == "analog" else 1
+    if name == "minecraft:redstone_block":
+        return on if "passed" in rcon.command(at).lower() else 0
+    # A block without the property in question is an error message, not "Test failed".
+    off = rcon.command(f"{at}[power=0]").lower()
+    if "passed" in off:
         return 0
-    for probe in (
-        "minecraft:redstone_lamp[lit=true]",
-        "minecraft:copper_bulb[lit=true]",
-        "minecraft:repeater[powered=true]",
-        "minecraft:comparator[powered=true]",
-        "minecraft:redstone_torch[lit=true]",
-        "minecraft:redstone_wall_torch[lit=true]",
-        "minecraft:piston[extended=true]",
-        "minecraft:sticky_piston[extended=true]",
-    ):
-        if "passed" in rcon.command(f"execute if block {wx} {wy} {wz} {probe}").lower():
-            return 1
-    for pval in range(1, 16):
-        if "passed" in rcon.command(f"execute if block {wx} {wy} {wz} minecraft:redstone_wire[power={pval}]").lower():
-            return 1
-    return 0
+    if "failed" in off:
+        return next((min(p, on) for p in range(15, 0, -1) if "passed" in rcon.command(f"{at}[power={p}]").lower()), 0)
+    return on if any("passed" in rcon.command(f"{at}[{flag}=true]").lower() for flag in ("lit", "powered", "extended")) else 0
+
+
+def game_time(rcon: RconClient) -> int:
+    """Ticks the world has run so far."""
+    found = re.search(r"-?\d+", rcon.command("time query gametime"))
+    if found is None:
+        raise RconError("the server did not answer `time query gametime`")
+    return int(found.group())
 
 
 def tick_step_and_sync(rcon: RconClient, ticks: int, wait_s: float = 0.04) -> None:
-    """Advance exact `ticks` on a frozen vanilla 1.21.4 server (or sleep cleanly if unfrozen)."""
+    """Advance a frozen vanilla 1.21.4 server by exactly `ticks`, or sleep that long if it is not frozen.
+
+    Waits on the game clock: `tick query` says "frozen" also while steps are still running.
+    """
+    if ticks <= 0:
+        return
+    goal = game_time(rcon) + int(ticks)
     resp = rcon.command(f"tick step {int(ticks)}").lower()
-    if "must be frozen" in resp or "not frozen" in resp or "unknown" in resp:
+    if "stepping" not in resp:
         time.sleep(max(wait_s, ticks * 0.055))
         return
-    deadline = time.perf_counter() + max(1.5, ticks * 0.06)
-    while time.perf_counter() < deadline:
-        q = rcon.command("tick query").lower()
-        if "frozen" in q and "stepping" not in q:
+    deadline = time.perf_counter() + 30 + ticks * 0.06
+    while True:
+        now = game_time(rcon)
+        if now >= goal:
             break
-        time.sleep(0.01)
+        if time.perf_counter() > deadline:
+            raise RconError(f"the server stopped at game time {now}, {goal - now} ticks early")
+        if goal - now > 20:
+            time.sleep(0.005)
+    if now != goal:
+        raise RconError(f"the server ran to game time {now}, {now - goal} ticks too far")
     if wait_s > 0:
         time.sleep(wait_s)
 

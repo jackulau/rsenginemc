@@ -1881,12 +1881,13 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "timeline.damage_mob",
         "namespace": "timeline",
         "summary": "Deal `amount` damage to a mob entity on an open timeline (optional `is_axe=True` disables raised shields for 100 GT; triggers drops, Infested/Oozing/Weaving/Wind Charged, Creaking resin).",
-        "signature": "rs.timeline.damage_mob(timeline_id: int, entity_id: int, amount=1.0, is_axe=None) -> dict",
+        "signature": "rs.timeline.damage_mob(timeline_id: int, entity_id: int, amount=1.0, is_axe=None, attacker_id=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Entity ID of the target mob.",
             "amount": "Damage amount in half-hearts (default 1.0).",
             "is_axe": "Optional True for axe strike that disables a raised Shield for 100 GT.",
+            "attacker_id": "Optional Entity ID of the mob that struck. A Warden turns on it at once.",
         },
         "returns": "Dict with damage/death/shield/resin/potion-effect result and updated TimelineState.",
         "tags": ["mob", "damage", "combat", "shield", "axe", "creaking", "resin", "infested", "oozing", "timeline"],
@@ -9158,9 +9159,10 @@ class _RsTimelineNs:
         entity_id: int,
         amount: float = 1.0,
         is_axe: Optional[bool] = None,
+        attacker_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_damage_mob(
-            int(timeline_id), int(entity_id), amount=float(amount), is_axe=is_axe
+            int(timeline_id), int(entity_id), amount=float(amount), is_axe=is_axe, attacker_id=attacker_id
         )
 
     def ignite_block(

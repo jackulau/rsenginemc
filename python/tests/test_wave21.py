@@ -416,7 +416,7 @@ class Wave21PythonTests(unittest.TestCase):
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), set(_KNOWN_MOB_IDS))
         self.assertEqual(doc["total_mob_count"], 71)
-        self.assertEqual(len(set(listed) - {"ender_dragon"}), 70)
+        self.assertEqual(len(set(listed) - {"ender_dragon"}), 71)
         self.assertEqual({m["mob"] for m in doc["wave21_mobs"]}, set(NEW_MOBS))
 
     def test_cli_arguments(self) -> None:

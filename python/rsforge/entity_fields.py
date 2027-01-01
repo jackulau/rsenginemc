@@ -94,7 +94,7 @@ ENTITY_FIELDS = {
     },
     "defaults": {
         "goat_left_horn": 1, "goat_right_horn": 1, "vex_life_ticks": -1, "wind_launch_y": -1e9,
-        "age": 0, "ai_timer": 10, "hurt_cooldown": 0, "on_fire": 0, "baby": 0, "is_dragon_breath": 0,
+        "age": 0, "ai_timer": -1, "hurt_cooldown": 0, "on_fire": 0, "baby": 0, "is_dragon_breath": 0,
         "on_ground": 0, "sheared": 0, "stuck": 0, "show_bottom": 1, "warmup": 0, "owner_id": 0
     },
     "prefixed": ["allay_held_item", "armor", "custom_name", "horse_armor", "offhand_item", "owner", "shulker_contents"],

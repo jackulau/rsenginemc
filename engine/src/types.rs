@@ -4826,7 +4826,8 @@ impl Entity {
                 max_health: mh,
                 sheared: false,
                 baby: false,
-                ai_timer: 10,
+                // For sheep this counts the grass-eating animation, which a new one is not in.
+                ai_timer: if mob_type == MobKind::Sheep { 0 } else { 10 },
                 fall_distance: 0.0,
                 hurt_cooldown: 0,
                 on_fire: 0,

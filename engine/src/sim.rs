@@ -21,6 +21,7 @@ use crate::fast_hash::{
     fast_map, fast_set, DenseGrid3D, FastHasher, FastMap, FastSet, PowerScratch,
 };
 use crate::mechanics::*;
+use self::interactions::dist2;
 use crate::physics::*;
 use crate::storage::{
     brew_recipe_v, campfire_cook_recipe, can_insert_worldly, composter_fill_percent,
@@ -65,6 +66,7 @@ pub enum TickKind {
     FireTick = 23,
     FrostedIceMelt = 24,
     CoralDry = 25,
+    GravityFall = 26,
 }
 
 /// Wave 20: Living coral blocks/fans/plants that die after `60..=99` GT out of water.
@@ -451,6 +453,9 @@ fn entity_inventory_mut(ent: &mut Entity) -> Option<&mut Inventory> {
     }
 }
 
+const WARDEN_MAX_ANGER: u8 = 150;
+const WARDEN_EAR_HEIGHT: f64 = 2.465;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingVibration {
     pub arrival_gt: u64,
@@ -459,6 +464,8 @@ pub struct PendingVibration {
     pub freq: u8,
     pub direct_power: u8,
     pub calibrated: bool,
+    /// Set when a Warden is the listener: `(warden id, what it heard)`.
+    pub warden: Option<(u32, Option<u32>)>,
 }
 
 /// Active player/aura status effect tracked by live Beacon (80 GT) and Conduit (40 GT) pulses.
@@ -791,6 +798,8 @@ pub struct Simulator {
     /// Tracks pistons currently completing their 2-GT (Java) / 3-GT (Bedrock) retraction cooldown so they cannot re-extend or be pushed mid-retraction!
     /// Wave 16 Perf P0: inline small `Vec` avoids `FastMap` hashing & allocation on every flying-machine stroke!
     pub retracting_pistons: Vec<(Pos, u64)>,
+    /// `(warden id, tick)`: a Warden hears nothing new until that tick (40 after the last sound).
+    pub warden_deaf_until: Vec<(u32, u64)>,
     pub next_seq: u32,
     pub torch_toggles: FastMap<Pos, VecDeque<u64>>,
     pub burned_out_torches: FastSet<Pos>,
@@ -1257,6 +1266,7 @@ impl Simulator {
             shrieker_warnings: 0,
             shrieker_cooldown: fast_map(),
             pending_vibrations: Vec::new(),
+            warden_deaf_until: Vec::new(),
             sensor_hold_until: fast_map(),
             detector_rail_last_analog: fast_map(),
             events: Vec::new(),
@@ -1542,6 +1552,7 @@ impl Simulator {
         if !self.shrieker_cooldown.is_empty() || !base.shrieker_cooldown.is_empty() {
             self.shrieker_cooldown.clone_from(&base.shrieker_cooldown);
         }
+        self.warden_deaf_until.clone_from(&base.warden_deaf_until);
         self.pending_vibrations.clear();
         if !base.pending_vibrations.is_empty() {
             self.pending_vibrations.extend_from_slice(&base.pending_vibrations);
@@ -1719,6 +1730,7 @@ impl Simulator {
             player_mining_fatigue_ticks: self.player_mining_fatigue_ticks,
             shrieker_warnings: self.shrieker_warnings,
             shrieker_cooldown: if self.shrieker_cooldown.is_empty() { fast_map() } else { self.shrieker_cooldown.clone() },
+            warden_deaf_until: self.warden_deaf_until.clone(),
             pending_vibrations: if self.pending_vibrations.is_empty() { Vec::new() } else { self.pending_vibrations.clone() },
             sensor_hold_until: if self.sensor_hold_until.is_empty() { fast_map() } else { self.sensor_hold_until.clone() },
             detector_rail_last_analog: if self.detector_rail_last_analog.is_empty() { fast_map() } else { self.detector_rail_last_analog.clone() },
@@ -5089,6 +5101,11 @@ impl Simulator {
     /// Calibrated filtering, exact vanilla `floor(dist)` GT vibration travel delay, Amethyst Block
     /// wireless resonance chains, and Sculk Shrieker 4-warning Warden summoning!
     pub fn emit_vibration(&mut self, src: Pos, freq: u8) {
+        self.emit_vibration_from(src, freq, None);
+    }
+
+    /// [`Self::emit_vibration`] with the entity that caused it, so that a Warden gets angry at that one.
+    fn emit_vibration_from(&mut self, src: Pos, freq: u8, source: Option<u32>) {
         if !self.rules.has_sculk {
             return;
         }
@@ -5111,57 +5128,37 @@ impl Simulator {
                 }
             }
         }
-        // Vanilla Java 1.19+ Warden vibration hearing (16-block radius, exact 3D DDA wool-occluded: +35 anger, +10 projectile; anger>=80 locks target!)
-        if has_mobs {
+        // Vanilla Java 1.19+ Warden hearing (16-block radius from the head, wool-occluded). The vibration travels
+        // 1 block per tick and is picked up one tick after it was made, like in the 1.21.4 recordings.
+        let from_warden = source.map_or(false, |id| {
+            self.entities.iter().any(|e| e.id == id && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. }))
+        });
+        if has_mobs && !from_warden {
             let src_c = src.center();
-            let mut warden_updates: Vec<(u32, [f64; 3])> = Vec::new();
             for e in &self.entities {
                 if !e.alive || !matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Warden, .. }) {
                     continue;
                 }
-                let d2 = (e.pos[0] - src_c[0]).powi(2)
-                    + (e.pos[1] - src_c[1]).powi(2)
-                    + (e.pos[2] - src_c[2]).powi(2);
-                if d2 <= 256.0 && !is_wool_occluded(&self.blocks, src_c, e.pos) {
-                    warden_updates.push((e.id, e.pos));
+                let ear = [e.pos[0], e.pos[1] + WARDEN_EAR_HEIGHT, e.pos[2]];
+                let dist = dist2(ear, [src_c[0], src.y as f64, src_c[2]]).sqrt();
+                let deaf = self.warden_deaf_until.iter().any(|&(id, t)| id == e.id && self.gt < t);
+                if deaf || dist > 16.0 || is_wool_occluded(&self.blocks, src_c, e.pos) {
+                    continue;
                 }
-            }
-            if !warden_updates.is_empty() {
-                let anger_add: u8 = if freq == VIB_PROJECTILE_LAND { 10 } else { 35 };
-                for (wid, wpos) in warden_updates {
-                    let new_anger = {
-                        let meta = self.entity_meta.entry(wid).or_default();
-                        meta.warden_anger = meta.warden_anger.saturating_add(anger_add).min(150);
-                        meta.warden_calm_ticks = 0;
-                        meta.warden_anger
-                    };
-                    if new_anger >= 80 {
-                        // Lock/update onto nearest non-Warden, non-invulnerable alive mob within 20 blocks of the Warden
-                        let tgt = self
-                            .entities
-                            .iter()
-                            .filter(|e| {
-                                e.alive
-                                    && e.id != wid
-                                    && matches!(e.kind, EntityKind::Mob { mob_type, .. } if mob_type != MobKind::Warden)
-                                    && !(matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. })
-                                        && self.entity_meta.get(&e.id).and_then(|m| m.creaking_heart_pos).is_some())
-                                    && ((e.pos[0] - wpos[0]).powi(2)
-                                        + (e.pos[1] - wpos[1]).powi(2)
-                                        + (e.pos[2] - wpos[2]).powi(2)
-                                        <= 400.0)
-                            })
-                            .min_by(|a, b| {
-                                let da = (a.pos[0] - src_c[0]).powi(2) + (a.pos[1] - src_c[1]).powi(2) + (a.pos[2] - src_c[2]).powi(2);
-                                let db = (b.pos[0] - src_c[0]).powi(2) + (b.pos[1] - src_c[1]).powi(2) + (b.pos[2] - src_c[2]).powi(2);
-                                da.partial_cmp(&db).unwrap_or(Ordering::Equal)
-                            })
-                            .map(|e| e.id);
-                        if let Some(tid) = tgt {
-                            let meta = self.entity_meta.entry(wid).or_default();
-                            meta.warden_target = Some(tid);
-                        }
-                    }
+                let pv = PendingVibration {
+                    arrival_gt: self.gt + dist.floor() as u64 + 1,
+                    src,
+                    target: src,
+                    freq,
+                    direct_power: 0,
+                    calibrated: false,
+                    warden: Some((e.id, source)),
+                };
+                // It follows one vibration at a time: the one that arrives first.
+                match self.pending_vibrations.iter_mut().find(|x| x.warden.map(|w| w.0) == Some(e.id)) {
+                    Some(old) if pv.arrival_gt < old.arrival_gt => *old = pv,
+                    Some(_) => {}
+                    None => self.pending_vibrations.push(pv),
                 }
             }
         }
@@ -5243,10 +5240,11 @@ impl Simulator {
                 freq: freq.clamp(1, 15),
                 direct_power,
                 calibrated,
+                warden: None,
             };
             if delay_gt == 0 {
                 immediate_arrivals.push(pv);
-            } else if let Some(existing) = self.pending_vibrations.iter_mut().find(|x| x.target == spos) {
+            } else if let Some(existing) = self.pending_vibrations.iter_mut().find(|x| x.warden.is_none() && x.target == spos) {
                 // Closer / earlier arrival replaces a farther in-flight vibration to the same sensor!
                 if pv.arrival_gt < existing.arrival_gt {
                     *existing = pv;
@@ -5306,11 +5304,55 @@ impl Simulator {
         }
     }
 
+    /// +35 anger (+10 for a projectile). At 80 the Warden picks a target and roars, which adds 20 more.
+    fn warden_hears(&mut self, wid: u32, source: Option<u32>, src: Pos, freq: u8) {
+        let Some(wpos) = self.entities.iter().find(|e| e.alive && e.id == wid).map(|e| e.pos) else { return };
+        self.warden_deaf_until.retain(|&(id, t)| id != wid && t > self.gt);
+        self.warden_deaf_until.push((wid, self.gt + 40));
+        let meta = self.entity_meta.entry(wid).or_default();
+        meta.warden_anger = (meta.warden_anger + if freq == VIB_PROJECTILE_LAND { 10 } else { 35 }).min(WARDEN_MAX_ANGER);
+        meta.warden_calm_ticks = 0;
+        let had_target = meta.warden_target.is_some();
+        self.entity_meta_flags |= EM_HAS_STATUS;
+        if self.entity_meta[&wid].warden_anger < 80 {
+            return;
+        }
+        let src_c = src.center();
+        let target = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && e.id != wid
+                    && matches!(e.kind, EntityKind::Mob { mob_type, .. } if mob_type != MobKind::Warden)
+                    && !(matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creaking, .. })
+                        && self.entity_meta.get(&e.id).and_then(|m| m.creaking_heart_pos).is_some())
+                    && dist2(e.pos, wpos) <= 400.0
+            })
+            .min_by(|a, b| {
+                // What it heard comes first, then whatever stands nearest to the sound.
+                let rank = |e: &Entity| (Some(e.id) != source, dist2(e.pos, src_c));
+                let (ra, rb) = (rank(a), rank(b));
+                ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1))
+            })
+            .map(|e| e.id);
+        if let (Some(tid), Some(meta)) = (target, self.entity_meta.get_mut(&wid)) {
+            meta.warden_target = Some(tid);
+            if !had_target {
+                meta.warden_anger = (meta.warden_anger + 20).min(WARDEN_MAX_ANGER);
+            }
+        }
+    }
+
     fn deliver_vibrations(&mut self, arrivals: Vec<PendingVibration>) {
         let mut all_triggered = Vec::new();
         let mut amethyst_reemit: Vec<(Pos, u8)> = Vec::new();
 
         for pv in arrivals {
+            if let Some((wid, source)) = pv.warden {
+                self.warden_hears(wid, source, pv.src, pv.freq);
+                continue;
+            }
             let spos = pv.target;
             let (calibrated, is_custom) = match self.blocks.get(&spos) {
                 Some(&Block::SculkSensor { calibrated, power, cooldown, .. }) => {
@@ -6657,14 +6699,12 @@ impl Simulator {
 
         if self.has_falling {
             let dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
-            let (g_ch, spawned) = scan_gravity_and_concrete_dirty(
-                &mut self.blocks,
-                &mut self.next_entity_id,
-                &self.waterlogged,
-                dirty_opt,
-            );
-            changed.extend(g_ch);
-            self.entities.extend(spawned);
+            let (hardened, unsupported) = scan_gravity_and_concrete(&mut self.blocks, &self.waterlogged, dirty_opt);
+            changed.extend(hardened);
+            // Blocks that floated from the start got no update yet: treat loading as the update, one tick ago.
+            for p in unsupported {
+                self.schedule_tick(p, TickKind::GravityFall, 1, 0);
+            }
         }
 
         if self.has_fluids {
@@ -8040,7 +8080,7 @@ impl Simulator {
                     let mut dropper_bs_changed = false;
                     let mut held_stack = Some(stack);
                     let mut notify_positions = vec![pos, dst];
-                    if !is_chest_blocked(&self.blocks, dst, self.rules) {
+                    if !chest_closed_to_hoppers(&self.blocks, dst, self.rules) {
                         let dst_default_inv = self.blocks.get(&dst).and_then(Inventory::for_block);
                         if let Some(default_inv) = dst_default_inv {
                             self.inventories.entry(dst).or_insert(default_inv);
@@ -8173,7 +8213,7 @@ impl Simulator {
                     return;
                 }
                 let mut inserted_container = false;
-                let dst_blocked = is_chest_blocked(&self.blocks, dst, self.rules);
+                let dst_blocked = chest_closed_to_hoppers(&self.blocks, dst, self.rules);
                 if !dst_blocked {
                     self.note_dirty_before(dst);
                     match self.blocks.get_mut(&dst) {
@@ -9111,8 +9151,8 @@ impl Simulator {
                                     self.next_entity_id += 1;
                                     self.entities.push(Entity {
                                         id,
-                                        pos: [dst.x as f64 + 0.5, dst.y as f64 + 0.05, dst.z as f64 + 0.5],
-                                        vel: [0.0, 0.2, 0.0],
+                                        pos: [dst.x as f64 + 0.5, dst.y as f64, dst.z as f64 + 0.5],
+                                        vel: primed_tnt_velocity(self.world_rng_state, id),
                                         kind: EntityKind::PrimedTnt { fuse: 80 },
                                         age: 0,
                                         on_ground: false,
@@ -9294,7 +9334,7 @@ impl Simulator {
                             self.entities.push(Entity {
                                 id,
                                 pos: [dst.x as f64 + 0.5, dst.y as f64, dst.z as f64 + 0.5],
-                                vel: [0.0, 0.2, 0.0],
+                                vel: primed_tnt_velocity(self.world_rng_state, id),
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
                                 on_ground: false,
@@ -9945,7 +9985,7 @@ impl Simulator {
                         self.entities.push(Entity {
                             id,
                             pos: [dst.x as f64 + 0.5, dst.y as f64, dst.z as f64 + 0.5],
-                            vel: [0.0, 0.2, 0.0],
+                            vel: primed_tnt_velocity(self.world_rng_state, id),
                             kind: EntityKind::PrimedTnt { fuse: 80 },
                             age: 0,
                             on_ground: false,
@@ -10128,7 +10168,7 @@ impl Simulator {
                 // prefer East then adjacent non-feeding container while enforcing WorldlyContainer & chest-blocked rules!
                 let (out_dir, target_dst): (Dir, Option<Pos>) = if let Some(fdir) = explicit_dir {
                     let cand = pos.offset(fdir);
-                    let valid = !is_chest_blocked(&self.blocks, cand, self.rules)
+                    let valid = !chest_closed_to_hoppers(&self.blocks, cand, self.rules)
                         && self.blocks.get(&cand).and_then(Inventory::slot_spec_for_block).is_some();
                     (fdir, valid.then_some(cand))
                 } else {
@@ -10141,7 +10181,7 @@ impl Simulator {
                                 continue;
                             };
                             let ok = if pass == 0 {
-                                !is_chest_blocked(&self.blocks, cand, self.rules)
+                                !chest_closed_to_hoppers(&self.blocks, cand, self.rules)
                                     && (matches!(
                                         cblk,
                                         Block::Container {
@@ -10475,6 +10515,37 @@ impl Simulator {
                     self.propagate_instant(&[pos], true);
                 }
             }
+            TickKind::GravityFall => {
+                let Some(kind) = self.blocks.get(&pos).and_then(gravity_kind_of) else { return };
+                if !gravity_unsupported(&self.blocks, pos, kind) {
+                    return;
+                }
+                // A stalactite comes down whole; everything else falls one block at a time.
+                let mut fallen = vec![pos];
+                while kind == GravityKind::PointedDripstone {
+                    let next = fallen[fallen.len() - 1].offset(Dir::Down);
+                    if self.blocks.get(&next).and_then(gravity_kind_of) != Some(kind) {
+                        break;
+                    }
+                    fallen.push(next);
+                }
+                for &p in &fallen {
+                    self.remove_block_sync(p);
+                    let id = self.next_entity_id;
+                    self.next_entity_id += 1;
+                    self.entities.push(Entity {
+                        id,
+                        pos: [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5],
+                        vel: [0.0, 0.0, 0.0],
+                        kind: EntityKind::FallingBlock { kind },
+                        age: 0,
+                        on_ground: false,
+                        alive: true,
+                    });
+                }
+                trace_sim!(self, 1, pos, "gravity", "falling_block", causes);
+                self.propagate_instant_ex(&fallen, true, true);
+            }
             TickKind::ScaffoldingTick => {
                 // Exact vanilla 1-GT Scaffolding distance wire (`0..=7`: 0 if sturdy/scaffolding below with 0, else 1+min horizontal)!
                 if let Some(Block::Custom { id, props, .. }) = self.blocks.get(&pos).cloned() {
@@ -10595,8 +10666,8 @@ impl Simulator {
                                     self.next_entity_id += 1;
                                     self.entities.push(Entity {
                                         id: tid,
-                                        pos: [np.x as f64 + 0.5, np.y as f64 + 0.05, np.z as f64 + 0.5],
-                                        vel: [0.0, 0.2, 0.0],
+                                        pos: [np.x as f64 + 0.5, np.y as f64, np.z as f64 + 0.5],
+                                        vel: primed_tnt_velocity(self.world_rng_state, tid),
                                         kind: EntityKind::PrimedTnt { fuse: 80 },
                                         age: 0,
                                         on_ground: false,
@@ -11912,8 +11983,8 @@ impl Simulator {
             self.next_entity_id += 1;
             self.entities.push(Entity {
                 id: tid,
-                pos: [tp.x as f64 + 0.5, tp.y as f64 + 0.05, tp.z as f64 + 0.5],
-                vel: [0.0, 0.2, 0.0],
+                pos: [tp.x as f64 + 0.5, tp.y as f64, tp.z as f64 + 0.5],
+                vel: primed_tnt_velocity(self.world_rng_state, tid),
                 kind: EntityKind::PrimedTnt { fuse: 80 },
                 age: 0,
                 on_ground: false,
@@ -13182,7 +13253,7 @@ impl Simulator {
                 let mut did_action = false;
 
                 // 1. PUSH 1 item from `hpos` into `dst` (zero-alloc slot_spec + shared WorldlyContainer rules!)
-                let dst_chest_blocked = h.dst_is_chest && is_chest_blocked(&self.blocks, dst, self.rules);
+                let dst_chest_blocked = h.dst_is_chest && chest_closed_to_hoppers(&self.blocks, dst, self.rules);
                 if !dst_chest_blocked && h.dst_slots > 0 && self.inventories.contains_key(&hpos) {
                     if !self.inventories.contains_key(&dst) {
                         let new_inv = if h.dst_is_shulker {
@@ -13408,7 +13479,7 @@ impl Simulator {
 
                 // 2. PULL 1 item from container directly ABOVE `hpos` (ZERO Block::Custom clone!)
                 let mut pulled = false;
-                let above_chest_blocked = h.above_is_chest && is_chest_blocked(&self.blocks, above, self.rules);
+                let above_chest_blocked = h.above_is_chest && chest_closed_to_hoppers(&self.blocks, above, self.rules);
                 let above_jukebox_playing = h.above_is_jukebox
                     && self.jukebox_state.get(&above).copied().unwrap_or(0) > 0;
                 if !above_chest_blocked && !above_jukebox_playing && h.above_slots > 0 && self.inventories.contains_key(&above) {
@@ -13702,7 +13773,7 @@ impl Simulator {
                 continue;
             }
             let mut transferred = false;
-            let dst_untyped_blocked = self.has_chests && is_chest_blocked(&self.blocks, dst, self.rules);
+            let dst_untyped_blocked = self.has_chests && chest_closed_to_hoppers(&self.blocks, dst, self.rules);
             if !dst_untyped_blocked {
                 self.note_dirty_before(dst);
                 match self.blocks.get_mut(&dst) {
@@ -14424,6 +14495,17 @@ impl Simulator {
         }
     }
 
+    /// Each block update next to a gravity block starts its fall timer (vanilla `FallingBlock.updateShape`).
+    fn schedule_gravity_near(&mut self, changed: &[Pos]) {
+        for &c in changed {
+            for p in [c].into_iter().chain(Dir::ALL.iter().map(|&d| c.offset(d))) {
+                if let Some(kind) = self.blocks.get(&p).and_then(gravity_kind_of) {
+                    self.schedule_tick_caused(p, TickKind::GravityFall, gravity_delay(kind), 0, Some(c));
+                }
+            }
+        }
+    }
+
     fn propagate_instant(&mut self, initial_changed: &[Pos], trigger_observers: bool) {
         self.propagate_instant_internal(initial_changed, trigger_observers, trigger_observers, false);
     }
@@ -14581,6 +14663,9 @@ impl Simulator {
 
             if newly_changed.is_empty() {
                 break;
+            }
+            if self.has_falling {
+                self.schedule_gravity_near(&newly_changed);
             }
 
             if self.has_observers && trigger_observers && self.rules.has_observers {
@@ -15115,7 +15200,7 @@ impl Simulator {
                             self.entities.push(Entity {
                                 id,
                                 pos: [tpos.x as f64 + 0.5, tpos.y as f64, tpos.z as f64 + 0.5],
-                                vel: [0.0, 0.2, 0.0],
+                                vel: primed_tnt_velocity(self.world_rng_state, id),
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
                                 on_ground: false,
@@ -15357,8 +15442,8 @@ impl Simulator {
                             self.next_entity_id += 1;
                             self.entities.push(Entity {
                                 id,
-                                pos: [tpos.x as f64 + 0.5, tpos.y as f64 + 0.05, tpos.z as f64 + 0.5],
-                                vel: [0.0, 0.2, 0.0],
+                                pos: [tpos.x as f64 + 0.5, tpos.y as f64, tpos.z as f64 + 0.5],
+                                vel: primed_tnt_velocity(self.world_rng_state, id),
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
                                 on_ground: false,
@@ -16716,7 +16801,7 @@ impl Simulator {
         Ok(out)
     }
 
-    /// Feed a Golden Apple to a weakened `ZombieVillager` to begin vanilla curing (3600 GT default, or `fast_ticks`).
+    /// Feed a Golden Apple to a weakened `ZombieVillager` to begin vanilla curing (a random 3600..=6000 GT, or `fast_ticks`).
     pub fn cure_villager(&mut self, entity_id: u32, fast_ticks: Option<u16>) -> Result<u16, String> {
         let ok = self.entities.iter().any(|e| {
             e.alive && e.id == entity_id && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::ZombieVillager, .. })
@@ -16732,7 +16817,9 @@ impl Simulator {
         if !has_weakness {
             return Err("ZombieVillager requires Weakness status before curing!".into());
         }
-        let ticks = fast_ticks.unwrap_or(3600).max(1);
+        let ticks = fast_ticks
+            .unwrap_or_else(|| 3600 + (splitmix64(&mut self.world_rng_state) % 2401) as u16)
+            .max(1);
         let meta = self.entity_meta.entry(entity_id).or_default();
         meta.cure_ticks = ticks;
         self.entity_meta_flags |= EM_HAS_STATUS;
@@ -16912,8 +16999,8 @@ impl Simulator {
                 self.next_entity_id += 1;
                 self.entities.push(Entity {
                     id,
-                    pos: [pos.x as f64 + 0.5, pos.y as f64 + 0.05, pos.z as f64 + 0.5],
-                    vel: [0.0, 0.2, 0.0],
+                    pos: [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5],
+                    vel: primed_tnt_velocity(self.world_rng_state, id),
                     kind: EntityKind::PrimedTnt { fuse: 80 },
                     age: 0,
                     on_ground: false,
@@ -16932,8 +17019,8 @@ impl Simulator {
                 self.next_entity_id += 1;
                 self.entities.push(Entity {
                     id,
-                    pos: [pos.x as f64 + 0.5, pos.y as f64 + 0.05, pos.z as f64 + 0.5],
-                    vel: [0.0, 0.2, 0.0],
+                    pos: [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5],
+                    vel: primed_tnt_velocity(self.world_rng_state, id),
                     kind: EntityKind::PrimedTnt { fuse: 80 },
                     age: 0,
                     on_ground: false,
@@ -18114,6 +18201,17 @@ impl Simulator {
         amount: f32,
         is_axe: bool,
     ) -> (f32, bool, f32, bool, u16) {
+        self.damage_mob_from(entity_id, amount, is_axe, None)
+    }
+
+    /// [`Self::damage_mob_with_weapon`] with the mob that dealt the blow: a Warden turns on its attacker at once.
+    pub fn damage_mob_from(
+        &mut self,
+        entity_id: u32,
+        amount: f32,
+        is_axe: bool,
+        attacker: Option<u32>,
+    ) -> (f32, bool, f32, bool, u16) {
         let idx = match self.entities.iter().position(|e| e.alive && e.id == entity_id) {
             Some(i) => i,
             None => return (0.0, false, 0.0, false, 0),
@@ -18196,6 +18294,14 @@ impl Simulator {
         if dmg > 0.0 {
             self.entity_meta.entry(entity_id).or_default().last_hurt_by_player_ticks = 100;
             self.entity_meta_flags |= EM_HAS_STATUS;
+            if let (MobKind::Warden, Some(att)) = (mob_type, attacker) {
+                let meta = self.entity_meta.entry(entity_id).or_default();
+                meta.warden_anger = (meta.warden_anger + 100).min(WARDEN_MAX_ANGER);
+                meta.warden_calm_ticks = 0;
+                meta.warden_target = Some(att);
+            }
+            let hurt_at = Pos::new(epos[0].floor() as i32, epos[1].floor() as i32, epos[2].floor() as i32);
+            self.emit_vibration_from(hurt_at, VIB_ENTITY_DAMAGE, Some(entity_id));
         }
         let mut died = false;
         if let EntityKind::Mob { health, hurt_cooldown, ai_timer, .. } = &mut self.entities[idx].kind {

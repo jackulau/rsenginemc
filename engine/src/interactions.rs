@@ -901,6 +901,9 @@ impl Simulator {
     fn tick_trader(&mut self, idx: usize) {
         let (id, pos, grounded) = (self.entities[idx].id, self.entities[idx].pos, self.entities[idx].on_ground);
         let daylight = self.environment.dimension.has_sky_light().then(|| sky_darken_for_time(&self.environment) < 4);
+        let goals_now = !self.rules.version.goals_every_second_tick()
+            || self.entities[idx].age <= 1
+            || (self.gt + id as u64) % 2 == 0;
         let meta = self.entity_meta.entry(id).or_default();
         if meta.trader_despawn_ticks > 0 {
             meta.trader_despawn_ticks -= 1;
@@ -909,6 +912,9 @@ impl Simulator {
                 return;
             }
         }
+        // Vanilla `UseItemGoal`. Finishing a drink updates "is invisible" only one tick later, so when goals are
+        // checked on the finishing tick the trader takes the same drink again.
+        let was_invisible = meta.invisibility_ticks > 0;
         meta.invisibility_ticks = meta.invisibility_ticks.saturating_sub(1);
         if meta.drink_timer > 0 {
             meta.drink_timer -= 1;
@@ -916,13 +922,16 @@ impl Simulator {
                 let milk = meta.drinking_item.take().as_deref() == Some("milk_bucket");
                 meta.invisibility_ticks = if milk { 0 } else { INVISIBILITY_POTION_GT };
             }
-        } else if let Some(item) = match (daylight, meta.invisibility_ticks > 0) {
-            (Some(false), false) => Some("potion"),
-            (Some(true), true) => Some("milk_bucket"),
-            _ => None,
-        } {
-            meta.drink_timer = DRINK_GT;
-            meta.drinking_item = Some(item.into());
+        }
+        if meta.drink_timer == 0 && goals_now {
+            if let Some(item) = match (daylight, was_invisible) {
+                (Some(false), false) => Some("potion"),
+                (Some(true), true) => Some("milk_bucket"),
+                _ => None,
+            } {
+                meta.drink_timer = DRINK_GT;
+                meta.drinking_item = Some(item.into());
+            }
         }
         // Keeps clear of zombies and illagers.
         let threat = self

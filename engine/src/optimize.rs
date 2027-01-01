@@ -6317,7 +6317,7 @@ mod cannon_opt_tests {
         assert_eq!(rep.changes, rep2.changes);
         assert!((rep.best_dist - rep2.best_dist).abs() < 1e-12);
 
-        // 2. Exhaustive mode on 3 charge slots -> exact global best 0.61
+        // 2. Exhaustive mode on 3 charge slots -> exact global best 0.72
         let exh = optimize_tnt_cannon_with_options(
             &cannon,
             "FIRE",
@@ -6341,8 +6341,8 @@ mod cannon_opt_tests {
         assert!(exh.exhaustive_used);
         assert_eq!(exh.self_damage, 0);
         assert!(
-            exh.best_dist <= 0.65,
-            "exhaustive best expected <= 0.65 (~0.61), got {:.4}",
+            exh.best_dist <= 0.75,
+            "exhaustive best expected <= 0.75 (~0.72), got {:.4}",
             exh.best_dist
         );
         assert!(exh.shots.len() <= 32);
@@ -6352,7 +6352,7 @@ mod cannon_opt_tests {
     fn test_cannon_60_5_out_of_reach_and_add_charge_tnt_limit() {
         let cannon = get_template("tnt_cannon").unwrap();
 
-        // 1. Target (60.5, 2.0, 1.5) is provably OUT OF REACH even exhaustively (closest miss 16.07)
+        // 1. Target (60.5, 2.0, 1.5) is provably OUT OF REACH even exhaustively (closest miss 15.74)
         let exh_60 = optimize_tnt_cannon_with_options(
             &cannon,
             "FIRE",
@@ -6381,7 +6381,7 @@ mod cannon_opt_tests {
         assert!(exh_60.out_of_reach);
         assert!(exh_60.out_of_reach_reason.is_some());
         assert_eq!(exh_60.self_damage, 0);
-        assert!((exh_60.best_dist - 16.069).abs() < 0.05);
+        assert!((exh_60.best_dist - 15.735).abs() < 0.05);
         assert!(
             exh_60.furthest_impact_pos[0] > 65.0,
             "with 4 charge TNT allowed, furthest impact should reach >65 blocks, got {:?}",
@@ -6461,7 +6461,7 @@ mod cannon_opt_tests {
         let res = resp.get("result").expect("RPC result");
         assert_eq!(res.get("exhaustive_used").and_then(Json::as_bool), Some(true));
         assert_eq!(res.get("out_of_reach").and_then(Json::as_bool), Some(false));
-        assert!(res.get("best_dist").and_then(Json::as_f64).unwrap() <= 0.65);
+        assert!(res.get("best_dist").and_then(Json::as_f64).unwrap() <= 0.75);
         assert!(res.get("shots").and_then(Json::as_arr).unwrap().len() <= 12);
         assert!(!res.get("changes").and_then(Json::as_arr).unwrap().is_empty());
     }

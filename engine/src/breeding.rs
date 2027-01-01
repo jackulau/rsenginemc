@@ -131,15 +131,15 @@ impl Simulator {
             .map(|(_, id)| id)
     }
 
-    /// Ground speed the `MoveControl` of a mob settles at for a movement speed attribute.
+    /// One tick of a mob's `MoveControl` walking to a point; ground friction takes its share after the move.
     fn walk_towards(&mut self, idx: usize, to: [f64; 3], speed: f64, stop: f64) {
         let ent = &mut self.entities[idx];
         let (dx, dz) = (to[0] - ent.pos[0], to[2] - ent.pos[2]);
         let flat = crate::detmath::hypot(dx, dz);
         if flat > stop && ent.on_ground {
-            let v = (0.98 * speed * speed / (1.0 - 0.546)).min(flat - stop);
-            ent.vel[0] = dx / flat * v;
-            ent.vel[2] = dz / flat * v;
+            let v = (0.98 * speed * speed).min(flat - stop);
+            ent.vel[0] += dx / flat * v;
+            ent.vel[2] += dz / flat * v;
         }
     }
 
@@ -183,11 +183,16 @@ impl Simulator {
 
     fn court_horse(&mut self, idx: usize, mob: MobKind) {
         let id = self.entities[idx].id;
-        // Goals run every second tick.
-        if (self.entities[idx].age + id as u64) % 2 != 0 {
+        let (mate, ticks) = self.entity_meta.get(&id).map_or((None, 0), |m| (m.mate, m.court_ticks));
+        // Goals run on the first tick and then every second one; the walk itself never pauses.
+        let age = self.entities[idx].age;
+        let every_second = self.rules.version.goals_every_second_tick();
+        if every_second && age > 1 && (age + id as u64) % 2 != 0 {
+            if let Some(mate) = mate {
+                self.approach_mate(idx, mate);
+            }
             return;
         }
-        let (mate, ticks) = self.entity_meta.get(&id).map_or((None, 0), |m| (m.mate, m.court_ticks));
         let (mate, ticks) = match self.mate_index(mate).filter(|_| ticks < COURT_GIVE_UP_GT) {
             Some(j) => (self.entities[j].id, ticks),
             None => match self.find_mate(idx, mob) {
@@ -199,7 +204,7 @@ impl Simulator {
                 }
             },
         };
-        let ticks = ticks + 2;
+        let ticks = ticks + if every_second { 2 } else { 1 };
         let meta = self.entity_meta.entry(id).or_default();
         (meta.mate, meta.court_ticks) = (Some(mate), ticks);
         self.approach_mate(idx, mate);
@@ -229,7 +234,9 @@ impl Simulator {
             }
             return;
         }
-        let Some(mate) = self.find_mate(idx, MobKind::Camel) else {
+        // A camel looks around every 20 ticks, each on its own beat.
+        let looks = (self.entities[idx].age + splitmix64(&mut (id as u64)) % 20) % 20 == 0;
+        let Some(mate) = self.find_mate(idx, MobKind::Camel).filter(|_| looks) else {
             let meta = self.entity_meta.entry(id).or_default();
             (meta.mate, meta.court_ticks) = (None, 0);
             return;

@@ -1,4 +1,4 @@
-"""Wave 22 tests: horse, donkey, mule and camel breeding, and Wandering Trader trades."""
+"""Wave 22 tests: horse, donkey, mule and camel breeding, Wandering Trader trades, and the live Minecraft bridge."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from rsforge import CircuitBuilder, RedstoneEngine
+from rsforge import CircuitBuilder, RedstoneEngine, mc_server
 from rsforge.cli import main as cli_main
 from rsforge.client import RedstoneEngineError
 from rsforge.mcp_server import API_CATALOG, ENTITIES_MECHANICS_DOC, LEGACY_TOOLS, RedstoneMcpServer
@@ -159,6 +159,68 @@ class Wave22Tests(unittest.TestCase):
             self.assertIn("[OK] 2 trade(s)", run("trade", path, "1", "--offer", "0", "--times", "2", "--world-seed", "7"))
             sale = json.loads(run("trade", path, "1", "--offer", "1", "--version", "java_26_1", "--json"))
             self.assertTrue(sale["offer"]["sell"]["item"].endswith("emerald"))
+
+
+class FakeServer:
+    """Answers RCON commands the way the 1.21.4 server was seen to."""
+
+    def __init__(self, block: str = "", frozen: bool = True) -> None:
+        self.block, self.frozen, self.now, self.goal, self.log = block, frozen, 100, 100, []
+
+    def command(self, cmd: str) -> str:
+        self.log.append(cmd)
+        if cmd == "time query gametime":
+            self.now = min(self.goal, self.now + 7)
+            return f"The time is {self.now}"
+        if cmd.startswith("tick step"):
+            if not self.frozen:
+                return "Unable to step the game - the game must be frozen first"
+            self.goal = self.now + int(cmd.split()[-1])
+            return f"Stepping {cmd.split()[-1]} tick(s)"
+        if cmd.startswith("execute if block"):
+            name, _, want = cmd.split()[-1].rstrip("]").partition("[")
+            mine, _, props = self.block.rstrip("]").partition("[")
+            have = dict(p.split("=") for p in props.split(",") if p)
+            if name != mine:
+                return "Test failed"
+            key, _, value = want.partition("=")
+            if want and key not in have:
+                return f"Block {name} does not have property '{key}'"
+            return "Test passed" if have.get(key, "") == value else "Test failed"
+        return ""
+
+
+class LiveBridgeTests(unittest.TestCase):
+    def test_waits_for_every_step(self) -> None:
+        server = FakeServer()
+        mc_server.tick_step_and_sync(server, 100, wait_s=0)
+        self.assertEqual(server.now, 200)
+        server = FakeServer(frozen=False)
+        mc_server.tick_step_and_sync(server, 1, wait_s=0)
+        self.assertEqual(server.log[-1], "tick step 1")
+
+    def test_reads_every_kind_of_output(self) -> None:
+        rail = {"type": "rail", "kind": "powered", "axis": "east_west"}
+        for block, state, kind, want in (
+            (rail, "minecraft:powered_rail[powered=true,shape=east_west]", "digital", 1),
+            (rail, "minecraft:powered_rail[powered=false,shape=east_west]", "digital", 0),
+            ({"type": "observer", "facing": "up"}, "minecraft:observer[facing=up,powered=true]", "digital", 1),
+            ({"type": "dust"}, "minecraft:redstone_wire[power=11]", "analog", 11),
+            ({"type": "dust"}, "minecraft:redstone_wire[power=11]", "digital", 1),
+            ({"type": "dust"}, "minecraft:redstone_wire[power=0]", "digital", 0),
+            ({"type": "lamp"}, "minecraft:redstone_lamp[lit=true]", "analog", 15),
+            ({"type": "lamp"}, "minecraft:air", "digital", 0),
+        ):
+            circuit = {"blocks": [{**block, "pos": [0, 0, 0]}], "outputs": [{"name": "Q", "pos": [0, 0, 0], "kind": kind}]}
+            with self.subTest(state=state, kind=kind):
+                self.assertEqual(mc_server.read_live_output(None, FakeServer(state), circuit, (0, 0, 0), "Q"), want)
+
+    def test_turns_the_lectern_page(self) -> None:
+        circuit = {"blocks": [{"type": "lectern", "pos": [0, 0, 0]}], "inputs": [{"name": "A", "pos": [0, 0, 0], "kind": "analog"}]}
+        for value, pages in ((0, []), (1, [1, 0]), (9, [0, 8])):
+            server = FakeServer()
+            mc_server.set_live_input(server, circuit, (4, 5, 6), "A", value)
+            self.assertEqual([c for c in server.log if "Page" in c and "merge" in c], [f"data merge block 4 5 6 {{Page:{n}}}" for n in pages])
 
 
 if __name__ == "__main__":

@@ -138,16 +138,35 @@ Constants are from the Java 1.21.4 server.
 Breeding rules and trade tables are from the Java server code and data; the version is given where they differ.
 
 - **Falling in love**: a golden carrot, golden apple or enchanted golden apple on a tamed adult horse, donkey or mule, or a cactus on an adult camel. It lasts 600 GT, and a hit ends it.
-- **Horses and donkeys** pair up within 8 blocks and have a foal after 60 GT of courtship once they are less than 3 blocks apart. Both parents must be tamed, at full health and without a rider. **Camels** pair up within 16 blocks and take 60 to 110 GT.
+- **Horses and donkeys** pair up within 8 blocks and have a foal on the 58th tick after that (60th before Java 1.18, where goals run every tick) if they are less than 3 blocks apart by then. Both parents must be tamed, at full health and without a rider. **Camels** look around every 20 GT, pair up within 16 blocks and take 60 to 109 GT.
 - **Foals**: horse and donkey give a mule, and mules never breed. Parents wait 6,000 GT, a foal grows up in 24,000 GT and follows adults of its kind, and a birth drops 1 to 7 XP. A horse foal has 4 in 9 odds for each parent's coat and 1 in 9 for a random one.
 - **Foal health, jump strength and speed**: since Java 1.19.4 they spread around the parents' average by 0.3 of the full range plus the parents' difference. Older versions average both parents with a fresh wild horse. The `java_1_18` profile covers 1.18 to 1.20.4 and uses the newer rule.
 - **Wandering Trader**: 5 common offers and 1 rare one from the version's own table. Java 26.1 uses 2 buying, 2 uncommon and 5 common offers instead. An offer that is used up stays sold out, and every trade drops 3 to 6 XP.
 - Assumed, not checked: Bedrock uses the older foal rule and the Java 1.21.4 trade table.
 - Not modelled: trader llamas, and breeding of animals other than horses, donkeys, camels and villagers.
 
+### Rules settled by watching the real game
+
+A rendered, signed-in Minecraft Java 1.21.4 client recorded 845 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`). Every difference found was then checked against the game's code and fixed:
+
+- **Falling blocks** start falling 2 GT after they lose support (dragon egg 5), stay up on anything that is not replaceable, such as a torch or a rail, and a stalactite falls as one piece.
+- **Primed TNT** hops 0.2 up and 0.02 sideways in a random direction. Blast damage and push use the distance to a mob's feet and the direction to its eyes.
+- **Minecarts** move at most 0.4 blocks per tick but keep up to 2.0 of speed, ride at three quarters with a passenger, and a powered rail pushes a standing cart off only from a conductive block.
+- **Conversions**: zombie to drowned after 602 GT under water and 301 GT of shaking, skeleton to stray after freezing for 140 GT and 304 GT of shaking, piglin and hoglin after 301 GT. Curing takes 3,600 to 6,000 GT, and each nearby bed or iron bar may speed it up.
+- **Sheep** eat at random, 1 in 1,000 per check and 1 in 50 for lambs, and the wool is back 36 GT later.
+- **Warden**: each sound adds 35 anger (projectiles 10), being hit adds 100, and it attacks from 80.
+- **Allays** dance within 10 blocks of a jukebox. Parrots do within 3.46.
+- **A covered chest** still works with hoppers since Java 1.9. Up to 1.8 it blocks them. A comparator reads 0 in every version.
+- **Mobs slow down** by the slipperiness of the block below them, so they slide on ice.
+
+One recording is unexplained: 60 foals of the same two horses jumped 0.644 on average where the game's own formula gives 0.700. Health and speed of the same foals, and the jump strength of 26 other foals, match the formula.
+
+Recorded but not replayed: trader llamas, and some bell, camel, conduit, tadpole and anvil cases. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
+
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
 - **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
-- **Automated Regression Suites**: **86/86 Rust release tests**, **33/33 WebAssembly + Browser NBT suites**, and **86/86 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Replay of the real game** (`python/tests/test_live_golden.py`): the recordings from a headed 1.21.4 client, run through the engine without needing Minecraft.
+- **Automated Regression Suites**: **99/99 Rust release tests**, **34/34 WebAssembly + Browser NBT suites**, and **125/125 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

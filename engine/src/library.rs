@@ -1348,8 +1348,8 @@ pub fn build_minecart_unloader_station() -> Circuit {
     // AND Repeater at (2,1,3) facing West strongly powers Solid (1,1,3), which turns OFF Torch (1,2,3) -> unpowers Dust (1,3,2) -> unpowers Powered Rail (1,2,1)!
 
     // Track on Layer y=2, z=1:
-    // Use Glass as West bumper above the Chest at (0,1,1) so the Chest lid stays unblocked in vanilla Minecraft!
-    c.set(Pos::new(0, 2, 1), Block::Glass); // West bumper (transparent -> does not block Chest lid!)
+    // West bumper: a standing cart is only pushed away from a full solid block, never from glass.
+    c.set(Pos::new(0, 2, 1), Block::solid_mat(Material::Stone));
     c.set(Pos::new(1, 2, 1), Block::Rail { kind: RailKind::Powered, axis: RailAxis::EastWest, powered: true });
     c.set(Pos::new(2, 2, 1), Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false });
     c.set(Pos::new(3, 2, 1), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });

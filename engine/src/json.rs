@@ -2410,7 +2410,10 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
             max_health: mh,
             sheared: j.get("sheared").and_then(Json::as_bool).unwrap_or(false),
             baby: j.get("baby").and_then(Json::as_bool).unwrap_or(false),
-            ai_timer: j.get("ai_timer").and_then(Json::as_u64).unwrap_or(10) as u16,
+            ai_timer: j
+                .get("ai_timer")
+                .and_then(Json::as_u64)
+                .unwrap_or(if mob_type == MobKind::Sheep { 0 } else { 10 }) as u16,
             fall_distance: j.get("fall_distance").and_then(Json::as_f64).unwrap_or(0.0) as f32,
             hurt_cooldown: j.get("hurt_cooldown").and_then(Json::as_u64).unwrap_or(0) as u8,
             on_fire: j.get("on_fire").and_then(Json::as_u64).unwrap_or(0) as u16,

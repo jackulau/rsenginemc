@@ -3244,7 +3244,15 @@ mod tests {
             c.add_input("DROP", Pos::new(0, 3, 1), PortKind::Digital);
             c.add_output("CMP", Pos::new(2, 2, 1), PortKind::Analog);
 
-            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            // Since 1.9 hoppers and droppers ignore the cover; only the comparator still reads 0.
+            let mut modern = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_21_4);
+            modern.set_input("DROP", 1).unwrap();
+            modern.step_ticks(20);
+            assert_eq!(modern.read_output("CMP").unwrap(), 0, "a covered chest reads as empty");
+            assert!(modern.inventories[&Pos::new(1, 1, 1)].total_items() > 0, "a hopper drains a covered chest");
+            assert_eq!(modern.inventories[&Pos::new(1, 2, 1)].count_item("emerald"), 1, "a dropper fills a covered chest");
+
+            let mut sim = Simulator::from_circuit_version(&c, MinecraftVersion::Java1_8);
             sim.set_input("DROP", 1).unwrap();
             sim.step_ticks(20);
             assert_eq!(sim.read_output("CMP").unwrap(), 0, "Blocked Chest Comparator MUST output 0!");
@@ -6099,7 +6107,7 @@ mod tests {
                 sim.set_input("PROVOKE_WARDEN", 1).unwrap();
                 sim.step_ticks(2);
                 sim.set_input("PROVOKE_WARDEN", 0).unwrap();
-                sim.step_ticks(2);
+                sim.step_ticks(45); // it hears nothing new for 40 ticks
             }
             sim.step_ticks(45);
             let z_hp1 = sim.entities.iter().find_map(|e| match e.kind {
@@ -7291,6 +7299,8 @@ mod tests {
             let mut uw_c = Circuit::new("uw_tnt_bedrock");
             for x in 0..=4 { for z in 0..=4 { uw_c.set(Pos::new(x, 0, z), Block::Obsidian); } }
             for x in 1..=3 { for z in 1..=3 { uw_c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Water, level: 0 }); } }
+            // A wall keeps the water still, so the lit TNT stays next to the stone.
+            for i in 0..=4 { for p in [(i, 0), (i, 4), (0, i), (4, i)] { uw_c.set(Pos::new(p.0, 1, p.1), Block::Obsidian); } }
             uw_c.set(Pos::new(2, 1, 2), Block::custom("underwater_tnt", BTreeMap::new()));
             uw_c.set(Pos::new(3, 1, 2), Block::Solid { material: Material::Stone });
             let mut uw_bed = Simulator::from_circuit_version(&uw_c, MinecraftVersion::Bedrock1_21);
@@ -7923,19 +7933,19 @@ mod tests {
 
         let mut c = w21_floor(9, 9);
         let id = w21_mob(&mut c, [4.5, 1.0, 4.5], MobKind::WanderingTrader);
-        c.entity_meta.insert(id, EntityMeta { trader_despawn_ticks: 200, ..EntityMeta::default() });
+        c.entity_meta.insert(id, EntityMeta { trader_despawn_ticks: 220, ..EntityMeta::default() });
         c.environment = Some(WorldEnvironment { time_of_day: 18_000, ..WorldEnvironment::default() });
         let mut sim = w21_open(&c);
         sim.step_ticks(2);
         assert_eq!(sim.entity_meta[&id].drinking_item.as_deref(), Some("potion"));
-        sim.step_ticks(40);
+        sim.step_ticks(70);
         assert!(sim.entity_meta[&id].invisibility_ticks > 3500);
         sim.set_environment_fields(None, None, None, Some(6000), None, None, None, None, None).unwrap();
         sim.step_ticks(2);
         assert_eq!(sim.entity_meta[&id].drinking_item.as_deref(), Some("milk_bucket"));
-        sim.step_ticks(40);
+        sim.step_ticks(70);
         assert_eq!(sim.entity_meta[&id].invisibility_ticks, 0);
-        sim.step_ticks(120);
+        sim.step_ticks(90);
         assert_eq!(w21_find(&sim, MobKind::WanderingTrader), None, "the trader leaves when its time is up");
     }
 

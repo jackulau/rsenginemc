@@ -3643,8 +3643,8 @@ pub fn double_chest_partner(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> Option<P
 }
 
 /// Exact Mojang `ChestBlock.isChestBlockedAt`: returns `true` if a Chest, Copper Chest, Trapped Chest,
-/// or EITHER half of a Double Chest has a redstone-conducting solid block directly on top of it,
-/// blocking Hoppers, Hopper Minecarts, Droppers, Crafters, and Comparators!
+/// or EITHER half of a Double Chest has a redstone-conducting solid block directly on top of it.
+/// Comparators read such a chest as empty in every version; see [`chest_closed_to_hoppers`] for item transport.
 pub fn is_chest_blocked(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionRules) -> bool {
     let blk = get_block(blocks, pos);
     let is_chest = matches!(
@@ -3666,6 +3666,14 @@ pub fn is_chest_blocked(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionR
         }
     }
     false
+}
+
+/// Before 1.9 a covered chest also refused Hoppers, Droppers and Hopper Minecarts. Since 1.9 they ignore the cover.
+pub fn chest_closed_to_hoppers(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionRules) -> bool {
+    matches!(
+        rules.version,
+        MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8
+    ) && is_chest_blocked(blocks, pos, rules)
 }
 
 fn block_analog_with_double_chest(

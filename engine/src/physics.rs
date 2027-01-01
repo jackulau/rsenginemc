@@ -402,122 +402,88 @@ pub fn blast_exposure_fraction(blocks: &BTreeMap<Pos, Block>, center: [f64; 3], 
     }
 }
 
-/// Convert unsupported `Block::Falling` blocks and unsupported hanging `pointed_dripstone` stalactites
-/// into `FallingBlock` entities, and harden `ConcretePowder` touching Water!
-pub fn scan_gravity_and_concrete(
-    blocks: &mut BTreeMap<Pos, Block>,
-    next_entity_id: &mut u32,
-) -> (Vec<Pos>, Vec<Entity>) {
-    let empty_wl = BTreeSet::new();
-    scan_gravity_and_concrete_dirty(blocks, next_entity_id, &empty_wl, None)
+/// The falling kind of a block that drops when nothing holds it: sand, gravel, concrete powder, anvils,
+/// the dragon egg and hanging pointed dripstone.
+pub fn gravity_kind_of(b: &Block) -> Option<GravityKind> {
+    match b {
+        Block::Falling { kind } => Some(*kind),
+        Block::Custom { id, props, .. } => match id.as_str() {
+            "pointed_dripstone" if props.get("vertical_direction").map(String::as_str) == Some("down") => {
+                Some(GravityKind::PointedDripstone)
+            }
+            "dragon_egg" => Some(GravityKind::DragonEgg),
+            "anvil" | "chipped_anvil" | "damaged_anvil" => GravityKind::from_str(id),
+            s if s.ends_with("_concrete_powder") => GravityKind::from_str(id),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
-pub fn scan_gravity_and_concrete_dirty(
-    blocks: &mut BTreeMap<Pos, Block>,
-    next_entity_id: &mut u32,
-    waterlogged: &BTreeSet<Pos>,
-    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
-) -> (Vec<Pos>, Vec<Entity>) {
-    let falling_positions: Vec<(Pos, GravityKind)> = blocks
-        .iter()
-        .filter_map(|(&p, b)| match b {
-            Block::Falling { kind } => Some((p, *kind)),
+/// Ticks between the block update and the fall (vanilla `getDelayAfterPlace`).
+pub const fn gravity_delay(kind: GravityKind) -> u64 {
+    match kind {
+        GravityKind::DragonEgg => 5,
+        _ => 2,
+    }
+}
+
+/// True when nothing holds the block. Torches, dust and rails do hold sand, as in the game.
+pub fn gravity_unsupported(blocks: &BTreeMap<Pos, Block>, pos: Pos, kind: GravityKind) -> bool {
+    if kind != GravityKind::PointedDripstone {
+        return get_block(blocks, pos.offset(Dir::Down)).is_replaceable_by_falling();
+    }
+    let above = get_block(blocks, pos.offset(Dir::Up));
+    !above.is_collidable()
+        && !matches!(
+            above,
             Block::Custom { id, props, .. }
                 if id == "pointed_dripstone"
-                    && props.get("vertical_direction").map(String::as_str) == Some("down") =>
-            {
-                Some((p, GravityKind::PointedDripstone))
-            }
-            Block::Custom { id, .. } if id == "dragon_egg" => Some((p, GravityKind::DragonEgg)),
-            Block::Custom { id, .. } if matches!(id.as_str(), "anvil" | "chipped_anvil" | "damaged_anvil") => {
-                GravityKind::from_str(id).map(|k| (p, k))
-            }
-            Block::Custom { id, .. } if id.ends_with("_concrete_powder") => {
-                GravityKind::from_str(id).map(|k| (p, k))
-            }
-            _ => None,
-        })
+                    && props.get("vertical_direction").map(String::as_str) == Some("down")
+        )
+}
+
+/// Harden `ConcretePowder` touching water and list every unsupported gravity block.
+pub fn scan_gravity_and_concrete(
+    blocks: &mut BTreeMap<Pos, Block>,
+    waterlogged: &BTreeSet<Pos>,
+    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> (Vec<Pos>, Vec<Pos>) {
+    let gravity: Vec<(Pos, GravityKind)> = blocks
+        .iter()
+        .filter_map(|(&p, b)| gravity_kind_of(b).map(|k| (p, k)))
         .collect();
-
-    let mut changed = Vec::new();
-    let mut spawned = Vec::new();
-
-    // Sort top-down so hanging dripstone stalactites cascade cleanly in 1 tick when their ceiling breaks!
-    let mut sorted_falling = falling_positions;
-    sorted_falling.sort_by(|a, b| b.0.y.cmp(&a.0.y));
-
-    for (pos, kind) in sorted_falling {
-        // 1. Concrete powder touching horizontal/upper water hardens immediately into Concrete (exact vanilla skips Down)!
+    let mut hardened = Vec::new();
+    let mut unsupported = Vec::new();
+    for (pos, kind) in gravity {
         if let GravityKind::ConcretePowder(col) = kind {
-            let touches_water = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up]
-                .iter()
-                .any(|&d| {
-                    let np = pos.offset(d);
-                    is_water_at(get_block(blocks, np), np, waterlogged)
-                });
-            if touches_water {
+            // Every side except the one below counts (vanilla `touchesLiquid`).
+            let wet = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up].iter().any(|&d| {
+                let np = pos.offset(d);
+                is_water_at(get_block(blocks, np), np, waterlogged)
+            });
+            if wet {
                 note_dirty_opt(&mut dirty_orig, blocks, pos);
-                blocks.insert(
-                    pos,
-                    Block::Solid {
-                        material: Material::Concrete(col),
-                    },
-                );
-                changed.push(pos);
+                blocks.insert(pos, Block::Solid { material: Material::Concrete(col) });
+                hardened.push(pos);
                 continue;
             }
         }
-
-        // 2. Hanging Pointed Dripstone falls when its ceiling support disappears!
-        if kind == GravityKind::PointedDripstone {
-            let above = get_block(blocks, pos.offset(Dir::Up));
-            let supported = above.is_collidable()
-                || matches!(
-                    above,
-                    Block::Custom { id, props, .. }
-                        if id == "pointed_dripstone"
-                            && props.get("vertical_direction").map(String::as_str) == Some("down")
-                );
-            if !supported {
-                note_dirty_opt(&mut dirty_orig, blocks, pos);
-                blocks.remove(&pos);
-                let id = *next_entity_id;
-                *next_entity_id += 1;
-                spawned.push(Entity {
-                    id,
-                    pos: [pos.x as f64 + 0.5, pos.y as f64 + 0.01, pos.z as f64 + 0.5],
-                    vel: [0.0, 0.0, 0.0],
-                    kind: EntityKind::FallingBlock { kind },
-                    age: 0,
-                    on_ground: false,
-                    alive: true,
-                });
-                changed.push(pos);
-            }
-            continue;
-        }
-
-        // 3. Standard gravity blocks fall when block directly underneath is not collidable!
-        let below = get_block(blocks, pos.offset(Dir::Down));
-        if !below.is_collidable() {
-            note_dirty_opt(&mut dirty_orig, blocks, pos);
-            blocks.remove(&pos);
-            let id = *next_entity_id;
-            *next_entity_id += 1;
-            spawned.push(Entity {
-                id,
-                pos: [pos.x as f64 + 0.5, pos.y as f64 + 0.01, pos.z as f64 + 0.5],
-                vel: [0.0, 0.0, 0.0],
-                kind: EntityKind::FallingBlock { kind },
-                age: 0,
-                on_ground: false,
-                alive: true,
-            });
-            changed.push(pos);
+        if gravity_unsupported(blocks, pos, kind) {
+            unsupported.push(pos);
         }
     }
+    (hardened, unsupported)
+}
 
-    (changed, spawned)
+/// Highest speed a classic minecart keeps while each step stays at 0.4 blocks.
+const CART_MAX_KEPT_SPEED: f64 = 2.0;
+
+/// Start velocity of TNT lit by anything: up 0.2, and sideways 0.02 at a random angle.
+pub fn primed_tnt_velocity(seed: u64, id: u32) -> [f64; 3] {
+    let mut s = seed ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let angle = (splitmix64(&mut s) >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU;
+    [-crate::detmath::sin(angle) * 0.02, 0.2, -crate::detmath::cos(angle) * 0.02]
 }
 
 /// Update Bubble Columns above SoulSand / MagmaBlock inside water stacks (1.13+).
@@ -1550,8 +1516,11 @@ pub fn execute_explosion_ex(
             let ex = ent.pos[0] - cur_center[0];
             let ey = (ent.pos[1] + eye_h) - cur_center[1];
             let ez = ent.pos[2] - cur_center[2];
-            let dist = (ex * ex + ey * ey + ez * ez).sqrt();
-            if dist >= radius || dist < 1e-6 {
+            // The distance goes to the feet; only the push direction uses the eyes (vanilla `hurtEntities`).
+            let fy = ent.pos[1] - cur_center[1];
+            let dist = (ex * ex + fy * fy + ez * ez).sqrt();
+            let eye_dist = (ex * ex + ey * ey + ez * ez).sqrt();
+            if dist >= radius || eye_dist < 1e-6 {
                 continue;
             }
             let exposure = blast_exposure_fraction(blocks, cur_center, ent);
@@ -1622,9 +1591,9 @@ pub fn execute_explosion_ex(
                 _ => 1.0,
             };
             if kb_mult > 0.0 {
-                ent.vel[0] += (ex / dist) * impact * kb_mult;
-                ent.vel[1] += (ey / dist) * impact * kb_mult;
-                ent.vel[2] += (ez / dist) * impact * kb_mult;
+                ent.vel[0] += (ex / eye_dist) * impact * kb_mult;
+                ent.vel[1] += (ey / eye_dist) * impact * kb_mult;
+                ent.vel[2] += (ez / eye_dist) * impact * kb_mult;
                 ent.on_ground = false;
             }
             total_pushed += 1;
@@ -1718,7 +1687,7 @@ pub fn execute_explosion_ex(
             entities.push(Entity {
                 id,
                 pos: [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5],
-                vel: [0.0, 0.2, 0.0],
+                vel: primed_tnt_velocity(*rng_state, id),
                 kind: EntityKind::PrimedTnt { fuse: chain_fuse },
                 age: 0,
                 on_ground: false,
@@ -2896,12 +2865,12 @@ pub fn tick_entities_full_cached(
                 }
 
                 let eid_fb = entities[i].id;
-                if entities[i].vel[1] < 0.0 {
-                    let meta = entity_meta.entry(eid_fb).or_default();
-                    meta.fall_distance += (-entities[i].vel[1]) as f32;
-                }
-
+                let pre_y = entities[i].pos[1];
                 move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
+                // The move that lands does not count (vanilla `checkFallDamage`).
+                if !entities[i].on_ground && entities[i].pos[1] < pre_y {
+                    entity_meta.entry(eid_fb).or_default().fall_distance += (pre_y - entities[i].pos[1]) as f32;
+                }
 
                 entities[i].vel[0] *= 0.98;
                 entities[i].vel[1] *= 0.98;
@@ -3808,7 +3777,7 @@ pub fn tick_entities_full_cached(
                             newly_spawned.push(Entity {
                                 id: tid,
                                 pos: [target_bp.x as f64 + 0.5, target_bp.y as f64, target_bp.z as f64 + 0.5],
-                                vel: [0.0, 0.2, 0.0],
+                                vel: primed_tnt_velocity(phys_rng, tid),
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
                                 on_ground: false,
@@ -4717,8 +4686,8 @@ pub fn tick_entities_full_cached(
                                     *next_entity_id += 1;
                                     newly_spawned.push(Entity {
                                         id: tid,
-                                        pos: [hit_bp.x as f64 + 0.5, hit_bp.y as f64 + 0.05, hit_bp.z as f64 + 0.5],
-                                        vel: [0.0, 0.2, 0.0],
+                                        pos: [hit_bp.x as f64 + 0.5, hit_bp.y as f64, hit_bp.z as f64 + 0.5],
+                                        vel: primed_tnt_velocity(phys_rng, tid),
                                         kind: EntityKind::PrimedTnt { fuse: 80 },
                                         age: 0,
                                         on_ground: false,
@@ -5270,7 +5239,7 @@ pub fn tick_entities_full_cached(
                                 }
                                 changed.push(above_bp);
                                 inv_dirty = true;
-                            } else if !crate::mechanics::is_chest_blocked(blocks, above_bp, rules) {
+                            } else if !crate::mechanics::chest_closed_to_hoppers(blocks, above_bp, rules) {
                                 let mut pulled_from_above = false;
                                 if let Some(above_inv) = inventories.get_mut(&above_bp) {
                                     let mut bookshelf_slot: Option<usize> = None;
@@ -5520,13 +5489,21 @@ pub fn tick_entities_full_cached(
                     _ => 0.96,
                 };
                 let mut next_axis = axis;
+                // Since 1.17 a classic cart runs at half speed in water, and slopes pull it only a fifth as hard.
+                let cart_in_water = rules.version.goals_every_second_tick() && is_water_at(get_block(blocks, cur_bp), cur_bp, waterlogged);
                 let max_cart_speed = if rules.minecart_speed_experiment {
                     let base_bps = env.minecart_max_speed.unwrap_or(24.0).clamp(1.0, 1000.0);
                     let m = base_bps / 20.0;
                     if get_block(blocks, cur_bp).is_water() { m * 0.5 } else { m }
+                } else if cart_in_water {
+                    0.2
                 } else {
                     0.4
                 };
+                // Classic carts (vanilla `moveAlongTrack`): one step is at most 0.4 blocks and 3/4 as long with a rider,
+                // while the speed they keep may be higher.
+                let cart_load_mult = if cart_has_passenger { 0.75 } else { 1.0 };
+                let kept_max = if rules.minecart_speed_experiment { max_cart_speed } else { CART_MAX_KEPT_SPEED };
                 let mut tnt_instant_boom = false;
                 let mut tnt_boom_spd2: f64 = 0.0;
                 match rail_info {
@@ -5558,10 +5535,15 @@ pub fn tick_entities_full_cached(
                             let uz = tz * std::f64::consts::SQRT_2;
                             // Exact Mojang curved-rail diagonal cap: vx & vz clamped independently -> 0.4 * sqrt(2) = 0.5657 blk/GT!
                             let diag_max = max_cart_speed * std::f64::consts::SQRT_2;
-                            let spd = (entities[i].vel[0].powi(2) + entities[i].vel[2].powi(2))
-                                .sqrt()
-                                .min(diag_max)
-                                * cart_rail_drag;
+                            let full_spd = (entities[i].vel[0].powi(2) + entities[i].vel[2].powi(2)).sqrt();
+                            // Classic carts keep their full speed and only the step is capped.
+                            let (spd, kept_spd) = if rules.minecart_speed_experiment {
+                                let s = full_spd.min(diag_max) * cart_rail_drag;
+                                (s, s)
+                            } else {
+                                let s = full_spd.min(CART_MAX_KEPT_SPEED);
+                                ((s * cart_load_mult).min(diag_max), s * cart_rail_drag)
+                            };
                             let t = (((entities[i].pos[0] - start[0]) * (end[0] - start[0])
                                 + (entities[i].pos[2] - start[1]) * (end[1] - start[1]))
                                 / 0.5)
@@ -5596,6 +5578,10 @@ pub fn tick_entities_full_cached(
                                     entities[i].vel[2] = (ez as f64) * spd;
                                 }
                             }
+                            if kept_spd != spd && spd > 1e-9 {
+                                entities[i].vel[0] *= kept_spd / spd;
+                                entities[i].vel[2] *= kept_spd / spd;
+                            }
                         } else {
                             let (ax_idx, other_idx) = match raxis {
                                 RailAxis::EastWest | RailAxis::AscendingEast | RailAxis::AscendingWest => (0, 2),
@@ -5605,7 +5591,7 @@ pub fn tick_entities_full_cached(
                             let horiz_spd = (entities[i].vel[0].powi(2) + entities[i].vel[2].powi(2)).sqrt();
                             if entities[i].vel[other_idx].abs() > 1e-6 && entities[i].vel[ax_idx].abs() > 1e-6 {
                                 entities[i].vel[ax_idx] =
-                                    entities[i].vel[ax_idx].signum() * horiz_spd.min(max_cart_speed);
+                                    entities[i].vel[ax_idx].signum() * horiz_spd.min(kept_max);
                             }
                             entities[i].vel[other_idx] = 0.0;
                             entities[i].vel[1] = 0.0;
@@ -5624,16 +5610,27 @@ pub fn tick_entities_full_cached(
                                 let moving_downhill = entities[i].vel[ax_idx] * sign <= 0.0;
                                 let slope_g = if rules.minecart_speed_experiment {
                                     if moving_downhill { 0.06 } else { 0.03 }
+                                } else if cart_in_water {
+                                    0.0078125 * 0.2
                                 } else {
                                     0.0078125
                                 };
-                                entities[i].vel[ax_idx] = (entities[i].vel[ax_idx] - sign * slope_g)
-                                    .clamp(-max_cart_speed, max_cart_speed);
+                                entities[i].vel[ax_idx] = (entities[i].vel[ax_idx] - sign * slope_g).clamp(-kept_max, kept_max);
                             } else {
                                 entities[i].pos[1] = rail_bp.y as f64 + 0.0625;
                             }
 
+                            let classic = !rules.minecart_speed_experiment;
+                            let classic_start_y = entities[i].pos[1];
+                            let mut classic_speed = entities[i].vel[ax_idx];
                             match kind {
+                                _ if classic => {
+                                    if kind == RailKind::Powered && !powered {
+                                        classic_speed = if classic_speed.abs() < 0.03 { 0.0 } else { classic_speed * 0.5 };
+                                    }
+                                    entities[i].vel[ax_idx] =
+                                        (classic_speed * cart_load_mult).clamp(-max_cart_speed, max_cart_speed);
+                                }
                                 RailKind::Powered if powered => {
                                     let dir = if pre_vel.abs() > 1e-4 {
                                         pre_vel.signum()
@@ -5653,11 +5650,7 @@ pub fn tick_entities_full_cached(
                                         }
                                     };
                                     if dir != 0.0 {
-                                        let accel = if rules.minecart_speed_experiment {
-                                            (max_cart_speed * 0.14).max(0.14)
-                                        } else {
-                                            0.06
-                                        };
+                                        let accel = (max_cart_speed * 0.14).max(0.14);
                                         let base_v = if pre_vel.abs() <= 1e-4 && raxis.ascending_dir().is_some() && dir * entities[i].vel[ax_idx] < 0.0 {
                                             0.0
                                         } else {
@@ -5761,12 +5754,35 @@ pub fn tick_entities_full_cached(
                                 }
                             }
 
-                            // Bounce off solid end-bumper on a powered rail (classic shuttle minecart loop!)
-                            if kind == RailKind::Powered
+                            if classic {
+                                let mut v = classic_speed;
+                                if vel_before.abs() > 1e-9 && entities[i].vel[ax_idx].abs() < 1e-9 {
+                                    v = 0.0;
+                                }
+                                v *= cart_rail_drag;
+                                if raxis.ascending_dir().is_some() && v != 0.0 {
+                                    v = v.signum() * (v.abs() + (classic_start_y - entities[i].pos[1]) * 0.05);
+                                }
+                                if kind == RailKind::Powered && powered {
+                                    if v.abs() > 0.01 {
+                                        v += v.signum() * 0.06;
+                                    } else if raxis.ascending_dir().is_none() {
+                                        // A standing cart is pushed away from the solid block at either end.
+                                        let (neg, pos) = if ax_idx == 0 { (Dir::West, Dir::East) } else { (Dir::North, Dir::South) };
+                                        if get_block(blocks, rail_bp.offset(neg)).is_conductor() {
+                                            v = 0.02;
+                                        } else if get_block(blocks, rail_bp.offset(pos)).is_conductor() {
+                                            v = -0.02;
+                                        }
+                                    }
+                                }
+                                entities[i].vel[ax_idx] = v;
+                            } else if kind == RailKind::Powered
                                 && powered
                                 && vel_before.abs() > 0.04
                                 && entities[i].vel[ax_idx].abs() < 1e-6
                             {
+                                // Bounce off a solid bumper at the end of a powered rail.
                                 entities[i].vel[ax_idx] = -vel_before.signum() * 0.32;
                             }
                         }
@@ -5780,6 +5796,11 @@ pub fn tick_entities_full_cached(
                             entities[i].on_ground = true;
                         } else {
                         let was_og = entities[i].on_ground;
+                        if !rules.minecart_speed_experiment {
+                            for a in [0, 2] {
+                                entities[i].vel[a] = entities[i].vel[a].clamp(-max_cart_speed, max_cart_speed);
+                            }
+                        }
                         let vx_pre = entities[i].vel[0];
                         let vz_pre = entities[i].vel[2];
                         let pre_spd2 = vx_pre * vx_pre + vz_pre * vz_pre;
@@ -6373,7 +6394,15 @@ pub fn tick_entities_full_cached(
                 } else {
                     1.0
                 };
-                let drag = (if entities[i].on_ground { 0.65 } else { 0.91 }) * slow_mult;
+                let drag = (if !entities[i].on_ground {
+                    0.91
+                } else if fast_flags.has_slippery_blocks {
+                    let [x, y, z] = entities[i].pos;
+                    let under = Pos::new(x.floor() as i32, (y - 0.05).floor() as i32, z.floor() as i32);
+                    get_block(blocks, under).slipperiness() as f64 * 0.91
+                } else {
+                    0.6 * 0.91
+                }) * slow_mult;
                 entities[i].vel[0] *= drag;
                 entities[i].vel[1] *= 0.98;
                 entities[i].vel[2] *= drag;
@@ -6851,7 +6880,7 @@ pub fn tick_entities_full_cached(
                         if meta.freeze_ticks >= 140 {
                             if mob_type == MobKind::Skeleton {
                                 meta.stray_convert_ticks += 1;
-                                if meta.stray_convert_ticks >= 300 {
+                                if meta.stray_convert_ticks >= 304 {
                                     mob_type = MobKind::Stray;
                                     meta.stray_convert_ticks = 0;
                                 }
@@ -6968,7 +6997,7 @@ pub fn tick_entities_full_cached(
                 }
 
                 // Allay passive regen (2 HP / 40 GT), 600-GT Note Block memory, 60-GT throw cooldown,
-                // Wave 20 Gap #1 jukebox dancing (<=3 blks) + 6000-GT duplication cooldown,
+                // jukebox dancing (<=10 blks, the radius of the `jukebox_play` event) + 6000-GT duplication cooldown,
                 // & authentic Java 1.19+ held-item non-stackable item sorter flight/pickup/toss AI!
                 if mob_type == MobKind::Allay {
                     if gt % 40 == 0 && health < max_health {
@@ -6981,7 +7010,7 @@ pub fn tick_entities_full_cached(
                                 let dx = (bp.x as f64 + 0.5) - allay_pos[0];
                                 let dy = (bp.y as f64 + 0.5) - allay_pos[1];
                                 let dz = (bp.z as f64 + 0.5) - allay_pos[2];
-                                return dx * dx + dy * dy + dz * dz <= 9.0;
+                                return dx * dx + dy * dy + dz * dz <= 100.0;
                             }
                         }
                         false
@@ -7122,7 +7151,7 @@ pub fn tick_entities_full_cached(
                                 let dx = (bp.x as f64 + 0.5) - ppos[0];
                                 let dy = (bp.y as f64 + 0.5) - ppos[1];
                                 let dz = (bp.z as f64 + 0.5) - ppos[2];
-                                return dx * dx + dy * dy + dz * dz <= 9.0;
+                                return dx * dx + dy * dy + dz * dz <= 3.46 * 3.46;
                             }
                         }
                         false
@@ -7194,7 +7223,7 @@ pub fn tick_entities_full_cached(
                         if converting {
                             let meta = entity_meta.entry(mob_id).or_default();
                             meta.drown_ticks += 1;
-                            if meta.drown_ticks >= 300 {
+                            if meta.drown_ticks >= 301 {
                                 mob_type = MobKind::Zombie;
                                 meta.drown_converting = false;
                                 meta.drown_ticks = 0;
@@ -7202,7 +7231,7 @@ pub fn tick_entities_full_cached(
                         } else if head_in_water {
                             let meta = entity_meta.entry(mob_id).or_default();
                             meta.drown_ticks += 1;
-                            if meta.drown_ticks >= 600 {
+                            if meta.drown_ticks >= 602 {
                                 meta.drown_converting = true;
                                 meta.drown_ticks = 0;
                             }
@@ -7355,13 +7384,13 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
-                // Exact Mojang Zombie underwater -> Drowned 2-stage conversion (600 GT submerged + 300 GT shaking = 900 GT)!
+                // Exact Mojang Zombie underwater -> Drowned 2-stage conversion (602 GT submerged + 301 GT shaking = 903 GT, measured in 1.21.4)!
                 if mob_type == MobKind::Zombie && rules.has_bubble_columns {
                     let converting = entity_meta.get(&mob_id).map(|m| m.drown_converting).unwrap_or(false);
                     if converting {
                         let meta = entity_meta.entry(mob_id).or_default();
                         meta.drown_ticks += 1;
-                        if meta.drown_ticks >= 300 {
+                        if meta.drown_ticks >= 301 {
                             mob_type = MobKind::Drowned;
                             meta.drown_converting = false;
                             meta.drown_ticks = 0;
@@ -7369,7 +7398,7 @@ pub fn tick_entities_full_cached(
                     } else if head_in_water {
                         let meta = entity_meta.entry(mob_id).or_default();
                         meta.drown_ticks += 1;
-                        if meta.drown_ticks >= 600 {
+                        if meta.drown_ticks >= 602 {
                             meta.drown_converting = true;
                             meta.drown_ticks = 0;
                         }
@@ -7377,7 +7406,7 @@ pub fn tick_entities_full_cached(
                         m.drown_ticks = 0;
                     }
                 }
-                // Piglin/PiglinBrute/Hoglin Overworld & End zombification (300 GT -> ZombifiedPiglin/Zoglin; respects `is_immune_to_zombification`!)
+                // Piglin/PiglinBrute/Hoglin Overworld & End zombification (301 GT -> ZombifiedPiglin/Zoglin; respects `is_immune_to_zombification`!)
                 if rules.has_respawn_anchor
                     && matches!(mob_type, MobKind::Piglin | MobKind::PiglinBrute | MobKind::Hoglin)
                     && env.dimension != Dimension::Nether
@@ -7386,7 +7415,7 @@ pub fn tick_entities_full_cached(
                     if !immune {
                         let meta = entity_meta.entry(mob_id).or_default();
                         meta.zombify_ticks += 1;
-                        if meta.zombify_ticks >= 300 {
+                        if meta.zombify_ticks > 300 {
                             if matches!(mob_type, MobKind::Piglin | MobKind::PiglinBrute) {
                                 mob_type = MobKind::ZombifiedPiglin;
                             } else if mob_type == MobKind::Hoglin {
@@ -7593,20 +7622,35 @@ pub fn tick_entities_full_cached(
                 }
 
                 // Farm AI Behaviors (Sheep grass eating, Chicken egg laying, Allay 600-GT NoteBlock memory, Bee pollination, Frog Froglight, Enderman->Endermite, Hoglin fungus fear, Breeze WindCharge!)
-                if ai_timer > 0 {
+                if mob_type == MobKind::Sheep {
+                    // Vanilla `EatBlockGoal`: a 1 in 1000 chance (1 in 50 for a lamb) each time goals are checked,
+                    // which is every second tick since 1.17, then 36 ticks with the head down. `ai_timer` holds those.
+                    let eats_plant = matches!(get_block(blocks, feet_bp), Block::Custom { id, .. } if id == "short_grass" || id == "grass");
+                    let on_grass = eats_plant || get_block(blocks, below_bp).is_grass_block();
+                    if ai_timer > 0 {
+                        ai_timer -= 1;
+                        if ai_timer == 0 && on_grass {
+                            let eaten = if eats_plant { feet_bp } else { below_bp };
+                            note_dirty_opt(&mut dirty_orig, blocks, eaten);
+                            if eats_plant {
+                                blocks.remove(&eaten);
+                            } else {
+                                blocks.insert(eaten, Block::solid_mat(Material::Dirt));
+                            }
+                            changed.push(eaten);
+                            sheared = false;
+                            vibrations.push((eaten, VIB_BLOCK_DESTROY));
+                        }
+                    } else if on_grass
+                        && (!rules.version.goals_every_second_tick() || (gt + mob_id as u64) % 2 == 0)
+                        && splitmix64(&mut phys_rng) % (if baby { 50 } else { 1000 }) == 0
+                    {
+                        ai_timer = 36;
+                    }
+                } else if ai_timer > 0 {
                     ai_timer -= 1;
                 } else {
                     match mob_type {
-                        MobKind::Sheep => {
-                            ai_timer = 35;
-                            if get_block(blocks, below_bp).is_grass_block() {
-                                note_dirty_opt(&mut dirty_orig, blocks, below_bp);
-                                blocks.insert(below_bp, Block::solid_mat(Material::Dirt));
-                                changed.push(below_bp);
-                                sheared = false;
-                                vibrations.push((below_bp, VIB_BLOCK_DESTROY));
-                            }
-                        }
                         MobKind::Chicken if !baby => {
                             ai_timer = 60;
                             let eid = *next_entity_id;
@@ -10572,18 +10616,24 @@ pub fn tick_entities_full_cached(
                 if mob_type == MobKind::ZombieVillager {
                     let cur_ct = entity_meta.get(&mob_id).map(|m| m.cure_ticks).unwrap_or(0);
                     if cur_ct > 0 {
-                        let mut accel = 0usize;
-                        for (&bp, blk) in blocks.iter() {
-                            if (bp.x - feet_bp.x).abs() <= 4
-                                && (bp.y - feet_bp.y).abs() <= 4
-                                && (bp.z - feet_bp.z).abs() <= 4
-                                && matches!(blk, Block::Custom { id, .. } if id == "iron_bars" || id.ends_with("_bed"))
-                            {
-                                accel += 1;
-                                if accel >= 14 { break; }
+                        // Vanilla `getConversionProgress`: 1 tick in 100 looks at up to 14 beds and iron bars
+                        // nearby, and each has a 30% chance to save one more tick.
+                        let mut extra_step = 0u16;
+                        if splitmix64(&mut phys_rng) % 100 == 0 {
+                            let near = blocks
+                                .iter()
+                                .filter(|(bp, blk)| {
+                                    (-4..4).contains(&(bp.x - feet_bp.x))
+                                        && (-4..4).contains(&(bp.y - feet_bp.y))
+                                        && (-4..4).contains(&(bp.z - feet_bp.z))
+                                        && matches!(blk, Block::Custom { id, .. } if id == "iron_bars" || id.ends_with("_bed"))
+                                })
+                                .take(14)
+                                .count();
+                            for _ in 0..near {
+                                extra_step += (splitmix64(&mut phys_rng) % 10 < 3) as u16;
                             }
                         }
-                        let extra_step = if accel > 0 && ((splitmix64(&mut phys_rng) % 100) < accel as u64) { 1u16 } else { 0 };
                         let finished = if let Some(meta) = entity_meta.get_mut(&mob_id) {
                             meta.cure_ticks = meta.cure_ticks.saturating_sub(1 + extra_step);
                             if meta.cure_ticks == 0 {

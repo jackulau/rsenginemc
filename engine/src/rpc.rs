@@ -440,9 +440,10 @@ impl RpcState {
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let amount = params.get("amount").and_then(Json::as_f64).unwrap_or(5.0) as f32;
                 let is_axe = params.get("is_axe").and_then(Json::as_bool).unwrap_or(false);
+                let attacker = params.get("attacker_id").and_then(Json::as_u64).map(|v| v as u32);
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
                 let (dealt, died, thorns_recoil, shield_blocked, shield_disabled_ticks) =
-                    tl.sim.damage_mob_with_weapon(eid, amount, is_axe);
+                    tl.sim.damage_mob_from(eid, amount, is_axe, attacker);
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert("damage_dealt", Json::Num(dealt as f64));

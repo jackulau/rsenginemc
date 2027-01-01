@@ -129,6 +129,19 @@ impl MinecraftVersion {
         matches!(self, MinecraftVersion::Bedrock1_21)
     }
 
+    /// Since 1.17 a mob looks for a new goal only every second tick. (1.17 is filed under `Java1_16` here, so
+    /// the rule starts at `Java1_18`.)
+    pub const fn goals_every_second_tick(self) -> bool {
+        matches!(
+            self,
+            MinecraftVersion::Java1_18
+                | MinecraftVersion::Java1_21
+                | MinecraftVersion::Java1_21_4
+                | MinecraftVersion::Java1_21Exp
+                | MinecraftVersion::Java26_1
+        )
+    }
+
     pub const fn rules(self) -> VersionRules {
         match self {
             MinecraftVersion::JavaBeta1_7 => VersionRules {
