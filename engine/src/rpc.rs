@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use crate::compiler::{compile_circuit, verify_and_benchmark_jit, CompiledSim};
 use crate::decompile::{decompile_circuit, DecompileReport};
 use crate::drc::{run_drc_for_version, DrcReport};
+use crate::item_work::{is_enchantment, WorkItem};
 use crate::json::*;
 use crate::library::{get_template, list_templates};
 use crate::optimize::*;
-use crate::sim::{SimEvent, Simulator, SubTickEvent};
+use crate::sim::{NotePlay, SimEvent, Simulator, SubTickEvent};
 use crate::timeline::{CausalTrace, Timeline, TimelineAction};
 use crate::trials::{run_trials_parallel, TrialAssertion, TrialCase, TrialSuiteReport};
 use crate::types::*;
@@ -40,6 +41,15 @@ impl RpcState {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn timeline_param(&mut self, params: &Json) -> Result<&mut Timeline, String> {
+        let id = params
+            .get("timeline_id")
+            .or_else(|| params.get("id"))
+            .and_then(Json::as_u64)
+            .ok_or("missing timeline_id")?;
+        self.timelines.get_mut(&id).ok_or_else(|| "unknown timeline_id".into())
     }
 
     pub fn handle_line(&mut self, line: &str) -> Json {
@@ -398,6 +408,10 @@ impl RpcState {
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert("glowing_raiders", Json::Num(glowing_raiders as f64));
+                o.insert(
+                    "reveal_in_gt",
+                    if glowing_raiders > 0 { Json::Num(crate::sim::BELL_REVEAL_GT as f64) } else { Json::Null },
+                );
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -405,16 +419,19 @@ impl RpcState {
                 let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
-                let hooked = tl.sim.reel_fishing_bobber(eid);
+                let reel = tl
+                    .sim
+                    .reel_fishing_bobber(eid)
+                    .ok_or_else(|| format!("No fishing bobber with id {}", eid))?;
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
-                o.insert(
-                    "hooked_entity",
-                    match hooked {
-                        Some(hid) => Json::Num(hid as f64),
-                        None => Json::Null,
-                    },
-                );
+                o.insert("hooked_entity", opt_num(reel.hooked_entity));
+                o.insert("biting", Json::Bool(reel.biting));
+                o.insert("in_open_water", Json::Bool(reel.in_open_water));
+                o.insert("caught_category", opt_str(reel.caught_category));
+                o.insert("caught_item", opt_str(reel.caught_item));
+                o.insert("xp_awarded", Json::Num(reel.xp_awarded as f64));
+                o.insert("durability_cost", Json::Num(reel.durability_cost as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -1151,6 +1168,9 @@ impl RpcState {
                     .and_then(Json::as_u64)
                     .map(|v| v.min(u16::MAX as u64) as u16);
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                if let Some(raid) = params.get("raid_active").and_then(Json::as_bool) {
+                    tl.sim.environment.raid_active = raid;
+                }
                 tl.sim.set_environment_fields(
                     biome,
                     moon_phase,
@@ -1171,7 +1191,116 @@ impl RpcState {
                 o.insert("difficulty", Json::Str(tl.sim.environment.difficulty.as_ref().into()));
                 o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
                 o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
+                o.insert("raid_active", Json::Bool(tl.sim.environment.raid_active));
                 o.insert("player_mending_damage", Json::Num(tl.sim.player_mending_damage as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_mount_action" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let action = params.get("action").and_then(Json::as_str).ok_or("missing 'action'")?;
+                let tl = self.timeline_param(params)?;
+                let r = tl.sim.mount_action(
+                    eid,
+                    action,
+                    params.get("power").and_then(Json::as_f64).unwrap_or(1.0),
+                    params.get("armor").and_then(Json::as_str),
+                    params.get("yaw_deg").and_then(Json::as_f64),
+                    params.get("passenger_id").and_then(Json::as_u64).map(|v| v as u32),
+                )?;
+                let m = tl.sim.entity_meta.get(&eid).cloned().unwrap_or_default();
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(r.refused.is_none()));
+                if let Some(why) = r.refused {
+                    o.insert("reason", Json::Str(why.into()));
+                }
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("mob_type", Json::Str(r.mob_type.as_str().into()));
+                o.insert("jumped_vy", Json::Num(r.jumped_vy));
+                o.insert("dash_cooldown", Json::Num(m.camel_dash_cooldown as f64));
+                o.insert("tamed", Json::Bool(m.tamed || r.mob_type == MobKind::Camel));
+                o.insert("saddled", Json::Bool(m.saddled));
+                o.insert("has_chest", Json::Bool(m.has_chest));
+                o.insert("chest_slots", Json::Num(m.mob_inventory.as_ref().map_or(0, |i| i.slots.len()) as f64));
+                o.insert("camel_sitting", Json::Bool(m.camel_sitting));
+                o.insert("horse_armor", opt_str(m.horse_armor.as_deref()));
+                o.insert("passenger", opt_num(m.passenger));
+                o.insert("passenger2", opt_num(m.passenger2));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_cast_fishing_rod" => (|| -> Result<Json, String> {
+                let pos = vec3_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let vel = params.get("vel").map(vec3_from_json).transpose()?.unwrap_or([0.0; 3]);
+                let lure = params.get("lure").and_then(Json::as_u64).unwrap_or(0).min(3) as u8;
+                let luck = params.get("luck_of_the_sea").and_then(Json::as_u64).unwrap_or(0).min(3) as u8;
+                let tl = self.timeline_param(params)?;
+                let eid = tl.sim.cast_fishing_rod(pos, vel, lure, luck);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("lure", Json::Num(lure as f64));
+                o.insert("luck_of_the_sea", Json::Num(luck as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_use_anvil" => (|| -> Result<Json, String> {
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let left = work_item_from_json(params.get("left").ok_or("missing 'left'")?)?;
+                let right = opt_work_item(params.get("right"))?;
+                let rename = params.get("rename").and_then(Json::as_str);
+                let creative = params.get("creative").and_then(Json::as_bool).unwrap_or(false);
+                let tl = self.timeline_param(params)?;
+                let used = tl.sim.use_anvil(pos, &left, right.as_ref(), rename, creative)?;
+                let item = used.work.result.as_ref();
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("too_expensive", Json::Bool(used.work.too_expensive));
+                o.insert("xp_level_cost", Json::Num(used.work.cost as f64));
+                o.insert("result_item", opt_str(item.map(|w| w.item.as_str())));
+                o.insert("result_name", opt_str(item.and_then(|w| w.name.as_deref())));
+                o.insert("result_durability", opt_num(item.and_then(|w| w.durability())));
+                o.insert("result_enchants", enchants_to_json(item.map_or(&[][..], |w| &w.enchants)));
+                o.insert("new_repair_cost", Json::Num(item.map_or(left.repair_cost, |w| w.repair_cost) as f64));
+                o.insert("materials_used", Json::Num(used.work.materials_used as f64));
+                o.insert("anvil_chipped", Json::Bool(used.chipped));
+                o.insert("anvil_block_after", Json::Str(used.block_after));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_use_grindstone" => (|| -> Result<Json, String> {
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let left = work_item_from_json(params.get("left").ok_or("missing 'left'")?)?;
+                let right = opt_work_item(params.get("right"))?;
+                let tl = self.timeline_param(params)?;
+                let used = tl.sim.use_grindstone(pos, &left, right.as_ref())?;
+                let item = used.work.result.as_ref();
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("result_item", opt_str(item.map(|w| w.item.as_str())));
+                o.insert("result_durability", opt_num(item.and_then(|w| w.durability())));
+                o.insert("preserved_curses", enchants_to_json(&used.work.preserved_curses));
+                o.insert("stripped_enchants", enchants_to_json(&used.work.stripped));
+                o.insert("new_repair_cost", Json::Num(item.map_or(left.repair_cost, |w| w.repair_cost) as f64));
+                o.insert("xp_dropped", Json::Num(used.xp_dropped as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_name_mob" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let name = params.get("name").and_then(Json::as_str).ok_or("missing 'name'")?;
+                let tl = self.timeline_param(params)?;
+                let egg = tl.sim.name_mob(eid, name)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert(
+                    "custom_name",
+                    opt_str(tl.sim.entity_meta.get(&eid).and_then(|m| m.custom_name.as_deref())),
+                );
+                o.insert("easter_egg", opt_str(egg));
+                o.insert("persistent", Json::Bool(true));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -2451,6 +2580,7 @@ fn timeline_delta_to_json(
     o.insert("moon_phase", Json::Num(tl.sim.environment.moon_phase as f64));
     o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
     o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
+    insert_interaction_state(&mut o, &tl.sim);
     o.insert(
         "end_portal_transfers",
         Json::Arr(
@@ -2959,6 +3089,89 @@ pub fn run_native_bench_json(quick: bool, filter: Option<&str>) -> Json {
     root
 }
 
+fn opt_num(v: Option<u32>) -> Json {
+    v.map_or(Json::Null, |n| Json::Num(n as f64))
+}
+
+fn opt_str(v: Option<&str>) -> Json {
+    v.map_or(Json::Null, |s| Json::Str(s.into()))
+}
+
+fn enchants_to_json(list: &[(String, u8)]) -> Json {
+    Json::Arr(
+        list.iter()
+            .map(|(id, level)| {
+                let mut o = Json::obj();
+                o.insert("id", Json::Str(id.clone()));
+                o.insert("level", Json::Num(*level as f64));
+                o
+            })
+            .collect(),
+    )
+}
+
+/// `{item, count?, durability? (remaining), max_durability?, enchants?, repair_cost?, name?}`
+fn work_item_from_json(j: &Json) -> Result<WorkItem, String> {
+    let uint = |key: &str| j.get(key).and_then(Json::as_u64).map(|v| v.min(u32::MAX as u64) as u32);
+    let mut w = WorkItem::new(j.get("item").and_then(Json::as_str).ok_or("anvil/grindstone input needs 'item'")?);
+    w.count = uint("count").unwrap_or(1).clamp(1, 64);
+    if let Some(max) = uint("max_durability") {
+        w.max_durability = max;
+    }
+    if let Some(left) = uint("durability") {
+        w.damage = w.max_durability.saturating_sub(left);
+    }
+    w.repair_cost = uint("repair_cost").unwrap_or(0);
+    w.name = j.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).map(str::to_string);
+    if let Some(Json::Arr(list)) = j.get("enchants") {
+        for e in list {
+            let id = e.get("id").and_then(Json::as_str).ok_or("enchantment needs 'id'")?;
+            let id = id.strip_prefix("minecraft:").unwrap_or(id).to_ascii_lowercase();
+            if !is_enchantment(&id) {
+                return Err(format!("Unknown enchantment '{}'", id));
+            }
+            w.enchants.push((id, e.get("level").and_then(Json::as_u64).unwrap_or(1).clamp(1, 255) as u8));
+        }
+    }
+    Ok(w)
+}
+
+fn opt_work_item(j: Option<&Json>) -> Result<Option<WorkItem>, String> {
+    match j {
+        None | Some(Json::Null) => Ok(None),
+        Some(j) => work_item_from_json(j).map(Some),
+    }
+}
+
+fn note_play_to_json(play: &NotePlay) -> Json {
+    let mut o = Json::obj();
+    o.insert("gt", Json::Num(play.gt as f64));
+    o.insert("pos", pos_to_json(play.pos));
+    o.insert("instrument", Json::Str(play.instrument.into()));
+    o.insert("note", Json::Num(play.note as f64));
+    o.insert("is_mob_head", Json::Bool(play.is_mob_head));
+    o
+}
+
+/// Raid flag, ringing bells and the last note, shared by full states and deltas.
+fn insert_interaction_state(o: &mut Json, sim: &Simulator) {
+    o.insert("raid_active", Json::Bool(sim.environment.raid_active));
+    o.insert("last_note_played", sim.last_note_played.as_ref().map_or(Json::Null, note_play_to_json));
+    let bells = sim
+        .bell_states
+        .iter()
+        .map(|b| {
+            let mut bo = Json::obj();
+            bo.insert("pos", pos_to_json(b.pos));
+            bo.insert("shake_ticks", Json::Num(b.ticks as f64));
+            bo.insert("resonating", Json::Bool(b.resonating));
+            bo.insert("resonation_ticks", Json::Num(b.resonation_ticks as f64));
+            bo
+        })
+        .collect();
+    o.insert("active_bells", Json::Arr(bells));
+}
+
 fn timeline_state_to_json(tl: &Timeline) -> Json {
     let mut o = Json::obj();
     o.insert("gt", Json::Num(tl.current_gt as f64));
@@ -2985,6 +3198,7 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("moon_phase", Json::Num(tl.sim.environment.moon_phase as f64));
     o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
     o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
+    insert_interaction_state(&mut o, &tl.sim);
     o.insert(
         "end_portal_transfers",
         Json::Arr(
@@ -3639,6 +3853,16 @@ fn sim_event_to_json(ev: &SimEvent) -> Json {
             o.insert("pos", pos_to_json(*pos));
             o.insert("item", Json::Str(item.clone()));
             o.insert("count", Json::Num(*count as f64));
+        }
+        SimEvent::NoteBlockPlay(play) => {
+            o = note_play_to_json(play);
+            o.insert("type", Json::Str("note_block_play".into()));
+        }
+        SimEvent::BellResonate { gt, pos, raiders_revealed } => {
+            o.insert("type", Json::Str("bell_resonate".into()));
+            o.insert("gt", Json::Num(*gt as f64));
+            o.insert("pos", pos_to_json(*pos));
+            o.insert("raiders_revealed", Json::Num(*raiders_revealed as f64));
         }
     }
     o

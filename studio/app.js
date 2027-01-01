@@ -139,6 +139,12 @@ const TEMPLATE_LABELS = {
   lingering_creeper_evoker_arena: 'Lingering Potion, Creeper Swell & Evoker Fangs Arena',
   bee_goat_ravager_village_ranch: 'Beehive Harvest, Goat Ram & Ravager Stun Ranch',
   bedrock_cauldron_bookshelf_pufferfish_lab: 'Potion Cauldron, Bookshelf & Pufferfish Lab',
+  jukebox_allay_parrot_duplicator: 'Jukebox, Allay Duplication & Dancing Parrot Lab',
+  axolotl_guardian_trident_arena: 'Axolotl, Guardian & Loyalty Trident Arena',
+  swamp_husk_snowgolem_biome_lab: 'Swamp, Husk & Snow Golem Biome Lab',
+  equid_camel_tadpole_trader_lab: 'Horse, Camel, Tadpole & Wandering Trader Lab',
+  open_water_fishing_conduit_bell_rig: 'Open-Water Fishing, Conduit & Raid Bell Rig',
+  anvil_grindstone_composter_cauldron_workshop: 'Anvil, Grindstone, Composter & Cauldron Workshop',
 };
 
 function formatTemplateName(name) {
@@ -421,6 +427,29 @@ function formatPortLabel(name) {
     LOCKED_TILT: 'Locked Lane',
     CHIME: 'Play Chime',
     DONE: 'Chime Done',
+    PLAY_DISC: 'Play Disc',
+    JUKEBOX_IDLE_TORCH: 'Jukebox Idle',
+    RABBIT_RAID_DETECTED: 'Rabbit Ate Crop',
+    CORAL_DRIED: 'Coral Dried',
+    DISPENSE_AXOLOTL: 'Dispense Axolotl',
+    FIRE_SPECTRAL: 'Fire Spectral Arrow',
+    TARGET_HIT: 'Target Hit',
+    HARVEST_COCOA: 'Harvest Cocoa',
+    COCOA_BARREL: 'Cocoa Barrel',
+    DISPENSE_TADPOLE: 'Dispense Tadpole',
+    OUT_HORSE_LANDED: 'Horse Landed',
+    OUT_CAMEL_DASHED: 'Camel Dashed',
+    OUT_DAY_LAMP: 'Day Lamp',
+    OUT_NIGHT_LAMP: 'Night Lamp',
+    PLAY_MOB_HEAD_NOTE: 'Play Mob Head Note',
+    RING_BELL: 'Ring Bell',
+    OUT_MOB_HEAD_PLAYED: 'Mob Head Played',
+    OUT_BELL_RUNG: 'Bell Rung',
+    OUT_ANVIL_CHIPPED: 'Anvil Chipped',
+    OUT_BONEMEAL_CHEST: 'Bone Meal Chest',
+    OUT_COMPOSTER_LEVEL: 'Composter Level',
+    OUT_RAIN_CAULDRON_SS: 'Open-Sky Cauldron',
+    OUT_ROOFED_CAULDRON_SS: 'Roofed Cauldron',
   };
   return map[name] || name;
 }
@@ -517,8 +546,14 @@ function isStorageContainer(blk) {
   return STORAGE_INV_TYPES.has(blk.type) || blk.type?.endsWith('_shulker_box');
 }
 
+const isDaylightInverted = (blk) => !!(blk?.inverted || blk?.props?.inverted === 'true');
+/** The engine reads the top-level flag, exporters and the renderer may read the block state: keep both in step. */
+const daylightPatch = (blk, inverted) => ({ inverted, props: { ...(blk.props || {}), inverted: String(inverted) } });
+
+const WALL_HUNG_KINDS = new Set(['ladder', 'tripwire_hook']);
+
 function isDirectionalBlock(kind) {
-  if (DIRECTIONAL_KINDS.has(kind)) return true;
+  if (DIRECTIONAL_KINDS.has(kind) || WALL_HUNG_KINDS.has(kind)) return true;
   const cat = getCatalogEntry(kind);
   if (!cat) return false;
   if (cat.shape === 'stairs' || cat.shape === 'chest' || cat.shape === 'lectern' || cat.shape === 'door' || cat.shape === 'trapdoor' || cat.shape === 'gate' || cat.shape === 'anvil') return true;
@@ -540,6 +575,12 @@ function isDirectionalBlock(kind) {
 
 const state = {
   engine: null,
+  cosmetics: new Map(),
+  raidActive: false,
+  mountUi: { power: 100, armor: 'diamond_horse_armor', rider: '' },
+  nameEdit: null,
+  lastBobberId: null,
+  workshop: { mode: 'anvil', result: null },
   renderer: null,
   circuit: null,
   originalCircuit: null,
@@ -727,13 +768,51 @@ const samePos = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 const posStr = (pos) => `${pos[0]},${pos[1]},${pos[2]}`;
 const fmtPos = (pos) => pos.join(', ');
 
+/**
+ * The engine keeps one bulb and one shulker box, without copper age, dye colour or lid state.
+ * Studio remembers those per position and puts them back on every state it receives.
+ */
+function rememberCosmetics(pos, blk) {
+  const key = posStr(pos);
+  const id = String(blk?.props?._mc_id || blk?._mc_id || blk?.type || '').replace(/^minecraft:/, '');
+  const base = id.endsWith('copper_bulb') ? 'copper_bulb' : (id.endsWith('shulker_box') || blk?.kind === 'shulker_box' ? 'shulker_box' : '');
+  if (!base) { state.cosmetics.delete(key); return; }
+  const mcId = id.endsWith(base) && id !== base ? id : '';
+  const open = base === 'shulker_box' && !!blk.open;
+  const facing = base === 'shulker_box' ? blk.props?.facing : undefined;
+  if (mcId || open || facing) state.cosmetics.set(key, { base, mcId, open, facing });
+  else state.cosmetics.delete(key);
+}
+
+function applyCosmetics(blk, key) {
+  const c = state.cosmetics.get(key);
+  if (!c || (blk.type !== c.base && blk.kind !== c.base && blk.type !== c.mcId)) return;
+  if (c.mcId && blk.type !== c.mcId) blk.props = { ...(blk.props || {}), _mc_id: c.mcId };
+  if (c.facing && !blk.props?.facing) blk.props = { ...(blk.props || {}), facing: c.facing };
+  if (c.base === 'shulker_box') blk.open = c.open;
+}
+
+const isShulkerBox = (blk) => !!blk && (String(blk.type || '').endsWith('shulker_box') || blk.kind === 'shulker_box');
+
+function toggleShulkerLid(blk) {
+  const next = { ...blk, open: !blk.open };
+  rememberCosmetics(blk.pos, next);
+  state.blockByPos.set(posStr(blk.pos), next);
+  state._blocksDirty = true;
+  renderTimelineState(false);
+  toast(`Shulker box ${next.open ? 'open' : 'closed'}`);
+}
+
 function rebuildBlockIndex(blocks) {
   state.blockByPos.clear();
   state._blocksDirty = false;
   if (!blocks) return;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (b?.pos) state.blockByPos.set(posStr(b.pos), b);
+    if (!b?.pos) continue;
+    const key = posStr(b.pos);
+    if (state.cosmetics.size) applyCosmetics(b, key);
+    state.blockByPos.set(key, b);
   }
 }
 
@@ -765,7 +844,10 @@ function applyDeltaState(delta) {
       if (!b?.pos) continue;
       const ck = posStr(b.pos);
       if (b.type === 'air') state.blockByPos.delete(ck);
-      else state.blockByPos.set(ck, b);
+      else {
+        if (state.cosmetics.size) applyCosmetics(b, ck);
+        state.blockByPos.set(ck, b);
+      }
       const rec = state.activityCounts.get(ck);
       if (rec) { rec.count++; rec.type = b.type; }
       else state.activityCounts.set(ck, { pos: [...b.pos], count: 1, type: b.type });
@@ -786,6 +868,9 @@ function applyDeltaState(delta) {
   state.tlState.inventories = delta.inventories;
   state.tlState.branches = delta.branches;
   state.tlState.edit_ticks = delta.edit_ticks;
+  state.tlState.last_note_played = delta.last_note_played ?? null;
+  state.tlState.active_bells = delta.active_bells || [];
+  if (delta.raid_active !== undefined) state.tlState.raid_active = delta.raid_active;
   state.tlState.subtick_stage = 'idle';
   state.tlState.subtick_step = null;
 }
@@ -861,6 +946,24 @@ function formatTps(tps) {
   if (tps >= 1e6) return `${(tps / 1e6).toFixed(2)}M TPS`;
   if (tps >= 1e3) return `${(tps / 1e3).toFixed(1)}K TPS`;
   return `${Math.round(tps)} TPS`;
+}
+
+/** Page-lifetime observers and timers, released when the page is really going away. */
+const pageCleanups = [];
+
+function observeResize(el, cb) {
+  const ro = new ResizeObserver(cb);
+  ro.observe(el);
+  pageCleanups.push(() => ro.disconnect());
+}
+
+function onPageHide(e) {
+  stopPlayback();
+  // A persisted page sits in the back/forward cache and comes back with its state, so keep everything.
+  if (e.persisted) return;
+  for (const fn of pageCleanups.splice(0)) fn();
+  state.engine?.terminateWorkers?.();
+  state.renderer?.dispose();
 }
 
 // --- Circuit & Timeline Management ---
@@ -1073,6 +1176,9 @@ function getSelectedWorldEnvironment() {
     witch_hut: $('envWitchHut') ? $('envWitchHut').checked : !!base.witch_hut,
     pillager_outpost: $('envPillagerOutpost') ? $('envPillagerOutpost').checked : !!base.pillager_outpost,
   };
+  // Not a form field of its own here: a full environment update without it would end a running raid.
+  if (state.raidActive) out.raid_active = true;
+  else delete out.raid_active;
   if (mbeSel) {
     if (mbeSel.value === 'on') out.movable_block_entities = true;
     else if (mbeSel.value === 'off') out.movable_block_entities = false;
@@ -1329,6 +1435,9 @@ function openCircuit(circuit, { resetCamera = true, actions = null, preserveLigh
   resetJit();
 
   state.circuit = structuredClone(circuit);
+  state.cosmetics.clear();
+  for (const b of state.circuit.blocks || []) if (b?.pos) rememberCosmetics(b.pos, b);
+  state.nameEdit = null;
   state.decompileReport = null;
   state.decompileDirty = true;
   state._entitiesSig = '';
@@ -1554,6 +1663,10 @@ function _syncTimelineUi(st, blockCount, entities) {
   $('hudCircuitInfo').textContent =
     plural(blockCount, 'block') + (entities.length ? `, ${entities.length === 1 ? `1 ${entWord}` : `${entities.length} ${entWord === 'entity' ? 'entities' : 'items'}`}` : '');
   renderEntitiesList(entities);
+  if (st.raid_active !== undefined) {
+    state.raidActive = !!st.raid_active;
+    if ($('envRaidActive')) $('envRaidActive').checked = state.raidActive;
+  }
   const showBranch = branches.length > 1;
   $('hudBranchWrap').hidden = !showBranch;
   if (showBranch) $('hudBranch').textContent = st.active_branch === 0 ? 'Main' : `Branch #${st.active_branch}`;
@@ -1607,6 +1720,7 @@ function renderTimelineState(frameCam = false) {
   const entities = st.entities || [];
 
   state.renderer.updateScene(blocks, entities, st.inventories || state.circuit?.inventories || null);
+  state.renderer.setActiveBells(st.active_bells);
   if (frameCam) state.renderer.frameCircuit(blocks);
   _syncTimelineUi(st, blocks.length, entities);
   if (state.heatmapMode !== 'off') refreshHeatmapOverlay();
@@ -1974,6 +2088,7 @@ function applyTimelineAction(action, gt = null) {
     action,
   });
   state.tlState = res.state;
+  if (action?.type === 'set_block' && Array.isArray(action.pos)) rememberCosmetics(action.pos, action.block);
   rebuildBlockIndex(state.tlState?.blocks);
   ruler.reset();
   waveform.truncateAfter(targetGt);
@@ -2404,13 +2519,13 @@ const ruler = {
       this.draw();
       this.scheduleFill();
     };
-    new ResizeObserver((entries) => {
+    observeResize($('rulerWrap'), (entries) => {
       const cr = entries[0]?.contentRect;
       this._w = cr ? Math.round(cr.width) : canvas.clientWidth;
       this._h = cr ? Math.round(cr.height) : canvas.clientHeight;
       this.draw();
       this.scheduleFill();
-    }).observe($('rulerWrap'));
+    });
   },
 };
 
@@ -3102,13 +3217,13 @@ const waveform = {
       this.draw();
     };
     if ($('waveformWrap')) {
-      new ResizeObserver((entries) => {
+      observeResize($('waveformWrap'), (entries) => {
         const cr = entries[0]?.contentRect;
         if (!cr || cr.width <= 0) return;
         this._w = Math.round(canvas.clientWidth || cr.width);
         this._h = Math.round(canvas.clientHeight || Math.max(0, cr.height - 24));
         if (this.open) this.draw();
-      }).observe($('waveformWrap'));
+      });
     }
     if ($('btnWaveform')) $('btnWaveform').onclick = () => toggleWaveformUI();
     if ($('btnWavePhases')) {
@@ -3578,6 +3693,22 @@ function hideSelectionPill() {
   if (pill) pill.hidden = true;
 }
 
+/** Live readouts the engine reports outside the block itself: ringing bells and the last note played. */
+function liveBlockRows(blk) {
+  const rows = [];
+  if (blk?.type === 'bell') {
+    const bell = (state.tlState?.active_bells || []).find((b) => samePos(b.pos, blk.pos));
+    if (bell?.shake_ticks > 0) rows.push(['ringing', `${50 - bell.shake_ticks}t left`]);
+    if (bell?.resonating) rows.push(['resonating', `${bell.resonation_ticks}t`]);
+  } else if (blk?.type === 'note_block') {
+    const n = state.tlState?.last_note_played;
+    if (n && samePos(n.pos, blk.pos)) {
+      rows.push(['last played', `GT ${n.gt}, ${String(n.instrument).replace(/_/g, ' ')}${n.is_mob_head ? ' (mob head)' : `, note ${n.note}`}`]);
+    }
+  }
+  return rows;
+}
+
 function updateSelectionPill(pos = state.selectedPos) {
   const pill = $('selectionPill');
   if (!pill) return;
@@ -3603,6 +3734,7 @@ function updateSelectionPill(pos = state.selectedPos) {
   else if (blk.type === 'lever' || blk.type === 'button' || blk.type === 'observer') extra = blk.powered ? 'ON' : 'OFF';
   else if (blk.type === 'lamp' || blk.type === 'torch' || blk.type === 'copper_bulb') extra = blk.lit ? 'LIT' : 'OFF';
   else if (blk.type === 'piston' || blk.type === 'sticky_piston') extra = blk.extended ? 'EXT' : 'RET';
+  else if (liveBlockRows(blk).length) extra = liveBlockRows(blk)[0][1];
   else if (blk.open !== undefined || blk.props?.open !== undefined) extra = (blk.open || blk.props?.open === 'true') ? 'Open' : 'Closed';
   else if (typeof blk.signal === 'number') extra = `SS ${blk.signal}`;
   else if (typeof blk.power === 'number') extra = `Pwr ${blk.power}`;
@@ -3647,6 +3779,11 @@ function clearSelection() {
   $('inventoryCard').hidden = true;
   waveform.syncPinButton();
 }
+
+const WATERLOGGABLE_IDS = new Set([
+  'ladder', 'iron_bars', 'glow_lichen', 'sculk_vein', 'resin_clump', 'decorated_pot', 'sea_pickle',
+  'big_dripleaf', 'big_dripleaf_stem', 'small_dripleaf', 'hanging_roots', 'mangrove_roots', 'mangrove_propagule',
+]);
 
 function renderBlockQuickActions(blk) {
   const box = $('blockQuickActions');
@@ -3736,12 +3873,12 @@ function renderBlockQuickActions(blk) {
     rows.push(h('div', { class: 'slider-row' }, h('label', {}, 'Note'), rng, out));
   }
   if (blk.type === 'daylight_detector') {
-    const inv = !!blk.inverted;
+    const inv = isDaylightInverted(blk);
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Mode'),
       h('div', { class: 'segmented sm' },
-        h('button', { 'aria-pressed': String(!inv), onclick: guard(() => setProp({ inverted: false }, 'Daylight Detector: Day mode')) }, 'Day'),
-        h('button', { 'aria-pressed': String(inv), onclick: guard(() => setProp({ inverted: true }, 'Daylight Detector: Inverted (Night) mode')) }, 'Night'))));
+        h('button', { 'aria-pressed': String(!inv), onclick: guard(() => setProp(daylightPatch(blk, false), 'Daylight Detector: Day mode')) }, 'Day'),
+        h('button', { 'aria-pressed': String(inv), onclick: guard(() => setProp(daylightPatch(blk, true), 'Daylight Detector: Inverted (Night) mode')) }, 'Night'))));
   }
   if (isLecternBlock(blk)) {
     const sig = blk.signal | 0;
@@ -3838,7 +3975,8 @@ function renderBlockQuickActions(blk) {
     bMcId === 'conduit' || bMcId === 'heavy_core' || bMcId === 'amethyst_cluster' || bMcId.endsWith('_amethyst_bud') ||
     bMcId === 'lightning_rod' || bMcId.endsWith('_lightning_rod') || bMcId === 'pointed_dripstone' ||
     bMcId === 'sculk_sensor' || bMcId === 'calibrated_sculk_sensor' || bMcId === 'sculk_shrieker' ||
-    bMcId.endsWith('_leaves') || bMcId.endsWith('_sign') || bMcId === 'candle' || bMcId.endsWith('_candle');
+    bMcId.endsWith('_leaves') || bMcId.endsWith('_sign') || bMcId === 'candle' || bMcId.endsWith('_candle') ||
+    bMcId.endsWith('glass_pane') || bMcId.endsWith('copper_grate') || WATERLOGGABLE_IDS.has(bMcId);
   if (isWaterloggable) {
     const isWl = blk.waterlogged === true || props.waterlogged === 'true';
     rows.push(makeBoolRow('Waterlogged', isWl, 'Wet', 'Dry', (v) =>
@@ -4096,9 +4234,18 @@ function renderBlockQuickActions(blk) {
     triggerBtns.push(h('button', {
       type: 'button',
       class: 'sm',
-      title: 'Ring Bell (resonates and highlights nearby raiders within 32 blocks)',
-      onclick: guard(() => callTimelineTriggerRpc('timeline_ring_bell', { pos: blk.pos }, `Rang Bell at (${fmtPos(blk.pos)})`)),
+      title: 'Ring Bell. With a raider within 32 blocks it resonates, then reveals every raider within 48',
+      onclick: guard(() => ringBell(blk.pos)),
     }, 'Ring Bell'));
+  }
+  if (bMcId === 'anvil' || bMcId === 'chipped_anvil' || bMcId === 'damaged_anvil' || bMcId === 'grindstone') {
+    const mode = bMcId === 'grindstone' ? 'grindstone' : 'anvil';
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: `Combine, repair${mode === 'anvil' ? ', rename' : ' or strip enchantments'} with this ${mode}`,
+      onclick: () => openWorkshop(mode),
+    }, mode === 'anvil' ? 'Use Anvil' : 'Use Grindstone'));
   }
   if (bMcId === 'cake') {
     triggerBtns.push(h('button', {
@@ -4409,6 +4556,11 @@ function buildPortBindingRow(blk) {
       btnBind));
 }
 
+const DYE_ORDER = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black'];
+const HORSE_COATS = ['white', 'creamy', 'chestnut', 'brown', 'black', 'gray', 'dark_brown'];
+const HORSE_MARKINGS = ['none', 'white', 'white_field', 'white_dots', 'black_dots'];
+const FROG_VARIANTS = ['temperate', 'cold', 'warm'];
+
 const COMMON_INV_ITEMS = [
   'diamond', 'iron_ingot', 'gold_ingot', 'redstone', 'coal', 'charcoal', 'raw_iron', 'raw_gold',
   'cobblestone', 'stone', 'smooth_stone', 'white_wool', 'bamboo', 'slime_ball', 'slime_block',
@@ -4417,11 +4569,16 @@ const COMMON_INV_ITEMS = [
   'shears', 'water_bucket', 'lava_bucket', 'bucket', 'tnt', 'egg', 'trident',
   'diamond_sword', 'wooden_sword', 'shulker_box', 'hopper_minecart', 'chest_minecart',
   'armor_stand', 'sheep_spawn_egg', 'iron_golem_spawn_egg', 'stick', 'oak_planks', 'glass',
+  'axolotl_bucket', 'tadpole_bucket', 'cod_bucket', 'salmon_bucket', 'pufferfish_bucket', 'tropical_fish_bucket',
+  'powder_snow_bucket', 'milk_bucket', 'saddle', 'chest', 'leather_horse_armor', 'iron_horse_armor',
+  'golden_horse_armor', 'diamond_horse_armor', 'golden_carrot', 'hay_block', 'cactus', 'fishing_rod',
+  'enchanted_book', 'diamond_pickaxe', 'netherite_sword', 'name_tag', 'creeper_head', 'dragon_head',
 ];
 
 function maxStackForItemUi(itemId) {
   const s = String(itemId || '').toLowerCase().replace(/^minecraft:/, '');
-  if (/(sword|pickaxe|axe|shovel|hoe|bow|crossbow|trident|helmet|chestplate|leggings|boots|elytra|shield|minecart|boat|shulker_box|potion|totem|saddle|water_bucket|lava_bucket|milk_bucket|shears)/.test(s)) return 1;
+  if (s === 'bowl' || s.endsWith('_spawn_egg')) return 64;
+  if (/(sword|pickaxe|axe|shovel|hoe|bow|crossbow|trident|helmet|chestplate|leggings|boots|elytra|shield|minecart|boat|shulker_box|potion|totem|saddle|horse_armor|[a-z]_bucket$|shears|fishing_rod|enchanted_book)/.test(s)) return 1;
   if (/(ender_pearl|snowball|egg|bucket|sign|banner|honey_bottle|armor_stand)/.test(s)) return 16;
   return 64;
 }
@@ -4652,16 +4809,19 @@ function updateInspector(pos, force = false) {
   const blk = state.blockByPos.get(posStr(pos));
   const isStorage = isStorageContainer(blk);
   const inv = isStorage ? (state.tlState?.inventories || []).find((iv) => samePos(iv.pos, pos)) : null;
-  const sig = JSON.stringify([pos, blk || null, inv || null, state.selectedInvSlot]);
+  const liveRows = liveBlockRows(blk);
+  const sig = JSON.stringify([pos, blk || null, inv || null, state.selectedInvSlot, liveRows]);
   if (!force && sig === state._inspectorSig) return;
   state._inspectorSig = sig;
   state._inspectorDirty = false;
 
   const props = blk ? Object.entries(blk).filter(([k]) => k !== 'pos' && k !== 'type') : [];
-  const label = blk ? (blk.kind ? getBlockLabel(blk.kind) : getBlockLabel(blk.type)) : 'Air';
+  const label = blk ? getBlockLabel(blk.props?._mc_id || blk.kind || blk.type) : 'Air';
   $('selectedBlockInfo').replaceChildren(
     h('div', { class: 'block-head' }, h('b', {}, label), h('span', {}, fmtPos(pos))),
-    h('dl', { class: 'kv' }, props.map(([k, v]) => kvRow(k, typeof v === 'string' ? v : JSON.stringify(v)))),
+    h('dl', { class: 'kv' }, 
+      props.map(([k, v]) => kvRow(k, typeof v === 'string' ? v : JSON.stringify(v))),
+      liveRows.map(([k, v]) => kvRow(k, v))),
   );
   renderBlockQuickActions(blk);
 
@@ -4808,6 +4968,198 @@ function updateInspector(pos, force = false) {
   }
 }
 
+/**
+ * Wave 20 and 21 state pills as [text, class, title]. The list signature uses them too, so a pill can
+ * never go stale. Long countdowns are shown in minutes to keep the list from redrawing every tick.
+ */
+function entityStatePills(e, mobName) {
+  const out = [];
+  const num = (k) => Number(e[k] || 0);
+  const add = (cond, text, cls, title) => { if (cond) out.push([text, cls, title || '']); };
+  add(num('shield_raised_ticks') >= 5, 'SHIELD UP', 'armor', 'Shield raised, blocking attacks from the front');
+  add(num('shield_disabled_ticks') > 0, `SHIELD OFF ${num('shield_disabled_ticks')}`, 'eff-neg', 'Shield disabled by an axe');
+  add(e.tamed || e.parrot_tamed, 'TAMED', 'eff-pos');
+  add(e.saddled, 'SADDLE', 'armor');
+  add(e.horse_armor, 'BARDING', 'armor', String(e.horse_armor || '').replace(/_/g, ' '));
+  add(e.has_chest, `CHEST ${e.mob_inventory?.slots?.length || 0}/15`, 'armor', 'Chest slots in use');
+  add(e.camel_sitting, 'SITTING', 'pose');
+  add(num('camel_dash_cooldown') > 0, `DASH ${num('camel_dash_cooldown')}`, 'pose', 'Ticks until the camel can dash again');
+  for (const k of ['passenger', 'passenger2']) add(e[k] !== undefined && e[k] !== null, `RIDER #${e[k]}`, 'pose');
+  add(mobName === 'tadpole' || e.tadpole_age !== undefined, `GROWN ${Math.floor(num('tadpole_age') / 240)}%`, 'eff', 'Turns into a frog at 100%');
+  add(num('drink_timer') > 0, `DRINKING ${String(e.drinking_item || 'potion').replace('_bucket', '').toUpperCase()}`, 'eff');
+  add(num('trader_despawn_ticks') > 0, `LEAVES ${Math.ceil(num('trader_despawn_ticks') / 1200)}m`, 'hp-warn', 'Minutes until the trader despawns');
+  add(e.vindicator_johnny, 'JOHNNY', 'anger', 'Attacks every mob except other illagers');
+  add(num('door_break_ticks') > 0, `DOOR ${Math.floor(num('door_break_ticks') / 2.4)}%`, 'crack', 'Breaking down a wooden door');
+  add(e.allay_dancing || e.parrot_dancing, 'DANCING', 'eff-pos');
+  add(num('allay_duplication_cooldown') > 0, `DUPE ${Math.ceil(num('allay_duplication_cooldown') / 1200)}m`, 'pose', 'Minutes until this Allay can duplicate again');
+  add(e.parrot_mimic_kind, `MIMIC ${String(e.parrot_mimic_kind || '').toUpperCase()}`, 'eff');
+  add(num('play_dead_ticks') > 0, 'PLAYING DEAD', 'eff');
+  add(num('axolotl_dry_ticks') > 0, `DRY ${Math.floor(num('axolotl_dry_ticks') / 60)}%`, 'eff-neg', 'Takes damage at 100%');
+  add(num('trident_loyalty') > 0, `LOYALTY ${num('trident_loyalty')}`, 'eff');
+  add(num('trident_impaling') > 0, `IMPALING ${num('trident_impaling')}`, 'eff');
+  add(e.trident_channeling, 'CHANNELING', 'glow');
+  add(e.trident_returning, 'RETURNING', 'pose');
+  add(e.arrow_is_spectral, 'SPECTRAL', 'glow');
+  add(num('arrow_piercing') > 0, `PIERCING ${num('arrow_piercing')}`, 'eff');
+  add(num('fishing_lure') > 0, `LURE ${num('fishing_lure')}`, 'eff');
+  add(num('fishing_luck') > 0, `LUCK ${num('fishing_luck')}`, 'eff-pos');
+  add(e.fishing_open_water, 'OPEN WATER', 'air', 'Treasure is possible here');
+  add(num('fishing_bite_ticks') > 0, 'BITE', 'hp-warn', 'Reel in now');
+  return out;
+}
+
+const HORSE_ARMORS = ['leather_horse_armor', 'iron_horse_armor', 'golden_horse_armor', 'diamond_horse_armor'];
+const MOUNT_MOBS = new Set(['horse', 'donkey', 'camel']);
+const NAME_PRESETS = { vindicator: 'Johnny', sheep: 'jeb_', rabbit: 'Toast' };
+
+/** Degrees as the engine wants them: 0 is south (+Z), -90 is east (+X). */
+function getLookYawDeg() {
+  return { south: 0, west: 90, north: 180, east: -90 }[state.renderer?.getHorizontalLookFacing() || 'east'];
+}
+
+function mobVariantText(e, mobName) {
+  const pick = (list, v) => (v === undefined || v === null ? '' : String(list[v] ?? '').replace(/_/g, ' '));
+  if (mobName === 'horse' && e.horse_variant !== undefined) {
+    const marks = (e.horse_variant >> 8) & 0xff;
+    return pick(HORSE_COATS, e.horse_variant & 0xff) + (marks ? `, ${pick(HORSE_MARKINGS, marks)} markings` : '');
+  }
+  if (mobName === 'frog') return pick(FROG_VARIANTS, e.frog_variant) || String(e.variant || '');
+  if (mobName === 'axolotl' && e.axolotl_variant !== undefined) return pick(['lucy', 'wild', 'gold', 'cyan', 'blue'], e.axolotl_variant);
+  if (mobName === 'parrot' && e.parrot_variant !== undefined) return pick(['red_blue', 'blue', 'green', 'yellow_blue', 'gray'], e.parrot_variant);
+  if (mobName === 'rabbit' && e.rabbit_variant !== undefined) {
+    return pick({ 0: 'brown', 1: 'white', 2: 'black', 3: 'white_splotched', 4: 'gold', 5: 'salt', 99: 'evil' }, e.rabbit_variant);
+  }
+  return e.variant ? String(e.variant) : '';
+}
+
+function mountActionRpc(e, action, extra = {}) {
+  const label = `${String(e.mob).replace(/_/g, ' ')} #${e.id}`;
+  const res = callTimelineTriggerRpc('timeline_mount_action', { entity_id: e.id, action, ...extra }, '');
+  if (!res || res.ok === false) return res;
+  const msg = {
+    tame: () => (res.tamed ? `Tamed ${label}` : `${label} is not tamed yet`),
+    saddle: () => `Saddled ${label}`,
+    equip_chest: () => `Put a chest on ${label} (${res.chest_slots || 15} slots)`,
+    equip_armor: () => `${label} wears ${String(res.horse_armor || extra.armor).replace(/_/g, ' ')}`,
+    jump: () => `${label} jumped at ${Number(res.jumped_vy || 0).toFixed(2)} blocks/tick`,
+    dash: () => `${label} dashed, ready again in ${res.dash_cooldown || 55} GT`,
+    toggle_sit: () => `${label} ${res.camel_sitting ? 'sat down' : 'stood up'}`,
+    mount: () => `Riding ${label}: ${[res.passenger, res.passenger2].filter((x) => x !== null && x !== undefined).map((x) => `#${x}`).join(', ')}`,
+    dismount: () => `Dismounted ${label}`,
+  }[action];
+  toast(msg ? msg() : `${label}: ${action}`);
+  return res;
+}
+
+function buildMountBar(e, entities) {
+  const mob = String(e.mob).toLowerCase();
+  const ui = state.mountUi;
+  const btn = (text, title, onclick, disabled = false) => h('button', { type: 'button', class: 'sm', title, disabled, onclick: guard(onclick) }, text);
+  const row = [];
+  if (mob !== 'camel') row.push(btn('Tame', 'Tame this animal', () => mountActionRpc(e, 'tame'), !!e.tamed));
+  row.push(btn('Saddle', 'Put a saddle on', () => mountActionRpc(e, 'saddle'), !!e.saddled));
+  if (mob === 'donkey') row.push(btn('Chest', 'Add a 15-slot chest', () => mountActionRpc(e, 'equip_chest'), !!e.has_chest));
+  if (mob === 'horse') {
+    const sel = h('select', {
+      class: 'sm', 'aria-label': 'Horse armor',
+      onchange: (ev) => { ui.armor = ev.target.value; ev.target.blur(); },
+    }, ...HORSE_ARMORS.map((a) => h('option', { value: a }, a.replace('_horse_armor', ''))));
+    sel.value = ui.armor;
+    row.push(h('span', { class: 'mount-group' }, sel, btn('Armor', 'Equip the chosen horse armor', () => mountActionRpc(e, 'equip_armor', { armor: ui.armor }))));
+  }
+  if (mob === 'camel') row.push(btn(e.camel_sitting ? 'Stand' : 'Sit', 'Toggle the sitting pose', () => mountActionRpc(e, 'toggle_sit')));
+
+  const out = h('output', { class: 'mono' }, `${ui.power}%`);
+  const move = mob === 'camel' ? 'dash' : 'jump';
+  const launch = h('span', { class: 'mount-group' },
+    h('input', {
+      type: 'range', min: 0, max: 100, step: 5, value: ui.power, 'aria-label': `${move} power`, title: 'Charge of the jump bar',
+      oninput: (ev) => { ui.power = Number(ev.target.value); out.textContent = `${ui.power}%`; },
+      onchange: (ev) => ev.target.blur(),
+    }),
+    out,
+    btn(move === 'dash' ? 'Dash' : 'Jump', `${move === 'dash' ? 'Dash' : 'Jump'} in the camera direction at this power`,
+      () => mountActionRpc(e, move, { power: ui.power / 100, yaw_deg: getLookYawDeg() }),
+      move === 'dash' && Number(e.camel_dash_cooldown || 0) > 0));
+  row.push(launch);
+
+  const taken = new Set((entities || []).flatMap((x) => [x.passenger, x.passenger2]));
+  const dist = (x) => Math.hypot(...[0, 1, 2].map((i) => (x.pos?.[i] || 0) - (e.pos?.[i] || 0)));
+  const riders = (entities || [])
+    .filter((x) => x.id !== e.id && x.type === 'mob' && !taken.has(x.id) && !MOUNT_MOBS.has(x.mob))
+    .sort((a, b) => dist(a) - dist(b)).slice(0, 12);
+  const riderSel = h('select', {
+    class: 'sm', 'aria-label': 'Rider', title: 'Who gets on',
+    onchange: (ev) => { ui.rider = ev.target.value; ev.target.blur(); },
+  }, riders.length ? null : h('option', { value: '' }, 'No rider nearby'), ...riders.map((x) => h('option', { value: String(x.id) }, `#${x.id} ${String(x.mob).replace(/_/g, ' ')}`)));
+  riderSel.value = riders.some((x) => String(x.id) === ui.rider) ? ui.rider : String(riders[0]?.id ?? '');
+  const hasRider = (e.passenger ?? e.passenger2 ?? null) !== null;
+  row.push(h('span', { class: 'mount-group' }, riderSel,
+    btn('Mount', riders.length ? 'Seat the chosen mob (the nearest one by default)' : 'Spawn another mob first',
+      () => mountActionRpc(e, 'mount', { passenger_id: Number(riderSel.value) }), !riders.length),
+    btn('Dismount', 'Everyone off', () => mountActionRpc(e, 'dismount'), !hasRider)));
+  return h('div', { class: 'entity-quick-bar mount-bar', role: 'group', 'aria-label': `Riding controls for ${mob} #${e.id}` }, ...row);
+}
+
+function nameMobRpc(e, name) {
+  const res = callTimelineTriggerRpc('timeline_name_mob', { entity_id: e.id, name }, '');
+  if (!res || res.ok === false) return;
+  const effect = {
+    johnny: 'attacks everything in sight', jeb_: 'rainbow wool', toast: 'Toast skin', dinnerbone: 'upside down',
+  }[res.easter_egg];
+  toast(`Named #${e.id} ${res.custom_name ?? name}${effect ? `: ${effect}` : ''}`);
+}
+
+function buildNameBar(e, mobName) {
+  const edit = state.nameEdit;
+  const close = () => { state.nameEdit = null; renderEntitiesList(state.tlState?.entities || [], true); };
+  const apply = guard(() => {
+    const name = state.nameEdit?.text.trim();
+    if (!name) return toast('Type a name first.');
+    state.nameEdit = null;
+    nameMobRpc(e, name);
+    renderEntitiesList(state.tlState?.entities || [], true);
+  });
+  const input = h('input', {
+    type: 'text', class: 'grow', maxlength: 50, value: edit.text, placeholder: 'Name', 'aria-label': `Name for ${mobName} #${e.id}`,
+    autocomplete: 'off', spellcheck: 'false',
+    oninput: (ev) => { edit.text = ev.target.value; },
+    onkeydown: (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); apply(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(); }
+    },
+  });
+  const presets = [NAME_PRESETS[mobName], 'Dinnerbone'].filter(Boolean);
+  return h('div', { class: 'entity-quick-bar name-bar' }, input,
+    ...presets.map((n) => h('button', { type: 'button', class: 'sm', title: `Use the name ${n}`, onclick: () => { edit.text = n; input.value = n; input.focus(); } }, n)),
+    h('button', { type: 'button', class: 'sm primary', onclick: apply }, 'Apply'),
+    h('button', { type: 'button', class: 'sm', onclick: close }, 'Cancel'));
+}
+
+function feedMobRpc(e, item, label) {
+  const res = callTimelineTriggerRpc('timeline_feed_mob', { entity_id: e.id, item, food: item }, '');
+  if (!res || res.ok === false) return;
+  const food = item.replace(/_/g, ' ');
+  toast(res.action === 'noop' ? `${label} #${e.id} does not want ${food} right now` : `Fed ${food} to ${label} #${e.id}`);
+}
+
+const isBobber = (e) => e?.type === 'fishing_bobber' || e?.projectile === 'fishing_bobber';
+
+function reelBobberRpc(entityId) {
+  const res = callTimelineTriggerRpc('timeline_reel_fishing_bobber', { entity_id: entityId }, '');
+  if (!res || res.ok === false) return res;
+  const itemOf = (it) => String(it?.item || it || '').replace(/^minecraft:/, '').replace(/_/g, ' ');
+  const wear = res.durability_cost ? `, rod -${res.durability_cost}` : '';
+  let msg;
+  if (res.caught_category) msg = `Caught ${itemOf(res.caught_item)} (${res.caught_category}), ${res.xp_awarded || 0} XP${wear}`;
+  else if (res.hooked_entity) msg = `Pulled in #${res.hooked_entity}${wear}`;
+  else if (res.biting === undefined) msg = `Reeled in bobber #${entityId}. Catches need a newer engine build.`;
+  else msg = `Nothing caught${wear}. Reel in while BITE shows.${res.in_open_water ? '' : ' Not open water, so no treasure here.'}`;
+  if ($('fishResult')) { $('fishResult').hidden = false; $('fishResult').textContent = msg; }
+  toast(msg, 3200);
+  return res;
+}
+
 function renderEntitiesList(entities, force = false) {
   const card = $('entitiesCard');
   const list = $('entitiesList');
@@ -4823,6 +5175,12 @@ function renderEntitiesList(entities, force = false) {
     state._entitiesDirty = false;
     card.hidden = true;
     list.replaceChildren();
+    return;
+  }
+  // Do not rebuild a select or field under the user's hands while the timeline runs.
+  const held = document.activeElement;
+  if (!force && held && list.contains(held) && /^(SELECT|INPUT)$/.test(held.tagName)) {
+    state._entitiesDirty = true;
     return;
   }
   const slice = entities.slice(0, 24);
@@ -4841,6 +5199,10 @@ function renderEntitiesList(entities, force = false) {
       e.goat_right_horn === false ? 0 : 1, e.ravager_stun_ticks || 0, e.ravager_roar_ticks || 0,
       e.chestplate || '', e.leggings || '',
       Array.isArray(e.active_effects) ? e.active_effects.length : 0,
+      e.invisibility_ticks ? 1 : 0, e.custom_name || '', e.horse_variant ?? '', e.frog_variant ?? '', e.sheep_color ?? '',
+      e.axolotl_variant ?? '', e.parrot_variant ?? '', e.rabbit_variant ?? '', e.baby ? 1 : 0,
+      e.horse_armor || '', e.horse_jump_strength ?? '', e.horse_speed ?? '',
+      entityStatePills(e, e.mob).map((b) => b[0]).join('|'),
     ].join(',');
     return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.variant || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.boots || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}:${effSig}`;
   }).join(';')}`;
@@ -4864,6 +5226,7 @@ function renderEntitiesList(entities, force = false) {
     ['infested', 'infested_ticks', 'INFEST', 'eff-neg'],
     ['weaving', 'weaving_ticks', 'WEAVE', 'eff-neg'],
     ['wind_charged', 'wind_charged_ticks', 'WIND', 'eff'],
+    ['invisibility', 'invisibility_ticks', 'INVIS', 'eff'],
   ];
   const TOTEM_MOBS = new Set([
     'villager', 'evoker', 'vindicator', 'pillager', 'zombie', 'skeleton', 'wither_skeleton',
@@ -4909,6 +5272,7 @@ function renderEntitiesList(entities, force = false) {
     const badges = [];
     if (entKind === 'mob') {
       label = mobName.replace(/_/g, ' ');
+      if (e.custom_name) label = `${e.custom_name} (${label})`;
       const hpCur = Math.max(0, Math.round(e.health ?? 0));
       const hpMax = Math.max(1, Math.round(e.max_health ?? 20));
       const hpRatio = hpCur / hpMax;
@@ -4984,7 +5348,10 @@ function renderEntitiesList(entities, force = false) {
       if (e.charged || e.powered) flags.push('charged');
       if (e.helmet) flags.push(`helm:${String(e.helmet).replace(/^minecraft:/, '')}`);
       if (e.boots) flags.push(`boots:${String(e.boots).replace(/^minecraft:/, '')}`);
-      if (e.variant) flags.push(String(e.variant));
+      const coat = mobVariantText(e, mobName);
+      if (coat) flags.push(coat);
+      if (e.horse_jump_strength) flags.push(`jump ${Number(e.horse_jump_strength).toFixed(2)}`);
+      if (e.horse_speed) flags.push(`speed ${Number(e.horse_speed).toFixed(3)}`);
       if (e.held_item || e.allay_held_item) flags.push(`item:${e.held_item || e.allay_held_item}`);
       if (e.fire_immune || e.immune) flags.push('immune');
       if (e.sheared) flags.push('sheared');
@@ -5020,6 +5387,7 @@ function renderEntitiesList(entities, force = false) {
       label = label.replace(/_/g, ' ');
       if (e.underwater_tnt) badges.push(h('span', { class: 'ent-badge air' }, 'UW-TNT'));
     }
+    for (const [text, cls, title] of entityStatePills(e, mobName)) badges.push(h('span', { class: `ent-badge ${cls}`, title: title || undefined }, text));
     const focusEnt = () => {
       state.renderer?.focusPoint([ePos[0], ePos[1] + 0.5, ePos[2]]);
       toast(`Focused #${e.id} ${label}`);
@@ -5215,12 +5583,12 @@ function renderEntitiesList(entities, force = false) {
         }, 'Place Block'),
       );
     }
-    if (entKind === 'fishing_bobber') {
+    if (isBobber(e)) {
       actBtns.push(h('button', {
         type: 'button',
         class: 'sm',
-        title: 'Reel in this Fishing Bobber (pulls hooked entity / triggers release)',
-        onclick: guard(() => callTimelineTriggerRpc('timeline_reel_fishing_bobber', { entity_id: e.id }, `Reeled Fishing Bobber #${e.id}`)),
+        title: 'Reel in this bobber: lands the catch while it bites, or pulls a hooked entity',
+        onclick: guard(() => reelBobberRpc(e.id)),
       }, 'Reel'));
     }
     if (entKind === 'large_fireball' || entKind === 'fireball' || e.projectile === 'large_fireball') {
@@ -5269,19 +5637,16 @@ function renderEntitiesList(entities, force = false) {
         bee: 'poppy', frog: 'slime_ball', armadillo: 'spider_eye',
         strider: 'warped_fungus', sniffer: 'torchflower_seeds',
         dolphin: 'cod', hoglin: 'crimson_fungus',
+        horse: ['golden_carrot', 'hay_block'], donkey: ['golden_carrot', 'hay_block'], camel: 'cactus',
+        tadpole: 'slime_ball', goat: 'wheat', ocelot: 'cod',
       };
-      if (FEED_ITEMS[mobName]) {
-        const foodItem = FEED_ITEMS[mobName];
+      for (const foodItem of [FEED_ITEMS[mobName] || []].flat()) {
         actBtns.push(h('button', {
           type: 'button',
           class: 'sm',
           title: `Feed ${foodItem} to ${label} #${e.id} (breeding, taming, or healing via timeline_feed_mob)`,
-          onclick: guard(() => callTimelineTriggerRpc('timeline_feed_mob', {
-            entity_id: e.id,
-            item: foodItem,
-            food: foodItem,
-          }, `Fed ${foodItem} to ${label} #${e.id}`)),
-        }, `Feed (${foodItem.replace(/_bucket$/, '')})`));
+          onclick: guard(() => feedMobRpc(e, foodItem, label)),
+        }, `Feed (${foodItem.replace(/_bucket$/, '').replace(/_/g, ' ')})`));
       }
       if (['axolotl', 'tadpole', 'cod', 'salmon', 'pufferfish', 'tropical_fish'].includes(mobName)) {
         actBtns.push(h('button', {
@@ -5374,6 +5739,18 @@ function renderEntitiesList(entities, force = false) {
           }, 'Frost Walker II'),
         );
       }
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Use a name tag on this mob (named mobs never despawn)',
+        'aria-expanded': String(state.nameEdit?.id === e.id),
+        onclick: () => {
+          stopPlayback();
+          state.nameEdit = state.nameEdit?.id === e.id ? null : { id: e.id, text: e.custom_name || '' };
+          renderEntitiesList(state.tlState?.entities || [], true);
+          list.querySelector('.name-bar input')?.focus();
+        },
+      }, 'Name Tag'));
       const nextImm = !(e.fire_immune || e.immune);
       actBtns.push(h('button', {
         type: 'button',
@@ -5392,7 +5769,10 @@ function renderEntitiesList(entities, force = false) {
       title: `Remove ${label} #${e.id}`,
       onclick: guard(() => removeEntityById(e.id, label)),
     }, 'Remove'));
-    return h('div', { class: 'entity-item-wrap' }, focusBtn, h('div', { class: 'entity-quick-bar' }, ...actBtns));
+    return h('div', { class: 'entity-item-wrap' }, focusBtn,
+      MOUNT_MOBS.has(mobName) ? buildMountBar(e, entities) : null,
+      h('div', { class: 'entity-quick-bar' }, ...actBtns),
+      state.nameEdit?.id === e.id ? buildNameBar(e, mobName) : null);
   }));
 }
 
@@ -5470,7 +5850,8 @@ function getEffectivePlaceFacing(kind) {
     return state.placeFacing;
   }
   if (kind === 'hopper') return 'down';
-  return state.renderer?.getHorizontalLookFacing() || 'east';
+  const look = state.renderer?.getHorizontalLookFacing() || 'east';
+  return WALL_HUNG_KINDS.has(kind) ? OPPOSITE_FACING[look] : look;
 }
 
 function toggleOpenableBlock(blk) {
@@ -5806,7 +6187,7 @@ function replaceBlocksInCircuit(fromBlock, toBlock, { regionOnly = false, preser
         }
         if (b.block_entity && toId === fromId) nextBlk.block_entity = structuredClone(b.block_entity);
       }
-      if (nextBlk.props?._mc_id && nextBlk.type !== 'solid') {
+      if (nextBlk.props?._mc_id && nextBlk.type !== 'solid' && nextBlk.type !== 'copper_bulb') {
         delete nextBlk.props._mc_id;
       }
     }
@@ -6915,7 +7296,7 @@ function onBlockClick3D(blk, adjPos, normal) {
   }
   if (state.tool === 'place') {
     const kind = state.hotbar[state.slot];
-    const nextBlk = makePaletteBlock(kind, normal);
+    const nextBlk = makePaletteBlock(kind, normal, adjPos);
     const prevBlk = state.blockByPos.get(posStr(adjPos)) || null;
     recordBuildUndo(adjPos, prevBlk, nextBlk);
     applyTimelineAction({ type: 'set_block', pos: adjPos, block: nextBlk });
@@ -6934,8 +7315,8 @@ function onBlockClick3D(blk, adjPos, normal) {
     applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, mode: nextMode } });
     toast(`Comparator mode: ${nextMode === 'subtract' ? 'Subtract' : 'Compare'}`);
   } else if (blk.type === 'daylight_detector') {
-    const nextInv = !blk.inverted;
-    applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, inverted: nextInv } });
+    const nextInv = !isDaylightInverted(blk);
+    applyTimelineAction({ type: 'set_block', pos: blk.pos, block: { ...blk, ...daylightPatch(blk, nextInv) } });
     toast(`Daylight Detector: ${nextInv ? 'Inverted (Night)' : 'Day'} mode`);
   } else if (
     blk.type === 'trapdoor' || blk.type?.endsWith('_trapdoor') ||
@@ -6943,6 +7324,10 @@ function onBlockClick3D(blk, adjPos, normal) {
     blk.type === 'oak_fence_gate' || blk.type?.endsWith('_fence_gate')
   ) {
     toggleOpenableBlock(blk);
+  } else if (blk.type === 'bell') {
+    ringBell(blk.pos);
+  } else if (isShulkerBox(blk)) {
+    toggleShulkerLid(blk);
   } else if (isLecternBlock(blk)) {
     const nextSig = ((blk.signal | 0) % 15) + 1;
     const port = (state.circuit.inputs || []).find((p) => samePos(p.pos, blk.pos));
@@ -6966,15 +7351,21 @@ function onFloorPlace3D(adjPos, normal) {
   }
   if (state.tool !== 'place') return;
   const kind = state.hotbar[state.slot];
-  const nextBlk = makePaletteBlock(kind, normal);
+  const nextBlk = makePaletteBlock(kind, normal, adjPos);
   const prevBlk = state.blockByPos.get(posStr(adjPos)) || null;
   recordBuildUndo(adjPos, prevBlk, nextBlk);
   applyTimelineAction({ type: 'set_block', pos: adjPos, block: nextBlk });
 }
 
+function pickKindOf(blk) {
+  if (blk.type === 'solid') return 'smooth_stone';
+  if (state.cosmetics.get(posStr(blk.pos))?.mcId) return state.cosmetics.get(posStr(blk.pos)).mcId;
+  return blk.type === 'container' && blk.kind ? blk.kind : blk.type;
+}
+
 function onPickBlock3D(blk) {
   if (!blk) return;
-  const kind = blk.type === 'solid' ? 'smooth_stone' : (blk.type === 'container' && blk.kind ? blk.kind : blk.type);
+  const kind = pickKindOf(blk);
   if (kind && kind !== 'air') {
     pickBlock(kind);
     toast(`Picked ${getBlockLabel(kind)}`);
@@ -6984,14 +7375,33 @@ function onPickBlock3D(blk) {
 function onLongPressBlock3D(blk) {
   if (!blk) return;
   updateInspector(blk.pos, true);
-  const kind = blk.type === 'solid' ? 'smooth_stone' : (blk.type === 'container' && blk.kind ? blk.kind : blk.type);
+  const kind = pickKindOf(blk);
   if (kind && kind !== 'air') {
     pickBlock(kind);
     toast(`Picked & inspecting ${getBlockLabel(kind)}`);
   }
 }
 
-function makePaletteBlock(kind, normal = [0, 1, 0]) {
+const DIR_OFFSETS = { north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0] };
+const OPPOSITE_FACING = { north: 'south', south: 'north', east: 'west', west: 'east' };
+const WALL_LIKE_SHAPES = new Set([undefined, 'cube', 'full', 'solid']);
+
+/** Ladders and tripwire hooks face away from the wall behind them. */
+function wallHungFacing(normal, pos) {
+  if (state.manualFacing && OPPOSITE_FACING[state.placeFacing]) return state.placeFacing;
+  const side = Object.keys(DIR_OFFSETS).find((d) => DIR_OFFSETS[d].every((v, i) => v === Math.sign(Math.round(normal?.[i] || 0))));
+  if (side) return side;
+  const look = state.renderer?.getHorizontalLookFacing() || 'east';
+  const isWall = (dir) => {
+    const o = DIR_OFFSETS[dir];
+    const b = pos && state.blockByPos.get(posStr([pos[0] + o[0], pos[1], pos[2] + o[2]]));
+    return !!b && (b.type === 'solid' || (getCatalogEntry(b.type) && WALL_LIKE_SHAPES.has(getCatalogEntry(b.type).shape)));
+  };
+  return OPPOSITE_FACING[[look, ...CARDINAL_DIRS].find(isWall) || look];
+}
+
+function makePaletteBlock(kind, normal = [0, 1, 0], pos = null) {
+  if (WALL_HUNG_KINDS.has(kind)) return { type: kind, props: { facing: wallHungFacing(normal, pos) } };
   const facing = getEffectivePlaceFacing(kind);
   const attached = ATTACHABLE_KINDS.has(kind) || kind.endsWith('_button') || kind === 'redstone_torch' ? normalToAttachment(normal) : 'down';
   if (kind === 'dust' || kind === 'redstone_wire') return { type: 'dust', power: 0 };
@@ -7001,7 +7411,8 @@ function makePaletteBlock(kind, normal = [0, 1, 0]) {
   if (kind === 'lever') return { type: 'lever', attached, powered: false };
   if (kind === 'button' || kind.endsWith('_button')) return { type: 'button', attached, powered: false, wood: kind !== 'button' && !kind.includes('stone') };
   if (kind === 'lamp' || kind === 'redstone_lamp') return { type: 'lamp', lit: false };
-  if (kind === 'copper_bulb' || kind.endsWith('_copper_bulb')) return { type: 'copper_bulb', lit: false, powered: false };
+  if (kind === 'copper_bulb') return { type: 'copper_bulb', lit: false, powered: false };
+  if (kind.endsWith('_copper_bulb')) return { type: 'copper_bulb', lit: false, powered: false, props: { _mc_id: kind } };
   if (kind === 'piston' || kind === 'sticky_piston') return { type: kind, facing, extended: false };
   if (kind === 'observer') return { type: 'observer', facing, powered: false };
   if (kind === 'hopper') return { type: 'hopper', facing, items: 0, cooldown: 0, locked: false };
@@ -7429,6 +7840,22 @@ function jitBurstStep(ticks) {
 }
 
 // --- Visual-Block + Code Parallel Trial Runner ---
+/** Living-world labs: run long enough to see the effect, press each input once, and expect a stable build. */
+const LAB_TRIAL_TICKS = {
+  witch_shulker_spider_combat_lab: 80,
+  nether_gold_blaze_strider_farm: 80,
+  milestone_100_aquatic_sniffer_tnt_park: 80,
+  lingering_creeper_evoker_arena: 80,
+  bee_goat_ravager_village_ranch: 80,
+  bedrock_cauldron_bookshelf_pufferfish_lab: 80,
+  jukebox_allay_parrot_duplicator: 80,
+  axolotl_guardian_trident_arena: 80,
+  swamp_husk_snowgolem_biome_lab: 80,
+  equid_camel_tadpole_trader_lab: 120,
+  open_water_fishing_conduit_bell_rig: 120,
+  anvil_grindstone_composter_cauldron_workshop: 120,
+};
+
 function generatePresetTrials() {
   const cname = state.circuit?.name || '';
   const inputs = state.circuit?.inputs || [];
@@ -8052,6 +8479,18 @@ function generatePresetTrials() {
         actions: inputs.length ? [{ gt: 2, type: 'set_input', port: inputs[0].name, value: 1 }] : [],
         assertions: [{ type: 'no_burnout' }, { type: 'no_water_flood' }],
       },
+    ];
+  } else if (LAB_TRIAL_TICKS[cname]) {
+    const ticks = LAB_TRIAL_TICKS[cname];
+    const calm = [{ type: 'no_burnout' }, { type: 'no_water_flood' }];
+    trials = [
+      { name: `${cname}_idle`, total_ticks: ticks, actions: [], assertions: [...calm] },
+      ...inputs.map((p) => ({
+        name: `${cname}_${p.name.toLowerCase()}`,
+        total_ticks: ticks,
+        actions: [{ gt: 2, type: 'set_input', port: p.name, value: 1 }],
+        assertions: [...calm],
+      })),
     ];
   } else if (inputs.length >= 2 && outputs.length >= 1) {
     const in0 = inputs[0].name;
@@ -10760,6 +11199,8 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'equid_camel_tadpole_trader_lab', 'open_water_fishing_conduit_bell_rig', 'anvil_grindstone_composter_cauldron_workshop',
+    'jukebox_allay_parrot_duplicator', 'axolotl_guardian_trident_arena', 'swamp_husk_snowgolem_biome_lab',
     'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
@@ -10779,6 +11220,8 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'equid_camel_tadpole_trader_lab', 'open_water_fishing_conduit_bell_rig', 'anvil_grindstone_composter_cauldron_workshop',
+    'jukebox_allay_parrot_duplicator', 'axolotl_guardian_trident_arena', 'swamp_husk_snowgolem_biome_lab',
     'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
@@ -10798,6 +11241,8 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'equid_camel_tadpole_trader_lab', 'open_water_fishing_conduit_bell_rig', 'anvil_grindstone_composter_cauldron_workshop',
+    'jukebox_allay_parrot_duplicator', 'axolotl_guardian_trident_arena', 'swamp_husk_snowgolem_biome_lab',
     'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
@@ -10812,6 +11257,7 @@ const GALLERY_CATS = {
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'anvil_grindstone_composter_cauldron_workshop', 'jukebox_allay_parrot_duplicator',
     'bedrock_cauldron_bookshelf_pufferfish_lab',
     'villager_rail_iceboat_cauldron_lab', 'allay_nonstackable_sorter',
     'auto_brewing_station', 'multi_item_sorter_mis_1wide',
@@ -10916,10 +11362,10 @@ function classifyTemplateTags(t) {
   if (/sculk|warden|catalyst|calibrat/.test(text)) tags.add('sculk');
   if (/copper|bulb|lightning|patina|shelf|golem|trial|vault/.test(text)) tags.add('copper');
   if (/nether|piglin|ghast|blaze|strider|hoglin|wither|anchor|basalt|lava|barter|portal/.test(text)) tags.add('nether');
-  if (/farm|arena|ranch|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic|goat|ocelot|puffer|evoker|ravager|vex|lingering/.test(text)) tags.add('mob_farm');
-  if (/villager|trading|raid|bell|cure|gossip|village/.test(text)) tags.add('villager');
+  if (/farm|arena|ranch|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic|goat|ocelot|puffer|evoker|ravager|vex|lingering|allay|parrot|rabbit|axolotl|husk|snow_?golem|horse|donkey|equid|camel|vindicator|tadpole|trader|trident|fishing/.test(text)) tags.add('mob_farm');
+  if (/villager|trading|raid|bell|cure|gossip|village|trader/.test(text)) tags.add('villager');
   if (/minecart|rail|cart|boat|station|smelter|unloader|rollercoaster|highway|ice/.test(text)) tags.add('minecart');
-  if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|bookshelf|enchant|signal/.test(text)) tags.add('analog');
+  if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|bookshelf|enchant|signal|anvil|grindstone|composter/.test(text)) tags.add('analog');
   if (/zero_tick|0-tick|0-gt|instant|wallstone|leafstone/.test(text)) tags.add('zero_tick');
   const meta = state._tplMetaCache.get(name);
   if (meta && meta.ent > 0 && /mob|farm|arena|lab|park/.test(text)) tags.add('mob_farm');
@@ -11314,7 +11760,7 @@ function wireTopbar() {
   }
 
   // Wire all modals cleanly
-  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal', 'projectsModal', 'cmdPaletteModal']) {
+  for (const id of ['templateGalleryModal', 'benchModal', 'quickDropModal', 'shortcutsModal', 'finderModal', 'projectsModal', 'cmdPaletteModal', 'blockSwapModal']) {
     wireModalBackdropClose($(id));
   }
   wireCommandPaletteUi();
@@ -11664,8 +12110,8 @@ function wireViewport() {
       } else if (t === 'trapdoor' || t.endsWith('_trapdoor') || t === 'iron_door' || t === 'oak_door' || t.endsWith('_door') || t === 'oak_fence_gate' || t.endsWith('_fence_gate')) {
         toggleOpenableBlock(blk);
       } else if (t === 'daylight_detector') {
-        const nextInv = !blk.inverted;
-        applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: { ...structuredClone(blk), inverted: nextInv } }], 'Toggle daylight detector');
+        const nextInv = !isDaylightInverted(blk);
+        applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: { ...structuredClone(blk), ...daylightPatch(blk, nextInv) } }], 'Toggle daylight detector');
         toast(`Daylight Detector: ${nextInv ? 'Night' : 'Day'}`);
       } else {
         const nextLit = !(blk.lit === true || blk.props?.lit === 'true');
@@ -11920,11 +12366,12 @@ function wireInspector() {
       autoFillSelectedContainerForSS(Number($('invAutoFillSs')?.value ?? 8));
     });
   }
-  const WOOL_COLORS = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black'];
+  const WOOL_COLORS = DYE_ORDER;
   const AGEABLE_MOBS = new Set([
     'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
     'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
     'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo', 'rabbit',
+    'horse', 'donkey', 'camel', 'goat', 'ocelot',
   ]);
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
@@ -11933,8 +12380,9 @@ function wireInspector() {
     frog: { label: 'Frog Variant', opts: ['temperate', 'warm', 'cold'] },
     fox: { label: 'Fox Variant', opts: ['red', 'snow'] },
     axolotl: { label: 'Axolotl Variant', opts: ['lucy', 'wild', 'gold', 'cyan', 'blue'] },
-    parrot: { label: 'Parrot Variant', opts: ['red_blue', 'blue', 'green', 'yellow_blue', 'grey'] },
-    rabbit: { label: 'Rabbit Coat', opts: ['brown', 'white', 'black', 'black_splotched', 'gold', 'salt', 'evil'] },
+    parrot: { label: 'Parrot Variant', opts: ['red_blue', 'blue', 'green', 'yellow_blue', 'gray'] },
+    rabbit: { label: 'Rabbit Coat', opts: ['brown', 'white', 'black', 'white_splotched', 'gold', 'salt', 'evil'] },
+    horse: { label: 'Horse Coat', opts: HORSE_COATS },
     cat: { label: 'Cat Variant', opts: ['tabby', 'black', 'red', 'siamese', 'british_shorthair', 'calico', 'persian', 'ragdoll', 'white', 'jellie', 'all_black'] },
   };
   const syncSpawnMetaUi = () => {
@@ -11967,6 +12415,7 @@ function wireInspector() {
         }
       }
     }
+    if ($('metaMarkingsWrap')) $('metaMarkingsWrap').hidden = et !== 'horse';
     if ($('metaPotionWrap')) $('metaPotionWrap').hidden = !hasPotion;
     if ($('metaChargedWrap')) $('metaChargedWrap').hidden = !hasCharged;
     if ($('metaBabyWrap')) $('metaBabyWrap').hidden = !hasBaby;
@@ -12030,17 +12479,25 @@ function wireInspector() {
       if (COLOR_MOBS[et] && $('spawnMetaColor')) {
         const cv = $('spawnMetaColor').value;
         if (cv && cv !== 'none' && cv !== 'default') {
-          if (et === 'sheep' || et === 'shulker') entObj.color = cv;
+          if (et === 'sheep' || et === 'shulker') {
+            entObj.color = cv;
+            if (et === 'sheep') entObj.sheep_color = DYE_ORDER.indexOf(cv);
+          } else if (et === 'horse') {
+            entObj.horse_variant = HORSE_COATS.indexOf(cv) | (HORSE_MARKINGS.indexOf($('spawnMetaMarkings')?.value || 'none') << 8);
+          } else if (et === 'frog') {
+            entObj.variant = cv;
+            entObj.frog_variant = FROG_VARIANTS.indexOf(cv);
+          }
           else if (et === 'axolotl') {
             const axIdx = ['lucy', 'wild', 'gold', 'cyan', 'blue'].indexOf(cv);
             entObj.variant = cv;
             if (axIdx >= 0) entObj.axolotl_variant = axIdx;
           } else if (et === 'parrot') {
-            const pIdx = ['red_blue', 'blue', 'green', 'yellow_blue', 'grey'].indexOf(cv);
+            const pIdx = ['red_blue', 'blue', 'green', 'yellow_blue', 'gray'].indexOf(cv);
             entObj.variant = cv;
             if (pIdx >= 0) entObj.parrot_variant = pIdx;
           } else if (et === 'rabbit') {
-            const rMap = { brown: 0, white: 1, black: 2, black_splotched: 3, gold: 4, salt: 5, evil: 99 };
+            const rMap = { brown: 0, white: 1, black: 2, white_splotched: 3, gold: 4, salt: 5, evil: 99 };
             entObj.variant = cv;
             if (cv in rMap) entObj.rabbit_variant = rMap[cv];
           } else {
@@ -12062,7 +12519,12 @@ function wireInspector() {
       if (AGEABLE_MOBS.has(et) && $('spawnMetaBaby')?.checked) {
         entObj.baby = true;
       }
-      applyTimelineAction({ type: 'spawn_entity', entity: entObj });
+      try {
+        applyTimelineAction({ type: 'spawn_entity', entity: entObj });
+      } catch (err) {
+        if (!/unknown entity type/i.test(String(err?.message))) throw err;
+        return toast(`Spawning a ${et.replace(/_/g, ' ')} needs a newer engine build.`, 3200);
+      }
       toast(`Spawned ${et.replace(/_/g, ' ')} at ${fmtPos(targetPos)}`);
       return;
     }
@@ -12198,6 +12660,8 @@ function wireInspector() {
       }
     });
   }
+
+  wireFishingAndWorkshopUi();
 
   const getLaunchBasis = () => {
     const blocks = getBlocksArray();
@@ -12721,7 +13185,7 @@ async function boot() {
         if (state.tool === 'place' && !state.manualFacing) updateBuildBanner();
       },
     });
-    window.addEventListener('pagehide', () => state.renderer?.dispose());
+    window.addEventListener('pagehide', onPageHide);
     window.__rsStudio = {
       state,
       getBlocksArray,
@@ -12916,6 +13380,16 @@ async function boot() {
       'minecart_station',
     ];
     const worldLogic26 = [
+      'equid_camel_tadpole_trader_lab',
+      'open_water_fishing_conduit_bell_rig',
+      'anvil_grindstone_composter_cauldron_workshop',
+      'jukebox_allay_parrot_duplicator',
+      'axolotl_guardian_trident_arena',
+      'swamp_husk_snowgolem_biome_lab',
+      'lingering_creeper_evoker_arena',
+      'bedrock_cauldron_bookshelf_pufferfish_lab',
+      'witch_shulker_spider_combat_lab',
+      'milestone_100_aquatic_sniffer_tnt_park',
       'spawner_disc_silverfish_arena',
       'frost_dripstone_copper_jukebox_lab',
       'nether_piglin_armadillo_ghast_arena',
@@ -12945,6 +13419,8 @@ async function boot() {
       'portal_chunk_loader_rollercoaster',
     ];
     const farms = [
+      'bee_goat_ravager_village_ranch',
+      'nether_gold_blaze_strider_farm',
       'slime_chunk_farm_lcg',
       'enderman_xp_farm_endermite',
       'auto_wool_farm',
@@ -13636,7 +14112,7 @@ function callTimelineTriggerRpc(method, params = {}, okMsg = '') {
       if (state.selectedPos) updateInspector(state.selectedPos, true);
     }
     if (res && res.ok === false) {
-      toast(`${method}: no matching target or no effect at this tick.`);
+      toast(res.reason ? `Not possible: ${res.reason}` : `${method}: no matching target or no effect at this tick.`);
     } else if (okMsg) {
       toast(okMsg);
     }
@@ -13650,6 +14126,256 @@ function callTimelineTriggerRpc(method, params = {}, okMsg = '') {
     }
     return null;
   }
+}
+
+function ringBell(pos) {
+  const res = callTimelineTriggerRpc('timeline_ring_bell', { pos }, '');
+  if (!res || res.ok === false) return res;
+  const n = Array.isArray(res.glowing_raiders) ? res.glowing_raiders.length : Number(res.glowing_raiders || 0);
+  const when = res.reveal_in_gt ? ` in ${res.reveal_in_gt} GT` : '';
+  toast(n ? `Bell rung: ${plural(n, 'raider')} will glow${when}` : 'Bell rung: no raiders in range');
+  return res;
+}
+
+function setRaidActive(on) {
+  const res = callTimelineTriggerRpc('timeline_set_environment', { raid_active: on }, '');
+  if (!res) return;
+  const echoed = res.raid_active ?? res.state?.raid_active;
+  if (echoed === undefined) {
+    // Older engines accept the call and ignore the field.
+    state.raidActive = false;
+    if ($('envRaidActive')) $('envRaidActive').checked = false;
+    toast('Raid state needs a newer engine build.', 3200);
+    return;
+  }
+  state.raidActive = !!echoed;
+  // Edits that reopen the circuit start from its environment, so the raid has to be in there too.
+  if (state.circuit) state.circuit.environment = { ...(state.circuit.environment || {}), raid_active: state.raidActive };
+  if ($('envRaidActive')) $('envRaidActive').checked = state.raidActive;
+  toast(state.raidActive ? 'Raid active' : 'Raid over');
+}
+
+/** Cast at the selected block, else at open water in the build, else in front of the camera. */
+function castFishingRod() {
+  const isWater = (b) => b?.type === 'water';
+  const sel = state.selectedPos;
+  const pool = sel
+    ? (isWater(state.blockByPos.get(posStr(sel))) ? sel : null)
+    : getBlocksArray().find((b) => isWater(b) && !state.blockByPos.has(posStr([b.pos[0], b.pos[1] + 1, b.pos[2]])))?.pos;
+  const base = pool || sel || getBlocksArray()[0]?.pos || [1, 1, 1];
+  const look = state.renderer?.getHorizontalLookFacing() || 'east';
+  const dir = DIR_OFFSETS[look];
+  const lure = Number($('fishLure')?.value || 0);
+  const luck = Number($('fishLuck')?.value || 0);
+  const res = callTimelineTriggerRpc('timeline_cast_fishing_rod', {
+    pos: [base[0] + 0.5, base[1] + 1.5, base[2] + 0.5],
+    vel: pool ? [0, 0, 0] : [dir[0] * 0.45, 0.22, dir[2] * 0.45],
+    lure,
+    luck_of_the_sea: luck,
+  }, '');
+  if (!res || res.ok === false) return;
+  state.lastBobberId = res.entity_id;
+  const msg = `Line cast (bobber #${res.entity_id}, Lure ${res.lure ?? lure}, Luck of the Sea ${res.luck_of_the_sea ?? luck}). Play until BITE shows, then reel in.`;
+  $('fishResult').hidden = false;
+  $('fishResult').textContent = msg;
+  toast(`Cast toward (${fmtPos(base)})`);
+}
+
+function reelLatestBobber() {
+  const bobbers = (state.tlState?.entities || []).filter(isBobber);
+  const b = bobbers.find((x) => x.id === state.lastBobberId) || bobbers[bobbers.length - 1];
+  if (!b) return toast('No line in the water. Cast first.');
+  return reelBobberRpc(b.id);
+}
+
+// --- Anvil and grindstone card ---
+const ARMOR_BASE = { helmet: 11, chestplate: 16, leggings: 15, boots: 13 };
+const ARMOR_MULT = { leather: 5, chainmail: 15, iron: 15, golden: 7, diamond: 33, netherite: 37, turtle: 25 };
+const TOOL_DURABILITY = { wooden: 59, stone: 131, iron: 250, golden: 32, diamond: 1561, netherite: 2031 };
+const ITEM_DURABILITY = {
+  bow: 384, crossbow: 465, trident: 250, mace: 500, shield: 336, elytra: 432, shears: 238, fishing_rod: 64,
+  flint_and_steel: 64, brush: 64, carrot_on_a_stick: 25, warped_fungus_on_a_stick: 100, wolf_armor: 64,
+};
+
+function maxDurabilityOf(item) {
+  if (ITEM_DURABILITY[item]) return ITEM_DURABILITY[item];
+  const m = /^([a-z]+)_(sword|pickaxe|axe|shovel|hoe|helmet|chestplate|leggings|boots)$/.exec(item);
+  if (!m) return 0;
+  return ARMOR_BASE[m[2]] ? (ARMOR_MULT[m[1]] || 0) * ARMOR_BASE[m[2]] : (TOOL_DURABILITY[m[1]] || 0);
+}
+
+const ROMAN = ['', 'i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x'];
+const cleanItemId = (v) => String(v || '').trim().toLowerCase().replace(/^minecraft:/, '').replace(/\s+/g, '_');
+
+/** "sharpness 4, Fire Aspect II" to [{ id, level }]. */
+function parseEnchantText(text) {
+  return String(text || '').split(/[,;\n]/).map((s) => s.trim().toLowerCase().replace(/^minecraft:/, '')).filter(Boolean).map((s) => {
+    const m = /^([a-z_ ]+?)(?:[\s:]+(\d+|[ivx]+))?$/.exec(s);
+    const level = !m?.[2] ? 1 : (/^\d+$/.test(m[2]) ? Number(m[2]) : ROMAN.indexOf(m[2]));
+    if (!m || level < 1 || level > 255) throw new Error(`Cannot read the enchantment "${s}". Write it like "sharpness 4".`);
+    return { id: m[1].trim().replace(/\s+/g, '_'), level };
+  });
+}
+
+const formatEnchants = (list) => (list || []).map((x) => `${String(x.id).replace(/^minecraft:/, '').replace(/_/g, ' ')} ${x.level}`).join(', ');
+
+function readWorkshopItem(side) {
+  const val = (k) => $(`ws${side}${k}`).value.trim();
+  const item = cleanItemId(val('Item'));
+  if (!item) return null;
+  const out = { item, count: Math.max(1, Math.min(64, Number(val('Count')) || 1)) };
+  const max = maxDurabilityOf(item);
+  if (max) {
+    out.max_durability = max;
+    out.durability = val('Dur') === '' ? max : Math.max(0, Math.min(max, Number(val('Dur')) | 0));
+  }
+  const enchants = parseEnchantText(val('Ench'));
+  if (enchants.length) out.enchants = enchants;
+  const prior = Math.max(0, Number(val('Prior')) | 0);
+  if (prior) out.repair_cost = prior;
+  const name = $(`ws${side}Item`).dataset.itemName;
+  if (name) out.name = name;
+  return out;
+}
+
+function syncWorkshopItemUi(side) {
+  const max = maxDurabilityOf(cleanItemId($(`ws${side}Item`).value));
+  const dur = $(`ws${side}Dur`);
+  dur.disabled = !max;
+  dur.placeholder = max ? String(max) : '-';
+  if (!max) dur.value = '';
+  else if (Number(dur.value) > max) dur.value = String(max);
+}
+
+function setWorkshopMode(mode) {
+  state.workshop.mode = mode;
+  setPressed($('wsModeGroup').querySelectorAll('button'), (b) => b.dataset.wsMode === mode);
+  for (const el of $('workshopCard').querySelectorAll('[data-anvil-only]')) el.hidden = mode !== 'anvil';
+  $('btnWsRun').textContent = mode === 'anvil' ? 'Use Anvil' : 'Use Grindstone';
+  showWorkshopResult(null);
+}
+
+function findWorkshopBlock(mode) {
+  const ids = mode === 'anvil' ? ['anvil', 'chipped_anvil', 'damaged_anvil'] : ['grindstone'];
+  const ok = (b) => !!b && ids.includes(getEffectiveBlockId(b));
+  const sel = state.selectedPos && state.blockByPos.get(posStr(state.selectedPos));
+  return ok(sel) ? sel : getBlocksArray().find(ok) || null;
+}
+
+function showWorkshopResult(res) {
+  const box = $('wsResult');
+  const mode = state.workshop.mode;
+  state.workshop.result = res?.result_item ? res : null;
+  $('btnWsKeep').hidden = !state.workshop.result;
+  box.hidden = !res;
+  $('wsBadge').textContent = '--';
+  if (!res) return;
+  const name = (v) => String(v?.item || v || '').replace(/^minecraft:/, '').replace(/_/g, ' ');
+  const rows = [];
+  const add = (k, v) => { if (v !== undefined && v !== null && v !== '' && v !== false) rows.push(kvRow(k, String(v))); };
+  let head;
+  if (mode === 'anvil') {
+    head = res.too_expensive ? 'Too Expensive!' : (res.result_item ? `${res.xp_level_cost} levels` : 'No result');
+    add('result', res.result_item && name(res.result_item));
+    add('name', res.result_name);
+    add('durability', res.result_durability);
+    add('enchants', formatEnchants(res.result_enchants));
+    if (res.too_expensive) add('cost', `${res.xp_level_cost} levels, survival limit is 39`);
+    add('next prior work', res.new_repair_cost);
+    add('materials used', res.materials_used || '');
+    if (!res.too_expensive && res.result_item) add('anvil', res.anvil_chipped ? `now ${name(res.anvil_block_after) || 'destroyed'}` : 'undamaged');
+  } else {
+    head = res.result_item ? `${res.xp_dropped || 0} XP` : 'No result';
+    add('result', res.result_item && name(res.result_item));
+    add('durability', res.result_durability);
+    add('removed', enchantNames(res.stripped_enchants));
+    add('curses kept', enchantNames(res.preserved_curses));
+    add('next prior work', res.new_repair_cost);
+  }
+  $('wsBadge').textContent = head;
+  box.dataset.tone = mode === 'anvil' && res.too_expensive ? 'fail' : '';
+  box.replaceChildren(h('b', {}, head), h('dl', { class: 'kv' }, rows));
+}
+
+const enchantNames = (list) => (Array.isArray(list)
+  ? list.map((x) => (typeof x === 'string' ? x.replace(/^minecraft:/, '').replace(/_/g, ' ') : formatEnchants([x]))).join(', ')
+  : (list ? String(list) : ''));
+
+function runWorkshop() {
+  const { mode } = state.workshop;
+  let left;
+  let right;
+  try {
+    left = readWorkshopItem('Left');
+    right = readWorkshopItem('Right');
+  } catch (err) {
+    return toast(err.message, 3600);
+  }
+  if (!left) return toast('Put an item in the left slot first.');
+  const blk = findWorkshopBlock(mode);
+  if (!blk) return toast(`Place ${mode === 'anvil' ? 'an anvil' : 'a grindstone'} in the build first.`);
+  const params = { pos: [...blk.pos], left };
+  if (right) params.right = right;
+  if (mode === 'anvil') {
+    const rename = $('wsRename').value.trim();
+    if (rename) params.rename = rename;
+    if (!right && !rename) return toast('Add a right item or a new name.');
+    params.creative = $('wsCreative').checked;
+  }
+  const res = callTimelineTriggerRpc(mode === 'anvil' ? 'timeline_use_anvil' : 'timeline_use_grindstone', params, '');
+  if (!res) return;
+  showWorkshopResult(res);
+  if (res.too_expensive) toast(`Too Expensive: ${res.xp_level_cost} levels`);
+  else if (!res.result_item) toast('These items do not combine.');
+}
+
+/** Moves the result into the left slot, so the next step starts from it with its prior work cost. */
+function keepWorkshopResult() {
+  const res = state.workshop.result;
+  if (!res) return;
+  const item = cleanItemId(res.result_item?.item || res.result_item);
+  const enchants = state.workshop.mode === 'anvil'
+    ? res.result_enchants
+    : (res.preserved_curses || []).map((c) => (typeof c === 'string' ? { id: c, level: 1 } : c));
+  $('wsLeftItem').value = item;
+  $('wsLeftItem').dataset.itemName = res.result_name || '';
+  $('wsLeftCount').value = '1';
+  $('wsLeftDur').value = res.result_durability ?? '';
+  $('wsLeftEnch').value = formatEnchants(enchants);
+  $('wsLeftPrior').value = String(res.new_repair_cost || 0);
+  for (const k of ['Item', 'Dur', 'Ench']) $(`wsRight${k}`).value = '';
+  $('wsRightCount').value = '1';
+  $('wsRightPrior').value = '0';
+  $('wsRename').value = '';
+  syncWorkshopItemUi('Left');
+  syncWorkshopItemUi('Right');
+  showWorkshopResult(null);
+}
+
+function openWorkshop(mode) {
+  setPanelVisible(true);
+  selectTab($('tabbtn-inspector'));
+  $('workshopCard').open = true;
+  if (mode !== state.workshop.mode) setWorkshopMode(mode);
+  $('workshopCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function wireFishingAndWorkshopUi() {
+  if ($('btnCastRod')) $('btnCastRod').onclick = guard(castFishingRod);
+  if ($('btnReelRod')) $('btnReelRod').onclick = guard(reelLatestBobber);
+  if ($('envRaidActive')) $('envRaidActive').onchange = guard((e) => setRaidActive(e.target.checked));
+  if (!$('workshopCard')) return;
+  for (const b of $('wsModeGroup').querySelectorAll('button')) b.onclick = () => setWorkshopMode(b.dataset.wsMode);
+  for (const side of ['Left', 'Right']) {
+    $(`ws${side}Item`).oninput = () => {
+      $(`ws${side}Item`).dataset.itemName = '';
+      syncWorkshopItemUi(side);
+    };
+    syncWorkshopItemUi(side);
+  }
+  $('btnWsRun').onclick = guard(runWorkshop);
+  $('btnWsKeep').onclick = keepWorkshopResult;
+  setWorkshopMode('anvil');
 }
 
 // --- Wave 19 Live Engine RPC Helpers ---
@@ -14282,7 +15008,7 @@ function wireSimProfilerUi() {
       resetSimProfiler(false);
     };
   }
-  setInterval(() => {
+  const profTimer = setInterval(() => {
     if (card.open && isInspectorVisible()) {
       if (state.playing && state.timelineId !== null && state.engine && state.tlState) {
         const gt = state.tlState.gt | 0;
@@ -14296,6 +15022,7 @@ function wireSimProfilerUi() {
       refreshSimProfilerUi(true);
     }
   }, 600);
+  pageCleanups.push(() => clearInterval(profTimer));
 }
 
 // --- Interactive Comparator & Signal-Strength CAD Calculator ---
@@ -15233,6 +15960,11 @@ function buildCommandPaletteCatalog() {
   add('sim:pinTickDiff', 'Diff', 'Live Tick-Delta Ghost Diff: Pin Current GT', 'Highlight blocks changed since pinned GT in 3D', '', () => pinTickDiff());
   add('sim:clearTickDiff', 'Diff', 'Live Tick-Delta Ghost Diff: Clear Pin', 'Remove live GT tick-delta ghost overlay', '', () => clearTickDiff());
   add('inspect:traceNet', 'Inspect', 'Trace Signal Net (3D Redstone BFS)', 'Highlight wire SS 15-0, dead wire >15 & downstream sinks', '', () => traceRedstoneNet(state.selectedPos));
+  add('world:raid', 'World', 'Toggle Raid Active', 'Start or end a raid in the live timeline', '', () => setRaidActive(!state.raidActive));
+  add('fish:cast', 'World', 'Cast Fishing Rod', 'Uses Lure and Luck of the Sea from the Spawn card', '', () => castFishingRod());
+  add('fish:reel', 'World', 'Reel In Fishing Rod', 'Land the catch while the bobber bites', '', () => reelLatestBobber());
+  add('ws:anvil', 'Inspect', 'Open Anvil', 'Combine, repair and rename items', '', () => openWorkshop('anvil'));
+  add('ws:grindstone', 'Inspect', 'Open Grindstone', 'Strip enchantments for XP', '', () => openWorkshop('grindstone'));
   add('world:snapChunk', 'World', 'Chunk Alignment: Snap Build to Chunk (0,0)', 'Minimize chunk-boundary crossings', '', () => snapToChunkOrigin());
 
   // Tools

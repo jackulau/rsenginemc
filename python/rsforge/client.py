@@ -230,6 +230,28 @@ def _client_sample_block_signal(blk: Optional[Dict[str, Any]]) -> int:
     return 0
 
 
+def _workshop_item(raw: Union[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize an anvil / grindstone input to `{item, count?, durability?, max_durability?, enchants?, ...}`.
+
+    Enchants may also be given as an `{id: level}` mapping.
+    """
+    if isinstance(raw, str):
+        return {"item": raw}
+    if not isinstance(raw, dict) or not raw.get("item"):
+        raise ValueError(f"Expected an item id or a dict with an 'item' key, got {raw!r}")
+    out: Dict[str, Any] = {"item": str(raw["item"])}
+    for key in ("count", "durability", "max_durability", "repair_cost"):
+        if raw.get(key) is not None:
+            out[key] = int(raw[key])
+    if raw.get("name") is not None:
+        out["name"] = str(raw["name"])
+    enchants = raw.get("enchants")
+    if enchants:
+        pairs = enchants.items() if isinstance(enchants, dict) else ((e["id"], e.get("level", 1)) for e in enchants)
+        out["enchants"] = [{"id": str(eid), "level": int(lvl)} for eid, lvl in pairs]
+    return out
+
+
 class TimelineSession:
     """Context manager wrapping an open engine timeline handle (`timeline_open` / `timeline_close`)."""
 
@@ -658,6 +680,7 @@ class TimelineSession:
         pillager_outpost: Optional[bool] = None,
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
+        raid_active: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._engine.timeline_set_environment(
             self._tid(),
@@ -670,7 +693,63 @@ class TimelineSession:
             pillager_outpost=pillager_outpost,
             player_pos=player_pos,
             player_mending_damage=player_mending_damage,
+            raid_active=raid_active,
         )
+
+    # --- Wave 21 TimelineSession RPC helpers ---
+
+    def mount_action(
+        self,
+        entity_id: int,
+        action: str,
+        power: Optional[float] = None,
+        armor: Optional[str] = None,
+        yaw_deg: Optional[float] = None,
+        passenger_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_mount_action(
+            self._tid(),
+            entity_id=entity_id,
+            action=action,
+            power=power,
+            armor=armor,
+            yaw_deg=yaw_deg,
+            passenger_id=passenger_id,
+        )
+
+    def cast_fishing_rod(
+        self,
+        pos: Sequence[float],
+        vel: Optional[Sequence[float]] = None,
+        lure: Optional[int] = None,
+        luck_of_the_sea: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_cast_fishing_rod(
+            self._tid(), pos=pos, vel=vel, lure=lure, luck_of_the_sea=luck_of_the_sea
+        )
+
+    def use_anvil(
+        self,
+        pos: Sequence[int],
+        left: Union[str, Dict[str, Any]],
+        right: Optional[Union[str, Dict[str, Any]]] = None,
+        rename: Optional[str] = None,
+        creative: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_use_anvil(
+            self._tid(), pos=pos, left=left, right=right, rename=rename, creative=creative
+        )
+
+    def use_grindstone(
+        self,
+        pos: Sequence[int],
+        left: Union[str, Dict[str, Any]],
+        right: Optional[Union[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_use_grindstone(self._tid(), pos=pos, left=left, right=right)
+
+    def name_mob(self, entity_id: int, name: str) -> Dict[str, Any]:
+        return self._engine.timeline_name_mob(self._tid(), entity_id=entity_id, name=name)
 
     def run_until(
         self,
@@ -1809,7 +1888,11 @@ class RedstoneEngine:
         timeline_id: int,
         pos: Sequence[int],
     ) -> Dict[str, Any]:
-        """Ring a Bell block at `pos` on an open timeline (emits vibration, highlights raiders, updates villagers)."""
+        """Ring a Bell block at `pos` on an open timeline (emits a vibration, alerts villagers).
+
+        `glowing_raiders` counts the raiders within 48 blocks that will glow, if at least one is within 32;
+        they start glowing after `reveal_in_gt` (45 GT, or None when no raider is near).
+        """
         return self.call(
             "timeline_ring_bell",
             {
@@ -1823,7 +1906,11 @@ class RedstoneEngine:
         timeline_id: int,
         entity_id: int,
     ) -> Dict[str, Any]:
-        """Reel in a Fishing Bobber entity on an open timeline (yields catch/loot or pulls hooked entity)."""
+        """Reel in a Fishing Bobber on an open timeline (yields a catch or pulls the hooked entity).
+
+        Returns `biting`, `in_open_water`, `caught_category` (`fish`, `junk`, `treasure` or None), `caught_item`,
+        `xp_awarded` and `durability_cost` (1 catch, 3 item, 5 entity, 2 stuck in ground, 0 nothing).
+        """
         return self.call(
             "timeline_reel_fishing_bobber",
             {
@@ -2296,7 +2383,11 @@ class RedstoneEngine:
         entity_id: int,
         item: str,
     ) -> Dict[str, Any]:
-        """Feed `item` to a mob on an open timeline (Allay amethyst shard duplication, Parrot seeds tame / cookie fatal poison)."""
+        """Feed `item` to a mob on an open timeline (breeding, taming, healing, growth).
+
+        Covers Allay amethyst shard duplication, Parrot seeds / cookie, horse, donkey and camel foods, and
+        slimeballs for tadpoles.
+        """
         return self.call(
             "timeline_feed_mob",
             {
@@ -2315,7 +2406,7 @@ class RedstoneEngine:
         mob_type: Optional[str] = None,
         variant: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
-        """Scoop an aquatic mob (Axolotl, Pufferfish, etc.) into a bucket or release it at `pos` on an open timeline."""
+        """Scoop an aquatic mob (Axolotl, Pufferfish, Tadpole, etc.) into a bucket or release it at `pos` on an open timeline."""
         params: Dict[str, Any] = {
             "timeline_id": int(timeline_id),
             "action": str(action),
@@ -2404,8 +2495,12 @@ class RedstoneEngine:
         pillager_outpost: Optional[bool] = None,
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
+        raid_active: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Mutate live WorldEnvironment (biome, moon_phase 0..7, weather, time_of_day, difficulty, witch_hut, pillager_outpost, player_pos, player_mending_damage) on an open timeline."""
+        """Mutate live WorldEnvironment (biome, moon_phase 0..7, weather, time_of_day, difficulty, witch_hut, pillager_outpost, player_pos, player_mending_damage, raid_active) on an open timeline.
+
+        Setting `biome` also sets or clears snow; vindicators only break doors while `raid_active`.
+        """
         params: Dict[str, Any] = {"timeline_id": int(timeline_id)}
         if biome is not None:
             params["biome"] = str(biome)
@@ -2425,7 +2520,124 @@ class RedstoneEngine:
             params["player_pos"] = [float(player_pos[0]), float(player_pos[1]), float(player_pos[2])]
         if player_mending_damage is not None:
             params["player_mending_damage"] = int(player_mending_damage)
+        if raid_active is not None:
+            params["raid_active"] = bool(raid_active)
         return self.call("timeline_set_environment", params)
+
+    # --- Wave 21 Timeline RPCs ---
+
+    def timeline_mount_action(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str,
+        power: Optional[float] = None,
+        armor: Optional[str] = None,
+        yaw_deg: Optional[float] = None,
+        passenger_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Act on a horse, donkey or camel on an open timeline.
+
+        `action` is `tame`, `saddle`, `equip_chest`, `equip_armor` (with `armor`), `jump` / `dash` (with
+        `power` 0..1, default 1, and `yaw_deg`, 0 = south/+Z and -90 = east/+X), `toggle_sit`, or `mount` /
+        `dismount` (with `passenger_id`). Returns `jumped_vy`, `dash_cooldown`, `tamed`, `saddled`, `has_chest`,
+        `chest_slots`, `camel_sitting`, `horse_armor`, `passenger`, `passenger2` and `state`.
+        """
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+            "action": str(action),
+        }
+        if power is not None:
+            params["power"] = float(power)
+        if armor is not None:
+            params["armor"] = str(armor)
+        if yaw_deg is not None:
+            params["yaw_deg"] = float(yaw_deg)
+        if passenger_id is not None:
+            params["passenger_id"] = int(passenger_id)
+        return self.call("timeline_mount_action", params)
+
+    def timeline_cast_fishing_rod(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Optional[Sequence[float]] = None,
+        lure: Optional[int] = None,
+        luck_of_the_sea: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Cast a fishing bobber from `pos` with optional Lure / Luck of the Sea `0..3`; returns its `entity_id`."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
+        }
+        if vel is not None:
+            params["vel"] = [float(vel[0]), float(vel[1]), float(vel[2])]
+        if lure is not None:
+            params["lure"] = int(lure)
+        if luck_of_the_sea is not None:
+            params["luck_of_the_sea"] = int(luck_of_the_sea)
+        return self.call("timeline_cast_fishing_rod", params)
+
+    def timeline_use_anvil(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        left: Union[str, Dict[str, Any]],
+        right: Optional[Union[str, Dict[str, Any]]] = None,
+        rename: Optional[str] = None,
+        creative: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Combine, repair, enchant or rename items in the anvil at `pos` on an open timeline.
+
+        `left` / `right` are item ids or `{item, count?, durability? (remaining), max_durability?,
+        enchants?: [{id, level}], repair_cost?, name?}`. Returns `xp_level_cost`, `too_expensive`, `result_*`,
+        `new_repair_cost`, `materials_used`, `anvil_chipped`, `anvil_block_after` and `state`.
+        """
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            "left": _workshop_item(left),
+        }
+        if right is not None:
+            params["right"] = _workshop_item(right)
+        if rename is not None:
+            params["rename"] = str(rename)
+        if creative is not None:
+            params["creative"] = bool(creative)
+        return self.call("timeline_use_anvil", params)
+
+    def timeline_use_grindstone(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        left: Union[str, Dict[str, Any]],
+        right: Optional[Union[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Disenchant or combine items (same shapes as `timeline_use_anvil`) in the grindstone at `pos`.
+
+        Returns `result_item`, `result_durability`, `preserved_curses`, `stripped_enchants`, `new_repair_cost`,
+        `xp_dropped` and `state`.
+        """
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            "left": _workshop_item(left),
+        }
+        if right is not None:
+            params["right"] = _workshop_item(right)
+        return self.call("timeline_use_grindstone", params)
+
+    def timeline_name_mob(self, timeline_id: int, entity_id: int, name: str) -> Dict[str, Any]:
+        """Use a name tag on a mob (it stops despawning).
+
+        `easter_egg` in the result is `johnny` (vindicator), `jeb_` (sheep), `toast` (rabbit), `dinnerbone`
+        (`Dinnerbone` or `Grumm`) or None.
+        """
+        return self.call(
+            "timeline_name_mob",
+            {"timeline_id": int(timeline_id), "entity_id": int(entity_id), "name": str(name)},
+        )
 
     def open_timeline(
         self,

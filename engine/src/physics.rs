@@ -7,7 +7,7 @@ use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
 use crate::world_logic::{
     compute_light_grid_with_water_opacity, crop_growth_speed, is_farmland_hydrated,
-    is_spawnable_surface, sky_darken_for_time, Dimension, Weather,
+    is_spawnable_surface, sky_darken_for_time, Dimension, Precipitation, Weather,
     WorldEnvironment,
 };
 
@@ -82,24 +82,6 @@ pub struct WaterFloodRecord {
     pub gt: u64,
     pub pos: Pos,
     pub destroyed_kind: String,
-}
-
-/// Compute vanilla Daylight Detector output (0..15) from Minecraft `world_time` (0..24000).
-pub fn daylight_signal(world_time: u64, inverted: bool) -> u8 {
-    let t = (world_time % 24000) as f64;
-    // Day runs ~0..12000 (peak at 6000 = noon), night ~12000..24000 (minimum at 18000 = midnight)
-    let angle = (t / 24000.0) * std::f64::consts::TAU;
-    let sun = angle.sin(); // 0 at 0, +1 at 6000, 0 at 12000, -1 at 18000
-    let normal = if sun <= 0.0 {
-        0u8
-    } else {
-        (sun * 15.0).round().clamp(0.0, 15.0) as u8
-    };
-    if inverted {
-        15u8.saturating_sub(normal)
-    } else {
-        normal
-    }
 }
 
 /// Exact 3D Amanatides–Woo Voxel DDA (`BlockGetter.traverseBlocks`) for Wool occlusion between `a` and `b`!
@@ -4358,7 +4340,9 @@ pub fn tick_entities_full_cached(
                                     *meta_flags |= EM_HAS_STATUS;
                                 }
                                 // Vanilla Channeling Trident: hitting a sky-exposed mob during Thunder summons lightning!
-                                if env.weather == Weather::Thunder {
+                                if env.weather == Weather::Thunder
+                                    && entity_meta.get(&entities[i].id).is_some_and(|m| m.trident_channeling)
+                                {
                                     let mbp = entities[j].block_pos();
                                     if can_see_sky(blocks, mbp) {
                                         if let Some(ex) = extra.as_deref_mut() {
@@ -4690,7 +4674,11 @@ pub fn tick_entities_full_cached(
                         ProjectileKind::Trident => {
                             let trid_id = entities[i].id;
                             let hit_rod = get_block(blocks, hit_bp).is_lightning_rod();
-                            if hit_rod && env.weather == Weather::Thunder && can_see_sky(blocks, hit_bp) {
+                            if hit_rod
+                                && env.weather == Weather::Thunder
+                                && entity_meta.get(&trid_id).is_some_and(|m| m.trident_channeling)
+                                && can_see_sky(blocks, hit_bp)
+                            {
                                 if let Some(ex) = extra.as_deref_mut() {
                                     ex.lightning_strikes.push(hit_bp);
                                 }
@@ -6153,8 +6141,12 @@ pub fn tick_entities_full_cached(
                     } else {
                         let can_walk_lava = mob_type == MobKind::Strider;
                         let pre_y = entities[i].pos[1];
+                        let before_move = (mob_type.is_mount() && was_on_ground).then(|| entities[i].clone());
                         let (bounced_class, honey_slide, hit_wall) =
                             move_entity_with_collisions_ex(&mut entities[i], blocks, fg_cur, has_leather_boots, can_walk_lava);
+                        if let (Some(start), true) = (before_move, hit_wall) {
+                            step_up(&start, &mut entities[i], mob_type.step_height(), blocks, fg_cur);
+                        }
                         // Vanilla `checkFallDamage`: only the distance really moved counts, and the move that lands does not.
                         if falling_free && !entities[i].on_ground && bounced_class == 0 {
                             fall_distance += (pre_y - entities[i].pos[1]).max(0.0) as f32;
@@ -6310,6 +6302,9 @@ pub fn tick_entities_full_cached(
                     let eff_fall = if mob_type == MobKind::Goat {
                         // Wave 19 Gap #6: Vanilla Goat reduces fall damage by 10 blocks!
                         (eff_fall - 10.0).max(0.0)
+                    } else if mob_type.is_mount() {
+                        // Horse family: safe fall distance 6 instead of 3.
+                        (eff_fall - 3.0).max(0.0)
                     } else {
                         eff_fall
                     };
@@ -6342,7 +6337,8 @@ pub fn tick_entities_full_cached(
                                 health -= dmg;
                             }
                         } else if eff_fall > 3.0 {
-                            let mut dmg = (eff_fall - 3.0).ceil();
+                            let scale = if mob_type.is_mount() { 0.5 } else { 1.0 };
+                            let mut dmg = ((eff_fall - 3.0) * scale).ceil();
                             if on_hay_or_honey {
                                 dmg = (dmg * 0.2).floor();
                             } else if on_bed {
@@ -6720,7 +6716,10 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                    } else if matches!(mob_type, MobKind::Squid | MobKind::GlowSquid | MobKind::Pufferfish) {
+                    } else if matches!(
+                        mob_type,
+                        MobKind::Squid | MobKind::GlowSquid | MobKind::Pufferfish | MobKind::Tadpole
+                    ) {
                         if in_water || head_in_water {
                             if (*meta_flags & EM_HAS_STATUS) != 0 {
                                 if let Some(m) = entity_meta.get_mut(&mob_id) {
@@ -7230,7 +7229,7 @@ pub fn tick_entities_full_cached(
                         for j in 0..orig_len {
                             if j == i || !entities[j].alive { continue; }
                             if let EntityKind::Mob { mob_type: tmk, health: thp, .. } = entities[j].kind {
-                                if thp > 0.0 && matches!(tmk, MobKind::Guardian | MobKind::ElderGuardian | MobKind::Drowned | MobKind::Squid | MobKind::GlowSquid | MobKind::Pufferfish) {
+                                if thp > 0.0 && matches!(tmk, MobKind::Guardian | MobKind::ElderGuardian | MobKind::Drowned | MobKind::Squid | MobKind::GlowSquid | MobKind::Pufferfish | MobKind::Tadpole) {
                                     let d2 = (entities[j].pos[0] - apos[0]).powi(2)
                                         + (entities[j].pos[1] - apos[1]).powi(2)
                                         + (entities[j].pos[2] - apos[2]).powi(2);
@@ -10981,6 +10980,22 @@ pub fn tick_entities_full_cached(
                                     });
                                 }
                             }
+                            if mob_type.is_mount() {
+                                let drops = entity_meta.get(&mob_id).map(EntityMeta::mount_drops).unwrap_or_default();
+                                for (name, count) in drops {
+                                    let did = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    newly_spawned.push(Entity {
+                                        id: did,
+                                        pos: drop_pos,
+                                        vel: [0.0, 0.06, 0.0],
+                                        kind: EntityKind::Item { name, count },
+                                        age: 0,
+                                        on_ground: false,
+                                        alive: true,
+                                    });
+                                }
+                            }
                             // Wave 18 Gap #9: Enderman killed while holding a block drops that block!
                             if mob_type == MobKind::Enderman {
                                 if let Some(held) = entity_meta
@@ -11690,13 +11705,19 @@ pub fn tick_entities_full_cached(
             let y_off = match v.kind {
                 EntityKind::Minecart { .. } => 0.35,
                 EntityKind::Boat { .. } => 0.25,
+                EntityKind::Mob { mob_type: MobKind::Horse, .. } => 1.44375,
+                EntityKind::Mob { mob_type: MobKind::Donkey, .. } => 1.1125,
+                EntityKind::Mob { mob_type: MobKind::Camel, .. } => (v.height_with_meta(Some(m)) - 0.375).max(0.5),
                 _ => 0.5,
             };
+            // Camels seat the driver ahead of the hump and the second rider behind it.
+            let camel = matches!(v.kind, EntityKind::Mob { mob_type: MobKind::Camel, .. });
+            let (front, back) = if camel { (0.5, -0.7) } else { (0.0, -0.2) };
             if let Some(pid) = m.passenger {
-                vehicle_syncs.push((pid, [v.pos[0], v.pos[1] + y_off, v.pos[2]], v.vel));
+                vehicle_syncs.push((pid, [v.pos[0], v.pos[1] + y_off, v.pos[2] + front], v.vel));
             }
             if let Some(pid2) = m.passenger2 {
-                vehicle_syncs.push((pid2, [v.pos[0], v.pos[1] + y_off, v.pos[2] - 0.2], v.vel));
+                vehicle_syncs.push((pid2, [v.pos[0], v.pos[1] + y_off, v.pos[2] + back], v.vel));
             }
         }
         for (pid, ppos, pvel) in vehicle_syncs {
@@ -12053,6 +12074,34 @@ fn fast_collision_aabb(
     };
     blk.collision_aabb_in(blocks, bp)
         .map(|(a, b)| (a, b, bounce_class))
+}
+
+/// Retry a walk that ran into a wall from `step` higher up, then settle back down. Kept if it gets further.
+fn step_up(
+    start: &Entity,
+    moved: &mut Entity,
+    step: f64,
+    blocks: &BTreeMap<Pos, Block>,
+    fast_grid: Option<&DenseGrid3D<FastCell>>,
+) {
+    let mut up = start.clone();
+    up.vel = [0.0, step, 0.0];
+    move_entity_with_collisions(&mut up, blocks, fast_grid);
+    let raised = up.pos[1] - start.pos[1];
+    up.vel = [start.vel[0], 0.0, start.vel[2]];
+    move_entity_with_collisions(&mut up, blocks, fast_grid);
+    // The floor search looks half a block deep, so come down in small steps.
+    let mut left = raised;
+    while left > 1e-6 && !up.on_ground {
+        up.vel = [0.0, -left.min(0.25), 0.0];
+        move_entity_with_collisions(&mut up, blocks, fast_grid);
+        left -= 0.25;
+    }
+    let gain = |e: &Entity| (e.pos[0] - start.pos[0]).powi(2) + (e.pos[2] - start.pos[2]).powi(2);
+    if up.on_ground && gain(&up) > gain(moved) + 1e-9 {
+        up.vel = [start.vel[0], 0.0, start.vel[2]];
+        *moved = up;
+    }
 }
 
 #[inline]
@@ -13553,9 +13602,10 @@ fn apply_random_tick_to_block(
             kind: ContainerKind::Cauldron,
             signal,
             ..
-        } if env.dimension.has_sky_light() && env.weather != Weather::Clear && signal < 3 => {
+        } if env.precipitation() != Precipitation::None && signal < 3 => {
+            let snow = env.precipitation() == Precipitation::Snow;
             if can_see_sky(blocks, pos) {
-                if env.snowy && signal == 0 {
+                if snow && signal == 0 {
                     if rts >= 4096 || (splitmix64(rng_state) % 10) == 0 {
                         note_dirty_opt(dirty_orig, blocks, pos);
                         let mut np = BTreeMap::new();
@@ -13563,7 +13613,7 @@ fn apply_random_tick_to_block(
                         blocks.insert(pos, Block::custom("powder_snow_cauldron", np));
                         changed.push(pos);
                     }
-                } else if !env.snowy && (rts >= 4096 || (splitmix64(rng_state) % 20) == 0) {
+                } else if !snow && (rts >= 4096 || (splitmix64(rng_state) % 20) == 0) {
                     note_dirty_opt(dirty_orig, blocks, pos);
                     blocks.insert(
                         pos,
@@ -13578,26 +13628,26 @@ fn apply_random_tick_to_block(
             }
         }
         Block::Custom { ref id, ref props, .. }
-            if env.dimension.has_sky_light()
-                && env.weather != Weather::Clear
+            if env.precipitation() != Precipitation::None
                 && matches!(id.as_str(), "cauldron" | "water_cauldron" | "powder_snow_cauldron") =>
         {
+            let snow = env.precipitation() == Precipitation::Snow;
             let matches_precip = if id == "cauldron" {
                 true
-            } else if env.snowy {
+            } else if snow {
                 id == "powder_snow_cauldron"
             } else {
                 id == "water_cauldron"
             };
             if matches_precip {
-                let want_id = if env.snowy { "powder_snow_cauldron" } else { "water_cauldron" };
+                let want_id = if snow { "powder_snow_cauldron" } else { "water_cauldron" };
                 let cur_lvl = if id == "cauldron" {
                     0u8
                 } else {
                     props.get("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1)
                 };
                 if cur_lvl < 3 && can_see_sky(blocks, pos) {
-                    let denom = if env.snowy { 10 } else { 20 };
+                    let denom = if snow { 10 } else { 20 };
                     if rts >= 4096 || (splitmix64(rng_state) % denom) == 0 {
                         note_dirty_opt(dirty_orig, blocks, pos);
                         let mut np = props.clone();

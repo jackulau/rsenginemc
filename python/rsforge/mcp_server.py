@@ -1561,6 +1561,22 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "rs.timeline.causal_backtrace(c, pos=(5, 1, 1), gt=20, actions=[{'gt': 0, 'type': 'set_input', 'port': 'A', 'value': 1}])",
     },
     {
+        "name": "timeline.causal_trace",
+        "namespace": "timeline",
+        "summary": "Trace the sub-tick causal chain behind a change at `pos` on an already open timeline.",
+        "signature": "rs.timeline.causal_trace(timeline_id: int, pos, gt=None, window_gt=24, max_depth=16) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "(x, y, z) target block.",
+            "gt": "Target game tick (default: current tick).",
+            "window_gt": "Lookback window in GT (default 24).",
+            "max_depth": "Maximum causal graph traversal depth (default 16).",
+        },
+        "returns": "CausalTrace dict with target_gt, target_pos, events, edges, root_causes.",
+        "tags": ["debug", "subtick", "backtrace", "causal", "why"],
+        "example": "rs.timeline.causal_trace(tid, pos=(5, 1, 1))",
+    },
+    {
         "name": "timeline.explain",
         "namespace": "timeline",
         "summary": "Auto-locate and explain in plain English (P0..P5 sub-tick phases) why block `pos` changed, including 3x3x3 neighborhood before/after.",
@@ -1838,13 +1854,13 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.ring_bell",
         "namespace": "timeline",
-        "summary": "Ring a Bell block at `pos` on an open timeline (highlights raiders, emits vibration, alerts villagers/iron golems).",
+        "summary": "Ring a Bell block at `pos` on an open timeline (emits vibration, alerts villagers; raiders within 48 blocks glow 45 GT later if one is within 32).",
         "signature": "rs.timeline.ring_bell(timeline_id: int, pos: Sequence[int]) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "pos": "Integer [x, y, z] coordinates of the Bell block.",
         },
-        "returns": "Dict with resonance/raid detection result and updated TimelineState.",
+        "returns": "Dict with ok, glowing_raiders (how many will glow), reveal_in_gt (45 or None), state.",
         "tags": ["bell", "raid", "villager", "vibration", "sculk", "timeline"],
         "example": "rs.timeline.ring_bell(tid, [3, 2, 1])",
     },
@@ -1857,7 +1873,7 @@ API_CATALOG: List[Dict[str, Any]] = [
             "timeline_id": "Open timeline id.",
             "entity_id": "Entity ID of the Fishing Bobber.",
         },
-        "returns": "Dict with catch/pull outcome and updated TimelineState.",
+        "returns": "Dict with biting, in_open_water, caught_category (fish|junk|treasure|None), caught_item, xp_awarded, durability_cost (1 catch, 3 item, 5 entity, 2 stuck in ground, 0 nothing), state.",
         "tags": ["fishing", "bobber", "afk_fish", "loot", "timeline"],
         "example": "rs.timeline.reel_fishing_bobber(tid, 1)",
     },
@@ -2260,7 +2276,7 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.feed_mob",
         "namespace": "timeline",
-        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison).",
+        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison, horse / donkey / camel foods, tadpole + `slime_ball` growth).",
         "signature": "rs.timeline.feed_mob(timeline_id: int, entity_id: int, item: str) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
@@ -2274,14 +2290,14 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.bucket_mob",
         "namespace": "timeline",
-        "summary": "Scoop an aquatic mob (Axolotl, Pufferfish, etc.) into a bucket or release it at `pos` preserving variant metadata.",
+        "summary": "Scoop an aquatic mob (Axolotl, Pufferfish, Tadpole, etc.) into a bucket or release it at `pos` preserving variant metadata.",
         "signature": "rs.timeline.bucket_mob(timeline_id: int, action='scoop', entity_id=None, pos=None, mob_type=None, variant=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "action": "'scoop' or 'release' (default 'scoop').",
             "entity_id": "Entity ID to scoop when action='scoop'.",
             "pos": "3D release position `[x, y, z]` when action='release'.",
-            "mob_type": "Mob kind to release (e.g. `'axolotl'`, `'pufferfish'`).",
+            "mob_type": "Mob kind to release (e.g. `'axolotl'`, `'pufferfish'`, `'tadpole'`).",
             "variant": "Optional variant index (0..4 for Axolotl) or name (`'lucy'`, `'blue'`, etc.).",
         },
         "returns": "Dict with ok, item?, entity_id?, variant?, state.",
@@ -2327,8 +2343,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.set_environment",
         "namespace": "timeline",
-        "summary": "Mutate live WorldEnvironment (`biome`, `moon_phase` 0..7, `weather`, `time_of_day`, `difficulty`, `witch_hut`, `pillager_outpost`, `player_pos`, `player_mending_damage`) on an open timeline.",
-        "signature": "rs.timeline.set_environment(timeline_id: int, biome=None, moon_phase=None, weather=None, time_of_day=None, difficulty=None, witch_hut=None, pillager_outpost=None, player_pos=None, player_mending_damage=None) -> dict",
+        "summary": "Mutate live WorldEnvironment (`biome`, `moon_phase` 0..7, `weather`, `time_of_day`, `difficulty`, `witch_hut`, `pillager_outpost`, `player_pos`, `player_mending_damage`, `raid_active`) on an open timeline.",
+        "signature": "rs.timeline.set_environment(timeline_id: int, biome=None, moon_phase=None, weather=None, time_of_day=None, difficulty=None, witch_hut=None, pillager_outpost=None, player_pos=None, player_mending_damage=None, raid_active=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "biome": "Optional biome (`plains`, `swamp`, `desert`, `snowy_plains`, `mushroom_fields`, `deep_dark`, `jungle`, `badlands`, `savanna`).",
@@ -2340,10 +2356,91 @@ API_CATALOG: List[Dict[str, Any]] = [
             "pillager_outpost": "Optional Pillager Outpost structure flag.",
             "player_pos": "Optional `[x, y, z]` player position.",
             "player_mending_damage": "Optional player Mending gear damage counter.",
+            "raid_active": "Optional raid flag (vindicators break doors only during a raid on Normal or Hard).",
         },
-        "returns": "Dict with ok, biome, moon_phase, weather, time_of_day, state.",
+        "returns": "Dict with ok, biome, moon_phase, weather, time_of_day, raid_active, state.",
         "tags": ["environment", "biome", "moon_phase", "witch_hut", "pillager_outpost", "weather", "timeline"],
         "example": "rs.timeline.set_environment(tid, biome='swamp', moon_phase=0, witch_hut=True)",
+    },
+    {
+        "name": "timeline.mount_action",
+        "namespace": "timeline",
+        "summary": "Tame, saddle, equip, ride, jump, dash or sit a horse, donkey or camel on an open timeline.",
+        "signature": "rs.timeline.mount_action(timeline_id: int, entity_id: int, action: str, power=None, armor=None, yaw_deg=None, passenger_id=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Entity ID of the horse, donkey or camel.",
+            "action": "'tame', 'saddle', 'equip_chest', 'equip_armor', 'jump', 'dash', 'toggle_sit', 'mount' or 'dismount'.",
+            "power": "Jump / dash charge `0..1` (default 1).",
+            "armor": "Horse armor for 'equip_armor' (e.g. `'diamond_horse_armor'`).",
+            "yaw_deg": "Dash / jump heading in Minecraft yaw (default 0 = south/+Z, -90 = east/+X).",
+            "passenger_id": "Entity ID of the rider for 'mount' / 'dismount'.",
+        },
+        "returns": "Dict with ok, mob_type, jumped_vy, dash_cooldown, tamed, saddled, has_chest, chest_slots, camel_sitting, horse_armor, passenger, passenger2, state.",
+        "tags": ["horse", "donkey", "camel", "mount", "ride", "tame", "saddle", "jump", "dash", "timeline"],
+        "example": "rs.timeline.mount_action(tid, camel_id, 'dash', power=1.0, yaw_deg=-90)",
+    },
+    {
+        "name": "timeline.cast_fishing_rod",
+        "namespace": "timeline",
+        "summary": "Cast a fishing bobber with optional Lure / Luck of the Sea; reel it in with `timeline.reel_fishing_bobber`.",
+        "signature": "rs.timeline.cast_fishing_rod(timeline_id: int, pos, vel=None, lure=None, luck_of_the_sea=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "3D start position `[x, y, z]` of the bobber.",
+            "vel": "Optional 3D velocity `[vx, vy, vz]`.",
+            "lure": "Optional Lure level `0..3` (shorter wait).",
+            "luck_of_the_sea": "Optional Luck of the Sea level `0..3` (more treasure, open water only).",
+        },
+        "returns": "Dict with ok, entity_id, lure, luck_of_the_sea, state.",
+        "tags": ["fishing", "bobber", "lure", "luck_of_the_sea", "open_water", "loot", "timeline"],
+        "example": "rs.timeline.cast_fishing_rod(tid, [3.5, 3.0, 3.5], lure=3, luck_of_the_sea=3)",
+    },
+    {
+        "name": "timeline.use_anvil",
+        "namespace": "timeline",
+        "summary": "Combine, repair, enchant or rename items in an anvil with vanilla level costs, prior-work penalty and a 12% chance to damage the anvil.",
+        "signature": "rs.timeline.use_anvil(timeline_id: int, pos, left, right=None, rename=None, creative=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Integer [x, y, z] coordinates of the anvil.",
+            "left": "Item id or `{item, count?, durability? (remaining), max_durability?, enchants?: [{id, level}], repair_cost?, name?}`.",
+            "right": "Optional second item (same shape): same item, repair material or enchanted book.",
+            "rename": "Optional new name.",
+            "creative": "Optional True to ignore the 40-level limit and anvil wear.",
+        },
+        "returns": "Dict with ok, too_expensive, xp_level_cost, result_item, result_name, result_durability, result_enchants, new_repair_cost, materials_used, anvil_chipped, anvil_block_after, state.",
+        "tags": ["anvil", "repair", "enchant", "rename", "xp", "workshop", "timeline"],
+        "example": "rs.timeline.use_anvil(tid, [1, 1, 1], 'diamond_sword', {'item': 'enchanted_book', 'enchants': [{'id': 'sharpness', 'level': 5}]})",
+    },
+    {
+        "name": "timeline.use_grindstone",
+        "namespace": "timeline",
+        "summary": "Strip enchantments (keeping curses) or combine two items in a grindstone, returning XP.",
+        "signature": "rs.timeline.use_grindstone(timeline_id: int, pos, left, right=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Integer [x, y, z] coordinates of the grindstone.",
+            "left": "Item id or `{item, count?, durability? (remaining), max_durability?, enchants?: [{id, level}], repair_cost?, name?}`.",
+            "right": "Optional second item of the same kind (durabilities add up, plus 5%).",
+        },
+        "returns": "Dict with ok, result_item, result_durability, preserved_curses, stripped_enchants, new_repair_cost, xp_dropped, state.",
+        "tags": ["grindstone", "disenchant", "repair", "curse", "xp", "workshop", "timeline"],
+        "example": "rs.timeline.use_grindstone(tid, [2, 1, 1], {'item': 'iron_sword', 'enchants': [{'id': 'sharpness', 'level': 3}]})",
+    },
+    {
+        "name": "timeline.name_mob",
+        "namespace": "timeline",
+        "summary": "Use a name tag on a mob so it never despawns, including the `Johnny`, `jeb_`, `Toast` and `Dinnerbone` / `Grumm` names.",
+        "signature": "rs.timeline.name_mob(timeline_id: int, entity_id: int, name: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target mob entity ID.",
+            "name": "Name tag text (case-sensitive).",
+        },
+        "returns": "Dict with ok, entity_id, custom_name, easter_egg ('johnny'|'jeb_'|'toast'|'dinnerbone'|None), persistent, state.",
+        "tags": ["name_tag", "johnny", "jeb_", "toast", "dinnerbone", "persistent", "timeline"],
+        "example": "rs.timeline.name_mob(tid, vindicator_id, 'Johnny')",
     },
     {
         "name": "timeline.parse_vcd",
@@ -2770,7 +2867,7 @@ API_CATALOG: List[Dict[str, Any]] = [
             "blocks": ".floor, .block, .fill_box, .solid, .glass, .top_slab, .slab, .stairs, .wall, .fence, .door, .fence_gate, .scaffolding(x, y, z, height=1), .end_rod, .lightning_rod, .glowstone, .dust, .wire_line, .torch, .repeater, .comparator, .observer, .piston, .sticky_piston, .lamp, .copper_bulb, .trapdoor, .hopper, .dropper, .dispenser, .barrel, .chest, .furnace, .blast_furnace, .smoker, .shulker_box, .lectern, .composter, .cauldron, .crafter, .shelf(pos, items=None), .copper_chest(pos, items=None), .trial_spawner, .vault, .creaking_heart, .pale_hanging_moss, .eyeblossom, .nether_portal(x, y, z, width=4, height=5, axis='x', lit=True), .chorus_tree(x, y, z, height=4, flower_age=0), .anvil(x, y, z, facing='north', damage=0), .turtle_egg(x, y, z, eggs=4, hatch=0), .fire(x, y, z, soul=False, age=0), .enchanting_table(x, y, z), .schedule_block_tick, .schedule_fluid_tick",
             "transforms": ".patch_blocks(edits), .translate(dx, dy, dz), .rotate_y(degrees=90), .mirror(axis='x'), .merge(other, offset)",
             "ports": ".input_lever, .input_analog, .input_port, .output_lamp, .output_dust, .output_port",
-            "entities": ".item_frame, .ender_pearl, .wind_charge, .splash_potion, .lingering_potion, .firework_rocket, .wither_skull, .experience_bottle, .fishing_bobber, .wither, .ravager, .vex, .zombie_villager, .pillager, .vindicator, .evoker, .elder_guardian, .piglin_brute, .fox, .turtle, .axolotl, .strider, .wolf, .copper_golem, .allay, .spider, .blaze, .wither_skeleton, .slime_mob, .mob, .minecart, .armor_stand, .boat, .trident",
+            "entities": ".item_frame, .ender_pearl, .wind_charge, .splash_potion, .lingering_potion, .firework_rocket, .wither_skull, .experience_bottle, .fishing_bobber, .wither, .ravager, .vex, .zombie_villager, .pillager, .vindicator, .evoker, .elder_guardian, .piglin_brute, .fox, .turtle, .axolotl, .strider, .wolf, .horse(pos, color=None, armor=None), .donkey(pos, chest=False, items=None), .camel(pos, sitting=False), .tadpole(pos, age=0), .wandering_trader, .frog, .parrot, .husk, .rabbit, .copper_golem, .allay, .spider, .blaze, .wither_skeleton, .slime_mob, .mob, .minecart, .armor_stand, .boat, .trident",
             "environment": ".set_environment(time_of_day=6000, weather='clear', dimension='overworld', player_pos=None, slime_chunk=False, nether_fortress=False, ocean_monument=False, light_floor_y=None, random_tick_speed=3, minecart_max_speed=None, movable_block_entities=None, world_seed=None, snowy=None)",
             "serialize": ".to_dict() / .build() / Circuit.from_dict(d)",
         },
@@ -3121,6 +3218,11 @@ FORMATS_MECHANICS_DOC: Dict[str, Any] = {
         "is_immune_to_zombification / IsImmuneToZombification", "potion_effect / active_effects",
         "crackiness", "guardian_beam_ticks", "Creeper powered/Fuse/ExplosionRadius", "Sheep Color", "Slime/MagmaCube Size",
         "Frog variant", "Copper Golem weather_state/oxidation",
+        "allay_dancing / DuplicationCooldown", "parrot / axolotl / rabbit variants & timers", "shield_raised_ticks / shield_disabled_ticks",
+        "arrow_piercing / PierceLevel", "trident impaling / loyalty / channeling / owner position",
+        "Horse Variant / Tame / SaddleItem / body_armor_item / attributes", "Donkey ChestedHorse / Items (15 slots)", "Camel LastPoseTick (sitting)",
+        "Tadpole Age", "Wandering Trader DespawnDelay / invisibility", "Vindicator Johnny", "Fishing bobber lure / luck / timers",
+        "passenger / passenger2 riders (as nested Passengers)",
     ],
 }
 
@@ -3147,8 +3249,8 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
             "mechanics": "Dispensed or crossbow-fired rocket (`FireworksItem.components[\"minecraft:fireworks\"]`) with flight duration 1..3 and radial blast damage.",
         },
         "fishing_bobber": {
-            "dsl": "Circuit.fishing_bobber(pos)",
-            "mechanics": "Floats on water, triggers wooden pressure plates and tripwires in AFK fish farms; reeled in via `rs.timeline.reel_fishing_bobber(tid, entity_id)`.",
+            "dsl": "Circuit.fishing_bobber(pos, lure=0, luck_of_the_sea=0)",
+            "mechanics": "Floats on water, triggers wooden pressure plates and tripwires in AFK fish farms. Cast with `rs.timeline.cast_fishing_rod(tid, pos)`, reeled in via `rs.timeline.reel_fishing_bobber(tid, entity_id)`; treasure needs open water (5x4x5).",
         },
         "wither_skull": {
             "dsl": "Circuit.add_entity('wither_skull', pos, vel=(0,0,0), charged=False)",
@@ -3158,7 +3260,7 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
             "dsl": "Circuit.add_entity('experience_bottle', pos, vel=(0,0,0))",
             "mechanics": "Dispensed Bottle o' Enchanting shattering into `xp_orb` entities for Sculk Catalyst & Mending stations.",
         },
-        "trident": {"dsl": "Circuit.trident(pos, stuck=True)", "mechanics": "Piston-pushed trident killers damage mobs and drop player-kill loot + XP orbs."},
+        "trident": {"dsl": "Circuit.trident(pos, stuck=True, channeling=False)", "mechanics": "Piston-pushed trident killers damage mobs and drop player-kill loot + XP orbs."},
         "arrow": {"dsl": "Circuit.add_entity('arrow', pos, vel)", "mechanics": "Triggers wooden buttons/pressure plates and Target blocks."},
         "egg_and_snowball": {"dsl": "Circuit.add_entity('egg'|'snowball', pos, vel)", "mechanics": "Projectile knockback and dispenser farm triggers."},
     },
@@ -3214,7 +3316,7 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "bogged", "hp": 16, "height": 1.99, "notes": "1.21 Swamp/Trial Chamber skeleton variant; drops bone + poison arrows; shearable mushrooms."},
         {"mob": "creaking", "hp": 1, "height": 2.7, "notes": "1.21.4 Pale Garden mob linked to a Creaking Heart block; freezes when watched."},
     ],
-    "total_mob_count": 49,
+    "total_mob_count": 70,
     "wave14_mobs": [
         {"mob": "wither", "hp": 300, "height": 3.5, "notes": "Boss mob firing normal & blue charged `wither_skull` projectiles (used in bedrock wither cages & cobble/wood blast chambers); drops nether_star."},
         {"mob": "ravager", "hp": 100, "height": 2.2, "notes": "Raid beast with knockback roar & leaf-breaking charge; drops saddle."},
@@ -3226,7 +3328,7 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "cave_spider", "hp": 12, "height": 0.5, "notes": "Compact 0.7x0.5 venomous spider variant in mineshaft spawner farms."},
         {"mob": "husk", "hp": 20, "height": 1.95, "notes": "Desert zombie variant immune to sunlight; converts to Zombie when submerged."},
         {"mob": "phantom", "hp": 20, "height": 0.5, "notes": "Flying insomnia undead; drops phantom_membrane."},
-        {"mob": "ender_dragon", "hp": 200, "height": 8.0, "notes": "End boss mob linked to End Crystals."},
+        {"mob": "ender_dragon", "hp": 200, "height": 8.0, "notes": "End boss mob linked to End Crystals. Not simulated, so not part of `total_mob_count`."},
         {"mob": "piglin_brute", "hp": 50, "height": 1.95, "notes": "Bastion guardian immune to gold distractions."},
         {"mob": "elder_guardian", "hp": 80, "height": 1.9975, "notes": "Ocean Monument miniboss; drops wet_sponge + prismarine; supports guardian_beam_ticks."},
     ],
@@ -3236,6 +3338,27 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "axolotl", "hp": 14, "height": 0.42, "notes": "Aquatic predator attacking guardians, drowned, and fish; plays dead when damaged."},
         {"mob": "strider", "hp": 20, "height": 1.7, "notes": "Lava-walking Nether mob that shivers outside lava and takes damage from water/rain."},
         {"mob": "wolf", "hp": 8, "height": 0.85, "notes": "Tameable skeleton-chasing mob used in skeleton/wither-skeleton auto-kill & XP farms."},
+    ],
+    "wave17_to_20_mobs": [
+        {"mob": "mooshroom", "hp": 10, "height": 1.4, "notes": "Red or brown Mushroom Cow; shearing turns it into a cow."},
+        {"mob": "armadillo", "hp": 12, "height": 0.65, "notes": "Rolls up near threats; sheds armadillo_scute."},
+        {"mob": "ghast", "hp": 10, "height": 4.0, "notes": "4x4x4 Nether flyer shooting reflectable fireballs."},
+        {"mob": "dolphin", "hp": 10, "height": 0.6, "notes": "Grants Dolphin's Grace; dries out on land."},
+        {"mob": "sniffer", "hp": 14, "height": 1.75, "notes": "Digs up torchflower_seeds and pitcher_pod."},
+        {"mob": "squid", "hp": 10, "height": 0.8, "notes": "Drops ink_sac; suffocates on land."},
+        {"mob": "glow_squid", "hp": 10, "height": 0.8, "notes": "Drops glow_ink_sac; spawns in dark deep water."},
+        {"mob": "goat", "hp": 10, "height": 1.3, "notes": "Rams targets; drops goat_horn when it hits a hard block."},
+        {"mob": "ocelot", "hp": 10, "height": 0.7, "notes": "Jungle cat that scares Creepers; fall-damage immune."},
+        {"mob": "pufferfish", "hp": 3, "height": 0.35, "notes": "Inflates in three stages and poisons nearby mobs."},
+        {"mob": "parrot", "hp": 6, "height": 0.9, "notes": "Tamed with seeds, dances to jukeboxes, dies from cookies."},
+        {"mob": "rabbit", "hp": 3, "height": 0.5, "notes": "Six coats plus the killer bunny; eats carrot crops."},
+    ],
+    "wave21_mobs": [
+        {"mob": "horse", "hp": "15..30", "height": 1.6, "notes": "Tameable mount with saddle and armor, 35 coats, jump strength 0.4..1.0; steps up 1 block, takes half fall damage."},
+        {"mob": "donkey", "hp": "15..30", "height": 1.5, "notes": "Tameable mount with jump strength 0.5 and an optional 15-slot chest."},
+        {"mob": "camel", "hp": 32, "height": 2.375, "notes": "Two-seat mount that dashes (55 GT cooldown), steps up 1.5 blocks and sits down to 0.945 blocks tall."},
+        {"mob": "tadpole", "hp": 6, "height": 0.3, "notes": "Grows into a frog at age 24000; the biome picks the variant. Can be bucketed."},
+        {"mob": "wandering_trader", "hp": 20, "height": 1.95, "notes": "Drinks invisibility at night and milk by day; despawns after 48000 GT; no loot table drops."},
     ],
     "pale_garden_and_trial_blocks": {
         "trial_spawner": {
@@ -3292,6 +3415,42 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
 # =============================================================================
 # 4. LEGACY FULL TOOL LIST (exposed in --mode full; always callable via tools/call)
 # =============================================================================
+
+_TIMELINE_TARGET_SCHEMA: Dict[str, Any] = {
+    "timeline_id": {"type": "integer", "description": "Open timeline to act on."},
+    "circuit_id": {"type": "string", "description": "Workspace circuit_id (opens a temporary timeline if timeline_id is omitted)."},
+    "gt": {"type": "integer", "default": 0, "description": "With circuit_id: game tick to advance to before acting."},
+    "version": {"type": "string"},
+    "world_seed": {"type": "integer"},
+}
+_WORKSHOP_ITEM_SCHEMA: Dict[str, Any] = {
+    "description": "Item id, or an object with remaining `durability`, `enchants` and prior-work `repair_cost`.",
+    "anyOf": [
+        {"type": "string"},
+        {
+            "type": "object",
+            "required": ["item"],
+            "properties": {
+                "item": {"type": "string"},
+                "count": {"type": "integer", "default": 1},
+                "durability": {"type": "integer", "description": "Remaining durability."},
+                "max_durability": {"type": "integer"},
+                "enchants": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "level"],
+                        "properties": {"id": {"type": "string"}, "level": {"type": "integer"}},
+                    },
+                },
+                "repair_cost": {"type": "integer", "default": 0},
+                "name": {"type": "string"},
+            },
+        },
+    ],
+}
+_VEC3_SCHEMA: Dict[str, Any] = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+_BLOCK_POS_SCHEMA: Dict[str, Any] = {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3}
 
 LEGACY_TOOLS: List[Dict[str, Any]] = [
     {
@@ -3750,6 +3909,87 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_timeline_mount_action",
+        "description": "Tame, saddle, equip, mount, jump, dash or sit a horse, donkey or camel on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id", "action"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "entity_id": {"type": "integer"},
+                "action": {
+                    "type": "string",
+                    "enum": ["tame", "saddle", "equip_chest", "equip_armor", "jump", "dash", "toggle_sit", "mount", "dismount"],
+                },
+                "power": {"type": "number", "minimum": 0, "maximum": 1, "default": 1},
+                "armor": {
+                    "type": "string",
+                    "enum": ["leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor"],
+                },
+                "yaw_deg": {"type": "number", "default": 0, "description": "Minecraft yaw: 0 = south (+Z), -90 = east (+X)."},
+                "passenger_id": {"type": "integer", "description": "Rider for mount / dismount."},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_cast_fishing_rod",
+        "description": "Cast a fishing bobber with optional Lure and Luck of the Sea on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pos"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "pos": _VEC3_SCHEMA,
+                "vel": _VEC3_SCHEMA,
+                "lure": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+                "luck_of_the_sea": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_use_anvil",
+        "description": "Combine, repair, enchant or rename items in an anvil with vanilla XP costs on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pos", "left"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "pos": _BLOCK_POS_SCHEMA,
+                "left": _WORKSHOP_ITEM_SCHEMA,
+                "right": _WORKSHOP_ITEM_SCHEMA,
+                "rename": {"type": "string"},
+                "creative": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_use_grindstone",
+        "description": "Strip enchantments (curses stay) or combine two items in a grindstone on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pos", "left"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "pos": _BLOCK_POS_SCHEMA,
+                "left": _WORKSHOP_ITEM_SCHEMA,
+                "right": _WORKSHOP_ITEM_SCHEMA,
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_name_mob",
+        "description": "Use a name tag on a mob (Johnny, jeb_, Toast, Dinnerbone and Grumm included) on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id", "name"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "entity_id": {"type": "integer"},
+                "name": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "rs_timeline_waveform",
         "description": "Record a multi-channel digital/analog logic-analyzer waveform across ticks with transitions, sub-tick phase counts, ASCII art, and optional SVG image.",
         "inputSchema": {
@@ -3898,7 +4138,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (any of 36 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
+        "description": "Add a Minecraft entity (any of 70 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -3937,8 +4177,24 @@ _LEGACY_TOOL_ANNOTATIONS: Dict[str, Dict[str, bool]] = {
     "rs_hill_climb": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_optimize_tnt_cannon": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_step_subtick": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_mount_action": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_cast_fishing_rod": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_use_anvil": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_use_grindstone": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_name_mob": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "rs_spawn_entity": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_mc_deploy": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+}
+# Tools that forward to one engine timeline method: tool name -> (engine method, its arguments)
+_TIMELINE_RPC_TOOLS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "rs_timeline_mount_action": (
+        "timeline_mount_action",
+        ("entity_id", "action", "power", "armor", "yaw_deg", "passenger_id"),
+    ),
+    "rs_timeline_cast_fishing_rod": ("timeline_cast_fishing_rod", ("pos", "vel", "lure", "luck_of_the_sea")),
+    "rs_timeline_use_anvil": ("timeline_use_anvil", ("pos", "left", "right", "rename", "creative")),
+    "rs_timeline_use_grindstone": ("timeline_use_grindstone", ("pos", "left", "right")),
+    "rs_timeline_name_mob": ("timeline_name_mob", ("entity_id", "name")),
 }
 for _legacy_tool in LEGACY_TOOLS:
     _legacy_tool.setdefault(
@@ -9211,6 +9467,7 @@ class _RsTimelineNs:
         pillager_outpost: Optional[bool] = None,
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
+        raid_active: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_set_environment(
             int(timeline_id),
@@ -9223,6 +9480,82 @@ class _RsTimelineNs:
             pillager_outpost=pillager_outpost,
             player_pos=player_pos,
             player_mending_damage=player_mending_damage,
+            raid_active=raid_active,
+        )
+
+    # --- Wave 21 Timeline RPCs ---
+
+    def mount_action(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str,
+        power: Optional[float] = None,
+        armor: Optional[str] = None,
+        yaw_deg: Optional[float] = None,
+        passenger_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_mount_action(
+            int(timeline_id),
+            entity_id=entity_id,
+            action=action,
+            power=power,
+            armor=armor,
+            yaw_deg=yaw_deg,
+            passenger_id=passenger_id,
+        )
+
+    def cast_fishing_rod(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Optional[Sequence[float]] = None,
+        lure: Optional[int] = None,
+        luck_of_the_sea: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_cast_fishing_rod(
+            int(timeline_id), pos=pos, vel=vel, lure=lure, luck_of_the_sea=luck_of_the_sea
+        )
+
+    def use_anvil(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        left: Any,
+        right: Optional[Any] = None,
+        rename: Optional[str] = None,
+        creative: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_use_anvil(
+            int(timeline_id), pos=pos, left=left, right=right, rename=rename, creative=creative
+        )
+
+    def use_grindstone(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        left: Any,
+        right: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_use_grindstone(int(timeline_id), pos=pos, left=left, right=right)
+
+    def name_mob(self, timeline_id: int, entity_id: int, name: str) -> Dict[str, Any]:
+        return self._srv.engine.timeline_name_mob(int(timeline_id), entity_id=entity_id, name=name)
+
+    def causal_trace(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        gt: Optional[int] = None,
+        window_gt: int = 24,
+        max_depth: int = 16,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_causal_trace(
+            int(timeline_id),
+            pos=(int(pos[0]), int(pos[1]), int(pos[2])),
+            gt=gt,
+            window_gt=int(window_gt),
+            max_depth=int(max_depth),
         )
 
     def parse_vcd(self, text_or_path: str) -> Dict[str, Any]:
@@ -11262,6 +11595,26 @@ class RedstoneMcpServer:
                 finally:
                     self.engine.timeline_close(tid)
             raise ValueError("rs_timeline_step_subtick requires either 'timeline_id' or 'circuit_id'")
+
+        if name in _TIMELINE_RPC_TOOLS:
+            method, keys = _TIMELINE_RPC_TOOLS[name]
+            kwargs = {k: args[k] for k in keys if args.get(k) is not None}
+            if args.get("timeline_id") is not None:
+                return getattr(self.engine, method)(int(args["timeline_id"]), **kwargs)
+            if args.get("circuit_id") is None:
+                raise ValueError(f"{name} requires either 'timeline_id' or 'circuit_id'")
+            tl = self.engine.timeline_open(
+                self._get(args["circuit_id"]),
+                version=args.get("version"),
+                world_seed=args.get("world_seed"),
+            )
+            tid = int(tl["timeline_id"])
+            try:
+                if int(args.get("gt") or 0) > 0:
+                    self.engine.timeline_seek(tid, int(args["gt"]))
+                return getattr(self.engine, method)(tid, **kwargs)
+            finally:
+                self.engine.timeline_close(tid)
 
         if name == "rs_timeline_waveform":
             return self._rs_api.timeline.waveform(

@@ -203,6 +203,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
                 has_spectral_arrows: false,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_5 => VersionRules {
@@ -277,6 +279,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
                 has_spectral_arrows: false,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_8 => VersionRules {
@@ -351,6 +355,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
                 has_spectral_arrows: false,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_11 => VersionRules {
@@ -425,6 +431,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
                 has_spectral_arrows: true,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_13 => VersionRules {
@@ -499,6 +507,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: true,
                 has_spectral_arrows: true,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_16 => VersionRules {
@@ -573,6 +583,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: false,
                 has_pufferfish: true,
                 has_spectral_arrows: true,
+                has_note_block_mob_heads: false,
+                has_open_water_fishing: true,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_18 => VersionRules {
@@ -647,6 +659,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
                 has_spectral_arrows: true,
+                has_note_block_mob_heads: true,
+                has_open_water_fishing: true,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_21
@@ -724,6 +738,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
                 has_spectral_arrows: true,
+                has_note_block_mob_heads: true,
+                has_open_water_fishing: true,
                 bedrock_impaling_wet: false,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
@@ -798,6 +814,8 @@ impl MinecraftVersion {
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
                 has_spectral_arrows: false,  // Spectral Arrows (Glowing) are Java-exclusive!
+                has_note_block_mob_heads: true,
+                has_open_water_fishing: false,
                 bedrock_impaling_wet: true,  // Bedrock Impaling boosts damage vs ANY wet/rain-exposed mob!
             },
         }
@@ -939,6 +957,10 @@ pub struct VersionRules {
     pub has_pufferfish: bool,
     /// True in Java 1.9/1.11–26.1; FALSE on pre-1.9 Java AND Bedrock (Spectral Arrows apply Glowing only on Java!).
     pub has_spectral_arrows: bool,
+    /// Java 1.19.3+ and Bedrock: a mob head on top of a note block plays that mob's sound. Before that the head just mutes the block.
+    pub has_note_block_mob_heads: bool,
+    /// Java 1.16+: fishing treasure needs 5x4x5 open water. Older Java and Bedrock give treasure in any water.
+    pub has_open_water_fishing: bool,
     /// True ONLY on Bedrock 1.21: Trident Impaling applies bonus damage to ANY mob in water or rain (Java = aquatic mobs only!).
     pub bedrock_impaling_wet: bool,
 }

@@ -112,6 +112,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("jukebox_allay_parrot_duplicator", "Jukebox Song-Timer (Fixed Idle-Torch Re-Light) + Allay Amethyst Duplication Stage, Parrot Dance/Mimicry & Java-vs-Bedrock Cookie Test, Rabbit Carrot-Garden Raider, and Living vs Hydrated Coral Drying Bench"),
         ("axolotl_guardian_trident_arena", "Axolotl Bucket Dispenser & Guardian Underwater Assist-Regen/Play-Dead Tank, Crossbow Piercing + Spectral Arrow (Java vs Bedrock) & Shield Axe-Disable Arena, and Impaling/Loyalty Trident Lane"),
         ("swamp_husk_snowgolem_biome_lab", "Swamp Full-Moon Slime & Biome Spawn Matrix, Automatic Jungle-Log Cocoa Bean Harvester (3x Mature Drop), Husk 2-Stage Water Drowning Chamber, Snow Golem Trail/Melt Lab, and XP Orb Mending Collector"),
+        ("equid_camel_tadpole_trader_lab", "Horse Jump Hurdle and Chested Donkey, Camel Dash Lane over a Fence, Day and Night Daylight Detectors, Tadpole Growth Tank with a Tadpole Bucket Dispenser, and a Wandering Trader"),
+        ("open_water_fishing_conduit_bell_rig", "5x5 Open-Water Fishing Pond, Mob Head Note Blocks, Full 42-Block Conduit Aquarium Zapping a Drowned, and a Raid Bell beside a Vindicator Breaking a Wooden Door"),
+        ("anvil_grindstone_composter_cauldron_workshop", "Anvil Wear Detector, Grindstone, Hopper-Fed Composter with Bone Meal Collection, and Open-Sky versus Roofed Rain Cauldron Gauges"),
     ]
 }
 
@@ -223,6 +226,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "jukebox_allay_parrot_duplicator" => Ok(build_jukebox_allay_parrot_duplicator()),
         "axolotl_guardian_trident_arena" => Ok(build_axolotl_guardian_trident_arena()),
         "swamp_husk_snowgolem_biome_lab" => Ok(build_swamp_husk_snowgolem_biome_lab()),
+        "equid_camel_tadpole_trader_lab" => Ok(build_equid_camel_tadpole_trader_lab()),
+        "open_water_fishing_conduit_bell_rig" => Ok(build_open_water_fishing_conduit_bell_rig()),
+        "anvil_grindstone_composter_cauldron_workshop" => Ok(build_anvil_grindstone_composter_cauldron_workshop()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -8872,5 +8878,279 @@ pub fn build_swamp_husk_snowgolem_biome_lab() -> Circuit {
 
     c.add_input("HARVEST_COCOA", Pos::new(0, 2, 3), PortKind::Digital);
     c.add_output("COCOA_BARREL", Pos::new(4, 1, 3), PortKind::Analog);
+    c
+}
+
+/// A full-health adult standing still at `pos`.
+fn add_mob(c: &mut Circuit, pos: [f64; 3], mob_type: MobKind) -> u32 {
+    let hp = mob_type.max_health();
+    c.add_entity(pos, [0.0; 3], EntityKind::Mob {
+        mob_type,
+        health: hp,
+        max_health: hp,
+        sheared: false,
+        baby: false,
+        ai_timer: 0,
+        fall_distance: 0.0,
+        hurt_cooldown: 0,
+        on_fire: 0,
+    })
+}
+
+fn custom_with(id: &str, props: &[(&str, &str)]) -> Block {
+    Block::custom(id, props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+}
+
+/// Template #107 (Wave 21): horse, donkey, camel, tadpole and wandering trader in one lab.
+/// Jump the horse with yaw -90 and dash the camel with yaw -90 to clear their hurdles and hit the landing plates.
+pub fn build_equid_camel_tadpole_trader_lab() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::types::EntityMeta;
+    let mut c = Circuit::new("equid_camel_tadpole_trader_lab");
+    fill_floor(&mut c, 0, 0, 15, 10);
+    let water = Block::Fluid { kind: FluidKind::Water, level: 0 };
+    let plate = Block::PressurePlate { kind: PlateKind::Wood, power: 0 };
+    let bulb = Block::CopperBulb { lit: false, powered: false };
+
+    // Horse lane (z=1): one-block hurdle, then a landing plate beside a copper bulb.
+    c.set(Pos::new(3, 1, 1), Block::custom("hay_block", Default::default()));
+    c.set(Pos::new(5, 1, 1), plate.clone());
+    c.set(Pos::new(6, 1, 1), bulb.clone());
+    let horse = add_mob(&mut c, [1.5, 1.0, 1.5], MobKind::Horse);
+    c.entity_meta.insert(horse, EntityMeta {
+        tamed: true,
+        saddled: true,
+        horse_jump_strength: 0.7,
+        horse_armor: Some("diamond_horse_armor".into()),
+        armor: 11.0,
+        armor_toughness: 2.0,
+        horse_variant: 2 | 1 << 8,
+        ..EntityMeta::default()
+    });
+    let donkey = add_mob(&mut c, [13.5, 1.0, 1.5], MobKind::Donkey);
+    let mut pack = Inventory::new(15);
+    pack.set_slot(0, Some(ItemStack::new("redstone", 64)));
+    pack.set_slot(1, Some(ItemStack::new("repeater", 16)));
+    c.entity_meta.insert(donkey, EntityMeta {
+        tamed: true,
+        saddled: true,
+        has_chest: true,
+        mob_inventory: Some(pack),
+        ..EntityMeta::default()
+    });
+
+    // Camel lane (z=4): a fence only a dash clears, with a wall that stops the camel on its landing plates.
+    c.set(Pos::new(8, 1, 4), Block::custom("oak_fence", Default::default()));
+    for x in 11..=13 {
+        c.set(Pos::new(x, 1, 4), plate.clone());
+    }
+    // Set into the floor: the camel is wider than the lane and would land on a raised bulb.
+    c.set(Pos::new(13, 0, 5), bulb);
+    for z in 3..=5 {
+        for y in 1..=3 {
+            c.set(Pos::new(14, y, z), Block::solid());
+        }
+    }
+    let camel = add_mob(&mut c, [1.5, 1.0, 4.5], MobKind::Camel);
+    c.entity_meta.insert(camel, EntityMeta { saddled: true, ..EntityMeta::default() });
+
+    // Day and night daylight detectors on separate rows.
+    for (z, inverted) in [(7, false), (9, true)] {
+        c.set(Pos::new(0, 1, z), Block::DaylightDetector { inverted, power: 0 });
+        c.set(Pos::new(1, 1, z), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
+        c.set(Pos::new(2, 1, z), Block::Lamp { lit: false });
+    }
+    let trader = add_mob(&mut c, [5.5, 1.0, 8.5], MobKind::WanderingTrader);
+    c.entity_meta.insert(trader, EntityMeta { trader_despawn_ticks: 48_000, ..EntityMeta::default() });
+
+    // Tadpole tank: 2x2 water behind glass, refilled by a dispenser in its east wall.
+    for x in 9..=12 {
+        for z in 7..=10 {
+            let inside = (10..=11).contains(&x) && (8..=9).contains(&z);
+            c.set(Pos::new(x, 1, z), if inside { water.clone() } else { Block::Glass });
+        }
+    }
+    let tadpole = add_mob(&mut c, [10.5, 1.2, 9.5], MobKind::Tadpole);
+    c.entity_meta.insert(tadpole, EntityMeta { tadpole_age: 23_950, ..EntityMeta::default() });
+    c.set(Pos::new(12, 1, 8), Block::Dispenser {
+        facing: Dir::West,
+        payload: DispenserPayload::Items,
+        items: 1,
+        triggered: false,
+    });
+    let mut buckets = Inventory::new(9);
+    buckets.set_slot(0, Some(ItemStack::new("tadpole_bucket", 1)));
+    c.set_inventory(Pos::new(12, 1, 8), buckets);
+    c.set(Pos::new(13, 1, 8), Block::Lever { attached: Dir::Down, powered: false });
+
+    c.add_input("DISPENSE_TADPOLE", Pos::new(13, 1, 8), PortKind::Digital);
+    c.add_output("OUT_HORSE_LANDED", Pos::new(6, 1, 1), PortKind::Digital);
+    c.add_output("OUT_CAMEL_DASHED", Pos::new(13, 0, 5), PortKind::Digital);
+    c.add_output("OUT_DAY_LAMP", Pos::new(2, 1, 7), PortKind::Digital);
+    c.add_output("OUT_NIGHT_LAMP", Pos::new(2, 1, 9), PortKind::Digital);
+    c
+}
+
+/// Template #108 (Wave 21): fishing pond that counts as open water, mob head note blocks, a full conduit and a raid bell.
+pub fn build_open_water_fishing_conduit_bell_rig() -> Circuit {
+    use crate::types::EntityMeta;
+    use crate::world_logic::WorldEnvironment;
+    let mut c = Circuit::new("open_water_fishing_conduit_bell_rig");
+    fill_floor(&mut c, 0, 0, 15, 11);
+    c.environment = Some(WorldEnvironment { raid_active: true, ..WorldEnvironment::default() });
+    let water = Block::Fluid { kind: FluidKind::Water, level: 0 };
+    let bulb = Block::CopperBulb { lit: false, powered: false };
+
+    // Pond: 5x5, two deep, open sky. Cast at [3.5, 4, 3.5].
+    for x in 0..=6 {
+        for z in 0..=6 {
+            let inside = (1..=5).contains(&x) && (1..=5).contains(&z);
+            for y in 1..=2 {
+                let rim = Block::custom("stone_bricks", Default::default());
+                c.set(Pos::new(x, y, z), if inside { water.clone() } else { rim });
+            }
+        }
+    }
+
+    // One lever plays a creeper head and a dragon head; an observer latches the first note.
+    c.set(Pos::new(0, 1, 8), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 8), Block::dust());
+    c.set(Pos::new(2, 1, 8), Block::NoteBlock { powered: false, note: 0 });
+    c.set(Pos::new(2, 2, 8), custom_with("creeper_head", &[("rotation", "0")]));
+    c.set(Pos::new(3, 1, 8), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(4, 1, 8), bulb.clone());
+    c.set(Pos::new(0, 1, 9), Block::NoteBlock { powered: false, note: 0 });
+    c.set(Pos::new(0, 2, 9), custom_with("dragon_head", &[("rotation", "0")]));
+
+    // Conduit aquarium centred on (11,3,3): three prismarine rings, glass in the gaps, water inside.
+    let hub = Pos::new(11, 3, 3);
+    for dx in -2..=2i32 {
+        for dy in -2..=2i32 {
+            for dz in -2..=2i32 {
+                let shell = [dx, dy, dz].iter().filter(|d| d.abs() == 2).count();
+                let ring = dx == 0 || dy == 0 || dz == 0;
+                let corner = dx.abs() == 2 && dz.abs() == 2;
+                let blk = match shell {
+                    0 if (dx, dy, dz) == (0, 0, 0) => custom_with("conduit", &[("waterlogged", "true")]),
+                    0 => water.clone(),
+                    _ if ring && corner => Block::custom("sea_lantern", Default::default()),
+                    _ if ring => Block::custom("prismarine_bricks", Default::default()),
+                    1 => Block::Glass,
+                    _ => continue,
+                };
+                c.set(hub.add(dx, dy, dz), blk);
+            }
+        }
+    }
+    add_mob(&mut c, [10.5, 2.0, 2.5], MobKind::Drowned);
+
+    // Raid bell with an observer latch.
+    c.set(Pos::new(7, 1, 9), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(8, 1, 9), Block::dust());
+    c.set(Pos::new(9, 1, 9), custom_with("bell", &[("attachment", "floor"), ("facing", "east"), ("powered", "false")]));
+    c.set(Pos::new(9, 1, 10), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(9, 1, 11), bulb);
+
+    // A vindicator named Johnny behind a wooden door, with a sheep and a pillager on the other side.
+    for x in 10..=15 {
+        for z in 8..=11 {
+            let pen = (10..=11).contains(&x) && z == 9 || (13..=14).contains(&x) && (9..=10).contains(&z);
+            if pen || (x, z) == (12, 9) || x < 12 && z == 11 {
+                continue;
+            }
+            for y in 1..=2 {
+                let wall = if x == 12 { Block::custom("stone_bricks", Default::default()) } else { Block::Glass };
+                c.set(Pos::new(x, y, z), wall);
+            }
+        }
+    }
+    c.set(Pos::new(9, 2, 9), Block::Glass);
+    c.set(Pos::new(12, 1, 9), Block::Door { iron: false, open: false });
+    c.set(Pos::new(12, 2, 9), Block::Door { iron: false, open: false });
+    let johnny = add_mob(&mut c, [10.8, 1.0, 9.5], MobKind::Vindicator);
+    c.entity_meta.insert(johnny, EntityMeta {
+        vindicator_johnny: true,
+        custom_name: Some("Johnny".into()),
+        ..EntityMeta::default()
+    });
+    add_mob(&mut c, [14.0, 1.0, 9.5], MobKind::Sheep);
+    add_mob(&mut c, [14.5, 1.0, 10.5], MobKind::Pillager);
+
+    c.add_input("PLAY_MOB_HEAD_NOTE", Pos::new(0, 1, 8), PortKind::Digital);
+    c.add_input("RING_BELL", Pos::new(7, 1, 9), PortKind::Digital);
+    c.add_output("OUT_MOB_HEAD_PLAYED", Pos::new(4, 1, 8), PortKind::Digital);
+    c.add_output("OUT_BELL_RUNG", Pos::new(9, 1, 11), PortKind::Digital);
+    c
+}
+
+/// Template #109 (Wave 21): anvil wear detector, grindstone, automatic composter and rain gauges.
+pub fn build_anvil_grindstone_composter_cauldron_workshop() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use crate::world_logic::{Weather, WorldEnvironment};
+    let mut c = Circuit::new("anvil_grindstone_composter_cauldron_workshop");
+    fill_floor(&mut c, 0, 0, 15, 7);
+    c.environment = Some(WorldEnvironment {
+        weather: Weather::Rain,
+        random_tick_speed: 4096, // Fills the open cauldron in seconds instead of minutes.
+        ..WorldEnvironment::default()
+    });
+    let reader = |facing| Block::Comparator { facing, mode: ComparatorMode::Compare, output: 0 };
+    let chest = Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 };
+    let cauldron = Block::Container { kind: ContainerKind::Cauldron, signal: 0, items: 0 };
+
+    // The observer sees each stage of wear and drops one counter into the barrel.
+    c.set(Pos::new(1, 1, 1), custom_with("anvil", &[("facing", "north")]));
+    c.set(Pos::new(2, 1, 1), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(3, 1, 1), Block::Dropper { facing: Dir::East, items: 16, triggered: false });
+    let mut counters = Inventory::new(9);
+    counters.set_slot(0, Some(ItemStack::new("iron_nugget", 16)));
+    c.set_inventory(Pos::new(3, 1, 1), counters);
+    c.set(Pos::new(4, 1, 1), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(4, 1, 1), Inventory::new(27));
+    c.set(Pos::new(5, 1, 1), reader(Dir::East));
+    c.set(Pos::new(6, 1, 1), Block::dust());
+
+    // Grindstone beside a chest of worn tools.
+    c.set(Pos::new(1, 1, 5), custom_with("grindstone", &[("face", "floor"), ("facing", "north")]));
+    c.set(Pos::new(2, 1, 5), chest.clone());
+    let mut tools = Inventory::new(27);
+    tools.set_slot(0, Some(ItemStack::new("iron_sword", 1)));
+    tools.set_slot(1, Some(ItemStack::new("iron_pickaxe", 1)));
+    c.set_inventory(Pos::new(2, 1, 5), tools);
+
+    // Seeds -> composter -> bone meal chest, with the fill level read at y=2.
+    let hopper = |facing| Block::Hopper { facing, items: 0, cooldown: 0, locked: false };
+    c.set(Pos::new(7, 1, 3), hopper(Dir::East));
+    c.set_inventory(Pos::new(7, 1, 3), Inventory::new(5));
+    c.set(Pos::new(7, 2, 3), Block::Container { kind: ContainerKind::Composter, signal: 0, items: 0 });
+    c.set(Pos::new(7, 3, 3), Block::Hopper { facing: Dir::Down, items: 64, cooldown: 0, locked: false });
+    let mut seeds = Inventory::new(5);
+    seeds.set_slot(0, Some(ItemStack::new("wheat_seeds", 64)));
+    c.set_inventory(Pos::new(7, 3, 3), seeds);
+    c.set(Pos::new(8, 1, 3), chest);
+    c.set_inventory(Pos::new(8, 1, 3), Inventory::new(27));
+    c.set(Pos::new(9, 1, 3), reader(Dir::East));
+    c.set(Pos::new(10, 1, 3), Block::dust());
+    c.set(Pos::new(5, 1, 3), Block::solid());
+    c.set(Pos::new(6, 1, 3), Block::solid());
+    c.set(Pos::new(6, 2, 3), reader(Dir::West));
+    c.set(Pos::new(5, 2, 3), Block::dust());
+
+    // Two rain gauges: one under the sky, one under a roof.
+    for z in [2, 6] {
+        c.set(Pos::new(12, 1, z), cauldron.clone());
+        c.set(Pos::new(13, 1, z), reader(Dir::East));
+        c.set(Pos::new(14, 1, z), Block::dust());
+    }
+    for y in 1..=3 {
+        c.set(Pos::new(11, y, 6), Block::solid());
+    }
+    c.set(Pos::new(12, 3, 6), Block::solid());
+
+    c.add_output("OUT_ANVIL_CHIPPED", Pos::new(6, 1, 1), PortKind::Analog);
+    c.add_output("OUT_COMPOSTER_LEVEL", Pos::new(5, 2, 3), PortKind::Analog);
+    c.add_output("OUT_BONEMEAL_CHEST", Pos::new(10, 1, 3), PortKind::Analog);
+    c.add_output("OUT_RAIN_CAULDRON_SS", Pos::new(14, 1, 2), PortKind::Analog);
+    c.add_output("OUT_ROOFED_CAULDRON_SS", Pos::new(14, 1, 6), PortKind::Analog);
     c
 }

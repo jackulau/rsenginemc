@@ -2,9 +2,11 @@ pub mod compiler;
 pub mod decompile;
 pub mod drc;
 pub mod fast_hash;
+pub mod item_work;
 pub mod json;
 pub mod library;
 pub mod mechanics;
+pub mod note_instruments;
 pub mod optimize;
 pub mod physics;
 pub mod rpc;
@@ -2044,7 +2046,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 106, "Expected 106 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 109, "Expected 109 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3436,7 +3438,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 106, "Expected 106 built-in templates");
+        assert_eq!(all_templates.len(), 109, "Expected 109 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6061,7 +6063,7 @@ mod tests {
 
         // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
+        assert_eq!(tpls.len(), 109, "Expected 109 templates, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6267,7 +6269,7 @@ mod tests {
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
+        assert_eq!(list_templates().len(), 109, "Expected 109 templates");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6545,7 +6547,7 @@ mod tests {
         use crate::versions::MinecraftVersion;
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
+        assert_eq!(list_templates().len(), 109, "Expected 109 templates");
 
         // 1. Template #92 (`auto_melon_moss_campfire_farm`):
         //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
@@ -6773,7 +6775,7 @@ mod tests {
         use crate::world_logic::{Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
+        assert_eq!(list_templates().len(), 109, "Expected 109 templates");
 
         // 1. Template #95 (`spawner_disc_silverfish_arena`):
         //    Mid-Air Spawner (ignores 6 Chickens same-type cap, light-disable switch, Spawn Egg RPC),
@@ -7026,7 +7028,7 @@ mod tests {
 
         // 0. 100-TEMPLATE MILESTONE!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
+        assert_eq!(tpls.len(), 109, "Expected 109 templates, got {}", tpls.len());
 
         // 1. Template #98 (`witch_shulker_spider_combat_lab`):
         //    Witch 85% magic resistance + 32-GT fire_resistance drinking + mid-drink held potion drop,
@@ -7311,7 +7313,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
+        assert_eq!(tpls.len(), 109, "Expected 109 templates, got {}", tpls.len());
 
         // 1. Template #101 (`lingering_creeper_evoker_arena`):
         //    Lingering AreaEffectCloud + DragonFireball + Bottle Harvest, Creeper Proximity Fuse + Status Cloud + Ocelot Flee,
@@ -7766,6 +7768,406 @@ mod tests {
 
             let rep = analyze_world_logic(&pad, MinecraftVersion::Java1_21_4, &env_mush);
             assert_eq!(rep.total_spawnable_cells, 0, "analyze_world_logic in MushroomFields must report 0 spawnable cells!");
+        }
+    }
+
+    // ---- Wave 21 ------------------------------------------------------------------------------------------------
+
+    fn w21_floor(w: i32, d: i32) -> Circuit {
+        let mut c = Circuit::new("w21");
+        for x in 0..w {
+            for z in 0..d {
+                c.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        c
+    }
+
+    /// Water pool with its surface at y=`depth`, `2*half+1` wide, centred on x=z=0 inside a stone rim.
+    fn w21_pool(half: i32, depth: i32) -> Circuit {
+        let mut c = Circuit::new("w21_pool");
+        for x in -half - 1..=half + 1 {
+            for z in -half - 1..=half + 1 {
+                for y in 0..=depth {
+                    let water = y > 0 && x.abs() <= half && z.abs() <= half;
+                    c.set(Pos::new(x, y, z), if water { Block::Fluid { kind: FluidKind::Water, level: 0 } } else { Block::solid() });
+                }
+            }
+        }
+        c
+    }
+
+    fn w21_mob(c: &mut Circuit, pos: [f64; 3], mob_type: MobKind) -> u32 {
+        let hp = mob_type.max_health();
+        c.add_entity(pos, [0.0; 3], EntityKind::Mob {
+            mob_type, health: hp, max_health: hp, sheared: false, baby: false, ai_timer: 0, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+        })
+    }
+
+    fn w21_open(c: &Circuit) -> Simulator {
+        Simulator::from_circuit_version(c, crate::versions::MinecraftVersion::Java1_21_4)
+    }
+
+    fn w21_find(sim: &Simulator, mob: MobKind) -> Option<u32> {
+        sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type, .. } if mob_type == mob)).map(|e| e.id)
+    }
+
+    fn w21_hp(sim: &Simulator, id: u32) -> f32 {
+        sim.entities
+            .iter()
+            .find(|e| e.alive && e.id == id)
+            .map_or(0.0, |e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 })
+    }
+
+    #[test]
+    fn test_wave21_horse_and_donkey() {
+        let mut c = w21_floor(12, 12);
+        let horse = w21_mob(&mut c, [4.5, 1.0, 6.5], MobKind::Horse);
+        let donkey = w21_mob(&mut c, [8.5, 1.0, 6.5], MobKind::Donkey);
+        let mut sim = w21_open(&c);
+        sim.step_ticks(3);
+        let act = |sim: &mut Simulator, id, action: &str, power| sim.mount_action(id, action, power, Some("diamond_horse_armor"), None, None).unwrap();
+        assert!(act(&mut sim, horse, "saddle", 1.0).refused.is_some(), "a wild horse cannot be saddled");
+        assert!(act(&mut sim, horse, "jump", 1.0).refused.is_some());
+        for step in ["tame", "saddle", "equip_armor"] {
+            assert_eq!(act(&mut sim, horse, step, 1.0).refused, None, "{step}");
+        }
+        assert!(act(&mut sim, horse, "equip_chest", 1.0).refused.is_some(), "horses carry no chest");
+
+        // Jump height grows with the jump bar.
+        let mut apex = |power: f64| {
+            act(&mut sim, horse, "jump", power);
+            let mut top: f64 = 0.0;
+            for _ in 0..40 {
+                sim.step_tick();
+                top = top.max(sim.entities.iter().find(|e| e.id == horse).unwrap().pos[1]);
+            }
+            top - 1.0
+        };
+        let (low, high) = (apex(0.0), apex(1.0));
+        assert!(low > 0.3 && low < 1.0, "{low}");
+        assert!(high > 2.4 && high < 3.1, "jump strength 0.7 clears about 2.7 blocks, got {high}");
+        assert_eq!(w21_hp(&sim, horse), 22.0, "a full jump is within the safe fall distance");
+
+        // Diamond horse armor (11, toughness 2) takes the edge off a hit.
+        let (dealt, ..) = sim.damage_mob_ex(horse, 10.0);
+        assert!((dealt - 7.2).abs() < 1e-3, "{dealt}");
+
+        act(&mut sim, donkey, "tame", 1.0);
+        assert_eq!(act(&mut sim, donkey, "equip_chest", 1.0).refused, None);
+        assert!(act(&mut sim, donkey, "equip_armor", 1.0).refused.is_some());
+        let pack = sim.entity_meta.get_mut(&donkey).unwrap().mob_inventory.as_mut().unwrap();
+        assert_eq!(pack.slots.len(), 15);
+        pack.set_slot(14, Some(crate::storage::ItemStack::new("redstone", 12)));
+        sim.damage_mob_ex(donkey, 100.0);
+        sim.step_ticks(25);
+        let drops = |name: &str| -> u16 {
+            sim.entities.iter().filter(|e| e.alive).map(|e| match &e.kind { EntityKind::Item { name: n, count } if n.as_str() == name => *count, _ => 0 }).sum()
+        };
+        assert_eq!((drops("chest"), drops("redstone")), (1, 12), "a dead donkey drops its chest and cargo");
+    }
+
+    #[test]
+    fn test_wave21_camel() {
+        let mut c = w21_floor(40, 7);
+        let camel = w21_mob(&mut c, [4.5, 1.0, 3.5], MobKind::Camel);
+        let (a, b) = (w21_mob(&mut c, [2.5, 1.0, 1.5], MobKind::Villager), w21_mob(&mut c, [2.5, 1.0, 5.5], MobKind::Villager));
+        c.set(Pos::new(11, 1, 3), Block::custom("oak_fence", Default::default()));
+        let mut sim = w21_open(&c);
+        sim.step_ticks(3);
+        let act = |sim: &mut Simulator, action: &str, rider| sim.mount_action(camel, action, 1.0, None, Some(-90.0), rider).unwrap().refused;
+        assert_eq!(act(&mut sim, "saddle", None), None, "camels need no taming");
+        assert_eq!(act(&mut sim, "mount", Some(a)), None);
+        assert_eq!(act(&mut sim, "mount", Some(b)), None);
+        assert_eq!(act(&mut sim, "dash", None), None);
+        assert!(act(&mut sim, "dash", None).is_some(), "cooldown");
+        sim.step_ticks(54);
+        assert!(act(&mut sim, "dash", None).is_some(), "one tick of cooldown left");
+        let x = |sim: &Simulator, id| sim.entities.iter().find(|e| e.id == id).unwrap().pos[0];
+        let run = x(&sim, camel) - 4.5;
+        assert!(run > 10.0 && run < 13.0, "a full dash covers 11 to 12 blocks and clears a fence, got {run}");
+        assert!((x(&sim, a) - x(&sim, camel)).abs() < 1.0 && (x(&sim, b) - x(&sim, camel)).abs() < 1.0);
+        sim.step_tick();
+        assert_eq!(sim.entity_meta[&camel].camel_dash_cooldown, 0);
+
+        let tall = sim.entities.iter().find(|e| e.id == camel).unwrap().height_with_meta(sim.entity_meta.get(&camel));
+        assert_eq!(act(&mut sim, "toggle_sit", None), None);
+        let low = sim.entities.iter().find(|e| e.id == camel).unwrap().height_with_meta(sim.entity_meta.get(&camel));
+        assert!((tall - 2.375).abs() < 1e-6 && (low - 0.945).abs() < 1e-6, "{tall} {low}");
+        sim.step_ticks(60);
+        assert!(act(&mut sim, "dash", None).is_some(), "a sitting camel cannot dash");
+    }
+
+    #[test]
+    fn test_wave21_tadpole_and_trader() {
+        use crate::world_logic::{Biome, WorldEnvironment};
+        for (biome, variant) in [(Biome::Plains, 0), (Biome::SnowyPlains, 1), (Biome::Desert, 2)] {
+            let mut c = w21_pool(3, 3);
+            let id = w21_mob(&mut c, [0.5, 2.0, 0.5], MobKind::Tadpole);
+            c.entity_meta.insert(id, EntityMeta { tadpole_age: 23_995, ..EntityMeta::default() });
+            c.environment = Some(WorldEnvironment { biome, ..WorldEnvironment::default() });
+            let mut sim = w21_open(&c);
+            sim.step_ticks(4);
+            assert!(w21_find(&sim, MobKind::Tadpole).is_some());
+            sim.step_ticks(2);
+            assert_eq!(w21_find(&sim, MobKind::Frog), Some(id));
+            assert_eq!(sim.entity_meta[&id].frog_variant, variant, "{biome:?}");
+        }
+        let mut c = w21_pool(3, 3);
+        let id = w21_mob(&mut c, [0.5, 2.0, 0.5], MobKind::Tadpole);
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.feed_mob(id, "slime_ball").unwrap().0, "fed");
+        assert_eq!(sim.entity_meta[&id].tadpole_age, 2400);
+
+        let mut c = w21_floor(9, 9);
+        let id = w21_mob(&mut c, [4.5, 1.0, 4.5], MobKind::WanderingTrader);
+        c.entity_meta.insert(id, EntityMeta { trader_despawn_ticks: 200, ..EntityMeta::default() });
+        c.environment = Some(WorldEnvironment { time_of_day: 18_000, ..WorldEnvironment::default() });
+        let mut sim = w21_open(&c);
+        sim.step_ticks(2);
+        assert_eq!(sim.entity_meta[&id].drinking_item.as_deref(), Some("potion"));
+        sim.step_ticks(40);
+        assert!(sim.entity_meta[&id].invisibility_ticks > 3500);
+        sim.set_environment_fields(None, None, None, Some(6000), None, None, None, None, None).unwrap();
+        sim.step_ticks(2);
+        assert_eq!(sim.entity_meta[&id].drinking_item.as_deref(), Some("milk_bucket"));
+        sim.step_ticks(40);
+        assert_eq!(sim.entity_meta[&id].invisibility_ticks, 0);
+        sim.step_ticks(120);
+        assert_eq!(w21_find(&sim, MobKind::WanderingTrader), None, "the trader leaves when its time is up");
+    }
+
+    #[test]
+    fn test_wave21_fishing() {
+        let fish = |c: &Circuit, v: crate::versions::MinecraftVersion, seed: u64| {
+            let mut sim = Simulator::from_circuit_version(c, v);
+            sim.world_rng_state = seed;
+            let id = sim.cast_fishing_rod([0.5, 6.0, 0.5], [0.0; 3], 3, 3);
+            for _ in 0..1500 {
+                sim.step_tick();
+                if sim.entity_meta.get(&id).is_some_and(|m| m.fishing_bite_ticks > 0) {
+                    return sim.reel_fishing_bobber(id).unwrap();
+                }
+            }
+            panic!("no bite");
+        };
+        let (open, small) = (w21_pool(4, 4), w21_pool(1, 4));
+        let count = |c: &Circuit, v| (1..=60).filter(|s| fish(c, v, *s * 7919).caught_category == Some("treasure")).count();
+        // Luck of the Sea III: 11 of 102 weight is treasure.
+        assert!(count(&open, crate::versions::MinecraftVersion::Java1_21_4) > 0);
+        assert_eq!(count(&small, crate::versions::MinecraftVersion::Java1_21_4), 0, "no treasure outside open water");
+        assert!(count(&small, crate::versions::MinecraftVersion::Java1_11) > 0, "before 1.16 any water gives treasure");
+        let r = fish(&open, crate::versions::MinecraftVersion::Java1_21_4, 5);
+        assert!(r.biting && r.in_open_water && r.caught_item.is_some() && (1..=6).contains(&r.xp_awarded) && r.durability_cost == 1, "{r:?}");
+
+        let mut sim = w21_open(&open);
+        let id = sim.cast_fishing_rod([0.5, 6.0, 0.5], [0.0; 3], 0, 0);
+        sim.step_ticks(30);
+        let r = sim.reel_fishing_bobber(id).unwrap();
+        assert!(!r.biting && r.caught_item.is_none() && r.durability_cost == 0, "{r:?}");
+        assert!(sim.reel_fishing_bobber(id).is_none(), "it is gone");
+    }
+
+    #[test]
+    fn test_wave21_bell_reveal() {
+        let mut c = w21_floor(62, 3);
+        c.set(Pos::new(1, 1, 1), Block::custom("bell", Default::default()));
+        let ids = [20.5, 42.5, 58.5].map(|x| w21_mob(&mut c, [x, 1.0, 1.5], MobKind::Pillager));
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.ring_bell(Pos::new(1, 1, 1)), 2);
+        let glowing = |sim: &Simulator| ids.map(|i| sim.entity_meta.get(&i).is_some_and(|m| m.glowing_ticks > 0));
+        sim.step_ticks(crate::sim::BELL_REVEAL_GT - 1);
+        assert_eq!(glowing(&sim), [false; 3]);
+        sim.step_ticks(1);
+        assert_eq!(glowing(&sim), [true, true, false]);
+        sim.step_ticks(62);
+        assert_eq!(glowing(&sim), [false; 3], "the glow lasts 60 ticks");
+    }
+
+    #[test]
+    fn test_wave21_vindicator_doors_and_johnny() {
+        use crate::world_logic::WorldEnvironment;
+        let corridor = |raid_active: bool, difficulty: &'static str| {
+            let mut c = Circuit::new("corridor");
+            for x in 0..=8 {
+                for y in 0..=3 {
+                    for z in 0..=2 {
+                        let open = z == 1 && (1..=7).contains(&x) && (1..=2).contains(&y);
+                        c.set(Pos::new(x, y, z), match open {
+                            true if x == 4 => Block::Door { iron: false, open: false },
+                            true => continue,
+                            false => Block::solid(),
+                        });
+                    }
+                }
+            }
+            w21_mob(&mut c, [2.5, 1.0, 1.5], MobKind::Vindicator);
+            w21_mob(&mut c, [6.5, 1.0, 1.5], MobKind::Villager);
+            c.environment = Some(WorldEnvironment { raid_active, difficulty: difficulty.into(), ..WorldEnvironment::default() });
+            let mut sim = w21_open(&c);
+            sim.step_ticks(230);
+            assert!(sim.blocks.contains_key(&Pos::new(4, 1, 1)), "240 ticks to break a door");
+            sim.step_ticks(120);
+            !sim.blocks.contains_key(&Pos::new(4, 1, 1)) && !sim.blocks.contains_key(&Pos::new(4, 2, 1))
+        };
+        assert!(corridor(true, "normal"));
+        assert!(!corridor(true, "easy"));
+        assert!(!corridor(false, "normal"));
+
+        for name in ["Johnny", "johnny"] {
+            let mut c = w21_floor(9, 9);
+            let v = w21_mob(&mut c, [2.5, 1.0, 4.5], MobKind::Vindicator);
+            let cow = w21_mob(&mut c, [5.5, 1.0, 4.5], MobKind::Cow);
+            let mut sim = w21_open(&c);
+            let egg = sim.name_mob(v, name).unwrap();
+            assert_eq!(egg.is_some(), name == "Johnny");
+            sim.step_ticks(120);
+            assert_eq!(w21_hp(&sim, cow) < 10.0, name == "Johnny", "{name}");
+        }
+    }
+
+    #[test]
+    fn test_wave21_note_heads_cauldrons_and_channeling() {
+        use crate::world_logic::{Biome, Weather, WorldEnvironment};
+        // On versions without head sounds a covered note block is silent.
+        let mut c = w21_floor(3, 1);
+        c.set(Pos::new(1, 1, 0), Block::NoteBlock { powered: false, note: 3 });
+        c.set(Pos::new(1, 2, 0), Block::custom("creeper_head", Default::default()));
+        c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        c.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+        for (v, heads) in [(crate::versions::MinecraftVersion::Java1_21_4, true), (crate::versions::MinecraftVersion::Java1_16, false)] {
+            let mut sim = Simulator::from_circuit_version(&c, v);
+            sim.set_input("A", 1).unwrap();
+            sim.step_ticks(4);
+            assert_eq!(sim.last_note_played.map(|n| (n.instrument, n.note, n.is_mob_head)), heads.then_some(("creeper", 3, true)), "{v:?}");
+        }
+
+        for (biome, want) in [(Biome::Plains, "water"), (Biome::Desert, "empty"), (Biome::SnowyPlains, "powder_snow")] {
+            let mut c = w21_floor(1, 1);
+            c.set(Pos::new(0, 1, 0), Block::Container { kind: ContainerKind::Cauldron, signal: 0, items: 0 });
+            c.environment = Some(WorldEnvironment { biome, weather: Weather::Rain, random_tick_speed: 4096, ..WorldEnvironment::default() });
+            let mut sim = w21_open(&c);
+            sim.step_ticks(10);
+            let got = match &sim.blocks[&Pos::new(0, 1, 0)] {
+                Block::Container { signal: 0, .. } => "empty",
+                Block::Container { .. } => "water",
+                b if b.kind_name() == "powder_snow_cauldron" => "powder_snow",
+                _ => "other",
+            };
+            assert_eq!(got, want, "{biome:?}");
+        }
+
+        for channeling in [true, false] {
+            let mut c = w21_floor(9, 3);
+            let pig = w21_mob(&mut c, [5.5, 1.0, 1.5], MobKind::Pig);
+            c.environment = Some(WorldEnvironment { weather: Weather::Thunder, ..WorldEnvironment::default() });
+            let mut sim = w21_open(&c);
+            sim.launch_trident([2.5, 1.5, 1.5], [1.0, 0.0, 0.0], 0, 0, channeling, None);
+            sim.step_ticks(10);
+            let struck = w21_find(&sim, MobKind::ZombifiedPiglin) == Some(pig);
+            assert_eq!(struck, channeling, "only a Channeling trident calls lightning");
+        }
+    }
+
+    #[test]
+    fn test_wave21_riders_link_and_state_survives_seeking() {
+        let mut c = w21_floor(40, 7);
+        let camel = w21_mob(&mut c, [4.5, 1.0, 3.5], MobKind::Camel);
+        let villager = w21_mob(&mut c, [4.5, 2.5, 3.5], MobKind::Villager);
+        c.entity_meta.insert(camel, EntityMeta { saddled: true, passenger: Some(villager), ..EntityMeta::default() });
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.entity_meta[&villager].vehicle, Some(camel));
+        sim.step_ticks(3);
+        assert!(sim.mount_action(camel, "dash", 1.0, None, Some(-90.0), None).unwrap().refused.is_none());
+        sim.ring_bell(Pos::new(0, 0, 0));
+        // A clone taken mid-dash must replay exactly.
+        let mut copy = sim.clone();
+        for _ in 0..30 {
+            sim.step_tick();
+            copy.step_tick();
+        }
+        let places = |s: &Simulator| s.entities.iter().map(|e| (e.id, e.pos)).collect::<Vec<_>>();
+        assert_eq!(places(&sim), places(&copy));
+        assert!(places(&sim)[1].1[0] > 10.0, "the rider went along: {:?}", places(&sim));
+    }
+
+    #[test]
+    fn test_wave21_templates() {
+        use crate::library::{build_anvil_grindstone_composter_cauldron_workshop, build_equid_camel_tadpole_trader_lab, build_open_water_fishing_conduit_bell_rig};
+        // #107
+        let mut sim = w21_open(&build_equid_camel_tadpole_trader_lab());
+        sim.step_ticks(5);
+        assert_eq!((sim.read_output("OUT_DAY_LAMP"), sim.read_output("OUT_NIGHT_LAMP")), (Some(1), Some(0)));
+        let (horse, camel) = (w21_find(&sim, MobKind::Horse).unwrap(), w21_find(&sim, MobKind::Camel).unwrap());
+        for id in [horse, camel] {
+            let e = sim.entities.iter().find(|e| e.id == id).unwrap();
+            assert!((e.pos[0] - 1.5).abs() < 0.2, "{:?} wandered off", e);
+        }
+        assert_eq!(sim.mount_action(horse, "jump", 1.0, None, Some(-90.0), None).unwrap().refused, None);
+        assert_eq!(sim.mount_action(camel, "dash", 1.0, None, Some(-90.0), None).unwrap().refused, None);
+        sim.step_ticks(45);
+        let at = |sim: &Simulator, id| sim.entities.iter().find(|e| e.id == id).unwrap().pos;
+        assert_eq!(sim.read_output("OUT_HORSE_LANDED"), Some(1), "horse at {:?}", at(&sim, horse));
+        assert_eq!(sim.read_output("OUT_CAMEL_DASHED"), Some(1), "camel at {:?}", at(&sim, camel));
+        sim.step_ticks(10);
+        assert!(w21_find(&sim, MobKind::Frog).is_some() && w21_find(&sim, MobKind::Tadpole).is_none());
+        sim.set_input("DISPENSE_TADPOLE", 1).unwrap();
+        sim.step_ticks(10);
+        assert!(w21_find(&sim, MobKind::Tadpole).is_some());
+        sim.set_environment_fields(None, None, None, Some(18_000), None, None, None, None, None).unwrap();
+        sim.step_ticks(50);
+        assert_eq!((sim.read_output("OUT_DAY_LAMP"), sim.read_output("OUT_NIGHT_LAMP")), (Some(0), Some(1)));
+        assert!(sim.entity_meta[&w21_find(&sim, MobKind::WanderingTrader).unwrap()].invisibility_ticks > 0);
+        sim.assert_fast_grid_in_sync();
+
+        // #108
+        let c = build_open_water_fishing_conduit_bell_rig();
+        assert!(crate::sim::is_open_water(&c.blocks, &c.waterlogged, Pos::new(3, 2, 3)));
+        let conduit = &crate::world_logic::analyze_conduits(&c.blocks, &c.waterlogged, crate::versions::MinecraftVersion::Java1_21_4)[0];
+        assert!(conduit.active && conduit.frame_blocks == 42 && conduit.attacks_hostiles);
+        let mut sim = w21_open(&c);
+        let (drowned, pillager) = (w21_find(&sim, MobKind::Drowned).unwrap(), w21_find(&sim, MobKind::Pillager).unwrap());
+        let water = |s: &Simulator| s.blocks.values().filter(|b| b.is_water()).count();
+        let before = water(&sim);
+        sim.set_input("PLAY_MOB_HEAD_NOTE", 1).unwrap();
+        sim.set_input("RING_BELL", 1).unwrap();
+        sim.step_ticks(10);
+        assert_eq!((sim.read_output("OUT_MOB_HEAD_PLAYED"), sim.read_output("OUT_BELL_RUNG")), (Some(1), Some(1)));
+        assert!(sim.last_note_played.unwrap().is_mob_head);
+        sim.step_ticks(40);
+        assert!(sim.entity_meta[&pillager].glowing_ticks > 0);
+        sim.step_ticks(60);
+        assert_eq!(water(&sim), before, "no leaks");
+        assert!(w21_hp(&sim, drowned) < 20.0, "the conduit attacks the drowned");
+        sim.step_ticks(390);
+        assert!(!sim.blocks.contains_key(&Pos::new(12, 1, 9)), "Johnny breaks the door");
+        assert_eq!(w21_find(&sim, MobKind::Sheep), None, "and kills the sheep");
+        sim.assert_fast_grid_in_sync();
+
+        // #109
+        let mut sim = w21_open(&build_anvil_grindstone_composter_cauldron_workshop());
+        sim.step_ticks(20);
+        assert_eq!((sim.read_output("OUT_RAIN_CAULDRON_SS"), sim.read_output("OUT_ROOFED_CAULDRON_SS")), (Some(3), Some(0)));
+        let mut peak = 0;
+        for _ in 0..600 {
+            sim.step_tick();
+            peak = peak.max(sim.read_output("OUT_COMPOSTER_LEVEL").unwrap());
+        }
+        assert!(peak >= 7, "{peak}");
+        assert!(sim.read_output("OUT_BONEMEAL_CHEST").unwrap() > 0);
+        assert_eq!(sim.read_output("OUT_ANVIL_CHIPPED"), Some(0));
+        let stick = crate::item_work::WorkItem::new("stick");
+        let uses = (1..200).find(|i| sim.use_anvil(Pos::new(1, 1, 1), &stick, None, Some(&format!("s{i}")), false).unwrap().chipped);
+        assert!(uses.is_some());
+        sim.step_ticks(12);
+        assert_eq!(sim.read_output("OUT_ANVIL_CHIPPED"), Some(1));
+        sim.assert_fast_grid_in_sync();
+
+        for c in [build_equid_camel_tadpole_trader_lab(), build_open_water_fishing_conduit_bell_rig(), build_anvil_grindstone_composter_cauldron_workshop()] {
+            for v in [crate::versions::MinecraftVersion::Java1_21_4, crate::versions::MinecraftVersion::Bedrock1_21] {
+                let rep = crate::drc::run_drc_for_version(&c, v);
+                assert_eq!(rep.error_count, 0, "{} on {v:?}: {:?}", c.name, rep.issues);
+            }
         }
     }
 }

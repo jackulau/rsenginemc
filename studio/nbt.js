@@ -295,6 +295,8 @@ const tLong = (v) => ({ __nbtType: TAG_LONG, value: BigInt(v) });
 const tFloat = (v) => ({ __nbtType: TAG_FLOAT, value: Number(v) });
 const tDouble = (v) => ({ __nbtType: TAG_DOUBLE, value: Number(v) });
 const tStr = (v) => ({ __nbtType: TAG_STRING, value: String(v) });
+// Java 1.21.4 stores names as JSON text components inside a string tag.
+const tText = (v) => tStr(JSON.stringify({ text: String(v) }));
 const tList = (elemType, items) => ({ __nbtType: TAG_LIST, value: { elemType, items } });
 const tByteArr = (v) => ({ __nbtType: TAG_BYTE_ARRAY, value: v });
 const tIntArr = (v) => ({ __nbtType: TAG_INT_ARRAY, value: v });
@@ -454,6 +456,13 @@ export function dustSides(blk, x, y, z, at) {
   return `east=${side.east},north=${side.north},south=${side.south},west=${side.west}`;
 }
 
+// A wire arm reaches another wire, or a hook that faces back along it (TripWireBlock.shouldConnectTo).
+function tripwireJoins(nb, dir) {
+  if (!nb) return false;
+  if (nb.type === 'tripwire') return true;
+  return nb.type === 'tripwire_hook' && (nb.facing || nb.props?.facing) === OPPOSITE_DIR[dir];
+}
+
 export const blockLookup = (blocks) => {
   const m = new Map(blocks.map((b) => [`${b.pos[0]},${b.pos[1]},${b.pos[2]}`, b]));
   return (x, y, z) => m.get(`${x},${y},${z}`);
@@ -477,7 +486,19 @@ export function toMinecraftBlockstate(blk, wlSet = null, at = null) {
   if (t === 'light_weighted_pressure_plate' || t === 'heavy_weighted_pressure_plate') {
     return `minecraft:${t}[power=${blk.power | 0}]`;
   }
-  if (t === 'tripwire') return `minecraft:tripwire[powered=${blk.triggered ? 'true' : 'false'}]`;
+  if (t === 'tripwire') {
+    const tp = blk.props || {};
+    const out = { powered: (blk.triggered || tp.powered === 'true') ? 'true' : 'false' };
+    for (const k of ['attached', 'disarmed', 'north', 'east', 'south', 'west']) {
+      if (tp[k] !== undefined) out[k] = String(tp[k]) === 'true' ? 'true' : 'false';
+    }
+    if (at && Array.isArray(blk.pos)) {
+      for (const [dir, dx, dz] of HORIZONTAL) {
+        if (out[dir] === undefined && tripwireJoins(at(blk.pos[0] + dx, blk.pos[1], blk.pos[2] + dz), dir)) out[dir] = 'true';
+      }
+    }
+    return formatBlockstate('tripwire', out);
+  }
   if (t === 'sculk_sensor' || t === 'calibrated_sculk_sensor') {
     const p = blk.power | 0;
     const phase = p > 0 ? 'active' : 'inactive';
@@ -895,7 +916,15 @@ export function fromMinecraftBlockstate(name, props = {}) {
   if (short.endsWith('_pressure_plate')) {
     return { type: short.includes('stone') ? 'stone_pressure_plate' : 'oak_pressure_plate', power: bProp('powered', false) ? 15 : 0 };
   }
-  if (short === 'tripwire') return { type: 'tripwire', triggered: bProp('powered', false) };
+  if (short === 'tripwire') {
+    const wire = { type: 'tripwire', triggered: bProp('powered', false) };
+    const kept = {};
+    for (const k of ['attached', 'disarmed', 'north', 'east', 'south', 'west']) {
+      if (props[k] !== undefined) kept[k] = bProp(k, false) ? 'true' : 'false';
+    }
+    if (Object.keys(kept).length) wire.props = kept;
+    return wire;
+  }
   if (short === 'sculk_sensor') return attachWaterlogged({ type: 'sculk_sensor', power: iProp('power', 0) }, props);
   if (short === 'calibrated_sculk_sensor') return attachWaterlogged({ type: 'calibrated_sculk_sensor', facing: props.facing || 'north', power: iProp('power', 0) }, props);
   if (short === 'daylight_detector') return { type: 'daylight_detector', inverted: bProp('inverted', false), power: iProp('power', 0) };
@@ -925,7 +954,7 @@ export function fromMinecraftBlockstate(name, props = {}) {
 
 function maxStackForItem(id) {
   const s = stripNs(id);
-  if (/(sword|pickaxe|axe|shovel|hoe|bow|crossbow|trident|helmet|chestplate|leggings|boots|elytra|shield|minecart|boat|shulker_box|potion|totem|saddle|water_bucket|lava_bucket|milk_bucket)/.test(s)) return 1;
+  if (/(sword|pickaxe|axe|shovel|hoe|bow|crossbow|trident|helmet|chestplate|leggings|boots|elytra|shield|minecart|boat|shulker_box|potion|totem|saddle|horse_armor|[a-z]_bucket$)/.test(s)) return 1;
   if (/(ender_pearl|snowball|egg|bucket|sign|banner|honey_bottle|armor_stand)/.test(s)) return 16;
   return 64;
 }
@@ -981,13 +1010,23 @@ const LEGACY_BEACON_EFFECT_MAP = {
   1: 'speed', 3: 'haste', 5: 'strength', 8: 'jump_boost', 10: 'regeneration', 11: 'resistance',
 };
 
+function flattenTextComponent(c) {
+  if (c === undefined || c === null) return '';
+  if (Array.isArray(c)) return c.map(flattenTextComponent).join('');
+  if (typeof c === 'object') return flattenTextComponent(c.text) + flattenTextComponent(c.extra);
+  return String(c);
+}
+
 function parseNbtTextValue(raw) {
   if (raw === undefined || raw === null) return '';
+  if (typeof raw === 'object') return flattenTextComponent(raw);
   const s = String(raw).trim();
-  if (s.startsWith('{') && s.endsWith('}')) {
+  if (/^(\{[\s\S]*\}|\[[\s\S]*\]|"[\s\S]*")$/.test(s)) {
     try {
       const obj = JSON.parse(s);
-      if (obj && typeof obj === 'object' && typeof obj.text === 'string') return obj.text;
+      if (typeof obj === 'string' || Array.isArray(obj) || typeof obj?.text === 'string' || Array.isArray(obj?.extra)) {
+        return flattenTextComponent(obj);
+      }
     } catch {}
   }
   return s;
@@ -1349,6 +1388,9 @@ function extractInventory(te, blk) {
   return inv;
 }
 
+// Blocks that always carry a block entity whose id is the block id and that Studio has no fields for.
+const SELF_NAMED_BLOCK_ENTITIES = new Set(['conduit', 'bell', 'enchanting_table']);
+
 function blockEntityIdForBlock(blk) {
   const mcId = getMcId(blk);
   if (mcId) {
@@ -1362,6 +1404,7 @@ function blockEntityIdForBlock(blk) {
     if (mcId === 'campfire' || mcId === 'soul_campfire') return 'minecraft:campfire';
     if (mcId === 'spawner') return 'minecraft:mob_spawner';
     if (mcId === 'trial_spawner') return 'minecraft:trial_spawner';
+    if (SELF_NAMED_BLOCK_ENTITIES.has(mcId)) return `minecraft:${mcId}`;
     if (['chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'barrel', 'hopper', 'dropper', 'dispenser', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(mcId)) {
       return `minecraft:${mcId}`;
     }
@@ -1377,6 +1420,7 @@ function blockEntityIdForBlock(blk) {
     if (blk.type === 'campfire' || blk.type === 'soul_campfire') return 'minecraft:campfire';
     if (blk.type === 'spawner') return 'minecraft:mob_spawner';
     if (blk.type === 'trial_spawner') return 'minecraft:trial_spawner';
+    if (SELF_NAMED_BLOCK_ENTITIES.has(blk.type)) return `minecraft:${blk.type}`;
     if (['hopper', 'dropper', 'dispenser', 'barrel', 'chest', 'trapped_chest', 'furnace', 'blast_furnace', 'smoker', 'crafter', 'lectern', 'brewing_stand', 'chiseled_bookshelf', 'jukebox', 'decorated_pot', 'shelf'].includes(blk.type)) {
       return `minecraft:${blk.type}`;
     }
@@ -1592,6 +1636,11 @@ function buildBlockEntityPayload(blk, inv) {
     fields.Items = tList(TAG_COMPOUND, buildItemsNbtList(slots));
     return { teId: be.id || teId, fields };
   }
+  if (SELF_NAMED_BLOCK_ENTITIES.has(mcId)) {
+    if (mcId === 'enchanting_table' && be?.custom_name) fields.CustomName = tText(be.custom_name);
+    return { teId, fields };
+  }
+
   if (!inv) return null;
   const items = buildItemsNbtList(inv.slots);
   fields.Items = tList(TAG_COMPOUND, items);
@@ -1644,7 +1693,8 @@ function collectBlockEntities(circuit, posMap, minX, minY, minZ) {
     const needsBe = !!blk.block_entity
       || (isLectern && ((blk.signal | 0) > 0 || blk.props?.has_book === 'true'))
       || (Array.isArray(blk.cooking_slots) && blk.cooking_slots.some(Boolean))
-      || !!blk.spawn_mob;
+      || !!blk.spawn_mob
+      || SELF_NAMED_BLOCK_ENTITIES.has(getMcId(blk) || blk.type);
     if (needsBe) {
       const built = buildBlockEntityPayload(blk, null);
       if (built) {
@@ -1692,7 +1742,7 @@ function extractEquipmentList(rawList, expectedLen) {
 }
 
 function attachCommonEntityNbt(ent, data) {
-  if (ent.custom_name !== undefined && ent.custom_name !== '') data.CustomName = tStr(String(ent.custom_name));
+  if (ent.custom_name !== undefined && ent.custom_name !== '') data.CustomName = tText(ent.custom_name);
   if (ent.custom_name_visible) data.CustomNameVisible = tByte(1);
   if (ent.persistence_required) data.PersistenceRequired = tByte(1);
   if (ent.no_ai) data.NoAI = tByte(1);
@@ -1723,6 +1773,9 @@ function shiftEntityPos(e, dx, dy, dz) {
   if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) {
     out.beam_target = [e.beam_target[0] + dx, e.beam_target[1] + dy, e.beam_target[2] + dz];
   }
+  if (Array.isArray(e.trident_owner_pos) && e.trident_owner_pos.length >= 3) {
+    out.trident_owner_pos = [e.trident_owner_pos[0] + dx, e.trident_owner_pos[1] + dy, e.trident_owner_pos[2] + dz];
+  }
   if (Array.isArray(e.passengers) && e.passengers.length) {
     out.passengers = e.passengers.map((p) => shiftEntityPos(p, dx, dy, dz));
   }
@@ -1747,9 +1800,297 @@ const ENTITY_EFFECT_TICK_MAP = [
   ['oozing_ticks', 'oozing'],
   ['weaving_ticks', 'weaving'],
   ['wind_charged_ticks', 'wind_charged'],
+  ['invisibility_ticks', 'invisibility'],
+  ['hunger_ticks', 'hunger'],
+  ['mining_fatigue_ticks', 'mining_fatigue'],
 ];
 const EFFECT_ID_TO_TICK_FIELD = Object.fromEntries(ENTITY_EFFECT_TICK_MAP.map(([f, id]) => [id, f]));
 EFFECT_ID_TO_TICK_FIELD.swiftness = 'swiftness_ticks';
+
+const AXOLOTL_VARIANT_NAMES = ['lucy', 'wild', 'gold', 'cyan', 'blue'];
+const PARROT_VARIANT_NAMES = ['red_blue', 'blue', 'green', 'yellow_blue', 'gray'];
+const RABBIT_VARIANT_NAMES = { 0: 'brown', 1: 'white', 2: 'black', 3: 'white_splotched', 4: 'gold', 5: 'salt', 99: 'evil' };
+const FROG_VARIANT_NAMES = ['temperate', 'cold', 'warm'];
+const EQUID_MOBS = new Set(['horse', 'donkey', 'camel']);
+const ZOMBIE_LIKE_BABIES = new Set(['zombie', 'zombie_villager', 'husk', 'drowned', 'zombified_piglin', 'piglin', 'zoglin']);
+
+// Engine state the game does not save itself. Written in PascalCase (play_dead_ticks as PlayDeadTicks);
+// Minecraft ignores unknown tags.
+const ENGINE_INT_TAGS = [
+  'shield_raised_ticks', 'shield_disabled_ticks', 'fatal_poison_ticks', 'play_dead_ticks', 'axolotl_dry_ticks',
+  'camel_dash_cooldown', 'drink_timer', 'door_break_ticks',
+  'fishing_lure', 'fishing_luck', 'fishing_wait_ticks', 'fishing_hook_ticks', 'fishing_bite_ticks',
+];
+const ENGINE_BOOL_TAGS = ['allay_dancing', 'parrot_dancing', 'parrot_tamed', 'trident_returning', 'trident_returned', 'fishing_open_water'];
+const ENGINE_STR_TAGS = ['parrot_mimic_kind', 'drinking_item'];
+
+const withNs = (s) => (String(s).includes(':') ? String(s) : `minecraft:${s}`);
+const pascalTag = (s) => s.split('_').map((w) => w[0].toUpperCase() + w.slice(1)).join('');
+const readEngineTag = (nbt, field) => nbt[field] ?? nbt[pascalTag(field)];
+
+/** Variant as an index, from the engine's number field or from a name in `variant`. */
+function variantIndex(ent, field, names) {
+  const raw = ent[field] ?? ent.variant;
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number') return raw;
+  const s = stripNs(String(raw)).toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  const hit = Object.entries(names).find(([, n]) => n === s || (s === 'grey' && n === 'gray'));
+  return hit ? Number(hit[0]) : null;
+}
+
+function enchantedItem(id, levels) {
+  const lv = {};
+  for (const [k, v] of Object.entries(levels)) if (Number(v) > 0) lv[`minecraft:${k}`] = tInt(Number(v));
+  const item = { id: tStr(withNs(id)), count: tInt(1) };
+  if (Object.keys(lv).length) item.components = { 'minecraft:enchantments': { levels: lv } };
+  return item;
+}
+
+function itemEnchantLevel(item, ench) {
+  const encs = item?.components?.['minecraft:enchantments'];
+  const lv = encs?.levels || encs;
+  const v = lv?.[`minecraft:${ench}`] ?? lv?.[ench]
+    ?? (item?.tag?.Enchantments || []).find?.((e) => stripNs(String(e?.id || '')) === ench)?.lvl;
+  return Number(v || 0);
+}
+
+/** Wave 20 and 21 engine fields, under the tag names Java 1.21.4 uses. */
+function attachWaveEntityNbt(ent, mob, data) {
+  for (const f of ENGINE_INT_TAGS) if (Number(ent[f] || 0) > 0) data[pascalTag(f)] = tInt(Math.round(Number(ent[f])));
+  for (const f of ENGINE_BOOL_TAGS) if (ent[f]) data[pascalTag(f)] = tByte(1);
+  for (const f of ENGINE_STR_TAGS) if (ent[f]) data[pascalTag(f)] = tStr(stripNs(String(ent[f])));
+  if (Number(ent.absorption_hp || 0) > 0) data.AbsorptionAmount = tFloat(ent.absorption_hp);
+  if (!mob) return;
+
+  if (ent.baby && ZOMBIE_LIKE_BABIES.has(mob)) data.IsBaby = tByte(1);
+  if (mob === 'axolotl' || mob === 'parrot') {
+    const names = mob === 'axolotl' ? AXOLOTL_VARIANT_NAMES : PARROT_VARIANT_NAMES;
+    const v = variantIndex(ent, `${mob}_variant`, names);
+    if (v !== null) {
+      delete data.variant;
+      data.Variant = tInt(Math.max(0, Math.min(names.length - 1, v)));
+    }
+  } else if (mob === 'rabbit') {
+    const v = variantIndex(ent, 'rabbit_variant', RABBIT_VARIANT_NAMES);
+    if (v !== null) {
+      delete data.variant;
+      data.RabbitType = tInt(v === 99 ? 99 : Math.max(0, Math.min(5, v)));
+    }
+    if (Number(ent.rabbit_more_carrot_ticks || 0) > 0) data.MoreCarrotTicks = tInt(Number(ent.rabbit_more_carrot_ticks));
+  } else if (mob === 'frog') {
+    const v = variantIndex(ent, 'frog_variant', FROG_VARIANT_NAMES);
+    if (v !== null) data.variant = tStr(withNs(FROG_VARIANT_NAMES[v] || 'temperate'));
+  } else if (mob === 'fox' && typeof ent.variant === 'string' && ent.variant) {
+    delete data.variant;
+    data.Type = tStr(stripNs(ent.variant));
+  } else if ((mob === 'cat' || mob === 'wolf') && typeof ent.variant === 'string' && ent.variant) {
+    data.variant = tStr(withNs(ent.variant));
+  } else if (mob === 'sheep' && ent.color === undefined && ent.sheep_color !== undefined) {
+    data.Color = tByte(Math.max(0, Math.min(15, Number(ent.sheep_color) | 0)));
+  } else if (mob === 'allay') {
+    if (Number(ent.allay_duplication_cooldown || 0) > 0) {
+      data.DuplicationCooldown = tLong(Math.round(Number(ent.allay_duplication_cooldown)));
+      data.CanDuplicate = tByte(0);
+    }
+  } else if (mob === 'vindicator') {
+    if (ent.vindicator_johnny) data.Johnny = tByte(1);
+  } else if (mob === 'tadpole') {
+    data.Age = tInt(Math.max(0, Math.min(24000, Math.round(Number(ent.tadpole_age || 0)))));
+  } else if (mob === 'wandering_trader') {
+    if (ent.trader_despawn_ticks !== undefined) data.DespawnDelay = tInt(Math.round(Number(ent.trader_despawn_ticks)));
+  } else if (EQUID_MOBS.has(mob)) {
+    data.Tame = tByte(ent.tamed ? 1 : 0);
+    if (ent.saddled) data.SaddleItem = { id: tStr('minecraft:saddle'), count: tInt(1) };
+    if (mob === 'horse') {
+      if (ent.horse_variant !== undefined) {
+        delete data.variant;
+        data.Variant = tInt(Number(ent.horse_variant) | 0);
+      }
+      if (ent.horse_armor) data.body_armor_item = { id: tStr(withNs(ent.horse_armor)), count: tInt(1) };
+    }
+    if (mob === 'donkey') {
+      data.ChestedHorse = tByte(ent.has_chest ? 1 : 0);
+      if (ent.has_chest) data.Items = tList(TAG_COMPOUND, buildItemsNbtList(ent.mob_inventory?.slots || []));
+    }
+    if (mob === 'camel') data.LastPoseTick = tLong(ent.camel_sitting ? -1 : 0);
+    const attrs = [];
+    const attr = (id, base) => {
+      if (base !== undefined && base !== null) attrs.push({ id: tStr(`minecraft:${id}`), base: tDouble(base) });
+    };
+    attr('max_health', ent.max_health);
+    attr('jump_strength', ent.horse_jump_strength);
+    attr('movement_speed', ent.horse_speed);
+    if (attrs.length) data.attributes = tList(TAG_COMPOUND, attrs);
+  }
+}
+
+const BEDROCK_ATTRIBUTE_IDS = { max_health: 'health', jump_strength: 'horse.jump_strength', movement_speed: 'movement' };
+
+function readAttributeBase(nbt, name) {
+  const list = Array.isArray(nbt.attributes) ? nbt.attributes : (Array.isArray(nbt.Attributes) ? nbt.Attributes : []);
+  for (const a of list) {
+    const id = stripNs(String(a?.id ?? a?.Name ?? '')).replace(/^(generic|horse)\./, '');
+    if (id === name) return Number(a.base ?? a.Base);
+    if (id === BEDROCK_ATTRIBUTE_IDS[name]) return Number((name === 'max_health' ? a.Max : undefined) ?? a.Base);
+  }
+  return undefined;
+}
+
+function readWaveEntityNbt(nbt, mob, ent) {
+  for (const f of ENGINE_INT_TAGS) {
+    const v = Number(readEngineTag(nbt, f) || 0);
+    if (v > 0) ent[f] = v;
+  }
+  for (const f of ENGINE_BOOL_TAGS) if (Number(readEngineTag(nbt, f) || 0) !== 0) ent[f] = true;
+  for (const f of ENGINE_STR_TAGS) {
+    const v = readEngineTag(nbt, f);
+    if (v) ent[f] = stripNs(String(v));
+  }
+  if (Number(nbt.AbsorptionAmount || 0) > 0) ent.absorption_hp = Number(nbt.AbsorptionAmount);
+  if (!mob) return;
+
+  if (Number(nbt.IsBaby || 0) !== 0) ent.baby = true;
+  if (mob === 'axolotl' || mob === 'parrot') {
+    const names = mob === 'axolotl' ? AXOLOTL_VARIANT_NAMES : PARROT_VARIANT_NAMES;
+    const v = variantIndex({ variant: nbt.Variant ?? nbt.variant }, 'none', names);
+    if (v !== null) {
+      ent[`${mob}_variant`] = Math.max(0, Math.min(names.length - 1, v));
+      ent.variant = names[ent[`${mob}_variant`]];
+    }
+  } else if (mob === 'rabbit') {
+    const v = variantIndex({ variant: nbt.RabbitType ?? nbt.Variant ?? nbt.variant }, 'none', RABBIT_VARIANT_NAMES);
+    if (v !== null) {
+      ent.rabbit_variant = v === 99 ? 99 : Math.max(0, Math.min(5, v));
+      ent.variant = RABBIT_VARIANT_NAMES[ent.rabbit_variant];
+    }
+    if (Number(nbt.MoreCarrotTicks || 0) > 0) ent.rabbit_more_carrot_ticks = Number(nbt.MoreCarrotTicks);
+  } else if (mob === 'frog') {
+    const v = variantIndex({ variant: nbt.variant ?? nbt.Variant }, 'none', FROG_VARIANT_NAMES);
+    if (v !== null) {
+      ent.frog_variant = v;
+      ent.variant = FROG_VARIANT_NAMES[v] || 'temperate';
+    }
+  } else if (mob === 'fox' && typeof nbt.Type === 'string') {
+    ent.variant = stripNs(nbt.Type);
+  } else if (mob === 'sheep' && ent.color !== undefined) {
+    ent.sheep_color = DYE_NAME_TO_INT[ent.color] ?? 0;
+  } else if (mob === 'allay') {
+    if (Number(nbt.DuplicationCooldown || 0) > 0) ent.allay_duplication_cooldown = Number(nbt.DuplicationCooldown);
+  } else if (mob === 'vindicator') {
+    if (Number(nbt.Johnny || 0) !== 0 || parseNbtTextValue(nbt.CustomName) === 'Johnny') ent.vindicator_johnny = true;
+  } else if (mob === 'tadpole') {
+    ent.tadpole_age = Math.max(0, Math.min(24000, Number(nbt.Age || 0)));
+  } else if (mob === 'wandering_trader') {
+    if (nbt.DespawnDelay !== undefined) ent.trader_despawn_ticks = Number(nbt.DespawnDelay);
+  } else if (EQUID_MOBS.has(mob)) {
+    // Java 1.21.4 first, then 1.21.5+ `equipment`, older Java and Bedrock layouts.
+    if (Number(nbt.Tame ?? nbt.IsTamed ?? 0) !== 0) ent.tamed = true;
+    if (nbt.SaddleItem?.id || nbt.equipment?.saddle?.id || Number(nbt.Saddle ?? nbt.Saddled ?? 0) !== 0) ent.saddled = true;
+    if (mob === 'horse') {
+      if (nbt.Variant !== undefined) {
+        ent.horse_variant = nbt.MarkVariant !== undefined
+          ? (Number(nbt.Variant) & 0xff) | (Number(nbt.MarkVariant) << 8)
+          : Number(nbt.Variant);
+        delete ent.variant;
+      }
+      const armor = nbt.body_armor_item?.id || nbt.body_armor_item?.Name || nbt.equipment?.body?.id || nbt.ArmorItem?.id;
+      if (armor) ent.horse_armor = stripNs(String(armor));
+    }
+    if (mob === 'donkey' && Number(nbt.ChestedHorse ?? nbt.Chested ?? 0) !== 0) {
+      ent.has_chest = true;
+      const bedrock = Array.isArray(nbt.ChestItems);
+      const items = (bedrock ? nbt.ChestItems : (Array.isArray(nbt.Items) ? nbt.Items : [])).filter((it) => it?.id || it?.Name);
+      // Before 1.20.5 the chest started at slot 2, after the saddle and armour slots.
+      const shift = !bedrock && items.some((it) => Number(it.Slot) > 14 || it.Count !== undefined) ? 2 : 0;
+      ent.mob_inventory = {
+        slots: items.map((it) => {
+          const item = stripNs(String(it.id || it.Name));
+          const max = maxStackForItem(item);
+          return { slot: Number(it.Slot || 0) - shift, item, count: Math.min(max, Number(it.count ?? it.Count ?? 1)), max_stack: max };
+        }).filter((s) => s.slot >= 0 && s.slot < 15),
+      };
+    }
+    if (mob === 'camel' && Number(nbt.LastPoseTick || 0) < 0) ent.camel_sitting = true;
+    const maxHp = readAttributeBase(nbt, 'max_health');
+    const jump = readAttributeBase(nbt, 'jump_strength');
+    const speed = readAttributeBase(nbt, 'movement_speed');
+    if (maxHp !== undefined) ent.max_health = maxHp;
+    if (jump !== undefined) ent.horse_jump_strength = jump;
+    if (speed !== undefined) ent.horse_speed = speed;
+  }
+}
+
+/** Rewrites the tags Bedrock spells differently, on the entity and everything riding it. */
+function toBedrockEntityTags(ent, data) {
+  if (data.CustomName) data.CustomName = tStr(String(ent.custom_name));
+  const mob = String(ent.mob || '').toLowerCase();
+  if (EQUID_MOBS.has(mob)) {
+    for (const k of ['Tame', 'SaddleItem', 'ChestedHorse', 'Items', 'attributes']) delete data[k];
+    data.IsTamed = tByte(ent.tamed ? 1 : 0);
+    data.Saddled = tByte(ent.saddled ? 1 : 0);
+    if (mob === 'horse' && ent.horse_variant !== undefined) {
+      data.Variant = tInt(Number(ent.horse_variant) & 0xff);
+      data.MarkVariant = tInt((Number(ent.horse_variant) >> 8) & 0xff);
+    }
+    if (ent.horse_armor && mob === 'horse') data.body_armor_item = bedrockItem({ item: ent.horse_armor, count: 1 });
+    if (mob === 'donkey') {
+      data.Chested = tByte(ent.has_chest ? 1 : 0);
+      if (ent.has_chest) {
+        data.ChestItems = tList(TAG_COMPOUND, (ent.mob_inventory?.slots || []).map((s) => ({ Slot: tByte(s.slot), ...bedrockItem(s) })));
+      }
+    }
+    const attrs = [];
+    for (const [name, val] of [['max_health', ent.max_health], ['jump_strength', ent.horse_jump_strength], ['movement_speed', ent.horse_speed]]) {
+      if (val === undefined || val === null) continue;
+      attrs.push({ Name: tStr(`minecraft:${BEDROCK_ATTRIBUTE_IDS[name]}`), Base: tFloat(val), Current: tFloat(val), Max: tFloat(val) });
+    }
+    if (attrs.length) data.Attributes = tList(TAG_COMPOUND, attrs);
+  }
+  // entityToNbtData keeps riders in order, so the two lists line up.
+  const riders = data.Passengers?.value?.items || data.Passengers?.value || data.Passengers?.items;
+  if (Array.isArray(riders) && riders.length === ent.passengers?.length) {
+    riders.forEach((r, i) => toBedrockEntityTags(ent.passengers[i], r));
+  }
+}
+
+const bedrockItem = (s) => ({ Name: tStr(withNs(s.item)), Count: tByte(s.count || 1), Damage: tShort(0), WasPickedUp: tByte(0) });
+
+/** Entities to write, with riders linked by id (`passenger`, `passenger2`) nested under what they ride. */
+function exportableEntities(circuit) {
+  const list = circuit?.entities || [];
+  if (!list.some((e) => e?.passenger !== undefined || e?.passenger2 !== undefined)) return list;
+  const byId = new Map(list.filter((e) => e?.id !== undefined).map((e) => [e.id, e]));
+  const nested = new Set();
+  const nest = (e, path) => {
+    const riders = [e.passenger, e.passenger2]
+      .filter((id) => id !== undefined && id !== null && byId.has(id) && !path.has(id))
+      .map((id) => {
+        nested.add(id);
+        return nest(byId.get(id), new Set([...path, id]));
+      });
+    return riders.length ? { ...e, passengers: [...(e.passengers || []), ...riders] } : e;
+  };
+  const built = list.map((e) => [e, e ? nest(e, new Set([e.id])) : e]);
+  return built.filter(([e]) => e && !nested.has(e.id)).map(([, out]) => out);
+}
+
+/** The engine links riders by id, so nested passengers become entities of their own. */
+function linkPassengersById(circuit) {
+  const list = circuit?.entities;
+  if (!Array.isArray(list) || !list.some((e) => e?.passengers?.length)) return circuit;
+  let nextId = Math.max(0, ...list.map((e) => Number(e.id) || 0)) + 1;
+  const out = [];
+  const add = (e) => {
+    const { passengers, ...ent } = e;
+    if (ent.id === undefined) ent.id = nextId++;
+    out.push(ent);
+    (passengers || []).slice(0, 2).forEach((p, i) => { ent[i ? 'passenger2' : 'passenger'] = add(p); });
+    return ent.id;
+  };
+  list.forEach(add);
+  return { ...circuit, entities: out };
+}
 
 function entityToNbtData(ent, minX, minY, minZ) {
   if (!ent || !ent.pos) return null;
@@ -1935,6 +2276,7 @@ function entityToNbtData(ent, minX, minY, minZ) {
     if (ent.inventory?.slots?.length) {
       data.Inventory = tList(TAG_COMPOUND, buildItemsNbtList(ent.inventory.slots));
     }
+    attachWaveEntityNbt(ent, stripNs(mcId), data);
   } else if (et === 'armor_stand') {
     mcId = 'minecraft:armor_stand';
     if (Array.isArray(ent.armor_items) && ent.armor_items.length) {
@@ -2056,7 +2398,17 @@ function entityToNbtData(ent, minX, minY, minZ) {
       data.ExplosionPower = tByte(Number(ent.explosion_power ?? 1));
       if (ent.fireball_reflected || ent.reflected) data.fireball_reflected = tByte(1);
     } else {
-      mcId = `minecraft:${pKind}`;
+      mcId = `minecraft:${pKind === 'arrow' && ent.arrow_is_spectral ? 'spectral_arrow' : pKind}`;
+    }
+    attachWaveEntityNbt(ent, '', data);
+    if (Number(ent.arrow_piercing || 0) > 0) data.PierceLevel = tByte(Math.min(127, Number(ent.arrow_piercing) | 0));
+    if (pKind === 'trident') {
+      data.item = enchantedItem('trident', {
+        impaling: ent.trident_impaling, loyalty: ent.trident_loyalty, channeling: ent.trident_channeling ? 1 : 0,
+      });
+      if (Array.isArray(ent.trident_owner_pos) && ent.trident_owner_pos.length >= 3) {
+        data.TridentOwnerPos = tList(TAG_DOUBLE, [ent.trident_owner_pos[0] - minX, ent.trident_owner_pos[1] - minY, ent.trident_owner_pos[2] - minZ]);
+      }
     }
     if (pKind === 'arrow' && (ent.potion_effect || ent.potion || ent.arrow_effect)) {
       const pot = String(ent.potion_effect || ent.potion || ent.arrow_effect);
@@ -2114,7 +2466,8 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
     return null;
   }
   const rawVel = Array.isArray(nbt.Motion) && nbt.Motion.length >= 3 ? nbt.Motion.map(Number) : [0, 0, 0];
-  const id = stripNs(String(nbt.identifier || nbt.id || rawEnt.identifier || rawEnt.Id || rawEnt.id || ''));
+  const rawId = stripNs(String(nbt.identifier || nbt.id || rawEnt.identifier || rawEnt.Id || rawEnt.id || ''));
+  const id = rawId === 'thrown_trident' ? 'trident' : rawId;
   if (!id) return null;
 
   const base = { pos, vel: rawVel };
@@ -2238,6 +2591,23 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
       ent.on_fire = Number(nbt.Fire);
       if (id === 'arrow' || id === 'spectral_arrow') ent.arrow_on_fire = true;
     }
+    if (id === 'spectral_arrow' || (id === 'arrow' && Number(readEngineTag(nbt, 'arrow_is_spectral') || 0) !== 0)) {
+      ent.type = 'arrow';
+      ent.projectile = 'arrow';
+      ent.arrow_is_spectral = true;
+    }
+    if (Number(nbt.PierceLevel || 0) > 0) ent.arrow_piercing = Number(nbt.PierceLevel);
+    if (id === 'trident') {
+      const tri = nbt.item || nbt.Trident;
+      const imp = itemEnchantLevel(tri, 'impaling') || Number(readEngineTag(nbt, 'trident_impaling') || 0);
+      const loy = itemEnchantLevel(tri, 'loyalty') || Number(readEngineTag(nbt, 'trident_loyalty') || 0);
+      if (imp > 0) ent.trident_impaling = imp;
+      if (loy > 0) ent.trident_loyalty = loy;
+      if (itemEnchantLevel(tri, 'channeling') > 0 || Number(readEngineTag(nbt, 'trident_channeling') || 0) > 0) ent.trident_channeling = true;
+      const op = readEngineTag(nbt, 'trident_owner_pos');
+      if (Array.isArray(op) && op.length >= 3) ent.trident_owner_pos = [Number(op[0]) + offsetX, Number(op[1]) + offsetY, Number(op[2]) + offsetZ];
+    }
+    readWaveEntityNbt(nbt, '', ent);
     if (id === 'arrow') {
       const tipPot = nbt.item?.components?.['minecraft:potion_contents']?.potion || nbt.Potion || '';
       if (tipPot) ent.potion_effect = stripNs(String(tipPot));
@@ -2368,6 +2738,7 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
         if (inv0 && inv0.id) ent.held_item = stripNs(String(inv0.id));
       }
     }
+    readWaveEntityNbt(nbt, id, ent);
   }
 
   if (!ent) return null;
@@ -2665,7 +3036,7 @@ export async function exportLitematicBytes(circuit, { weOffset = null, regions =
       ...fields,
     }));
     const litematicEntities = [];
-    for (const ent of regSpec.entities || []) {
+    for (const ent of exportableEntities(regSpec)) {
       const built = entityToNbtData(ent, minX, minY, minZ);
       if (built) {
         litematicEntities.push({
@@ -2984,7 +3355,7 @@ export async function exportSchemBytes(circuit, { version = 2, weOffset = null }
     ...fields,
   }));
   const schemEntities = [];
-  for (const ent of circuit.entities || []) {
+  for (const ent of exportableEntities(circuit)) {
     const built = entityToNbtData(ent, minX, minY, minZ);
     if (built) {
       schemEntities.push({
@@ -3057,7 +3428,7 @@ export async function exportSchemV3Bytes(circuit, { weOffset = null } = {}) {
     Data: fields,
   }));
   const schemEntities = [];
-  for (const ent of circuit.entities || []) {
+  for (const ent of exportableEntities(circuit)) {
     const built = entityToNbtData(ent, minX, minY, minZ);
     if (built) {
       schemEntities.push({
@@ -3445,7 +3816,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
 
   if (includeNbt && Array.isArray(circuit.entities) && circuit.entities.length) {
     const fmtNum = (n) => Number(Number(n).toFixed(4));
-    for (const ent of circuit.entities) {
+    for (const ent of exportableEntities(circuit)) {
       const built = entityToNbtData(ent, minX, minY, minZ);
       if (!built) continue;
       const ex = fmtNum(ox + built.pos[0]);
@@ -3553,7 +3924,7 @@ export async function exportStructureNbtBytes(circuit) {
   }
 
   const nbtEntities = [];
-  for (const ent of circuit.entities || []) {
+  for (const ent of exportableEntities(circuit)) {
     const built = entityToNbtData(ent, minX, minY, minZ);
     if (built) {
       nbtEntities.push({
@@ -3745,7 +4116,7 @@ function legacyIdToBlock(id, data) {
       attached: String((d & 4) !== 0),
       powered: String((d & 8) !== 0),
     });
-    case 132: return fromMinecraftBlockstate('tripwire', { powered: String((d & 1) !== 0), attached: String((d & 4) !== 0) });
+    case 132: return fromMinecraftBlockstate('tripwire', { powered: String((d & 1) !== 0), attached: String((d & 4) !== 0), disarmed: String((d & 8) !== 0) });
     case 133: return fromMinecraftBlockstate('emerald_block');
     case 137: case 210: case 211: {
       const cbNm = id === 210 ? 'repeating_command_block' : (id === 211 ? 'chain_command_block' : 'command_block');
@@ -5047,6 +5418,7 @@ const BEDROCK_BLOCK_ENTITY_ID_MAP = {
   sculk_shrieker: 'SculkShrieker',
   sculk_catalyst: 'SculkCatalyst',
   enchanting_table: 'EnchantTable',
+  conduit: 'Conduit',
 };
 
 function javaTeIdToBedrockId(teId) {
@@ -5160,12 +5532,16 @@ export async function exportMcstructureBytes(circuit) {
   }
 
   const nbtEntities = [];
-  for (const e of circuit.entities || []) {
+  for (const e of exportableEntities(circuit)) {
     const built = entityToNbtData(e, minX, minY, minZ);
     if (built) {
+      toBedrockEntityTags(e, built.data);
+      // Bedrock has its own id for a thrown trident and no spectral arrow entity.
+      if (built.mcId === 'minecraft:spectral_arrow') built.data.ArrowIsSpectral = tByte(1);
+      const bedrockId = { 'minecraft:trident': 'minecraft:thrown_trident', 'minecraft:spectral_arrow': 'minecraft:arrow' }[built.mcId] || built.mcId;
       nbtEntities.push({
-        identifier: tStr(built.mcId),
-        id: tStr(built.mcId),
+        identifier: tStr(bedrockId),
+        id: tStr(bedrockId),
         Pos: tList(TAG_FLOAT, built.pos),
         ...built.data,
       });
@@ -5758,6 +6134,10 @@ export async function parseDatapackZipBytes(rawBytes, fallbackName = 'datapack')
 }
 
 export async function parseAnySchematicFile(filename, arrayBuffer, opts = null) {
+  return linkPassengersById(await parseByFormat(filename, arrayBuffer, opts));
+}
+
+async function parseByFormat(filename, arrayBuffer, opts) {
   const lower = filename.toLowerCase();
   const base = filename.replace(/\.[^.]+$/, '');
   const u8 = new Uint8Array(arrayBuffer);

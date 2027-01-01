@@ -11,6 +11,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+#[path = "interactions.rs"]
+mod interactions;
+pub use interactions::{is_open_water, ridden_jump_scale, AnvilUse, BellState, GrindstoneUse, MountResult, NotePlay, ReelResult, BELL_REVEAL_GT};
+
 use crate::fast_hash::{
     fast_map, fast_set, DenseGrid3D, FastHasher, FastMap, FastSet, PowerScratch,
 };
@@ -317,6 +321,8 @@ pub enum SimEvent {
     WaterFlood { gt: u64, pos: Pos, destroyed: String },
     SculkTriggered { gt: u64, pos: Pos, freq: u8 },
     CrafterCraft { gt: u64, pos: Pos, item: String, count: u16 },
+    NoteBlockPlay(NotePlay),
+    BellResonate { gt: u64, pos: Pos, raiders_revealed: usize },
 }
 
 /// Fine-grained sub-tick causal event for Time-Travel Debugging & "Why Did This Fire?" 3D Backtrace!
@@ -645,6 +651,8 @@ const EPM_END_CRYSTAL: u8 = 1 << 3;
 const EPM_MOB: u8 = 1 << 4;
 const EPM_ITEM_FRAME: u8 = 1 << 5;
 const EPM_MINECART: u8 = 1 << 6;
+/// A mob or fishing bobber that `tick_living_extras` drives.
+const EPM_LIVE_EXTRA: u8 = 1 << 7;
 
 #[inline]
 fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
@@ -655,7 +663,21 @@ fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
         }
         match e.kind {
             EntityKind::Item { .. } => m |= EPM_ITEM,
-            EntityKind::Mob { .. } => m |= EPM_MOB,
+            EntityKind::Mob { mob_type, .. } => {
+                m |= EPM_MOB;
+                if matches!(
+                    mob_type,
+                    MobKind::Horse
+                        | MobKind::Donkey
+                        | MobKind::Camel
+                        | MobKind::Tadpole
+                        | MobKind::WanderingTrader
+                        | MobKind::Vindicator
+                ) {
+                    m |= EPM_LIVE_EXTRA;
+                }
+            }
+            EntityKind::Projectile { kind: ProjectileKind::FishingBobber, .. } => m |= EPM_LIVE_EXTRA,
             EntityKind::ItemFrame { .. } => m |= EPM_ITEM_FRAME,
             EntityKind::Minecart {
                 variant,
@@ -803,6 +825,9 @@ pub struct Simulator {
     /// overflow XP collected, Axolotl Assist Regeneration ticks (capped at 2400 GT), and Mining Fatigue ticks.
     pub player_mending_damage: u16,
     pub player_xp_collected: u32,
+    /// Bells that are shaking or resonating.
+    pub bell_states: Vec<BellState>,
+    pub last_note_played: Option<NotePlay>,
     pub player_regeneration_ticks: u16,
     pub player_mining_fatigue_ticks: u16,
     /// Sculk Shrieker warning counter (4th vibration summons a Warden!).
@@ -1222,6 +1247,8 @@ impl Simulator {
             dragon_respawns: 0,
             player_mending_damage: 0,
             player_xp_collected: 0,
+            bell_states: Vec::new(),
+            last_note_played: None,
             player_regeneration_ticks: 0,
             player_mining_fatigue_ticks: 0,
             shrieker_warnings: 0,
@@ -1239,6 +1266,13 @@ impl Simulator {
                 let mut em = fast_map();
                 for (&eid, meta) in &circuit.entity_meta {
                     em.insert(eid, meta.clone());
+                }
+                // A circuit may name a rider only on its mount; the rider has to know it is riding too.
+                for (&eid, meta) in &circuit.entity_meta {
+                    for rider in [meta.passenger, meta.passenger2].into_iter().flatten() {
+                        let seat = &mut em.entry(rider).or_insert_with(EntityMeta::default).vehicle;
+                        *seat = seat.or(Some(eid));
+                    }
                 }
                 em
             },
@@ -1497,6 +1531,8 @@ impl Simulator {
         self.dragon_respawns = base.dragon_respawns;
         self.player_mending_damage = base.player_mending_damage;
         self.player_xp_collected = base.player_xp_collected;
+        self.bell_states.clone_from(&base.bell_states);
+        self.last_note_played = base.last_note_played;
         self.player_regeneration_ticks = base.player_regeneration_ticks;
         self.player_mining_fatigue_ticks = base.player_mining_fatigue_ticks;
         self.shrieker_warnings = base.shrieker_warnings;
@@ -1674,6 +1710,8 @@ impl Simulator {
             dragon_respawns: self.dragon_respawns,
             player_mending_damage: self.player_mending_damage,
             player_xp_collected: self.player_xp_collected,
+            bell_states: self.bell_states.clone(),
+            last_note_played: self.last_note_played,
             player_regeneration_ticks: self.player_regeneration_ticks,
             player_mining_fatigue_ticks: self.player_mining_fatigue_ticks,
             shrieker_warnings: self.shrieker_warnings,
@@ -1860,6 +1898,7 @@ impl Simulator {
         (self.entities.len()
             | self.chunk_tickets.len()
             | self.sculk_cursors.len()
+            | self.bell_states.len()
             | self.active_effects.len())
             != 0
     }
@@ -4916,6 +4955,7 @@ impl Simulator {
             || !self.sensor_hold_until.is_empty()
             || !self.cached_spawners.is_empty()
             || !self.jukebox_state.is_empty()
+            || !self.bell_states.is_empty()
         {
             return false;
         }
@@ -4931,7 +4971,14 @@ impl Simulator {
                         if self
                             .entity_meta
                             .get(&e.id)
-                            .map(|m| m.wither_ticks > 0 || m.freeze_ticks > 0 || m.barter_timer > 0)
+                            .map(|m| {
+                                m.wither_ticks > 0
+                                    || m.freeze_ticks > 0
+                                    || m.barter_timer > 0
+                                    || m.camel_dash_cooldown > 0
+                                    || m.drink_timer > 0
+                                    || m.door_break_ticks > 0
+                            })
                             .unwrap_or(false) =>
                     {
                         true
@@ -7246,6 +7293,12 @@ impl Simulator {
             self.refresh_loaded_chunks();
         }
 
+        if (self.entity_presence_mask & EPM_LIVE_EXTRA) != 0 {
+            self.tick_living_extras(&mut changed, &mut vibs);
+        }
+        if !self.bell_states.is_empty() {
+            self.tick_bells();
+        }
         if !self.sculk_cursors.is_empty() {
             self.step_sculk_cursors(&mut changed);
         }
@@ -9111,7 +9164,12 @@ impl Simulator {
                                 _ => {}
                             }
                         }
-                        "axolotl_bucket" => {
+                        "axolotl_bucket" | "pufferfish_bucket" | "tadpole_bucket" => {
+                            let mob_type = match item_name.as_str() {
+                                "pufferfish_bucket" => MobKind::Pufferfish,
+                                "tadpole_bucket" => MobKind::Tadpole,
+                                _ => MobKind::Axolotl,
+                            };
                             if self.environment.dimension != Dimension::Nether {
                                 let dst_blk = get_block(&self.blocks, dst).clone();
                                 if dst_blk.is_air() || dst_blk.is_water_breakable_in(self.rules) {
@@ -9128,9 +9186,9 @@ impl Simulator {
                                 pos: [dst.x as f64 + 0.5, dst.y as f64 + 0.1, dst.z as f64 + 0.5],
                                 vel: [0.0, 0.0, 0.0],
                                 kind: EntityKind::Mob {
-                                    mob_type: MobKind::Axolotl,
-                                    health: MobKind::Axolotl.max_health(),
-                                    max_health: MobKind::Axolotl.max_health(),
+                                    mob_type,
+                                    health: mob_type.max_health(),
+                                    max_health: mob_type.max_health(),
                                     sheared: false,
                                     baby: false,
                                     ai_timer: 10,
@@ -9142,9 +9200,9 @@ impl Simulator {
                                 on_ground: false,
                                 alive: true,
                             });
-                            self.entity_presence_mask |= EPM_MOB;
+                            self.entity_presence_mask = compute_entity_presence_mask(&self.entities);
                             replace_with = Some("bucket");
-                            trace_detail = "released axolotl from axolotl_bucket".into();
+                            trace_detail = format!("released {0} from {0}_bucket", mob_type.as_str());
                             self.emit_vibration(dst, VIB_ENTITY_PLACE);
                         }
                         "bucket" => {
@@ -9282,6 +9340,10 @@ impl Simulator {
                                 alive: true,
                             });
                             self.emit_vibration(pos, VIB_PROJECTILE_SHOOT);
+                            if pk == ProjectileKind::Trident {
+                                // Stands in for a player throw in storm rigs: these tridents have Channeling.
+                                self.entity_meta.entry(id).or_default().trident_channeling = true;
+                            }
                             if pk == ProjectileKind::EnderPearl {
                                 self.entity_presence_mask |= EPM_ENDER_PEARL;
                                 if self.rules.ender_pearl_loads_chunks {
@@ -13263,8 +13325,7 @@ impl Simulator {
                                 if let (Some(sb), Some(hi)) = (self.blocks.get_mut(&hpos), self.inventories.get(&hpos)) {
                                     sync_block_from_inventory(sb, hi);
                                 }
-                                self.world_rng_state = self.world_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                                let roll = (self.world_rng_state >> 16) % 100;
+                                let roll = splitmix64(&mut self.world_rng_state) % 100;
                                 // Exact vanilla `ComposterBlock.addItem`: empty (level == 0) composter ALWAYS succeeds (100%)!
                                 if cur_lv == 0 || roll < pct {
                                     let mut reached_7 = false;
@@ -13285,6 +13346,7 @@ impl Simulator {
                                         }
                                         _ => {}
                                     }
+                                    self.sync_fast_cell_at(dst);
                                     if reached_7 {
                                         self.schedule_tick(dst, TickKind::ComposterReady, 20, 0);
                                     }
@@ -13486,6 +13548,7 @@ impl Simulator {
                                 }
                                 _ => {}
                             }
+                            self.sync_fast_cell_at(above);
                             if let (Some(hb), Some(hi)) = (self.blocks.get_mut(&hpos), self.inventories.get(&hpos)) {
                                 sync_block_from_inventory(hb, hi);
                             }
@@ -15143,10 +15206,9 @@ impl Simulator {
                                     *cell = cell.with_b0(now_pow);
                                 }
                             }
-                            let nb_above = get_block(&self.blocks, tpos.offset(Dir::Up));
-                            if now_pow && !powered && (nb_above.is_air() || is_mob_head_block(nb_above)) {
+                            if now_pow && !powered && self.note_block_sounds(tpos) {
+                                let inst = self.record_note_play(tpos, note);
                                 if self.record_trace {
-                                    let inst = note_block_instrument_v(&self.blocks, tpos, self.rules);
                                     trace_sim!(self, 
                                         5,
                                         tpos,
@@ -15255,25 +15317,7 @@ impl Simulator {
                             self.sync_fast_cell_at(tpos);
                             if now_pow {
                                 pending_vibs.push((tpos, VIB_BLOCK_CHANGE));
-                                // Highlight all raiders within 32 blocks (Glowing 60 GT) when bell is rung by redstone!
-                                let bc = tpos.center();
-                                let mut any_glow = false;
-                                for e in &self.entities {
-                                    if !e.alive { continue; }
-                                    if let EntityKind::Mob { mob_type, .. } = e.kind {
-                                        if mob_type.is_raider() {
-                                            let d2 = (e.pos[0] - bc[0]).powi(2) + (e.pos[1] - bc[1]).powi(2) + (e.pos[2] - bc[2]).powi(2);
-                                            if d2 <= 1024.0 {
-                                                let meta = self.entity_meta.entry(e.id).or_default();
-                                                meta.glowing_ticks = meta.glowing_ticks.max(60);
-                                                any_glow = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if any_glow {
-                                    self.entity_meta_flags |= EM_HAS_STATUS;
-                                }
+                                self.start_bell(tpos);
                             }
                             newly_changed.push(tpos);
                         }
@@ -15391,10 +15435,9 @@ impl Simulator {
                                 props.insert("powered".into(), if now_pow { "true" } else { "false" }.into());
                             }
                             self.sync_fast_cell_at(tpos);
-                            let nb_above = get_block(&self.blocks, tpos.offset(Dir::Up));
-                            if now_pow && !powered && (nb_above.is_air() || is_mob_head_block(nb_above)) {
+                            if now_pow && !powered && self.note_block_sounds(tpos) {
+                                let inst = self.record_note_play(tpos, note);
                                 if self.record_trace {
-                                    let inst = note_block_instrument_v(&self.blocks, tpos, self.rules);
                                     trace_sim!(
                                         self,
                                         5,
@@ -16056,12 +16099,18 @@ impl Simulator {
                 if !cd.active {
                     continue;
                 }
+                // Conduit Power only reaches players who are in water or rain.
                 let in_range = match self.environment.player_pos {
                     Some(pp) => {
                         let dx = pp[0] - (cd.pos.x as f64 + 0.5);
                         let dy = pp[1] - (cd.pos.y as f64 + 0.5);
                         let dz = pp[2] - (cd.pos.z as f64 + 0.5);
                         dx * dx + dy * dy + dz * dz <= (cd.range as f64) * (cd.range as f64)
+                            && self.is_wet_at(Pos::new(
+                                pp[0].floor() as i32,
+                                pp[1].floor() as i32,
+                                pp[2].floor() as i32,
+                            ))
                     }
                     None => true,
                 };
@@ -16084,13 +16133,7 @@ impl Simulator {
                             continue;
                         }
                         let ebp = ent.block_pos();
-                        let in_wet = get_block(&self.blocks, ebp).is_water()
-                            || self.waterlogged.contains(&ebp)
-                            || (matches!(
-                                self.environment.weather,
-                                crate::world_logic::Weather::Rain | crate::world_logic::Weather::Thunder
-                            ) && can_see_sky(&self.blocks, ebp));
-                        if !in_wet {
+                        if !self.is_wet_at(ebp) {
                             continue;
                         }
                         let dx = ent.pos[0] - (cd.pos.x as f64 + 0.5);
@@ -16107,6 +16150,11 @@ impl Simulator {
                             if *hurt_cooldown == 0 {
                                 *health -= 4.0;
                                 *hurt_cooldown = 10;
+                            }
+                            if *health <= 0.0 {
+                                // Settle the death now, without player-kill credit.
+                                let id = self.entities[ti].id;
+                                self.damage_mob_with_weapon(id, 0.0, false);
                             }
                         }
                     }
@@ -16729,71 +16777,6 @@ impl Simulator {
             });
         }
         kind
-    }
-
-    /// Ring a Bell at `pos`: highlights all raiders (`Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Witch`)
-    /// within 32 blocks with Glowing (60 GT), wakes sleeping villagers, and emits `VIB_BLOCK_CHANGE` (11)!
-    pub fn ring_bell(&mut self, pos: Pos) -> usize {
-        if !matches!(self.blocks.get(&pos), Some(Block::Custom { id, .. }) if id == "bell") {
-            return 0;
-        }
-        let bc = pos.center();
-        let mut glowing = 0usize;
-        for e in &self.entities {
-            if !e.alive {
-                continue;
-            }
-            if let EntityKind::Mob { mob_type, .. } = e.kind {
-                let d2 = (e.pos[0] - bc[0]).powi(2) + (e.pos[1] - bc[1]).powi(2) + (e.pos[2] - bc[2]).powi(2);
-                if mob_type.is_raider() && d2 <= 1024.0 {
-                    let meta = self.entity_meta.entry(e.id).or_default();
-                    meta.glowing_ticks = meta.glowing_ticks.max(60);
-                    glowing += 1;
-                } else if mob_type == MobKind::Villager && d2 <= 1024.0 {
-                    let meta = self.entity_meta.entry(e.id).or_default();
-                    meta.last_slept_gt = self.gt;
-                }
-            }
-        }
-        if glowing > 0 {
-            self.entity_meta_flags |= EM_HAS_STATUS;
-        }
-        self.emit_vibration(pos, VIB_BLOCK_CHANGE);
-        glowing
-    }
-
-    /// Reel in a live `FishingBobber` entity: pulls any hooked entity toward the caster (`player_pos` or bobber origin)
-    /// and despawns the bobber!
-    pub fn reel_fishing_bobber(&mut self, entity_id: u32) -> Option<u32> {
-        let mut bobber_pos = None;
-        for e in &mut self.entities {
-            if e.alive
-                && e.id == entity_id
-                && matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::FishingBobber, .. })
-            {
-                bobber_pos = Some(e.pos);
-                e.alive = false;
-                break;
-            }
-        }
-        let bpos = bobber_pos?;
-        let hooked = self.entity_meta.get(&entity_id).and_then(|m| m.hooked_entity);
-        if let Some(hid) = hooked {
-            let caster = self.environment.player_pos.unwrap_or([bpos[0] - 4.0, bpos[1] + 1.0, bpos[2]]);
-            for e in &mut self.entities {
-                if e.alive && e.id == hid {
-                    let dx = caster[0] - e.pos[0];
-                    let dy = caster[1] - e.pos[1];
-                    let dz = caster[2] - e.pos[2];
-                    e.vel[0] += dx * 0.1;
-                    e.vel[1] += dy * 0.1 + (dx * dx + dz * dz).sqrt().sqrt() * 0.08 + 0.12;
-                    e.vel[2] += dz * 0.1;
-                    e.on_ground = false;
-                    break;
-                }
-            }
-        }
-        hooked
     }
 
     /// Validate and ignite a Nether Portal Obsidian frame (`4x5..=23x23` in Java 1.7+/Bedrock; `4x5` only in Beta 1.7 / Java 1.5).
@@ -17864,6 +17847,14 @@ impl Simulator {
                 self.emit_vibration(bp, VIB_SHEAR);
                 Ok(("fed", None, false, 0, true))
             }
+            (MobKind::Horse | MobKind::Donkey | MobKind::Camel | MobKind::Tadpole, food) => {
+                let action = self.feed_mount_or_tadpole(idx, mob_type, food).unwrap_or("noop");
+                if action == "fed" {
+                    self.emit_vibration(bp, VIB_SHEAR);
+                }
+                let tamed = self.entity_meta.get(&entity_id).is_some_and(|m| m.tamed);
+                Ok((action, None, tamed, 0, true))
+            }
             _ => Ok(("noop", None, false, 0, true)),
         }
     }
@@ -17898,7 +17889,7 @@ impl Simulator {
                     .get(&eid)
                     .map(|m| if mk == MobKind::Axolotl { m.axolotl_variant } else { m.puffer_state })
                     .unwrap_or(0);
-                self.entities[idx].alive = false;
+                self.entities.remove(idx);
                 self.entity_presence_mask = compute_entity_presence_mask(&self.entities);
                 let mname = mk.as_str().to_string();
                 let bitem = format!("{}_bucket", mname);
@@ -17945,7 +17936,7 @@ impl Simulator {
                     meta.puffer_state = var.min(2);
                     self.entity_meta_flags |= EM_HAS_STATUS;
                 }
-                self.entity_presence_mask |= EPM_MOB;
+                self.entity_presence_mask = compute_entity_presence_mask(&self.entities);
                 self.emit_vibration(bp, VIB_ENTITY_PLACE);
                 Ok((nid, mk.as_str().into(), "bucket".into(), var))
             }
@@ -17981,7 +17972,7 @@ impl Simulator {
         let meta = self.entity_meta.entry(id).or_default();
         meta.trident_impaling = impaling.min(5);
         meta.trident_loyalty = loyalty.min(3);
-        let _ = channeling;
+        meta.trident_channeling = channeling;
         meta.trident_owner_pos = owner_pos.or(Some(pos));
         meta.trident_returning = false;
         meta.trident_returned = false;
@@ -18044,9 +18035,7 @@ impl Simulator {
         if let Some(b) = biome {
             let parsed = Biome::from_str(b).ok_or_else(|| format!("Unknown biome '{}'", b))?;
             self.environment.biome = parsed;
-            if parsed == Biome::SnowyPlains {
-                self.environment.snowy = true;
-            }
+            self.environment.snowy = parsed == Biome::SnowyPlains;
         }
         if let Some(mp) = moon_phase {
             self.environment.moon_phase = mp % 8;
@@ -18082,7 +18071,21 @@ impl Simulator {
             self.player_mending_damage = md;
         }
         self.light_cache_dirty = true;
+        if self.has_daylight_detectors {
+            let ch = self.sync_daylight_detectors();
+            if !ch.is_empty() {
+                self.propagate_instant(&ch, true);
+            }
+        }
         Ok(())
+    }
+
+    /// In water, or under open sky while it rains.
+    fn is_wet_at(&self, pos: Pos) -> bool {
+        get_block(&self.blocks, pos).is_water()
+            || self.waterlogged.contains(&pos)
+            || (self.environment.precipitation() == crate::world_logic::Precipitation::Rain
+                && can_see_sky(&self.blocks, pos))
     }
 
     /// Apply direct melee/player damage to a mob entity:
@@ -18183,6 +18186,9 @@ impl Simulator {
             let eff_armor = (20.0_f32 - dmg / 2.0).clamp(4.0, 20.0);
             dmg *= 1.0 - (eff_armor / 25.0);
         }
+        if let Some(m) = self.entity_meta.get(&entity_id).filter(|m| m.armor > 0.0) {
+            dmg = crate::physics::mace_damage_after_armor(dmg as f64, m.armor as f64, m.armor_toughness as f64, 0) as f32;
+        }
         // Record player-kill credit window (100 GT) for ZombifiedPiglin Java 26.1 vs 1.21.4 XP drop parity!
         if dmg > 0.0 {
             self.entity_meta.entry(entity_id).or_default().last_hurt_by_player_ticks = 100;
@@ -18220,6 +18226,12 @@ impl Simulator {
                 self.entity_meta_flags |= EM_HAS_STATUS;
             } else if mob_type == MobKind::ZombifiedPiglin && amount > 0.0 {
                 let _ = self.provoke_zombified_piglins(Some(entity_id), None, 600);
+            } else if mob_type == MobKind::Camel && dmg > 0.0 {
+                // A hurt camel gets up at once.
+                if let Some(meta) = self.entity_meta.get_mut(&entity_id) {
+                    meta.camel_sitting = false;
+                    meta.camel_pose_ticks = 0;
+                }
             } else if mob_type == MobKind::Axolotl && dmg > 0.0 {
                 let abp = Pos::new(epos[0].floor() as i32, epos[1].floor() as i32, epos[2].floor() as i32);
                 let in_water = get_block(&self.blocks, abp).is_water() || self.waterlogged.contains(&abp);
@@ -18268,6 +18280,23 @@ impl Simulator {
                         alive: true,
                     });
                     self.entity_presence_mask |= EPM_ITEM;
+                }
+                if mob_type.is_mount() {
+                    let drops = self.entity_meta.get(&entity_id).map(EntityMeta::mount_drops).unwrap_or_default();
+                    for (name, count) in drops {
+                        let iid = self.next_entity_id;
+                        self.next_entity_id += 1;
+                        self.entities.push(Entity {
+                            id: iid,
+                            pos: [epos[0], epos[1] + 0.35, epos[2]],
+                            vel: [0.0, 0.12, 0.0],
+                            kind: EntityKind::Item { name, count },
+                            age: 0,
+                            on_ground: false,
+                            alive: true,
+                        });
+                        self.entity_presence_mask |= EPM_ITEM;
+                    }
                 }
                 // Wave 18 Gap #1: Witch mid-drink held potion drop on player kill!
                 if mob_type == MobKind::Witch {

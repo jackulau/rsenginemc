@@ -2398,6 +2398,7 @@ impl Block {
                 "dark_oak_leaves" => Some("dark_oak_sapling"),
                 "cherry_leaves" => Some("cherry_sapling"),
                 "azalea_leaves" => Some("azalea"),
+                "pale_oak_leaves" => Some("pale_oak_sapling"),
                 "flowering_azalea_leaves" => Some("flowering_azalea"),
                 _ => None,
             },
@@ -3480,6 +3481,11 @@ impl MinecartKind {
     }
 }
 
+/// Height of a camel in its sitting pose (`2.375 - 1.43`).
+pub const CAMEL_SITTING_HEIGHT: f64 = 0.945;
+/// Age at which a tadpole turns into a frog.
+pub const TADPOLE_GROW_AGE: u16 = 24_000;
+
 /// Living Minecraft farm & technical-contraption mob types with exact vanilla hitboxes, HP & loot tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MobKind {
@@ -3548,6 +3554,11 @@ pub enum MobKind {
     Husk,
     Axolotl,
     Rabbit,
+    Horse,
+    Donkey,
+    Camel,
+    Tadpole,
+    WanderingTrader,
 }
 
 impl MobKind {
@@ -3618,6 +3629,11 @@ impl MobKind {
             MobKind::Husk => "husk",
             MobKind::Axolotl => "axolotl",
             MobKind::Rabbit => "rabbit",
+            MobKind::Horse => "horse",
+            MobKind::Donkey => "donkey",
+            MobKind::Camel => "camel",
+            MobKind::Tadpole => "tadpole",
+            MobKind::WanderingTrader => "wandering_trader",
         }
     }
 
@@ -3691,6 +3707,11 @@ impl MobKind {
             "parrot" => Some(MobKind::Parrot),
             "axolotl" => Some(MobKind::Axolotl),
             "rabbit" | "killer_bunny" => Some(MobKind::Rabbit),
+            "horse" => Some(MobKind::Horse),
+            "donkey" => Some(MobKind::Donkey),
+            "camel" => Some(MobKind::Camel),
+            "tadpole" => Some(MobKind::Tadpole),
+            "wandering_trader" => Some(MobKind::WanderingTrader),
             _ => None,
         }
     }
@@ -3699,7 +3720,7 @@ impl MobKind {
         match self {
             MobKind::Pufferfish | MobKind::Rabbit => 3.0,
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
-            MobKind::Parrot => 6.0,
+            MobKind::Parrot | MobKind::Tadpole => 6.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Ocelot | MobKind::Goat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
             MobKind::CopperGolem | MobKind::Armadillo | MobKind::CaveSpider => 12.0,
@@ -3719,7 +3740,10 @@ impl MobKind {
             | MobKind::Allay
             | MobKind::Blaze
             | MobKind::Phantom
+            | MobKind::WanderingTrader
             | MobKind::Strider => 20.0,
+            MobKind::Horse | MobKind::Donkey => 22.0,
+            MobKind::Camel => 32.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
             MobKind::Shulker | MobKind::Guardian | MobKind::Breeze | MobKind::Turtle => 30.0,
@@ -3750,6 +3774,9 @@ impl MobKind {
             MobKind::IronGolem => 0.7,
             MobKind::Ravager => 0.975,
             MobKind::Sniffer => 0.95,
+            MobKind::Horse | MobKind::Donkey => 0.69825,
+            MobKind::Camel => 0.85,
+            MobKind::Tadpole => 0.2,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
             MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.42,
@@ -3759,7 +3786,7 @@ impl MobKind {
 
     pub const fn height(self) -> f64 {
         match self {
-            MobKind::Endermite | MobKind::Silverfish => 0.3,
+            MobKind::Endermite | MobKind::Silverfish | MobKind::Tadpole => 0.3,
             MobKind::Pufferfish => 0.35,
             MobKind::Turtle => 0.4,
             MobKind::Axolotl => 0.42,
@@ -3790,7 +3817,11 @@ impl MobKind {
             | MobKind::ZombifiedPiglin
             | MobKind::Pillager
             | MobKind::Vindicator
+            | MobKind::WanderingTrader
             | MobKind::Evoker => 1.95,
+            MobKind::Horse => 1.6,
+            MobKind::Donkey => 1.5,
+            MobKind::Camel => 2.375,
             MobKind::Skeleton | MobKind::Stray | MobKind::Bogged => 1.99,
             MobKind::Ravager => 2.2,
             MobKind::WitherSkeleton => 2.4,
@@ -3824,8 +3855,35 @@ impl MobKind {
                 1 => 0.50,
                 _ => 0.70,
             }
+        } else if self == MobKind::Camel && meta.map(|m| m.camel_sitting).unwrap_or(false) {
+            CAMEL_SITTING_HEIGHT
         } else {
             self.height()
+        }
+    }
+
+    /// Maximum block height the mob walks up without jumping (vanilla `step_height` attribute).
+    #[inline]
+    pub const fn step_height(self) -> f64 {
+        match self {
+            MobKind::Camel => 1.5,
+            MobKind::Horse | MobKind::Donkey => 1.0,
+            _ => 0.6,
+        }
+    }
+
+    /// Horse-family and camel mounts (`AbstractHorse`): saddle, tame, ridden jump.
+    #[inline]
+    pub const fn is_mount(self) -> bool {
+        matches!(self, MobKind::Horse | MobKind::Donkey | MobKind::Camel)
+    }
+
+    /// Base hitbox scale of the baby form. Camels are the one mob here that is not half size.
+    #[inline]
+    pub const fn baby_scale(self) -> f64 {
+        match self {
+            MobKind::Camel => 0.45,
+            _ => 0.5,
         }
     }
 
@@ -3919,6 +3977,7 @@ impl MobKind {
                 | MobKind::Turtle
                 | MobKind::Pufferfish
                 | MobKind::Axolotl
+                | MobKind::Tadpole
         )
     }
 
@@ -4141,7 +4200,11 @@ impl MobKind {
             | MobKind::Sniffer
             | MobKind::Goat
             | MobKind::Ocelot
+            | MobKind::Camel
+            | MobKind::Tadpole
+            | MobKind::WanderingTrader
             | MobKind::Axolotl => vec![],
+            MobKind::Horse | MobKind::Donkey => vec![("leather", 1)],
         }
     }
 
@@ -4153,6 +4216,8 @@ impl MobKind {
             | MobKind::CopperGolem
             | MobKind::SnowGolem
             | MobKind::Creaking
+            | MobKind::Tadpole
+            | MobKind::WanderingTrader
             | MobKind::Sniffer => 0,
             MobKind::Sheep
             | MobKind::Chicken
@@ -4175,6 +4240,9 @@ impl MobKind {
             | MobKind::Pufferfish
             | MobKind::Parrot
             | MobKind::Axolotl
+            | MobKind::Horse
+            | MobKind::Donkey
+            | MobKind::Camel
             | MobKind::Rabbit => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
@@ -4557,6 +4625,77 @@ pub struct EntityMeta {
     pub trident_owner_pos: Option<[f64; 3]>,
     pub trident_returning: bool,
     pub trident_returned: bool,
+    /// Wave 21: `AbstractHorse` state (horse, donkey, camel).
+    pub tamed: bool,
+    pub saddled: bool,
+    /// Ridden jump strength attribute (`0.0` = species default: horse 0.7, donkey 0.5, camel 0.42).
+    pub horse_jump_strength: f32,
+    /// Movement speed attribute (`0.0` = species default: horse 0.225, donkey 0.175, camel 0.09).
+    pub horse_speed: f32,
+    pub horse_armor: Option<String>,
+    /// Mojang encoding: coat colour `0..=6` in the low byte, markings `0..=4` in the high byte.
+    pub horse_variant: u16,
+    pub has_chest: bool,
+    /// Contents of a donkey's 15-slot chest.
+    pub mob_inventory: Option<crate::storage::Inventory>,
+    pub camel_sitting: bool,
+    /// Remaining ticks of the sit-down (40) or stand-up (52) pose change; the camel cannot walk or dash meanwhile.
+    pub camel_pose_ticks: u8,
+    pub camel_dash_cooldown: u8,
+    /// Tadpole growth `0..=24000`.
+    pub tadpole_age: u16,
+    /// Wandering trader: Invisibility left, current 32 GT drink, and despawn delay (`0` = never, as with a spawn egg).
+    pub invisibility_ticks: u16,
+    pub drink_timer: u8,
+    pub drinking_item: Option<String>,
+    pub trader_despawn_ticks: u32,
+    /// Name tag text. A named mob is persistent.
+    pub custom_name: Option<String>,
+    /// Latched once a vindicator was named exactly `Johnny`.
+    pub vindicator_johnny: bool,
+    /// Raid vindicator door breaking: progress `0..=240` and the lower door half being hit.
+    pub door_break_ticks: u16,
+    pub door_break_pos: Option<Pos>,
+    pub melee_cooldown: u8,
+    pub trident_channeling: bool,
+    /// Fishing bobber: rod enchantments, open-water result and the wait -> approach -> bite countdowns.
+    pub fishing_lure: u8,
+    pub fishing_luck: u8,
+    pub fishing_open_water: bool,
+    pub fishing_wait_ticks: u16,
+    pub fishing_hook_ticks: u8,
+    pub fishing_bite_ticks: u8,
+}
+
+impl EntityMeta {
+    /// Saddle, horse armour, chest and chest contents that a dying mount drops.
+    pub fn mount_drops(&self) -> Vec<(String, u16)> {
+        let mut out = Vec::new();
+        if self.saddled {
+            out.push(("saddle".to_string(), 1));
+        }
+        if let Some(armor) = &self.horse_armor {
+            out.push((armor.clone(), 1));
+        }
+        if self.has_chest {
+            out.push(("chest".to_string(), 1));
+        }
+        if let Some(inv) = &self.mob_inventory {
+            out.extend(inv.slots.iter().flatten().map(|s| (s.item.clone(), s.count as u16)));
+        }
+        out
+    }
+}
+
+/// Armour points and toughness of a horse armour item.
+pub fn horse_armor_points(item: &str) -> Option<(f32, f32)> {
+    match item {
+        "leather_horse_armor" => Some((3.0, 0.0)),
+        "iron_horse_armor" => Some((5.0, 0.0)),
+        "golden_horse_armor" => Some((7.0, 0.0)),
+        "diamond_horse_armor" => Some((11.0, 2.0)),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4698,7 +4837,7 @@ impl Entity {
                 }
                 let base = mob_type.half_width();
                 if *baby {
-                    if *mob_type == MobKind::Turtle { 0.18 } else { base * 0.5 }
+                    if *mob_type == MobKind::Turtle { 0.18 } else { base * mob_type.baby_scale() }
                 } else {
                     base
                 }
@@ -4724,6 +4863,8 @@ impl Entity {
     pub fn height_with_meta(&self, meta: Option<&EntityMeta>) -> f64 {
         if let EntityKind::Mob { mob_type: MobKind::Pufferfish, .. } = &self.kind {
             MobKind::Pufferfish.dynamic_height(meta)
+        } else if let EntityKind::Mob { mob_type: MobKind::Camel, baby, .. } = &self.kind {
+            MobKind::Camel.dynamic_height(meta) * if *baby { MobKind::Camel.baby_scale() } else { 1.0 }
         } else {
             self.height()
         }
@@ -4746,7 +4887,7 @@ impl Entity {
                 }
                 let base = mob_type.height();
                 if *baby {
-                    if *mob_type == MobKind::Turtle { 0.12 } else { base * 0.5 }
+                    if *mob_type == MobKind::Turtle { 0.12 } else { base * mob_type.baby_scale() }
                 } else {
                     base
                 }

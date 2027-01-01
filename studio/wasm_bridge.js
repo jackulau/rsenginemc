@@ -6,6 +6,13 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
 
+// Flagged like an RPC error so callAsync does not rerun the job on the main thread after a deliberate stop.
+function poolTerminatedError() {
+  const err = new Error('Worker pool terminated');
+  err._isWorkerRpcError = true;
+  return err;
+}
+
 export class WasmEngine {
   constructor(instance, module = null, wasmUrl = null) {
     this.instance = instance;
@@ -19,6 +26,7 @@ export class WasmEngine {
     this._workerPool = [];
     this._workerQueue = [];
     this._workerReqId = 1;
+    this._poolEpoch = 0;
     this._maxWorkers = typeof navigator !== 'undefined'
       ? Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8))
       : 4;
@@ -168,8 +176,9 @@ export class WasmEngine {
   }
 
   async _runOnWorkerPool(payload) {
+    const epoch = this._poolEpoch;
     const slot = await this._acquireWorker();
-    if (!slot) throw new Error('Web Worker pool unavailable');
+    if (!slot) throw epoch === this._poolEpoch ? new Error('Web Worker pool unavailable') : poolTerminatedError();
     const reqId = this._workerReqId++;
     return await new Promise((resolve, reject) => {
       slot.pending.set(reqId, { resolve, reject });
@@ -184,12 +193,13 @@ export class WasmEngine {
   }
 
   terminateWorkers() {
+    this._poolEpoch++;
     const pool = this._workerPool.splice(0);
     for (const slot of pool) {
       slot.dead = true;
       try { slot.worker.terminate(); } catch {}
       for (const p of slot.pending.values()) {
-        p.reject(new Error('Worker pool terminated'));
+        p.reject(poolTerminatedError());
       }
       slot.pending.clear();
     }

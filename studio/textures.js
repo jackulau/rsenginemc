@@ -41,6 +41,38 @@ function clampByte(v) {
   return Math.max(0, Math.min(255, Math.round(v)));
 }
 
+/** Upper half of a toothed blade centred on the bottom edge; `phase` advances the teeth along the rim. */
+function drawSawBlade(ctx, phase) {
+  for (let y = 9; y < 16; y++) {
+    for (let x = 1; x < 15; x++) {
+      const dx = x + 0.5 - 8;
+      const dy = 16 - (y + 0.5);
+      const d = Math.hypot(dx, dy);
+      if (d > 7) continue;
+      const tooth = (Math.floor((Math.atan2(dy, dx) / Math.PI) * 14) + phase) & 1;
+      if (d > 5.6) px(ctx, x, y, tooth ? '#dce0e6' : '#8b919c');
+      else px(ctx, x, y, d > 3.4 ? '#aeb4be' : '#7a808c');
+    }
+  }
+}
+
+/** Scattered cutout clumps for thin surface growths. `colors` = [base, dark, light, speck]. */
+function drawDecalClumps(ctx, seed, count, colors) {
+  let s = seed;
+  const rnd = (n) => {
+    s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+    return (s >> 12) % n;
+  };
+  for (let i = 0; i < count; i++) {
+    const x = rnd(14);
+    const y = rnd(14);
+    px(ctx, x, y + 1, colors[1], 3, 1);
+    px(ctx, x + rnd(2), y, colors[0], 2, 2);
+    px(ctx, x + 1, y, colors[2]);
+    if (i % 3 === 0) px(ctx, x + 1, y + 1, colors[3]);
+  }
+}
+
 function px(ctx, x, y, color, w = 1, h = 1) {
   ctx.fillStyle = color;
   ctx.fillRect(x, y, w, h);
@@ -2534,13 +2566,44 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 3, 8, '#a08474', 5, 2);
       return false;
     }
-    case 'stonecutter_saw': {
-      px(ctx, 2, 12, '#7a808c', 12, 4);
-      px(ctx, 4, 10, '#aeb4be', 8, 4);
-      px(ctx, 6, 9, '#dce0e6', 4, 2);
-      px(ctx, 3, 11, '#dce0e6', 1, 1); px(ctx, 12, 11, '#dce0e6', 1, 1);
+    case 'grindstone_pivot': {
+      fillGrain(ctx, [72, 48, 28], 9, 194);
+      px(ctx, 1, 1, '#5a5a5e', 4, 4); px(ctx, 2, 2, '#8a8a90', 2, 2);
+      return false;
+    }
+    case 'small_dripleaf_top': {
+      fillGrain(ctx, [98, 138, 46], 12, 195);
+      px(ctx, 0, 0, '#4c7024', 8, 1); px(ctx, 0, 0, '#4c7024', 1, 8); px(ctx, 3, 3, '#86ac4a', 2, 2);
       return true;
     }
+    case 'small_dripleaf_side': {
+      px(ctx, 0, 0, '#587c2c', 8, 1);
+      return true;
+    }
+    case 'small_dripleaf_stem_top':
+    case 'small_dripleaf_stem_bottom': {
+      px(ctx, 7, 0, '#587c2c', 2, 16); px(ctx, 7, 0, '#7ba044', 1, 16);
+      px(ctx, 5, 6, '#587c2c', 2, 1); px(ctx, 9, 10, '#587c2c', 2, 1);
+      return true;
+    }
+    case 'conduit_eye_closed': {
+      px(ctx, 4, 2, '#6e5a46', 8, 12); px(ctx, 2, 4, '#6e5a46', 12, 8);
+      px(ctx, 3, 8, '#2c221a', 10, 1);
+      return true;
+    }
+    case 'stonecutter_saw': {
+      drawSawBlade(ctx, 0);
+      return true;
+    }
+    case 'glow_lichen':
+      drawDecalClumps(ctx, 1409, 15, ['#70837a', '#5b6f66', '#8fa79b', '#a9bfae']);
+      return true;
+    case 'sculk_vein':
+      drawDecalClumps(ctx, 2203, 16, ['#0b2a33', '#05191f', '#0f4650', '#29dfeb']);
+      return true;
+    case 'resin_clump':
+      drawDecalClumps(ctx, 3121, 7, ['#e0661a', '#b84a0e', '#f98a2b', '#ffb04a']);
+      return true;
     // --- Cake, Respawn Anchor, End Portal Frame, Beehives, Basalt, Moss, Amethyst, Powder Snow ---
     case 'cake_top': {
       fillGrain(ctx, [244, 240, 232], 5, 192);
@@ -4604,6 +4667,7 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 2, 9, '#78a842', 5, 1); px(ctx, 9, 9, '#78a842', 5, 1);
       return true;
     }
+    case 'big_dripleaf_tip':
     case 'big_dripleaf_side': {
       ctx.clearRect(0, 0, 16, 16);
       px(ctx, 0, 0, '#3e5e22', 16, 4);
@@ -5441,6 +5505,318 @@ function drawTextureToCanvas(kind, ctx) {
 }
 
 // ============================================================================
+// Full-resolution entity sheets (`sheet:<name>`): whole Mojang skins kept at native size so a model part
+// can address any face by its exact texOffs rectangle (`sheet:<name>#x,y,w,h[,flags]`, flags: h = flip U, v = flip V).
+// ============================================================================
+const HORSE_SHEET_FILES = {
+  white: 'horse_white', creamy: 'horse_creamy', chestnut: 'horse_chestnut', brown: 'horse_brown',
+  black: 'horse_black', gray: 'horse_gray', dark_brown: 'horse_darkbrown',
+};
+const HORSE_MARKING_FILES = {
+  white: 'horse_markings_white', white_field: 'horse_markings_whitefield',
+  white_dots: 'horse_markings_whitedots', black_dots: 'horse_markings_blackdots',
+};
+const HORSE_COAT_RGB = {
+  white: [222, 222, 222], creamy: [200, 158, 104], chestnut: [150, 82, 44], brown: [104, 66, 40],
+  black: [44, 42, 46], gray: [122, 122, 126], dark_brown: [66, 44, 32],
+};
+const STATIC_SHEETS = {
+  donkey: { path: 'entity/horse/donkey', size: [64, 64] },
+  camel: { path: 'entity/camel/camel', size: [128, 128] },
+  tadpole: { path: 'entity/tadpole/tadpole', size: [16, 16] },
+  wandering_trader: { path: 'entity/wandering_trader', size: [64, 64] },
+  vindicator: { path: 'entity/illager/vindicator', size: [64, 64] },
+  horse_armor_leather: { path: 'entity/equipment/horse_body/leather', size: [64, 64], tint: [0xa0, 0x65, 0x40] },
+  horse_armor_iron: { path: 'entity/equipment/horse_body/iron', size: [64, 64] },
+  horse_armor_gold: { path: 'entity/equipment/horse_body/gold', size: [64, 64] },
+  horse_armor_diamond: { path: 'entity/equipment/horse_body/diamond', size: [64, 64] },
+  bell: { path: 'entity/bell/bell_body', size: [32, 32] },
+  conduit_base: { path: 'entity/conduit/base', size: [32, 16] },
+  conduit_cage: { path: 'entity/conduit/cage', size: [32, 16] },
+  conduit_wind: { path: 'entity/conduit/wind', size: [64, 704] },
+  beacon_beam: { path: 'entity/beacon_beam', size: [16, 16] },
+  shulker: { path: 'entity/shulker/shulker', size: [64, 64] },
+};
+
+
+/**
+ * `win:<sheet>@x,y` is the 16x16 window of an entity sheet at (x, y). Block models that use entity sheets (beds, bells,
+ * conduits, open shulker boxes) address their faces through these windows, so no texel is ever rescaled.
+ */
+function parseSheetWindow(kind) {
+  const at = kind.indexOf('@');
+  const [x, y] = kind.slice(at + 1).split(',').map(Number);
+  return { sheetKind: `sheet:${kind.slice('win:'.length, at)}`, x, y };
+}
+
+function resolveWindowSpec(kind) {
+  const { sheetKind, x, y } = parseSheetWindow(kind);
+  const s = resolveSheetSpec(sheetKind);
+  if (!s) return null;
+  return { path: s.path, crop: [x, y, 16, 16], sheet: s.sheetSize, transparent: true };
+}
+
+function drawProceduralWindow(kind, ctx) {
+  const { sheetKind, x, y } = parseSheetWindow(kind);
+  const s = resolveSheetSpec(sheetKind);
+  ctx.clearRect(0, 0, 16, 16);
+  if (!s) return true;
+  const c = document.createElement('canvas');
+  c.width = s.sheetSize[0];
+  c.height = s.sheetSize[1];
+  drawProceduralSheet(sheetKind, c.getContext('2d'));
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(c, x, y, 16, 16, 0, 0, 16, 16);
+  return true;
+}
+
+function resolveSheetSpec(kind) {
+  const name = kind.slice('sheet:'.length);
+  const hm = /^horse_([a-z_]+?)(?:\+([a-z_]+))?$/.exec(name);
+  if (hm && HORSE_SHEET_FILES[hm[1]]) {
+    const ov = hm[2] && HORSE_MARKING_FILES[hm[2]];
+    return {
+      path: `entity/horse/${HORSE_SHEET_FILES[hm[1]]}`,
+      ...(ov ? { overlay: `entity/horse/${ov}` } : {}),
+      sheetSize: [64, 64],
+      transparent: true,
+    };
+  }
+  if (name.startsWith('bed_')) return { path: `entity/bed/${name.slice(4)}`, sheetSize: [64, 64], transparent: true };
+  if (name.startsWith('shulker_') && OFFICIAL_SHULKER_COLORS.has(name.slice(8))) {
+    return { path: `entity/shulker/${name}`, sheetSize: [64, 64], transparent: true };
+  }
+  const s = STATIC_SHEETS[name];
+  if (!s) return null;
+  return { path: s.path, sheetSize: s.size, transparent: true, ...(s.tint ? { tint: s.tint } : {}) };
+}
+
+/** Paint one Mojang box layout (texOffs u,v + w,h,d) with per-face shade and pixel grain. */
+function sheetBox(ctx, u, v, w, h, d, rgb, { grain = 9, seed = 1, skip = '' } = {}) {
+  const faces = [
+    ['t', u + d, v, w, d, 1.06], ['b', u + d + w, v, w, d, 0.70],
+    ['r', u, v + d, d, h, 0.94], ['f', u + d, v + d, w, h, 1.0],
+    ['l', u + d + w, v + d, d, h, 0.94], ['k', u + 2 * d + w, v + d, w, h, 0.88],
+  ];
+  for (const [id, fx, fy, fw, fh, sh] of faces) {
+    if (skip.includes(id)) continue;
+    for (let y = fy; y < fy + fh; y++) {
+      for (let x = fx; x < fx + fw; x++) {
+        const n = (hash2d(x, y, seed) - 0.5) * 2 * grain;
+        ctx.fillStyle = `rgb(${clampByte(rgb[0] * sh + n)},${clampByte(rgb[1] * sh + n)},${clampByte(rgb[2] * sh + n)})`;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+}
+
+function drawEquineSheet(ctx, coat, { mane, muzzle, hoof, donkey = false, marking = null }) {
+  const scale = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+  sheetBox(ctx, 0, 32, 10, 10, 22, coat, { seed: 11 });
+  sheetBox(ctx, 0, 35, 4, 12, 7, scale(coat, 0.96), { seed: 12 });
+  sheetBox(ctx, 0, 13, 6, 5, 7, coat, { seed: 13 });
+  sheetBox(ctx, 0, 25, 4, 5, 5, muzzle, { seed: 14 });
+  sheetBox(ctx, 48, 21, 4, 11, 4, scale(coat, 0.95), { seed: 15 });
+  sheetBox(ctx, 42, 36, 3, 14, 4, mane, { seed: 16 });
+  sheetBox(ctx, 56, 36, 2, 16, 2, mane, { seed: 17 });
+  if (donkey) {
+    sheetBox(ctx, 0, 12, 2, 7, 1, scale(coat, 0.9), { seed: 18 });
+    px(ctx, 32, 32, 'rgb(190,182,168)', 10, 20);
+  } else {
+    sheetBox(ctx, 19, 16, 2, 3, 1, scale(coat, 0.9), { seed: 18 });
+  }
+  px(ctx, 48, 34, hoof, 16, 2);
+  px(ctx, 56, 21, hoof, 4, 4);
+  // Eyes sit on both head sides against the face edge, nostrils on the muzzle front
+  px(ctx, 4, 21, '#f4f4f4', 1, 1); px(ctx, 5, 21, '#101014', 1, 1);
+  px(ctx, 15, 21, '#101014', 1, 1); px(ctx, 16, 21, '#f4f4f4', 1, 1);
+  px(ctx, 5, 33, 'rgba(20,14,12,0.75)', 1, 1); px(ctx, 8, 33, 'rgba(20,14,12,0.75)', 1, 1);
+  if (marking) {
+    const col = marking === 'black_dots' ? 'rgba(20,18,20,0.92)' : 'rgba(246,246,246,0.94)';
+    if (marking === 'white') { px(ctx, 9, 20, col, 2, 4); px(ctx, 48, 31, col, 16, 3); }
+    else if (marking === 'white_field') { px(ctx, 9, 20, col, 2, 5); px(ctx, 4, 56, col, 14, 8); px(ctx, 36, 54, col, 12, 9); px(ctx, 48, 29, col, 16, 5); }
+    else for (let i = 0; i < 46; i++) px(ctx, (hash2d(i, 3, 61) * 62) | 0, 33 + ((hash2d(i, 7, 62) * 30) | 0), col, 1 + (i % 2), 1 + (i % 3 === 0 ? 1 : 0));
+  }
+  // Saddle seat, girth, bridle straps and reins
+  sheetBox(ctx, 26, 0, 10, 9, 9, [124, 72, 38], { seed: 19, skip: 'bflrk' });
+  px(ctx, 26, 9, '#5a3216', 38, 2); px(ctx, 30, 11, '#7c4a24', 1, 5); px(ctx, 49, 11, '#7c4a24', 1, 5);
+  px(ctx, 29, 15, '#9aa0a8', 3, 2); px(ctx, 48, 15, '#9aa0a8', 3, 2);
+  for (const [x, y, w, h] of [[1, 10, 24, 1], [7, 7, 1, 5], [12, 7, 1, 5], [19, 4, 12, 1]]) px(ctx, x, y, '#6b3c1c', w, h);
+  px(ctx, 29, 7, '#8d939c', 6, 2);
+  px(ctx, 32, 19, '#5a3216', 32, 1);
+  if (donkey) {
+    sheetBox(ctx, 26, 21, 8, 8, 3, [150, 102, 44], { seed: 20 });
+    px(ctx, 26, 27, '#3a2410', 22, 1); px(ctx, 32, 26, '#b9bec6', 2, 3);
+  }
+}
+
+function drawProceduralSheet(kind, ctx) {
+  const name = kind.slice('sheet:'.length);
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  const hm = /^horse_([a-z_]+?)(?:\+([a-z_]+))?$/.exec(name);
+  if (hm && HORSE_COAT_RGB[hm[1]]) {
+    const coat = HORSE_COAT_RGB[hm[1]];
+    const light = hm[1] === 'white' || hm[1] === 'creamy';
+    drawEquineSheet(ctx, coat, {
+      mane: light ? [236, 232, 222] : [34, 28, 26],
+      muzzle: [coat[0] * 0.78, coat[1] * 0.78, coat[2] * 0.80],
+      hoof: 'rgb(74,58,48)',
+      marking: hm[2] || null,
+    });
+    return true;
+  }
+  if (name === 'donkey') {
+    drawEquineSheet(ctx, [122, 106, 92], { mane: [30, 28, 28], muzzle: [206, 200, 190], hoof: 'rgb(58,50,44)', donkey: true });
+    return true;
+  }
+  if (name.startsWith('horse_armor_')) {
+    const rgb = { leather: [160, 101, 64], iron: [196, 198, 202], gold: [238, 196, 62], diamond: [82, 214, 206] }[name.slice(12)] || [196, 198, 202];
+    sheetBox(ctx, 0, 32, 10, 10, 22, rgb, { seed: 31, grain: 12, skip: 'b' });
+    ctx.clearRect(0, 60, 64, 4);
+    px(ctx, 22, 38, '#26262c', 10, 12); px(ctx, 5, 54, '#26262c', 10, 7); px(ctx, 39, 54, '#26262c', 10, 7);
+    sheetBox(ctx, 0, 13, 6, 5, 7, rgb, { seed: 32, grain: 12, skip: 'bk' });
+    ctx.clearRect(3, 21, 2, 2); ctx.clearRect(15, 21, 2, 2);
+    sheetBox(ctx, 0, 25, 4, 5, 5, rgb, { seed: 33, grain: 12, skip: 'brlk' });
+    sheetBox(ctx, 48, 21, 4, 4, 4, rgb, { seed: 34, grain: 12, skip: 'b' });
+    return true;
+  }
+  if (name === 'camel') {
+    const c = [226, 166, 84];
+    const dk = [204, 142, 64];
+    sheetBox(ctx, 0, 25, 15, 12, 27, c, { seed: 41 });
+    sheetBox(ctx, 74, 0, 9, 5, 11, dk, { seed: 42 });
+    px(ctx, 122, 0, 'rgb(150,98,44)', 3, 14);
+    sheetBox(ctx, 60, 24, 7, 8, 19, c, { seed: 43 });
+    sheetBox(ctx, 21, 0, 7, 14, 7, c, { seed: 44 });
+    sheetBox(ctx, 50, 0, 5, 5, 6, [214, 160, 92], { seed: 45 });
+    sheetBox(ctx, 45, 0, 3, 1, 2, dk, { seed: 46 });
+    sheetBox(ctx, 67, 0, 3, 1, 2, dk, { seed: 46 });
+    for (const [u, v] of [[58, 16], [94, 16], [0, 0], [0, 26]]) {
+      sheetBox(ctx, u, v, 5, 21, 5, dk, { seed: 47 + u });
+      px(ctx, u, v + 23, 'rgb(112,84,58)', 20, 3);
+    }
+    px(ctx, 25, 11, '#2a1c12', 2, 1); px(ctx, 36, 11, '#2a1c12', 2, 1);
+    px(ctx, 57, 7, '#5a3c22', 1, 1); px(ctx, 59, 7, '#5a3c22', 1, 1);
+    // Saddle blanket, cushion, bridle and reins (lower half of the sheet)
+    const red = [196, 84, 30];
+    sheetBox(ctx, 92, 114, 7, 3, 11, red, { seed: 51, skip: 'b' });
+    sheetBox(ctx, 74, 64, 9, 5, 11, red, { seed: 52, skip: 'b' });
+    px(ctx, 27, 100, 'rgb(196,84,30)', 15, 11);
+    px(ctx, 0, 117, 'rgb(150,60,22)', 84, 2); px(ctx, 8, 116, 'rgb(150,60,22)', 2, 12); px(ctx, 58, 116, 'rgb(150,60,22)', 2, 12);
+    px(ctx, 60, 108, 'rgb(150,60,22)', 52, 1); px(ctx, 21, 78, 'rgb(150,60,22)', 28, 1); px(ctx, 50, 72, 'rgb(150,60,22)', 22, 1);
+    px(ctx, 74, 70, '#9aa0a8', 6, 4);
+    px(ctx, 98, 58, 'rgb(150,60,22)', 30, 1); px(ctx, 84, 63, 'rgb(150,60,22)', 7, 1);
+    return true;
+  }
+  if (name === 'bell') {
+    sheetBox(ctx, 0, 0, 6, 7, 6, [236, 190, 52], { seed: 81 });
+    sheetBox(ctx, 0, 13, 8, 2, 8, [218, 168, 40], { seed: 82 });
+    px(ctx, 0, 6, '#f8dc74', 24, 1);
+    px(ctx, 0, 22, '#a8781c', 32, 1);
+    return true;
+  }
+  if (name === 'conduit_base') {
+    sheetBox(ctx, 0, 0, 6, 6, 6, [160, 138, 112], { seed: 83 });
+    for (let i = 0; i < 4; i++) px(ctx, 2 + i * 6, 8, '#5c4a3a', 2, 2);
+    return true;
+  }
+  if (name === 'conduit_cage') {
+    sheetBox(ctx, 0, 0, 8, 8, 8, [150, 128, 104], { seed: 84 });
+    for (const [x, y] of [[8, 0], [16, 0], [0, 8], [8, 8], [16, 8], [24, 8]]) ctx.clearRect(x + 2, y + 2, 4, 4);
+    return true;
+  }
+  if (name === 'conduit_wind') {
+    for (let f = 0; f < 22; f++) {
+      for (let s = 0; s < 18; s++) {
+        const y = f * 32 + 16 + ((s * 7) % 16);
+        const x = (s * 11 + f * 3) % 64;
+        const w = 5 + (s % 4) * 3;
+        ctx.fillStyle = s % 3 === 0 ? 'rgba(196,240,250,0.85)' : 'rgba(110,196,224,0.6)';
+        ctx.fillRect(x, y, Math.min(w, 64 - x), 1);
+        if (x + w > 64) ctx.fillRect(0, y, x + w - 64, 1);
+      }
+    }
+    return true;
+  }
+  if (name === 'beacon_beam') {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const edge = x < 2 || x > 13 ? 0.78 : 1;
+        const v = Math.round((214 + 41 * hash2d(x >> 1, y >> 2, 85)) * edge);
+        px(ctx, x, y, `rgb(${v},${v},${v})`, 1, 1);
+      }
+    }
+    return false;
+  }
+  if (name.startsWith('bed_')) {
+    const rgb = WOOL_PALETTE[`${name.slice(4)}_wool`] || [161, 39, 34];
+    const wood = [162, 130, 78];
+    for (const v of [0, 22]) {
+      sheetBox(ctx, 0, v, 16, 16, 6, rgb, { seed: 86 + v });
+      // Lower half of every side and the whole underside are the wooden frame
+      const plank = (x, y, w, h) => {
+        for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) {
+          const n = (hash2d(i, j, 88) - 0.5) * 16;
+          px(ctx, i, j, `rgb(${wood[0] + n | 0},${wood[1] + n | 0},${wood[2] + n | 0})`, 1, 1);
+        }
+      };
+      plank(0, v + 6, 3, 16); plank(25, v + 6, 3, 16); plank(28, v + 6, 16, 16);
+      if (v === 0) plank(6, 0, 16, 3); else plank(22, 22, 16, 3);
+    }
+    px(ctx, 6, 6, '#e6e6e6', 16, 8); px(ctx, 7, 7, '#f6f6f6', 14, 6);
+    px(ctx, 3, 6, '#d8d8d8', 3, 8); px(ctx, 22, 6, '#d8d8d8', 3, 8); px(ctx, 6, 3, '#d8d8d8', 16, 3);
+    for (const v of [0, 6, 12, 18]) sheetBox(ctx, 50, v, 3, 3, 3, [140, 108, 62], { seed: 90 + v });
+    return true;
+  }
+  if (name === 'shulker' || name.startsWith('shulker_')) {
+    const rgb = name === 'shulker' ? [150, 104, 150] : getCatalogFallbackRgb(`${name.slice(8)}_shulker_box`);
+    sheetBox(ctx, 0, 0, 16, 12, 16, rgb, { seed: 95 });
+    sheetBox(ctx, 0, 28, 16, 8, 16, [rgb[0] * 0.9, rgb[1] * 0.9, rgb[2] * 0.9], { seed: 96 });
+    px(ctx, 0, 27, `rgb(${rgb[0] * 0.6 | 0},${rgb[1] * 0.6 | 0},${rgb[2] * 0.6 | 0})`, 64, 1);
+    px(ctx, 32, 0, '#2c2230', 16, 16); px(ctx, 16, 28, '#2c2230', 16, 16);
+    return true;
+  }
+  if (name === 'tadpole') {
+    sheetBox(ctx, 0, 0, 3, 2, 3, [92, 66, 46], { seed: 61 });
+    px(ctx, 2, 3, '#140c08', 1, 1); px(ctx, 3, 3, '#140c08', 1, 1); px(ctx, 5, 3, '#140c08', 1, 1); px(ctx, 6, 3, '#140c08', 1, 1);
+    for (let y = 7; y < 9; y++) for (let x = 0; x < 7; x++) {
+      if (y === 7 && (x < 2 || x > 5)) continue;
+      const k = 92 - x * 6;
+      px(ctx, x, y, `rgb(${k},${k * 0.72 | 0},${k * 0.5 | 0})`);
+    }
+    return true;
+  }
+  if (name === 'wandering_trader' || name === 'vindicator') {
+    const wt = name === 'wandering_trader';
+    const skin = wt ? [188, 132, 104] : [148, 156, 156];
+    sheetBox(ctx, 0, 0, 8, 10, 8, skin, { seed: 71 });
+    sheetBox(ctx, 24, 0, 2, 4, 2, [skin[0] * 0.9, skin[1] * 0.9, skin[2] * 0.9], { seed: 72 });
+    sheetBox(ctx, 16, 20, 8, 12, 6, wt ? [70, 84, 44] : [74, 42, 44], { seed: 73 });
+    sheetBox(ctx, 0, 22, 4, 12, 4, wt ? [110, 64, 46] : [38, 86, 84], { seed: 74 });
+    sheetBox(ctx, 44, 22, 4, 8, 4, wt ? [60, 92, 158] : [64, 64, 60], { seed: 75 });
+    sheetBox(ctx, 40, 38, 8, 4, 4, wt ? [188, 132, 104] : [64, 64, 60], { seed: 76 });
+    if (wt) {
+      sheetBox(ctx, 0, 0, 8, 6, 8, [50, 78, 142], { seed: 77, skip: 'b' });
+      px(ctx, 0, 13, '#7a1410', 32, 4);
+      px(ctx, 8, 13, 'rgb(188,132,104)', 8, 2);
+      sheetBox(ctx, 0, 38, 8, 20, 6, [58, 88, 156], { seed: 78, skip: 'tb' });
+      ctx.clearRect(9, 44, 2, 20);
+      px(ctx, 0, 62, '#d8a428', 28, 2); px(ctx, 8, 44, '#d8a428', 1, 18); px(ctx, 11, 44, '#d8a428', 1, 18);
+      px(ctx, 32, 11, '#d8a428', 32, 1);
+      px(ctx, 9, 13, '#e8e8e8', 1, 1); px(ctx, 10, 13, '#20a048', 1, 1); px(ctx, 13, 13, '#20a048', 1, 1); px(ctx, 14, 13, '#e8e8e8', 1, 1);
+    } else {
+      sheetBox(ctx, 40, 46, 4, 12, 4, [64, 64, 60], { seed: 79 });
+      sheetBox(ctx, 0, 38, 8, 12, 6, [58, 54, 52], { seed: 80, skip: 'tb' });
+      ctx.clearRect(9, 44, 2, 20);
+      px(ctx, 9, 12, '#2a2e32', 2, 1); px(ctx, 13, 12, '#2a2e32', 2, 1);
+      px(ctx, 9, 13, '#e6ecec', 1, 1); px(ctx, 10, 13, '#16181a', 1, 1); px(ctx, 13, 13, '#16181a', 1, 1); px(ctx, 14, 13, '#e6ecec', 1, 1);
+    }
+    return true;
+  }
+  return true;
+}
+
+// ============================================================================
 // Official Minecraft 1.21.4 Catalog & Real Mojang Texture Loader (Server + ZIP)
 // ============================================================================
 
@@ -5704,6 +6080,9 @@ const OFFICIAL_TEX_SPEC = {
   shulker_spark: { path: 'entity/shulker/spark', crop: [6, 2, 8, 8], sheet: [64, 32] },
   shulker_spark_alt: { path: 'entity/shulker/spark', crop: [6, 18, 8, 8], sheet: [64, 32] },
   conduit: { path: 'entity/conduit/base', crop: [6, 6, 6, 6], sheet: [32, 16] },
+  conduit_cage: { path: 'entity/conduit/cage', crop: [8, 8, 8, 8], sheet: [32, 16], transparent: true },
+  conduit_eye: { path: 'entity/conduit/open_eye', crop: [0, 0, 16, 16], sheet: [16, 16], transparent: true },
+  conduit_eye_closed: { path: 'entity/conduit/closed_eye', crop: [0, 0, 16, 16], sheet: [16, 16], transparent: true },
   heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
   heavy_core_top: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
   heavy_core_bottom: { path: 'block/heavy_core', crop: [8, 0, 8, 8], sheet: [32, 32] },
@@ -6106,9 +6485,10 @@ const OFFICIAL_SHULKER_COLORS = new Set([
 ]);
 
 function resolveOfficialSpec(kind) {
+  if (kind && kind.startsWith('sheet:')) return resolveSheetSpec(kind);
+  if (kind && kind.startsWith('win:')) return resolveWindowSpec(kind);
   if (
     !kind || kind === 'torch_wood' || kind === 'torch_head_on' || kind === 'torch_head_off' ||
-    kind === 'conduit_cage' || kind === 'conduit_eye' ||
     kind === 'powered_rail_on_emissive' || kind === 'detector_rail_on_emissive' || kind === 'activator_rail_on_emissive' ||
     kind === 'lectern_book_cover' || kind === 'lectern_book_page' ||
     kind === 'exposed_lightning_rod' || kind === 'waxed_exposed_lightning_rod' ||
@@ -6406,6 +6786,8 @@ function getOverlayScratchCtx(w = 16, h = 16) {
 }
 
 function drawProceduralFit(kind, ctx) {
+  if (kind.startsWith('sheet:')) return drawProceduralSheet(kind, ctx);
+  if (kind.startsWith('win:')) return drawProceduralWindow(kind, ctx);
   const dw = ctx.canvas.width || 16;
   const dh = ctx.canvas.height || 16;
   if (dw === 16 && dh === 16) {
@@ -6906,7 +7288,10 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     const spec = resolveOfficialSpec(kind);
     const canvas = document.createElement('canvas');
     // Use exact native Mojang pixel dimensions for cropped entity UV textures (6x6 sheep face, 8x10 villager/golem, 18x12 chest, etc.)
-    if (spec?.crop && !spec.rot && spec.crop[2] >= 2 && spec.crop[3] >= 2) {
+    if (spec?.sheetSize) {
+      canvas.width = spec.sheetSize[0];
+      canvas.height = spec.sheetSize[1];
+    } else if (spec?.crop && !spec.rot && spec.crop[2] >= 2 && spec.crop[3] >= 2) {
       canvas.width = spec.crop[2];
       canvas.height = spec.crop[3];
     } else {
@@ -6990,6 +7375,15 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     sctx.drawImage(entry.canvas, 0, 0);
     const shift = 1;
     ctx.clearRect(0, 0, dw, dh);
+    if (kind === 'stonecutter_saw') {
+      // The blade stays in place; only the teeth travel along its rim
+      ctx.save();
+      ctx.scale(dw / 16, dh / 16);
+      drawSawBlade(ctx, frameIdx | 0);
+      ctx.restore();
+      entry.tex.needsUpdate = true;
+      return true;
+    }
     ctx.drawImage(_scrollScratch, 0, shift, dw, dh - shift, 0, 0, dw, dh - shift);
     ctx.drawImage(_scrollScratch, 0, 0, dw, shift, 0, dh - shift, dw, shift);
     entry.tex.needsUpdate = true;
@@ -7004,7 +7398,12 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     cache.clear();
   }
 
-  return { getTexture, refreshAll, animateStripTile, dispose };
+  /** Queue every cached texture for re-upload, e.g. after the WebGL context was restored. */
+  function markAllNeedsUpdate() {
+    for (const entry of cache.values()) entry.tex.needsUpdate = true;
+  }
+
+  return { getTexture, refreshAll, animateStripTile, markAllNeedsUpdate, dispose };
 }
 
 /**
@@ -7153,6 +7552,63 @@ export function createEntityTextureAtlas(THREE, blockTextures) {
   };
   const tiles = new Map();
   let nextIdx = 1;
+  // Whole entity sheets are shelved upward from the bottom rows; single-face cells keep growing downward from the top.
+  let sheetTopRow = GRID_COLS;
+  const sheetShelves = []; // { row, rows, nextCol }
+  const subTiles = new Map();
+
+  function allocSheetCells(cols, rows) {
+    for (const s of sheetShelves) {
+      if (s.rows === rows && s.nextCol + cols <= GRID_COLS) {
+        const col = s.nextCol;
+        s.nextCol += cols;
+        return { col, row: s.row };
+      }
+    }
+    const row = sheetTopRow - rows;
+    if (row <= (((nextIdx - 1) / GRID_COLS) | 0)) return null;
+    sheetTopRow = row;
+    sheetShelves.push({ row, rows, nextCol: cols });
+    return { col: 0, row };
+  }
+
+  function getSheetTile(texKey) {
+    const existing = tiles.get(texKey);
+    if (existing) return existing;
+    const entry = blockTextures.getTexture(texKey);
+    const cw = entry?.canvas?.width || 0;
+    const ch = entry?.canvas?.height || 0;
+    if (!cw || !ch || cw > 256 || ch > 256) return null;
+    const at = allocSheetCells(Math.ceil(cw / CELL_SIZE), Math.ceil(ch / CELL_SIZE));
+    if (!at) return null;
+    const tile = { ...at, cw, ch, entry, isSheet: true };
+    tiles.set(texKey, tile);
+    blitTile(tile);
+    tex.needsUpdate = true;
+    return tile;
+  }
+
+  // `sheet:<name>#x,y,w,h[,flags]` -> UV rectangle inside the shelved sheet (flags: h = mirror U, v = mirror V)
+  function getSheetFaceTile(texKey) {
+    const cached = subTiles.get(texKey);
+    if (cached) return cached;
+    const hash = texKey.indexOf('#');
+    const sheet = getSheetTile(texKey.slice(0, hash));
+    if (!sheet) return null;
+    const [xs, ys, ws, hs, fl = ''] = texKey.slice(hash + 1).split(',');
+    const x0 = sheet.col * CELL_SIZE + Number(xs);
+    const y0 = sheet.row * CELL_SIZE + Number(ys);
+    const eps = 0.06;
+    let u0 = (x0 + eps) / ATLAS_SIZE;
+    let u1 = (x0 + Number(ws) - eps) / ATLAS_SIZE;
+    let v1 = 1 - (y0 + eps) / ATLAS_SIZE;
+    let v0 = 1 - (y0 + Number(hs) - eps) / ATLAS_SIZE;
+    if (fl.includes('h')) { const s = u0; u0 = u1; u1 = s; }
+    if (fl.includes('v')) { const s = v0; v0 = v1; v1 = s; }
+    const t = { u0, u1, v0, v1 };
+    subTiles.set(texKey, t);
+    return t;
+  }
 
   function blitTile(tile) {
     if (!tile.entry?.canvas) return;
@@ -7160,6 +7616,12 @@ export function createEntityTextureAtlas(THREE, blockTextures) {
     const py0 = tile.row * CELL_SIZE;
     const cw = tile.cw;
     const ch = tile.ch;
+    if (tile.isSheet) {
+      ctx.clearRect(px0, py0, cw, ch);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(tile.entry.canvas, px0, py0);
+      return;
+    }
     ctx.clearRect(px0, py0, CELL_SIZE, CELL_SIZE);
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(tile.entry.canvas, 0, 0, cw, ch, px0, py0, cw, ch);
@@ -7179,9 +7641,10 @@ export function createEntityTextureAtlas(THREE, blockTextures) {
   function getTile(texKey) {
     if (!texKey) return null;
     if (texKey === '__white__') return whiteTile;
+    if (texKey.startsWith('sheet:')) return texKey.includes('#') ? getSheetFaceTile(texKey) : getSheetTile(texKey);
     const existing = tiles.get(texKey);
     if (existing) return existing;
-    if (nextIdx >= MAX_TILES) return null;
+    if (nextIdx >= Math.min(MAX_TILES, sheetTopRow * GRID_COLS)) return null;
     const entry = blockTextures.getTexture(texKey);
     const cw = entry?.canvas?.width || 0;
     const ch = entry?.canvas?.height || 0;
@@ -7465,6 +7928,7 @@ const ICON_SPRITES = new Set([
   'lantern', 'soul_lantern', 'tripwire_hook', 'lever', 'bamboo', 'sugar_cane', 'kelp',
   'lily_pad', 'glow_lichen', 'sculk_vein', 'seagrass', 'dead_bush', 'fern', 'short_grass', 'tall_grass',
   'brown_mushroom', 'red_mushroom', 'crimson_fungus', 'warped_fungus', 'nether_wart', 'sweet_berry_bush',
+  'resin_clump', 'frogspawn',
 ]);
 
 const ICON_BOXES = {
@@ -7511,11 +7975,18 @@ const ICON_BOXES = {
     { from: [4, 3, 4], to: [12, 5, 12], tex: 'gold_block' },
     { from: [5, 5, 5], to: [11, 12, 11], tex: 'gold_block' },
   ],
+  scaffolding: () => [
+    { from: [0, 0, 0], to: [2, 14, 2], tex: 'scaffolding_side' },
+    { from: [14, 0, 0], to: [16, 14, 2], tex: 'scaffolding_side' },
+    { from: [0, 0, 14], to: [2, 14, 16], tex: 'scaffolding_side' },
+    { from: [14, 0, 14], to: [16, 14, 16], tex: 'scaffolding_side' },
+    { from: [0, 14, 0], to: [16, 16, 16], top: 'scaffolding_top', side: 'scaffolding_side' },
+  ],
   grindstone: () => [
-    { from: [2, 0, 6], to: [4, 7, 10], tex: 'stone' },
-    { from: [12, 0, 6], to: [14, 7, 10], tex: 'stone' },
-    { from: [2, 7, 6], to: [4, 12, 10], tex: 'dark_oak_planks' },
-    { from: [12, 7, 6], to: [14, 12, 10], tex: 'dark_oak_planks' },
+    { from: [2, 0, 6], to: [4, 7, 10], tex: 'dark_oak_log' },
+    { from: [12, 0, 6], to: [14, 7, 10], tex: 'dark_oak_log' },
+    { from: [2, 7, 5], to: [4, 13, 11], tex: 'grindstone_pivot' },
+    { from: [12, 7, 5], to: [14, 13, 11], tex: 'grindstone_pivot' },
     { from: [4, 4, 2], to: [12, 16, 14], top: 'grindstone_round', left: 'grindstone_round', right: 'grindstone_side' },
   ],
   campfire: (kind) => {
@@ -7666,7 +8137,9 @@ export function renderItemIcon(itemName) {
     if (key.includes('shulker') || key.includes('cobble') || key.includes('stone') || (catBlock && catBlock.shape === 'cube')) {
       const { canvas: tmp, ctx: tctx } = getItemIsoScratch();
       if (key.includes('shulker')) {
-        drawIsoCube(tctx, makeMiniTex('shulker_top'), makeMiniTex('shulker_box'), makeMiniTex('shulker_box'));
+        const dyed = /^([a-z_]+)_shulker_box$/.exec(key.replace(/^minecraft:/, ''));
+        const pfx = dyed && OFFICIAL_SHULKER_COLORS.has(dyed[1]) ? `shulker_${dyed[1]}` : 'shulker';
+        drawIsoCube(tctx, makeMiniTex(`${pfx}_top`), makeMiniTex(`${pfx}_side`), makeMiniTex(`${pfx}_side`));
       } else if (catBlock) {
         const [topK, leftK, rightK] = resolveCatalogFaceKeys(key);
         drawIsoCube(tctx, makeMiniTex(topK), makeMiniTex(leftK), makeMiniTex(rightK));
@@ -7756,6 +8229,8 @@ export function renderHotbarIcon(kind) {
       drawIsoBoxes(ctx, ICON_BOXES.anvil(kind));
     } else if (kind === 'bell') {
       drawIsoBoxes(ctx, ICON_BOXES.bell(kind));
+    } else if (kind === 'scaffolding') {
+      drawIsoBoxes(ctx, ICON_BOXES.scaffolding(kind));
     } else if (kind === 'grindstone') {
       drawIsoBoxes(ctx, ICON_BOXES.grindstone(kind));
     } else if (kind === 'campfire' || kind === 'soul_campfire') {

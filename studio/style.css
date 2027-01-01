@@ -854,8 +854,8 @@ div.port[data-on="true"] .pval { background: rgba(245, 158, 11, 0.18); color: va
   justify-content: space-between;
   gap: 8px;
   flex: none;
-  height: 24px;
-  padding: 0 8px 0 10px;
+  min-height: 24px;
+  padding: 2px 8px 2px 10px;
   background: var(--chrome);
   border-bottom: 1px solid var(--line);
 }
@@ -1448,6 +1448,7 @@ kbd {
 @container dock (max-width: 760px) {
   #btnClearCausal .lbl,
   #btnWaveform .lbl,
+  #btnPinTickDiff .lbl,
   #btnForkBranch .lbl { display: none; }
   .events-summary { width: 104px; }
 }
@@ -1461,10 +1462,13 @@ kbd {
   .dock-controls .transport { order: 1; }
   .dock-controls .gt-display { order: 2; margin-left: auto; font-size: 11px; min-width: 0; }
   .dock-controls #btnForkBranch { order: 3; }
-  .dock-controls #btnClearCausal { order: 4; }
-  .dock-controls #btnWaveform { order: 5; }
-  .dock-controls .scrubber { order: 6; flex: 1 1 140px; min-width: 110px; }
-  .dock-controls .branch-field { order: 7; flex: 0 1 110px; min-width: 78px; }
+  .dock-controls #btnPinTickDiff { order: 4; }
+  .dock-controls #btnClearCausal { order: 5; }
+  .dock-controls #btnBookmarks { order: 6; }
+  .dock-controls #btnBreakpoints { order: 7; }
+  .dock-controls #btnWaveform { order: 8; }
+  .dock-controls .scrubber { order: 9; flex: 1 1 140px; min-width: 110px; }
+  .dock-controls .branch-field { order: 10; flex: 0 1 110px; min-width: 78px; }
   #playSpeed { display: none; }
 }
 
@@ -1600,6 +1604,7 @@ kbd {
   #insertItemCount, #dropItemCount, #climbSteps { width: 64px; min-width: 64px; }
   .dock-controls { gap: 4px; padding: 4px 6px; }
   .dock-controls #btnClearCausal .lbl,
+  .dock-controls #btnPinTickDiff .lbl,
   .dock-controls #btnBookmarks .lbl,
   .dock-controls #btnBreakpoints .lbl,
   .dock-controls #btnWaveform .lbl,
@@ -1668,6 +1673,36 @@ kbd {
   #tlScrubber::-moz-range-track { height: 6px; border-radius: 3px; }
   #tlScrubber::-webkit-slider-thumb { width: 24px; height: 24px; border-radius: 50%; margin-top: -9px; }
   #tlScrubber::-moz-range-thumb { width: 24px; height: 24px; border-radius: 50%; }
+}
+
+/* Touch phones: 36px playback controls, 28px+ phase filters, and a taller dock to hold them */
+@media (pointer: coarse) and (max-width: 560px) {
+  :root { --dock-h: calc(150px + env(safe-area-inset-bottom, 0px)); }
+  .app-shell.wave-open { --dock-h: calc(290px + env(safe-area-inset-bottom, 0px)); }
+  .dock { grid-template-rows: auto 32px minmax(0, 1fr); }
+  .app-shell.wave-open .dock { grid-template-rows: auto 32px 138px minmax(0, 1fr); }
+  .transport button { width: 34px; height: 36px; }
+  .transport .play { width: 38px; }
+  .dock-controls > button.ghost { min-width: 36px; height: 36px; }
+  .ev-phase-btn,
+  .ev-filter-input,
+  .events-search-group button.sm { height: 28px; }
+  .ev-phase-btn { min-width: 28px; }
+}
+@media (pointer: coarse) {
+  .entity-quick-bar button.sm,
+  .mount-group select,
+  .fish-row select,
+  .fish-row button.sm,
+  .mace-body button.sm,
+  .mace-body .segmented button { height: 32px; }
+  .mount-group input[type="range"] { height: 32px; width: 96px; }
+  .name-bar input { height: 32px; font-size: 16px; }
+  /* The compass is drawn small, so its buttons get a larger invisible hit area. */
+  .axis-btn::after,
+  .compass-iso::after,
+  .compass-frame::after,
+  .compass-slice::after { content: ''; position: absolute; inset: -8px; }
 }
 
 /* Mobile 360px-520px hotbar fit: keep >=40-42px touch targets, horizontally scrollable, zero overlap with More button */
@@ -3104,6 +3139,16 @@ body.slice-hud-open .draft-banner {
   gap: 4px;
 }
 
+@media (max-width: 560px) {
+  .wave-head { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .wave-head::-webkit-scrollbar { display: none; }
+  .wave-head > .row { flex: none; }
+  .wave-actions { flex: none; flex-wrap: nowrap; }
+}
+@media (pointer: coarse) {
+  .wave-actions button.sm { height: 28px; }
+}
+
 .prof-spark-wrap {
   margin-top: 6px;
   padding: 5px;
@@ -3290,6 +3335,66 @@ body.slice-hud-open .draft-banner {
 }
 .wave20-proj-row {
   margin-top: 6px;
+}
+.fish-row,
+#fishResult {
+  margin-top: 6px;
+}
+.fish-row select {
+  height: 22px;
+  font-size: 11px;
+}
+.ws-items {
+  display: grid;
+  gap: 8px;
+}
+.ws-item {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.ws-wide {
+  grid-column: 1 / -1;
+}
+.ws-result .kv {
+  margin-top: 4px;
+}
+.ws-result[data-tone="fail"] b {
+  color: var(--fail);
+}
+.mount-bar {
+  align-items: center;
+  row-gap: 5px;
+}
+.mount-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.mount-group select {
+  height: 22px;
+  max-width: 124px;
+  padding: 0 20px 0 6px;
+  font-size: 11px;
+}
+.mount-group input[type="range"] {
+  width: 72px;
+}
+.mount-group output {
+  min-width: 30px;
+  font-size: 10.5px;
+  color: var(--text-2);
+  text-align: right;
+}
+.name-bar input {
+  flex: 1 1 100%;
+  min-width: 0;
+  height: 24px;
+  font-size: 12px;
 }
 .field-col {
   display: flex;

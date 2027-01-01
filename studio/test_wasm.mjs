@@ -819,7 +819,7 @@ async function main() {
   // 18. Wave 7-18: 100 Templates (#65-#100),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 106, `Expected 106 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 109, `Expected 109 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1123,7 +1123,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 109, `Expected 109 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1324,7 +1324,7 @@ async function main() {
 
   // 28. Wave 17: 97 Templates (#95 Spawner/Disc/Silverfish, #96 Frost Walker/Dripstone/Copper/Jukebox, #97 Nether/Piglin/Armadillo/Ghast/Phantom) + 5 Wave 17 RPCs in WASM!
   {
-    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 109, `Expected 109 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #95 Spawner Cage, Skeleton Music Disc Drop, Charged Creeper Head Parity & Silverfish Swarm
     const spLab = eng.call('get_template', { name: 'spawner_disc_silverfish_arena' });
@@ -1403,7 +1403,7 @@ async function main() {
 
   // 29. Wave 18: 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 Nether ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT) + 5 Wave 18 RPCs in WASM!
   {
-    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 109, `Expected 109 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #98 Witch 85% Magic Res + Fire-Res Drink, Shulker Deflection/Peek/Levitation Bullet, Spider Cobweb/Climb & Candle-Cake RPC
     const lab98 = eng.call('get_template', { name: 'witch_shulker_spider_combat_lab' });
@@ -1533,7 +1533,7 @@ async function main() {
 
   // 31. Wave 20: 106 Templates (#104 Jukebox/Allay/Parrot/Rabbit/Coral, #105 Axolotl/Guardian/Crossbow/Shield/Trident, #106 Swamp/Cocoa/Husk/SnowGolem/Mending) + 5 Wave 20 RPCs in WASM!
   {
-    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 109, `Expected 109 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #104 Jukebox Idle-Torch Fix + Allay Amethyst Duplication + Parrot Mimicry & Cookie (Java vs Bedrock) + Rabbit Raid + Coral Dry
     const lab104 = eng.call('get_template', { name: 'jukebox_allay_parrot_duplicator' });
@@ -1599,6 +1599,68 @@ async function main() {
     assert.equal(sgAlive, false, 'WASM #106 Snow Golem must melt in Desert biome');
     eng.call('timeline_close', { timeline_id: tl106.timeline_id });
     console.log('[PASS] Suite 31: Wave 20 (106 Templates, Jukebox/Allay/Parrot/Rabbit/Coral, Axolotl/Guardian/Crossbow/Shield/Trident, Swamp/Cocoa/Husk/SnowGolem/Mending + 5 RPCs) verified in WASM!');
+  }
+
+  // 32. Wave 21: templates #107-#109 and the five new RPCs
+  {
+    const open = (name) => eng.call('timeline_open', { circuit: eng.call('get_template', { name }), version: 'java_1_21_4' }).timeline_id;
+    const step = (timeline_id, ticks) => eng.call('timeline_step', { timeline_id, ticks });
+    const mob = (st, kind) => st.entities.find((e) => e.mob === kind && e.alive !== false);
+
+    const t107 = open('equid_camel_tadpole_trader_lab');
+    let st = step(t107, 5);
+    assert.equal(st.outputs.OUT_DAY_LAMP, 1);
+    assert.equal(st.outputs.OUT_NIGHT_LAMP, 0);
+    const mount = (kind, action, extra) => eng.call('timeline_mount_action', { timeline_id: t107, entity_id: mob(st, kind).id, action, ...extra });
+    assert.equal(mount('horse', 'jump', { power: 1, yaw_deg: -90 }).ok, true);
+    assert.equal(mount('camel', 'dash', { power: 1, yaw_deg: -90 }).dash_cooldown, 55);
+    const again = mount('camel', 'dash', { power: 1, yaw_deg: -90 });
+    assert.equal(again.ok, false);
+    assert.ok(again.reason, 'a refused mount action says why');
+    assert.equal(mob(st, 'donkey').mob_inventory.slots.length, 2, 'both of the donkey\'s stacks');
+    st = step(t107, 60);
+    assert.equal(st.outputs.OUT_HORSE_LANDED, 1, 'the horse clears its hurdle');
+    assert.equal(st.outputs.OUT_CAMEL_DASHED, 1, 'the camel clears the fence');
+    assert.equal(mob(st, 'frog').frog_variant, 0);
+    assert.ok(!mob(st, 'tadpole'));
+    eng.call('timeline_close', { timeline_id: t107 });
+
+    const t108 = open('open_water_fishing_conduit_bell_rig');
+    st = step(t108, 1);
+    assert.equal(st.raid_active, true);
+    const named = eng.call('timeline_name_mob', { timeline_id: t108, entity_id: mob(st, 'sheep').id, name: 'jeb_' });
+    assert.equal(named.easter_egg, 'jeb_');
+    const ring = eng.call('timeline_ring_bell', { timeline_id: t108, pos: [9, 1, 9] });
+    assert.equal(ring.glowing_raiders, 2);
+    assert.equal(ring.reveal_in_gt, 45);
+    assert.equal(ring.state.active_bells.length, 1);
+    st = step(t108, 46);
+    assert.ok(mob(st, 'pillager').glowing_ticks > 0);
+    const cast = eng.call('timeline_cast_fishing_rod', { timeline_id: t108, pos: [3.5, 4, 3.5], lure: 3, luck_of_the_sea: 3 });
+    let bite = 0;
+    for (let i = 0; i < 1500 && !bite; i++) bite = step(t108, 1).entities.find((e) => e.id === cast.entity_id)?.fishing_bite_ticks ?? 0;
+    const reel = eng.call('timeline_reel_fishing_bobber', { timeline_id: t108, entity_id: cast.entity_id });
+    assert.equal(reel.biting, true);
+    assert.equal(reel.in_open_water, true, 'the pond is open water');
+    assert.ok(['fish', 'junk', 'treasure'].includes(reel.caught_category) && reel.caught_item);
+    assert.ok(!reel.state.entities.some((e) => e.id === cast.entity_id), 'the bobber is gone at once');
+    eng.call('timeline_close', { timeline_id: t108 });
+
+    const t109 = open('anvil_grindstone_composter_cauldron_workshop');
+    st = step(t109, 20);
+    assert.equal(st.outputs.OUT_RAIN_CAULDRON_SS, 3);
+    assert.equal(st.outputs.OUT_ROOFED_CAULDRON_SS, 0);
+    const book = { item: 'enchanted_book', enchants: [{ id: 'sharpness', level: 5 }] };
+    const anvil = eng.call('timeline_use_anvil', { timeline_id: t109, pos: [1, 1, 1], left: { item: 'diamond_sword' }, right: book, creative: true });
+    assert.equal(anvil.xp_level_cost, 5);
+    assert.deepEqual(anvil.result_enchants, [{ id: 'sharpness', level: 5 }]);
+    assert.equal(anvil.anvil_chipped, false, 'creative use never wears the anvil');
+    const ground = eng.call('timeline_use_grindstone', { timeline_id: t109, pos: [1, 1, 5], left: { item: 'bow', enchants: [{ id: 'power', level: 2 }, { id: 'vanishing_curse', level: 1 }] } });
+    assert.deepEqual(ground.stripped_enchants, [{ id: 'power', level: 2 }]);
+    assert.deepEqual(ground.preserved_curses, [{ id: 'vanishing_curse', level: 1 }]);
+    assert.ok(step(t109, 400).outputs.OUT_BONEMEAL_CHEST > 0);
+    eng.call('timeline_close', { timeline_id: t109 });
+    console.log('[PASS] Suite 32: Wave 21 (109 templates, mounts, tadpoles, fishing, bells, name tags, anvil and grindstone RPCs) verified in WASM!');
   }
 
   // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb

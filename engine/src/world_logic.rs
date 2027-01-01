@@ -3,7 +3,7 @@ use std::f64::consts::{PI, TAU};
 
 use crate::json::{pos_to_json, vec3_from_json, vec3_to_json, Json};
 use crate::types::{
-    Block, Circuit, ContainerKind, Dir, EntityKind, FluidKind, GravityKind, Material, MobKind, Pos,
+    Block, Circuit, ContainerKind, Dir, EntityKind, FluidKind, GravityKind, Material, Pos,
     MC_FLAG_CONDUCTIVE, MC_FLAG_STURDY_TOP, MC_FLAG_TRANSPARENT,
 };
 use crate::versions::MinecraftVersion;
@@ -182,9 +182,34 @@ pub struct WorldEnvironment {
     pub witch_hut: bool,
     /// Wave 20 Gap #6: Pillager Outpost bounding box (restricts Overworld hostile spawns strictly to Pillagers).
     pub pillager_outpost: bool,
+    /// True while a raid runs here: vindicators may break wooden doors on Normal and Hard.
+    pub raid_active: bool,
+}
+
+/// What falls from the sky at the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precipitation {
+    None,
+    Rain,
+    Snow,
 }
 
 impl WorldEnvironment {
+    /// Deserts, savannas and badlands stay dry while it rains elsewhere; cold biomes get snow.
+    #[inline]
+    pub fn precipitation(&self) -> Precipitation {
+        if self.weather == Weather::Clear || self.dimension != Dimension::Overworld {
+            return Precipitation::None;
+        }
+        if self.snowy || self.biome == Biome::SnowyPlains {
+            return Precipitation::Snow;
+        }
+        match self.biome {
+            Biome::Desert | Biome::Savanna | Biome::Badlands => Precipitation::None,
+            _ => Precipitation::Rain,
+        }
+    }
+
     #[inline]
     pub fn is_hard(&self) -> bool {
         self.difficulty.eq_ignore_ascii_case("hard")
@@ -225,6 +250,7 @@ impl Default for WorldEnvironment {
             moon_phase: 0,
             witch_hut: false,
             pillager_outpost: false,
+            raid_active: false,
         }
     }
 }
@@ -576,10 +602,11 @@ pub fn block_light_opacity(block: &Block) -> u8 {
         | Block::Leaves { .. }
         | Block::Slime => 1,
 
+        // Lava dims light by one level, like water; it is not opaque.
         Block::Fluid {
             kind: FluidKind::Lava,
             ..
-        } => 15,
+        } => 1,
 
         Block::Solid { material } => match material {
             Material::Ice => 1,
@@ -629,12 +656,12 @@ pub fn block_light_opacity(block: &Block) -> u8 {
         Block::Custom { id, props, flags } => {
             let clean = clean_id(id);
             let wl_min = if props.get("waterlogged").map(String::as_str) == Some("true") { 1 } else { 0 };
-            if clean == "tinted_glass" || clean == "lava" {
+            if clean == "tinted_glass" {
                 return 15;
             }
             if matches!(
                 clean,
-                "water" | "bubble_column" | "ice" | "frosted_ice" | "slime_block" | "powder_snow"
+                "water" | "lava" | "bubble_column" | "ice" | "frosted_ice" | "slime_block" | "powder_snow"
             ) || clean.ends_with("_leaves")
             {
                 return 1;
@@ -2987,7 +3014,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
         Block::Leaves { .. } => (1, 0, 1 | CF_SPIDER_BLOCK, 0, 0),
         Block::DaylightDetector { .. } => (0, 0, encode_cell_flags(blk), PB_DAYLIGHT, OCC_ID_BOTTOM_ONLY),
         Block::Fluid { kind: FluidKind::Water, .. } => (water_opacity, 0, 1 | CF_SPIDER_BLOCK, 0, 0),
-        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, 1 | CF_SPIDER_BLOCK, PB_LAVA, 0),
+        Block::Fluid { kind: FluidKind::Lava, .. } => (1, 15, 1 | CF_SPIDER_BLOCK, PB_LAVA, 0),
         Block::CopperBulb { .. }
         | Block::Container { kind: ContainerKind::CopperChest, .. } => {
             let pb = if unwaxed_copper_stage(blk).is_some() { PB_COPPER } else { 0 };
@@ -3006,7 +3033,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             if clean == "stone_bricks" || clean == "cobblestone" || clean == "deepslate_bricks" || clean == "polished_andesite" || clean == "netherrack" || clean == "stone" || clean == "dirt" {
                 return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0);
             }
-            let op = 15u8;
+            let op = if clean == "lava" { 1 } else { 15u8 };
             let mut pb = 0u16;
             let emit = match clean {
                 "glowstone" | "sea_lantern" | "shroomlight" | "jack_o_lantern" | "beacon"
@@ -5239,13 +5266,7 @@ pub fn analyze_world_logic(
     let mut bmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
     let want_ocean = env.ocean_monument && env.dimension == Dimension::Overworld;
     let has_undead = circuit.entities.iter().any(|e| {
-        matches!(
-            e.kind,
-            EntityKind::Mob {
-                mob_type: MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray,
-                ..
-            }
-        )
+        matches!(e.kind, EntityKind::Mob { mob_type, .. } if mob_type.is_undead_sun_burn())
     });
 
     let (
@@ -5951,7 +5972,7 @@ pub fn analyze_world_logic(
             let light = compute_light_grid_with_water_opacity(blocks, env, water_opacity);
             for ent in &circuit.entities {
                 if let EntityKind::Mob { mob_type, .. } = ent.kind {
-                    if matches!(mob_type, MobKind::Zombie | MobKind::Skeleton | MobKind::Drowned | MobKind::Stray) {
+                    if mob_type.is_undead_sun_burn() {
                         let bp = ent.block_pos();
                         undead_burn.push(UndeadBurnCheck {
                             entity_id: ent.id,
@@ -7368,6 +7389,9 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(po) = j.get("pillager_outpost").and_then(Json::as_bool) {
         env.pillager_outpost = po;
     }
+    if let Some(ra) = j.get("raid_active").and_then(Json::as_bool) {
+        env.raid_active = ra;
+    }
     env
 }
 
@@ -7423,6 +7447,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if env.pillager_outpost {
         o.insert("pillager_outpost", Json::Bool(true));
+    }
+    if env.raid_active {
+        o.insert("raid_active", Json::Bool(true));
     }
     o
 }
@@ -7853,6 +7880,7 @@ pub fn report_to_json(report: &WorldLogicReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::MobKind;
 
     fn custom_block(id: &str, pairs: &[(&str, &str)]) -> Block {
         let mut props = BTreeMap::new();

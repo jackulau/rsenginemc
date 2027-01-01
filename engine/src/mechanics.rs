@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::fast_hash::{
     fast_map, fast_map_with_capacity, fast_set_with_capacity, DenseGrid3D, FastMap, FastSet,
 };
+use crate::note_instruments::instrument_below;
 use crate::storage::{double_chest_comparator_signal, Inventory};
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
@@ -5403,7 +5404,9 @@ pub fn note_block_instrument_v(
     rules: VersionRules,
 ) -> &'static str {
     // Vanilla 1.19.3+: Mob head placed directly ON TOP of a Note Block overrides the instrument!
-    if let Block::Custom { id, .. } = get_block(blocks, pos.offset(Dir::Up)) {
+    if let (true, Block::Custom { id, .. }) =
+        (rules.has_note_block_mob_heads, get_block(blocks, pos.offset(Dir::Up)))
+    {
         match id.as_str() {
             "zombie_head" => return "zombie",
             "skeleton_skull" => return "skeleton",
@@ -5437,113 +5440,8 @@ pub fn note_block_instrument_v(
         }
     }
     match below {
-        Block::Solid {
-            material: Material::SoulSand,
-        } => "cow_bell",
-        Block::Solid {
-            material: Material::HayBlock,
-        } => "banjo",
-        Block::Glowstone => "pling",
-        Block::Solid {
-            material: Material::IronBlock,
-        } => "iron_xylophone",
-        Block::Solid {
-            material: Material::GoldBlock,
-        } => "bell",
-        Block::Solid {
-            material: Material::EmeraldBlock,
-        } => "bit",
-        // Exact vanilla: Packed Ice plays `chime`, while Blue Ice plays `harp`!
-        Block::Solid {
-            material: Material::PackedIce,
-        } => "chime",
-        Block::Solid {
-            material: Material::Wool(_),
-        } => "guitar",
-        Block::Glass
-        | Block::Solid {
-            material: Material::SeaLantern | Material::TintedGlass,
-        } => "hat",
-        Block::Falling {
-            kind: GravityKind::Sand | GravityKind::RedSand | GravityKind::Gravel | GravityKind::ConcretePowder(_),
-        } => "snare",
-        Block::Solid {
-            material: Material::OakPlanks | Material::OakLog,
-        }
-        | Block::Container {
-            kind:
-                ContainerKind::Chest
-                | ContainerKind::Barrel
-                | ContainerKind::Lectern
-                | ContainerKind::Composter
-                | ContainerKind::Shelf,
-            ..
-        } => "bass",
-        Block::Solid {
-            material:
-                Material::Stone
-                | Material::SmoothStone
-                | Material::Cobblestone
-                | Material::Deepslate
-                | Material::Bricks
-                | Material::Sandstone
-                | Material::QuartzBlock
-                | Material::Concrete(_)
-                | Material::CryingObsidian
-                | Material::Bedrock
-                | Material::MagmaBlock,
-        }
-        | Block::Obsidian
-        | Block::GlazedTerracotta => "basedrum",
-        Block::Custom { id, .. } => match id.as_str() {
-            "clay" => "flute",
-            "bone_block" => "xylophone",
-            "emerald_block" => "bit",
-            "pumpkin" => "didgeridoo",
-            "packed_ice" => "chime",
-            "gold_block" => "bell",
-            "iron_block" => "iron_xylophone",
-            "soul_sand" => "cow_bell",
-            "hay_block" => "banjo",
-            "glowstone" => "pling",
-            "sand" | "red_sand" | "gravel" => "snare",
-            "note_block"
-            | "bookshelf"
-            | "chiseled_bookshelf"
-            | "crafting_table"
-            | "jukebox"
-            | "beehive"
-            | "bee_nest"
-            | "chest"
-            | "trapped_chest"
-            | "barrel"
-            | "lectern"
-            | "composter" => "bass",
-            "sea_lantern" | "beacon" | "tinted_glass" | "glass_pane" => "hat",
-            "netherrack"
-            | "blackstone"
-            | "end_stone"
-            | "prismarine"
-            | "obsidian"
-            | "crying_obsidian"
-            | "bedrock"
-            | "sandstone"
-            | "red_sandstone"
-            | "quartz_block"
-            | "smooth_quartz"
-            | "nether_bricks"
-            | "stone_bricks"
-            | "deepslate_bricks"
-            | "polished_blackstone"
-            | "magma_block" => "basedrum",
-            _ if id.ends_with("_concrete") || id.ends_with("_terracotta") || id.ends_with("_stone") => "basedrum",
-            _ if id.ends_with("_wool") => "guitar",
-            _ if id.ends_with("_concrete_powder") => "snare",
-            _ if id.ends_with("_planks") || id.ends_with("_log") || id.ends_with("_wood") => "bass",
-            _ if id.ends_with("_stained_glass") || id.ends_with("_stained_glass_pane") || id == "glass" => "hat",
-            _ => "harp",
-        },
-        _ => "harp",
+        Block::Custom { id, .. } => instrument_below(id),
+        other => instrument_below(&other.kind_name()),
     }
 }
 

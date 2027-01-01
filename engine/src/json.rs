@@ -1515,6 +1515,37 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         }
         if m.trident_returning { o.insert("trident_returning", Json::Bool(true)); }
         if m.trident_returned { o.insert("trident_returned", Json::Bool(true)); }
+        // Wave 21: mounts, tadpole, wandering trader, name tags, vindicator, channeling, fishing
+        if m.tamed { o.insert("tamed", Json::Bool(true)); }
+        if m.saddled { o.insert("saddled", Json::Bool(true)); }
+        if m.has_chest { o.insert("has_chest", Json::Bool(true)); }
+        if m.camel_sitting { o.insert("camel_sitting", Json::Bool(true)); }
+        if m.vindicator_johnny { o.insert("vindicator_johnny", Json::Bool(true)); }
+        if m.trident_channeling { o.insert("trident_channeling", Json::Bool(true)); }
+        if m.fishing_open_water { o.insert("fishing_open_water", Json::Bool(true)); }
+        if m.horse_jump_strength > 0.0 { o.insert("horse_jump_strength", Json::Num(((m.horse_jump_strength as f64) * 1e4).round() / 1e4)); }
+        if m.horse_speed > 0.0 { o.insert("horse_speed", Json::Num(((m.horse_speed as f64) * 1e4).round() / 1e4)); }
+        if m.horse_variant > 0 { o.insert("horse_variant", Json::Num(m.horse_variant as f64)); }
+        if m.camel_pose_ticks > 0 { o.insert("camel_pose_ticks", Json::Num(m.camel_pose_ticks as f64)); }
+        if m.camel_dash_cooldown > 0 { o.insert("camel_dash_cooldown", Json::Num(m.camel_dash_cooldown as f64)); }
+        if m.tadpole_age > 0 { o.insert("tadpole_age", Json::Num(m.tadpole_age as f64)); }
+        if m.invisibility_ticks > 0 { o.insert("invisibility_ticks", Json::Num(m.invisibility_ticks as f64)); }
+        if m.drink_timer > 0 { o.insert("drink_timer", Json::Num(m.drink_timer as f64)); }
+        if m.trader_despawn_ticks > 0 { o.insert("trader_despawn_ticks", Json::Num(m.trader_despawn_ticks as f64)); }
+        if m.door_break_ticks > 0 { o.insert("door_break_ticks", Json::Num(m.door_break_ticks as f64)); }
+        if m.fishing_lure > 0 { o.insert("fishing_lure", Json::Num(m.fishing_lure as f64)); }
+        if m.fishing_luck > 0 { o.insert("fishing_luck", Json::Num(m.fishing_luck as f64)); }
+        if m.fishing_wait_ticks > 0 { o.insert("fishing_wait_ticks", Json::Num(m.fishing_wait_ticks as f64)); }
+        if m.fishing_hook_ticks > 0 { o.insert("fishing_hook_ticks", Json::Num(m.fishing_hook_ticks as f64)); }
+        if m.fishing_bite_ticks > 0 { o.insert("fishing_bite_ticks", Json::Num(m.fishing_bite_ticks as f64)); }
+        if let Some(s) = &m.horse_armor { o.insert("horse_armor", Json::Str(s.clone())); }
+        if let Some(s) = &m.drinking_item { o.insert("drinking_item", Json::Str(s.clone())); }
+        if let Some(s) = &m.custom_name { o.insert("custom_name", Json::Str(s.clone())); }
+        if let Some(inv) = &m.mob_inventory { o.insert("mob_inventory", inventory_to_json(inv)); }
+        if m.vehicle.is_some() { o.insert("vehicle", Json::Num(m.vehicle.unwrap_or(0) as f64)); }
+        if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Frog, .. }) || m.frog_variant > 0 {
+            o.insert("frog_variant", Json::Num(m.frog_variant as f64));
+        }
     } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. }) {
         o.insert("goat_left_horn", Json::Bool(true));
         o.insert("goat_right_horn", Json::Bool(true));
@@ -1524,6 +1555,8 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         o.insert("axolotl_variant", Json::Num(0.0));
     } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Rabbit, .. }) {
         o.insert("rabbit_variant", Json::Num(0.0));
+    } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Frog, .. }) {
+        o.insert("frog_variant", Json::Num(0.0));
     }
     o
 }
@@ -1982,6 +2015,128 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     }
     if j.get("trident_returning").and_then(Json::as_bool) == Some(true) { m.trident_returning = true; any = true; }
     if j.get("trident_returned").and_then(Json::as_bool) == Some(true) { m.trident_returned = true; any = true; }
+    // Wave 21 fields
+    if j.get("tamed").and_then(Json::as_bool) == Some(true) {
+        m.tamed = true;
+        any = true;
+    }
+    if j.get("saddled").and_then(Json::as_bool) == Some(true) {
+        m.saddled = true;
+        any = true;
+    }
+    if j.get("has_chest").and_then(Json::as_bool) == Some(true) {
+        m.has_chest = true;
+        any = true;
+    }
+    if j.get("camel_sitting").and_then(Json::as_bool) == Some(true) {
+        m.camel_sitting = true;
+        any = true;
+    }
+    if j.get("vindicator_johnny").and_then(Json::as_bool) == Some(true) {
+        m.vindicator_johnny = true;
+        any = true;
+    }
+    if j.get("trident_channeling").and_then(Json::as_bool) == Some(true) {
+        m.trident_channeling = true;
+        any = true;
+    }
+    if j.get("fishing_open_water").and_then(Json::as_bool) == Some(true) {
+        m.fishing_open_water = true;
+        any = true;
+    }
+    if let Some(v) = j.get("horse_jump_strength").and_then(Json::as_f64).filter(|v| *v > 0.0) {
+        m.horse_jump_strength = v as f32;
+        any = true;
+    }
+    if let Some(v) = j.get("horse_speed").and_then(Json::as_f64).filter(|v| *v > 0.0) {
+        m.horse_speed = v as f32;
+        any = true;
+    }
+    if let Some(v) = j.get("horse_variant").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.horse_variant = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("camel_pose_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.camel_pose_ticks = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("camel_dash_cooldown").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.camel_dash_cooldown = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("tadpole_age").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.tadpole_age = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("invisibility_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.invisibility_ticks = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("drink_timer").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.drink_timer = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("trader_despawn_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.trader_despawn_ticks = v.min(u32::MAX as u64) as u32;
+        any = true;
+    }
+    if let Some(v) = j.get("door_break_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.door_break_ticks = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("fishing_lure").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.fishing_lure = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("fishing_luck").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.fishing_luck = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("fishing_wait_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.fishing_wait_ticks = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if let Some(v) = j.get("fishing_hook_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.fishing_hook_ticks = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("fishing_bite_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.fishing_bite_ticks = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    if let Some(v) = j.get("frog_variant").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.frog_variant = v.min(u8::MAX as u64) as u8;
+        any = true;
+    }
+    for (key, slot) in [("horse_armor", &mut m.horse_armor), ("drinking_item", &mut m.drinking_item)] {
+        if let Some(v) = j.get(key).and_then(Json::as_str).filter(|v| !v.is_empty()) {
+            *slot = Some(v.strip_prefix("minecraft:").unwrap_or(v).to_ascii_lowercase());
+            any = true;
+        }
+    }
+    if let Some((points, toughness)) = m.horse_armor.as_deref().and_then(horse_armor_points) {
+        m.armor = points;
+        m.armor_toughness = toughness;
+    }
+    if let Some(v) = j.get("custom_name").and_then(Json::as_str).filter(|v| !v.is_empty()) {
+        m.custom_name = Some(v.to_string());
+        any = true;
+    }
+    if let Some(mut inv) = j.get("mob_inventory").and_then(|v| inventory_from_json(v).ok()) {
+        inv.slots.resize(15, None);
+        m.mob_inventory = Some(inv);
+        any = true;
+    }
+    for (key, seat) in [
+        ("passenger", &mut m.passenger),
+        ("passenger2", &mut m.passenger2),
+        ("vehicle", &mut m.vehicle),
+    ] {
+        if let Some(id) = j.get(key).and_then(Json::as_u64) {
+            *seat = Some(id as u32);
+            any = true;
+        }
+    }
     if any { Some(m) } else { None }
 }
 

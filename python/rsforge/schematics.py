@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import itertools
 import json
 import math
 import struct
@@ -735,24 +736,30 @@ def from_minecraft_blockstate(name: str, props: Optional[Dict[str, str]] = None)
     return blk
 
 
+_UNSTACKABLE_ITEMS = frozenset({
+    "bow", "crossbow", "trident", "mace", "elytra", "shield", "shears", "brush", "spyglass", "flint_and_steel",
+    "fishing_rod", "carrot_on_a_stick", "warped_fungus_on_a_stick", "debug_stick", "goat_horn", "saddle", "wolf_armor",
+    "minecart", "shulker_box", "bundle", "cake", "totem_of_undying", "potion", "splash_potion", "lingering_potion",
+    "enchanted_book", "writable_book", "knowledge_book",
+    "mushroom_stew", "rabbit_stew", "beetroot_soup", "suspicious_stew",
+    "water_bucket", "lava_bucket", "milk_bucket", "powder_snow_bucket",
+    "axolotl_bucket", "tadpole_bucket", "cod_bucket", "salmon_bucket", "pufferfish_bucket", "tropical_fish_bucket",
+})
+_UNSTACKABLE_SUFFIXES: Tuple[str, ...] = (
+    "_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor",
+    "_bed", "_boat", "_raft", "_minecart", "_shulker_box", "_bundle", "_banner_pattern",
+)
+_STACK_16_ITEMS = frozenset({
+    "ender_pearl", "snowball", "egg", "blue_egg", "brown_egg", "bucket", "honey_bottle", "armor_stand", "written_book",
+})
+
+
 def _max_stack_for_item(item_id: str) -> int:
+    """Vanilla 1.21.4 `max_stack_size` of an item (1, 16 or 64)."""
     s = _strip_ns(item_id).lower()
-    if (
-        s.endswith("_bed")
-        or s.startswith("music_disc_")
-        or s in ("enchanted_book", "written_book", "cake", "flint_and_steel", "shears", "spyglass", "brush", "mace", "powder_snow_bucket")
-        or any(
-            k in s
-            for k in (
-                "sword", "pickaxe", "axe", "shovel", "hoe", "bow", "crossbow", "trident",
-                "helmet", "chestplate", "leggings", "boots", "elytra", "shield",
-                "minecart", "boat", "shulker_box", "potion", "totem", "saddle",
-                "water_bucket", "lava_bucket", "milk_bucket",
-            )
-        )
-    ):
+    if s in _UNSTACKABLE_ITEMS or s.startswith("music_disc_") or s.endswith(_UNSTACKABLE_SUFFIXES):
         return 1
-    if any(k in s for k in ("ender_pearl", "snowball", "egg", "bucket", "sign", "banner", "honey_bottle", "armor_stand", "writable_book")):
+    if s in _STACK_16_ITEMS or s in ("sign", "banner") or s.endswith(("_sign", "_banner")):
         return 16
     return 64
 
@@ -799,6 +806,7 @@ _KNOWN_MOB_IDS = {
     "dolphin", "sniffer", "squid", "glow_squid",
     "goat", "ocelot", "pufferfish",
     "parrot", "rabbit",
+    "horse", "donkey", "camel", "tadpole", "wandering_trader",
 }
 
 _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (
@@ -809,6 +817,7 @@ _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("regeneration", "regeneration_ticks", "RegenerationTicks"),
     ("strength", "strength_ticks", "StrengthTicks"),
     ("resistance", "resistance_ticks", "ResistanceTicks"),
+    ("invisibility", "invisibility_ticks", "InvisibilityTicks"),
 )
 
 _HELMET_MAX_DURABILITY: Dict[str, int] = {
@@ -1221,6 +1230,297 @@ def _parse_environment_nbt(comp: Dict[str, Any]) -> Dict[str, Any]:
         env["player_pos"] = [float(pp[0]), float(pp[1]), float(pp[2])]
     return env
 
+
+_EQUID_MOBS = ("horse", "donkey", "camel")
+_HORSE_ARMOR_ITEMS = ("leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor")
+_EQUID_ATTRIBUTE_FIELDS: Tuple[Tuple[str, str, str], ...] = (
+    # (engine field, Java 1.21.4 attribute id, Bedrock attribute id)
+    ("max_health", "max_health", "health"),
+    ("horse_jump_strength", "jump_strength", "horse.jump_strength"),
+    ("horse_speed", "movement_speed", "movement"),
+)
+_ATTRIBUTE_NAME_TO_FIELD: Dict[str, str] = {
+    # Java 1.21.2+, 1.20.5-1.21.1 `generic.*`, legacy `Name` and Bedrock spellings
+    "max_health": "max_health",
+    "generic.max_health": "max_health",
+    "health": "max_health",
+    "jump_strength": "horse_jump_strength",
+    "generic.jump_strength": "horse_jump_strength",
+    "horse.jump_strength": "horse_jump_strength",
+    "movement_speed": "horse_speed",
+    "generic.movement_speed": "horse_speed",
+    "movement": "horse_speed",
+}
+
+# Simulation-only counters that vanilla does not save: (mobs, engine field, NBT tag)
+_WAVE21_MOB_TICK_TAGS: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
+    (("camel",), "camel_dash_cooldown", "CamelDashCooldown"),
+    (("camel",), "camel_pose_ticks", "CamelPoseTicks"),
+    (("wandering_trader",), "drink_timer", "DrinkTimer"),
+    (("vindicator",), "door_break_ticks", "DoorBreakTicks"),
+)
+_FISHING_INT_TAGS: Tuple[Tuple[str, str], ...] = (
+    ("fishing_lure", "FishingLure"),
+    ("fishing_luck", "FishingLuck"),
+    ("fishing_wait_ticks", "FishingWaitTicks"),
+    ("fishing_hook_ticks", "FishingHookTicks"),
+    ("fishing_bite_ticks", "FishingBiteTicks"),
+)
+
+
+def _positive_int(raw: Any) -> int:
+    return max(0, int(raw)) if raw is not None else 0
+
+
+def _equid_chest_slots(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Chest contents of a donkey: engine `mob_inventory.slots`, or the `items` / `inventory` shorthands."""
+    inv = ent.get("mob_inventory")
+    if isinstance(inv, dict) and isinstance(inv.get("slots"), list):
+        return [st for st in inv["slots"] if isinstance(st, dict)]
+    return _extract_entity_items(ent)
+
+
+def _serialize_wave21_mob_nbt(ent: Dict[str, Any], mob_name: str, comp: Dict[str, Any], bedrock: bool = False) -> None:
+    """Write horse / donkey / camel / tadpole / wandering_trader / vindicator data into entity compound `comp`."""
+    def _item(st: Dict[str, Any], slot: Optional[int] = None) -> Dict[str, Any]:
+        ser = _serialize_bedrock_item_nbt if bedrock else _serialize_item_stack_nbt
+        return ser(st, slot_num=slot)
+
+    if mob_name in _EQUID_MOBS:
+        if ent.get("tamed"):
+            comp["IsTamed" if bedrock else "Tame"] = nbt_byte(1)
+        if ent.get("saddled"):
+            if bedrock:
+                comp["Saddled"] = nbt_byte(1)
+            else:
+                comp["SaddleItem"] = _item({"item": "saddle", "count": 1})
+        attrs: List[Dict[str, Any]] = []
+        for field, java_id, bedrock_id in _EQUID_ATTRIBUTE_FIELDS:
+            if ent.get(field) is None:
+                continue
+            val = float(ent[field])
+            if bedrock:
+                attrs.append(
+                    {
+                        "Name": nbt_str(f"minecraft:{bedrock_id}"),
+                        "Base": nbt_float(val),
+                        "Current": nbt_float(val),
+                        "Max": nbt_float(val),
+                    }
+                )
+            else:
+                attrs.append({"id": nbt_str(f"minecraft:{java_id}"), "base": nbt_double(val)})
+        if attrs:
+            comp["Attributes" if bedrock else "attributes"] = nbt_list(TAG_COMPOUND, attrs)
+    if mob_name == "horse":
+        if ent.get("horse_variant") is not None:
+            hv = int(ent["horse_variant"])
+            if bedrock:
+                comp["Variant"] = nbt_int(hv & 0xFF)
+                comp["MarkVariant"] = nbt_int((hv >> 8) & 0xFF)
+            else:
+                comp["Variant"] = nbt_int(hv)
+        armor = _coerce_hand_item_dict(ent.get("horse_armor"))
+        if armor is not None:
+            comp["body_armor_item"] = _item(armor)
+            comp["body_armor_drop_chance"] = nbt_float(2.0)
+    elif mob_name == "donkey":
+        chest_slots = _equid_chest_slots(ent)
+        if ent.get("has_chest") or chest_slots:
+            comp["Chested" if bedrock else "ChestedHorse"] = nbt_byte(1)
+            comp["ChestItems" if bedrock else "Items"] = nbt_list(
+                TAG_COMPOUND, [_item(st, int(st.get("slot", i))) for i, st in enumerate(chest_slots)]
+            )
+    elif mob_name == "camel":
+        if ent.get("camel_sitting"):
+            # Vanilla stores the pose-change game time negated while the camel sits.
+            comp["LastPoseTick"] = nbt_long(-1)
+    elif mob_name == "tadpole":
+        if ent.get("tadpole_age") is not None:
+            comp["Age"] = nbt_int(_positive_int(ent["tadpole_age"]))
+    elif mob_name == "wandering_trader":
+        if ent.get("trader_despawn_ticks") is not None:
+            comp["DespawnDelay"] = nbt_int(_positive_int(ent["trader_despawn_ticks"]))
+        if ent.get("drinking_item"):
+            comp["DrinkingItem"] = nbt_str(f"minecraft:{_strip_ns(str(ent['drinking_item'])).lower()}")
+    elif mob_name == "vindicator":
+        if ent.get("vindicator_johnny"):
+            comp["Johnny"] = nbt_byte(1)
+    for mobs, field, tag in _WAVE21_MOB_TICK_TAGS:
+        if mob_name in mobs and _positive_int(ent.get(field)) > 0:
+            comp[tag] = nbt_int(_positive_int(ent[field]))
+
+
+def _parse_wave21_mob_nbt(ent_nbt: Dict[str, Any], short: str, ent: Dict[str, Any]) -> None:
+    """Inverse of `_serialize_wave21_mob_nbt`; also reads pre-1.20.5, 1.21.5+ `equipment` and Bedrock layouts."""
+    equipment = ent_nbt.get("equipment") if isinstance(ent_nbt.get("equipment"), dict) else {}
+
+    def _stack_id(raw: Any) -> str:
+        st = _parse_item_stack_nbt(raw, include_slot=False) if isinstance(raw, dict) else None
+        return _strip_ns(str(st["item"])).lower() if st else ""
+
+    if short in _EQUID_MOBS:
+        if ent_nbt.get("Tame") or ent_nbt.get("IsTamed"):
+            ent["tamed"] = True
+        if (
+            ent_nbt.get("Saddled")
+            or ent_nbt.get("Saddle")
+            or _stack_id(ent_nbt.get("SaddleItem")) == "saddle"
+            or _stack_id(equipment.get("saddle")) == "saddle"
+        ):
+            ent["saddled"] = True
+        for list_key in ("attributes", "Attributes"):
+            for at in ent_nbt.get(list_key) or []:
+                if not isinstance(at, dict):
+                    continue
+                field = _ATTRIBUTE_NAME_TO_FIELD.get(_strip_ns(str(at.get("id") or at.get("Name") or "")).lower())
+                if field is None:
+                    continue
+                if field == "max_health" and "Max" in at:
+                    ent[field] = float(at["Max"])
+                elif "base" in at or "Base" in at:
+                    ent[field] = float(at["base"] if "base" in at else at["Base"])
+    if short == "horse":
+        if "Variant" in ent_nbt:
+            hv = int(ent_nbt["Variant"])
+            if "MarkVariant" in ent_nbt:
+                hv = (hv & 0xFF) | (int(ent_nbt["MarkVariant"]) << 8)
+            ent["horse_variant"] = hv
+        for raw_armor in (ent_nbt.get("body_armor_item"), equipment.get("body"), ent_nbt.get("ArmorItem")):
+            armor_id = _stack_id(raw_armor)
+            if armor_id in _HORSE_ARMOR_ITEMS:
+                ent["horse_armor"] = armor_id
+                break
+    elif short == "donkey":
+        if ent_nbt.get("ChestedHorse") or ent_nbt.get("Chested"):
+            ent["has_chest"] = True
+            slots = _parse_nbt_items_list(ent_nbt.get("Items") if "Items" in ent_nbt else ent_nbt.get("ChestItems"))
+            if slots:
+                ent["mob_inventory"] = {"size": 15, "slots": slots}
+    elif short == "camel":
+        if int(ent_nbt.get("LastPoseTick", 0)) < 0:
+            ent["camel_sitting"] = True
+    elif short == "tadpole":
+        if "Age" in ent_nbt:
+            ent["tadpole_age"] = _positive_int(ent_nbt["Age"])
+    elif short == "wandering_trader":
+        if "DespawnDelay" in ent_nbt:
+            ent["trader_despawn_ticks"] = _positive_int(ent_nbt["DespawnDelay"])
+        if ent_nbt.get("DrinkingItem"):
+            ent["drinking_item"] = _strip_ns(str(ent_nbt["DrinkingItem"])).lower()
+    elif short == "vindicator":
+        if ent_nbt.get("Johnny"):
+            ent["vindicator_johnny"] = True
+    for mobs, field, tag in _WAVE21_MOB_TICK_TAGS:
+        if short in mobs and _positive_int(ent_nbt.get(tag)) > 0:
+            ent[field] = _positive_int(ent_nbt[tag])
+
+
+def _serialize_fishing_nbt(ent: Dict[str, Any], comp: Dict[str, Any]) -> None:
+    """Write fishing bobber simulation state (vanilla never saves bobbers, so these tags are RSEngineMC-only)."""
+    for field, tag in _FISHING_INT_TAGS:
+        if _positive_int(ent.get(field)) > 0:
+            comp[tag] = nbt_int(_positive_int(ent[field]))
+    if ent.get("fishing_open_water"):
+        comp["FishingOpenWater"] = nbt_byte(1)
+
+
+def _parse_fishing_nbt(ent_nbt: Dict[str, Any], ent: Dict[str, Any]) -> None:
+    for field, tag in _FISHING_INT_TAGS:
+        if _positive_int(ent_nbt.get(tag)) > 0:
+            ent[field] = _positive_int(ent_nbt[tag])
+    if ent_nbt.get("FishingOpenWater"):
+        ent["fishing_open_water"] = True
+
+
+def _nest_linked_riders(entities: Any) -> List[Dict[str, Any]]:
+    """Turn engine `passenger` / `passenger2` entity ids into nested `passengers`, the form NBT needs.
+
+    Ids follow the engine default (`id`, else 1-based list position). Dangling ids, a rider claimed twice,
+    and cycles keep their entities at the top level, so no entity is ever lost.
+    """
+    ents = [e for e in (entities or []) if isinstance(e, dict)]
+    by_id: Dict[int, int] = {}
+    for idx, ent in enumerate(ents):
+        by_id.setdefault(int(ent["id"]) if ent.get("id") is not None else idx + 1, idx)
+    riders_of: Dict[int, List[int]] = {}
+    vehicle_of: Dict[int, int] = {}
+    for idx, ent in enumerate(ents):
+        for key in ("passenger", "passenger2"):
+            rider = by_id.get(int(ent[key])) if ent.get(key) is not None else None
+            if rider is None or rider in vehicle_of:
+                continue
+            up: Optional[int] = idx
+            while up is not None and up != rider:
+                up = vehicle_of.get(up)
+            if up is None:
+                vehicle_of[rider] = idx
+                riders_of.setdefault(idx, []).append(rider)
+    if not vehicle_of:
+        return ents
+
+    def _build(idx: int) -> Dict[str, Any]:
+        ent = ents[idx]
+        if idx in vehicle_of:
+            ent = {k: v for k, v in ent.items() if k != "vehicle"}
+        if idx not in riders_of:
+            return ent
+        out = {k: v for k, v in ent.items() if k not in ("passenger", "passenger2")}
+        nested = [p for p in (ent.get("passengers") or []) if isinstance(p, dict)]
+        out["passengers"] = nested + [_build(r) for r in riders_of[idx]]
+        out["linked_riders"] = True
+        return out
+
+    return [_build(i) for i in range(len(ents)) if i not in vehicle_of]
+
+
+def _link_nested_riders(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Inverse of `_nest_linked_riders` for loaded entities.
+
+    Riders of horses, donkeys and camels (and of any vehicle exported from engine ids) become top-level
+    entities linked by id, because the engine only simulates top-level entities. Other vehicles keep
+    their nested `passengers`. Ids that are already set are kept.
+    """
+    def _wants_ids(ent: Dict[str, Any]) -> bool:
+        return bool(ent.get("passengers")) and (
+            bool(ent.get("linked_riders")) or (ent.get("type") == "mob" and ent.get("mob") in _EQUID_MOBS)
+        )
+
+    if not any(_wants_ids(e) for e in entities):
+        return entities
+    out: List[Dict[str, Any]] = []
+    reserved: set = set()
+
+    def _reserve(ents: List[Dict[str, Any]]) -> None:
+        for ent in ents:
+            if ent.get("id") is not None:
+                reserved.add(int(ent["id"]))
+            if _wants_ids(ent):
+                _reserve(ent["passengers"])
+
+    _reserve(entities)
+    free_ids = (i for i in itertools.count(1) if i not in reserved)
+
+    def _add(ent: Dict[str, Any], vehicle: Optional[int] = None) -> int:
+        flat = dict(ent)
+        if vehicle is not None:
+            flat["vehicle"] = vehicle
+        out.append(flat)
+        flat["id"] = ent_id = int(ent["id"]) if ent.get("id") is not None else next(free_ids)
+        if _wants_ids(ent):
+            riders = flat.pop("passengers")
+            flat.pop("linked_riders", None)
+            for key, rider in zip(("passenger", "passenger2"), riders):
+                flat[key] = _add(rider, ent_id)
+            if len(riders) > 2:
+                flat["passengers"] = riders[2:]
+        return ent_id
+
+    for ent in entities:
+        _add(ent)
+    return out
+
+
 _CAT_VARIANT_FROM_INT: Dict[int, str] = {
     0: "tabby",
     1: "black",
@@ -1251,7 +1551,7 @@ def _extract_entity_items(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _shift_entity_pos_recursive(ent: Dict[str, Any], dx: float, dy: float, dz: float) -> Dict[str, Any]:
-    """Return shallow copy of entity with `pos` (and nested `passengers`, `workstation_pos`) shifted by `(dx, dy, dz)`."""
+    """Return shallow copy of entity with `pos` (and nested `passengers`, `workstation_pos`, `trident_owner_pos`) shifted by `(dx, dy, dz)`."""
     e_copy = dict(ent)
     ep = ent.get("pos")
     if isinstance(ep, (list, tuple)) and len(ep) >= 3:
@@ -1263,6 +1563,9 @@ def _shift_entity_pos_recursive(ent: Dict[str, Any], dx: float, dy: float, dz: f
             int(wp[1]) + int(round(dy)),
             int(wp[2]) + int(round(dz)),
         ]
+    op = ent.get("trident_owner_pos")
+    if isinstance(op, (list, tuple)) and len(op) >= 3:
+        e_copy["trident_owner_pos"] = [float(op[0]) + dx, float(op[1]) + dy, float(op[2]) + dz]
     pax = ent.get("passengers")
     if isinstance(pax, list) and pax:
         e_copy["passengers"] = [
@@ -1704,7 +2007,7 @@ def _parse_entity_nbt(
         elif norm_proj == "trident":
             imp_v: Optional[int] = None
             loy_v: Optional[int] = None
-            chan_v: bool = bool(ent_nbt.get("TridentChanneling") or ent_nbt.get("channeling"))
+            chan_v: bool = bool(ent_nbt.get("TridentChanneling") or ent_nbt.get("trident_channeling") or ent_nbt.get("channeling"))
             if "TridentImpaling" in ent_nbt and int(ent_nbt["TridentImpaling"]) > 0:
                 imp_v = int(ent_nbt["TridentImpaling"])
             elif "trident_impaling" in ent_nbt and int(ent_nbt["trident_impaling"]) > 0:
@@ -1735,14 +2038,16 @@ def _parse_entity_nbt(
             if loy_v is not None and loy_v > 0:
                 ent["trident_loyalty"] = max(0, min(3, loy_v))
             if chan_v:
-                ent["channeling"] = True
+                ent["trident_channeling"] = True
             raw_op = ent_nbt.get("TridentOwnerPos") or ent_nbt.get("trident_owner_pos")
             if isinstance(raw_op, (list, tuple)) and len(raw_op) >= 3:
-                ent["trident_owner_pos"] = [float(raw_op[0]), float(raw_op[1]), float(raw_op[2])]
+                ent["trident_owner_pos"] = [float(raw_op[0]) + ox, float(raw_op[1]) + oy, float(raw_op[2]) + oz]
             if ent_nbt.get("TridentReturning") or ent_nbt.get("trident_returning"):
                 ent["trident_returning"] = True
             if ent_nbt.get("TridentReturned") or ent_nbt.get("trident_returned"):
                 ent["trident_returned"] = True
+        elif norm_proj == "fishing_bobber":
+            _parse_fishing_nbt(ent_nbt, ent)
         if rot is not None:
             ent["rotation"] = rot
     elif short == "boat" or short.endswith("_boat") or short == "chest_boat" or short.endswith("_chest_boat"):
@@ -1949,7 +2254,7 @@ def _parse_entity_nbt(
             first_eff = raw_ae[0]
             if isinstance(first_eff, dict):
                 pe_raw = first_eff.get("id") or first_eff.get("Id") or first_eff.get("effect")
-                if pe_raw is not None and str(pe_raw).strip():
+                if pe_raw is not None and str(pe_raw).strip() and _strip_ns(str(pe_raw)).lower() != "invisibility":
                     ent["potion_effect"] = _strip_ns(str(pe_raw)).lower()
             for eff_entry in raw_ae:
                 if not isinstance(eff_entry, dict):
@@ -2003,6 +2308,7 @@ def _parse_entity_nbt(
             raw_w20 = ent_nbt.get(nbt_k_w20) if nbt_k_w20 in ent_nbt else ent_nbt.get(ent_k_w20)
             if raw_w20 is not None and int(raw_w20) > 0:
                 ent[ent_k_w20] = int(raw_w20)
+        _parse_wave21_mob_nbt(ent_nbt, short, ent)
         # Mob variant NBT attributes (Creeper, Sheep, Mooshroom, Villager, Copper Golem, Slime/MagmaCube, Frog, Warden, Wither)
         if short == "creeper":
             if ent_nbt.get("powered") or ent_nbt.get("IsPowered"):
@@ -2032,8 +2338,10 @@ def _parse_entity_nbt(
             ent["has_right_horn"] = has_right
             if not has_left:
                 ent["goat_left_horn_lost"] = True
+                ent["goat_left_horn"] = False
             if not has_right:
                 ent["goat_right_horn_lost"] = True
+                ent["goat_right_horn"] = False
             if ent_nbt.get("IsScreamingGoat") or ent_nbt.get("is_screaming_goat") or ent_nbt.get("goat_screaming"):
                 ent["is_screaming_goat"] = True
                 ent["goat_screaming"] = True
@@ -2055,6 +2363,8 @@ def _parse_entity_nbt(
         elif short == "sheep":
             if "Color" in ent_nbt:
                 ent["color"] = max(0, min(15, int(ent_nbt["Color"])))
+                if ent["color"] > 0:
+                    ent["sheep_color"] = ent["color"]
         elif short == "mooshroom":
             if ent_nbt.get("Type") is not None:
                 m_var_p = _strip_ns(str(ent_nbt["Type"])).lower()
@@ -2272,6 +2582,8 @@ def _parse_entity_nbt(
                 ent["variant"] = _strip_ns(str(ent_nbt["variant"])).lower()
             elif "Variant" in ent_nbt:
                 ent["variant"] = _FROG_VARIANT_FROM_INT.get(int(ent_nbt["Variant"]), "temperate")
+            if ent.get("variant") in _FROG_VARIANT_TO_INT:
+                ent["frog_variant"] = _FROG_VARIANT_TO_INT[ent["variant"]]
         elif short == "warden":
             if "warden_anger" in ent_nbt:
                 ent["warden_anger"] = max(0, min(150, int(ent_nbt["warden_anger"])))
@@ -2337,6 +2649,8 @@ def _parse_entity_nbt(
         decoded_cn = _decode_text_component(raw_cname)
         if decoded_cn != "":
             ent["custom_name"] = decoded_cn
+            if short == "vindicator" and decoded_cn == "Johnny":
+                ent["vindicator_johnny"] = True
     if ent_nbt.get("PersistenceRequired") or ent_nbt.get("Persistent"):
         ent["persistence_required"] = True
     if ent_nbt.get("NoAI"):
@@ -2365,6 +2679,8 @@ def _parse_entity_nbt(
                     parsed_pax.append(p_ent)
         if parsed_pax:
             ent["passengers"] = parsed_pax
+            if ent_nbt.get("RSEngineLinkedRiders"):
+                ent["linked_riders"] = True
 
     return ent
 
@@ -2535,7 +2851,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 comp["Sheared"] = nbt_byte(1)
         elif mob_name == "snow_golem" and "sheared" in ent:
             comp["Pumpkin"] = nbt_byte(1)
-        if ent.get("baby"):
+        if ent.get("baby") and mob_name != "tadpole":
             comp["Age"] = nbt_int(-24000)
         main_raw = ent.get("held_item")
         if main_raw is None:
@@ -2548,7 +2864,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             hand0 = _serialize_item_stack_nbt(main_st, slot_num=None) if main_st is not None else {}
             hand1 = _serialize_item_stack_nbt(off_st, slot_num=None) if off_st is not None else {}
             comp["HandItems"] = nbt_list(TAG_COMPOUND, [hand0, hand1])
-        mob_items = _extract_entity_items(ent)
+        mob_items = _extract_entity_items(ent) if mob_name != "donkey" else []
         if mob_items:
             inv_nbt: List[Dict[str, Any]] = []
             for idx_i, st in enumerate(mob_items):
@@ -2700,6 +3016,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         ):
             if ent.get(ent_k_w20) is not None and int(ent[ent_k_w20]) > 0:
                 comp[nbt_k_w20] = nbt_int(int(ent[ent_k_w20]))
+        _serialize_wave21_mob_nbt(ent, mob_name, comp)
         # Mob variant NBT attributes
         if mob_name == "creeper":
             if ent.get("powered") or ent.get("charged"):
@@ -2720,13 +3037,13 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             elif "goat_left_horn_lost" in ent:
                 has_l = not bool(ent["goat_left_horn_lost"])
             else:
-                has_l = True
+                has_l = bool(ent.get("goat_left_horn", True))
             if "has_right_horn" in ent:
                 has_r = bool(ent["has_right_horn"])
             elif "goat_right_horn_lost" in ent:
                 has_r = not bool(ent["goat_right_horn_lost"])
             else:
-                has_r = True
+                has_r = bool(ent.get("goat_right_horn", True))
             comp["HasLeftHorn"] = nbt_byte(1 if has_l else 0)
             comp["HasRightHorn"] = nbt_byte(1 if has_r else 0)
             if ent.get("is_screaming_goat") or ent.get("goat_screaming"):
@@ -2742,8 +3059,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             if ent.get("vex_life_ticks") is not None:
                 comp["LifeTicks"] = nbt_int(max(0, int(ent["vex_life_ticks"])))
         elif mob_name == "sheep":
-            if ent.get("color") is not None:
-                raw_col = ent["color"]
+            raw_col = ent["color"] if ent.get("color") is not None else ent.get("sheep_color")
+            if raw_col is not None:
                 col_i = _DYE_COLOR_TO_INT.get(str(raw_col).strip().lower(), 0) if isinstance(raw_col, str) else int(raw_col)
                 comp["Color"] = nbt_byte(max(0, min(15, col_i)))
         elif mob_name == "mooshroom":
@@ -2886,8 +3203,11 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             if ent.get("variant") is not None and str(ent["variant"]).strip():
                 comp["Type"] = nbt_str(_strip_ns(str(ent["variant"])).lower())
         elif mob_name == "frog":
-            if ent.get("variant") is not None and str(ent["variant"]).strip():
-                fv = str(ent["variant"]).strip().lower()
+            frog_var = ent.get("variant")
+            if ent.get("frog_variant") is not None:
+                frog_var = _FROG_VARIANT_FROM_INT.get(int(ent["frog_variant"]), "temperate")
+            if frog_var is not None and str(frog_var).strip():
+                fv = str(frog_var).strip().lower()
                 if ":" not in fv:
                     fv = f"minecraft:{fv}"
                 comp["variant"] = nbt_str(fv)
@@ -2981,7 +3301,7 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 tl_v = max(0, min(3, int(ent["trident_loyalty"])))
                 comp["TridentLoyalty"] = nbt_byte(tl_v)
                 tri_enchs["minecraft:loyalty"] = nbt_int(tl_v)
-            if ent.get("channeling"):
+            if ent.get("trident_channeling") or ent.get("channeling"):
                 comp["TridentChanneling"] = nbt_byte(1)
                 tri_enchs["minecraft:channeling"] = nbt_int(1)
             if tri_enchs:
@@ -2994,12 +3314,14 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             if isinstance(raw_top, (list, tuple)) and len(raw_top) >= 3:
                 comp["TridentOwnerPos"] = nbt_list(
                     TAG_DOUBLE,
-                    [nbt_double(float(raw_top[0])), nbt_double(float(raw_top[1])), nbt_double(float(raw_top[2]))],
+                    [nbt_double(float(raw_top[0]) - ox), nbt_double(float(raw_top[1]) - oy), nbt_double(float(raw_top[2]) - oz)],
                 )
             if ent.get("trident_returning"):
                 comp["TridentReturning"] = nbt_byte(1)
             if ent.get("trident_returned"):
                 comp["TridentReturned"] = nbt_byte(1)
+        elif etype == "fishing_bobber":
+            _serialize_fishing_nbt(ent, comp)
 
     # Common entity metadata
     cname = ent.get("custom_name")
@@ -3029,6 +3351,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 pax_nbt.append(_serialize_entity_nbt(pax_in, offset=offset))
         if pax_nbt:
             comp["Passengers"] = nbt_list(TAG_COMPOUND, pax_nbt)
+            if ent.get("linked_riders"):
+                comp["RSEngineLinkedRiders"] = nbt_byte(1)
 
     return comp
 
@@ -4809,7 +5133,7 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
     norm_wl = sorted([x - min_x, y - min_y, z - min_z] for (x, y, z) in waterlogged_set)
     norm_ents: List[Dict[str, Any]] = [
         _shift_entity_pos_recursive(ent, -float(min_x), -float(min_y), -float(min_z))
-        for ent in entities
+        for ent in _link_nested_riders(entities)
     ]
     norm_block_ticks: List[Dict[str, Any]] = [
         {
@@ -5048,7 +5372,7 @@ def export_litematic(
                 isinstance(blk.get("props"), dict) and str(blk["props"].get("waterlogged", "")).lower() == "true"
             ):
                 c_abs_wl.add(coord)
-        c_ents: List[Dict[str, Any]] = [e for e in (c_obj.get("entities") or []) if isinstance(e, dict)]
+        c_ents: List[Dict[str, Any]] = _nest_linked_riders(c_obj.get("entities"))
         return c_abs_blocks, c_abs_invs, c_abs_wl, c_ents
 
     abs_blocks, abs_invs, abs_wl, all_entities = _index_circuit_for_litematic(circuit)
@@ -5407,6 +5731,7 @@ def load_schem(path: str | Path) -> Dict[str, Any]:
         parsed_ent = _parse_entity_nbt(ent_nbt, origin_offset=ent_origin)
         if parsed_ent is not None:
             entities.append(parsed_ent)
+    entities = _link_nested_riders(entities)
 
     # Parse Sponge v3 Blocks.BlockTicks / Blocks.FluidTicks (if present)
     pending_block_ticks: List[Dict[str, Any]] = []
@@ -5562,6 +5887,7 @@ def _parse_structure_nbt_root(root: Dict[str, Any], name: str = "structure") -> 
         parsed_ent = _parse_entity_nbt(nbt_body)
         if parsed_ent is not None:
             entities.append(parsed_ent)
+    entities = _link_nested_riders(entities)
 
     inputs, outputs = _auto_detect_ports(blocks)
     out: Dict[str, Any] = {"name": str(name), "blocks": blocks, "inputs": inputs, "outputs": outputs}
@@ -5659,9 +5985,7 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         nbt_blocks.append(b_entry)
 
     nbt_entities: List[Dict[str, Any]] = []
-    for ent in circuit.get("entities", []) or []:
-        if not isinstance(ent, dict):
-            continue
+    for ent in _nest_linked_riders(circuit.get("entities")):
         ent_comp = _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
         pos_raw = ent.get("pos") or [min_x + 0.5, float(min_y), min_z + 0.5]
         ex, ey, ez = float(pos_raw[0]) - min_x, float(pos_raw[1]) - min_y, float(pos_raw[2]) - min_z
@@ -6126,6 +6450,7 @@ def _parse_legacy_schematic_root(root: Dict[str, Any], name: str = "imported") -
         parsed_ent = _parse_entity_nbt(raw_ent, origin_offset=ent_off)
         if parsed_ent is not None:
             entities.append(parsed_ent)
+    entities = _link_nested_riders(entities)
 
     blocks = [blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))]
     inputs, outputs = _auto_detect_ports(blocks)
@@ -7618,18 +7943,20 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 comp["TridentImpaling"] = nbt_byte(max(0, min(5, int(ent["trident_impaling"]))))
             if ent.get("trident_loyalty") is not None and int(ent["trident_loyalty"]) > 0:
                 comp["TridentLoyalty"] = nbt_byte(max(0, min(3, int(ent["trident_loyalty"]))))
-            if ent.get("channeling"):
+            if ent.get("trident_channeling") or ent.get("channeling"):
                 comp["TridentChanneling"] = nbt_byte(1)
             raw_top_b = ent.get("trident_owner_pos")
             if isinstance(raw_top_b, (list, tuple)) and len(raw_top_b) >= 3:
                 comp["TridentOwnerPos"] = nbt_list(
                     TAG_FLOAT,
-                    [nbt_float(float(raw_top_b[0])), nbt_float(float(raw_top_b[1])), nbt_float(float(raw_top_b[2]))],
+                    [nbt_float(float(raw_top_b[0]) - ox), nbt_float(float(raw_top_b[1]) - oy), nbt_float(float(raw_top_b[2]) - oz)],
                 )
             if ent.get("trident_returning"):
                 comp["TridentReturning"] = nbt_byte(1)
             if ent.get("trident_returned"):
                 comp["TridentReturned"] = nbt_byte(1)
+        elif etype == "fishing_bobber":
+            _serialize_fishing_nbt(ent, comp)
     elif etype == "mob":
         mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
@@ -7640,7 +7967,7 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 comp["Pumpkin"] = nbt_byte(0)
         elif mob_name == "snow_golem" and "sheared" in ent:
             comp["Pumpkin"] = nbt_byte(1)
-        if ent.get("baby"):
+        if ent.get("baby") and mob_name != "tadpole":
             comp["Age"] = nbt_int(-24000)
         main_raw = ent.get("held_item")
         if main_raw is None:
@@ -7653,7 +7980,7 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             comp["Mainhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(main_st, slot_num=None)])
         if off_st is not None:
             comp["Offhand"] = nbt_list(TAG_COMPOUND, [_serialize_bedrock_item_nbt(off_st, slot_num=None)])
-        mob_items = _extract_entity_items(ent)
+        mob_items = _extract_entity_items(ent) if mob_name != "donkey" else []
         if mob_items:
             inv_nbt_b = [
                 _serialize_bedrock_item_nbt(st, slot_num=int(st.get("slot", i)))
@@ -7815,6 +8142,7 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
         ):
             if ent.get(ent_k_w20) is not None and int(ent[ent_k_w20]) > 0:
                 comp[nbt_k_w20] = nbt_int(int(ent[ent_k_w20]))
+        _serialize_wave21_mob_nbt(ent, mob_name, comp, bedrock=True)
         # Mob variant NBT attributes
         if mob_name == "creeper":
             if ent.get("powered") or ent.get("charged"):
@@ -7831,8 +8159,8 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             if ent.get("creeper_ignited"):
                 comp["ignited"] = nbt_byte(1)
         elif mob_name == "goat":
-            has_l = bool(ent["has_left_horn"]) if "has_left_horn" in ent else (not bool(ent.get("goat_left_horn_lost", False)))
-            has_r = bool(ent["has_right_horn"]) if "has_right_horn" in ent else (not bool(ent.get("goat_right_horn_lost", False)))
+            has_l = bool(ent["has_left_horn"]) if "has_left_horn" in ent else (bool(ent.get("goat_left_horn", True)) and not ent.get("goat_left_horn_lost"))
+            has_r = bool(ent["has_right_horn"]) if "has_right_horn" in ent else (bool(ent.get("goat_right_horn", True)) and not ent.get("goat_right_horn_lost"))
             comp["HasLeftHorn"] = nbt_byte(1 if has_l else 0)
             comp["HasRightHorn"] = nbt_byte(1 if has_r else 0)
             if ent.get("is_screaming_goat") or ent.get("goat_screaming"):
@@ -7848,8 +8176,8 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             if ent.get("vex_life_ticks") is not None:
                 comp["LifeTicks"] = nbt_int(max(0, int(ent["vex_life_ticks"])))
         elif mob_name == "sheep":
-            if ent.get("color") is not None:
-                raw_col = ent["color"]
+            raw_col = ent["color"] if ent.get("color") is not None else ent.get("sheep_color")
+            if raw_col is not None:
                 col_i = _DYE_COLOR_TO_INT.get(str(raw_col).strip().lower(), 0) if isinstance(raw_col, str) else int(raw_col)
                 comp["Color"] = nbt_byte(max(0, min(15, col_i)))
         elif mob_name == "mooshroom":
@@ -7994,8 +8322,11 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 comp["Variant"] = nbt_int(1 if fv_s == "snow" else 0)
                 comp["Type"] = nbt_str(fv_s)
         elif mob_name == "frog":
-            if ent.get("variant") is not None and str(ent["variant"]).strip():
-                fv = _strip_ns(str(ent["variant"])).lower()
+            frog_var = ent.get("variant")
+            if ent.get("frog_variant") is not None:
+                frog_var = _FROG_VARIANT_FROM_INT.get(int(ent["frog_variant"]), "temperate")
+            if frog_var is not None and str(frog_var).strip():
+                fv = _strip_ns(str(frog_var)).lower()
                 comp["Variant"] = nbt_int(_FROG_VARIANT_TO_INT.get(fv, 0))
                 comp["variant"] = nbt_str(f"minecraft:{fv}")
         elif mob_name == "warden":
@@ -8052,6 +8383,8 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 pax_nbt.append(_serialize_bedrock_entity_nbt(pax_in, offset=offset))
         if pax_nbt:
             comp["Passengers"] = nbt_list(TAG_COMPOUND, pax_nbt)
+            if ent.get("linked_riders"):
+                comp["RSEngineLinkedRiders"] = nbt_byte(1)
 
     return comp
 
@@ -8158,8 +8491,7 @@ def save_mcstructure(circuit: Dict[str, Any], out_path: str | Path) -> Path:
     # Entities -> `structure.entities`
     nbt_entities: List[Dict[str, Any]] = [
         _serialize_bedrock_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
-        for ent in (circuit.get("entities") or [])
-        if isinstance(ent, dict)
+        for ent in _nest_linked_riders(circuit.get("entities"))
     ]
 
     raw_swo = circuit.get("we_offset")
@@ -8310,6 +8642,7 @@ def load_mcstructure(path: str | Path) -> Dict[str, Any]:
         parsed_ent = _parse_entity_nbt(raw_ent, origin_offset=ent_off)
         if parsed_ent is not None:
             entities.append(parsed_ent)
+    entities = _link_nested_riders(entities)
 
     blocks = [blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))]
     inputs, outputs = _auto_detect_ports(blocks)
@@ -8869,7 +9202,7 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
     norm_wl = sorted([x - min_x, y - min_y, z - min_z] for (x, y, z) in waterlogged_set)
     norm_ents: List[Dict[str, Any]] = [
         _shift_entity_pos_recursive(ent, -float(min_x), -float(min_y), -float(min_z))
-        for ent in entities
+        for ent in _link_nested_riders(entities)
     ]
 
     inputs, outputs = _auto_detect_ports(blocks)
@@ -9308,7 +9641,7 @@ def extract_region_mca(
     if waterlogged_set:
         out["waterlogged"] = sorted([x, y, z] for (x, y, z) in waterlogged_set)
     if entities:
-        out["entities"] = entities
+        out["entities"] = _link_nested_riders(entities)
     return out
 
 
@@ -9831,9 +10164,7 @@ def _group_circuit_into_world_chunks(
             wx, wy, wz = int(ip[0]) + ox, int(ip[1]) + oy, int(ip[2]) + oz
             invs_by_chunk.setdefault((wx >> 4, wz >> 4), {})[(wx, wy, wz)] = inv
 
-    for ent in circuit.get("entities") or []:
-        if not isinstance(ent, dict):
-            continue
+    for ent in _nest_linked_riders(circuit.get("entities")):
         ep = ent.get("pos") or [0.5, 0.0, 0.5]
         wx = math.floor(float(ep[0]) + ox)
         wy = math.floor(float(ep[1]) + oy)

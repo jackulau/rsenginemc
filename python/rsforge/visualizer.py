@@ -428,6 +428,9 @@ function blockColor(b) {{
     if (src.includes("pale_oak")) return ["#e2e8f0", "#cbd5e1", "#94a3b8"];
     return ["#c89b6e", "#a17548", "#7c5630"];
   }}
+  if (t === "anvil" || t === "chipped_anvil" || t === "damaged_anvil") return ["#52525b", "#3f3f46", "#27272a"];
+  if (t === "grindstone") return ["#a8a29e", "#78716c", "#57534e"];
+  if (t === "bell") return ["#facc15", "#ca8a04", "#a16207"];
   if (t === "lever" || t === "button") return b.powered ? ["#34d399", "#059669", "#047857"] : ["#9ca3af", "#6b7280", "#4b5563"];
   if (t === "hopper" || t === "dropper" || t === "container") return ["#a78bfa", "#7c3aed", "#5b21b6"];
   return ["#94a3b8", "#64748b", "#475569"];
@@ -1000,6 +1003,12 @@ def _svg_block_colors(b: Dict[str, Any]) -> Tuple[str, str, str]:
         return ("#f97316", "#b45309", "#78350f") if b.get("powered") else ("#cbd5e1", "#94a3b8", "#64748b")
     if t == "note_block":
         return ("#a16207", "#854d0e", "#713f12")
+    if t in ("anvil", "chipped_anvil", "damaged_anvil"):
+        return ("#52525b", "#3f3f46", "#27272a")
+    if t == "grindstone":
+        return ("#a8a29e", "#78716c", "#57534e")
+    if t == "bell":
+        return ("#facc15", "#ca8a04", "#a16207")
     if t == "trapdoor":
         return ("#d97706", "#92400e", "#78350f")
     if t in ("hopper", "dropper", "dispenser", "container") or "chest" in t or "shulker" in t or "furnace" in t:
@@ -3527,6 +3536,11 @@ _SCHEM_ACTIVE_TYPES: Set[str] = {
     "lightning_rod",
     "beacon",
     "conduit",
+    "bell",
+    "anvil",
+    "chipped_anvil",
+    "damaged_anvil",
+    "grindstone",
     "tnt",
 }
 
@@ -3598,6 +3612,11 @@ def _schem_container_abbr(blk: Dict[str, Any]) -> str:
         "beehive": "HIV",
         "bee_nest": "HIV",
         "shelf": "SHF",
+        "anvil": "ANV",
+        "chipped_anvil": "ANV",
+        "damaged_anvil": "ANV",
+        "grindstone": "GRN",
+        "bell": "BEL",
     }.get(ck, ck[:3].upper() or "CNT")
 
 
@@ -6188,13 +6207,21 @@ def render_html_report(
                 "item", "block", "wood", "flight_duration",
                 "allay_dancing", "parrot_tamed", "parrot_dancing", "parrot_mimic_kind",
                 "axolotl_variant", "rabbit_variant", "shield_raised_ticks", "shield_disabled_ticks",
-                "arrow_piercing", "arrow_is_spectral", "trident_impaling", "trident_loyalty",
+                "arrow_piercing", "arrow_is_spectral", "trident_impaling", "trident_loyalty", "trident_channeling",
+                "tamed", "saddled", "has_chest", "horse_variant", "horse_armor", "horse_jump_strength", "horse_speed",
+                "camel_sitting", "camel_dash_cooldown", "passenger", "passenger2", "tadpole_age", "frog_variant",
+                "trader_despawn_ticks", "drinking_item", "invisibility_ticks", "vindicator_johnny", "door_break_ticks",
+                "fishing_lure", "fishing_luck", "fishing_open_water", "fishing_wait_ticks", "fishing_hook_ticks",
+                "fishing_bite_ticks",
             ):
                 av = e.get(ak)
                 if av is not None and av is not False and av != "":
                     attrs.append(f"{ak}={av}")
             if isinstance(e.get("items"), list) and e["items"]:
                 attrs.append(f"items={len(e['items'])}")
+            chest = e.get("mob_inventory")
+            if isinstance(chest, dict) and chest.get("slots"):
+                attrs.append(f"chest_slots={len(chest['slots'])}/15")
             attr_s = ", ".join(attrs) if attrs else "--"
             ent_rows.append(
                 "<tr>"

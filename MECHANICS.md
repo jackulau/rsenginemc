@@ -93,8 +93,8 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 
 ## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
 
-- **33 Living Mob Types (`MobKind`)**:
-  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Drowned`, `Skeleton`, `Creeper`, `Cow`, `Pig`, `Villager`, `Witch`, `Piglin`, `Enderman`, `Endermite`, `Spider`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `ZombifiedPiglin`, `Hoglin`, `Stray`, `Bee`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Warden`.
+- **70 Living Mob Types (`MobKind`)**:
+  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `Cow`, `Mooshroom`, `Pig`, `Villager`, `Witch`, `Piglin`, `ZombifiedPiglin`, `Enderman`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `Bee`, `Endermite`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Hoglin`, `Zoglin`, `Drowned`, `Warden`, `Bogged`, `Creaking`, `Wither`, `ZombieVillager`, `Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Vex`, `Turtle`, `Fox`, `Wolf`, `ElderGuardian`, `PiglinBrute`, `Armadillo`, `Ghast`, `Phantom`, `CaveSpider`, `Dolphin`, `Strider`, `Sniffer`, `Squid`, `GlowSquid`, `Goat`, `Ocelot`, `Pufferfish`, `Parrot`, `Husk`, `Axolotl`, `Rabbit`, `Horse`, `Donkey`, `Camel`, `Tadpole`, `WanderingTrader`.
   - **Technical Mob AI & Interactions**:
     - **Copper Golem**: Picks items from `CopperChest` and sorts into matching containers or open 3-slot `Shelf` blocks.
     - **Allay**: Collects matching dropped items, remembers playing Note Blocks for 600 GT, and regenerates 2 HP every 40 GT.
@@ -118,9 +118,25 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
   - **1.13+ Waterlogging**: Face-aware outflow (respects solid faces of slabs/stairs/trapdoors), Java self-contained waterlogged leaves, flowing water drain when sources are removed, and underwater blast immunity (`-30.0` ray absorption).
   - **Minecarts, Chest Boats & Edge Alignment**: All 10 `RailAxis` shapes (curves + ascending slopes), sub-stepped high-speed rail physics + ramp launch + airborne momentum (`0.99`/`0.98` experimental, `0.95` classic), **Stacked TNT Minecart 0-GT Instant Detonation** (fall `>= 3`, wall crash, stacked cart, lava), **0.875 Honey/Chest Edge Item Alignment** flush-snapped in `move_entity_with_collisions` for adjacent Hopper AABB suction on Blue Ice highways, and **4-Hopper Chest Boat Unloader** (`36,000 items/hr`).
 
+### Wave 21: mounts, fishing, bells, workshops
+
+Constants are from the Java 1.21.4 server.
+
+- **Horse and Donkey**: must be tamed before a saddle, armor (horse only) or chest (donkey only, 15 slots). Jump velocity is `strength * scale`, where a jump bar of 90 % or more gives `scale = 1` and less gives `0.4 + 0.4 * power / 0.9`. They step up 1 block, fall 6 blocks safely and take half fall damage. A dead donkey drops its chest and cargo.
+- **Camel**: two seats, 1.5-block step, no taming. A full dash launches at `vy = 0.6`, covers 11 to 12 blocks and has a 55 GT cooldown. Sitting down takes 40 GT, standing up 52 GT.
+- **Tadpole**: becomes a frog after 24,000 GT: cold in snowy plains, the deep dark and the End, warm in deserts, jungles, savannas, badlands and the Nether, temperate elsewhere. A slimeball skips a tenth of the remaining time.
+- **Wandering Trader**: drinks invisibility (3,600 GT) at night and milk by day, keeps away from zombies and illagers, and leaves when `trader_despawn_ticks` runs out.
+- **Vindicator**: attacks villagers, traders and iron golems. During a raid on Normal or Hard it breaks wooden doors in 240 GT. One named `Johnny` attacks every mob except illagers.
+- **Fishing**: treasure needs open water on Java 1.16+ (5x5 columns from one block below to two above the bobber). Lure, Luck of the Sea, rain and a covered sky change the wait or the loot as in the game.
+- **Bell**: raiders within 48 blocks glow for 60 GT, 45 GT after the ring, provided one is within 32 blocks.
+- **Anvil**: prior work penalty `2c + 1`, "too expensive" from 40 levels outside creative, renaming capped at 39, and a 12 % chance to wear per use. **Grindstone**: strips everything but curses, returns XP, and combines durability with a 5 % bonus.
+- **Cauldrons** fill with rain, or powder snow where it snows, and stay empty in dry biomes. **Note blocks** play the sound of a mob head placed on top (Java 1.18+ profile and Bedrock).
+- **Armor** on a mob now reduces melee damage by the vanilla formula, and tridents call lightning only with Channeling.
+- Not modelled: horse breeding, trader trades.
+
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
 - **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
-- **Automated Regression Suites**: **40/40 Rust release tests**, **11/11 WebAssembly + Browser NBT suites**, and **21/21 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Automated Regression Suites**: **86/86 Rust release tests**, **33/33 WebAssembly + Browser NBT suites**, and **86/86 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

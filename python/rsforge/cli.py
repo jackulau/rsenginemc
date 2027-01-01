@@ -13,6 +13,7 @@ from pathlib import Path
 from .bench import format_bench_table, run_benchmarks
 from .client import RedstoneEngine
 from .dsl import (
+    CircuitBuilder,
     align_to_chunk,
     analyze_redstone_nets,
     analyze_timing_paths,
@@ -121,6 +122,38 @@ def _parse_scalar_val(raw: str):
         return s
 
 
+def _parse_item_arg(raw: str | None):
+    """Item for `anvil` / `grindstone`: an id, a JSON object (or file), or `id+enchant:level+...`."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if s.startswith("{") or s.lower().endswith(".json"):
+        return _parse_json_arg(s)
+    item_id, *enchants = s.split("+")
+    if not enchants:
+        return item_id
+    parsed = []
+    for spec in enchants:
+        eid, sep, lvl = spec.rpartition(":")
+        if not sep or not lvl.isdigit():
+            raise ValueError(f"Invalid enchantment {spec!r}; expected ID:LEVEL (e.g. sharpness:5)")
+        parsed.append({"id": eid, "level": int(lvl)})
+    return {"item": item_id, "enchants": parsed}
+
+
+def _format_enchants(enchants) -> str:
+    return ", ".join(f"{e['id']} {e['level']}" for e in enchants or []) or "none"
+
+
+def _workshop_circuit(block: str) -> dict:
+    return (
+        CircuitBuilder(f"{block}_workshop", version="java_1_21_4")
+        .floor(0, 0, 2, 2)
+        .block(1, 1, 1, block, props={"facing": "north"})
+        .to_dict()
+    )
+
+
 def _parse_cli_actions(action_specs: list[str] | None, json_actions: str | None) -> list[dict]:
     out: list[dict] = []
     if json_actions:
@@ -209,6 +242,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_mace.add_argument("--json", dest="as_json", action="store_true", help="Emit raw JSON report")
     p_mace.add_argument("--markdown", action="store_true", help="Emit GitHub-flavored Markdown report")
     p_mace.add_argument("--out-html", default=None, help="Write standalone offline HTML report with damage curve SVG")
+
+    item_help = "Item id, ID+ENCHANT:LEVEL+..., or JSON {item, durability, max_durability, enchants, repair_cost, name}"
+    p_anv = sub.add_parser("anvil", help="Combine, repair, enchant or rename items in an anvil (XP cost, prior-work penalty)")
+    p_anv.add_argument("left", help=item_help)
+    p_anv.add_argument("right", nargs="?", default=None, help="Optional second item, repair material or enchanted_book")
+    p_anv.add_argument("--rename", default=None, help="New item name")
+    p_anv.add_argument("--creative", action="store_true", help="Ignore the 40-level limit and anvil wear")
+    p_anv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_gri = sub.add_parser("grindstone", help="Strip enchantments (curses stay) or combine two items in a grindstone")
+    p_gri.add_argument("left", help=item_help)
+    p_gri.add_argument("right", nargs="?", default=None, help="Optional second item of the same kind")
+    p_gri.add_argument("--json", dest="as_json", action="store_true")
+
+    p_mnt = sub.add_parser("mount", help="Tame, saddle, equip, ride, jump, dash or sit a horse, donkey or camel in a circuit")
+    p_mnt.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_mnt.add_argument("entity_id", type=int)
+    p_mnt.add_argument(
+        "action",
+        choices=["tame", "saddle", "equip_chest", "equip_armor", "jump", "dash", "toggle_sit", "mount", "dismount"],
+    )
+    p_mnt.add_argument("--power", type=float, default=None, help="Jump / dash charge 0..1 (default 1)")
+    p_mnt.add_argument("--armor", default=None, help="Horse armor item for equip_armor")
+    p_mnt.add_argument("--yaw", type=float, default=None, help="Heading in Minecraft yaw (0 = south, -90 = east)")
+    p_mnt.add_argument("--passenger", type=int, default=None, help="Entity id of the rider for mount / dismount")
+    p_mnt.add_argument("--gt", type=int, default=0, help="Game tick to act at (default 0)")
+    p_mnt.add_argument("--json", dest="as_json", action="store_true")
+
+    p_fish = sub.add_parser("fish", help="Cast a fishing rod into a circuit, wait for a bite and reel it in")
+    p_fish.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_fish.add_argument("pos", help="Bobber start position X,Y,Z (decimals allowed)")
+    p_fish.add_argument("--lure", type=int, default=0, choices=range(4))
+    p_fish.add_argument("--luck", type=int, default=0, choices=range(4), help="Luck of the Sea level")
+    p_fish.add_argument("--max-ticks", type=int, default=1200, help="Longest wait for a bite (default 1200)")
+    p_fish.add_argument("--world-seed", type=int, default=None)
+    p_fish.add_argument("--json", dest="as_json", action="store_true")
+
+    p_name = sub.add_parser("name-mob", help="Use a name tag on a mob in a circuit (Johnny, jeb_, Toast, Dinnerbone, Grumm)")
+    p_name.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_name.add_argument("entity_id", type=int)
+    p_name.add_argument("name")
+    p_name.add_argument("--json", dest="as_json", action="store_true")
 
     p_mj = sub.add_parser("mujoco-export", help="Compile any Minecraft circuit into MuJoCo MJCF .xml + optional 3D OpenGL PNG")
     p_mj.add_argument("target", help="Template name or circuit .json")
@@ -1225,6 +1300,93 @@ def main(argv: list[str] | None = None) -> None:
                 print(format_mace_report(res))
             else:
                 print(format_mace_report(res))
+        elif args.cmd == "anvil":
+            with eng.open_timeline(_workshop_circuit("anvil")) as tl:
+                res = tl.use_anvil(
+                    (1, 1, 1),
+                    _parse_item_arg(args.left),
+                    _parse_item_arg(args.right),
+                    rename=args.rename,
+                    creative=True if args.creative else None,
+                )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif res.get("too_expensive"):
+                print(f"Too expensive: {res['xp_level_cost']} levels")
+            elif not res.get("result_item"):
+                print("No result: these items do not combine")
+            else:
+                print(
+                    f"{res['result_item']} | cost={res['xp_level_cost']} levels | "
+                    f"durability={res['result_durability']} | enchants={_format_enchants(res['result_enchants'])} | "
+                    f"name={res['result_name']} | repair_cost={res['new_repair_cost']}"
+                )
+        elif args.cmd == "grindstone":
+            with eng.open_timeline(_workshop_circuit("grindstone")) as tl:
+                res = tl.use_grindstone((1, 1, 1), _parse_item_arg(args.left), _parse_item_arg(args.right))
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif not res.get("result_item"):
+                print("No result: these items do not combine")
+            else:
+                print(
+                    f"{res['result_item']} | xp={res['xp_dropped']} | durability={res['result_durability']} | "
+                    f"stripped={_format_enchants(res['stripped_enchants'])} | "
+                    f"curses={_format_enchants(res['preserved_curses'])} | repair_cost={res['new_repair_cost']}"
+                )
+        elif args.cmd == "mount":
+            with eng.open_timeline(load_target(args.target)) as tl:
+                if args.gt > 0:
+                    tl.seek(args.gt)
+                res = tl.mount_action(
+                    args.entity_id,
+                    args.action,
+                    power=args.power,
+                    armor=args.armor,
+                    yaw_deg=args.yaw,
+                    passenger_id=args.passenger,
+                )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                shown = (
+                    "tamed", "saddled", "has_chest", "horse_armor", "camel_sitting",
+                    "jumped_vy", "dash_cooldown", "passenger", "passenger2",
+                )
+                facts = ", ".join(f"{k}={res[k]}" for k in shown if res.get(k))
+                status = "OK" if res.get("ok") else f"REFUSED: {res.get('reason') or 'not possible now'}"
+                print(f"[{status}] {res.get('mob_type')} {args.action}: {facts or '--'}")
+        elif args.cmd == "fish":
+            pos = [float(v) for v in args.pos.replace(" ", ",").split(",") if v]
+            if len(pos) != 3:
+                raise ValueError(f"Expected bobber position X,Y,Z; got {args.pos!r}")
+            with eng.open_timeline(load_target(args.target), world_seed=args.world_seed) as tl:
+                bobber = int(tl.cast_fishing_rod(pos, lure=args.lure, luck_of_the_sea=args.luck)["entity_id"])
+                waited = 0
+                while waited < args.max_ticks:
+                    state = tl.step(1)
+                    waited += 1
+                    ent = next((e for e in state.get("entities") or [] if e.get("id") == bobber), None)
+                    if ent is None:
+                        raise ValueError(f"The bobber disappeared after {waited} GT")
+                    if int(ent.get("fishing_bite_ticks") or 0) > 0:
+                        break
+                res = {"waited_gt": waited, **tl.reel_fishing_bobber(bobber)}
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"Waited {waited} GT | biting={res.get('biting')} | open_water={res.get('in_open_water')} | "
+                    f"caught={res.get('caught_item')} ({res.get('caught_category')}) | xp={res.get('xp_awarded')} | "
+                    f"rod durability -{res.get('durability_cost')}"
+                )
+        elif args.cmd == "name-mob":
+            with eng.open_timeline(load_target(args.target)) as tl:
+                res = tl.name_mob(args.entity_id, args.name)
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"Entity {res['entity_id']} is now {res['custom_name']!r} (easter egg: {res['easter_egg'] or 'none'})")
         elif args.cmd == "mujoco-export":
             from .mujoco_bridge import export_mujoco_mjcf, render_mjcf_png
             c = load_target(args.target)

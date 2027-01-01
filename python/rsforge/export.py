@@ -1272,12 +1272,13 @@ def export_mcfunction(
                 )
 
     if include_nbt and circuit.get("entities"):
-        from .schematics import NbtTag, _serialize_entity_nbt
+        from .schematics import NbtTag, _nest_linked_riders, _serialize_entity_nbt
 
-        for ent in circuit.get("entities") or []:
-            if not isinstance(ent, dict):
-                continue
-            ent_comp = _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
+        # Positions inside the summon NBT are absolute, so they include every origin known at export time.
+        px, py, pz = (int(v) for v in positioned_origin) if positioned_origin is not None and not absolute else (0, 0, 0)
+        ent_offset = (float(min_x - ox - px), float(min_y - oy - py), float(min_z - oz - pz))
+        for ent in _nest_linked_riders(circuit.get("entities")):
+            ent_comp = _serialize_entity_nbt(ent, offset=ent_offset)
             id_tag = ent_comp.get("id")
             mc_ent_id = str(id_tag.value if isinstance(id_tag, NbtTag) else id_tag or "minecraft:armor_stand")
             pos_raw = ent.get("pos") or [min_x + 0.5, float(min_y), min_z + 0.5]
@@ -1542,6 +1543,7 @@ def export_sponge_schem(
     from .schematics import (
         TAG_COMPOUND as _TAG_COMPOUND,
         _collect_block_entities_nbt,
+        _nest_linked_riders,
         _serialize_entity_nbt,
         _sync_blockstate_for_export,
         nbt_byte_array,
@@ -1629,9 +1631,7 @@ def export_sponge_schem(
         schem_block_entities.append(be_entry)
 
     schem_entities: List[Dict[str, Any]] = []
-    for ent in circuit.get("entities") or []:
-        if not isinstance(ent, dict):
-            continue
+    for ent in _nest_linked_riders(circuit.get("entities")):
         ent_comp = _serialize_entity_nbt(ent, offset=(float(min_x), float(min_y), float(min_z)))
         if ver == 2:
             schem_entities.append({"Id": ent_comp["id"], **ent_comp})

@@ -455,6 +455,8 @@ def transform_circuit_dict(
             ne["axis"] = _xform_axis_or_rail(ent["axis"], turns, mirror_axes)
         if isinstance(ent.get("workstation_pos"), (list, tuple)) and len(ent["workstation_pos"]) >= 3:
             ne["workstation_pos"] = _xform_block_pos(ent["workstation_pos"], turns, mirror_axes, t_vec)
+        if isinstance(ent.get("trident_owner_pos"), (list, tuple)) and len(ent["trident_owner_pos"]) >= 3:
+            ne["trident_owner_pos"] = _xform_entity_pos(ent["trident_owner_pos"], turns, mirror_axes, t_vec)
         rot = ent.get("rotation")
         if isinstance(rot, (list, tuple)) and len(rot) >= 2:
             yaw, pitch = float(rot[0]), float(rot[1])
@@ -577,6 +579,32 @@ def patch_circuit_blocks(
             modified.append({"pos": [pos[0], pos[1], pos[2]], "before": b_sig, "after": a_sig})
 
     return updated, {"added": added, "modified": modified, "removed": removed}
+
+
+_FROG_VARIANTS = ("temperate", "cold", "warm")
+_HORSE_COLORS = ("white", "creamy", "chestnut", "brown", "black", "gray", "dark_brown")
+_HORSE_MARKINGS = ("none", "white", "white_field", "white_dots", "black_dots")
+_HORSE_ARMORS = ("leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor")
+
+
+def _variant_index(value: Any, names: Sequence[str], field: str) -> int:
+    """Index of a variant given by name or by index."""
+    key = str(value).strip().lower()
+    key = key.split(":", 1)[-1]
+    idx = int(key) if key.isdigit() else (names.index(key) if key in names else -1)
+    if not 0 <= idx < len(names):
+        raise ValueError(f"Invalid {field} {value!r}. Expected one of {', '.join(names)}.")
+    return idx
+
+
+def _horse_armor_id(armor: Any) -> str:
+    """Normalize `iron`, `gold`, `minecraft:diamond_horse_armor`, ... to an engine horse armor id."""
+    key = str(armor).strip().lower().split(":", 1)[-1]
+    if not key.endswith("_horse_armor"):
+        key = f"{'golden' if key == 'gold' else key}_horse_armor"
+    if key not in _HORSE_ARMORS:
+        raise ValueError(f"Invalid horse armor {armor!r}. Expected one of {', '.join(_HORSE_ARMORS)}.")
+    return key
 
 
 class CircuitBuilder:
@@ -878,9 +906,7 @@ class CircuitBuilder:
                     k: copy.deepcopy(v) for k, v in inv.items() if k != "pos"
                 }
 
-        for ent in shifted.get("entities") or []:
-            if isinstance(ent, dict):
-                self._entities.append(copy.deepcopy(ent))
+        _append_entities_keeping_links(self._entities, shifted.get("entities") or [])
 
         for tick_attr, tick_key, id_field in (
             ("_pending_block_ticks", "pending_block_ticks", "block"),
@@ -2195,14 +2221,14 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add any living Minecraft mob entity (58+ mobs supported including Wave 18 cave_spider, dolphin, strider, sniffer, squid, glow_squid)."""
+        """Add any living Minecraft mob entity (70 mobs supported, including horse, donkey, camel, tadpole and wandering_trader)."""
         clean_kind = str(mob_type or "sheep").strip().lower()
         if ":" in clean_kind:
             clean_kind = clean_kind.split(":", 1)[1]
         return self.add_entity("mob", pos, vel=vel, mob=clean_kind, **props)
 
     def add_mob(self, kind: str, pos: Tuple[float, float, float], **attrs: Any) -> "CircuitBuilder":
-        """Fluent helper spawning any of the 58+ supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
+        """Fluent helper spawning any of the 70 supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
         extra = dict(attrs)
         raw_vel = extra.pop("vel", (0.0, 0.0, 0.0))
         vel = (float(raw_vel[0]), float(raw_vel[1]), float(raw_vel[2]))
@@ -2267,8 +2293,18 @@ class CircuitBuilder:
         kind = "chest_boat" if (chest or items) else "boat"
         return self.add_entity(kind, pos, vel=vel, **extra)
 
-    def trident(self, pos: Tuple[float, float, float], stuck: bool = True) -> "CircuitBuilder":
-        return self.add_entity("trident", pos, stuck=stuck)
+    def trident(
+        self,
+        pos: Tuple[float, float, float],
+        stuck: bool = True,
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        channeling: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Add a thrown Trident (`channeling=True` strikes lightning on mobs and lightning rods in a thunderstorm)."""
+        if channeling:
+            props["trident_channeling"] = True
+        return self.add_entity("trident", pos, vel=vel, stuck=stuck, **props)
 
     def ender_pearl(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), stuck: bool = False) -> "CircuitBuilder":
         """Add a thrown Ender Pearl projectile (loads a 3x3 chunk ticket in Java 1.21.2+)."""
@@ -2329,6 +2365,9 @@ class CircuitBuilder:
         return self.mob("warden", pos, vel=vel, **props)
 
     def frog(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        """Spawn a Frog; `variant` is `temperate` (orange), `cold` (green) or `warm` (white)."""
+        if props.get("variant") is not None and props.get("frog_variant") is None:
+            props["frog_variant"] = _variant_index(props["variant"], _FROG_VARIANTS, "frog variant")
         return self.mob("frog", pos, vel=vel, **props)
 
     def bee(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
@@ -2564,9 +2603,15 @@ class CircuitBuilder:
         self,
         pos: Tuple[float, float, float],
         vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        lure: int = 0,
+        luck_of_the_sea: int = 0,
         **props: Any,
     ) -> "CircuitBuilder":
-        """Spawn a Fishing Bobber entity (AFK fish farms / tripwire & pressure-plate triggers)."""
+        """Spawn a Fishing Bobber (AFK fish farms / tripwire & pressure-plate triggers) with rod enchants `0..3`."""
+        if lure:
+            props["fishing_lure"] = max(0, min(3, int(lure)))
+        if luck_of_the_sea:
+            props["fishing_luck"] = max(0, min(3, int(luck_of_the_sea)))
         return self.add_entity("fishing_bobber", pos, vel=vel, **props)
 
     # --- Wave 15 Blocks, Ticks, Mobs & Projectiles ---
@@ -3192,7 +3237,17 @@ class CircuitBuilder:
     def pillager(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("pillager", pos, vel=vel, **props)
 
-    def vindicator(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+    def vindicator(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        johnny: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Vindicator; `johnny=True` names it "Johnny", so it attacks every living mob except illagers."""
+        if johnny or props.get("custom_name") == "Johnny":
+            props["custom_name"] = "Johnny"
+            props["vindicator_johnny"] = True
         return self.mob("vindicator", pos, vel=vel, **props)
 
     def evoker(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
@@ -3227,6 +3282,111 @@ class CircuitBuilder:
 
     def wolf(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("wolf", pos, vel=vel, **props)
+
+    def _equid(
+        self,
+        kind: str,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float],
+        tamed: bool,
+        saddled: bool,
+        props: Dict[str, Any],
+    ) -> "CircuitBuilder":
+        if tamed:
+            props["tamed"] = True
+        if saddled:
+            props["saddled"] = True
+        return self.mob(kind, pos, vel=vel, **props)
+
+    def horse(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        tamed: bool = False,
+        saddled: bool = False,
+        color: Any = None,
+        markings: Any = None,
+        armor: Optional[str] = None,
+        jump_strength: Optional[float] = None,
+        speed: Optional[float] = None,
+        health: Optional[float] = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Horse.
+
+        `color` is one of `white, creamy, chestnut, brown, black, gray, dark_brown` and `markings` one of
+        `none, white, white_field, white_dots, black_dots` (or their indices). Vanilla horses have
+        `jump_strength` 0.4..1.0, `speed` 0.1125..0.3375 and `health` 15..30.
+        """
+        if color is not None or markings is not None:
+            props["horse_variant"] = _variant_index(color or 0, _HORSE_COLORS, "horse color") | (
+                _variant_index(markings or 0, _HORSE_MARKINGS, "horse markings") << 8
+            )
+        if armor is not None:
+            props["horse_armor"] = _horse_armor_id(armor)
+        if jump_strength is not None:
+            props["horse_jump_strength"] = max(0.4, min(1.0, float(jump_strength)))
+        if speed is not None:
+            props["horse_speed"] = float(speed)
+        if health is not None:
+            props["health"] = props["max_health"] = max(15.0, min(30.0, float(health)))
+        return self._equid("horse", pos, vel, tamed, saddled, props)
+
+    def donkey(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        tamed: bool = False,
+        saddled: bool = False,
+        chest: bool = False,
+        items: Any = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Donkey; `chest=True` (or any `items`) adds its 15-slot chest."""
+        if chest or items:
+            props["has_chest"] = True
+            slots, _total = self._normalize_slots(items or [], size=15)
+            props["mob_inventory"] = {"size": 15, "slots": slots}
+        return self._equid("donkey", pos, vel, tamed, saddled, props)
+
+    def camel(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        tamed: bool = False,
+        saddled: bool = False,
+        sitting: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Camel (two seats, dash, 1.5-block step); `sitting=True` lowers its hitbox to 0.945 blocks."""
+        if sitting:
+            props["camel_sitting"] = True
+        return self._equid("camel", pos, vel, tamed, saddled, props)
+
+    def tadpole(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        age: int = 0,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Tadpole; it grows into a biome-dependent Frog at `age` 24000."""
+        if age:
+            props["tadpole_age"] = max(0, min(24000, int(age)))
+        return self.mob("tadpole", pos, vel=vel, **props)
+
+    def wandering_trader(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        despawn_ticks: Optional[int] = None,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Wandering Trader (drinks invisibility at night and milk by day). `despawn_ticks=48000` is the stay of a naturally
+        spawned trader; without it the trader never leaves, like one from a spawn egg."""
+        if despawn_ticks is not None:
+            props["trader_despawn_ticks"] = max(0, int(despawn_ticks))
+        return self.mob("wandering_trader", pos, vel=vel, **props)
 
     def lingering_potion(
         self,
@@ -3382,64 +3542,9 @@ _BOM_SKIP_TYPES = frozenset({"air", "cave_air", "void_air", "structure_void", "p
 
 
 def _bom_max_stack(item_id: str) -> int:
-    s = str(item_id).strip().lower()
-    if ":" in s:
-        s = s.split(":", 1)[1]
-    if (
-        s == "shulker_box"
-        or s.endswith("_shulker_box")
-        or s.endswith("_bed")
-        or s.startswith("music_disc_")
-        or s
-        in (
-            "potion",
-            "splash_potion",
-            "lingering_potion",
-            "water_bucket",
-            "lava_bucket",
-            "milk_bucket",
-            "powder_snow_bucket",
-            "enchanted_book",
-            "written_book",
-            "cake",
-            "flint_and_steel",
-            "shears",
-            "spyglass",
-            "brush",
-            "mace",
-            "saddle",
-            "totem_of_undying",
-            "elytra",
-            "shield",
-            "bow",
-            "crossbow",
-            "trident",
-        )
-        or any(
-            k in s
-            for k in (
-                "sword",
-                "pickaxe",
-                "axe",
-                "shovel",
-                "hoe",
-                "helmet",
-                "chestplate",
-                "leggings",
-                "boots",
-                "minecart",
-                "boat",
-            )
-        )
-    ):
-        return 1
-    if (
-        s.endswith("_sign")
-        or s.endswith("_banner")
-        or s in ("ender_pearl", "snowball", "egg", "bucket", "honey_bottle", "armor_stand", "writable_book")
-    ):
-        return 16
-    return 64
+    from .schematics import _max_stack_for_item
+
+    return _max_stack_for_item(str(item_id).strip())
 
 
 def _format_mc_stacks(count: int, max_stack: int) -> str:
@@ -3517,6 +3622,40 @@ def _coerce_circuit_dict(obj: Any) -> Dict[str, Any]:
     if isinstance(obj, dict):
         return obj
     raise TypeError(f"Expected circuit dict or CircuitBuilder, got {type(obj).__name__}")
+
+
+_ENTITY_LINK_FIELDS = (
+    "passenger",
+    "passenger2",
+    "vehicle",
+    "owner_id",
+    "hooked_entity",
+    "guardian_target",
+    "fireball_source_id",
+    "shulker_bullet_target",
+)
+
+
+def _append_entities_keeping_links(existing: List[Dict[str, Any]], incoming: Sequence[Any]) -> None:
+    """Append copies of `incoming` entities to `existing`, keeping id links (riders, owners) inside each circuit.
+
+    An entity without an `id` is addressed by its 1-based list position, which merging changes, so ids are
+    written out (and made unique) whenever either side uses them.
+    """
+    added = [copy.deepcopy(e) for e in incoming if isinstance(e, dict)]
+    if any(e.get(k) is not None for e in (*existing, *added) for k in ("id", *_ENTITY_LINK_FIELDS)):
+        for idx, ent in enumerate(existing):
+            ent.setdefault("id", idx + 1)
+        base = max((int(e["id"]) for e in existing), default=0)
+        new_ids: Dict[int, int] = {}
+        for idx, ent in enumerate(added):
+            new_ids.setdefault(int(ent["id"]) if ent.get("id") is not None else idx + 1, base + idx + 1)
+            ent["id"] = base + idx + 1
+        for ent in added:
+            for key in _ENTITY_LINK_FIELDS:
+                if ent.get(key) is not None and int(ent[key]) in new_ids:
+                    ent[key] = new_ids[int(ent[key])]
+    existing.extend(added)
 
 
 def compose_circuits(
@@ -4351,6 +4490,7 @@ def diff_mcfunction_patch(
     from .schematics import (
         NbtTag,
         _collect_block_entities_nbt,
+        _nest_linked_riders,
         _serialize_entity_nbt,
         _sync_blockstate_for_export,
     )
@@ -4486,8 +4626,8 @@ def diff_mcfunction_patch(
     summon_lines: List[str] = []
     kill_lines: List[str] = []
     if include_entities or remove_entities:
-        def _ent_sig_and_cmds(ent: Dict[str, Any]) -> Tuple[Tuple[str, Tuple[float, float, float], str], str, str]:
-            ent_comp = _serialize_entity_nbt(ent, offset=(0.0, 0.0, 0.0))
+        def _ent_sig_and_cmds(ent: Dict[str, Any]) -> Tuple[Tuple[str, Tuple[float, float, float], str], str, List[str]]:
+            ent_comp = _serialize_entity_nbt(ent, offset=(-float(ox), -float(oy), -float(oz)))
             id_tag = ent_comp.get("id")
             mc_ent_id = str(id_tag.value if isinstance(id_tag, NbtTag) else id_tag or "minecraft:armor_stand")
             pos_raw = ent.get("pos") or [0.5, 0.0, 0.5]
@@ -4497,28 +4637,31 @@ def diff_mcfunction_patch(
             sig = (mc_ent_id, (round(px, 4), round(py, 4), round(pz, 4)), snbt_str)
             snbt_part = f" {snbt_str}" if snbt_str else ""
             summon_cmd = f"summon {mc_ent_id} ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g}{snbt_part}"
-            kill_cmd = (
+            kill_cmds = [
                 f"execute positioned ~{ox + px:g} ~{oy + py:g} ~{oz + pz:g} "
                 f"run kill @e[type={mc_ent_id},distance=..0.5,limit=1]"
-            )
-            return sig, summon_cmd, kill_cmd
+            ]
+            if ent.get("linked_riders"):
+                # Killing a vehicle only dismounts its riders.
+                for rider in ent["passengers"]:
+                    kill_cmds.extend(_ent_sig_and_cmds(rider)[2])
+            return sig, summon_cmd, kill_cmds
 
-        a_ent_buckets: Dict[Tuple[str, Tuple[float, float, float], str], List[str]] = {}
-        for ea in ca.get("entities") or []:
-            if isinstance(ea, dict):
-                sig_a, _, kill_a = _ent_sig_and_cmds(ea)
-                a_ent_buckets.setdefault(sig_a, []).append(kill_a)
-        for eb in cb.get("entities") or []:
-            if isinstance(eb, dict):
-                sig_b, summon_b, _ = _ent_sig_and_cmds(eb)
-                bucket = a_ent_buckets.get(sig_b)
-                if bucket:
-                    bucket.pop()
-                elif include_entities:
-                    summon_lines.append(summon_b)
+        a_ent_buckets: Dict[Tuple[str, Tuple[float, float, float], str], List[List[str]]] = {}
+        for ea in _nest_linked_riders(ca.get("entities")):
+            sig_a, _, kills_a = _ent_sig_and_cmds(ea)
+            a_ent_buckets.setdefault(sig_a, []).append(kills_a)
+        for eb in _nest_linked_riders(cb.get("entities")):
+            sig_b, summon_b, _ = _ent_sig_and_cmds(eb)
+            bucket = a_ent_buckets.get(sig_b)
+            if bucket:
+                bucket.pop()
+            elif include_entities:
+                summon_lines.append(summon_b)
         if remove_entities:
             for rem_kills in a_ent_buckets.values():
-                kill_lines.extend(rem_kills)
+                for kills in rem_kills:
+                    kill_lines.extend(kills)
 
     name_a = str(ca.get("name") or "circuit_a")
     name_b = str(cb.get("name") or "circuit_b")
@@ -4589,6 +4732,8 @@ def apply_mcfunction_patch(
         _mcfunc_parse_coord,
         _mcfunc_read_token,
         _mcfunc_skip_ws,
+        _link_nested_riders,
+        _nest_linked_riders,
         _parse_entity_nbt,
         from_minecraft_blockstate,
         parse_snbt_prefix,
@@ -4624,9 +4769,7 @@ def apply_mcfunction_patch(
             pt = (int(ip[0]), int(ip[1]), int(ip[2]))
             inv_map[pt] = {**copy.deepcopy(iv), "pos": [pt[0], pt[1], pt[2]]}
 
-    entities: List[Dict[str, Any]] = [
-        copy.deepcopy(e) for e in (base.get("entities") or []) if isinstance(e, dict)
-    ]
+    entities: List[Dict[str, Any]] = _nest_linked_riders(base.get("entities"))
 
     def _place(pos: Pos, tpl: Optional[Dict[str, Any]], snbt_dict: Optional[Dict[str, Any]]) -> None:
         if tpl is None:
@@ -4842,8 +4985,8 @@ def apply_mcfunction_patch(
                             ent_snbt = parsed_e
             ent_nbt = dict(ent_snbt)
             ent_nbt["id"] = ent_id
-            ent_nbt["Pos"] = [ex, ey, ez]
-            parsed_ent = _parse_entity_nbt(ent_nbt)
+            ent_nbt["Pos"] = [ex + float(ox), ey + float(oy), ez + float(oz)]
+            parsed_ent = _parse_entity_nbt(ent_nbt, origin_offset=(-float(ox), -float(oy), -float(oz)))
             if parsed_ent is not None:
                 entities.append(parsed_ent)
 
@@ -4898,6 +5041,8 @@ def apply_mcfunction_patch(
                         dist_ok = d_val <= max_dist + 1e-6
                     if type_ok and dist_ok:
                         removed_cnt += 1
+                        if e_item.get("linked_riders"):
+                            kept_entities.extend(e_item["passengers"])
                     else:
                         kept_entities.append(e_item)
                 entities = kept_entities
@@ -5012,7 +5157,7 @@ def apply_mcfunction_patch(
     else:
         base.pop("waterlogged", None)
     if entities:
-        base["entities"] = entities
+        base["entities"] = _link_nested_riders(entities)
     else:
         base.pop("entities", None)
     for pk in ("inputs", "outputs"):
