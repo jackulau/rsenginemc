@@ -401,8 +401,9 @@ rsenginemc/
 │   ├── wasm_bridge.js        # Zero-dep WASM loader (reusable scratch buffer) + warm Web Worker pool / native dispatcher
 │   ├── trial_worker.js       # Browser Web Worker for non-blocking WASM trials & RPC
 │   ├── nbt.js                # Zero-dep browser Gzip + Binary NBT + .litematic/.schem/.schematic/.nbt/.mcfunction I/O
+│   ├── entity_fields.js      # Which NBT tag holds each entity field (same table as python/rsforge/entity_fields.py)
 │   ├── rsforge.wasm          # Compiled zero-dependency Rust core
-│   └── test_wasm.mjs         # Node.js ESM verification suite (33 suites covering WASM, 109 templates, Jeb door, 0-tick, MBE, TNT duper, giant trees, active JIT, World-Logic, Farms & NBT)
+│   └── test_wasm.mjs         # Node.js ESM verification suite (34 suites covering WASM, 109 templates, Jeb door, 0-tick, MBE, TNT duper, giant trees, active JIT, World-Logic, Farms & NBT)
 ├── engine/                   # Zero-dependency Rust core
 │   ├── Cargo.toml
 │   └── src/
@@ -437,6 +438,7 @@ rsenginemc/
 │   │   ├── dsl.py            # Fluent `CircuitBuilder` 3D redstone, world-environment, real-block & 33-mob/entity DSL
 │   │   ├── client.py         # Thread-safe persistent Python RPC wrapper (`RedstoneEngine`)
 │   │   ├── schematics.py     # Pure-Python `.litematic`, `.schem` v2/v3, `.nbt` reader/writer + inventories
+│   │   ├── entity_fields.py  # Which NBT tag holds each engine entity field, shared by the importers and exporters
 │   │   ├── mc_assets.py      # Local Mojang client jar texture auto-discovery & in-memory PNG cache
 │   │   ├── studio_server.py  # Local Studio HTTP server + `/api/mc/assets` + `/api/rpc` + Headed MC bridge
 │   │   ├── mc_server.py      # Headed server manager, RCON, camera/HUD director, recorder, verifier
@@ -446,6 +448,7 @@ rsenginemc/
 │   │   ├── visualizer.py     # Pure-stdlib isometric & waveform SVG renderer + 2.5D isometric/layer slicer/HTML viewer
 │   │   └── agent_loop.py     # Autonomous CEGIS verification + hill-climbing synthesis loop
 │   └── tests/
+│       ├── test_entity_roundtrip.py # Every entity field through every schematic format, Python and Studio
 │       └── test_suite.py     # 26 end-to-end Rust + Python + WASM/Studio + World-Logic + Farms + .litematic + Build-to-Code + Lossless DSL & Delta Parity + SVG + MCP + Benchmarks + MuJoCo tests
 ├── minecraft_bridge/
 │   ├── setup_server.py       # Downloads official Mojang server-1.21.4.jar (SHA-1 verified), writes lab config

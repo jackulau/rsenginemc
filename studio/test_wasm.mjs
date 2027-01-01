@@ -14,6 +14,8 @@ import {
   mergeCircuits,
   toMinecraftBlockstate,
 } from './nbt.js';
+import * as nbt from './nbt.js';
+import { contractKeys, differences, engineEntities, gameTagProblems, sampleCircuit, throughEveryFormat } from './entity_roundtrip.mjs';
 import fs from 'node:fs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1681,6 +1683,40 @@ async function main() {
       for (const m of exportMcfunctionText(c.circuit ?? c).matchAll(/redstone_wire\[([^\]]*)\]/g)) assert.match(m[1], /^east=\w+,north=\w+,south=\w+,west=\w+,power=\d+$/, name);
     }
     console.log('[PASS] Exported redstone dust points the way it does in the real game');
+  }
+
+  // Suite 34: every entity field the engine serialises survives export and import
+  {
+    const circuit = sampleCircuit();
+    const state = engineEntities(eng, circuit);
+    const used = new Set(state.flatMap((e) => Object.keys(e)));
+    assert.deepEqual([...contractKeys()].filter((k) => !used.has(k)), [], 'add a sample for these fields to python/tests/entity_samples.json');
+    for (const c of [circuit, { ...circuit, entities: state }]) {
+      for (const [fmt, loaded] of await throughEveryFormat(nbt, c)) assert.deepEqual(differences(eng, c, loaded), {}, fmt);
+    }
+    assert.deepEqual(gameTagProblems(nbt), []);
+
+    const floor = [0, 1, 2, 3].flatMap((x) => [0, 1, 2, 3].map((z) => ({ pos: [x, 0, z], type: 'solid' })));
+    const hunt = () => ({
+      blocks: floor,
+      entities: [
+        { id: 5, type: 'mob', mob: 'squid', pos: [1.5, 1, 1.5] },
+        { id: 9, type: 'mob', mob: 'guardian', pos: [2.5, 1, 1.5], guardian_target: 5 },
+        { id: 12, type: 'mob', mob: 'villager', pos: [3.5, 1, 0.5], workstation_pos: [3, 0, 2] },
+      ],
+    });
+    const trip = async (c) => (await nbt.parseAnySchematicFile('c.nbt', await exportStructureNbtBytes(c))).entities;
+    const alone = hunt();
+    alone.entities.shift();
+    assert.ok(!('guardian_target' in (await trip(alone))[0]), 'a reference to an entity that is not in the file is dropped');
+    const pasted = await trip(mergeCircuits(hunt(), hunt(), 7));
+    assert.equal(new Set(pasted.map((e) => e.id)).size, 6);
+    for (const hunter of pasted.filter((e) => e.mob === 'guardian')) {
+      const prey = pasted.find((e) => e.id === hunter.guardian_target);
+      assert.deepEqual([prey.mob, hunter.pos[0] - prey.pos[0]], ['squid', 1], 'each copy keeps its own links');
+    }
+    assert.deepEqual(pasted.filter((e) => e.workstation_pos).map((e) => e.workstation_pos), [[3, 0, 2], [13, 0, 2]]);
+    console.log(`[PASS] Suite 34: all ${used.size} entity fields survive every schematic format in both directions`);
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
