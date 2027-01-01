@@ -206,6 +206,9 @@ def create_studio_handler(state: _StudioState):
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    # A browser opens six connections per tab; the default backlog of 5 refuses some of them
+    # and the page comes up without its styles or script.
+    request_queue_size = 128
     allow_reuse_address = True
 
 

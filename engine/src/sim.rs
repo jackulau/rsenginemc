@@ -9029,7 +9029,7 @@ impl Simulator {
                             self.next_entity_id += 1;
                             self.entities.push(Entity {
                                 id,
-                                pos: [dst.x as f64 + 0.5, dst.y as f64 + 0.05, dst.z as f64 + 0.5],
+                                pos: [dst.x as f64 + 0.5, dst.y as f64, dst.z as f64 + 0.5],
                                 vel: [0.0, 0.2, 0.0],
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
@@ -9673,7 +9673,7 @@ impl Simulator {
                         self.next_entity_id += 1;
                         self.entities.push(Entity {
                             id,
-                            pos: [dst.x as f64 + 0.5, dst.y as f64 + 0.05, dst.z as f64 + 0.5],
+                            pos: [dst.x as f64 + 0.5, dst.y as f64, dst.z as f64 + 0.5],
                             vel: [0.0, 0.2, 0.0],
                             kind: EntityKind::PrimedTnt { fuse: 80 },
                             age: 0,
@@ -14785,7 +14785,7 @@ impl Simulator {
                             self.next_entity_id += 1;
                             self.entities.push(Entity {
                                 id,
-                                pos: [tpos.x as f64 + 0.5, tpos.y as f64 + 0.05, tpos.z as f64 + 0.5],
+                                pos: [tpos.x as f64 + 0.5, tpos.y as f64, tpos.z as f64 + 0.5],
                                 vel: [0.0, 0.2, 0.0],
                                 kind: EntityKind::PrimedTnt { fuse: 80 },
                                 age: 0,
@@ -15465,13 +15465,22 @@ impl Simulator {
                 .unwrap_or(0.0),
         };
         let is_smash = fall_dist > 1.5;
-        let raw_dmg = mace_smash_damage(fall_dist, if breach_level > 0 { 0 } else { density_level });
-        let (armor, toughness) = self
+        let is_critical =
+            fall_dist > 0.0 && !self.entities[ai].on_ground && self.entities[ai].vel[1] < 0.0;
+        let (armor, toughness, protection_points) = self
             .entity_meta
             .get(&target_id)
-            .map(|m| (m.armor as f64, m.armor_toughness as f64))
-            .unwrap_or((0.0, 0.0));
-        let final_dmg = mace_damage_after_armor(raw_dmg, armor, toughness, breach_level);
+            .map(|m| (m.armor as f64, m.armor_toughness as f64, m.protection_points))
+            .unwrap_or((0.0, 0.0, 0));
+        let final_dmg = crate::physics::mace_full_damage(
+            fall_dist,
+            density_level,
+            breach_level,
+            is_critical,
+            armor,
+            toughness,
+            protection_points,
+        );
 
         let target_pos = self.entities[ti].pos;
         if let EntityKind::Mob {

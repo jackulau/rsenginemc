@@ -22,7 +22,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .export import DIRECT_MC_BLOCKS, OPPOSITE_DIR, parse_snbt, parse_snbt_prefix, to_minecraft_blockstate
+from .export import DIRECT_MC_BLOCKS, OPPOSITE_DIR, blocks_by_pos, parse_snbt, parse_snbt_prefix, to_minecraft_blockstate
 
 # --- NBT Tag Constants ---
 TAG_END = 0
@@ -375,6 +375,8 @@ def from_minecraft_blockstate(name: str, props: Optional[Dict[str, str]] = None)
     # Redstone Dust
     if short == "redstone_wire":
         blk = {"type": "dust", "power": _int_prop(props, "power", 0)}
+        if all(props.get(d) == "none" for d in ("north", "east", "south", "west")):
+            blk["dot"] = True
     # Torches
     elif short == "redstone_torch":
         blk = {"type": "torch", "attached": "down", "lit": _bool_prop(props, "lit", True)}
@@ -4581,7 +4583,7 @@ def _pack_single_litematic_region(
                 blk = pos_map.get((x, y, z))
                 if blk:
                     eff_blk = _sync_blockstate_for_export(blk, inv_by_rel.get((x, y, z)))
-                    state_str = to_minecraft_blockstate(eff_blk, waterlogged=((x, y, z) in wl_rel))
+                    state_str = to_minecraft_blockstate(eff_blk, waterlogged=((x, y, z) in wl_rel), by_pos=abs_blocks)
                 else:
                     state_str = "minecraft:air"
                 if state_str != "minecraft:air":
@@ -5292,6 +5294,7 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         rel: te_comp for rel, te_comp in _collect_block_entities_nbt(circuit, pos_map, min_x, min_y, min_z)
     }
 
+    by_pos = blocks_by_pos(blocks)
     palette_index: Dict[str, int] = {}
     palette_entries: List[Dict[str, Any]] = []
     nbt_blocks: List[Dict[str, Any]] = []
@@ -5300,7 +5303,7 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         bx, by, bz = int(blk["pos"][0]), int(blk["pos"][1]), int(blk["pos"][2])
         rx, ry, rz = bx - min_x, by - min_y, bz - min_z
         eff_blk = _sync_blockstate_for_export(blk, inv_by_rel.get((rx, ry, rz)))
-        state_str = to_minecraft_blockstate(eff_blk, waterlogged=((bx, by, bz) in wl_set))
+        state_str = to_minecraft_blockstate(eff_blk, waterlogged=((bx, by, bz) in wl_set), by_pos=by_pos)
         if state_str == "minecraft:air":
             continue
         pid = palette_index.get(state_str)
@@ -9038,6 +9041,7 @@ def _build_anvil_chunk_nbt(
     origin: Tuple[int, int, int],
     data_version: int = 4189,
     existing_chunk: Optional[Dict[str, Any]] = None,
+    by_pos: Optional[Dict[Tuple[int, int, int], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Build a valid Java 1.21.4 Anvil chunk compound NBT, optionally merging onto `existing_chunk`."""
     ox, oy, oz = origin
@@ -9104,7 +9108,7 @@ def _build_anvil_chunk_nbt(
             if 0 <= lx < 16 and 0 <= ly < 16 and 0 <= lz < 16:
                 eff_blk = _sync_blockstate_for_export(blk, chunk_invs.get((wx, wy, wz)))
                 voxel_states[(ly << 8) | (lz << 4) | lx] = to_minecraft_blockstate(
-                    eff_blk, waterlogged=((wx, wy, wz) in chunk_wl)
+                    eff_blk, waterlogged=((wx, wy, wz) in chunk_wl), by_pos=by_pos
                 )
 
         palette_index: Dict[str, int] = {}
@@ -9439,6 +9443,7 @@ def write_region_mca(
     if not all_chunks:
         all_chunks = [(orig[0] >> 4, orig[2] >> 4)]
 
+    by_pos = blocks_by_pos(circuit.get("blocks") or [])
     now_ts = int(time.time())
     chunks_by_local: Dict[Tuple[int, int], Tuple[bytes, int]] = {}
     for cx, cz in all_chunks:
@@ -9452,6 +9457,7 @@ def write_region_mca(
             orig,
             data_version=int(data_version),
             existing_chunk=None,
+            by_pos=by_pos,
         )
         raw_nbt = write_nbt_bytes("", chunk_nbt, compress=False)
         chunks_by_local[(cx & 31, cz & 31)] = (raw_nbt, now_ts)
@@ -9502,6 +9508,7 @@ def inject_region_mca(
             target_f = region_dir / f"r.{cx >> 5}.{cz >> 5}.mca"
         by_mca_file.setdefault(target_f, []).append((cx, cz))
 
+    by_pos = blocks_by_pos(circuit.get("blocks") or [])
     now_ts = int(time.time())
     written_files: List[str] = []
     written_chunks: List[List[int]] = []
@@ -9526,6 +9533,7 @@ def inject_region_mca(
                 orig,
                 data_version=int(data_version),
                 existing_chunk=existing_chunk,
+                by_pos=by_pos,
             )
             total_be += be_cnt
             raw_nbt = write_nbt_bytes("", chunk_nbt, compress=False)

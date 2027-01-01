@@ -3274,17 +3274,22 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_optimize_world_logic",
-        "description": "Hill-climb world-logic objectives (spawn_proof, mob_farm) with minimal block changes.",
+        "description": "Optimize world-logic objectives (spawn_proof, min_lights, mob_farm, mob_farm_patch, crop_layout).",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "objective": {"type": "string", "enum": ["spawn_proof", "mob_farm"], "default": "spawn_proof"},
+                "objective": {
+                    "type": "string",
+                    "enum": ["spawn_proof", "min_lights", "mob_farm", "mob_farm_patch", "crop_layout"],
+                    "default": "spawn_proof",
+                },
                 "version": {"type": "string"},
                 "environment": {"type": "object"},
-                "steps": {"type": "integer", "default": 200},
+                "steps": {"type": "integer"},
                 "seed": {"type": "integer", "default": 42},
+                "allow_replace_blocks": {"type": "boolean", "default": False},
                 "save_as": {"type": "string"},
             },
         },
@@ -3451,7 +3456,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_optimize_tnt_cannon",
-        "description": "Hill-climb a Minecraft TNT cannon's repeater delays & propellant charges to hit a 3D target coordinate with zero self-damage.",
+        "description": "Search a Minecraft TNT cannon's repeater delays & propellant TNT charges (with add/remove limits, random restarts, exhaustive mode, out-of-reach reporting, and diff/shot logs) with hard zero self-damage.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "target"],
@@ -3459,8 +3464,31 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "target": {"type": "array", "items": {"type": "number"}},
                 "fire_port": {"type": "string", "default": "FIRE"},
+                "total_ticks": {"type": "integer", "default": 140},
                 "steps": {"type": "integer", "default": 40},
+                "seed": {"type": "integer", "default": 42},
+                "max_charge_tnt": {"type": "integer"},
+                "min_charge_tnt": {"type": "integer", "default": 1},
+                "restarts": {"type": "integer", "default": 3},
+                "exhaustive": {"type": "boolean", "default": False},
+                "max_shots_logged": {"type": "integer", "default": 64},
+                "reach_tolerance": {"type": "number", "default": 3.0},
                 "save_as": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "rs_optimize_mace_loadout",
+        "description": "Compute smallest one-shot drop heights, best enchantment choice, and damage curve across unenchanted, Breach I-IV, and Density I-V maces.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_health": {"type": "number", "default": 20.0},
+                "armor": {"type": "number", "default": 20.0},
+                "toughness": {"type": "number", "default": 12.0},
+                "protection": {"type": "integer", "default": 16},
+                "max_height": {"type": "integer", "default": 64},
+                "critical": {"type": "boolean", "default": True},
             },
         },
     },
@@ -8145,8 +8173,9 @@ class _RsWorldNs:
         objective: str = "spawn_proof",
         version: Optional[str] = None,
         environment: Optional[Dict[str, Any]] = None,
-        steps: int = 200,
+        steps: Optional[int] = None,
         seed: int = 42,
+        allow_replace_blocks: bool = False,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
         return self._srv.engine.optimize_world_logic(
@@ -8154,8 +8183,9 @@ class _RsWorldNs:
             version=eff_ver,
             environment=environment,
             objective=objective,
-            steps=int(steps),
+            steps=int(steps) if steps is not None else None,
             seed=int(seed),
+            allow_replace_blocks=bool(allow_replace_blocks),
         )
 
     def spawn_proof(
@@ -8305,6 +8335,12 @@ class _RsOptimizeNs:
         fire_port: str = "FIRE",
         total_ticks: int = 140,
         seed: int = 42,
+        max_charge_tnt: Optional[int] = None,
+        min_charge_tnt: int = 1,
+        restarts: int = 3,
+        exhaustive: bool = False,
+        max_shots_logged: int = 64,
+        reach_tolerance: float = 3.0,
     ) -> Dict[str, Any]:
         tgt = (float(target[0]), float(target[1]), float(target[2]))
         return self._srv.engine.optimize_tnt_cannon(
@@ -8314,6 +8350,31 @@ class _RsOptimizeNs:
             total_ticks=int(total_ticks),
             steps=int(steps),
             seed=int(seed),
+            max_charge_tnt=int(max_charge_tnt) if max_charge_tnt is not None else None,
+            min_charge_tnt=int(min_charge_tnt),
+            restarts=int(restarts),
+            exhaustive=bool(exhaustive),
+            max_shots_logged=int(max_shots_logged),
+            reach_tolerance=float(reach_tolerance),
+        )
+
+
+    def mace_loadout(
+        self,
+        target_health: float = 20.0,
+        armor: float = 20.0,
+        toughness: float = 12.0,
+        protection: int = 16,
+        max_height: int = 64,
+        critical: bool = True,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.optimize_mace_loadout(
+            target_health=float(target_health),
+            armor=float(armor),
+            toughness=float(toughness),
+            protection=int(protection),
+            max_height=int(max_height),
+            critical=bool(critical),
         )
 
 
@@ -10663,14 +10724,15 @@ class RedstoneMcpServer:
                 version=args.get("version"),
                 environment=args.get("environment"),
                 objective=args.get("objective", "spawn_proof"),
-                steps=int(args.get("steps", 200)),
+                steps=int(args["steps"]) if "steps" in args and args["steps"] is not None else None,
                 seed=int(args.get("seed", 42)),
+                allow_replace_blocks=bool(args.get("allow_replace_blocks", False)),
             )
             save_id = args.get("save_as") or cid
             best = res["best_circuit"]
             best["name"] = save_id
             self.circuits[save_id] = best
-            return {
+            out = {
                 "saved_as": save_id,
                 "objective": res["objective"],
                 "evaluations": res["evaluations"],
@@ -10679,7 +10741,12 @@ class RedstoneMcpServer:
                 "best_spawn_proof": res["best_spawn_proof"],
                 "initial_mob_farm": res["initial_mob_farm"],
                 "best_mob_farm": res["best_mob_farm"],
+                "history": res.get("history", []),
             }
+            for k in ("initial_crop_layout", "best_crop_layout", "initial_min_lights", "best_min_lights"):
+                if k in res:
+                    out[k] = res[k]
+            return out
 
         if name == "rs_verify_truth_table":
             return self.engine.verify_truth_table(
@@ -10799,7 +10866,15 @@ class RedstoneMcpServer:
                 self._get(cid),
                 target=tuple(args["target"]),
                 fire_port=args.get("fire_port", "FIRE"),
+                total_ticks=int(args.get("total_ticks", 140)),
                 steps=int(args.get("steps", 40)),
+                seed=int(args.get("seed", 42)),
+                max_charge_tnt=int(args["max_charge_tnt"]) if args.get("max_charge_tnt") is not None else None,
+                min_charge_tnt=int(args.get("min_charge_tnt", 1)),
+                restarts=int(args.get("restarts", 3)),
+                exhaustive=bool(args.get("exhaustive", False)),
+                max_shots_logged=int(args.get("max_shots_logged", 64)),
+                reach_tolerance=float(args.get("reach_tolerance", 3.0)),
             )
             save_id = args.get("save_as") or cid
             best = res["best_circuit"]
@@ -10812,7 +10887,24 @@ class RedstoneMcpServer:
                 "best_impact_pos": res["best_impact_pos"],
                 "self_damage": res["self_damage"],
                 "evaluations": res["evaluations"],
+                "out_of_reach": res["out_of_reach"],
+                "out_of_reach_reason": res["out_of_reach_reason"],
+                "furthest_impact_pos": res["furthest_impact_pos"],
+                "furthest_range": res["furthest_range"],
+                "exhaustive_used": res["exhaustive_used"],
+                "changes": res["changes"],
+                "shots": res["shots"],
             }
+
+        if name == "rs_optimize_mace_loadout":
+            return self.engine.optimize_mace_loadout(
+                target_health=float(args.get("target_health", 20.0)),
+                armor=float(args.get("armor", 20.0)),
+                toughness=float(args.get("toughness", 12.0)),
+                protection=int(args.get("protection", 16)),
+                max_height=int(args.get("max_height", 64)),
+                critical=bool(args.get("critical", True)),
+            )
 
         if name == "rs_load_schematic":
             c = load_any_schematic(args["path"])

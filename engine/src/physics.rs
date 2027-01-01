@@ -1199,6 +1199,56 @@ pub fn fluid_flow_vector(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> [f64; 3] {
     }
 }
 
+/// Horizontal push of flowing water on primed TNT (vanilla `updateFluidHeightAndDoFluidPushing`): the flow of every
+/// water cell the box touches, summed, as a unit vector times 0.014. Counts higher neighbours too, so the last cell
+/// before a wall still pushes against the wall.
+fn tnt_water_push(blocks: &BTreeMap<Pos, Block>, waterlogged: &BTreeSet<Pos>, ent: &Entity) -> [f64; 2] {
+    let (hw, h) = (ent.half_width() - 0.001, ent.height() - 0.001);
+    let amount = |p: Pos| -> Option<i32> {
+        match get_block(blocks, p) {
+            Block::Fluid { kind: FluidKind::Water, level } => Some(if *level >= 8 { 8 } else { 8 - *level as i32 }),
+            Block::BubbleColumn { .. } => Some(8),
+            b if b.is_waterlogged() || waterlogged.contains(&p) => Some(8),
+            _ => None,
+        }
+    };
+    let f = |v: f64| v.floor() as i32;
+    let mut sum = [0.0f64; 2];
+    for x in f(ent.pos[0] - hw)..=f(ent.pos[0] + hw) {
+        for y in f(ent.pos[1] + 0.001)..=f(ent.pos[1] + h) {
+            for z in f(ent.pos[2] - hw)..=f(ent.pos[2] + hw) {
+                let p = Pos::new(x, y, z);
+                let Some(own) = amount(p) else { continue };
+                if (y as f64) + own as f64 / 9.0 < ent.pos[1] + 0.001 {
+                    continue;
+                }
+                let mut v = [0.0f64; 2];
+                for d in Dir::HORIZONTAL {
+                    let q = p.offset(d);
+                    let diff = match amount(q) {
+                        Some(a) => (own - a) as f64,
+                        None if get_block(blocks, q).is_collidable() => 0.0,
+                        None => match amount(q.offset(Dir::Down)) {
+                            Some(a) => (own - (a - 8)) as f64,
+                            None => 0.0,
+                        },
+                    };
+                    let (dx, _, dz) = d.delta();
+                    v[0] += dx as f64 * diff;
+                    v[1] += dz as f64 * diff;
+                }
+                let m = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                if m > 1e-9 {
+                    sum[0] += v[0] / m;
+                    sum[1] += v[1] / m;
+                }
+            }
+        }
+    }
+    let m = (sum[0] * sum[0] + sum[1] * sum[1]).sqrt();
+    if m > 1e-9 { [sum[0] / m * 0.014, sum[1] / m * 0.014] } else { [0.0, 0.0] }
+}
+
 /// Execute a vanilla-faithful Minecraft Explosion (power=4.0):
 /// - Spherical raycasting with blast resistance attenuation
 /// - Water absorbs -30.0 immediately -> ZERO block damage underwater!
@@ -1573,7 +1623,7 @@ pub fn execute_explosion_ex(
             let chain_fuse = (10 + (splitmix64(rng_state) % 20)) as u16;
             entities.push(Entity {
                 id,
-                pos: [p.x as f64 + 0.5, p.y as f64 + 0.05, p.z as f64 + 0.5],
+                pos: [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5],
                 vel: [0.0, 0.2, 0.0],
                 kind: EntityKind::PrimedTnt { fuse: chain_fuse },
                 age: 0,
@@ -2862,15 +2912,7 @@ pub fn tick_entities_full_cached(
                 }
             }
             EntityDispatch::PrimedTnt(fuse) => {
-                let cur_bp = entities[i].block_pos();
                 entities[i].vel[1] -= 0.04;
-                if fast_flags.has_fluids {
-                    let flow = fluid_flow_vector(blocks, cur_bp);
-                    entities[i].vel[0] += flow[0];
-                    entities[i].vel[1] += flow[1];
-                    entities[i].vel[2] += flow[2];
-                }
-
                 move_entity_with_collisions(&mut entities[i], blocks, if changed.is_empty() { fg_opt } else { None });
 
                 entities[i].vel[0] *= 0.98;
@@ -2889,8 +2931,10 @@ pub fn tick_entities_full_cached(
                         .get(&entities[i].id)
                         .map(|m| m.underwater_tnt)
                         .unwrap_or(false);
-                    let c = [entities[i].pos[0], entities[i].pos[1] + 0.0625, entities[i].pos[2]];
-                    explode_events.push((
+                    // Goes off right here, so TNT that ticks after it still moves this tick (vanilla order)
+                    let c = [entities[i].pos[0], entities[i].pos[1] + 0.98 * 0.0625, entities[i].pos[2]];
+                    let (rec, ch) = execute_explosion_ex(
+                        gt,
                         c,
                         4.0,
                         ExplosionOpts {
@@ -2899,8 +2943,24 @@ pub fn tick_entities_full_cached(
                             is_wither_blue: false,
                             ignore_water: is_uw && rules.has_underwater_tnt,
                         },
-                    ));
+                        &mut phys_rng,
+                        blocks,
+                        waterlogged,
+                        Some(&mut *inventories),
+                        entities,
+                        Some(&mut *entity_meta),
+                        next_entity_id,
+                        dirty_orig.as_deref_mut(),
+                    );
+                    vibrations.push((Pos::new(c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32), VIB_EXPLOSION));
+                    explosions.push(rec);
+                    changed.extend(ch);
                 } else {
+                    if fast_flags.has_fluids || !waterlogged.is_empty() {
+                        let flow = tnt_water_push(blocks, waterlogged, &entities[i]);
+                        entities[i].vel[0] += flow[0];
+                        entities[i].vel[2] += flow[1];
+                    }
                     entities[i].kind = EntityKind::PrimedTnt { fuse: next_fuse };
                 }
             }
@@ -5761,9 +5821,12 @@ pub fn tick_entities_full_cached(
                 }
 
                 let was_on_ground = entities[i].on_ground;
-                if !was_on_ground && !in_water_pre && !in_powder_snow_pre && !in_cobweb_pre && !in_berry_pre && entities[i].vel[1] < 0.0 {
-                    fall_distance += (-entities[i].vel[1]) as f32;
-                }
+                let falling_free = !was_on_ground
+                    && !in_water_pre
+                    && !in_powder_snow_pre
+                    && !in_cobweb_pre
+                    && !in_berry_pre
+                    && entities[i].vel[1] < 0.0;
                 if in_water_pre || pre_climbable {
                     fall_distance = 0.0;
                     if in_water_pre {
@@ -5836,8 +5899,13 @@ pub fn tick_entities_full_cached(
                         }
                     } else {
                         let can_walk_lava = mob_type == MobKind::Strider;
+                        let pre_y = entities[i].pos[1];
                         let (bounced_class, honey_slide, hit_wall) =
                             move_entity_with_collisions_ex(&mut entities[i], blocks, fg_cur, has_leather_boots, can_walk_lava);
+                        // Vanilla `checkFallDamage`: only the distance really moved counts, and the move that lands does not.
+                        if falling_free && !entities[i].on_ground && bounced_class == 0 {
+                            fall_distance += (pre_y - entities[i].pos[1]).max(0.0) as f32;
+                        }
                         if bounced_class == 1 || honey_slide {
                             // Slime block bounce & Honey wall-slide both reset fall_distance immediately!
                             fall_distance = 0.0;
@@ -6021,7 +6089,7 @@ pub fn tick_entities_full_cached(
                                 health -= dmg;
                             }
                         } else if eff_fall > 3.0 {
-                            let mut dmg = (eff_fall - 3.0).floor();
+                            let mut dmg = (eff_fall - 3.0).ceil();
                             if on_hay_or_honey {
                                 dmg = (dmg * 0.2).floor();
                             } else if on_bed {
@@ -11129,7 +11197,7 @@ pub fn tick_entities_full_cached(
         entities.retain(|e| e.alive);
     }
     if let Some(ex) = extra.as_deref_mut() {
-        ex.entities_changed = any_dead || had_newly_spawned || !explode_events.is_empty() || !wind_bursts.is_empty();
+        ex.entities_changed = any_dead || had_newly_spawned || !explosions.is_empty() || !wind_bursts.is_empty();
     }
 
     (changed, explosions, vibrations)
@@ -11337,6 +11405,13 @@ fn fast_collision_aabb(
                     && ent_y >= bp.y as f64 + 0.45
                 {
                     return Some(([0.0, 0.0, 0.0], [1.0, 0.5, 1.0], 0));
+                }
+                // A ladder lets mobs in but still has a plate on its wall
+                if c.is_hazard() {
+                    let blk = get_block(blocks, bp);
+                    if blk.is_ladder() {
+                        return blk.collision_aabb().map(|(a, b)| (a, b, 0));
+                    }
                 }
                 return None;
             }
@@ -11739,6 +11814,260 @@ pub fn mace_damage_after_armor(
     raw_damage * (1.0 - final_reduction)
 }
 
+/// Exact Minecraft `CombatRules.getDamageAfterMagicAbsorb` Protection enchantment reduction.
+/// Each protection point (EPF) reduces post-armor damage by 4%, capped at 20 points (80% max).
+/// Full Protection IV armor = 16 points (64% reduction). Breach does NOT reduce Protection.
+pub fn damage_after_protection(damage: f64, protection_points: u8) -> f64 {
+    let epf = protection_points.min(20) as f64;
+    damage * (1.0 - epf * 0.04)
+}
+
+/// Exact Minecraft Java 1.21+ Mace full damage pipeline:
+/// 1. `mace_smash_damage(fall_distance, density)` (Density & Breach are mutually exclusive).
+/// 2. Critical hit `1.5x` multiplies the entire `(base + smash_bonus + density)` damage before armor
+///    (verified against Minecraft Wiki `Mace` & `mc-wiki/mcw-calc`).
+/// 3. Armor + toughness + Breach (`mace_damage_after_armor`).
+/// 4. Protection enchantment (`damage_after_protection`, 4%/pt capped at 80%).
+pub fn mace_full_damage(
+    fall_distance: f64,
+    density_level: u8,
+    breach_level: u8,
+    critical: bool,
+    armor: f64,
+    armor_toughness: f64,
+    protection_points: u8,
+) -> f64 {
+    let eff_density = if breach_level > 0 { 0 } else { density_level };
+    let base = mace_smash_damage(fall_distance, eff_density);
+    let after_crit = if critical { base * 1.5 } else { base };
+    let after_armor = mace_damage_after_armor(after_crit, armor, armor_toughness, breach_level);
+    damage_after_protection(after_armor, protection_points)
+}
+
+/// Exact discrete-tick Minecraft free-fall simulation (`vy -= 0.08`, `y += vy`, `vy *= 0.98`)
+/// matching `step_entities` in `physics.rs`: returns the maximum `fall_distance` accumulated
+/// on the last airborne tick (`y > 0.0`) before landing from `drop_height` blocks above ground.
+///
+/// Because landing sets `on_ground = true` and cancels both critical hits and smash attacks,
+/// an attacker dropping from integer height `H` cannot exceed this airborne `fall_distance`
+/// (explaining why in-game drop heights are ~1–2 blocks above the continuous `fallDistance` curve).
+pub fn max_airborne_fall_distance(drop_height: f64) -> f64 {
+    if drop_height <= 0.0 {
+        return 0.0;
+    }
+    let mut y = drop_height;
+    let mut vy = 0.0f64;
+    let mut fall_dist = 0.0f64;
+    for _ in 0..4000 {
+        vy -= 0.08;
+        let next_y = y + vy;
+        if next_y <= 0.0 {
+            break;
+        }
+        fall_dist += -vy;
+        y = next_y;
+        vy *= 0.98;
+    }
+    fall_dist
+}
+
+/// Per-loadout summary returned by `optimize_mace_loadout`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaceLoadoutResult {
+    pub name: String,
+    pub density_level: u8,
+    pub breach_level: u8,
+    /// Smallest integer drop height `H` in `2..=max_height` whose last airborne tick one-shots target.
+    pub min_one_shot_height: Option<u32>,
+    /// Exact continuous `LivingEntity.fallDistance` threshold (<= `max_height`) that one-shots target.
+    pub min_one_shot_fall_distance: Option<f64>,
+    pub damage_at_min_height: Option<f64>,
+    pub damage_at_max_height: f64,
+}
+
+/// One height sample in the `optimize_mace_loadout` damage curve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaceCurvePoint {
+    pub height: u32,
+    pub airborne_fall_distance: f64,
+    pub none: f64,
+    pub breach_1: f64,
+    pub breach_2: f64,
+    pub breach_3: f64,
+    pub breach_4: f64,
+    pub density_1: f64,
+    pub density_2: f64,
+    pub density_3: f64,
+    pub density_4: f64,
+    pub density_5: f64,
+    pub best_damage: f64,
+}
+
+/// Full report from `optimize_mace_loadout`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaceLoadoutReport {
+    pub target_health: f64,
+    pub armor: f64,
+    pub toughness: f64,
+    pub protection_points: u8,
+    pub critical: bool,
+    pub max_height: u32,
+    pub best_choice: String,
+    pub best_min_one_shot_height: Option<u32>,
+    pub loadouts: Vec<MaceLoadoutResult>,
+    pub damage_curve: Vec<MaceCurvePoint>,
+}
+
+/// Evaluate all survival Mace loadouts (none, Breach I–IV, Density I–V) against a target's
+/// health, armor, toughness, and Protection points up to `max_height`.
+pub fn optimize_mace_loadout(
+    target_health: f64,
+    armor: f64,
+    toughness: f64,
+    protection_points: u8,
+    max_height: u32,
+    critical: bool,
+) -> MaceLoadoutReport {
+    let max_h = max_height.clamp(2, 512);
+    let prot = protection_points.min(20);
+    let configs: [(&str, u8, u8); 10] = [
+        ("none", 0, 0),
+        ("breach_1", 0, 1),
+        ("breach_2", 0, 2),
+        ("breach_3", 0, 3),
+        ("breach_4", 0, 4),
+        ("density_1", 1, 0),
+        ("density_2", 2, 0),
+        ("density_3", 3, 0),
+        ("density_4", 4, 0),
+        ("density_5", 5, 0),
+    ];
+
+    let airborne_fds: Vec<f64> = (0..=max_h)
+        .map(|h| max_airborne_fall_distance(h as f64))
+        .collect();
+
+    let mut loadouts = Vec::with_capacity(configs.len());
+    for &(name, den, br) in &configs {
+        let mut min_h: Option<u32> = None;
+        let mut dmg_at_min: Option<f64> = None;
+        for h in 2..=max_h {
+            let d = mace_full_damage(airborne_fds[h as usize], den, br, critical, armor, toughness, prot);
+            if d >= target_health {
+                min_h = Some(h);
+                dmg_at_min = Some(d);
+                break;
+            }
+        }
+        // Exact continuous fall_distance threshold via binary search on (1.5, max_h]
+        let max_fd_dmg = mace_full_damage(max_h as f64, den, br, critical, armor, toughness, prot);
+        let min_fd = if mace_full_damage(1.5001, den, br, critical, armor, toughness, prot) >= target_health {
+            Some(1.5001)
+        } else if max_fd_dmg >= target_health {
+            let mut lo = 1.5001f64;
+            let mut hi = max_h as f64;
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if mace_full_damage(mid, den, br, critical, armor, toughness, prot) >= target_health {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Some((hi * 1000.0).round() / 1000.0)
+        } else {
+            None
+        };
+
+        let dmg_max = mace_full_damage(airborne_fds[max_h as usize], den, br, critical, armor, toughness, prot);
+        loadouts.push(MaceLoadoutResult {
+            name: name.to_string(),
+            density_level: den,
+            breach_level: br,
+            min_one_shot_height: min_h,
+            min_one_shot_fall_distance: min_fd,
+            damage_at_min_height: dmg_at_min,
+            damage_at_max_height: dmg_max,
+        });
+    }
+
+    // Best choice: smallest min_one_shot_height, tie-broken by smallest continuous fall_distance,
+    // then highest damage_at_max_height.
+    let best = loadouts
+        .iter()
+        .min_by(|a, b| {
+            let ah = a.min_one_shot_height.unwrap_or(u32::MAX);
+            let bh = b.min_one_shot_height.unwrap_or(u32::MAX);
+            ah.cmp(&bh)
+                .then_with(|| {
+                    let af = a.min_one_shot_fall_distance.unwrap_or(f64::INFINITY);
+                    let bf = b.min_one_shot_fall_distance.unwrap_or(f64::INFINITY);
+                    af.partial_cmp(&bf).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    b.damage_at_max_height
+                        .partial_cmp(&a.damage_at_max_height)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .unwrap();
+    let best_choice = best.name.clone();
+    let best_min_one_shot_height = best.min_one_shot_height;
+
+    let step = if max_h <= 128 { 1 } else { (max_h / 128).max(1) };
+    let mut damage_curve = Vec::new();
+    let mut h = 0u32;
+    while h <= max_h {
+        let fd = airborne_fds[h as usize];
+        let dmg = |den: u8, br: u8| mace_full_damage(fd, den, br, critical, armor, toughness, prot);
+        let none = dmg(0, 0);
+        let b1 = dmg(0, 1);
+        let b2 = dmg(0, 2);
+        let b3 = dmg(0, 3);
+        let b4 = dmg(0, 4);
+        let d1 = dmg(1, 0);
+        let d2 = dmg(2, 0);
+        let d3 = dmg(3, 0);
+        let d4 = dmg(4, 0);
+        let d5 = dmg(5, 0);
+        let best_damage = [none, b1, b2, b3, b4, d1, d2, d3, d4, d5]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+        damage_curve.push(MaceCurvePoint {
+            height: h,
+            airborne_fall_distance: fd,
+            none,
+            breach_1: b1,
+            breach_2: b2,
+            breach_3: b3,
+            breach_4: b4,
+            density_1: d1,
+            density_2: d2,
+            density_3: d3,
+            density_4: d4,
+            density_5: d5,
+            best_damage,
+        });
+        if h == max_h {
+            break;
+        }
+        h = (h + step).min(max_h);
+    }
+
+    MaceLoadoutReport {
+        target_health,
+        armor,
+        toughness,
+        protection_points: prot,
+        critical,
+        max_height: max_h,
+        best_choice,
+        best_min_one_shot_height,
+        loadouts,
+        damage_curve,
+    }
+}
+
 /// Exact Minecraft 1.21+ Wind Burst I–III vertical relaunch velocity on Mace Smash hit!
 pub fn wind_burst_relaunch_vy(wind_burst_level: u8) -> f64 {
     match wind_burst_level {
@@ -11770,19 +12099,32 @@ pub fn target_bullseye_power(hit: [f64; 3], bp: Pos) -> u8 {
     ((15.0 * frac).ceil() as i32).clamp(1, 15) as u8
 }
 
-/// Fast sky-sight check using precomputed `max_world_y`.
+/// Fast sky-sight check using precomputed `max_world_y` matching Mojang Java `LevelReader.canSeeSky`
+/// (true iff unobstructed sky light 15 reaches `pos` straight down from above with directional face occlusion).
 #[inline]
 pub fn can_see_sky_fast(blocks: &BTreeMap<Pos, Block>, pos: Pos, max_y: i32) -> bool {
-    for y in (pos.y + 1)..=max_y {
+    let mut prev_down_face: u32 = 0;
+    for y in (pos.y..=max_y).rev() {
         let b = get_block(blocks, Pos::new(pos.x, y, pos.z));
-        if b.is_collidable() || crate::world_logic::block_light_opacity(b) > 0 {
+        if b.is_air() {
+            if prev_down_face == 0xF {
+                return false;
+            }
+            prev_down_face = 0;
+            continue;
+        }
+        let op = crate::world_logic::block_light_opacity(b);
+        let occ = crate::world_logic::block_light_occlusion_mask(b);
+        let cur_up_face = (occ >> crate::world_logic::OCC_UP_SHIFT) & 0xF;
+        if op > 0 || (prev_down_face | cur_up_face) == 0xF {
             return false;
         }
+        prev_down_face = (occ >> crate::world_logic::OCC_DOWN_SHIFT) & 0xF;
     }
     true
 }
 
-/// True if no collidable or light-blocking block sits above `pos` (exact vanilla `MOTION_BLOCKING` shade check for Undead sun burn).
+/// True iff unobstructed sky light 15 reaches `pos` straight down from above (vanilla `LevelReader.canSeeSky`).
 pub fn can_see_sky(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> bool {
     let max_y = blocks.keys().map(|p| p.y).max().unwrap_or(pos.y);
     can_see_sky_fast(blocks, pos, max_y)
@@ -12170,7 +12512,7 @@ fn apply_random_tick_to_block(
         ref b if b.is_grass_block() => {
             let lg = light_cache.get_or_insert_with(|| compute_light_grid_with_water_opacity(blocks, env, water_op));
             let above = get_block(blocks, pos.offset(Dir::Up));
-            if crate::world_logic::block_light_opacity(above) >= 15 || above.is_water() {
+            if crate::world_logic::block_suffocates_grass(above) {
                 note_dirty_opt(dirty_orig, blocks, pos);
                 blocks.insert(pos, Block::solid_mat(Material::Dirt));
                 changed.push(pos);
@@ -13616,4 +13958,133 @@ pub fn update_entity_sensors_cached_meta(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod mace_tests {
+    use super::*;
+    use crate::json::Json;
+    use crate::rpc::RpcState;
+    use crate::sim::Simulator;
+
+    #[test]
+    fn test_mace_wiki_reference_points_and_density_beats_breach() {
+        // Full Protection IV Netherite target: 20 HP, 20 armor, 12 toughness, 16 protection points (64% DR)
+        let rep = optimize_mace_loadout(20.0, 20.0, 12.0, 16, 64, true);
+
+        let get_l = |name: &str| {
+            rep.loadouts
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap_or_else(|| panic!("missing loadout {}", name))
+        };
+        let plain = get_l("none");
+        let breach4 = get_l("breach_4");
+        let density5 = get_l("density_5");
+
+        eprintln!(
+            "[mace Prot IV Netherite] plain: H={:?} (fd={:?}), breach_4: H={:?} (fd={:?}), density_5: H={:?} (fd={:?}), best={}",
+            plain.min_one_shot_height,
+            plain.min_one_shot_fall_distance,
+            breach4.min_one_shot_height,
+            breach4.min_one_shot_fall_distance,
+            density5.min_one_shot_height,
+            density5.min_one_shot_fall_distance,
+            rep.best_choice
+        );
+
+        let h_plain = plain.min_one_shot_height.unwrap();
+        let h_breach4 = breach4.min_one_shot_height.unwrap();
+        let h_density5 = density5.min_one_shot_height.unwrap();
+
+        // Wiki reference points: ~30 plain, ~19 Breach IV, ~10 Density V (within 1 block, zero fudge factor!)
+        assert!(
+            (h_plain as i32 - 30).abs() <= 1,
+            "plain expected within 1 block of 30, got {}",
+            h_plain
+        );
+        assert!(
+            (h_breach4 as i32 - 19).abs() <= 1,
+            "breach_4 expected within 1 block of 19, got {}",
+            h_breach4
+        );
+        assert!(
+            (h_density5 as i32 - 10).abs() <= 1,
+            "density_5 expected within 1 block of 10, got {}",
+            h_density5
+        );
+
+        // Density V MUST beat Breach IV against Protection IV Netherite!
+        assert_eq!(rep.best_choice, "density_5");
+        assert!(h_density5 < h_breach4 && h_breach4 < h_plain);
+
+        // Protection cap at 80% (20 EPF)
+        assert!((damage_after_protection(100.0, 16) - 36.0).abs() < 1e-9);
+        assert!((damage_after_protection(100.0, 20) - 20.0).abs() < 1e-9);
+        assert!((damage_after_protection(100.0, 25) - 20.0).abs() < 1e-9);
+
+        // Damage curve consistency check: recompute from scratch and verify exact match
+        assert_eq!(rep.damage_curve.len(), 65); // 0..=64
+        for pt in &rep.damage_curve {
+            let fd = max_airborne_fall_distance(pt.height as f64);
+            assert!((pt.airborne_fall_distance - fd).abs() < 1e-12);
+            assert!((pt.none - mace_full_damage(fd, 0, 0, true, 20.0, 12.0, 16)).abs() < 1e-12);
+            assert!((pt.breach_4 - mace_full_damage(fd, 0, 4, true, 20.0, 12.0, 16)).abs() < 1e-12);
+            assert!((pt.density_5 - mace_full_damage(fd, 5, 0, true, 20.0, 12.0, 16)).abs() < 1e-12);
+        }
+
+        // Verify Simulator::mace_smash_attack applies both 1.5x crit and Protection IV correctly!
+        let mut c = Circuit::new("mace_prot_sim");
+        for x in 0..=4 {
+            for z in 0..=4 {
+                c.set(Pos::new(x, 0, z), Block::solid());
+            }
+        }
+        let mut atk = Entity::new_mob(1, [2.5, 10.0, 2.5], [0.0, -0.8, 0.0], MobKind::Villager);
+        if let EntityKind::Mob { fall_distance, .. } = &mut atk.kind {
+            *fall_distance = 10.0;
+        }
+        c.entities.push(atk);
+        c.entities.push(Entity::new_mob(2, [2.5, 1.0, 2.5], [0.0, 0.0, 0.0], MobKind::Villager));
+
+        // Compare Density V vs Breach IV in live Simulator against Prot IV Netherite target
+        let mut sim_den = Simulator::from_circuit(&c);
+        {
+            let m = sim_den.entity_meta.entry(2).or_default();
+            m.armor = 20.0;
+            m.armor_toughness = 12.0;
+            m.protection_points = 16;
+        }
+        let dmg_den = sim_den.mace_smash_attack(1, 2, 5, 0, 0).unwrap();
+
+        let mut sim_br = Simulator::from_circuit(&c);
+        {
+            let m = sim_br.entity_meta.entry(2).or_default();
+            m.armor = 20.0;
+            m.armor_toughness = 12.0;
+            m.protection_points = 16;
+        }
+        let dmg_br = sim_br.mace_smash_attack(1, 2, 0, 4, 0).unwrap();
+
+        assert!((dmg_den - mace_full_damage(10.0, 5, 0, true, 20.0, 12.0, 16)).abs() < 1e-9);
+        assert!((dmg_br - mace_full_damage(10.0, 0, 4, true, 20.0, 12.0, 16)).abs() < 1e-9);
+        assert!(
+            dmg_den > dmg_br && dmg_den >= 20.0 && dmg_br < 20.0,
+            "At 10-block fall vs Prot IV Netherite, Density V ({:.2}) must one-shot and beat Breach IV ({:.2})",
+            dmg_den,
+            dmg_br
+        );
+
+        // Verify RPC optimize_mace_loadout with defaults
+        let mut rpc = RpcState::new();
+        let mut req = Json::obj();
+        req.insert("id", Json::Num(1.0));
+        req.insert("method", Json::Str("optimize_mace_loadout".into()));
+        req.insert("params", Json::obj());
+        let resp = rpc.handle_line(&req.to_json_string());
+        let res = resp.get("result").expect("RPC result");
+        assert_eq!(res.get("best_choice").and_then(Json::as_str), Some("density_5"));
+        assert_eq!(res.get("loadouts").and_then(Json::as_arr).map(|a| a.len()), Some(10));
+        assert_eq!(res.get("damage_curve").and_then(Json::as_arr).map(|a| a.len()), Some(65));
+    }
 }

@@ -385,7 +385,82 @@ export function parseBlockstateString(str) {
   return { name: s, props: {} };
 }
 
-export function toMinecraftBlockstate(blk, wlSet = null) {
+// ---------- which way redstone dust points ----------
+// A paste does not always work the shape out again, and dust written without sides arrives as a dot, which powers
+// nothing next to it. So every export writes the sides, by the rules of RedStoneWireBlock (Java 1.16 and later).
+const HORIZONTAL = [['north', 0, -1], ['east', 1, 0], ['south', 0, 1], ['west', -1, 0]];
+const DUST_SOURCES = new Set([
+  'dust', 'torch', 'lever', 'button', 'redstone_block', 'target', 'comparator', 'daylight_detector', 'lectern',
+  'sculk_sensor', 'calibrated_sculk_sensor', 'lightning_rod', 'trapped_chest', 'tripwire_hook', 'jukebox',
+]);
+const NOT_CONDUCTIVE = new Set([
+  'air', 'water', 'lava', 'bubble_column', 'fire', 'soul_fire', 'dust', 'torch', 'repeater', 'comparator', 'lever', 'button', 'rail',
+  'tripwire', 'tripwire_hook', 'trapdoor', 'glass', 'tinted_glass', 'top_slab', 'slab', 'glowstone', 'sea_lantern', 'redstone_block', 'observer',
+  'piston', 'sticky_piston', 'piston_head', 'moving_piston', 'tnt', 'copper_bulb', 'honey', 'honey_block', 'hopper', 'chest',
+  'trapped_chest', 'ender_chest', 'lectern', 'cauldron', 'composter', 'shulker_box', 'daylight_detector', 'sculk_sensor',
+  'calibrated_sculk_sensor', 'sculk_shrieker', 'farmland', 'dirt_path', 'ladder', 'ice', 'frosted_ice', 'beacon', 'spawner',
+  'lightning_rod', 'end_rod', 'cactus', 'bamboo', 'sugar_cane', 'kelp', 'seagrass', 'cobweb', 'snow', 'bell', 'cake', 'grindstone',
+  'stonecutter', 'brewing_stand', 'enchanting_table', 'conduit', 'scaffolding', 'chain', 'iron_bars', 'pointed_dripstone', 'nether_portal',
+]);
+const NOT_CONDUCTIVE_NAME = /(_glass|_pane|_slab|_stairs|_fence|_fence_gate|_wall|_leaves|_carpet|_door|_trapdoor|_torch|_rail|_sign|_button|_plate|_pressure_plate|candle|lantern|anvil|_bed|_banner|_skull|_head|_coral|_coral_fan|_sapling|campfire|flower|_bulb|_grate|shulker_box|_cauldron|_crop|_stem|_roots|_vines|_egg|_amethyst_bud)$/;
+const STURDY_TOP = new Set([
+  'glass', 'tinted_glass', 'top_slab', 'slab', 'glowstone', 'sea_lantern', 'redstone_block', 'observer', 'tnt', 'copper_bulb', 'hopper', 'ice',
+  'frosted_ice', 'beacon', 'spawner', 'shulker_box',
+]);
+const kindOf = (b) => (b ? (b.type === 'container' ? b.kind || 'barrel' : b.type || 'air') : 'air');
+
+function isConductive(b) {
+  const t = kindOf(b);
+  return !NOT_CONDUCTIVE.has(t) && !NOT_CONDUCTIVE_NAME.test(t);
+}
+
+function carriesDust(b) {
+  const t = kindOf(b);
+  if (t === 'piston' || t === 'sticky_piston') return !b.extended || b.facing === 'down';
+  if (t !== 'top_slab' && (t.endsWith('_slab') || t.endsWith('_stairs'))) return b.props?.type === 'top' || b.props?.type === 'double' || b.props?.half === 'top';
+  return isConductive(b) || STURDY_TOP.has(t) || /(_glass|_leaves|_bulb|_grate|shulker_box)$/.test(t);
+}
+
+// Dust climbs a full side of a block. Next to a slab, a hopper or the open side of stairs it only points there.
+function fullSide(b, side) {
+  const t = kindOf(b);
+  if (t.endsWith('_stairs')) return b.props?.facing === side;
+  return !(t === 'slab' || t === 'hopper' || (t.endsWith('_slab') && b.props?.type !== 'double'));
+}
+
+function dustReaches(b, dir) {
+  const t = kindOf(b);
+  if (t === 'repeater') return b.facing === dir || b.facing === OPPOSITE_DIR[dir];
+  if (t === 'observer') return (b.facing || 'west') === dir;
+  if (t === 'rail') return b.kind === 'detector';
+  return DUST_SOURCES.has(t) || t.endsWith('pressure_plate') || t.endsWith('_button');
+}
+
+/** `east=side,north=none,...` for the dust at x, y, z. `at(x, y, z)` gives the block there, or nothing. */
+export function dustSides(blk, x, y, z, at) {
+  const open = !isConductive(at(x, y + 1, z));
+  const side = {};
+  let n = 0;
+  for (const [dir, dx, dz] of HORIZONTAL) {
+    const b = at(x + dx, y, z + dz);
+    let v = 'none';
+    if (open && carriesDust(b) && kindOf(at(x + dx, y + 1, z + dz)) === 'dust') v = fullSide(b, OPPOSITE_DIR[dir]) ? 'up' : 'side';
+    else if (dustReaches(b, dir) || (!isConductive(b) && kindOf(at(x + dx, y - 1, z + dz)) === 'dust')) v = 'side';
+    if (v !== 'none') n++;
+    side[dir] = v;
+  }
+  if (n === 0 && !blk.dot) for (const d of HORIZONTAL) side[d[0]] = 'side'; // nothing around: a cross
+  if (n === 1) for (const [d] of HORIZONTAL) if (side[d] !== 'none' && side[OPPOSITE_DIR[d]] === 'none') { side[OPPOSITE_DIR[d]] = 'side'; break; } // one neighbour: a line
+  return `east=${side.east},north=${side.north},south=${side.south},west=${side.west}`;
+}
+
+export const blockLookup = (blocks) => {
+  const m = new Map(blocks.map((b) => [`${b.pos[0]},${b.pos[1]},${b.pos[2]}`, b]));
+  return (x, y, z) => m.get(`${x},${y},${z}`);
+};
+
+/** The block state of `blk`. With `at` (see dustSides) redstone dust gets its sides too. */
+export function toMinecraftBlockstate(blk, wlSet = null, at = null) {
   if (!blk) return 'minecraft:air';
   if (wlSet && wlSet.size) blk = applyWaterloggedToBlock(blk, wlSet);
   let t = blk.type || 'air';
@@ -470,7 +545,7 @@ export function toMinecraftBlockstate(blk, wlSet = null) {
   if (t === 'glazed_terracotta') return 'minecraft:cyan_glazed_terracotta';
   if (t === 'slime') return 'minecraft:slime_block';
   if (t === 'honey') return 'minecraft:honey_block';
-  if (t === 'dust') return `minecraft:redstone_wire[power=${blk.power | 0}]`;
+  if (t === 'dust') return `minecraft:redstone_wire[${at && blk.pos ? dustSides(blk, blk.pos[0], blk.pos[1], blk.pos[2], at) + ',' : ''}power=${blk.power | 0}]`;
   if (t === 'torch') {
     const att = blk.attached || 'down';
     const lit = blk.lit !== false ? 'true' : 'false';
@@ -624,7 +699,10 @@ export function fromMinecraftBlockstate(name, props = {}) {
   const bProp = (k, d = false) => (k in props ? String(props[k]).toLowerCase() === 'true' : d);
   const iProp = (k, d = 0) => (k in props ? (parseInt(props[k], 10) || 0) : d);
 
-  if (short === 'redstone_wire') return { type: 'dust', power: iProp('power', 0) };
+  if (short === 'redstone_wire') {
+    const dot = ['north', 'east', 'south', 'west'].every((d) => props[d] === 'none');
+    return { type: 'dust', power: iProp('power', 0), ...(dot ? { dot: true } : {}) };
+  }
   if (short === 'redstone_torch') return { type: 'torch', attached: 'down', lit: bProp('lit', true) };
   if (short === 'redstone_wall_torch') {
     return { type: 'torch', attached: OPPOSITE_DIR[props.facing || 'east'] || 'west', lit: bProp('lit', true) };
@@ -2543,6 +2621,7 @@ export async function exportLitematicBytes(circuit, { weOffset = null, regions =
       maxZ = Math.max(...blocks.map((b) => b.pos[2]));
     }
     const sx = maxX - minX + 1, sy = maxY - minY + 1, sz = maxZ - minZ + 1;
+    const at = blockLookup(blocks);
     const posMap = new Map();
     for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
 
@@ -2555,7 +2634,7 @@ export async function exportLitematicBytes(circuit, { weOffset = null, regions =
       for (let z = 0; z < sz; z++) {
         for (let x = 0; x < sx; x++) {
           const blk = posMap.get(`${x},${y},${z}`);
-          const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
+          const st = blk ? toMinecraftBlockstate(blk, null, at) : 'minecraft:air';
           if (st !== 'minecraft:air') totalBlocks++;
           let pid = palIdx.get(st);
           if (pid === undefined) {
@@ -2881,6 +2960,7 @@ export async function exportSchemBytes(circuit, { version = 2, weOffset = null }
     maxZ = Math.max(...blocks.map((b) => b.pos[2]));
   }
   const width = maxX - minX + 1, height = maxY - minY + 1, length = maxZ - minZ + 1;
+  const at = blockLookup(blocks);
   const posMap = new Map();
   for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
 
@@ -2891,7 +2971,7 @@ export async function exportSchemBytes(circuit, { version = 2, weOffset = null }
     for (let z = 0; z < length; z++) {
       for (let x = 0; x < width; x++) {
         const blk = posMap.get(`${x},${y},${z}`);
-        const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
+        const st = blk ? toMinecraftBlockstate(blk, null, at) : 'minecraft:air';
         if (!(st in pal)) pal[st] = tInt(palCount++);
         encodeVarint(pal[st].value, blockData);
       }
@@ -2953,6 +3033,7 @@ export async function exportSchemV3Bytes(circuit, { weOffset = null } = {}) {
     maxZ = Math.max(...blocks.map((b) => b.pos[2]));
   }
   const width = maxX - minX + 1, height = maxY - minY + 1, length = maxZ - minZ + 1;
+  const at = blockLookup(blocks);
   const posMap = new Map();
   for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
 
@@ -2963,7 +3044,7 @@ export async function exportSchemV3Bytes(circuit, { weOffset = null } = {}) {
     for (let z = 0; z < length; z++) {
       for (let x = 0; x < width; x++) {
         const blk = posMap.get(`${x},${y},${z}`);
-        const st = blk ? toMinecraftBlockstate(blk) : 'minecraft:air';
+        const st = blk ? toMinecraftBlockstate(blk, null, at) : 'minecraft:air';
         if (!(st in pal)) pal[st] = tInt(palCount++);
         encodeVarint(pal[st].value, blockData);
       }
@@ -3296,6 +3377,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
     }
   }
 
+  const at = blockLookup(blocks);
   const posMap = new Map();
   for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
 
@@ -3320,7 +3402,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
   const emitSetblock = (b) => {
     const rxRel = b.pos[0] - minX, ryRel = b.pos[1] - minY, rzRel = b.pos[2] - minZ;
     const relKey = `${rxRel},${ryRel},${rzRel}`;
-    const state = toMinecraftBlockstate(b);
+    const state = toMinecraftBlockstate(b, null, at);
     const beEntry = emitInlineNbt ? beByRel.get(relKey) : null;
     const snbtSuffix = beEntry ? nbtToSnbt(beEntry.body) : '';
     lines.push(`${cmdPrefix}setblock ${fmtPos(ox + rxRel, oy + ryRel, oz + rzRel)} ${state}${snbtSuffix}`);
@@ -3335,7 +3417,7 @@ export function exportMcfunctionText(circuit, opts = {}) {
       if (emitInlineNbt && beByRel.has(relKey)) {
         nbtPass1.push(b);
       } else {
-        mergeable.set(relKey, toMinecraftBlockstate(b));
+        mergeable.set(relKey, toMinecraftBlockstate(b, null, at));
       }
     }
     for (const [[x0, y0, z0], [x1, y1, z1], st] of greedyFillBoxes(mergeable)) {
@@ -3432,6 +3514,7 @@ export async function exportStructureNbtBytes(circuit) {
     maxZ = Math.max(...blocks.map((b) => b.pos[2]));
   }
   const sx = maxX - minX + 1, sy = maxY - minY + 1, sz = maxZ - minZ + 1;
+  const at = blockLookup(blocks);
   const posMap = new Map();
   for (const b of blocks) posMap.set(`${b.pos[0] - minX},${b.pos[1] - minY},${b.pos[2] - minZ}`, b);
   const beMap = new Map();
@@ -3444,7 +3527,7 @@ export async function exportStructureNbtBytes(circuit) {
   const nbtBlocks = [];
 
   for (const b of blocks) {
-    const st = toMinecraftBlockstate(b);
+    const st = toMinecraftBlockstate(b, null, at);
     if (st === 'minecraft:air') continue;
     let pid = palIdx.get(st);
     if (pid === undefined) {

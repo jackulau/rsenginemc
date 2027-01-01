@@ -216,7 +216,7 @@ The complete technical specification is in [MECHANICS.md](MECHANICS.md).
 ### Hill-climbing & automated compaction
 
 - **Compaction:** smooth continuous fitness shaping that transitions onto a **verified manifold** (`score >= 10,000`) to minimize bounding-box volume, worst-case latency (GT), component count, and glitch count, with optional tileability enforcement and Pareto frontier tracking.
-- **TNT cannon optimizer** (`optimize_tnt_cannon`): tunes repeater delays and propellant charges to hit target `(X, Y, Z)` coordinates with zero self-damage.
+- **TNT cannon optimizer** (`optimize_tnt_cannon`): tunes repeater delays and adds/removes propellant charges (with `max_charge_tnt`, random restarts, exhaustive mode, out-of-reach reporting, block diffs, and capped shot logs) to hit target `(X, Y, Z)` coordinates with hard zero self-damage.
 
 ### MuJoCo 3D physics co-simulation
 

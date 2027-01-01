@@ -2048,6 +2048,25 @@ mod tests {
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
+            // Dust, diodes and rails need a block with a top under them, or the build cannot be placed in the game.
+            // These three older layouts still hold one diode in the air; they need a redesign of their own.
+            if matches!(*name, "qc_tree_farm_utf" | "shulker_box_unloader_1wide" | "slime_chunk_farm_lcg") {
+                continue;
+            }
+            for (pos, b) in c.blocks.iter() {
+                if !matches!(b, Block::Dust { .. } | Block::Repeater { .. } | Block::Comparator { .. } | Block::Rail { .. }) {
+                    continue;
+                }
+                let below = c.blocks.get(&pos.offset(Dir::Down));
+                let held = below.is_some_and(|u| {
+                    !matches!(
+                        u,
+                        Block::Air | Block::Dust { .. } | Block::Repeater { .. } | Block::Comparator { .. }
+                            | Block::Rail { .. } | Block::Torch { .. } | Block::Lever { .. } | Block::Button { .. }
+                    )
+                });
+                assert!(held, "Template {}: {} at {:?} floats (below: {:?})", name, b.kind_name(), pos, below);
+            }
         }
 
         // 2. Template #48: 0-GT Wallstone + 1-GT Leafstone wires
@@ -7519,5 +7538,31 @@ mod tests {
             );
             sim_j.assert_fast_grid_in_sync();
         }
+    }
+
+    /// A machine where every part carries the signal has nothing to trim: compact has to rebuild it.
+    #[test]
+    fn test_compact_rebuilds_a_sprawling_machine() {
+        let j = crate::json::Json::parse(include_str!("testdata/sprawling_xor.json")).unwrap();
+        let big = crate::json::circuit_from_json(&j).unwrap();
+        let cfg = OptimizeConfig { steps: 200, ..OptimizeConfig::default() };
+        let vectors = build_vectors_from_spec(&big, "Y = A ^ B", None).unwrap();
+        assert!(evaluate_candidate(&big, &vectors, &cfg).verified);
+        let rep = optimize_circuit(&big, &vectors, &cfg);
+        assert!(rep.best_metrics.verified);
+        assert!(rep.best_circuit.blocks.len() <= 35, "{} blocks", rep.best_circuit.blocks.len());
+        // the first lever stays where the player put it, and the names stay
+        assert_eq!(rep.best_circuit.inputs[0].pos, big.inputs[0].pos);
+        assert_eq!(rep.best_circuit.outputs[0].name, "Y");
+        assert!(matches!(rep.best_circuit.blocks.get(&rep.best_circuit.inputs[1].pos), Some(Block::Lever { .. })));
+
+        // not every input asked for: the function is unknown, so nothing is rebuilt from a guess
+        let some = &vectors[..3];
+        let rep = optimize_circuit(&big, some, &OptimizeConfig { steps: 1, run_final_prune: false, ..cfg.clone() });
+        assert!(rep.best_circuit.blocks.len() > 150);
+        // a fixed editing area: stay inside it, no rebuild
+        let b = Bounds::new(Pos::new(20, 1, 20), Pos::new(21, 2, 21));
+        let rep = optimize_circuit(&big, &vectors, &OptimizeConfig { steps: 1, run_final_prune: false, editable_bounds: Some(b), ..cfg });
+        assert!(rep.best_circuit.blocks.len() > 150);
     }
 }

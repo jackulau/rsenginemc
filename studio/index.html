@@ -1263,8 +1263,17 @@
           </div>
         </div>
         <div class="row">
+          <select id="worldLogicObjective" class="grow" aria-label="World-logic objective" title="World-logic optimization objective">
+            <option value="spawn_proof" selected>Spawn-proof (patch)</option>
+            <option value="min_lights">Fewest lanterns</option>
+            <option value="mob_farm">Mob farm search</option>
+            <option value="mob_farm_patch">Mob farm (patch leaks)</option>
+            <option value="crop_layout">Crop layout</option>
+          </select>
+        </div>
+        <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
-          <button id="btnSpawnProof" class="primary grow">Auto spawn-proof</button>
+          <button id="btnSpawnProof" class="primary grow">Optimize world</button>
         </div>
         <button id="btnToggleSpawnProofBefore" class="sm" hidden title="Toggle before and after auto spawn-proofing">Show before</button>
         <div id="worldLogicSummary"><p class="hint">Analyze light levels, mob-spawning cells, daylight sensors, and fluid generators, or auto spawn-proof dark areas.</p></div>

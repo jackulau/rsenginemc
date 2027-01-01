@@ -1983,6 +1983,12 @@ export class RedstoneRenderer3D {
 
   _bindEvents() {
     window.addEventListener('resize', () => this.resize());
+    // The browser may drop the WebGL context (GPU restart, driver reset, laptop GPU switch). Three rebuilds its GL state,
+    // but this render loop is on demand, so without a new request the viewport would stay black until the next click.
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.requestRender();
+    });
     if (typeof ResizeObserver !== 'undefined') {
       const target = this.canvas.parentElement || this.canvas;
       this._resizeObserver = new ResizeObserver(() => {

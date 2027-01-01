@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlencode, urlparse
 
 OPPOSITE_DIR = {
@@ -141,7 +141,113 @@ def _get_mc_id(blk: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> str:
+# --- Which way redstone dust points ---
+# A paste does not always work the shape out again, and dust written without sides arrives as a dot, which powers nothing
+# next to it. So every export writes the sides, by the rules of RedStoneWireBlock (Java 1.16 and later).
+# The same tables and rules are in studio/nbt.js.
+
+HORIZONTAL = (("north", 0, -1), ("east", 1, 0), ("south", 0, 1), ("west", -1, 0))
+DUST_SOURCES = {
+    "dust", "torch", "lever", "button", "redstone_block", "target", "comparator", "daylight_detector",
+    "lectern", "sculk_sensor", "calibrated_sculk_sensor", "lightning_rod", "trapped_chest",
+    "tripwire_hook", "jukebox",
+}
+NOT_CONDUCTIVE = {
+    "air", "water", "lava", "bubble_column", "fire", "soul_fire", "dust", "torch", "repeater",
+    "comparator", "lever", "button", "rail", "tripwire", "tripwire_hook", "trapdoor", "glass",
+    "tinted_glass", "top_slab", "slab", "glowstone", "sea_lantern", "redstone_block", "observer",
+    "piston", "sticky_piston", "piston_head", "moving_piston", "tnt", "copper_bulb", "honey",
+    "honey_block", "hopper", "chest", "trapped_chest", "ender_chest", "lectern", "cauldron",
+    "composter", "shulker_box", "daylight_detector", "sculk_sensor", "calibrated_sculk_sensor",
+    "sculk_shrieker", "farmland", "dirt_path", "ladder", "ice", "frosted_ice", "beacon", "spawner",
+    "lightning_rod", "end_rod", "cactus", "bamboo", "sugar_cane", "kelp", "seagrass", "cobweb", "snow",
+    "bell", "cake", "grindstone", "stonecutter", "brewing_stand", "enchanting_table", "conduit",
+    "scaffolding", "chain", "iron_bars", "pointed_dripstone", "nether_portal",
+}
+NOT_CONDUCTIVE_NAME = re.compile(
+    r"(_glass|_pane|_slab|_stairs|_fence|_fence_gate|_wall|_leaves|_carpet|_door|_trapdoor|_torch|_rail|_sign|_button|_plate|_pressure_plate|candle|lantern|anvil|_bed|_banner|_skull|_head|_coral|_coral_fan|_sapling|campfire|flower|_bulb|_grate|shulker_box|_cauldron|_crop|_stem|_roots|_vines|_egg|_amethyst_bud)$"
+)
+STURDY_TOP = {
+    "glass", "tinted_glass", "top_slab", "slab", "glowstone", "sea_lantern", "redstone_block",
+    "observer", "tnt", "copper_bulb", "hopper", "ice", "frosted_ice", "beacon", "spawner",
+    "shulker_box",
+}
+
+
+def _kind_of(b: Optional[Dict[str, Any]]) -> str:
+    if not b:
+        return "air"
+    t = b.get("type") or "air"
+    return (b.get("kind") or "barrel") if t == "container" else t
+
+
+def _is_conductive(b: Optional[Dict[str, Any]]) -> bool:
+    t = _kind_of(b)
+    return t not in NOT_CONDUCTIVE and not NOT_CONDUCTIVE_NAME.search(t)
+
+
+def _carries_dust(b: Optional[Dict[str, Any]]) -> bool:
+    t = _kind_of(b)
+    if t in ("piston", "sticky_piston"):
+        return not b.get("extended") or b.get("facing") == "down"
+    if t != "top_slab" and t.endswith(("_slab", "_stairs")):
+        props = b.get("props") or {}
+        return props.get("type") in ("top", "double") or props.get("half") == "top"
+    return _is_conductive(b) or t in STURDY_TOP or t.endswith(("_glass", "_leaves", "_bulb", "_grate", "shulker_box"))
+
+
+def _full_side(b: Dict[str, Any], side: str) -> bool:
+    """Dust climbs a full side of a block. Next to a slab, a hopper or the open side of stairs it only points there."""
+    t = _kind_of(b)
+    props = b.get("props") or {}
+    if t.endswith("_stairs"):
+        return props.get("facing") == side
+    return not (t in ("slab", "hopper") or (t.endswith("_slab") and props.get("type") != "double"))
+
+
+def _dust_reaches(b: Optional[Dict[str, Any]], direction: str) -> bool:
+    t = _kind_of(b)
+    if t == "repeater":
+        return b.get("facing") in (direction, OPPOSITE_DIR[direction])
+    if t == "observer":
+        return (b.get("facing") or "west") == direction
+    if t == "rail":
+        return b.get("kind") == "detector"
+    return t in DUST_SOURCES or t.endswith(("pressure_plate", "_button"))
+
+
+def dust_sides(blk: Dict[str, Any], by_pos: Dict[Tuple[int, int, int], Dict[str, Any]]) -> str:
+    """`east=side,north=none,...` for one piece of dust. `by_pos` holds the whole circuit, by the positions in `pos`."""
+    x, y, z = (int(v) for v in blk["pos"][:3])
+    above_open = not _is_conductive(by_pos.get((x, y + 1, z)))
+    side: Dict[str, str] = {}
+    for d, dx, dz in HORIZONTAL:
+        b = by_pos.get((x + dx, y, z + dz))
+        if above_open and _carries_dust(b) and _kind_of(by_pos.get((x + dx, y + 1, z + dz))) == "dust":
+            side[d] = "up" if _full_side(b, OPPOSITE_DIR[d]) else "side"
+        elif _dust_reaches(b, d) or (
+            not _is_conductive(b) and _kind_of(by_pos.get((x + dx, y - 1, z + dz))) == "dust"
+        ):
+            side[d] = "side"
+        else:
+            side[d] = "none"
+    used = [d for d in side if side[d] != "none"]
+    if not used and not blk.get("dot"):
+        side = dict.fromkeys(side, "side")  # nothing around: a cross
+    elif len(used) == 1:
+        side[OPPOSITE_DIR[used[0]]] = "side"  # one neighbour: a line
+    return ",".join(f"{d}={side[d]}" for d in ("east", "north", "south", "west"))
+
+
+def blocks_by_pos(blocks: Iterable[Dict[str, Any]]) -> Dict[Tuple[int, int, int], Dict[str, Any]]:
+    return {(int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2])): b for b in blocks if b.get("pos")}
+
+
+def to_minecraft_blockstate(
+    blk: Dict[str, Any],
+    waterlogged: bool = False,
+    by_pos: Optional[Dict[Tuple[int, int, int], Dict[str, Any]]] = None,
+) -> str:
     """Convert an rsforge block dict into exact Minecraft Java 1.21 blockstate syntax."""
     t = blk.get("type", "air")
     extra_props = blk.get("props") if isinstance(blk.get("props"), dict) else None
@@ -276,7 +382,8 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         return "minecraft:honey_block"
     if t == "dust":
         p = int(blk.get("power", 0))
-        return f"minecraft:redstone_wire[power={p}]"
+        sides = dust_sides(blk, by_pos) + "," if by_pos is not None and "pos" in blk else ""
+        return f"minecraft:redstone_wire[{sides}power={p}]"
     if t == "torch":
         att = blk.get("attached", "down")
         lit = "true" if blk.get("lit", True) else "false"
@@ -1058,6 +1165,7 @@ def export_mcfunction(
                 f"{cmd_prefix}fill {_ci(cx0)} {_ci(cy0)} {_ci(cz0)} {_ci(cx1)} {_ci(cy1)} {_ci(cz1)} minecraft:air"
             )
 
+    by_pos = blocks_by_pos(blocks)
     # Pass 1: Structural / independent blocks
     pass1 = [b for b in blocks if b.get("type") not in DEPENDENT_TYPES]
     # Pass 2: Attached components (dust, torches, diodes, levers, rails)
@@ -1102,7 +1210,7 @@ def export_mcfunction(
         rx_rel, ry_rel, rz_rel = x - min_x, y - min_y, z - min_z
         rx, ry, rz = ox + rx_rel, oy + ry_rel, oz + rz_rel
         eff_b = _sync_blockstate_for_export(b, inv_by_rel.get((rx_rel, ry_rel, rz_rel)))
-        state = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
+        state = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set), by_pos=by_pos)
         snbt_suffix = ""
         if emit_inline_nbt and (rx_rel, ry_rel, rz_rel) in be_by_rel:
             te_body = {
@@ -1127,7 +1235,7 @@ def export_mcfunction(
                 nbt_pass1.append(b)
             else:
                 eff_b = _sync_blockstate_for_export(b, inv_by_rel.get(rel))
-                mergeable[rel] = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set))
+                mergeable[rel] = to_minecraft_blockstate(eff_b, waterlogged=((x, y, z) in wl_set), by_pos=by_pos)
         for (x0, y0, z0), (x1, y1, z1), st in _greedy_fill_boxes(mergeable):
             for (sx0, sy0, sz0), (sx1, sy1, sz1) in _split_fill_box(x0, y0, z0, x1, y1, z1):
                 if sx0 == sx1 and sy0 == sy1 and sz0 == sz1:
@@ -1323,7 +1431,7 @@ def export_datapack(
                     off_blk.pop("page", None)
                 elif bt == "container" and str(off_blk.get("kind") or "").lower() == "composter":
                     off_blk["signal"] = 0
-                state = to_minecraft_blockstate(off_blk)
+                state = to_minecraft_blockstate(off_blk, by_pos=pos_to_blk)
                 reset_lines.append(f"setblock ~{rx} ~{ry} ~{rz} {state}")
             else:
                 reset_lines.append(
@@ -1475,6 +1583,7 @@ def export_sponge_schem(
         ):
             wl_rel.add(rel)
 
+    by_pos = blocks_by_pos(blocks)
     palette: Dict[str, int] = {"minecraft:air": 0}
     block_data = bytearray()
 
@@ -1485,7 +1594,7 @@ def export_sponge_schem(
                 blk = pos_map.get((x, y, z))
                 if blk:
                     eff_blk = _sync_blockstate_for_export(blk, inv_by_rel.get((x, y, z)))
-                    state = to_minecraft_blockstate(eff_blk, waterlogged=((x, y, z) in wl_rel))
+                    state = to_minecraft_blockstate(eff_blk, waterlogged=((x, y, z) in wl_rel), by_pos=by_pos)
                 else:
                     state = "minecraft:air"
                 if state not in palette:

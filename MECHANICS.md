@@ -77,16 +77,18 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 
 - **Flat `Vec<u8>` 16-Bucket Radix-BFS Light Engine**:
   - Exact block-light emission (`0..15`, e.g., Lantern/Glowstone/SeaLantern/Lava/Lit Bulb = `15`, Regular Torch = `14`, Redstone Torch = `7`, Magma = `3`) and sky-light darkening by `time_of_day` (`0..24000`), `weather` (`clear`/`rain`/`thunder`), and `dimension` (`overworld`/`nether`/`end`).
-  - **Tinted Glass** (`opacity = 15`, blocks sky & block light while visually transparent), **Water** (`opacity = 3` pre-1.13, `1` in 1.13+), Waterlogged blocks, Bottom Slabs, Trapdoors, Leaves.
+  - **Tinted Glass** (`opacity = 15`, blocks sky & block light while visually transparent), **Water** (`opacity = 3` pre-1.13, `1` in 1.13+), Waterlogged blocks, Leaves, Trapdoors, and **Java 1.14–1.21.4 Directional Face Light Occlusion** (`useShapeForLightOcclusion` + `Shapes.faceShapeOccludes` for Slabs, Stairs of all facings/halves/shapes, Farmland, Dirt Path, Snow layers, Daylight Detectors, Lecterns, and Extended Pistons).
 - **Mojang Mob-Spawning Analyzer**:
   - Version-exact thresholds (`block_light == 0` in 1.18+ vs `<= 7` pre-1.18; Nether Fortress Blazes/Wither Skeletons `<= 11`; Slime Chunks `y < 40`).
   - **Creeper-Only Farms**: Open-air height `1.8125` under top Trapdoor admits Creepers (`1.7` tall) while excluding Zombies/Skeletons (`1.95` tall) and Endermen (`2.9` tall).
   - **Spider Blocking**: 3×3 carpet grid eliminates `1.4`-wide Spider spawns (`spider_allowed_cells = 0`).
   - **Wither Rose Spawning**: Only Wither Skeletons spawn directly on Wither Roses (filtered out for other mobs).
   - **24 / 32 / 128-Block Player Spheres** & **Heightmap `LC` Rate Formula** (quantifies exact spawn rate gain from lowering roofs and reports exterior roof `leak_spawn_cells`).
-- **World-Logic Hill-Climber (`optimize_world_logic`)**:
+- **World-Logic Optimizers (`optimize_world_logic`)**:
   - `Objective::SpawnProof`: Places minimal non-redstone `lantern` / `stone_brick_slab` / `gray_carpet` blocks to achieve 0 spawnable dark cells and prunes redundant placements.
-  - `Objective::MobFarm`: Seals exterior roof leaks with bottom slabs and maximizes analytical `estimated_spawns_per_hour`.
+  - `Objective::MinLights`: Exact local-BFS light-superposition set-cover + dynamic-weighting local search to place the fewest lanterns for 0 hostile spawnable cells without removing or replacing existing blocks (unless `allow_replace_blocks: true`).
+  - `Objective::MobFarm` (and legacy leak-patching `Objective::MobFarmPatch`): Zero-allocation incremental flat-grid simulated annealing + top-down block pruning that preserves plumbing (dispensers, levers, fluids, hoppers, rails, containers, magma), forbids leaks/spiders, and maximizes analytical creeper/mob spawns per hour.
+  - `Objective::CropLayout`: Flat-grid simulated annealing + greedy coordinate polish choosing wheat/carrots/empty/water per farmland cell to maximize analytical ripe crops per hour via `crop_growth_speed`.
 - **Crops, Plants & Environment**: Farmland hydration (4-block water radius), exact alternating-row **2× crop growth bonus**, Grass spread/decay, Ice melt at `block_light >= 11`, Undead sunlight burn (`can_see_sky`), Copper 4-block oxidation spacing, and Water/Lava Cobblestone/Stone/Obsidian generators.
 
 ## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
@@ -106,7 +108,7 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
     - **Powder Snow**: Freezes mobs (deals frost damage + converts `Skeleton → Stray`).
     - **Water Damage**: Damages `Blaze`, `SnowGolem`, and `Enderman`; Snowballs deal `3.0` damage vs Blazes.
 - **Mace Tactics, Wind Charges & Entity Cramming**:
-  - **Exact 1.21+ Mace Smash Formula**: Base `6.0` + for `fall_distance > 1.5`: `4/blk` (first 3), `2/blk` (next 5), `1/blk` (`> 8`), plus **Density I–V** (`+0.5 * level * fall_distance`), **Breach I–IV** (`-15%/lvl` armor bypass in `CombatRules.getDamageAfterAbsorb`), and **Wind Burst I–III** (`vy = 1.2 / 1.75 / 2.2`) with altitude-protected fall reset (`wind_launch_y`).
+  - **Exact 1.21+ Mace Smash Formula & Loadout Optimizer (`optimize_mace_loadout`)**: Base `6.0` + for `fall_distance > 1.5`: `4/blk` (first 3), `2/blk` (next 5), `1/blk` (`> 8`), plus **Density I–V** (`+0.5 * level * fall_distance`), **1.5× critical hit** applied to `(base + smash + density)` before armor, **Breach I–IV** (`-15%/lvl` armor bypass in `CombatRules.getDamageAfterAbsorb`), **Protection** (`4%/pt` capped at `80%`, unaffected by Breach, applied after armor), discrete-tick airborne fall-distance physics (`vy -= 0.08`, `vy *= 0.98`), and **Wind Burst I–III** (`vy = 1.2 / 1.75 / 2.2`) with altitude-protected fall reset (`wind_launch_y`).
   - **Wind Charges**: Zero-drag (`1.0`), 200-GT max flight, self-launch / mob knockback, toggles Wooden Doors/Trapdoors/Fence Gates, Copper Bulbs, Levers, Buttons, rings Bells, extinguishes Candles, shatters Decorated Pots & Chorus Flowers — and **never** toggles Iron Doors/Trapdoors.
   - **24-Entity Cramming + Climbable Anti-Cramming**: Deals `6.0` cramming damage/tick when `> 24` collidable entities share a block (including 24 Minecarts!), **disabled** while standing inside `ladder`, `vine`, `scaffolding`, `weeping_vines`, or `twisting_vines`.
   - **Gravity Crush & Hazards**: Falling **Anvil** and hanging **Pointed Dripstone** deal `2 * (fall_dist - 1)` (capped at `40.0`); landing on upward Pointed Dripstone doubles fall damage; **Wither Rose** applies Wither damage; **Sweet Berry Bush** slows and damages moving mobs; head-height **Lava Blades** suspended by signs preserve 100% of dropped loot.

@@ -1236,16 +1236,49 @@ class RedstoneEngine:
         total_ticks: int = 140,
         steps: int = 40,
         seed: int = 42,
+        max_charge_tnt: Optional[int] = None,
+        min_charge_tnt: int = 1,
+        restarts: int = 3,
+        exhaustive: bool = False,
+        max_shots_logged: int = 64,
+        reach_tolerance: float = 3.0,
     ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "circuit": circuit,
+            "fire_port": fire_port,
+            "target": list(target),
+            "total_ticks": int(total_ticks),
+            "steps": int(steps),
+            "seed": int(seed),
+            "min_charge_tnt": int(min_charge_tnt),
+            "restarts": int(restarts),
+            "exhaustive": bool(exhaustive),
+            "max_shots_logged": int(max_shots_logged),
+            "reach_tolerance": float(reach_tolerance),
+        }
+        if max_charge_tnt is not None:
+            params["max_charge_tnt"] = int(max_charge_tnt)
+        return self.call("optimize_tnt_cannon", params)
+
+    def optimize_mace_loadout(
+        self,
+        target_health: float = 20.0,
+        armor: float = 20.0,
+        toughness: float = 12.0,
+        protection: int = 16,
+        max_height: int = 64,
+        critical: bool = True,
+    ) -> Dict[str, Any]:
+        """Compute smallest one-shot drop heights and damage curves for Mace loadouts (none, Breach I-IV, Density I-V)."""
         return self.call(
-            "optimize_tnt_cannon",
+            "optimize_mace_loadout",
             {
-                "circuit": circuit,
-                "fire_port": fire_port,
-                "target": list(target),
-                "total_ticks": int(total_ticks),
-                "steps": int(steps),
-                "seed": int(seed),
+                "target_health": float(target_health),
+                "armor": float(armor),
+                "toughness": float(toughness),
+                "protection": int(protection),
+                "max_height": int(max_height),
+                "critical": bool(critical),
             },
         )
 
@@ -2416,16 +2449,19 @@ class RedstoneEngine:
         version: Optional[str] = None,
         environment: Optional[Dict[str, Any]] = None,
         objective: str = "spawn_proof",
-        steps: int = 200,
+        steps: Optional[int] = None,
         seed: int = 42,
+        allow_replace_blocks: bool = False,
     ) -> Dict[str, Any]:
-        """Hill-climb world-logic metrics (spawn_proof, mob_farm, creeper_farm) with minimal block changes."""
+        """Optimize world-logic objectives (spawn_proof, min_lights, mob_farm, mob_farm_patch, crop_layout)."""
         params: Dict[str, Any] = {
             "circuit": circuit,
             "objective": str(objective),
-            "steps": int(steps),
             "seed": int(seed),
+            "allow_replace_blocks": bool(allow_replace_blocks),
         }
+        if steps is not None:
+            params["steps"] = int(steps)
         if version is not None:
             params["version"] = version
         if environment is not None:

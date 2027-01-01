@@ -873,7 +873,7 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
     // 5c. Underwater plants, passable climbables, powder snow & 1.17+ rails (never washed away by water!)
     if matches!(
         clean,
-        "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant" | "powder_snow" | "scaffolding" | "rail"
+        "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant" | "powder_snow" | "scaffolding" | "rail" | "ladder"
     ) {
         return MC_FLAG_TRANSPARENT;
     }
@@ -1617,6 +1617,10 @@ impl Block {
     }
 
     /// True if this block is a vanilla climbable block that disables 24-entity cramming!
+    pub fn is_ladder(&self) -> bool {
+        matches!(self, Block::Custom { id, .. } if id == "ladder")
+    }
+
     pub fn is_climbable(&self) -> bool {
         matches!(
             self,
@@ -1732,6 +1736,7 @@ impl Block {
     pub fn collision_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
         // Open trapdoors intentionally have `is_collidable() == false` so falling sand drops through
         // and undead mobs aren't shaded, yet their 3/16 (0.1875) hinge wall still aligns sliding items!
+        // A ladder has the same plate on the wall it hangs on (vanilla `LadderBlock` shape).
         let open_trapdoor_wall = |facing: Option<&str>| -> ([f64; 3], [f64; 3]) {
             match facing {
                 Some("south") => ([0.0, 0.0, 0.0], [1.0, 1.0, 0.1875]),
@@ -1746,6 +1751,9 @@ impl Block {
                 if id.ends_with("_trapdoor")
                     && props.get("open").map(String::as_str) == Some("true") =>
             {
+                return Some(open_trapdoor_wall(props.get("facing").map(String::as_str)));
+            }
+            Block::Custom { id, props, .. } if id == "ladder" => {
                 return Some(open_trapdoor_wall(props.get("facing").map(String::as_str)));
             }
             _ => {}
@@ -4255,6 +4263,8 @@ pub struct EntityMeta {
     pub wind_burst_radius: f32,
     pub armor: f32,
     pub armor_toughness: f32,
+    /// Total Protection enchantment points (EPF) across armor pieces (`4%` each, capped at `20` = 80%; full Protection IV = `16`).
+    pub protection_points: u8,
     pub fall_distance: f32,
     pub owner: Option<String>,
     /// Slime / MagmaCube size tier (`1` tiny, `2` medium, `4` large; `0` = default 2).

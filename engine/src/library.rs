@@ -746,15 +746,15 @@ pub fn build_nontileable_dust_not() -> Circuit {
     c
 }
 
-/// Classic Water-Shielded Obsidian Minecraft TNT Cannon!
-/// - Obsidian U-trough at `x=0..=6, z=0..=2` holding Water source at `(1,1,1)` flowing East to `(5,1,1)`!
-/// - 3 Propellant TNT blocks at `(2,1,1), (3,1,1), (4,1,1)` ignited immediately along the North wall (`z=0`, y=2)
-///   -> drop into water & slide right behind the payload! Water absorbs 100% of blast block damage!
-/// - 1 Payload TNT perched on the muzzle slab `(6,1,1)` at `(6,2,1)`, ignited via a 4-repeater fuse delay chain
-///   along the South wall (`z=2`, y=2) so propellant explodes first and launches the payload +X downrange!
+/// Water-shielded TNT cannon, checked shot for shot against a real Java 1.21.4 server (lands within half a block there):
+/// - Obsidian channel at `x=0..=6, z=0..=2`; the water source at `(1,1,1)` flows east and absorbs all block damage.
+/// - 3 charges at `(2..=4,1,1)`, lit at once by the dust on the south wall. They drift against the ladder and go off there.
+/// - The muzzle block is a LADDER on the north side of `(6,1,1)`: it holds back the water and carries the shot on its top
+///   edge, but it is so thin that almost the whole blast gets past it. (A slab there hides most of the shot from the blast.)
+/// - The shot is lit in a ring at `(6,6,1)` by five repeaters and a torch ladder and drops down. Lit TNT hops 0.02 in a
+///   random direction; the ring takes that away, so every shot stands on the same spot when the charges go off.
 pub fn build_tnt_cannon() -> Circuit {
     let mut c = Circuit::new("tnt_cannon");
-    // Obsidian floor & side walls (z=0 and z=2) + back wall (x=0)
     for x in 0..=6 {
         for z in 0..=2 {
             c.set(Pos::new(x, 0, z), Block::Obsidian);
@@ -763,36 +763,46 @@ pub fn build_tnt_cannon() -> Circuit {
         c.set(Pos::new(x, 1, 2), Block::Obsidian);
     }
     c.set(Pos::new(0, 1, 1), Block::Obsidian);
-    c.set(Pos::new(6, 1, 1), Block::TopSlab); // muzzle slab holds water in & elevates payload TNT!
+    let mut ladder = std::collections::BTreeMap::new();
+    ladder.insert("facing".to_string(), "south".to_string());
+    c.set(Pos::new(6, 1, 1), Block::custom("ladder", ladder));
 
-    // Water source at back of barrel -> flows East along (2..5, 1, 1)
     c.set(Pos::new(1, 1, 1), Block::Fluid { kind: FluidKind::Water, level: 0 });
-    // Propellant TNT charges sitting directly in the barrel
     c.set(Pos::new(2, 1, 1), Block::Tnt);
     c.set(Pos::new(3, 1, 1), Block::Tnt);
     c.set(Pos::new(4, 1, 1), Block::Tnt);
     c.set(Pos::new(5, 1, 1), Block::Fluid { kind: FluidKind::Water, level: 4 });
 
-    // Payload TNT perched on muzzle slab at (6,2,1)!
-    c.set(Pos::new(6, 2, 1), Block::Tnt);
-
-    // Fire trigger Button/Lever at (0,2,1) on top of back wall
+    // Lever on the back wall; dust on the south wall lights the charges at once
     c.set(Pos::new(0, 2, 1), Block::Lever { attached: Dir::Down, powered: false });
-    // North propellant ignition wire (instant!) along z=0, y=2
-    c.set(Pos::new(0, 2, 0), Block::dust());
-    c.set(Pos::new(1, 2, 0), Block::dust());
-    c.set(Pos::new(2, 2, 0), Block::dust());
-    c.set(Pos::new(3, 2, 0), Block::dust());
-    c.set(Pos::new(4, 2, 0), Block::dust());
+    for x in 0..=4 {
+        c.set(Pos::new(x, 2, 2), Block::dust());
+    }
 
-    // South payload delay chain along z=2, y=2 (5 repeaters -> strongly powers Obsidian at (6,2,2) -> ignites Payload TNT at (6,2,1)!)
-    c.set(Pos::new(0, 2, 2), Block::dust());
-    c.set(Pos::new(1, 2, 2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
-    c.set(Pos::new(2, 2, 2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
-    c.set(Pos::new(3, 2, 2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
-    c.set(Pos::new(4, 2, 2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
-    c.set(Pos::new(5, 2, 2), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
-    c.set(Pos::new(6, 2, 2), Block::Obsidian); // strongly powered by repeater -> ignites Payload TNT at (6,2,1)!
+    // The timer on the north wall: five repeaters, then two torches up to the ring
+    c.set(Pos::new(0, 2, 0), Block::dust());
+    for x in 1..=5 {
+        c.set(Pos::new(x, 2, 0), Block::Repeater { facing: Dir::East, delay: 4, powered: false, locked: false });
+    }
+    c.set(Pos::new(6, 2, 0), Block::Obsidian);
+    c.set(Pos::new(6, 3, 0), Block::Torch { attached: Dir::Down, lit: true });
+    c.set(Pos::new(6, 4, 0), Block::Obsidian);
+    c.set(Pos::new(6, 5, 0), Block::Torch { attached: Dir::Down, lit: false });
+    c.set(Pos::new(6, 6, 0), Block::Obsidian);
+    // The post behind the torch ladder; it also carries the ring
+    for y in 0..=5 {
+        c.set(Pos::new(7, y, 0), Block::Obsidian);
+    }
+
+    // The loading ring with the shot in the middle. The front stays open below it, so the drop and the launch can be seen
+    for x in 5..=7 {
+        for z in 0..=2 {
+            if (x, z) != (6, 1) && (x, z) != (6, 0) {
+                c.set(Pos::new(x, 6, z), Block::solid_mat(Material::SmoothStone));
+            }
+        }
+    }
+    c.set(Pos::new(6, 6, 1), Block::Tnt);
 
     c.add_input("FIRE", Pos::new(0, 2, 1), PortKind::Digital);
     c
@@ -1297,7 +1307,11 @@ pub fn build_minecart_unloader_station() -> Circuit {
     c.set(Pos::new(1, 1, 2), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
     c.set(Pos::new(1, 1, 3), Block::solid());
     c.set(Pos::new(1, 2, 3), Block::Torch { attached: Dir::Down, lit: true });
-    c.set(Pos::new(1, 2, 2), Block::dust());
+    // The torch powers the block above it (1,3,3) -> dust (1,3,2) -> the block under that dust (1,2,2), which powers the rail.
+    // Dust straight at (1,2,2) would float: it cannot sit on the comparator below it.
+    c.set(Pos::new(1, 3, 3), Block::solid());
+    c.set(Pos::new(1, 2, 2), Block::solid());
+    c.set(Pos::new(1, 3, 2), Block::dust());
 
     // Arrival Detector Rail at (3,2,1): Comparator at (3,2,2) reads incoming Chest Minecart analog fill ->
     // feeds into (2,2,2) Dust? No, feeds into (3,1,3)/(2,1,3) -> powers (1,1,3) Solid to turn OFF Torch BEFORE cart hits (1,2,1)!
@@ -1319,7 +1333,7 @@ pub fn build_minecart_unloader_station() -> Circuit {
     c.set(Pos::new(2, 1, 3), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
     // Put a dust step from (3,2,3) down to (3,1,3)? Wait: (3,1,3) is Solid under (3,2,3) Dust -> strongly/weakly powered!
     // A Repeater at (2,1,3) facing West reads weak power from (3,1,3) Solid! Wait: Dust on top of Solid weakly powers Solid -> Repeater reads Solid!
-    // AND Repeater at (2,1,3) facing West strongly powers Solid (1,1,3), which turns OFF Torch (1,2,3) -> unpowers Dust (1,2,2) -> unpowers Powered Rail (1,2,1)!
+    // AND Repeater at (2,1,3) facing West strongly powers Solid (1,1,3), which turns OFF Torch (1,2,3) -> unpowers Dust (1,3,2) -> unpowers Powered Rail (1,2,1)!
 
     // Track on Layer y=2, z=1:
     // Use Glass as West bumper above the Chest at (0,1,1) so the Chest lid stays unblocked in vanilla Minecraft!
@@ -1364,6 +1378,7 @@ pub fn build_iron_golem_farm_killchamber() -> Circuit {
     use std::collections::BTreeMap;
     let mut c = Circuit::new("iron_golem_farm_killchamber");
     let custom = |id: &str| Block::custom(id, BTreeMap::new());
+    let wall_sign = |facing: &str| Block::custom("oak_wall_sign", BTreeMap::from([("facing".to_string(), facing.to_string())]));
 
     fill_floor(&mut c, 0, 0, 7, 4);
 
@@ -1410,29 +1425,30 @@ pub fn build_iron_golem_farm_killchamber() -> Circuit {
         }
     }
 
-    // Layer y=3: Oak Signs at x=1..=2, z=1..=3 suspend Lava Blade cleanly above feet while non-collidable!
+    // Layer y=3: wall signs on the end wall (x=0) hold the Lava Blade up; mobs walk through them.
     for z in 1..=3 {
-        c.set(Pos::new(1, 3, z), custom("oak_sign"));
-        c.set(Pos::new(2, 3, z), custom("oak_sign"));
+        c.set(Pos::new(1, 3, z), wall_sign("east"));
     }
 
     // Layer y=4: 3-wide Lava Blade at x=1 + Oak Signs at x=2 hold lava laterally while letting the 2.7-tall Golem walk in!
     for z in 1..=3 {
         c.set(Pos::new(1, 4, z), Block::Fluid { kind: FluidKind::Lava, level: 0 });
-        c.set(Pos::new(2, 4, z), custom("oak_sign"));
+        // z=1 hangs on the glass at z=0, z=2 on the sign next to it, z=3 on the glass at z=4.
+        c.set(Pos::new(2, 4, z), wall_sign(if z == 3 { "north" } else { "south" }));
     }
 
-    // Interactive Golem Spawner Dispenser centered at (6,4,2) + SPAWN lever!
-    c.set(Pos::new(6, 4, 2), Block::Dispenser { facing: Dir::Down, payload: DispenserPayload::Items, items: 4, triggered: false });
+    // Interactive Golem Spawner Dispenser at (6,5,2) + SPAWN lever: a 2.7-tall Golem needs the three blocks y=2..=4 under it.
+    c.set(Pos::new(7, 5, 2), custom("stone_bricks"));
+    c.set(Pos::new(6, 5, 2), Block::Dispenser { facing: Dir::Down, payload: DispenserPayload::Items, items: 4, triggered: false });
     let mut spawner_inv = Inventory::new(9);
     spawner_inv.set_slot(0, Some(ItemStack::new("iron_golem_spawn_egg", 4)));
-    c.set_inventory(Pos::new(6, 4, 2), spawner_inv);
-    c.set(Pos::new(6, 5, 2), Block::Lever { attached: Dir::Down, powered: false });
+    c.set_inventory(Pos::new(6, 5, 2), spawner_inv);
+    c.set(Pos::new(6, 6, 2), Block::Lever { attached: Dir::Down, powered: false });
 
     // Initial Iron Golem centered in the 3-wide water flume (1.4-wide hitbox clears both glass walls!)
     c.entities.push(Entity::new_mob(1, [5.5, 2.02, 2.5], [0.0, 0.0, 0.0], MobKind::IronGolem));
 
-    c.add_input("SPAWN", Pos::new(6, 5, 2), PortKind::Digital);
+    c.add_input("SPAWN", Pos::new(6, 6, 2), PortKind::Digital);
     c.add_output("IRON_CHEST_SS", Pos::new(0, 1, 1), PortKind::Analog);
     c
 }

@@ -12,6 +12,7 @@ import {
   exportMcfunctionText,
   parseMcfunctionText,
   mergeCircuits,
+  toMinecraftBlockstate,
 } from './nbt.js';
 import fs from 'node:fs';
 
@@ -1528,6 +1529,26 @@ async function main() {
     assert.equal(lecTurn.pulsed_2gt, true);
     eng.call('timeline_close', { timeline_id: tl103j.timeline_id });
     console.log('[PASS] Suite 30: Wave 19 (103 Templates, Lingering/DragonBreath/Creeper/Evoker/Totem, Bee/Goat/Ravager/Village, Bedrock Cauldron/Bookshelf/Lectern/Pufferfish + 5 RPCs) verified in WASM!');
+  }
+
+  // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb
+  {
+    const stone = (x, y, z) => ({ type: 'stone', pos: [x, y, z] });
+    const dust = (x, y, z) => ({ type: 'dust', pos: [x, y, z] });
+    const shape = (b, all) => toMinecraftBlockstate(b, null, (x, y, z) => all.find((q) => q.pos.join() === `${x},${y},${z}`));
+    const lone = [stone(0, 0, 0), dust(0, 1, 0)];
+    assert.equal(shape(lone[1], lone), 'minecraft:redstone_wire[east=side,north=side,south=side,west=side,power=0]');
+    const line = [...lone, stone(1, 0, 0), dust(1, 1, 0)];
+    assert.equal(shape(line[1], line), 'minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]');
+    const climb = [...lone, stone(1, 1, 0), dust(1, 2, 0)];
+    assert.equal(shape(climb[1], climb), 'minecraft:redstone_wire[east=up,north=none,south=none,west=side,power=0]');
+    const slab = [...lone, { type: 'top_slab', pos: [1, 1, 0] }, dust(1, 2, 0)];
+    assert.equal(shape(slab[1], slab), 'minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]');
+    for (const { name } of eng.call('list_templates').templates ?? eng.call('list_templates')) {
+      const c = eng.call('get_template', { name });
+      for (const m of exportMcfunctionText(c.circuit ?? c).matchAll(/redstone_wire\[([^\]]*)\]/g)) assert.match(m[1], /^east=\w+,north=\w+,south=\w+,west=\w+,power=\d+$/, name);
+    }
+    console.log('[PASS] Exported redstone dust points the way it does in the real game');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

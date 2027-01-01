@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .client import RedstoneEngine
-from .export import DEPENDENT_TYPES, to_minecraft_blockstate
+from .export import DEPENDENT_TYPES, blocks_by_pos, to_minecraft_blockstate
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_DIR = ROOT / "minecraft_bridge"
@@ -732,11 +732,11 @@ PLAIN_SOLID_TYPES = {
 }
 
 
-def _block_to_live_setblock(blk: Dict[str, Any]) -> str:
+def _block_to_live_setblock(blk: Dict[str, Any], by_pos: Optional[Dict[Tuple[int, int, int], Dict[str, Any]]] = None) -> str:
     t = blk.get("type", "air")
     if t == "lectern" or (t == "container" and blk.get("kind") == "lectern"):
         return _lectern_setblock_spec(int(blk.get("signal", 0)))
-    return to_minecraft_blockstate(blk)
+    return to_minecraft_blockstate(blk, by_pos=by_pos)
 
 
 def deploy_circuit(
@@ -760,6 +760,7 @@ def deploy_circuit(
 
     ox, oy, oz = origin
     dx, dy, dz = ox - min_x, oy - min_y, oz - min_z
+    by_pos = blocks_by_pos(blocks)
 
     # Clear build volume cleanly (air) and flush 2 ticks so any pending BlockEvents
     # (e.g., an extended piston retract scheduled by clearing a prior circuit's lever)
@@ -805,7 +806,7 @@ def deploy_circuit(
     # Pass 1: Structural blocks + inert `obsidian` placeholders for deferred blocks supporting dependent blocks
     for b in sorted(pass1_blocks, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
         x, y, z = b["pos"]
-        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b)} replace")
+        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b, by_pos)} replace")
     for b in sorted(static_sources + observers, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
         p = tuple(b["pos"])
         if p in attached_to_pos or (p[0], p[1] + 1, p[2]) in dep_positions:
@@ -814,12 +815,12 @@ def deploy_circuit(
     # Pass 2: Passive dependent blocks (dust, repeaters, comparators, rails, plates)
     for b in sorted(pass2, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
         x, y, z = b["pos"]
-        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b)} replace")
+        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b, by_pos)} replace")
 
     # Pass 3: Active signal sources (torches, levers, buttons, redstone_blocks, lecterns) — placed ONCE!
     for b in sorted(pass3, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):
         x, y, z = b["pos"]
-        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b)} replace")
+        rcon.command(f"setblock {x + dx} {y + dy} {z + dz} {_block_to_live_setblock(b, by_pos)} replace")
 
     # Pass 4: Observers placed LAST using Mojang's `powered=true` silent-clear trick
     for b in sorted(observers, key=lambda item: (item["pos"][1], item["pos"][2], item["pos"][0])):

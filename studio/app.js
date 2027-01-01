@@ -33,6 +33,7 @@ import {
   splitMcfunction,
   buildWaterloggedSet,
   toMinecraftBlockstate,
+  blockLookup,
   mergeCircuits,
 } from './nbt.js';
 
@@ -8561,7 +8562,13 @@ async function runFormalCheck(kind) {
         const r = await state.engine.callAsync('verify_cross_version', { circuit, spec });
         const entries = r.entries || [];
         showVerdict(r.all_verified, `Versions: ${entries.filter((e) => e.verified).length}/${entries.length} PASS`,
-          ...entries.map((e) => `${e.verified ? 'PASS' : 'FAIL'}  ${e.version.padEnd(14)} ${e.reason}`));
+          ...entries.map((e) => {
+            // "java_beta_1_7" reads as "Java Beta 1.7", and a pass says only what was checked
+            const name = e.version.replace(/_(?=[a-z])/g, ' ').replace(/(\d)_(?=\d)/g, '$1.').replace(/_/g, ' ')
+              .replace(/\b[a-z]/g, (c) => c.toUpperCase());
+            const why = String(e.reason).replace(/^PASS \((.*)\)$/, '$1').replace(/^VERSION_UNSUPPORTED: /, '').replace(/ \(target=[^)]*\)$/, '');
+            return `${e.verified ? 'PASS' : 'FAIL'}  ${name.padEnd(13)} ${why}`;
+          }));
         // Outline the block types whose behaviour differs between versions if any version diverges
         const sensitive = r.all_verified ? [] : (circuit.blocks || [])
           .filter((b) => ['piston', 'sticky_piston', 'glass', 'honey', 'copper_bulb', 'comparator', 'observer', 'container'].includes(b.type))
@@ -8851,7 +8858,7 @@ function renderWorldLogicSummary(rep, optMeta = null) {
     rows.push(kvRow('Enchanting', `${enchTables.length} (peak Lv ${maxEnch})`));
   }
   if (optMeta) {
-    rows.push(kvRow('Spawn-proof', optMeta));
+    rows.unshift(kvRow('Result', optMeta));
   }
   box.replaceChildren(h('dl', { class: 'kv' }, ...rows));
 
@@ -9031,7 +9038,11 @@ function applyWorldEnvironmentChange() {
 async function runSpawnProofUI() {
   const liveCircuit = getCurrentLiveCircuit();
   if (!liveCircuit) return;
-  await withBusy('btnSpawnProof', 'Proofing...', async () => {
+  const objective = $('worldLogicObjective')?.value || 'spawn_proof';
+  const defaultSteps = objective === 'spawn_proof' || objective === 'mob_farm_patch' ? 200
+    : objective === 'crop_layout' ? 1500
+    : objective === 'mob_farm' ? 8000 : 15000;
+  await withBusy('btnSpawnProof', 'Optimizing...', async () => {
     try {
       const original = structuredClone(liveCircuit);
       const environment = getSelectedWorldEnvironment();
@@ -9040,24 +9051,47 @@ async function runSpawnProofUI() {
         circuit: liveCircuit,
         version: state.version,
         environment,
-        objective: 'spawn_proof',
-        steps: 200,
+        objective,
+        steps: defaultSteps,
         seed: 42,
       });
       const dt = performance.now() - t0;
-      const beforeDark = res.initial_spawn_proof?.spawnable_dark_cells ?? 0;
-      const afterDark = res.best_spawn_proof?.spawnable_dark_cells ?? 0;
-      const proofed = !!res.best_spawn_proof?.is_spawn_proof;
       state.originalCircuit = original;
       state.optimizedCircuit = res.best_circuit;
       state.beforeAfterSource = 'spawn_proof';
       showBeforeAfter(false);
       const rep = await refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true });
-      const optNote = `${beforeDark} → ${afterDark} dark (${res.blocks_changed} blk, ${dt.toFixed(0)} ms${proofed ? ', proof' : ''})`;
+      let optNote = '';
+      let toastMsg = '';
+      if (objective === 'crop_layout') {
+        const bRate = res.initial_crop_layout?.ripe_crops_per_hour ?? 0;
+        const aRate = res.best_crop_layout?.ripe_crops_per_hour ?? 0;
+        optNote = `Crops ${bRate.toFixed(1)} → ${aRate.toFixed(1)}/h (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Crop layout: ${bRate.toFixed(1)} → ${aRate.toFixed(1)} ripe/h (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`;
+      } else if (objective === 'min_lights') {
+        const bDark = res.initial_min_lights?.spawnable_dark_cells ?? res.initial_spawn_proof?.spawnable_dark_cells ?? 0;
+        const aDark = res.best_min_lights?.spawnable_dark_cells ?? res.best_spawn_proof?.spawnable_dark_cells ?? 0;
+        const lanterns = res.best_min_lights?.lanterns_placed ?? res.blocks_changed;
+        optNote = `${lanterns} lanterns, ${bDark} → ${aDark} dark (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Fewest lights: ${lanterns} lanterns (${bDark} → ${aDark} dark cells) — click Show before to compare`;
+      } else if (objective === 'mob_farm' || objective === 'mob_farm_patch') {
+        const bRate = res.initial_mob_farm?.creeper_spawns_per_hour ?? 0;
+        const aRate = res.best_mob_farm?.creeper_spawns_per_hour ?? 0;
+        const bBlk = res.initial_mob_farm?.block_count ?? 0;
+        const aBlk = res.best_mob_farm?.block_count ?? 0;
+        optNote = `Farm ${bRate.toFixed(0)} → ${aRate.toFixed(0)}/h, ${bBlk} → ${aBlk} blk (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Mob farm: ${bRate.toFixed(0)} → ${aRate.toFixed(0)}/h, ${bBlk} → ${aBlk} blocks — click Show before to compare`;
+      } else {
+        const beforeDark = res.initial_spawn_proof?.spawnable_dark_cells ?? 0;
+        const afterDark = res.best_spawn_proof?.spawnable_dark_cells ?? 0;
+        const proofed = !!res.best_spawn_proof?.is_spawn_proof;
+        optNote = `${beforeDark} → ${afterDark} dark (${res.blocks_changed} blk, ${dt.toFixed(0)} ms${proofed ? ', proof' : ''})`;
+        toastMsg = proofed
+          ? `Spawn-proofed: ${beforeDark} → 0 dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`
+          : `Spawn-proof pass: ${beforeDark} → ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`;
+      }
       if (rep) renderWorldLogicSummary(rep, optNote);
-      toast(proofed
-        ? `Spawn-proofed: ${beforeDark} → 0 dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`
-        : `Spawn-proof pass: ${beforeDark} → ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`, 3800);
+      toast(toastMsg, 3800);
     } catch (err) {
       $('worldLogicSummary').replaceChildren(hint(`Error: ${err.message}`));
     }
@@ -14192,16 +14226,21 @@ function exportAbDiffPatchMcfunction() {
   ];
   const solidUpserts = upserts.filter((u) => !isDep(u.block)).sort(sortCoords);
   const depUpserts = upserts.filter((u) => isDep(u.block)).sort(sortCoords);
+  // The build as it is after the patch, so redstone dust gets its sides
+  const gone = new Set(removed.map((r) => r.pos.join()));
+  const after = (state.abCompare.circuitB || getCurrentLiveCircuit())?.blocks || [];
+  const at = blockLookup([...after.filter((b) => !gone.has(b.pos.join())), ...upserts.map((u) => ({ ...u.block, pos: u.pos }))]);
+  const stateOf = (u) => toMinecraftBlockstate({ ...u.block, pos: u.pos }, null, at);
 
   if (solidUpserts.length) {
     lines.push('', `# Added & modified structural blocks (${solidUpserts.length})`);
-    lines.push(...emitCompressedBlocks(solidUpserts.map((u) => ({ pos: u.pos, state: toMinecraftBlockstate(u.block) }))));
+    lines.push(...emitCompressedBlocks(solidUpserts.map((u) => ({ pos: u.pos, state: stateOf(u) }))));
   }
   if (depUpserts.length) {
     lines.push('', `# Added & modified redstone & attached blocks (${depUpserts.length})`);
     for (let i = 0; i < depUpserts.length; i++) {
       const u = depUpserts[i];
-      lines.push(`setblock ${relPos(u.pos)} ${toMinecraftBlockstate(u.block)} replace`);
+      lines.push(`setblock ${relPos(u.pos)} ${stateOf(u)} replace`);
     }
   }
   const beMergeLines = [];

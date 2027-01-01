@@ -550,6 +550,22 @@ class TestRedstoneForge(unittest.TestCase):
         self.assertEqual(rep["failed"], 0, rep)
         self.assertGreaterEqual(rep["threads_used"], 1)
 
+    def test_16b_exported_dust_has_sides(self) -> None:
+        """Dust written without sides arrives as a dot that powers nothing (checked against a real 1.21.4 server)."""
+        from rsforge.export import blocks_by_pos, export_mcfunction, to_minecraft_blockstate
+
+        def shape(*blocks):
+            return to_minecraft_blockstate(blocks[0], by_pos=blocks_by_pos(blocks))
+
+        dust = lambda x, y, z: {"type": "dust", "pos": [x, y, z]}
+        stone = lambda x, y, z: {"type": "stone", "pos": [x, y, z]}
+        self.assertEqual(shape(dust(0, 1, 0), stone(0, 0, 0)), "minecraft:redstone_wire[east=side,north=side,south=side,west=side,power=0]")
+        self.assertEqual(shape(dust(0, 1, 0), dust(1, 1, 0)), "minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]")
+        self.assertEqual(shape(dust(0, 1, 0), stone(1, 1, 0), dust(1, 2, 0)), "minecraft:redstone_wire[east=up,north=none,south=none,west=side,power=0]")
+        self.assertEqual(shape(dust(0, 1, 0), {"type": "top_slab", "pos": [1, 1, 0]}, dust(1, 2, 0)), "minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]")
+        text = export_mcfunction({"name": "t", "blocks": [stone(0, 0, 0), dust(0, 1, 0)]})
+        self.assertIn("redstone_wire[east=side,north=side,south=side,west=side,power=0]", text)
+
     def test_17_litematic_schem_io_mcp_and_studio_server(self) -> None:
         import threading
         import urllib.request
@@ -10831,7 +10847,13 @@ result = {{
                 self.assertTrue(body2["result"]["structuredContent"]["ok"])
 
             self.assertTrue(sse_got_event.wait(timeout=3.0), "Did not receive SSE notifications/progress")
-            prog_notifs = [e for e in sse_events if e.get("method") == "notifications/progress"]
+            # The call can answer before the reader thread has seen every event
+            deadline = time.perf_counter() + 3.0
+            while True:
+                prog_notifs = [e for e in list(sse_events) if e.get("method") == "notifications/progress"]
+                if len(prog_notifs) >= 2 or time.perf_counter() > deadline:
+                    break
+                time.sleep(0.01)
             self.assertGreaterEqual(len(prog_notifs), 2)
             self.assertEqual(prog_notifs[0]["params"]["progressToken"], "tok-w19-sse")
         finally:

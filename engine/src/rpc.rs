@@ -1264,9 +1264,24 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
                 .and_then(Json::as_str)
                 .map(Objective::from_str)
                 .unwrap_or(Objective::SpawnProof);
-            let steps = params.get("steps").and_then(Json::as_u64).unwrap_or(200) as usize;
+            let default_steps = match objective {
+                Objective::CropLayout => 1500,
+                Objective::MinLights => 15000,
+                Objective::MobFarm => 8000,
+                _ => 200,
+            };
+            let steps = params
+                .get("steps")
+                .and_then(Json::as_u64)
+                .unwrap_or(default_steps) as usize;
             let seed = params.get("seed").and_then(Json::as_u64).unwrap_or(42);
-            let rep = optimize_world_logic(&c, ver, &env, objective, steps, seed);
+            let opts = WorldLogicOptimizeOptions {
+                allow_replace_blocks: params
+                    .get("allow_replace_blocks")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            };
+            let rep = optimize_world_logic_with_options(&c, ver, &env, objective, steps, seed, &opts);
             let mut o = Json::obj();
             o.insert("objective", Json::Str(rep.objective));
             o.insert("evaluations", Json::Num(rep.evaluations as f64));
@@ -1286,6 +1301,46 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             o.insert(
                 "best_mob_farm",
                 crate::world_logic::mob_farm_score_to_json(&rep.best_mob_farm),
+            );
+            if let Some(ref ic) = rep.initial_crop_layout {
+                o.insert(
+                    "initial_crop_layout",
+                    crate::world_logic::crop_layout_score_to_json(ic),
+                );
+            }
+            if let Some(ref bc) = rep.best_crop_layout {
+                o.insert(
+                    "best_crop_layout",
+                    crate::world_logic::crop_layout_score_to_json(bc),
+                );
+            }
+            if let Some(ref im) = rep.initial_min_lights {
+                o.insert(
+                    "initial_min_lights",
+                    crate::world_logic::min_lights_score_to_json(im),
+                );
+            }
+            if let Some(ref bm) = rep.best_min_lights {
+                o.insert(
+                    "best_min_lights",
+                    crate::world_logic::min_lights_score_to_json(bm),
+                );
+            }
+            o.insert(
+                "history",
+                Json::Arr(
+                    rep.history
+                        .into_iter()
+                        .map(|h| {
+                            let mut ho = Json::obj();
+                            ho.insert("evaluation", Json::Num(h.evaluation as f64));
+                            ho.insert("score", Json::Num(h.score));
+                            ho.insert("metric", Json::Num(h.metric));
+                            ho.insert("note", Json::Str(h.note));
+                            ho
+                        })
+                        .collect(),
+                ),
             );
             o.insert("best_circuit", circuit_to_json(&rep.best_circuit));
             Ok(o)
@@ -1672,9 +1727,44 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             let total_ticks = params.get("total_ticks").and_then(Json::as_u64).unwrap_or(140);
             let steps = params.get("steps").and_then(Json::as_u64).unwrap_or(40) as usize;
             let seed = params.get("seed").and_then(Json::as_u64).unwrap_or(42);
+            let opts = CannonOptimizeOptions {
+                max_charge_tnt: params
+                    .get("max_charge_tnt")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as usize),
+                min_charge_tnt: params
+                    .get("min_charge_tnt")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(1) as usize,
+                restarts: params
+                    .get("restarts")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(3) as usize,
+                exhaustive: params
+                    .get("exhaustive")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                max_shots_logged: params
+                    .get("max_shots_logged")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(64) as usize,
+                reach_tolerance: params
+                    .get("reach_tolerance")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(3.0)
+                    .max(0.01),
+            };
             #[cfg(not(target_arch = "wasm32"))]
             let t0 = std::time::Instant::now();
-            let rep = optimize_tnt_cannon(&c, fire_port, target, total_ticks, steps, seed);
+            let rep = optimize_tnt_cannon_with_options(
+                &c,
+                fire_port,
+                target,
+                total_ticks,
+                steps,
+                seed,
+                &opts,
+            );
             #[cfg(not(target_arch = "wasm32"))]
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             #[cfg(target_arch = "wasm32")]
@@ -1686,7 +1776,170 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             o.insert("best_impact_pos", vec3_to_json(rep.best_impact_pos));
             o.insert("self_damage", Json::Num(rep.self_damage as f64));
             o.insert("evaluations", Json::Num(rep.evaluations as f64));
+            o.insert("out_of_reach", Json::Bool(rep.out_of_reach));
+            o.insert(
+                "out_of_reach_reason",
+                match rep.out_of_reach_reason {
+                    Some(r) => Json::Str(r),
+                    None => Json::Null,
+                },
+            );
+            o.insert("furthest_impact_pos", vec3_to_json(rep.furthest_impact_pos));
+            o.insert("furthest_range", Json::Num(rep.furthest_range));
+            o.insert("exhaustive_used", Json::Bool(rep.exhaustive_used));
+            o.insert(
+                "changes",
+                Json::Arr(
+                    rep.changes
+                        .into_iter()
+                        .map(|ch| {
+                            let mut co = Json::obj();
+                            co.insert("pos", pos_to_json(ch.pos));
+                            co.insert("before", Json::Str(ch.before));
+                            co.insert("after", Json::Str(ch.after));
+                            co
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "shots",
+                Json::Arr(
+                    rep.shots
+                        .into_iter()
+                        .map(|sh| {
+                            let mut so = Json::obj();
+                            so.insert("evaluation", Json::Num(sh.evaluation as f64));
+                            so.insert("impact_pos", vec3_to_json(sh.impact_pos));
+                            so.insert("miss", Json::Num(sh.miss));
+                            so.insert("self_damage", Json::Num(sh.self_damage as f64));
+                            so.insert("accepted", Json::Bool(sh.accepted));
+                            so
+                        })
+                        .collect(),
+                ),
+            );
             o.insert("best_circuit", circuit_to_json(&rep.best_circuit));
+            Ok(o)
+        }
+        "optimize_mace_loadout" => {
+            let target_health = params
+                .get("target_health")
+                .and_then(Json::as_f64)
+                .unwrap_or(20.0)
+                .max(0.1);
+            let armor = params
+                .get("armor")
+                .or_else(|| params.get("armour"))
+                .and_then(Json::as_f64)
+                .unwrap_or(20.0)
+                .clamp(0.0, 30.0);
+            let toughness = params
+                .get("toughness")
+                .or_else(|| params.get("armor_toughness"))
+                .and_then(Json::as_f64)
+                .unwrap_or(12.0)
+                .clamp(0.0, 20.0);
+            let protection = params
+                .get("protection")
+                .or_else(|| params.get("protection_points"))
+                .and_then(Json::as_u64)
+                .unwrap_or(16)
+                .min(20) as u8;
+            let max_height = params
+                .get("max_height")
+                .and_then(Json::as_u64)
+                .unwrap_or(64)
+                .clamp(2, 512) as u32;
+            let critical = params
+                .get("critical")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
+            let rep = crate::physics::optimize_mace_loadout(
+                target_health,
+                armor,
+                toughness,
+                protection,
+                max_height,
+                critical,
+            );
+            let mut o = Json::obj();
+            o.insert("target_health", Json::Num(rep.target_health));
+            o.insert("armor", Json::Num(rep.armor));
+            o.insert("toughness", Json::Num(rep.toughness));
+            o.insert("protection_points", Json::Num(rep.protection_points as f64));
+            o.insert("critical", Json::Bool(rep.critical));
+            o.insert("max_height", Json::Num(rep.max_height as f64));
+            o.insert("best_choice", Json::Str(rep.best_choice));
+            o.insert(
+                "best_min_one_shot_height",
+                match rep.best_min_one_shot_height {
+                    Some(h) => Json::Num(h as f64),
+                    None => Json::Null,
+                },
+            );
+            o.insert(
+                "loadouts",
+                Json::Arr(
+                    rep.loadouts
+                        .into_iter()
+                        .map(|l| {
+                            let mut lo = Json::obj();
+                            lo.insert("name", Json::Str(l.name));
+                            lo.insert("density_level", Json::Num(l.density_level as f64));
+                            lo.insert("breach_level", Json::Num(l.breach_level as f64));
+                            lo.insert(
+                                "min_one_shot_height",
+                                match l.min_one_shot_height {
+                                    Some(h) => Json::Num(h as f64),
+                                    None => Json::Null,
+                                },
+                            );
+                            lo.insert(
+                                "min_one_shot_fall_distance",
+                                match l.min_one_shot_fall_distance {
+                                    Some(fd) => Json::Num(fd),
+                                    None => Json::Null,
+                                },
+                            );
+                            lo.insert(
+                                "damage_at_min_height",
+                                match l.damage_at_min_height {
+                                    Some(d) => Json::Num(d),
+                                    None => Json::Null,
+                                },
+                            );
+                            lo.insert("damage_at_max_height", Json::Num(l.damage_at_max_height));
+                            lo
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "damage_curve",
+                Json::Arr(
+                    rep.damage_curve
+                        .into_iter()
+                        .map(|pt| {
+                            let mut po = Json::obj();
+                            po.insert("height", Json::Num(pt.height as f64));
+                            po.insert("airborne_fall_distance", Json::Num(pt.airborne_fall_distance));
+                            po.insert("none", Json::Num(pt.none));
+                            po.insert("breach_1", Json::Num(pt.breach_1));
+                            po.insert("breach_2", Json::Num(pt.breach_2));
+                            po.insert("breach_3", Json::Num(pt.breach_3));
+                            po.insert("breach_4", Json::Num(pt.breach_4));
+                            po.insert("density_1", Json::Num(pt.density_1));
+                            po.insert("density_2", Json::Num(pt.density_2));
+                            po.insert("density_3", Json::Num(pt.density_3));
+                            po.insert("density_4", Json::Num(pt.density_4));
+                            po.insert("density_5", Json::Num(pt.density_5));
+                            po.insert("best_damage", Json::Num(pt.best_damage));
+                            po
+                        })
+                        .collect(),
+                ),
+            );
             Ok(o)
         }
         "verify_symbolic_sat" => {
@@ -1885,6 +2138,9 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             }
             if let Some(st) = params.get("settle_ticks").and_then(Json::as_u64) {
                 cfg.settle_ticks = st;
+            } else {
+                // a long machine needs longer than the default to finish; a run stops as soon as nothing moves
+                cfg.settle_ticks = cfg.settle_ticks.max(default_settle_ticks(&c));
             }
             if let Some(drc) = params.get("enforce_drc").and_then(Json::as_bool) {
                 cfg.enforce_drc = drc;

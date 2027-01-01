@@ -4339,7 +4339,7 @@ def diff_mcfunction_patch(
         if blk is None:
             return None
         eff_b = _sync_blockstate_for_export(blk, invs.get(pos))
-        state = to_minecraft_blockstate(eff_b, waterlogged=(pos in wl))
+        state = to_minecraft_blockstate(eff_b, waterlogged=(pos in wl), by_pos=bmap)
         snbt = snbts.get(pos, "") if include_nbt else ""
         return state, snbt
 
