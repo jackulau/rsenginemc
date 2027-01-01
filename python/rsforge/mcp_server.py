@@ -2277,15 +2277,15 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.feed_mob",
         "namespace": "timeline",
-        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison, horse / donkey / mule / camel foods, tadpole + `slime_ball` growth).",
+        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison, every animal's breeding food, taming foods such as `bone` for wolves, tadpole + `slime_ball` growth).",
         "signature": "rs.timeline.feed_mob(timeline_id: int, entity_id: int, item: str) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Target mob entity ID.",
             "item": "Item ID (e.g. `'amethyst_shard'`, `'wheat_seeds'`, `'cookie'`).",
         },
-        "returns": "Dict with ok, action (`in_love` when a tamed horse, donkey or camel is ready to breed), duplicated_entity_id?, parrot_tamed?, fatal_poison_ticks?, alive, state.",
-        "tags": ["allay", "parrot", "horse", "breed", "feed", "duplication", "tame", "cookie", "timeline"],
+        "returns": "Dict with ok, action (`in_love` when an animal is ready to breed, `tamed`, `fed` or `noop`), duplicated_entity_id?, parrot_tamed?, fatal_poison_ticks?, alive, state.",
+        "tags": ["allay", "parrot", "horse", "llama", "cow", "wolf", "breed", "feed", "duplication", "tame", "cookie", "timeline"],
         "example": "rs.timeline.feed_mob(tid, allay_id, 'amethyst_shard')",
     },
     {
@@ -2366,20 +2366,52 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.mount_action",
         "namespace": "timeline",
-        "summary": "Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule or camel on an open timeline.",
+        "summary": "Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule, camel or llama on an open timeline.",
         "signature": "rs.timeline.mount_action(timeline_id: int, entity_id: int, action: str, power=None, armor=None, yaw_deg=None, passenger_id=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
-            "entity_id": "Entity ID of the horse, donkey, mule or camel.",
-            "action": "'tame', 'saddle', 'equip_chest', 'equip_armor', 'jump', 'dash', 'toggle_sit', 'mount' or 'dismount'.",
+            "entity_id": "Entity ID of the horse, donkey, mule, camel or llama.",
+            "action": "'tame', 'try_tame' (one ride, odds grow with `temper` from feeding), 'saddle', 'equip_chest', 'equip_armor', 'equip_carpet', 'jump', 'dash', 'toggle_sit', 'mount' or 'dismount'.",
             "power": "Jump / dash charge `0..1` (default 1).",
-            "armor": "Horse armor for 'equip_armor' (e.g. `'diamond_horse_armor'`).",
+            "armor": "Horse armor for 'equip_armor' (e.g. `'diamond_horse_armor'`) or a llama's carpet for 'equip_carpet' (`'red_carpet'`).",
             "yaw_deg": "Dash / jump heading in Minecraft yaw (default 0 = south/+Z, -90 = east/+X).",
             "passenger_id": "Entity ID of the rider for 'mount' / 'dismount'.",
         },
-        "returns": "Dict with ok, mob_type, jumped_vy, dash_cooldown, tamed, saddled, has_chest, chest_slots, camel_sitting, horse_armor, passenger, passenger2, state.",
-        "tags": ["horse", "donkey", "camel", "mount", "ride", "tame", "saddle", "jump", "dash", "timeline"],
+        "returns": "Dict with ok, mob_type, jumped_vy, dash_cooldown, tamed, saddled, has_chest, chest_slots, camel_sitting, horse_armor, temper, llama_strength?, llama_carpet?, passenger, passenger2, state.",
+        "tags": ["horse", "donkey", "camel", "llama", "mount", "ride", "tame", "saddle", "jump", "dash", "timeline"],
         "example": "rs.timeline.mount_action(tid, camel_id, 'dash', power=1.0, yaw_deg=-90)",
+    },
+    {
+        "name": "timeline.leash_mob",
+        "namespace": "timeline",
+        "summary": "Put a mob on a lead held by another entity or tied to a fence, or let it go. It pulls from 6 blocks and snaps beyond 10; llamas near a led llama form a caravan.",
+        "signature": "rs.timeline.leash_mob(timeline_id: int, entity_id: int, holder_id=None, fence_pos=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Mob to lead.",
+            "holder_id": "Entity that holds the lead.",
+            "fence_pos": "Fence `[x, y, z]` to tie it to. Leave both out to take the lead off.",
+        },
+        "returns": "Dict with ok, reason?, entity_id, leash_holder, leash_knot, state.",
+        "tags": ["lead", "leash", "llama", "caravan", "fence", "timeline"],
+        "example": "rs.timeline.leash_mob(tid, llama_id, holder_id=trader_id)",
+    },
+    {
+        "name": "world.enchanting_offers",
+        "namespace": "world",
+        "summary": "The three offers an enchanting table makes for an item: level, lapis, levels spent, the clue on screen and every enchantment you would get, from the player's XpSeed.",
+        "signature": "rs.world.enchanting_offers(item: str, xp_seed=0, bookshelves=None, version=None, circuit=None, pos=None) -> dict",
+        "params": {
+            "item": "Item id such as `'diamond_pickaxe'` or `'book'`.",
+            "xp_seed": "The player's XpSeed (32-bit).",
+            "bookshelves": "Shelves that count, 0..15 (default 15).",
+            "version": "Minecraft version; decides which enchantments exist and the costs.",
+            "circuit": "Circuit whose shelves are counted around the table at `pos`, instead of `bookshelves`.",
+            "pos": "Enchanting table `[x, y, z]` in `circuit`.",
+        },
+        "returns": "Dict with ok, offers ([{slot, level, lapis, levels_spent, clue, enchants}]), bookshelves, version, matches_game.",
+        "tags": ["enchanting", "enchantment", "bookshelf", "xp", "seed", "lapis"],
+        "example": "rs.world.enchanting_offers('diamond_pickaxe', xp_seed=1234, bookshelves=15)['offers'][2]",
     },
     {
         "name": "timeline.trader_offers",
@@ -3247,6 +3279,7 @@ FORMATS_MECHANICS_DOC: Dict[str, Any] = {
         "allay_dancing / DuplicationCooldown", "parrot / axolotl / rabbit variants & timers", "shield_raised_ticks / shield_disabled_ticks",
         "arrow_piercing / PierceLevel", "trident impaling / loyalty / channeling / owner position",
         "Horse Variant / Tame / SaddleItem / body_armor_item / attributes", "Donkey ChestedHorse / Items (15 slots)", "Camel LastPoseTick (sitting)",
+        "Llama Strength / Variant / Temper / ChestedHorse / carpet", "Bat BatFlags", "Turtle HasEgg / HomePos", "Lead tied to a fence",
         "Tadpole Age", "Wandering Trader DespawnDelay / invisibility", "Vindicator Johnny", "Fishing bobber lure / luck / timers",
         "passenger / passenger2 riders (as nested Passengers)",
     ],
@@ -3342,7 +3375,7 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
         {"mob": "bogged", "hp": 16, "height": 1.99, "notes": "1.21 Swamp/Trial Chamber skeleton variant; drops bone + poison arrows; shearable mushrooms."},
         {"mob": "creaking", "hp": 1, "height": 2.7, "notes": "1.21.4 Pale Garden mob linked to a Creaking Heart block; freezes when watched."},
     ],
-    "total_mob_count": 71,
+    "total_mob_count": 74,
     "wave14_mobs": [
         {"mob": "wither", "hp": 300, "height": 3.5, "notes": "Boss mob firing normal & blue charged `wither_skull` projectiles (used in bedrock wither cages & cobble/wood blast chambers); drops nether_star."},
         {"mob": "ravager", "hp": 100, "height": 2.2, "notes": "Raid beast with knockback roar & leaf-breaking charge; drops saddle."},
@@ -3389,6 +3422,12 @@ ENTITIES_MECHANICS_DOC: Dict[str, Any] = {
     "wave22_mobs": [
         {"mob": "mule", "hp": "15..30", "height": 1.6, "notes": "Foal of a horse and a donkey; tameable mount with an optional 15-slot chest. Cannot breed."},
     ],
+    "wave23_mobs": [
+        {"mob": "llama", "hp": "15..30", "height": 1.87, "notes": "Carries 3 chest slots per point of strength (1..5) and a carpet, spits at attackers and wolves, and follows led llamas in caravans of up to 10. Cannot be steered."},
+        {"mob": "trader_llama", "hp": "15..30", "height": 1.87, "notes": "Llama that leaves when its Wandering Trader does, unless it is tamed or someone else leads it; spits at zombies and illagers too."},
+        {"mob": "bat", "hp": 6, "height": 0.9, "notes": "Hangs from blocks until someone is within 4 blocks. Never triggers pressure plates or tripwires."},
+    ],
+    "breeding": "`timeline.feed_mob` with an animal's own food: 600 GT of love, a baby about 60 GT after two meet, 6000 GT rest and 24000 GT to grow up. Turtles and frogs lay eggs that hatch; sniffers drop one.",
     "pale_garden_and_trial_blocks": {
         "trial_spawner": {
             "era": "java_1_21+ & bedrock_1_21",
@@ -3939,7 +3978,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_timeline_mount_action",
-        "description": "Tame, saddle, equip, mount, jump, dash or sit a horse, donkey, mule or camel on an open timeline_id or workspace circuit_id.",
+        "description": "Tame, saddle, equip, mount, jump, dash or sit a horse, donkey, mule, camel or llama on an open timeline_id or workspace circuit_id.",
         "inputSchema": {
             "type": "object",
             "required": ["entity_id", "action"],
@@ -3948,15 +3987,45 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "entity_id": {"type": "integer"},
                 "action": {
                     "type": "string",
-                    "enum": ["tame", "saddle", "equip_chest", "equip_armor", "jump", "dash", "toggle_sit", "mount", "dismount"],
+                    "enum": ["tame", "try_tame", "saddle", "equip_chest", "equip_armor", "equip_carpet", "jump", "dash", "toggle_sit", "mount", "dismount"],
                 },
                 "power": {"type": "number", "minimum": 0, "maximum": 1, "default": 1},
                 "armor": {
                     "type": "string",
-                    "enum": ["leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor"],
+                    "description": "leather_, iron_, golden_ or diamond_horse_armor for equip_armor; a wool carpet such as red_carpet for equip_carpet.",
                 },
                 "yaw_deg": {"type": "number", "default": 0, "description": "Minecraft yaw: 0 = south (+Z), -90 = east (+X)."},
                 "passenger_id": {"type": "integer", "description": "Rider for mount / dismount."},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_leash_mob",
+        "description": "Lead a mob with entity holder_id or tie it to the fence at fence_pos (neither: let it go) on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "entity_id": {"type": "integer"},
+                "holder_id": {"type": "integer"},
+                "fence_pos": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+            },
+        },
+    },
+    {
+        "name": "rs_enchanting_offers",
+        "description": "The three offers of an enchanting table for an item and the player's XpSeed, with `bookshelves` shelves or those around the table at `pos` in workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["item"],
+            "properties": {
+                "item": {"type": "string"},
+                "xp_seed": {"type": "integer", "default": 0},
+                "bookshelves": {"type": "integer", "minimum": 0, "default": 15},
+                "version": {"type": "string"},
+                "circuit_id": {"type": "string"},
+                "pos": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
             },
         },
     },
@@ -4190,7 +4259,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "rs_spawn_entity",
-        "description": "Add a Minecraft entity (any of 71 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
+        "description": "Add a Minecraft entity (any of 74 supported mobs, minecart variants, ender_pearl, wind_charge, armor_stand, boat/chest_boat, item_frame, trident, item, primed_tnt) to a workspace circuit. See rsenginemc://mechanics/entities for the full list.",
         "inputSchema": {
             "type": "object",
             "required": ["circuit_id", "entity"],
@@ -4230,6 +4299,7 @@ _LEGACY_TOOL_ANNOTATIONS: Dict[str, Dict[str, bool]] = {
     "rs_optimize_tnt_cannon": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_step_subtick": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_mount_action": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    "rs_timeline_leash_mob": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "rs_timeline_trader_offers": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "rs_timeline_trader_trade": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_cast_fishing_rod": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -4245,6 +4315,7 @@ _TIMELINE_RPC_TOOLS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
         "timeline_mount_action",
         ("entity_id", "action", "power", "armor", "yaw_deg", "passenger_id"),
     ),
+    "rs_timeline_leash_mob": ("timeline_leash_mob", ("entity_id", "holder_id", "fence_pos")),
     "rs_timeline_trader_offers": ("timeline_trader_offers", ("entity_id",)),
     "rs_timeline_trader_trade": ("timeline_trader_trade", ("entity_id", "offer", "times")),
     "rs_timeline_cast_fishing_rod": ("timeline_cast_fishing_rod", ("pos", "vel", "lure", "luck_of_the_sea")),
@@ -8589,6 +8660,24 @@ class _RsWorldNs:
     def __init__(self, srv: "RedstoneMcpServer") -> None:
         self._srv = srv
 
+    def enchanting_offers(
+        self,
+        item: str,
+        xp_seed: int = 0,
+        bookshelves: Optional[int] = None,
+        version: Optional[str] = None,
+        circuit: Any = None,
+        pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.enchanting_offers(
+            item,
+            xp_seed=xp_seed,
+            bookshelves=bookshelves,
+            version=_validate_version_id(version) if version is not None else None,
+            circuit=self._srv._resolve_circuit(circuit) if circuit is not None else None,
+            pos=pos,
+        )
+
     def analyze(
         self,
         circuit: Any,
@@ -9561,6 +9650,15 @@ class _RsTimelineNs:
             yaw_deg=yaw_deg,
             passenger_id=passenger_id,
         )
+
+    def leash_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        holder_id: Optional[int] = None,
+        fence_pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_leash_mob(int(timeline_id), entity_id, holder_id=holder_id, fence_pos=fence_pos)
 
     def trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_trader_offers(int(timeline_id), int(entity_id))
@@ -11338,6 +11436,16 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 version=args.get("version"),
                 environment=args.get("environment"),
+            )
+
+        if name == "rs_enchanting_offers":
+            return self.engine.enchanting_offers(
+                str(args["item"]),
+                xp_seed=int(args.get("xp_seed") or 0),
+                bookshelves=args.get("bookshelves"),
+                version=args.get("version"),
+                circuit=self._get(args["circuit_id"]) if args.get("circuit_id") is not None else None,
+                pos=args.get("pos"),
             )
 
         if name == "rs_optimize_world_logic":

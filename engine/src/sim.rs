@@ -11,10 +11,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+#[path = "animals.rs"]
+mod animals;
 #[path = "breeding.rs"]
 mod breeding;
 #[path = "interactions.rs"]
 mod interactions;
+#[path = "llamas.rs"]
+mod llamas;
+pub use animals::mixed_dye;
+pub use llamas::llama_strength;
 pub use interactions::{is_open_water, ridden_jump_scale, AnvilUse, BellState, GrindstoneUse, MountResult, NotePlay, ReelResult, BELL_REVEAL_GT};
 
 use crate::fast_hash::{
@@ -67,6 +73,8 @@ pub enum TickKind {
     FrostedIceMelt = 24,
     CoralDry = 25,
     GravityFall = 26,
+    /// Frogspawn hatching, sniffer egg cracking.
+    EggHatch = 27,
 }
 
 /// Wave 20: Living coral blocks/fans/plants that die after `60..=99` GT out of water.
@@ -672,18 +680,15 @@ fn compute_entity_presence_mask(entities: &[Entity]) -> u8 {
         }
         match e.kind {
             EntityKind::Item { .. } => m |= EPM_ITEM,
-            EntityKind::Mob { mob_type, .. } => {
+            EntityKind::Mob { mob_type, baby, .. } => {
                 m |= EPM_MOB;
-                if matches!(
-                    mob_type,
-                    MobKind::Horse
-                        | MobKind::Donkey
-                        | MobKind::Mule
-                        | MobKind::Camel
-                        | MobKind::Tadpole
-                        | MobKind::WanderingTrader
-                        | MobKind::Vindicator
-                ) {
+                if mob_type.is_mount()
+                    || matches!(
+                        mob_type,
+                        MobKind::Tadpole | MobKind::WanderingTrader | MobKind::Vindicator | MobKind::Bat
+                    )
+                    || (baby && mob_type.grows_up() && mob_type != MobKind::Turtle)
+                {
                     m |= EPM_LIVE_EXTRA;
                 }
             }
@@ -3009,6 +3014,7 @@ impl Simulator {
         let mut init_frosted_ice: Vec<Pos> = Vec::new();
         let mut init_jukeboxes: Vec<(Pos, u32)> = Vec::new();
         let mut init_corals: Vec<Pos> = Vec::new();
+        let mut init_eggs: Vec<Pos> = Vec::new();
 
         for (&p, blk) in &self.blocks {
             let fc = FastCell::from_block(blk, self.rules);
@@ -3329,6 +3335,9 @@ impl Simulator {
                             if is_living_coral_id(id) {
                                 init_corals.push(p);
                             }
+                            if id == "frogspawn" || id == "sniffer_egg" {
+                                init_eggs.push(p);
+                            }
                             if id.ends_with("_sapling")
                                 || blk.is_decaying_leaf()
                                 || (!id.starts_with("waxed_")
@@ -3398,6 +3407,11 @@ impl Simulator {
         for fp in init_frosted_ice {
             let dly = 20 + (splitmix64(&mut self.world_rng_state) % 21);
             init_specials.push((fp, TickKind::FrostedIceMelt, dly));
+        }
+        for ep in init_eggs {
+            if let Some(dly) = self.hatch_delay(ep) {
+                init_specials.push((ep, TickKind::EggHatch, dly));
+            }
         }
         for cp in init_corals {
             if !self.is_coral_hydrated(cp) {
@@ -5607,6 +5621,7 @@ impl Simulator {
             }
         }
         self.schedule_coral_dry_around(pos);
+        self.schedule_hatch(pos);
         self.dust_graph_dirty = true;
         trace_sim!(self, 0, pos, "edit", detail, vec![]);
         let mut changed = vec![pos];
@@ -6451,7 +6466,7 @@ impl Simulator {
                 && self.sculk_cursors.is_empty()
                 && self.active_effects.is_empty()
                 && self.dragon_respawn_timer == 0
-                && (self.entity_meta_flags & (EM_HAS_STATUS | EM_HAS_PORTAL_CD)) == 0
+                && (self.entity_meta_flags & (EM_HAS_STATUS | EM_HAS_PORTAL_CD | EM_HAS_LIVING)) == 0
                 && !self.entities.is_empty()
                 && self.entities.len() < 24
                 && (!self.has_random_tickables
@@ -6498,7 +6513,7 @@ impl Simulator {
                             || on_fire != 0
                             || hurt_cooldown != 0
                             || e.pos[1] < self.rules.min_world_y as f64
-                            || (baby && mob_type == MobKind::Turtle)
+                            || (baby && mob_type.grows_up())
                             || (self.rules.has_shelf_and_copper_golem && mob_type == MobKind::CopperGolem)
                             || !matches!(
                                 mob_type,
@@ -6943,7 +6958,7 @@ impl Simulator {
             // Wave 19 Perf P0.1: Inline stuck-Arrow + void-flight Arrow + resting-Item fast-step!
             // Eliminates ~7,000 `tick_entities_full_cached` calls in `carpet_mbe_flying` and ~4,000 in `qc_tree_farm_utf`!
             let handled_inline_arrows = if self.fast_grid_valid
-                && (self.entity_meta_flags & (EM_HAS_STATUS | EM_HAS_PASSENGER | EM_HAS_PORTAL_CD)) == 0
+                && (self.entity_meta_flags & (EM_HAS_STATUS | EM_HAS_PASSENGER | EM_HAS_PORTAL_CD | EM_HAS_LIVING)) == 0
                 && !self.has_big_dripleaves
                 && !self.has_redstone_ore
             {
@@ -7336,7 +7351,7 @@ impl Simulator {
             self.refresh_loaded_chunks();
         }
 
-        if (self.entity_presence_mask & EPM_LIVE_EXTRA) != 0 {
+        if (self.entity_presence_mask & EPM_LIVE_EXTRA) != 0 || (self.entity_meta_flags & EM_HAS_LIVING) != 0 {
             self.tick_living_extras(&mut changed, &mut vibs);
         }
         if !self.bell_states.is_empty() {
@@ -10883,6 +10898,7 @@ impl Simulator {
                     self.schedule_tick(pos, TickKind::FrostedIceMelt, dly, 0);
                 }
             }
+            TickKind::EggHatch => self.hatch(pos),
             TickKind::CoralDry => {
                 // Wave 20 Gap #10a: Living coral blocks/fans out of water convert to `dead_*` after 60..=99 GT!
                 let dead_block_opt = match self.blocks.get(&pos) {
@@ -12970,11 +12986,15 @@ impl Simulator {
                                 if self.has_hoppers {
                                     self.wake_hoppers_if_near(mpos);
                                 }
-                                if matches!(self.blocks.get(&mpos), Some(Block::Custom { id, .. }) if is_living_coral_id(id))
-                                    && !self.is_coral_hydrated(mpos)
-                                {
+                                let (coral, egg) = match self.blocks.get(&mpos) {
+                                    Some(Block::Custom { id, .. }) => (is_living_coral_id(id), id == "frogspawn" || id == "sniffer_egg"),
+                                    _ => (false, false),
+                                };
+                                if coral && !self.is_coral_hydrated(mpos) {
                                     let dly = 60 + (splitmix64(&mut self.world_rng_state) % 40);
                                     self.schedule_tick(mpos, TickKind::CoralDry, dly, 0);
+                                } else if egg {
+                                    self.schedule_hatch(mpos);
                                 }
                                 if let Some(c) = sync_cell {
                                     arrived_cell = c;
@@ -17931,13 +17951,17 @@ impl Simulator {
                 Ok(("tamed", None, true, fp_ticks, true))
             }
             (MobKind::Rabbit, "carrot" | "golden_carrot" | "dandelion") => {
+                let action = self.feed_animal(idx, mob_type, &clean).unwrap_or("noop");
+                if action == "noop" {
+                    return Ok((action, None, false, 0, true));
+                }
                 let meta = self.entity_meta.entry(entity_id).or_default();
                 meta.rabbit_more_carrot_ticks = 0;
                 self.entity_meta_flags |= EM_HAS_STATUS;
                 self.emit_vibration(bp, VIB_SHEAR);
-                Ok(("fed", None, false, 0, true))
+                Ok((action, None, false, 0, true))
             }
-            (MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel | MobKind::Tadpole, food) => {
+            (mount, food) if mount.is_mount() || mount == MobKind::Tadpole => {
                 let action = self.feed_mount_or_tadpole(idx, mob_type, food).unwrap_or("noop");
                 if action != "noop" {
                     self.emit_vibration(bp, VIB_SHEAR);
@@ -17945,7 +17969,14 @@ impl Simulator {
                 let tamed = self.entity_meta.get(&entity_id).is_some_and(|m| m.tamed);
                 Ok((action, None, tamed, 0, true))
             }
-            _ => Ok(("noop", None, false, 0, true)),
+            (animal, food) => {
+                let action = self.feed_animal(idx, animal, food).unwrap_or("noop");
+                if action != "noop" {
+                    self.emit_vibration(bp, VIB_SHEAR);
+                }
+                let tamed = self.entity_meta.get(&entity_id).is_some_and(|m| m.tamed);
+                Ok((action, None, tamed, 0, true))
+            }
         }
     }
 

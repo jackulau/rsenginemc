@@ -360,7 +360,7 @@ class LiveGoldenTests(unittest.TestCase):
                 with self.subTest(stat=mine, source=source):
                     self.assertTrue(all(low <= v <= high for v in values))
                     # A mean of three rolls spreads spread / 6 around the parents' average; 60 foals stay within 4 standard errors.
-                    # Unexplained: the 60 recorded foals jump 0.644 on average, 4.5 errors low. The game's code treats jump
+                    # The 60 recorded foals jump 0.644 on average, 4.5 errors low. 120 more (`test_foal_jump`) do not repeat that, and the code treats jump
                     # strength like the other two and the other 26 recorded foals average 0.712, so the engine keeps 0.7.
                     if (mine, source) != ("horse_jump_strength", "game"):
                         self.assertAlmostEqual(sum(values) / 60, mean, delta=4 * spread / 6 / 60**0.5)
@@ -392,6 +392,207 @@ class LiveGoldenTests(unittest.TestCase):
             sales = [tl.trader_trade(1, 0) for _ in range(limit + 1)]
         self.assertEqual([s["ok"] for s in sales], [True] * limit + [False])
         self.assertTrue(all(3 <= s["xp_dropped"] <= 6 for s in sales[:-1]))
+
+    # ---------------------------------------------------------------------------------------------- other animals
+
+    def _pair(self, kinds: Tuple[str, str], most: int = 130, seed: int = 0, each: Sequence[Dict[str, Any]] = ({}, {})) -> Tuple[Optional[int], Dict[str, Any]]:
+        """Like `_breed`, for animals with plain attributes; an egg, spawn or pregnancy also counts as the birth."""
+        pair = [_mob(i + 1, kind, [x, 0, 0.5], in_love_ticks=600, **fields) for i, (kind, x, fields) in enumerate(zip(kinds, (-0.5, 1.5), each))]
+        with self.world([], pair, size=5, seed=seed) as tl:
+            for tick in range(1, most + 1):
+                state = tl.step(1)
+                if any(self.find(state, n).get("breed_cooldown") for n in (1, 2)):
+                    return tick, state
+        return None, state
+
+    @staticmethod
+    def _babies(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [e for e in state["entities"] if e["type"] == "mob" and e.get("baby")]
+
+    def test_every_animal_breeds(self) -> None:
+        by_goal = ("cow", "mooshroom", "pig", "sheep", "chicken", "rabbit", "wolf", "cat", "ocelot", "fox", "bee", "strider", "turtle", "llama")
+        by_brain = ("goat", "hoglin", "axolotl", "frog", "armadillo", "sniffer")
+        for kind in by_goal + by_brain:
+            game = [self.seen(f"breed_{kind}_{n}") for n in range(5)]
+            tick, state = self._pair((kind, kind), each=[{"tamed": True}] * 2 if kind in ("wolf", "cat", "llama") else ({}, {}))
+            with self.subTest(kind):
+                if kind in by_goal:
+                    self.assertEqual({tick}, {o["birth_tick"] for o in game})
+                else:
+                    self.assertTrue(all(61 <= t <= 129 for t in (tick, *(o["birth_tick"] for o in game))))
+                health = {o["child_Health"] for o in game if o.get("child_Health") is not None}
+                self.assertEqual({e["health"] for e in self._babies(state)}, health)
+                self.assertEqual([e["mob"] for e in self._babies(state)], [kind] * len(health))
+        # How far they walk: a path ends one block short of the other animal.
+        for kind, seen in (("fox", "a_Pos"), ("cat", "a_Pos"), ("strider", "a_Pos"), ("llama", "a_Pos"), ("wolf", "b_Pos")):
+            state = self._pair((kind, kind), each=[{"tamed": True}] * 2)[1]
+            mine = self.find(state, 1 if seen == "a_Pos" else 2)["pos"][0]
+            with self.subTest(walks=kind):
+                self.assertLess(min(abs(self.seen(f"breed_{kind}_{n}")[seen][0] - mine) for n in range(5)), 0.05)
+
+    def test_trader_llama_waits_for_the_llama(self) -> None:
+        for kinds in (("trader_llama", "llama"), ("llama", "trader_llama")):
+            tick, state = self._pair(kinds, each=[{"tamed": True, "llama_strength": 3}] * 2)
+            with self.subTest(kinds):
+                game = [p["observed"] for p in self.named("breed_" + "_".join(kinds))]
+                self.assertIn(tick, {o["birth_tick"] for o in game})
+                self.assertEqual({(o["children_llama"], o["children_trader_llama"]) for o in game}, {(1, False)})
+                self.assertEqual([e["mob"] for e in self._babies(state)], ["llama"])
+                self.assertAlmostEqual(self.find(state, 1 + kinds.index("trader_llama"))["pos"][0], (-0.5, 1.5)[kinds.index("trader_llama")])
+
+    def test_lamb_colours(self) -> None:
+        dyes = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black".split()
+        for pair, mixed in ((("white", "black"), {"gray"}), (("red", "yellow"), {"orange"}), (("blue", "white"), {"light_blue"}), (("green", "red"), {"green", "red"})):
+            game = {dyes[p["observed"]["child_Color"]] for p in self.named("breed_sheep_colour_" + "_".join(pair))}
+            ours = {self._babies(self._pair(("sheep", "sheep"), seed=n, each=[{"sheep_color": dyes.index(c)} for c in pair])[1])[0].get("sheep_color", 0) for n in range(8)}
+            with self.subTest(pair):
+                self.assertEqual(game, mixed)
+                self.assertEqual({dyes[n] for n in ours}, mixed)
+
+    def test_cria_strength(self) -> None:
+        game = [p["observed"]["child_Strength"] for p in self.named("breed_llama_strength_")]
+        ours = [self._babies(self._pair(("llama", "llama"), seed=n, each=[{"tamed": True, "llama_strength": s} for s in (5, 2)])[1])[0]["llama_strength"] for n in range(40)]
+        for source, values in (("engine", ours), ("game", game)):
+            with self.subTest(source):
+                self.assertEqual(set(values), {1, 2, 3, 4, 5})
+                self.assertAlmostEqual(sum(values) / 40, 3, delta=4 * 2**0.5 / 40**0.5)
+
+    def test_foal_jump(self) -> None:
+        game = [p["observed"]["child_jump_strength"] for p in self.named("foal_jump_")]
+        self.assertEqual(len(game), 120)
+        self.assertTrue(all(0.4 <= v <= 1.0 for v in game))
+        self.assertAlmostEqual(sum(game) / 120, 0.7, delta=4 * 0.58 / 6 / 120**0.5)
+
+    def test_feeding(self) -> None:
+        for name, kind, fields in (("cow_wheat", "cow", {}), ("pig_carrot", "pig", {}), ("chicken_wheat_seeds", "chicken", {}), ("rabbit_dandelion", "rabbit", {}),
+                                   ("llama_hay_block", "llama", {"tamed": True, "health": 53.0}), ("llama_wheat", "llama", {"tamed": True, "health": 20.0}),
+                                   ("llama_hurt_hay_block", "llama", {"tamed": True, "health": 20.0})):
+            game = self.seen("feed_" + name)
+            with self.subTest(name), self.world([], [_mob(1, kind, [0.5, 0, 0.5], no_ai=True, **({"max_health": 53.0} if kind == "llama" else {}), **fields)]) as tl:
+                for n in (1, 2):
+                    tl.feed_mob(1, name.split("_", 1)[1].replace("hurt_", ""))
+                    mob = self.find(tl.state(), 1)
+                    self.assertEqual((mob.get("in_love_ticks", 0), mob["health"]), (game[f"InLove_after_{n}"], game[f"Health_after_{n}"]))
+                    if kind == "llama":
+                        self.assertEqual(mob.get("temper", 0), game[f"Temper_after_{n}"])
+        calf, age = self.seen("feed_baby_cow_wheat"), 0
+        with self.world([], [_mob(1, "cow", [0.5, 0, 0.5], no_ai=True, baby=True)]) as tl:
+            for n in (1, 2):
+                tl.feed_mob(1, "wheat")
+                age = self.find(tl.state(), 1)["baby_grow_ticks"]
+                self.assertEqual(age - 24000, calf[f"Age_after_{n}"])
+
+    def test_tadpoles(self) -> None:
+        for start in (0, 6000, 12000, 20000, 23900, 23995):
+            with self.subTest(start), self.world([{"type": "water", "pos": [0, 0, 0]}], [_mob(1, "tadpole", [0.5, 0.2, 0.5], no_ai=True, tadpole_age=start)]) as tl:
+                for n in (1, 2, 3):
+                    tl.feed_mob(1, "slime_ball")
+                    self.assertEqual(self.find(tl.state(), 1)["tadpole_age"], self.seen(f"tadpole_slimeball_at_{start}")[f"Age_after_{n}"])
+
+    def test_llama_chest_slots(self) -> None:
+        for strength in range(1, 6):
+            with self.subTest(strength), self.world([], [_mob(1, "llama", [0.5, 0, 0.5], no_ai=True, tamed=True, llama_strength=strength)]) as tl:
+                chest = tl.mount_action(1, "equip_chest")
+                self.assertEqual(chest["chest_slots"], self.seen(f"llama_chest_{strength}")["slots"])
+
+    def test_trader_llama_leaves(self) -> None:
+        for probe, llama, other in (("free", 30, None), ("tamed", 30, None), ("leashed_to_trader", 30, "wandering_trader"), ("leashed_to_pig", 30, "pig")):
+            game = self.seen("llama_despawn_" + probe)["DespawnDelay"]
+            mobs = [_mob(1, "trader_llama", [0.5, 0, 0.5], trader_despawn_ticks=llama, tamed=probe == "tamed", **({"leash_holder": 2} if other else {}))]
+            if other:
+                mobs.insert(0, _mob(2, other, [2.5, 0, 0.5], no_ai=True, **({"trader_despawn_ticks": 20} if other != "pig" else {})))
+            with self.subTest(probe), self.world([], mobs, size=4) as tl:
+                seen = [self.find(tl.step(1), 1) for _ in game]
+                self.assertEqual([m and m["trader_despawn_ticks"] for m in seen], game)
+
+    def test_llama_spits_at_wolves(self) -> None:
+        game = [p["observed"] for p in self.named("llama_spit_wolf_")]
+        first, gaps = [], set()
+        for o in game:
+            hits = [t for t, (a, b) in enumerate(zip([False, *o["spit"]], o["spit"])) if b and not a]
+            first += hits[:1]
+            gaps |= {b - a for a, b in zip(hits, hits[1:])}
+        self.assertEqual(gaps, {40})
+        for seed in range(6):
+            with self.subTest(seed=seed), self.world([], [_mob(1, "trader_llama", [0.5, 0, 0.5], llama_strength=3), _mob(2, "wolf", [3.5, 0, 0.5], no_ai=True)], seed=seed, size=5) as tl:
+                shots, seen, health = [], set(), []
+                for t in range(200):
+                    state = tl.step(1)
+                    new = {e["id"] for e in state["entities"] if e["type"] == "llama_spit"} - seen
+                    seen |= new
+                    shots += [t] * len(new)
+                    health.append(self.find(state, 2)["health"])
+                self.assertTrue(min(first) <= shots[0] <= 140, shots)
+                self.assertEqual({b - a for a, b in zip(shots, shots[1:])}, {40})
+                self.assertEqual({a - b for a, b in zip(health, health[1:])}, {0, 1})
+
+    # ---------------------------------------------------------------------------------------------- bats, bulbs, enchanting
+
+    def test_hanging_bats(self) -> None:
+        for d in (20, 5, 3):
+            game = {tuple(p["observed"]["BatFlags"][:20]) for p in self.named(f"bat_hanging_player_{d}_")}
+            with self.subTest(distance=d), self.world([{"type": "solid", "pos": [0, 4, 0]}], [_mob(1, "bat", [0.5, 3.1, 0.5])], player_pos=[d + 0.5, 3.1, 0.5]) as tl:
+                seen = [0 if self.find(tl.step(1), 1).get("bat_flying") else 1 for _ in range(20)]
+                self.assertEqual({tuple(seen)}, game)
+        with self.world([{"type": "solid", "pos": [0, 4, 0]}], [_mob(1, "bat", [0.5, 3.1, 0.5])]) as tl:
+            self.assertFalse(self.find(tl.step(5), 1).get("bat_flying"))
+            tl.edit_at(5, {"type": "set_block", "pos": [0, 4, 0], "block": {"type": "air"}})
+            self.assertTrue(self.find(tl.step(1), 1)["bat_flying"])
+        self.assertEqual({p["observed"]["BatFlags"][0] for p in self.named("bat_hanging_block_removed")}, {0})
+
+    def test_bats_press_nothing(self) -> None:
+        for kind, mob in (("bat_flying", "bat"), ("pig_control", "pig")):
+            game = self.seen("bat_on_pressure_plate_" + kind)["powered"]
+            extra = {"bat_flying": True} if mob == "bat" else {}
+            with self.subTest(kind), self.world([{"type": "oak_pressure_plate", "pos": [0, 0, 0]}], [_mob(1, mob, [0.5, 0.1, 0.5], **extra)]) as tl:
+                pressed = []
+                for _ in range(5):
+                    plate = next(b for b in tl.step(1)["blocks"] if b["pos"] == [0, 0, 0])
+                    pressed.append(bool(plate.get("powered") or plate.get("power")))
+                self.assertEqual(pressed, [bool(v) for v in game[:5]])
+
+    def test_fall(self) -> None:
+        game = self.seen("bat_fall_pig_control")
+        with self.world([], [_mob(1, "pig", [0.5, 10, 0.5])]) as tl:
+            states = [self.find(tl.step(1), 1) for _ in range(22)]
+        self.assertTrack([e["pos"] for e in states], game["Pos"][:22])
+        self.assertEqual(states[-1]["health"], game["Health"][21])
+
+    def test_enchanting_table(self) -> None:
+        for probe in self.named("enchant_"):
+            o = probe["observed"]
+            with self.subTest(probe["name"], item=o["item"], shelves=o["shelves"]):
+                offers = self.engine.enchanting_offers(o["item"], xp_seed=o["XpSeed"], bookshelves=o["shelves"], version=VERSION)["offers"]
+                clues = [(f["clue"] or {"id": None, "level": -1}) for f in offers]
+                self.assertEqual([[f["level"], c["id"] and "minecraft:" + c["id"], c["level"]] for f, c in zip(offers, clues)], o["offers"])
+                result = o["result"] or {}
+                levels = (result.get("minecraft:enchantments") or result.get("minecraft:stored_enchantments") or {}).get("levels")
+                if levels:
+                    self.assertEqual({"minecraft:" + e["id"]: e["level"] for e in offers[o["clicked"] - 1]["enchants"]}, levels)
+
+    def test_bell_reveals_raiders(self) -> None:
+        for probe in self.named("bell_"):
+            glow = probe["observed"]
+            raiders = [_mob(n + 1, "pillager", [int(k[5:]) + 0.5, 0, 0.5], no_ai=True) for n, k in enumerate(glow)]
+            bell = {"type": "bell", "pos": [0, 0, 0], "props": {"attachment": "floor", "facing": "north"}}
+            with self.subTest(probe["name"]), self.world([bell], raiders) as tl:
+                tl.ring_bell((0, 0, 0))
+                seen: Dict[int, int] = {}
+                for t in range(60):
+                    for e in tl.step(1)["entities"]:
+                        if e.get("glowing_ticks"):
+                            seen.setdefault(e["id"], t)
+                first = {n + 1: next((t for t, v in enumerate(ticks) if v), None) for n, ticks in enumerate(glow.values())}
+                self.assertEqual(seen, {n: t for n, t in first.items() if t is not None})
+
+    def test_anvil_prior_work(self) -> None:
+        for probe in self.named("anvil_repair_cost_"):
+            left, right = map(int, probe["name"].split("_")[3:])
+            sword, book = ({"item": i, "repair_cost": n} for i, n in (("diamond_sword", left), ("enchanted_book", right)))
+            with self.subTest(probe["name"]), self.world([{"type": "anvil", "pos": [0, 0, 0]}]) as tl:
+                out = tl.use_anvil((0, 0, 0), sword, {**book, "enchants": [{"id": "sharpness", "level": 1}]})
+                want = probe["observed"]
+                self.assertEqual((100 - out["xp_level_cost"], out["new_repair_cost"]), (want["levels_left"], want["sword"]["minecraft:repair_cost"]))
 
 
 if __name__ == "__main__":

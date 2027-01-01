@@ -8,6 +8,8 @@ const readline = require('readline');
 const [port, username] = process.argv.slice(2);
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(port), username, version: '1.21.4', auth: 'offline', physicsEnabled: false });
+let enchantments = []; // names in the order of the numbers the game uses in its messages
+bot._client.on('registry_data', (p) => { if (p.id === 'minecraft:enchantment') enchantments = p.entries.map((e) => e.key); });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // A mob summoned a moment ago may not have reached the client yet.
 const seen = async (type) => {
@@ -69,6 +71,34 @@ const actions = {
     } finally {
       w.close();
       await pause(30);
+    }
+  },
+  // Put `item` and lapis from the inventory into the nearest enchanting table, note the three offers and buy offer `slot`
+  // (1 to 3), or the best one below it if the game does not make that offer.
+  async enchant({ item, slot }) {
+    const data = {};
+    const note = (p) => { data[p.property] = p.value; };
+    bot._client.on('craft_progress_bar', note);
+    const w = await bot.openBlock(bot.findBlock({ matching: (b) => b.name === 'enchanting_table', maxDistance: 6 }));
+    const put = async (name, to) => {
+      await bot.clickWindow(w.slots.findIndex((s, i) => i > 1 && s && s.name === name), 0, 0);
+      await bot.clickWindow(to, 0, 0);
+    };
+    try {
+      await put('lapis_lazuli', 1);
+      await put(item, 0);
+      await pause(80);
+      const offers = [0, 1, 2].map((i) => [data[i], enchantments[data[4 + i]] || null, data[7 + i]]);
+      const seed = data[3];
+      let clicked = slot;
+      while (clicked > 0 && !offers[clicked - 1][0]) clicked--;
+      if (clicked) bot._client.write('enchant_item', { windowId: w.id, enchantment: clicked - 1 });
+      await pause(80);
+      return { offers, seed, clicked };
+    } finally {
+      bot._client.removeListener('craft_progress_bar', note);
+      w.close();
+      await pause(50);
     }
   },
   // Right click a mob with the item in the hand.

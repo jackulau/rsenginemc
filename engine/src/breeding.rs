@@ -1,21 +1,26 @@
-//! Breeding of horses, donkeys and camels, and foals following an adult. Java 1.21.4 `BreedGoal`,
-//! `AbstractHorse.createOffspringAttribute`, `Horse.getBreedOffspring` and `AnimalMakeLove` (camels).
+//! Courtship and birth of every animal, and babies following an adult. Java 1.21.4 `BreedGoal`, `AnimalMakeLove`,
+//! `FollowParentGoal`, `AbstractHorse.createOffspringAttribute`, `Horse.getBreedOffspring` and `Llama.getBreedOffspring`.
+//! What ordinary farm animals eat and give birth to is in `animals.rs`.
 
+use super::animals::habits;
 use super::interactions::dist2;
+use super::llamas::llama_strength;
 use super::*;
 
 /// Ticks a fed adult stays in love.
 pub const LOVE_GT: u16 = 600;
 /// Ticks before a parent can be bred again.
 pub const BREED_COOLDOWN_GT: u16 = 6000;
-/// Horses and donkeys: how long a pair courts before the foal appears, and when it gives up.
+/// `BreedGoal`: how long a pair courts before the baby appears, and when it gives up.
 const COURT_GT: u8 = 60;
 const COURT_GIVE_UP_GT: u8 = 120;
 const COURT_RANGE: f64 = 8.0;
-const CAMEL_COURT_RANGE: f64 = 16.0;
+const BRAIN_COURT_RANGE: f64 = 16.0;
 /// The pair must be closer than this when the foal is due.
 const MATE_RANGE: f64 = 3.0;
 const FOLLOW_RANGE: f64 = 16.0;
+/// A llama born from breeding keeps the unrolled base health of `AbstractHorse`.
+const CRIA_HEALTH: f32 = 53.0;
 
 /// Lowest and highest value a horse can roll for max health, jump strength and movement speed.
 const HEALTH_RANGE: (f64, f64) = (15.0, 30.0);
@@ -103,16 +108,29 @@ impl Simulator {
         ready
     }
 
-    /// `AbstractHorse.canParent`, with the love check of `canMate`. Mules never pass.
+    /// An adult in love that may have young. Mounts also need to be tamed (not camels), unhurt and riderless
+    /// (`AbstractHorse.canParent`); wolves and cats need to be tamed. Mules never pass.
     fn can_parent(&self, ent: &Entity) -> bool {
         let EntityKind::Mob { mob_type, health, max_health, baby, .. } = ent.kind else { return false };
-        matches!(mob_type, MobKind::Horse | MobKind::Donkey | MobKind::Camel)
-            && ent.alive
+        let Some(m) = self.entity_meta.get(&ent.id).filter(|m| m.in_love_ticks > 0) else { return false };
+        ent.alive
             && !baby
-            && health >= max_health
-            && self.entity_meta.get(&ent.id).is_some_and(|m| {
-                m.in_love_ticks > 0 && (m.tamed || mob_type == MobKind::Camel) && m.passenger.is_none() && m.vehicle.is_none()
-            })
+            && match mob_type {
+                MobKind::Mule => false,
+                MobKind::Wolf | MobKind::Cat => m.tamed,
+                _ if mob_type.is_mount() => {
+                    health >= max_health
+                        && (m.tamed || mob_type == MobKind::Camel)
+                        && m.passenger.is_none()
+                        && m.vehicle.is_none()
+                }
+                _ => true,
+            }
+    }
+
+    /// Animals whose courtship is the brain's `AnimalMakeLove`.
+    fn courts_by_brain(mob: MobKind) -> bool {
+        mob == MobKind::Camel || habits(mob).is_some_and(|h| h.brain)
     }
 
     fn find_mate(&self, idx: usize, mob: MobKind) -> Option<u32> {
@@ -120,11 +138,10 @@ impl Simulator {
         if !self.can_parent(me) {
             return None;
         }
-        let camel = mob == MobKind::Camel;
-        let range = if camel { CAMEL_COURT_RANGE } else { COURT_RANGE };
+        let range = if Self::courts_by_brain(mob) { BRAIN_COURT_RANGE } else { COURT_RANGE };
         self.entities
             .iter()
-            .filter(|e| e.id != me.id && (e.mob_kind() == Some(MobKind::Camel)) == camel && self.can_parent(e))
+            .filter(|e| e.id != me.id && e.mob_kind().is_some_and(|k| Self::may_pair(mob, k)) && self.can_parent(e))
             .map(|e| (dist2(e.pos, me.pos), e.id))
             .filter(|&(d2, _)| d2 <= range * range)
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -143,7 +160,51 @@ impl Simulator {
         }
     }
 
-    /// Courtship, love and following, once per tick for every mount.
+    /// One tick of any animal walking, swimming or flying to a point at a movement speed.
+    pub(super) fn stroll(&mut self, idx: usize, to: [f64; 3], speed: f64, stop: f64) {
+        let ent = &self.entities[idx];
+        let Some(mob) = ent.mob_kind() else { return };
+        let cell = ent.block_pos();
+        let swims = get_block(&self.blocks, cell).is_water();
+        // What the species' move control makes of the speed: `0.98 * speed²` on foot.
+        let push = 0.98
+            * match mob {
+                MobKind::Bee => 0.02 * speed,
+                MobKind::Axolotl if swims => 0.1 * speed * speed,
+                MobKind::Axolotl => (0.5 * speed).powi(2),
+                MobKind::Frog if swims => 0.02 * speed * speed,
+                MobKind::Frog => (0.1 * speed).powi(2),
+                MobKind::Turtle if swims => 0.1 * speed,
+                MobKind::Turtle => 0.06 * 0.06,
+                _ if swims => 0.02 * speed,
+                _ => speed * speed,
+            };
+        let floats = mob == MobKind::Bee || swims;
+        let d = [to[0] - ent.pos[0], to[1] - ent.pos[1], to[2] - ent.pos[2]];
+        let flat = crate::detmath::hypot(d[0], d[2]);
+        if flat <= stop || !(floats || ent.on_ground) {
+            return;
+        }
+        // Stopped by a block that is free on top: hop onto it, as path-following mobs do.
+        let blocked = ent.on_ground && ent.vel[0].abs() + ent.vel[2].abs() < 1e-4 && mob.step_height() < 1.0 && {
+            let ahead = mob.half_width() + 0.3;
+            let next = [ent.pos[0] + d[0] / flat * ahead, ent.pos[2] + d[2] / flat * ahead];
+            let wall = Pos::new(next[0].floor() as i32, cell.y, next[1].floor() as i32);
+            get_block(&self.blocks, wall).is_collidable() && !get_block(&self.blocks, wall.offset(Dir::Up)).is_collidable()
+        };
+        let ent = &mut self.entities[idx];
+        let v = push.min(flat - stop);
+        ent.vel[0] += d[0] / flat * v;
+        ent.vel[2] += d[2] / flat * v;
+        if floats {
+            ent.vel[1] += (d[1] / flat.max(d[1].abs())).clamp(-1.0, 1.0) * push;
+        } else if blocked {
+            ent.vel[1] = 0.42;
+            ent.on_ground = false;
+        }
+    }
+
+    /// Courtship, love and following, once per tick for every animal.
     pub(super) fn tick_breeding(&mut self, idx: usize, mob: MobKind) {
         let id = self.entities[idx].id;
         let EntityKind::Mob { baby, hurt_cooldown, .. } = self.entities[idx].kind else { return };
@@ -151,7 +212,9 @@ impl Simulator {
             if let Some(m) = self.entity_meta.get_mut(&id) {
                 m.in_love_ticks = 0;
             }
-            self.follow_adult(idx, mob);
+            if !self.lacks_ai(idx) {
+                self.follow_adult(idx, mob);
+            }
             return;
         }
         let Some(meta) = self.entity_meta.get_mut(&id) else { return };
@@ -167,10 +230,12 @@ impl Simulator {
             meta.mate = None;
             return;
         }
-        if mob == MobKind::Camel {
-            self.court_camel(idx);
+        if self.lacks_ai(idx) {
+            // Only the time runs.
+        } else if Self::courts_by_brain(mob) {
+            self.court_by_brain(idx, mob);
         } else {
-            self.court_horse(idx, mob);
+            self.court_by_goal(idx, mob);
         }
         if let Some(m) = self.entity_meta.get_mut(&id) {
             m.in_love_ticks = m.in_love_ticks.saturating_sub(1);
@@ -181,7 +246,7 @@ impl Simulator {
         self.entities.iter().position(|e| Some(e.id) == mate && e.alive && self.can_parent(e))
     }
 
-    fn court_horse(&mut self, idx: usize, mob: MobKind) {
+    fn court_by_goal(&mut self, idx: usize, mob: MobKind) {
         let id = self.entities[idx].id;
         let (mate, ticks) = self.entity_meta.get(&id).map_or((None, 0), |m| (m.mate, m.court_ticks));
         // Goals run on the first tick and then every second one; the walk itself never pauses.
@@ -213,8 +278,8 @@ impl Simulator {
         }
     }
 
-    /// Camels pick a moment 60 to 109 ticks ahead and need to be close at exactly that time.
-    fn court_camel(&mut self, idx: usize) {
+    /// `AnimalMakeLove` picks a moment 60 to 109 ticks ahead, and the pair needs to be close at exactly that time.
+    fn court_by_brain(&mut self, idx: usize, mob: MobKind) {
         let id = self.entities[idx].id;
         let (mate, left) = self.entity_meta.get(&id).map_or((None, 0), |m| (m.mate, m.court_ticks));
         if let Some(j) = self.mate_index(mate) {
@@ -234,9 +299,9 @@ impl Simulator {
             }
             return;
         }
-        // A camel looks around every 20 ticks, each on its own beat.
+        // These animals look around every 20 ticks, each on its own beat.
         let looks = (self.entities[idx].age + splitmix64(&mut (id as u64)) % 20) % 20 == 0;
-        let Some(mate) = self.find_mate(idx, MobKind::Camel).filter(|_| looks) else {
+        let Some(mate) = self.find_mate(idx, mob).filter(|_| looks) else {
             let meta = self.entity_meta.entry(id).or_default();
             (meta.mate, meta.court_ticks) = (None, 0);
             return;
@@ -249,6 +314,20 @@ impl Simulator {
         (other.mate, other.court_ticks) = (Some(id), 0);
     }
 
+    /// Where a path to `goal` leads next, heading for `to`, and how close is close enough. The path ends one block
+    /// short of the goal; from there a mob only settles into its own block.
+    pub(super) fn path_step(me: &Entity, to: [f64; 3], goal: [f64; 3]) -> ([f64; 3], f64) {
+        let a = me.block_pos();
+        let b = goal.map(|v| v.floor() as i32);
+        if (a.x - b[0]).abs() + (a.y - b[1]).abs() + (a.z - b[2]).abs() > 1 {
+            return (to, 0.0);
+        }
+        let width = me.half_width() * 2.0;
+        let middle = (width + 1.0).floor() * 0.5;
+        let near = if width > 0.75 { width / 2.0 } else { 0.75 - width / 2.0 };
+        ([a.x as f64 + middle, me.pos[1], a.z as f64 + middle], near)
+    }
+
     fn approach_mate(&mut self, idx: usize, mate: u32) {
         let Some(j) = self.entities.iter().position(|e| e.id == mate) else { return };
         let me = &self.entities[idx];
@@ -256,9 +335,18 @@ impl Simulator {
         if self.entity_meta.get(&me.id).is_some_and(|m| m.camel_sitting || m.camel_pose_ticks > 0) {
             return;
         }
-        let stop = if mob == MobKind::Camel { 2.0 } else { me.half_width() + self.entities[j].half_width() };
-        let speed = self.mount_attributes(me.id, mob).1;
-        self.walk_towards(idx, self.entities[j].pos, speed, stop);
+        let (to, stop) = if Self::courts_by_brain(mob) {
+            (self.entities[j].pos, 2.0)
+        } else {
+            // An animal that ticks earlier has already moved.
+            let other = &self.entities[j];
+            let ahead = if j < idx { 1.0 } else { 0.0 };
+            Self::path_step(me, other.pos, [other.pos[0] + other.vel[0] * ahead, other.pos[1], other.pos[2] + other.vel[2] * ahead])
+        };
+        match habits(mob) {
+            Some(h) => self.stroll(idx, to, h.speed * h.court, stop),
+            None => self.walk_towards(idx, to, self.mount_attributes(me.id, mob).1, stop),
+        }
     }
 
     fn try_birth(&mut self, idx: usize, mate: u32) -> bool {
@@ -268,16 +356,45 @@ impl Simulator {
             return false;
         }
         let (Some(a), Some(b)) = (self.entities[idx].mob_kind(), self.entities[j].mob_kind()) else { return false };
-        let foal = if a == b { a } else { MobKind::Mule };
+        if a.is_mount() {
+            self.foal(a, b, id, mate, pos);
+        } else {
+            self.animal_birth(a, id, mate, pos);
+        }
+        for parent in [id, mate] {
+            let meta = self.entity_meta.entry(parent).or_default();
+            meta.in_love_ticks = 0;
+            meta.court_ticks = 0;
+            meta.mate = None;
+            meta.breed_cooldown = BREED_COOLDOWN_GT;
+        }
+        self.entity_meta_flags |= EM_HAS_STATUS | EM_HAS_LIVING;
+        let value = 1 + (splitmix64(&mut self.world_rng_state) % 7) as u16;
+        self.spawn_simple(pos, [0.0; 3], EntityKind::XpOrb { value });
+        true
+    }
+
+    /// The foal, calf or cria of a pair of mounts, with what it inherits.
+    fn foal(&mut self, a: MobKind, b: MobKind, id: u32, mate: u32, pos: [f64; 3]) {
+        let foal = if a == b || a.is_llama() { a } else { MobKind::Mule };
         let mut meta = EntityMeta::default();
         let mut hp = foal.max_health();
-        if foal != MobKind::Camel {
-            let max_hp = |e: &Entity| match e.kind {
-                EntityKind::Mob { max_health, .. } => max_health as f64,
+        if foal.is_llama() {
+            let of = |id: u32| self.entity_meta.get(&id);
+            let strongest = llama_strength(of(id)).max(llama_strength(of(mate)));
+            let coats = [id, mate].map(|p| of(p).map_or(0, |m| m.llama_variant));
+            let rng = &mut self.world_rng_state;
+            let strength = 1 + (splitmix64(rng) % strongest as u64) as u8;
+            meta.llama_strength = (strength + u8::from(unit(rng) < 0.03)).min(5);
+            meta.llama_variant = coats[(splitmix64(rng) % 2) as usize];
+            hp = CRIA_HEALTH;
+        } else if foal != MobKind::Camel {
+            let max_hp = |id: u32| match self.entities.iter().find(|e| e.id == id).map(|e| &e.kind) {
+                Some(EntityKind::Mob { max_health, .. }) => *max_health as f64,
                 _ => 0.0,
             };
             let parents = [
-                (max_hp(&self.entities[idx]), max_hp(&self.entities[j]), HEALTH_RANGE),
+                (max_hp(id), max_hp(mate), HEALTH_RANGE),
                 (self.mount_attributes(id, a).0, self.mount_attributes(mate, b).0, JUMP_RANGE),
                 (self.mount_attributes(id, a).1, self.mount_attributes(mate, b).1, SPEED_RANGE),
             ];
@@ -298,37 +415,18 @@ impl Simulator {
                 meta.horse_variant = offspring_variant(x, y, &mut self.world_rng_state);
             }
         }
-        let kind = EntityKind::Mob {
-            mob_type: foal,
-            health: hp,
-            max_health: hp,
-            sheared: false,
-            baby: true,
-            ai_timer: 10,
-            fall_distance: 0.0,
-            hurt_cooldown: 0,
-            on_fire: 0,
-        };
-        let child = self.spawn_simple(pos, [0.0; 3], kind);
-        self.entity_meta.insert(child, meta);
-        for parent in [id, mate] {
-            let meta = self.entity_meta.entry(parent).or_default();
-            meta.in_love_ticks = 0;
-            meta.court_ticks = 0;
-            meta.mate = None;
-            meta.breed_cooldown = BREED_COOLDOWN_GT;
-        }
-        self.entity_meta_flags |= EM_HAS_STATUS;
-        let value = 1 + (splitmix64(&mut self.world_rng_state) % 7) as u16;
-        self.spawn_simple(pos, [0.0; 3], EntityKind::XpOrb { value });
-        true
+        self.spawn_baby(foal, pos, hp, meta);
     }
 
-    /// A foal more than three blocks (camels: five) from the nearest adult of its kind walks to it.
+    /// A baby more than three blocks (brain animals: five) from the nearest adult of its kind walks to it.
     fn follow_adult(&mut self, idx: usize, mob: MobKind) {
         let me = &self.entities[idx];
         let (pos, id) = (me.pos, me.id);
-        let keep = if mob == MobKind::Camel { 5.0 } else { 3.0 };
+        let keep = if Self::courts_by_brain(mob) { 5.0 } else { 3.0 };
+        if !mob.is_mount() {
+            self.follow_parent(idx, mob, keep);
+            return;
+        }
         let adult = self
             .entities
             .iter()
@@ -340,6 +438,32 @@ impl Simulator {
                 let speed = self.mount_attributes(id, mob).1;
                 self.walk_towards(idx, to, speed, keep);
             }
+        }
+    }
+    /// `FollowParentGoal` of ordinary animals: picks an adult within 8 blocks every 10 ticks and keeps to it.
+    fn follow_parent(&mut self, idx: usize, mob: MobKind, keep: f64) {
+        let Some(h) = habits(mob).filter(|h| h.follow > 0.0) else { return };
+        let (pos, id) = (self.entities[idx].pos, self.entities[idx].id);
+        let brain = h.brain;
+        let mut parent = self.entity_meta.get(&id).and_then(|m| m.mate);
+        if (self.entities[idx].age + id as u64) % 10 == 0 {
+            let near = |e: &Entity| {
+                let d = [e.pos[0] - pos[0], e.pos[1] - pos[1], e.pos[2] - pos[2]];
+                let (wide, tall) = if brain { (16.0, 16.0) } else { (8.0 + e.half_width() * 2.0, 4.0 + e.height()) };
+                d[0].abs() < wide && d[1].abs() < tall && d[2].abs() < wide
+            };
+            parent = self
+                .entities
+                .iter()
+                .filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type, baby: false, .. } if mob_type == mob) && near(e))
+                .map(|e| (dist2(e.pos, pos), e.id))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id);
+            self.entity_meta.entry(id).or_default().mate = parent;
+        }
+        let to = parent.and_then(|p| self.entities.iter().find(|e| e.alive && e.id == p)).map(|e| e.pos);
+        if let Some(to) = to.filter(|&t| dist2(t, pos) > keep * keep && dist2(t, pos) <= FOLLOW_RANGE * FOLLOW_RANGE) {
+            self.stroll(idx, to, h.speed * h.follow, keep);
         }
     }
 }

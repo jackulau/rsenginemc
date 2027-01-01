@@ -748,7 +748,7 @@ impl FastCell {
                         || id.ends_with("copper_golem_statue")
                         || id.ends_with("_shelf"),
                 };
-                if maybe_analog {
+                if maybe_analog || id.ends_with("copper_bulb") {
                     flags |= FC_BIT_ANALOG;
                 }
                 let is_open_trap = id.ends_with("_trapdoor")
@@ -5321,6 +5321,9 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
             Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, port.pos, rules)),
             Block::Lamp { lit } => if *lit { 15 } else { 0 },
             Block::CopperBulb { lit, .. } => if *lit { 15 } else { 0 },
+            Block::Custom { id, props, .. } if id.ends_with("copper_bulb") => {
+                if props.get("lit").map(String::as_str) == Some("true") { 15 } else { 0 }
+            }
             Block::Torch { lit, .. } => if *lit { 15 } else { 0 },
             Block::Observer { powered, .. } => if *powered { 15 } else { 0 },
             Block::Lever { powered, .. } => if *powered { 15 } else { 0 },
@@ -5355,6 +5358,9 @@ pub fn read_port_value_v(blocks: &BTreeMap<Pos, Block>, port: &Port, rules: Vers
                 Block::Target { power } => (*power).max(weak_power_of_block_v(blocks, port.pos, rules)),
                 Block::Lamp { lit } => if *lit { 1 } else { 0 },
                 Block::CopperBulb { lit, .. } => if *lit { 1 } else { 0 },
+                Block::Custom { id, props, .. } if id.ends_with("copper_bulb") => {
+                    if props.get("lit").map(String::as_str) == Some("true") { 1 } else { 0 }
+                }
                 Block::Torch { lit, .. } => if *lit { 1 } else { 0 },
                 Block::Observer { powered, .. } => if *powered { 1 } else { 0 },
                 Block::Lever { powered, .. } => if *powered { 1 } else { 0 },

@@ -1742,7 +1742,11 @@ const EFFECT_BY_LEGACY_JAVA_ID = new Map([
 ]);
 const POTION_BY_EFFECT = Object.fromEntries(Object.entries(ENTITY_FIELDS.potions).map(([p, e]) => [e, p]));
 const CONTAINER_SLOTS = { hopper_minecart: 5, mob_inventory: 15 };
-const EQUID_MOBS = new Set(['horse', 'donkey', 'mule', 'camel']);
+const LLAMAS = new Set(['llama', 'trader_llama']);
+const EQUID_MOBS = new Set(['horse', 'donkey', 'mule', 'camel', ...LLAMAS]);
+const PACK_MOBS = new Set(['donkey', 'mule', ...LLAMAS]);
+/** Strength 1..5; the engine takes 3 when it is not set. */
+export const llamaStrength = (ent) => Math.max(1, Math.min(5, Math.trunc(Number(ent.llama_strength ?? ent.strength) || 3)));
 const HELMET_MAX_DURABILITY = {
   leather_helmet: 55, golden_helmet: 77, chainmail_helmet: 165, iron_helmet: 165, turtle_helmet: 275, diamond_helmet: 363, netherite_helmet: 407,
 };
@@ -1982,7 +1986,7 @@ function writeGameTags(data, ent, et, mob, off) {
     }
     if (tag[0] !== '@') data[tag] = out;
     else if (ntype.endsWith('ttl')) memories[`minecraft:${tag.slice(1)}`] = { value: ntype === 'true ttl' ? tByte(1) : {}, ttl: out };
-    else memories[`minecraft:${tag.slice(1)}`] = { value: out };
+    else memories[`minecraft:${tag.slice(1)}`] = { value: ntype === 'unit' ? {} : out };
   }
   if (Object.keys(memories).length) data.Brain = { memories };
 }
@@ -1995,6 +1999,7 @@ function readGameTags(nbt, ent, et, mob, off) {
     if (tag[0] === '@') {
       const memory = memories[`minecraft:${tag.slice(1)}`] ?? memories[tag.slice(1)];
       raw = ntype.endsWith('ttl') ? memory?.ttl : memory?.value ?? memory;
+      if (ntype === 'unit' && memory) raw = 1;
     }
     if (!isSet(raw)) continue;
     if (ntype === 'pos') {
@@ -2537,7 +2542,7 @@ function writeMobNbt(ent, mob, data) {
   });
   if (hands.some((h) => h.id)) data.HandItems = tList(TAG_COMPOUND, hands);
   const carried = mob === 'allay' ? value('allay_carrying') : null;
-  const items = mob === 'donkey' || mob === 'mule' ? [] : containerSlots(ent);
+  const items = PACK_MOBS.has(mob) ? [] : containerSlots(ent);
   if (carried) data.Inventory = tList(TAG_COMPOUND, buildItemsNbtList([{ ...items[0], item: carried[0], count: carried[1] }]));
   else if (items.length) data.Inventory = tList(TAG_COMPOUND, buildItemsNbtList(items));
   writeEffects(data, ent);
@@ -2623,10 +2628,21 @@ function writeMobNbt(ent, mob, data) {
       if (worn.id) data.body_armor_item = worn;
       break;
     }
+    case 'llama':
+    case 'trader_llama': {
+      // The game reads a missing strength as 1.
+      data.Strength = tInt(llamaStrength(ent));
+      const carpet = itemNbt(ent.llama_carpet);
+      if (carpet.id) data.body_armor_item = carpet;
+    }
+    // falls through
     case 'donkey':
     case 'mule':
       data.ChestedHorse = tByte(ent.has_chest ? 1 : 0);
       if (ent.has_chest) data.Items = tList(TAG_COMPOUND, buildItemsNbtList(containerSlots(ent, 'mob_inventory')));
+      break;
+    case 'bat':
+      if (!value('bat_flying')) data.BatFlags = tByte(1);
       break;
     case 'camel':
       // The game stores the time of the last pose change, negated while the camel sits.
@@ -2797,6 +2813,13 @@ function readMobNbt(nbt, mob, ent, bedrock) {
       if (worn) ent.horse_armor = stripNs(String(worn));
       break;
     }
+    case 'llama':
+    case 'trader_llama': {
+      delete ent.variant;
+      const worn = stripNs(String(nbt.body_armor_item?.id || nbt.equipment?.body?.id || nbt.DecorItem?.id || ''));
+      if (worn.endsWith('_carpet')) ent.llama_carpet = worn;
+    }
+    // falls through
     case 'donkey':
     case 'mule': {
       if (!num(nbt.ChestedHorse ?? nbt.Chested)) break;
@@ -2805,7 +2828,8 @@ function readMobNbt(nbt, mob, ent, bedrock) {
       // Before 1.20.5 the chest started at slot 2, after the saddle and armour slots.
       const shift = !bedrock && items.some((it) => Number(it.Slot) > 14 || it.Count !== undefined) ? 2 : 0;
       const inv = extractInventory({ Items: items.map((it) => ({ ...it, Slot: num(it.Slot) - shift })) }, { type: 'chest' });
-      ent.mob_inventory = { size: 15, slots: (inv?.slots || []).filter((s) => s.slot < 15) };
+      const size = LLAMAS.has(mob) ? 3 * llamaStrength({ strength: nbt.Strength }) : 15;
+      ent.mob_inventory = { size, slots: (inv?.slots || []).filter((s) => s.slot < size) };
       break;
     }
     case 'camel':
@@ -2947,6 +2971,11 @@ function entityToNbtData(given, minX, minY, minZ, bedrock = false) {
   }
   if (bedrock) id = toBedrockEntityTags(ent, et, mob, id, data);
   writeGameTags(data, ent, et, mob, off);
+  if (mob === 'turtle' && !bedrock) {
+    // Without these the game sends the turtle to lay its eggs at 0 0 0.
+    const home = ent.home_pos || ent.pos.map((v) => Math.floor(Number(v)));
+    ['X', 'Y', 'Z'].forEach((axis, i) => { data[`HomePos${axis}`] = tInt(home[i] - off[i]); });
+  }
   const mcId = `minecraft:${id}`;
   writeEngineTags(data, ent, et, mob, off, { [bedrock ? 'identifier' : 'id']: mcId });
   if (isSet(ent.engine_ref_id)) data.RSEngineId = tInt(ent.engine_ref_id);
@@ -2970,11 +2999,12 @@ const KNOWN_NON_MOB_ENTITY_IDS = new Set([
   'boat', 'chest_boat', 'item_frame', 'glow_item_frame', 'armor_stand', 'experience_orb', 'xp_orb', 'end_crystal', 'ender_crystal',
   'arrow', 'spectral_arrow', 'trident', 'egg', 'snowball', 'ender_pearl', 'wind_charge',
   'potion', 'splash_potion', 'lingering_potion', 'experience_bottle', 'firework_rocket', 'fishing_bobber', 'wither_skull',
-  'large_fireball', 'fireball', 'small_fireball', 'dragon_fireball', 'shulker_bullet', 'area_effect_cloud', 'evoker_fangs',
+  'large_fireball', 'fireball', 'small_fireball', 'dragon_fireball', 'shulker_bullet', 'llama_spit', 'area_effect_cloud', 'evoker_fangs',
 ]);
 const PROJECTILE_KINDS = new Set([
   'arrow', 'trident', 'egg', 'snowball', 'ender_pearl', 'wind_charge', 'splash_potion', 'lingering_potion', 'experience_bottle',
   'firework_rocket', 'fishing_bobber', 'wither_skull', 'large_fireball', 'small_fireball', 'dragon_fireball', 'shulker_bullet',
+  'llama_spit',
 ]);
 
 function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fallbackPos = null, inBedrock = false) {
@@ -3099,6 +3129,10 @@ function extractEntityFromNbt(rawEnt, offsetX = 0, offsetY = 0, offsetZ = 0, fal
   }
   for (const [tag, f] of COMMON_FLAGS) if (Number(nbt[tag] || 0)) ent[f] = true;
   readGameTags(nbt, ent, et, mob, off);
+  if (mob === 'turtle' && nbt.HomePosX !== undefined) {
+    const home = ['X', 'Y', 'Z'].map((axis, i) => Number(nbt[`HomePos${axis}`] || 0) + off[i]);
+    if (home.some((v, i) => v !== Math.floor(pos[i]))) ent.home_pos = home;
+  }
   readEngineTags(nbt, ent, et, mob, off);
   if (ent.wither_skull_charged) ent.dangerous = true;
   if (ent.glowing_ticks) ent.glowing = true;

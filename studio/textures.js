@@ -5518,6 +5518,7 @@ const HORSE_COAT_RGB = {
   white: [222, 222, 222], creamy: [200, 158, 104], chestnut: [150, 82, 44], brown: [104, 66, 40],
   black: [44, 42, 46], gray: [122, 122, 126], dark_brown: [66, 44, 32],
 };
+const LLAMA_COAT_RGB = { creamy: [214, 190, 148], white: [224, 221, 214], brown: [112, 78, 52], gray: [126, 126, 128] };
 const STATIC_SHEETS = {
   donkey: { path: 'entity/horse/donkey', size: [64, 64] },
   mule: { path: 'entity/horse/mule', size: [64, 64] },
@@ -5529,6 +5530,8 @@ const STATIC_SHEETS = {
   horse_armor_iron: { path: 'entity/equipment/horse_body/iron', size: [64, 64] },
   horse_armor_gold: { path: 'entity/equipment/horse_body/gold', size: [64, 64] },
   horse_armor_diamond: { path: 'entity/equipment/horse_body/diamond', size: [64, 64] },
+  bat: { path: 'entity/bat', size: [32, 32] },
+  llama_spit: { path: 'entity/llama/spit', size: [64, 32] },
   bell: { path: 'entity/bell/bell_body', size: [32, 32] },
   conduit_base: { path: 'entity/conduit/base', size: [32, 16] },
   conduit_cage: { path: 'entity/conduit/cage', size: [32, 16] },
@@ -5580,6 +5583,11 @@ function resolveSheetSpec(kind) {
       sheetSize: [64, 64],
       transparent: true,
     };
+  }
+  if (LLAMA_COAT_RGB[name.slice('llama_'.length)]) return { path: `entity/llama/${name.slice(6)}`, sheetSize: [128, 64], transparent: true };
+  if (name.startsWith('llama_carpet_')) {
+    const color = name.slice('llama_carpet_'.length);
+    return { path: `entity/equipment/llama_body/${color === 'trader' ? 'trader_llama' : color}`, sheetSize: [128, 64], transparent: true };
   }
   if (name.startsWith('bed_')) return { path: `entity/bed/${name.slice(4)}`, sheetSize: [64, 64], transparent: true };
   if (name.startsWith('shulker_') && SHULKER_COLORS.has(name.slice(8))) {
@@ -5649,9 +5657,102 @@ function drawEquineSheet(ctx, coat, { mane, muzzle, hoof, donkey = false, markin
   }
 }
 
+function drawLlamaSheet(ctx, coat) {
+  const shade = (k) => [coat[0] * k, coat[1] * k, coat[2] * k];
+  const css = (c) => `rgb(${c.map((v) => clampByte(v)).join(',')})`;
+  const pale = [coat[0] * 0.45 + 130, coat[1] * 0.45 + 124, coat[2] * 0.45 + 112];
+  sheetBox(ctx, 29, 0, 12, 18, 10, coat, { seed: 101, grain: 11 });
+  sheetBox(ctx, 0, 14, 8, 18, 6, coat, { seed: 102, grain: 11 });
+  sheetBox(ctx, 29, 29, 4, 14, 4, shade(0.92), { seed: 103 });
+  sheetBox(ctx, 0, 0, 4, 4, 9, pale, { seed: 104, grain: 6 });
+  sheetBox(ctx, 17, 0, 3, 3, 2, shade(0.9), { seed: 105, grain: 6 });
+  px(ctx, 20, 3, css([196, 146, 130]), 1, 2);
+  // Shaggy locks: short strands of darker and lighter wool on the neck and body
+  for (const [x0, y0, w, h, n, s] of [[29, 10, 44, 18, 92, 106], [0, 26, 28, 12, 44, 107]]) {
+    for (let i = 0; i < n; i++) {
+      const x = x0 + ((hash2d(i, 1, s) * w) | 0);
+      const len = 2 + ((hash2d(i, 2, s) * 3) | 0);
+      const y = y0 + ((hash2d(i, 3, s) * (h - len)) | 0);
+      px(ctx, x, y, css(shade(hash2d(i, 4, s) < 0.6 ? 0.82 : 1.12)), 1, len);
+    }
+  }
+  // Long lashes, dark eyes beside the muzzle, nostrils and mouth
+  for (const [x, dx] of [[6, 1], [12, 0]]) {
+    px(ctx, x, 21, css(shade(0.62)), 2, 1);
+    px(ctx, x, 22, '#f2efe8', 2, 1);
+    px(ctx, x + dx, 22, '#15120f', 1, 2);
+  }
+  px(ctx, 9, 9, '#4a3630', 1, 1); px(ctx, 12, 9, '#4a3630', 1, 1);
+  px(ctx, 10, 11, '#7a5a50', 2, 1);
+  // Two-toed feet
+  px(ctx, 29, 45, '#4b3d33', 16, 2); px(ctx, 37, 29, '#3c3028', 4, 4);
+  for (const x of [35, 43]) px(ctx, x, 45, '#2a211b', 1, 2);
+  // Woven side baskets with a leather strap
+  for (const v of [28, 41]) {
+    sheetBox(ctx, 45, v, 8, 8, 3, [146, 100, 48], { seed: 108 + v, grain: 10 });
+    for (let y = v + 4; y < v + 11; y += 2) px(ctx, 45, y, '#7a4f22', 22, 1);
+    px(ctx, 51, v + 3, '#3a2410', 2, 8); px(ctx, 51, v + 6, '#c9ced4', 2, 2);
+  }
+}
+
+/** Blanket over the back of a llama: dyed wool with a woven border, a zigzag and a fringe. */
+function drawLlamaCarpetSheet(ctx, color) {
+  const trader = color === 'trader';
+  const rgb = trader ? [44, 82, 158] : CONCRETE_PALETTE[color] || CONCRETE_PALETTE.white;
+  const css = (k) => `rgb(${rgb.map((v) => clampByte(v * k)).join(',')})`;
+  const light = trader ? '#e0b040' : `rgb(${rgb.map((v) => clampByte(v * 0.55 + 112)).join(',')})`;
+  const dark = trader ? '#8e2420' : css(0.58);
+  // The box lies on its belly: face (61,10) is the back, and the side faces touch it at their outer edge.
+  const cloth = (x, y, w, h, seed) => {
+    for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(ctx, i, j, css(0.92 + hash2d(i, j, seed) * 0.16), 1, 1);
+  };
+  cloth(61, 12, 12, 14, 121); cloth(29, 12, 7, 14, 122); cloth(54, 12, 7, 14, 123);
+  for (const y of [12, 25]) { px(ctx, 61, y, dark, 12, 1); px(ctx, 29, y, dark, 7, 1); px(ctx, 54, y, dark, 7, 1); }
+  for (const y of [14, 23]) { px(ctx, 61, y, light, 12, 1); px(ctx, 29, y, light, 7, 1); px(ctx, 54, y, light, 7, 1); }
+  for (let i = 0; i < 12; i++) {
+    px(ctx, 61 + i, 17 + Math.abs((i % 4) - 2), light, 1, 1);
+    px(ctx, 61 + i, 20 - Math.abs((i % 4) - 2) + 1, dark, 1, 1);
+  }
+  for (const x of [35, 54]) for (let y = 12; y < 26; y++) px(ctx, x, y, y % 2 ? light : dark, 1, 1);
+  for (const x of [32, 57]) for (let y = 16; y < 22; y += 2) px(ctx, x, y, light, 1, 1);
+}
+
 function drawProceduralSheet(kind, ctx) {
   const name = kind.slice('sheet:'.length);
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  if (name.startsWith('llama_carpet_')) { drawLlamaCarpetSheet(ctx, name.slice('llama_carpet_'.length)); return true; }
+  if (LLAMA_COAT_RGB[name.slice('llama_'.length)]) { drawLlamaSheet(ctx, LLAMA_COAT_RGB[name.slice('llama_'.length)]); return true; }
+  if (name === 'llama_spit') {
+    sheetBox(ctx, 0, 0, 2, 2, 2, [214, 236, 232], { seed: 131, grain: 14 });
+    return true;
+  }
+  if (name === 'bat') {
+    const fur = [84, 62, 48];
+    sheetBox(ctx, 0, 0, 3, 5, 2, fur, { seed: 141 });
+    sheetBox(ctx, 0, 7, 4, 3, 2, fur, { seed: 142 });
+    px(ctx, 3, 9, '#0e0b0a', 1, 1); px(ctx, 4, 9, '#0e0b0a', 1, 1);
+    px(ctx, 2, 10, '#6d4c3a', 4, 1); px(ctx, 3, 11, '#e9e2d6', 1, 1); px(ctx, 4, 11, '#3b2a22', 1, 1);
+    px(ctx, 3, 3, '#a58466', 1, 3);
+    // Ears, wings and feet are flat: only front (left) and back (right) of each box are painted
+    for (const [x, y, w, h, rgb, pts] of [
+      [1, 15, 3, 5, [92, 64, 52], 'ear'], [8, 15, 3, 5, [92, 64, 52], 'ear'],
+      [12, 0, 2, 7, [58, 44, 40], ''], [16, 0, 6, 8, [58, 44, 40], 'tipR'],
+      [12, 7, 2, 7, [58, 44, 40], ''], [16, 8, 6, 8, [58, 44, 40], 'tipL'],
+      [16, 16, 3, 2, [46, 34, 30], 'feet'],
+    ]) {
+      for (const back of [0, 1]) for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+        const c = back ? w - 1 - i : i;
+        const outer = pts === 'tipR' ? w - 1 - c : c;
+        if (pts === 'ear' && j === 0 && c !== 1) continue;
+        if (pts === 'feet' && c === 1) continue;
+        if (pts.startsWith('tip') && (j >= h - 1 - (outer % 3 === 1 ? 1 : 0) - (outer >> 1) || (outer === 5 && j < 1))) continue;
+        const bone = (j === 0 && pts !== 'ear' && pts !== 'feet') || (pts.startsWith('tip') && outer % 3 === 0);
+        const k = (bone ? 1.45 : pts === 'ear' && c === 1 ? 1.35 : 1) + (hash2d(x + i, y + j, 143) - 0.5) * 0.2;
+        px(ctx, x + back * w + i, y + j, `rgb(${rgb.map((v) => clampByte(v * k)).join(',')})`, 1, 1);
+      }
+    }
+    return true;
+  }
   const hm = /^horse_([a-z_]+?)(?:\+([a-z_]+))?$/.exec(name);
   if (hm && HORSE_COAT_RGB[hm[1]]) {
     const coat = HORSE_COAT_RGB[hm[1]];

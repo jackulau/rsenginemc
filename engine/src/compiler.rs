@@ -1914,6 +1914,9 @@ fn set_block_emitter_level(blocks: &mut BTreeMap<Pos, Block>, pos: Pos, level: u
 /// compile-time impulse-response probing against `mechanics.rs`!
 pub fn compile_circuit(circuit: &Circuit, version: MinecraftVersion) -> CompileOutcome {
     if let Err(reason) = is_static_compilable(circuit) {
+        if let Some(plain) = circuit.with_plain_bulbs() {
+            return compile_circuit(&plain, version);
+        }
         return CompileOutcome {
             compiled: None,
             reason,
@@ -2909,6 +2912,10 @@ fn direct_component_mask(grid: &[u32], reach: &[u64; 256], idx: usize, deltas: &
 /// Supports Levers, Buttons, RedstoneBlocks, Repeaters, Torches, Observers, Lamps, and CopperBulbs!
 /// Returns `None` for analog, >64-node, >255-dust, or dynamic circuits so caller falls back cleanly!
 pub fn compile_bit64_direct(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectBit64Circuit> {
+    compile_bit64_direct_inner(circuit, version).or_else(|| compile_bit64_direct_inner(&circuit.with_plain_bulbs()?, version))
+}
+
+fn compile_bit64_direct_inner(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectBit64Circuit> {
     if !circuit.entities.is_empty()
         || circuit.blocks.is_empty()
         || circuit.inputs.len() > 16
@@ -4217,6 +4224,10 @@ fn flat_push_component_edges(
 /// Supports Comparators (Compare & Subtract + through-solid 15 override), Containers, CopperBulbs, Repeaters, Torches,
 /// Observers, Lamps, Levers, Buttons, RedstoneBlocks, Targets, and Analog/Digital ports!
 pub fn compile_direct_flat64(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat64Program> {
+    compile_direct_flat64_inner(circuit, version).or_else(|| compile_direct_flat64_inner(&circuit.with_plain_bulbs()?, version))
+}
+
+fn compile_direct_flat64_inner(circuit: &Circuit, version: MinecraftVersion) -> Option<DirectFlat64Program> {
     if !circuit.entities.is_empty()
         || !circuit.inventories.is_empty()
         || circuit.blocks.is_empty()

@@ -24,7 +24,14 @@
     [{"type": "mob", "mob": "pig", "in_love_ticks": 480}, ["InLove:480"]],
     [{"type": "mob", "mob": "mule", "has_chest": true, "tamed": true}, ["ChestedHorse:1b", "Tame:1b"]],
     [{"type": "mob", "mob": "wandering_trader", "trader_offers": [{"buy": {"item": "emerald", "count": 5}, "sell": {"item": "nautilus_shell", "count": 1}, "uses": 2, "max_uses": 5, "price_multiplier": 0.05}]}, ["uses:2", "maxUses:5", "minecraft:nautilus_shell"]],
-    [{"type": "boat", "wood": "bamboo"}, ["minecraft:bamboo_raft"]]
+    [{"type": "boat", "wood": "bamboo"}, ["minecraft:bamboo_raft"]],
+    [{"type": "mob", "mob": "llama", "llama_strength": 4, "llama_variant": 1, "temper": 9, "tamed": true, "llama_carpet": "blue_carpet"}, ["Strength:4", "Variant:1", "Temper:9", "Tame:1b", "id:minecraft:blue_carpet"]],
+    [{"type": "mob", "mob": "trader_llama", "trader_despawn_ticks": 400}, ["Strength:3", "DespawnDelay:400"]],
+    [{"type": "mob", "mob": "bat"}, ["BatFlags:1b"]],
+    [{"type": "mob", "mob": "bat", "bat_flying": true}, ["BatFlags:0b"]],
+    [{"type": "mob", "mob": "turtle", "has_egg": true}, ["HasEgg:1b", "HomePosX:"]],
+    [{"type": "mob", "mob": "frog", "frog_pregnant": true}, ["minecraft:is_pregnant:{value:{}}"]],
+    [{"type": "mob", "mob": "ocelot", "tamed": true}, ["Trusting:1b"]]
   ],
   "import": [
     ["zombie", "{DrownedConversionTime:-1,InWaterTime:-1}", {"drown_ticks": null, "drown_converting": null}],
@@ -40,6 +47,12 @@
     ["warden", "{anger:{suspects:[{anger:90,uuid:[I;1,2,3,4]},{anger:20,uuid:[I;1,2,3,5]}]}}", {"warden_anger": 90}],
     ["bee", "{HasNectar:0b,AngerTime:0}", {"bee_pollen": null, "bee_angry_ticks": null}],
     ["hopper_minecart", "{Enabled:1b}", {"hopper_disabled": null}],
-    ["goat", "{HasLeftHorn:0b,HasRightHorn:1b}", {"goat_left_horn": false}]
+    ["goat", "{HasLeftHorn:0b,HasRightHorn:1b}", {"goat_left_horn": false}],
+    ["llama", "{Strength:5,Variant:2,Tame:1b,ChestedHorse:1b,Items:[{Slot:14b,id:\"minecraft:dirt\",count:3}],body_armor_item:{id:\"minecraft:red_carpet\",count:1}}", {"llama_strength": 5, "llama_variant": 2, "tamed": true, "has_chest": true, "llama_carpet": "red_carpet"}],
+    ["llama", "{Strength:1,DecorItem:{id:\"minecraft:white_carpet\",Count:1b}}", {"llama_strength": 1, "llama_carpet": "white_carpet"}],
+    ["bat", "{BatFlags:1b}", {"bat_flying": null}],
+    ["bat", "{BatFlags:0b}", {"bat_flying": true}],
+    ["frog", "{Brain:{memories:{\"minecraft:is_pregnant\":{value:{}}}}}", {"frog_pregnant": true}],
+    ["cow", "{leash:{UUID:[I;1,2,3,4]}}", {"leash_knot": null}]
   ]
 }

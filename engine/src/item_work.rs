@@ -112,6 +112,15 @@ pub fn enchant_min_cost(id: &str, level: u8) -> u32 {
     enchant_rule(id).map_or(0, |r| r.min_base + r.min_step * (level.max(1) as u32 - 1))
 }
 
+pub(crate) fn max_level_of(id: &str) -> u8 {
+    enchant_rule(id).map_or(0, |r| r.max_level)
+}
+
+/// Two different enchantments that can sit on one item.
+pub(crate) fn compatible_ids(a: &str, b: &str) -> bool {
+    matches!((enchant_rule(a), enchant_rule(b)), (Some(a), Some(b)) if compatible(a, b))
+}
+
 fn compatible(a: &EnchantRule, b: &EnchantRule) -> bool {
     a.id != b.id && !a.groups.chars().any(|g| b.groups.contains(g))
 }

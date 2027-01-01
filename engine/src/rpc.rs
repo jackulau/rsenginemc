@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashMap};
 use crate::compiler::{compile_circuit, verify_and_benchmark_jit, CompiledSim};
 use crate::decompile::{decompile_circuit, DecompileReport};
 use crate::drc::{run_drc_for_version, DrcReport};
+use crate::enchanting::{enchanting_offers, rolls_match_game};
 use crate::item_work::{is_enchantment, WorkItem};
 use crate::json::*;
 use crate::library::{get_template, list_templates};
 use crate::optimize::*;
-use crate::sim::{NotePlay, SimEvent, Simulator, SubTickEvent};
+use crate::sim::{llama_strength, NotePlay, SimEvent, Simulator, SubTickEvent};
 use crate::timeline::{CausalTrace, Timeline, TimelineAction};
 use crate::trials::{run_trials_parallel, TrialAssertion, TrialCase, TrialSuiteReport};
 use crate::types::*;
@@ -1226,9 +1227,95 @@ impl RpcState {
                 o.insert("chest_slots", Json::Num(m.mob_inventory.as_ref().map_or(0, |i| i.slots.len()) as f64));
                 o.insert("camel_sitting", Json::Bool(m.camel_sitting));
                 o.insert("horse_armor", opt_str(m.horse_armor.as_deref()));
+                o.insert("temper", Json::Num(m.temper as f64));
+                if r.mob_type.is_llama() {
+                    o.insert("llama_strength", Json::Num(llama_strength(Some(&m)) as f64));
+                    o.insert("llama_carpet", opt_str(m.llama_carpet.as_deref()));
+                }
                 o.insert("passenger", opt_num(m.passenger));
                 o.insert("passenger2", opt_num(m.passenger2));
                 o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_leash_mob" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let holder = params.get("holder_id").and_then(Json::as_u64).map(|v| v as u32);
+                let fence = match params.get("fence_pos") {
+                    None | Some(Json::Null) => None,
+                    Some(p) => Some(pos_from_json(p)?),
+                };
+                let tl = self.timeline_param(params)?;
+                let refused = tl.sim.leash_mob(eid, holder, fence)?;
+                let m = tl.sim.entity_meta.get(&eid).cloned().unwrap_or_default();
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(refused.is_none()));
+                if let Some(why) = refused {
+                    o.insert("reason", Json::Str(why.into()));
+                }
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("leash_holder", opt_num(m.leash_holder));
+                o.insert("leash_knot", m.leash_knot.map_or(Json::Null, pos_to_json));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "enchanting_offers" => (|| -> Result<Json, String> {
+                let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let seed = params.get("xp_seed").and_then(Json::as_f64).unwrap_or(0.0);
+                if seed.fract() != 0.0 || seed < i32::MIN as f64 || seed > i32::MAX as f64 {
+                    return Err("'xp_seed' must be a 32-bit whole number".into());
+                }
+                let asked = params.get("version").and_then(Json::as_str).map(|v| {
+                    MinecraftVersion::from_str(v).ok_or_else(|| format!("unknown version '{}'", v))
+                });
+                let mut version = asked.transpose()?;
+                if version.is_none() && params.get("timeline_id").is_some() {
+                    version = Some(self.timeline_param(params)?.sim.version);
+                }
+                // Shelves: counted around a table in a circuit or open timeline, or given as a number.
+                let mut shelves = params.get("bookshelves").and_then(Json::as_u64).unwrap_or(15).min(u32::MAX as u64) as u32;
+                if let Some(p) = params.get("pos").filter(|p| !matches!(p, Json::Null)) {
+                    let pos = pos_from_json(p)?;
+                    let circuit;
+                    let (blocks, found) = if let Some(c) = params.get("circuit") {
+                        circuit = circuit_from_json(c)?;
+                        (&circuit.blocks, circuit.version)
+                    } else {
+                        let tl = self.timeline_param(params)?;
+                        (&tl.sim.blocks, tl.sim.version)
+                    };
+                    let v = *version.get_or_insert(found);
+                    shelves = crate::world_logic::analyze_enchanting_tables(blocks, v)
+                        .iter()
+                        .find(|t| t.pos == pos)
+                        .ok_or_else(|| format!("No enchanting table at {}", pos))?
+                        .effective_bookshelves as u32;
+                }
+                let version = version.unwrap_or_default();
+                let offers = enchanting_offers(item, seed as i32, shelves, version)?;
+                let pair = |(id, level): (&str, u8)| (id.to_string(), level);
+                let list = offers.iter().map(|f| {
+                    let enchants: Vec<_> = f.enchants.iter().copied().map(pair).collect();
+                    let clue: Vec<_> = f.clue.into_iter().map(pair).collect();
+                    let mut o = Json::obj();
+                    o.insert("slot", Json::Num(f.slot as f64));
+                    o.insert("level", Json::Num(f.level as f64));
+                    o.insert("lapis", Json::Num(f.lapis as f64));
+                    o.insert("levels_spent", Json::Num(f.levels_spent as f64));
+                    o.insert("clue", match enchants_to_json(&clue) {
+                        Json::Arr(mut a) if !a.is_empty() => a.remove(0),
+                        _ => Json::Null,
+                    });
+                    o.insert("enchants", enchants_to_json(&enchants));
+                    o
+                });
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("offers", Json::Arr(list.collect()));
+                o.insert("item", Json::Str(item.strip_prefix("minecraft:").unwrap_or(item).to_ascii_lowercase()));
+                o.insert("xp_seed", Json::Num(seed));
+                o.insert("bookshelves", Json::Num(shelves.min(15) as f64));
+                o.insert("version", Json::Str(version.as_str().into()));
+                o.insert("matches_game", Json::Bool(rolls_match_game(version)));
                 Ok(o)
             })(),
             "timeline_trader_offers" => (|| -> Result<Json, String> {

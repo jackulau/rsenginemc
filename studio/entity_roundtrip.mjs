@@ -11,11 +11,12 @@ const ORIGIN = [3, 2, 5];
 const WIDTH = 10;
 const REF_FIELDS = [
   'passenger', 'passenger2', 'vehicle', 'owner_id', 'hooked_entity', 'guardian_target', 'fireball_source_id',
-  'shulker_bullet_target', 'warden_target', 'mate', 'arrow_pierced_ids',
+  'shulker_bullet_target', 'warden_target', 'mate', 'arrow_pierced_ids', 'leash_holder', 'caravan_head',
+  'caravan_tail', 'spit_target',
 ];
 const POS_FIELDS = [
   'workstation_pos', 'allay_note_pos', 'creaking_heart_pos', 'beam_target', 'door_break_pos', 'goat_ram_target',
-  'trident_owner_pos',
+  'trident_owner_pos', 'home_pos', 'leash_knot', 'walk_target',
 ];
 // `id` is renumbered on import and `alive` is always true in a file, which holds only living entities.
 const NOT_COMPARED = new Set(['id', 'alive', 'pos']);

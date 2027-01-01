@@ -591,6 +591,7 @@ def patch_circuit_blocks(
 _FROG_VARIANTS = ("temperate", "cold", "warm")
 _HORSE_COLORS = ("white", "creamy", "chestnut", "brown", "black", "gray", "dark_brown")
 _HORSE_MARKINGS = ("none", "white", "white_field", "white_dots", "black_dots")
+_LLAMA_COLORS = ("creamy", "white", "brown", "gray")
 _HORSE_ARMORS = ("leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor")
 
 
@@ -2228,14 +2229,14 @@ class CircuitBuilder:
         return self
 
     def mob(self, mob_type: str, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
-        """Add any living Minecraft mob entity (71 mobs supported, including horse, donkey, mule, camel, tadpole and wandering_trader)."""
+        """Add any living Minecraft mob entity (74 mobs supported, including horse, donkey, mule, llama, camel, bat and wandering_trader)."""
         clean_kind = str(mob_type or "sheep").strip().lower()
         if ":" in clean_kind:
             clean_kind = clean_kind.split(":", 1)[1]
         return self.add_entity("mob", pos, vel=vel, mob=clean_kind, **props)
 
     def add_mob(self, kind: str, pos: Tuple[float, float, float], **attrs: Any) -> "CircuitBuilder":
-        """Fluent helper spawning any of the 71 supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
+        """Fluent helper spawning any of the 74 supported Minecraft mobs (`kind`, `pos`, `**attrs`)."""
         extra = dict(attrs)
         raw_vel = extra.pop("vel", (0.0, 0.0, 0.0))
         vel = (float(raw_vel[0]), float(raw_vel[1]), float(raw_vel[2]))
@@ -3317,9 +3318,10 @@ class CircuitBuilder:
         props: Dict[str, Any],
     ) -> "CircuitBuilder":
         if chest or items:
+            size = 3 * props.get("llama_strength", 3) if kind.endswith("llama") else 15
             props["has_chest"] = True
-            slots, _total = self._normalize_slots(items or [], size=15)
-            props["mob_inventory"] = {"size": 15, "slots": slots}
+            slots, _total = self._normalize_slots(items or [], size=size)
+            props["mob_inventory"] = {"size": size, "slots": slots}
         return self._equid(kind, pos, vel, tamed, saddled, props)
 
     def horse(
@@ -3381,6 +3383,44 @@ class CircuitBuilder:
     ) -> "CircuitBuilder":
         """Spawn a Mule, the foal of a horse and a donkey; `chest=True` (or any `items`) adds its 15-slot chest."""
         return self._pack_animal("mule", pos, vel, tamed, saddled, chest, items, props)
+
+    def llama(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        tamed: bool = False,
+        strength: int = 3,
+        color: Any = None,
+        carpet: Optional[str] = None,
+        chest: bool = False,
+        items: Any = None,
+        trader: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Llama, or with `trader=True` a Trader Llama.
+
+        `strength` 1..5 gives its chest 3 slots per point, `color` is `creamy`, `white`, `brown` or `gray` and
+        `carpet` a wool carpet (`red_carpet`). Llamas spit back, follow each other when one is led, and cannot be
+        steered or saddled.
+        """
+        props["llama_strength"] = max(1, min(5, int(strength)))
+        if color is not None:
+            props["llama_variant"] = _variant_index(color, _LLAMA_COLORS, "llama color")
+        if carpet is not None:
+            props["llama_carpet"] = str(carpet).split(":", 1)[-1]
+        return self._pack_animal("trader_llama" if trader else "llama", pos, vel, tamed, False, chest, items, props)
+
+    def bat(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        flying: bool = False,
+        **props: Any,
+    ) -> "CircuitBuilder":
+        """Spawn a Bat. It hangs from the block above until someone comes within 4 blocks, and never presses plates."""
+        if flying:
+            props["bat_flying"] = True
+        return self.mob("bat", pos, vel=vel, **props)
 
     def camel(
         self,

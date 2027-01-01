@@ -855,12 +855,19 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
         "lamp" | "redstone_lamp" => Ok(Block::Lamp {
             lit: get_bool("lit", false),
         }),
-        "copper_bulb" | "exposed_copper_bulb" | "weathered_copper_bulb" | "oxidized_copper_bulb"
-        | "waxed_copper_bulb" | "waxed_exposed_copper_bulb" | "waxed_weathered_copper_bulb" | "waxed_oxidized_copper_bulb" => {
-            Ok(Block::CopperBulb {
-                lit: get_bool("lit", false),
-                powered: get_bool("powered", false),
-            })
+        "copper_bulb" => Ok(Block::CopperBulb {
+            lit: get_bool("lit", false),
+            powered: get_bool("powered", false),
+        }),
+        // Oxidised and waxed bulbs work the same but glow less, and wax stops them from ageing.
+        "exposed_copper_bulb" | "weathered_copper_bulb" | "oxidized_copper_bulb" | "waxed_copper_bulb"
+        | "waxed_exposed_copper_bulb" | "waxed_weathered_copper_bulb" | "waxed_oxidized_copper_bulb" => {
+            let on = |key: &str| {
+                let nested = j.get("props").and_then(|p| p.get(key));
+                let set = nested.is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+                (key.to_string(), (set || get_bool(key, false)).to_string())
+            };
+            Ok(Block::custom(kind, BTreeMap::from([on("lit"), on("powered")])))
         }
         "lever" => Ok(Block::Lever {
             attached: get_dir("attached", Dir::Down)?,
@@ -1534,6 +1541,24 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.trader_despawn_ticks > 0 { o.insert("trader_despawn_ticks", Json::Num(m.trader_despawn_ticks as f64)); }
         if m.in_love_ticks > 0 { o.insert("in_love_ticks", Json::Num(m.in_love_ticks as f64)); }
         if m.court_ticks > 0 { o.insert("court_ticks", Json::Num(m.court_ticks as f64)); }
+        // Wave 23: llamas, leads, bats, turtle and frog eggs
+        if m.temper > 0 { o.insert("temper", Json::Num(m.temper as f64)); }
+        if m.llama_strength > 0 { o.insert("llama_strength", Json::Num(m.llama_strength as f64)); }
+        if m.llama_variant > 0 { o.insert("llama_variant", Json::Num(m.llama_variant as f64)); }
+        if m.spit_cooldown > 0 { o.insert("spit_cooldown", Json::Num(m.spit_cooldown as f64)); }
+        if m.lay_egg_ticks > 0 { o.insert("lay_egg_ticks", Json::Num(m.lay_egg_ticks as f64)); }
+        if m.bat_flying { o.insert("bat_flying", Json::Bool(true)); }
+        if m.no_ai { o.insert("no_ai", Json::Bool(true)); }
+        if m.has_egg { o.insert("has_egg", Json::Bool(true)); }
+        if m.frog_pregnant { o.insert("frog_pregnant", Json::Bool(true)); }
+        if let Some(id) = m.leash_holder { o.insert("leash_holder", Json::Num(id as f64)); }
+        if let Some(id) = m.caravan_head { o.insert("caravan_head", Json::Num(id as f64)); }
+        if let Some(id) = m.caravan_tail { o.insert("caravan_tail", Json::Num(id as f64)); }
+        if let Some(id) = m.spit_target { o.insert("spit_target", Json::Num(id as f64)); }
+        if let Some(p) = m.leash_knot { o.insert("leash_knot", pos_to_json(p)); }
+        if let Some(p) = m.walk_target { o.insert("walk_target", pos_to_json(p)); }
+        if let Some(p) = m.home_pos { o.insert("home_pos", pos_to_json(p)); }
+        if let Some(s) = &m.llama_carpet { o.insert("llama_carpet", Json::Str(s.clone())); }
         if let Some(mate) = m.mate { o.insert("mate", Json::Num(mate as f64)); }
         if !m.trader_offers.is_empty() { o.insert("trader_offers", Json::Arr(m.trader_offers.iter().map(trade_offer_to_json).collect())); }
         if m.door_break_ticks > 0 { o.insert("door_break_ticks", Json::Num(m.door_break_ticks as f64)); }
@@ -2148,6 +2173,39 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.court_ticks = v.min(u8::MAX as u64) as u8;
         any = true;
     }
+    for (key, slot, max) in [
+        ("temper", &mut m.temper, 100),
+        ("llama_strength", &mut m.llama_strength, 5),
+        ("llama_variant", &mut m.llama_variant, 3),
+        ("spit_cooldown", &mut m.spit_cooldown, 41),
+        ("lay_egg_ticks", &mut m.lay_egg_ticks, 200),
+    ] {
+        if let Some(v) = j.get(key).and_then(Json::as_u64).filter(|v| *v > 0) {
+            *slot = v.min(max) as u8;
+            any = true;
+        }
+    }
+    for (key, slot) in [
+        ("bat_flying", &mut m.bat_flying),
+        ("no_ai", &mut m.no_ai),
+        ("has_egg", &mut m.has_egg),
+        ("frog_pregnant", &mut m.frog_pregnant),
+    ] {
+        if j.get(key).and_then(Json::as_bool) == Some(true) {
+            *slot = true;
+            any = true;
+        }
+    }
+    for (key, slot) in [
+        ("leash_knot", &mut m.leash_knot),
+        ("walk_target", &mut m.walk_target),
+        ("home_pos", &mut m.home_pos),
+    ] {
+        if let Some(p) = j.get(key).and_then(|v| pos_from_json(v).ok()) {
+            *slot = Some(p);
+            any = true;
+        }
+    }
     if let Some(Json::Arr(list)) = j.get("trader_offers") {
         m.trader_offers = list.iter().filter_map(trade_offer_from_json).collect();
         any |= !m.trader_offers.is_empty();
@@ -2180,7 +2238,11 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.frog_variant = v.min(u8::MAX as u64) as u8;
         any = true;
     }
-    for (key, slot) in [("horse_armor", &mut m.horse_armor), ("drinking_item", &mut m.drinking_item)] {
+    for (key, slot) in [
+        ("horse_armor", &mut m.horse_armor),
+        ("drinking_item", &mut m.drinking_item),
+        ("llama_carpet", &mut m.llama_carpet),
+    ] {
         if let Some(v) = j.get(key).and_then(Json::as_str).filter(|v| !v.is_empty()) {
             *slot = Some(v.strip_prefix("minecraft:").unwrap_or(v).to_ascii_lowercase());
             any = true;
@@ -2195,7 +2257,9 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         any = true;
     }
     if let Some(mut inv) = j.get("mob_inventory").and_then(|v| inventory_from_json(v).ok()) {
-        inv.slots.resize(15, None);
+        let llama = j.get("mob_type").and_then(Json::as_str).is_some_and(|s| s.ends_with("llama"));
+        let slots = if llama { 3 * crate::sim::llama_strength(Some(&m)) as usize } else { 15 };
+        inv.slots.resize(slots, None);
         m.mob_inventory = Some(inv);
         any = true;
     }
@@ -2304,6 +2368,10 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         ("passenger2", &mut m.passenger2),
         ("vehicle", &mut m.vehicle),
         ("mate", &mut m.mate),
+        ("leash_holder", &mut m.leash_holder),
+        ("caravan_head", &mut m.caravan_head),
+        ("caravan_tail", &mut m.caravan_tail),
+        ("spit_target", &mut m.spit_target),
     ] {
         if let Some(id) = j.get(key).and_then(Json::as_u64) {
             *seat = Some(id as u32);
@@ -2450,7 +2518,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" | "shulker_bullet" | "dragon_fireball" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" | "shulker_bullet" | "dragon_fireball" | "llama_spit" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },

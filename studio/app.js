@@ -4248,6 +4248,14 @@ function renderBlockQuickActions(blk) {
       onclick: () => openWorkshop(mode),
     }, mode === 'anvil' ? 'Use Anvil' : 'Use Grindstone'));
   }
+  if (bMcId === 'enchanting_table') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Show what this table offers for an item, with the shelves around it',
+      onclick: () => openWorkshop('enchant'),
+    }, 'Enchant'));
+  }
   if (bMcId === 'cake') {
     triggerBtns.push(h('button', {
       type: 'button',
@@ -4982,7 +4990,17 @@ function entityStatePills(e, mobName) {
   add(e.tamed || e.parrot_tamed, 'TAMED', 'eff-pos');
   add(e.saddled, 'SADDLE', 'armor');
   add(e.horse_armor, 'BARDING', 'armor', String(e.horse_armor || '').replace(/_/g, ' '));
-  add(e.has_chest, `CHEST ${e.mob_inventory?.slots?.length || 0}/15`, 'armor', 'Chest slots in use');
+  add(num('temper') > 0 && !e.tamed, `TEMPER ${num('temper')}`, 'eff', 'The higher, the likelier a ride tames it');
+  add(isLlama(mobName), `STRENGTH ${num('llama_strength') || 3}`, 'armor', 'Each point is worth 3 chest slots');
+  add(e.llama_carpet, 'CARPET', 'armor', String(e.llama_carpet || '').replace(/_/g, ' '));
+  add(e.leash_knot, 'TIED UP', 'pose', `Lead tied to the fence at ${e.leash_knot}`);
+  add((e.leash_holder ?? null) !== null, `LEAD #${e.leash_holder}`, 'pose', 'Who holds the lead');
+  add((e.caravan_head ?? null) !== null, `FOLLOWS #${e.caravan_head}`, 'pose', 'Walks behind this llama in a caravan');
+  add((e.spit_target ?? null) !== null, `SPITS AT #${e.spit_target}`, 'anger');
+  add(mobName === 'bat', e.bat_flying ? 'FLYING' : 'ROOSTING', 'pose');
+  add(e.has_egg, num('lay_egg_ticks') > 0 ? 'DIGGING' : 'HAS EGG', 'love', 'Walks to sand on its home beach to lay');
+  add(e.frog_pregnant, 'PREGNANT', 'love', 'Looks for water to lay frogspawn on');
+  add(e.has_chest, `CHEST ${e.mob_inventory?.slots?.length || 0}/${isLlama(mobName) ? 3 * (num('llama_strength') || 3) : 15}`, 'armor', 'Chest slots in use');
   add(e.camel_sitting, 'SITTING', 'pose');
   add(num('camel_dash_cooldown') > 0, `DASH ${num('camel_dash_cooldown')}`, 'pose', 'Ticks until the camel can dash again');
   for (const k of ['passenger', 'passenger2']) add(e[k] !== undefined && e[k] !== null, `RIDER #${e[k]}`, 'pose');
@@ -5013,7 +5031,9 @@ function entityStatePills(e, mobName) {
 }
 
 const HORSE_ARMORS = ['leather_horse_armor', 'iron_horse_armor', 'golden_horse_armor', 'diamond_horse_armor'];
-const MOUNT_MOBS = new Set(['horse', 'donkey', 'mule', 'camel']);
+const LLAMA_COATS = ['creamy', 'white', 'brown', 'gray'];
+const isLlama = (mob) => mob === 'llama' || mob === 'trader_llama';
+const MOUNT_MOBS = new Set(['horse', 'donkey', 'mule', 'camel', 'llama', 'trader_llama']);
 const NAME_PRESETS = { vindicator: 'Johnny', sheep: 'jeb_', rabbit: 'Toast' };
 
 /** Degrees as the engine wants them: 0 is south (+Z), -90 is east (+X). */
@@ -5027,6 +5047,7 @@ function mobVariantText(e, mobName) {
     const marks = (e.horse_variant >> 8) & 0xff;
     return pick(HORSE_COATS, e.horse_variant & 0xff) + (marks ? `, ${pick(HORSE_MARKINGS, marks)} markings` : '');
   }
+  if (isLlama(mobName)) return pick(LLAMA_COATS, e.llama_variant || 0);
   if (mobName === 'frog') return pick(FROG_VARIANTS, e.frog_variant) || String(e.variant || '');
   if (mobName === 'axolotl' && e.axolotl_variant !== undefined) return pick(['lucy', 'wild', 'gold', 'cyan', 'blue'], e.axolotl_variant);
   if (mobName === 'parrot' && e.parrot_variant !== undefined) return pick(['red_blue', 'blue', 'green', 'yellow_blue', 'gray'], e.parrot_variant);
@@ -5039,8 +5060,14 @@ function mobVariantText(e, mobName) {
 function mountActionRpc(e, action, extra = {}) {
   const label = `${String(e.mob).replace(/_/g, ' ')} #${e.id}`;
   const res = callTimelineTriggerRpc('timeline_mount_action', { entity_id: e.id, action, ...extra }, '');
+  if (action === 'try_tame' && res?.ok === false) {
+    toast(`${label}: ${res.reason || 'not now'}. Temper ${res.temper || 0}; each try and most foods raise it.`, 3200);
+    return res;
+  }
   if (!res || res.ok === false) return res;
   const msg = {
+    try_tame: () => `${label} let you ride: it is tame now`,
+    equip_carpet: () => `${label} wears a ${String(res.llama_carpet || extra.armor).replace(/_/g, ' ')}`,
     tame: () => (res.tamed ? `Tamed ${label}` : `${label} is not tamed yet`),
     saddle: () => `Saddled ${label}`,
     equip_chest: () => `Put a chest on ${label} (${res.chest_slots || 15} slots)`,
@@ -5060,9 +5087,13 @@ function buildMountBar(e, entities) {
   const ui = state.mountUi;
   const btn = (text, title, onclick, disabled = false) => h('button', { type: 'button', class: 'sm', title, disabled, onclick: guard(onclick) }, text);
   const row = [];
-  if (mob !== 'camel') row.push(btn('Tame', 'Tame this animal', () => mountActionRpc(e, 'tame'), !!e.tamed));
-  row.push(btn('Saddle', 'Put a saddle on', () => mountActionRpc(e, 'saddle'), !!e.saddled));
-  if (mob === 'donkey' || mob === 'mule') row.push(btn('Chest', 'Add a 15-slot chest', () => mountActionRpc(e, 'equip_chest'), !!e.has_chest));
+  const llama = isLlama(mob);
+  if (mob !== 'camel') {
+    row.push(btn('Tame', 'Tame this animal', () => mountActionRpc(e, 'tame'), !!e.tamed));
+    row.push(btn('Try Ride', 'Get on once without taming it first: it throws you off until its temper is high enough', () => mountActionRpc(e, 'try_tame'), !!e.tamed));
+  }
+  if (!llama) row.push(btn('Saddle', 'Put a saddle on', () => mountActionRpc(e, 'saddle'), !!e.saddled));
+  if (mob === 'donkey' || mob === 'mule' || llama) row.push(btn('Chest', `Add a ${llama ? 3 * (e.llama_strength || 3) : 15}-slot chest`, () => mountActionRpc(e, 'equip_chest'), !!e.has_chest));
   if (mob === 'horse') {
     const sel = h('select', {
       class: 'sm', 'aria-label': 'Horse armor',
@@ -5070,6 +5101,14 @@ function buildMountBar(e, entities) {
     }, ...HORSE_ARMORS.map((a) => h('option', { value: a }, a.replace('_horse_armor', ''))));
     sel.value = ui.armor;
     row.push(h('span', { class: 'mount-group' }, sel, btn('Armor', 'Equip the chosen horse armor', () => mountActionRpc(e, 'equip_armor', { armor: ui.armor }))));
+  }
+  if (llama) {
+    const sel = h('select', {
+      class: 'sm', 'aria-label': 'Carpet color',
+      onchange: (ev) => { ui.carpet = ev.target.value; ev.target.blur(); },
+    }, ...DYE_ORDER.map((c) => h('option', { value: `${c}_carpet` }, c.replace(/_/g, ' '))));
+    sel.value = ui.carpet || 'red_carpet';
+    row.push(h('span', { class: 'mount-group' }, sel, btn('Carpet', 'Dress the llama in this carpet', () => mountActionRpc(e, 'equip_carpet', { armor: sel.value }))));
   }
   if (mob === 'camel') row.push(btn(e.camel_sitting ? 'Stand' : 'Sit', 'Toggle the sitting pose', () => mountActionRpc(e, 'toggle_sit')));
 
@@ -5085,7 +5124,7 @@ function buildMountBar(e, entities) {
     btn(move === 'dash' ? 'Dash' : 'Jump', `${move === 'dash' ? 'Dash' : 'Jump'} in the camera direction at this power`,
       () => mountActionRpc(e, move, { power: ui.power / 100, yaw_deg: getLookYawDeg() }),
       move === 'dash' && Number(e.camel_dash_cooldown || 0) > 0));
-  row.push(launch);
+  if (!llama) row.push(launch);
 
   const taken = new Set((entities || []).flatMap((x) => [x.passenger, x.passenger2]));
   const dist = (x) => Math.hypot(...[0, 1, 2].map((i) => (x.pos?.[i] || 0) - (e.pos?.[i] || 0)));
@@ -5103,6 +5142,30 @@ function buildMountBar(e, entities) {
       () => mountActionRpc(e, 'mount', { passenger_id: Number(riderSel.value) }), !riders.length),
     btn('Dismount', 'Everyone off', () => mountActionRpc(e, 'dismount'), !hasRider)));
   return h('div', { class: 'entity-quick-bar mount-bar', role: 'group', 'aria-label': `Riding controls for ${mob} #${e.id}` }, ...row);
+}
+
+/** Ties a mob to the selected fence, or hands its lead to the nearest mob. Takes the lead off when it has one. */
+function leashMobRpc(e, label) {
+  const on = (e.leash_holder ?? null) !== null || !!e.leash_knot;
+  const params = { entity_id: e.id };
+  let to = '';
+  if (!on) {
+    const sel = state.selectedPos && state.blockByPos.get(posStr(state.selectedPos));
+    if (sel && /(^|_)fence$/.test(getEffectiveBlockId(sel))) {
+      params.fence_pos = [...sel.pos];
+      to = `the fence at ${fmtPos(sel.pos)}`;
+    } else {
+      const dist = (x) => Math.hypot(...[0, 1, 2].map((i) => (x.pos?.[i] || 0) - (e.pos?.[i] || 0)));
+      const holder = (state.tlState?.entities || []).filter((x) => x.id !== e.id && x.type === 'mob').sort((a, b) => dist(a) - dist(b))[0];
+      if (!holder) return toast('Select a fence, or spawn another mob to hold the lead.');
+      params.holder_id = holder.id;
+      to = `${String(holder.mob).replace(/_/g, ' ')} #${holder.id}`;
+    }
+  }
+  const res = callTimelineTriggerRpc('timeline_leash_mob', params, '');
+  if (res?.ok === false) toast(`${label} #${e.id}: ${res.reason || 'takes no lead'}`);
+  else if (res) toast(on ? `Took the lead off ${label} #${e.id}` : `${label} #${e.id} is on a lead held by ${to}`);
+  return res;
 }
 
 function nameMobRpc(e, name) {
@@ -5146,7 +5209,8 @@ function feedMobRpc(e, item, label) {
   const food = item.replace(/_/g, ' ');
   const msg = {
     noop: `${label} #${e.id} does not want ${food} right now`,
-    in_love: `${label} #${e.id} is in love. ${String(e.mob) === 'mule' ? 'Mules never breed.' : 'Feed a second one nearby to get a foal.'}`,
+    in_love: `${label} #${e.id} is in love. ${String(e.mob) === 'mule' ? 'Mules never breed.' : `Feed a second one nearby to get ${{ turtle: 'eggs', frog: 'frogspawn', sniffer: 'an egg' }[e.mob] || 'a baby'}.`}`,
+    tamed: `${label} #${e.id} ${e.mob === 'ocelot' ? 'trusts you' : 'is tame'} now`,
   }[res.action];
   toast(msg || `Fed ${food} to ${label} #${e.id}`);
 }
@@ -5666,13 +5730,14 @@ function renderEntitiesList(entities, force = false) {
         cow: 'wheat', sheep: 'wheat', mooshroom: 'wheat',
         pig: 'carrot', rabbit: 'carrot',
         chicken: 'wheat_seeds', parrot: 'wheat_seeds',
-        wolf: 'bone', cat: 'cod', fox: 'sweet_berries',
+        wolf: ['bone', 'beef'], cat: 'cod', fox: 'sweet_berries',
         axolotl: 'tropical_fish_bucket', turtle: 'seagrass',
         bee: 'poppy', frog: 'slime_ball', armadillo: 'spider_eye',
         strider: 'warped_fungus', sniffer: 'torchflower_seeds',
         dolphin: 'cod', hoglin: 'crimson_fungus',
         horse: ['golden_carrot', 'hay_block'], donkey: ['golden_carrot', 'hay_block'],
         mule: ['golden_carrot', 'hay_block'], camel: 'cactus',
+        llama: ['wheat', 'hay_block'], trader_llama: ['wheat', 'hay_block'],
         tadpole: 'slime_ball', goat: 'wheat', ocelot: 'cod',
       };
       for (const foodItem of [FEED_ITEMS[mobName] || []].flat()) {
@@ -5797,6 +5862,15 @@ function renderEntitiesList(entities, force = false) {
           fire_immune: nextImm,
         }, `${nextImm ? 'Enabled' : 'Disabled'} immunity on ${label} #${e.id}`)),
       }, nextImm ? 'Toggle Immune' : 'Unset Immune'));
+    }
+    if (entKind === 'mob' || mobName) {
+      const onLead = (e.leash_holder ?? null) !== null || !!e.leash_knot;
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: onLead ? `Take the lead off ${label} #${e.id}` : `Tie ${label} #${e.id} to the selected fence, or let the nearest mob lead it`,
+        onclick: guard(() => leashMobRpc(e, label)),
+      }, onLead ? 'Unleash' : 'Lead'));
     }
     actBtns.push(h('button', {
       type: 'button',
@@ -11390,7 +11464,7 @@ function classifyTemplateTags(t) {
   if (/sculk|warden|catalyst|calibrat/.test(text)) tags.add('sculk');
   if (/copper|bulb|lightning|patina|shelf|golem|trial|vault/.test(text)) tags.add('copper');
   if (/nether|piglin|ghast|blaze|strider|hoglin|wither|anchor|basalt|lava|barter|portal/.test(text)) tags.add('nether');
-  if (/farm|arena|ranch|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic|goat|ocelot|puffer|evoker|ravager|vex|lingering|allay|parrot|rabbit|axolotl|husk|snow_?golem|horse|donkey|equid|camel|vindicator|tadpole|trader|trident|fishing/.test(text)) tags.add('mob_farm');
+  if (/farm|arena|ranch|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic|goat|ocelot|puffer|evoker|ravager|vex|lingering|allay|parrot|rabbit|axolotl|husk|snow_?golem|horse|donkey|equid|camel|llama|vindicator|tadpole|trader|trident|fishing/.test(text)) tags.add('mob_farm');
   if (/villager|trading|raid|bell|cure|gossip|village|trader/.test(text)) tags.add('villager');
   if (/minecart|rail|cart|boat|station|smelter|unloader|rollercoaster|highway|ice/.test(text)) tags.add('minecart');
   if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|bookshelf|enchant|signal|anvil|grindstone|composter/.test(text)) tags.add('analog');
@@ -12399,7 +12473,7 @@ function wireInspector() {
     'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
     'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
     'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo', 'rabbit',
-    'horse', 'donkey', 'mule', 'camel', 'goat', 'ocelot',
+    'horse', 'donkey', 'mule', 'camel', 'goat', 'ocelot', 'llama', 'trader_llama', 'sniffer',
   ]);
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
@@ -12411,6 +12485,8 @@ function wireInspector() {
     parrot: { label: 'Parrot Variant', opts: ['red_blue', 'blue', 'green', 'yellow_blue', 'gray'] },
     rabbit: { label: 'Rabbit Coat', opts: ['brown', 'white', 'black', 'white_splotched', 'gold', 'salt', 'evil'] },
     horse: { label: 'Horse Coat', opts: HORSE_COATS },
+    llama: { label: 'Llama Coat', opts: LLAMA_COATS },
+    trader_llama: { label: 'Llama Coat', opts: LLAMA_COATS },
     cat: { label: 'Cat Variant', opts: ['tabby', 'black', 'red', 'siamese', 'british_shorthair', 'calico', 'persian', 'ragdoll', 'white', 'jellie', 'all_black'] },
   };
   const syncSpawnMetaUi = () => {
@@ -12512,6 +12588,8 @@ function wireInspector() {
             if (et === 'sheep') entObj.sheep_color = DYE_ORDER.indexOf(cv);
           } else if (et === 'horse') {
             entObj.horse_variant = HORSE_COATS.indexOf(cv) | (HORSE_MARKINGS.indexOf($('spawnMetaMarkings')?.value || 'none') << 8);
+          } else if (isLlama(et)) {
+            entObj.llama_variant = LLAMA_COATS.indexOf(cv);
           } else if (et === 'frog') {
             entObj.variant = cv;
             entObj.frog_variant = FROG_VARIANTS.indexOf(cv);
@@ -14278,13 +14356,14 @@ function syncWorkshopItemUi(side) {
 function setWorkshopMode(mode) {
   state.workshop.mode = mode;
   setPressed($('wsModeGroup').querySelectorAll('button'), (b) => b.dataset.wsMode === mode);
-  for (const el of $('workshopCard').querySelectorAll('[data-anvil-only]')) el.hidden = mode !== 'anvil';
-  $('btnWsRun').textContent = mode === 'anvil' ? 'Use Anvil' : 'Use Grindstone';
+  for (const el of $('workshopCard').querySelectorAll('[data-ws-only]')) el.hidden = !el.dataset.wsOnly.split(' ').includes(mode);
+  $('btnWsRun').textContent = { anvil: 'Use Anvil', grindstone: 'Use Grindstone', enchant: 'Show Offers' }[mode];
+  if (mode === 'enchant') $('wsShelves').placeholder = findWorkshopBlock('enchant') ? 'Count' : '15';
   showWorkshopResult(null);
 }
 
 function findWorkshopBlock(mode) {
-  const ids = mode === 'anvil' ? ['anvil', 'chipped_anvil', 'damaged_anvil'] : ['grindstone'];
+  const ids = { anvil: ['anvil', 'chipped_anvil', 'damaged_anvil'], grindstone: ['grindstone'], enchant: ['enchanting_table'] }[mode];
   const ok = (b) => !!b && ids.includes(getEffectiveBlockId(b));
   const sel = state.selectedPos && state.blockByPos.get(posStr(state.selectedPos));
   return ok(sel) ? sel : getBlocksArray().find(ok) || null;
@@ -14329,8 +14408,34 @@ const enchantNames = (list) => (Array.isArray(list)
   ? list.map((x) => (typeof x === 'string' ? x.replace(/^minecraft:/, '').replace(/_/g, ' ') : formatEnchants([x]))).join(', ')
   : (list ? String(list) : ''));
 
+/** The three offers of the enchanting table in the build, or of a table with the given number of shelves. */
+function showEnchantingOffers() {
+  const item = cleanItemId($('wsLeftItem').value);
+  if (!item) return toast('Put an item in first.');
+  const params = { item, xp_seed: Math.trunc(Number($('wsXpSeed').value) || 0) };
+  const table = findWorkshopBlock('enchant');
+  if ($('wsShelves').value !== '') params.bookshelves = Math.max(0, Math.min(15, Math.trunc(Number($('wsShelves').value))));
+  else if (table) params.pos = [...table.pos];
+  showWorkshopResult(null);
+  const res = callTimelineTriggerRpc('enchanting_offers', params, '');
+  if (!res) return;
+  const box = $('wsResult');
+  const head = `${res.bookshelves} ${res.bookshelves === 1 ? 'bookshelf' : 'bookshelves'}`;
+  $('wsBadge').textContent = head;
+  box.hidden = false;
+  box.dataset.tone = '';
+  box.replaceChildren(
+    h('b', {}, `${item.replace(/_/g, ' ')}, ${head}`),
+    h('dl', { class: 'kv' }, res.offers.filter((o) => o.enchants.length).map((o) => kvRow(
+      `level ${o.level}`, `${formatEnchants(o.enchants)} (${o.lapis ? `${o.lapis} lapis, ` : ''}${plural(o.levels_spent, 'level')})`))),
+    ...(res.offers.some((o) => o.enchants.length) ? [] : [h('p', { class: 'hint' }, 'No offers for this item.')]),
+    ...(res.matches_game ? [] : [h('p', { class: 'hint' }, 'This version rolls differently: levels and odds are right, the exact picks are not.')]),
+  );
+}
+
 function runWorkshop() {
   const { mode } = state.workshop;
+  if (mode === 'enchant') return showEnchantingOffers();
   let left;
   let right;
   try {
@@ -15992,6 +16097,7 @@ function buildCommandPaletteCatalog() {
   add('fish:cast', 'World', 'Cast Fishing Rod', 'Uses Lure and Luck of the Sea from the Spawn card', '', () => castFishingRod());
   add('fish:reel', 'World', 'Reel In Fishing Rod', 'Land the catch while the bobber bites', '', () => reelLatestBobber());
   add('ws:anvil', 'Inspect', 'Open Anvil', 'Combine, repair and rename items', '', () => openWorkshop('anvil'));
+  add('ws:enchant', 'Inspect', 'Open Enchanting Table', 'The three offers for an item and XP seed', '', () => openWorkshop('enchant'));
   add('ws:grindstone', 'Inspect', 'Open Grindstone', 'Strip enchantments for XP', '', () => openWorkshop('grindstone'));
   add('world:snapChunk', 'World', 'Chunk Alignment: Snap Build to Chunk (0,0)', 'Minimize chunk-boundary crossings', '', () => snapToChunkOrigin());
 

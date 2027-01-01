@@ -809,6 +809,7 @@ _KNOWN_MOB_IDS = {
     "goat", "ocelot", "pufferfish",
     "parrot", "rabbit",
     "horse", "donkey", "mule", "camel", "tadpole", "wandering_trader",
+    "llama", "trader_llama", "bat",
 }
 
 _HELMET_MAX_DURABILITY: Dict[str, int] = {
@@ -1239,7 +1240,9 @@ def _parse_environment_nbt(comp: Dict[str, Any]) -> Dict[str, Any]:
     return env
 
 
-_EQUID_MOBS = ("horse", "donkey", "mule", "camel")
+_LLAMAS = ("llama", "trader_llama")
+_EQUID_MOBS = ("horse", "donkey", "mule", "camel", *_LLAMAS)
+_PACK_MOBS = ("donkey", "mule", *_LLAMAS)
 _HORSE_ARMOR_ITEMS = ("leather_horse_armor", "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor")
 _ATTRIBUTE_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     # (engine field, Java 1.21.4 attribute id, Bedrock attribute id)
@@ -1265,8 +1268,13 @@ def _positive_int(raw: Any) -> int:
     return max(0, int(raw)) if raw is not None else 0
 
 
+def _llama_strength(ent: Dict[str, Any]) -> int:
+    """Strength 1..5; the engine takes 3 when it is not set."""
+    return max(1, min(5, _positive_int(_first_present(ent, "llama_strength", "strength")) or 3))
+
+
 def _equid_chest_slots(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Chest contents of a donkey or mule: engine `mob_inventory.slots`, or the `items` / `inventory` shorthands."""
+    """Chest contents of a donkey, mule or llama: engine `mob_inventory.slots`, or the `items` / `inventory` shorthands."""
     inv = ent.get("mob_inventory")
     if isinstance(inv, dict) and isinstance(inv.get("slots"), list):
         return [st for st in inv["slots"] if isinstance(st, dict)]
@@ -1274,7 +1282,7 @@ def _equid_chest_slots(ent: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _serialize_wave21_mob_nbt(ent: Dict[str, Any], mob_name: str, comp: Dict[str, Any], bedrock: bool = False) -> None:
-    """Write attributes and the gear of horses, donkeys, mules and camels into entity compound `comp`."""
+    """Write attributes and the gear of horses, donkeys, mules, camels and llamas into entity compound `comp`."""
     item_nbt = _serialize_bedrock_item_nbt if bedrock else _serialize_item_stack_nbt
     attrs: List[Dict[str, Any]] = []
     for field, java_id, bedrock_id in _ATTRIBUTE_FIELDS:
@@ -1313,7 +1321,14 @@ def _serialize_wave21_mob_nbt(ent: Dict[str, Any], mob_name: str, comp: Dict[str
         if armor is not None:
             comp["body_armor_item"] = item_nbt(armor)
             comp["body_armor_drop_chance"] = nbt_float(2.0)
-    elif mob_name in ("donkey", "mule"):
+    elif mob_name in _PACK_MOBS:
+        if mob_name in _LLAMAS:
+            # The game reads a missing strength as 1.
+            comp["Strength"] = nbt_int(_llama_strength(ent))
+            carpet = _coerce_hand_item_dict(ent.get("llama_carpet"))
+            if carpet is not None and not bedrock:
+                comp["body_armor_item"] = item_nbt(carpet)
+                comp["body_armor_drop_chance"] = nbt_float(2.0)
         chest_slots = _equid_chest_slots(ent)
         if ent.get("has_chest") or chest_slots:
             comp["Chested" if bedrock else "ChestedHorse"] = nbt_byte(1)
@@ -1327,7 +1342,7 @@ def _serialize_wave21_mob_nbt(ent: Dict[str, Any], mob_name: str, comp: Dict[str
 
 
 def _parse_wave21_mob_nbt(ent_nbt: Dict[str, Any], short: str, ent: Dict[str, Any]) -> None:
-    """Gear of horses, donkeys, mules and camels; also reads pre-1.20.5, 1.21.5+ `equipment` and Bedrock layouts."""
+    """Gear of horses, donkeys, mules, camels and llamas; also reads pre-1.20.5, 1.21.5+ `equipment` and Bedrock layouts."""
     equipment = ent_nbt.get("equipment") if isinstance(ent_nbt.get("equipment"), dict) else {}
 
     def _stack_id(raw: Any) -> str:
@@ -1355,12 +1370,22 @@ def _parse_wave21_mob_nbt(ent_nbt: Dict[str, Any], short: str, ent: Dict[str, An
             if armor_id in _HORSE_ARMOR_ITEMS:
                 ent["horse_armor"] = armor_id
                 break
-    elif short in ("donkey", "mule"):
+    elif short in _PACK_MOBS:
+        if short in _LLAMAS:
+            for raw_carpet in (ent_nbt.get("body_armor_item"), equipment.get("body"), ent_nbt.get("DecorItem")):
+                carpet = _stack_id(raw_carpet)
+                if carpet.endswith("_carpet"):
+                    ent["llama_carpet"] = carpet
+                    break
         if ent_nbt.get("ChestedHorse") or ent_nbt.get("Chested"):
             ent["has_chest"] = True
             slots = _parse_nbt_items_list(ent_nbt.get("Items") if "Items" in ent_nbt else ent_nbt.get("ChestItems"))
             if slots:
-                ent["mob_inventory"] = {"size": 15, "slots": slots}
+                # Before 1.20.5 the chest started at slot 2, after the saddle and armour slots.
+                if "Items" in ent_nbt and any("Count" in it for it in ent_nbt["Items"] if isinstance(it, dict)):
+                    slots = [{**st, "slot": st["slot"] - 2} for st in slots if st.get("slot", 0) >= 2]
+                size = 3 * _llama_strength({"strength": ent_nbt.get("Strength")}) if short in _LLAMAS else 15
+                ent["mob_inventory"] = {"size": size, "slots": slots}
     elif short == "camel":
         if int(ent_nbt.get("LastPoseTick", 0)) < 0:
             ent["camel_sitting"] = True
@@ -1661,7 +1686,7 @@ def _write_game_tags(comp: Dict[str, Any], ent: Dict[str, Any], etype: str, mob:
         elif ntype.endswith("ttl"):
             memories[f"minecraft:{tag[1:]}"] = {"value": nbt_byte(1) if ntype == "true ttl" else {}, "ttl": out}
         else:
-            memories[f"minecraft:{tag[1:]}"] = {"value": out}
+            memories[f"minecraft:{tag[1:]}"] = {"value": {} if ntype == "unit" else out}
     if memories:
         comp["Brain"] = {"memories": memories}
 
@@ -1676,7 +1701,7 @@ def _read_game_tags(ent_nbt: Dict[str, Any], ent: Dict[str, Any], etype: str, mo
             memory = memories.get(tag[1:])
             if not isinstance(memory, dict):
                 continue
-            raw = memory.get("ttl") if ntype.endswith("ttl") else memory.get("value", memory)
+            raw = 1 if ntype == "unit" else memory.get("ttl") if ntype.endswith("ttl") else memory.get("value", memory)
         if raw is None:
             continue
         if ntype == "pos":
@@ -1918,7 +1943,7 @@ def _nest_linked_riders(entities: Any) -> List[Dict[str, Any]]:
 def _link_nested_riders(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Inverse of `_nest_linked_riders` for loaded entities.
 
-    Riders of horses, donkeys, mules and camels (and of any vehicle exported from engine ids) become top-level
+    Riders of horses, donkeys, mules, camels and llamas (and of any vehicle exported from engine ids) become top-level
     entities linked by id, because the engine only simulates top-level entities. Other vehicles keep
     their nested `passengers`. Ids that are already set are kept. References point at the new ids, or are
     dropped when their entity did not come along.
@@ -2615,6 +2640,10 @@ def _parse_entity_nbt(
         if ent_nbt.get(tag):
             ent[key] = True
     _read_game_tags(ent_nbt, ent, etype, mob, block_offset)
+    if mob == "turtle" and all(f"HomePos{axis}" in ent_nbt for axis in "XYZ"):
+        home = [int(ent_nbt[f"HomePos{axis}"]) + o for axis, o in zip("XYZ", block_offset)]
+        if home != [math.floor(float(v)) for v in ent.get("pos") or ()]:
+            ent["home_pos"] = home
     _read_engine_tags(ent_nbt, ent, etype, mob, block_offset)
     if mob == "goat":
         for side in ("left", "right"):
@@ -2755,7 +2784,7 @@ def _serialize_mob_nbt(ent: Dict[str, Any], mob: str, comp: Dict[str, Any], bedr
                 comp[tag] = nbt_list(TAG_COMPOUND, [item_nbt(stack)])
     elif any(hands):
         comp["HandItems"] = nbt_list(TAG_COMPOUND, [item_nbt(st) if st is not None else {} for st in hands])
-    items = _extract_entity_items(ent) if mob not in ("donkey", "mule") else []
+    items = _extract_entity_items(ent) if mob not in _PACK_MOBS else []
     carried = _coerce_hand_item_dict(ent.get("allay_carrying")) if mob == "allay" else None
     if carried is not None:
         items = [{**(items[0] if items and items[0].get("item") == carried["item"] else {}), **carried}]
@@ -2790,6 +2819,9 @@ def _serialize_mob_nbt(ent: Dict[str, Any], mob: str, comp: Dict[str, Any], bedr
     elif mob == "wandering_trader":
         if ent.get("trader_offers"):
             comp["Offers"] = _offers_nbt(ent["trader_offers"])
+    elif mob == "bat":
+        if value("bat_flying") is None:
+            comp["BatFlags"] = nbt_byte(1)
     elif mob == "ocelot":
         if ent.get("trusting"):
             comp["Trusting"] = nbt_byte(1)
@@ -3041,6 +3073,11 @@ def _serialize_entity_nbt(
         if ent.get(key) and not (key == "glowing" and ent.get("glowing_ticks") and etype == "mob" and not bedrock):
             comp[tag] = nbt_byte(1)
     _write_game_tags(comp, ent, etype, mob, block_offset)
+    if mob == "turtle" and not bedrock:
+        # Without these the game sends the turtle to lay its eggs at 0 0 0.
+        home = ent.get("home_pos") or [math.floor(float(v)) for v in ent.get("pos") or (0, 0, 0)]
+        for axis, v, o in zip("XYZ", home, block_offset):
+            comp[f"HomePos{axis}"] = nbt_int(int(v) - o)
     _write_engine_tags(comp, ent, etype, mob, block_offset)
     if ent.get("engine_ref_id") is not None:
         comp["RSEngineId"] = nbt_int(int(ent["engine_ref_id"]))

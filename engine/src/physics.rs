@@ -1799,6 +1799,10 @@ pub fn tick_entities_env(
 pub const EM_HAS_STATUS: u8 = 1 << 0;
 pub const EM_HAS_PASSENGER: u8 = 1 << 1;
 pub const EM_HAS_PORTAL_CD: u8 = 1 << 2;
+/// Something only `Simulator::tick_living_extras` handles: love, a lead, an egg to lay.
+pub const EM_HAS_LIVING: u8 = 1 << 3;
+/// A mob with `NoAI`.
+pub const EM_HAS_NO_AI: u8 = 1 << 4;
 
 #[inline]
 pub fn is_infested_block(blk: &Block) -> bool {
@@ -2321,7 +2325,13 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
         if m.portal_cooldown > 0 {
             f |= EM_HAS_PORTAL_CD;
         }
-        if f == (EM_HAS_STATUS | EM_HAS_PASSENGER | EM_HAS_PORTAL_CD) {
+        if m.in_love_ticks > 0 || m.has_egg || m.frog_pregnant || m.leash_holder.is_some() || m.leash_knot.is_some() {
+            f |= EM_HAS_LIVING;
+        }
+        if m.no_ai {
+            f |= EM_HAS_NO_AI;
+        }
+        if f == (EM_HAS_STATUS | EM_HAS_PASSENGER | EM_HAS_PORTAL_CD | EM_HAS_LIVING | EM_HAS_NO_AI) {
             break;
         }
     }
@@ -4109,6 +4119,10 @@ pub fn tick_entities_full_cached(
                     }
                 } else if pkind == ProjectileKind::Trident {
                     entities[i].vel[1] -= 0.05;
+                } else if pkind == ProjectileKind::LlamaSpit {
+                    if entities[i].age > 1 {
+                        entities[i].vel[1] -= 0.06;
+                    }
                 } else if pkind == ProjectileKind::ExperienceBottle {
                     entities[i].vel[1] -= 0.07;
                 } else if !matches!(
@@ -4147,12 +4161,13 @@ pub fn tick_entities_full_cached(
                             continue;
                         }
                         let epos = entities[j].pos;
-                        let hw = entities[j].half_width() + 0.2;
+                        // `ProjectileUtil.getEntityHitResult` grows the target's box by 0.3 on every side.
+                        let hw = entities[j].half_width() + 0.3;
                         let h = entities[j].height();
                         if (sx - epos[0]).abs() <= hw
                             && (sz - epos[2]).abs() <= hw
-                            && sy >= epos[1]
-                            && sy <= epos[1] + h
+                            && sy >= epos[1] - 0.3
+                            && sy <= epos[1] + h + 0.3
                         {
                             if matches!(entities[j].kind, EntityKind::EndCrystal { .. }) {
                                 entities[j].alive = false;
@@ -4244,7 +4259,7 @@ pub fn tick_entities_full_cached(
                                 break 'sweep;
                             }
                             // Ignore self-hit for SmallFireball / ShulkerBullet fired by this mob!
-                            if matches!(pkind, ProjectileKind::SmallFireball | ProjectileKind::ShulkerBullet)
+                            if matches!(pkind, ProjectileKind::SmallFireball | ProjectileKind::ShulkerBullet | ProjectileKind::LlamaSpit)
                                 && entity_meta
                                     .get(&entities[i].id)
                                     .and_then(|m| m.fireball_source_id)
@@ -4381,6 +4396,22 @@ pub fn tick_entities_full_cached(
                                         *meta_flags |= EM_HAS_STATUS;
                                     }
                                 }
+                                entities[i].alive = false;
+                            } else if pkind == ProjectileKind::LlamaSpit {
+                                let target_eid = entities[j].id;
+                                let worn = entity_meta.get(&target_eid).map_or((0.0, 0.0, 0), |m| (m.armor, m.armor_toughness, m.protection_points));
+                                if let EntityKind::Mob { mob_type: hit, health, hurt_cooldown, .. } = &mut entities[j].kind {
+                                    if *hurt_cooldown == 0 {
+                                        let armor = (worn.0 + hit.natural_armor()) as f64;
+                                        let dealt = mace_damage_after_armor(1.0, armor, worn.1 as f64, 0);
+                                        *health -= damage_after_protection(dealt, worn.2) as f32;
+                                        *hurt_cooldown = 10;
+                                        external_damaged_mobs.push(target_eid);
+                                    }
+                                }
+                                let flat = (ivx * ivx + ivz * ivz).sqrt().max(0.1);
+                                entities[j].vel[0] += ivx / flat * 0.25;
+                                entities[j].vel[2] += ivz / flat * 0.25;
                                 entities[i].alive = false;
                             } else if pkind == ProjectileKind::DragonFireball {
                                 entities[i].alive = false;
@@ -4992,7 +5023,7 @@ pub fn tick_entities_full_cached(
                             }
                             vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
                         }
-                        ProjectileKind::ShulkerBullet => {
+                        ProjectileKind::ShulkerBullet | ProjectileKind::LlamaSpit => {
                             entities[i].alive = false;
                             vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
                         }
@@ -5954,6 +5985,8 @@ pub fn tick_entities_full_cached(
                     hurt_cooldown -= 1;
                 }
                 let mob_id = entities[i].id;
+                // `NoAI`: no goals, no brain and no `travel`, so it neither walks, falls nor gets pushed.
+                let no_ai = (*meta_flags & EM_HAS_NO_AI) != 0 && entity_meta.get(&mob_id).is_some_and(|m| m.no_ai);
                 let mut feet_bp = entities[i].block_pos();
                 let h = mob_type.height();
 
@@ -5990,9 +6023,14 @@ pub fn tick_entities_full_cached(
                 };
                 let prev_x = entities[i].pos[0];
                 let prev_z = entities[i].pos[2];
+                // `LivingEntity.travel`: move first, then `(vy - 0.08) * 0.98`.
+                let mut late_gravity = false;
                 if mob_type == MobKind::Shulker {
                     entities[i].vel = [0.0, 0.0, 0.0];
                     entities[i].on_ground = true;
+                } else if no_ai {
+                    entities[i].vel = [0.0; 3];
+                    fall_distance = 0.0;
                 } else {
                     if lev_pre {
                         // Wave 18 Gap #5: Levitation I = +0.05 blk/GT upward float, zero fall damage!
@@ -6008,6 +6046,8 @@ pub fn tick_entities_full_cached(
                         if entities[i].vel[1] < 0.0 {
                             entities[i].vel[1] *= 0.6;
                         }
+                    } else if mob_type == MobKind::Bat {
+                        // `Simulator::tick_bat` has already set up this move.
                     } else if matches!(
                         mob_type,
                         MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Vex | MobKind::Ghast | MobKind::Phantom
@@ -6016,7 +6056,23 @@ pub fn tick_entities_full_cached(
                     } else if (matches!(mob_type, MobKind::Guardian | MobKind::ElderGuardian | MobKind::Turtle) || mob_type.is_aquatic()) && in_water_pre {
                         entities[i].vel[1] *= 0.85;
                     } else {
-                        entities[i].vel[1] -= 0.08;
+                        let slowed = |feet: &Block| {
+                            feet.is_climbable()
+                                || matches!(feet, Block::Custom { id, .. } if matches!(id.as_str(), "powder_snow" | "sweet_berry_bush" | "cobweb"))
+                        };
+                        // Striders keep the bobbing that holds them on lava.
+                        late_gravity = mob_type != MobKind::Strider
+                            && (pre_env_clean || !(in_water_pre || in_lava_pre || slowed(get_block(blocks, feet_bp))));
+                        // A mob placed standing on something, up to a sixteenth above it, starts out resting on it.
+                        let [x, y, z] = entities[i].pos;
+                        let rests = entities[i].vel[1] == 0.0
+                            && (entities[i].on_ground
+                                || get_block(blocks, Pos::new(x.floor() as i32, (y - 0.06).floor() as i32, z.floor() as i32)).is_collidable());
+                        if late_gravity && rests {
+                            entities[i].vel[1] = -0.0784;
+                        } else if !late_gravity || entities[i].on_ground {
+                            entities[i].vel[1] -= 0.08;
+                        }
                     }
                     // Guardian / ElderGuardian flops out of water on land!
                     if matches!(mob_type, MobKind::Guardian | MobKind::ElderGuardian) && !in_water_pre && entities[i].on_ground {
@@ -6131,11 +6187,21 @@ pub fn tick_entities_full_cached(
                     entities[i].pos[1] += entities[i].vel[1];
                     entities[i].pos[2] += entities[i].vel[2];
                 } else if mob_type != MobKind::Shulker {
-                    // O(1) L1 resting-mob / hovering-flier collision short-circuit!
-                    let hovering_fast = matches!(
+                    // Motion this small ends here, so that the short-circuit below, which depends on what is cached,
+                    // gives the same result as a full move.
+                    let hovers = matches!(
                         mob_type,
                         MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Ghast | MobKind::Phantom
-                    )
+                    );
+                    if entities[i].vel[0].abs() < 1e-6 && entities[i].vel[2].abs() < 1e-6 {
+                        entities[i].vel[0] = 0.0;
+                        entities[i].vel[2] = 0.0;
+                        if hovers && entities[i].vel[1].abs() < 1e-6 {
+                            entities[i].vel[1] = 0.0;
+                        }
+                    }
+                    // O(1) L1 resting-mob / hovering-flier collision short-circuit!
+                    let hovering_fast = hovers
                         && pre_env_clean
                         && entities[i].vel[0].abs() < 1e-6
                         && entities[i].vel[1].abs() < 1e-6
@@ -6302,9 +6368,7 @@ pub fn tick_entities_full_cached(
                             | MobKind::Silverfish
                     )
                 {
-                    entities[i].vel[0] *= 0.65;
                     entities[i].vel[1] = 0.0;
-                    entities[i].vel[2] *= 0.65;
                     if let EntityKind::Mob {
                         ai_timer: ref mut at,
                         hurt_cooldown: ref mut hc,
@@ -6404,6 +6468,9 @@ pub fn tick_entities_full_cached(
                     0.6 * 0.91
                 }) * slow_mult;
                 entities[i].vel[0] *= drag;
+                if late_gravity && !entities[i].on_ground {
+                    entities[i].vel[1] -= 0.08;
+                }
                 entities[i].vel[1] *= 0.98;
                 entities[i].vel[2] *= drag;
 
@@ -6633,7 +6700,7 @@ pub fn tick_entities_full_cached(
                     );
                 }
                 // Wave 18 Gap #1: Authentic Witch 32-GT potion-drinking state machine (`water_breathing` > `fire_resistance` > `healing` > `swiftness`)!
-                if mob_type == MobKind::Witch && health > 0.0 {
+                if mob_type == MobKind::Witch && health > 0.0 && !no_ai {
                     let (mut dticks, dpotion, wb_t, fr_t, sw_t) = entity_meta
                         .get(&mob_id)
                         .map(|m| (
@@ -6999,7 +7066,7 @@ pub fn tick_entities_full_cached(
                 // Allay passive regen (2 HP / 40 GT), 600-GT Note Block memory, 60-GT throw cooldown,
                 // jukebox dancing (<=10 blks, the radius of the `jukebox_play` event) + 6000-GT duplication cooldown,
                 // & authentic Java 1.19+ held-item non-stackable item sorter flight/pickup/toss AI!
-                if mob_type == MobKind::Allay {
+                if mob_type == MobKind::Allay && !no_ai {
                     if gt % 40 == 0 && health < max_health {
                         health = (health + 2.0).min(max_health);
                     }
@@ -7192,7 +7259,7 @@ pub fn tick_entities_full_cached(
                 // Wave 20 Gap #3: Husk 2-stage 1800-GT drowning (`Husk->Zombie` 900 GT, then `Zombie->Drowned` 900 GT)
                 // & difficulty-scaled Hunger melee (`140`/`280`/`420` GT)!
                 if mob_type == MobKind::Husk && health > 0.0 {
-                    if gt % 20 == 0 {
+                    if gt % 20 == 0 && !no_ai {
                         let hpos = entities[i].pos;
                         let hunger_dur: u16 = if env.is_hard() { 420 } else if env.is_easy() { 140 } else { 280 };
                         for j in 0..orig_len {
@@ -7241,7 +7308,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Wave 20 Gap #4: Axolotl Play Dead (200-GT Regen I), 6000-GT dry-out, & aquatic hunting + Mining Fatigue clear!
-                if mob_type == MobKind::Axolotl && health > 0.0 {
+                if mob_type == MobKind::Axolotl && health > 0.0 && !no_ai {
                     let was_damaged = health < health_before_hazards || external_damaged_mobs.contains(&mob_id);
                     if in_water && was_damaged && (health <= 7.0 || (splitmix64(&mut phys_rng) % 3) == 0) {
                         let m = entity_meta.entry(mob_id).or_default();
@@ -7314,7 +7381,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Wave 20 Gap #5: Rabbit `RaidGardenGoal` carrot-crop raiding (fires Observers & Sculk!) + Killer Bunny melee!
-                if mob_type == MobKind::Rabbit && health > 0.0 {
+                if mob_type == MobKind::Rabbit && health > 0.0 && !no_ai {
                     let (rvar, rcd) = entity_meta
                         .get(&mob_id)
                         .map(|m| (m.rabbit_variant, m.rabbit_more_carrot_ticks))
@@ -7622,7 +7689,9 @@ pub fn tick_entities_full_cached(
                 }
 
                 // Farm AI Behaviors (Sheep grass eating, Chicken egg laying, Allay 600-GT NoteBlock memory, Bee pollination, Frog Froglight, Enderman->Endermite, Hoglin fungus fear, Breeze WindCharge!)
-                if mob_type == MobKind::Sheep {
+                if no_ai && mob_type != MobKind::Chicken {
+                    // Only a chicken still lays its eggs.
+                } else if mob_type == MobKind::Sheep {
                     // Vanilla `EatBlockGoal`: a 1 in 1000 chance (1 in 50 for a lamb) each time goals are checked,
                     // which is every second tick since 1.17, then 36 ticks with the head down. `ai_timer` holds those.
                     let eats_plant = matches!(get_block(blocks, feet_bp), Block::Custom { id, .. } if id == "short_grass" || id == "grass");
@@ -10295,7 +10364,7 @@ pub fn tick_entities_full_cached(
                     let cur_swell = entity_meta.get(&mob_id).map(|m| m.creeper_swell).unwrap_or(0);
                     let mut should_swell = ignited;
                     let mut should_cancel = false;
-                    if !ignited {
+                    if !ignited && !no_ai {
                         if let Some(pp) = env.player_pos {
                             if !env.is_peaceful() {
                                 let dx = pp[0] - entities[i].pos[0];
@@ -10369,7 +10438,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Wave 19 Gap #6: Ravager 40-GT shield-block stun -> 20-GT Roar (`6.0 HP` + radial KB within 4.0 blk at `roar == 10`)!
-                if mob_type == MobKind::Ravager && health > 0.0 && (*meta_flags & EM_HAS_STATUS) != 0 {
+                if mob_type == MobKind::Ravager && health > 0.0 && !no_ai && (*meta_flags & EM_HAS_STATUS) != 0 {
                     let mut do_roar = false;
                     if let Some(m) = entity_meta.get_mut(&mob_id) {
                         if m.ravager_stun_ticks > 0 {
@@ -10417,7 +10486,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Wave 19 Gap #6: Goat Ramming (`0.5 blk/GT`, `2/3 HP` + 9-blk KB, `#snaps_goat_horn` drop!)
-                if mob_type == MobKind::Goat && health > 0.0 && (*meta_flags & EM_HAS_STATUS) != 0 {
+                if mob_type == MobKind::Goat && health > 0.0 && !no_ai && (*meta_flags & EM_HAS_STATUS) != 0 {
                     if let Some(tpos) = entity_meta.get(&mob_id).and_then(|m| m.goat_ram_target) {
                         let dx = tpos[0] - entities[i].pos[0];
                         let dz = tpos[2] - entities[i].pos[2];
@@ -10509,7 +10578,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Wave 19 Gap #10: Pufferfish 3-stage proximity inflation (`0->1` at 1 GT, `1->2` at 40 GT; deflate `60/100 GT`) + sting!
-                if mob_type == MobKind::Pufferfish && health > 0.0 && rules.has_pufferfish {
+                if mob_type == MobKind::Pufferfish && health > 0.0 && !no_ai && rules.has_pufferfish {
                     let mut threat_near = false;
                     if let Some(pp) = env.player_pos {
                         if (pp[0] - entities[i].pos[0]).abs() <= 3.5
@@ -10589,7 +10658,7 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
-                if mob_type == MobKind::Wither {
+                if mob_type == MobKind::Wither && !no_ai {
                     let boom_now = if let Some(meta) = entity_meta.get_mut(&mob_id) {
                         if meta.wither_invuln_ticks > 0 {
                             meta.wither_invuln_ticks -= 1;
@@ -10653,7 +10722,7 @@ pub fn tick_entities_full_cached(
                         }
                     }
                 }
-                if mob_type == MobKind::Warden {
+                if mob_type == MobKind::Warden && !no_ai {
                     let mut fire_sonic = false;
                     let mut dig_down = false;
                     if let Some(meta) = entity_meta.get_mut(&mob_id) {
@@ -10727,7 +10796,7 @@ pub fn tick_entities_full_cached(
                 }
 
                 // Tick Piglin 120-GT barter admire timer every tick & drop vanilla barter loot!
-                if mob_type == MobKind::Piglin && !baby {
+                if mob_type == MobKind::Piglin && !baby && !no_ai {
                     let finish_barter = if let Some(meta) = entity_meta.get_mut(&mob_id) {
                         if meta.barter_timer > 0 {
                             meta.barter_timer -= 1;
@@ -10802,7 +10871,7 @@ pub fn tick_entities_full_cached(
                     }
                 }
                 // Guardian (80 GT) & ElderGuardian (60 GT) 3D-LOS laser beam attack (14-block range)!
-                if matches!(mob_type, MobKind::Guardian | MobKind::ElderGuardian) && health > 0.0 {
+                if matches!(mob_type, MobKind::Guardian | MobKind::ElderGuardian) && health > 0.0 && !no_ai {
                     let charge_req: u8 = if mob_type == MobKind::ElderGuardian { 60 } else { 80 };
                     let eye_g = [entities[i].pos[0], entities[i].pos[1] + h * 0.5, entities[i].pos[2]];
                     let pref_tid = entity_meta.get(&mob_id).and_then(|m| m.guardian_target);
@@ -11771,6 +11840,7 @@ pub fn tick_entities_full_cached(
                 EntityKind::Mob { mob_type: MobKind::Horse, .. } => 1.44375,
                 EntityKind::Mob { mob_type: MobKind::Donkey, .. } => 1.1125,
                 EntityKind::Mob { mob_type: MobKind::Mule, .. } => 1.2125,
+                EntityKind::Mob { mob_type: MobKind::Llama | MobKind::TraderLlama, .. } => 1.37,
                 EntityKind::Mob { mob_type: MobKind::Camel, .. } => (v.height_with_meta(Some(m)) - 0.375).max(0.5),
                 _ => 0.5,
             };
@@ -14591,7 +14661,9 @@ pub fn update_entity_sensors_cached_meta(
         inset_xz: f64,
         max_h: f64,
     ) -> bool {
-        if matches!(e.kind, EntityKind::AreaEffectCloud { .. } | EntityKind::EvokerFangs { .. }) {
+        // A bat ignores pressure plates and tripwire (`isIgnoringBlockTriggers`).
+        let bat = matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Bat, .. });
+        if bat || matches!(e.kind, EntityKind::AreaEffectCloud { .. } | EntityKind::EvokerFangs { .. }) {
             return false;
         }
         let hw = e.half_width_with_meta(meta);

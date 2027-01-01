@@ -1690,6 +1690,32 @@ async function main() {
     console.log('[PASS] Suite 33: Wave 22 (breeding, mules, wandering trader offers) verified in WASM!');
   }
 
+  // 34. Wave 23: llamas, bats, every animal's young, leads, enchanting offers and bulb variants
+  {
+    const blocks = [];
+    for (let x = 0; x < 16; x++) for (let z = 0; z < 12; z++) blocks.push({ type: 'stone', pos: [x, 0, z] });
+    const open = (entities, extra = []) => eng.call('timeline_open', { circuit: { name: 'pen', blocks: [...blocks, ...extra], entities }, version: 'java_1_21_4' }).timeline_id;
+    const mob = (id, kind, x, extra = {}) => ({ type: 'mob', mob: kind, id, pos: [x, 1, 5.5], ...extra });
+    const step = (timeline_id, ticks) => eng.call('timeline_step', { timeline_id, ticks }).entities;
+    for (const [kind, food, extra] of [['sheep', 'wheat', {}], ['pig', 'carrot', {}], ['wolf', 'beef', { tamed: true }], ['llama', 'hay_block', { tamed: true }]]) {
+      const pen = open([mob(1, kind, 5.5, extra), mob(2, kind, 7.5, extra)]);
+      for (const entity_id of [1, 2]) assert.equal(eng.call('timeline_feed_mob', { timeline_id: pen, entity_id, item: food }).action, 'in_love', kind);
+      assert.ok(step(pen, 70).some((e) => e.mob === kind && e.baby), kind);
+      eng.call('timeline_close', { timeline_id: pen });
+    }
+    const yard = open([mob(1, 'iron_golem', 4.5, { no_ai: true }), mob(2, 'llama', 7.5, { tamed: true }), mob(3, 'llama', 11, { tamed: true })]);
+    assert.equal(eng.call('timeline_leash_mob', { timeline_id: yard, entity_id: 2, holder_id: 1 }).leash_holder, 1);
+    assert.equal(step(yard, 6).find((e) => e.id === 3).caravan_head, 2, 'the second llama joins the led one');
+    eng.call('timeline_close', { timeline_id: yard });
+    const cave = open([mob(1, 'bat', 5.5, { pos: [5.5, 3.1, 5.5] })], [{ type: 'stone', pos: [5, 4, 5] }]);
+    assert.ok(!step(cave, 20)[0].bat_flying);
+    eng.call('timeline_close', { timeline_id: cave });
+    // Recorded from a 1.21.4 client: XpSeed 842320682, no shelves, a diamond sword.
+    const { offers } = eng.call('enchanting_offers', { item: 'diamond_sword', xp_seed: 842320682, bookshelves: 0, version: 'java_1_21_4' });
+    assert.deepEqual(offers.map((o) => [o.level, o.clue.id, o.clue.level]), [[1, 'sharpness', 1], [2, 'sharpness', 1], [4, 'unbreaking', 1]]);
+    console.log('[PASS] Suite 34: Wave 23 (llamas, caravans, bats, breeding, enchanting offers) verified in WASM!');
+  }
+
   // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb
   {
     const stone = (x, y, z) => ({ type: 'stone', pos: [x, y, z] });
@@ -1741,7 +1767,7 @@ async function main() {
       assert.deepEqual([prey.mob, hunter.pos[0] - prey.pos[0]], ['squid', 1], 'each copy keeps its own links');
     }
     assert.deepEqual(pasted.filter((e) => e.workstation_pos).map((e) => e.workstation_pos), [[3, 0, 2], [13, 0, 2]]);
-    console.log(`[PASS] Suite 34: all ${used.size} entity fields survive every schematic format in both directions`);
+    console.log(`[PASS] Suite 35: all ${used.size} entity fields survive every schematic format in both directions`);
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

@@ -17,7 +17,7 @@ const CAMEL_SIT_GT: u8 = 40;
 const CAMEL_STAND_GT: u8 = 52;
 const CAMEL_DASH_COOLDOWN: u8 = 55;
 const DONKEY_CHEST_SLOTS: usize = 15;
-const BABY_GROW_GT: u32 = 24_000;
+pub(super) const BABY_GROW_GT: u32 = 24_000;
 const DRINK_GT: u8 = 32;
 const INVISIBILITY_POTION_GT: u16 = 3600;
 const DOOR_BREAK_GT: u16 = 240;
@@ -149,6 +149,15 @@ pub fn is_open_water(blocks: &BTreeMap<Pos, Block>, waterlogged: &BTreeSet<Pos>,
     true
 }
 
+/// Highest temper: a ride tames with a chance of temper out of this.
+fn max_temper(mob: MobKind) -> u8 {
+    if mob.is_llama() {
+        30
+    } else {
+        100
+    }
+}
+
 /// Frog colour a tadpole grows into: 0 temperate, 1 cold, 2 warm (`spawns_cold/warm_variant_frogs` biome tags).
 fn frog_variant_for(env: &WorldEnvironment) -> u8 {
     match (env.dimension, env.biome) {
@@ -174,7 +183,7 @@ fn is_closed_wooden_door(blk: &Block) -> bool {
 }
 
 impl Simulator {
-    fn mob_kind_of(&self, entity_id: u32) -> Result<(usize, MobKind), String> {
+    pub(super) fn mob_kind_of(&self, entity_id: u32) -> Result<(usize, MobKind), String> {
         let idx = self
             .entities
             .iter()
@@ -494,6 +503,8 @@ impl Simulator {
         let baby = matches!(self.entities[idx].kind, EntityKind::Mob { baby: true, .. });
         let on_ground = self.entities[idx].on_ground;
         let camel = mob == MobKind::Camel;
+        let llama = mob.is_llama();
+        let ride_roll = splitmix64(&mut self.world_rng_state);
         let meta = self.entity_meta.entry(entity_id).or_default();
         // Camels never need taming.
         let tamed = meta.tamed || camel;
@@ -504,20 +515,46 @@ impl Simulator {
         let mut refuse = |why: &'static str| refused = Some(why);
         match action {
             "tame" => meta.tamed = true,
+            // `RunAroundLikeCrazyGoal`: the moment that decides one ride on a wild horse or llama.
+            "try_tame" => match () {
+                _ if tamed => refuse("it is already tamed"),
+                _ if baby => refuse("babies cannot be ridden"),
+                _ if ride_roll % max_temper(mob) as u64 >= meta.temper as u64 => {
+                    meta.temper = (meta.temper + 5).min(max_temper(mob));
+                    refuse("it threw the rider off");
+                }
+                _ => meta.tamed = true,
+            },
             "saddle" => match () {
+                _ if llama => refuse("llamas cannot wear a saddle"),
                 _ if baby => refuse("babies cannot wear a saddle"),
                 _ if !tamed => refuse("tame it first"),
                 _ => meta.saddled = true,
             },
             "equip_chest" => match () {
-                _ if !matches!(mob, MobKind::Donkey | MobKind::Mule) => refuse("only donkeys and mules carry a chest"),
+                _ if !llama && !matches!(mob, MobKind::Donkey | MobKind::Mule) => {
+                    refuse("only donkeys, mules and llamas carry a chest")
+                }
                 _ if baby || !tamed => refuse("needs a tamed adult"),
                 _ if meta.has_chest => refuse("it already has a chest"),
                 _ => {
                     meta.has_chest = true;
-                    meta.mob_inventory = Some(Inventory::new(DONKEY_CHEST_SLOTS));
+                    let slots = if llama { 3 * llama_strength(Some(meta)) as usize } else { DONKEY_CHEST_SLOTS as usize };
+                    meta.mob_inventory = Some(Inventory::new(slots as _));
                 }
             },
+            "equip_carpet" => {
+                let item = armor.unwrap_or("white_carpet");
+                let item = item.strip_prefix("minecraft:").unwrap_or(item).to_ascii_lowercase();
+                if !item.ends_with("_carpet") || item == "moss_carpet" || item == "pale_moss_carpet" {
+                    return Err(format!("'{}' is not a wool carpet", item));
+                }
+                match () {
+                    _ if !llama => refuse("only llamas wear a carpet"),
+                    _ if baby || !tamed => refuse("needs a tamed adult"),
+                    _ => meta.llama_carpet = Some(item),
+                }
+            }
             "equip_armor" => {
                 let item = armor.unwrap_or("iron_horse_armor");
                 let item = item.strip_prefix("minecraft:").unwrap_or(item).to_ascii_lowercase();
@@ -535,6 +572,7 @@ impl Simulator {
             }
             "jump" => match () {
                 _ if camel => refuse("camels dash instead of jumping"),
+                _ if llama => refuse("llamas cannot be steered"),
                 _ if !meta.saddled => refuse("needs a saddle"),
                 _ if !on_ground => refuse("already in the air"),
                 _ => {
@@ -626,7 +664,7 @@ impl Simulator {
         Ok(MountResult { mob_type: mob, jumped_vy, refused })
     }
 
-    /// Health, growth and love from feeding a horse, donkey, mule, camel or tadpole. `None` if it does not eat that.
+    /// Health, growth, temper and love from feeding a horse, donkey, mule, llama, camel or tadpole. `None` if it does not eat that.
     pub(super) fn feed_mount_or_tadpole(&mut self, idx: usize, mob: MobKind, item: &str) -> Option<&'static str> {
         let id = self.entities[idx].id;
         if mob == MobKind::Tadpole {
@@ -639,20 +677,36 @@ impl Simulator {
             meta.tadpole_age += left / 20 / 10 * 20;
             return Some("fed");
         }
-        // Health, then seconds of growth for a baby.
-        let (heal, grow_s) = match (mob, item) {
-            (MobKind::Camel, "cactus") => (2.0, 10),
+        // Health, seconds of growth for a baby, and temper for one that is still wild.
+        let llama = mob.is_llama();
+        let (heal, grow_s, temper) = match (mob, item) {
+            (MobKind::Camel, "cactus") => (2.0, 10, 0),
             (MobKind::Camel, _) => return None,
-            (_, "sugar") => (1.0, 30),
-            (_, "wheat") => (2.0, 20),
-            (_, "apple") => (3.0, 60),
-            (_, "golden_carrot") => (4.0, 60),
-            (_, "golden_apple" | "enchanted_golden_apple") => (10.0, 240),
-            (_, "hay_block") => (20.0, 180),
+            (_, "wheat") if llama => (2.0, 10, 3),
+            (_, "hay_block") if llama => (10.0, 90, 6),
+            _ if llama => return None,
+            (_, "sugar") => (1.0, 30, 3),
+            (_, "wheat") => (2.0, 20, 3),
+            (_, "apple") => (3.0, 60, 3),
+            (_, "golden_carrot") => (4.0, 60, 5),
+            (_, "golden_apple" | "enchanted_golden_apple") => (10.0, 240, 10),
+            (_, "hay_block") => (20.0, 180, 0),
             _ => return None,
         };
-        let loves = matches!(item, "cactus" | "golden_carrot" | "golden_apple" | "enchanted_golden_apple");
+        let loves = match item {
+            "hay_block" => llama,
+            _ => matches!(item, "cactus" | "golden_carrot" | "golden_apple" | "enchanted_golden_apple"),
+        };
+        let meta = self.entity_meta.entry(id).or_default();
+        let calms = temper > 0 && meta.temper < max_temper(mob);
+        let calmer = calms && !meta.tamed;
         let in_love = loves && self.fall_in_love(idx, mob);
+        // A tamed one's temper only rises when the food did something else too.
+        let hungry = matches!(self.entities[idx].kind, EntityKind::Mob { health, max_health, .. } if health < max_health);
+        if calms && (calmer || in_love || hungry) {
+            let meta = self.entity_meta.entry(id).or_default();
+            meta.temper = (meta.temper + temper).min(max_temper(mob));
+        }
         if let EntityKind::Mob { health, max_health, baby, .. } = &mut self.entities[idx].kind {
             let hurt = *health < *max_health;
             *health = (*health + heal).min(*max_health);
@@ -660,7 +714,7 @@ impl Simulator {
                 self.entity_meta.entry(id).or_default().baby_grow_ticks += grow_s * 20;
             } else if in_love {
                 return Some("in_love");
-            } else if !hurt {
+            } else if !hurt && !calmer {
                 return Some("noop");
             }
         }
@@ -825,15 +879,30 @@ impl Simulator {
             match self.entities[idx].kind {
                 EntityKind::Projectile { kind: ProjectileKind::FishingBobber, .. } => self.tick_bobber(idx),
                 EntityKind::Mob { mob_type, health, .. } if health > 0.0 => match mob_type {
-                    MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel => self.tick_mount(idx, mob_type),
+                    MobKind::Bat | MobKind::Vindicator if self.lacks_ai(idx) => {}
+                    _ if mob_type.is_mount() => self.tick_mount(idx, mob_type),
+                    MobKind::Bat => self.tick_bat(idx),
                     MobKind::Tadpole => self.tick_tadpole(idx),
                     MobKind::WanderingTrader => self.tick_trader(idx),
                     MobKind::Vindicator => self.tick_vindicator(idx, changed, vibs),
-                    _ => {}
+                    _ => self.tick_animal(idx, mob_type, changed, vibs),
                 },
                 _ => {}
             }
+            if (self.entity_meta_flags & EM_HAS_LIVING) != 0 {
+                if let (true, Some(mob)) = (self.entities[idx].alive, self.entities[idx].mob_kind()) {
+                    self.tick_lead(idx, mob);
+                }
+            }
         }
+        if (self.entity_meta_flags & EM_HAS_LIVING) != 0 && self.gt % 20 == 0 {
+            let flags = recompute_entity_meta_flags(&self.entity_meta);
+            self.entity_meta_flags &= flags | !EM_HAS_LIVING;
+        }
+    }
+
+    pub(super) fn lacks_ai(&self, idx: usize) -> bool {
+        (self.entity_meta_flags & EM_HAS_NO_AI) != 0 && self.entity_meta.get(&self.entities[idx].id).is_some_and(|m| m.no_ai)
     }
 
     fn tick_mount(&mut self, idx: usize, mob: MobKind) {
@@ -843,18 +912,15 @@ impl Simulator {
         let riders = self.entity_meta.get(&id).map_or([None, None], |m| [m.passenger, m.passenger2]);
         let gone = riders.map(|r| r.is_some_and(|r| !self.entities.iter().any(|e| e.alive && e.id == r)));
         let ent = &mut self.entities[idx];
-        let EntityKind::Mob { health, max_health, baby, .. } = &mut ent.kind else { return };
+        let EntityKind::Mob { health, max_health, .. } = &mut ent.kind else { return };
         if heal {
             *health = (*health + 1.0).min(*max_health);
         }
-        if *baby {
-            let meta = self.entity_meta.entry(id).or_default();
-            meta.baby_grow_ticks += 1;
-            if meta.baby_grow_ticks >= BABY_GROW_GT {
-                meta.baby_grow_ticks = 0;
-                *baby = false;
-            }
+        self.grow_up(idx);
+        if mob.is_llama() {
+            self.tick_llama(idx, mob);
         }
+        let ent = &mut self.entities[idx];
         let Some(meta) = self.entity_meta.get_mut(&id) else { return };
         if gone[0] {
             meta.passenger = None;
@@ -911,6 +977,9 @@ impl Simulator {
                 self.entities[idx].alive = false;
                 return;
             }
+        }
+        if meta.no_ai {
+            return;
         }
         // Vanilla `UseItemGoal`. Finishing a drink updates "is invisible" only one tick later, so when goals are
         // checked on the finishing tick the trader takes the same drink again.

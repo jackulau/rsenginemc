@@ -894,23 +894,26 @@
 
       <details class="card bp-card" id="workshopCard">
         <summary class="card-title bp-summary">
-          <h2>Anvil and Grindstone</h2>
+          <h2>Anvil, Grindstone and Enchanting</h2>
           <span id="wsBadge" class="meta mono">--</span>
         </summary>
         <div class="mace-body">
           <div class="segmented sm" id="wsModeGroup" role="group" aria-label="Workstation">
             <button type="button" data-ws-mode="anvil" aria-pressed="true">Anvil</button>
             <button type="button" data-ws-mode="grindstone" aria-pressed="false">Grindstone</button>
+            <button type="button" data-ws-mode="enchant" aria-pressed="false">Enchant</button>
           </div>
           <div class="ws-items">
             <div class="ws-item" role="group" aria-label="Left item">
               <label class="field-col ws-wide"><span>Left item</span><input type="text" id="wsLeftItem" list="itemCatalogList" value="diamond_sword" placeholder="Item" autocomplete="off" spellcheck="false" /></label>
-              <label class="field-col"><span>Count</span><input type="number" id="wsLeftCount" class="mono" value="1" min="1" max="64" /></label>
-              <label class="field-col"><span>Durability</span><input type="number" id="wsLeftDur" class="mono" value="780" min="0" /></label>
-              <label class="field-col"><span>Prior work</span><input type="number" id="wsLeftPrior" class="mono" value="0" min="0" title="Prior work penalty the item already carries" /></label>
-              <label class="field-col ws-wide"><span>Enchants</span><input type="text" id="wsLeftEnch" value="sharpness 4, unbreaking 2" placeholder="sharpness 4, unbreaking 3" autocomplete="off" spellcheck="false" /></label>
+              <label class="field-col" data-ws-only="anvil grindstone"><span>Count</span><input type="number" id="wsLeftCount" class="mono" value="1" min="1" max="64" /></label>
+              <label class="field-col" data-ws-only="anvil grindstone"><span>Durability</span><input type="number" id="wsLeftDur" class="mono" value="780" min="0" /></label>
+              <label class="field-col" data-ws-only="anvil grindstone"><span>Prior work</span><input type="number" id="wsLeftPrior" class="mono" value="0" min="0" title="Prior work penalty the item already carries" /></label>
+              <label class="field-col ws-wide" data-ws-only="anvil grindstone"><span>Enchants</span><input type="text" id="wsLeftEnch" value="sharpness 4, unbreaking 2" placeholder="sharpness 4, unbreaking 3" autocomplete="off" spellcheck="false" /></label>
+              <label class="field-col" data-ws-only="enchant" hidden><span>XP seed</span><input type="number" id="wsXpSeed" class="mono" value="0" step="1" title="The player's XpSeed: /data get entity @s XpSeed" /></label>
+              <label class="field-col" data-ws-only="enchant" hidden><span>Bookshelves</span><input type="number" id="wsShelves" class="mono" min="0" max="15" step="1" title="Leave empty to count the shelves around the table in the build" /></label>
             </div>
-            <div class="ws-item" role="group" aria-label="Right item">
+            <div class="ws-item" role="group" aria-label="Right item" data-ws-only="anvil grindstone">
               <label class="field-col ws-wide"><span>Right item</span><input type="text" id="wsRightItem" list="itemCatalogList" value="diamond_sword" placeholder="Item" autocomplete="off" spellcheck="false" /></label>
               <label class="field-col"><span>Count</span><input type="number" id="wsRightCount" class="mono" value="1" min="1" max="64" /></label>
               <label class="field-col"><span>Durability</span><input type="number" id="wsRightDur" class="mono" value="900" min="0" /></label>
@@ -918,7 +921,7 @@
               <label class="field-col ws-wide"><span>Enchants</span><input type="text" id="wsRightEnch" value="sharpness 4" placeholder="sharpness 4, unbreaking 3" autocomplete="off" spellcheck="false" /></label>
             </div>
           </div>
-          <div class="row compact" data-anvil-only>
+          <div class="row compact" data-ws-only="anvil">
             <input type="text" id="wsRename" class="grow" maxlength="50" placeholder="New name (optional)" autocomplete="off" spellcheck="false" aria-label="New name" />
             <label class="check"><input type="checkbox" id="wsCreative" /><span>Creative</span></label>
           </div>
@@ -1021,6 +1024,9 @@
               <option value="entity:donkey">Donkey</option>
               <option value="entity:mule">Mule</option>
               <option value="entity:camel">Camel</option>
+              <option value="entity:llama">Llama</option>
+              <option value="entity:trader_llama">Trader Llama</option>
+              <option value="entity:bat">Bat</option>
               <option value="entity:tadpole">Tadpole</option>
               <option value="entity:wandering_trader">Wandering Trader</option>
             </optgroup>

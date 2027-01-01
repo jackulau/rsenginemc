@@ -720,6 +720,21 @@ class TimelineSession:
             passenger_id=passenger_id,
         )
 
+    def leash_mob(
+        self,
+        entity_id: int,
+        holder_id: Optional[int] = None,
+        fence_pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_leash_mob(self._tid(), entity_id, holder_id=holder_id, fence_pos=fence_pos)
+
+    def enchanting_offers(
+        self, item: str, xp_seed: int = 0, bookshelves: Optional[int] = None, pos: Optional[Sequence[int]] = None
+    ) -> Dict[str, Any]:
+        return self._engine.enchanting_offers(
+            item, xp_seed=xp_seed, bookshelves=bookshelves, pos=pos, timeline_id=self._tid()
+        )
+
     def trader_offers(self, entity_id: int) -> Dict[str, Any]:
         return self._engine.timeline_trader_offers(self._tid(), entity_id)
 
@@ -2399,9 +2414,10 @@ class RedstoneEngine:
     ) -> Dict[str, Any]:
         """Feed `item` to a mob on an open timeline (breeding, taming, healing, growth).
 
-        Covers Allay amethyst shard duplication, Parrot seeds / cookie, horse, donkey, mule and camel foods, and
-        slimeballs for tadpoles. A golden carrot or golden apple (cactus for camels) on a tamed adult returns
-        `action="in_love"`; two such animals near each other have a foal about 60 game ticks later.
+        Covers Allay amethyst shard duplication, Parrot seeds / cookie, every animal's own food, taming (bones for
+        wolves, raw fish for cats and ocelots) and slimeballs for tadpoles. An adult that is ready to breed returns
+        `action="in_love"`; two such animals near each other have a baby (turtles and frogs: eggs) about 60 game
+        ticks later. Horses and donkeys need a golden carrot or golden apple, llamas a hay block, camels cactus.
         """
         return self.call(
             "timeline_feed_mob",
@@ -2551,12 +2567,15 @@ class RedstoneEngine:
         yaw_deg: Optional[float] = None,
         passenger_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Act on a horse, donkey, mule or camel on an open timeline.
+        """Act on a horse, donkey, mule, camel or llama on an open timeline.
 
-        `action` is `tame`, `saddle`, `equip_chest`, `equip_armor` (with `armor`), `jump` / `dash` (with
+        `action` is `tame` (always works), `try_tame` (one ride: the more `temper` from feeding, the better the
+        odds), `saddle`, `equip_chest`, `equip_armor` (with `armor`), `equip_carpet` (llamas, `armor` names the
+        carpet), `jump` / `dash` (with
         `power` 0..1, default 1, and `yaw_deg`, 0 = south/+Z and -90 = east/+X), `toggle_sit`, or `mount` /
         `dismount` (with `passenger_id`). Returns `jumped_vy`, `dash_cooldown`, `tamed`, `saddled`, `has_chest`,
-        `chest_slots`, `camel_sitting`, `horse_armor`, `passenger`, `passenger2` and `state`.
+        `chest_slots`, `camel_sitting`, `horse_armor`, `temper`, `passenger`, `passenger2` and `state`, and for llamas
+        `llama_strength` and `llama_carpet`.
         """
         params: Dict[str, Any] = {
             "timeline_id": int(timeline_id),
@@ -2572,6 +2591,25 @@ class RedstoneEngine:
         if passenger_id is not None:
             params["passenger_id"] = int(passenger_id)
         return self.call("timeline_mount_action", params)
+
+    def timeline_leash_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        holder_id: Optional[int] = None,
+        fence_pos: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """Put a mob on a lead held by entity `holder_id` or tied to the fence at `fence_pos`; neither lets it go.
+
+        The lead pulls from 6 blocks and snaps beyond 10. Llamas near a led llama line up behind it as a caravan.
+        Returns `leash_holder`, `leash_knot` and `state`; `ok` is False with a `reason` for mobs that take no lead.
+        """
+        params: Dict[str, Any] = {"timeline_id": int(timeline_id), "entity_id": int(entity_id)}
+        if holder_id is not None:
+            params["holder_id"] = int(holder_id)
+        if fence_pos is not None:
+            params["fence_pos"] = [int(v) for v in fence_pos]
+        return self.call("timeline_leash_mob", params)
 
     def timeline_trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         """List a Wandering Trader's `offers`, rolling them from the version's trade table on first use.
@@ -2942,6 +2980,37 @@ class RedstoneEngine:
         if environment is not None:
             params["environment"] = environment
         return self.call("analyze_world_logic", params)
+
+    def enchanting_offers(
+        self,
+        item: str,
+        xp_seed: int = 0,
+        bookshelves: Optional[int] = None,
+        version: Optional[str] = None,
+        circuit: Optional[Dict[str, Any]] = None,
+        pos: Optional[Sequence[int]] = None,
+        timeline_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """The three offers an enchanting table makes for `item` to a player whose `XpSeed` is `xp_seed`.
+
+        Shelves come from `bookshelves` (default 15) or are counted around the table at `pos` in `circuit` or in an
+        open timeline. Each of `offers` has `slot`, `level` needed, `lapis`, `levels_spent`, the `clue` the screen
+        shows and all `enchants` you would get. `matches_game` is False in versions whose rolls are only alike.
+        """
+        params: Dict[str, Any] = {"item": str(item), "xp_seed": int(xp_seed)}
+        if bookshelves is not None:
+            params["bookshelves"] = int(bookshelves)
+        if version is not None:
+            params["version"] = version
+        if pos is not None:
+            params["pos"] = [int(v) for v in pos]
+            if circuit is not None:
+                params["circuit"] = circuit
+            elif timeline_id is not None:
+                params["timeline_id"] = int(timeline_id)
+        elif timeline_id is not None and version is None:
+            params["timeline_id"] = int(timeline_id)
+        return self.call("enchanting_offers", params)
 
     def optimize_world_logic(
         self,

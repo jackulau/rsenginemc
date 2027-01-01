@@ -3560,6 +3560,9 @@ pub enum MobKind {
     Tadpole,
     WanderingTrader,
     Mule,
+    Llama,
+    TraderLlama,
+    Bat,
 }
 
 impl MobKind {
@@ -3636,6 +3639,9 @@ impl MobKind {
             MobKind::Tadpole => "tadpole",
             MobKind::WanderingTrader => "wandering_trader",
             MobKind::Mule => "mule",
+            MobKind::Llama => "llama",
+            MobKind::TraderLlama => "trader_llama",
+            MobKind::Bat => "bat",
         }
     }
 
@@ -3715,6 +3721,9 @@ impl MobKind {
             "tadpole" => Some(MobKind::Tadpole),
             "wandering_trader" => Some(MobKind::WanderingTrader),
             "mule" => Some(MobKind::Mule),
+            "llama" => Some(MobKind::Llama),
+            "trader_llama" => Some(MobKind::TraderLlama),
+            "bat" => Some(MobKind::Bat),
             _ => None,
         }
     }
@@ -3723,7 +3732,7 @@ impl MobKind {
         match self {
             MobKind::Pufferfish | MobKind::Rabbit => 3.0,
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
-            MobKind::Parrot | MobKind::Tadpole => 6.0,
+            MobKind::Parrot | MobKind::Tadpole | MobKind::Bat => 6.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Ocelot | MobKind::Goat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
             MobKind::CopperGolem | MobKind::Armadillo | MobKind::CaveSpider => 12.0,
@@ -3745,7 +3754,7 @@ impl MobKind {
             | MobKind::Phantom
             | MobKind::WanderingTrader
             | MobKind::Strider => 20.0,
-            MobKind::Horse | MobKind::Donkey | MobKind::Mule => 22.0,
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Llama | MobKind::TraderLlama => 22.0,
             MobKind::Camel => 32.0,
             MobKind::Pillager | MobKind::Vindicator | MobKind::Evoker => 24.0,
             MobKind::Witch => 26.0,
@@ -3763,7 +3772,7 @@ impl MobKind {
         match self {
             MobKind::Pufferfish => 0.175,
             MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex | MobKind::Rabbit => 0.2,
-            MobKind::CopperGolem | MobKind::Frog | MobKind::Parrot => 0.25,
+            MobKind::CopperGolem | MobKind::Frog | MobKind::Parrot | MobKind::Bat => 0.25,
             MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider => 0.35,
             MobKind::Axolotl => 0.375,
             MobKind::Squid | MobKind::GlowSquid => 0.4,
@@ -3771,7 +3780,7 @@ impl MobKind {
             MobKind::ElderGuardian => 0.99875,
             MobKind::Turtle => 0.6,
             MobKind::Fox | MobKind::Wolf | MobKind::Ocelot => 0.3,
-            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider | MobKind::Goat => 0.45,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider | MobKind::Goat | MobKind::Llama | MobKind::TraderLlama => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::Ghast => 2.0,
             MobKind::IronGolem => 0.7,
@@ -3800,7 +3809,7 @@ impl MobKind {
             MobKind::Vex | MobKind::Squid | MobKind::GlowSquid => 0.8,
             MobKind::Guardian | MobKind::Wolf => 0.85,
             MobKind::ElderGuardian => 1.9975,
-            MobKind::Pig | MobKind::Spider | MobKind::Parrot => 0.9,
+            MobKind::Pig | MobKind::Spider | MobKind::Parrot | MobKind::Bat => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep | MobKind::Goat => 1.3,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
@@ -3825,6 +3834,7 @@ impl MobKind {
             MobKind::Horse | MobKind::Mule => 1.6,
             MobKind::Donkey => 1.5,
             MobKind::Camel => 2.375,
+            MobKind::Llama | MobKind::TraderLlama => 1.87,
             MobKind::Skeleton | MobKind::Stray | MobKind::Bogged => 1.99,
             MobKind::Ravager => 2.2,
             MobKind::WitherSkeleton => 2.4,
@@ -3870,15 +3880,51 @@ impl MobKind {
     pub const fn step_height(self) -> f64 {
         match self {
             MobKind::Camel => 1.5,
-            MobKind::Horse | MobKind::Donkey | MobKind::Mule => 1.0,
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Llama | MobKind::TraderLlama => 1.0,
             _ => 0.6,
         }
     }
 
-    /// Horse-family and camel mounts (`AbstractHorse`): saddle, tame, ridden jump.
+    /// `AbstractHorse`: horses, donkeys, mules, camels and llamas.
     #[inline]
     pub const fn is_mount(self) -> bool {
-        matches!(self, MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel)
+        matches!(self, MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Camel) || self.is_llama()
+    }
+
+    #[inline]
+    pub const fn is_llama(self) -> bool {
+        matches!(self, MobKind::Llama | MobKind::TraderLlama)
+    }
+
+    /// Animals and villagers: a baby grows up after 24000 ticks.
+    #[inline]
+    pub const fn grows_up(self) -> bool {
+        self.is_mount()
+            || matches!(
+                self,
+                MobKind::Armadillo
+                    | MobKind::Axolotl
+                    | MobKind::Bee
+                    | MobKind::Cat
+                    | MobKind::Chicken
+                    | MobKind::Cow
+                    | MobKind::Dolphin
+                    | MobKind::Fox
+                    | MobKind::GlowSquid
+                    | MobKind::Goat
+                    | MobKind::Hoglin
+                    | MobKind::Mooshroom
+                    | MobKind::Ocelot
+                    | MobKind::Pig
+                    | MobKind::Rabbit
+                    | MobKind::Sheep
+                    | MobKind::Sniffer
+                    | MobKind::Squid
+                    | MobKind::Strider
+                    | MobKind::Turtle
+                    | MobKind::Villager
+                    | MobKind::Wolf
+            )
     }
 
     /// Base hitbox scale of the baby form. Camels are the one mob here that is not half size.
@@ -3952,6 +3998,7 @@ impl MobKind {
                 | MobKind::Ghast
                 | MobKind::Phantom
                 | MobKind::Parrot
+                | MobKind::Bat
         )
     }
 
@@ -4206,8 +4253,9 @@ impl MobKind {
             | MobKind::Camel
             | MobKind::Tadpole
             | MobKind::WanderingTrader
+            | MobKind::Bat
             | MobKind::Axolotl => vec![],
-            MobKind::Horse | MobKind::Donkey | MobKind::Mule => vec![("leather", 1)],
+            MobKind::Horse | MobKind::Donkey | MobKind::Mule | MobKind::Llama | MobKind::TraderLlama => vec![("leather", 1)],
         }
     }
 
@@ -4221,6 +4269,7 @@ impl MobKind {
             | MobKind::Creaking
             | MobKind::Tadpole
             | MobKind::WanderingTrader
+            | MobKind::Bat
             | MobKind::Sniffer => 0,
             MobKind::Sheep
             | MobKind::Chicken
@@ -4247,6 +4296,8 @@ impl MobKind {
             | MobKind::Donkey
             | MobKind::Mule
             | MobKind::Camel
+            | MobKind::Llama
+            | MobKind::TraderLlama
             | MobKind::Rabbit => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
@@ -4275,6 +4326,7 @@ pub enum ProjectileKind {
     LingeringPotion,
     ShulkerBullet,
     DragonFireball,
+    LlamaSpit,
 }
 
 impl ProjectileKind {
@@ -4295,6 +4347,7 @@ impl ProjectileKind {
             ProjectileKind::LingeringPotion => "lingering_potion",
             ProjectileKind::ShulkerBullet => "shulker_bullet",
             ProjectileKind::DragonFireball => "dragon_fireball",
+            ProjectileKind::LlamaSpit => "llama_spit",
         }
     }
 
@@ -4317,6 +4370,7 @@ impl ProjectileKind {
             "lingering_potion" => Some(ProjectileKind::LingeringPotion),
             "shulker_bullet" => Some(ProjectileKind::ShulkerBullet),
             "dragon_fireball" => Some(ProjectileKind::DragonFireball),
+            "llama_spit" => Some(ProjectileKind::LlamaSpit),
             _ => None,
         }
     }
@@ -4640,8 +4694,34 @@ pub struct EntityMeta {
     /// Mojang encoding: coat colour `0..=6` in the low byte, markings `0..=4` in the high byte.
     pub horse_variant: u16,
     pub has_chest: bool,
-    /// Contents of a donkey's 15-slot chest.
+    /// Contents of a donkey's or mule's 15-slot chest, or a llama's 3 slots per point of strength.
     pub mob_inventory: Option<crate::storage::Inventory>,
+    /// `AbstractHorse` temper: food raises it, and it is the chance (out of 100, llamas 30) that a ride tames.
+    pub temper: u8,
+    /// Llamas: strength `1..=5` (`0` counts as 3), coat `0..=3` (creamy, white, brown, gray) and carpet.
+    pub llama_strength: u8,
+    pub llama_variant: u8,
+    pub llama_carpet: Option<String>,
+    /// Llamas: who it is spitting at and ticks until the next spit.
+    pub spit_target: Option<u32>,
+    pub spit_cooldown: u8,
+    /// Llama caravan links: the llama it follows, and the one that follows it.
+    pub caravan_head: Option<u32>,
+    pub caravan_tail: Option<u32>,
+    /// Lead: held by another entity, or tied to the fence at this position.
+    pub leash_holder: Option<u32>,
+    pub leash_knot: Option<Pos>,
+    /// Bats: awake and flying instead of hanging from the block above.
+    pub bat_flying: bool,
+    /// `NoAI`: the mob has no goals and never moves by itself.
+    pub no_ai: bool,
+    /// Cell a bat flies to, a turtle nests in, or a pregnant frog walks to.
+    pub walk_target: Option<Pos>,
+    /// Turtles: carries an egg, ticks spent digging the nest, and the beach it returns to. Frogs: carries spawn.
+    pub has_egg: bool,
+    pub lay_egg_ticks: u8,
+    pub home_pos: Option<Pos>,
+    pub frog_pregnant: bool,
     pub camel_sitting: bool,
     /// Remaining ticks of the sit-down (40) or stand-up (52) pose change; the camel cannot walk or dash meanwhile.
     pub camel_pose_ticks: u8,
@@ -4655,7 +4735,8 @@ pub struct EntityMeta {
     pub trader_despawn_ticks: u32,
     /// Wandering trader trade list, rolled the first time someone looks at it.
     pub trader_offers: Vec<crate::trades::TradeOffer>,
-    /// Breeding: love left (`0..=600`), chosen partner, and courtship progress (camels: ticks until the birth).
+    /// Breeding: love left (`0..=600`), chosen partner (a baby: the adult it follows), and courtship progress
+    /// (camels, goats and other brain-driven animals: ticks until the birth).
     /// `breed_cooldown` is the 6000 GT wait afterwards.
     pub in_love_ticks: u16,
     pub mate: Option<u32>,
@@ -4687,6 +4768,9 @@ impl EntityMeta {
         }
         if let Some(armor) = &self.horse_armor {
             out.push((armor.clone(), 1));
+        }
+        if let Some(carpet) = &self.llama_carpet {
+            out.push((carpet.clone(), 1));
         }
         if self.has_chest {
             out.push(("chest".to_string(), 1));
@@ -5020,6 +5104,23 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    /// The same circuit with oxidised and waxed copper bulbs as plain ones, or `None` if it has none of them.
+    /// Redstone cannot tell them apart; the compilers only know the plain bulb.
+    pub fn with_plain_bulbs(&self) -> Option<Self> {
+        let is_variant = |b: &Block| matches!(b, Block::Custom { id, .. } if id.ends_with("copper_bulb"));
+        if !self.blocks.values().any(is_variant) {
+            return None;
+        }
+        let mut plain = self.clone();
+        for b in plain.blocks.values_mut().filter(|b| is_variant(b)) {
+            if let Block::Custom { props, .. } = b {
+                let on = |key: &str| props.get(key).map(String::as_str) == Some("true");
+                *b = Block::CopperBulb { lit: on("lit"), powered: on("powered") };
+            }
+        }
+        Some(plain)
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

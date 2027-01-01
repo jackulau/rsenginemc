@@ -612,7 +612,7 @@ const _mcElemGeoCache = new Map();
 const _mcMergedGeoCache = new Map();
 
 const FLY_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'ShiftLeft']);
-const NON_INSTANCED_ANIM_MOBS = new Set(['allay', 'bee', 'breeze', 'blaze', 'ghast', 'warden', 'shulker', 'phantom', 'vex', 'horse', 'donkey', 'mule', 'camel', 'tadpole']);
+const NON_INSTANCED_ANIM_MOBS = new Set(['allay', 'bee', 'breeze', 'blaze', 'ghast', 'warden', 'shulker', 'phantom', 'vex', 'horse', 'donkey', 'mule', 'camel', 'llama', 'trader_llama', 'bat', 'tadpole']);
 const VILLAGER_PROFESSIONS = new Set([
   'farmer', 'librarian', 'cleric', 'armorer', 'weaponsmith', 'toolsmith', 'butcher',
   'cartographer', 'fletcher', 'fisherman', 'leatherworker', 'mason', 'shepherd', 'nitwit',
@@ -850,7 +850,7 @@ function entityYOffset(et) {
   if (et === 'trident') return 0.35;
   if (et === 'large_fireball' || et === 'fireball' || et === 'dragon_fireball') return 0.42;
   if (et === 'small_fireball') return 0.26;
-  if (et === 'shulker_bullet') return 0.25;
+  if (et === 'shulker_bullet' || et === 'llama_spit') return 0.25;
   if (et === 'arrow' || et === 'spectral_arrow' || et === 'egg' || et === 'snowball' || et === 'ender_pearl' || et === 'wind_charge' || et === 'splash_potion' || et === 'lingering_potion' || et === 'experience_bottle' || et === 'firework_rocket' || et === 'fishing_bobber' || et === 'wither_skull') return 0.18;
   if (et === 'xp_orb' || et === 'experience_orb') return 0.22;
   return 0.28;
@@ -889,6 +889,20 @@ function resolveHorseArmorSheet(ent) {
   return mat ? `sheet:horse_armor_${mat}` : '';
 }
 
+const LLAMA_COATS = ['creamy', 'white', 'brown', 'gray'];
+const isLlama = (mob) => mob === 'llama' || mob === 'trader_llama';
+
+function resolveLlamaSheet(ent) {
+  const v = ent?.llama_variant ?? ent?.variant ?? 0;
+  return `sheet:llama_${LLAMA_COATS[Number(v)] || (LLAMA_COATS.includes(v) ? v : 'creamy')}`;
+}
+
+/** A trader llama without a carpet wears its trader's blanket. */
+function resolveLlamaCarpetSheet(ent, mob) {
+  const color = String(ent?.llama_carpet || '').toLowerCase().replace(/^minecraft:/, '').replace(/_carpet$/, '');
+  return color ? `sheet:llama_carpet_${color}` : mob === 'trader_llama' ? 'sheet:llama_carpet_trader' : '';
+}
+
 const isMobRidden = (ent) => (ent?.passenger !== undefined && ent.passenger !== null) || (ent?.passenger2 !== undefined && ent.passenger2 !== null);
 
 /** Camel pose: `sit` 0 (standing) .. 1 (sitting), `dash` gallop tick or -1, `cool` post-dash head dip 0..1. */
@@ -914,6 +928,10 @@ function mobStateSig(ent, mob) {
       const c = resolveCamelPose(ent);
       s += `:${Math.round(c.sit * 20)}:${c.dash}:${Math.round(c.cool * 11)}`;
     }
+  } else if (isLlama(mob)) {
+    s += `:${resolveLlamaSheet(ent)}:${ent.llama_carpet || ''}:${ent.has_chest ? 1 : 0}`;
+  } else if (mob === 'bat') {
+    s += `:${ent.bat_flying ? 1 : 0}`;
   } else if (mob === 'wandering_trader') {
     s += `:${Number(ent.drink_timer || 0) > 0 ? (ent.drinking_item || 'potion') : ''}`;
   } else if (mob === 'vindicator') {
@@ -14011,7 +14029,7 @@ export class RedstoneRenderer3D {
     const ud = grp?.userData;
     if (!ud) return false;
     const hasAnimShulkerLid = !!(ud.shulkerLid && ud.shulkerLid.userData?.explicitPeek === undefined);
-    return !!(ud.isDroppedItem || ud.breezeRings || ud.breezePooled || ud.blazeTiers || ud.ghastTentacles || ud.wardenGlow || hasAnimShulkerLid || ud.shulkerBullet || ud.striderShiver || ud.beeWings || ud.allayWings || ud.allayDancing || ud.parrotWings || ud.parrotDancing || ud.creeperArmor || ud.vexWings || ud.phantomWings || ud.endCrystal || ud.endCrystalPooled || ud.windCharge || ud.curingShake || ud.guardianBeam || ud.crystalBeam || ud.evokerFangs || ud.areaEffectCloud || ud.tadpoleTail || ud.jebMat || ud.bobberDip || ud.loveHearts);
+    return !!(ud.isDroppedItem || ud.breezeRings || ud.breezePooled || ud.blazeTiers || ud.ghastTentacles || ud.wardenGlow || hasAnimShulkerLid || ud.shulkerBullet || ud.striderShiver || ud.beeWings || ud.allayWings || ud.allayDancing || ud.parrotWings || ud.parrotDancing || ud.creeperArmor || ud.vexWings || ud.phantomWings || ud.endCrystal || ud.endCrystalPooled || ud.windCharge || ud.curingShake || ud.guardianBeam || ud.crystalBeam || ud.evokerFangs || ud.areaEffectCloud || ud.tadpoleTail || ud.batWings || ud.jebMat || ud.bobberDip || ud.loveHearts);
   }
 
   _disposeBreezeRingPool() {
@@ -15592,7 +15610,52 @@ export class RedstoneRenderer3D {
     }
 
     this._hasSpinningEntities = hasSpinning;
+    if (this._updateLeads()) entitiesChanged = true;
     return { entitiesChanged, hasSpinning };
+  }
+
+  /** A sagging rope for every lead, from the mob to its holder or to the knot on a fence. */
+  _updateLeads() {
+    const ropes = [];
+    const byId = new Map();
+    for (const e of this.lastEntities) {
+      const hasKnot = Array.isArray(e.leash_knot);
+      if (!hasKnot && (e.leash_holder === undefined || e.leash_holder === null)) continue;
+      if (!byId.size) for (const x of this.lastEntities) byId.set(x.id, x);
+      const holder = hasKnot ? null : byId.get(e.leash_holder);
+      if (!hasKnot && !holder) continue;
+      const mob = resolveMobName(e);
+      const neck = (isLlama(mob) ? 1.3 : mob === 'horse' || mob === 'camel' ? 1.2 : 0.6) * (e.baby ? 0.5 : 1);
+      const to = hasKnot ? [e.leash_knot[0] + 0.5, e.leash_knot[1] + 0.5, e.leash_knot[2] + 0.5] : [holder.pos[0], holder.pos[1] + 1.05, holder.pos[2]];
+      ropes.push([[e.pos[0], e.pos[1] + neck, e.pos[2]], to, hasKnot]);
+    }
+    const sig = JSON.stringify(ropes);
+    if (sig === (this._leadSig || '[]')) return false;
+    this._leadSig = sig;
+    if (!this._leadGroup) {
+      this._leadGroup = new THREE.Group();
+      this._leadGroup.name = 'leads';
+      this.scene.add(this._leadGroup);
+      this._leadMat = new THREE.MeshLambertMaterial({ color: 0x8a6a4a });
+      this._leadMat.userData.shared = true;
+    }
+    this._clearGroup(this._leadGroup);
+    const add = (geo) => {
+      geo.userData.disposeGeo = true;
+      const m = new THREE.Mesh(geo, this._leadMat);
+      m.raycast = () => {};
+      this._leadGroup.add(m);
+      return m;
+    };
+    for (const [from, to, hasKnot] of ropes) {
+      const a = new THREE.Vector3(...from);
+      const b = new THREE.Vector3(...to);
+      const mid = a.clone().add(b).multiplyScalar(0.5);
+      mid.y -= 0.12 + 0.35 * Math.max(0, 1 - a.distanceTo(b) / 6);
+      add(new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(a, mid, b), 12, 0.025, 4, false));
+      if (hasKnot) add(new THREE.BoxGeometry(0.36, 0.3, 0.36)).position.copy(b);
+    }
+    return true;
   }
 
   _syncInventoryIndex(inventories) {
@@ -15972,6 +16035,7 @@ export class RedstoneRenderer3D {
     addSkip(ud.vexWings);
     addSkip(ud.phantomWings);
     addSkip(ud.tadpoleTail);
+    addSkip(ud.batWings);
     addSkip(ud.loveHearts);
     addSkip(ud.shulkerBullet?.outer);
     addSkip(ud.shulkerBullet?.inner);
@@ -16671,6 +16735,16 @@ export class RedstoneRenderer3D {
       this._buildCamel(root(ent.baby ? 0.45 : 1), ent, fx, limb);
       return true;
     }
+    if (isLlama(mob)) {
+      grp.scale.setScalar(1);
+      this._buildLlama(root(1), mob, ent, fx, limb);
+      return true;
+    }
+    if (mob === 'bat') {
+      grp.scale.setScalar(1);
+      this._buildBat(grp, root(1), ent, fx);
+      return true;
+    }
     if (mob === 'tadpole') {
       grp.scale.setScalar(1);
       const r = root(1);
@@ -16824,6 +16898,75 @@ export class RedstoneRenderer3D {
           this._mcBox(this._mcPart(headParts, 0, 0, 0, -X30), sheet, 32, 2, [x, -6, -8, 0, 3, 16], o);
         }
       }
+    }
+  }
+
+  _buildLlama(r, mob, ent, fx, limb) {
+    // Crias have long legs and a big head: each group is squeezed and lowered by its own amounts.
+    const part = (shape, x, y, z, rx = 0, ry = 0) => {
+      if (!ent.baby) return this._mcPart(r, x, y, z, rx, ry);
+      const [sx, sy, sz, dy, dz] = { head: [0.714, 0.649, 0.794, 21, 3.52], body: [0.625, 0.4545, 0.4545, 33, 0], leg: [0.4545, 0.413, 0.4545, 33, 0] }[shape];
+      const holder = new THREE.Group();
+      holder.scale.set(sx, sy, sz);
+      holder.position.set(0, (-dy * sy) / 16, (-dz * sz) / 16);
+      r.add(holder);
+      return this._mcPart(holder, x, y, z, rx, ry);
+    };
+    const head = part('head', 0, 7, -6);
+    const body = part('body', 0, 5, 2, Math.PI / 2);
+    const legs = [[-3.5, 6, 1], [3.5, 6, -1], [-3.5, -5, -1], [3.5, -5, 1]].map(([x, z, sign]) => {
+      const p = part('leg', x, 10, z);
+      limb(p, sign, 0.5);
+      return p;
+    });
+    const layer = (s, o) => {
+      this._mcBox(head, s, 0, 0, [-2, -14, -10, 4, 4, 9], o);
+      this._mcBox(head, s, 0, 14, [-4, -16, -6, 8, 18, 6], o);
+      this._mcBox(head, s, 17, 0, [-4, -19, -4, 3, 3, 2], o);
+      this._mcBox(head, s, 17, 0, [1, -19, -4, 3, 3, 2], o);
+      this._mcBox(body, s, 29, 0, [-6, -10, -7, 12, 18, 10], o);
+      for (const p of legs) this._mcBox(p, s, 29, 29, [-2, 0, -2, 4, 14, 4], o);
+    };
+    const coat = resolveLlamaSheet(ent);
+    layer(coat, { fx });
+    const carpet = resolveLlamaCarpetSheet(ent, mob);
+    if (carpet && !ent.baby) this._mcBox(body, carpet, 29, 0, [-6, -10, -7, 12, 18, 10], { fx, inf: 0.5, cutout: true });
+    if (ent.has_chest && !ent.baby) {
+      for (const [x, v] of [[-8.5, 28], [5.5, 41]]) this._mcBox(this._mcPart(r, x, 3, 3, 0, Math.PI / 2), coat, 45, v, [-3, 0, 0, 8, 8, 3], { fx });
+    }
+  }
+
+  _buildBat(grp, r, ent, fx) {
+    const s = 'sheet:bat';
+    const flat = { fx, cutout: true };
+    const body = this._mcPart(r, 0, 17, 0);
+    this._mcBox(body, s, 0, 0, [-1.5, 0, -1, 3, 5, 2], { fx });
+    const head = this._mcPart(r, 0, 17, 0);
+    this._mcBox(head, s, 0, 7, [-2, -3, -1, 4, 3, 2], { fx });
+    this._mcBox(this._mcPart(head, -1.5, -2, 0), s, 1, 15, [-2.5, -4, 0, 3, 5, 0], flat);
+    this._mcBox(this._mcPart(head, 1.1, -3, 0), s, 8, 15, [-0.1, -3, 0, 3, 5, 0], flat);
+    this._mcBox(this._mcPart(body, 0, 5, 0), s, 16, 16, [-1.5, 0, 0, 3, 2, 0], flat);
+    const right = this._mcPart(body, -1.5, 0, 0);
+    this._mcBox(right, s, 12, 0, [-2, -2, 0, 2, 7, 0], flat);
+    const rightTip = this._mcPart(right, -2, 0, 0);
+    this._mcBox(rightTip, s, 16, 0, [-6, -2, 0, 6, 8, 0], flat);
+    const left = this._mcPart(body, 1.5, 0, 0);
+    this._mcBox(left, s, 12, 7, [0, -2, 0, 2, 7, 0], flat);
+    const leftTip = this._mcPart(left, 2, 0, 0);
+    this._mcBox(leftTip, s, 16, 8, [0, -2, 0, 6, 8, 0], flat);
+    if (ent.bat_flying) {
+      body.rotation.x = -0.6;
+      grp.userData.batWings = [right, left, rightTip, leftTip];
+      return;
+    }
+    // Asleep: upside down under the block above, wings wrapped around the body.
+    r.rotation.z = Math.PI;
+    r.position.y = 0.9 - 1.5;
+    head.rotation.y = Math.PI;
+    for (const [wing, tip, side] of [[right, rightTip, -1], [left, leftTip, 1]]) {
+      wing.rotation.y = 0.17 * side;
+      tip.rotation.y = -2.3 * side;
+      wing.position.z = 1.3 / 16;
     }
   }
 
@@ -19572,6 +19715,17 @@ export class RedstoneRenderer3D {
       grp.add(sbOuter, sbInner);
       grp.userData.shulkerBullet = { outer: sbOuter, inner: sbInner };
       this._mergeEntityBoxesByMat(grp, { includeSwingLimbs: false, convertSingletons: true });
+      return grp;
+    }
+
+    if (et === 'llama_spit') {
+      grp.position.set(ex, ey + 0.25, ez);
+      const vel = ent.vel || [0, 0, 0];
+      grp.rotation.y = Math.atan2(Number(vel[0]) || 0, Number(vel[2]) || 1);
+      for (const [x, y, z] of [[-4, 0, 0], [0, -4, 0], [0, 0, -4], [0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 2]]) {
+        this._mcBox(grp, 'sheet:llama_spit', 0, 0, [x, y, z, 2, 2, 2]);
+      }
+      this._mergeEntityBoxesByMat(grp, { includeSwingLimbs: true, convertSingletons: true });
       return grp;
     }
 
@@ -24178,6 +24332,15 @@ export class RedstoneRenderer3D {
               const { base, rise, phase } = sp.userData.heart;
               sp.position.y = base + rise * ((t * 0.7 + phase) % 1);
             }
+          } else if (ud.batWings) {
+            spinning = true;
+            // Ten strokes a second in the game, slowed here so the beat can be seen
+            const beat = Math.sin(t * 20.0);
+            const [right, left, rightTip, leftTip] = ud.batWings;
+            right.rotation.y = -beat * 0.9;
+            left.rotation.y = beat * 0.9;
+            rightTip.rotation.y = -(beat * 0.6 + 0.3);
+            leftTip.rotation.y = beat * 0.6 + 0.3;
           } else if (ud.tadpoleTail) {
             spinning = true;
             ud.tadpoleTail.rotation.y = 0.25 * Math.sin(0.3 * now * 0.02);

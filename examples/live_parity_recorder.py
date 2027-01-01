@@ -17,7 +17,8 @@ How to replay a probe:
   - {"cmd": c}                      run a command
   - {"tick": n}                     advance exactly n game ticks
   - {"read": c, "as": k}            save the result of a query as observed[k]
-  - {"each_tick": n, "read": {k: c}} n times: advance 1 tick, then save every query, giving one list per key
+  - {"each_tick": n, "read": {k: c}} n times: advance 1 tick, then save every query, giving one list per key;
+                                    with "before": [c, ...] these commands run ahead of each of the n ticks
   - {"tick_until": c, "max": n, "as": k}  advance 1 tick at a time until the test passes; observed[k] = ticks used or null
   - {"helper": action}              an action by the optional helper player (tag=helper)
   - {"inputs": {port: v}}           set input ports: lever on/off, or lectern signal 0 to 15
@@ -255,7 +256,7 @@ class Probe:
 
     def _do(self, cmd: str) -> str:
         out = self.raw(cmd)
-        if re.search(r"<--\[HERE\]|^Unknown|^Incorrect|^Expected|^No entity was found|^Invalid", out) and not cmd.startswith(("kill ", "tp @e")):
+        if re.search(r"<--\[HERE\]|^Unknown|^Incorrect|^Expected|^No entity was found|^Invalid|^Unable to", out) and not cmd.startswith(("kill ", "tp @e")):
             raise RuntimeError(f"{self.name}: command failed: {cmd}\n  {out}")
         return out
 
@@ -312,17 +313,19 @@ class Probe:
         self.observed[key] = self._query(query)
         return self.observed[key]
 
-    def each_tick(self, n: int, reads: Dict[str, str], stop: Optional[Callable[[Dict[str, Any]], bool]] = None) -> None:
+    def each_tick(self, n: int, reads: Dict[str, str], stop: Optional[Callable[[Dict[str, Any]], bool]] = None, before: Sequence[str] = ()) -> None:
         out: Dict[str, List[Any]] = {k: [] for k in reads}
         done = 0
         for done in range(1, n + 1):
+            for cmd in before:
+                self._do(cmd)
             step_exact(self.lab.rcon, 1)
             row = {k: self._query(q) for k, q in reads.items()}
             for k, v in row.items():
                 out[k].append(v)
             if stop and stop(row):
                 break
-        self.steps.append({"each_tick": done, "read": dict(reads)})
+        self.steps.append({"each_tick": done, **({"before": list(before)} if before else {}), "read": dict(reads)})
         for k, v in out.items():
             self.observed[k] = v
 
@@ -1256,6 +1259,348 @@ def section_b(lab: Lab) -> List[Dict[str, Any]]:
     return out
 
 
+# --------------------------------------------------------------------------------------------- h. wave 23 mechanics
+
+CHILD = "@e[type=!player,type=!item,type=!experience_orb,tag=!lp,limit=1]"
+OWNER = "Owner:[I;1,2,3,4]"  # no such player exists
+DYES = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue",
+        "brown", "green", "red", "black")
+# Name: the two parents as (mob, extra data), the fields that a child can inherit.
+BREEDERS: Dict[str, Tuple[Tuple[str, str], Tuple[str, str], Tuple[str, ...]]] = {
+    "cow": (("cow", ""), ("cow", ""), ()),
+    "mooshroom": (("mooshroom", 'Type:"red"'), ("mooshroom", 'Type:"brown"'), ("Type",)),
+    "pig": (("pig", ""), ("pig", ""), ()),
+    "sheep": (("sheep", "Color:0b"), ("sheep", "Color:14b"), ("Color", "Sheared")),
+    "chicken": (("chicken", ""), ("chicken", ""), ()),
+    "rabbit": (("rabbit", "RabbitType:1"), ("rabbit", "RabbitType:4"), ("RabbitType",)),
+    "wolf": (("wolf", f'{OWNER},variant:"minecraft:pale",CollarColor:14b'), ("wolf", f'{OWNER},variant:"minecraft:ashen",CollarColor:11b'),
+             ("variant", "CollarColor", "Sitting")),
+    "cat": (("cat", f'{OWNER},variant:"minecraft:tabby",CollarColor:14b'), ("cat", f'{OWNER},variant:"minecraft:black",CollarColor:11b'),
+            ("variant", "CollarColor", "Sitting")),
+    "ocelot": (("ocelot", "Trusting:1b"), ("ocelot", "Trusting:1b"), ("Trusting",)),
+    "fox": (("fox", 'Type:"red"'), ("fox", 'Type:"snow"'), ("Type",)),
+    "goat": (("goat", "IsScreamingGoat:0b"), ("goat", "IsScreamingGoat:1b"), ("IsScreamingGoat", "HasLeftHorn", "HasRightHorn")),
+    "bee": (("bee", ""), ("bee", ""), ("HasNectar", "HasStung")),
+    "hoglin": (("hoglin", "NoAI:0b,IsImmuneToZombification:1b"), ("hoglin", "NoAI:0b,IsImmuneToZombification:1b"),
+               ("IsImmuneToZombification", "CannotBeHunted")),
+    "strider": (("strider", ""), ("strider", ""), ()),
+    "axolotl": (("axolotl", "Variant:0"), ("axolotl", "Variant:3"), ("Variant",)),
+    "turtle": (("turtle", ""), ("turtle", ""), ()),
+    "frog": (("frog", ""), ("frog", ""), ()),
+    "armadillo": (("armadillo", ""), ("armadillo", ""), ("state",)),
+    "sniffer": (("sniffer", ""), ("sniffer", ""), ()),
+    "llama": (("llama", "Tame:1b,Strength:5,Variant:0"), ("llama", "Tame:1b,Strength:2,Variant:3"), ("Tame", "Strength", "Variant")),
+    "trader_llama_llama": (("trader_llama", "Tame:1b,Strength:5,Variant:0"), ("llama", "Tame:1b,Strength:2,Variant:3"),
+                           ("Tame", "Strength", "Variant")),
+    "llama_trader_llama": (("llama", "Tame:1b,Strength:2,Variant:3"), ("trader_llama", "Tame:1b,Strength:5,Variant:0"),
+                           ("Tame", "Strength", "Variant")),
+}
+
+
+def room(rx: int, h: int, rz: int, wall: str = "glass") -> List[str]:
+    """A closed room around ~0 ~ ~0 with walls and a lid; the inside is 2*rx+1 by h by 2*rz+1 blocks."""
+    return [
+        f"fill ~{-rx - 1} ~ ~{-rz - 1} ~{rx + 1} ~{h} ~{rz + 1} {wall}",
+        f"fill ~{-rx} ~ ~{-rz} ~{rx} ~{h - 1} ~{rz} air",
+    ]
+
+
+def mob_breed_probe(lab: Lab, name: str, kind: str, a: Tuple[str, str], b: Tuple[str, str], fields: Sequence[str], child_attrs: Sequence[str] = (), owner_near: bool = True) -> Dict[str, Any]:
+    pet = OWNER in a[1]
+    note = {"turtle": "birth_tick is the tick in which a parent gets HasEgg", "frog": "birth_tick is the tick in which a parent becomes pregnant",
+            "sniffer": "birth_tick is the tick in which the item appears"}.get(kind)
+    if pet:
+        note = "the owner is the helper, who stands in the room" if owner_near else "the owner is not online; such a pet sits down by itself"
+    p = Probe(lab, name, 5, note)
+    p.setup(*room(4, 4, 4))
+    if kind == "axolotl":
+        p.setup("fill ~-4 ~ ~-4 ~4 ~1 ~4 water")
+    for tag, x, (mob, extra) in (("a", -0.5, a), ("b", 1.5, b)):
+        p.setup(f"summon {mob} ~{x:g} ~ ~0.5 {{Tags:[lp,{tag}],Age:0,InLove:600,PersistenceRequired:1b{',' + extra if extra else ''}}}")
+    if pet and owner_near:
+        p.setup("tp @a[tag=helper] ~3.5 ~ ~3.5", *(f"data modify entity @e[tag={t},limit=1] Owner set from entity @a[tag=helper,limit=1] UUID" for t in "ab"))
+    done = {
+        "turtle": "execute if entity @e[type=turtle,nbt={HasEgg:1b}]",
+        "frog": "execute if entity @e[type=frog,nbt={Brain:{memories:{\"minecraft:is_pregnant\":{}}}}]",
+        "sniffer": "execute if entity @e[type=item]",
+    }.get(kind, f"execute if entity {CHILD}")
+    born = p.until("birth_tick", done, 250)
+    for t in "ab":
+        for k in ("Pos", "Age", "InLove"):
+            p.read(f"{t}_{k}", f"data get entity @e[tag={t},limit=1] {k}")
+        if kind == "turtle":
+            p.read(f"{t}_HasEgg", f"data get entity @e[tag={t},limit=1] HasEgg")
+        if kind == "frog":
+            p.read(f"{t}_pregnant", f"execute if data entity @e[tag={t},limit=1] Brain.memories.\"minecraft:is_pregnant\"")
+    if born:
+        if kind == "sniffer":
+            p.read("item", "data get entity @e[type=item,limit=1] Item")
+            p.read("item_Pos", "data get entity @e[type=item,limit=1] Pos")
+        if kind not in ("turtle", "frog", "sniffer"):
+            for mob in sorted({a[0], b[0]}):
+                p.read(f"children_{mob}", f"execute if entity @e[type={mob},tag=!lp]")
+            for k in ("Pos", "Age", "Health", *fields):
+                p.read(f"child_{k}", f"data get entity {CHILD} {k}")
+            if pet:
+                p.read("child_has_owner", f"execute if data entity {CHILD} Owner")
+            for at in child_attrs:
+                p.read(f"child_{at}", f"attribute {CHILD} minecraft:{at} base get")
+        p.read("xp_orbs", "execute if entity @e[type=experience_orb]")
+        p.read("xp_value", "data get entity @e[type=experience_orb,limit=1] Value")
+    if pet and owner_near:
+        p.cmd("tp @a[tag=helper] ~0.5 ~30 ~-24.5")
+    return p.done()
+
+
+def breeding_probes(lab: Lab) -> List[Dict[str, Any]]:
+    out = []
+    for mob, (a, b, fields) in BREEDERS.items():
+        pet = OWNER in a[1]
+        if lab.helper or not pet:
+            out += [mob_breed_probe(lab, f"breed_{mob}_{i}", "llama" if "llama" in mob else mob, a, b, fields) for i in range(5)]
+        if pet:
+            out.append(mob_breed_probe(lab, f"breed_{mob}_owner_offline", mob, a, b, fields, owner_near=False))
+    for a, b in (("white", "black"), ("red", "yellow"), ("blue", "white"), ("green", "red")):
+        pair = [("sheep", f"Color:{DYES.index(c)}b") for c in (a, b)]
+        out += [mob_breed_probe(lab, f"breed_sheep_colour_{a}_{b}_{i}", "sheep", pair[0], pair[1], ("Color",)) for i in range(8)]
+    parents = []
+    for stats, strength, variant in ((PARENT_A, 5, 0), (PARENT_B, 2, 3)):
+        attrs = ",".join(f'{{id:"minecraft:{k}",base:{stats[k]}d}}' for k in ATTRS)
+        parents.append(("llama", f"Tame:1b,Strength:{strength},Variant:{variant},Health:{stats['max_health']}f,attributes:[{attrs}]"))
+    out += [mob_breed_probe(lab, f"breed_llama_strength_{i:02d}", "llama", parents[0], parents[1], ("Strength", "Variant"), ATTRS) for i in range(40)]
+    return out
+
+
+def feeding_probes(lab: Lab) -> List[Dict[str, Any]]:
+    out = []
+    for name, mob, data, food in (
+        ("cow_wheat", "cow", "", "wheat"), ("pig_carrot", "pig", "", "carrot"), ("chicken_wheat_seeds", "chicken", "", "wheat_seeds"),
+        ("rabbit_dandelion", "rabbit", "", "dandelion"), ("llama_hay_block", "llama", "Tame:1b,Strength:3", "hay_block"),
+        ("llama_wheat", "llama", "Tame:1b,Strength:3,Health:20f", "wheat"), ("llama_hurt_hay_block", "llama", "Tame:1b,Strength:3,Health:20f", "hay_block"),
+        ("baby_cow_wheat", "cow", "Age:-24000", "wheat"),
+    ):
+        p = Probe(lab, f"feed_{name}", 5, "the helper, in survival mode, uses the food on the mob twice; the server does not tick in between")
+        p.setup(f"summon {mob} ~0.5 ~ ~0.5 {{Tags:[m],NoAI:1b{',' + data if data else ''}}}", "gamemode survival @a[tag=helper]", "clear @a[tag=helper]",
+                f"item replace entity @a[tag=helper] weapon.mainhand with {food} 8", "tp @a[tag=helper] ~0.5 ~ ~2.5 180 20")
+        fields = ("InLove", "Age", "Health") + (("Temper",) if mob == "llama" else ())
+        for when in ("before", "after_1", "after_2"):
+            if when != "before":
+                p.help("use_on", type=mob)
+            for k in fields:
+                p.read(f"{k}_{when}", f"data get entity @e[tag=m,limit=1] {k}")
+            p.read(f"food_{when}", "data get entity @a[tag=helper,limit=1] SelectedItem.count")
+        p.tick(1)
+        for k in fields:
+            p.read(f"{k}_one_tick_later", f"data get entity @e[tag=m,limit=1] {k}")
+        p.cmd("clear @a[tag=helper]", "gamemode creative @a[tag=helper]")
+        out.append(p.done())
+    return out
+
+
+def llama_probes(lab: Lab) -> List[Dict[str, Any]]:
+    out = []
+    for s in range(1, 6):
+        p = Probe(lab, f"llama_chest_{s}", 5, "slots = how many of horse.0, horse.1, ... exist; slot_n = is the stone there")
+        p.setup(f"summon llama ~0.5 ~ ~0.5 {{NoAI:1b,Tame:1b,Strength:{s},ChestedHorse:1b}}")
+        slots = 0
+        for n in range(15):  # horse.14 is the last slot name that commands accept
+            p.cmd(f"item replace entity @e[type=llama,limit=1] horse.{n} with stone {n + 1}")
+            if not p.read(f"slot_{n}", f"execute if items entity @e[type=llama,limit=1] horse.{n} stone"):
+                break
+            slots += 1
+        p.observed["slots"] = slots
+        out.append(p.done())
+    for speed in (0.1, 0.2):
+        for i in range(5):
+            holder = f"UUID:[I;1,2,{int(speed * 10)},{i}]"  # a UUID of its own: the last probe's holder may still be dying
+            p = Probe(lab, f"llama_caravan_{'slow' if speed == 0.1 else 'fast'}_{i}", 5, f"the holder h moves {speed} blocks along x before every tick; a is leashed to it")
+            p.setup(
+                f"summon pig ~-18.5 ~ ~0.5 {{Tags:[h],NoAI:1b,{holder}}}",
+                f"summon llama ~-20.5 ~ ~0.5 {{Tags:[a],Tame:1b,Strength:3,leash:{{{holder}}}}}",
+                *(f"summon llama ~{x} ~ ~{z} {{Tags:[{t}],Tame:1b,Strength:3}}" for t, x, z in (("b", -20.5, 4.5), ("c", -16.5, 6.5), ("d", -17.5, -4.5))),
+            )
+            p.each_tick(200, {f"{t}_Pos": f"data get entity @e[tag={t},limit=1] Pos" for t in "habcd"},
+                        before=[f"execute as @e[tag=h] at @s run tp @s ~{speed} ~ ~"])
+            p.read("a_leashed", "execute if data entity @e[tag=a,limit=1] leash")
+            out.append(p.done())
+    return out
+
+
+def natural_trader_probe(lab: Lab, wanted: int = 10, budget_s: float = 600.0) -> Dict[str, Any]:
+    """Let the game itself spawn traders. It tries once a day and nearly always gives up, so this runs many days quickly:
+    with every other mob cap full, and peaceful, the server does about 6000 ticks a second."""
+    p = Probe(lab, "trader_natural_llamas", 5,
+              "a trader and its llamas as the game spawns them near the only player who is not a spectator (the helper, at ~0.5 ~ ~0.5); "
+              "spawns[i].days = days since the last one; DespawnDelay starts at 48000 and shows how many ticks ago the spawn was")
+    caps = {"bat": 18, "squid": 8, "glow_squid": 8, "axolotl": 8, "cod": 24, "cow": 12}
+    p.setup("difficulty peaceful", "gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~0.5 ~ ~0.5",
+            *(f"summon {k} ~{3 + i % 6}.5 ~5 ~{3 + i // 6}.5 {{NoAI:1b,NoGravity:1b,Invulnerable:1b}}" for k, n in caps.items() for i in range(n)),
+            "gamerule doMobSpawning true", "gamerule doTraderSpawning true")
+    lab.rcon.command("tick rate 10000")
+    here = "execute if entity @e[type=wandering_trader]"
+    spawns: List[Dict[str, Any]] = []
+    end = time.time() + budget_s
+    try:
+        steps = 0
+        while len(spawns) < wanted and time.time() < end:
+            step_exact(lab.rcon, 1200)  # the spawner acts once every 1200 ticks
+            steps += 1
+            if not p.get(here):
+                continue
+            got: Dict[str, Any] = {"days": steps / 20}
+            steps = 0
+            holder = parse_snbt(p.raw(f"data get entity {TRADER} UUID").split(": ", 1)[1])
+            for k in ("Pos", "DespawnDelay"):
+                got[f"trader_{k}"] = p._query(f"data get entity {TRADER} {k}")
+            llamas: List[Dict[str, Any]] = []
+            while p.get("execute if entity @e[type=trader_llama,tag=!seen]"):
+                p.raw("tag @e[type=trader_llama,tag=!seen,limit=1] add now")
+                one = "@e[type=trader_llama,tag=now,limit=1]"
+                info = {k: p._query(f"data get entity {one} {k}") for k in ("Pos", "DespawnDelay", "Variant", "Strength", "Age", "Tame", "Health")}
+                info.update({a: p.get(f"attribute {one} minecraft:{a} base get") for a in ATTRS})
+                leash = p.raw(f"data get entity {one} leash.UUID")
+                info["leashed_to_trader"] = "data: " in leash and parse_snbt(leash.split(": ", 1)[1]) == holder
+                llamas.append(info)
+                p.raw(f"tag {one} add seen")
+                p.raw(f"tag {one} remove now")
+            got["llamas"] = llamas
+            spawns.append(got)
+            p.raw("kill @e[type=trader_llama]")
+            p.raw("kill @e[type=wandering_trader]")
+    finally:
+        for cmd in ("gamerule doMobSpawning false", "gamerule doTraderSpawning false", "difficulty normal", "tick rate 1000"):
+            lab.rcon.command(cmd)
+    p.steps += [{"tick_until": here, "every": 1200}, {"read": "the trader and every trader_llama", "as": "spawns"},
+                {"cmd": "kill @e[type=trader_llama]"}, {"cmd": "kill @e[type=wandering_trader]"}, {"repeat_all_steps": len(spawns)}]
+    p.observed["spawns"] = spawns
+    return p.done()
+
+
+def bat_probes(lab: Lab) -> List[Dict[str, Any]]:
+    out = []
+    bat = {"BatFlags": "data get entity @e[type=bat,limit=1] BatFlags", "Pos": "data get entity @e[type=bat,limit=1] Pos"}
+    hang = ["setblock ~ ~4 ~ stone", "summon bat ~0.5 ~3.1 ~0.5 {BatFlags:1b,NoGravity:0b}"]
+    if lab.helper:
+        for d in (20, 5, 3):
+            for i in range(5):
+                p = Probe(lab, f"bat_hanging_player_{d}_{i}", 5, "the only player who is not a spectator stands d blocks away along x, feet at the height of the bat")
+                p.setup("gamemode survival @a[tag=helper]", f"tp @a[tag=helper] ~{d}.5 ~3.1 ~0.5", *hang)
+                p.each_tick(100, bat)
+                p.cmd("gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~0.5 ~30 ~-24.5")
+                out.append(p.done())
+    for i in range(5):
+        p = Probe(lab, f"bat_hanging_block_removed_{i}", 5, "no player within 12 blocks; the block above goes after 5 ticks")
+        p.setup(*hang)
+        p.tick(5)
+        p.read("BatFlags_before", bat["BatFlags"])
+        p.cmd("setblock ~ ~4 ~ air")
+        p.each_tick(40, bat)
+        out.append(p.done())
+    for i in range(10):
+        p = Probe(lab, f"bat_flying_{i}", 5, "stone room, 9x5x9 inside; no player within 12 blocks")
+        p.setup(*room(4, 5, 4, "stone"), "summon bat ~0.5 ~2 ~0.5 {NoGravity:0b}")
+        p.each_tick(200, bat)
+        out.append(p.done())
+    things = {
+        "pressure_plate": (["setblock ~ ~ ~ oak_pressure_plate"], {"powered": "execute if block ~ ~ ~ oak_pressure_plate[powered=true]"}),
+        "tripwire": (["setblock ~-1 ~ ~ tripwire_hook[facing=east,attached=true]", "setblock ~1 ~ ~ tripwire_hook[facing=west,attached=true]",
+                      "setblock ~-2 ~ ~ stone", "setblock ~2 ~ ~ stone", "setblock ~ ~ ~ tripwire[attached=true,east=true,west=true]"],
+                     {"powered": "execute if block ~ ~ ~ tripwire[powered=true]", "hook_powered": "execute if block ~-1 ~ ~ tripwire_hook[powered=true]"}),
+        "big_dripleaf": (["setblock ~ ~-1 ~ clay", "setblock ~ ~ ~ big_dripleaf"],
+                         {f"tilt_{t}": f"execute if block ~ ~ ~ big_dripleaf[tilt={t}]" for t in ("none", "unstable", "partial", "full")}),
+    }
+    for name, (cmds, states) in things.items():
+        top = 0.9375 if name == "big_dripleaf" else 0.1
+        cases = {
+            "bat_noai": f"summon bat ~0.5 ~{top} ~0.5 {{NoAI:1b,BatFlags:1b}}",
+            "bat_flying": f"summon bat ~0.5 ~{top} ~0.5 {{NoGravity:0b}}",
+            "pig_control": f"summon pig ~0.5 ~{top} ~0.5",
+        }
+        if name != "big_dripleaf":
+            cases["bat_hanging"] = "summon bat ~0.5 ~0.1 ~0.5 {BatFlags:1b}"
+        for case, summon in cases.items():
+            p = Probe(lab, f"bat_on_{name}_{case}", 5, "one mob in a one block wide glass cell" if case != "bat_hanging" else "the bat hangs from a stone directly above the block that it touches")
+            lid = "stone" if case == "bat_hanging" else "glass"
+            # The cell is closed in z by glass and in x by glass or by the tripwire hooks.
+            p.setup("fill ~-1 ~ ~-1 ~1 ~2 ~1 glass", "fill ~ ~ ~ ~ ~1 ~ air", *cmds)
+            if case == "bat_hanging":
+                p.setup(f"setblock ~ ~1 ~ {lid}")
+            p.setup(summon)
+            p.each_tick(40, {**states, "Pos": f"data get entity @e[type={summon.split()[1]},limit=1] Pos"})
+            out.append(p.done())
+    for case, summon in {
+        "bat_noai": "summon bat ~0.5 ~10 ~0.5 {NoAI:1b,NoGravity:0b}", "pig_noai": "summon pig ~0.5 ~10 ~0.5 {NoAI:1b}", "pig_control": "summon pig ~0.5 ~10 ~0.5",
+    }.items():
+        p = Probe(lab, f"bat_fall_{case}", 5, "10 blocks above the floor")
+        p.setup(summon)
+        kind = summon.split()[1]
+        p.each_tick(60, {"Pos": ent(kind, "Pos"), "Health": ent(kind, "Health"), "FallDistance": ent(kind, "FallDistance")})
+        out.append(p.done())
+    return out
+
+
+def enchant_probes(lab: Lab) -> List[Dict[str, Any]]:
+    """One table use per sample. Every sample also enchants, because that is what gives the player a new seed."""
+    out = []
+    ring = [(x, y, z) for y in (0, 1) for x in range(-2, 3) for z in range(-2, 3) if 2 in (abs(x), abs(z))][:15]
+    items = ("diamond_sword", "iron_pickaxe", "bow", "golden_chestplate", "book", "leather_boots", "trident", "fishing_rod", "mace", "crossbow")
+    me = "@a[tag=helper,limit=1]"
+    for i, (shelves, item) in enumerate((s, it) for it in items for s in (0, 1, 5, 9, 14, 15)):
+        p = Probe(lab, f"enchant_{i:02d}", 5, "offers = [cost, clue enchantment, clue level] of the three slots; clicked = the slot (1 to 3); "
+                  "an offer with a cost but no clue sells nothing, and the seed then stays the same")
+        p.setup("setblock ~ ~ ~ enchanting_table", *(f"setblock ~{x} ~{y} ~{z} bookshelf" for x, y, z in ring[:shelves]),
+                "gamemode survival @a[tag=helper]", "clear @a[tag=helper]", "xp set @a[tag=helper] 100 levels",
+                f"item replace entity @a[tag=helper] hotbar.0 with {item}", "item replace entity @a[tag=helper] hotbar.1 with lapis_lazuli 64",
+                "tp @a[tag=helper] ~0.5 ~ ~1.5 180 20")
+        p.observed.update(shelves=shelves, item=item)
+        p.read("XpSeed", f"data get entity {me} XpSeed")
+        want = 3 if i % 2 == 0 else 1 + i // 2 % 2
+        r = p.help("enchant", item=item, slot=want)
+        p.observed.update(offers=r["offers"], clicked=r["clicked"], seed_shown_to_client=r["seed"])
+        got = "enchanted_book" if item == "book" else item
+        p.read("result", f"data get entity {me} Inventory[{{id:\"minecraft:{got}\"}}].components")
+        p.read("XpSeed_after", f"data get entity {me} XpSeed")
+        p.read("XpLevel_after", f"data get entity {me} XpLevel")
+        p.read("lapis_after", f"data get entity {me} Inventory[{{id:\"minecraft:lapis_lazuli\"}}].count")
+        p.cmd("clear @a[tag=helper]", "gamemode creative @a[tag=helper]")
+        out.append(p.done())
+    return out
+
+
+def bulb_probes(lab: Lab) -> List[Dict[str, Any]]:
+    out = []
+    for wax in ("", "waxed_"):
+        for age in ("", "exposed_", "weathered_", "oxidized_"):
+            bulb = f"{wax}{age}copper_bulb"
+            for length in (10, 1):
+                p = Probe(lab, f"bulb_{bulb}" + ("_one_tick" if length == 1 else ""), 5,
+                          f"4 pulses of {length} ticks from a redstone block beside the bulb, 10 ticks apart; a comparator reads the bulb")
+                p.setup(f"setblock ~ ~ ~ {bulb}", "setblock ~ ~ ~1 comparator[facing=north]")
+                p.tick(5)
+                reads = {"lit": f"execute if block ~ ~ ~ {bulb}[lit=true]", "powered": f"execute if block ~ ~ ~ {bulb}[powered=true]",
+                         "comparator": "data get block ~ ~ ~1 OutputSignal"}
+                for n in range(1, 5):
+                    for when, block, ticks in (("on", "redstone_block", length), ("off", "air", 10)):
+                        p.cmd(f"setblock ~1 ~ ~ {block}")
+                        p.each_tick(ticks, {f"{k}_{n}_{when}": q for k, q in reads.items()})
+                out.append(p.done())
+    return out
+
+
+def section_h(lab: Lab) -> List[Dict[str, Any]]:
+    out = breeding_probes(lab)
+    if lab.helper:
+        out += feeding_probes(lab)
+    out += llama_probes(lab) + bat_probes(lab)
+    if lab.helper:
+        out += enchant_probes(lab)
+    out += bulb_probes(lab)
+    out += [breed_probe(lab, f"foal_jump_{i:03d}", ("horse", "horse"), "horse") for i in range(120)]
+    if lab.helper:
+        out.append(natural_trader_probe(lab))
+    return out
+
+
 # --------------------------------------------------------------------------------------------------- output, main
 
 SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
@@ -1266,6 +1611,7 @@ SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
     "e": ("trader_llama", section_e),
     "f": ("wave21_mechanics", section_f),
     "g": ("older_mechanics", section_g),
+    "h": ("wave23_mechanics", section_h),
 }
 
 

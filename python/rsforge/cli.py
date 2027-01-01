@@ -256,19 +256,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_gri.add_argument("right", nargs="?", default=None, help="Optional second item of the same kind")
     p_gri.add_argument("--json", dest="as_json", action="store_true")
 
-    p_mnt = sub.add_parser("mount", help="Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule or camel in a circuit")
+    p_mnt = sub.add_parser("mount", help="Tame, saddle, equip, ride, jump, dash or sit a horse, donkey, mule, camel or llama in a circuit")
     p_mnt.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
     p_mnt.add_argument("entity_id", type=int)
     p_mnt.add_argument(
         "action",
-        choices=["tame", "saddle", "equip_chest", "equip_armor", "jump", "dash", "toggle_sit", "mount", "dismount"],
+        choices=[
+            "tame", "try_tame", "saddle", "equip_chest", "equip_armor", "equip_carpet", "jump", "dash", "toggle_sit",
+            "mount", "dismount",
+        ],
     )
     p_mnt.add_argument("--power", type=float, default=None, help="Jump / dash charge 0..1 (default 1)")
-    p_mnt.add_argument("--armor", default=None, help="Horse armor item for equip_armor")
+    p_mnt.add_argument("--armor", default=None, help="Horse armor for equip_armor, or the carpet for equip_carpet")
     p_mnt.add_argument("--yaw", type=float, default=None, help="Heading in Minecraft yaw (0 = south, -90 = east)")
     p_mnt.add_argument("--passenger", type=int, default=None, help="Entity id of the rider for mount / dismount")
     p_mnt.add_argument("--gt", type=int, default=0, help="Game tick to act at (default 0)")
     p_mnt.add_argument("--json", dest="as_json", action="store_true")
+
+    p_lsh = sub.add_parser("leash", help="Lead a mob: how it, and any llama caravan, moves over --ticks game ticks")
+    p_lsh.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
+    p_lsh.add_argument("entity_id", type=int)
+    p_lsh_to = p_lsh.add_mutually_exclusive_group(required=True)
+    p_lsh_to.add_argument("--holder", type=int, default=None, help="Entity id that holds the lead")
+    p_lsh_to.add_argument("--fence", default=None, help="Fence position X,Y,Z to tie it to")
+    p_lsh.add_argument("--ticks", type=int, default=40, help="Game ticks to run afterwards (default 40)")
+    p_lsh.add_argument("--json", dest="as_json", action="store_true")
+
+    p_enc = sub.add_parser("enchant", help="Show the three offers of an enchanting table for an item and XP seed")
+    p_enc.add_argument("item", help="Item id, such as diamond_pickaxe or book")
+    p_enc.add_argument("--xp-seed", type=int, default=0, help="The player's XpSeed (/data get entity @s XpSeed)")
+    p_enc.add_argument("--bookshelves", type=int, default=None, help="Bookshelves that count (default 15)")
+    p_enc.add_argument("--target", default=None, help="Circuit to count the shelves in; needs --pos")
+    p_enc.add_argument("--pos", default=None, help="Enchanting table position X,Y,Z in --target")
+    p_enc.add_argument("--version", default=None, help="Minecraft version; it decides the enchantments and costs")
+    p_enc.add_argument("--json", dest="as_json", action="store_true")
 
     p_trd = sub.add_parser("trade", help="List a wandering trader's offers, or use one with --offer")
     p_trd.add_argument("target", help="Template name or path to .litematic/.schem/.nbt/.json")
@@ -1359,12 +1380,52 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(res, indent=2))
             else:
                 shown = (
-                    "tamed", "saddled", "has_chest", "horse_armor", "camel_sitting",
+                    "tamed", "temper", "saddled", "has_chest", "horse_armor", "llama_strength", "llama_carpet", "camel_sitting",
                     "jumped_vy", "dash_cooldown", "passenger", "passenger2",
                 )
                 facts = ", ".join(f"{k}={res[k]}" for k in shown if res.get(k))
                 status = "OK" if res.get("ok") else f"REFUSED: {res.get('reason') or 'not possible now'}"
                 print(f"[{status}] {res.get('mob_type')} {args.action}: {facts or '--'}")
+        elif args.cmd == "leash":
+            fence = [int(v) for v in args.fence.replace(" ", ",").split(",") if v] if args.fence else None
+            with eng.open_timeline(load_target(args.target)) as tl:
+                res = tl.leash_mob(args.entity_id, holder_id=args.holder, fence_pos=fence)
+                if res.get("ok") and args.ticks > 0:
+                    res["state"] = tl.step(args.ticks)
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif not res.get("ok"):
+                print(f"[REFUSED: {res.get('reason')}]")
+            else:
+                mob = next((e for e in res["state"].get("entities", []) if e.get("id") == args.entity_id), None)
+                if mob is None:
+                    print(f"[OK] The mob is gone after {args.ticks} game ticks")
+                else:
+                    held = "still on the lead" if "leash_holder" in mob or "leash_knot" in mob else "the lead snapped"
+                    print(f"[OK] After {args.ticks} game ticks at {[round(v, 2) for v in mob['pos']]}, {held}")
+        elif args.cmd == "enchant":
+            if (args.target is None) != (args.pos is None):
+                raise ValueError("--target and --pos go together")
+            spot = [int(v) for v in args.pos.replace(" ", ",").split(",") if v] if args.pos else None
+            res = eng.enchanting_offers(
+                args.item,
+                xp_seed=args.xp_seed,
+                bookshelves=args.bookshelves,
+                version=args.version,
+                circuit=load_target(args.target) if args.target else None,
+                pos=spot,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"{res['item']} with {res['bookshelves']} bookshelves, Minecraft {res['version']}")
+                for o in res["offers"]:
+                    print(
+                        f"{o['slot'] + 1}: level {o['level']}, {o['lapis']} lapis, costs {o['levels_spent']} -> "
+                        f"{_format_enchants(o['enchants'])}"
+                    )
+                if not res["matches_game"]:
+                    print("This version rolls enchantments differently; levels and odds are right, the exact picks are not.")
         elif args.cmd == "trade":
             opts = {"version": args.version} if args.version else {}
             with eng.open_timeline(load_target(args.target), world_seed=args.world_seed, **opts) as tl:

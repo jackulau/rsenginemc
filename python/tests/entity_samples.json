@@ -92,6 +92,15 @@
     {"type": "evoker_fangs", "warmup": 12, "life": 20, "owner_id": 346},
     {"type": "mob", "mob": "mule", "tamed": true, "saddled": true, "has_chest": true, "horse_speed": 0.2, "mob_inventory": {"size": 15, "slots": [{"slot": 0, "item": "redstone", "count": 9}]}},
     {"type": "mob", "mob": "pig", "in_love_ticks": 480, "court_ticks": 22, "mate": 31},
-    {"type": "mob", "mob": "wandering_trader", "trader_offers": [{"buy": {"item": "emerald", "count": 5}, "sell": {"item": "nautilus_shell", "count": 1}, "uses": 2, "max_uses": 5, "price_multiplier": 0.05}, {"buy": {"item": "emerald", "count": 9}, "sell": {"item": "iron_pickaxe", "count": 1, "enchant_level": 8}, "uses": 0, "max_uses": 1, "price_multiplier": 0.2}]}
+    {"type": "mob", "mob": "wandering_trader", "trader_offers": [{"buy": {"item": "emerald", "count": 5}, "sell": {"item": "nautilus_shell", "count": 1}, "uses": 2, "max_uses": 5, "price_multiplier": 0.05}, {"buy": {"item": "emerald", "count": 9}, "sell": {"item": "iron_pickaxe", "count": 1, "enchant_level": 8}, "uses": 0, "max_uses": 1, "price_multiplier": 0.2}]},
+    {"type": "mob", "mob": "llama", "tamed": true, "temper": 24, "has_chest": true, "llama_strength": 5, "llama_variant": 2, "llama_carpet": "red_carpet", "leash_holder": 332, "caravan_tail": 661, "mob_inventory": {"size": 15, "slots": [{"slot": 14, "item": "redstone", "count": 5}]}},
+    {"type": "mob", "mob": "trader_llama", "llama_strength": 1, "llama_variant": 3, "caravan_head": 654, "spit_target": 10, "spit_cooldown": 17, "trader_despawn_ticks": 46999, "has_chest": true, "mob_inventory": {"size": 3, "slots": [{"slot": 1, "item": "slime_ball", "count": 2}]}},
+    {"type": "mob", "mob": "bat", "bat_flying": true, "walk_target": [5, 6, 7]},
+    {"type": "mob", "mob": "bat"},
+    {"type": "mob", "mob": "turtle", "has_egg": true, "lay_egg_ticks": 60, "home_pos": [4, 3, 6]},
+    {"type": "mob", "mob": "frog", "frog_pregnant": true, "leash_knot": [3, 3, 8]},
+    {"type": "mob", "mob": "ocelot", "tamed": true},
+    {"type": "mob", "mob": "villager", "no_ai": true},
+    {"type": "llama_spit", "vel": [0.5, 0.25, 0]}
   ]
 }

@@ -2,6 +2,7 @@ pub mod detmath;
 pub mod compiler;
 pub mod decompile;
 pub mod drc;
+pub mod enchanting;
 pub mod fast_hash;
 pub mod item_work;
 pub mod json;
@@ -7858,7 +7859,7 @@ mod tests {
         };
         let (low, high) = (apex(0.0), apex(1.0));
         assert!(low > 0.3 && low < 1.0, "{low}");
-        assert!(high > 2.4 && high < 3.1, "jump strength 0.7 clears about 2.7 blocks, got {high}");
+        assert!((high - 3.124).abs() < 0.01, "jump strength 0.7 clears 3.12 blocks, got {high}");
         assert_eq!(w21_hp(&sim, horse), 22.0, "a full jump is within the safe fall distance");
 
         // Diamond horse armor (11, toughness 2) takes the edge off a hit.
@@ -8200,7 +8201,9 @@ mod tests {
         let mut c = w21_floor(6, 6);
         let wild = w21_mob(&mut c, [2.5, 1.0, 2.5], MobKind::Horse);
         let mut sim = w21_open(&c);
-        assert_eq!(sim.feed_mob(wild, "golden_apple").unwrap().0, "noop", "wild horses do not fall in love");
+        assert_eq!(sim.feed_mob(wild, "golden_apple").unwrap().0, "fed");
+        let meta = &sim.entity_meta[&wild];
+        assert_eq!((meta.in_love_ticks, meta.temper), (0, 10), "a wild horse only warms to you");
     }
 
     #[test]
@@ -8399,5 +8402,439 @@ mod tests {
                 assert_eq!(rep.error_count, 0, "{} on {v:?}: {:?}", c.name, rep.issues);
             }
         }
+    }
+
+    // ---- Wave 23: the other animals, llamas, bats, enchanting, copper bulb variants ----------------------------
+
+    /// The circuit with each copper bulb as block `id`, in the same state.
+    fn w23_bulbs_as(c: &Circuit, id: &str) -> Circuit {
+        let mut out = c.clone();
+        for b in out.blocks.values_mut() {
+            if let Block::CopperBulb { lit, powered } = *b {
+                let props = [("lit", lit), ("powered", powered)].map(|(k, v)| (k.to_string(), v.to_string()));
+                *b = Block::custom(id, props.into_iter().collect());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_wave23_copper_bulb_variants() {
+        use crate::json::{block_from_json, block_to_json, Json};
+        const IDS: [&str; 7] = [
+            "exposed_copper_bulb", "weathered_copper_bulb", "oxidized_copper_bulb", "waxed_copper_bulb",
+            "waxed_exposed_copper_bulb", "waxed_weathered_copper_bulb", "waxed_oxidized_copper_bulb",
+        ];
+        for id in IDS {
+            let j = Json::parse(&format!(r#"{{"type":"{id}","lit":true}}"#)).unwrap();
+            let b = block_from_json(&j).unwrap();
+            assert_eq!(b.kind_name(), id, "the variant survives loading");
+            assert_eq!(block_from_json(&block_to_json(&b)).unwrap(), b, "{id}");
+        }
+        // Every static template with a bulb does the same with each variant, in the simulator and compiled.
+        let lit = |b: Option<&Block>| match b {
+            Some(Block::CopperBulb { lit, powered }) => Some((*lit, *powered)),
+            Some(Block::Custom { id, props, .. }) if id.ends_with("copper_bulb") => {
+                let on = |k: &str| props.get(k).map(String::as_str) == Some("true");
+                Some((on("lit"), on("powered")))
+            }
+            _ => None,
+        };
+        let mut checked = 0;
+        for (n, (name, _)) in crate::library::list_templates().iter().enumerate() {
+            let mut plain = crate::library::get_template(name).unwrap();
+            let bulbs: Vec<Pos> = plain.blocks.iter().filter(|(_, b)| matches!(b, Block::CopperBulb { .. })).map(|(p, _)| *p).collect();
+            if bulbs.is_empty() {
+                continue;
+            }
+            let mut env = plain.environment.clone().unwrap_or_default();
+            env.random_tick_speed = 0;
+            plain.environment = Some(env);
+            let id = IDS[n % IDS.len()];
+            let other = w23_bulbs_as(&plain, id);
+            let version = crate::versions::MinecraftVersion::Java1_21_4;
+            assert_eq!(
+                crate::compiler::compile_circuit(&plain, version).compiled.is_some(),
+                crate::compiler::compile_circuit(&other, version).compiled.is_some(),
+                "{name}"
+            );
+            let mut sims = [&plain, &other].map(|c| Simulator::from_circuit_version(c, version));
+            for round in 0..6 {
+                for input in &plain.inputs {
+                    for sim in &mut sims {
+                        sim.set_input(&input.name, (round % 2) * 15).unwrap();
+                    }
+                }
+                for t in 0..30 {
+                    sims.iter_mut().for_each(|s| s.step_tick());
+                    for p in &bulbs {
+                        assert_eq!(lit(sims[0].blocks.get(p)), lit(sims[1].blocks.get(p)), "{name} {id} {p} round {round} tick {t}");
+                    }
+                    for o in &plain.outputs {
+                        assert_eq!(sims[0].read_output(&o.name), sims[1].read_output(&o.name), "{name} {id} {}", o.name);
+                    }
+                }
+            }
+            sims[1].assert_fast_grid_in_sync();
+            checked += 1;
+        }
+        assert!(checked >= 20, "{checked}");
+        // The T flip-flop compiles to the same program.
+        let tff = build_copper_bulb_tff();
+        assert!(crate::compiler::compile_circuit(&w23_bulbs_as(&tff, "waxed_oxidized_copper_bulb"), tff.version).compiled.is_some());
+    }
+
+    const W23_FOODS: [(MobKind, &str); 20] = [
+        (MobKind::Cow, "wheat"), (MobKind::Mooshroom, "wheat"), (MobKind::Pig, "carrot"), (MobKind::Sheep, "wheat"),
+        (MobKind::Chicken, "wheat_seeds"), (MobKind::Rabbit, "dandelion"), (MobKind::Wolf, "beef"), (MobKind::Cat, "cod"),
+        (MobKind::Ocelot, "salmon"), (MobKind::Fox, "sweet_berries"), (MobKind::Bee, "poppy"), (MobKind::Strider, "warped_fungus"),
+        (MobKind::Turtle, "seagrass"), (MobKind::Goat, "wheat"), (MobKind::Hoglin, "crimson_fungus"),
+        (MobKind::Axolotl, "tropical_fish_bucket"), (MobKind::Frog, "slime_ball"), (MobKind::Armadillo, "spider_eye"),
+        (MobKind::Sniffer, "torchflower_seeds"), (MobKind::Llama, "hay_block"),
+    ];
+
+    /// A tamed, fed pair `gap` blocks apart.
+    fn w23_pair(mob: MobKind, food: &str, gap: f64, set: impl Fn(usize, &mut EntityMeta)) -> (Simulator, [u32; 2]) {
+        let mut c = w21_floor(16, 12);
+        let ids = [0, 1].map(|i| w21_mob(&mut c, [5.5 + gap * i as f64, 1.0, 5.5], mob));
+        for (i, id) in ids.iter().enumerate() {
+            let mut meta = EntityMeta { tamed: true, is_immune_to_zombification: true, ..EntityMeta::default() };
+            set(i, &mut meta);
+            c.entity_meta.insert(*id, meta);
+        }
+        let mut sim = w21_open(&c);
+        sim.step_ticks(2);
+        for id in ids {
+            assert_eq!(sim.feed_mob(id, food).unwrap().0, "in_love", "{mob:?}");
+        }
+        (sim, ids)
+    }
+
+    #[test]
+    fn test_wave23_every_animal_breeds() {
+        for (mob, food) in W23_FOODS {
+            let (mut sim, ids) = w23_pair(mob, food, 1.5, |_, _| {});
+            let took = (1..=140).find(|_| {
+                sim.step_tick();
+                sim.entity_meta[&ids[0]].breed_cooldown > 0
+            });
+            assert!(took.is_some_and(|t| t >= 56), "{mob:?} took {took:?}");
+            let xp = sim.entities.iter().filter(|e| matches!(e.kind, EntityKind::XpOrb { value: 1..=7 })).count();
+            assert_eq!(xp, 1, "{mob:?}");
+            let baby = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { baby: true, .. })).map(|e| (e.id, e.mob_kind()));
+            match mob {
+                MobKind::Turtle => assert!(baby.is_none() && ids.iter().filter(|i| sim.entity_meta[i].has_egg).count() == 1),
+                MobKind::Frog => assert!(baby.is_none()),
+                MobKind::Sniffer => assert!(baby.is_none() && sim.entities.iter().any(|e| matches!(&e.kind, EntityKind::Item { name, .. } if name == "sniffer_egg"))),
+                _ => {
+                    let (baby, kind) = baby.unwrap_or_else(|| panic!("{mob:?} baby"));
+                    assert_eq!(kind, Some(mob));
+                    // Food takes a tenth off what is left, in whole seconds, and after 24000 ticks it is grown.
+                    // (A cria's food counts for less, and a young ocelot has to trust you first.)
+                    if !matches!(mob, MobKind::Llama | MobKind::Ocelot) {
+                        let before = sim.entity_meta[&baby].baby_grow_ticks;
+                        assert_eq!(sim.feed_mob(baby, food).unwrap().0, "fed");
+                        assert_eq!(sim.entity_meta[&baby].baby_grow_ticks - before, (24_000 - before) / 200 * 20, "{mob:?}");
+                    }
+                    sim.entity_meta.get_mut(&baby).unwrap().baby_grow_ticks = 23_998;
+                    sim.step_ticks(3);
+                    assert!(matches!(sim.entities.iter().find(|e| e.id == baby).unwrap().kind, EntityKind::Mob { baby: false, .. }), "{mob:?}");
+                }
+            }
+            assert_eq!(sim.feed_mob(ids[0], food).unwrap().0, "noop", "{mob:?} needs its 6000 ticks");
+        }
+        // Another food, another species or a wild pet does nothing.
+        let (mut sim, ids) = w23_pair(MobKind::Cow, "wheat", 6.0, |_, _| {});
+        assert!(w22_birth(&mut sim, 200).is_some(), "six blocks apart still meet");
+        assert_eq!(sim.feed_mob(ids[0], "carrot").unwrap().0, "noop");
+        let mut c = w21_floor(6, 6);
+        let wolf = w21_mob(&mut c, [2.5, 1.0, 2.5], MobKind::Wolf);
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.feed_mob(wolf, "beef").unwrap().0, "noop");
+        let bones = (1..60).find(|_| sim.feed_mob(wolf, "bone").unwrap().0 == "tamed");
+        assert!(bones.is_some());
+        assert_eq!(w21_hp(&sim, wolf), 40.0);
+        let mut old = Simulator::from_circuit_version(&c, crate::versions::MinecraftVersion::JavaBeta1_7);
+        let cow = w21_mob(&mut c, [3.5, 1.0, 2.5], MobKind::Cow);
+        old.entities.clone_from(&c.entities);
+        assert_eq!(old.feed_mob(cow, "wheat").unwrap().0, "noop", "no breeding in Beta 1.7");
+    }
+
+    #[test]
+    fn test_wave23_what_babies_inherit() {
+        use crate::sim::mixed_dye;
+        assert_eq!([mixed_dye(0, 14), mixed_dye(14, 4), mixed_dye(11, 13), mixed_dye(12, 14), mixed_dye(3, 3)], [Some(6), Some(1), Some(9), None, None]);
+        let lamb = |a: u8, b: u8, seed: u64| {
+            let (mut sim, _) = w23_pair(MobKind::Sheep, "wheat", 1.5, |i, m| m.sheep_color = [a, b][i]);
+            sim.world_rng_state = seed;
+            let (_, id) = w22_birth(&mut sim, 80).unwrap();
+            sim.entity_meta[&id].sheep_color
+        };
+        assert!((0..8).all(|s| lamb(0, 11, s) == 3), "white and blue make light blue");
+        let mixed: Vec<u8> = (0..24).map(|s| lamb(12, 14, s * 977)).collect();
+        assert!(mixed.iter().all(|c| matches!(c, 12 | 14)) && mixed.contains(&12) && mixed.contains(&14), "{mixed:?}");
+
+        let crias: Vec<(u8, u8)> = (0..40)
+            .map(|s| {
+                let (mut sim, _) = w23_pair(MobKind::Llama, "hay_block", 1.8, |i, m| (m.llama_strength, m.llama_variant) = [(2, 1), (4, 3)][i]);
+                sim.world_rng_state = s * 7919 + 5;
+                let (_, id) = w22_birth(&mut sim, 80).unwrap();
+                let m = &sim.entity_meta[&id];
+                (m.llama_strength, m.llama_variant)
+            })
+            .collect();
+        assert!(crias.iter().all(|&(s, v)| (1..=5).contains(&s) && matches!(v, 1 | 3)), "{crias:?}");
+        assert!((1..=4).all(|n| crias.iter().any(|c| c.0 == n)), "every strength up to the stronger parent: {crias:?}");
+
+        // Turtle nest, frogspawn and sniffer egg.
+        let mut c = w21_floor(12, 12);
+        for x in 7..11 {
+            for z in 3..8 {
+                c.set(Pos::new(x, 0, z), Block::custom("sand", BTreeMap::new()));
+            }
+        }
+        let turtle = w21_mob(&mut c, [6.5, 1.0, 5.5], MobKind::Turtle);
+        c.entity_meta.insert(turtle, EntityMeta { has_egg: true, ..EntityMeta::default() });
+        let mut sim = w21_open(&c);
+        let laid = (1..1200).find(|_| {
+            sim.step_tick();
+            sim.blocks.values().any(|b| b.kind_name() == "turtle_egg")
+        });
+        assert!(laid.is_some_and(|t| t > 200), "{laid:?}");
+        assert!(!sim.entity_meta[&turtle].has_egg);
+
+        let mut c = w21_floor(12, 12);
+        for z in 0..12 {
+            c.set(Pos::new(8, -1, z), Block::solid());
+            c.set(Pos::new(8, 0, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        }
+        let frog = w21_mob(&mut c, [4.5, 1.0, 5.5], MobKind::Frog);
+        c.entity_meta.insert(frog, EntityMeta { frog_pregnant: true, ..EntityMeta::default() });
+        let mut sim = w21_open(&c);
+        let laid = (1..1200).find(|_| {
+            sim.step_tick();
+            sim.blocks.values().any(|b| b.kind_name() == "frogspawn")
+        });
+        assert!(laid.is_some());
+        let spawned = sim.gt;
+        while w21_find(&sim, MobKind::Tadpole).is_none() && sim.gt < spawned + 12_100 {
+            sim.step_ticks(20);
+        }
+        assert!((3600..12_020).contains(&(sim.gt - spawned)), "{}", sim.gt - spawned);
+        let tadpoles = sim.entities.iter().filter(|e| e.mob_kind() == Some(MobKind::Tadpole)).count();
+        assert!((2..=5).contains(&tadpoles), "{tadpoles}");
+
+        let mut c = w21_floor(4, 4);
+        c.set(Pos::new(1, 0, 1), Block::custom("moss_block", BTreeMap::new()));
+        c.set(Pos::new(1, 1, 1), Block::custom("sniffer_egg", BTreeMap::new()));
+        let mut sim = w21_open(&c);
+        sim.step_ticks(4400);
+        assert!(matches!(sim.blocks.get(&Pos::new(1, 1, 1)), Some(Block::Custom { props, .. }) if props["hatch"] == "1"));
+        sim.step_ticks(8600);
+        assert!(w21_find(&sim, MobKind::Sniffer).is_some() && !sim.blocks.contains_key(&Pos::new(1, 1, 1)));
+    }
+
+    #[test]
+    fn test_wave23_llamas() {
+        let mut c = w21_floor(40, 12);
+        let llama = w21_mob(&mut c, [3.5, 1.0, 5.5], MobKind::Llama);
+        c.entity_meta.insert(llama, EntityMeta { llama_strength: 5, ..EntityMeta::default() });
+        let mut sim = w21_open(&c);
+        sim.step_ticks(2);
+        let act = |s: &mut Simulator, a: &str, item: Option<&str>| s.mount_action(llama, a, 1.0, item, None, None).unwrap().refused;
+        assert!(act(&mut sim, "equip_chest", None).is_some(), "wild");
+        // Wheat and hay calm it down; past 30 a ride always tames.
+        for _ in 0..5 {
+            assert_eq!(sim.feed_mob(llama, "hay_block").unwrap().0, "fed");
+        }
+        assert_eq!(sim.entity_meta[&llama].temper, 30);
+        assert_eq!(act(&mut sim, "try_tame", None), None);
+        assert_eq!(act(&mut sim, "equip_chest", None), None);
+        assert_eq!(sim.entity_meta[&llama].mob_inventory.as_ref().unwrap().slots.len(), 15);
+        assert_eq!(act(&mut sim, "equip_carpet", Some("red_carpet")), None);
+        assert!(act(&mut sim, "saddle", None).is_some() && act(&mut sim, "jump", None).is_some());
+
+        // Two more llamas line up behind one on a lead, and the lead snaps past ten blocks.
+        let mut c = w21_floor(48, 12);
+        let [lead, a, b] = [6.5, 10.0, 13.5].map(|x| w21_mob(&mut c, [x, 1.0, 5.5], MobKind::Llama));
+        let guide = w21_mob(&mut c, [4.5, 1.0, 5.5], MobKind::IronGolem);
+        let mut sim = w21_open(&c);
+        assert_eq!(sim.leash_mob(lead, Some(guide), None).unwrap(), None);
+        assert!(sim.leash_mob(lead, None, Some(Pos::new(1, 0, 1))).unwrap().is_some(), "not a fence");
+        sim.step_ticks(6);
+        assert_eq!((sim.entity_meta[&a].caravan_head, sim.entity_meta[&b].caravan_head), (Some(lead), Some(a)));
+        let x = |s: &Simulator, id: u32| s.entities.iter().find(|e| e.id == id).unwrap().pos[0];
+        for step in 0..260 {
+            let to = 4.5 + step as f64 * 0.1;
+            sim.entities.iter_mut().find(|e| e.id == guide).unwrap().pos = [to, 1.0, 8.5];
+            sim.step_tick();
+        }
+        assert!(x(&sim, lead) > 20.0 && x(&sim, a) > 15.0 && x(&sim, b) > 12.0, "{} {} {}", x(&sim, lead), x(&sim, a), x(&sim, b));
+        sim.entities.iter_mut().find(|e| e.id == guide).unwrap().pos = [45.5, 1.0, 1.5];
+        sim.step_ticks(2);
+        assert_eq!(sim.entity_meta[&lead].leash_holder, None);
+        assert!(sim.entities.iter().any(|e| matches!(&e.kind, EntityKind::Item { name, .. } if name == "lead")));
+        sim.step_ticks(4);
+        assert_eq!(sim.entity_meta[&a].caravan_head, None, "no leashed llama in front, no caravan");
+
+        // Spit: a wild wolf within four blocks, every 40 ticks, for half a heart. A tame one is left alone.
+        for tame in [false, true] {
+            let mut c = w21_floor(12, 12);
+            w21_mob(&mut c, [3.5, 1.0, 5.5], MobKind::Llama);
+            let wolf = w21_mob(&mut c, [6.5, 1.0, 5.5], MobKind::Wolf);
+            c.entity_meta.insert(wolf, EntityMeta { tamed: tame, ..EntityMeta::default() });
+            let mut sim = w21_open(&c);
+            let first = (1..200).find(|_| {
+                sim.step_tick();
+                sim.entities.iter().any(|e| matches!(e.kind, EntityKind::Projectile { kind: ProjectileKind::LlamaSpit, .. }))
+            });
+            if tame {
+                assert_eq!(first, None);
+            } else {
+                assert!(first.is_some_and(|t| (41..=140).contains(&t)), "{first:?}");
+                sim.step_ticks(6);
+                assert!([7.0, 8.0].contains(&w21_hp(&sim, wolf)), "{}", w21_hp(&sim, wolf));
+            }
+        }
+
+        // A trader llama leaves when its time is up, goes by the trader's clock on his lead, and stays once tamed.
+        let mut c = w21_floor(12, 12);
+        let trader = w21_mob(&mut c, [5.5, 1.0, 5.5], MobKind::WanderingTrader);
+        let [free, led, tame] = [2.5, 6.5, 9.5].map(|x| w21_mob(&mut c, [x, 1.0, 5.5], MobKind::TraderLlama));
+        let meta = |t: u32| EntityMeta { trader_despawn_ticks: t, ..EntityMeta::default() };
+        c.entity_meta.insert(trader, meta(300));
+        c.entity_meta.insert(free, meta(30));
+        c.entity_meta.insert(led, EntityMeta { leash_holder: Some(trader), ..meta(10) });
+        c.entity_meta.insert(tame, EntityMeta { tamed: true, ..meta(10) });
+        let mut sim = w21_open(&c);
+        sim.step_ticks(40);
+        let alive = |s: &Simulator, id: u32| s.entities.iter().any(|e| e.id == id && e.alive);
+        assert_eq!([free, led, tame].map(|id| alive(&sim, id)), [false, true, true]);
+        sim.step_ticks(262);
+        assert_eq!([trader, led, tame].map(|id| alive(&sim, id)), [false, false, true]);
+    }
+
+    /// The layout of the recorded `llama_caravan_slow` and `llama_caravan_fast` probes.
+    #[test]
+    fn test_wave23_caravan_spacing() {
+        for (pace, want) in [(0.1, [3.1, 3.3, 3.55, 3.15]), (0.2, [3.45, 3.55, 3.6, 3.75])] {
+            let mut c = w21_floor(60, 14);
+            let guide = w21_mob(&mut c, [7.5, 1.0, 5.5], MobKind::IronGolem);
+            let herd = [[5.5, 5.5], [5.5, 9.5], [9.5, 11.5], [8.5, 0.5]].map(|[x, z]| w21_mob(&mut c, [x, 1.0, z], MobKind::Llama));
+            for id in herd {
+                c.entity_meta.insert(id, EntityMeta { tamed: true, llama_strength: 3, ..EntityMeta::default() });
+            }
+            let mut sim = w21_open(&c);
+            assert_eq!(sim.leash_mob(herd[0], Some(guide), None).unwrap(), None);
+            for step in 1..=200 {
+                let g = sim.entities.iter_mut().find(|e| e.id == guide).unwrap();
+                (g.pos, g.vel) = ([7.5 + step as f64 * pace, 1.0, 5.5], [0.0; 3]);
+                sim.step_tick();
+            }
+            let x = |id: u32| sim.entities.iter().find(|e| e.id == id).unwrap().pos[0];
+            let mut line = [x(guide), x(herd[0]), x(herd[1]), x(herd[2]), x(herd[3])];
+            line.sort_by(|a, b| b.total_cmp(a));
+            let gaps: Vec<f64> = line.windows(2).map(|w| w[0] - w[1]).collect();
+            // They stop and go block by block, so single gaps sway by half a block; the whole line does not.
+            let (ours, game) = (gaps.iter().sum::<f64>(), want.iter().sum::<f64>());
+            assert!((ours - game).abs() < 0.8, "pace {pace}: {gaps:?}, game {want:?}");
+            assert!(gaps.iter().all(|g| (2.9..4.2).contains(g)), "pace {pace}: {gaps:?}");
+        }
+    }
+
+    /// `NoAI` mobs hang in the air, take no knockback and do nothing, but are still hurt and still in love.
+    #[test]
+    fn test_wave23_mobs_without_ai() {
+        let mut c = w21_floor(16, 12);
+        let still = |m: EntityMeta| EntityMeta { no_ai: true, ..m };
+        let pig = w21_mob(&mut c, [3.5, 6.0, 5.5], MobKind::Pig);
+        let zombie = w21_mob(&mut c, [6.5, 1.0, 5.5], MobKind::Zombie);
+        let villager = w21_mob(&mut c, [7.3, 1.0, 5.5], MobKind::Villager);
+        let cows = [10.0, 12.0].map(|x| w21_mob(&mut c, [x, 1.0, 5.5], MobKind::Cow));
+        for id in [pig, zombie, villager] {
+            c.entity_meta.insert(id, still(EntityMeta::default()));
+        }
+        for id in cows {
+            c.entity_meta.insert(id, still(EntityMeta { in_love_ticks: 300, ..EntityMeta::default() }));
+        }
+        let mut sim = w21_open(&c);
+        let before: Vec<[f64; 3]> = sim.entities.iter().map(|e| e.pos).collect();
+        sim.entities.iter_mut().find(|e| e.id == zombie).unwrap().vel = [0.5, 0.4, 0.0];
+        sim.step_ticks(200);
+        assert_eq!(sim.entities.iter().map(|e| e.pos).collect::<Vec<_>>(), before);
+        assert_eq!(w21_hp(&sim, villager), 20.0, "the zombie does not attack");
+        assert_eq!(sim.entity_meta[&cows[0]].in_love_ticks, 100);
+        let _ = sim.damage_mob_ex(pig, 4.0);
+        assert!(w21_hp(&sim, pig) < 10.0);
+    }
+
+    #[test]
+    fn test_wave23_bats() {
+        let mut c = w21_floor(14, 14);
+        for x in 0..14 {
+            for z in 0..14 {
+                c.set(Pos::new(x, 6, z), Block::solid());
+                for y in 1..6 {
+                    if x == 0 || z == 0 || x == 13 || z == 13 {
+                        c.set(Pos::new(x, y, z), Block::solid());
+                    }
+                }
+                if (1..13).contains(&x) && (1..13).contains(&z) {
+                    c.set(Pos::new(x, 1, z), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+                }
+            }
+        }
+        let bat = w21_mob(&mut c, [6.5, 5.1, 6.5], MobKind::Bat);
+        let mut sim = w21_open(&c);
+        sim.step_ticks(200);
+        let at = |s: &Simulator| s.entities.iter().find(|e| e.id == bat && e.alive).unwrap().pos;
+        assert_eq!(at(&sim), [6.5, 6.0 - 0.9, 6.5], "it hangs until something wakes it");
+        sim.environment.player_pos = Some([6.5, 3.5, 6.5]);
+        sim.step_ticks(2);
+        assert!(sim.entity_meta[&bat].bat_flying);
+        let (mut far, mut low) = (0.0_f64, 9.0_f64);
+        for _ in 0..1200 {
+            sim.step_tick();
+            let p = at(&sim);
+            // It settles under the roof every so often: stay close, so it never does for long.
+            sim.environment.player_pos = Some(p);
+            far = far.max((p[0] - 6.5).abs().max((p[2] - 6.5).abs()));
+            low = low.min(p[1]);
+            assert!(!sim.blocks.values().any(|b| matches!(b, Block::PressurePlate { power: 1.., .. })), "bats set off no plates");
+        }
+        assert!(far > 2.0 && low < 4.0, "it flies around: {far} {low}");
+        assert_eq!(w21_hp(&sim, bat), 6.0);
+    }
+
+    #[test]
+    fn test_wave23_enchanting_offers() {
+        use crate::enchanting::{enchanting_offers, JavaRandom};
+        use crate::versions::MinecraftVersion::*;
+        // `new java.util.Random(42)`: nextInt(10) gives 0, 3, 8.
+        let mut r = JavaRandom::new(42);
+        assert_eq!([r.next_int(10), r.next_int(10), r.next_int(10)], [0, 3, 8]);
+        let mut top = 0;
+        for seed in 0..3000 {
+            let offers = enchanting_offers("diamond_pickaxe", seed * 7919 - 9_000_000, 15, Java1_21_4).unwrap();
+            assert_eq!(offers.len(), 3);
+            assert_eq!(offers[2].level, 30, "15 shelves always offer level 30");
+            assert!((2..=10).contains(&offers[0].level) && (5..=21).contains(&offers[1].level));
+            for (i, o) in offers.iter().enumerate() {
+                assert_eq!((o.lapis as usize, o.levels_spent as usize), (i + 1, i + 1));
+                assert!(o.enchants.contains(&o.clue.unwrap()));
+                let has = |id: &str| o.enchants.iter().any(|e| e.0 == id);
+                assert!(!(has("fortune") && has("silk_touch")), "{o:?}");
+                top = top.max(o.enchants.len());
+            }
+        }
+        assert_eq!(top, 3, "efficiency, unbreaking and one of fortune or silk touch");
+        // A book loses one enchantment when it rolls several; no shelves means cheap slots.
+        let bare = enchanting_offers("minecraft:book", 77, 0, Java1_21_4).unwrap();
+        assert!(bare.iter().all(|o| o.level <= 8));
+        assert!(enchanting_offers("stick", 1, 15, Java1_21_4).is_err());
+        assert!(enchanting_offers("mace", 1, 15, Java1_18).is_err());
+        assert!(enchanting_offers("book", 1, 15, JavaBeta1_7).is_err());
+        let old = enchanting_offers("bow", 5, 15, Java1_5).unwrap();
+        assert_eq!((old[2].levels_spent, old[2].lapis), (30, 0), "before 1.8 the whole level is spent");
     }
 }

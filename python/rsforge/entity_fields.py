@@ -11,7 +11,7 @@ only strings, numbers, lists and dicts here.
               with tag = a * field + b. `scope` names mobs, entity types or `groups`; "mob" is any mob and
               "*" any entity. A condition "baby" holds when that field is set (and sets it on import),
               "!baby" when it is not. "@name" is the brain memory minecraft:name; `ttl` types store the time
-              to live of a memory that has no value of its own.
+              to live of a memory that has no value of its own; a "unit" memory is there or not.
 `effects`     [Java effect id ("" if Java has none), ticks field, amplifier field, Bedrock numeric id (0 if none)]
 `aliases`     other keys that mean the same field: [field, alias, scope, 1 if importers set the alias too]
 `names`       fields that may also be given by name, and the number each name stands for
@@ -37,24 +37,24 @@ ENTITY_FIELDS = {
             "frost_walker_level", "furnace_fuel", "glowing_ticks", "goat_ram_cd", "gold_armor_pieces",
             "guardian_beam_ticks", "helmet_durability", "horse_variant", "hunger_ticks", "in_love_ticks", "infested_ticks",
             "invisibility_ticks", "last_hurt_by_player_ticks", "last_restock_day", "last_slept_gt",
-            "leather_armor_pieces", "levitation_ticks", "max_trade_uses", "melee_cooldown", "mining_fatigue_ticks",
+            "lay_egg_ticks", "leather_armor_pieces", "levitation_ticks", "llama_strength", "llama_variant", "max_trade_uses", "melee_cooldown", "mining_fatigue_ticks",
             "oozing_ticks", "piglin_angry_ticks", "play_dead_ticks", "poison_ticks", "portal_cooldown",
             "protection_points", "puffer_deflate_ticks", "puffer_inflate_ticks", "puffer_state",
             "rabbit_more_carrot_ticks", "rabbit_variant", "ravager_attack_cd", "ravager_roar_ticks",
             "ravager_stun_ticks", "regeneration_amp", "regeneration_ticks", "resin_cooldown", "resistance_amp",
             "resistance_ticks", "restocks_today", "scute_shed_timer", "sheep_color", "shield_disabled_ticks",
             "shield_raised_ticks", "shulker_peek", "silverfish_call_ticks", "slime_size", "slowness_ticks",
-            "sniffer_cooldown", "sniffer_dig_ticks", "stray_convert_ticks", "strength_amp", "strength_ticks",
-            "swiftness_ticks", "tadpole_age", "total_trades", "trade_demand", "trade_uses", "trader_despawn_ticks",
+            "sniffer_cooldown", "sniffer_dig_ticks", "spit_cooldown", "stray_convert_ticks", "strength_amp", "strength_ticks",
+            "swiftness_ticks", "tadpole_age", "temper", "total_trades", "trade_demand", "trade_uses", "trader_despawn_ticks",
             "trident_impaling", "trident_loyalty", "vex_life_ticks", "villager_food", "warden_anger",
             "warden_calm_ticks", "warden_sonic_cd", "warden_sonic_charge", "water_breathing_ticks", "weakness_amp",
             "weakness_ticks", "weaving_ticks", "wind_charged_ticks", "witch_drink_ticks", "wither_invuln_ticks",
             "wither_ticks", "zombified_piglin_anger", "zombify_ticks"
         ],
         "bool": [
-            "allay_dancing", "armadillo_rolled", "arrow_is_spectral", "arrow_on_fire", "bee_has_stung", "bee_pollen",
+            "allay_dancing", "armadillo_rolled", "arrow_is_spectral", "arrow_on_fire", "bat_flying", "bee_has_stung", "bee_pollen",
             "camel_sitting", "charged", "copper_waxed", "creeper_ignited", "drown_converting", "fireball_reflected",
-            "fishing_open_water", "goat_left_horn", "goat_right_horn", "goat_screaming", "has_chest",
+            "fishing_open_water", "frog_pregnant", "goat_left_horn", "goat_right_horn", "goat_screaming", "has_chest", "has_egg",
             "hopper_disabled", "is_immune_to_zombification", "mooshroom_brown", "parrot_dancing", "parrot_tamed",
             "saddled", "strider_shivering", "tamed", "trident_channeling", "trident_returned", "trident_returning",
             "underwater_tnt", "vindicator_johnny", "wither_skull_charged"
@@ -65,16 +65,20 @@ ENTITY_FIELDS = {
         ],
         "string": [
             "allay_held_item", "arrow_effect", "arrow_shooter_kind", "boots", "custom_name", "drinking_item",
-            "enderman_held_block", "helmet", "horse_armor", "last_attacker_kind", "offhand_item", "owner",
+            "enderman_held_block", "helmet", "horse_armor", "last_attacker_kind", "llama_carpet", "offhand_item", "owner",
             "parrot_mimic_kind", "potion_effect", "villager_profession", "witch_drinking_potion"
         ],
-        "block_pos": ["allay_note_pos", "creaking_heart_pos", "door_break_pos", "workstation_pos"],
+        "block_pos": [
+            "allay_note_pos", "creaking_heart_pos", "door_break_pos", "home_pos", "leash_knot", "walk_target",
+            "workstation_pos"
+        ],
         "block_pos_list": ["sniffer_dug_history"],
         "point": ["goat_ram_target", "trident_owner_pos"],
         "height": ["wind_launch_y"],
         "floats": ["boat_thrust"],
         "entity": [
-            "fireball_source_id", "guardian_target", "hooked_entity", "mate", "shulker_bullet_target", "warden_target"
+            "caravan_head", "caravan_tail", "fireball_source_id", "guardian_target", "hooked_entity", "leash_holder",
+            "mate", "shulker_bullet_target", "spit_target", "warden_target"
         ],
         "entity_list": ["arrow_pierced_ids"],
         "stack": ["allay_carrying"],
@@ -97,17 +101,17 @@ ENTITY_FIELDS = {
         "age": 0, "ai_timer": -1, "hurt_cooldown": 0, "on_fire": 0, "baby": 0, "is_dragon_breath": 0,
         "on_ground": 0, "sheared": 0, "stuck": 0, "show_bottom": 1, "warmup": 0, "owner_id": 0
     },
-    "prefixed": ["allay_held_item", "armor", "custom_name", "horse_armor", "offhand_item", "owner", "shulker_contents"],
+    "prefixed": ["allay_held_item", "armor", "custom_name", "home_pos", "horse_armor", "offhand_item", "owner", "shulker_contents"],
     "groups": {
         "ageable": [
             "armadillo", "axolotl", "bee", "camel", "cat", "chicken", "cow", "dolphin", "donkey", "fox", "frog",
-            "glow_squid", "goat", "hoglin", "horse", "mooshroom", "mule", "ocelot", "parrot", "pig", "rabbit", "sheep",
-            "sniffer", "squid", "strider", "turtle", "villager", "wolf"
+            "glow_squid", "goat", "hoglin", "horse", "llama", "mooshroom", "mule", "ocelot", "parrot", "pig", "rabbit",
+            "sheep", "sniffer", "squid", "strider", "trader_llama", "turtle", "villager", "wolf"
         ],
         "animal": [
             "armadillo", "axolotl", "bee", "camel", "cat", "chicken", "cow", "donkey", "fox", "frog", "goat",
-            "hoglin", "horse", "mooshroom", "mule", "ocelot", "parrot", "pig", "rabbit", "sheep", "sniffer",
-            "strider", "turtle", "wolf"
+            "hoglin", "horse", "llama", "mooshroom", "mule", "ocelot", "parrot", "pig", "rabbit", "sheep",
+            "sniffer", "strider", "trader_llama", "turtle", "wolf"
         ],
         "zombie_like": [
             "drowned", "husk", "piglin", "zoglin", "zombie", "zombie_villager", "zombified_piglin"
@@ -169,7 +173,15 @@ ENTITY_FIELDS = {
         ["allay_duplication_cooldown", "allay", "DuplicationCooldown", "long", 1, 0],
         ["creaking_heart_pos", "creaking", "home_pos", "pos", 1, 0],
         ["saddled", "pig strider", "Saddle", "byte", 1, 0],
-        ["trader_despawn_ticks", "wandering_trader", "DespawnDelay", "int", 1, 0],
+        ["trader_despawn_ticks", "wandering_trader trader_llama", "DespawnDelay", "int", 1, 0],
+        ["temper", "horse donkey mule camel llama trader_llama", "Temper", "int", 1, 0],
+        ["llama_strength", "llama trader_llama", "Strength", "int", 1, 0, 1, 5],
+        ["llama_variant", "llama trader_llama", "Variant", "int", 1, 0, 0, 3],
+        ["leash_knot", "mob", "leash", "pos", 1, 0],
+        ["bat_flying", "bat", "BatFlags", "byte", -1, 1, 0, 1],
+        ["has_egg", "turtle", "HasEgg", "byte", 1, 0],
+        ["frog_pregnant", "frog", "@is_pregnant", "unit", 1, 0],
+        ["tamed", "ocelot", "Trusting", "byte", 1, 0],
         ["vindicator_johnny", "vindicator", "Johnny", "byte", 1, 0],
         ["stuck", "arrow trident", "inGround", "byte", 1, 0],
         ["arrow_piercing", "arrow", "PierceLevel", "byte", 1, 0],
@@ -220,6 +232,8 @@ ENTITY_FIELDS = {
         ["goat_left_horn", "has_left_horn", "goat", 1],
         ["goat_right_horn", "has_right_horn", "goat", 1],
         ["goat_screaming", "is_screaming_goat", "goat", 1],
+        ["llama_strength", "strength", "llama trader_llama", 1],
+        ["llama_variant", "variant", "llama trader_llama", 1],
         ["mooshroom_brown", "variant", "mooshroom", 1],
         ["mooshroom_brown", "mooshroom_type", "mooshroom", 0],
         ["potion_effect", "potion", "*", 0],
@@ -236,6 +250,7 @@ ENTITY_FIELDS = {
         "axolotl_variant": {"lucy": 0, "wild": 1, "gold": 2, "cyan": 3, "blue": 4},
         "copper_oxidation": {"unaffected": 0, "exposed": 1, "weathered": 2, "oxidized": 3},
         "frog_variant": {"temperate": 0, "cold": 1, "warm": 2},
+        "llama_variant": {"creamy": 0, "white": 1, "brown": 2, "gray": 3},
         "mooshroom_brown": {"red": 0, "brown": 1},
         "parrot_variant": {"red_blue": 0, "blue": 1, "green": 2, "yellow_blue": 3, "gray": 4},
         "rabbit_variant": {

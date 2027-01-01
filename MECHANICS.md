@@ -93,8 +93,8 @@ RSEngineMC models **12 distinct Minecraft profiles**, covering every redstone, l
 
 ## 6. Entities, Combat Tactics, Storage & Transport Physics (`physics.rs`, `sim.rs`)
 
-- **71 Living Mob Types (`MobKind`)**:
-  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `Cow`, `Mooshroom`, `Pig`, `Villager`, `Witch`, `Piglin`, `ZombifiedPiglin`, `Enderman`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `Bee`, `Endermite`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Hoglin`, `Zoglin`, `Drowned`, `Warden`, `Bogged`, `Creaking`, `Wither`, `ZombieVillager`, `Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Vex`, `Turtle`, `Fox`, `Wolf`, `ElderGuardian`, `PiglinBrute`, `Armadillo`, `Ghast`, `Phantom`, `CaveSpider`, `Dolphin`, `Strider`, `Sniffer`, `Squid`, `GlowSquid`, `Goat`, `Ocelot`, `Pufferfish`, `Parrot`, `Husk`, `Axolotl`, `Rabbit`, `Horse`, `Donkey`, `Mule`, `Camel`, `Tadpole`, `WanderingTrader`.
+- **74 Living Mob Types (`MobKind`)**:
+  - `Sheep`, `Chicken`, `IronGolem`, `Zombie`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `Cow`, `Mooshroom`, `Pig`, `Villager`, `Witch`, `Piglin`, `ZombifiedPiglin`, `Enderman`, `Allay`, `CopperGolem`, `Blaze`, `WitherSkeleton`, `Slime`, `MagmaCube`, `Shulker`, `Cat`, `SnowGolem`, `Bee`, `Endermite`, `Frog`, `Guardian`, `Breeze`, `Silverfish`, `Hoglin`, `Zoglin`, `Drowned`, `Warden`, `Bogged`, `Creaking`, `Wither`, `ZombieVillager`, `Pillager`, `Vindicator`, `Evoker`, `Ravager`, `Vex`, `Turtle`, `Fox`, `Wolf`, `ElderGuardian`, `PiglinBrute`, `Armadillo`, `Ghast`, `Phantom`, `CaveSpider`, `Dolphin`, `Strider`, `Sniffer`, `Squid`, `GlowSquid`, `Goat`, `Ocelot`, `Pufferfish`, `Parrot`, `Husk`, `Axolotl`, `Rabbit`, `Horse`, `Donkey`, `Mule`, `Camel`, `Tadpole`, `WanderingTrader`, `Llama`, `TraderLlama`, `Bat`.
   - **Technical Mob AI & Interactions**:
     - **Copper Golem**: Picks items from `CopperChest` and sorts into matching containers or open 3-slot `Shelf` blocks.
     - **Allay**: Collects matching dropped items, remembers playing Note Blocks for 600 GT, and regenerates 2 HP every 40 GT.
@@ -143,11 +143,23 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **Foal health, jump strength and speed**: since Java 1.19.4 they spread around the parents' average by 0.3 of the full range plus the parents' difference. Older versions average both parents with a fresh wild horse. The `java_1_18` profile covers 1.18 to 1.20.4 and uses the newer rule.
 - **Wandering Trader**: 5 common offers and 1 rare one from the version's own table. Java 26.1 uses 2 buying, 2 uncommon and 5 common offers instead. An offer that is used up stays sold out, and every trade drops 3 to 6 XP.
 - Assumed, not checked: Bedrock uses the older foal rule and the Java 1.21.4 trade table.
-- Not modelled: trader llamas, and breeding of animals other than horses, donkeys, camels and villagers.
+
+### Wave 23: llamas, bats, every animal's young, leads and enchanting
+
+- **Breeding** now covers every animal the game can breed. Most pair up within 8 blocks and have their young on the 58th tick. Goats, hoglins, axolotls, frogs, armadillos and sniffers look around first and take 61 to 129 GT. Turtles lay eggs, frogs lay spawn and sniffers drop an egg. Lambs mix their parents' dyes where a recipe exists, and wolves and cats must be tamed. Lovers stop about a block apart, where the game's path ends.
+- **Llamas** have a strength of 1 to 5 (3 chest slots each), a coat and a carpet. Hay and wheat calm them, and a ride tames with a chance of temper in 30. Spit does 1 damage and comes every 40 GT, at wild wolves within 4 blocks or whoever hit them. A cria takes a strength up to that of its stronger parent, and 3 % get one more.
+- **Trader llamas** also spit at zombies and illagers. They leave when their time or their trader's runs out, unless tamed, ridden or on someone else's lead. A trader llama only courts its own kind, so a mixed pair always has a plain llama.
+- **Leads** pull from 6 blocks and snap beyond 10. Up to nine llamas line up behind a led one, 3 to 4 blocks apart.
+- **Bats** hang from a block until someone is within 4 blocks or the block goes. They never press plates or tripwires.
+- **Enchanting tables** give the same three offers and the same result as the game for a player's XpSeed (`rsforge enchant`, `enchanting_offers`). On versions that roll differently the levels and odds are right and `matches_game` is false.
+- **Copper bulbs** of every oxidation stage, waxed or not, toggle and read the same.
+- **Mobs with `NoAI`** neither move, fall nor act.
+- **Falling mobs** follow the game tick by tick (move first, then gravity and drag), so a full jump at jump strength 0.7 clears 3.12 blocks.
+- Assumed, not checked: pets breed even when their owner is offline (in the game they sit down), and natural traders are placed by hand, so they do not bring two llamas by themselves.
 
 ### Rules settled by watching the real game
 
-A rendered, signed-in Minecraft Java 1.21.4 client recorded 845 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`). Every difference found was then checked against the game's code and fixed:
+A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,293 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`). Every difference found was then checked against the game's code and fixed:
 
 - **Falling blocks** start falling 2 GT after they lose support (dragon egg 5), stay up on anything that is not replaceable, such as a torch or a rail, and a stalactite falls as one piece.
 - **Primed TNT** hops 0.2 up and 0.02 sideways in a random direction. Blast damage and push use the distance to a mob's feet and the direction to its eyes.
@@ -159,9 +171,11 @@ A rendered, signed-in Minecraft Java 1.21.4 client recorded 845 situations (`pyt
 - **A covered chest** still works with hoppers since Java 1.9. Up to 1.8 it blocks them. A comparator reads 0 in every version.
 - **Mobs slow down** by the slipperiness of the block below them, so they slide on ice.
 
-One recording is unexplained: 60 foals of the same two horses jumped 0.644 on average where the game's own formula gives 0.700. Health and speed of the same foals, and the jump strength of 26 other foals, match the formula.
+- **Projectiles** hit anything within 0.3 blocks of a mob's box.
 
-Recorded but not replayed: trader llamas, and some bell, camel, conduit, tadpole and anvil cases. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
+The first 60 foals recorded jumped 0.644 on average where the game's formula gives 0.700. Another 120 of the same parents average 0.694, so the low average did not repeat and the engine keeps the formula.
+
+Recorded but not replayed: camel poses, conduit hits and ranges, and anvil wear counts. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
 
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
@@ -169,4 +183,4 @@ Recorded but not replayed: trader llamas, and some bell, camel, conduit, tadpole
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
 - **Replay of the real game** (`python/tests/test_live_golden.py`): the recordings from a headed 1.21.4 client, run through the engine without needing Minecraft.
-- **Automated Regression Suites**: **99/99 Rust release tests**, **34/34 WebAssembly + Browser NBT suites**, and **125/125 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Automated Regression Suites**: **107/107 Rust release tests**, **35/35 WebAssembly + Browser NBT suites**, and **150/150 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
